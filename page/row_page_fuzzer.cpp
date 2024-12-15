@@ -20,7 +20,6 @@ extern "C" [[maybe_unused]] int LLVMFuzzerTestOneInput(const uint8_t* data,
                                                        size_t size) {
   if (size < 2) return 0;
   static tinylamb::RowPageEnvironment env;
-  env.Initialize();
   tinylamb::Operation op(&env);
   std::string_view input(reinterpret_cast<const char*>(data), size);
   while (!input.empty()) {

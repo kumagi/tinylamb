@@ -19,7 +19,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,6 +56,33 @@ class Cache final {
     kUnlockedAccessed = 6,
   };
 
+  friend std::ostream& operator<<(std::ostream& o, const PageState& s) {
+    switch (s) {
+      case PageState::kUnknown:
+        o << "<Unknown>";
+        break;
+      case PageState::kEvicted:
+        o << "<Evicted>";
+        break;
+      case PageState::kLocked:
+        o << "<Locked>";
+        break;
+      case PageState::kUnlocked:
+        o << "<Unlocked>";
+        break;
+      case PageState::kMarked:
+        o << "<Marked>";
+        break;
+      case PageState::kLockedAccessed:
+        o << "<LockedAccessed>";
+        break;
+      case PageState::kUnlockedAccessed:
+        o << "<UnlockedAccessed>";
+        break;
+    }
+    return o;
+  }
+
  public:
   class Lock {
    public:
@@ -81,18 +111,24 @@ class Cache final {
   std::string ReadAt(size_t offset, size_t length) const;
   Locks ReadAt(size_t offset, size_t length, std::string_view& out) const;
   void Copy(void* dst, size_t offset, size_t length) const;
+  void Invalidate(size_t offset, size_t length);
+
+  std::string Dump() const;
 
  private:
   void ReadInPage(void* dst, size_t length, void* src) const;
   void FixPage(size_t page) const;
   void UnfixPage(size_t page) const;
+  void InvalidatePage(size_t page) const;
   void Activate(size_t page) const;
-  void ReleasePage(size_t page) const;
+  void Release(size_t page) const;
 
   size_t FindMetaPage(std::atomic<PageState>* page_ptr) const;
   void EnqueueToSmallFifo(std::atomic<PageState>* page_ptr) const;
   void EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const;
   void EnqueueToGhostFifo(std::atomic<PageState>* page_ptr) const;
+
+  bool SanityCheck() const;
 
   int fd_;
   mutable char* buffer_;
@@ -101,9 +137,12 @@ class Cache final {
   mutable std::vector<std::atomic<PageState>> meta_;
 
   mutable std::mutex queue_lock_;
-  mutable RingBuffer<std::atomic<PageState>*> small_queue_;
-  mutable RingBuffer<std::atomic<PageState>*> main_queue_;
-  mutable RingBuffer<std::atomic<PageState>*> ghost_queue_;
+  const size_t small_queue_size_;
+  const size_t main_queue_size_;
+  const size_t ghost_queue_size_;
+  mutable std::deque<std::atomic<PageState>*> small_queue_;
+  mutable std::deque<std::atomic<PageState>*> main_queue_;
+  mutable std::deque<std::atomic<PageState>*> ghost_queue_;
 };
 
 }  // namespace tinylamb

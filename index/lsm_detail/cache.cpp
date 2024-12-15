@@ -23,14 +23,19 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/log_message.hpp"
+#include "common/vm_cache.hpp"
 
 namespace tinylamb {
 namespace {
@@ -46,12 +51,12 @@ int FileSize(int fd) {
 
 Cache::Cache(int fd, size_t memory_capacity, size_t max_size)
     : fd_(fd),
-      max_memory_pages_(memory_capacity / kBlockSize + 1),
+      max_memory_pages_((memory_capacity + kBlockSize - 1) / kBlockSize),
       max_size_(max_size != 0 ? max_size : FileSize(fd)),
       meta_(max_size_ / kBlockSize + 1),
-      small_queue_((max_memory_pages_ + 9) / 10),
-      main_queue_(max_memory_pages_ - small_queue_.Capacity()),
-      ghost_queue_(main_queue_.Capacity()) {
+      small_queue_size_((max_memory_pages_ + 9) / 10),
+      main_queue_size_(max_memory_pages_ - small_queue_size_),
+      ghost_queue_size_(max_memory_pages_ - small_queue_size_) {
   if (memory_capacity == 0) {
     LOG(FATAL) << "Cache size is 0";
   }
@@ -67,9 +72,9 @@ Cache::Cache(int fd, size_t memory_capacity, size_t max_size)
   /*
   LOG(TRACE) << "Cache: " << max_memory_pages_ << " pages in memory"
              << " total: " << meta_.size()
-             << " pages Small: " << small_queue_.Capacity()
-             << " Main: " << main_queue_.Capacity()
-             << " Ghost: " << ghost_queue_.Capacity();
+             << " pages Small: " << small_queue_size_
+             << " Main: " << main_queue_size_
+             << " Ghost: " << ghost_queue_size_;
              */
 }
 
@@ -110,6 +115,14 @@ void Cache::Copy(void* dst, size_t offset, size_t length) const {
   }
 }
 
+void Cache::Invalidate(size_t offset, size_t length) {
+  for (size_t target = offset / kBlockSize;
+       target <= (offset + length) / kBlockSize && target < max_size_;
+       ++target) {
+    InvalidatePage(target);
+  }
+}
+
 // The `dst` to `length` range must not go over any page boundaries.
 void Cache::ReadInPage(void* dst, size_t length, void* src) const {
   size_t page = (reinterpret_cast<char*>(src) - buffer_) / kBlockSize;
@@ -123,16 +136,17 @@ size_t Cache::FindMetaPage(std::atomic<PageState>* page_ptr) const {
 }
 
 void Cache::EnqueueToSmallFifo(std::atomic<PageState>* page_ptr) const {
-  if (small_queue_.IsFull()) {
-    std::atomic<PageState>* dequeued = nullptr;
-    small_queue_.Dequeue(&dequeued);
+  while (small_queue_.size() == small_queue_size_) {
+    std::atomic<PageState>* dequeued = small_queue_.front();
+    small_queue_.pop_front();
     assert(dequeued != nullptr);
     for (;;) {
       PageState prev = dequeued->load();
       switch (prev) {
         case PageState::kLocked: {
           EnqueueToSmallFifo(dequeued);
-          small_queue_.Dequeue(&dequeued);
+          dequeued = small_queue_.front();
+          small_queue_.pop_front();
           continue;
         }
         case PageState::kUnlocked: {
@@ -141,7 +155,7 @@ void Cache::EnqueueToSmallFifo(std::atomic<PageState>* page_ptr) const {
                                                std::memory_order_relaxed)) {
             continue;
           }
-          ReleasePage(FindMetaPage(dequeued));
+          Release(FindMetaPage(dequeued));
           EnqueueToGhostFifo(dequeued);
           break;
         }
@@ -176,20 +190,22 @@ void Cache::EnqueueToSmallFifo(std::atomic<PageState>* page_ptr) const {
       break;
     }
   }
-  small_queue_.Enqueue(page_ptr);
+  small_queue_.push_back(page_ptr);
+  assert(small_queue_.size() <= small_queue_size_);
 }
 
 void Cache::EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const {
-  if (main_queue_.IsFull()) {
-    std::atomic<PageState>* dequeued = nullptr;
-    main_queue_.Dequeue(&dequeued);
+  while (main_queue_.size() >= main_queue_size_) {
+    std::atomic<PageState>* dequeued = main_queue_.front();
+    main_queue_.pop_front();
     assert(dequeued != nullptr);
     for (;;) {
       PageState prev = dequeued->load(std::memory_order_acquire);
       switch (prev) {
         case PageState::kLocked:
           EnqueueToMainFifo(dequeued);
-          main_queue_.Dequeue(&dequeued);
+          dequeued = main_queue_.front();
+          main_queue_.pop_front();
           continue;
         case PageState::kUnlocked:
           if (!dequeued->compare_exchange_weak(prev, PageState::kEvicted,
@@ -197,7 +213,7 @@ void Cache::EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const {
                                                std::memory_order_relaxed)) {
             continue;
           }
-          ReleasePage(FindMetaPage(dequeued));
+          Release(FindMetaPage(dequeued));
           break;
         case PageState::kLockedAccessed:
           if (!dequeued->compare_exchange_weak(prev, PageState::kLocked,
@@ -205,7 +221,7 @@ void Cache::EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const {
                                                std::memory_order_relaxed)) {
             continue;
           }
-          main_queue_.Enqueue(dequeued);
+          EnqueueToMainFifo(dequeued);
           break;
         case PageState::kUnlockedAccessed:
           if (!dequeued->compare_exchange_weak(prev, PageState::kUnlocked,
@@ -213,7 +229,7 @@ void Cache::EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const {
                                                std::memory_order_relaxed)) {
             continue;
           }
-          main_queue_.Enqueue(dequeued);
+          EnqueueToMainFifo(dequeued);
           break;
         case PageState::kMarked:
           LOG(ERROR) << "Already marked!?";
@@ -221,6 +237,7 @@ void Cache::EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const {
         case PageState::kEvicted:
           LOG(ERROR) << "Evicted Page inside main fifo?!?: "
                      << FindMetaPage(page_ptr);
+          assert(false);
           break;
         case PageState::kUnknown:
         default:
@@ -231,13 +248,14 @@ void Cache::EnqueueToMainFifo(std::atomic<PageState>* page_ptr) const {
       break;
     }
   }
-  main_queue_.Enqueue(page_ptr);
+  main_queue_.push_back(page_ptr);
+  assert(main_queue_.size() <= main_queue_size_);
 }
 
 void Cache::EnqueueToGhostFifo(std::atomic<PageState>* page_ptr) const {
-  if (main_queue_.IsFull()) {
-    std::atomic<PageState>* dequeued = nullptr;
-    ghost_queue_.Dequeue(&dequeued);
+  if (ghost_queue_.size() >= ghost_queue_size_) {
+    std::atomic<PageState>* dequeued = ghost_queue_.front();
+    ghost_queue_.pop_front();
     assert(dequeued != nullptr);
     for (;;) {
       PageState prev = dequeued->load(std::memory_order_acquire);
@@ -249,18 +267,25 @@ void Cache::EnqueueToGhostFifo(std::atomic<PageState>* page_ptr) const {
             continue;
           }
           break;
-        case PageState::kEvicted:
         case PageState::kLocked:
         case PageState::kUnlocked:
         case PageState::kLockedAccessed:
         case PageState::kUnlockedAccessed:
+          // TODO: The accessed flag should be removed?
+          EnqueueToMainFifo(dequeued);
+          break;
+        case PageState::kEvicted:
         case PageState::kUnknown:
+          LOG(FATAL) << "unexpected ghost path: " << prev << " for page "
+                     << FindMetaPage(page_ptr);
+          assert(false);
           break;
       }
       break;
     }
   }
-  ghost_queue_.Enqueue(page_ptr);
+  ghost_queue_.push_back(page_ptr);
+  assert(ghost_queue_.size() <= ghost_queue_size_);
 }
 
 void Cache::FixPage(size_t page) const {
@@ -274,8 +299,6 @@ void Cache::FixPage(size_t page) const {
           std::scoped_lock lk(queue_lock_);
           if (state == PageState::kEvicted) {
             EnqueueToSmallFifo(&target);
-          } else if (state == PageState::kMarked) {
-            EnqueueToMainFifo(&target);
           }
         }
         Activate(page);
@@ -302,13 +325,31 @@ void Cache::UnfixPage(size_t page) const {
   }
 }
 
+void Cache::InvalidatePage(size_t page) const {
+  std::atomic<PageState>& target = meta_[page];
+  for (;;) {
+    PageState state = target.load(std::memory_order_acquire);
+    if (state == PageState::kLocked || state == PageState::kLockedAccessed) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    if (state == PageState::kEvicted ||
+        target.compare_exchange_weak(state, PageState::kEvicted,
+                                     std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
 static int activated_pages = 0;
 
 void Cache::Activate(size_t page) const {
   /*
   LOG(TRACE) << "activate: " << page << " length: " << kBlockSize
-             << " current: " << ++activated_pages;
-             */
+             << " current: " << ++activated_pages << " " << Dump();
+  //*/
+
   size_t offset = page * kBlockSize;
   size_t rest_size = kBlockSize;
   while (0 < rest_size) {
@@ -324,14 +365,72 @@ void Cache::Activate(size_t page) const {
   }
 }
 
-void Cache::ReleasePage(size_t page) const {
-  // LOG(WARN) << "release: " << page << " current: " << --activated_pages;
+void Cache::Release(size_t page) const {
+  /*
+  LOG(DEBUG) << " release: " << page << " current: " << --activated_pages
+             << " | " << Dump();
+  //*/
   ::madvise(&buffer_[page * kBlockSize], kBlockSize, MADV_DONTNEED);
+}
+
+bool Cache::SanityCheck() const {
+  std::set<std::atomic<PageState>*> pages;
+  for (const auto& c : small_queue_) {
+    if (pages.contains(c)) {
+      LOG(FATAL) << "Duplicate: " << FindMetaPage(c);
+    }
+    assert(!pages.contains(c));
+    pages.emplace(c);
+  }
+  for (const auto& c : main_queue_) {
+    if (pages.contains(c)) {
+      LOG(FATAL) << "Duplicate: " << FindMetaPage(c);
+    }
+    assert(!pages.contains(c));
+    pages.emplace(c);
+  }
+  for (const auto& c : ghost_queue_) {
+    if (pages.contains(c)) {
+      LOG(FATAL) << "Duplicate: " << FindMetaPage(c);
+    }
+    assert(!pages.contains(c));
+    pages.emplace(c);
+  }
+  return true;
+}
+
+std::string Cache::Dump() const {
+  std::stringstream ss;
+  ss << "[";
+  for (size_t i = 0; i < small_queue_.size(); ++i) {
+    if (0 < i) {
+      ss << ", ";
+    }
+    ss << FindMetaPage(small_queue_[i]);
+  }
+  ss << "] {";
+  for (size_t i = 0; i < main_queue_.size(); ++i) {
+    if (0 < i) {
+      ss << ", ";
+    }
+    ss << FindMetaPage(main_queue_[i]);
+  }
+  ss << "} [";
+  for (size_t i = 0; i < ghost_queue_.size(); ++i) {
+    if (0 < i) {
+      ss << ", ";
+    }
+    ss << FindMetaPage(ghost_queue_[i]);
+  }
+  ss << "]";
+  SanityCheck();
+  return ss.str();
 }
 
 Cache::~Cache() {
   if (::munmap(buffer_, max_size_) != 0) {
     LOG(FATAL) << "Destructing cache: " << strerror(errno);
   }
+  ::close(fd_);
 }
 }  // namespace tinylamb
