@@ -1,17 +1,31 @@
 name: ctest
-on: [ push, pull_request ]
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
-jobs:
-  validate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
 
-      # AGENTS.md mandatory gates: include-lint and OOC invariant lint must
-      # exit 0 (the same checks scripts/verify_all.sh runs). Pure static
-      # checks -- run them before the expensive build so violations fail fast.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # AGENTS.md mandatory gates: all 6 static lints must exit 0 (the same checks
+  # scripts/verify_all.sh runs). Pure static checks, so they run in their own
+  # seconds-long job and fail fast before any compilation.
+  lint:
+    name: layering / OOC / perf / budget / docs / TLA+ lint + script tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
       - name: layering, OOC invariant, perf antipattern, code budget, docs link, and TLA+ lint
         run: |
           python3 scripts/check_layering.py
@@ -20,53 +34,89 @@ jobs:
           python3 scripts/check_code_budget.py
           python3 scripts/check_docs_links.py
           python3 scripts/check_tlaplus.py
-          python3 -m unittest -q scripts.bench_gate_test scripts.check_code_budget_test scripts.check_docs_links_test scripts.check_layering_test scripts.check_ooc_invariants_test scripts.check_perf_antipatterns_test scripts.check_tlaplus_test scripts.roadmap_bench_test
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-          cache-dependency-path: benchmark/comparison/requirements-tpcds.txt
-
-      - name: install comparison test dependencies
-        run: python3 -m pip install -r benchmark/comparison/requirements-tpcds.txt
-
-      - name: build and test
-        env:
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      - name: unit tests for CI helper scripts
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
-          # The SQL tests assume the GoogleSQL frontend (GoogleSqlFrontend::
-          # Available() is baked in at configure time); OFF would fail 300+
-          # of them, so keep the default ON here.
-          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
-            -DTINYLAMB_ENABLE_SANITIZERS=ON \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DPython3_EXECUTABLE="$(which python3)"
-          cmake --build build -j"$(nproc)"
-          # Scale tests (label "scale", TIMEOUT 600) are opt-in via
-          # `ctest -L scale`; the default run excludes them so every
-          # executed unit honors the 60-second contract.
-          ctest --test-dir build -j"$(nproc)" --output-on-failure --no-tests=error -LE scale
+          python3 -m unittest -q \
+            scripts.bench_gate_test \
+            scripts.check_code_budget_test \
+            scripts.check_docs_links_test \
+            scripts.check_layering_test \
+            scripts.check_ooc_invariants_test \
+            scripts.check_perf_antipatterns_test \
+            scripts.check_tlaplus_test \
+            scripts.roadmap_bench_test
 
-      - name: clean root artifacts
+  asan:
+    name: ASan + UBSan (Debug, clang-21)
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          ccache-key: asan-debug
+
+      # The SQL tests assume the GoogleSQL frontend (GoogleSqlFrontend::
+      # Available() is baked in at configure time); OFF would fail 300+ of
+      # them, so keep the default ON here.
+      - name: configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DTINYLAMB_ENABLE_SANITIZERS=ON
+
+      - name: build
+        run: cmake --build build
+
+      # Scale tests (label "scale", TIMEOUT 600) are opt-in via
+      # `ctest -L scale`; the default run excludes them so every executed
+      # unit honors the 60-second contract.
+      - name: test
+        env:
+          # UBSan recovers by default: a report would scroll by while the test
+          # still passes. Halting turns every UB report into a red test.
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build -LE scale \
+            --output-junit "$PWD/build/ctest-junit.xml" \
+            --timeout 300
+
+      - name: test summary
+        if: always()
+        run: python3 .github/scripts/ctest_summary.py build/ctest-junit.xml --title "ctest (ASan+UBSan)"
+
+      - name: upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ctest-asan-logs
+          path: |
+            build/ctest-junit.xml
+            build/Testing/Temporary/LastTest*.log
+          retention-days: 14
+
+      - name: sweep test database artifacts
         if: always()
         run: python3 scripts/clean_root_artifacts.py
 
   # Verifies optional production features (LLVM JIT, Zstd, RE2, jemalloc) are
-  # compiled and pass their targeted test suites in Release/RelWithDebInfo.
+  # compiled and pass their targeted test suites in RelWithDebInfo.
   full-features:
+    name: full-features (LLVM JIT + Zstd + RE2 + jemalloc)
+    needs: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          ccache-key: full-features
+          extra-packages: libjemalloc-dev
 
-      - name: build and test full-feature targets (LLVM JIT + Zstd + RE2 + jemalloc)
+      - name: build and test full-feature targets
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev llvm-dev libjemalloc-dev
-          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+          cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DTINYLAMB_ALLOCATOR=jemalloc \
             -DTINYLAMB_ENABLE_LLVM_JIT=ON \
@@ -76,34 +126,38 @@ jobs:
           grep -q "LLVM ORC JIT: enabled" cmake-config.log
           grep -q "TLCS compression: Zstandard enabled" cmake-config.log
           grep -q "RE2" cmake-config.log
-          cmake --build build -j"$(nproc)" --target \
-            jit_test \
-            tlcs_compression_test tlcs_file_test regex_guard_test
-          ctest --test-dir build -j"$(nproc)" --output-on-failure --no-tests=error \
+          cmake --build build --target \
+            jit_test tlcs_compression_test tlcs_file_test regex_guard_test
+          ctest --test-dir build --output-on-failure --no-tests=error \
             -R '^(Jit|Tlcs|RegexGuard)'
 
-      - name: clean root artifacts
+      - name: sweep test database artifacts
         if: always()
         run: python3 scripts/clean_root_artifacts.py
 
   # Informational only: continue-on-error below means failures do NOT gate CI.
   googlesql-compliance-non-gating:
-    timeout-minutes: 120
+    name: GoogleSQL compliance (informational)
+    needs: lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-
-      - name: build and run GoogleSQL compliance
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          ccache-key: compliance-debug
+      - name: build
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
-          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DTINYLAMB_ENABLE_GOOGLESQL=ON
-          cmake --build build -j"$(nproc)" --target googlesql_compliance_test
-          ctest --test-dir build -R GoogleSqlCompliance --output-on-failure --no-tests=error -j"$(nproc)"
-
-      - name: clean root artifacts
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DTINYLAMB_ENABLE_GOOGLESQL=ON
+          cmake --build build --target googlesql_compliance_test
+      - name: run GoogleSQL compliance
+        run: |
+          ctest --test-dir build -R GoogleSqlCompliance \
+            --output-junit "$PWD/build/compliance-junit.xml"
+      - name: compliance summary
+        if: always()
+        run: python3 .github/scripts/ctest_summary.py build/compliance-junit.xml --title "GoogleSQL compliance"
+      - name: sweep test database artifacts
         if: always()
         run: python3 scripts/clean_root_artifacts.py

@@ -7,28 +7,36 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   tpch-sf1:
     # P3-1 benchmark regression gate. SF=1 fixed; bench_gate.py compares
     # per-query times (q1_ms..q22_ms), geomean_ms, and query_sum_q1_q22
     # against BenchmarkHistory.md (BLD-10).
+    # GitHub-hosted runners are noisy: authoritative numbers come from
+    # evo-x2; this job only catches order-of-magnitude regressions.
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev libjemalloc-dev
+      # LLVM 21 + JIT ON: the Release engine relies on the ORC kernels.
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          ccache-key: bench-release
+          extra-packages: libjemalloc-dev
 
       - name: Build TPC-H driver (Release)
         run: |
-          CC=clang CXX=clang++ cmake -S . -B build-rel -G Ninja \
+          cmake -S . -B build-rel \
             -DCMAKE_BUILD_TYPE=Release \
             -DTINYLAMB_ALLOCATOR=jemalloc \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
-          cmake --build build-rel --target tinylamb_tpch_benchmark -j"$(nproc)"
+          cmake --build build-rel --target tinylamb_tpch_benchmark
 
       - name: Run TPC-H SF=1 (3 trials, load + Q1-Q22)
         working-directory: build-rel
@@ -45,11 +53,11 @@ jobs:
             fi
           done
 
-      - name: Convert median-of-3 TPCH_PROFILE output to JSON and TSV
+      - name: Convert median-of-3 TPCH_PROFILE output to JSON, TSV, and job summary
         working-directory: build-rel
         run: |
           python3 - <<'EOF'
-          import json, math, re, statistics, sys
+          import json, math, os, re, statistics, sys
           trials = []
           for t in (1, 2, 3):
               total_ms = 0.0
@@ -80,6 +88,14 @@ jobs:
               for k, v in metrics.items():
                   out.write(f"{k}\t{v}\n")
           print(open("results.tsv", encoding="utf-8").read())
+          peak = max(ms for _, ms in med_rows)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+              s.write("## TPC-H SF=1 (GitHub runner, median of 3 trials)\n\n")
+              s.write(f"**Σ Q1–Q22: {med_total_ms / 1000.0:.2f} s**\n\n")
+              s.write("| query | ms | |\n|---|---:|---|\n")
+              for q, ms in sorted(med_rows):
+                  bar = "█" * max(1, round(20 * ms / peak))
+                  s.write(f"| Q{q} | {ms:.1f} | `{bar}` |\n")
           EOF
 
       - name: Regression gate (fail on >10% slowdown vs BenchmarkHistory.md)
@@ -91,10 +107,11 @@ jobs:
 
       - name: Upload artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tpch-sf1-results
           path: |
             build-rel/tpch-sf1-trial*.log
             build-rel/results.json
             build-rel/results.tsv
+          if-no-files-found: ignore

@@ -1,63 +1,110 @@
 name: tsan
-on: [ push, pull_request ]
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Expanded concurrency & parallel execution test coverage (TST-01):
+  # covers storage, MVCC, WAL, checkpoint/recovery, LSM/HNSW indexes,
+  # memory budget/grants, SpillStore, RuntimeFilter, ParallelPool,
+  # parallel scans/joins/aggregations, and OOC pipeline suites under TSan.
+  TSAN_SUITES: '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|QueueTable|FullScanMvccFastPath|PageManager|EvictedPageTable|RowPageWriteIntent|RowPageReservation|CheckpointManager|RecoveryManager|Logger|LsmIndex|IndexKeyHistory|IndexScanIterator|TableTest|TableIterator|MemoryBudget|ProcessMemoryAudit|QueryGrant|QueryMemory|QueryParallelismBudget|SpillStore|RuntimeFilter|ParallelWork|PlatformEnv|PlatformCpuAffinity|PlatformEventPoller|PlatformFileIo|PlatformSocket|ProcessAudit|HnswIndexTest|PipelineP3aTest|PipelineLoweringExtraTest)'
+  TSAN_SQL_SUITES: '^(PostgresServerTest|PostgresServerExtraTest|OutOfLineStorageTest|DatabaseExtraTest|TableIncarnationTest|PipelineContextDopTest|PipelineP3aSqlTest|DynamicFilterJoinTest|HnswIndexRegressionTest|GooglesqlSessionRegistryTest)'
+
 jobs:
   concurrency:
+    name: TSan concurrency subset (detect_deadlocks=1)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-
-      - name: build and test storage/txn/parallel-executor concurrency suites (detect_deadlocks=1)
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          ccache-key: tsan
+      - name: configure
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
-          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+          cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_TSAN=ON \
             -DTINYLAMB_TSAN_DETECT_DEADLOCKS=ON \
             -DTINYLAMB_ENABLE_GOOGLESQL=OFF
-          cmake --build build -j"$(nproc)"
-          # Expanded concurrency & parallel execution test coverage (TST-01):
-          # covers storage, MVCC, WAL, checkpoint/recovery, LSM/HNSW indexes,
-          # memory budget/grants, SpillStore, RuntimeFilter, ParallelPool,
-          # parallel scans/joins/aggregations, and OOC pipeline suites under
-          # TSan with lock-order inversion detection enabled by default.
-          ctest --test-dir build \
-            -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|QueueTable|FullScanMvccFastPath|PageManager|EvictedPageTable|RowPageWriteIntent|RowPageReservation|CheckpointManager|RecoveryManager|Logger|LsmIndex|IndexKeyHistory|IndexScanIterator|TableTest|TableIterator|MemoryBudget|ProcessMemoryAudit|QueryGrant|QueryMemory|QueryParallelismBudget|SpillStore|RuntimeFilter|ParallelWork|PlatformEnv|PlatformCpuAffinity|PlatformEventPoller|PlatformFileIo|PlatformSocket|ProcessAudit|HnswIndexTest|PipelineP3aTest|PipelineLoweringExtraTest)' \
-            -j"$(nproc)" --output-on-failure --no-tests=error
-
-      - name: clean root artifacts
+      - name: build
+        run: cmake --build build
+      - name: test
+        run: |
+          # Guard against the "regex matches zero tests" failure mode that
+          # once made this job pass vacuously.
+          n=$(ctest --test-dir build -N -R "$TSAN_SUITES" | sed -nE 's/^Total Tests: ([0-9]+)/\1/p')
+          echo "selected $n tests"
+          if [ "${n:-0}" -eq 0 ]; then
+            echo "::error::TSAN_SUITES matched zero tests"; exit 1
+          fi
+          ctest --test-dir build -R "$TSAN_SUITES" \
+            --output-junit "$PWD/build/ctest-junit.xml"
+      - name: test summary
+        if: always()
+        run: python3 .github/scripts/ctest_summary.py build/ctest-junit.xml --title "TSan concurrency subset"
+      - name: upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tsan-logs
+          path: build/Testing/Temporary/LastTest*.log
+          retention-days: 14
+      - name: sweep test database artifacts
         if: always()
         run: python3 scripts/clean_root_artifacts.py
 
   # SQL, PGWire server, and database-level concurrency suites (require GoogleSQL
   # frontend) also run under Clang TSan with detect_deadlocks=1.
   lock-order:
-    timeout-minutes: 120
+    name: TSan SQL/server/database concurrency (detect_deadlocks=1)
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-
-      - name: build and test SQL/server/database concurrency suites with detect_deadlocks=1
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          ccache-key: tsan-sql
+      - name: configure
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libicu-dev libzstd-dev libre2-dev
-          CC=clang CXX=clang++ cmake -S . -B build -G Ninja \
+          cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_TSAN=ON \
             -DTINYLAMB_TSAN_DETECT_DEADLOCKS=ON \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
-          cmake --build build -j"$(nproc)" --target \
+      - name: build
+        run: |
+          cmake --build build --target \
             postgres_server_test postgres_server_extra_test \
             out_of_line_storage_test database_extra_test \
             pipeline_p3a_sql_test dynamic_filter_join_test \
             vector_test googlesql_ast_test
-          ctest --test-dir build \
-            -R '^(PostgresServerTest|PostgresServerExtraTest|OutOfLineStorageTest|DatabaseExtraTest|TableIncarnationTest|PipelineContextDopTest|PipelineP3aSqlTest|DynamicFilterJoinTest|HnswIndexRegressionTest|GooglesqlSessionRegistryTest)' \
-            -j"$(nproc)" --output-on-failure --no-tests=error
-
-      - name: Clean test database artifacts
+      - name: test with detect_deadlocks=1
+        run: |
+          n=$(ctest --test-dir build -N -R "$TSAN_SQL_SUITES" | sed -nE 's/^Total Tests: ([0-9]+)/\1/p')
+          echo "selected $n tests"
+          if [ "${n:-0}" -eq 0 ]; then
+            echo "::error::TSAN_SQL_SUITES matched zero tests"; exit 1
+          fi
+          ctest --test-dir build -R "$TSAN_SQL_SUITES" \
+            --output-junit "$PWD/build/ctest-junit.xml"
+      - name: test summary
+        if: always()
+        run: python3 .github/scripts/ctest_summary.py build/ctest-junit.xml --title "TSan SQL/server/database"
+      - name: sweep test database artifacts
         if: always()
         run: python3 scripts/clean_root_artifacts.py
