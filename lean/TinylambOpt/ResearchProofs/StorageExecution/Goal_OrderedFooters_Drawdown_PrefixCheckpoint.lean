@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8c49fcc38
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0588529c35
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,26 +16,18 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0588529c35.V1 (lo_append lo_cons_ne sub_min)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8c49fcc38.V1 (lo)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.Drawdown
 open TinylambOpt.ResearchGoals.Compression.Wire
 
 -- The fold state of a nonempty list: (minimum, maximum, maximum ordered drop).
-private def lo (xs : List Nat) : Nat := xs.min?.getD 0
 private def hi (xs : List Nat) : Nat := xs.max?.getD 0
 private def dd (xs : List Nat) : Nat :=
   peak (xs.zipIdx.map (fun (x, i) => x - ((xs.drop i).min?.getD x)))
 
-private theorem lo_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
-    lo (a ++ b) = min (lo a) (lo b) := by
-  cases a with
-  | nil => contradiction
-  | cons x xs =>
-      simp only [lo, List.cons_append, List.min?_cons', Option.getD_some]
-      rw [List.foldl_append]
-      rw [List.foldl_min_eq_min hb]
-      simp [List.min?_eq_some_min hb]
 
 private theorem hi_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
     hi (a ++ b) = max (hi a) (hi b) := by
@@ -45,14 +39,6 @@ private theorem hi_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
       rw [List.foldl_max_eq_max hb]
       simp [List.max?_eq_some_max hb]
 
-private theorem lo_cons_nonempty (x : Nat) (xs : List Nat) (hxs : xs ≠ []) :
-    lo (x :: xs) = min x (lo xs) := by
-  cases h : xs.min? with
-  | none =>
-      have hnil : xs = [] := by simpa using h
-      exfalso
-      exact hxs hnil
-  | some m => simp [lo, List.min?_cons, h]
 
 private theorem hi_cons_nonempty (x : Nat) (xs : List Nat) (hxs : xs ≠ []) :
     hi (x :: xs) = max x (hi xs) := by
@@ -89,7 +75,6 @@ private theorem reference_nonempty (xs : List Nat) (hxs : xs ≠ []) :
   | cons x xs => simp [agg, lo, hi, dd, peak]
 
 private theorem sub_min_self (x a : Nat) : x - min x a = x - a := by omega
-private theorem sub_min (x a b : Nat) : x - min a b = max (x - a) (x - b) := by omega
 private theorem max_sub_right (a b c : Nat) : max a b - c = max (a - c) (b - c) := by omega
 
 -- The state summary is a monoid: empty lists are the identity and joining
@@ -116,7 +101,7 @@ private theorem stitch_agg : stitch agg := by
             simp only [agg, optionalJoin, Option.some.injEq]
             simp only [Prod.mk.injEq]
             have hlo : lo (x :: (y :: ys)) = min x (lo (y::ys)) :=
-              lo_cons_nonempty x (y::ys) hbne
+              lo_cons_ne x (y::ys) hbne
             have hhi : hi (x :: (y :: ys)) = max x (hi (y::ys)) :=
               hi_cons_nonempty x (y::ys) hbne
             have hdd : dd (x :: (y :: ys)) = max (x - lo (x::(y::ys))) (dd (y::ys)) :=
@@ -134,11 +119,11 @@ private theorem stitch_agg : stitch agg := by
             have ihhi : max (hi as) (hi (y::ys)) = hi (as++(y::ys)) := ih'.2.1
             have ihdd : max (max (dd as) (dd (y::ys))) (hi as - lo (y::ys)) =
                 dd (as++(y::ys)) := ih'.2.2
-            have h1 : lo (x::as) = min x (lo as) := lo_cons_nonempty x as has
+            have h1 : lo (x::as) = min x (lo as) := lo_cons_ne x as has
             have h2 : hi (x::as) = max x (hi as) := hi_cons_nonempty x as has
             have h3 : dd (x::as) = max (x - lo (x::as)) (dd as) := dd_cons x as
             have h4 : lo (x::(as++(y::ys))) = min x (lo (as++(y::ys))) :=
-              lo_cons_nonempty x (as++(y::ys)) (by simp [hbne])
+              lo_cons_ne x (as++(y::ys)) (by simp [hbne])
             have h5 : hi (x::(as++(y::ys))) = max x (hi (as++(y::ys))) :=
               hi_cons_nonempty x (as++(y::ys)) (by simp [hbne])
             have h6 : dd (x::(as++(y::ys))) = max (x - lo (x::(as++(y::ys))))

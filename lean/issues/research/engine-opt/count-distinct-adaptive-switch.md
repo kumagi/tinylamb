@@ -1,6 +1,6 @@
 # 適応 4 状態 `COUNT(DISTINCT)`（empty/single/small/large）の状態不変量・NULL 除外
 
-**未証明。** ClickBench（Q04/05/06/09/10/34 等）向けの適応的 `COUNT(DISTINCT)` 状態機械（`empty -> single -> small(≤ T) -> large`）において、ワーカー間マージとサイズ閾値遷移が重複排除・容量上限・SQL NULL 除外を保ち厳密一致することを検証する。
+**証明済み。** ClickBench（Q04/05/06/09/10/34 等）向けの適応的 `COUNT(DISTINCT)` 状態機械（`empty -> single -> small(≤ T) -> large`）において、ワーカー間マージとサイズ閾値遷移が重複排除・容量上限・SQL NULL 除外を保ち厳密一致することを検証する。
 
 ## 提出型
 

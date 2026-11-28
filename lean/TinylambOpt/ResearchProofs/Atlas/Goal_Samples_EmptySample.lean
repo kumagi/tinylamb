@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_fe4468e57e
 import TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Samples_EmptySample
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_fe4468e57e.V1 (countP_const_false)
 
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds.Samples
 
@@ -25,11 +27,6 @@ private theorem countP_map_comp {α β : Type} (ss : List α) (f : α → β) (p
       simp only [List.map_cons, List.countP_cons]
       rw [ih]
 
-private theorem countP_const_false {α : Type} (ss : List α) :
-    ss.countP (fun _ => false) = 0 := by
-  induction ss with
-  | nil => rfl
-  | cons s ss ih => simp [ih]
 
 private theorem empty_sample_count : ∀ (xs : List Bool) (k : Nat),
     (samples k xs).countP (fun s => !s.contains true) = choose (xs.count false) k

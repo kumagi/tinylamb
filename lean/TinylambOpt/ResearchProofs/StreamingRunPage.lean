@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5981416ba9
 import TinylambOpt.ResearchGoals.StreamingRunPage
 
 /-!
@@ -12,6 +13,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.StreamingRunPage`.
 -/
 
 namespace TinylambOpt.ResearchProofs.StreamingRunPage
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5981416ba9.V1 (beq_lt_true bneq_gt_false bneq_gt_true cmpInt_gt cmpInt_lt)
 
 open TinylambOpt.ResearchGoals.StreamingRunPage
 open TinylambOpt.Research.IncrementalSortPage
@@ -100,14 +102,7 @@ private theorem Ties_asym {a b : Row} (hab : Ties a b) : ¬ Ties b a := by
 
 /-! Relating the spec comparators to `keyLt` / `keyEq`. -/
 
-private theorem cmpInt_lt (a b : Int) : compare a b = Ordering.lt ↔ a < b := by
-  show compareOfLessAndEq a b = Ordering.lt ↔ a < b
-  rw [compareOfLessAndEq_eq_lt]
 
-private theorem cmpInt_gt (a b : Int) : compare a b = Ordering.gt ↔ b < a := by
-  show compareOfLessAndEq a b = Ordering.gt ↔ b < a
-  rw [compareOfLessAndEq_eq_gt (α := Int)
-    (by intro x y hx hy; omega) (by intro x y; omega) (by intro x y; omega)]
 
 private theorem cmpR_lt (a b : Row) : cmpR a b = Ordering.lt ↔ keyLt a b := by
   unfold cmpR keyLt
@@ -159,14 +154,8 @@ private theorem cmpR_gt (a b : Row) : cmpR a b = Ordering.gt ↔ keyLt b a := by
       · exfalso
         exact hp heq.symm
 
-private theorem bneq_gt_true {x : Ordering} : (x != Ordering.gt) = true ↔ ¬ (x = Ordering.gt) := by
-  cases x <;> decide
 
-private theorem bneq_gt_false {x : Ordering} : (x != Ordering.gt) = false ↔ x = Ordering.gt := by
-  cases x <;> decide
 
-private theorem beq_lt_true {x : Ordering} : (x == Ordering.lt) = true ↔ x = Ordering.lt := by
-  cases x <;> decide
 
 private theorem kLeB_iff (a b : Row) : kLeB a b = true ↔ keyLt a b ∨ keyEq a b := by
   unfold kLeB

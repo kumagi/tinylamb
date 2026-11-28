@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c0b50d9418
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +15,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RotationCycle_JoinFanout
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c0b50d9418.V1 (sum_eq_zero_of_all_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle
@@ -146,12 +148,6 @@ private theorem count_map_eq_countP {α : Type} [BEq α] (xs : List α) (f : α 
       simp only [List.map_cons]
       rw [List.count_cons, List.countP_cons, ih]
 
-private theorem sum_eq_zero_of_all_zero (l : List Nat) (h : ∀ x ∈ l, x = 0) : l.sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.sum_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem sum_range_indicator (q x : Nat) (hx : x < q) (f : Nat → Nat) :
     ((List.range q).map (fun k => if x == k then f k else 0)).sum = f x := by

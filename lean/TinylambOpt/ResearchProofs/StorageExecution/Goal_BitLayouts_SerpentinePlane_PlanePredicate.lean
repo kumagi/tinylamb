@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d4a62adb3d
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_SerpentinePlane_PlanePredicate
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d4a62adb3d.V1 (little_byte_bit)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -192,13 +194,6 @@ private theorem imageFrom_bit (n w off i b acc : Nat) (xs : List Nat)
             rw [ite_eq_right hc1, ite_eq_right hc2]
             exact row_bit_far n w i off acc x b hb hi hofflt (Ne.symm hio)
 
-private theorem little_byte_bit (v k j r : Nat) (hj : j < k) (hr : r < 8) :
-    (((List.range k).map (fun j => (v / 256 ^ j) % 256))[j]?.getD 0).testBit r =
-      v.testBit (r + 8 * j) := by
-  simp only [List.getElem?_map, List.getElem?_range hj, Option.map_some, Option.getD_some]
-  have h256 : 256 = 2 ^ 8 := by decide
-  rw [h256, ← Nat.pow_mul, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
-  simp [hr]
 
 theorem sound_PlanePredicate : SerpentinePlane.PlanePredicate.Goal := by
   intro w xs b hb

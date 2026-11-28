@@ -4,17 +4,36 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.elan/bin:$PATH"
 
+run_build() {
+  local out
+  if ! out="$(lake build "$@" 2>&1)"; then
+    echo "$out"
+    exit 1
+  fi
+}
+
+run_audit() {
+  local file="$1"
+  local pattern="$2"
+  local out
+  if ! out="$(lake env lean "$file" 2>&1)"; then
+    echo "$out"
+    exit 1
+  fi
+  echo "$out" | grep -E "$pattern" || true
+}
+
 echo "[0/4] build root module"
-lake build TinylambOpt >/dev/null
+run_build TinylambOpt
 
 echo "[1/4] build StorageExecution proof aggregation"
-lake build TinylambOpt.ResearchProofs.StorageExecution.AllGoalProofs >/dev/null
+run_build TinylambOpt.ResearchProofs.StorageExecution.AllGoalProofs
 
 echo "[2/4] build JitFrontiers proof aggregation"
-lake build TinylambOpt.ResearchProofs.JitFrontiers.AllGoalProofs >/dev/null
+run_build TinylambOpt.ResearchProofs.JitFrontiers.AllGoalProofs
 
 echo "[3/4] build auxiliary aggregations"
-lake build \
+run_build \
   TinylambOpt \
   TinylambOpt.ResearchProofs.Compression.Text_All \
   TinylambOpt.ResearchProofs.Frontiers.WorkloadBases_All \
@@ -34,9 +53,10 @@ lake build \
   TinylambOpt.ResearchProofs.JitKernels.AllGoalProofs \
   TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.AllGoalProofs \
   TinylambOpt.ResearchProofs.ProposedGoals.TpcdsPart2.AllGoalProofs \
-  TinylambOpt.ResearchProofs.DatabaseCorrectness.AllGoalProofs >/dev/null
+  TinylambOpt.ResearchProofs.DatabaseCorrectness.AllGoalProofs \
+  TinylambOpt.ResearchProofs.S3Durability.AllGoalProofs
 
 echo "[4/4] coverage audits"
-lake env lean CheckStorageExecutionProofs.lean 2>&1 | grep -E 'StorageExecution audit|error' || true
-lake env lean CheckJitFrontierProofs.lean 2>&1 | grep -E 'JitFrontiers audit|MISSING|CONFLICT|BADAX|error' || true
-lake env lean CheckAllGoals.lean 2>&1 | grep -E '^ALL goals|MISSING-GROUP|CONFLICT|BADAX|error' || true
+run_audit CheckStorageExecutionProofs.lean 'StorageExecution audit|error'
+run_audit CheckJitFrontierProofs.lean 'JitFrontiers audit|MISSING|CONFLICT|BADAX|error'
+run_audit CheckAllGoals.lean '^ALL goals|MISSING-GROUP|CONFLICT|BADAX|error'

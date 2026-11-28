@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.ExecutorResources
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_29a8e0c433
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d3d7720bd5
 
 /-!
 SQL operators may batch or defer work under the modeled memory and resource ownership
@@ -15,13 +17,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Exchanges_FlushDebt
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d3d7720bd5.V1 (sum_le_sum_of_mem volume_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_29a8e0c433.V1 (packets_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Exchanges
 
-private theorem packets_zero (cap : Nat) (hc : 0 < cap) : packets cap 0 = 0 := by
-  unfold packets
-  rw [show 0 + cap - 1 = cap - 1 by omega]
-  exact Nat.div_eq_of_lt (by omega)
 
 private theorem packets_add_le_plus_one (cap n m : Nat) (hc : 0 < cap) :
     packets cap n + packets cap m ≤ packets cap (n + m) + 1 := by
@@ -38,9 +38,6 @@ private theorem packets_add_le_plus_one (cap n m : Nat) (hc : 0 < cap) :
   have hsum : A / cap + B / cap ≤ (A + B) / cap := Nat.div_add_div_le_add_div
   omega
 
-private theorem volume_append (a b : List Bucket) (d : Nat) :
-    volume (a ++ b) d = volume a d + volume b d := by
-  simp [volume, List.filter_append, List.map_append, List.sum_append]
 
 private theorem volume_zero_of_not_mem {xs : List Bucket} {d : Nat}
     (h : d ∉ xs.map Prod.fst) : volume xs d = 0 := by
@@ -80,14 +77,6 @@ private theorem nodup_eraseDups_aux (n : Nat) : ∀ l : List Nat, l.length = n �
 private theorem nodup_eraseDups (l : List Nat) : l.eraseDups.Nodup :=
   nodup_eraseDups_aux l.length l rfl
 
-private theorem sum_le_sum_of_mem {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      exact Nat.add_le_add (h x (by simp))
-        (ih (by intro y hy; exact h y (by simp [hy])))
 
 private theorem sum_add_bool_one {α : Type} (l : List α) (p : α → Bool) (f : α → Nat) :
     (l.map (fun x => f x + if p x then 1 else 0)).sum =

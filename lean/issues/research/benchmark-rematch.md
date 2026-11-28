@@ -39,7 +39,7 @@
 
 ## 保存サイズの8敗とオフライン試作の1敗
 
-TPC-H・TPC-DS・ClickBench は、双方で行数を照合した保存済み fixture のバイト数を使った。tinylamb は TLCS・DB・ブロック、DuckDB は DB ファイル、ClickHouse はユーザーテーブルの active part の全ファイル。元の測定条件に従い、この3データセットは WAL を除外している。フレーム化した既存の 1 MiB 試作はこの3種で DuckDB より小さく、ClickHouse に負けたのは ClickBench のみ。試作からさらに **703,816,662 B** 削れば初めて逆転する。URL と OriginalURL の共通接頭辞案は、この差をフレーム索引・再圧縮込みでどこまで埋めるかを測る。[DuckDB との全量比較](compression.md)・[ClickHouse との全量比較](clickbench-layout.md)
+TPC-H・TPC-DS・ClickBench は、双方で行数を照合した保存済み fixture のバイト数を使った。tinylamb は TLCS・DB・ブロック、DuckDB は DB ファイル、ClickHouse はユーザーテーブルの active part の全ファイル。元の測定条件に従い、この3データセットは WAL を除外している。フレーム化した既存の 1 MiB 試作はこの3種で DuckDB より小さく、ClickHouse に負けたのは ClickBench のみ。試作からさらに **703,816,661 B** 削れば初めて逆転する。URL と OriginalURL の共通接頭辞案は、この差をフレーム索引・再圧縮込みでどこまで埋めるかを測る。[DuckDB との全量比較](compression.md)・[ClickHouse との全量比較](clickbench-layout.md)
 
 派生分析では5種が1つの DB に同居する。36表・18,223,012行を対象に、tinylamb は保存セットのコピーを再オープン、DuckDB 2.0.0 は読取専用で開き、各表の行数を manifest と照合した。ClickHouse も各表の非重複 part の行数を照合した。tinylamb は DB・blocks・再起動に必要な WAL とメタデータを含む **1,082,859,325 B**。DuckDB は **190,328,832 B**、ClickHouse の対象 part は **324,908,462 B**。共有カタログや WAL の容量を5種に配賦していない。クラウド・BI の速度結果には同条件で比較できる保存サイズの記録がない。[データセット manifest](../../../build/benchmarks/analytics-sf10-waves1-13/dataset/manifest.json)
 

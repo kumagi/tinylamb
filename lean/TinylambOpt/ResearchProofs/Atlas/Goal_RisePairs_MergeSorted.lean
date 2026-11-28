@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_af59fc0c04
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.Atlas.Goal_TiePairs_Multiplicity
 
@@ -15,68 +16,17 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RisePairs_MergeSorted
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_af59fc0c04.V1 (beq_comm_int countP_map_comp pairs_cons riseNat riseNat_cons tieNat tieNat_cons trichotomy_count)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
-private def riseNat (x : Series) : Nat := (pairs x).countP rising
-private def tieNat (x : Series) : Nat := (pairs x).countP (fun p => p.1 == p.2)
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  simp only [pairs, List.zipIdx_cons', List.flatMap_cons, List.flatMap_map,
-    List.drop_succ_cons, List.drop_zero]
-  rfl
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem riseNat_cons (a : Int) (xs : Series) :
-    riseNat (a :: xs) = riseNat xs + xs.countP (fun b => a < b) := by
-  unfold riseNat
-  rw [pairs_cons, List.countP_append, countP_map_comp]
-  simp only [rising]
-  omega
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  simpa only [beq_iff_eq] using eq_comm
 
-private theorem tieNat_cons (a : Int) (xs : Series) :
-    tieNat (a :: xs) = tieNat xs + xs.count a := by
-  unfold tieNat
-  rw [pairs_cons, List.countP_append, countP_map_comp]
-  have hc : xs.countP (fun b => a == b) = xs.count a := by
-    rw [List.count_eq_countP]
-    congr 1
-    funext b
-    exact beq_comm_int a b
-  rw [hc]
-  omega
 
-private theorem trichotomy_count (a : Int) (xs : Series) :
-    xs.countP (fun b => a < b) + xs.countP (fun b => b < a) + xs.count a = xs.length := by
-  induction xs with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.countP_cons, List.count_cons, List.length_cons]
-      by_cases hab : a < b
-      · have hba : ¬ b < a := by omega
-        have hne : b ≠ a := by omega
-        simp [hab, hba, hne]
-        omega
-      · by_cases hba : b < a
-        · have hne : b ≠ a := by omega
-          simp [hab, hba, hne]
-          omega
-        · have heq : b = a := by omega
-          subst b
-          simp
-          omega
 
 private theorem sorted_no_worse (a : Int) (xs : Series) (h : ∀ b ∈ xs, a ≤ b) :
     xs.countP (fun b => b < a) = 0 := by

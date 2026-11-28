@@ -17,15 +17,17 @@ open TinylambOpt.ProposedGoals.OrderedSetPercentile
 
 private theorem rankOf_le (num den n : Nat) (hden : den > 0) (hnum : num ≤ den) :
     rankOf num den n ≤ n := by
-  unfold rankOf
-  simp [show den ≠ 0 by omega]
-  have hmul : num * n ≤ n * den := by
-    simpa [Nat.mul_comm] using (Nat.mul_le_mul_right n hnum)
-  have hlt : num * n + den - 1 < (n + 1) * den := by
-    rw [Nat.succ_mul]
+  by_cases hn : n = 0
+  · subst hn; simp [rankOf]
+  · unfold rankOf
+    simp [show den ≠ 0 by omega, hn]
+    have hmul : num * n ≤ n * den := by
+      simpa [Nat.mul_comm] using (Nat.mul_le_mul_right n hnum)
+    have hlt : num * n + den - 1 < (n + 1) * den := by
+      rw [Nat.succ_mul]
+      omega
+    have hdiv : (num * n + den - 1) / den < n + 1 := (Nat.div_lt_iff_lt_mul hden).2 hlt
     omega
-  have hdiv : (num * n + den - 1) / den < n + 1 := (Nat.div_lt_iff_lt_mul hden).2 hlt
-  omega
 
 private theorem sorted_nonNull (xs : List Int) :
     (xs.mergeSort (fun a b : Int => a <= b)).Pairwise (fun a b => a ≤ b) := by

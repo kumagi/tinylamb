@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,6 +16,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_SharedPrefix_SplitSubtrees
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (valid_pairwise)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut getD_eq_getElem getD_toArray)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -22,23 +25,8 @@ open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.SharedPrefix
 
 /-! ### Binary-search lower bound on a sorted list of postings -/
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -178,8 +166,6 @@ private theorem lower_mono {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) {a b :
     (Nat.lt_of_lt_of_le h (lower_le_length hs a))
   omega
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) :
-    ys.Pairwise (· ≤ ·) := hv.1
 
 /-! ### The fan of a shared-prefix probe is a difference of lower bounds -/
 

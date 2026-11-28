@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_DoubleBilling_SquaredDelta
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42.V1 (rsum rsum_mul_const sum_add sum_mul_left sum_mul_right sum_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.DoubleBilling
@@ -24,30 +26,10 @@ hypothesis that only the doubled edge `rel = 0` changes, the join evaluates to
 a quadratic in the slope parameter whose leading coefficient is the delta-only
 join; hence the second difference is twice that join. -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem sum_add {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
-private theorem sum_mul_left {α} (l : List α) (c : Int) (f : α → Int) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.mul_add]
 
-private theorem sum_mul_right {α} (l : List α) (f : α → Int) (c : Int) :
-    (l.map (fun x => f x * c)).sum = (l.map f).sum * c := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_mul]
 
-private theorem sum_zero {α} (l : List α) : (l.map (fun _ => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
 private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
   simp [rsum, List.range_succ, List.sum_append]
@@ -69,8 +51,6 @@ private theorem rsum_add (n : Nat) (f g : Nat → Int) :
 private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
     rsum n (fun i => c * f i) = c * rsum n f := sum_mul_left (List.range n) c f
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := sum_mul_right (List.range n) f c
 
 private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
     rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by

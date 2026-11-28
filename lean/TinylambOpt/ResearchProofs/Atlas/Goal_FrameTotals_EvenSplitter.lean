@@ -1,4 +1,10 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_621bf66ac1
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b094e3d51f
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a773a7a866
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9fc00d9a77
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6d80c06ae9
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -13,26 +19,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_FrameTotals_EvenSplitter
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6d80c06ae9.V1 (zipIdx_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9fc00d9a77.V1 (sum_map_add_const)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a773a7a866.V1 (sum_map_add sum_map_const)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_621bf66ac1.V1 (prefs_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b094e3d51f.V1 (prefs_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (windows_cons_prefix zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem zipIdx_append {α : Type} (xs ys : List α) (n : Nat) :
-    (xs ++ ys).zipIdx n = xs.zipIdx n ++ ys.zipIdx (n + xs.length) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.cons_append, List.zipIdx_cons, List.length_cons, ih]
-      congr 1
-      ac_rfl
 
 private theorem zipIdx_reverse (x : Series) :
     x.reverse.zipIdx = (x.zipIdx.reverse).map (fun (v, i) => (v, x.length - 1 - i)) := by
@@ -55,30 +51,10 @@ private theorem zipIdx_reverse (x : Series) :
             have h2 : xs.length - (i + 1) = xs.length - 1 - i := by omega
             rw [h2]
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons a xs ih => simp only [List.map_cons, List.sum_cons, ih]; grind
 
-private theorem sum_map_add_const (xs : List Int) (f : Int → Int) (c : Int) :
-    (xs.map (fun x => f x + c)).sum = (xs.map f).sum + (xs.length : Int) * c := by
-  induction xs with
-  | nil => simp
-  | cons a xs ih => simp only [List.map_cons, List.sum_cons, List.length_cons, ih]; grind
 
-private theorem sum_map_const {α : Type} (xs : List α) (c : Int) :
-    (xs.map (fun _ => c)).sum = (xs.length : Int) * c := by
-  induction xs with
-  | nil => simp
-  | cons a xs ih => simp only [List.map_cons, List.sum_cons, List.length_cons, ih]; grind
 
-private theorem prefs_nil : prefs ([] : Series) = [] := rfl
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
-  simp [prefs, List.range_succ_eq_map, List.take_succ_cons, List.map_map,
-    Function.comp_def]
 
 private theorem prefix_exposure_cons (a : Int) (xs : Series) :
     PrefixExposure.measure (a :: xs) =
@@ -118,19 +94,6 @@ private theorem prefixExposure_multiplicities (x : Series) :
       rw [hweights]
       grind
 
-private theorem windows_cons_prefix (a : Int) (xs : Series) :
-    windows (a :: xs) =
-      [[a]] ++ ((List.range xs.length).map (fun i => a :: xs.take (i + 1))) ++ windows xs := by
-  unfold windows
-  rw [List.length_cons, List.range_succ_eq_map]
-  simp only [List.flatMap_cons, List.map_cons, List.flatMap_map, List.map_map,
-    Function.comp_def, List.flatMap_append, List.take_succ_cons, List.take_zero,
-    Nat.add_zero, Nat.succ_eq_add_one]
-  congr 2
-  · simp [List.range_succ_eq_map, List.drop_zero, List.take_succ_cons,
-      List.take_zero, Nat.add_assoc]
-  · funext i
-    simp [List.drop_drop, Nat.add_comm, Nat.add_left_comm, Nat.add_assoc]
 
 private theorem frameTotals_cons (a : Int) (xs : Series) :
     FrameTotals.measure (a :: xs) =

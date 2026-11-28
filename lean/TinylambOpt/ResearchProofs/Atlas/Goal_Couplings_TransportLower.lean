@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_43e75c52e7
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_da66cf90ad
 import TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_51490c4264
 
 /-!
 A query can use a synopsis to avoid inspecting some input only when the claimed bounds
@@ -13,36 +16,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Couplings_TransportLower
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_43e75c52e7.V1 (cost_eq_pc)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_51490c4264.V1 (zip_map_rows)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_da66cf90ad.V1 (pc pc_eq_zip)
 
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds.Couplings
 
-private def pc : List Int → List Int → Nat
-  | [], _ => 0
-  | _ :: _, [] => 0
-  | x :: xs, y :: ys => (x - y).natAbs + pc xs ys
 
-private theorem pc_eq_zip (xs ys : List Int) :
-    pc xs ys = ((xs.zip ys).map (fun p => (p.1 - p.2).natAbs)).sum := by
-  induction xs generalizing ys with
-  | nil => simp [pc]
-  | cons x xs ih =>
-      cases ys with
-      | nil => simp [pc]
-      | cons y ys => simp [pc, ih]
 
-private theorem zip_map (rs : Rows) :
-    (rs.map Prod.fst).zip (rs.map Prod.snd) = rs := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih =>
-      cases r
-      simp [ih]
 
-private theorem cost_eq_pc (rs : Rows) :
-    cost rs = pc (rs.map Prod.fst) (rs.map Prod.snd) := by
-  rw [pc_eq_zip, zip_map]
-  rfl
 
 private theorem cost_mono_eq_pc (rs : Rows) :
     cost (monotone rs) = pc ((rs.map Prod.fst).mergeSort) ((rs.map Prod.snd).mergeSort) := by

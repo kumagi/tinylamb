@@ -1,0 +1,17 @@
+
+set_option maxHeartbeats 400000
+set_option maxRecDepth 20000
+set_option linter.unusedSimpArgs false
+set_option linter.deprecated false
+
+namespace TinylambOpt.ResearchProofs.SharedPairs.Sig_fd022ef234
+
+namespace V1
+theorem sum_map_zero (l : List Nat) : (l.map fun _ => 0).sum = 0 := by
+  induction l with
+  | nil => rfl
+  | cons _ _ ih => simp [ih]
+
+end V1
+
+end TinylambOpt.ResearchProofs.SharedPairs.Sig_fd022ef234

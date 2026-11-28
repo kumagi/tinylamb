@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9724ee3e84
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EscapedTail_RepeatedState
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9724ee3e84.V1 (power_zero)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -108,9 +110,6 @@ private theorem applyT_chain (a b : Table) (q : Nat)
   have hqalen : q < a.length := by omega
   simp [chain, applyT, List.getElem?_eq_getElem hqalen]
 
-private theorem power_zero (t : Table) : power 0 t = List.range t.length := by
-  rw [power.eq_1 0 t]
-  simp
 
 private theorem power_pos (n : Nat) (t : Table) (hn : n ≠ 0) :
     power n t = let h := power (n / 2) t

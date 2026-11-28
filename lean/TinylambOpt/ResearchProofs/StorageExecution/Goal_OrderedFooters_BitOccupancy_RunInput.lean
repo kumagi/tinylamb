@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e1b098b82d
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6cef47c894
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -13,6 +15,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_RunInput
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e1b098b82d.V1 (flatMap_eq_map_flatten)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6cef47c894.V1 (replicate_singleton_flatten)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
@@ -118,17 +122,7 @@ private theorem foldl_reference (l : List (List Nat)) (acc : List Nat) :
       rw [stitch_agg acc p, ih (acc ++ p)]
       simp only [List.append_assoc]
 
-private theorem flatMap_eq_map_flatten {α β : Type} (f : α → List β) (rs : List α) :
-    rs.flatMap f = (rs.map f).flatten := by
-  induction rs with
-  | nil => simp
-  | cons a rs ih => simp [ih]
 
-private theorem replicate_singleton_flatten (v n : Nat) :
-    (List.replicate n [v]).flatten = List.replicate n v := by
-  induction n with
-  | zero => simp
-  | succ n => simp
 
 private theorem map_repeat_eq (rs : List (Nat × Nat)) :
     rs.map (fun (v, n) => repeatState agg (agg.reference [v]) n) =

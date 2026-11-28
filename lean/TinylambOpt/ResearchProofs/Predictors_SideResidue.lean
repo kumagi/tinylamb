@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_aba13dc4c9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_15b03d0043
 import TinylambOpt.ResearchGoals.Compression.Predictors
 
 /-!
@@ -26,6 +28,8 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.SideResidue
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_aba13dc4c9.V1 (encode_length max?_some_of_ne_nil pack_length ubytes_pos width_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_15b03d0043.V1 (log2_div_128)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.Compression.Predictors
@@ -46,9 +50,6 @@ private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
       simp [zig, unzig, h]
       omega
 
-private theorem width_eq (n : Nat) (hn : n ≠ 0) : width n = n.log2 + 1 := by
-  unfold width
-  simp [hn]
 
 private theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
   by_cases hn : n = 0
@@ -91,46 +92,12 @@ private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 
       rw [Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)]
       omega
 
-private theorem ubytes_pos (n : Nat) : 0 < ubytes n := by
-  unfold ubytes
-  omega
 
 private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
   have hbp : 0 < ubytes b := ubytes_pos b
   have hbw : b < 128 ^ ubytes b := (ubytes_le_iff b (ubytes b) hbp).mp (Nat.le_refl _)
   exact (ubytes_le_iff a (ubytes b) hbp).mpr (Nat.lt_of_le_of_lt h hbw)
 
-private theorem log2_div_128 (n : Nat) (hn : 128 ≤ n) :
-    Nat.log2 n = Nat.log2 (n / 128) + 7 := by
-  let q := n / 128
-  have hq : q ≠ 0 := by dsimp [q]; omega
-  have hlow : 2 ^ (Nat.log2 q + 7) ≤ n := by
-    rw [Nat.pow_add]
-    change 2 ^ Nat.log2 q * 2 ^ 7 ≤ n
-    rw [show (2 : Nat) ^ 7 = 128 by decide]
-    have hqle : 2 ^ Nat.log2 q ≤ q := Nat.log2_self_le hq
-    have hmul : q * 128 ≤ n := by dsimp [q]; exact Nat.div_mul_le_self n 128
-    exact Nat.le_trans (Nat.mul_le_mul_right 128 hqle) hmul
-  have hloglow : Nat.log2 q + 7 ≤ Nat.log2 n :=
-    (Nat.le_log2 (by omega : n ≠ 0)).mpr hlow
-  have hhigh : n < 2 ^ (Nat.log2 q + 8) := by
-    have hqbound : q < 2 ^ (Nat.log2 q + 1) := Nat.lt_log2_self
-    have hq1 : q + 1 ≤ 2 ^ (Nat.log2 q + 1) := Nat.succ_le_of_lt hqbound
-    have hnlt : n < 128 * (q + 1) := by
-      dsimp [q]
-      simpa [Nat.mul_comm] using Nat.lt_mul_div_succ n (by decide : 0 < 128)
-    have hmul : 128 * (q + 1) ≤ 128 * 2 ^ (Nat.log2 q + 1) := Nat.mul_le_mul_left 128 hq1
-    have hp : 128 * 2 ^ (Nat.log2 q + 1) = 2 ^ (Nat.log2 q + 8) := by
-      calc
-        128 * 2 ^ (Nat.log2 q + 1) = 2 ^ 7 * 2 ^ (Nat.log2 q + 1) := by
-          rw [show (128 : Nat) = 2 ^ 7 by decide]
-        _ = 2 ^ (7 + (Nat.log2 q + 1)) := (Nat.pow_add 2 7 (Nat.log2 q + 1)).symm
-        _ = 2 ^ (Nat.log2 q + 8) := by congr 1; omega
-    exact Nat.lt_of_lt_of_le hnlt (by simpa [hp] using hmul)
-  have hloghigh : Nat.log2 n < Nat.log2 q + 8 :=
-    (Nat.log2_lt (by omega : n ≠ 0)).mpr (by simpa [q] using hhigh)
-  change Nat.log2 n = Nat.log2 q + 7
-  omega
 
 private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
   induction n using Nat.strongRecOn with
@@ -162,22 +129,11 @@ private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
         rw [hlogeq]
         omega
 
-private theorem pack_length (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length * w) := by
-  simp [pack, little]
 
 private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
   unfold byteCount
   exact Nat.div_le_div_right (by omega)
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
 /-! ## generic encode/restore helpers -/
 
@@ -193,12 +149,6 @@ private theorem encode_restore (p : Predict) (side : Nat → Int) (i : Nat) (h :
         omega
       rw [hfirst, ih]
 
-private theorem encode_length (p : Predict) (side : Nat → Int) (i : Nat) (h : List Int) :
-    ∀ xs, (encode p side i h xs).length = xs.length := by
-  intro xs
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih => simp [encode, ih]
 
 private theorem encode_lt_of_certificate (p : Predict) (side : Nat → Int) (i : Nat)
     (h : List Int) (xs : List Int) (w : Nat) (hc : certificate p side i h xs w) :

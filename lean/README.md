@@ -21,8 +21,8 @@ cd lean
 ~/.elan/bin/lake build
 ```
 
-- 既定ターゲットの `CheckProofs` は、インポートされたプロジェクトの定理が直接・間接に `sorryAx` に依存すると失敗します。各定理の保証範囲はその型と仮定で決まります。
-- 既定ターゲットの `CheckStorageExecutionProofs` は、圧縮・SQL 実行の固定 1,000 件の `Goal` すべてが証明または反証定理で覆われ、余分な公理に依存しないことを検査します。個別結果は [storage-execution-results](issues/research/storage-execution-results/README.md) にあります。
+- 既定ターゲットの `CheckProofs` は、インポートされたプロジェクトの定理（`theorem`）および `Prop` 型定義（`def`）を全件走査し、`sorryAx` を含む `{propext, Classical.choice, Quot.sound}` および Lean 標準決定手続き由来の `_native.native_decide.ax_*` / `_native.bv_decide.ax_*` 以外の公理に依存する宣言があれば失敗します。また走査件数が 0 件の場合（空のアンブレラ import 等）も失敗します。各定理の保証範囲はその型と仮定で決まります。
+- `CheckStorageExecutionProofs.lean`（`lean/scripts/verify_lean_goals.sh` が `lake env lean CheckStorageExecutionProofs.lean` として実行）は、圧縮・SQL 実行の固定 1,000 件の `Goal` すべてが証明または反証定理で覆われ、余分な公理に依存しないことを検査します。個別結果は [storage-execution-results](issues/research/storage-execution-results/README.md) にあります。
 - わざと誤った書き換えルールを `theorem` として書くと、コンパイルが通らず止まります。
 
 ### 2. 反例・書き換え比較デモを実行する

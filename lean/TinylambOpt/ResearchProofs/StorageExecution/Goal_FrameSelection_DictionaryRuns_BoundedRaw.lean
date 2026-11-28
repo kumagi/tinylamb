@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
 
@@ -15,13 +16,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_DictionaryRuns_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946.V1 (uleb_len)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.DictionaryRuns
 
-private theorem uleb_len (n : Nat) : (uleb n).length = ubytes n :=
-  TinylambOpt.ResearchProofs.Compression.Wire.sound_VarintCharge n
 
 private theorem ubytes_mono {n m : Nat} (h : n ≤ m) : ubytes n ≤ ubytes m := by
   have hk : 0 < ubytes m := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c0336a1b4a
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_CStringEnd_TruncateAtTerminator
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c0336a1b4a.V1 (foldl_absorb_two foldl_no_zero replicate_succ_append)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -78,12 +80,6 @@ theorem foldl_append_step (r : Reader) (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_succ_append (n : Nat) (xs : Bytes) :
-    List.replicate (n + 1) xs = List.replicate n xs ++ [xs] := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      simpa [List.replicate_succ, ih]
 
 theorem foldl_flatten_replicate_succ (r : Reader) (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl r.step q =
@@ -189,32 +185,7 @@ private theorem reader_stepBounded : StepBounded reader := by
   · split <;> omega
   · omega
 
-private theorem foldl_no_zero (xs : Bytes) (h : !xs.contains 0) :
-    xs.foldl reader.step 0 = 0 := by
-  induction xs with
-  | nil => simp
-  | cons b bs ih =>
-      have hmem : 0 ∉ b :: bs := by simpa using h
-      have hb : b ≠ 0 := by
-        intro hb0
-        apply hmem
-        simp [hb0]
-      have hbsmem : 0 ∉ bs := by
-        intro h0
-        apply hmem
-        simp [h0]
-      have hbs : !bs.contains 0 := by simpa using hbsmem
-      simp only [List.foldl_cons]
-      rw [show reader.step 0 b = 0 by simp [reader, hb]]
-      exact ih hbs
 
-private theorem foldl_absorb_two (xs : Bytes) : xs.foldl reader.step 2 = 2 := by
-  induction xs with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.foldl_cons]
-      rw [show reader.step 2 b = 2 by simp [reader]]
-      exact ih
 
 private theorem foldl_after_one (xs : Bytes) :
     xs.foldl reader.step 1 = if xs.length = 0 then 1 else 2 := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_07b9664889
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,12 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RunTransitions_PageBoundary
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_07b9664889.V1 (bridge_countP_eq_seam edgeBridge)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.RunTransitions
 
-private def edgeBridge (x y : Series) : List (Int × Int) :=
-  (x.getLast?.bind (fun a => y.head?.map (fun b => (a, b)))).toList
 
 private theorem adj_cons₂ (a b : Int) (xs : Series) :
     adj (a :: b :: xs) = (a, b) :: adj (b :: xs) := by
@@ -48,17 +48,6 @@ private theorem adj_append (x y : Series) :
           simpa only [List.append_assoc, List.cons_append] using
             congrArg (fun l => (a, b) :: l) hi
 
-private theorem bridge_countP_eq_seam (x y : Series) :
-    ((edgeBridge x y).countP (fun (a, b) => a != b) : Int) =
-      seam x y (fun a b => if a == b then 0 else 1) := by
-  simp only [edgeBridge, seam]
-  cases hxa : x.getLast? with
-  | none => simp
-  | some a =>
-      cases hyb : y.head? with
-      | none => simp
-      | some b =>
-          by_cases hab : a = b <;> simp [hab]
 
 theorem sound_RunTransitions_PageBoundary : RunTransitions.PageBoundary.Goal := by
   intro x y

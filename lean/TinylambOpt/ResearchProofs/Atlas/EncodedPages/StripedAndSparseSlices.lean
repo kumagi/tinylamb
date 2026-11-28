@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -22,6 +23,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.StripedAndSparseSlices
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (flatMap_congr_left nodup_filter sum_map_zero_nat sum_range_const_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (div_eq_one_of_bounds)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
@@ -208,19 +211,10 @@ private theorem sum_range_mul_const (f : Nat → Nat) (n c : Nat) :
       rw [Nat.mul_add]
       simp
 
-private theorem sum_range_const_nat (m v : Nat) :
-    ((List.range m).map (fun _ => v)).sum = m * v := by
-  induction m with
-  | zero => simp
-  | succ m ih =>
-      rw [show m + 1 = Nat.succ m by omega, List.range_succ, List.map_append, List.sum_append, ih]
-      simp [Nat.succ_mul]
 
 private theorem sum_map_zero_int (l : List Nat) : (l.map (fun _ => (0 : Int))).sum = 0 := by
   induction l <;> simp [*]
 
-private theorem sum_map_zero_nat (l : List Nat) : (l.map (fun _ => (0 : Nat))).sum = 0 := by
-  induction l <;> simp [*]
 
 private theorem sum_ite_filter {α : Type} (l : List α) (p : α → Bool) (v : Int) :
     ((l.map (fun x => if p x then v else 0)).sum) = (((l.filter p).map (fun _ => v)).sum) := by
@@ -495,14 +489,6 @@ private theorem slice_from_rows_eq (lay : Layout) (c : Config) (lo hi : Nat) (hl
 
 /-! ## Residue partitions and striped layouts -/
 
-private theorem div_eq_one_of_bounds (t p : Nat) (hp : 0 < p)
-    (hge : p ≤ t) (hlt : t < 2*p) : t / p = 1 := by
-  have hlt2 : t / p < 2 := (Nat.div_lt_iff_lt_mul hp).mpr hlt
-  have hnle : ¬ t / p ≤ 0 := by
-    intro h
-    have hh := (Nat.div_le_iff_le_mul hp).mp h
-    omega
-  omega
 
 private theorem mod_step_count (n p r : Nat) (hp : 0 < p) (hr : r < p) :
     (n - r + p - 1) / p = n / p + if r < n % p then 1 else 0 := by
@@ -928,17 +914,6 @@ private theorem mem_of_mem_filter {α : Type} {l : List α} {p : α → Bool} {a
 private theorem mem_of_mem_flatMap {α β : Type} {l : List α} {f : α → List β} {b : β}
     (h : b ∈ l.flatMap f) : ∃ a, a ∈ l ∧ b ∈ f a := List.mem_flatMap.mp h
 
-private theorem nodup_filter {α : Type} (l : List α) (p : α → Bool) (hl : l.Nodup) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.nodup_cons] at hl
-      by_cases h : p x
-      · rw [List.filter_cons, if_pos h, List.nodup_cons]
-        exact ⟨fun hm => hl.1 (List.mem_filter.mp hm).1, ih hl.2⟩
-      · rw [List.filter_cons, if_neg h]
-        exact ih hl.2
 
 private theorem range_filter_mod_eq (n p r : Nat) (hp : 0 < p) (hr : r < p) :
     (List.range n).filter (fun i => i % p == r) =
@@ -990,11 +965,6 @@ private theorem range_filter_mod_eq (n p r : Nat) (hp : 0 < p) (hr : r < p) :
           have hltnew : ¬ r < 0 := by omega
           simp [hn, h, hlt, hltnew]
 
-private theorem flatMap_congr_left {α β : Type} (l : List α) (f g : α → List β)
-    (h : ∀ x ∈ l, f x = g x) : l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem nodup_pairs_range (n : Nat) (f : Nat → Int) :
     ((List.range n).map (fun i => (i, f i))).Nodup := by

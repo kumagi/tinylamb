@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a3d69a83e1
 import TinylambOpt.ResearchGoals.Atlas.ExecutorResources
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a4a855ae58
 
 /-!
 SQL operators may batch or defer work under the modeled memory and resource ownership
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Exchanges_PacketLowerBound
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a4a855ae58.V1 (sum_map_add' sum_map_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a3d69a83e1.V1 (packets_le_iff sum_map_le_nat)
 
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Exchanges
@@ -32,18 +36,7 @@ termination_by xs => xs.length
 decreasing_by
   exact Nat.lt_succ_of_le (List.length_filter_le _ _)
 
-private theorem packets_le_iff (cap v c : Nat) (hcap : 0 < cap) :
-    packets cap v ≤ c ↔ v ≤ cap * c := by
-  unfold packets
-  rw [Nat.div_le_iff_le_mul_add_pred hcap]
-  omega
 
-private theorem sum_map_le_nat {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      exact Nat.add_le_add (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
 
 private theorem sum_le_cap_mul_length (cap : Nat) : ∀ ys : List Bucket,
     (∀ p ∈ ys, p.2 ≤ cap) → (ys.map Prod.snd).sum ≤ cap * ys.length := by
@@ -70,16 +63,7 @@ private theorem packets_le_filter_length (cap d : Nat) (hcap : 0 < cap) :
     exact hw p (List.mem_filter.mp hp).1)
   simpa [volume, List.countP_eq_length_filter] using hs
 
-private theorem sum_map_add' {α : Type} (l : List α) (f g : α → Nat) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem sum_map_zero {α : Type} (l : List α) : (l.map (fun _ => 0)).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 private theorem sum_if_eq_countP (ds : List Nat) (d : Nat) :
     (ds.map (fun x => if d == x then 1 else 0)).sum = ds.countP (fun x => d == x) := by

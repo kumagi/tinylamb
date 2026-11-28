@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.AnalyticalOperators.RevenueAggregatesAndJoinWitnesses
 import TinylambOpt.ResearchProofs.CloudBI.Common
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee
 
 /-!
 These models connect SQL operators to their reference rows, order, or aggregate results.
@@ -27,6 +28,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 100000
 
 namespace TinylambOpt.ResearchProofs.AnalyticalOperators.RevenueAggregatesAndJoinWitnesses
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee.V1 (rp_beq_comm)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
 open TinylambOpt.ResearchGoals.AnalyticalOperators.RevenueAggregatesAndJoinWitnesses
@@ -972,12 +974,6 @@ theorem RebucketOrders_sound : TinylambOpt.ResearchGoals.AnalyticalOperators.Rev
 
 /-! ==== RevenueRuns ==== -/
 
-private theorem rr_beq_sym {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  by_cases h : a = b
-  · subst b; rfl
-  · have h1 : (a == b) = false := beq_eq_false_iff_ne.mpr h
-    have h2 : (b == a) = false := beq_eq_false_iff_ne.mpr (fun hb => h hb.symm)
-    rw [h1, h2]
 
 private def rr_srStep (acc : List (Nat × Totals)) (x : Nat × Option Int) : List (Nat × Totals) :=
   match acc with
@@ -1096,8 +1092,8 @@ private theorem rr_merge_extend (A B : List (Nat × Option Int)) (k : Nat) (v : 
       | nil => simp [mergeBoundary, streamRevenue]
       | cons g ds =>
         by_cases hkg : k == g.1
-        · simp [mergeBoundary, rr_extend, streamRevenue, hkg, rr_beq_sym, plus_assoc]
-        · simp [mergeBoundary, rr_extend, streamRevenue, hkg, rr_beq_sym]
+        · simp [mergeBoundary, rr_extend, streamRevenue, hkg, rp_beq_comm, plus_assoc]
+        · simp [mergeBoundary, rr_extend, streamRevenue, hkg, rp_beq_comm]
     | cons b btail =>
       subst B
       have hABpair : ((a :: atail) ++ (b :: btail)).Pairwise (fun x y => x.1 ≤ y.1) :=
@@ -1125,14 +1121,14 @@ private theorem rr_merge_extend (A B : List (Nat × Option Int)) (k : Nat) (v : 
             | nil =>
                 by_cases hgp : g.1 == p.1
                 · have hkp : k = p.1 := (beq_iff_eq.mp hkg).trans (beq_iff_eq.mp hgp)
-                  simp [mergeBoundary, rr_extend, hds, hkg, hgp, hkp, rr_beq_sym, plus_assoc, streamRevenue]
-                · simp [mergeBoundary, rr_extend, hds, hkg, hgp, rr_beq_sym, plus_assoc, streamRevenue]
+                  simp [mergeBoundary, rr_extend, hds, hkg, hgp, hkp, rp_beq_comm, plus_assoc, streamRevenue]
+                · simp [mergeBoundary, rr_extend, hds, hkg, hgp, rp_beq_comm, plus_assoc, streamRevenue]
             | cons j jt =>
                 by_cases hb : p.1 == j.1
                 · dsimp [mergeBoundary]
-                  simp [hds, hkg, hb, rr_beq_sym, plus_assoc, rr_extend]
+                  simp [hds, hkg, hb, rp_beq_comm, plus_assoc, rr_extend]
                 · dsimp [mergeBoundary]
-                  simp [hds, hkg, hb, rr_beq_sym, plus_assoc, rr_extend]
+                  simp [hds, hkg, hb, rp_beq_comm, plus_assoc, rr_extend]
           · cases hds : ds.reverse with
             | nil =>
                 by_cases hgp : g.1 == p.1
@@ -1140,14 +1136,14 @@ private theorem rr_merge_extend (A B : List (Nat × Option Int)) (k : Nat) (v : 
                   have hkneg : k ≠ g.1 := beq_eq_false_iff_ne.mp hkgf
                   have hgp' : g.1 = p.1 := beq_iff_eq.mp hgp
                   have hknp : k ≠ p.1 := by intro hkp; exact hkneg (hkp.trans hgp'.symm)
-                  simp [mergeBoundary, rr_extend, hds, hkg, hgp, hknp, rr_beq_sym, plus_assoc, streamRevenue]
-                · simp [mergeBoundary, rr_extend, hds, hkg, hgp, rr_beq_sym, plus_assoc, streamRevenue]
+                  simp [mergeBoundary, rr_extend, hds, hkg, hgp, hknp, rp_beq_comm, plus_assoc, streamRevenue]
+                · simp [mergeBoundary, rr_extend, hds, hkg, hgp, rp_beq_comm, plus_assoc, streamRevenue]
             | cons j jt =>
                 by_cases hb : p.1 == j.1
                 · dsimp [mergeBoundary]
-                  simp [hds, hkg, hb, rr_beq_sym, plus_assoc, rr_extend]
+                  simp [hds, hkg, hb, rp_beq_comm, plus_assoc, rr_extend]
                 · dsimp [mergeBoundary]
-                  simp [hds, hkg, hb, rr_beq_sym, plus_assoc, rr_extend]
+                  simp [hds, hkg, hb, rp_beq_comm, plus_assoc, rr_extend]
 
 private theorem rr_merge_sr (A B : List (Nat × Option Int))
     (h : (A ++ B).Pairwise (fun a b => a.1 ≤ b.1)) :
@@ -1240,7 +1236,7 @@ private theorem rr_sr_nodup (rows : List (Nat × Option Int))
               exact rr_pairwise_le_last init hinit x hx
             omega
           have hgl' : (last.1 == g.1) = false := by
-            rw [rr_beq_sym]
+            rw [rp_beq_comm]
             exact Bool.eq_false_of_ne_true hgl
           simp [rr_extend, hgl']
           refine ⟨⟨?_, ?_⟩, ?_⟩
@@ -1528,7 +1524,7 @@ private theorem rr_mem_of_lookup_some (l : List (Nat × Totals)) (k : Nat) (v : 
         exact ⟨p.2, by rw [hp_eq]; simp⟩
       · have hkf : (p.1 == k) = false := Bool.eq_false_of_ne_true hk
         have hkf' : (k == p.1) = false := by
-          rw [rr_beq_sym]
+          rw [rp_beq_comm]
           exact hkf
         rw [List.lookup_cons, hkf'] at h
         simp at h

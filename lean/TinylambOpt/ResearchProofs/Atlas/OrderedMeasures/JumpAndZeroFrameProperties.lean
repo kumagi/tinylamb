@@ -1,4 +1,10 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b34d5af22a
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1808fa6055
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9fc00d9a77
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_25616c9890
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_baf750bd0c
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -17,36 +23,21 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.JumpAndZeroFrameProperties
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_baf750bd0c.V1 (range_map_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b34d5af22a.V1 (edgeBridge)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_25616c9890.V1 (rp_countP_map_comp)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9fc00d9a77.V1 (sum_map_add_const)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1808fa6055.V1 (prefs_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (beq_comm_int cart_cons flatMap_map flatMap_range_succ pairs_cons windows_cons zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 /-! ### Generic list and arithmetic helpers -/
 
-private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β) (xs : List α) :
-    (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons a as ih => simp [ih]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  simpa only [beq_iff_eq] using eq_comm
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : P (g x) = true <;> simp [List.countP_cons, h, ih]
 
 private theorem countP_beq_comm (a : Int) (xs : List Int) :
     xs.countP (fun s => a == s) = xs.countP (fun s => s == a) := by
@@ -55,23 +46,7 @@ private theorem countP_beq_comm (a : Int) (xs : List Int) :
   simp only [beq_iff_eq]
   exact eq_comm
 
-private theorem range_map_succ {α : Type} (n : Nat) (f : Nat → α) :
-    (List.range (n + 1)).map f = f 0 :: (List.range n).map (fun i => f (i + 1)) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [show n.succ + 1 = (n + 1).succ by omega, List.range_succ, List.map_append, ih]
-      simp [List.range_succ]
 
-private theorem flatMap_range_succ {α : Type} (f : Nat → List α) (n : Nat) :
-    (List.range (n + 1)).flatMap f = f 0 ++ (List.range n).flatMap (fun i => f (i + 1)) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [show n.succ + 1 = n.succ.succ by omega, List.range_succ, List.flatMap_append]
-      rw [ih]
-      rw [List.range_succ, List.flatMap_append]
-      simp [List.append_assoc]
 
 private theorem prefs_cons (a : Int) (xs : Series) :
     prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
@@ -80,11 +55,6 @@ private theorem prefs_cons (a : Int) (xs : Series) :
   rw [range_map_succ]
   simp [List.take_succ_cons, List.map_map]
 
-private theorem sum_map_add_const (xs : List Int) (f : Int → Int) (c : Int) :
-    (xs.map (fun x => f x + c)).sum = (xs.map f).sum + (xs.length : Int) * c := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp only [List.map_cons, List.sum_cons, List.length_cons, ih]; grind
 
 private theorem sum_nonneg_int (xs : List Int) (h : ∀ v ∈ xs, 0 ≤ v) : 0 ≤ xs.sum := by
   induction xs with
@@ -144,8 +114,6 @@ private theorem max0_neg_identity (v : Int) : 2 * max 0 v = (v.natAbs : Int) + v
 
 /-! ### Adjacent-edge algebra -/
 
-private def edgeBridge (x y : Series) : List (Int × Int) :=
-  (x.getLast?.bind (fun a => y.head?.map (fun b => (a, b)))).toList
 
 private theorem adj_cons₂ (a b : Int) (xs : Series) :
     adj (a :: b :: xs) = (a, b) :: adj (b :: xs) := by
@@ -347,17 +315,7 @@ theorem sound_PositiveJumps_FilterBudget :
 
 /-! ### ZeroFrames: pair-count and prefix helpers -/
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  rw [List.zipIdx_cons]
-  simp only [List.flatMap_cons, List.drop]
-  rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
-  rw [flatMap_map]
 
-private theorem cart_cons (a : Int) (xs y : Series) :
-    cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
-  simp [cart]
 
 private theorem pairs_countP_append (P : Int × Int → Bool) (x y : Series) :
     (pairs (x ++ y)).countP P =
@@ -367,7 +325,7 @@ private theorem pairs_countP_append (P : Int × Int → Bool) (x y : Series) :
   | cons a xs ih =>
       rw [List.cons_append, pairs_cons, pairs_cons, cart_cons]
       simp only [List.countP_append]
-      rw [countP_map_comp, countP_map_comp, List.countP_map]
+      rw [rp_countP_map_comp, rp_countP_map_comp, List.countP_map]
       simp only [Function.comp_def]
       rw [List.countP_append, ih]
       omega
@@ -378,7 +336,7 @@ private def tc (x : Series) : Nat := (pairs x).countP (fun p => p.1 == p.2)
 private theorem tc_cons (a : Int) (x : Series) :
     tc (a :: x) = x.countP (fun b => a == b) + tc x := by
   unfold tc
-  rw [pairs_cons, List.countP_append, countP_map_comp]
+  rw [pairs_cons, List.countP_append, rp_countP_map_comp]
 
 private theorem tc_singleton (a : Int) : tc [a] = 0 := by
   simp [tc, pairs]
@@ -390,21 +348,13 @@ private theorem tc_map_add (a : Int) (x : Series) :
   | cons b bs ih =>
       simp only [List.map_cons]
       rw [tc_cons, tc_cons, ih]
-      rw [countP_map_comp]
+      rw [rp_countP_map_comp]
       apply congrArg (fun n => n + tc bs)
       apply List.countP_congr
       intro s hs
       simp only [beq_iff_eq]
       omega
 
-private theorem windows_cons (a : Int) (xs : Series) :
-    windows (a :: xs) =
-      (List.range (xs.length + 1)).map (fun j => (a :: xs).take (j + 1)) ++ windows xs := by
-  unfold windows
-  simp only [List.length_cons]
-  rw [flatMap_range_succ]
-  have hsub : ∀ i : Nat, xs.length + 1 - (i + 1) = xs.length - i := by intro i; omega
-  simp [List.drop_succ_cons, hsub]
 
 private theorem zf_cons (a : Int) (xs : Series) :
     zf (a :: xs) = zf xs +
@@ -414,7 +364,7 @@ private theorem zf_cons (a : Int) (xs : Series) :
   have hcongr :
       ((List.range (xs.length + 1)).map (fun j => (a :: xs).take (j + 1))).countP (fun w => w.sum == 0) =
       ((List.range (xs.length + 1)).map (fun j => a + (xs.take j).sum)).countP (fun s => s == 0) := by
-    rw [countP_map_comp, countP_map_comp]
+    rw [rp_countP_map_comp, rp_countP_map_comp]
     apply List.countP_congr
     intro j hj
     simp only [beq_iff_eq]
@@ -434,7 +384,7 @@ private theorem prefix_zero_count (a : Int) (xs : Series) :
     unfold prefs
     rw [List.map_map]
     rfl
-  rw [hmap, countP_map_comp]
+  rw [hmap, rp_countP_map_comp]
   have hc : (prefs xs).countP (fun x => a + x == 0) =
       (prefs xs).countP (fun s => s == -a) := by
     apply List.countP_congr
@@ -452,14 +402,14 @@ private theorem tc_zero_cons_shift (a : Int) (ys : Series) :
   rw [tc_map_add]
   have hleft : (ys.map (fun s => a + s)).countP (fun z => 0 == z) =
       ys.countP (fun s => s == -a) := by
-    rw [countP_map_comp]
+    rw [rp_countP_map_comp]
     apply List.countP_congr
     intro s hs
     simp only [beq_iff_eq]
     omega
   have hright : (ys.map (fun s => a + s)).countP (fun z => a == z) =
       ys.countP (fun s => s == 0) := by
-    rw [countP_map_comp]
+    rw [rp_countP_map_comp]
     apply List.countP_congr
     intro s hs
     simp only [beq_iff_eq]
@@ -533,8 +483,6 @@ theorem sound_ZeroFrames_EarliestPrune :
 
 private theorem prefs_nil : prefs [] = [] := rfl
 
-private theorem prefs_length (x : Series) : (prefs x).length = x.length := by
-  simp [prefs]
 
 private theorem prefs_append (xs ys : Series) :
     prefs (xs ++ ys) = prefs xs ++ (prefs ys).map (fun v => xs.sum + v) := by
@@ -564,7 +512,7 @@ private theorem tc_append (x y : Series) :
 
 private theorem countP_map_add_left (a b : Int) (xs : Series) :
     (xs.map (fun s => a + s)).countP (fun s => s == b) = xs.countP (fun s => s == b - a) := by
-  rw [countP_map_comp]
+  rw [rp_countP_map_comp]
   apply List.countP_congr
   intro s hs
   simp only [beq_iff_eq]
@@ -572,7 +520,7 @@ private theorem countP_map_add_left (a b : Int) (xs : Series) :
 
 private theorem countP_map_add_right (a b : Int) (xs : Series) :
     (xs.map (fun s => a + s)).countP (fun s => b == s) = xs.countP (fun s => b - a == s) := by
-  rw [countP_map_comp]
+  rw [rp_countP_map_comp]
   apply List.countP_congr
   intro s hs
   simp only [beq_iff_eq]
@@ -580,7 +528,7 @@ private theorem countP_map_add_right (a b : Int) (xs : Series) :
 
 private theorem countP_shift_zero (S : Int) (v : List Int) :
     (v.map (fun q => S + q)).countP (fun z => z == 0) = v.countP (fun q => q == -S) := by
-  rw [countP_map_comp]
+  rw [rp_countP_map_comp]
   apply List.countP_congr
   intro q hq
   simp only [beq_iff_eq]
@@ -595,10 +543,10 @@ private theorem cart_pred_shift_cancel (c d : Int) (u v : List Int) :
       simp only [cart_cons, List.countP_append, ih]
       have hL : (v.map (fun b => (a, b))).countP
           (fun p => c + p.1 == c + d + p.2) = v.countP (fun q => c + a == c + d + q) := by
-        rw [countP_map_comp]
+        rw [rp_countP_map_comp]
       have hR : ((v.map (fun q => d + q)).map (fun b => (a, b))).countP
           (fun p => p.1 == p.2) = v.countP (fun q => a == d + q) := by
-        rw [countP_map_comp, countP_map_comp]
+        rw [rp_countP_map_comp, rp_countP_map_comp]
       rw [hL, hR]
       congr 1
       apply List.countP_congr
@@ -616,16 +564,16 @@ private theorem cross_pair_shift (c d : Int) (u v : List Int) :
       rw [ih]
       have hL : ((v.map (fun q => d + q)).map (fun b => (c + a, b))).countP
           (fun p => p.1 == p.2) = v.countP (fun q => c + a == d + q) := by
-        rw [countP_map_comp, countP_map_comp]
+        rw [rp_countP_map_comp, rp_countP_map_comp]
       have hR : (v.map (fun b => (a, b))).countP
           (fun p => c + p.1 == d + p.2) = v.countP (fun q => c + a == d + q) := by
-        rw [countP_map_comp]
+        rw [rp_countP_map_comp]
       rw [hL, hR]
 
 private theorem cart_cons_count (a : Int) (u v : Series) :
     (cart (a :: u) v).countP (fun p => p.1 == p.2) =
       v.countP (fun b => a == b) + (cart u v).countP (fun p => p.1 == p.2) := by
-  rw [cart_cons, List.countP_append, countP_map_comp]
+  rw [cart_cons, List.countP_append, rp_countP_map_comp]
 
 private theorem cross_count (x y : Series) :
     (cart (0 :: prefs x) ((prefs y).map (fun v => x.sum + v))).countP (fun p => p.1 == p.2) =
@@ -652,7 +600,7 @@ private theorem cross_count (x y : Series) :
       have hv1 : v.countP (fun z => a == z) =
           (prefs y).countP (fun q => q == -xs.sum) := by
         dsimp only [v]
-        rw [countP_map_comp]
+        rw [rp_countP_map_comp]
         apply List.countP_congr
         intro q hq
         simp only [beq_iff_eq]

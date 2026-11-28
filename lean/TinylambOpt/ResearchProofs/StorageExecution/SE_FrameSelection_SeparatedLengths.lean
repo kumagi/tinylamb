@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c13bebdd58
 import TinylambOpt.ResearchProofs.StorageExecution.SE_FrameSelection_Common
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
@@ -24,6 +25,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.FrameSelection.SeparatedLengths
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c13bebdd58.V1 (pack_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution
@@ -41,9 +43,6 @@ theorem sound_BoundedRaw : BoundedRaw.Goal := TinylambOpt.ResearchProofs.Storage
 private theorem sizes_length (xs : List Nat) : (sizes xs).length = xs.length := by
   simp [sizes]
 
-private theorem pack_length (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length * w) := by
-  simp [pack, TinylambOpt.ResearchProofs.StorageExecution.SECommon.little_len]
 
 private theorem snd_zip (xs ys : List Nat) (h : ys.length ≤ xs.length) :
     (xs.zip ys).map Prod.snd = ys := by

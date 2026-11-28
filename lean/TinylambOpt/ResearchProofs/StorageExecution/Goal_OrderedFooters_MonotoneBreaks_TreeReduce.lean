@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_MonotoneBreaks_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09.V1 (edges_append_nonempty edges_cons gen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.MonotoneBreaks
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -36,30 +35,7 @@ private def probeTree (n : Nat) : Bool :=
 #eval (probe 3, probe 4)
 #eval (probeTree 3, probeTree 4)
 
-private theorem edges_cons (x : Nat) (zs : List Nat) (hzs : zs ≠ []) :
-    edges (x :: zs) = (x, zs.head?.getD 0) :: edges zs := by
-  cases zs with
-  | nil => simp at hzs
-  | cons y ys => simp [edges]
 
-private theorem edges_append_nonempty (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
-    edges (a ++ b) = edges a ++ ((a.getLast?.getD 0, b.head?.getD 0) :: edges b) := by
-  induction a with
-  | nil => simp at ha
-  | cons x xs ih =>
-      cases xs with
-      | nil =>
-          cases b with
-          | nil => simp at hb
-          | cons y ys => simp [edges, List.getLast?_cons]
-      | cons y ys =>
-          have hne : (y :: ys) ++ b ≠ [] := by simp
-          have hhead : (((y :: ys) ++ b).head?.getD 0) = y := by simp
-          rw [show (x :: y :: ys) ++ b = x :: ((y :: ys) ++ b) by simp]
-          rw [edges_cons x ((y :: ys) ++ b) hne, hhead]
-          rw [edges_cons x (y :: ys) (by simp)]
-          rw [ih (by simp)]
-          simp [List.getLast?_cons]
 
 private theorem breaks_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
     (edges (a ++ b)).countP (fun p => p.2 < p.1) =

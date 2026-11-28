@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_ContainsSlash_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length samples)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -21,11 +23,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.ContainsSlash
 
 /-! Truth check on small inputs; inputs violating the hypothesis are ignored. -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [47], .lit [65], .lit [47, 65], .lit [65, 47],
-    .cat (.lit [47]) (.lit [65]), .cat (.lit [65]) (.lit [47]),
-    .rep 0 (.lit [47]), .rep 3 (.lit [65]), .rep 2 (.lit [47]),
-    .rep 2 (.lit []), .cat (.rep 2 (.lit [65, 66])) (.lit [47]) ]
 
 private def check : Bool :=
   samples.all fun x => (List.range 2).all fun q =>
@@ -41,8 +38,6 @@ example : check := by native_decide
 
 /-! ## Basic table helpers -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
 private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
     applyT (chain a b) q = applyT b (applyT a q) := by

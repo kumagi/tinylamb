@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_511c5df093
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d445468541
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_FoldInto32
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d445468541.V1 (mask_testBit testBit_fold)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_511c5df093.V1 (mask)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
@@ -30,27 +34,8 @@ private def probe (n : Nat) : Bool :=
 #eval probe 1
 #eval probe 2
 
-private def mask (xs : List Nat) : Nat :=
-  xs.foldl (fun a x => a ||| 2 ^ (x % 64)) 0
 
-private theorem testBit_fold (xs : List Nat) (a j : Nat) :
-    (xs.foldl (fun a x => a ||| 2 ^ (x % 64)) a).testBit j =
-      (a.testBit j || xs.any (fun x => x % 64 == j)) := by
-  induction xs generalizing a with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      rw [ih (a ||| 2 ^ (x % 64))]
-      simp only [Nat.testBit_or, Nat.testBit_two_pow]
-      by_cases h : x % 64 = j
-      · simp [h]
-      · have hb : (x % 64 == j) = false := by simp [h]
-        rw [hb]
-        simp [h]
 
-private theorem mask_testBit (xs : List Nat) (j : Nat) :
-    (mask xs).testBit j = xs.any (fun x => x % 64 == j) := by
-  simpa [mask] using testBit_fold xs 0 j
 
 private theorem mod64_eq_or (x k : Nat) (hk : k < 32) :
     x % 32 = k ↔ x % 64 = k ∨ x % 64 = k + 32 := by

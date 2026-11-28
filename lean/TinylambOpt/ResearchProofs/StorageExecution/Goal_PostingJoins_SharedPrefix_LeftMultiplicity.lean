@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f5f103f666
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,48 +17,21 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_SharedPrefix_LeftMultiplicity
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f5f103f666.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V3 (filter_lt_prefix_filter_lt)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (getD_eq_getElem getD_toArray valid_pairwise)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut lt_min_iff_of_ltu)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.SharedPrefix
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) :
-    ys.Pairwise (· ≤ ·) := hv.1
 
 /-! ## Binary lower bound -/
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, hi]
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) := (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]
-      omega
-    rw [hpow]
-    omega
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -209,53 +184,7 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-    have hs' := hs.tail
-    by_cases hxa : x < a
-    · have hxb : x < b := by omega
-      simp [hxa, hxb, ih hs']
-    · by_cases hxb : x < b
-      · have hax : a ≤ x := by omega
-        have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hxa, hxb, hax, hnil, ih hs']
-      · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        have hnil_ab : xs.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq, Bool.and_eq_true]
-          intro hay
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
-private theorem lt_min_iff_of_ltu {u b y : Nat} (hyu : y < u) :
-    y < min u b ↔ y < b := by
-  constructor
-  · intro h
-    exact Nat.lt_of_lt_of_le h (Nat.min_le_right u b)
-  · intro h
-    by_cases hb : b ≤ u
-    · rw [Nat.min_eq_right hb]
-      exact h
-    · rw [Nat.min_eq_left (by omega)]
-      exact hyu
 
 /-! ## Counting matches for `SharedPrefix.search` -/
 

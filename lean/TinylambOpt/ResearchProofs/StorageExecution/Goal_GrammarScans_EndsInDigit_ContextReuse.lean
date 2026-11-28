@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -14,6 +15,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_ContextReuse
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V3 (applyT_chain)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (applyT_power_zero chain_length getD_range)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -57,8 +60,6 @@ example : check := by native_decide
   Appending `b` then preserves that equality.
 -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
 private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
   induction n using Nat.strongRecOn with
@@ -77,17 +78,8 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
   | cat a b iha _ => simp [compile, chain_length, iha]
   | rep n a ih => simp [compile, power_length, ih]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, List.getElem?_eq_getElem hq, chain]
 
-private theorem getD_range (i n : Nat) (hi : i < n) : (List.range n)[i]?.getD i = i := by
-  have hi' : i < (List.range n).length := by simpa using hi
-  simp [List.getElem?_eq_getElem hi']
 
-private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
-    applyT (power 0 t) q = q := by
-  simp [power, applyT, getD_range q t.length hq]
 
 private theorem stepBounded : ∀ q b, q < reader.states → reader.step q b < reader.states := by
   intro q b hq

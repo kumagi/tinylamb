@@ -1,9 +1,11 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d038ebd65c
 import TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.Goal_Q38_SparseRowPositionTitleGatherGoal
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d038ebd65c.V1 (countWhere_filter_and)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 open TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
@@ -27,9 +29,6 @@ private theorem countWhere_filterMap {α β : Type} [BEq β] [LawfulBEq β]
           · have hpyf : p y = false := by simpa using hpy
             simpa [q, hfx, hpyf] using ih
 
-private theorem countWhere_filter_and {α : Type} (xs : List α) (p q : α → Bool) :
-    countWhere (xs.filter p) q = countWhere xs (fun x => p x && q x) := by
-  simp [countWhere, List.filter_filter, Bool.and_comm]
 
 theorem sound : Q38_SparseRowPositionTitleGatherGoal := by
   intro titles mask t

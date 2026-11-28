@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -15,63 +16,15 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LaneMajor_FrequencySeparation
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (eraseDups_eq_self_of_nodup filterMap_some_eq_map natAbs_sub_le_of_le natAbs_sub_lt_of_lt nodup_map_of_injective)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.LaneMajor
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem eraseDups_eq_self_of_nodup {α : Type} [BEq α] [LawfulBEq α]
-    (l : List α) (hl : l.Nodup) : l.eraseDups = l := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      rw [List.nodup_cons] at hl
-      rw [List.eraseDups_cons]
-      have hf : (as.filter (fun b => !b == a)) = as := by
-        apply List.filter_eq_self.mpr
-        intro b hb
-        have hba : b ≠ a := by intro he; exact hl.1 (he ▸ hb)
-        simp [hba]
-      rw [hf, ih hl.2]
 
-private theorem nodup_map_of_injective {α β : Type} (l : List α) (f : α → β)
-    (h : ∀ a ∈ l, ∀ b ∈ l, f a = f b → a = b) (hl : l.Nodup) : (l.map f).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.nodup_cons] at hl
-      rw [List.map_cons, List.nodup_cons]
-      constructor
-      · intro hm
-        rcases List.mem_map.mp hm with ⟨b, hb, he⟩
-        exact hl.1 (by rw [← h b (by simp [hb]) a (by simp) he]; exact hb)
-      · exact ih (fun x hx y hy => h x (by simp [hx]) y (by simp [hy])) hl.2
 
-private theorem natAbs_sub_lt_of_lt (a b w : Nat) (ha : a < w) (hb : b < w) :
-    ((a : Int) - (b : Int)).natAbs < w := by
-  by_cases h : a ≤ b
-  · have hnon : 0 ≤ (b : Int) - (a : Int) := Int.sub_nonneg.mpr (by
-      exact_mod_cast (show a ≤ b by omega))
-    have hneg : (a : Int) - (b : Int) = -((b : Int) - (a : Int)) := by omega
-    rw [hneg, Int.natAbs_neg,
-      Int.natAbs_sub_of_nonneg_of_le (by omega : 0 ≤ (a : Int)) (by exact_mod_cast h),
-      Int.natAbs_natCast, Int.natAbs_natCast]
-    omega
-  · have hnon : 0 ≤ (a : Int) - (b : Int) := Int.sub_nonneg.mpr (by
-      exact_mod_cast (show b ≤ a by omega))
-    rw [Int.natAbs_sub_of_nonneg_of_le (by omega : 0 ≤ (b : Int)) (by exact_mod_cast (show b ≤ a by omega)),
-      Int.natAbs_natCast, Int.natAbs_natCast]
-    omega
 
-private theorem natAbs_sub_le_of_le (a b B : Nat) (ha : a ≤ B) (hb : b ≤ B) :
-    ((a : Int) - (b : Int)).natAbs ≤ B := by
-  have hlt := natAbs_sub_lt_of_lt a b (B+1) (by omega) (by omega)
-  omega
 
 theorem sound_LaneMajor_FrequencySeparation : FrequencySeparation.Goal := by
   intro c hs hsep

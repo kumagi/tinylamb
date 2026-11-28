@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b4a5b4b828
 import TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
 /-!
@@ -15,14 +16,11 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.Goal_BytecodeStackMaps_SignedZeroCostDoubleNegation
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b4a5b4b828.V1 (dbl ok1 ok2 regs)
 
 open TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
-private def regs : Regs := fun _ => -2
 
-private theorem ok1 : checked 1 regs (.reg 0) = some (eval regs (.reg 0)) := by decide
-private theorem ok2 : widthOK 1 (eval regs (.reg 0)) := by decide
-private theorem dbl : checked 1 regs (.neg (.neg (.reg 0))) = none := by decide
 
 theorem refute : ¬ TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps.SignedZeroCostDoubleNegation.Goal := by
   intro h

@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6cfb5e36c2
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_40216103d8
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Manhattan_CrossPageJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6cfb5e36c2.V1 (points smallBounds)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_40216103d8.V1 (soundManhattan)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
@@ -22,12 +26,7 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
 `0..3`, enumerate two covered singleton pages; whenever the footer intervals
 are separated, the two scores must differ. Any larger page is a union of such
 singletons, so a counterexample here would refute the goal. -/
-private def smallBounds : List Bounds :=
-  (List.range 4).flatMap fun lo =>
-    ((List.range 4).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
-private def points (r : Bounds) : List Nat :=
-  (List.range 4).filter (fun x => decide (r.lo ≤ x ∧ x ≤ r.hi))
 
 private def cpjCounterexamples : List (Bounds × Bounds × Bounds × Bounds × Nat × Nat × Nat × Nat × Nat × Nat) :=
   smallBounds.flatMap fun a =>
@@ -47,14 +46,6 @@ private def cpjCounterexamples : List (Bounds × Bounds × Bounds × Bounds × N
 
 #eval cpjCounterexamples.length
 
-/-- Each Manhattan column distance `gap x t` lies between the corresponding
-`gapMin` and `gapMax`, and the two column certificates add. -/
-private theorem soundManhattan : soundInterval kernel := by
-  intro t a b x y hax hby
-  obtain ⟨haxlo, haxhi⟩ := hax
-  obtain ⟨hblo, hbhi⟩ := hby
-  simp only [inside, kernel, gapMin, gapMax, gap]
-  constructor <;> omega
 
 private theorem score_mem {t : Nat} {p : List (Option Row)} {v : Nat}
     (hv : v ∈ scores kernel t p) :

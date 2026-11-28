@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5758344c96
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3a3005dcce
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixExposure_ReverseComplement
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5758344c96.V1 (prefs_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3a3005dcce.V1 (prefs_length sum_map_add_const)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixExposure
@@ -27,22 +31,8 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixExposure
   pure ((lists 4).filter (fun x : List Int =>
     measure x.reverse + measure x != (size x + 1) * x.sum) |>.length)
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun s => a + s) := by
-  simp [prefs, List.range_succ_eq_map, List.take_succ_cons, List.map_map,
-    Function.comp_def]
 
-private theorem prefs_length (x : Series) : (prefs x).length = x.length := by
-  simp [prefs]
 
-private theorem sum_map_add_const (c : Int) (xs : List Int) :
-    (xs.map (fun v => c + v)).sum = (xs.length : Int) * c + xs.sum := by
-  induction xs with
-  | nil => simp
-  | cons v xs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons] at ih ⊢
-      rw [ih]
-      grind
 
 private theorem prefs_append (xs ys : Series) :
     prefs (xs ++ ys) = prefs xs ++ (prefs ys).map (fun v => xs.sum + v) := by

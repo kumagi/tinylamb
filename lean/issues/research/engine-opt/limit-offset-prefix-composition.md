@@ -1,6 +1,6 @@
 # `prior_offset` を伴う `Limit`/`TopN` 前置スキップ合成と射影可換性
 
-**未証明。** `window_halo_topn` や `topn_push_through_projection` のように内側演算子がすでに先頭 `p ≤ O` 行を読み飛ばしつつ `m ≥ (O - p) + L` 行以上を残している場合、外側 `Limit` のオフセットを `O - p` へ補正すべき契約を検証する。
+**証明済み。** `window_halo_topn` や `topn_push_through_projection` のように内側演算子がすでに先頭 `p ≤ O` 行を読み飛ばしつつ `m ≥ (O - p) + L` 行以上を残している場合、外側 `Limit` のオフセットを `O - p` へ補正すべき契約を検証する。
 
 ## 提出型
 

@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f44ea45728
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_fa6b49555f
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RisePairs_BlockRepeat
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f44ea45728.V1 (countP_map_comp)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_fa6b49555f.V1 (cart_cons pairs_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.RisePairs
@@ -21,22 +25,8 @@ open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 private def riseNat (x : Series) : Nat := (pairs x).countP rising
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  simp only [pairs, List.zipIdx_cons', List.flatMap_cons, List.flatMap_map,
-    List.drop_succ_cons, List.drop_zero]
-  rfl
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem cart_cons (a : Int) (xs y : Series) :
-    cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
-  simp [cart]
 
 private theorem pairs_countP_append (P : Int × Int → Bool) (x y : Series) :
     (pairs (x ++ y)).countP P =

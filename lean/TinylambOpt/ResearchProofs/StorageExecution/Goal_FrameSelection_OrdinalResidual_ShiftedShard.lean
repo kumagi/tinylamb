@@ -1,3 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_28cc636c08
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fdb3176f7
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bf03e87bf9
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
 /-!
@@ -14,6 +17,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_OrdinalResidual_ShiftedShard
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_28cc636c08.V1 (width_mono)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fdb3176f7.V1 (peak_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bf03e87bf9.V1 (log2_mono)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
@@ -68,11 +74,6 @@ private theorem residuals_append_shift (k : Nat) (a b : List Nat) :
       rw [ih (k + 1)]
       simp [List.cons_append]
 
-private theorem peak_cons (x : Nat) (xs : List Nat) : peak (x :: xs) = max x (peak xs) := by
-  unfold peak
-  cases xs with
-  | nil => simp
-  | cons y ys => simp [List.max?_cons]
 
 private theorem peak_append (xs ys : List Nat) : peak (xs ++ ys) = max (peak xs) (peak ys) := by
   induction xs with
@@ -81,30 +82,7 @@ private theorem peak_append (xs ys : List Nat) : peak (xs ++ ys) = max (peak xs)
       rw [List.cons_append, peak_cons, ih, peak_cons]
       rw [Nat.max_assoc]
 
-private theorem log2_mono {a b : Nat} (h : a ≤ b) : a.log2 ≤ b.log2 := by
-  by_cases ha : a = 0
-  · subst a
-    simp
-  · have hb : b ≠ 0 := by omega
-    by_cases hle : a.log2 ≤ b.log2
-    · exact hle
-    · exfalso
-      have hlt' : b.log2 < a.log2 := by omega
-      have hb_lt : b < 2 ^ a.log2 := (Nat.log2_lt hb).mp hlt'
-      have ha_le : 2 ^ a.log2 ≤ a := (Nat.log2_eq_iff ha).mp rfl |>.1
-      omega
 
-private theorem width_mono {a b : Nat} (h : a ≤ b) : width a ≤ width b := by
-  by_cases ha : a = 0
-  · subst a
-    simp [width]
-  · simp [width, ha]
-    by_cases hb : b = 0
-    · subst b
-      omega
-    · simp [hb]
-      have := log2_mono h
-      omega
 
 private theorem width_max (a b : Nat) : width (max a b) = max (width a) (width b) := by
   by_cases h : a ≤ b

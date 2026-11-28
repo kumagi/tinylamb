@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1d2b7273a0
 import TinylambOpt.ResearchGoals.PageLoadTrace
 
 /-!
@@ -11,15 +12,12 @@ The reference model is defined in `TinylambOpt.ResearchGoals.PageLoadTrace`.
 -/
 
 namespace TinylambOpt.ResearchProofs.PageLoadTrace
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1d2b7273a0.V1 (dtrue)
 open ResearchGoals.PageLoadTrace
 open List
 
 /-! ## Generic helpers -/
 
-private theorem dtrue {p : Prop} [inst : Decidable p] (h : p) : decide p = true := by
-  cases inst with
-  | isTrue _ => rfl
-  | isFalse hn => exact absurd h hn
 
 private theorem dfalse {p : Prop} [inst : Decidable p] (h : ¬p) : decide p = false := by
   cases inst with

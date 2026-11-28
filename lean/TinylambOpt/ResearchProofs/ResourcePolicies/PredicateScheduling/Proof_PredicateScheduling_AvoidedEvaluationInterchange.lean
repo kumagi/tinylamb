@@ -1,17 +1,13 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f48fa8c296
 import TinylambOpt.ResearchGoals.ResourcePolicies.PredicateScheduling
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 namespace Nov26.Proof_PredicateScheduling_AvoidedEvaluationInterchange
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f48fa8c296.V1 (sum_map_filter_add_not)
 open TinylambOpt.ResearchGoals.ResourcePolicies.PredicateScheduling
 open TinylambOpt.ResearchGoals.ResourcePolicies.PredicateScheduling.AvoidedEvaluationInterchange
 
-private theorem sum_map_filter_add_not (f : Nat → Nat) (p : Nat → Bool) (l : List Nat) :
-    ((l.filter p).map f).sum + ((l.filter (fun x => !p x)).map f).sum = (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-    cases hp : p x <;> simp [List.filter, hp, ih, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
 
 theorem sound : Goal := by
   intro a b rest rs

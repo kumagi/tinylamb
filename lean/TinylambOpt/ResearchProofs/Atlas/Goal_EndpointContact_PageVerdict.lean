@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_385b98671f
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4fe75b8397
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 
 /-!
@@ -14,23 +16,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EndpointContact_PageVerdict
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_385b98671f.V1 (sum_filter_eq_sum_if)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4fe75b8397.V1 (boxIn)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.EndpointContact
 
-private def boxIn (q : Box) (v : Point) : Bool :=
-  decide (q.x0 ≤ v.x ∧ v.x < q.x1 ∧ q.y0 ≤ v.y ∧ v.y < q.y1)
 
 private def stencilWeight (b : Int) (p v : Point) : Int :=
   ((EndpointContact.shape.stencil b p).map (fun q => if boxIn q v then q.coeff else 0)).sum
 
-private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool) :
-    ((rs.filter f).map Prod.snd).sum =
-      (rs.map (fun r => if f r then r.2 else 0)).sum := by
-  induction rs with
-  | nil => rfl
-  | cons r rs ih =>
-    by_cases h : f r = true <;> simp [h, ih]
 
 private theorem stencil_id (b : Int) (p v : Point) (hv : bounded b v) :
     stencilWeight b p v = if EndpointContact.shape.qualifies p v then (1 : Int) else 0 := by

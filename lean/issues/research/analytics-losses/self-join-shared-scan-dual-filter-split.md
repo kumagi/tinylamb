@@ -1,6 +1,6 @@
 # 自己結合表の 1 パス共有走査＋2 ロールビットマスク分割（Shared Scan & Dual Role-Bitmask Split）
 
-**未証明。** 同一ベーステーブル `T` を別名・異なるフィルタ条件で 2 回参照する自己結合（例: `L1` の `person p JOIN person_knows k ON p.id = k.person1 JOIN person p2 ON k.person2 = p2.id WHERE p2.creation_yr < 2013`、`C2` の `users u ... JOIN users u2 ON c.user_id = u2.id WHERE u.creation_yr >= 2012 AND u2.reputation > 1000`）では、`T` を 2 度別個に走査・ハッシュ構築する代わりに `T` を 1 パス走査して 2-bit ロールマスク `(cond1, cond2)` 付きノード配列へ射影し両端プローブへ共有供給する方が、出力多重集合は完全一致のまま表走査タッチ回数を厳密に半減できることを検証する。
+**証明済み。** 同一ベーステーブル `T` を別名・異なるフィルタ条件で 2 回参照する自己結合（例: `L1` の `person p JOIN person_knows k ON p.id = k.person1 JOIN person p2 ON k.person2 = p2.id WHERE p2.creation_yr < 2013`、`C2` の `users u ... JOIN users u2 ON c.user_id = u2.id WHERE u.creation_yr >= 2012 AND u2.reputation > 1000`）では、`T` を 2 度別個に走査・ハッシュ構築する代わりに `T` を 1 パス走査して 2-bit ロールマスク `(cond1, cond2)` 付きノード配列へ射影し両端プローブへ共有供給する方が、出力多重集合は完全一致のまま表走査タッチ回数を厳密に半減できることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

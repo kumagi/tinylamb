@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f5a1006d29
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9d42928c0c
 import TinylambOpt.ResearchGoals.Frontiers.Provenance
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_64a776aa5d
 
 /-! Proofs and disproofs for `TinylambOpt.ResearchGoals.Frontiers.Provenance`.
 
@@ -11,6 +14,9 @@ bipartite graph); its proof uses an augmenting-path/Hall-style argument for the
 bipartite graph with left vertices `2*x` and right vertices `2*y+1`. -/
 
 namespace TinylambOpt.ResearchProofs.Frontiers.Provenance
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_64a776aa5d.V1 (bip_nodup_eraseDups sum_map_eq_count_head)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f5a1006d29.V1 (beq_comm)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9d42928c0c.V1 (sum_filter_eq_sum_ite)
 
 open TinylambOpt.ResearchGoals.Frontiers.Provenance
 
@@ -279,26 +285,7 @@ theorem sound_IncidentDelta : TinylambOpt.ResearchGoals.Frontiers.Provenance.Inc
         omega
   omega
 
-private theorem beq_comm {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have heq : a = b := beq_iff_eq.mp h
-    simp [heq]
-  · intro h
-    have heq : b = a := beq_iff_eq.mp h
-    simp [heq]
 
-private theorem sum_map_eq_count_head {α : Type} [BEq α] [LawfulBEq α] (k : α) (ks : List α) (f : α → Nat) :
-    (ks.map f).sum = ks.count k * f k + ((ks.filter (fun b => !(b == k))).map f).sum := by
-  induction ks with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases hx : x == k
-      · have hxeq : x = k := beq_iff_eq.mp hx
-        subst x
-        simp [ih, Nat.succ_mul, Nat.add_assoc, Nat.add_comm]
-      · simp [List.count_cons, hx, ih, Nat.add_left_comm]
 
 private theorem dedup_weight_sum (f : Witness → Nat) (keys : Family) :
     ((keys.eraseDups.map fun k => keys.count k * f k).sum) = (keys.map f).sum := by
@@ -348,12 +335,6 @@ private theorem dedup_weight_sum (f : Witness → Nat) (keys : Family) :
         omega
   exact H keys rfl
 
-private theorem sum_filter_eq_sum_ite {α : Type} (L : List α) (p : α → Bool) (g : α → Nat) :
-    ((L.filter p).map g).sum = (L.map fun x => if p x = true then g x else 0).sum := by
-  induction L with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases h : p x = true <;> simp [h, ih]
 
 private theorem live_mergeSort (del w : Witness) :
     live del w.mergeSort = live del w := by
@@ -1351,28 +1332,6 @@ private theorem bip_nil_mem_choices {α : Type} (L : List α) : ([] : List α) �
   | nil => simp [choices]
   | cons x xs ih => simpa [choices] using ih
 
-private theorem bip_nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup
-  have H : motive l.length := by
-    apply Nat.strongRecOn
-    intro n ih l hlen
-    cases l with
-    | nil => simp
-    | cons a as =>
-        rw [List.eraseDups_cons]
-        apply List.nodup_cons.mpr
-        constructor
-        · intro ha
-          have hfa : a ∈ as.filter (fun b => !b == a) := List.mem_eraseDups.mp ha
-          simp at hfa
-        · have hle : (as.filter (fun b => !b == a)).length ≤ as.length :=
-            List.length_filter_le (fun b => !b == a) as
-          have hlt : (as.filter (fun b => !b == a)).length < n := by
-            simp at hlen
-            omega
-          exact ih _ hlt _ rfl
-  exact H l rfl
 
 private theorem bip_nodup_of_pairwise_fst {M : List (Nat × Nat)}
     (h : M.Pairwise (fun a b => a.1 ≠ b.1)) : M.Nodup := by

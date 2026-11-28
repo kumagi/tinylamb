@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_53ad11da2c
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 
 /-!
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LexSuccessor_UnionAnti
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_53ad11da2c.V1 (atPoint_events inBox inBox_iff stencilWeight sum_indicator_nonneg)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.LexSuccessor
@@ -25,20 +27,7 @@ open TinylambOpt.ResearchGoals.Atlas.RangePlans.LexSuccessor
     compiled sum therefore counts the covering probes and is zero iff none
     cover, even with duplicate probes. -/
 
-private def inBox (q : Box) (r : Point) : Bool :=
-  q.x0 ≤ r.x && r.x < q.x1 && q.y0 ≤ r.y && r.y < q.y1
 
-private theorem inBox_iff (q : Box) (r : Point) :
-    inBox q r = true ↔ q.x0 ≤ r.x ∧ r.x < q.x1 ∧ q.y0 ≤ r.y ∧ r.y < q.y1 := by
-  unfold inBox
-  simp only [Bool.and_eq_true]
-  constructor
-  · intro h
-    exact ⟨of_decide_eq_true h.1.1.1, of_decide_eq_true h.1.1.2,
-      of_decide_eq_true h.1.2, of_decide_eq_true h.2⟩
-  · intro h
-    exact And.intro (And.intro (And.intro (decide_eq_true h.1) (decide_eq_true h.2.1))
-      (decide_eq_true h.2.2.1)) (decide_eq_true h.2.2.2)
 
 private theorem prefixMass_cons (r : Point × Int) (x y : Int) (rs : Rows) :
     prefixMass (r :: rs) x y = (if (r.1.x < x && r.1.y < y) = true then r.2 else 0) + prefixMass rs x y := by
@@ -60,36 +49,6 @@ private theorem atPoint_append (es₁ es₂ : Rows) (r : Point) :
     atPoint (es₁ ++ es₂) r = atPoint es₁ r + atPoint es₂ r := by
   simp [atPoint, prefixMass_append]
 
-private theorem atPoint_events (q : Box) (w : Int) (r : Point) :
-    atPoint (events q w) r = if inBox q r then w * q.coeff else 0 := by
-  unfold events
-  generalize hz : w * q.coeff = z
-  by_cases hb : q.x0 < q.x1 && q.y0 < q.y1
-  · have hbprop : q.x0 < q.x1 ∧ q.y0 < q.y1 := by
-      simpa only [Bool.and_eq_true, decide_eq_true_eq] using hb
-    simp [hb, atPoint, prefixMass]
-    by_cases hx0 : q.x0 < r.x + 1 <;> by_cases hx1 : q.x1 < r.x + 1 <;>
-      by_cases hy0 : q.y0 < r.y + 1 <;> by_cases hy1 : q.y1 < r.y + 1 <;>
-      simp [hx0, hx1, hy0, hy1]
-    all_goals (try simp only [inBox_iff]) <;> (try intro hi) <;> (try split) <;>
-      (try (rename_i hbox; rcases hbox with ⟨hxlo,hxhi,hylo,hyhi⟩)) <;>
-      (try (rcases hi with ⟨hxlo,hxhi,hylo,hyhi⟩)) <;>
-      (try (
-        have hnp : ¬ (q.x0 ≤ r.x ∧ r.x < q.x1 ∧ q.y0 ≤ r.y ∧ r.y < q.y1) := by
-          intro hp
-          have ht : inBox q r = true := (inBox_iff q r).mpr hp
-          rw [hi] at ht
-          contradiction
-        simp only [not_and] at hnp)) <;>
-      (try rw [Int.add_neg_cancel_left]) <;> omega
-  · have hbprop : ¬ (q.x0 < q.x1 ∧ q.y0 < q.y1) := by
-      intro hh
-      apply hb
-      simp only [Bool.and_eq_true, decide_eq_true_eq]
-      exact hh
-    simp [hb, atPoint, prefixMass]
-    (try simp only [inBox_iff])
-    omega
 
 private theorem atPoint_flatMap_events (ss : List Box) (w : Int) (r : Point) :
     atPoint (ss.flatMap (events · w)) r =
@@ -101,8 +60,6 @@ private theorem atPoint_flatMap_events (ss : List Box) (w : Int) (r : Point) :
       rw [atPoint_append, atPoint_events, ih]
       simp
 
-private def stencilWeight (s : Shape) (b : Int) (p : Point) (r : Point) : Int :=
-  ((s.stencil b p).map (fun q => if inBox q r then q.coeff else 0)).sum
 
 private theorem stencilWeight_scale (st : List Box) (w : Int) (r : Point) :
     (st.map (fun q => if inBox q r then w * q.coeff else 0)).sum =
@@ -126,13 +83,6 @@ private theorem atPoint_compile (s : Shape) (b : Int) (ps : Rows) (r : Point) :
       rw [atPoint_append, atPoint_flatMap_events, stencilWeight_scale, ih]
       rfl
 
-private theorem sum_indicator_nonneg (ps : List Point) (f : Point → Bool) :
-    0 ≤ (ps.map (fun p => if f p then (1 : Int) else 0)).sum := by
-  induction ps with
-  | nil => simp
-  | cons p ps ih =>
-      simp only [List.map_cons, List.sum_cons]
-      split <;> omega
 
 private theorem sum_indicator_any_zero (ps : List Point) (f : Point → Bool) :
     ((ps.map (fun p => if f p then (1 : Int) else 0)).sum == 0) = !ps.any f := by

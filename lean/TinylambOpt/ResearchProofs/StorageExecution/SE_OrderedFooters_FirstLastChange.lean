@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_12398e976b
 import TinylambOpt.ResearchProofs.StorageExecution.SE_OrderedFooters_Common
 
 /-!
@@ -18,6 +19,7 @@ Proved (10 claims, including the following)
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.OrderedFooters.FirstLastChange
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_12398e976b.V1 (getD_last_snoc)
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open SE_ORF
 
@@ -115,15 +117,6 @@ private theorem head_flatten_rep (y : Nat) (ya : List Nat) : ∀ m, m ≠ 0 →
       rw [List.replicate_succ, List.flatten_cons]
       rfl
 
-private theorem getD_last_snoc (l : List Nat) (y : Nat) :
-    ((l ++ [y]).getLast? : Option Nat).getD 0 = y := by
-  have h1 : ((l ++ [y]).getLast? : Option Nat) = (some y).or (l.getLast? : Option Nat) := by
-    rw [List.getLast?_append]
-    have h0 : (([y] : List Nat).getLast? : Option Nat) = some y := rfl
-    rw [h0]
-  have h2 : ((some y).or (l.getLast? : Option Nat) : Option Nat) = some y := rfl
-  have h3 : ((some y : Option Nat).getD 0 : Nat) = y := rfl
-  rw [h1, h2, h3]
 
 theorem sound_DuplicateBlock : FirstLastChange.DuplicateBlock.Goal := by
   intro xs k hx hk

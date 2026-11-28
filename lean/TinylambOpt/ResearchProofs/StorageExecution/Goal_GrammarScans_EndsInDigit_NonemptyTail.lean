@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_bca8338aad
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_NonemptyTail
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_bca8338aad.V1 (expand_length power_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -69,23 +73,12 @@ private theorem foldl_append_singleton (xs : Bytes) (b q : Nat) :
     (xs ++ [b]).foldl reader.step q = digit b := by
   simp [step_const]
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
 private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
     applyT (chain a b) q = applyT b (applyT a q) := by
   have hq' : q < (chain a b).length := by simpa [chain_length] using hq
   simp [applyT, List.getElem?_eq_getElem hq, chain]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      unfold power
-      split
-      · simp
-      · split
-        · simp [chain_length, ih (n / 2) (Nat.div_lt_self (by omega) (by decide))]
-        · simp [chain_length, ih (n / 2) (Nat.div_lt_self (by omega) (by decide))]
 
 private theorem compile_length (x : Rope) : (compile reader x).length = 2 := by
   induction x with
@@ -216,12 +209,6 @@ private theorem matched_eq_foldl (x : Rope) :
     matched reader x 0 = reader.accept ((expand x).foldl reader.step 0) := by
   simp [matched, applyT_compile_eq_foldl x 0 (by decide : 0 < 2)]
 
-private theorem expand_length (x : Rope) : (expand x).length = extent x := by
-  induction x with
-  | lit s => simp [expand, extent]
-  | cat a b ihA ihB => simp [expand, extent, ihA, ihB]
-  | rep k a ihA =>
-      simp [expand, extent, ihA]
 
 private theorem exists_snoc {xs : List Nat} (h : xs ≠ []) : ∃ ys v, xs = ys ++ [v] := by
   induction xs with

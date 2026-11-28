@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fd022ef234
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +17,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_IntervalCover_OuterWeight
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea.V1 (le_peak max?_some_of_ne_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a.V1 (sum_map_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fd022ef234.V1 (sum_map_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.IntervalCover
@@ -49,26 +55,7 @@ private def smallLists : List (List (Nat × Nat)) :=
   smallLists.flatMap fun c =>
     if lhs a c == rhs a c then [] else [(a,c)]).length
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
-private theorem le_peak {xs : List Nat} {x : Nat} (hx : x ∈ xs) : x ≤ peak xs := by
-  have hxsne : xs ≠ [] := by
-    intro hnil
-    subst xs
-    simp at hx
-  obtain ⟨m, hm⟩ := max?_some_of_ne_nil (xs := xs) hxsne
-  have hmprops := List.max?_eq_some_iff.mp hm
-  have hxm : x ≤ m := hmprops.2 x hx
-  have hp : peak xs = m := by simp [peak, hm]
-  rw [hp]
-  exact hxm
 
 private theorem count_map_add (s n k : Nat) :
     ((List.range n).map (fun i => s + i)).count k = (if s ≤ k && k < s + n then 1 else 0) := by
@@ -109,16 +96,7 @@ private theorem mass_eq_count_expand (rs : List (Nat × Nat)) (k : Nat) :
       rw [hmass_cons, ih]
       simp [bag, List.count_flatMap, count_map_add, Function.comp_def, Nat.add_comm]
 
-private theorem sum_map_add {α : Type} (l : List α) (f g : α → Nat) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem sum_map_zero (l : List Nat) : (l.map fun _ => 0).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 private theorem filter_ne_eq_self (a : Nat) (l : List Nat) (h : a ∉ l) :
     l.filter (fun b => ! b == a) = l := by

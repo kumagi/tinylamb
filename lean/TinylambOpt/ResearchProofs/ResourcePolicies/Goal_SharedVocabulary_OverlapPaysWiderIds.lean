@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1fedfa3b73
 import TinylambOpt.ResearchGoals.ResourcePolicies.SharedVocabulary
 /-!
 Registers the checked result for `SharedVocabulary.OverlapPaysWiderIds.Goal`.
@@ -24,11 +25,10 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.Goal_SharedVocabulary_OverlapPaysWiderIds
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1fedfa3b73.V1 (AA BB)
 open TinylambOpt.ResearchGoals.ResourcePolicies.SharedVocabulary
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private def AA : List Symbol := [] :: (List.range 64).map (fun i => [i])
-private def BB : List Symbol := [] :: (List.range 64).map (fun i => [i + 64])
 
 theorem refute : ¬ OverlapPaysWiderIds.Goal := by
   intro h

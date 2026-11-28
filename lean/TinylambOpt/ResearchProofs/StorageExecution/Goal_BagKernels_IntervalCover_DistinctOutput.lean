@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9df1c6c8c6
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f8f3a837fb
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1e62cb4655
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,72 +18,18 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_IntervalCover_DistinctOutput
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1e62cb4655.V1 (nodup_eraseDups)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea.V1 (le_peak max?_some_of_ne_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9df1c6c8c6.V1 (count_eq_one_of_mem_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f8f3a837fb.V1 (mem_expand_iff_cover)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.IntervalCover
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
-private theorem le_peak {xs : List Nat} {x : Nat} (hx : x ∈ xs) : x ≤ peak xs := by
-  have hxsne : xs ≠ [] := by
-    intro hnil
-    subst xs
-    simp at hx
-  obtain ⟨m, hm⟩ := max?_some_of_ne_nil (xs := xs) hxsne
-  have hmprops := List.max?_eq_some_iff.mp hm
-  have hxm : x ≤ m := hmprops.2 x hx
-  have hp : peak xs = m := by simp [peak, hm]
-  rw [hp]
-  exact hxm
 
-private theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup
-  have H : motive l.length := by
-    apply Nat.strongRecOn
-    intro n ih l hlen
-    cases l with
-    | nil => simp
-    | cons a as =>
-        rw [List.eraseDups_cons]
-        apply List.nodup_cons.mpr
-        constructor
-        · intro ha
-          have hfa : a ∈ as.filter (fun b => !b == a) := List.mem_eraseDups.mp ha
-          simp at hfa
-        · have hle : (as.filter (fun b => !b == a)).length ≤ as.length :=
-            List.length_filter_le (fun b => !b == a) as
-          have hlt : (as.filter (fun b => !b == a)).length < n := by
-            simp at hlen
-            omega
-          exact ih _ hlt _ rfl
-  exact H l rfl
 
-private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} {a : α} (hn : l.Nodup) (ha : a ∈ l) : l.count a = 1 := by
-  induction l with
-  | nil => cases ha
-  | cons b bs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.mem_cons] at ha
-      rw [List.count_cons]
-      by_cases hba : b = a
-      · subst a
-        simp [List.count_eq_zero_of_not_mem hn.1]
-      · have ha' : a ∈ bs := by
-          cases ha with
-          | inl h => exact (hba h.symm).elim
-          | inr h => exact h
-        have hbeq : (b == a) = false := by simp [hba]
-        simp [hbeq, ih hn.2 ha']
 
 private theorem exists_cover_of_mass_pos (rs : List (Nat × Nat)) (k : Nat) :
     0 < bag.mass rs k ↔ ∃ r ∈ rs, r.1 ≤ k ∧ k < r.1 + r.2 := by
@@ -95,24 +45,6 @@ private theorem exists_cover_of_mass_pos (rs : List (Nat × Nat)) (k : Nat) :
       · simp [hcov]
       · simp [hcov, ih']
 
-private theorem mem_expand_iff_cover (rs : List (Nat × Nat)) (k : Nat) :
-    k ∈ bag.expand rs ↔ ∃ r ∈ rs, r.1 ≤ k ∧ k < r.1 + r.2 := by
-  change k ∈ rs.flatMap (fun (r : Nat × Nat) => (List.range r.2).map (r.1 + ·)) ↔
-    ∃ r ∈ rs, r.1 ≤ k ∧ k < r.1 + r.2
-  rw [List.mem_flatMap]
-  constructor
-  · rintro ⟨⟨s, n⟩, hrs, hmem⟩
-    rw [List.mem_map] at hmem
-    obtain ⟨i, hi, hi_eq⟩ := hmem
-    rw [List.mem_range] at hi
-    refine ⟨(s, n), hrs, ?_, ?_⟩ <;> omega
-  · rintro ⟨⟨s, n⟩, hrs, hsk, hksn⟩
-    refine ⟨(s, n), hrs, ?_⟩
-    rw [List.mem_map]
-    refine ⟨k - s, ?_, ?_⟩
-    · rw [List.mem_range]
-      omega
-    · omega
 
 private theorem mem_expand_iff_mass_pos (rs : List (Nat × Nat)) (k : Nat) :
     k ∈ bag.expand rs ↔ 0 < bag.mass rs k := by

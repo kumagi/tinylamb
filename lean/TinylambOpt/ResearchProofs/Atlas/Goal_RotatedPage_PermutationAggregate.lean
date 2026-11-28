@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RotatedPage_PermutationAggregate
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_congr' filterMap_some_eq_map rows_linearOrdinal)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.RotatedPage
@@ -31,19 +33,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.RotatedPage
           if !decide (List.Perm lhs rhs) then bad := bad.push (n, p, b, st)
   pure bad.toList
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 /-! The physical-to-logical index map is a rotation of `[0,n)`. -/
 private def rot (n s i : Nat) : Nat := (i + s) % n
@@ -149,19 +139,6 @@ private theorem rows_rotated (c : Config) :
   rw [hrows]
   simp [List.map_map, Function.comp_def]
 
-private theorem rows_linearOrdinal (c : Config) :
-    (rows LinearOrdinal.layout c).map Prod.snd =
-      (List.range c.n).map (fun (j : Nat) => c.base + c.step * (j : Int)) := by
-  have hrows : rows LinearOrdinal.layout c =
-      (List.range c.n).map (fun i : Nat => (i, c.base + c.step * (i : Int))) := by
-    unfold rows
-    rw [← filterMap_some_eq_map (List.range c.n) (fun i : Nat =>
-      (i, c.base + c.step * (i : Int)))]
-    apply filterMap_congr'
-    intro i hi
-    simp [LinearOrdinal.layout]
-  rw [hrows]
-  simp [List.map_map, Function.comp_def]
 
 theorem sound_RotatedPage_PermutationAggregate : RotatedPage.PermutationAggregate.Goal := by
   intro c

@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8f2274feca
 import TinylambOpt.ResearchGoals.AnalyticalOperators.FrequencyBoundsAndOrderedFetch
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1de3f9c769
 
 /-!
 These models connect SQL operators to their reference rows, order, or aggregate results.
@@ -17,6 +19,8 @@ Proved (8 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.AnalyticalOperators.FrequencyBoundsAndOrderedFetch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1de3f9c769.V1 (nodup_eraseDups nodup_keys_dec perm_sum')
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f2274feca.V1 (count_append_singleton split_entry)
 
 open TinylambOpt.ResearchGoals.AnalyticalOperators.FrequencyBoundsAndOrderedFetch
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
@@ -24,27 +28,6 @@ open TinylambOpt.ResearchGoals.SearchBounds
 
 /-! ## Generic list helpers -/
 
-private theorem nodup_eraseDups_nat : ∀ (l : List Nat), l.eraseDups.Nodup := by
-  intro l
-  have key : ∀ (n : Nat) (xs : List Nat), xs.length = n → xs.eraseDups.Nodup := by
-    intro n
-    induction n using Nat.strongRecOn with
-    | ind n ih =>
-        intro xs hxn
-        cases xs with
-        | nil => exact List.Pairwise.nil
-        | cons a as =>
-            rw [List.eraseDups_cons]
-            have hlen : (as.filter fun b => !b == a).length < n := by
-              rw [List.length_cons] at hxn
-              have hle := List.length_filter_le (fun b => !b == a) as
-              omega
-            refine List.Pairwise.cons (fun b hb => ?_)
-              (ih (as.filter fun b => !b == a).length hlen _ rfl)
-            have hb' := (List.mem_filter.mp (List.mem_eraseDups.mp hb)).2
-            rw [Nat.not_beq_eq_true_eq] at hb'
-            exact fun heq => hb' heq.symm
-  exact key l.length l rfl
 
 private theorem nodup_length_eq_of_mem_iff' {α : Type} [BEq α] [LawfulBEq α] :
     ∀ {l₁ : List α}, l₁.Nodup → ∀ l₂ : List α, l₂.Nodup →
@@ -81,8 +64,8 @@ private theorem nodup_length_eq_of_mem_iff' {α : Type} [BEq α] [LawfulBEq α] 
 private theorem eraseDups_cons_length_nat (ys : List Nat) (x : Nat) :
     (x :: ys).eraseDups.length = ys.eraseDups.length + (if x ∈ ys then 0 else 1) := by
   by_cases hxy : x ∈ ys
-  · have hlen := nodup_length_eq_of_mem_iff' (nodup_eraseDups_nat (x :: ys)) ys.eraseDups
-      (nodup_eraseDups_nat ys) (fun z => by
+  · have hlen := nodup_length_eq_of_mem_iff' (nodup_eraseDups (x :: ys)) ys.eraseDups
+      (nodup_eraseDups ys) (fun z => by
         constructor
         · intro hz
           rcases List.mem_cons.mp ((List.mem_eraseDups).mp hz) with rfl | hzys
@@ -93,10 +76,10 @@ private theorem eraseDups_cons_length_nat (ys : List Nat) (x : Nat) :
           exact List.mem_cons.mpr (Or.inr ((List.mem_eraseDups).mp hz)))
     rw [hlen, if_pos hxy, Nat.add_zero]
   · have hnody : (x :: ys.eraseDups).Nodup := by
-      refine List.nodup_cons.mpr ⟨?_, nodup_eraseDups_nat ys⟩
+      refine List.nodup_cons.mpr ⟨?_, nodup_eraseDups ys⟩
       intro hm
       exact hxy ((List.mem_eraseDups).mp hm)
-    have hlen := nodup_length_eq_of_mem_iff' (nodup_eraseDups_nat (x :: ys)) (x :: ys.eraseDups) hnody
+    have hlen := nodup_length_eq_of_mem_iff' (nodup_eraseDups (x :: ys)) (x :: ys.eraseDups) hnody
       (fun z => by
         constructor
         · intro hz
@@ -417,12 +400,6 @@ theorem StridedPoint_sound :
 
 /-! ## HashMap helpers (Misra--Gries / histogram sums) -/
 
-private theorem perm_sum' {l₁ l₂ : List Nat} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simp [ih]
-  | swap a b l => simp [Nat.add_left_comm]
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 private def csumL' (l : List (Nat × Nat)) : Nat := (l.map Prod.snd).sum
 private def csum' (h : Std.HashMap Nat Nat) : Nat := csumL' h.toList
@@ -1405,39 +1382,6 @@ private theorem foldl_dec_getD (l : List (Nat × Nat))
           rw [show (p :: ps).filter (fun q => q.1 == v) = ps.filter (fun q => q.1 == v) by simp [hpv]]
           simpa using hih
 
-private theorem nodup_keys_dec (l : List (Nat × Nat))
-    (hnd : l.Pairwise (fun a b => (a.1 == b.1) = false)) (v : Nat) :
-    (l.filter (fun p => p.1 == v)).length ≤ 1 := by
-  induction l with
-  | nil => simp
-  | cons p ps ih =>
-      rw [List.pairwise_cons] at hnd
-      by_cases hpv : p.1 == v
-      · have hno : ∀ q ∈ ps, (q.1 == v) = false := by
-          intro q hq
-          have hnq : (p.1 == q.1) = false := hnd.1 q hq
-          have hnq' : p.1 ≠ q.1 := by
-            intro he
-            have : (p.1 == q.1) = true := by simp [he]
-            rw [hnq] at this
-            contradiction
-          rw [beq_eq_false_iff_ne]
-          intro hqv
-          have hpe : p.1 = v := beq_iff_eq.mp hpv
-          exact hnq' (hpe.trans hqv.symm)
-        have hf : ps.filter (fun q => q.1 == v) = [] := by
-          rw [List.eq_nil_iff_forall_not_mem]
-          intro q hq
-          rw [List.mem_filter] at hq
-          rcases hq with ⟨hqmem, hqbeq⟩
-          have hfq := hno q hqmem
-          rw [hfq] at hqbeq
-          contradiction
-        simp [hpv, hf]
-      · have ht := ih hnd.2
-        have hf : (p :: ps).filter (fun q => q.1 == v) = ps.filter (fun q => q.1 == v) := by simp [hpv]
-        rw [hf]
-        exact ht
 
 private theorem foldl_dec_getD_of_not_mem (l : List (Nat × Nat)) (acc : Std.HashMap Nat Nat) (v : Nat)
     (hno : ∀ p ∈ l, (p.1 == v) = false) :
@@ -1503,56 +1447,6 @@ private theorem dec_allpos (h : Std.HashMap Nat Nat) (hpos : ∀ v, h.contains v
     simp
   exact foldl_dec_allpos h.toList hposl {} (by simp)
 
-private theorem split_entry (l : List (Nat × Nat))
-    (hnd : l.Pairwise (fun a b => (a.1 == b.1) = false))
-    (v n : Nat) (hmem : ∃ p ∈ l, p.1 == v ∧ p.2 = n) :
-    ∃ l₁ l₂, l = l₁ ++ (v, n) :: l₂ ∧ ∀ p ∈ l₁ ++ l₂, (p.1 == v) = false := by
-  induction l with
-  | nil => simp at hmem
-  | cons p ps ih =>
-      rcases hmem with ⟨q, hqmem, hqv, hqn⟩
-      by_cases hpv : p.1 == v
-      · have hqeq : q = p := by
-          have hqmem' : q = p ∨ q ∈ ps := by simpa using hqmem
-          rcases hqmem' with h | hqps
-          · exact h
-          · have hqe : q.1 = v := beq_iff_eq.mp hqv
-            have hpe : p.1 = v := beq_iff_eq.mp hpv
-            have : (p.1 == q.1) = true := by simp [hpe, hqe]
-            rw [(List.pairwise_cons.mp hnd).1 q hqps] at this
-            contradiction
-        subst q
-        have hpe : p.1 = v := beq_iff_eq.mp hpv
-        have hpn : p.2 = n := hqn
-        have hno : ∀ r ∈ ps, (r.1 == v) = false := by
-          intro r hr
-          rw [beq_eq_false_iff_ne]
-          intro hrv
-          have : (p.1 == r.1) = true := by simp [hpe, hrv]
-          rw [(List.pairwise_cons.mp hnd).1 r hr] at this
-          contradiction
-        refine ⟨[], ps, ?_, ?_⟩
-        · cases p with
-          | mk p1 p2 => simp_all
-        · simpa using hno
-      · have hqps : q ∈ ps := by
-          have hqmem' : q = p ∨ q ∈ ps := by simpa using hqmem
-          rcases hqmem' with h | h
-          · subst q
-            exfalso
-            exact hpv hqv
-          · exact h
-        have hnd_tail := (List.pairwise_cons.mp hnd).2
-        rcases ih hnd_tail ⟨q, hqps, hqv, hqn⟩ with ⟨l₁, l₂, hl, hno⟩
-        have hpvf : (p.1 == v) = false := by by_cases h : p.1 == v <;> simp_all
-        refine ⟨p :: l₁, l₂, ?_, ?_⟩
-        · simp [hl]
-        · intro r hr
-          simp at hr
-          rcases hr with heq | hr
-          · subst r
-            exact hpvf
-          · exact hno r (List.mem_append.mpr hr)
 
 private theorem dec_getD_of_list (l : List (Nat × Nat))
     (hnd : l.Pairwise (fun a b => (a.1 == b.1) = false))
@@ -1603,10 +1497,6 @@ private theorem dec_getD (h : Std.HashMap Nat Nat) (v : Nat) :
     exact Nat.zero_le _
 
 
-private theorem count_append_singleton (pre : List Nat) (k v : Nat) :
-    (pre ++ [k]).count v = pre.count v + (if k == v then 1 else 0) := by
-  rw [List.count_append]
-  simp [List.count]
 
 private def mgStep (slots : Nat) (h : Std.HashMap Nat Nat) (k : Nat) : Std.HashMap Nat Nat :=
   if h.contains k then h.insert k (h.getD k 0 + 1)
@@ -2228,7 +2118,7 @@ theorem CertifiedWinners_sound :
       exact hpqne hpqfst) hnd
   have hB_nd : B.Nodup := by
     dsimp [B]
-    exact nodup_eraseDups_nat xs
+    exact nodup_eraseDups xs
   let GA := A.filter good
   let GB := B.filter good
   let BA := A.filter (fun g => !good g)

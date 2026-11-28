@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c8c2520767
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_BitwiseXor_SoundInterval
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c8c2520767.V1 (xor_eq_zero)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
@@ -26,11 +28,6 @@ private theorem width_lt_pow (n : Nat) : n < 2 ^ width n := by
   · simp [width, hn]
     exact (Nat.log2_eq_iff hn).mp rfl |>.2
 
-private theorem xor_eq_zero_eq {a b : Nat} (h : a ^^^ b = 0) : a = b := by
-  calc
-    a = (a ^^^ b) ^^^ b := by rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
-    _ = 0 ^^^ b := by rw [h]
-    _ = b := Nat.zero_xor b
 
 private theorem div_eq_of_interval (lo hi x w : Nat) (hlo : lo ≤ x) (hhi : x ≤ hi)
     (hw : width (lo ^^^ hi) ≤ w) : x / 2 ^ w = lo / 2 ^ w := by
@@ -40,7 +37,7 @@ private theorem div_eq_of_interval (lo hi x w : Nat) (hlo : lo ≤ x) (hhi : x �
       _ ≤ 2 ^ w := Nat.pow_le_pow_right (by decide) hw
   have hdiv : (lo ^^^ hi) / 2 ^ w = 0 := Nat.div_eq_of_lt hlt
   have hq : lo / 2 ^ w = hi / 2 ^ w := by
-    apply xor_eq_zero_eq
+    apply xor_eq_zero
     rw [← Nat.xor_div_two_pow]
     exact hdiv
   apply Nat.le_antisymm

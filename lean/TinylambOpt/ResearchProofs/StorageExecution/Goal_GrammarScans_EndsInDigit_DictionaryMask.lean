@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1503572560
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_DictionaryMask
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0.V1 (ed_applyT_chain)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1503572560.V1 (sampleIds)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -31,7 +35,6 @@ private def samples : List Rope :=
     .rep 0 (.lit [48]), .rep 2 (.lit [57]), .rep 3 (.lit []),
     .rep 2 (.lit [48, 65, 57]), .cat (.rep 2 (.lit [65])) (.lit [50]) ]
 
-private def sampleIds : List Nat := [0, 1, 2, 9]
 
 private def check : Bool :=
   (List.range reader.states).all fun q =>
@@ -76,9 +79,6 @@ private theorem ed_compile_length (r : Reader) (x : Rope) :
   | cat a b iha ihb => simp [compile, chain, iha]
   | rep k a ih => simp [compile, ed_power_length, ih]
 
-private theorem ed_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
 private theorem ed_flatten_replicate_add (a b : Nat) (s : Bytes) :
     (List.replicate (a + b) s).flatten =

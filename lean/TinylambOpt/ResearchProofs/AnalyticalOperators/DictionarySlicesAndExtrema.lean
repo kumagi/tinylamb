@@ -1,5 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_343bf7fae8
 import TinylambOpt.ResearchGoals.AnalyticalOperators.DictionarySlicesAndExtrema
 import TinylambOpt.ResearchProofs.CloudBI.Common
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e9f3413063
 
 /-!
 These models connect SQL operators to their reference rows, order, or aggregate results.
@@ -24,19 +26,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.AnalyticalOperators.DictionarySlicesAndExtrema
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e9f3413063.V1 (nodup_filter)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_343bf7fae8.V1 (map_congr')
 
 open TinylambOpt.ResearchGoals.AnalyticalOperators.DictionarySlicesAndExtrema
 open TinylambOpt.ResearchGoals.CloudBI.PublicBI
 
 /-! Common helpers for the DuckDB slice-gap goals. -/
 
-private theorem map_congr' {α β : Type} (f g : α → β) (l : List α)
-    (h : ∀ x ∈ l, f x = g x) : l.map f = l.map g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.map_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem bne_false (b : Bool) : (false != b) = b := by cases b <;> rfl
 private theorem bne_true (b : Bool) : (true != b) = (!b) := by cases b <;> rfl
@@ -656,20 +653,6 @@ private theorem pairwise_range_le : ∀ n : Nat, (List.range n).Pairwise (fun a 
       subst b
       exact Nat.le_of_lt (List.mem_range.mp ha)
 
-private theorem nodup_filter {α : Type} (p : α → Bool) {l : List α} (h : l.Nodup) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      have hxnot : x ∉ xs := (List.nodup_cons.mp h).1
-      have hnd : xs.Nodup := (List.nodup_cons.mp h).2
-      have hnd' : (x :: xs.filter p).Nodup := by
-        refine List.Pairwise.cons ?_ (ih hnd)
-        intro a ha heq
-        exact hxnot (by simpa [heq] using (List.mem_filter.mp ha).1)
-      cases hp : p x with
-      | true => simpa [hp] using hnd'
-      | false => simpa [hp] using (ih hnd)
 
 /-- The deduplicated posting list and the range scan select the same rows. -/
 private theorem sparse_mem_iff (n : Nat) (a b c : List Nat) (i : Nat) :

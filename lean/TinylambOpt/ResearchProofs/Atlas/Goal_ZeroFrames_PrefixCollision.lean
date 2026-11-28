@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ZeroFrames_PrefixCollision
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (beq_comm_int countP_map_comp flatMap_map flatMap_range_succ pairs_cons prefs_cons range_map_succ tieCount tieCount_cons windows_cons zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -27,12 +29,8 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-! ### Counting helpers -/
 
-private def tieCount (x : Series) : Nat := (pairs x).countP (fun p => p.1 == p.2)
 private def zeroCount (x : Series) : Nat := (windows x).countP (fun w => w.sum == 0)
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  simpa only [beq_iff_eq] using eq_comm
 
 private theorem countP_beq_comm (a : Int) (ys : Series) :
     ys.countP (fun s => a == s) = ys.countP (fun s => s == a) := by
@@ -41,61 +39,12 @@ private theorem countP_beq_comm (a : Int) (ys : Series) :
   simp only [beq_iff_eq]
   exact eq_comm
 
-private theorem range_map_succ {α : Type} (n : Nat) (f : Nat → α) :
-    (List.range (n + 1)).map f = f 0 :: (List.range n).map (fun i => f (i + 1)) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [show n.succ + 1 = (n + 1).succ by omega]
-      rw [List.range_succ, List.map_append, ih]
-      simp [List.range_succ]
 
-private theorem flatMap_range_succ {α : Type} (f : Nat → List α) (n : Nat) :
-    (List.range (n + 1)).flatMap f = f 0 ++ (List.range n).flatMap (fun i => f (i + 1)) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [show n.succ + 1 = n.succ.succ by omega, List.range_succ, List.flatMap_append]
-      rw [ih]
-      rw [List.range_succ, List.flatMap_append]
-      simp [List.append_assoc]
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun s => a + s) := by
-  unfold prefs
-  simp only [List.length_cons]
-  rw [range_map_succ]
-  simp [List.take_succ_cons, List.map_map]
 
-private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β) (xs : List α) :
-    (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons a as ih => simp [ih]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  rw [List.zipIdx_cons]
-  simp only [List.flatMap_cons, List.drop]
-  rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
-  rw [flatMap_map]
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
 private theorem countP_map_add_left (a b : Int) (xs : Series) :
     (xs.map (fun s => a + s)).countP (fun s => s == b) = xs.countP (fun s => s == b - a) := by
@@ -113,10 +62,6 @@ private theorem countP_map_add_right (a b : Int) (xs : Series) :
   simp only [beq_iff_eq]
   constructor <;> intro h <;> omega
 
-private theorem tieCount_cons (a : Int) (x : Series) :
-    tieCount (a :: x) = x.countP (fun b => a == b) + tieCount x := by
-  unfold tieCount
-  rw [pairs_cons, List.countP_append, countP_map_comp]
 
 private theorem tieCount_map_add (a : Int) (x : Series) :
     tieCount (x.map (fun s => a + s)) = tieCount x := by
@@ -129,14 +74,6 @@ private theorem tieCount_map_add (a : Int) (x : Series) :
       have h : (a + b) - a = b := by omega
       rw [h]
 
-private theorem windows_cons (a : Int) (xs : Series) :
-    windows (a :: xs) =
-      (List.range (xs.length + 1)).map (fun j => (a :: xs).take (j + 1)) ++ windows xs := by
-  unfold windows
-  simp only [List.length_cons]
-  rw [flatMap_range_succ]
-  have hsub : ∀ i : Nat, xs.length + 1 - (i + 1) = xs.length - i := by intro i; omega
-  simp [List.drop_succ_cons, hsub]
 
 private theorem zeroCount_cons (a : Int) (xs : Series) :
     zeroCount (a :: xs) = zeroCount xs +

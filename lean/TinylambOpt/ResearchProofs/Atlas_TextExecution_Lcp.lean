@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d627ff4639
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
 
 /-!
@@ -20,6 +21,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.TextExecution.Lcp
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d627ff4639.V1 (isPrefixOf_true_iff)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Lcp
@@ -122,14 +124,6 @@ private theorem common_self (a : Word) : common a a = a.length := by
   | nil => simp [common]
   | cons x xs ih => simp [common, ih, Nat.add_comm]
 
-private theorem isPrefixOf_true_iff (p a : Word) : p.isPrefixOf a = true ↔ ∃ t, a = p ++ t := by
-  constructor
-  · intro h
-    have hp : List.IsPrefix p a := by simpa using h
-    rcases hp with ⟨t, ht⟩
-    exact ⟨t, ht.symm⟩
-  · rintro ⟨t, rfl⟩
-    simp
 
 private theorem common_min_of_le {a b c : Word} (hab : a ≤ b) (hbc : b ≤ c) :
     common a c = min (common a b) (common b c) := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 
 /-!
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EitherEndpointInside_SplitBoundaryDebt
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594.V1 (sum_map_add sum_map_sub)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.EitherEndpointInside
@@ -26,17 +28,7 @@ private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool) :
   | cons r rs ih =>
       by_cases h : f r = true <;> simp [h, ih]
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih] <;> omega
 
-private theorem sum_map_sub {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x - g x)).sum = (xs.map f).sum - (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih] <;> omega
 
 private theorem or_weight (a b : Bool) (w : Int) :
     (if a || b then w else 0) =

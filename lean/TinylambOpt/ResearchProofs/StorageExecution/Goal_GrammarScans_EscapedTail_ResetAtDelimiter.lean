@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6185328acd
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -13,6 +15,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EscapedTail_ResetAtDelimiter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6185328acd.V1 (applyT_power_zero power_length replicate_succ_eq_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (applyT_chain chain_length power_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.EscapedTail
@@ -27,24 +31,8 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 
 /-! ## Generic table / power helpers -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length]
-  simp [applyT, List.getElem?_eq_getElem hq, chain]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      unfold power
-      by_cases hn : n = 0
-      · simp [hn]
-      · simp only [hn, dite_false]
-        by_cases heven : n % 2 == 0
-        · simp [heven, chain_length, ih (n / 2) (by omega)]
-        · simp [heven, chain_length, ih (n / 2) (by omega)]
 
 private theorem compile_length (x : Rope) : (compile reader x).length = reader.states := by
   induction x with
@@ -62,14 +50,7 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
             · simp [heven, chain_length, ihN (n / 2) (by omega)]
             · simp [heven, chain_length, ihN (n / 2) (by omega)]
 
-private theorem power_zero (t : Table) : power 0 t = List.range t.length := by
-  unfold power
-  simp
 
-private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
-    applyT (power 0 t) q = q := by
-  rw [power_zero]
-  simp [applyT, List.getElem?_range hq]
 
 /-! ## foldl composition -/
 
@@ -79,11 +60,6 @@ private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_succ_eq_append (n : Nat) (xs : Bytes) :
-    List.replicate (n + 1) xs = List.replicate n xs ++ [xs] := by
-  induction n with
-  | zero => simp
-  | succ n ih => simpa [List.replicate_succ] using ih
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl reader.step q =

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_FirstLastChange_Stitch
 
@@ -15,13 +16,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_FirstLastChange_ReorderNeighbors
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09.V1 (gen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.FirstLastChange
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n

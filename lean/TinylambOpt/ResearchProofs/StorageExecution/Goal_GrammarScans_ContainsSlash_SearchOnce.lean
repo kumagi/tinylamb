@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d76d530118
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_75bbd44ef1
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +18,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_ContainsSlash_SearchOnce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_75bbd44ef1.V1 (applyT_chain_len2)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d76d530118.V1 (power_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length samples)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -22,11 +28,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.ContainsSlash
 
 /-! Truth check on small inputs (the hypothesis `0 < k` is respected). -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [47], .lit [65], .lit [47, 65], .lit [65, 47],
-    .cat (.lit [47]) (.lit [65]), .cat (.lit [65]) (.lit [47]),
-    .rep 0 (.lit [47]), .rep 3 (.lit [65]), .rep 2 (.lit [47]),
-    .rep 2 (.lit []), .cat (.rep 2 (.lit [65, 66])) (.lit [47]) ]
 
 private def check : Bool :=
   samples.all fun a => (List.range 5).all fun k =>
@@ -38,25 +39,8 @@ example : check := by native_decide
 
 /-! ## Two-state table plumbing -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain_len2 (a b : Table) (ha : a.length = 2) (_hb : b.length = 2)
-    (q : Nat) (hq : q < 2) : applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length, ha] using hq
-  have hqa : q < a.length := by simpa [ha] using hq
-  simp [applyT, chain, List.getElem?_eq_getElem hq', List.getElem?_eq_getElem hqa]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      by_cases hn : n = 0
-      · simp [power, hn]
-      · have hdiv : n / 2 < n := Nat.div_lt_self (Nat.pos_of_ne_zero hn) (by decide)
-        have ihh := ih (n / 2) hdiv
-        unfold power
-        simp only [hn, dite_false]
-        split <;> simp [chain_length, ihh]
 
 private theorem compile_len2 (x : Rope) : (compile reader x).length = 2 := by
   induction x with

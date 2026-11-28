@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PeriodicPatch_PatchBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.PeriodicPatch
@@ -24,11 +26,6 @@ private theorem range_succ_map_sum (f : Nat → Int) (n : Nat) :
   rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
   simp
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
     (h : ∀ i, i < n → f i = some (g i)) :

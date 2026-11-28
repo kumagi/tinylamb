@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bca80db018
 import TinylambOpt.ResearchGoals.Frontiers.WorkloadBases
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1d1bcab6c6
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d3a3ba7dcd
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -22,6 +25,9 @@ Refuted by counterexample
 -/
 
 namespace TinylambOpt.ResearchProofs.Frontiers.WorkloadBases
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d3a3ba7dcd.V1 (int_mul_self_nonneg)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1d1bcab6c6.V1 (beq_comm sum_map_add sum_map_congr sum_map_mul_left sum_map_mul_right sum_map_neg sum_map_sub sum_map_zero sum_swap)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bca80db018.V1 (sum_map_nonneg)
 
 noncomputable section
 
@@ -33,77 +39,19 @@ local instance propDecidable (p : Prop) : Decidable p := Classical.propDecidable
 
 /-! ### Shared list-sum algebra -/
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map fun x => f x + g x).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp only [List.map_cons, List.sum_cons]; rw [ih]; omega
 
-private theorem sum_map_sub {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map fun x => f x - g x).sum = (xs.map f).sum - (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp only [List.map_cons, List.sum_cons]; rw [ih]; omega
 
-private theorem sum_map_mul_left {α : Type} (xs : List α) (c : Int) (f : α → Int) :
-    (xs.map fun x => c * f x).sum = c * (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons, ih]
-      grind
 
-private theorem sum_map_mul_right {α : Type} (xs : List α) (f : α → Int) (c : Int) :
-    (xs.map fun x => f x * c).sum = (xs.map f).sum * c := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons, ih]
-      grind
 
-private theorem sum_map_neg {α : Type} (xs : List α) (f : α → Int) :
-    (xs.map fun x => - f x).sum = - (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp only [List.map_cons, List.sum_cons, ih]; omega
 
-private theorem beq_comm {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have heq : a = b := beq_iff_eq.mp h
-    simp [heq]
-  · intro h
-    have heq : b = a := beq_iff_eq.mp h
-    simp [heq]
 
-private theorem sum_map_congr {α : Type} (xs : List α) (f g : α → Int)
-    (h : ∀ x ∈ xs, f x = g x) : (xs.map f).sum = (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h x (by simp)]
-      rw [ih (by intro y hy; exact h y (by simp [hy]))]
 
-private theorem sum_map_zero {α : Type} (xs : List α) : (xs.map fun _ => (0 : Int)).sum = 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 private theorem sum_map_eq_zero {α : Type} (xs : List α) (f : α → Int)
     (h : ∀ x ∈ xs, f x = 0) : (xs.map f).sum = 0 := by
   rw [sum_map_congr xs f (fun _ => 0) h]
   exact sum_map_zero xs
 
-private theorem sum_swap {α β : Type} (xs : List α) (ys : List β) (f : α → β → Int) :
-    (xs.map fun x => (ys.map fun y => f x y).sum).sum =
-      (ys.map fun y => (xs.map fun x => f x y).sum).sum := by
-  induction xs with
-  | nil => simp [sum_map_zero]
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [sum_map_add, ih]
 
 private theorem total_succ (n : Nat) (v : Vec) : total (n+1) v = total n v + v n := by
   simp [total, List.range_succ]
@@ -644,21 +592,7 @@ private theorem sum_mul_sum {α β : Type} (xs : List α) (ys : List β)
       simp only [List.map_cons, List.sum_cons, Int.add_mul, ih]
       rw [← sum_map_mul_left]
 
-private theorem sq_nonneg_int (a : Int) : 0 ≤ a * a := by
-  have h := Int.natAbs_mul_self (a := a)
-  have h0 : (0 : Int) ≤ ((a.natAbs * a.natAbs : Nat) : Int) := by omega
-  rw [h] at h0
-  exact h0
 
-private theorem sum_map_nonneg {α : Type} (xs : List α) (f : α → Int)
-    (h : ∀ x ∈ xs, 0 ≤ f x) : 0 ≤ (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      have hx := h x (by simp)
-      have ht := ih (by intro y hy; exact h y (by simp [hy]))
-      omega
 
 private theorem cauchy_double (n : Nat) (r d : Vec) :
     2 * (dot n r r * total n (fun j => d j * d j) - (dot n r d) * (dot n r d)) =
@@ -765,7 +699,7 @@ theorem EnergyBound_sound :
     intro i hi
     apply sum_map_nonneg
     intro j hj
-    exact sq_nonneg_int (row i * d j - row j * d i)
+    exact int_mul_self_nonneg (row i * d j - row j * d i)
   rw [← cauchy_double n row d] at hnonneg
   rw [hB] at hnonneg
   dsimp [d, B] at hnonneg ⊢

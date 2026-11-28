@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7167765382
 import TinylambOpt.ResearchGoals.DistributedPageFence
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ef00d592fb
 
 /-!
 Proved
@@ -9,6 +11,8 @@ The reference model is defined in `TinylambOpt.ResearchGoals.DistributedPageFenc
 -/
 
 namespace TinylambOpt.ResearchProofs.DistributedPageFence
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ef00d592fb.V1 (beqLtTrue)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7167765382.V1 (boolEqFalse boolNe intCmp_eq intCmp_gt intCmp_lt intCmp_swap)
 
 open TinylambOpt.ResearchGoals.DistributedPageFence hiding Spec Row
 open TinylambOpt.ResearchGoals.SqlFetchWithTies hiding Goal watermarkSQL pageSQL
@@ -80,61 +84,10 @@ private theorem padKey_id {spec : Spec} (a : Key) (ha : a.length = spec.length) 
 
 /-! ## Integer / component comparison facts -/
 
-private theorem boolNe {b : Bool} (h1 : b = true) (h2 : b = false) : False := by
-  rw [h2] at h1
-  exact absurd h1 (by decide)
 
-private theorem intCmp_lt {x y : Int} : (compare x y = Ordering.lt) ↔ (x < y) := by
-  show (compareOfLessAndEq x y = Ordering.lt) ↔ (x < y)
-  by_cases h : x < y
-  · rw [compareOfLessAndEq, if_pos h]
-    exact ⟨fun _ => h, fun _ => rfl⟩
-  · rw [compareOfLessAndEq, if_neg h]
-    by_cases h' : x = y
-    · rw [if_pos h']
-      exact ⟨fun he => absurd he (by decide), fun hyx => absurd hyx h⟩
-    · rw [if_neg h']
-      exact ⟨fun he => absurd he (by decide), fun hyx => absurd hyx h⟩
 
-private theorem intCmp_eq {x y : Int} : (compare x y = Ordering.eq) ↔ (x = y) := by
-  show (compareOfLessAndEq x y = Ordering.eq) ↔ (x = y)
-  by_cases h : x < y
-  · rw [compareOfLessAndEq, if_pos h]
-    exact ⟨fun he => absurd he (by decide), fun hyx => absurd (hyx ▸ h) (Int.lt_irrefl x)⟩
-  · rw [compareOfLessAndEq, if_neg h]
-    by_cases h' : x = y
-    · rw [if_pos h']
-      exact ⟨fun _ => h', fun _ => rfl⟩
-    · rw [if_neg h']
-      exact ⟨fun he => absurd he (by decide), fun hyx => absurd hyx h'⟩
 
-private theorem intCmp_gt {x y : Int} : (compare x y = Ordering.gt) ↔ (y < x) := by
-  show (compareOfLessAndEq x y = Ordering.gt) ↔ (y < x)
-  by_cases h : x < y
-  · rw [compareOfLessAndEq, if_pos h]
-    exact ⟨fun he => absurd he (by decide), fun hyx => absurd h (Int.lt_asymm hyx)⟩
-  · rw [compareOfLessAndEq, if_neg h]
-    by_cases h' : x = y
-    · rw [if_pos h']
-      exact ⟨fun he => absurd he (by decide),
-        fun hyx => absurd (by rw [h'] at hyx; exact hyx) (Int.lt_irrefl y)⟩
-    · rw [if_neg h']
-      refine ⟨fun _ => ?_, fun _ => rfl⟩
-      rcases Int.lt_trichotomy x y with h1 | h1 | h1
-      · exact absurd h1 h
-      · exact absurd h1 h'
-      · exact h1
 
-private theorem intCmp_swap {x y : Int} : compare y x = (compare x y).swap := by
-  rcases Int.lt_trichotomy x y with h | h | h
-  · rw [intCmp_lt.mpr h, intCmp_gt.mpr h]
-    rfl
-  · subst h
-    have hc : compare x x = Ordering.eq := intCmp_eq.mpr rfl
-    rw [hc]
-    rfl
-  · rw [intCmp_gt.mpr h, intCmp_lt.mpr h]
-    rfl
 
 private theorem optCmp_trich {d : Dir} {n : Nulls} {a b : Option Int} :
     component d n a b = Ordering.lt ∨ component d n a b = Ordering.eq ∨
@@ -407,8 +360,6 @@ private theorem kLt_of_kLe_not_kLe {spec : Spec} {a b : Key}
       absurd (by rw [lex_swap, heq]; rfl : lex spec b a = Ordering.eq) (by rw [hc]; decide)).elim
   · exact absurd hgt h1
 
-private theorem boolEqFalse {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b <;> simp_all
 
 private theorem better_trans1 {spec : Spec} {a b c : Key}
     (k1 : keyLe spec a b = true) (h2 : better spec b c = true) : better spec a c = true := by
@@ -1542,8 +1493,6 @@ private theorem Sublist_flatMap_rows : ∀ {s b : List Block}, s <+ b →
 private theorem kLt_of_lt {spec : Spec} {a b : Key} (h : lex spec a b = Ordering.lt) :
     kLt spec a b := h
 
-private theorem beqLtTrue {o : Ordering} (h : (o == Ordering.lt) = true) : o = Ordering.lt := by
-  cases o <;> simp_all (config := {decide := true})
 
 private theorem kLtb_eq_true {spec : Spec} {x y : Row} (h : kLtb spec x y = true) :
     kLt spec x.key y.key :=

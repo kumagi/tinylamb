@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_24d89a8786
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_IndexWeighted_ReorderNeighbors
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_24d89a8786.V1 (wsum)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.IndexWeighted
 
-/-- The third component of `agg.reference xs`: value times physical ordinal. -/
-private def wsum (xs : List Nat) : Nat :=
-  (xs.zipIdx.map (fun (v, i) => i * v)).sum
 
 /-- Starting the indices at `k` adds `k` times the total sum. -/
 private theorem wsum_shift (k : Nat) (xs : List Nat) :

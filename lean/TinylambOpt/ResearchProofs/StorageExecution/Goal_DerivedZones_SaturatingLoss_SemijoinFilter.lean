@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a88b2022fe
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3ac5638d44
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,19 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_SaturatingLoss_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a88b2022fe.V1 (smallBounds)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3ac5638d44.V1 (sublists)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.SaturatingLoss
 
-/-- Small-grid truth check: every covered row's score lies in the saturating
-loss interval, so no key set can distinguish the two filtered lists. -/
-private def sublists : List Nat → List (List Nat)
-  | [] => [[]]
-  | x :: xs => (sublists xs).flatMap (fun ys => [ys, x :: ys])
 
-private def smallBounds : List Bounds :=
-  (List.range 5).flatMap fun lo =>
-    ((List.range 5).filter fun hi => decide (lo ≤ hi)).map fun hi => ⟨lo, hi⟩
 
 private def counterexamples : List (Nat × Bounds × Bounds × List Nat × Nat × Nat) :=
   (List.range 5).flatMap fun t =>

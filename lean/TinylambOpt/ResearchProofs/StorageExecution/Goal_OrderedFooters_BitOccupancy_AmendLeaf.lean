@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_993ad43e60
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_eb475bf5e7
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,19 +17,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_AmendLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_eb475bf5e7.V1 (flatten_set)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc.V1 (pages)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_993ad43e60.V1 (fold_or_shift gen mask mask_append)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
 
 /-! Small-input truth check: `combine` is a pure fold of the site summary, so
 replacing one cached page must decompose as prefix join page join suffix. -/
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 63 :: xs, 64 :: xs, 65 :: xs])
 
-private def pages (n : Nat) : List (List (List Nat)) :=
-  let ls := gen n
-  [[]] ++ ls.map (fun a => [a]) ++ ls.flatMap (fun a => ls.map (fun b => [a, b]))
 
 private def probe (n : Nat) : Bool :=
   let psys := pages n
@@ -40,27 +40,8 @@ private def probe (n : Nat) : Bool :=
 #eval probe 2
 #eval probe 3
 
-private def mask (xs : List Nat) : Nat :=
-  xs.foldl (fun a x => a ||| 2 ^ (x % 64)) 0
 
-private theorem fold_or_shift (xs : List Nat) (p q : Nat) :
-    xs.foldl (fun a x => a ||| 2 ^ (x % 64)) (p ||| q) =
-      p ||| xs.foldl (fun a x => a ||| 2 ^ (x % 64)) q := by
-  induction xs generalizing p q with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons]
-      rw [show (p ||| q) ||| 2 ^ (x % 64) = p ||| (q ||| 2 ^ (x % 64)) by
-        simp [Nat.or_assoc]]
-      exact ih p (q ||| 2 ^ (x % 64))
 
-private theorem mask_append (a b : List Nat) : mask (a ++ b) = mask a ||| mask b := by
-  unfold mask
-  rw [List.foldl_append]
-  rw [show (List.foldl (fun a x => a ||| 2 ^ (x % 64)) 0 a) =
-      (List.foldl (fun a x => a ||| 2 ^ (x % 64)) 0 a ||| 0) by simp]
-  rw [fold_or_shift]
-  simp
 
 private theorem agg_stitch : stitch agg := by
   intro a b
@@ -81,17 +62,6 @@ private theorem combine_eq_reference_flatten (ps : List (List Nat)) :
     combine agg ps = agg.reference ps.flatten := by
   simpa [combine] using foldl_ref_append ps []
 
-private theorem flatten_set (ps : List (List Nat)) (i : Nat) (xs : List Nat)
-    (hi : i < ps.length) :
-    (ps.set i xs).flatten = (ps.take i).flatten ++ (xs ++ (ps.drop (i + 1)).flatten) := by
-  induction ps generalizing i with
-  | nil => simp at hi
-  | cons p ps ih =>
-      cases i with
-      | zero => simp
-      | succ i =>
-          simp at hi ⊢
-          simpa [List.append_assoc] using ih i hi
 
 theorem sound_AmendLeaf : BitOccupancy.AmendLeaf.Goal := by
   intro ps i xs hi

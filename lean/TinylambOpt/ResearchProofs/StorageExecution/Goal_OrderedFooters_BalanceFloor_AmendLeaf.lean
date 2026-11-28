@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,17 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_AmendLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc.V1 (gen minFrom pages)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BalanceFloor
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs, 3 :: xs])
 
-private def pages (n : Nat) : List (List (List Nat)) :=
-  let ls := gen n
-  [[]] ++ ls.map (fun a => [a]) ++ ls.flatMap (fun a => ls.map (fun b => [a, b]))
 
 private def probe (n : Nat) : Bool :=
   let psys := pages n
@@ -45,9 +41,6 @@ private def Good (s : State) : Prop := s.2 ≤ 0 ∧ s.2 ≤ s.1
 
 private def GoodList (l : List State) : Prop := ∀ x ∈ l, Good x
 
-private def minFrom (start : Int) : List Int → Int
-  | [] => start
-  | x :: xs => min start (minFrom (start + x) xs)
 
 private theorem scanl_min_cons (start x : Int) (xs : List Int) :
     ((x :: xs).scanl (· + ·) start).min?.getD start =

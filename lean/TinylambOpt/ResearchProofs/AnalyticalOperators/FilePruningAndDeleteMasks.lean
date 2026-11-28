@@ -1,5 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_74fa5f602a
 import TinylambOpt.ResearchGoals.AnalyticalOperators.FilePruningAndDeleteMasks
 import TinylambOpt.ResearchProofs.CloudBI.Common
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2eecef6a87
 
 /-!
 These models connect SQL operators to their reference rows, order, or aggregate results.
@@ -20,6 +22,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.AnalyticalOperators.FilePruningAndDeleteMasks
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2eecef6a87.V1 (countP_le_length nodup_filter)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_74fa5f602a.V1 (any_filter band beq_comm_bool)
 
 open TinylambOpt.ResearchGoals.AnalyticalOperators.FilePruningAndDeleteMasks
 open TinylambOpt.ResearchGoals.CloudBI.DeleteFiles
@@ -56,27 +60,8 @@ Only core Lean, bundled `Std`, and the shared CloudBI helper library are used.
 
 /-! ## shared helpers -/
 
-private theorem beq_comm_bool {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  by_cases h : (a == b) = true
-  · have hab : a = b := beq_iff_eq.mp h
-    subst hab
-    rfl
-  · have hne : ¬((b == a) = true) := fun hh => h (beq_iff_eq.mpr (Eq.symm (beq_iff_eq.mp hh)))
-    rw [Bool.eq_false_of_ne_true h, Bool.eq_false_of_ne_true hne]
 
-private theorem band {a b : Bool} (h : (a && b) = true) : a = true ∧ b = true := by
-  cases a <;> cases b <;> simp_all
 
-private theorem any_filter (l : List α) (p q : α → Bool) :
-    (l.filter p).any q = l.any (fun x => p x && q x) := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      by_cases hp : p a = true
-      · rw [List.filter_cons_of_pos hp, List.any_cons, List.any_cons, ih]
-        by_cases hq : q a = true <;> simp [hp, hq]
-      · rw [List.filter_cons_of_neg hp, List.any_cons, ih]
-        simp [hp, Bool.false_or]
 
 private theorem filter_eq_singleton_of_countP_one {α : Type} (l : List α) (p : α → Bool)
     (h : l.countP p = 1) : ∃ a, l.filter p = [a] := by
@@ -450,12 +435,6 @@ theorem IncrementalSurvivors_sound : IncrementalSurvivors.Goal := by
 
 /-! ## LateEqualityKey -/
 
-private theorem countP_le_length (l : List α) (p : α → Bool) : l.countP p ≤ l.length := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.countP_cons, List.length_cons]
-      cases h : p a <;> simp <;> omega
 
 private theorem countP_not (l : List α) (p : α → Bool) :
     l.countP (fun x => !p x) = l.length - l.countP p := by
@@ -539,17 +518,6 @@ private theorem sum_linear (l : List Nat) (base stride : Int) :
       rw [h1, h2]
       omega
 
-private theorem nodup_filter {α : Type} [BEq α] [LawfulBEq α] (l : List α) (h : l.Nodup)
-    (p : α → Bool) : (l.filter p).Nodup := by
-  induction l with
-  | nil => exact List.Pairwise.nil
-  | cons a as ih =>
-      by_cases hp : p a = true
-      · rw [List.filter_cons_of_pos hp]
-        rw [List.nodup_cons] at h ⊢
-        exact ⟨fun hm => h.1 (List.mem_filter.mp hm).1, ih h.2⟩
-      · rw [List.filter_cons_of_neg hp]
-        exact ih (List.nodup_cons.mp h).2
 
 theorem ArithmeticFooter_sound : ArithmeticFooter.Goal := by
   intro n base stride deleted

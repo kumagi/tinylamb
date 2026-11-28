@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cee4ddcf26
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -21,74 +22,24 @@ argument below is generic: it works for every `Pattern`, hence in particular
 for the `CastOverlap` quadrilateral. -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CastOverlap_BoundaryMessages
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cee4ddcf26.V1 (Respects rsum rsum_add rsum_congr rsum_const_mul rsum_mul_const rsum_succ sum_add sum_map_congr sum_mul_left sum_mul_right sum_swap sum_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.CastOverlap
 
 /-! Small finite-sum and integration toolkit. -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem sum_map_congr {α} (l : List α) (f g : α → Int) (h : ∀ x ∈ l, f x = g x) :
-    (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
-private theorem sum_add {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
-private theorem sum_mul_left {α} (l : List α) (c : Int) (f : α → Int) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.mul_add]
 
-private theorem sum_mul_right {α} (l : List α) (f : α → Int) (c : Int) :
-    (l.map (fun x => f x * c)).sum = (l.map f).sum * c := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_mul]
 
-private theorem sum_zero {α} (l : List α) : (l.map (fun _ => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
-private theorem sum_swap {α β} (l : List α) (l' : List β) (F : α → β → Int) :
-    (l.map (fun a => (l'.map (F a)).sum)).sum =
-      (l'.map (fun b => (l.map (fun a => F a b)).sum)).sum := by
-  induction l with
-  | nil => simp [sum_zero]
-  | cons a l ih => simp [ih, sum_add]
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih (fun i hi => h i (Nat.lt_succ_of_lt hi)),
-        h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := sum_mul_left (List.range n) c f
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := sum_mul_right (List.range n) f c
 
 private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
   funext i
@@ -156,8 +107,6 @@ private theorem integrate_cons_singleton (n v : Nat) (vs : List Nat) (b : Bind) 
 
 /-! Variable elimination. -/
 
-private def Respects (f : Factor) : Prop :=
-  ∀ b b', (∀ v, f.scope.contains v = true → b v = b' v) → f.get b = f.get b'
 
 private theorem respects_value (db : DB) (a : Atom) : Respects ⟨[a.src, a.dst], value db a⟩ := by
   intro b b' h

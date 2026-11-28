@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5981416ba9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7167765382
 import TinylambOpt.ResearchGoals.SqlFetchWithTies
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ef00d592fb
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_482930c552
 
 /-!
 Proved
@@ -10,6 +14,10 @@ The reference model is defined in `TinylambOpt.ResearchGoals.SqlFetchWithTies`.
 -/
 
 namespace TinylambOpt.ResearchProofs.SqlFetchWithTies
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_482930c552.V1 (filter_congr_bool)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ef00d592fb.V1 (beqLtTrue)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5981416ba9.V1 (beq_lt_true bneq_gt_false bneq_gt_true cmpInt_gt cmpInt_lt getElem_congr mem_zipIdxN nodup_zipIdx)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7167765382.V1 (boolEqFalse boolNe intCmp_eq intCmp_gt intCmp_lt intCmp_swap)
 
 open TinylambOpt.ResearchGoals.SqlFetchWithTies hiding Goal
 open TinylambOpt.Research
@@ -78,23 +86,6 @@ private theorem filter_eq_nil_of_false {α : Type} (l : List α) (p : α → Boo
   intro x hx
   simp [h x hx]
 
-private theorem filter_congr_on {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : p x = q x := h x (by simp)
-      cases hp : p x with
-      | true =>
-          rw [List.filter_cons_of_pos hp,
-            List.filter_cons_of_pos (by rw [← hx]; exact hp)]
-          congr 1
-          exact ih (fun y hy => h y (by simp [hy]))
-      | false =>
-          have hpn : ¬ p x = true := by simpa using hp
-          have hq : ¬ q x = true := fun hqx => hpn (by rw [hx]; exact hqx)
-          rw [List.filter_cons_of_neg hpn, List.filter_cons_of_neg hq]
-          exact ih (fun y hy => h y (by simp [hy]))
 
 private theorem length_filter_lt {α : Type} (l : List α) (p : α → Bool) {x : α}
     (hx : x ∈ l) (hpx : p x = false) : (l.filter p).length < l.length := by
@@ -165,61 +156,10 @@ private theorem padKey_id {spec : Spec} (a : Key) (ha : a.length = spec.length) 
 
 /-! ## Integer / component comparison facts -/
 
-private theorem boolNe {b : Bool} (h1 : b = true) (h2 : b = false) : False := by
-  rw [h2] at h1
-  exact absurd h1 (by decide)
 
-private theorem intCmp_lt {x y : Int} : (compare x y = Ordering.lt) ↔ (x < y) := by
-  show (compareOfLessAndEq x y = Ordering.lt) ↔ (x < y)
-  by_cases h : x < y
-  · rw [compareOfLessAndEq, if_pos h]
-    exact ⟨fun _ => h, fun _ => rfl⟩
-  · rw [compareOfLessAndEq, if_neg h]
-    by_cases h' : x = y
-    · rw [if_pos h']
-      exact ⟨fun he => absurd he (by decide), fun hyx => absurd hyx h⟩
-    · rw [if_neg h']
-      exact ⟨fun he => absurd he (by decide), fun hyx => absurd hyx h⟩
 
-private theorem intCmp_eq {x y : Int} : (compare x y = Ordering.eq) ↔ (x = y) := by
-  show (compareOfLessAndEq x y = Ordering.eq) ↔ (x = y)
-  by_cases h : x < y
-  · rw [compareOfLessAndEq, if_pos h]
-    exact ⟨fun he => absurd he (by decide), fun hyx => absurd (hyx ▸ h) (Int.lt_irrefl x)⟩
-  · rw [compareOfLessAndEq, if_neg h]
-    by_cases h' : x = y
-    · rw [if_pos h']
-      exact ⟨fun _ => h', fun _ => rfl⟩
-    · rw [if_neg h']
-      exact ⟨fun he => absurd he (by decide), fun hyx => absurd hyx h'⟩
 
-private theorem intCmp_gt {x y : Int} : (compare x y = Ordering.gt) ↔ (y < x) := by
-  show (compareOfLessAndEq x y = Ordering.gt) ↔ (y < x)
-  by_cases h : x < y
-  · rw [compareOfLessAndEq, if_pos h]
-    exact ⟨fun he => absurd he (by decide), fun hyx => absurd h (Int.lt_asymm hyx)⟩
-  · rw [compareOfLessAndEq, if_neg h]
-    by_cases h' : x = y
-    · rw [if_pos h']
-      exact ⟨fun he => absurd he (by decide),
-        fun hyx => absurd (by rw [h'] at hyx; exact hyx) (Int.lt_irrefl y)⟩
-    · rw [if_neg h']
-      refine ⟨fun _ => ?_, fun _ => rfl⟩
-      rcases Int.lt_trichotomy x y with h1 | h1 | h1
-      · exact absurd h1 h
-      · exact absurd h1 h'
-      · exact h1
 
-private theorem intCmp_swap {x y : Int} : compare y x = (compare x y).swap := by
-  rcases Int.lt_trichotomy x y with h | h | h
-  · rw [intCmp_lt.mpr h, intCmp_gt.mpr h]
-    rfl
-  · subst h
-    have hc : compare x x = Ordering.eq := intCmp_eq.mpr rfl
-    rw [hc]
-    rfl
-  · rw [intCmp_gt.mpr h, intCmp_lt.mpr h]
-    rfl
 
 private theorem optCmp_trich {d : Dir} {n : Nulls} {a b : Option Int} :
     component d n a b = Ordering.lt ∨ component d n a b = Ordering.eq ∨
@@ -480,8 +420,6 @@ private theorem kLt_of_kLe_not_kLe {spec : Spec} {a b : Key}
       absurd (by rw [lex_swap, heq]; rfl : lex spec b a = Ordering.eq) (by rw [hc]; decide)).elim
   · exact absurd hgt h1
 
-private theorem boolEqFalse {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b <;> simp_all
 
 private theorem better_trans1 {spec : Spec} {a b c : Key}
     (k1 : keyLe spec a b = true) (h2 : better spec b c = true) : better spec a c = true := by
@@ -619,12 +557,6 @@ private theorem tw_leBP_eq_twLeB (spec : Spec) (l : List Row)
   unfold twLeBP twLeB
   rw [padKey_id x.key (hlen x hx), padKey_id y.key (hlen y hy)]
 
-private theorem ordering_lt_of_decide {o : Ordering} (h : (o == Ordering.lt) = true) :
-    o = Ordering.lt := by
-  cases o with
-  | lt => rfl
-  | eq => simp at h
-  | gt => simp at h
 
 private theorem tw_transBP (spec : Spec) :
     ∀ a b c : Row, twLeBP spec a b = true → twLeBP spec b c = true →
@@ -846,7 +778,7 @@ private theorem tw_wm_fetch_eq (spec : Spec) (offset k : Nat) (sorted : List Row
           refine boolEqFalse (fun htrue => ?_)
           rw [twLtB] at htrue
           have h2 : lex spec c.key row.key = Ordering.lt :=
-            ordering_lt_of_decide htrue
+            beqLtTrue htrue
           have hswap : lex spec row.key c.key = Ordering.gt := by
             rw [lex_swap, h2]; rfl
           exact absurd hswap ((bridge_le (hbdd' row hrow) hcBdd).mpr hrc)
@@ -855,7 +787,7 @@ private theorem tw_wm_fetch_eq (spec : Spec) (offset k : Nat) (sorted : List Row
           refine boolEqFalse (fun htrue => ?_)
           rw [twLtB] at htrue
           have h2 : lex spec y.key row.key = Ordering.lt :=
-            ordering_lt_of_decide htrue
+            beqLtTrue htrue
           have hcyc : keyLe spec c.key y.key = true :=
             hcross c (by simp) y hy
           have hry : keyLe spec row.key y.key = true :=
@@ -878,7 +810,7 @@ private theorem tw_wm_fetch_eq (spec : Spec) (offset k : Nat) (sorted : List Row
         omega
     rw [hkey]
     rw [← filter_eq_takeWhile_of_sorted spec hs']
-    refine filter_congr_on after ?_ ?_ (fun row hrow => ?_)
+    refine filter_congr_bool after ?_ ?_ (fun row hrow => ?_)
     exact decide_congr_bool (hiffP row hrow).symm
 
 /-! ## Conjunct 1: the watermark read equals the SQL oracle -/
@@ -986,14 +918,7 @@ private theorem Ties_asym {a b : Row} (hab : Ties a b) : ¬ Ties b a := by
 
 /-! Relating the spec comparators to `keyLt` / `keyEq`. -/
 
-private theorem cmpInt_lt (a b : Int) : compare a b = Ordering.lt ↔ a < b := by
-  show compareOfLessAndEq a b = Ordering.lt ↔ a < b
-  rw [compareOfLessAndEq_eq_lt]
 
-private theorem cmpInt_gt (a b : Int) : compare a b = Ordering.gt ↔ b < a := by
-  show compareOfLessAndEq a b = Ordering.gt ↔ b < a
-  rw [compareOfLessAndEq_eq_gt (α := Int)
-    (by intro x y hx hy; omega) (by intro x y; omega) (by intro x y; omega)]
 
 private theorem cmpR_lt (a b : Row) : cmpR a b = Ordering.lt ↔ keyLt a b := by
   unfold cmpR keyLt
@@ -1045,14 +970,8 @@ private theorem cmpR_gt (a b : Row) : cmpR a b = Ordering.gt ↔ keyLt b a := by
       · exfalso
         exact hp heq.symm
 
-private theorem bneq_gt_true {x : Ordering} : (x != Ordering.gt) = true ↔ ¬ (x = Ordering.gt) := by
-  cases x <;> decide
 
-private theorem bneq_gt_false {x : Ordering} : (x != Ordering.gt) = false ↔ x = Ordering.gt := by
-  cases x <;> decide
 
-private theorem beq_lt_true {x : Ordering} : (x == Ordering.lt) = true ↔ x = Ordering.lt := by
-  cases x <;> decide
 
 private theorem kLeB_iff (a b : Row) : kLeB a b = true ↔ keyLt a b ∨ keyEq a b := by
   unfold kLeB
@@ -1116,31 +1035,7 @@ private theorem kLeB_trans : ∀ a b c : Row, kLeB a b → kLeB b c → kLeB a c
 private theorem kLeB_total : ∀ a b : Row, kLeB a b || kLeB b a :=
   fun a b => kLeB_total_bool a b
 
-private theorem mem_zipIdxN {l : List α} {n : Nat} {p : α × Nat}
-    (hp : p ∈ l.zipIdx n) :
-    ∃ (i : Nat) (hi : i < l.length), p = (l[i]'hi, i + n) := by
-  match l, n, p, hp with
-  | [], _, _, h => cases h
-  | x :: xs, n, (a, m), hp =>
-      simp only [List.zipIdx_cons, List.mem_cons] at hp
-      rcases hp with h | h
-      · rcases Prod.mk.inj h with ⟨rfl, rfl⟩
-        exact ⟨0, by simpa, by simp⟩
-      · obtain ⟨i, hi, e⟩ := mem_zipIdxN (l := xs) (n := n + 1) (p := (a, m)) h
-        refine ⟨i + 1, by simpa using hi, ?_⟩
-        rw [e, List.getElem_cons_succ x xs i (by simpa using hi)]
-        rw [show i + 1 + n = i + (n + 1) by omega]
 
-private theorem nodup_zipIdx (l : List α) (n : Nat) : (l.zipIdx n).Nodup := by
-  match l, n with
-  | [], _ => simp
-  | x :: xs, n =>
-      rw [List.zipIdx_cons, List.nodup_cons]
-      refine ⟨?_, nodup_zipIdx xs (n + 1)⟩
-      intro hx
-      obtain ⟨i, hi, e⟩ := mem_zipIdxN hx
-      rcases Prod.mk.inj e with ⟨_, r2⟩
-      omega
 
 private theorem ids_of_index {l : List Row} (h : l.Pairwise (fun a b => a.id < b.id))
     {i j : Nat} (hi : i < l.length) (hj : j < l.length) (hij : i < j) :
@@ -1174,10 +1069,6 @@ private theorem nodup_of_ids {l : List Row} (hind : l.Pairwise (fun a b => a.id 
       rw [← heq] at hlt
       omega
 
-private theorem getElem_congr {l : List α} {i j : Nat} (hij : i = j)
-    (hi : i < l.length) (hj : j < l.length) : l[i]'hi = l[j]'hj := by
-  cases hij
-  rfl
 
 private theorem ties_zip_step
     {l : List Row} (hind : l.Pairwise (fun a b => a.id < b.id))
@@ -1547,7 +1438,7 @@ private theorem isp_fetch (offset k : Nat) (sorted : List Row) (hs : SortedRows 
       exact decide_congr_bool (hiffP row hrow)
     rw [hkey]
     rw [← filter_eq_takeWhile_keyLe (rowKey c) hs']
-    rw [filter_congr_on after
+    rw [filter_congr_bool after
       (fun row => decide ((after.filter fun other => kLtB other row).length < k.succ))
       (fun r => decide (keyLe r (rowKey c))) hpoint]
 

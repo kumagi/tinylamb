@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_72a3767351
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TotalVariation_EndpointFence
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_72a3767351.V1 (delta_sum)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.TotalVariation
@@ -41,17 +43,6 @@ private theorem abs_sum_le_sum_abs (xs : List Int) :
       omega
 
 /-! The signed jumps telescope to the endpoint difference. -/
-private theorem delta_sum (x : Series) :
-    (delta x).sum = x.getLast?.getD 0 - x.head?.getD 0 := by
-  induction x with
-  | nil => simp [delta, adj]
-  | cons a xs ih =>
-      cases xs with
-      | nil => simp [delta, adj]
-      | cons b ys =>
-          simp [delta, adj] at ih ⊢
-          rw [ih]
-          omega
 
 theorem sound_TotalVariation_EndpointFence : TotalVariation.EndpointFence.Goal := by
   intro x

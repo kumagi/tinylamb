@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ad5104cd10
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
 /-!
@@ -14,15 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_DictionaryRuns_MandatoryCuts
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ad5104cd10.V1 (uleb_length_pos)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.DictionaryRuns
 
 -- Every ULEB encoding is nonempty.
-private theorem uleb_length_pos (n : Nat) : 0 < (uleb n).length := by
-  unfold uleb
-  split <;> simp
 
 -- A frame and the raw fallback both start with a tag byte and a row count,
 -- hence every chosen payload costs at least two bytes (for any writer).

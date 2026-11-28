@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bd99602613
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,28 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RunTransitions_CoarseDictionary
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bd99602613.V1 (run_cons run_nil run_singleton)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.RunTransitions
 
-private theorem run_nil : RunTransitions.measure [] = 0 := rfl
 
-private theorem run_singleton (a : Int) : RunTransitions.measure [a] = 0 := rfl
 
-private theorem run_cons (a : Int) (xs : Series) :
-    RunTransitions.measure (a :: xs) = RunTransitions.measure xs +
-      match xs.head? with
-      | none => 0
-      | some b => if a == b then 0 else 1 := by
-  cases xs with
-  | nil => simp [run_nil, run_singleton]
-  | cons b bs =>
-      simp only [RunTransitions.measure, adj, List.drop_one, List.tail_cons]
-      rw [List.zip_cons_cons, List.countP_cons]
-      by_cases h : a = b
-      · subst b
-        simp
-      · simp [h, beq_iff_eq]
 
 theorem sound_RunTransitions_CoarseDictionary : CoarseDictionary.Goal := by
   intro x f

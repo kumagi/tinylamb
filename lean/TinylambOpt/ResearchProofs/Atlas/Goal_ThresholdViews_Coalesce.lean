@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_666eb16a87
 import TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ThresholdViews_Coalesce
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_666eb16a87.V1 (active_append_of_weight_zero delta delta_of_weight_zero_left delta_of_weight_zero_right delta_telescope keys_append_mem mem_keys nodup_eraseDups weight_append weight_changes weight_map_nodup weight_of_not_keys weight_of_not_mem)
 
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.ThresholdViews
@@ -38,108 +40,18 @@ private def bruteCoalesce : Bool :=
 
 #guard bruteCoalesce
 
-private theorem mem_keys (xs : Bag) (k : Nat) : k ∈ keys xs ↔ k ∈ xs.map Prod.fst := by
-  simp [keys]
 
-private theorem weight_append (xs ys : Bag) (k : Nat) :
-    weight (xs ++ ys) k = weight xs k + weight ys k := by
-  simp [weight]
 
-private theorem weight_of_not_mem (xs : Bag) (k : Nat) (h : k ∉ xs.map Prod.fst) :
-    weight xs k = 0 := by
-  induction xs with
-  | nil => simp [weight]
-  | cons r rs ih =>
-      simp only [List.map_cons, List.mem_cons] at h
-      have hrk : k ≠ r.1 := by intro he; exact h (Or.inl he)
-      have hrs : k ∉ rs.map Prod.fst := by intro hk; exact h (Or.inr hk)
-      have hr : r.1 ≠ k := by intro he; exact hrk he.symm
-      have ih' : ((rs.filter (fun r => r.1 == k)).map Prod.snd).sum = 0 := by
-        simpa [weight] using ih hrs
-      simp [weight, hr, ih']
 
-private theorem weight_of_not_keys (xs : Bag) (k : Nat) (h : k ∉ keys xs) :
-    weight xs k = 0 := by
-  exact weight_of_not_mem xs k (by simpa using (not_congr (mem_keys xs k)).mp h)
 
-private theorem active_append_of_weight_zero (xs ys : Bag) (k : Nat)
-    (h : weight ys k = 0) : active (xs ++ ys) k = active xs k := by
-  simp [active, weight_append, h]
 
-private def delta (old patch : Bag) (k : Nat) : Int :=
-  indicator (active (old ++ patch) k) - indicator (active old k)
 
-private theorem delta_telescope (old a b : Bag) (k : Nat) :
-    delta old a k + delta (old ++ a) b k = delta old (a ++ b) k := by
-  dsimp [delta]
-  rw [List.append_assoc]
-  omega
 
-private theorem delta_of_weight_zero_left (old a b : Bag) (k : Nat)
-    (h : weight a k = 0) : delta old (a ++ b) k = delta (old ++ a) b k := by
-  dsimp [delta]
-  rw [List.append_assoc]
-  have hw : weight (old ++ (a ++ b)) k = weight ((old ++ a) ++ b) k := by
-    simp [weight_append, h, List.append_assoc]
-  have ha : active (old ++ (a ++ b)) k = active ((old ++ a) ++ b) k := by
-    simp [active, hw]
-  have hb : active (old ++ a) k = active old k := active_append_of_weight_zero old a k h
-  rw [ha, hb]
 
-private theorem delta_of_weight_zero_right (old a b : Bag) (k : Nat)
-    (h : weight b k = 0) : delta old (a ++ b) k = delta old a k := by
-  dsimp [delta]
-  have hw : weight (old ++ (a ++ b)) k = weight (old ++ a) k := by
-    simp [weight_append, h]
-  have ha : active (old ++ (a ++ b)) k = active (old ++ a) k := by
-    simp [active, hw]
-  rw [ha]
 
-private theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  refine Nat.strongRecOn (motive := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup)
-    l.length ?_ l rfl
-  intro n ih l hl
-  cases l with
-  | nil => simp
-  | cons a as =>
-      rw [List.eraseDups_cons]
-      rw [List.nodup_cons]
-      constructor
-      · intro hm
-        have hfil : a ∈ (as.filter fun b => !(b == a)) := List.mem_eraseDups.mp hm
-        have hc := (List.mem_filter.mp hfil).2
-        simp at hc
-      · have hlt : (as.filter fun b => !(b == a)).length < n := by
-          rw [← hl]
-          exact Nat.lt_succ_of_le (List.length_filter_le _ as)
-        exact ih _ hlt (as.filter fun b => !(b == a)) rfl
 
-private theorem weight_map_nodup (f : Nat → Int) (ks : List Nat) (hnd : ks.Nodup) (k : Nat) :
-    (((ks.map (fun k => (k, f k))).filter (fun r => r.1 == k)).map Prod.snd).sum =
-      if k ∈ ks then f k else 0 := by
-  induction ks with
-  | nil => simp
-  | cons a as ih =>
-      have hnot : a ∉ as := (List.nodup_cons.mp hnd).1
-      have hndas : as.Nodup := (List.nodup_cons.mp hnd).2
-      simp only [List.map_cons, List.filter_cons, List.mem_cons]
-      by_cases hak : a = k
-      · subst a
-        have hknot : k ∉ as := by simpa using hnot
-        simp [hknot, ih hndas]
-      · have hbe : (a == k) = false := by simp [hak]
-        have hkne : k ≠ a := by intro he; exact hak he.symm
-        simp [hbe, hkne, ih hndas]
 
-private theorem weight_changes (old p : Bag) (k : Nat) :
-    weight (changes old p) k = if k ∈ keys p then delta old p k else 0 := by
-  unfold changes weight keys
-  exact weight_map_nodup (delta old p) ((p.map Prod.fst).eraseDups) (nodup_eraseDups _) k
 
-private theorem keys_append_mem (a b : Bag) (k : Nat) :
-    k ∈ keys (a ++ b) ↔ k ∈ keys a ∨ k ∈ keys b := by
-  simp [keys]
 
 theorem sound_ThresholdViews_Coalesce : ThresholdViews.Coalesce.Goal := by
   intro old a b k

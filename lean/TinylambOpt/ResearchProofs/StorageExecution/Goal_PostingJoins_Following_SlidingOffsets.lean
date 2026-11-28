@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8a0ede9633
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_787b9361a4
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -15,6 +17,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Following_SlidingOffsets
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_787b9361a4.V1 (filter_lt_prefix_filter_lt width_fuel)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8a0ede9633.V2 (opt opt_eq take_filter_prefix)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8a0ede9633.V1 (Cut filter_interval_nil_of_ge getD_eq_getElem getD_toArray)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -22,23 +27,8 @@ open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.Following
 
 /-! ## The binary lower bound on a sorted column -/
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -122,20 +112,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
           obtain ⟨hc, hlb, hub⟩ := hres
           exact ⟨hc, hlb, by omega⟩
 
-private theorem width_fuel (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  split
-  · rename_i h
-    simp at h
-    subst n
-    simp
-  · rename_i h
-    have hne : n ≠ 0 := by simpa using h
-    have hlog : n.log2 < n.log2 + 1 := Nat.lt_succ_self _
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt (n := n) (k := n.log2 + 1) hne).mp hlog
-    exact Nat.lt_of_lt_of_le hlt
-      (Nat.pow_le_pow_right (by decide : 2 > 0) (by omega))
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -242,60 +218,7 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
     have hge := lower_le_of_ge hs v (Nat.le_refl _) hlen
     omega
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hxa : x < a
-      · have hxb : x < b := by omega
-        simp [hxa, hxb, ih hs']
-      · by_cases hxb : x < b
-        · have hax : a ≤ x := by omega
-          have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hax, hnil, ih hs']
-        · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          have hnil_ab : xs.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            by_cases hay : a ≤ y
-            · by_cases hyb : y < b
-              · omega
-              · simp [hay, hyb]
-            · simp [hay]
-          simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
-private theorem take_filter_prefix {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
-    ys.take (ys.filter (fun x => decide (x < v))).length =
-      ys.filter (fun x => decide (x < v)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hx : x < v
-      · simp [hx, ih hs']
-      · have hnil : xs.filter (fun y => decide (y < v)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hx, hnil]
 
 /-- The two lower-bound offsets delimit exactly the sorted slice `[a,b)`. -/
 private theorem lower_sub_eq_filter {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
@@ -310,18 +233,10 @@ private theorem lower_sub_eq_zero_of_ge {ys : List Nat} (hs : ys.Pairwise (· �
     lower ys b - lower ys a = 0 := by
   exact Nat.sub_eq_zero_of_le (lower_mono hs hba)
 
-private theorem filter_interval_nil_of_ge (ys : List Nat) {a b : Nat} (hba : b ≤ a) :
-    ys.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-  apply List.filter_eq_nil_iff.mpr
-  intro y hy
-  simp only [decide_eq_true_eq, Bool.and_eq_true]
-  omega
 
 /-! ## Fan-out of a following search is a filtered length -/
 
-private abbrev opt := TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional
 
-private theorem opt_eq (a b : Nat) : opt a b = if a < b then [(a, b)] else [] := rfl
 
 private theorem filter_interval_eq (ys : List Nat) (a b : Nat) :
     ys.filter (fun y => decide (a ≤ y && y < b)) =

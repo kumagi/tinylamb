@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_eb9f5fd34d
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a9678d0958
 
 /-!
 The SQL optimizer can prune or reorganize its plan search only under the relevant
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.PlanSearch_Feasible
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a9678d0958.V1 (inv_close inv_stay pack_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_eb9f5fd34d.V1 (fold_shift inv step)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.ParallelCuts
@@ -30,80 +34,14 @@ boundaries of an arbitrary witness.  The invariant is
 Both directions of the theorem follow: the forward direction exhibits the
 greedy partition, and the backward direction compares it against the witness. -/
 
-private def step (cap : Nat) (s : Nat × Nat) (w : Nat) : Nat × Nat :=
-  if s.2 + w ≤ cap then (s.1, s.2 + w) else (s.1 + 1, w)
 
-private def inv (g a : Nat × Nat) : Prop :=
-  g.1 ≤ a.1 ∧ (g.1 = a.1 → g.2 ≤ a.2)
 
 -- Starting the greedy scan with count `c+1` keeps the count exactly one larger
 -- than starting with `c`, while the load stays identical.
-private theorem fold_shift (cap : Nat) (xs : List Nat) (c s : Nat) :
-    (xs.foldl (step cap) (c + 1, s)).1 = (xs.foldl (step cap) (c, s)).1 + 1 ∧
-    (xs.foldl (step cap) (c + 1, s)).2 = (xs.foldl (step cap) (c, s)).2 := by
-  induction xs generalizing c s with
-  | nil => simp
-  | cons w ws ih =>
-      by_cases h : s + w ≤ cap
-      · simpa [step, h] using ih c (s + w)
-      · simpa [step, h, Nat.add_assoc] using ih (c + 1) w
 
 -- The witness stays inside its current block: its new load is bounded by cap.
-private theorem inv_stay (cap : Nat) (ws : List Nat) (g : Nat × Nat) (a cur : Nat)
-    (h : inv g (a, cur)) (hsum : cur + ws.sum ≤ cap) :
-    inv (ws.foldl (step cap) g) (a, cur + ws.sum) := by
-  induction ws generalizing g cur with
-  | nil => simpa using h
-  | cons w ws ih =>
-      simp only [List.sum_cons] at hsum
-      have hle : g.1 ≤ a := h.1
-      have hcw : cur + w ≤ cap := by omega
-      have hsum' : (cur + w) + ws.sum ≤ cap := by omega
-      by_cases hg : g.2 + w ≤ cap
-      · have h1 : inv (g.1, g.2 + w) (a, cur + w) := by
-          constructor
-          · exact h.1
-          · intro heq
-            have hs := h.2 heq
-            dsimp at hs ⊢
-            omega
-        simpa [step, hg, Nat.add_assoc] using ih (g.1, g.2 + w) (cur + w) h1 hsum'
-      · have hne : g.1 ≠ a := by
-          intro heq
-          have hs := h.2 heq
-          dsimp at hs
-          omega
-        have hlt : g.1 < a := by omega
-        have h1 : inv (g.1 + 1, w) (a, cur + w) := by
-          constructor
-          · omega
-          · intro _
-            omega
-        simpa [step, hg, Nat.add_assoc] using ih (g.1 + 1, w) (cur + w) h1 hsum'
 
 -- The witness starts a fresh block: the previous load is discarded.
-private theorem inv_close (cap : Nat) (g : Nat × Nat) (a cur w : Nat)
-    (h : inv g (a, cur)) (_hw : w ≤ cap) :
-    inv (step cap g w) (a + 1, w) := by
-  have hle : g.1 ≤ a := h.1
-  by_cases hg : g.2 + w ≤ cap
-  · have hres : g.1 ≤ a + 1 ∧ (g.1 = a + 1 → g.2 + w ≤ w) := by
-      constructor
-      · exact Nat.le_trans h.1 (Nat.le_succ a)
-      · intro heq
-        have hne : g.1 ≠ a := by
-          intro heq'
-          have hs := h.2 heq'
-          dsimp at hs
-          omega
-        omega
-    simpa [step, hg, inv] using hres
-  · have hres : g.1 + 1 ≤ a + 1 ∧ (g.1 + 1 = a + 1 → w ≤ w) := by
-      constructor
-      · exact Nat.add_le_add_right h.1 1
-      · intro heq
-        omega
-    simpa [step, hg, inv] using hres
 
 -- Process one (nonempty) block of the witness other than its first block.
 private theorem inv_block (cap : Nat) (b : List Nat) (g : Nat × Nat) (a cur : Nat)
@@ -307,9 +245,6 @@ private theorem alt_fold_count (bs : List (List Nat)) :
     (bs.foldl (fun (s : Nat × Nat) b => (s.1 + 1, b.sum)) (0, 0)).1 = bs.length := by
   simpa using alt_fold_count_aux bs 0 0
 
-private theorem pack_eq_step (cap : Nat) (xs : List Nat) :
-    pack cap xs = xs.foldl (step cap) (0, 0) := by
-  rfl
 
 theorem sound_Feasible : ParallelCuts.Feasible.Goal := by
   intro cap xs k hcap
@@ -341,7 +276,7 @@ theorem sound_Feasible : ParallelCuts.Feasible.Goal := by
         simpa using (fold_shift cap xs 0 0).1
       have hreq'' : (xs.foldl (step cap) (0, 0)).1 + 1 ≤ k := by
         unfold required at hreq
-        rw [pack_eq_step] at hreq
+        rw [pack_eq] at hreq
         simpa [hempty] using hreq
       have hlen_le : blocks.length ≤ k := by omega
       have hpeak : peak blocks ≤ cap := by
@@ -395,7 +330,7 @@ theorem sound_Feasible : ParallelCuts.Feasible.Goal := by
       have hreqeq : required cap xs = (xs.foldl (step cap) (1, 0)).1 := by
         unfold required
         simp [hempty]
-        rw [pack_eq_step]
+        rw [pack_eq]
         exact (fold_shift cap xs 0 0).1.symm
       omega
 

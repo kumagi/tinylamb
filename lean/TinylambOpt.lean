@@ -908,6 +908,7 @@ import TinylambOpt.ResearchGoals.QueryRewrites
 import TinylambOpt.ResearchGoals.RestartRaces
 import TinylambOpt.ResearchGoals.ClickstreamLayout
 import TinylambOpt.ResearchGoals.EngineDecisions
+import TinylambOpt.ResearchGoals.AnalyticalOptimizerStatistics
 import TinylambOpt.ResearchGoals.ResourcePolicies
 import TinylambOpt.ResearchGoals.DatabaseCorrectness
 import TinylambOpt.ResearchGoals.LayerContracts

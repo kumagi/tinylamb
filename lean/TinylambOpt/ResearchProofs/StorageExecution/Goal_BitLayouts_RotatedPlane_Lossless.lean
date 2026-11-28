@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2fd4724937
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cc274a7446
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,6 +16,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RotatedPlane_Lossless
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2fd4724937.V1 (atByte_little file_bit)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cc274a7446.V1 (bit_sum_mod byte_testBit)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -37,47 +41,9 @@ private def check (N W : Nat) : Bool :=
 
 #eval check 8 8
 
-private theorem byte_testBit (n p : Nat) :
-    (((n / 256 ^ (p / 8)) % 256).testBit (p % 8)) = n.testBit p := by
-  have h256 : 256 ^ (p / 8) = 2 ^ (8 * (p / 8)) := by
-    change (2^8) ^ (p/8) = 2 ^ (8 * (p/8))
-    rw [Nat.pow_mul]
-  rw [h256]
-  change (n / 2 ^ (8 * (p/8)) % 2^8).testBit (p%8) = n.testBit p
-  rw [Nat.testBit_mod_two_pow]
-  have hlt : p % 8 < 8 := Nat.mod_lt _ (by decide)
-  simp [hlt, Nat.testBit_div_two_pow]
-  rw [Nat.mod_add_div p 8]
 
-private theorem atByte_little (n k j : Nat) :
-    atByte (little n k) j = if j < k then (n / 256 ^ j) % 256 else 0 := by
-  simp [atByte, little]
-  split
-  · simp [*]
-  · simp [*]
 
-private theorem file_bit (n k p : Nat) (hp : p < 8*k) :
-    (atByte (little n k) (p/8)).testBit (p%8) = n.testBit p := by
-  have hj : p/8 < k := by omega
-  simp [atByte_little, hj, byte_testBit]
 
-private theorem bit_sum_mod (x w : Nat) :
-    ((List.range w).map (fun b => if x.testBit b then 2^b else 0)).sum = x % 2^w := by
-  induction w with
-  | zero => simp [Nat.mod_one]
-  | succ w ih =>
-      rw [List.range_succ, List.map_append, List.sum_append, ih]
-      rw [Nat.mod_pow_succ]
-      change x % 2^w + (if x.testBit w then 2^w else 0) =
-        x % 2^w + 2^w * (x / 2^w % 2)
-      have hbit : x.testBit w = decide (x / 2^w % 2 = 1) := by
-        simpa [Nat.testBit_zero] using (Nat.testBit_add x 0 w)
-      rw [hbit]
-      by_cases h : x / 2^w % 2 = 1
-      · simp [h]
-      · have hlt : x / 2^w % 2 < 2 := Nat.mod_lt _ (by decide)
-        have hz : x / 2^w % 2 = 0 := by omega
-        simp [h, hz]
 
 private theorem pos_lt (n i b : Nat) (hi : i < n) : pos n i b < (b+1)*n := by
   unfold pos

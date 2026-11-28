@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.QueryRewrites.EncodedScanAggregates
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
@@ -15,6 +16,7 @@ by dropping the shorter prefix from the filtered lower-count groups.
 
 
 namespace TinylambOpt.ResearchProofs.QueryRewrites.EncodedScanAggregates.Goal_SkipStrictlyHigherRankPrefix
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (insSorted)
 
 open TinylambOpt.ResearchGoals.QueryRewrites.EncodedScanAggregates
 
@@ -25,9 +27,6 @@ set_option maxRecDepth 10000
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 
-private def insSorted {α : Type} (le : α → α → Bool) (a : α) : List α → List α
-  | [] => [a]
-  | x :: xs => if le a x = true then a :: x :: xs else x :: insSorted le a xs
 
 theorem sound : TinylambOpt.ResearchGoals.QueryRewrites.EncodedScanAggregates.SkipStrictlyHigherRankPrefix.Goal := by
   intro groups cut hhi hcmp hhiLe

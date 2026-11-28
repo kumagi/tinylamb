@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2cf8974605
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,13 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_Lexicographic_MergeShards
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2cf8974605.V1 (Rw cons_append_perm getD_zipIdx leRow leRow_antisymm leRow_total leRow_trans map_fst_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.Lexicographic
 
-private abbrev Rw := Nat × Nat
 
-private def leRow (x y : Rw) : Bool := x.1 < y.1 || (x.1 == y.1 && x.2 ≤ y.2)
 
 -- The comparator used by `perm` for the lexicographic key (key = id).
 private def cmpOrig (ri rj : Rw × Nat) : Bool :=
@@ -28,20 +28,8 @@ private def cmpOrig (ri rj : Rw × Nat) : Bool :=
   let b := key rj.1
   a.1 < b.1 || (a.1 == b.1 && (a.2 < b.2 || (a.2 == b.2 && ri.2 ≤ rj.2)))
 
-private theorem leRow_trans : ∀ a b c : Rw, leRow a b = true → leRow b c = true → leRow a c = true := by
-  intro a b c hab hbc
-  simp [leRow] at hab hbc ⊢
-  omega
 
-private theorem leRow_total : ∀ a b : Rw, (leRow a b || leRow b a) = true := by
-  intro a b
-  simp [leRow]
-  omega
 
-private theorem leRow_antisymm {a b : Rw} : leRow a b = true → leRow b a = true → a = b := by
-  intro hab hba
-  simp [leRow] at hab hba
-  ext <;> omega
 
 private theorem cmpOrig_leRow {a b : Rw × Nat} (h : cmpOrig a b = true) : leRow a.1 b.1 = true := by
   unfold cmpOrig key at h
@@ -87,19 +75,7 @@ private theorem cmpOrig_total (a b : Rw × Nat) : (cmpOrig a b || cmpOrig b a) =
           · exact Or.inl (Or.inr ⟨hf, Or.inr ⟨hs, hi⟩⟩)
           · exact Or.inr (Or.inr ⟨hf.symm, Or.inr ⟨hs.symm, by omega⟩⟩)
 
-private theorem getD_zipIdx (rs : List Rw) (ri : Rw × Nat) (h : ri ∈ rs.zipIdx) :
-    rs[ri.2]?.getD (0, 0) = ri.1 := by
-  rcases ri with ⟨r, i⟩
-  have hm := List.mem_zipIdx h
-  simp at hm
-  have hg : rs[i]? = some rs[i] := List.getElem?_eq_getElem hm.1
-  rw [hg]
-  simpa using hm.2.symm
 
-private theorem map_fst_zipIdx (rs : List Rw) : (rs.zipIdx.map Prod.fst) = rs := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih => simp [List.zipIdx_cons]
 
 private theorem physical_eq_map_fst (rs : List Rw) :
     physical key rs = (rs.zipIdx.mergeSort cmpOrig).map Prod.fst := by
@@ -125,12 +101,6 @@ private theorem physical_sorted (rs : List Rw) :
     exact cmpOrig_leRow h
   exact hs.map Prod.fst (by intro a b h; exact h)
 
-private theorem cons_append_perm (y : Rw) (xs ys : List Rw) :
-    (y :: (xs ++ ys)).Perm (xs ++ y :: ys) := by
-  induction xs with
-  | nil => rfl
-  | cons a xs ih =>
-      exact (List.Perm.swap a y (xs ++ ys)).trans (List.Perm.cons a ih)
 
 private theorem merge_perm_append : ∀ (l1 l2 : List Rw), (l1.merge l2 leRow).Perm (l1 ++ l2)
   | [], l2 => by simp

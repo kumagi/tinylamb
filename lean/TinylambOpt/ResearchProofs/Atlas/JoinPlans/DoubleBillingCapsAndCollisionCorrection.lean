@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5d22b0956c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_092936caac
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -18,6 +20,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.DoubleBillingCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5d22b0956c.V1 (rsum rsum_add rsum_congr rsum_const_mul rsum_mul_const rsum_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_092936caac.V1 (nodup3)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.DoubleBilling
@@ -31,25 +35,9 @@ example : partitions pattern.freeVars =
     [[[1], [3], [2]], [[1, 3], [2]], [[3], [1, 2]], [[1], [3, 2]], [[1, 3, 2]]] := by
   decide
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi))]
-      rw [h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
 private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
     rsum n (fun i => f i - g i) = rsum n f - rsum n g := by
@@ -57,17 +45,7 @@ private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
   | zero => simp [rsum]
   | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.mul_add]
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.add_mul]
 
 private theorem rsum_zero (m : Nat) : rsum m (fun _ => (0 : Int)) = 0 := by
   induction m with
@@ -210,13 +188,6 @@ private theorem T_distinct (n : Nat) (F : Nat → Nat → Nat → Int) :
   rw [T_add]
   rw [T_sub, T_sub, T_sub, T_const_mul]
 
-private theorem nodup3 (a c d : Nat) : [a, c, d].Nodup ↔ a ≠ c ∧ a ≠ d ∧ c ≠ d := by
-  simp
-  constructor
-  · intro h
-    exact ⟨h.1.1, h.1.2, h.2⟩
-  · intro h
-    exact ⟨⟨h.1, h.2.1⟩, h.2.2⟩
 
 private def Fdb (db : DB) (b : Bind) (v1 v3 v2 : Nat) : Int :=
   db 0 (b 0) v1 * db 0 (b 0) v1 * db 1 v1 v2 * db 2 (b 0) v3

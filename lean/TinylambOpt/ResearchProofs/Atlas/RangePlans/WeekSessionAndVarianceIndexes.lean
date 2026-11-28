@@ -1,4 +1,14 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0a812b3806
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_53ad11da2c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_180b12e5a0
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0a812b3806.V1 (natAbs_add_one_iff neighbor_ne point_beq_eq point_beq_false_of_ne point_beq_true_iff qualifies_iff sum_filter_map_cons)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_53ad11da2c.V1 (if_one_mul sum_filter_eq_sum_if)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594.V1 (sum_map_add)
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -19,6 +29,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.RangePlans.WeekSessionAndVarianceIndexes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_180b12e5a0.V1 (filter_nil_of_forall_not)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 
@@ -38,23 +49,11 @@ private theorem memBox_eq (q : Box) (v : Point) :
     memBox q v = decide (q.x0 ≤ v.x ∧ v.x < q.x1 ∧ q.y0 ≤ v.y ∧ v.y < q.y1) := by
   rfl
 
-private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool)
-    (g : Point × Int → Int) :
-    ((rs.filter f).map g).sum = (rs.map (fun r => if f r then g r else 0)).sum := by
-  induction rs with
-  | nil => rfl
-  | cons r rs ih =>
-      by_cases h : f r = true <;> simp [h, ih]
 
 private theorem scan_cons (s : Shape) (p : Point) (r : Point × Int) (rs : Rows) :
     scan s p (r :: rs) = (if s.qualifies p r.1 then r.2 else 0) + scan s p rs := by
   by_cases h : s.qualifies p r.1 = true <;> simp [scan, h]
 
-private theorem sum_filter_map_cons (r : Point × Int) (rs : Rows)
-    (f : Point × Int → Bool) (g : Point × Int → Int) :
-    (((r :: rs).filter f).map g).sum =
-      (if f r then g r else 0) + ((rs.filter f).map g).sum := by
-  by_cases h : f r = true <;> simp [h]
 
 private theorem prefixMass_cons (r : Point × Int) (rs : Rows) (x y : Int) :
     prefixMass (r :: rs) x y =
@@ -84,14 +83,6 @@ private theorem prefixMass_box (q : Box) (rs : Rows)
           simp [memBox_eq, hx1, hx0, hy1, hy0, hxl, hyl] <;> grind
       omega
 
-private theorem filter_nil_of_forall_not {α : Type} (l : List α) (f : α → Bool)
-    (h : ∀ a ∈ l, ¬ f a = true) : l.filter f = [] := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      have ha : ¬ f a = true := h a (by simp)
-      have has : ∀ b ∈ as, ¬ f b = true := fun b hb => h b (by simp [hb])
-      simp [ha, ih has]
 
 private theorem corners_box_sum (q : Box) (rs : Rows) :
     corners q (prefixMass rs) =
@@ -112,11 +103,6 @@ private theorem corners_box_sum (q : Box) (rs : Rows) :
       omega
     simp [hn]
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih] <;> omega
 
 private theorem sum_map_mul_const {α : Type} (xs : List α) (f : α → Int) (w : Int) :
     (xs.map (fun x => w * f x)).sum = w * (xs.map f).sum := by
@@ -171,13 +157,6 @@ private theorem boxsum_eq_map_if (q : Box) (rs : Rows) :
       (rs.map (fun r => if memBox q r.1 then r.2 else 0)).sum :=
   sum_filter_eq_sum_if rs _ _
 
-private theorem if_one_mul (rs : Rows) (f : Point × Int → Bool) :
-    (rs.map (fun r => (if f r then (1 : Int) else 0) * r.2)).sum =
-      ((rs.filter f).map Prod.snd).sum := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih =>
-      by_cases h : f r = true <;> simp [h, ih] <;> omega
 
 private theorem stencil_sum_eq_scan (s : Shape) (b : Int) (p : Point) (rs : Rows)
     (h : ∀ r ∈ rs, stencilWeight (s.stencil b p) r.1 =
@@ -658,79 +637,15 @@ namespace AdjacentTiles
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.AdjacentTiles
 
-private theorem natAbs_add_one_iff (a b : Int) :
-    a.natAbs + b.natAbs = 1 ↔
-      (a = 0 ∧ b = 1) ∨ (a = 0 ∧ b = -1) ∨
-        (a = 1 ∧ b = 0) ∨ (a = -1 ∧ b = 0) := by
-  constructor
-  · intro h
-    have ha : a.natAbs = 0 ∨ a.natAbs = 1 := by omega
-    have hb : b.natAbs = 0 ∨ b.natAbs = 1 := by omega
-    rcases ha with ha | ha <;> rcases hb with hb | hb
-    · simp [Int.natAbs_eq_zero.mp ha, Int.natAbs_eq_zero.mp hb] at h
-    · have hb' : b = 1 ∨ b = -1 := by simpa using Int.natAbs_eq_iff.mp hb
-      rcases hb' with rfl | rfl <;> simp [Int.natAbs_eq_zero.mp ha] <;> omega
-    · have ha' : a = 1 ∨ a = -1 := by simpa using Int.natAbs_eq_iff.mp ha
-      rcases ha' with rfl | rfl <;> simp [Int.natAbs_eq_zero.mp hb] <;> omega
-    · have ha' : a = 1 ∨ a = -1 := by simpa using Int.natAbs_eq_iff.mp ha
-      have hb' : b = 1 ∨ b = -1 := by simpa using Int.natAbs_eq_iff.mp hb
-      omega
-  · rintro (⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩) <;> decide
 
-private theorem qualifies_iff (p v : Point) :
-    shape.qualifies p v = true ↔
-      v = ⟨p.x - 1, p.y⟩ ∨ v = ⟨p.x + 1, p.y⟩ ∨
-        v = ⟨p.x, p.y - 1⟩ ∨ v = ⟨p.x, p.y + 1⟩ := by
-  simp only [shape, beq_iff_eq, natAbs_add_one_iff]
-  constructor
-  · cases v with
-    | mk vx vy =>
-      rintro (⟨hx, hy⟩ | ⟨hx, hy⟩ | ⟨hx, hy⟩ | ⟨hx, hy⟩)
-      all_goals dsimp at hx hy
-      · right; right; right
-        simp only [Point.mk.injEq]
-        constructor <;> omega
-      · right; right; left
-        simp only [Point.mk.injEq]
-        constructor <;> omega
-      · right; left
-        simp only [Point.mk.injEq]
-        constructor <;> omega
-      · left
-        simp only [Point.mk.injEq]
-        constructor <;> omega
-  · rintro (rfl | rfl | rfl | rfl) <;> grind
 
-private theorem point_beq_eq (a b : Point) :
-    (a == b) = decide (a.x = b.x ∧ a.y = b.y) := by
-  cases a
-  cases b
-  rfl
 
 private theorem point_beq_self (a : Point) : (a == a) = true := by
   rw [point_beq_eq]
   simp
 
-private theorem point_beq_true_iff (a b : Point) : (a == b) = true ↔ a = b := by
-  rw [point_beq_eq, decide_eq_true_eq]
-  cases a
-  cases b
-  simp only [Point.mk.injEq]
 
-private theorem point_beq_false_of_ne {a b : Point} (h : a ≠ b) : (a == b) = false := by
-  apply Bool.eq_false_of_ne_true
-  intro hb
-  exact h (point_beq_true_iff a b |>.mp hb)
 
-private theorem neighbor_ne (p : Point) :
-    (⟨p.x - 1, p.y⟩ : Point) ≠ ⟨p.x + 1, p.y⟩ ∧
-    (⟨p.x - 1, p.y⟩ : Point) ≠ ⟨p.x, p.y - 1⟩ ∧
-    (⟨p.x - 1, p.y⟩ : Point) ≠ ⟨p.x, p.y + 1⟩ ∧
-    (⟨p.x + 1, p.y⟩ : Point) ≠ ⟨p.x, p.y - 1⟩ ∧
-    (⟨p.x + 1, p.y⟩ : Point) ≠ ⟨p.x, p.y + 1⟩ ∧
-    (⟨p.x, p.y - 1⟩ : Point) ≠ ⟨p.x, p.y + 1⟩ := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;>
-    simp only [Point.mk.injEq] at h <;> omega
 
 private theorem row_sparse (p : Point) (r : Point × Int) :
     (if shape.qualifies p r.1 then r.2 else 0) =

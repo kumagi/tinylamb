@@ -1,5 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_053cc76e74
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e067ad7294
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9fecc35fd1
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -15,6 +18,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_XorPredecessor_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9fecc35fd1.V1 (single_part_mem)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_053cc76e74.V1 (raw_len ubytes_mono uleb_len_eq_ubytes)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e067ad7294.V1 (pageLimit_succ_chunk pageLimit_zero parts_flatten parts_prepend)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
@@ -25,107 +31,18 @@ open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.XorPredecessor
 #eval budget XorPredecessor.write ([0, 4294967295] : List Nat) 2
 #eval ([] : List Nat).length * 4 + pageLimit 0 1 * (1 + ubytes 1)
 
-private theorem uleb_len_eq_ubytes (n : Nat) : (uleb n).length = ubytes n :=
-  TinylambOpt.ResearchProofs.Compression.Wire.sound_VarintCharge n
 
-private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
-  have hbpos : 0 < ubytes b := by unfold ubytes; omega
-  exact (TinylambOpt.ResearchProofs.Compression.Wire.sound_WidthCliff a (ubytes b) hbpos).mpr
-    (Nat.lt_of_le_of_lt h
-      ((TinylambOpt.ResearchProofs.Compression.Wire.sound_WidthCliff b (ubytes b) hbpos).mp
-        (Nat.le_refl _)))
 
-private theorem raw_len (xs : List Nat) :
-    (raw xs).length = 1 + ubytes xs.length + 4 * xs.length := by
-  simp [raw, fixed, little, uleb_len_eq_ubytes]
-  have hsum : (List.map (fun _ : Nat => 4) xs).sum = 4 * xs.length := by
-    induction xs with
-    | nil => simp
-    | cons a as ih =>
-        simp only [List.map_cons, List.sum_cons, List.length_cons]
-        omega
-  omega
 
 private theorem chosen_write_le (xs : List Nat) :
     chosen write xs ≤ 1 + ubytes xs.length + 4 * xs.length := by
   rw [← raw_len]
   exact Nat.min_le_right _ _
 
-private theorem parts_flatten (xs : List Nat) (ps : List (List Nat))
-    (h : ps ∈ parts xs) : ps.flatten = xs := by
-  induction xs generalizing ps with
-  | nil =>
-      simp [parts] at h
-      simp [h]
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at h
-      rcases h with ⟨ps', hps', hmem⟩
-      have hflat := ih ps' hps'
-      cases ps' with
-      | nil =>
-          dsimp only at hmem
-          have hsing : ps = [[x]] := by simpa using hmem
-          subst ps
-          simp [hflat]
-      | cons a rest =>
-          dsimp only at hmem
-          have hcases : ps = [x] :: a :: rest ∨ ps = (x :: a) :: rest := by
-            simpa only [List.mem_cons, List.not_mem_nil, or_false] using hmem
-          rcases hcases with rfl | rfl <;>
-            simpa [List.flatten_cons] using congrArg (List.cons x) hflat
 
-private theorem parts_prepend (xs : List Nat) (k : Nat) (tail : List (List Nat))
-    (hk : 0 < k) (hklen : k ≤ xs.length) (htail : tail ∈ parts (xs.drop k)) :
-    xs.take k :: tail ∈ parts xs := by
-  induction k generalizing xs with
-  | zero => omega
-  | succ k ih =>
-      cases xs with
-      | nil => simp at hklen
-      | cons x xs =>
-          simp only [List.length_cons] at hklen
-          cases k with
-          | zero =>
-              cases tail with
-              | nil =>
-                  have hnil : xs = [] := by simpa using parts_flatten xs [] htail
-                  subst xs
-                  simp [parts]
-              | cons a rest =>
-                  rw [parts]
-                  exact List.mem_flatMap.mpr ⟨a :: rest, htail, by simp⟩
-          | succ k' =>
-              rw [List.take_succ_cons]
-              rw [List.drop_succ_cons] at htail
-              rw [parts]
-              exact List.mem_flatMap.mpr ⟨xs.take (k' + 1) :: tail,
-                ih xs (by omega) (by omega) htail, by simp⟩
 
-private theorem single_part_mem (xs : List Nat) (hxs : xs ≠ []) : [xs] ∈ parts xs := by
-  induction xs with
-  | nil => simp at hxs
-  | cons x xs ih =>
-      cases xs with
-      | nil =>
-          simp [parts]
-      | cons y ys =>
-          rw [parts]
-          exact List.mem_flatMap.mpr ⟨[y :: ys], ih (by simp), by simp⟩
 
-private theorem pageLimit_zero (cap : Nat) (hcap : 0 < cap) : pageLimit 0 cap = 0 := by
-  unfold pageLimit
-  rw [Nat.div_eq_of_lt]
-  omega
 
-private theorem pageLimit_succ_chunk (n cap : Nat) (hcap : 0 < cap) (hgt : cap < n) :
-    pageLimit n cap = 1 + pageLimit (n - cap) cap := by
-  unfold pageLimit
-  have hsub : n - cap + cap - 1 = n - 1 := by omega
-  rw [hsub]
-  have hn1 : n + cap - 1 = (n - 1) + cap := by omega
-  rw [hn1]
-  have hdiv := Nat.add_mul_div_right (n - 1) 1 hcap
-  simpa [Nat.add_comm, Nat.add_left_comm, Nat.add_assoc, Nat.one_mul] using hdiv
 
 private theorem exists_bounded (n : Nat) :
     ∀ xs : List Nat, xs.length = n → ∀ cap : Nat, 0 < cap →

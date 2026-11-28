@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_430be05e84
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_CoGroup_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (countP_eq_sum_toNat)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_430be05e84.V1 (count_eraseDups eraseDups_perm_of_same_mem nodup_eraseDups)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.CoGroup
@@ -189,12 +193,6 @@ private theorem map_sum_expand (xs ys : List Nat) (z : Nat) :
     rw [sum_filter_toNat, ih]
     rfl
 
-private theorem countP_eq_sum_toNat (l : List Nat) (p : Nat → Bool) :
-    l.countP p = (l.map (fun x => (p x).toNat)).sum := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-    cases h : p a <;> simp [h, ih, Nat.add_comm]
 
 private theorem below_eq_countP (xs ys : List Nat) (z : Nat) :
     below B (xs, ys) z = (B.expand (xs, ys)).countP (fun y => decide (y ≤ z)) := by
@@ -220,40 +218,8 @@ private theorem below_eq_countP (xs ys : List Nat) (z : Nat) :
   rw [hmain]
   rw [← countP_eq_sum_toNat]
 
-private theorem nodup_eraseDups (l : List Nat) : l.eraseDups.Nodup := by
-  induction hl : l.length using Nat.strongRecOn generalizing l with
-  | ind n ih =>
-    cases l with
-    | nil => simp
-    | cons a as =>
-      have hlen : as.length + 1 = n := by simpa using hl
-      rw [List.eraseDups_cons]
-      apply List.Pairwise.cons
-      · intro b hb
-        have hbmem : b ∈ as.filter (fun c => ! c == a) := by
-          simpa using hb
-        have hne : !(b == a) = true := (List.mem_filter.mp hbmem).2
-        have hba : b ≠ a := by
-          intro heq
-          subst heq
-          simp at hne
-        exact hba.symm
-      · apply ih (as.filter (fun c => ! c == a)).length
-        · have hle := List.length_filter_le (fun c => ! c == a) as
-          omega
-        · rfl
 
-private theorem count_eraseDups (l : List Nat) (k : Nat) :
-    l.eraseDups.count k = if k ∈ l then 1 else 0 := by
-  rw [List.nodup_iff_count_eq_ite.mp (nodup_eraseDups l)]
-  simp [List.mem_eraseDups]
 
-private theorem eraseDups_perm_of_same_mem {l₁ l₂ : List Nat}
-    (h : ∀ k, k ∈ l₁ ↔ k ∈ l₂) : l₁.eraseDups.Perm l₂.eraseDups := by
-  rw [List.perm_iff_count]
-  intro k
-  rw [count_eraseDups, count_eraseDups]
-  simp [h k]
 
 private theorem perm_sum {l₁ l₂ : List Nat} (h : l₁.Perm l₂) : l₁.sum = l₂.sum := by
   induction h with

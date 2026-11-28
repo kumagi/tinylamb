@@ -1,5 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_74fa5f602a
 import TinylambOpt.ResearchGoals.CloudBI.DeleteFiles
 import TinylambOpt.ResearchProofs.CloudBI.Common
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2eecef6a87
 
 /-!
 These models describe SQL scans and aggregates over file metadata and selected column
@@ -22,6 +24,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.CloudBI.DeleteFiles
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2eecef6a87.V1 (countP_le_length nodup_filter)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_74fa5f602a.V1 (any_filter band beq_comm_bool)
 
 open TinylambOpt.ResearchGoals.CloudBI.DeleteFiles
 open TinylambOpt.ResearchProofs.CloudBI.Helpers
@@ -63,34 +67,12 @@ used; no Mathlib.
 
 /-! ## Shared helpers -/
 
-/-- Commutativity of the `BEq` boolean test for lawful equality types. -/
-private theorem beq_comm_bool {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  by_cases h : (a == b) = true
-  · have hab : a = b := beq_iff_eq.mp h
-    subst hab
-    rfl
-  · have hne : ¬((b == a) = true) := fun hh => h (beq_iff_eq.mpr (Eq.symm (beq_iff_eq.mp hh)))
-    rw [Bool.eq_false_of_ne_true h, Bool.eq_false_of_ne_true hne]
 
 /-- Reassociation of boolean disjunction. -/
 private theorem or_ac2 (a b c : Bool) : ((a || b) || c) = (b || (a || c)) := by
   cases a <;> cases b <;> cases c <;> rfl
 
-/-- Both sides of a true conjunction are true. -/
-private theorem band {a b : Bool} (h : (a && b) = true) : a = true ∧ b = true := by
-  cases a <;> cases b <;> simp_all
 
-/-- `any` over a filter factors into a conjunctive predicate. -/
-private theorem any_filter (l : List α) (p q : α → Bool) :
-    (l.filter p).any q = l.any (fun x => p x && q x) := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      by_cases hp : p a = true
-      · rw [List.filter_cons_of_pos hp, List.any_cons, List.any_cons, ih]
-        by_cases hq : q a = true <;> simp [hp, hq]
-      · rw [List.filter_cons_of_neg hp, List.any_cons, ih]
-        simp [hp, Bool.false_or]
 
 /-! ## EqualityHorizon -/
 
@@ -260,12 +242,6 @@ private theorem countP_add_split (l : List α) (p q : α → Bool) :
       rw [List.countP_cons, List.countP_cons, List.countP_cons, List.countP_cons]
       cases hp : p a <;> cases hq : q a <;> simp <;> omega
 
-private theorem countP_le_length (l : List α) (p : α → Bool) : l.countP p ≤ l.length := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.countP_cons, List.length_cons]
-      cases hp : p a <;> simp <;> omega
 
 private theorem filter_not_countP (l : List α) (p : α → Bool) :
     (l.filter (fun x => !p x)).length = l.length - l.countP p := by
@@ -325,20 +301,6 @@ private theorem any_beq_eq_mem (T : List Nat) (x : Nat) :
         rw [Bool.or_eq_true]
         exact h.elim (fun hh => Or.inl (beq_iff_eq.mpr hh.symm)) (fun hh => Or.inr (ih.mpr hh))
 
-private theorem nodup_filter {α : Type} [BEq α] [LawfulBEq α] (l : List α) (h : l.Nodup)
-    (p : α → Bool) : (l.filter p).Nodup := by
-  induction l with
-  | nil => exact List.nodup_nil
-  | cons a as ih =>
-      by_cases hp : p a = true
-      · rw [List.filter_cons_of_pos hp]
-        rw [List.nodup_cons] at h ⊢
-        refine ⟨?_, ih h.2⟩
-        intro hmem
-        exact h.1 (List.mem_filter.mp hmem).1
-      · rw [List.filter_cons_of_neg hp]
-        rw [List.nodup_cons] at h
-        exact ih h.2
 
 private theorem footer_aux (T : List Nat) (n : Nat) :
     n - ((T.filter (fun q => q < n)).eraseDups).length =

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1b80ff0533
 import TinylambOpt.ResearchGoals.November26.Tpcds
 
 set_option maxHeartbeats 0
@@ -7,15 +8,10 @@ set_option linter.unnecessarySimpa false
 
 
 namespace TinylambOpt.ResearchProofs.November26.Tpcds.Goal_Q14
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1b80ff0533.V1 (comb)
 open TinylambOpt.ResearchGoals.BenchmarkRematch
 open TinylambOpt.ResearchGoals.November26.Tpcds
 
-private def comb (a b : Option Int) : Option Int :=
-  match a, b with
-  | some x, some y => some (x + y)
-  | some x, none => some x
-  | none, some y => some y
-  | none, none => none
 
 private theorem view (Z : List (Option Int)) :
     nsum Z = if (Z.filterMap id).isEmpty = true then none else some (Z.filterMap id).sum := rfl

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cb8fccacf7
 import TinylambOpt.ResearchGoals.JitKernels.PlanePredicates
 
 /-!
@@ -11,14 +12,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 namespace Nov26.Proof_PlanePredicates_PlaneComparisonWithoutDecode
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cb8fccacf7.V1 (foldBits_succ)
 open TinylambOpt.ResearchGoals.JitKernels.PlanePredicates
 
-private theorem foldBits_succ (x c w : Nat) :
-    foldBits x c (w + 1) =
-      (if bit x w == bit c w then foldBits x c w else bit c w) := by
-  unfold foldBits
-  rw [List.range_succ, List.foldl_append]
-  rfl
 
 private theorem foldBits_congr {x x' c c' w : Nat}
     (hx : ∀ j, j < w → bit x j = bit x' j)

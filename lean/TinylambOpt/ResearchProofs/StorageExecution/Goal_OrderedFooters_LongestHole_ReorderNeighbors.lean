@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2773f92107
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9a41c26eb0
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_822744bd3a
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,33 +17,17 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_ReorderNeighbors
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_822744bd3a.V1 (peak_map_le peak_mem_le suf_snoc)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2773f92107.V1 (reorderNeighbors_of_stitch)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9a41c26eb0.V1 (d max?_none_iff_nil peak_append_singleton peak_cons peak_le_of_all_le run step suf suf_eq_length_iff_all suf_le_length takeWhile_length_le tw_len_eq_iff_all z)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private def z (x : Nat) : Bool := x == 0
-private def suf (xs : List Nat) : Nat := (xs.reverse.takeWhile z).length
-private def run (xs : List Nat) (i : Nat) : Nat := ((xs.drop i).takeWhile z).length
-private def d (x : Nat) : Nat := if z x then 1 else 0
 
-private def step (st : Nat × Nat × Nat × Nat) (x : Nat) : Nat × Nat × Nat × Nat :=
-  match st with
-  | (n, p, t, l) =>
-      (n + 1, if p == n then n + d x else p,
-        if z x then t + 1 else 0, max l (if z x then t + 1 else 0))
 
-private theorem tw_len_eq_iff_all (p : Nat → Bool) (l : List Nat) :
-    (l.takeWhile p).length = l.length ↔ l.all p = true := by
-  induction l with
-  | nil => simp
-  | cons y ys ih => by_cases h : p y <;> simp [h, ih]
 
-private theorem takeWhile_length_le (p : Nat → Bool) (l : List Nat) :
-    (l.takeWhile p).length ≤ l.length := by
-  induction l with
-  | nil => simp
-  | cons y ys ih => by_cases h : p y <;> simp [h] <;> omega
 
 private theorem takeWhile_eq_take_length (p : Nat → Bool) (l : List Nat) :
     l.takeWhile p = l.take (l.takeWhile p).length := by
@@ -56,68 +43,13 @@ private theorem takeWhile_eq_take_length (p : Nat → Bool) (l : List Nat) :
 private theorem tw_singleton_len (x : Nat) : (List.takeWhile z [x]).length = d x := by
   cases h : z x <;> simp [h, d]
 
-private theorem suf_eq_length_iff_all (xs : List Nat) :
-    suf xs = xs.length ↔ xs.all z = true := by
-  unfold suf
-  rw [← List.length_reverse (as := xs)]
-  simpa [List.all_reverse] using (tw_len_eq_iff_all z xs.reverse)
 
-private theorem suf_le_length (xs : List Nat) : suf xs ≤ xs.length := by
-  unfold suf
-  rw [← List.length_reverse (as := xs)]
-  exact takeWhile_length_le z xs.reverse
 
-private theorem max?_none_iff_nil (l : List Nat) : l.max? = none ↔ l = [] := by
-  cases l with
-  | nil => simp
-  | cons y ys => simp [List.max?_cons]
 
-private theorem peak_mem_le (l : List Nat) (x : Nat) (hx : x ∈ l) : x ≤ peak l := by
-  unfold peak
-  cases hm : l.max? with
-  | none =>
-      have hnil : l = [] := (max?_none_iff_nil l).mp hm
-      simp [hnil] at hx
-  | some m =>
-      have hall : ∀ b ∈ l, b ≤ m := (List.max?_le_iff hm (x := m)).mp (Nat.le_refl m)
-      simpa [hm] using hall x hx
 
-private theorem peak_le_of_all_le (l : List Nat) (x : Nat) (h : ∀ b ∈ l, b ≤ x) :
-    peak l ≤ x := by
-  cases hm : l.max? with
-  | none =>
-      have hnil : l = [] := (max?_none_iff_nil l).mp hm
-      simp [hnil, peak]
-  | some m =>
-      have hmle : m ≤ x := (List.max?_le_iff hm (x := x)).mpr h
-      simpa [peak, hm] using hmle
 
-private theorem peak_cons (y : Nat) (ys : List Nat) : peak (y :: ys) = max y (peak ys) := by
-  cases h : ys.max? with
-  | none =>
-      have hnil : ys = [] := (max?_none_iff_nil ys).mp h
-      simp [hnil, peak]
-  | some m => simp [peak, List.max?_cons, h]
 
-private theorem peak_append_singleton (l : List Nat) (x : Nat) :
-    peak (l ++ [x]) = max (peak l) x := by
-  induction l with
-  | nil => simp [peak]
-  | cons y ys ih =>
-      rw [List.cons_append, peak_cons, ih, peak_cons]
-      simp [Nat.max_assoc]
 
-private theorem peak_map_le (n : Nat) (f g : Nat → Nat)
-    (h : ∀ i, i ∈ List.range n → f i ≤ g i) :
-    peak ((List.range n).map f) ≤ peak ((List.range n).map g) := by
-  induction n with
-  | zero => simp [peak]
-  | succ n ih =>
-      rw [List.range_succ, List.map_append, List.map_append]
-      simp only [List.map_singleton]
-      rw [peak_append_singleton, peak_append_singleton]
-      exact Nat.max_le.mpr ⟨Nat.le_trans (ih (by intro i hi; exact h i (by simp [List.mem_range] at hi ⊢; omega))) (Nat.le_max_left _ _),
-        Nat.le_trans (h n (by simp)) (Nat.le_max_right _ _)⟩
 
 private theorem rev_tw_rev (xs : List Nat) :
     (xs.reverse.takeWhile z).reverse = xs.drop (xs.length - suf xs) := by
@@ -198,11 +130,6 @@ private theorem run_append_singleton (a : List Nat) (x : Nat) (i : Nat) (hi : i 
     rw [if_neg hc]
     simp [h]
 
-private theorem suf_snoc (a : List Nat) (x : Nat) :
-    suf (a ++ [x]) = if z x then suf a + 1 else 0 := by
-  unfold suf
-  rw [List.reverse_append]
-  cases h : z x <;> simp [h, List.takeWhile_cons]
 
 private theorem lz_snoc (a : List Nat) (x : Nat) :
     longestZero (a ++ [x]) = max (longestZero a) (if z x then suf a + 1 else 0) := by
@@ -352,17 +279,6 @@ private theorem stitch_agg : stitch agg := by
         rw [ih]
   simpa using hrev b.reverse
 
-private theorem reorderNeighbors_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) :
-    reorderNeighbors f := by
-  intro pre a b suf hcomm
-  have stepCtx : ∀ x y : List Nat,
-      f.reference (pre ++ x ++ y ++ suf) =
-        f.join (f.join (f.reference pre) (f.join (f.reference x) (f.reference y)))
-          (f.reference suf) := by
-    intro x y
-    rw [show pre ++ x ++ y ++ suf = (pre ++ (x ++ y)) ++ suf by simp [List.append_assoc]]
-    rw [← h, ← h, ← h]
-  rw [stepCtx a b, stepCtx b a, hcomm]
 
 theorem sound_ReorderNeighbors : LongestHole.ReorderNeighbors.Goal :=
   reorderNeighbors_of_stitch agg stitch_agg

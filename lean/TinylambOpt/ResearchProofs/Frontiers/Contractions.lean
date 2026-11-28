@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bca80db018
 import TinylambOpt.ResearchGoals.Frontiers.Contractions
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1d1bcab6c6
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -25,78 +27,20 @@ Refuted by counterexample
 -/
 
 namespace TinylambOpt.ResearchProofs.Frontiers.Contractions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1d1bcab6c6.V1 (beq_comm sum_map_add sum_map_congr sum_map_mul_left sum_map_mul_right sum_map_neg sum_map_sub sum_map_zero sum_swap)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bca80db018.V1 (sum_map_nonneg)
 
 open TinylambOpt.ResearchGoals.Frontiers.Contractions
 
 set_option maxHeartbeats 0
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map fun x => f x + g x).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
-private theorem sum_map_sub {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map fun x => f x - g x).sum = (xs.map f).sum - (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
-private theorem sum_map_neg {α : Type} (xs : List α) (f : α → Int) :
-    (xs.map fun x => - f x).sum = - (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
-private theorem sum_map_mul_left {α : Type} (xs : List α) (c : Int) (f : α → Int) :
-    (xs.map fun x => c * f x).sum = c * (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      rw [Int.mul_add]
 
-private theorem sum_map_mul_right {α : Type} (xs : List α) (f : α → Int) (c : Int) :
-    (xs.map fun x => f x * c).sum = (xs.map f).sum * c := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      rw [Int.add_mul]
 
-private theorem sum_map_congr {α : Type} (xs : List α) (f g : α → Int)
-    (h : ∀ x ∈ xs, f x = g x) : (xs.map f).sum = (xs.map g).sum := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h x (by simp), ih (by intro y hy; exact h y (by simp [hy]))]
 
-private theorem sum_map_zero {α : Type} (xs : List α) : (xs.map fun _ => (0 : Int)).sum = 0 := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem sum_map_nonneg {α : Type} (xs : List α) (f : α → Int)
-    (h : ∀ x ∈ xs, 0 ≤ f x) : 0 ≤ (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      have hx := h x (by simp)
-      have ht := ih (by intro y hy; exact h y (by simp [hy]))
-      omega
 
 private theorem total_congr (n : Nat) (f g : Nat → Int)
     (h : ∀ i, i < n → f i = g i) : total n f = total n g := by
@@ -157,17 +101,6 @@ private theorem total_zero (n : Nat) : total n (fun _ => (0 : Int)) = 0 := by
   unfold total
   exact sum_map_zero (List.range n)
 
-private theorem sum_swap {α β : Type} (xs : List α) (ys : List β) (f : α → β → Int) :
-    (xs.map fun x => (ys.map fun y => f x y).sum).sum =
-      (ys.map fun y => (xs.map fun x => f x y).sum).sum := by
-  induction xs with
-  | nil =>
-      simp only [List.map_nil, List.sum_nil]
-      exact (sum_map_zero ys).symm
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [sum_map_add]
-      rw [ih]
 
 private theorem total_swap (n m : Nat) (f : Nat → Nat → Int) :
     total n (fun i => total m (fun j => f i j)) =
@@ -175,17 +108,6 @@ private theorem total_swap (n m : Nat) (f : Nat → Nat → Int) :
   unfold total
   exact sum_swap (List.range n) (List.range m) f
 
-private theorem beq_comm {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have heq : a = b := beq_iff_eq.mp h
-    subst b
-    simp
-  · intro h
-    have heq : b = a := beq_iff_eq.mp h
-    subst a
-    simp
 
 private theorem total_indicator (n k : Nat) (hk : k < n) (f : Nat → Int) :
     total n (fun c => if c == k then f c else 0) = f k := by

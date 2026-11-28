@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8dd0ec73a0
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -17,6 +19,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_RepeatPower
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8dd0ec73a0.V1 (getD_max_le le_getD_max mem_of_mem_takeWhile takeWhile_all_true takeWhile_append_false takeWhile_append_true takeWhile_eq_take_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09.V1 (gen repeatPower_of_stitch)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -24,9 +28,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
 
 /-! ## Small-input truth checks -/
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
 private def probe (n k : Nat) : Bool :=
   (gen n).all (fun xs =>
@@ -37,102 +38,13 @@ private def probe (n k : Nat) : Bool :=
 
 /-! ## Generic binary-power derivation from a stitching fold -/
 
-private theorem repeatPower_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) : repeatPower f := by
-  intro xs n
-  induction n using Nat.strongRecOn with
-  | _ k ih =>
-    unfold repeatState
-    by_cases hk : k = 0
-    · simp [hk]
-    · simp only [hk, dite_false]
-      have hdiv : k / 2 < k := Nat.div_lt_self (by omega) (by decide)
-      have ih2 := ih (k / 2) hdiv
-      let a := repeatState f (f.reference xs) (k / 2)
-      have ha' : a = f.reference (List.replicate (k / 2) xs).flatten := by simpa [a] using ih2
-      have hjoin : f.join a a = f.reference ((List.replicate (k / 2) xs).flatten ++ (List.replicate (k / 2) xs).flatten) := by
-        rw [ha']; exact h _ _
-      have hrep2 : (List.replicate (k / 2) xs).flatten ++ (List.replicate (k / 2) xs).flatten =
-          (List.replicate (k / 2 * 2) xs).flatten := by
-        rw [← List.flatten_append]
-        congr 1
-        rw [show k / 2 * 2 = k / 2 + k / 2 by omega, ← List.replicate_append_replicate]
-      by_cases he : k % 2 = 0
-      · have hk2 : k / 2 * 2 = k := by omega
-        have hcond : (k % 2 == 0) = true := by simp [he]
-        simp only [hcond, ite_true]
-        change f.join a a = f.reference (List.replicate k xs).flatten
-        rw [hjoin, hrep2, hk2]
-      · have hodd : k % 2 = 1 := by omega
-        have hk1 : k = k / 2 * 2 + 1 := by omega
-        have hcond : (k % 2 == 0) = false := by simp [hodd]
-        simp only [hcond]
-        change f.join (f.join a a) (f.reference xs) = f.reference (List.replicate k xs).flatten
-        rw [hjoin, hrep2, h]
-        congr 1
-        rw [hk1, show k / 2 * 2 + 1 = (k / 2 + k / 2) + 1 by omega, ← List.replicate_append_replicate,
-            List.flatten_append, List.replicate_one, List.flatten_singleton]
-        have heq : (k / 2 + k / 2 + 1) / 2 * 2 = k / 2 + k / 2 := by omega
-        simp [heq]
 
 /-! ## Elementary `takeWhile` facts -/
 
-private theorem takeWhile_append_of_all {p : Nat → Bool} (a b : List Nat)
-    (h : ∀ x ∈ a, p x = true) : (a ++ b).takeWhile p = a ++ b.takeWhile p := by
-  induction a with
-  | nil => simp
-  | cons x xs ih =>
-      have hx : p x = true := h x (by simp)
-      have hrest : ∀ y ∈ xs, p y = true := fun y hy => h y (by simp [hy])
-      simp only [List.cons_append, List.takeWhile_cons]
-      simp [hx, ih hrest]
 
-private theorem takeWhile_self_of_all {p : Nat → Bool} (a : List Nat)
-    (h : ∀ x ∈ a, p x = true) : a.takeWhile p = a := by
-  induction a with
-  | nil => simp
-  | cons x xs ih =>
-      have hx : p x = true := h x (by simp)
-      simp [hx, ih (fun y hy => h y (by simp [hy]))]
 
-private theorem takeWhile_append_of_bad {p : Nat → Bool} (a b : List Nat)
-    (h : ∃ x ∈ a, p x = false) : (a ++ b).takeWhile p = a.takeWhile p := by
-  induction a with
-  | nil => rcases h with ⟨x, hx, _⟩; simp at hx
-  | cons x xs ih =>
-      by_cases hx : p x = true
-      · have h' : ∃ y ∈ xs, p y = false := by
-          rcases h with ⟨y, hy, hpy⟩
-          simp at hy
-          rcases hy with rfl | hy
-          · simp [hx] at hpy
-          · exact ⟨y, hy, hpy⟩
-        simp only [List.cons_append, List.takeWhile_cons]
-        simp [hx, ih h']
-      · have hx' : p x = false := by cases hp : p x <;> simp_all
-        simp only [List.cons_append, List.takeWhile_cons]
-        simp [hx']
 
-private theorem mem_of_mem_takeWhile {p : Nat → Bool} {l : List Nat} {x : Nat}
-    (h : x ∈ l.takeWhile p) : p x = true := by
-  induction l generalizing x with
-  | nil => simp at h
-  | cons a as ih =>
-      simp only [List.takeWhile_cons] at h
-      by_cases hp : p a = true
-      · simp [hp] at h
-        rcases h with rfl | h
-        · exact hp
-        · exact ih h
-      · simp [hp] at h
 
-private theorem takeWhile_eq_take_length {p : Nat → Bool} (l : List Nat) :
-    l.takeWhile p = l.take (l.takeWhile p).length := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      by_cases hp : p a = true
-      · simpa [List.takeWhile_cons, hp] using congrArg (fun t => a :: t) ih
-      · simp [hp]
 
 private theorem takeWhile_length_lt_of_bad {p : Nat → Bool} {l : List Nat} {x : Nat}
     (hx : x ∈ l) (hbad : p x = false) : (l.takeWhile p).length < l.length := by
@@ -175,21 +87,7 @@ private theorem exists_bad_of_not_all {p : Nat → Bool} {l : List Nat}
 
 /-! ## Max of an optional list -/
 
-private theorem getD_max_le {l : List Nat} {b : Nat} (h : ∀ x ∈ l, x ≤ b) : l.max?.getD 0 ≤ b := by
-  cases hm : l.max? with
-  | none => simp [Option.getD]
-  | some m =>
-      simp only [Option.getD]
-      exact h m (List.max?_mem hm)
 
-private theorem le_getD_max {l : List Nat} {x : Nat} (hx : x ∈ l) : x ≤ l.max?.getD 0 := by
-  cases hm : l.max? with
-  | none =>
-      have : l = [] := List.max?_eq_none_iff.mp hm
-      simp [this] at hx
-  | some m =>
-      simp only [Option.getD]
-      exact (List.max?_le_iff hm).mp (Nat.le_refl m) x hx
 
 private theorem run_le_longest (xs : List Nat) (i : Nat) (hi : i ≤ xs.length) :
     ((xs.drop i).takeWhile (· == 0)).length ≤ longestZero xs := by
@@ -221,7 +119,7 @@ private theorem bridgeRun : BridgeRun.Goal := by
       by_cases hall : ∀ x ∈ a.drop i, (x == 0) = true
       · have htw : ((a.drop i ++ b).takeWhile (· == 0)).length =
             (a.length - i) + (b.takeWhile (· == 0)).length := by
-          rw [takeWhile_append_of_all _ _ hall]
+          rw [takeWhile_append_true _ _ hall]
           simp [List.length_append, List.length_drop]
         have hs_bound : a.length - i ≤ (a.reverse.takeWhile (· == 0)).length := by
           have hrev : (a.drop i).reverse = a.reverse.take (a.length - i) := by rw [List.reverse_drop]
@@ -235,7 +133,7 @@ private theorem bridgeRun : BridgeRun.Goal := by
       · obtain ⟨x, hx, hbadx⟩ := exists_bad_of_not_all hall
         have htw : ((a.drop i ++ b).takeWhile (· == 0)).length =
             ((a.drop i).takeWhile (· == 0)).length := by
-          rw [takeWhile_append_of_bad _ _ ⟨x, hx, hbadx⟩]
+          rw [takeWhile_append_false _ _ ⟨x, hx, hbadx⟩]
         rw [htw]
         exact Nat.le_trans (run_le_longest a i hia)
           (Nat.le_max_left (longestZero a)
@@ -260,13 +158,13 @@ private theorem bridgeRun : BridgeRun.Goal := by
           omega)
         by_cases hall : ∀ x ∈ a.drop i, (x == 0) = true
         · have htw_a : ((a.drop i).takeWhile (· == 0)).length = a.length - i := by
-            rw [takeWhile_self_of_all _ hall]
+            rw [takeWhile_all_true _ hall]
             simp [List.length_drop]
           have htw_ab : (((a ++ b).drop i).takeWhile (· == 0)).length =
               (a.length - i) + (b.takeWhile (· == 0)).length := by
             rw [List.drop_append, Nat.sub_eq_zero_of_le hi]
             simp
-            rw [takeWhile_append_of_all _ _ hall]
+            rw [takeWhile_append_true _ _ hall]
             simp [List.length_append, List.length_drop]
           rw [htw_ab] at hle
           omega
@@ -275,7 +173,7 @@ private theorem bridgeRun : BridgeRun.Goal := by
               ((a.drop i).takeWhile (· == 0)).length := by
             rw [List.drop_append, Nat.sub_eq_zero_of_le hi]
             simp
-            rw [takeWhile_append_of_bad _ _ ⟨x, hx, hbadx⟩]
+            rw [takeWhile_append_false _ _ ⟨x, hx, hbadx⟩]
           rw [htw] at hle
           exact hle
       · apply longestZero_le_of_runs_le
@@ -305,7 +203,7 @@ private theorem bridgeRun : BridgeRun.Goal := by
           (a.length - i) + (b.takeWhile (· == 0)).length := by
         rw [List.drop_append, Nat.sub_eq_zero_of_le hi_le]
         simp
-        rw [takeWhile_append_of_all _ _ hall]
+        rw [takeWhile_append_true _ _ hall]
         simp [List.length_append, List.length_drop]
       have hle := run_le_longest (a ++ b) i (by
         simp [List.length_append]
@@ -321,10 +219,10 @@ private theorem stitch_agg : stitch agg := by
   simp only [agg, List.length_append]
   refine Prod.ext rfl (Prod.ext ?_ (Prod.ext ?_ ?_))
   · by_cases ha : ∀ x ∈ a, (x == 0) = true
-    · rw [takeWhile_append_of_all _ _ ha, takeWhile_self_of_all _ ha]
+    · rw [takeWhile_append_true _ _ ha, takeWhile_all_true _ ha]
       simp
     · obtain ⟨x, hx, hbadx⟩ := exists_bad_of_not_all ha
-      rw [takeWhile_append_of_bad _ _ ⟨x, hx, hbadx⟩]
+      rw [takeWhile_append_false _ _ ⟨x, hx, hbadx⟩]
       have hne : (a.takeWhile (· == 0)).length ≠ a.length := by
         intro heq
         have hlt := takeWhile_length_lt_of_bad (p := fun x => x == 0) (l := a) hx hbadx
@@ -332,11 +230,11 @@ private theorem stitch_agg : stitch agg := by
       simp [hne]
   · by_cases hb : ∀ x ∈ b, (x == 0) = true
     · have hb_rev : ∀ x ∈ b.reverse, (x == 0) = true := fun x hx => hb x (List.mem_reverse.mp hx)
-      rw [List.reverse_append, takeWhile_append_of_all _ _ hb_rev, takeWhile_self_of_all _ hb_rev]
+      rw [List.reverse_append, takeWhile_append_true _ _ hb_rev, takeWhile_all_true _ hb_rev]
       simp
     · obtain ⟨x, hx, hbadx⟩ := exists_bad_of_not_all hb
       have hxr : x ∈ b.reverse := List.mem_reverse.mpr hx
-      rw [List.reverse_append, takeWhile_append_of_bad _ _ ⟨x, hxr, hbadx⟩]
+      rw [List.reverse_append, takeWhile_append_false _ _ ⟨x, hxr, hbadx⟩]
       have hne : (b.reverse.takeWhile (· == 0)).length ≠ b.length := by
         intro heq
         have hlt := takeWhile_length_lt_of_bad (p := fun x => x == 0) (l := b.reverse) hxr hbadx

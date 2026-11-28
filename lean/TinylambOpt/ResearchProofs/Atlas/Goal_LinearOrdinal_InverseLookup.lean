@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -15,15 +16,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LinearOrdinal_InverseLookup
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_some_eq_map filter_congr_bool filter_map_pair_snd)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.LinearOrdinal
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
     (h : ∀ i, i < n → f i = some (g i)) :
@@ -44,20 +41,7 @@ private theorem rows_map (c : Config) :
   intro i hi
   simp [layout]
 
-private theorem filter_map_pair_snd {α : Type} [BEq α] (xs : List Nat) (f : Nat → α) (v : α) :
-    ((xs.map (fun i => (i, f i))).filter (fun r => r.2 == v)).map Prod.fst =
-      xs.filter (fun i => f i == v) := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => by_cases h : f x == v <;> simp [h, ih]
 
-private theorem filter_congr_bool {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem filter_range_eq (n k : Nat) :
     (List.range n).filter (fun i => i == k) = if k < n then [k] else [] := by

@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5d0c1303b0
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_689a95a1eb
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -18,6 +20,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.FriendBridgeCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_689a95a1eb.V1 (rsum_comm rsum_congr rsum_indB rsum_indC)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5d0c1303b0.V1 (indA indA_le_one indA_nonneg indA_spec indB indB_le_one indB_nonneg indB_spec indC indC_le_one indC_nonneg indC_spec int_sum_nat ne_zero_false_of_beq_zero ne_zero_true_of_not_beq_zero rsum rsum_add rsum_const_mul rsum_mul_const rsum_succ rsum_zero rsum_zero_const sum_bool)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.FriendBridge
@@ -25,29 +29,13 @@ open TinylambOpt.ResearchGoals.Frontiers.Contractions (total dot)
 
 /-! ## Finite sum helpers (Std only). -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
 private def triple (n : Nat) (f : Nat → Nat → Nat → Int) : Int :=
   rsum n (fun x1 => rsum n (fun x2 => rsum n (fun x3 => f x1 x2 x3)))
 
-private theorem rsum_zero (f : Nat → Int) : rsum 0 f = 0 := by simp [rsum]
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n + 1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih (fun i hi => h i (Nat.lt_succ_of_lt hi)),
-        h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
 private theorem rsum_neg (n : Nat) (f : Nat → Int) : rsum n (fun i => -f i) = -rsum n f := by
   induction n with
@@ -59,38 +47,9 @@ private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
   simp only [Int.sub_eq_add_neg]
   rw [rsum_add, rsum_neg]
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.mul_add]
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.add_mul]
 
-private theorem rsum_zero_const (m : Nat) : rsum m (fun _ => (0 : Int)) = 0 := by
-  induction m with
-  | zero => simp [rsum]
-  | succ m ih => rw [rsum_succ, ih]; simp
 
-private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
-    rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by
-  induction n with
-  | zero =>
-      rw [rsum_zero]
-      rw [show rsum m (fun j => rsum 0 (fun i => f i j)) = rsum m (fun _ => (0 : Int)) by
-        apply rsum_congr; intro j hj; rw [rsum_zero]]
-      exact (rsum_zero_const m).symm
-  | succ n ih =>
-      rw [rsum_succ]
-      rw [ih]
-      rw [show rsum m (fun j => rsum (n + 1) (fun i => f i j)) =
-          rsum m (fun j => rsum n (fun i => f i j) + f n j) by
-        apply rsum_congr; intro j hj; rw [rsum_succ]]
-      rw [rsum_add]
 
 private theorem rsum_product (n m : Nat) (f g : Nat → Int) :
     rsum n (fun i => rsum m (fun j => f i * g j)) = rsum n f * rsum m g := by
@@ -121,15 +80,6 @@ private theorem rsum_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i 
       have hi := ih (fun i hii => h i (Nat.lt_succ_of_lt hii))
       omega
 
-private theorem sum_bool {α} (l : List α) (p : α → Bool) :
-    (l.map (fun x => if p x then (1 : Int) else 0)).sum = (l.countP p : Int) := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      by_cases h : p a = true
-      · simp [h, ih]; omega
-      · have h' : p a = false := by cases hpa : p a <;> simp_all
-        simp [h', ih]
 
 private theorem rsum_ite_eq (n k : Nat) (f : Nat → Int) :
     rsum n (fun i => if i == k then f i else 0) = if k < n then f k else 0 := by
@@ -204,41 +154,12 @@ private theorem bool_eq_false_of_ne {a b : Nat} (h : a ≠ b) : (a == b) = false
 
 /-! ## FriendBridge path indicators and explicit reference. -/
 
-private def indA (db : DB) (b : Bind) (x : Nat) : Int := if db 0 (b 0) x == 0 then 0 else 1
-private def indB (db : DB) (x y : Nat) : Int := if db 1 x y == 0 then 0 else 1
-private def indC (db : DB) (x y : Nat) : Int := if db 2 x y == 0 then 0 else 1
 private def indD (db : DB) (b : Bind) (x : Nat) : Int := if db 3 x (b 4) == 0 then 0 else 1
 
-private theorem ne_zero_false_of_beq_zero {z : Int} (h : z == 0) : (z != 0) = false := by
-  have hz : z = 0 := beq_iff_eq.mp h
-  simp [hz]
 
-private theorem ne_zero_true_of_not_beq_zero {z : Int} (h : ¬ z == 0) : (z != 0) = true := by
-  cases h' : z != 0
-  · have hz : z = 0 := by
-      have : (z == 0) = true := by simpa using h'
-      exact beq_iff_eq.mp this
-    have hbeq : (z == 0) = true := by simp [hz]
-    exact False.elim (h hbeq)
-  · rfl
 
-private theorem indA_spec (db : DB) (b : Bind) (x : Nat) :
-    indA db b x = if db 0 (b 0) x != 0 then 1 else 0 := by
-  by_cases h : db 0 (b 0) x == 0
-  · simp [indA, h, ne_zero_false_of_beq_zero h]
-  · simp [indA, h, ne_zero_true_of_not_beq_zero h]
 
-private theorem indB_spec (db : DB) (x y : Nat) :
-    indB db x y = if db 1 x y != 0 then 1 else 0 := by
-  by_cases h : db 1 x y == 0
-  · simp [indB, h, ne_zero_false_of_beq_zero h]
-  · simp [indB, h, ne_zero_true_of_not_beq_zero h]
 
-private theorem indC_spec (db : DB) (x y : Nat) :
-    indC db x y = if db 2 x y != 0 then 1 else 0 := by
-  by_cases h : db 2 x y == 0
-  · simp [indC, h, ne_zero_false_of_beq_zero h]
-  · simp [indC, h, ne_zero_true_of_not_beq_zero h]
 
 private theorem indD_spec (db : DB) (b : Bind) (x : Nat) :
     indD db b x = if db 3 x (b 4) != 0 then 1 else 0 := by
@@ -246,26 +167,14 @@ private theorem indD_spec (db : DB) (b : Bind) (x : Nat) :
   · simp [indD, h, ne_zero_false_of_beq_zero h]
   · simp [indD, h, ne_zero_true_of_not_beq_zero h]
 
-private theorem indA_nonneg (db : DB) (b : Bind) (x : Nat) : 0 ≤ indA db b x := by
-  rw [indA_spec]; split <;> omega
 
-private theorem indB_nonneg (db : DB) (x y : Nat) : 0 ≤ indB db x y := by
-  rw [indB_spec]; split <;> omega
 
-private theorem indC_nonneg (db : DB) (x y : Nat) : 0 ≤ indC db x y := by
-  rw [indC_spec]; split <;> omega
 
 private theorem indD_nonneg (db : DB) (b : Bind) (x : Nat) : 0 ≤ indD db b x := by
   rw [indD_spec]; split <;> omega
 
-private theorem indA_le_one (db : DB) (b : Bind) (x : Nat) : indA db b x ≤ 1 := by
-  rw [indA_spec]; split <;> omega
 
-private theorem indB_le_one (db : DB) (x y : Nat) : indB db x y ≤ 1 := by
-  rw [indB_spec]; split <;> omega
 
-private theorem indC_le_one (db : DB) (x y : Nat) : indC db x y ≤ 1 := by
-  rw [indC_spec]; split <;> omega
 
 private theorem indD_le_one (db : DB) (b : Bind) (x : Nat) : indD db b x ≤ 1 := by
   rw [indD_spec]; split <;> omega
@@ -326,10 +235,6 @@ private theorem support3_eq (n : Nat) (db : DB) (b : Bind) :
     exact if_eq_zero_iff_ne (db 3 x (b 4))]
   exact sum_bool_nat (List.range n) (fun x => db 3 x (b 4) != 0)
 
-private theorem int_sum_nat (l : List Nat) : (l.map (fun x : Nat => (x : Int))).sum = (l.sum : Int) := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
 private theorem rsum_indA (n : Nat) (db : DB) (b : Bind) :
     rsum n (fun x => indA db b x) = (sA n db b : Int) := by
@@ -339,23 +244,7 @@ private theorem rsum_indA (n : Nat) (db : DB) (b : Bind) :
   unfold rsum sA
   exact sum_bool (List.range n) (fun x => db 0 (b 0) x != 0)
 
-private theorem rsum_indB (n : Nat) (db : DB) (x : Nat) :
-    rsum n (fun y => indB db x y) =
-      ((List.range n).countP (fun y => db 1 x y != 0) : Int) := by
-  rw [show rsum n (fun y => indB db x y) =
-      rsum n (fun y => if db 1 x y != 0 then 1 else 0) by
-    apply rsum_congr; intro i hi; exact indB_spec db x i]
-  unfold rsum
-  exact sum_bool (List.range n) (fun y => db 1 x y != 0)
 
-private theorem rsum_indC (n : Nat) (db : DB) (x : Nat) :
-    rsum n (fun y => indC db x y) =
-      ((List.range n).countP (fun y => db 2 x y != 0) : Int) := by
-  rw [show rsum n (fun y => indC db x y) =
-      rsum n (fun y => if db 2 x y != 0 then 1 else 0) by
-    apply rsum_congr; intro i hi; exact indC_spec db x i]
-  unfold rsum
-  exact sum_bool (List.range n) (fun y => db 2 x y != 0)
 
 private theorem rsum_indB2 (n : Nat) (db : DB) :
     rsum n (fun x => rsum n (fun y => indB db x y)) = (sB n db : Int) := by

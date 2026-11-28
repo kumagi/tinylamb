@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -20,6 +22,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.ZeroFrames
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6.V1 (beq_comm_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (flatMap_map pairs_cons zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.ZeroFrames
@@ -54,11 +58,6 @@ private theorem countP_succ_range (p : Nat → Bool) (n : Nat) :
   rw [List.range_succ_eq_map]
   simp only [List.countP_cons, List.countP_map, Function.comp_def]
 
-private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β) (xs : List α) :
-    (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons a as ih => simp [ih]
 
 private theorem flatMap_congr_left {α β : Type} {l : List α} {f g : α → List β}
     (h : ∀ a ∈ l, f a = g a) : l.flatMap f = l.flatMap g := by
@@ -69,14 +68,6 @@ private theorem flatMap_congr_left {α β : Type} {l : List α} {f g : α → Li
       rw [h a (by simp)]
       rw [ih (by intro b hb; exact h b (by simp [hb]))]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
 private theorem take_of_length_le {α : Type} (xs : List α) (n : Nat) (h : xs.length ≤ n) :
     xs.take n = xs := by
@@ -113,9 +104,6 @@ private theorem choose2_succ (n : Nat) : choose2 (n + 2) = choose2 (n + 1) + (n 
   rw [show (n + 2) * (n + 1) = (n + 1) * n + 2 * (n + 1) by grind]
   rw [Nat.add_mul_div_left _ _ (by decide : 0 < 2)]
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor <;> intro h <;> exact beq_iff_eq.mpr (beq_iff_eq.mp h).symm
 
 private theorem beq_add_right (a b s : Int) : (a + b == s + b) = (a == s) := by
   apply Bool.eq_iff_iff.mpr
@@ -164,13 +152,6 @@ private theorem sum_replicate_int (a : Int) (n : Nat) :
 private def tieCount (l : List Int) : Nat :=
   (pairs l).countP (fun q : Int × Int => q.1 == q.2)
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  rw [List.zipIdx_cons]
-  simp only [List.flatMap_cons, List.drop]
-  rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
-  rw [flatMap_map]
 
 private theorem tieCount_cons (a : Int) (l : List Int) :
     tieCount (a :: l) = tieCount l + l.countP (fun b : Int => a == b) := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_49db87d686
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_RunLimit_Cofactor
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_49db87d686.V1 (map_bind_getD option_map_ext run_cons)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.RunLimit
@@ -28,23 +30,8 @@ private def check : Bool :=
 
 #eval check
 
-private theorem option_map_ext {α : Type} (o : Option α) (f g : α → Nat)
-    (h : ∀ x, f x = g x) : (o.map f).getD 0 = (o.map g).getD 0 := by
-  cases o with
-  | none => simp
-  | some x => simp [h]
 
-private theorem map_bind_getD {α β : Type} (o : Option α) (f : α → Option β)
-    (g : β → Nat) :
-    ((o.bind f).map g).getD 0 =
-      (o.map (fun x => ((f x).map g).getD 0)).getD 0 := by
-  cases o <;> simp
 
-private theorem run_cons (m : Machine) (q : Nat) (b : Bool) (bs : List Bool) :
-    run m q (b :: bs) = (m.step q b).bind (fun q' => run m q' bs) := by
-  cases h : m.step q b with
-  | none => simp [run, h]
-  | some q' => simp [run, h]
 
 @[simp] private theorem sum_map_zero {β : Type} (ws : List β) :
     (ws.map (fun _ : β => (0 : Nat))).sum = 0 := by

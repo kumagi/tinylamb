@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.SmallDimDenseArrayDirectLookup
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6
 
 /-!
 Proved
@@ -15,15 +16,10 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.SmallDimDenseArrayDirectLookup
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6.V1 (beq_comm_int)
 
 open TinylambOpt.ResearchGoals.SmallDimDenseArrayDirectLookup
 
-private theorem beq_symm_int (a b : Int) : (a == b) = (b == a) := by
-  by_cases h : a = b
-  · subst b
-    simp
-  · have h' : b ≠ a := by intro hb; exact h hb.symm
-    rw [beq_eq_false_iff_ne.mpr h, beq_eq_false_iff_ne.mpr h']
 
 private def optFactVal (d1 d2 : List DimRow) (min1 : Int) (span1 : Nat)
     (min2 : Int) (span2 : Nat) (f : FactRow) (a1 a2 : Int) : Option (Option Int) :=
@@ -255,7 +251,7 @@ private theorem refFactRows_eq_optFactVal
                 intro r1 r2
                 cases hk2' : r2.k with
                 | none => simp [p2, hk2']
-                | some k2' => simp [p2, hk2', beq_symm_int k2 k2']
+                | some k2' => simp [p2, hk2', beq_comm_int k2 k2']
               simp only [hrow2]
               have hrow1 : ∀ r1 : DimRow,
                   (match (some k1 : Option Int), r1.k with
@@ -273,7 +269,7 @@ private theorem refFactRows_eq_optFactVal
                 intro r1
                 cases hk1' : r1.k with
                 | none => simp [p1, hk1']
-                | some k1' => simp [p1, hk1', beq_symm_int k1 k1']
+                | some k1' => simp [p1, hk1', beq_comm_int k1 k1']
               simp only [hrow1]
               have hinner : ∀ r1 : DimRow,
                   (d2.filter DimRow.pred).filterMap (fun r2 =>

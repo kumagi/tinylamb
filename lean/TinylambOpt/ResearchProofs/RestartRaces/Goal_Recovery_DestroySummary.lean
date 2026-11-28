@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c8dfe1860b
 import TinylambOpt.ResearchGoals.RestartRaces.Recovery
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 namespace TinylambOpt.ResearchProofs.RestartRaces.Recovery_DestroySummary
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c8dfe1860b.V1 (foldl_max_le init_le_foldl_max mem_le_foldl_max)
 
 open TinylambOpt.ResearchGoals.RestartRaces.Recovery.DestroySummary
 
@@ -24,32 +26,8 @@ private theorem maxD_eq_foldl (l : List Nat) : maxD l = l.foldl max 0 := by
   | nil => simp [maxD, List.max?]
   | cons a as => simp [maxD, List.max?, Nat.max_eq_right (Nat.zero_le a)]
 
-private theorem init_le_foldl_max (l : List Nat) (c : Nat) : c ≤ l.foldl max c := by
-  induction l generalizing c with
-  | nil => simp
-  | cons a l ih =>
-      simp only [List.foldl_cons]
-      exact Nat.le_trans (Nat.le_max_left c a) (ih (max c a))
 
-private theorem mem_le_foldl_max (l : List Nat) (c x : Nat) (h : x ∈ l) : x ≤ l.foldl max c := by
-  induction l generalizing c x with
-  | nil => simp at h
-  | cons a l ih =>
-      simp only [List.mem_cons] at h
-      simp only [List.foldl_cons]
-      rcases h with hxa | hx
-      · subst x
-        exact Nat.le_trans (Nat.le_max_right c a) (init_le_foldl_max l (max c a))
-      · exact ih (max c a) x hx
 
-private theorem foldl_max_le (l : List Nat) (c t : Nat) (h : ∀ x ∈ l, x ≤ t) (hc : c ≤ t) :
-    l.foldl max c ≤ t := by
-  induction l generalizing c with
-  | nil => exact hc
-  | cons a l ih =>
-      simp only [List.foldl_cons]
-      exact ih (max c a) (fun x hx => h x (by simp [hx]))
-        (Nat.max_le.mpr ⟨hc, h a (by simp)⟩)
 
 private theorem mem_le_maxD (l : List Nat) (x : Nat) (h : x ∈ l) : x ≤ maxD l := by
   rw [maxD_eq_foldl]

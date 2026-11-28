@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1ee9bb02c9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_45c1508310
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,15 +16,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_GiniDistance_VarianceFence
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1ee9bb02c9.V1 (sq_nonneg)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_45c1508310.V1 (flatMap_map pairs_cons rowsOf zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 /-! ### Exhaustive sanity check on small inputs -/
 
-private def rowsOf : Nat → List Int → List (List Int)
-  | 0, _ => [[]]
-  | n + 1, pool => pool.flatMap (fun r => (rowsOf n pool).map (r :: ·))
 
 private def smallPool : List Int := [-2, -1, 0, 1, 2]
 
@@ -32,28 +33,8 @@ private def smallPool : List Int := [-2, -1, 0, 1, 2]
 
 /-! ### `pairs` length -/
 
-private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β)
-    (xs : List α) : (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a xs ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  rw [List.zipIdx_cons]
-  simp only [List.flatMap_cons, List.drop]
-  rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
-  rw [flatMap_map]
 
 private theorem even_pred_mul (n : Nat) : ∃ k : Nat, n * (n - 1) = 2 * k := by
   rcases Nat.mod_two_eq_zero_or_one n with h | h
@@ -105,10 +86,6 @@ private theorem pairs_length (xs : Series) : (pairs xs).length = choose2 xs.leng
 
 /-! ### Cauchy--Schwarz over `Int`, instantiated on physical pairs -/
 
-private theorem sq_nonneg (a : Int) : 0 ≤ a ^ 2 := by
-  have h : a ^ 2 = a * a := by grind
-  rw [h, ← Int.natAbs_mul_self (a := a)]
-  exact Int.natCast_nonneg _
 
 private theorem sum_sq_cauchy (xs : List Int) :
     xs.sum ^ 2 ≤ (xs.length : Int) * (xs.map fun x => x ^ 2).sum := by

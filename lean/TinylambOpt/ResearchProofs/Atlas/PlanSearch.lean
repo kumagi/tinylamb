@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1f14511c49
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
 
 /-!
@@ -28,6 +29,7 @@ set_option maxRecDepth 10000
 universe u
 
 namespace TinylambOpt.ResearchProofs.Atlas.PlanSearch
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1f14511c49.V1 (good)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.PredicateOrder
@@ -35,7 +37,6 @@ open TinylambOpt.ResearchGoals.Atlas.PlanSearch.ParallelCuts
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.RiskEnvelope
 
 
-private def good (d : Nat) (t : Test) : Prop := t.pass ≤ d ∧ (0 < t.price ∨ t.pass < d)
 
 private def passProd : List Test → Nat
   | [] => 1

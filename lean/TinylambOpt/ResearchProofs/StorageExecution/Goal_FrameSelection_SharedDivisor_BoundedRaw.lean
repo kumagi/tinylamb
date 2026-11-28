@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_22ff0c20ce
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_14960c88cb
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SharedDivisor_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_22ff0c20ce.V1 (min?_getD_le_mem_nat parts_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_14960c88cb.V1 (chosen_le_raw)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
@@ -101,10 +105,6 @@ private theorem raw_len (xs : List Nat) :
   simp [raw, fixed, little, uleb_len_eq_ubytes, List.length_flatMap, sum_const_four]
   omega
 
-private theorem chosen_le_raw (f : Writer) (xs : List Nat) :
-    chosen f xs ≤ (raw xs).length := by
-  unfold chosen
-  exact Nat.min_le_right _ _
 
 private theorem parts_singleton : ∀ xs : List Nat, xs ≠ [] → [xs] ∈ parts xs
   | [], h => (h rfl).elim
@@ -117,27 +117,6 @@ private theorem parts_singleton : ∀ xs : List Nat, xs ≠ [] → [xs] ∈ part
           refine ⟨[y :: ys], parts_singleton (y :: ys) (by simp), ?_⟩
           simp
 
-private theorem parts_append (a b : List Nat) (pa pb : List (List Nat))
-    (ha : pa ∈ parts a) (hb : pb ∈ parts b) : pa ++ pb ∈ parts (a ++ b) := by
-  induction a generalizing pa with
-  | nil =>
-      simp [parts] at ha
-      subst pa
-      simpa using hb
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at ha
-      rcases ha with ⟨ps', hps', hmem⟩
-      have hrec : ps' ++ pb ∈ parts (xs ++ b) := ih ps' hps'
-      simp only [List.cons_append, parts, List.mem_flatMap]
-      refine ⟨ps' ++ pb, hrec, ?_⟩
-      match ps', hmem with
-      | [], hmem =>
-          simp at hmem
-          subst hmem
-          cases pb <;> simp
-      | a1 :: rest, hmem =>
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-          rcases hmem with rfl | rfl <;> cases pb <;> simp_all
 
 private theorem pageLimit_succ (n cap : Nat) (hcap : 0 < cap) (hn : 0 < n) :
     pageLimit n cap = 1 + pageLimit (n - cap) cap := by
@@ -264,18 +243,6 @@ private theorem charge_chunks_le (f : Writer) (cap : Nat) (hcap : 0 < cap) (xs :
   rw [chunks_length cap hcap xs] at hbound
   omega
 
-private theorem min?_getD_le_mem_nat (l : List Nat) (x : Nat) (hx : x ∈ l) :
-    l.min?.getD 0 ≤ x := by
-  cases l with
-  | nil => simp at hx
-  | cons y ys =>
-      have hs : (y :: ys).min? ≠ none := by
-        intro hnone
-        have : (y :: ys) = [] := List.min?_eq_none_iff.mp hnone
-        simp at this
-      rcases hmn : (y :: ys).min? with _ | M
-      · simp [hmn] at hs
-      · exact ((List.le_min?_iff hmn).1 (Nat.le_refl _)) x hx
 
 theorem sound_BoundedRaw : SharedDivisor.BoundedRaw.Goal := by
   intro xs cap s hcap hbudget

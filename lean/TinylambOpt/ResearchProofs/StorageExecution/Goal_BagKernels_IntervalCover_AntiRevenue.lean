@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8185d4edc
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ad51807076
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4fd675e18f
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,17 +17,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_IntervalCover_AntiRevenue
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4fd675e18f.V1 (countP_eq_sum_toNat)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8185d4edc.V1 (peak_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ad51807076.V1 (eraseDups_eq_self_of_nodup eraseDups_range filter_sum_eq_map_ite sum_count_add sum_eq_zero_of_pointwise sum_map_add sum_map_eq_range_count sum_range_singleton)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.IntervalCover
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private theorem countP_eq_sum_toNat {α : Type} (p : α → Bool) (l : List α) :
-    l.countP p = (l.map (fun x => (p x).toNat)).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases h : p x = true <;> simp [ih, h, Nat.add_comm]
 
 private theorem count_range_map_add (s n k : Nat) :
     List.count k ((List.range n).map (fun i => s + i)) =
@@ -66,12 +66,6 @@ private theorem count_expand_eq_mass (rs : List (Nat × Nat)) (k : Nat) :
     (bag.expand rs).count k = bag.mass rs k := by
   simpa [bag] using count_flat_eq rs k
 
-private theorem peak_cons (x : Nat) (xs : List Nat) : peak (x :: xs) = max x (peak xs) := by
-  unfold peak
-  rw [List.max?_cons]
-  cases h : xs.max? with
-  | none => simp
-  | some m => simp
 
 private theorem mem_le_peak (xs : List Nat) {v : Nat} (hv : v ∈ xs) : v ≤ peak xs := by
   induction xs with
@@ -98,99 +92,12 @@ private theorem expand_mem_lt_peak (rs : List (Nat × Nat)) {k : Nat}
     exact List.mem_map.mpr ⟨(s, n), hmem, rfl⟩
   omega
 
-private theorem eraseDups_eq_self_of_nodup {α : Type} [BEq α] [LawfulBEq α]
-    (l : List α) (hl : l.Nodup) : l.eraseDups = l := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : x ∉ xs := (List.nodup_cons.mp hl).1
-      have hxs : xs.Nodup := (List.nodup_cons.mp hl).2
-      rw [List.eraseDups_cons]
-      have hfilter : List.filter (fun b : α => !b == x) xs = xs := by
-        apply List.filter_eq_self.mpr
-        intro b hb
-        have hne : b ≠ x := by
-          intro h
-          apply hx
-          simpa [h] using hb
-        simp [hne]
-      rw [hfilter, ih hxs]
 
-private theorem eraseDups_range (P : Nat) : (List.range P).eraseDups = List.range P :=
-  eraseDups_eq_self_of_nodup (List.range P) List.nodup_range
 
-private theorem sum_eq_zero_of_pointwise {α : Type} (l : List α) (g : α → Nat)
-    (h : ∀ x ∈ l, g x = 0) : (l.map g).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem sum_map_add {α : Type} (l : List α) (g h : α → Nat) :
-    (l.map (fun x => g x + h x)).sum = (l.map g).sum + (l.map h).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem sum_range_singleton (P x : Nat) (hx : x < P) (f : Nat → Nat) :
-    ((List.range P).map (fun k => List.count k [x] * f k)).sum = f x := by
-  induction P with
-  | zero => omega
-  | succ P ih =>
-      by_cases h : x == P
-      · have heq : x = P := by simpa using h
-        subst x
-        have hnot : ∀ k ∈ List.range P, List.count k [P] = 0 := by
-          intro k hk
-          apply List.count_eq_zero_of_not_mem
-          have hklt : k < P := by simpa using hk
-          have hkne : k ≠ P := Nat.ne_of_lt hklt
-          simp [hkne]
-        have hsum0 : ((List.range P).map (fun k => List.count k [P] * f k)).sum = 0 := by
-          apply sum_eq_zero_of_pointwise
-          intro k hk
-          simp [hnot k hk]
-        simp [List.range_succ, hsum0]
-      · have hne : x ≠ P := by simpa using h
-        have hxP : x < P := by omega
-        have hcnt : List.count P [x] = 0 := by simp [hne]
-        rw [List.range_succ, List.map_append, List.sum_append, ih hxP]
-        simp [hcnt]
 
-private theorem sum_count_add (P : Nat) (xs ys : List Nat) (f : Nat → Nat) :
-    ((List.range P).map (fun k => (xs.count k + ys.count k) * f k)).sum =
-      ((List.range P).map (fun k => xs.count k * f k)).sum +
-      ((List.range P).map (fun k => ys.count k * f k)).sum := by
-  induction P with
-  | zero => simp
-  | succ P ih =>
-      simp [List.range_succ, Nat.add_mul, sum_map_add, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
 
-private theorem sum_map_eq_range_count (P : Nat) (xs : List Nat)
-    (hxs : ∀ x ∈ xs, x < P) (f : Nat → Nat) :
-    (xs.map f).sum = ((List.range P).map (fun k => xs.count k * f k)).sum := by
-  induction xs with
-  | nil =>
-      simpa using (sum_eq_zero_of_pointwise (List.range P) (fun _ => (0 : Nat)) (by simp)).symm
-  | cons x xs ih =>
-      have hxlt : x < P := hxs x (by simp)
-      have hxs' : ∀ y ∈ xs, y < P := by
-        intro y hy
-        exact hxs y (by simp [hy])
-      have hcnt : ∀ k : Nat, List.count k (x :: xs) = List.count k [x] + List.count k xs := by
-        intro k
-        simpa using (List.count_append (a := k) (l₁ := [x]) (l₂ := xs))
-      calc
-        (List.map f (x :: xs)).sum
-            = f x + (List.map f xs).sum := by simp
-        _ = ((List.range P).map (fun k => List.count k [x] * f k)).sum +
-            ((List.range P).map (fun k => List.count k xs * f k)).sum := by
-              rw [sum_range_singleton P x hxlt f, ih hxs']
-        _ = ((List.range P).map (fun k => (List.count k [x] + List.count k xs) * f k)).sum := by
-              rw [sum_count_add]
-        _ = ((List.range P).map (fun k => List.count k (x :: xs) * f k)).sum := by
-              simp [hcnt, Nat.add_mul]
 
 private theorem weighted_eq_expand_sum (rs : List (Nat × Nat)) (f : Nat → Nat) :
     weighted bag rs f = ((bag.expand rs).map f).sum := by
@@ -203,12 +110,6 @@ private theorem weighted_eq_expand_sum (rs : List (Nat × Nat)) (f : Nat → Nat
   · intro x hx
     exact expand_mem_lt_peak rs hx
 
-private theorem filter_sum_eq_map_ite (l : List Nat) (p : Nat → Bool) :
-    (l.filter p).sum = (l.map (fun x => if p x then x else 0)).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases h : p x = true <;> simp [h, ih]
 
 theorem sound_AntiRevenue : IntervalCover.AntiRevenue.Goal := by
   intro a c

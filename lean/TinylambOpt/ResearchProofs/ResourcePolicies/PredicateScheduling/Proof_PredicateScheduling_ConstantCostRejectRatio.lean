@@ -1,20 +1,13 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8def89c580
 import TinylambOpt.ResearchGoals.ResourcePolicies.PredicateScheduling
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 namespace Nov26.Proof_PredicateScheduling_ConstantCostRejectRatio
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8def89c580.V1 (sum_map_const_of_forall)
 open TinylambOpt.ResearchGoals.ResourcePolicies.PredicateScheduling
 open TinylambOpt.ResearchGoals.ResourcePolicies.PredicateScheduling.ConstantCostRejectRatio
 
-private theorem sum_map_const_of_forall (f : Nat → Nat) (c : Nat) (l : List Nat)
-    (h : ∀ r ∈ l, f r = c) : (l.map f).sum = c * l.length := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-    simp only [List.map_cons, List.sum_cons, List.length_cons]
-    have hx : f x = c := h x (by simp)
-    have hxs : (xs.map f).sum = c * xs.length := ih (fun r hr => h r (by simp [hr]))
-    rw [hx, hxs, Nat.mul_add, Nat.mul_one]; omega
 
 theorem sound : Goal := by
   intro a b ca cb rs hcost

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,13 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedRow_PageBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (mem_lanes)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.ByteAlignedRow
 
-private theorem mem_lanes {b w : Nat} : b ∈ lanes w ↔ b < w := by
-  simp [lanes, List.mem_range]
 
 -- eraseDups helpers (missing in Lean 4.36 Init).
 private theorem length_eraseDups_le [BEq α] [LawfulBEq α] (l : List α) :

@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0f988e732f
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b1b1d9684d
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_DistinctOutput
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b1b1d9684d.V1 (count_expand_eq_mass count_flatMap_pairs)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0f988e732f.V1 (nodup_eraseDups)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.EdgeDegrees
@@ -36,43 +40,8 @@ private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
         have hbeq : (b == a) = false := by simp [hba]
         simp [hbeq, ih hn.2 ha']
 
-private theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup
-  have h : motive l.length := Nat.strongRecOn l.length (fun n ih l hl => by
-    cases l with
-    | nil => simp [List.eraseDups_nil]
-    | cons b bs =>
-        rw [List.eraseDups_cons, List.nodup_cons]
-        constructor
-        · intro hb
-          rw [List.mem_eraseDups] at hb
-          have hb' := (List.mem_filter.mp hb).2
-          simp at hb'
-        · apply ih (bs.filter (fun x => !x == b)).length
-          · have hle := List.length_filter_le (fun x => !x == b) bs
-            simp only [List.length_cons] at hl
-            omega
-          · rfl)
-  exact h l rfl
 
-private theorem count_flatMap_pairs (es : List (Nat × Nat)) (k : Nat) :
-    List.count k (es.flatMap (fun (a, b) => [a, b])) =
-      List.count k (es.map Prod.fst) + List.count k (es.map Prod.snd) := by
-  induction es with
-  | nil => simp
-  | cons e es ih =>
-      obtain ⟨a, b⟩ := e
-      change List.count k ([a, b] ++ es.flatMap (fun (a, b) => [a, b])) =
-        List.count k (a :: es.map Prod.fst) + List.count k (b :: es.map Prod.snd)
-      rw [List.count_append, List.count_cons, List.count_cons, ih]
-      by_cases hak : a == k <;> by_cases hbk : b == k <;>
-        simp [hak, hbk, List.count_cons, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] <;> omega
 
-private theorem count_expand_eq_mass (es : List (Nat × Nat)) (k : Nat) :
-    (bag.expand es).count k = bag.mass es k := by
-  change List.count k (es.flatMap (fun (a, b) => [a, b])) = bag.mass es k
-  simpa [bag] using count_flatMap_pairs es k
 
 private theorem mem_keys_iff_mass_pos (es : List (Nat × Nat)) (k : Nat) :
     k ∈ bag.keys es ↔ 0 < bag.mass es k := by

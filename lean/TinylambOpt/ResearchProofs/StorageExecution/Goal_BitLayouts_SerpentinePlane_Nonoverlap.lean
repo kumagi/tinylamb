@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a5f8e1221
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -13,11 +14,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_SerpentinePlane_Nonoverlap
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a5f8e1221.V1 (tpos)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.SerpentinePlane
 
-private def tpos (n : Nat) (c r : Nat) : Nat := if c % 2 = 0 then r else n - 1 - r
 
 theorem sound_Nonoverlap : SerpentinePlane.Nonoverlap.Goal := by
   intro n w i j a b hi hj ha hb

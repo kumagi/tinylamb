@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_11fa44e7b5
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,10 +15,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EdgeCurvature_EndpointRepair
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_11fa44e7b5.V1 (d2)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
-private def d2 (x : Series) : Series := delta (delta x)
 
 private def tail2 (x : Series) : Series := (x.reverse.take 2).reverse
 

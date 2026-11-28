@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1f7432fc64
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2b65965bc7
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_922efa2f4c
 
 /-!
 A validity or selection mask plus its prefix rank can map logical row positions to
@@ -13,6 +16,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_Cooldown_RejectSlack
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_922efa2f4c.V1 (lowCount_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1f7432fc64.V1 (step_false)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2b65965bc7.V1 (isNone_bind_some)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.Cooldown
@@ -26,8 +32,6 @@ private def check : Bool :=
 
 #eval check
 
-private theorem step_false (q : Nat) : model.step q false = some (q - 1) := by
-  simp [model]
 
 private theorem step_true (q : Nat) :
     model.step q true = if q = 0 then some 2 else none := by
@@ -36,8 +40,6 @@ private theorem step_true (q : Nat) :
     simp [model]
   · simp [model, hq]
 
-private theorem lowCount_eq (n q : Nat) : lowCount model n q = count model n (q - 1) := by
-  simp [lowCount, step_false]
 
 private theorem count_succ (n q : Nat) :
     count model (n + 1) q = count model n (q - 1) + (if q = 0 then count model n 2 else 0) := by
@@ -46,9 +48,6 @@ private theorem count_succ (n q : Nat) :
     simp [count, step_false, step_true]
   · simp [count, step_false, step_true, hq]
 
-private theorem isNone_bind_some {α β : Type} (o : Option α) (f : α → β) :
-    (o.bind (fun x => some (f x))).isNone = o.isNone := by
-  cases o <;> simp
 
 theorem sound_RejectSlack : Cooldown.RejectSlack.Goal := by
   intro n

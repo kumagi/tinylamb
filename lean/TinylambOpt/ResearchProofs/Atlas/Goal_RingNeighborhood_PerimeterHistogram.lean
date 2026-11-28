@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac9a00cd2
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -15,16 +16,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RingNeighborhood_PerimeterHistogram
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac9a00cd2.V1 (sum_filter_eq_sum_if)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.RingNeighborhood
 
-private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool) (g : Point × Int → Int) :
-    ((rs.filter f).map g).sum = (rs.map (fun r => if f r then g r else 0)).sum := by
-  induction rs with
-  | nil => rfl
-  | cons r rs ih =>
-      by_cases h : f r = true <;> simp [h, ih]
 
 private theorem sum_map_add {β : Type} (bs : List β) (f g : β → Int) :
     (bs.map (fun b => f b + g b)).sum = (bs.map f).sum + (bs.map g).sum := by

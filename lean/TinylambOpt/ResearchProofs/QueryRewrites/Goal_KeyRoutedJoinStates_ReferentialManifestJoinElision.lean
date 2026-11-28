@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a2c2f0dc6c
 import TinylambOpt.ResearchGoals.QueryRewrites.KeyRoutedJoinStates
 
 /-!
@@ -13,6 +14,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.QueryRewrites.Goal_KeyRoutedJoinStates_ReferentialManifestJoinElision
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a2c2f0dc6c.V1 (sum_filterMap_eq_of_nsum_eq)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 
@@ -40,20 +42,6 @@ private theorem count_eq_one_of_nodup_mem {xs : List Nat} (hnd : xs.Nodup) {a : 
 private theorem nsum_none_cons (xs : List (Option Int)) : nsum (none :: xs) = nsum xs := by
   simp [nsum]
 
-private theorem sum_filterMap_eq_of_nsum_eq {xs ys : List (Option Int)} (h : nsum xs = nsum ys) :
-    (xs.filterMap id).sum = (ys.filterMap id).sum := by
-  unfold nsum at h
-  by_cases hx : (xs.filterMap id).isEmpty
-  · rw [List.isEmpty_iff] at hx
-    by_cases hy : (ys.filterMap id).isEmpty
-    · rw [List.isEmpty_iff] at hy
-      simp [hx, hy]
-    · simp [hx, hy] at h
-  · by_cases hy : (ys.filterMap id).isEmpty
-    · rw [List.isEmpty_iff] at hy
-      simp [hx, hy] at h
-    · simp [hx, hy] at h ⊢
-      exact h
 
 theorem sound :
     TinylambOpt.ResearchGoals.QueryRewrites.KeyRoutedJoinStates.ReferentialManifestJoinElision.Goal := by

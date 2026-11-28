@@ -1,4 +1,10 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_37e5cb369c
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V3 (choose2_succ)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (decide_eq_of_iff filterMap_congr' filterMap_some_eq_map filter_congr_bool flatMap_filter_length flatMap_filter_snd_sum lanePoints list_sum_perm map_pair_filter partialSum_eq_sum partialSum_succ perm_length range_count_between range_count_lt range_filterMap_all range_sum_between tri_succ)
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -22,16 +28,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.RestartedDeltaAndTombstoneSlices
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_37e5cb369c.V1 (ceilDiv_eq pos_lt_iff)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 -- Basic list helpers
-private theorem list_sum_perm {l₁ l₂ : List Int} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using ih
-  | swap a b l => simp; omega
-  | trans p₁ p₂ ih₁ ih₂ => rw [ih₁, ih₂]
 
 private theorem map_sum_perm {α : Type} (f : α → Int) {l₁ l₂ : List α} (p : l₁.Perm l₂) :
     (l₁.map f).sum = (l₂.map f).sum := list_sum_perm (p.map f)
@@ -42,167 +43,23 @@ private theorem sum_sub_list (l : List Int) (f g : Int → Int) :
   | nil => simp
   | cons x xs ih => simp [ih]; omega
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem decide_eq_of_iff {a b : Prop} [Decidable a] [Decidable b] (h : a ↔ b) :
-    decide a = decide b := by
-  by_cases ha : a
-  · have hb : b := h.mp ha
-    simp [ha, hb]
-  · have hb : ¬ b := fun hb => ha (h.mpr hb)
-    simp [ha, hb]
 
-private theorem filter_congr_bool {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem map_pair_filter {α β : Type} (xs : List α) (f : α → Nat) (g : α → β)
-    (p : Nat → Bool) :
-    (xs.map (fun x => (f x, g x))).filter (fun r => p r.1) =
-      (xs.filter (fun x => p (f x))).map (fun x => (f x, g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
-    (h : ∀ i, i < n → f i = some (g i)) :
-    (List.range n).filterMap f = (List.range n).map g := by
-  rw [← filterMap_some_eq_map (List.range n) g]
-  apply filterMap_congr'
-  intro i hi
-  exact h i (List.mem_range.mp hi)
 
 -- Int/nat arithmetic helpers
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by
-      rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by
-      rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hcan : k * k - k + k = k * k := Nat.sub_add_cancel hle
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by
-      rw [hmul1, hmul2]
-      omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
-private theorem partialSum_succ (a : Lane) (k : Nat) :
-    partialSum a (k + 1) = partialSum a k + (a.base + (k : Int) * a.step) := by
-  rw [partialSum, partialSum, tri_succ]
-  simp [Int.natCast_add, Int.add_mul]
-  omega
 
-private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
-    partialSum a k = ((List.range k).map (fun i : Nat => a.base + (i : Int) * a.step)).sum := by
-  induction k with
-  | zero => simp [partialSum, tri, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ k ih =>
-      rw [partialSum_succ, ih]
-      rw [List.range_succ, List.map_append, List.sum_append]
-      simp
 
 -- Lane positions and slice helpers
-private def lanePoints (a : Lane) : List (Nat × Int) :=
-  (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))
 
-private theorem range_count_lt (n t : Nat) :
-    ((List.range n).filter (fun i => i < t)).length = min n t := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h : n < t <;> simp [h, ih] <;> omega
 
-private theorem range_count_between (n tlo thi : Nat) (hle : tlo ≤ thi) :
-    ((List.range n).filter (fun i => tlo ≤ i && i < thi)).length = min n thi - min n tlo := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi <;> simp [h1, h2, ih] <;> omega
 
-private theorem range_sum_between (n tlo thi : Nat) (f : Nat → Int) (hle : tlo ≤ thi) :
-    (((List.range n).filter (fun i => tlo ≤ i && i < thi)).map f).sum =
-      ((List.range (min n thi)).map f).sum - ((List.range (min n tlo)).map f).sum := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi
-      · simp [h1, h2]
-        rw [ih]
-        have hmthi : min n thi = n := Nat.min_eq_left (by omega)
-        have hmtlo : min n tlo = tlo := Nat.min_eq_right (by omega)
-        have hmnthi : min (n + 1) thi = n + 1 := Nat.min_eq_left (by omega)
-        have hmntlo : min (n + 1) tlo = tlo := Nat.min_eq_right (by omega)
-        rw [hmthi, hmtlo, hmnthi, hmntlo]
-        simp [List.range_succ]
-        omega
-      · simp [h1, h2]
-        rw [ih]
-        have hnthi : min (n + 1) thi = min n thi := by omega
-        have hntlo : min (n + 1) tlo = min n tlo := by omega
-        rw [hnthi, hntlo]
-      · simp [h1, h2]
-        rw [ih]
-        have hmthi : min n thi = n := Nat.min_eq_left (by omega)
-        have hmtlo : min n tlo = n := Nat.min_eq_left (by omega)
-        have hmnthi : min (n + 1) thi = n + 1 := Nat.min_eq_left (by omega)
-        have hmntlo : min (n + 1) tlo = n + 1 := Nat.min_eq_left (by omega)
-        rw [hmthi, hmtlo, hmnthi, hmntlo]
-        simp [List.range_succ]
-      · simp [h1, h2]
-        omega
 
-private theorem ceilDiv_eq (d s : Nat) (hs : 0 < s) :
-    d + s - 1 - (s - 1) = d := by
-  omega
 
-private theorem pos_lt_iff (start stride i p : Nat) (hs : 0 < stride) :
-    start + i * stride < p ↔ i < (p - start + stride - 1) / stride := by
-  by_cases hps : p ≤ start
-  · have hp0 : p - start = 0 := by omega
-    have hzero : (p - start + stride - 1) / stride = 0 := by
-      rw [hp0, Nat.zero_add]
-      exact Nat.div_eq_of_lt (by omega)
-    rw [hzero]
-    omega
-  · have hps' : start < p := by omega
-    rw [Nat.lt_div_iff_mul_lt hs]
-    have hrewrite : p - start + stride - 1 - (stride - 1) = p - start :=
-      ceilDiv_eq (p - start) stride hs
-    rw [hrewrite]
-    omega
 
 private theorem beforePos_eq_min (a : Lane) (p : Nat) (hs : 0 < a.stride) :
     beforePos a p = ((List.range a.n).filter (fun i => a.start + i * a.stride < p)).length := by
@@ -318,26 +175,8 @@ private theorem lane_slice_sum (a : Lane) (lo hi : Nat) (hle : lo ≤ hi) (hs : 
   unfold beforePos
   rfl
 
-private theorem perm_length {α : Type} {l₁ l₂ : List α} (p : l₁.Perm l₂) : l₁.length = l₂.length := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simp [ih]
-  | swap a b l => simp
-  | trans p₁ p₂ ih₁ ih₂ => rw [ih₁, ih₂]
 
-private theorem flatMap_filter_length (ls : List Lane) (p : Nat × Int → Bool) :
-    ((ls.flatMap lanePoints).filter p).length =
-      (ls.map (fun a => ((lanePoints a).filter p).length)).sum := by
-  induction ls with
-  | nil => simp [lanePoints]
-  | cons a as ih => simp [List.filter_append, ih]
 
-private theorem flatMap_filter_snd_sum (ls : List Lane) (p : Nat × Int → Bool) :
-    (((ls.flatMap lanePoints).filter p).map Prod.snd).sum =
-      (ls.map (fun a => (((lanePoints a).filter p).map Prod.snd).sum)).sum := by
-  induction ls with
-  | nil => simp [lanePoints]
-  | cons a as ih => simp [List.filter_append, List.map_append, List.sum_append, ih]
 
 private theorem lane_slice_count_sum (ls : List Lane) (lo hi : Nat) (hle : lo ≤ hi)
     (hs : ∀ a ∈ ls, 0 < a.stride) :

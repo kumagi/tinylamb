@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d3194cad65
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
 
 /-!
@@ -15,16 +16,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_BetweenCodes
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d3194cad65.V1 (genWords)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Wavelet
 
-/-- Brute-force sanity check on all words of length ≤ 3 over alphabet {0,1,2,3},
-    all levels 0..3 and all lo,hi in 0..5 (returned `true`). -/
-private def genWords (n : Nat) : List Word :=
-  match n with
-  | 0 => [[]]
-  | k + 1 => List.flatMap (fun w => (List.range 4).map (fun x => w ++ [x])) (genWords k)
 
 private def bruteBetweenCodes : Bool :=
   let check xs level lo hi :=

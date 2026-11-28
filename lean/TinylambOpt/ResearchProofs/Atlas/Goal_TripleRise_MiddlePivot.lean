@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_01df07917a
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,18 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TripleRise_MiddlePivot
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_01df07917a.V1 (pairs_cons sum_map_add_nat zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.TripleRise
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
 private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
     (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
@@ -34,20 +28,7 @@ private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β)
   | cons x xs ih =>
       by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem sum_map_add_nat {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  simp only [pairs, List.zipIdx_cons', List.flatMap_cons, List.flatMap_map,
-    List.drop_succ_cons, List.drop_zero]
-  rfl
 
 private theorem triples_cons (a : Int) (xs : Series) :
     triples (a :: xs) = (pairs xs).map (fun p => (a, p.1, p.2)) ++ triples xs := by

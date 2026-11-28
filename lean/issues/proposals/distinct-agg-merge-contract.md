@@ -4,11 +4,11 @@
 
 `COUNT(DISTINCT x)` / `SUM(DISTINCT x)` を分割並列で計算するとき、部分状態が「見た値の集合」なら和集合を取って再度冪等化すれば全体結果と一致する。部分状態が件数だけなら不一致になり得る。
 
-[ProposedGoals/DistinctAggMergeContract.Goal](../../TinylambOpt/ProposedGoals/DistinctAggMergeContract.lean) は任意のパーティション列について `mergePartial` の distinct 値集合と `parts.flatten` のそれが一致することを要求する。NULL は一つの値として扱う。
+[ProposedGoals/DistinctAggMergeContract.Goal](../../TinylambOpt/ProposedGoals/DistinctAggMergeContract.lean) は任意のパーティション列について `mergePartial` の非 NULL distinct 値集合と `parts.flatten` のそれが一致することを要求する。SQL 意味論（および `executor/detail/aggregate_accumulator.cpp`）に従い、`NULL` は distinct 集合へ含めず無視する。
 
 ## モデルと適用条件
 
-値は `Option Int` で、等値は通常の SQL 等号（NULL 同士はグループ化の文脈で同一視）。各部分状態は重複を除いた値集合を保持する。Sketch による近似は対象外（偽陽性は I/O だけに効く別命題）。
+値は `Option Int` で、`NULL`（`none`）は部分状態への挿入前に除外し、非 NULL 値（`some v`）のみを重複排除した値集合として保持する。Sketch による近似は対象外（偽陽性は I/O だけに効く別命題）。
 
 ## 回帰例
 

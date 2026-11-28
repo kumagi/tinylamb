@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_115a7b82aa
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8a0ede9633
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5261b4842a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -16,6 +20,11 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_SameBucket_HistogramProduct
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384.V1 (sum_map_add_nat sum_zero_map)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5261b4842a.V1 (drop_take_eq_take_drop)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_115a7b82aa.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8a0ede9633.V2 (sum_flatMap_nat take_filter_prefix)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8a0ede9633.V1 (Cut SpansOrdered SpansSpec getD_eq_getElem getD_toArray member_append valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -35,9 +44,6 @@ private theorem member_opt_iff {a b y : Nat} :
     simp [member]
     omega
 
-private theorem member_append (r₁ r₂ : Ranges) (y : Nat) :
-    member (r₁ ++ r₂) y = (member r₁ y || member r₂ y) := by
-  simp [member, List.any_append]
 
 private theorem opt_ordered (a b : Nat) :
     (opt a b).Pairwise (fun p q => p.2 ≤ q.1) ∧ ∀ p ∈ opt a b, p.1 ≤ p.2 := by
@@ -74,26 +80,9 @@ private theorem opt_append_ordered (a b c d u : Nat) (hbc : b ≤ c) :
       · rw [opt_eq, if_neg h₂] at hp
         simp at hp
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat} (hy : y ∈ ys) : y < u := hv.2 y hy
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -183,21 +172,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
           obtain ⟨hc, hlb, hub⟩ := hres
           exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]
-      omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -275,19 +249,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem drop_take_eq_take_drop {α : Type} (xs : List α) (i j : Nat) (hij : i ≤ j) :
-    (xs.drop i).take (j - i) = (xs.take j).drop i := by
-  induction xs generalizing i j with
-  | nil => simp
-  | cons x xs ih =>
-      cases i with
-      | zero => simp
-      | succ i =>
-          cases j with
-          | zero => omega
-          | succ j =>
-              simp only [List.drop_succ_cons, List.take_succ_cons, Nat.succ_sub_succ]
-              exact ih i j (by omega)
 
 private abbrev inR (a b y : Nat) : Bool := a ≤ y && y < b
 
@@ -327,22 +288,6 @@ private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (·
             omega
           simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
-private theorem take_filter_prefix {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
-    ys.take (ys.filter (fun x => decide (x < v))).length =
-      ys.filter (fun x => decide (x < v)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hx : x < v
-      · simp [hx, ih hs']
-      · have hnil : xs.filter (fun y => decide (y < v)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hx, hnil]
 
 private theorem slice_eq_filter {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b : Nat) :
     slice ys a b = ys.filter (fun y => inR a b y) := by
@@ -378,11 +323,6 @@ private theorem slice_length {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b
     rw [hz]
     simp
 
-private theorem sum_flatMap_nat {α : Type} (xs : List α) (f : α → List Nat) :
-    (xs.flatMap f).sum = (xs.map (fun x => (f x).sum)).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [List.flatMap_cons, List.sum_cons, ih, Nat.add_assoc]
 
 private theorem take_sum_split (ys : List Nat) (p q : Nat) (hpq : p ≤ q) :
     (ys.take q).sum = (ys.take p).sum + ((ys.drop p).take (q - p)).sum := by
@@ -419,12 +359,7 @@ private theorem total_eq_seek_sum {s : Search} {u t x : Nat} {ys : List Nat}
   obtain ⟨a, b⟩ := p
   simp [slice_sum hs]
 
-private def SpansSpec (s : Search) : Prop :=
-  ∀ u t x y, y < u → (member (s.spans u t x) y ↔ s.test t x y = true)
 
-private def SpansOrdered (s : Search) : Prop :=
-  ∀ u t x, (s.spans u t x).Pairwise (fun p q => p.2 ≤ q.1) ∧
-    ∀ p ∈ s.spans u t x, p.1 ≤ p.2
 
 private theorem member_cons {a b : Nat} {rs : Ranges} {y : Nat} :
     member ((a, b) :: rs) y = (inR a b y || member rs y) := by
@@ -518,23 +453,7 @@ private theorem integralSum_of_spec {s : Search}
 
 /-! ---------- histogram-specific helpers ---------- -/
 
-private theorem sum_zero_map {α : Type} (xs : List α) (f : α → Nat)
-    (h : ∀ x ∈ xs, f x = 0) : (xs.map f).sum = 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      have hx := h x (by simp)
-      have ht := ih (fun y hy => h y (by simp [hy]))
-      simp [hx, ht]
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
 private theorem countP_eq_count_map (xs : List Nat) (w k : Nat) :
     xs.countP (fun x => x / w == k) = (xs.map (fun x => x / w)).count k := by
@@ -599,7 +518,7 @@ private theorem sum_range_count_mul (N : Nat) (bs : List Nat) (f : Nat → Nat)
         intro k hk
         rw [hcnt k]
         by_cases hka : k == a <;> simp [hka, Nat.add_mul]
-      rw [hstep, sum_map_add, sum_range_indicator N a f ha]
+      rw [hstep, sum_map_add_nat, sum_range_indicator N a f ha]
       omega
 
 private theorem fan_eq_seek_length {s : Search} {u t x : Nat} {ys : List Nat}

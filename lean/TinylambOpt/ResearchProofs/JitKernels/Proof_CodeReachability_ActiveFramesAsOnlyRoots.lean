@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4dafc6a2d5
 import TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
 set_option maxHeartbeats 0
@@ -21,10 +22,10 @@ Then `(1,0) ∉ roots`, yet `mark heap roots heap.length = [(0,0), (1,0)]`
 contains `(1,0)`, so the goal's conclusion fails. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.CodeReachability_ActiveFramesAsOnlyRoots
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4dafc6a2d5.V1 (roots)
 open TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
 private def heap : List Obj := [⟨(0,0), [(1,0)], 0⟩]
-private def roots : List Key := [(0,0)]
 private def k : Key := (1,0)
 
 theorem refute : ¬ActiveFramesAsOnlyRoots.Goal := by

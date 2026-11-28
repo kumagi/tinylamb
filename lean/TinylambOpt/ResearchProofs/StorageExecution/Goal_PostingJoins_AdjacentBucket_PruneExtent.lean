@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b1157ebe21
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_AdjacentBucket_PruneExtent
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b1157ebe21.V1 (sublists)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.AdjacentBucket
 
-private def sublists : List Nat → List (List Nat)
-  | [] => [[]]
-  | a :: as => sublists as ++ (sublists as).map (a :: ·)
 
 /-- Truth check: enumerate all sorted right lists over small domains, all
     left parameters and all candidate extents [lo, hi). -/

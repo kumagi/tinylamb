@@ -1,5 +1,6 @@
 import Lean
 import TinylambOpt.ResearchGoals.LayerContracts.ArrayOffsets
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6
 
 /-!
 SQL UNNEST and array operators must preserve the modeled element offsets, NULL padding,
@@ -39,6 +40,7 @@ elab "pFind" : term => do
   | (n,_)::_ => return mkConst n
 
 namespace TinylambOpt.ResearchProofs.LayerContracts.ArrayOffsets.Common
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6.V1 (beq_comm_int)
 
 open TinylambOpt.ResearchGoals.LayerContracts.ArrayOffsets
 
@@ -317,8 +319,6 @@ private def groups (R : Arr) : List (Option Int × Nat) → List Pos
   | (some v,i)::xs =>
       ((ids R).filter (fun j => R[j]? == some (some v))).map (fun j => both i j) ++ groups R xs
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  cases h1 : (a == b) <;> cases h2 : (b == a) <;> simp_all [beq_iff_eq]
 
 private theorem matchIdx_length_aux (R : Arr) (v : Int) :
     ∀ n, n ≤ R.length →

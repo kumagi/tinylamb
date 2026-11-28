@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_61d1e26496
 import TinylambOpt.ResearchGoals.JitKernels.ParallelMoves
 
 /-!
@@ -24,37 +25,12 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ParallelMoves_SourceSnapshot
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_61d1e26496.V1 (pcopy pcopy_cons pcopy_eq_parallelCopy put_apply put_comm put_other put_same)
 open TinylambOpt.ResearchGoals.JitKernels.ParallelMoves
 
-private theorem put_apply (s : File) (d v r : Nat) :
-    put s d v r = if r == d then v else s r := rfl
 
-private theorem put_same (s : File) (d v : Nat) : put s d v d = v := by
-  simp [put_apply]
 
-private theorem put_other (s : File) (d v r : Nat) (h : r ≠ d) : put s d v r = s r := by
-  simp [put_apply, h]
 
-private theorem put_comm (s : File) (d₁ d₂ v₁ v₂ : Nat) (h : d₁ ≠ d₂) :
-    put (put s d₁ v₁) d₂ v₂ = put (put s d₂ v₂) d₁ v₁ := by
-  funext r
-  by_cases h₁ : r = d₁
-  · have L : put (put s d₁ v₁) d₂ v₂ r = v₁ := by
-      rw [put_other (put s d₁ v₁) d₂ v₂ r (fun he => h (h₁.symm.trans he)), h₁, put_same]
-    have R : put (put s d₂ v₂) d₁ v₁ r = v₁ := by
-      rw [h₁, put_same]
-    rw [L, R]
-  · by_cases h₂ : r = d₂
-    · have L : put (put s d₁ v₁) d₂ v₂ r = v₂ := by
-        rw [h₂, put_same]
-      have R : put (put s d₂ v₂) d₁ v₁ r = v₂ := by
-        rw [h₂, put_other (put s d₂ v₂) d₁ v₁ d₂ (fun he => h he.symm), put_same]
-      rw [L, R]
-    · have L : put (put s d₁ v₁) d₂ v₂ r = s r := by
-        rw [put_other (put s d₁ v₁) d₂ v₂ r h₂, put_other s d₁ v₁ r h₁]
-      have R : put (put s d₂ v₂) d₁ v₁ r = s r := by
-        rw [put_other (put s d₂ v₂) d₁ v₁ r h₁, put_other s d₂ v₂ r h₂]
-      rw [L, R]
 
 private theorem put_overwrite (s : File) (d v w : Nat) :
     put (put s d v) d w = put s d w := by
@@ -64,14 +40,8 @@ private theorem put_overwrite (s : File) (d v w : Nat) :
     simp [put_apply]
   · simp [put_apply, h]
 
-private def pcopy (s file : File) (u : List Move) : File :=
-  u.foldl (fun acc (d, r) => put acc d (s r)) file
 
-private theorem pcopy_cons (s file : File) (m : Move) (u : List Move) :
-    pcopy s file (m :: u) = pcopy s (put file m.1 (s m.2)) u := rfl
 
-private theorem pcopy_eq_parallelCopy (s : File) (u : List Move) :
-    parallelCopy s u = pcopy s s u := rfl
 
 private theorem eraseDupsBy_append_last_helper :
     ∀ (n : Nat) (v : List Move), v.length = n → ∀ x : Move,

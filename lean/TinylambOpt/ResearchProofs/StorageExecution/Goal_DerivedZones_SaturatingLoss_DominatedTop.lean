@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1dac8f3422
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_SaturatingLoss_DominatedTop
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1dac8f3422.V1 (desc desc_total desc_trans)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.SaturatingLoss
@@ -21,19 +23,10 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.SaturatingLoss
 -- A brute-force scan over small bounds/pages/witness lists (t < 4, coordinates < 5,
 -- |p| <= 2, |seen| <= 2, k <= 3) found no hypothesis-satisfying counterexample.
 
-private def desc (a b : Nat) : Bool := a ≥ b
 
 attribute [local instance] boolRelToRel
 
-private theorem desc_trans : ∀ a b c : Nat, desc a b → desc b c → desc a c := by
-  intro a b c hab hbc
-  simp [desc] at hab hbc ⊢
-  omega
 
-private theorem desc_total : ∀ a b : Nat, desc a b || desc b a := by
-  intro a b
-  simp [desc]
-  omega
 
 private theorem score_le_hi (t : Nat) (a b : Bounds) (x y : Nat)
     (hx : inside a x) (hy : inside b y) :

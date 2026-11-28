@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c1a3069262
 import TinylambOpt.ResearchGoals.ExecutionStrategies.OrderedStreams
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7b0237a851
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -20,6 +22,8 @@ Proved (8 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.OrderedStreams
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c1a3069262.V1 (pow_succ_two)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7b0237a851.V1 (filter_eq_nil_of_all_false)
 
 open TinylambOpt.ResearchGoals.OrderedStreams
 
@@ -753,14 +757,6 @@ theorem RangeCoalescing_sound : TinylambOpt.ResearchGoals.OrderedStreams.RangeCo
 
 
 
-private theorem filter_eq_nil_of_all_false {α : Type} (p : α → Bool) {xs : List α}
-    (h : ∀ x ∈ xs, p x = false) : xs.filter p = [] := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx := h x (by simp)
-      have ht : ∀ z ∈ xs, p z = false := by intro z hz; exact h z (by simp [hz])
-      simp [List.filter_cons, hx, ih ht]
 
 private theorem takeWhile_len_eq_filter_len (xs : List Nat) (x : Nat)
     (hs : xs.Pairwise (· ≤ ·)) :
@@ -1018,10 +1014,6 @@ private def firstP (P : Nat → Bool) : Nat → Nat → Nat → Nat
         let mid := (lo + hi) / 2
         if P mid then firstP P fuel lo mid else firstP P fuel (mid + 1) hi
 
-private theorem pow_succ_two (n : Nat) : 2 ^ (n + 1) = 2 * 2 ^ n := by
-  rw [show n + 1 = Nat.succ n by omega]
-  rw [Nat.pow_succ]
-  omega
 
 private theorem firstP_result (P : Nat → Bool) :
     ∀ fuel lo hi, lo ≤ hi → hi < lo + 2 ^ fuel → P hi = true →

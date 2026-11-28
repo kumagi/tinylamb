@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.ExecutionStrategies.CorrelatedProbes
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -17,6 +18,7 @@ Proved (8 claims, including the following)
 
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.CorrelatedProbes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc.V1 (nodup_filter_local)
 
 
 open TinylambOpt.ResearchGoals.CorrelatedProbes
@@ -75,17 +77,6 @@ private theorem D_nodup_length_eq_of_mem_iff {α : Type} [BEq α] [LawfulBEq α]
         exact Nat.sub_add_cancel (Nat.succ_le_of_lt hpos)
       rw [List.length_cons, ih hnd (l₂.erase a) hd hiff, hlen]
 
-private theorem D_nodup_filter {α : Type} (p : α → Bool) {l : List α} (h : l.Nodup) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      obtain ⟨hna, hnd⟩ := List.nodup_cons.mp h
-      have ht := ih hnd
-      by_cases hp : p a = true
-      · have hna' : ¬ a ∈ l.filter p := fun hm => hna (List.mem_filter.mp hm).1
-        simpa [List.filter_cons, hp] using (List.nodup_cons.mpr ⟨hna', ht⟩)
-      · simpa [List.filter_cons, hp] using ht
 
 private theorem D_mem_filterMap_some {xs : List Cell} {v : Int} :
     v ∈ (xs.filterMap id) ↔ some v ∈ xs := by
@@ -135,7 +126,7 @@ private theorem D_nodup_length_of_subset {α : Type} [BEq α] [LawfulBEq α]
     (hsub : ∀ a, a ∈ l₁ → a ∈ l₂) (hlen : l₁.length = l₂.length) :
     ∀ a, a ∈ l₂ → a ∈ l₁ := by
   let f : List α := l₂.filter (fun x => l₁.contains x)
-  have hfnd : f.Nodup := D_nodup_filter _ h2
+  have hfnd : f.Nodup := nodup_filter_local _ h2
   have hfsub : f.Sublist l₂ := List.filter_sublist
   have hfmem : ∀ a, a ∈ f ↔ a ∈ l₁ := by
     intro a
@@ -201,7 +192,7 @@ theorem Division_sound : TinylambOpt.ResearchGoals.CorrelatedProbes.Division.Goa
           ((supplied.filterMap id).eraseDups.filter (fun h => need.contains (some h))).length =
             (need.filterMap id).eraseDups.length := by
         exact D_nodup_length_eq_of_mem_iff
-          (D_nodup_filter _ (D_nodup_eraseDups (supplied.filterMap id)))
+          (nodup_filter_local _ (D_nodup_eraseDups (supplied.filterMap id)))
           ((need.filterMap id).eraseDups)
           (D_nodup_eraseDups (need.filterMap id))
           (fun v => ⟨D_match_subset, hsub v⟩)
@@ -228,7 +219,7 @@ theorem Division_sound : TinylambOpt.ResearchGoals.CorrelatedProbes.Division.Goa
       have hsuper : ∀ v, v ∈ (need.filterMap id).eraseDups →
           v ∈ ((supplied.filterMap id).eraseDups.filter (fun h => need.contains (some h))) :=
         D_nodup_length_of_subset
-          (D_nodup_filter _ (D_nodup_eraseDups (supplied.filterMap id)))
+          (nodup_filter_local _ (D_nodup_eraseDups (supplied.filterMap id)))
           (D_nodup_eraseDups (need.filterMap id)) hsub hlen_eq
       exact (D_all_true_iff hno').mpr hsuper
 

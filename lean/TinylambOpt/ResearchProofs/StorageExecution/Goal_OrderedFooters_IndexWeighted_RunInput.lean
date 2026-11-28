@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_24d89a8786
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_IndexWeighted_RunInput
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_24d89a8786.V1 (wsum)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.IndexWeighted
@@ -89,9 +91,6 @@ private theorem runInput_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) :
 
 /-! ## The stitch law for `IndexWeighted.agg` -/
 
-/-- The index-weighted moment of a list: sum of value times physical ordinal. -/
-private def wsum (xs : List Nat) : Nat :=
-  (xs.zipIdx.map (fun (v, i) => i * v)).sum
 
 /-- The same moment, but starting physical ordinals at `k`. -/
 private def wsumFrom (k : Nat) (xs : List Nat) : Nat :=

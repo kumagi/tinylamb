@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -18,101 +19,23 @@ set_option maxRecDepth 10000
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_AlternatingSign_SliceState
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c.V2 (range_succ_map_sum)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c.V1 (choose2_succ filter_map_pair_range map_pair_filter partialSum_succ range_count_between range_sum_between tri_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.AlternatingSign
 
 /-! 一般のリスト補題 -/
 
-private theorem map_pair_filter {α β : Type} (xs : List α) (f : α → Nat) (g : α → β)
-    (p : Nat → Bool) :
-    (xs.map (fun x => (f x, g x))).filter (fun r => p r.1) =
-      (xs.filter (fun x => p (f x))).map (fun x => (f x, g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
-private theorem filter_map_pair_range (n lo hi : Nat) (f : Nat → Int) :
-    ((List.range n).map (fun i => (i, f i))).filter (fun r => lo ≤ r.1 && r.1 < hi) =
-      ((List.range n).filter (fun i => lo ≤ i && i < hi)).map (fun i => (i, f i)) := by
-  simpa using (map_pair_filter (List.range n) (fun i : Nat => i) f (fun x : Nat => lo ≤ x && x < hi))
 
-private theorem range_count_between (n tlo thi : Nat) (hle : tlo ≤ thi) :
-    ((List.range n).filter (fun i => tlo ≤ i && i < thi)).length = min n thi - min n tlo := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi <;> simp [h1, h2, ih] <;> omega
 
-private theorem range_sum_between (n tlo thi : Nat) (f : Nat → Int) (hle : tlo ≤ thi) :
-    (((List.range n).filter (fun i => tlo ≤ i && i < thi)).map f).sum =
-      ((List.range (min n thi)).map f).sum - ((List.range (min n tlo)).map f).sum := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi
-      · simp [h1, h2]
-        rw [ih]
-        have hmthi : min n thi = n := Nat.min_eq_left (by omega)
-        have hmtlo : min n tlo = tlo := Nat.min_eq_right (by omega)
-        have hmnthi : min (n + 1) thi = n + 1 := Nat.min_eq_left (by omega)
-        have hmntlo : min (n + 1) tlo = tlo := Nat.min_eq_right (by omega)
-        rw [hmthi, hmtlo, hmnthi, hmntlo]
-        simp [List.range_succ]
-        omega
-      · simp [h1, h2]
-        rw [ih]
-        have hnthi : min (n + 1) thi = min n thi := by omega
-        have hntlo : min (n + 1) tlo = min n tlo := by omega
-        rw [hnthi, hntlo]
-      · simp [h1, h2]
-        rw [ih]
-        have hmthi : min n thi = n := Nat.min_eq_left (by omega)
-        have hmtlo : min n tlo = n := Nat.min_eq_left (by omega)
-        have hmnthi : min (n + 1) thi = n + 1 := Nat.min_eq_left (by omega)
-        have hmntlo : min (n + 1) tlo = n + 1 := Nat.min_eq_left (by omega)
-        rw [hmthi, hmtlo, hmnthi, hmntlo]
-        simp [List.range_succ]
-      · simp [h1, h2]
-        omega
 
-private theorem range_succ_map_sum (f : Nat → Int) (n : Nat) :
-    ((List.range (n + 1)).map f).sum = ((List.range n).map f).sum + f n := by
-  rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
-  simp
 
 /-! 等差レーンの prefix sum -/
 
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hcan : k * k - k + k = k * k := Nat.sub_add_cancel hle
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by rw [hmul1, hmul2]; omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
-private theorem partialSum_succ (a : Lane) (k : Nat) :
-    partialSum a (k + 1) = partialSum a k + (a.base + (k : Int) * a.step) := by
-  rw [partialSum, partialSum, tri_succ]
-  simp [Int.natCast_add, Int.add_mul]
-  omega
 
 private theorem even_step (B S : Int) (p : Nat) (he : p % 2 = 0) :
     B + ((p : Int) / 2) * (2 * S) =

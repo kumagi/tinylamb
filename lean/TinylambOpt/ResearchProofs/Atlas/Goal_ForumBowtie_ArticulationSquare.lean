@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -14,13 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ForumBowtie_ArticulationSquare
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42.V1 (rsum)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.ForumBowtie
 open TinylambOpt.ResearchGoals.Frontiers.Contractions (total dot)
 
 /-! Finite sums over `List.range n` used by `reference` and `total`. -/
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
 private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
   simp [rsum, List.range_succ, List.sum_append]

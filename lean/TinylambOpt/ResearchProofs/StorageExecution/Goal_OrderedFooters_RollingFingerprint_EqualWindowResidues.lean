@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,12 +16,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_EqualWindowResidues
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (B)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.RollingFingerprint
 
 private def M : Nat := 65521
-private def B : Nat := 257
 private def f (h x : Nat) : Nat := (B * h + x) % M
 private def hpow (xs : List Nat) : Nat := B ^ xs.length % M
 private def hval (xs : List Nat) : Nat := xs.foldl f 0

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bcffad57a7
 import TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
 set_option maxHeartbeats 0
@@ -18,11 +19,9 @@ recipe such as `plus (reg 0) (reg 0)` still reads register 0 even though
 is vacuous but the reconstructions are `[0]` vs `[2]`. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.BytecodeStackMaps_RootRegisterOnlySpill
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bcffad57a7.V1 (A B S)
 open TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
-private def A : Regs := fun _ => 0
-private def B : Regs := fun _ => 1
-private def S : List Recipe := [.plus (.reg 0) (.reg 0)]
 
 theorem refute : ¬ RootRegisterOnlySpill.Goal := by
   intro h

@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_67f25ce7c0
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b2e76f052e
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 
 /-!
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CrossChannel_ProbeTransposition
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_67f25ce7c0.V1 (scan_eq_sum_indicators sum_filter_eq_sum_if sum_map_add sum_map_zero sum_swap)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b2e76f052e.V1 (atPoint_append compile_cons prefixMass_append prefixMass_cons sum_map_mul_left)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.CrossChannel
@@ -24,65 +28,15 @@ open TinylambOpt.ResearchGoals.Atlas.RangePlans.CrossChannel
 private def inBox (q : Box) (v : Point) : Bool :=
   decide (q.x0 ≤ v.x ∧ v.x < q.x1 ∧ q.y0 ≤ v.y ∧ v.y < q.y1)
 
-private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool)
-    (g : Point × Int → Int) :
-    ((rs.filter f).map g).sum = (rs.map (fun r => if f r then g r else 0)).sum := by
-  induction rs with
-  | nil => rfl
-  | cons r rs ih =>
-      by_cases h : f r = true <;> simp [h, ih]
 
-private theorem prefixMass_cons (r : Point × Int) (rs : Rows) (x y : Int) :
-    prefixMass (r :: rs) x y =
-      (if (r.1.x < x && r.1.y < y) = true then r.2 else 0) + prefixMass rs x y := by
-  unfold prefixMass
-  simp only [List.filter_cons]
-  by_cases h : (r.1.x < x && r.1.y < y) = true
-  · rw [if_pos h]
-    simp [h]
-  · rw [if_neg h]
-    simp [h]
 
-private theorem prefixMass_append (es₁ es₂ : Rows) (x y : Int) :
-    prefixMass (es₁ ++ es₂) x y = prefixMass es₁ x y + prefixMass es₂ x y := by
-  induction es₁ with
-  | nil => simp [prefixMass]
-  | cons e es ih =>
-      rw [List.cons_append, prefixMass_cons, prefixMass_cons, ih]
-      omega
 
-private theorem sum_map_zero {β : Type} (bs : List β) :
-    (bs.map (fun _ => (0 : Int))).sum = 0 := by
-  induction bs with
-  | nil => rfl
-  | cons b bs ih => simp [ih]
 
-private theorem sum_map_add {β : Type} (bs : List β) (f g : β → Int) :
-    (bs.map (fun b => f b + g b)).sum = (bs.map f).sum + (bs.map g).sum := by
-  induction bs with
-  | nil => simp
-  | cons b bs ih => simp [ih]; omega
 
-private theorem sum_map_mul_left {β : Type} (bs : List β) (f : β → Int) (w : Int) :
-    (bs.map (fun b => w * f b)).sum = w * (bs.map f).sum := by
-  induction bs with
-  | nil => simp
-  | cons b bs ih => simp [ih, Int.mul_add]
 
-private theorem sum_swap {α β : Type} (as : List α) (bs : List β) (f : α → β → Int) :
-    (as.map (fun a => (bs.map (fun b => f a b)).sum)).sum =
-      (bs.map (fun b => (as.map (fun a => f a b)).sum)).sum := by
-  induction as with
-  | nil => simp [sum_map_zero]
-  | cons a as ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih, ← sum_map_add]
 
 /-! Transposing one probe rectangle into boundary events. -/
 
-private theorem atPoint_append (es₁ es₂ : Rows) (r : Point) :
-    atPoint (es₁ ++ es₂) r = atPoint es₁ r + atPoint es₂ r := by
-  simp [atPoint, prefixMass_append]
 
 private theorem atPoint_events (q : Box) (w : Int) (r : Point) :
     atPoint (events q w) r = if inBox q r then w * q.coeff else 0 := by
@@ -116,11 +70,6 @@ private theorem atPoint_flatMap_events (ss : List Box) (w : Int) (r : Point) :
       rw [atPoint_append, atPoint_events, ih]
       simp
 
-private theorem compile_cons (s : Shape) (b : Int) (p : Point) (w : Int)
-    (ps : Rows) :
-    compile s b ((p, w) :: ps) =
-      (s.stencil b p).flatMap (events · w) ++ compile s b ps := by
-  simp [compile]
 
 private def stencilWeight (s : Shape) (b : Int) (p v : Point) : Int :=
   ((s.stencil b p).map (fun q => if inBox q v then q.coeff else 0)).sum
@@ -159,14 +108,6 @@ private theorem stencil_id (b : Int) (p v : Point) (hv : bounded b v) :
   simp [shape, box, stencilWeight, inBox, bounded] at hv ⊢
   omega
 
-private theorem scan_eq_sum_indicators (s : Shape) (p : Point) (rs : Rows) :
-    scan s p rs = (rs.map (fun r => r.2 * (if s.qualifies p r.1 then (1 : Int) else 0))).sum := by
-  unfold scan
-  rw [sum_filter_eq_sum_if]
-  apply congrArg List.sum
-  apply List.map_congr_left
-  intro r hr
-  by_cases h : s.qualifies p r.1 = true <;> simp [h]
 
 private theorem probeTransposition_of_stencil (s : Shape)
     (hst : ∀ b p v, bounded b v →

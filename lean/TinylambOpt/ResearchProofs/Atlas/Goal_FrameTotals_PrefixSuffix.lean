@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4fdc28b301
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a0ba83f013
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_FrameTotals_PrefixSuffix
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a0ba83f013.V1 (sum_map_const_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4fdc28b301.V1 (prefs_cons suffs_cons windows_cons_prefix)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.FrameTotals
@@ -39,15 +43,6 @@ private theorem sum_map_add_int {α : Type} (xs : List α) (f g : α → Int) :
       rw [ih]
       grind
 
-private theorem sum_map_const_int {α : Type} (xs : List α) (c : Int) :
-    (xs.map (fun _ => c)).sum = (xs.length : Int) * c := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons, Int.natCast_add,
-        Int.natCast_one]
-      rw [ih]
-      grind
 
 private theorem sum_map_add_const_int {α : Type} (xs : List α) (f : α → Int) (c : Int) :
     (xs.map (fun x => f x + c)).sum = (xs.map f).sum + (xs.length : Int) * c := by
@@ -69,15 +64,7 @@ private theorem sum_map_const_add_int {α : Type} (xs : List α) (c : Int) (f : 
       simp only [Int.add_mul, Int.one_mul]
       ac_rfl
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
-  simp [prefs, List.range_succ_eq_map, List.take_succ_cons, List.map_map,
-    Function.comp_def]
 
-private theorem suffs_cons (a : Int) (xs : Series) :
-    suffs (a :: xs) = (a + xs.sum) :: suffs xs := by
-  simp [suffs, List.range_succ_eq_map, List.drop_succ_cons, List.map_map,
-    Function.comp_def]
 
 private theorem suffs_cons_sum (a : Int) (xs : Series) :
     (suffs (a :: xs)).sum = a + xs.sum + (suffs xs).sum := by
@@ -110,16 +97,6 @@ private theorem prefs_append_sum (xs ys : Series) :
       simp only [Int.add_mul, Int.mul_add, Int.one_mul]
       ac_rfl
 
-private theorem windows_cons_prefix (a : Int) (xs : Series) :
-    windows (a :: xs) =
-      [[a]] ++ ((List.range xs.length).map (fun i => a :: xs.take (i + 1))) ++ windows xs := by
-  unfold windows
-  rw [List.length_cons, List.range_succ_eq_map]
-  simp only [List.flatMap_cons, List.flatMap_map, Nat.succ_eq_add_one]
-  congr 2
-  · simp [List.range_succ_eq_map, List.drop_zero, List.take_succ_cons, List.take_zero]
-  · funext i
-    simp
 
 private theorem frameTotals_cons (a : Int) (xs : Series) :
     FrameTotals.measure (a :: xs) =

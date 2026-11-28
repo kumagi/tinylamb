@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_63b6426efa
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_MultiplicityRuns_WeightedOrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_63b6426efa.V1 (eraseDups_pair_of_lt mergeSort_pair_of_lt)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.MultiplicityRuns
 
-private theorem eraseDups_pair_of_lt (x y : Nat) (hxy : x < y) :
-    [x, y].eraseDups = [x, y] := by
-  simp [List.eraseDups_cons, Nat.ne_of_gt hxy]
 
 private theorem keys_pair (x y a b : Nat) : bag.keys [(x, a), (y, b)] = [x, y] := by
   rfl
@@ -33,10 +32,6 @@ private theorem mass_pair_right (x y a b : Nat) (hxy : x < y) :
     bag.mass [(x, a), (y, b)] y = b := by
   simp [bag, Nat.ne_of_lt hxy]
 
-private theorem mergeSort_pair_of_lt (x y : Nat) (hxy : x < y) :
-    [x, y].mergeSort (fun u v => decide (u ≤ v)) = [x, y] := by
-  have hnot : ¬ y < x := by omega
-  simp [hnot]
 
 theorem sound_WeightedOrderStatistic : WeightedOrderStatistic.Goal := by
   intro x y a b i hxy hi

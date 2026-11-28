@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_872c8d0bda
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c0ea36e236
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -17,6 +19,8 @@ set_option linter.unusedVariables false
 set_option linter.unnecessarySimpa false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PagedTombstones_SkipEpochs
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_872c8d0bda.V1 (survivor_bool)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c0ea36e236.V1 (length_filterMap_eq_count_isSome)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.PagedTombstones
@@ -34,29 +38,8 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.PagedTombstones
           if lhs != rhs then bad := bad.push (n, p, lhs)
   pure bad.toList
 
-private theorem length_filterMap_eq_count_isSome {α : Type} (f : Nat → Option α) (n : Nat) :
-    ((List.range n).filterMap f).length = (List.range n).countP (fun i => (f i).isSome) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filterMap_append, List.countP_append]
-      cases hfn : f n <;> simp [hfn, ih]
 
 /-! Inside the first two tiles an ordinal survives iff it lies in the first tile. -/
-private theorem survivor_bool (w n : Nat) (hw : 0 < w) (hlt : n < 2 * w) :
-    ((n / w) % 2 == 0) = decide (n < w) := by
-  by_cases hnw : n < w
-  · simp [Nat.div_eq_of_lt hnw, hnw]
-  · have hle : w ≤ n := Nat.le_of_not_gt hnw
-    obtain ⟨m, hm⟩ := Nat.exists_eq_add_of_le hle
-    have hm_lt : m < w := by omega
-    have hdiv : (w + m) / w = 1 := by
-      rw [Nat.add_comm]
-      rw [show (m + w) / w = (m + w * 1) / w by rw [Nat.mul_one]]
-      rw [Nat.add_mul_div_left m 1 hw, Nat.div_eq_of_lt hm_lt]
-    rw [hm, hdiv]
-    have hfalse : ¬ w + m < w := by omega
-    simp [hfalse]
 
 private theorem count_small (w n : Nat) (hw : 0 < w) (hn : n ≤ 2 * w) :
     (List.range n).countP (fun i => (i / w) % 2 == 0) = min w n := by

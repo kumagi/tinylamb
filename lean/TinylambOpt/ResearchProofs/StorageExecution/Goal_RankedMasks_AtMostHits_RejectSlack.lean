@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9060bc9c47
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_AtMostHits_RejectSlack
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9060bc9c47.V1 (bind_cons_isNone)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.AtMostHits
@@ -35,9 +37,6 @@ private theorem step_true (q : Nat) : model.step q true = if q = 0 then none els
 private theorem lowCount_eq (n q : Nat) : lowCount model n q = count model n q := by
   simp [lowCount, step_false]
 
-private theorem bind_cons_isNone (o : Option (List Bool)) (b : Bool) :
-    (o.bind fun bs => some (b :: bs)).isNone = o.isNone := by
-  cases o <;> simp
 
 private theorem count_zero (n : Nat) : count model n 0 = 1 := by
   induction n with

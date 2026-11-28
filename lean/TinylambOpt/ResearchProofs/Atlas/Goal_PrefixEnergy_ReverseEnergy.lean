@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5758344c96
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7e071d8077
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixEnergy_ReverseEnergy
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5758344c96.V1 (prefs_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7e071d8077.V1 (sum_map_sq_affine)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -28,10 +32,6 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
       PrefixEnergy.measure x - 2 * x.sum * PrefixExposure.measure x +
         (size x + 1) * x.sum ^ 2) |>.length)
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun s => a + s) := by
-  simp [prefs, List.range_succ_eq_map, List.take_succ_cons, List.map_map,
-    Function.comp_def]
 
 private theorem prefs_length (x : Series) : (prefs x).length = x.length := by
   simp [prefs]
@@ -59,15 +59,6 @@ private theorem sum_map_add_const (c : Int) (xs : List Int) :
       rw [ih]
       grind
 
-private theorem sum_map_sq_affine (c : Int) (xs : List Int) :
-    (xs.map (fun v => (c + v) ^ 2)).sum =
-      (xs.length : Int) * c ^ 2 + 2 * c * xs.sum + (xs.map (fun v => v ^ 2)).sum := by
-  induction xs with
-  | nil => simp
-  | cons v xs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons] at ih ⊢
-      rw [ih]
-      grind
 
 private theorem exposure_append_singleton (xs : Series) (a : Int) :
     PrefixExposure.measure (xs ++ [a]) =

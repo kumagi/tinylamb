@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_de3888c9e1
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,11 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_GrayPair_MergeShards
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_de3888c9e1.V1 (Rw cons_append_perm getD_zipIdx map_fst_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.GrayPair
 
-private abbrev Rw := Nat × Nat
 
 -- The merge comparator of `mergeShards`, specialized to this key.
 private def leKey (x y : Rw) : Bool :=
@@ -167,19 +168,7 @@ private theorem cmpKey_total (a b : Rw × Nat) : (cmpKey a b || cmpKey b a) = tr
           · exact Or.inl (Or.inr ⟨hf, Or.inr ⟨hs, hi⟩⟩)
           · exact Or.inr (Or.inr ⟨hf.symm, Or.inr ⟨hs.symm, by omega⟩⟩)
 
-private theorem getD_zipIdx (rs : List Rw) (ri : Rw × Nat) (h : ri ∈ rs.zipIdx) :
-    rs[ri.2]?.getD (0, 0) = ri.1 := by
-  rcases ri with ⟨r, i⟩
-  have hm := List.mem_zipIdx h
-  simp at hm
-  have hg : rs[i]? = some rs[i] := List.getElem?_eq_getElem hm.1
-  rw [hg]
-  simpa using hm.2.symm
 
-private theorem map_fst_zipIdx (rs : List Rw) : (rs.zipIdx.map Prod.fst) = rs := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih => simp [List.zipIdx_cons]
 
 private theorem physical_eq_map_fst (rs : List Rw) :
     physical key rs = (rs.zipIdx.mergeSort cmpKey).map Prod.fst := by
@@ -205,12 +194,6 @@ private theorem physical_sorted (rs : List Rw) :
     exact cmpKey_leKey h
   exact hs.map Prod.fst (by intro a b h; exact h)
 
-private theorem cons_append_perm (y : Rw) (xs ys : List Rw) :
-    (y :: (xs ++ ys)).Perm (xs ++ y :: ys) := by
-  induction xs with
-  | nil => rfl
-  | cons a xs ih =>
-      exact (List.Perm.swap a y (xs ++ ys)).trans (List.Perm.cons a ih)
 
 private theorem merge_perm_append : ∀ (l1 l2 : List Rw), (l1.merge l2 leKey).Perm (l1 ++ l2)
   | [], l2 => by simp

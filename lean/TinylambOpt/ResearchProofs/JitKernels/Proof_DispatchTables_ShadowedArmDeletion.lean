@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ad975cb1f4
 import TinylambOpt.ResearchGoals.JitKernels.DispatchTables
 
 /-! SOUND: Deleting a shadowed arm. If arm `b` appears later in the ladder than arm `a` and
@@ -12,14 +13,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.DispatchTables_ShadowedArmDeletion
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ad975cb1f4.V1 (pick_cons)
 open TinylambOpt.ResearchGoals.JitKernels.DispatchTables
 
-/-- First-match decomposition of a ladder at its head arm. -/
-private theorem pick_cons {a : Arm} {as : List Arm} {x : Int} :
-    pick (a :: as) x = if holds a x then some a.result else pick as x := by
-  cases h : holds a x
-  · simp [pick, h]
-  · simp [pick, h]
 
 /-- A key matching the shadowed arm `b` also matches the containing earlier arm `a`. -/
 private theorem shadow_holds (a b : Arm) (hlo : a.lo ≤ b.lo) (hhi : b.hi ≤ a.hi) (x : Int)

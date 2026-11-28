@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_aec3a8ad4d
 import Std
 import TinylambOpt.ResearchGoals.JitKernels.FloatingReduction
 import TinylambOpt.ResearchProofs.JitKernels.Common_FloatingReduction
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.FloatingReduction_FirstInfinityFromFinalAccumulator
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_aec3a8ad4d.V1 (unpackFinite_of_mem)
 
 open TinylambOpt.ResearchGoals.JitKernels.FloatingReduction
 open TinylambOpt.ResearchGoals.JitKernels.FloatingReduction.FirstInfinityFromFinalAccumulator
@@ -22,9 +24,6 @@ open TinylambOpt.ResearchProofs.JitKernels.FloatingReductionCommon
 open Float.Model
 open Float.Model.UnpackedFloat
 
-private theorem unpackFinite_of_mem {x : Float} (hx : finite x = true) :
-    x.toModel.unpack.isFinite = true := by
-  simpa [_root_.TinylambOpt.ResearchGoals.JitKernels.FloatingReduction.finite, Float.isFinite, Float.Model.isFinite] using hx
 
 private theorem foldl_unpack_inf_of_inf (acc : Float) (xs : List Float) (s : Sign)
     (hs : acc.toModel.unpack = .infinity s) (hxs : ∀ x ∈ xs, finite x) :

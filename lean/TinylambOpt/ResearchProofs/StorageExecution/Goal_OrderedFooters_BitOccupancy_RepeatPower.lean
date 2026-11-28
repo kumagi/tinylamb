@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2127b47d97
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4609812e01
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_RepeatPower
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2127b47d97.V1 (repeatPower_of_stitch)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4609812e01.V1 (foldl_or stitch_agg)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
@@ -36,65 +40,10 @@ private def probe (n k : Nat) : Bool :=
 
 -- Folding `a ||| 2^(x%64)` accumulates an OR of all the observed bits, so an
 -- arbitrary starting mask is simply OR-ed with the mask obtained from 0.
-private theorem foldl_or (xs : List Nat) (init : Nat) :
-    xs.foldl (fun a x => a ||| 2 ^ (x % 64)) init =
-      init ||| xs.foldl (fun a x => a ||| 2 ^ (x % 64)) 0 := by
-  induction xs generalizing init with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons]
-      rw [ih (init ||| 2 ^ (x % 64))]
-      simp [ih (2 ^ (x % 64)), Nat.or_assoc]
 
-private theorem stitch_agg : stitch agg := by
-  intro a b
-  change (a.length + b.length,
-      a.foldl (fun acc x => acc ||| 2 ^ (x % 64)) 0 |||
-        b.foldl (fun acc x => acc ||| 2 ^ (x % 64)) 0) =
-    ((a ++ b).length, (a ++ b).foldl (fun acc x => acc ||| 2 ^ (x % 64)) 0)
-  simp only [List.length_append]
-  congr 1
-  rw [List.foldl_append]
-  exact (foldl_or b (a.foldl (fun acc x => acc ||| 2 ^ (x % 64)) 0)).symm
 
 /-! ## Generic binary-power derivation from a stitching fold -/
 
-private theorem repeatPower_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) : repeatPower f := by
-  intro xs n
-  induction n using Nat.strongRecOn with
-  | _ k ih =>
-    unfold repeatState
-    by_cases hk : k = 0
-    · simp [hk]
-    · simp only [hk, dite_false]
-      have hdiv : k / 2 < k := Nat.div_lt_self (by omega) (by decide)
-      have ih2 := ih (k / 2) hdiv
-      let a := repeatState f (f.reference xs) (k / 2)
-      have ha' : a = f.reference (List.replicate (k / 2) xs).flatten := by simpa [a] using ih2
-      have hjoin : f.join a a = f.reference ((List.replicate (k / 2) xs).flatten ++ (List.replicate (k / 2) xs).flatten) := by
-        rw [ha']; exact h _ _
-      have hrep2 : (List.replicate (k / 2) xs).flatten ++ (List.replicate (k / 2) xs).flatten =
-          (List.replicate (k / 2 * 2) xs).flatten := by
-        rw [← List.flatten_append]
-        congr 1
-        rw [show k / 2 * 2 = k / 2 + k / 2 by omega, ← List.replicate_append_replicate]
-      by_cases he : k % 2 = 0
-      · have hk2 : k / 2 * 2 = k := by omega
-        have hcond : (k % 2 == 0) = true := by simp [he]
-        simp only [hcond, ite_true]
-        change f.join a a = f.reference (List.replicate k xs).flatten
-        rw [hjoin, hrep2, hk2]
-      · have hodd : k % 2 = 1 := by omega
-        have hk1 : k = k / 2 * 2 + 1 := by omega
-        have hcond : (k % 2 == 0) = false := by simp [hodd]
-        simp only [hcond]
-        change f.join (f.join a a) (f.reference xs) = f.reference (List.replicate k xs).flatten
-        rw [hjoin, hrep2, h]
-        congr 1
-        rw [hk1, show k / 2 * 2 + 1 = (k / 2 + k / 2) + 1 by omega, ← List.replicate_append_replicate,
-            List.flatten_append, List.replicate_one, List.flatten_singleton]
-        have heq : (k / 2 + k / 2 + 1) / 2 * 2 = k / 2 + k / 2 := by omega
-        simp [heq]
 
 /-! ## Goal -/
 

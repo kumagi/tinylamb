@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ae7c134435
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9dff00a398
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -15,6 +19,12 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_ReciprocalPrice_MaskedJoin
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (eraseDups_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9dff00a398.V1 (countP_range_getD filter_mem_length_eq rhs_eq_range zipIdx_eq_map_range)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ae7c134435.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V3 (optional_none optional_some)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (getD_eq_getElem getD_toArray)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut optional_eq pow)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -22,8 +32,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.ReciprocalPrice
 
 /-! ## Small-input truth check (valid sorted right lists over [0,u)) -/
 
-private def pow (xs : List Nat) : List (List Nat) :=
-  xs.foldr (fun a acc => acc.flatMap (fun ys => [ys, a :: ys])) [[]]
 
 private def eqcase (u t x : Nat) (ys ds : List Nat) : Bool :=
   fan search u t x ys - ds.eraseDups.countP (fun i => ys[i]?.any (search.test t x)) ==
@@ -42,23 +50,8 @@ example : check := by native_decide
 
 /-! ## The binary lower bound on a sorted right column -/
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, hi]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -147,20 +140,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
           obtain ⟨hc, hlb, hub⟩ := ih lo mid hml (by omega) hf' hbelow habove'
           exact ⟨hc, hlb, Nat.le_trans hub (Nat.le_of_lt hmh)⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) := (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]
-      omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -247,13 +226,8 @@ private theorem lower_zero {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) : lowe
   rw [lower_eq_filter_lt_length hs]
   simp
 
-private theorem optional_eq (a b : Nat) : optional a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem optional_none {a b : Nat} (h : ¬ a < b) : optional a b = [] := by
-  simp [optional_eq, h]
 
-private theorem optional_some {a b : Nat} (h : a < b) : optional a b = [(a, b)] := by
-  simp [optional_eq, h]
 
 /-! ## The reciprocal-price span describes exactly the matching right keys -/
 
@@ -344,89 +318,10 @@ private theorem fan_search_eq_countP (u t x : Nat) (ys : List Nat) (hv : valid u
 
 /-! ## Generic counting over zipIdx -/
 
-private theorem zipIdx_eq_map_range (ys : List Nat) (off : Nat) :
-    ys.zipIdx off = (List.range ys.length).map (fun i => (ys.getD i 0, off + i)) := by
-  induction ys generalizing off with
-  | nil => simp [List.zipIdx]
-  | cons y ys ih =>
-      rw [List.zipIdx_cons, ih (off + 1)]
-      rw [show (y :: ys).length = ys.length + 1 by simp, List.range_succ_eq_map]
-      simp only [List.map_cons]
-      apply congrArg (List.cons (y, off))
-      rw [List.map_map]
-      apply List.map_congr_left
-      intro i hi
-      simp [Nat.succ_eq_add_one]
-      omega
 
-private theorem countP_range_getD (ys : List Nat) (p : Nat → Bool) :
-    (List.range ys.length).countP (fun i => p (ys.getD i 0)) = ys.countP p := by
-  induction ys with
-  | nil => simp
-  | cons y ys ih =>
-      rw [show (y :: ys).length = ys.length + 1 by simp, List.range_succ_eq_map,
-        List.countP_cons, List.countP_map]
-      change (List.countP (fun i => p (ys.getD i 0)) (List.range ys.length) +
-          if p y = true then 1 else 0) = List.countP p (y :: ys)
-      rw [ih, List.countP_cons]
 
-private theorem rhs_eq_range (ys ds : List Nat) (p : Nat → Bool) :
-    ((ys.zipIdx.filter (fun q => !ds.contains q.2)).map Prod.fst).countP p =
-      (List.range ys.length).countP (fun i => p (ys.getD i 0) && !ds.contains i) := by
-  rw [zipIdx_eq_map_range ys 0]
-  simp only [Nat.zero_add]
-  rw [List.countP_eq_length_filter, List.countP_eq_length_filter]
-  rw [List.filter_map]
-  rw [List.filter_map]
-  rw [List.filter_map]
-  rw [List.filter_filter]
-  rw [List.map_map]
-  rw [List.length_map]
-  apply congrArg List.length
-  apply List.filter_congr
-  intro i hi
-  simp only [Function.comp_apply]
 
-private theorem eraseDups_nodup (xs : List Nat) : xs.eraseDups.Nodup := by
-  let P : Nat → Prop := fun n => ∀ xs : List Nat, xs.length = n → xs.eraseDups.Nodup
-  have hP : P xs.length := Nat.strongRecOn xs.length (fun n ih => by
-    intro xs hlen
-    cases xs with
-    | nil => simp
-    | cons a xs =>
-        rw [List.eraseDups_cons, List.nodup_cons]
-        constructor
-        · intro ha
-          have hf := List.mem_eraseDups.mp ha
-          simp at hf
-        · have hsub : (List.filter (fun b => ! b == a) xs).Sublist xs :=
-            (List.filter_sublist : (List.filter (fun b => ! b == a) xs).Sublist xs)
-          have hlt : (List.filter (fun b => ! b == a) xs).length < n := by
-            have hlen' : xs.length + 1 = n := by simpa using hlen
-            have hxlen : xs.length < n := by omega
-            have := hsub.length_le
-            omega
-          exact ih _ hlt _ rfl)
-  exact hP xs rfl
 
-private theorem filter_mem_length_eq (xs ys : List Nat) (p : Nat → Bool)
-    (hxs : xs.Nodup) (hys : ys.Nodup) :
-    (xs.filter (fun i => p i && decide (i ∈ ys))).length =
-      (ys.filter (fun i => p i && decide (i ∈ xs))).length := by
-  have hm : (xs.filter (fun i => decide (i ∈ ys))).Perm
-      (ys.filter (fun i => decide (i ∈ xs))) := by
-    apply (List.perm_ext_iff_of_nodup (hxs.filter _) (hys.filter _)).2
-    intro i
-    simp only [List.mem_filter]
-    constructor
-    · intro h
-      have hi : i ∈ ys := by simpa using h.2
-      exact ⟨hi, by simpa using h.1⟩
-    · intro h
-      have hi : i ∈ xs := by simpa using h.2
-      exact ⟨hi, by simpa using h.1⟩
-  have hp := hm.filter p
-  simpa only [List.filter_filter] using hp.length_eq
 
 private theorem deleted_count_eq (ys ds : List Nat) (p : Nat → Bool) :
     ds.eraseDups.countP (fun i => ys[i]?.any p) =

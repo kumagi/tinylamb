@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_546baea20a
 import TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 
 /-!
@@ -14,120 +15,20 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Versions_DominancePrune
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_546baea20a.V1 (earlier_asym earlier_iff earlier_iff_false earlier_irrefl earlier_of_earlier_of_not_earlier earlier_trans le_total le_trans newest_cons_drop newest_cons_keep newest_eq_some_maximal pairwise_append_head)
 
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.Versions
 
-private theorem earlier_iff (a b : Event) :
-    earlier a b = true ↔ a.tx < b.tx ∨ (a.tx = b.tx ∧ a.ordinal < b.ordinal) := by
-  unfold earlier
-  simp [beq_iff_eq]
 
-private theorem earlier_iff_false (a b : Event) :
-    earlier a b = false ↔ ¬ (a.tx < b.tx ∨ (a.tx = b.tx ∧ a.ordinal < b.ordinal)) := by
-  unfold earlier
-  simp [beq_iff_eq]
 
-private theorem earlier_trans {a b c : Event} (hab : earlier a b = true) (hbc : earlier b c = true) :
-    earlier a c = true := by
-  rw [earlier_iff] at hab hbc ⊢
-  omega
 
-private theorem earlier_irrefl (a : Event) : earlier a a = false := by
-  rw [earlier_iff_false]
-  simp
 
-private theorem earlier_asym {a b : Event} (hab : earlier a b = true) : earlier b a = false := by
-  rw [earlier_iff_false]
-  rw [earlier_iff] at hab
-  simp
-  omega
 
-private theorem le_trans : ∀ a b c : Event, (!earlier a b) = true → (!earlier b c) = true →
-    (!earlier a c) = true := by
-  intro a b c hab hbc
-  have habf : earlier a b = false := by simpa only [Bool.not_eq_true'] using hab
-  have hbcf : earlier b c = false := by simpa only [Bool.not_eq_true'] using hbc
-  have habp := (earlier_iff_false a b).mp habf
-  have hbcp := (earlier_iff_false b c).mp hbcf
-  have hgoalp : ¬ (a.tx < c.tx ∨ (a.tx = c.tx ∧ a.ordinal < c.ordinal)) := by
-    intro hac
-    omega
-  have hgoalf : earlier a c = false := (earlier_iff_false a c).mpr hgoalp
-  simpa only [Bool.not_eq_true'] using hgoalf
 
-private theorem le_total : ∀ a b : Event, ((!earlier a b) || (!earlier b a)) = true := by
-  intro a b
-  by_cases h : earlier a b = true
-  · have hba : earlier b a = false := earlier_asym h
-    simp [h, hba]
-  · have habf : earlier a b = false := by cases h' : earlier a b <;> simp_all
-    simp [habf]
 
-private theorem pairwise_append_head {α : Type} {le : α → α → Bool} {l₁ l₂ : List α} {a : α}
-    (hp : (l₁ ++ a :: l₂).Pairwise (fun x y => le x y = true)) :
-    ∀ b ∈ l₂, le a b = true := by
-  induction l₁ with
-  | nil =>
-      intro b hb
-      exact (List.pairwise_cons.mp hp).1 b (by simp [hb])
-  | cons x xs ih =>
-      apply ih
-      have hp' := (List.pairwise_cons.mp hp).2
-      simpa using hp'
 
-private theorem newest_cons_drop (a : Event) (l : List Event) (h : ∃ b ∈ l, earlier a b = true) :
-    newest (a :: l) = newest l := by
-  unfold newest
-  obtain ⟨l₁, l₂, hms, hmsl, hbefore⟩ :=
-    List.mergeSort_cons le_trans le_total a l
-  rw [hms, hmsl]
-  have hsorted := List.pairwise_mergeSort le_trans le_total (a :: l)
-  rw [hms] at hsorted
-  have hl2 : ∀ b ∈ l₂, earlier a b = false := by
-    intro b hb
-    have hleab : (!earlier a b) = true := pairwise_append_head hsorted b hb
-    simpa only [Bool.not_eq_true'] using hleab
-  have hl1ne : l₁ ≠ [] := by
-    intro hnil
-    rcases h with ⟨b, hb, hnew⟩
-    have hbl : b ∈ l₁ ++ l₂ := by
-      rw [← hmsl]
-      exact (List.mem_mergeSort.mpr hb)
-    rw [hnil] at hbl
-    simp at hbl
-    have hfalse := hl2 b hbl
-    rw [hnew] at hfalse
-    cases hfalse
-  cases l₁ with
-  | nil => contradiction
-  | cons x xs => simp
 
-private theorem newest_cons_keep (a : Event) (l : List Event) (h : ∀ b ∈ l, earlier a b = false) :
-    newest (a :: l) = some a := by
-  unfold newest
-  obtain ⟨l₁, l₂, hms, hmsl, hbefore⟩ :=
-    List.mergeSort_cons le_trans le_total a l
-  rw [hms]
-  have hl1nil : l₁ = [] := by
-    cases l₁ with
-    | nil => rfl
-    | cons b bs =>
-        have hba : earlier a b = true := by
-          simpa only [Bool.not_eq_true', Bool.not_eq_false'] using hbefore b (by simp)
-        have hbms : b ∈ l.mergeSort (fun a b => !earlier a b) := by
-          rw [hmsl]
-          simp
-        have hfalse := h b (List.mem_mergeSort.mp hbms)
-        rw [hba] at hfalse
-        cases hfalse
-  rw [hl1nil]
-  simp
 
-private theorem earlier_of_earlier_of_not_earlier {a b m : Event}
-    (hab : earlier a b = true) (hmb : earlier m b = false) : earlier a m = true := by
-  rw [earlier_iff] at hab ⊢
-  rw [earlier_iff_false] at hmb
-  omega
 
 private theorem newest_none_iff (l : List Event) : newest l = none ↔ l = [] := by
   unfold newest
@@ -149,32 +50,6 @@ private theorem newest_none_iff (l : List Event) : newest l = none ↔ l = [] :=
         subst l
         simp at hs
 
-private theorem newest_eq_some_maximal {l : List Event} {m : Event} (hm : newest l = some m) :
-    m ∈ l ∧ ∀ f ∈ l, earlier m f = false := by
-  unfold newest at hm
-  have hp := List.pairwise_mergeSort le_trans le_total l
-  have hperm := List.mergeSort_perm l (fun a b => !earlier a b)
-  cases hs : l.mergeSort (fun a b => !earlier a b) with
-  | nil => simp [hs] at hm
-  | cons x xs =>
-      have hx : x = m := by simpa [hs] using hm
-      constructor
-      · have hmms : m ∈ l.mergeSort (fun a b => !earlier a b) := by
-          rw [hs]
-          rw [← hx]
-          simp
-        exact List.mem_mergeSort.mp hmms
-      · rw [hs] at hp
-        intro f hf
-        have hfx : f ∈ x :: xs := by
-          have htmp := hperm.mem_iff.mpr hf
-          simpa [hs] using htmp
-        rcases List.mem_cons.mp hfx with rfl | hfrest
-        · rw [hx]
-          exact earlier_irrefl m
-        · have hle := (List.pairwise_cons.mp hp).1 f hfrest
-          have hxf : earlier x f = false := by simpa only [Bool.not_eq_true'] using hle
-          simpa [hx] using hxf
 
 private theorem dominated_by_maximal (a : Event) (l : List Event)
     (hdom : ∃ b ∈ l, earlier a b = true) :

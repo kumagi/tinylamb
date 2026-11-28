@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3bbcfa9d76
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_304329e2c7
 import TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_Nonoverlap
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_47d5b38e64
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -15,6 +18,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_MaskedPatch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_47d5b38e64.V1 (testBit_foldl_or_if testBit_foldl_zero_if testBit_image testBit_rowBits testBit_rowMask)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3bbcfa9d76.V1 (image_fold)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_304329e2c7.V1 (foldl_or_eq_if foldl_or_pairs testBit_generic_fold)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.RowMajor
@@ -23,140 +29,14 @@ open TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_Nonove
 private theorem mem_lanes {b w : Nat} : b ∈ lanes w ↔ b < w := by
   simp [lanes]
 
-private theorem foldl_or_eq_if (f : Nat → Nat) (cond : Nat → Bool) (bs : List Nat) (acc : Nat) :
-    bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc =
-      acc ||| bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) 0 := by
-  induction bs generalizing acc with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hc : cond b = true
-      · calc
-          bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) (if cond b then acc ||| 2 ^ f b else acc)
-              = bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) (acc ||| 2 ^ f b) := by rw [if_pos hc]
-          _ = (acc ||| 2 ^ f b) ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0 := ih (acc ||| 2 ^ f b)
-          _ = acc ||| (2 ^ f b ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0) := Nat.or_assoc _ _ _
-          _ = acc ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) (2 ^ f b) := by
-                rw [ih (2 ^ f b)]
-          _ = acc ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a)
-                (if cond b then 0 ||| 2 ^ f b else 0) := by rw [if_pos hc, Nat.zero_or]
-          _ = acc ||| (b :: bs).foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0 := rfl
-      · have hc' : cond b = false := Bool.eq_false_iff.mpr hc
-        calc
-          bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) (if cond b then acc ||| 2 ^ f b else acc)
-              = bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) acc := by rw [if_neg (by simp [hc'])]
-          _ = acc ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0 := ih acc
-          _ = acc ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a)
-                (if cond b then 0 ||| 2 ^ f b else 0) := by rw [if_neg (by simp [hc'])]
-          _ = acc ||| (b :: bs).foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0 := rfl
 
-private theorem testBit_foldl_zero_if (f : Nat → Nat) (cond : Nat → Bool)
-    (bs : List Nat) (p : Nat) :
-    ((bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) 0).testBit p) =
-      bs.any (fun b => cond b && decide (f b = p)) := by
-  induction bs with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hc : cond b = true
-      · rw [List.foldl_cons, if_pos hc, Nat.zero_or]
-        calc
-          (bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) (2 ^ f b)).testBit p
-              = (2 ^ f b ||| bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0).testBit p := by
-                  rw [foldl_or_eq_if f cond bs (2 ^ f b)]
-          _ = ((2 ^ f b).testBit p || (bs.foldl (fun a c => if cond c then a ||| 2 ^ f c else a) 0).testBit p) :=
-                  Nat.testBit_or _ _ _
-          _ = (decide (f b = p) || bs.any (fun c => cond c && decide (f c = p))) := by
-                 rw [Nat.testBit_two_pow, ih]
-          _ = (b :: bs).any (fun c => cond c && decide (f c = p)) := by simp [hc, Bool.or_assoc]
-      · have hc' : cond b = false := Bool.eq_false_iff.mpr hc
-        rw [List.foldl_cons, if_neg (by simp [hc']), ih]
-        simp [hc']
 
-private theorem testBit_foldl_or_if (f : Nat → Nat) (cond : Nat → Bool)
-    (bs : List Nat) (acc p : Nat) :
-    ((bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc).testBit p) =
-      (acc.testBit p || bs.any (fun b => cond b && decide (f b = p))) := by
-  calc
-    (bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc).testBit p
-        = (acc ||| bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) 0).testBit p := by
-            rw [foldl_or_eq_if f cond bs acc]
-    _ = (acc.testBit p || (bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) 0).testBit p) :=
-          Nat.testBit_or _ _ _
-    _ = (acc.testBit p || bs.any (fun b => cond b && decide (f b = p))) := by rw [testBit_foldl_zero_if f cond bs p]
 
-private theorem testBit_rowMask (l : Layout) (n w i p : Nat) :
-    (rowMask l n w i).testBit p = (lanes w).any (fun b => decide (l.bit n w i b = p)) := by
-  unfold rowMask
-  have h := testBit_foldl_or_if (fun b => l.bit n w i b) (fun _ => true) (lanes w) 0 p
-  have hz : Nat.testBit 0 p = false := by simp
-  rw [hz] at h
-  simp only [Bool.false_or, Bool.true_and] at h
-  exact h
 
-private theorem testBit_rowBits (l : Layout) (n w i x p : Nat) :
-    (rowBits l n w i x).testBit p =
-      (lanes w).any (fun b => x.testBit b && decide (l.bit n w i b = p)) := by
-  unfold rowBits
-  have h := testBit_foldl_or_if (fun b => l.bit n w i b) (fun b => x.testBit b) (lanes w) 0 p
-  have hz : Nat.testBit 0 p = false := by simp
-  rw [hz] at h
-  simp only [Bool.false_or] at h
-  exact h
 
-private theorem foldl_or_pairs (f : Nat × Nat → Nat) (bs : List (Nat × Nat)) (acc : Nat) :
-    bs.foldl (fun a x => a ||| f x) acc = acc ||| bs.foldl (fun a x => a ||| f x) 0 := by
-  induction bs generalizing acc with
-  | nil => simp
-  | cons x xs ih =>
-      calc
-        xs.foldl (fun a y => a ||| f y) (acc ||| f x)
-            = (acc ||| f x) ||| xs.foldl (fun a y => a ||| f y) 0 := ih (acc ||| f x)
-        _ = acc ||| (f x ||| xs.foldl (fun a y => a ||| f y) 0) := Nat.or_assoc _ _ _
-        _ = acc ||| xs.foldl (fun a y => a ||| f y) (f x) := by rw [ih (f x)]
-        _ = acc ||| (x :: xs).foldl (fun a y => a ||| f y) 0 := by rw [List.foldl_cons, Nat.zero_or]
 
-private theorem testBit_generic_fold (f : Nat × Nat → Nat) (bs : List (Nat × Nat)) (p : Nat) :
-    ((bs.foldl (fun acc x => acc ||| f x) 0).testBit p) = bs.any (fun x => (f x).testBit p) := by
-  induction bs with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.foldl_cons, Nat.zero_or]
-      calc
-        (xs.foldl (fun acc y => acc ||| f y) (f x)).testBit p
-            = (f x ||| xs.foldl (fun acc y => acc ||| f y) 0).testBit p := by rw [foldl_or_pairs f xs (f x)]
-        _ = ((f x).testBit p || (xs.foldl (fun acc y => acc ||| f y) 0).testBit p) := Nat.testBit_or _ _ _
-        _ = ((f x).testBit p || xs.any (fun y => (f y).testBit p)) := by rw [ih]
-        _ = (x :: xs).any (fun y => (f y).testBit p) := by simp [Bool.or_assoc]
 
-private theorem image_fold (l : Layout) (w : Nat) (xs : List Nat) :
-    image l w xs = xs.zipIdx.foldl (fun acc (x, i) => acc ||| rowBits l xs.length w i x) 0 := by
-  unfold image
-  unfold rowBits
-  have hgen : ∀ (lxs : List (Nat × Nat)) (acc : Nat),
-      lxs.foldl (fun acc xi => (lanes w).foldl
-        (fun a b => if xi.1.testBit b then a ||| 2 ^ l.bit xs.length w xi.2 b else a) acc) acc =
-      lxs.foldl (fun acc xi => acc ||| (lanes w).foldl
-        (fun a b => if xi.1.testBit b then a ||| 2 ^ l.bit xs.length w xi.2 b else a) 0) acc := by
-    intro lxs
-    induction lxs with
-    | nil => intro acc; simp
-    | cons xi rest ih =>
-        intro acc
-        rw [List.foldl_cons, List.foldl_cons]
-        have hrow := foldl_or_eq_if (fun b => l.bit xs.length w xi.2 b) (fun b => xi.1.testBit b) (lanes w) acc
-        rw [hrow]
-        exact ih (acc ||| (lanes w).foldl
-          (fun a b => if xi.1.testBit b then a ||| 2 ^ l.bit xs.length w xi.2 b else a) 0)
-  rw [hgen xs.zipIdx 0]
 
-private theorem testBit_image (l : Layout) (w : Nat) (xs : List Nat) (p : Nat) :
-    (image l w xs).testBit p =
-      xs.zipIdx.any (fun (x, i) =>
-        (lanes w).any (fun b => x.testBit b && decide (l.bit xs.length w i b = p))) := by
-  rw [image_fold]
-  rw [testBit_generic_fold]
-  apply List.any_congr rfl
-  intro y
-  exact testBit_rowBits l xs.length w y.2 y.1 p
 
 private theorem testBit_image_row (l : Layout) (w : Nat) (xs : List Nat) (i b : Nat)
     (hi : i < xs.length) (hb : b < w)

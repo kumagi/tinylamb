@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4dafc6a2d5
 import TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
 set_option maxHeartbeats 0
@@ -21,11 +22,11 @@ one call target and the keys are duplicate-free, yet the sweep keeps all three
 objects (`20` bytes) while the budget is `0 + 1 * 10 = 10` bytes. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.CodeReachability_StubOnlySpaceBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4dafc6a2d5.V1 (roots)
 open TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
 private def heap : List Obj :=
   [⟨(0,0), [(1,0)], 0⟩, ⟨(1,0), [(2,0)], 10⟩, ⟨(2,0), [], 10⟩]
-private def roots : List Key := [(0,0)]
 
 theorem refute : ¬StubOnlySpaceBudget.Goal := by
   intro h

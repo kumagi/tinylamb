@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_996e483069
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedRow_PlanePredicate
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_996e483069.V1 (little_byte_bit)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -185,13 +187,6 @@ private theorem imageFrom_bit (w off i b acc : Nat) (xs : List Nat) (hb : b < w)
             rw [if_neg hc1, if_neg hc2]
             exact row_bit_far acc x off w i b hb hio
 
-private theorem little_byte_bit (v k j r : Nat) (hj : j < k) (hr : r < 8) :
-    (((List.range k).map (fun j => (v / 256 ^ j) % 256))[j]?.getD 0).testBit r =
-      v.testBit (r + 8 * j) := by
-  simp only [List.getElem?_map, List.getElem?_range hj, Option.map_some, Option.getD_some]
-  have h256 : 256 = 2 ^ 8 := by decide
-  rw [h256, ← Nat.pow_mul, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
-  simp [hr]
 
 theorem sound_PlanePredicate : ByteAlignedRow.PlanePredicate.Goal := by
   intro w xs b hb

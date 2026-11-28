@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1f14511c49
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
 
 /-!
@@ -14,12 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.PlanSearch_RatioSort
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1f14511c49.V1 (good)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.PredicateOrder
 
-/-- Tests that are admissible inputs of the Smith-ratio argument. -/
-private def good (d : Nat) (t : Test) : Prop := t.pass ≤ d ∧ (0 < t.price ∨ t.pass < d)
 
 /-- A globally well-behaved ratio key: clamped survival count, and no degenerate zero/zero key. -/
 private def cpass (d : Nat) (t : Test) : Nat := min t.pass d

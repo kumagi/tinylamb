@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -15,14 +17,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.VoteBadgeFractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa.V1 (rsumN_add rsumN_const_mul rsumN_mul_const)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828.V1 (rsumN rsumN_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.VoteBadge
 
-private def rsumN (n : Nat) (f : Nat → Nat) : Nat := ((List.range n).map f).sum
 
-private theorem rsumN_succ (n : Nat) (f : Nat → Nat) : rsumN (n+1) f = rsumN n f + f n := by
-  simp [rsumN, List.range_succ]
 
 private theorem rsumN_congr (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → f i = g i) :
     rsumN n f = rsumN n g := by
@@ -32,13 +33,6 @@ private theorem rsumN_congr (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → 
       rw [rsumN_succ, rsumN_succ]
       rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi)), h n (Nat.lt_succ_self n)]
 
-private theorem rsumN_add (n : Nat) (f g : Nat → Nat) :
-    rsumN n (fun i => f i + g i) = rsumN n f + rsumN n g := by
-  induction n with
-  | zero => simp [rsumN]
-  | succ n ih =>
-      rw [rsumN_succ, rsumN_succ, rsumN_succ, ih]
-      omega
 
 private theorem rsumN_zero (n : Nat) : rsumN n (fun _ => (0 : Nat)) = 0 := by
   induction n with
@@ -63,19 +57,7 @@ private theorem rsumN_comm (n m : Nat) (f : Nat → Nat → Nat) :
         funext j; rw [rsumN_succ]]
       rw [rsumN_add]
 
-private theorem rsumN_mul_left (n : Nat) (c : Nat) (f : Nat → Nat) :
-    rsumN n (fun i => c * f i) = c * rsumN n f := by
-  induction n with
-  | zero => simp [rsumN]
-  | succ n ih =>
-      rw [rsumN_succ, rsumN_succ, ih, Nat.mul_add]
 
-private theorem rsumN_mul_right (n : Nat) (f : Nat → Nat) (c : Nat) :
-    rsumN n (fun i => f i * c) = rsumN n f * c := by
-  induction n with
-  | zero => simp [rsumN]
-  | succ n ih =>
-      rw [rsumN_succ, rsumN_succ, ih, Nat.add_mul]
 
 private theorem rsumN_le (n : Nat) (f g : Nat → Nat) (h : ∀ i, i < n → f i ≤ g i) :
     rsumN n f ≤ rsumN n g := by
@@ -92,8 +74,8 @@ private theorem rsumN_prod (n m : Nat) (f g : Nat → Nat) :
         = rsumN n (fun i => f i * rsumN m g) := by
             apply rsumN_congr
             intro i hi
-            rw [rsumN_mul_left]
-    _ = rsumN n f * rsumN m g := by rw [rsumN_mul_right]
+            rw [rsumN_const_mul]
+    _ = rsumN n f * rsumN m g := by rw [rsumN_mul_const]
 
 private theorem le_rsumN (n x : Nat) (f : Nat → Nat) (hx : x < n) : f x ≤ rsumN n f := by
   induction n with
@@ -203,7 +185,7 @@ private theorem ref_le_bound (n : Nat) (db : DB) (b : Bind) :
             apply rsumN_le; intro a ha
             have hc : SC a ≤ rsumN n SC := le_rsumN n a SC ha
             exact Nat.mul_le_mul_left (SB a) hc
-      _ = rsumN n SB * rsumN n SC := rsumN_mul_right n SB (rsumN n SC)
+      _ = rsumN n SB * rsumN n SC := rsumN_mul_const n SB (rsumN n SC)
   have hS2 : S2 ≤ rsumN n SE := by
     calc
       S2 = rsumN n (fun d => D d * SE d) := rfl
@@ -228,24 +210,24 @@ private theorem ref_le_bound (n : Nat) (db : DB) (b : Bind) :
               (D d * rsumN n (fun y => E d y)) =
             (rsumN n (fun y => A a * B a y) * rsumN n (fun y => C a y)) *
               D d * rsumN n (fun y => E d y) by
-              rw [rsumN_mul_left]; ac_rfl]
+              rw [rsumN_const_mul]; ac_rfl]
         rw [show rsumN n (fun y => A a * B a y) * rsumN n (fun y => C a y) =
             rsumN n (fun b => rsumN n (fun c => (A a * B a b) * C a c)) by
               rw [rsumN_prod]]
         rw [show (rsumN n (fun b => rsumN n (fun c => (A a * B a b) * C a c))) * D d =
             rsumN n (fun b => rsumN n (fun c => ((A a * B a b) * C a c) * D d)) by
-              rw [← rsumN_mul_right]
+              rw [← rsumN_mul_const]
               apply rsumN_congr; intro b hb
-              rw [← rsumN_mul_right]]
+              rw [← rsumN_mul_const]]
         rw [show (rsumN n (fun b => rsumN n (fun c => ((A a * B a b) * C a c) * D d))) *
               rsumN n (fun e => E d e) =
             rsumN n (fun b => rsumN n (fun c => rsumN n (fun e =>
               ((A a * B a b) * C a c) * D d * E d e))) by
-              rw [← rsumN_mul_right]
+              rw [← rsumN_mul_const]
               apply rsumN_congr; intro b hb
-              rw [← rsumN_mul_right]
+              rw [← rsumN_mul_const]
               apply rsumN_congr; intro c hc
-              rw [← rsumN_mul_left]]
+              rw [← rsumN_const_mul]]
   have hperm : rsumN n (fun a => rsumN n (fun d => rsumN n (fun b => rsumN n (fun c =>
         rsumN n (fun e => f a b c d e))))) =
       rsumN n (fun b => rsumN n (fun c => rsumN n (fun e => rsumN n (fun d =>

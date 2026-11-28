@@ -1,3 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3cc5549d09
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0929880295
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,15 +17,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_FrameSlice
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3cc5549d09.V1 (foldl_reference)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0929880295.V1 (B M hpow hpow_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09.V1 (gen slice_concat)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.RollingFingerprint
 
 /-! Ground check on small inputs (the probe must return `true`). -/
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -40,10 +43,7 @@ private def probe (n : Nat) : Bool :=
 
 /-! ## Modular helper facts (this environment has no Mathlib) -/
 
-private def M : Nat := 65521
-private def B : Nat := 257
 private def step (h x : Nat) : Nat := (B * h + x) % M
-private def hpow (xs : List Nat) : Nat := B ^ xs.length % M
 private def hval (xs : List Nat) : Nat := xs.foldl step 0
 
 private def Cong (a b : Nat) : Prop := a % M = b % M
@@ -102,8 +102,6 @@ private theorem poly_shift (acc x p v : Nat) :
 
 /-! ## Stitch for the polynomial fingerprint -/
 
-private theorem hpow_append (a b : List Nat) : hpow (a ++ b) = hpow a * hpow b % M := by
-  simp [hpow, List.length_append, Nat.pow_add, Nat.mul_mod]
 
 private theorem hval_lt (xs : List Nat) : hval xs < M := by
   unfold hval
@@ -169,37 +167,11 @@ private theorem stitch_agg : stitch agg := by
 
 /-! ## FrameSlice is a generic consequence of stitch -/
 
-private theorem foldl_reference (h : stitch agg) (l : List (List Nat)) (acc : List Nat) :
-    List.foldl agg.join (agg.reference acc) (l.map agg.reference) =
-      agg.reference (acc ++ l.flatten) := by
-  induction l generalizing acc with
-  | nil => simp
-  | cons p ps ih =>
-      simp only [List.map_cons, List.foldl, List.flatten_cons]
-      rw [h acc p, ih (acc ++ p)]
-      simp only [List.append_assoc]
 
 private theorem combine_reference (h : stitch agg) (ps : List (List Nat)) :
     combine agg ps = agg.reference ps.flatten := by
   simpa [combine] using foldl_reference h ps []
 
-private theorem slice_concat (a p z : List Nat) (lo hi : Nat) (hlo : lo ≤ a.length) :
-    a.drop lo ++ p ++ z.take hi =
-      ((a ++ p ++ z).drop lo).take (a.length - lo + p.length + hi) := by
-  rw [show a ++ p ++ z = a ++ (p ++ z) by simp only [List.append_assoc],
-    List.drop_append_of_le_length hlo, List.take_append]
-  have hd : (a.drop lo).length = a.length - lo := by simp
-  rw [hd]
-  have hN : a.length - lo + p.length + hi - (a.length - lo) = p.length + hi := by omega
-  rw [hN, List.take_append]
-  have hp : p.length + hi - p.length = hi := by omega
-  rw [hp]
-  have htakeA : List.take (a.length - lo + p.length + hi) (a.drop lo) = a.drop lo :=
-    List.take_of_length_le (by simp [hd]; omega)
-  have htakeP : List.take (p.length + hi) p = p :=
-    List.take_of_length_le (by omega)
-  rw [htakeA, htakeP]
-  exact List.append_assoc _ _ _
 
 theorem sound_FrameSlice : RollingFingerprint.FrameSlice.Goal := by
   intro a ps z lo hi hlo

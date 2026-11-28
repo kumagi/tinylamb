@@ -1,6 +1,6 @@
 # 複数ブロック局所辞書のコード添字 2 段階集約（Multi-Block Local-Dictionary Two-Stage Aggregation）
 
-**未証明。** TLCS の各ブロックが独立した局所文字列辞書（`dict : List String`, `rows : List (Option Nat × Option Int)`）を持つ列上で `GROUP BY str_col`（例: `dest_url`）を集約する場合、Stage 1 ではブロック内の文字列実体に一切触れずローカルコード番号 `[0..dict.length]`（末尾は `NULL`）配列へ部分集計し、Stage 2 で実際にヒットした非空スロット（`cnt > 0`）のみ文字列化してブロック跨ぎ合算する 2 段階集約が、全ブロックを最初から文字列デコードして集約する参照実装と完全同値であることを検証する。
+**証明済み。** TLCS の各ブロックが独立した局所文字列辞書（`dict : List String`, `rows : List (Option Nat × Option Int)`）を持つ列上で `GROUP BY str_col`（例: `dest_url`）を集約する場合、Stage 1 ではブロック内の文字列実体に一切触れずローカルコード番号 `[0..dict.length]`（末尾は `NULL`）配列へ部分集計し、Stage 2 で実際にヒットした非空スロット（`cnt > 0`）のみ文字列化してブロック跨ぎ合算する 2 段階集約が、全ブロックを最初から文字列デコードして集約する参照実装と完全同値であることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c6a1112933
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_ExceptionOverlay_OuterWeight
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c6a1112933.V1 (length_filter_eq_sum max_one_eq split_count sum_map_add)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.ExceptionOverlay
@@ -48,16 +50,6 @@ private def smallBags : List (Nat × Nat × List (Nat × Nat)) :=
 
 /-! ## Generic list lemmas -/
 
-private theorem split_count (l : List Nat) (x : Nat) (f : Nat → Nat) :
-    (l.map f).sum = l.count x * f x + ((l.filter fun y => !(y == x)).map f).sum := by
-  induction l with
-  | nil => simp
-  | cons y l ih =>
-      by_cases hy : y = x
-      · subst y
-        simp [ih, Nat.add_mul, Nat.add_assoc, Nat.add_comm]
-      · have hbeq : (y == x) = false := by simp [hy]
-        simp [hbeq, hy, ih, Nat.add_left_comm]
 
 private theorem sum_count_of_sub_aux : ∀ n (ks : List Nat), ks.length = n →
     ∀ (xs : List Nat) (f : Nat → Nat), (∀ x ∈ xs, x ∈ ks) →
@@ -138,11 +130,6 @@ private theorem sum_count_of_sub (xs ks : List Nat) (f : Nat → Nat)
     (ks.eraseDups.map (fun k => xs.count k * f k)).sum = (xs.map f).sum := by
   exact sum_count_of_sub_aux ks.length ks rfl xs f hsub
 
-private theorem length_filter_eq_sum (l : List Nat) (p : Nat → Bool) :
-    (l.filter p).length = (l.map fun x => if p x then 1 else 0).sum := by
-  induction l with
-  | nil => simp
-  | cons x l ih => by_cases hp : p x <;> simp [hp, ih, Nat.add_comm]
 
 private theorem sum_const_nat (l : List Nat) (c : Nat) :
     (l.map fun _ => c).sum = l.length * c := by
@@ -150,18 +137,7 @@ private theorem sum_const_nat (l : List Nat) (c : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih, Nat.succ_mul, Nat.add_comm]
 
-private theorem sum_map_add (l : List Nat) (g h : Nat → Nat) :
-    (l.map fun x => g x + h x).sum = (l.map g).sum + (l.map h).sum := by
-  induction l with
-  | nil => simp
-  | cons x l ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem max_one_eq (n : Nat) : max 1 n = n + if n = 0 then 1 else 0 := by
-  by_cases h : n = 0
-  · simp [h]
-  · have hle : 1 ≤ n := by omega
-    rw [Nat.max_eq_right hle]
-    simp [h]
 
 private theorem filter_partition_length (l : List Nat) (p : Nat → Bool) :
     (l.filter p).length + (l.filter fun x => !(p x)).length = l.length := by

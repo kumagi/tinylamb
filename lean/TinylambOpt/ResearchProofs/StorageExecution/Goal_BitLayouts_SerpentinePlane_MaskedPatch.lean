@@ -1,3 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3fbb17d17c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a5f8e1221
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,149 +17,23 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_SerpentinePlane_MaskedPatch
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3fbb17d17c.V1 (testBit_image)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a5f8e1221.V1 (tpos)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (mem_lanes testBit_foldl_row testBit_or_iff testBit_rowBits testBit_rowMask testBit_two_pow)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.SerpentinePlane
 
-private theorem mem_lanes {b w : Nat} : b ∈ lanes w ↔ b < w := by
-  simp [lanes, List.mem_range]
 
 
-private theorem testBit_or_iff (x y i : Nat) : (x ||| y).testBit i = (x.testBit i || y.testBit i) := by
-  simp [Nat.testBit_or]
 
-private theorem testBit_two_pow (i j : Nat) : (2 ^ i).testBit j = decide (i = j) := by
-  simp [Nat.testBit_two_pow]
 
 -- testBit of foldl-or over a lane: sets bit (f b) iff b in bs and cond b
-private theorem testBit_foldl_row (f : Nat → Nat) (cond : Nat → Bool) (bs : List Nat) (acc : Nat) (p : Nat)
-    (hinj : ∀ a ∈ bs, ∀ b ∈ bs, f a = f b → a = b) :
-    ((bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc).testBit p) =
-    (acc.testBit p || (bs.any (fun b => cond b && decide (f b = p)))) := by
-  induction bs generalizing acc with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      have hinj_bs : ∀ a ∈ bs, ∀ c ∈ bs, f a = f c → a = c :=
-        fun a ha c hc => hinj a (List.mem_cons_of_mem _ ha) c (List.mem_cons_of_mem _ hc)
-      by_cases hc : cond b = true
-      · rw [if_pos hc]
-        rw [ih (acc ||| 2 ^ f b) hinj_bs]
-        rw [testBit_or_iff, testBit_two_pow]
-        simp only [hc, Bool.true_and]
-        by_cases hfb : f b = p
-        · subst hfb
-          simp
-        · have hd : decide (f b = p) = false := decide_eq_false hfb
-          rw [hd]
-          cases acc.testBit p <;> cases bs.any (fun a => cond a && decide (f a = p)) <;> simp
-      · have hc' : cond b = false := Bool.eq_false_iff.mpr hc
-        rw [if_neg (by simp [hc'])]
-        rw [ih acc hinj_bs]
-        simp [hc']
 
 -- testBit of the whole image
-private theorem testBit_image (l : Layout) (w : Nat) (xs : List Nat) (p : Nat)
-    (hno : ∀ i j a b, i < xs.length → j < xs.length → a < w → b < w →
-      l.bit xs.length w i a = l.bit xs.length w j b → i = j ∧ a = b) :
-    (image l w xs).testBit p =
-      (xs.zipIdx.any (fun (x,i) => (lanes w).any (fun b => x.testBit b && decide (l.bit xs.length w i b = p)))) := by
-  unfold image
-  -- foldl over zipIdx
-  have hgen : ∀ (lxs : List (Nat × Nat)) (acc : Nat),
-      (∀ x i, (x,i) ∈ lxs → i < xs.length) →
-      (∀ i j a b, (∃ x, (x,i) ∈ lxs) → j < xs.length → a < w → b < w →
-        l.bit xs.length w i a = l.bit xs.length w j b → i = j ∧ a = b) →
-      ((lxs.foldl (fun acc (x,i) => (lanes w).foldl
-        (fun a b => if x.testBit b then a ||| 2^(l.bit xs.length w i b) else a) acc) acc).testBit p =
-       (acc.testBit p || lxs.any (fun (x,i) => (lanes w).any (fun b => x.testBit b && decide (l.bit xs.length w i b = p))))) := by
-    intro lxs
-    induction lxs with
-    | nil => intro acc _ _; simp
-    | cons xi rest ih =>
-        intro acc hmem hno'
-        obtain ⟨x, i⟩ := xi
-        simp only [List.foldl_cons, List.any_cons]
-        have hi : i < xs.length := hmem x i (List.mem_cons_self ..)
-        have hmem_rest : ∀ x' i', (x',i') ∈ rest → i' < xs.length :=
-          fun x' i' hm => hmem x' i' (List.mem_cons_of_mem _ hm)
-        have hno_rest : ∀ i' j a b, (∃ x, (x,i') ∈ rest) → j < xs.length → a < w → b < w →
-            l.bit xs.length w i' a = l.bit xs.length w j b → i' = j ∧ a = b :=
-          fun i' j a b hex hj ha hb heq => hno' i' j a b (by obtain ⟨x,hx⟩ := hex; exact ⟨x, List.mem_cons_of_mem _ hx⟩) hj ha hb heq
-        -- apply ih to rest with new acc
-        rw [ih _ hmem_rest hno_rest]
-        -- now characterize the row foldl
-        rw [testBit_foldl_row (fun b => l.bit xs.length w i b) (fun b => x.testBit b) (lanes w) acc p]
-        · -- combine
-          simp only [Bool.or_assoc]
-        · -- injectivity within row
-          intro a ha b hb heq
-          have ha' : a < w := by simpa [mem_lanes] using ha
-          have hb' : b < w := by simpa [mem_lanes] using hb
-          exact (hno i i a b hi hi ha' hb' heq).2
-  have hmem : ∀ x i, (x,i) ∈ xs.zipIdx → i < xs.length := by
-    intro x i h
-    have hlt := List.snd_lt_of_mem_zipIdx h
-    simpa [List.length_zipIdx] using hlt
-  have hno' : ∀ i j a b, (∃ x, (x,i) ∈ xs.zipIdx) → j < xs.length → a < w → b < w →
-      l.bit xs.length w i a = l.bit xs.length w j b → i = j ∧ a = b :=
-    fun i j a b hex hj ha hb heq => by
-      obtain ⟨x, hx⟩ := hex
-      exact hno i j a b (hmem x i hx) hj ha hb heq
-  rw [hgen xs.zipIdx 0 hmem hno']
-  simp
 
-private theorem testBit_rowMask (l : Layout) (n w i p : Nat)
-    (hno : ∀ j a b, j < n → a < w → b < w → l.bit n w j a = l.bit n w i b → j = i ∧ a = b) :
-    (rowMask l n w i).testBit p = (lanes w).any (fun b => decide (l.bit n w i b = p)) := by
-  unfold rowMask lanes
-  have hgen : ∀ (bs : List Nat) (acc : Nat),
-      (∀ b ∈ bs, b < w) →
-      ((bs.foldl (fun a b => a ||| 2 ^ l.bit n w i b) acc).testBit p =
-       (acc.testBit p || bs.any (fun b => decide (l.bit n w i b = p)))) := by
-    intro bs acc
-    induction bs generalizing acc with
-    | nil => simp
-    | cons b bs ih =>
-        intro hmem
-        simp only [List.foldl_cons, List.any_cons]
-        have hb : b < w := hmem b (List.mem_cons_self ..)
-        have hbs : ∀ c ∈ bs, c < w := fun c hc => hmem c (List.mem_cons_of_mem _ hc)
-        rw [ih (acc ||| 2 ^ l.bit n w i b) hbs, Nat.testBit_or, Nat.testBit_two_pow]
-        by_cases hbp : l.bit n w i b = p
-        · subst hbp; simp
-        · simp [hbp]
-  rw [hgen (List.range w) 0 (fun b hb => by simpa [List.mem_range] using hb)]
-  simp
 
-private theorem testBit_rowBits (l : Layout) (n w i x p : Nat)
-    (hno : ∀ j a b, j < n → a < w → b < w → l.bit n w j a = l.bit n w i b → j = i ∧ a = b) :
-    (rowBits l n w i x).testBit p = (lanes w).any (fun b => x.testBit b && decide (l.bit n w i b = p)) := by
-  unfold rowBits lanes
-  have hgen : ∀ (bs : List Nat) (acc : Nat),
-      (∀ b ∈ bs, b < w) →
-      ((bs.foldl (fun a b => if x.testBit b then a ||| 2 ^ l.bit n w i b else a) acc).testBit p =
-       (acc.testBit p || bs.any (fun b => x.testBit b && decide (l.bit n w i b = p)))) := by
-    intro bs acc
-    induction bs generalizing acc with
-    | nil => simp
-    | cons b bs ih =>
-        intro hmem
-        simp only [List.foldl_cons, List.any_cons]
-        have hb : b < w := hmem b (List.mem_cons_self ..)
-        have hbs : ∀ c ∈ bs, c < w := fun c hc => hmem c (List.mem_cons_of_mem _ hc)
-        by_cases hx : x.testBit b = true
-        · rw [if_pos hx, ih (acc ||| 2 ^ l.bit n w i b) hbs, Nat.testBit_or, Nat.testBit_two_pow]
-          simp only [hx, Bool.true_and]
-          by_cases hbp : l.bit n w i b = p
-          · subst hbp; cases acc.testBit (l.bit n w i b) <;> cases bs.any (fun c => x.testBit c && decide (l.bit n w i c = l.bit n w i b)) <;> simp
-          · simp [hbp]
-        · have hx' : x.testBit b = false := Bool.eq_false_iff.mpr hx
-          rw [if_neg (by simp [hx']), ih acc hbs]
-          simp [hx']
-  rw [hgen (List.range w) 0 (fun b hb => by simpa [List.mem_range] using hb)]
-  simp
 
 theorem maskedPatch_of_nonoverlap (l : Layout)
     (hno : ∀ n w i j a b, i < n → j < n → a < w → b < w →
@@ -320,7 +197,6 @@ theorem maskedPatch_of_nonoverlap (l : Layout)
     rw [hmask, hrb, hagree]
     cases xs.zipIdx.any (fun (y,j) => (lanes w).any (fun b => y.testBit b && decide (l.bit xs.length w j b = p))) <;> simp
 
-private def tpos (n : Nat) (c r : Nat) : Nat := if c % 2 = 0 then r else n - 1 - r
 
 private theorem serpentine_nonoverlap : ∀ n w i j a b, i < n → j < n → a < w → b < w → layout.bit n w i a = layout.bit n w j b → i = j ∧ a = b := by
   intro n w i j a b hi hj ha hb h

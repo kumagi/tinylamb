@@ -1,4 +1,10 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_54403b7b6d
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3dbe829758
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6a24e35918
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8d017ab7b7
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b314a1ffcc
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e7934f1428
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -14,6 +20,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_NetworkBitOrder_Transcode
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e7934f1428.V1 (rev8_rev8)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b314a1ffcc.V1 (atByte_little file_testBit)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_54403b7b6d.V1 (word_congr_mod)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3dbe829758.V1 (rev8)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6a24e35918.V1 (succ_mul)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8d017ab7b7.V1 (sum_testBit_eq_mod testBit_foldl_generic zipIdx_ge)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -25,28 +37,12 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.NetworkBitOrder
 #eval pack 0 ((List.range 3).map (fun i => fetch layout 3 0 i (atByte (file layout 0 [1, 2, 3])))) == pack 0 [1, 2, 3]
 #eval pack 1 ((List.range 8).map (fun i => fetch layout 8 1 i (atByte (file layout 1 [1, 0, 1, 1, 0, 0, 1, 1])))) == pack 1 [1, 0, 1, 1, 0, 0, 1, 1]
 
-/-- Bit reversal inside one byte. -/
-private def rev8 (p : Nat) : Nat := p / 8 * 8 + (7 - p % 8)
 
-private theorem rev8_involutive (p : Nat) : rev8 (rev8 p) = p := by
-  unfold rev8
-  have hp := Nat.div_add_mod p 8
-  have hr : p % 8 < 8 := Nat.mod_lt _ (by decide : 0 < 8)
-  omega
 
 private theorem rev8_inj {a b : Nat} (h : rev8 a = rev8 b) : a = b := by
   have h' := congrArg rev8 h
-  simpa [rev8_involutive] using h'
+  simpa [rev8_rev8] using h'
 
-private theorem testBit_foldl_generic {α : Type} (step : Nat → α → Nat) (contrib : α → Nat → Bool)
-    (hstep : ∀ a z q, (step a z).testBit q = (a.testBit q || contrib z q))
-    (ps : List α) (a q : Nat) :
-    (ps.foldl step a).testBit q = (a.testBit q || ps.any (fun z => contrib z q)) := by
-  induction ps generalizing a with
-  | nil => simp
-  | cons z zs ih =>
-      rw [List.foldl_cons, ih, hstep]
-      simp [Bool.or_assoc]
 
 /-- One value's lanes written at the byte-reversed positions. -/
 private def laneFold (w off : Nat) (x a : Nat) : Nat :=
@@ -83,18 +79,7 @@ private theorem lanes_rev_any_same (w off b : Nat) (x : Nat) (hb : b < w) :
 private def imageFrom (w off : Nat) (xs : List Nat) (a : Nat) : Nat :=
   (xs.zipIdx off).foldl (fun acc p => laneFold w p.2 p.1 acc) a
 
-private theorem zipIdx_ge {xs : List Nat} {k : Nat} {p : Nat × Nat} (hp : p ∈ xs.zipIdx k) : k ≤ p.2 := by
-  induction xs generalizing k with
-  | nil => simp at hp
-  | cons x xs ih =>
-      simp only [List.zipIdx_cons, List.mem_cons] at hp
-      rcases hp with rfl | hp
-      · simp
-      · have := ih hp
-        omega
 
-private theorem succ_mul (k w : Nat) : (k + 1) * w = k * w + w := by
-  rw [Nat.add_mul, Nat.one_mul]
 
 private theorem imageFrom_testBit (w off i b : Nat) (xs : List Nat) (a : Nat)
     (hioff : off ≤ i) (hi : i < off + xs.length) (hb : b < w) :
@@ -165,41 +150,8 @@ private theorem image_eq_imageFrom (w : Nat) (xs : List Nat) :
     image layout w xs = imageFrom w 0 xs 0 := by
   simp [image, imageFrom, laneFold, layout, rev8]
 
-private theorem atByte_little (n k j : Nat) (hj : j < k) :
-    atByte (little n k) j = (n / 256 ^ j) % 256 := by
-  unfold atByte little
-  rw [List.getElem?_eq_getElem (by simpa using hj)]
-  simp
 
-private theorem file_testBit (l : Layout) (w : Nat) (xs : List Nat) (j r : Nat)
-    (hj : j < byteCount (l.capacity xs.length w)) (hr : r < 8) :
-    (atByte (file l w xs) j).testBit r = (image l w xs).testBit (j * 8 + r) := by
-  unfold file
-  rw [atByte_little _ _ j hj]
-  have h256 : (256 : Nat) = 2 ^ 8 := by decide
-  have hp : (2 ^ 8) ^ j = 2 ^ (8 * j) := by rw [← Nat.pow_mul]
-  rw [h256, hp, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
-  simp only [hr, decide_true, Bool.true_and]
-  congr 1
-  omega
 
-private theorem sum_testBit_eq_mod (x w : Nat) :
-    ((List.range w).map (fun b => if x.testBit b then 2 ^ b else 0)).sum = x % 2 ^ w := by
-  induction w with
-  | zero => simp [Nat.mod_one]
-  | succ w ih =>
-      rw [List.range_succ, List.map_append, List.map_cons, List.map_nil, List.sum_append, List.sum_cons,
-        List.sum_nil, Nat.add_zero]
-      have hdiv : x / 2 ^ w % 2 = if x.testBit w then 1 else 0 := by
-        rw [Nat.testBit_eq_decide_div_mod_eq]
-        by_cases h : x / 2 ^ w % 2 = 1
-        · simp [h]
-        · have h0 : x / 2 ^ w % 2 = 0 := by omega
-          simp [h0]
-      have hmod2 : x % 2 ^ (w + 1) = x % 2 ^ w + 2 ^ w * (x / 2 ^ w % 2) := by
-        simpa [Nat.pow_succ, Nat.mul_comm] using (Nat.mod_mul (a := 2 ^ w) (b := 2) (x := x))
-      rw [ih, hmod2, hdiv]
-      split <;> omega
 
 private theorem bit_bound (n w i b : Nat) (hi : i < n) (hb : b < w) :
     layout.bit n w i b < 8 * byteCount (layout.capacity n w) := by
@@ -248,20 +200,6 @@ private theorem lossless_nbo : lossless layout := by
   rw [himg]
   simp [hi]
 
-private theorem word_congr_mod (w : Nat) (xs ys : List Nat)
-    (h : List.map (fun x => x % 2 ^ w) xs = List.map (fun x => x % 2 ^ w) ys) :
-    word w xs = word w ys := by
-  induction xs generalizing ys with
-  | nil =>
-      cases ys with
-      | nil => rfl
-      | cons y ys => simp at h
-  | cons x xs ih =>
-      cases ys with
-      | nil => simp at h
-      | cons y ys =>
-          simp only [List.map_cons, List.cons.injEq] at h
-          simp [word, h.1, ih ys h.2]
 
 theorem sound_Transcode : Transcode.Goal := by
   intro w xs

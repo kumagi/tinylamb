@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b78eea7a8b
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,14 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b78eea7a8b.V1 (sampleGen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
 
 /-! Small-input truth check (run during development):
-private def sampleGen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := sampleGen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 private def sampleProbe (n : Nat) : Bool :=
   let ls := sampleGen n
   ls.all (fun init => ls.all (fun a => ls.all (fun b =>

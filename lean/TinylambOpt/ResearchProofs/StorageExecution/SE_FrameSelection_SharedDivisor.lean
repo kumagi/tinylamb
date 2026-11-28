@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c13bebdd58
 import TinylambOpt.ResearchProofs.StorageExecution.SE_FrameSelection_Common
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
@@ -30,6 +31,7 @@ Seven shared properties from `Common.lean`; `ScaleInvariance` and
 -/
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.FrameSelection.SharedDivisor
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c13bebdd58.V1 (pack_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution
@@ -44,9 +46,6 @@ theorem sound_ParallelEncode : ParallelEncode.Goal := TinylambOpt.ResearchProofs
 theorem sound_MandatoryCuts : MandatoryCuts.Goal := TinylambOpt.ResearchProofs.StorageExecution.SECommon.mandatoryCuts_holds write
 theorem sound_BoundedRaw : BoundedRaw.Goal := TinylambOpt.ResearchProofs.StorageExecution.SECommon.boundedRaw_gen write
 
-private theorem pack_length (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length * w) := by
-  simp [pack, TinylambOpt.ResearchProofs.StorageExecution.SECommon.little_len]
 
 private theorem hubytes1 : ubytes 1 = 1 := by simp [ubytes, width]
 

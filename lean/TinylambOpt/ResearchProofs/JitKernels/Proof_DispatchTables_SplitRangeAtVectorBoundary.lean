@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ad975cb1f4
 import TinylambOpt.ResearchGoals.JitKernels.DispatchTables
 
 /-! SOUND: Splitting one arm at a vector boundary. Replacing arm `a = [a.lo, a.hi)` by the
@@ -13,14 +14,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.DispatchTables_SplitRangeAtVectorBoundary
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ad975cb1f4.V1 (pick_cons)
 open TinylambOpt.ResearchGoals.JitKernels.DispatchTables
 
-/-- First-match decomposition of a ladder at its head arm. -/
-private theorem pick_cons {a : Arm} {as : List Arm} {x : Int} :
-    pick (a :: as) x = if holds a x then some a.result else pick as x := by
-  cases h : holds a x
-  · simp [pick, h]
-  · simp [pick, h]
 
 private theorem holds_lo_arm (a : Arm) (mid x : Int) :
     holds { a with lo := mid } x = decide (mid ≤ x ∧ x < a.hi) := rfl

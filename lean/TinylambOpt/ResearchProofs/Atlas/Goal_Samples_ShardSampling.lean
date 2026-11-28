@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_864a0f69b0
 import TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Samples_ShardSampling
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_864a0f69b0.V1 (flatMap_const_nil perm_flatMap_fun perm_prefix_sums)
 
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds.Samples
@@ -29,15 +31,6 @@ private theorem perm_swap_middle {α : Type} (a b c d : List α) :
     (a ++ b ++ c ++ d).Perm (a ++ c ++ b ++ d) := by
   exact (perm_append_middle a b c).append_right d
 
-private theorem perm_flatMap_fun {α β : Type} {l : List α} (f g : α → List β)
-    (h : ∀ a ∈ l, (f a).Perm (g a)) : (l.flatMap f).Perm (l.flatMap g) := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.flatMap_cons]
-      have ha := h a (by simp)
-      have ht : ∀ z ∈ l, (f z).Perm (g z) := by intro z hz; exact h z (by simp [hz])
-      exact (ha.append_right (l.flatMap f)).trans ((ih ht).append_left (g a))
 
 private theorem flatMap_append_parts_perm {α β γ : Type} (l : List α) (f g : α → List β)
     (h : α → β → List γ) :
@@ -71,11 +64,6 @@ private theorem flatMap_append_parts_perm {α β γ : Type} (l : List α) (f g :
             (l.flatMap fun a => (g a).flatMap (h a))
       simpa only [List.append_assoc] using h1.trans h2
 
-private theorem flatMap_const_nil {α β : Type} (l : List α) :
-    l.flatMap (fun _ => ([] : List β)) = [] := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
 /-! ### Samples-specific helpers -/
 
@@ -83,19 +71,6 @@ private theorem sums_cons (x : Int) (xs : List Int) (k : Nat) :
     sums (x :: xs) (k + 1) = sums xs (k + 1) ++ (sums xs k).map (x + ·) := by
   simp [sums, samples, List.map_append, List.map_map, Function.comp_def]
 
-private theorem perm_prefix_sums (xs bs : List Int) (x : Int) :
-    ((xs.map (x + ·)).flatMap fun v => bs.map (v + ·)).Perm
-      ((xs.flatMap fun s => bs.map (s + ·)).map (x + ·)) := by
-  induction xs with
-  | nil => simp
-  | cons s ss ih =>
-      simp only [List.map_cons, List.flatMap_cons, List.map_append, List.map_map]
-      have hhead : (bs.map fun t => (x + s) + t) = bs.map fun t => x + (s + t) := by
-        apply List.map_congr_left
-        intro t ht
-        grind
-      rw [hhead]
-      exact (List.Perm.refl _).append ih
 
 /-! ### Main decomposition -/
 

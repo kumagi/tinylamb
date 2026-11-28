@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_72a3767351
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_QuadraticVariation_EndpointEnergy
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_72a3767351.V1 (delta_sum)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -70,17 +72,6 @@ private theorem sum_sq_le_length_mul_sum_sq (l : List Int) :
           (a^2 + (l.map (fun z => z^2)).sum) by omega)
 
 /-! The signed jumps telescope to the endpoint difference. -/
-private theorem delta_sum (x : Series) :
-    (delta x).sum = x.getLast?.getD 0 - x.head?.getD 0 := by
-  induction x with
-  | nil => simp [delta, adj]
-  | cons a xs ih =>
-      cases xs with
-      | nil => simp [delta, adj]
-      | cons b ys =>
-          simp [delta, adj] at ih ⊢
-          rw [ih]
-          omega
 
 private theorem delta_length (x : Series) :
     (delta x).length = x.length - 1 := by

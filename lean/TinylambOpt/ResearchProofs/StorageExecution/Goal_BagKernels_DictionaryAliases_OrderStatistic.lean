@@ -1,4 +1,7 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4bcb736eaf
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +17,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DictionaryAliases_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (countP_le_of_imp)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a.V1 (sum_map_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4bcb736eaf.V1 (sum_map_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.DictionaryAliases
@@ -67,16 +73,7 @@ private theorem zipIdx_delta (d : List Nat) (s i k : Nat) :
   rw [List.countP_filter]
   simpa [Bool.and_comm] using (zipIdx_countP d s i k)
 
-private theorem sum_map_zero {α : Type} (l : List α) : (l.map (fun _ => (0 : Nat))).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons a tl ih => simp [ih]
 
-private theorem sum_map_add_nat {α : Type} (l : List α) (f g : α → Nat) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a tl ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
 private theorem mass_eq_count (d ids : List Nat) (k : Nat) :
     bag.mass (d, ids) k = (bag.expand (d, ids)).count k := by
@@ -87,7 +84,7 @@ private theorem mass_eq_count (d ids : List Nat) (k : Nat) :
   | cons i tl ih =>
       unfold bag at ih ⊢
       simp only [List.count_cons]
-      rw [sum_map_add_nat]
+      rw [sum_map_add]
       have hdelta :
           (List.map (fun e => if i == e.2 then 1 else 0)
             (List.filter (fun e => e.1 == k) d.zipIdx)).sum =
@@ -189,7 +186,7 @@ private theorem sum_eraseDups_count (l xs : List Nat) (x : Nat)
       have hsingle := sum_eraseDups_single l y x hy
       simp only [List.count_cons]
       simp only [Nat.add_mul]
-      rw [sum_map_add_nat]
+      rw [sum_map_add]
       rw [iht, hsingle]
       by_cases hyx : y ≤ x <;> simp [hyx]
 
@@ -247,18 +244,6 @@ private theorem sort_pairwise (l : List Nat) : (l.mergeSort).Pairwise (fun a b =
     intro a b h
     simpa [leNat] using h)
 
-private theorem countP_le_of_imp {p q : Nat → Bool} (h : ∀ x, p x = true → q x = true) :
-    ∀ l : List Nat, l.countP p ≤ l.countP q
-  | [] => by simp
-  | a :: l => by
-      simp only [List.countP_cons]
-      have hp : (if p a = true then 1 else 0) ≤ (if q a = true then 1 else 0) := by
-        by_cases hpa : p a = true
-        · have hqa : q a = true := h a hpa
-          simp [hpa, hqa]
-        · simp [hpa]
-      have hi := countP_le_of_imp h l
-      omega
 
 private theorem rank_bounds {zs : List Nat} (hs : zs.Pairwise (fun a b => a ≤ b)) {i : Nat}
     (hi : i < zs.length) :

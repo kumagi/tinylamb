@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,14 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_FirstLastChange_ReverseCount
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09.V1 (changes gen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.FirstLastChange
 
 -- Ground check on small inputs (all probes must return `true`).
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
 private def probe (n : Nat) : Bool :=
   (gen n).all (fun xs =>
@@ -35,8 +34,6 @@ private def probe (n : Nat) : Bool :=
 #eval probe 4
 
 -- Number of adjacent changes; this is the third component of `agg.reference`.
-private def changes (xs : List Nat) : Nat :=
-  (edges xs).countP (fun p : Nat × Nat => p.1 != p.2)
 
 private theorem changes_cons_cons (x y : Nat) (rest : List Nat) :
     changes (x :: y :: rest) = (if x != y then 1 else 0) + changes (y :: rest) := by

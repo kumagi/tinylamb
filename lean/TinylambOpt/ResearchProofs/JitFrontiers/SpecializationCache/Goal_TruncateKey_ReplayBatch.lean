@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 import TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common_SpecializationCache
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_04918fcc4c
 
 /-!
 Reusing compiled SQL expressions depends on which specialization inputs preserve the
@@ -16,17 +17,13 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Goal_TruncateKey_ReplayBatch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_04918fcc4c.V1 (hone)
 
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.TruncateKey
 open TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common
 open TinylambOpt.ResearchGoals.JitFrontiers.CheckedRewrites
 
-private theorem hone : oneVersion TruncateKey.shape := by
-  intro c r hacc
-  unfold TruncateKey.shape
-  dsimp
-  cases h : TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.get r c.slot <;> simp [mapV, Int.add_emod]
 private theorem hsu : substitute TruncateKey.shape := by
   apply substitute_of TruncateKey.shape
   · exact hone

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_FrameSlice
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (acc_le_foldl_max mem_takeWhile_imp takeWhile_all_true)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
@@ -82,26 +84,7 @@ private theorem length_takeWhile_le (p : Nat → Bool) (xs : List Nat) :
     (xs.takeWhile p).length ≤ xs.length :=
   List.Sublist.length_le (List.takeWhile_sublist p)
 
-private theorem mem_takeWhile_imp {p : Nat → Bool} {xs : List Nat} {x : Nat}
-    (hx : x ∈ xs.takeWhile p) : p x = true := by
-  induction xs with
-  | nil => simp at hx
-  | cons y ys ih =>
-      simp only [List.takeWhile_cons] at hx
-      by_cases hy : p y = true
-      · simp only [hy, ite_true, List.mem_cons] at hx
-        rcases hx with rfl | hx
-        · exact hy
-        · exact ih hx
-      · simp [hy] at hx
 
-private theorem takeWhile_all_true {p : Nat → Bool} (xs : List Nat)
-    (h : ∀ x ∈ xs, p x = true) : xs.takeWhile p = xs := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      have hx : p x = true := h x (by simp)
-      simp [hx, ih (fun y hy => h y (by simp [hy]))]
 
 private theorem takeWhile_self_of_len {p : Nat → Bool} {xs : List Nat}
     (h : (xs.takeWhile p).length = xs.length) : xs.takeWhile p = xs :=
@@ -113,11 +96,6 @@ private theorem allZero_of_len {p : Nat → Bool} {xs : List Nat}
   rw [← takeWhile_self_of_len h] at hx
   exact mem_takeWhile_imp hx
 
-private theorem acc_le_foldl_max (xs : List Nat) (a : Nat) : a ≤ xs.foldl max a := by
-  induction xs generalizing a with
-  | nil => simp
-  | cons x xs ih =>
-      exact Nat.le_trans (Nat.le_max_left a x) (ih (max a x))
 
 private theorem mem_le_foldl_max {xs : List Nat} {a x : Nat} (hx : x ∈ xs) :
     x ≤ xs.foldl max a := by

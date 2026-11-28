@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2394ab97f0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RotationCycle_IntersectAll
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (succ_mod_step)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2394ab97f0.V1 (count_flatMap_replicate nodup_eraseDups_self nodup_filter sum_eq_single_of_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle
@@ -52,26 +56,6 @@ private theorem mod_step_count (n p r : Nat) (hp : 0 < p) (hr : r < p) :
       have hdiv2 : (n % p + p - 1 - r) / p = 0 := Nat.div_eq_of_lt hlt2
       simp [hlt, hdiv2]
 
-private theorem succ_mod_step (n p : Nat) (hp : 0 < p) :
-    (n + 1) % p = if n % p + 1 < p then n % p + 1 else 0 := by
-  by_cases hp1 : p = 1
-  · subst p
-    have hm : n % 1 = 0 := by
-      have := Nat.mod_lt n (by omega : 0 < 1)
-      omega
-    simp [hm]
-  · have hp' : 1 < p := by omega
-    have h1 : (n + 1) % p = (n % p + 1 % p) % p := Nat.add_mod n 1 p
-    have h1p : 1 % p = 1 := Nat.mod_eq_of_lt hp'
-    rw [h1, h1p]
-    by_cases h : n % p + 1 < p
-    · rw [Nat.mod_eq_of_lt h]
-      simp [h]
-    · have heq : n % p + 1 = p := by
-        have hs := Nat.mod_lt n hp
-        omega
-      rw [heq, Nat.mod_self]
-      simp
 
 private theorem succ_div_step (n p : Nat) (hp : 0 < p) :
     (n + 1) / p = n / p + if n % p + 1 < p then 0 else 1 := by
@@ -234,54 +218,8 @@ private theorem count_expand_eq_mass (n m s k : Nat) :
     rw [List.count_eq_zero_of_not_mem hnotmem]
     simp [hk]
 
-private theorem count_flatMap_replicate (xs : List Nat) (f : Nat → Nat) (k : Nat) :
-    (xs.flatMap (fun x => List.replicate (f x) x)).count k =
-      (xs.map (fun x => if x = k then f x else 0)).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp [ih, List.count_replicate, beq_iff_eq]
 
-private theorem nodup_filter {α : Type} [DecidableEq α] (l : List α) (hn : l.Nodup) (p : α → Bool) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.filter_cons]
-      by_cases hp : p a = true
-      · simp [hp]
-        constructor
-        · exact hn.1
-        · exact ih hn.2
-      · simp [hp]
-        exact ih hn.2
 
-private theorem nodup_eraseDups_self (l : List Nat) : l.eraseDups.Nodup := by
-  suffices H : ∀ n (l : List Nat), l.length ≤ n → l.eraseDups.Nodup from H l.length l (Nat.le_refl _)
-  intro n
-  induction n with
-  | zero =>
-      intro l h
-      cases l with
-      | nil => simp
-      | cons a as => simp at h
-  | succ n ih =>
-      intro l h
-      cases l with
-      | nil => simp [List.eraseDups]
-      | cons a as =>
-          have hlen : as.length ≤ n := by simpa using h
-          rw [List.eraseDups_cons]
-          have hf : (as.filter (fun b => !b == a)).length ≤ n :=
-            Nat.le_trans (List.length_filter_le _ _) hlen
-          have ht : ((as.filter (fun b => !b == a)).eraseDups).Nodup := ih _ hf
-          rw [List.nodup_cons]
-          constructor
-          · intro hm
-            rw [List.mem_eraseDups, List.mem_filter] at hm
-            simp at hm
-          · exact ht
 
 private theorem nodup_live (n m s : Nat) : (live bag (n, m, s)).Nodup := by
   unfold live
@@ -302,22 +240,6 @@ private theorem mem_live_of_mass_pos (n m s k : Nat) (h : 0 < bag.mass (n, m, s)
     omega
   · simpa using h
 
-private theorem sum_eq_single_of_nodup (xs : List Nat) (hn : xs.Nodup) (k : Nat) (f : Nat → Nat) :
-    (xs.map (fun x => if x = k then f x else 0)).sum = if k ∈ xs then f k else 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.map_cons, List.sum_cons]
-      by_cases hxk : x = k
-      · subst x
-        have hnot : k ∉ xs := hn.1
-        simpa [hnot] using (ih hn.2)
-      · have hi := ih hn.2
-        have hkx : k ≠ x := fun h => hxk h.symm
-        by_cases hk : k ∈ xs
-        · simp [hxk, hkx, hk, hi]
-        · simp [hxk, hkx, hk, hi]
 
 theorem sound_IntersectAll : IntersectAll.Goal := by
   intro a c k

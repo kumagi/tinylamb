@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_80ff2dbd9a
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RotatedPlane_Transcode
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_80ff2dbd9a.V1 (word_congr_mod)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (getD_eq_map mem_lanes testBit_or_iff testBit_two_pow)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -32,35 +36,8 @@ depends on each value modulo `2^w`. -/
 
 /-! ## Generic transcode infrastructure -/
 
-private theorem mem_lanes {b w : Nat} : b ∈ lanes w ↔ b < w := by
-  simp [lanes, List.mem_range]
 
-private theorem word_congr_mod (w : Nat) (xs ys : List Nat)
-    (h : List.map (· % 2 ^ w) xs = List.map (· % 2 ^ w) ys) :
-    word w xs = word w ys := by
-  induction xs generalizing ys with
-  | nil =>
-      cases ys with
-      | nil => rfl
-      | cons y ys => simp at h
-  | cons x xs ih =>
-      cases ys with
-      | nil => simp at h
-      | cons y ys =>
-          simp only [List.map_cons, List.cons.injEq] at h
-          simp [word, h.1, ih ys h.2]
 
-private theorem getD_eq_map (xs : List Nat) (f : Nat → Nat) :
-    (List.range xs.length).map (fun i => f (xs[i]?.getD 0)) = xs.map f := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      have h : (List.range (x :: xs).length).map (fun i => f ((x :: xs)[i]?.getD 0)) =
-          f x :: (List.range xs.length).map (fun i => f (xs[i]?.getD 0)) := by
-        rw [show (x :: xs).length = xs.length + 1 from rfl, List.range_succ_eq_map]
-        simp [List.getElem?_cons_succ]
-      rw [h, ih]
-      rfl
 
 private theorem transcode_of_lossless (l : Layout) (hl : lossless l) : transcode l := by
   intro w xs
@@ -103,11 +80,7 @@ private theorem file_testBit (l : Layout) (w : Nat) (xs : List Nat) (j r : Nat)
 
 /-! ## General image characterization -/
 
-private theorem testBit_or_iff (x y i : Nat) : (x ||| y).testBit i = (x.testBit i || y.testBit i) := by
-  simp [Nat.testBit_or]
 
-private theorem testBit_two_pow (i j : Nat) : (2 ^ i).testBit j = decide (i = j) := by
-  simp [Nat.testBit_two_pow]
 
 private theorem testBit_foldl_row (f : Nat → Nat) (cond : Nat → Bool) (bs : List Nat) (acc : Nat) (p : Nat)
     (hinj : ∀ a ∈ bs, ∀ b ∈ bs, f a = f b → a = b) :

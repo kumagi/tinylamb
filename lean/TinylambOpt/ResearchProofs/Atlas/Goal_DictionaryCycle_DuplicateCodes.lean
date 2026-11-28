@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f312251891
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ff5e4d3db2
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -14,6 +17,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_DictionaryCycle_DuplicateCodes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ff5e4d3db2.V1 (countP_map_snd)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f312251891.V1 (range_filterMap_all)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.DictionaryCycle
@@ -35,23 +41,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.DictionaryCycle
           if lhs != rhs then bad := bad.push (n, d, v, lhs, rhs)
   pure (List.take 20 bad.toList)
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
-    (h : ∀ i, i < n → f i = some (g i)) :
-    (List.range n).filterMap f = (List.range n).map g := by
-  rw [← filterMap_some_eq_map (List.range n) g]
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ]
-      simp only [List.filterMap_append]
-      rw [ih (fun i hi => h i (by omega))]
-      simp [h n (by omega)]
 
 private theorem rows_dictionary (c : Config) (hne : c.dict ≠ []) :
     rows layout c = (List.range c.n).map (fun i =>
@@ -63,12 +53,6 @@ private theorem rows_dictionary (c : Config) (hne : c.dict ≠ []) :
   rw [List.getElem?_eq_getElem (Nat.mod_lt i (List.ne_nil_iff_length_pos.mp hne))]
   rfl
 
-private theorem countP_map_snd {α β : Type} [BEq β] (l : List α) (f : α → β) (v : β) :
-    (l.map (fun x => (x, f x))).countP (fun r => r.2 == v) =
-      l.countP (fun x => f x == v) := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp only [List.map_cons, List.countP_cons, ih]
 
 private theorem count_take_succ (d : List Int) (r : Nat) (hr : r < d.length) (v : Int) :
     (d.take (r + 1)).count v =

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.Compression.Wire
 
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_DecimalMod_TableBytes
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -23,8 +25,6 @@ open TinylambOpt.ResearchGoals.Compression.Wire
     successor fits in them (state 7 is the absorbing invalid sink). -/
 private def Good (t : Table) : Prop := t.length = 8 ∧ ∀ v ∈ t, v < 8
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
 private theorem step_bounded {q b : Nat} (_hq : q < DecimalMod.reader.states) :
     DecimalMod.reader.step q b < DecimalMod.reader.states := by

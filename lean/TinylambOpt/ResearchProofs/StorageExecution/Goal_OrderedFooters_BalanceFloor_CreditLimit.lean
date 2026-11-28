@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_20a6d16cd4
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_CreditLimit
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_20a6d16cd4.V1 (minFrom)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BalanceFloor
@@ -33,9 +35,6 @@ private def probe (n : Nat) : Bool :=
 #eval probe 3
 #eval probe 4
 
-private def minFrom (start : Int) : List Int → Int
-  | [] => start
-  | x :: xs => min start (minFrom (start + x) xs)
 
 private theorem scanl_min?_some (start : Int) (l : List Int) :
     ∃ m, (l.scanl (· + ·) start).min? = some m := by

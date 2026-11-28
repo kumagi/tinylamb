@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -18,24 +19,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.SurvivorSeekRotationAndGrayTiles
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34.V1 (filterMap_congr' filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-! ## Generic list helpers -/
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem filterMap_eq_filter_map {α β : Type} (l : List α) (p : α → Bool) (g : α → β) :
     l.filterMap (fun x => if p x then some (g x) else none) = (l.filter p).map g := by

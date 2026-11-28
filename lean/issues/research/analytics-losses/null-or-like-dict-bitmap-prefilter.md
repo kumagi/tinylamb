@@ -1,6 +1,6 @@
 # `(col IS NULL OR LIKE ...)` の辞書ビットマップ一括先行判定（Dictionary Bitmap Prefilter for Nullable Disjunctive LIKE）
 
-**未証明。** `(p.tags IS NULL OR p.tags LIKE '%sql%')` のような選言 NULL 許容パターン述語を辞書圧縮列（`dict : List String`, `codes : List (Option Nat)`）上で評価する際、全行に対して文字列デコードと `LIKE` 照合を毎回やり直す代わりに、ブロック辞書配列のユニークエントリに対してのみ `matchStr` ビットマップを 1 回事前構築し、行走査では `none => true` / `some c => mask[c]` の O(1) ビット参照へ置換する方式が、SQL の 3 値論理（`Tri`）のもとで全行・全追加述語 `extra` と完全同値になることを検証する。
+**証明済み。** `(p.tags IS NULL OR p.tags LIKE '%sql%')` のような選言 NULL 許容パターン述語を辞書圧縮列（`dict : List String`, `codes : List (Option Nat)`）上で評価する際、全行に対して文字列デコードと `LIKE` 照合を毎回やり直す代わりに、ブロック辞書配列のユニークエントリに対してのみ `matchStr` ビットマップを 1 回事前構築し、行走査では `none => true` / `some c => mask[c]` の O(1) ビット参照へ置換する方式が、SQL の 3 値論理（`Tri`）のもとで全行・全追加述語 `extra` と完全同値になることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

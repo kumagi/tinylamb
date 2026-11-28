@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_de4049687a
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_NetworkBitOrder_PageBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_de4049687a.V1 (div_bound eraseDups_length_le eraseDups_nodup)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -33,30 +35,7 @@ private def check : Bool :=
 
 #eval! check
 
-private theorem eraseDups_nodup (l : List Nat) : l.eraseDups.Nodup := by
-  generalize hl : l.length = k
-  induction k using Nat.strongRecOn generalizing l with
-  | ind k ih =>
-      cases l with
-      | nil => simp
-      | cons a t =>
-          rw [List.eraseDups_cons]
-          constructor
-          · intro b hb
-            have hbf : b ∈ t.filter (fun x => !x == a) := List.mem_eraseDups.mp hb
-            have hbne : (!b == a) = true := (List.mem_filter.mp hbf).2
-            intro hba
-            subst b
-            simp at hbne
-          · have hle : (t.filter (fun x => !x == a)).length ≤ t.length := List.length_filter_le _ _
-            simp at hl
-            have hlt : (t.filter (fun x => !x == a)).length < k := by omega
-            exact ih _ hlt _ rfl
 
-private theorem eraseDups_length_le (l : List Nat) : l.eraseDups.length ≤ l.length := by
-  exact (eraseDups_nodup l).length_le_of_subset (by
-    intro a ha
-    exact List.mem_eraseDups.mp ha)
 
 -- Bit reversal stays inside the same physical byte, so the byte of a bit
 -- position `(i*w+b)` is unchanged.
@@ -80,8 +59,6 @@ private theorem flatMap_footprint_length_le (n w : Nat) (rows : List Nat) :
       have hfi := footprint_length_le n w i
       simpa [Nat.succ_mul, Nat.add_comm, Nat.add_left_comm, Nat.add_assoc] using Nat.add_le_add hfi ih
 
-private theorem div_bound (m : Nat) (hm : 1 ≤ m) : (m-1)/8 < (m+7)/8 := by
-  omega
 
 theorem sound_PageBudget : NetworkBitOrder.PageBudget.Goal := by
   intro n w rows hrows

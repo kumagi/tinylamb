@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cc274a7446
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,6 +15,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_Lossless
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cc274a7446.V1 (bit_sum_mod byte_testBit row_pos_ne)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -24,17 +26,6 @@ the bit at cell `(i,b)` of the serialized image is exactly `xs[i].testBit b`.
 Reading bytes through `little` recovers those bits, and the weighted sum of
 the low `w` bits is `xs[i] % 2^w`. -/
 
-private theorem byte_testBit (n p : Nat) :
-    (((n / 256 ^ (p / 8)) % 256).testBit (p % 8)) = n.testBit p := by
-  have h256 : 256 ^ (p / 8) = 2 ^ (8 * (p / 8)) := by
-    change (2^8) ^ (p/8) = 2 ^ (8 * (p/8))
-    rw [Nat.pow_mul]
-  rw [h256]
-  change (n / 2 ^ (8 * (p/8)) % 2^8).testBit (p%8) = n.testBit p
-  rw [Nat.testBit_mod_two_pow]
-  have hlt : p % 8 < 8 := Nat.mod_lt _ (by decide)
-  simp [hlt, Nat.testBit_div_two_pow]
-  rw [Nat.mod_add_div p 8]
 
 private theorem atByte_little (n k j : Nat) :
     atByte (little n k) j = if j < k then (n / 256 ^ j) % 256 else 0 := by
@@ -68,16 +59,6 @@ private theorem rowStep_testBit (w j x p acc : Nat) :
       · simp [hxc, Nat.testBit_or, Nat.testBit_two_pow, Bool.or_assoc, Bool.or_left_comm, Bool.or_comm]
       · simp [hxc]
 
-private theorem row_pos_ne (w j i b c : Nat) (hb : b < w) (hc : c < w)
-    (hij : i ≠ j) : j*w + c ≠ i*w + b := by
-  intro h
-  rcases Nat.lt_or_gt_of_ne hij with hij' | hij'
-  · have h1 : i*w + b < (i+1)*w := by rw [Nat.succ_mul]; omega
-    have h2 : (i+1)*w ≤ j*w := Nat.mul_le_mul_right w (by omega)
-    omega
-  · have h1 : j*w + c < (j+1)*w := by rw [Nat.succ_mul]; omega
-    have h2 : (j+1)*w ≤ i*w := Nat.mul_le_mul_right w (by omega)
-    omega
 
 private theorem rowStep_bit (w j x i b acc : Nat) (hb : b < w) :
     (rowStep w j x acc).testBit (i*w+b) =
@@ -145,23 +126,6 @@ private theorem imgAcc_bit (w s acc : Nat) (xs : List Nat) (i b : Nat) (hb : b <
         have hsieq : i ≠ s := by omega
         simp [his, hn, hsieq]
 
-private theorem bit_sum_mod (x w : Nat) :
-    ((List.range w).map (fun b => if x.testBit b then 2^b else 0)).sum = x % 2^w := by
-  induction w with
-  | zero => simp [Nat.mod_one]
-  | succ w ih =>
-      rw [List.range_succ, List.map_append, List.sum_append, ih]
-      rw [Nat.mod_pow_succ]
-      change x % 2^w + (if x.testBit w then 2^w else 0) =
-        x % 2^w + 2^w * (x / 2^w % 2)
-      have hbit : x.testBit w = decide (x / 2^w % 2 = 1) := by
-        simpa [Nat.testBit_zero] using (Nat.testBit_add x 0 w)
-      rw [hbit]
-      by_cases h : x / 2^w % 2 = 1
-      · simp [h]
-      · have hlt : x / 2^w % 2 < 2 := Nat.mod_lt _ (by decide)
-        have hz : x / 2^w % 2 = 0 := by omega
-        simp [h, hz]
 
 theorem sound_Lossless : RowMajor.Lossless.Goal := by
   intro w xs i hi

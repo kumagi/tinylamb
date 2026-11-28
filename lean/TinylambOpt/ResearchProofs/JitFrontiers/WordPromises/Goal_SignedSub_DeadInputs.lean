@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a2b2eee23
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7dadb45e72
 import TinylambOpt.ResearchGoals.JitFrontiers.WordPromises
 
 /-!
@@ -16,32 +18,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.JitFrontiers.WordPromises.Goal_SignedSub_DeadInputs
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a2b2eee23.V1 (hguard)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7dadb45e72.V1 (findIdx_congr floorMask_toNat signed_not_overflow)
 
 open TinylambOpt.ResearchGoals.JitFrontiers.WordPromises
 open TinylambOpt.ResearchGoals.JitFrontiers.WordPromises.SignedSub
 
-private theorem signed_not_overflow (n : Int) :
-    signed n = !((n ≥ (2^63 : Int)) || (n < -(2^63 : Int))) := by
-  unfold signed
-  generalize hA : decide (-(2^63 : Int) ≤ n) = A
-  generalize hB : decide (n < (2^63 : Int)) = B
-  generalize hC : decide (n ≥ (2^63 : Int)) = C
-  generalize hD : decide (n < -(2^63 : Int)) = D
-  cases A <;> cases B <;> cases C <;> cases D <;> simp_all <;> omega
 
-private theorem floorMask_toNat (y : W) (hy : y.toNat < 64) :
-    (floorMask y).toNat = 2 ^ y.toNat - 1 := by
-  have hpow : 2 ^ y.toNat < 2^64 := Nat.pow_lt_pow_right (by omega) hy
-  have hpowpos : 1 ≤ 2 ^ y.toNat := Nat.one_le_two_pow
-  unfold floorMask
-  rw [BitVec.toNat_sub]
-  change (2^64 - 1 + (↑(1 <<< y.toNat) : W).toNat) % 2^64 = _
-  have hof : (↑(1 <<< y.toNat) : W).toNat = 2 ^ y.toNat := by
-    rw [Nat.shiftLeft_eq]
-    simp [Nat.mod_eq_of_lt hpow]
-  rw [hof]
-  rw [show 2^64 - 1 + 2 ^ y.toNat = 2^64 + (2 ^ y.toNat - 1) by omega]
-  rw [Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
 
 theorem dropFlag_of_guardExact (o : Op) (h : guardExact o) : dropFlag o := by
   intro p hp
@@ -72,16 +55,6 @@ theorem ir_none_iff_not_passes (o : Op) (h : guardExact o) (p : Args) :
   rw [← h p.1 p.2]
   cases o.test p.1 p.2 <;> simp
 
-private theorem findIdx_congr {α : Type} (p q : α → Bool) :
-    ∀ (L : List α), (∀ x ∈ L, p x = q x) → L.findIdx p = L.findIdx q := by
-  intro L
-  induction L with
-  | nil => intro _; rfl
-  | cons a t ih =>
-    intro h
-    simp only [List.findIdx_cons]
-    rw [h a (by simp)]
-    rw [ih (fun x hx => h x (by simp [hx]))]
 
 theorem firstPoison_of_guardExact (o : Op) (h : guardExact o) : firstPoison o := by
   intro ps live
@@ -148,24 +121,6 @@ theorem deadInputs_of_guardExact (o : Op) (h : guardExact o) : deadInputs o := b
     rw [hd]
 
 
-private theorem hguard : SignedSub.GuardExact.Goal := by
-  unfold SignedSub.GuardExact.Goal guardExact
-  dsimp [SignedSub.op]
-  intro x y
-  rw [signed_not_overflow]
-  have htest : (negative ((x ^^^ y) &&& (x ^^^ (x - y)))) = BitVec.ssubOverflow x y := by
-    rw [BitVec.ssubOverflow_eq]
-    unfold negative
-    have hx : x.msb = x.getLsbD 63 := by simp [BitVec.msb, BitVec.getMsbD]
-    have hy : y.msb = y.getLsbD 63 := by simp [BitVec.msb, BitVec.getMsbD]
-    have hs : (x - y).msb = (x - y).getLsbD 63 := by simp [BitVec.msb, BitVec.getMsbD]
-    rw [hx, hy, hs]
-    simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor]
-    generalize hxa : x.getLsbD 63 = a, hya : y.getLsbD 63 = b,
-      hsa : (x - y).getLsbD 63 = c
-    cases a <;> cases b <;> cases c <;> rfl
-  rw [htest]
-  rfl
 
 theorem sound : SignedSub.DeadInputs.Goal := deadInputs_of_guardExact SignedSub.op hguard
 

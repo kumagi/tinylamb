@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_BridgeRun
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb.V1 (dfalse)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
@@ -59,8 +61,6 @@ private def lz : List Nat → Nat
 
 private def allZero (xs : List Nat) : Prop := ∀ x ∈ xs, (x == 0) = true
 
-private theorem bool_false_of_not_true {b : Bool} (h : ¬ b = true) : b = false := by
-  cases b <;> simp_all
 
 private theorem lead_cons_zero (x : Nat) (xs : List Nat) (hx : (x == 0) = true) :
     lead (x :: xs) = 1 + lead xs := by
@@ -109,7 +109,7 @@ private theorem lead_append_of_not_allZero (a b : List Nat) (h : ¬ allZero a) :
           · exact hz y hy
         rw [List.cons_append, lead_cons_zero x (xs ++ b) hx,
           lead_cons_zero x xs hx, ih hxs]
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         rw [List.cons_append, lead_cons_ne x (xs ++ b) hx', lead_cons_ne x xs hx']
 
 private theorem lead_le_lz : ∀ xs : List Nat, lead xs ≤ lz xs := by
@@ -121,7 +121,7 @@ private theorem lead_le_lz : ∀ xs : List Nat, lead xs ≤ lz xs := by
       · rw [lead_cons_zero x xs hx]
         simp [lz, hx]
         exact Nat.le_max_left _ _
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         rw [lead_cons_ne x xs hx']
         simp [lz, hx']
 
@@ -133,7 +133,7 @@ private theorem lead_append_left (a b : List Nat) : lead a ≤ lead (a ++ b) := 
       by_cases hx : (x == 0) = true
       · rw [lead_cons_zero x (xs ++ b) hx, lead_cons_zero x xs hx]
         omega
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         rw [lead_cons_ne x (xs ++ b) hx', lead_cons_ne x xs hx']
         omega
 
@@ -146,7 +146,7 @@ private theorem lz_append_left (a b : List Nat) : lz a ≤ lz (a ++ b) := by
         rw [List.cons_append]
         simp [lz, hx]
         omega
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         rw [List.cons_append]
         simp [lz, hx', ih]
 
@@ -158,7 +158,7 @@ private theorem lz_append_right (a b : List Nat) : lz b ≤ lz (a ++ b) := by
       by_cases hx : (x == 0) = true
       · simp [lz, hx]
         exact Nat.le_trans ih (Nat.le_max_right _ _)
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         simpa [lz, hx'] using ih
 
 private theorem lz_eq_length_of_allZero {xs : List Nat} (h : allZero xs) :
@@ -213,7 +213,7 @@ private theorem longestZero_eq_lz : ∀ xs : List Nat, longestZero xs = lz xs :=
       by_cases hx : (x == 0) = true
       · simp [lz, hx, lead]
         omega
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         simp [lz, hx']
 
 private theorem trail_cons_eq (x : Nat) (xs : List Nat) :
@@ -290,7 +290,7 @@ private theorem bridge_lz : ∀ a b : List Nat,
           simp [lz, hx]
           rw [hleadxb, ihb, htrail]
           omega
-      · have hx' : (x == 0) = false := bool_false_of_not_true hx
+      · have hx' : (x == 0) = false := dfalse hx
         have htrail := trail_cons_of_ne x xs hx'
         have ihb := ih b
         rw [List.cons_append]

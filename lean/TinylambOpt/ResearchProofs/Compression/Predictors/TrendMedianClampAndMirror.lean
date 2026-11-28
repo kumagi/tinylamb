@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_394aec10c2
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_27533cf33d
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d0edc7ecb1
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -20,6 +23,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.TrendMedianClampAndMirror
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d0edc7ecb1.V1 (pack_length uleb_len_le uleb_len_le_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_27533cf33d.V1 (unzig_zig)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_394aec10c2.V1 (lt_two_pow_width ubytes_le_iff uleb_len_le_one uleb_len_pos uleb_len_succ width_eq width_le_iff)
 
 open TinylambOpt.ResearchGoals.Compression.Predictors
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -33,13 +39,6 @@ history. -/
 
 /-! ## shared codec helpers -/
 
-private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
-  cases x with
-  | ofNat n => simp [zig, unzig]
-  | negSucc n =>
-      have h : (2 * n + 1) % 2 = 1 := by omega
-      simp [zig, unzig, h]
-      omega
 
 private theorem restore_encode (p : Predict) (side : Nat → Int) :
     ∀ i h xs, restore p side i h (encode p side i h xs) = xs := by
@@ -114,25 +113,8 @@ private theorem peak_le_of_mem_le (ns : List Nat) (k : Nat)
       have hmle : m ≤ k := hmem m hprops.1
       simpa [hm] using hmle
 
-private theorem width_eq (n : Nat) (hn : n ≠ 0) : width n = n.log2 + 1 := by
-  unfold width
-  simp [hn]
 
-private theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
-  by_cases hn : n = 0
-  · subst hn
-    simp [width]
-  · rw [width_eq n hn]
-    exact Nat.lt_log2_self
 
-private theorem width_le_iff (n W : Nat) (hn : n ≠ 0) : width n ≤ W ↔ n < 2 ^ W := by
-  rw [width_eq n hn]
-  constructor
-  · intro h
-    exact (Nat.log2_lt hn).mp (by omega)
-  · intro h
-    have hh := (Nat.log2_lt hn).mpr h
-    omega
 
 private theorem width_le_of_lt_pow (n w : Nat) (hn : n ≠ 0) (h : n < 2 ^ w) : width n ≤ w :=
   (width_le_iff n w hn).mpr h
@@ -148,111 +130,23 @@ private theorem width_mono {a b : Nat} (h : a ≤ b) : width a ≤ width b := by
     have hlog : a.log2 ≤ b.log2 := (Nat.le_log2 hb).mpr hle'
     omega
 
-private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 128 ^ k := by
-  unfold ubytes
-  constructor
-  · intro h
-    have hw7 : (width n + 6) / 7 ≤ k := (Nat.max_le.mp h).2
-    have hw : width n ≤ 7 * k := by
-      have hh := (Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)).mp hw7
-      omega
-    calc n < 2 ^ width n := lt_two_pow_width n
-      _ ≤ 2 ^ (7 * k) := Nat.pow_le_pow_right (by decide : 0 < 2) hw
-      _ = 128 ^ k := by
-        have h128 : (128 : Nat) = 2 ^ 7 := by decide
-        rw [h128, ← Nat.pow_mul]
-  · intro h
-    apply Nat.max_le.mpr
-    constructor
-    · omega
-    · have hw : width n ≤ 7 * k := by
-        by_cases hn : n = 0
-        · subst hn
-          simp [width]
-        · have hlt : n < 2 ^ (7 * k) := by
-            have h128 : (128 : Nat) = 2 ^ 7 := by decide
-            rw [h128, ← Nat.pow_mul] at h
-            exact h
-          exact (width_le_iff n (7 * k) hn).mpr hlt
-      rw [Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)]
-      omega
 
-private theorem uleb_len_pos (n : Nat) : 0 < (uleb n).length := by
-  unfold uleb
-  split <;> simp
 
-private theorem uleb_len_succ (n : Nat) (h : ¬ n < 128) :
-    (uleb n).length = 1 + (uleb (n / 128)).length := by
-  rw [uleb]
-  simp [h]
-  omega
 
-private theorem uleb_len_le_one (n : Nat) : (uleb n).length ≤ 1 ↔ n < 128 := by
-  by_cases hn : n < 128
-  · have h1 : uleb n = [n] := by rw [uleb]; simp [hn]
-    rw [h1]
-    simp [hn]
-  · have hlen : 2 ≤ (uleb n).length := by
-      rw [uleb_len_succ n hn]
-      have := uleb_len_pos (n / 128)
-      omega
-    constructor
-    · intro h; omega
-    · intro h; omega
 
-private theorem uleb_len_le_succ (n k : Nat) :
-    (uleb n).length ≤ k + 1 ↔ n < 128 ^ (k + 1) := by
-  induction k generalizing n with
-  | zero => simpa using uleb_len_le_one n
-  | succ k ih =>
-      by_cases hn : n < 128
-      · have h1 : uleb n = [n] := by rw [uleb]; simp [hn]
-        have hlen1 : (uleb n).length = 1 := by rw [h1]; simp
-        constructor
-        · intro _
-          calc n < 128 := hn
-            _ ≤ 128 ^ (k + 1 + 1) := by
-              have hk1 : 1 ≤ k + 1 + 1 := by omega
-              simpa using Nat.pow_le_pow_right (by decide : 0 < 128) hk1
-        · intro _
-          rw [hlen1]
-          omega
-      · rw [uleb_len_succ n hn]
-        have hih := ih (n / 128)
-        constructor
-        · intro h
-          have hd : (uleb (n / 128)).length ≤ k + 1 := by omega
-          have hdiv : n / 128 < 128 ^ (k + 1) := hih.mp hd
-          rw [Nat.div_lt_iff_lt_mul (by decide : 0 < 128)] at hdiv
-          calc n < 128 ^ (k + 1) * 128 := hdiv
-            _ = 128 ^ (k + 1 + 1) := (Nat.pow_succ 128 (k + 1)).symm
-        · intro h
-          have hdiv : n / 128 < 128 ^ (k + 1) := by
-            rw [Nat.div_lt_iff_lt_mul (by decide : 0 < 128)]
-            calc n < 128 ^ (k + 1 + 1) := h
-              _ = 128 ^ (k + 1) * 128 := by rw [Nat.pow_succ]
-          have hd := hih.mpr hdiv
-          omega
 
-private theorem uleb_len_le_iff (n k : Nat) (hk : 0 < k) :
-    (uleb n).length ≤ k ↔ n < 128 ^ k := by
-  obtain ⟨j, rfl⟩ := Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hk)
-  exact uleb_len_le_succ n j
 
 private theorem varint_charge (n : Nat) : (uleb n).length = ubytes n := by
   have hlenpos : 0 < (uleb n).length := uleb_len_pos n
   have hubpos : 0 < ubytes n := by unfold ubytes; omega
   apply Nat.le_antisymm
   · have hle : (uleb n).length ≤ ubytes n :=
-      (uleb_len_le_iff n (ubytes n) hubpos).mpr
+      (uleb_len_le n (ubytes n) hubpos).mpr
         ((ubytes_le_iff n (ubytes n) hubpos).mp (Nat.le_refl _))
     exact hle
   · exact (ubytes_le_iff n (uleb n).length hlenpos).mpr
-      ((uleb_len_le_iff n (uleb n).length hlenpos).mp (Nat.le_refl _))
+      ((uleb_len_le n (uleb n).length hlenpos).mp (Nat.le_refl _))
 
-private theorem packed_charge (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length * w) := by
-  simp [pack, little]
 
 private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
   unfold ubytes
@@ -270,7 +164,7 @@ private theorem frame_length (es : List Nat) : (frame es).length =
 
 private theorem frame_le_quote (es : List Nat) (w : Nat) (hw : width (peak es) ≤ w) :
     (frame es).length ≤ quote es.length w := by
-  rw [frame_length, varint_charge, varint_charge, packed_charge]
+  rw [frame_length, varint_charge, varint_charge, pack_length]
   have hub := ubytes_mono hw
   have hbc : byteCount (es.length * width (peak es)) ≤ byteCount (es.length * w) := by
     unfold byteCount

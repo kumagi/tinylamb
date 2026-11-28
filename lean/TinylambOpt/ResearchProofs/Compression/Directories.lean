@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Compression.Directories
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8ff5692e74
 /-!
 Proofs and disproofs for the 16 `Directories` research goals.
 
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Directories
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8ff5692e74.V1 (fromLittle_append fromLittle_lt pack_length peak_le_of_mem)
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.Compression.Directories
 
@@ -196,19 +198,6 @@ private theorem ends_pairwise_le (s : List Nat) : (ends s).Pairwise (·≤·) :=
   rw [hv1, hv2]
   exact take_sum_mono s (i+1) (j+1) (by omega)
 
-private theorem le_peak (xs : List Nat) (x : Nat) (hx : x ∈ xs) : x ≤ peak xs := by
-  unfold peak
-  cases hm : xs.max? with
-  | none =>
-      have : xs = [] := by
-        cases xs with
-        | nil => rfl
-        | cons a as => simp at hm
-      simp [this] at hx
-  | some m =>
-      have hmem_m : m ∈ xs := (List.max?_eq_some_iff.mp hm).1
-      have hle : ∀ b ∈ xs, b ≤ m := (List.max?_eq_some_iff.mp hm).2
-      simpa [hm] using hle x hx
 
 private theorem peak_ends (s : List Nat) : peak (ends s) = s.sum := by
   unfold peak
@@ -344,9 +333,6 @@ private theorem filter_range'_sorted (ps : List Nat) (hs : ps.Pairwise (·<·))
       rw [ih hrest (p+1) hrestlo hresthi]
       simp
 
-private theorem pack_length (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length*w) := by
-  simp [pack, little]
 
 private theorem scanl_zeros (n : Nat) :
     List.scanl (·+·) 0 (List.replicate n 0) = List.replicate (n+1) 0 := by
@@ -389,30 +375,7 @@ private theorem byteCount_cover_aux (m : Nat) : m ≤ 8 * byteCount m := by
   have hm : (m+7)%8 < 8 := Nat.mod_lt _ (by decide : 0 < 8)
   omega
 
-private theorem fromLittle_append_d (a b : Bytes) :
-    fromLittle (a ++ b) = fromLittle a + 256 ^ a.length * fromLittle b := by
-  induction a with
-  | nil => simp [fromLittle]
-  | cons x xs ih =>
-      simp only [List.cons_append, fromLittle, List.length_cons]
-      rw [ih]
-      rw [Nat.pow_succ]
-      rw [Nat.mul_add]
-      rw [show 256 * (256 ^ xs.length * fromLittle b) = 256 ^ xs.length * 256 * fromLittle b by ac_rfl]
-      omega
 
-private theorem fromLittle_lt_d (bs : Bytes) (h : ∀ b ∈ bs, b < 256) :
-    fromLittle bs < 256 ^ bs.length := by
-  induction bs with
-  | nil => simp [fromLittle]
-  | cons x xs ih =>
-      simp only [fromLittle, List.length_cons]
-      rw [Nat.pow_succ]
-      have hx : x < 256 := h x (by simp)
-      have hi := ih (by intro b hb; exact h b (by simp [hb]))
-      have hs := Nat.mul_le_mul_left 256 (Nat.succ_le_of_lt hi)
-      rw [show 256 ^ xs.length * 256 = 256 * 256 ^ xs.length by ac_rfl]
-      omega
 
 private theorem fromLittle_take_mod_d (bs : Bytes) (m : Nat) (hbs : ∀ b ∈ bs, b < 256) :
     fromLittle (bs.take m) = fromLittle bs % 256 ^ m := by
@@ -445,20 +408,20 @@ private theorem fromLittle_take_mod_d (bs : Bytes) (m : Nat) (hbs : ∀ b ∈ bs
 private theorem fromLittle_drop_div_all (bs : Bytes) (s : Nat) (hbs : ∀ b ∈ bs, b < 256) :
     fromLittle (bs.drop s) = fromLittle bs / 256 ^ s := by
   by_cases hsl : s ≤ bs.length
-  · have happ := fromLittle_append_d (bs.take s) (bs.drop s)
+  · have happ := fromLittle_append (bs.take s) (bs.drop s)
     rw [List.take_append_drop] at happ
     have hlen : (bs.take s).length = s := by
       rw [List.length_take, Nat.min_eq_left hsl]
     rw [hlen] at happ
     have hlt : fromLittle (bs.take s) < 256 ^ s := by
-      simpa [hlen] using fromLittle_lt_d (bs.take s) (by intro b hb; exact hbs b (List.mem_of_mem_take hb))
+      simpa [hlen] using fromLittle_lt (bs.take s) (by intro b hb; exact hbs b (List.mem_of_mem_take hb))
     rw [happ]
     rw [Nat.add_mul_div_left _ _ (Nat.pow_pos (by decide : 0 < 256))]
     rw [Nat.div_eq_of_lt hlt]
     omega
   · have hgt : bs.length < s := by omega
     have hdrop : bs.drop s = [] := List.drop_eq_nil_of_le (by omega)
-    have hlt := fromLittle_lt_d bs hbs
+    have hlt := fromLittle_lt bs hbs
     have hpowle : 256^bs.length ≤ 256^s := Nat.pow_le_pow_right (by decide : 0 < 256) (by omega)
     have hflt : fromLittle bs < 256^s := Nat.lt_of_lt_of_le hlt hpowle
     rw [hdrop]
@@ -569,7 +532,7 @@ private theorem positions_bound (w : Nat) (xs : List Nat) :
     simp [positions, List.getElem_map, List.getElem_zipIdx]
   rw [List.getElem?_eq_getElem hipos] at hi
   have hpval : p = xs[i]/2^w + i := by simpa [hv] using hi.symm
-  have hpk : xs[i] ≤ peak xs := le_peak xs _ (List.getElem_mem (l:=xs) hxi)
+  have hpk : xs[i] ≤ peak xs := peak_le_of_mem xs _ (List.getElem_mem (l:=xs) hxi)
   have hd : xs[i]/2^w ≤ peak xs/2^w := Nat.div_le_div_right hpk
   unfold highBits
   omega

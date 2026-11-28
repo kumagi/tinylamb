@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -17,6 +18,9 @@ Proved (10 claims, including the following)
 set_option maxHeartbeats 0
 
 namespace Helpers_ScaledFloor
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (any_eq_false_of any_mem_true any_pointwise beq_decide)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (sum_map_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V3 (sum_map_add)
 open List Nat
 open TinylambOpt.ResearchGoals.Compression.Wire
   TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -548,14 +552,6 @@ theorem slice_length (ys : List Nat) (a b : Nat)
     rw [hb]
     omega
 -- ===== P2a.lean =====
-private theorem any_eq_false_of {α : Type} (rs : List α) (f : α → Bool)
-    (h : ∀ p ∈ rs, f p = false) : rs.any f = false := by
-  induction rs with
-  | nil => rfl
-  | cons p t ih =>
-      rw [List.any_cons, ih (fun q hq => h q (List.mem_cons_of_mem p hq)),
-        h p (by simp)]
-      simp
 theorem exists_of_member {rs : List (Nat × Nat)} {y : Nat} (h : member rs y = true) :
     ∃ p ∈ rs, p.1 ≤ y ∧ y < p.2 := by
   rw [member, List.any_eq_true] at h
@@ -795,10 +791,6 @@ private theorem map_sum_add (l : List Nat) (f g : Nat → Nat) :
       rw [List.map_cons, List.sum_cons, ih, List.map_cons, List.map_cons,
         List.sum_cons, List.sum_cons]
       omega
-private theorem sum_map_zero (l : List Nat) : (l.map (fun _ => 0)).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a t ih => rw [List.map_cons, List.sum_cons, ih]
 private theorem nodup_eraseDups_aux : ∀ (n : Nat) (ds : List Nat), ds.length ≤ n →
     List.Nodup (ds.eraseDups) := by
   intro n
@@ -1216,18 +1208,6 @@ private theorem decide_and (p q : Prop) [Decidable p] [Decidable q] :
 private theorem decide_or (p q : Prop) [Decidable p] [Decidable q] :
     decide (p ∨ q) = (decide p || decide q) := by
   cases (inferInstance : Decidable p) <;> cases (inferInstance : Decidable q) <;> rfl
-private theorem beq_decide (a b : Nat) : (a == b) = decide (a = b) := rfl
-private theorem any_pointwise {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.any p = l.any q := by
-  induction l with
-  | nil => rfl
-  | cons a t ih =>
-      rw [List.any_cons, List.any_cons, h a (by simp),
-        ih (fun x hx => h x (by simp [hx]))]
-private theorem any_mem_true {α : Type} (l : List α) (f : α → Bool) (a : α)
-    (hf : f a = true) (ha : a ∈ l) : l.any f = true := by
-  rw [List.any_eq_true]
-  exact ⟨a, ha, hf⟩
 private theorem member_append (r1 r2 : Ranges) (y : Nat) :
     member (r1 ++ r2) y = (member r1 y || member r2 y) := by
   simp only [member, List.any_append]
@@ -1240,14 +1220,6 @@ private theorem sum_map_const_zero (l : List Nat) : (l.map (fun _ => (0 : Nat)))
   induction l with
   | nil => rfl
   | cons a t ih => rw [List.map_cons, List.sum_cons, ih, Nat.zero_add]
-private theorem sum_map_add (l : List Nat) (f g : Nat → Nat) :
-    (l.map (fun k => f k + g k)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a t ih =>
-      rw [List.map_cons, List.sum_cons, ih]
-      simp only [List.map_cons, List.sum_cons]
-      omega
 private theorem sum_range_eq_pick (K m : Nat) (hm : m < K) (G : Nat → Nat) :
     ((List.range K).map (fun k => if m = k then G k else 0)).sum = G m := by
   induction K with

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b34d5af22a
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,12 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_QuadraticVariation_SeamEnergy
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b34d5af22a.V1 (edgeBridge seam_eq_bridge_sum)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.QuadraticVariation
 
-private def edgeBridge (x y : Series) : List (Int × Int) :=
-  (x.getLast?.bind (fun a => y.head?.map (fun b => (a, b)))).toList
 
 private theorem adj_cons₂ (a b : Int) (xs : Series) :
     adj (a :: b :: xs) = (a, b) :: adj (b :: xs) := by
@@ -48,10 +48,6 @@ private theorem adj_append (x y : Series) :
           simpa only [List.append_assoc, List.cons_append] using
             congrArg (fun l => (a, b) :: l) hi
 
-private theorem seam_eq_bridge_sum (x y : Series) (f : Int → Int → Int) :
-    seam x y f = ((edgeBridge x y).map (fun p : Int × Int => f p.1 p.2)).sum := by
-  cases x <;> cases y <;> simp [seam, edgeBridge, List.getLast?_cons,
-    List.head?_cons]
 
 theorem sound_QuadraticVariation_SeamEnergy : QuadraticVariation.SeamEnergy.Goal := by
   intro x y

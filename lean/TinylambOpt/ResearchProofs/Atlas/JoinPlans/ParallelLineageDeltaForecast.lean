@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_83c547fed8
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.ParallelLineageDeltaForecast
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_83c547fed8.V1 (lin list_sum_zero_natidx sum_add_int sum_congr)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.ParallelLineage
@@ -67,7 +69,6 @@ private theorem diff_zero_of_zero {k : Nat} {f : Int → Int} (h : ∀ t, diff k
   rw [diff_succ_eq, h (t+1), h t]
   omega
 
-private def lin (a d : Int) (t : Int) : Int := a + t * d
 
 private theorem diff1_lin (a d : Int) (t : Int) : diff 1 (lin a d) t = d := by
   unfold lin
@@ -168,19 +169,7 @@ private theorem slope_eq_lin_or_const (db delta : DB) (table : Nat) (t : Int)
       exact h (by simp [h'])
     simp [h, slope, lin, hdelta r u v hr]
 
-private theorem sum_add_int {α : Type} (l : List α) (f g : α → Int) :
-    (l.map (fun a => f a + g a)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
-private theorem sum_congr {α : Type} (l : List α) (f g : α → Int)
-    (h : ∀ a ∈ l, f a = g a) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun b hb => h b (by simp [hb]))]
 
 private theorem hockey (t k : Nat) :
     ((List.range t).map (fun s => choose s k)).sum = choose t (k+1) := by
@@ -210,11 +199,6 @@ private theorem list_sum_zero_int (l : List Int) :
   | nil => rfl
   | cons a l ih => simp [ih]
 
-private theorem list_sum_zero_natidx (l : List Nat) :
-    (l.map (fun _ : Nat => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
 private theorem range_shift (k : Nat) (F : Nat → Int) :
     ((List.range (k+2)).map F).sum = F 0 + ((List.range (k+1)).map (fun i => F (i+1))).sum := by

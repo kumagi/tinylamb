@@ -1,4 +1,4 @@
-# 派生分析ベンチマーク 5 種（JOB / STATS-CEB / H2O / LDBC-SNB / BigBench）全 15 敗北クエリの未証明研究課題（第六波）
+# 派生分析ベンチマーク 5 種（JOB / STATS-CEB / H2O / LDBC-SNB / BigBench）全 15 敗北クエリの研究課題（全件証明済み）（第六波）
 
 **更新: 以下 18 件はすべて `theorem sound : Goal` を証明済み**（登録は [../RESULTS.md](../RESULTS.md) の第六波の項）。
 

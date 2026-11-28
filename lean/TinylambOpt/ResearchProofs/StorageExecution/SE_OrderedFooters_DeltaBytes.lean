@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_12398e976b
 import TinylambOpt.ResearchProofs.StorageExecution.SE_OrderedFooters_Common
 
 /-!
@@ -16,6 +17,7 @@ Proved (10 claims, including the following)
 set_option maxHeartbeats 0
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.OrderedFooters.DeltaBytes
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_12398e976b.V1 (getD_last_snoc)
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.Compression.Wire
 open SE_ORF
@@ -167,15 +169,6 @@ private theorem swap_sum_le (l : List (Nat × Nat)) :
       simp only [Prod.swap] at ih ⊢
       omega
 
-private theorem getD_last_snoc (l : List Nat) (y : Nat) :
-    ((l ++ [y]).getLast? : Option Nat).getD 0 = y := by
-  have h1 : ((l ++ [y]).getLast? : Option Nat) = (some y).or (l.getLast? : Option Nat) := by
-    rw [List.getLast?_append]
-    have h0 : (([y] : List Nat).getLast? : Option Nat) = some y := rfl
-    rw [h0]
-  have h2 : ((some y).or (l.getLast? : Option Nat) : Option Nat) = some y := rfl
-  have h3 : ((some y : Option Nat).getD 0 : Nat) = y := rfl
-  rw [h1, h2, h3]
 
 private theorem edges_reverse (xs : List Nat) :
     edges xs.reverse = ((edges xs).map Prod.swap).reverse := by

@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 import TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common_SpecializationCache
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_81d9898ead
 
 /-!
 Reusing compiled SQL expressions depends on which specialization inputs preserve the
@@ -16,26 +17,13 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Goal_NullPolicy_PublishRace
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_81d9898ead.V1 (hone)
 
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.NullPolicy
 open TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common
 open TinylambOpt.ResearchGoals.JitFrontiers.CheckedRewrites
 
-private theorem hone : oneVersion NullPolicy.shape := by
-  intro c r hacc
-  unfold NullPolicy.shape
-  dsimp
-  cases h : TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.get r c.slot with
-  | null =>
-      have hnn : (Out.null == Out.null) = true := by rfl
-      by_cases hm : c.mode = true <;> simp [h, hm, hnn]
-  | fault =>
-      have hfn : (Out.fault == Out.null) = false := by rfl
-      by_cases hm : c.mode = true <;> simp [h, hm, hfn]
-  | val n =>
-      have hvn : (Out.val n == Out.null) = false := by rfl
-      by_cases hm : c.mode = true <;> simp [h, hm, hvn]
 private theorem hsu : substitute NullPolicy.shape := by
   apply substitute_of NullPolicy.shape
   · exact hone

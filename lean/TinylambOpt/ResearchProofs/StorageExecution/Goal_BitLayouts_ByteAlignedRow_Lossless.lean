@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a76e47462
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -15,6 +17,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedRow_Lossless
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a76e47462.V1 (atByte_little file_testBit)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V2 (testBit_foldl_row)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (mem_lanes testBit_image_fold)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -24,74 +29,10 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.ByteAlignedRow
 are pairwise distinct, all lie inside the serialized frame, and reading the
 frame recovers exactly the low `w` bits of `xs[i]`. -/
 
-private theorem mem_lanes {b w : Nat} : b ∈ lanes w ↔ b < w := by
-  simp [lanes, List.mem_range]
 
-private theorem atByte_little (n k j : Nat) (hj : j < k) :
-    atByte (little n k) j = (n / 256 ^ j) % 256 := by
-  unfold atByte little
-  simp [hj]
 
-private theorem file_testBit (l : Layout) (w : Nat) (xs : List Nat) (j r : Nat)
-    (hj : j < byteCount (l.capacity xs.length w)) (hr : r < 8) :
-    (atByte (file l w xs) j).testBit r = (image l w xs).testBit (j * 8 + r) := by
-  unfold file
-  rw [atByte_little]
-  · have h256 : (256 : Nat) = 2 ^ 8 := by decide
-    have hp : (2 ^ 8) ^ j = 2 ^ (8 * j) := by rw [← Nat.pow_mul]
-    rw [h256, hp, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
-    simp [hr]
-    congr 1
-    omega
-  · exact hj
 
-private theorem testBit_foldl_row (f : Nat → Nat) (cond : Nat → Bool) (bs : List Nat)
-    (acc : Nat) (p : Nat) (hinj : ∀ a ∈ bs, ∀ b ∈ bs, f a = f b → a = b) :
-    ((bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc).testBit p) =
-      (acc.testBit p || (bs.any (fun b => cond b && decide (f b = p)))) := by
-  induction bs generalizing acc with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      have hinj_bs : ∀ a ∈ bs, ∀ c ∈ bs, f a = f c → a = c :=
-        fun a ha c hc => hinj a (by simp [ha]) c (by simp [hc])
-      by_cases hc : cond b = true
-      · rw [ite_eq_left hc]
-        rw [ih (acc ||| 2 ^ f b) hinj_bs]
-        simp only [Nat.testBit_or, Nat.testBit_two_pow, hc, Bool.true_and, Bool.or_assoc]
-      · have hc' : cond b = false := Bool.eq_false_iff.mpr hc
-        simp [hc', ih acc hinj_bs]
 
-private theorem testBit_image_fold (l : Layout) (w : Nat) (xs : List Nat) (p : Nat)
-    (lxs : List (Nat × Nat)) (acc : Nat)
-    (hmem : ∀ x i, (x, i) ∈ lxs → i < xs.length)
-    (hinj : ∀ i j a b, (∃ x, (x, i) ∈ lxs) → j < xs.length → a < w → b < w →
-      l.bit xs.length w i a = l.bit xs.length w j b → i = j ∧ a = b) :
-    ((lxs.foldl (fun acc (x, i) => (lanes w).foldl
-      (fun a b => if x.testBit b then a ||| 2 ^ (l.bit xs.length w i b) else a) acc) acc).testBit p) =
-      (acc.testBit p || lxs.any (fun (x, i) =>
-        (lanes w).any (fun b => x.testBit b && decide (l.bit xs.length w i b = p)))) := by
-  induction lxs generalizing acc with
-  | nil => simp
-  | cons xi rest ih =>
-      obtain ⟨x, i⟩ := xi
-      simp only [List.foldl_cons, List.any_cons]
-      have hi : i < xs.length := hmem x i (by simp)
-      have hmem_rest : ∀ x' i', (x', i') ∈ rest → i' < xs.length :=
-        fun x' i' hm => hmem x' i' (by simp [hm])
-      have hinj_rest : ∀ i' j a b, (∃ x, (x, i') ∈ rest) → j < xs.length → a < w → b < w →
-          l.bit xs.length w i' a = l.bit xs.length w j b → i' = j ∧ a = b :=
-        fun i' j a b hex hj ha hb heq => by
-          obtain ⟨x', hx'⟩ := hex
-          exact hinj i' j a b ⟨x', by simp [hx']⟩ hj ha hb heq
-      rw [ih _ hmem_rest hinj_rest]
-      rw [testBit_foldl_row (fun b => l.bit xs.length w i b) (fun b => x.testBit b)
-        (lanes w) acc p]
-      · simp [Bool.or_assoc]
-      · intro a ha b hb heq
-        have ha' : a < w := (mem_lanes.mp ha)
-        have hb' : b < w := (mem_lanes.mp hb)
-        exact (hinj i i a b ⟨x, by simp⟩ hi ha' hb' heq).2
 
 private theorem testBit_image (l : Layout) (w : Nat) (xs : List Nat) (p : Nat)
     (hno : ∀ i j a b, i < xs.length → j < xs.length → a < w → b < w →

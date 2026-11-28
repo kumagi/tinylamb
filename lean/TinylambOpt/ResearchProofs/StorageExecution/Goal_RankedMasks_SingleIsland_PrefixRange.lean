@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_06d4f35e1d
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -15,122 +16,16 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_SingleIsland_PrefixRange
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_06d4f35e1d.V1 (count_succ descend_bound filter_false hiCount unrank_any_cons unrank_total)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.SingleIsland
 
-private theorem filter_false {α : Type} (xs : List α) :
-    xs.filter (fun _ => false) = [] := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [List.filter_cons, ih]
 
-private abbrev hiCount (m : Machine) (n q : Nat) : Nat :=
-  ((m.step q true).map (count m n)).getD 0
 
-private theorem count_succ (m : Machine) (n q : Nat) :
-    count m (n + 1) q = lowCount m n q + hiCount m n q := by
-  simp [count, lowCount, hiCount]
 
-private theorem unrank_total (m : Machine) : ∀ (n q r : Nat),
-    r < count m n q → ∃ xs, unrank m n q r = some xs
-  | 0, q, r, h => by
-    cases ha : m.accept q with
-    | false => simp [count, ha] at h
-    | true =>
-      simp [count, ha] at h
-      have hr : r = 0 := by omega
-      subst r
-      exact ⟨[], by simp [unrank, ha]⟩
-  | n + 1, q, r, h => by
-    rw [count_succ] at h
-    by_cases hl : r < lowCount m n q
-    · cases hs : m.step q false with
-      | none => simp [lowCount, hs, filter_false] at hl
-      | some qf =>
-        obtain ⟨bs, hbs⟩ := unrank_total m n qf r (by simpa [lowCount, hs] using hl)
-        have hb : decide (lowCount m n q ≤ r) = false := by simp [hl]
-        exact ⟨false :: bs, by simp [unrank, hb, hs, hbs]⟩
-    · have hle : lowCount m n q ≤ r := by omega
-      cases hs : m.step q true with
-      | none => simp [hiCount, hs] at h; omega
-      | some qt =>
-        simp [hiCount, hs] at h
-        obtain ⟨bs, hbs⟩ := unrank_total m n qt (r - lowCount m n q) (by omega)
-        exact ⟨true :: bs, by simp [unrank, hle, hs, hbs]⟩
 
-private theorem unrank_any_cons (m : Machine) (n q r : Nat) (b : Bool) (bs : List Bool) :
-    Option.any (fun xs => (b :: bs).isPrefixOf xs) (unrank m (n + 1) q r) =
-      if decide (lowCount m n q ≤ r) then
-        (if b then ((m.step q true).map (fun q' =>
-          Option.any (fun xs => bs.isPrefixOf xs)
-            (unrank m n q' (r - lowCount m n q)))).getD false else false)
-      else
-        (if b then false else ((m.step q false).map (fun q' =>
-          Option.any (fun xs => bs.isPrefixOf xs) (unrank m n q' r))).getD false) := by
-  cases b with
-  | false =>
-    by_cases hle : lowCount m n q ≤ r
-    · have hd : decide (lowCount m n q ≤ r) = true := by simp [hle]
-      cases hs : m.step q true with
-      | none => simp [unrank, hd, hs]
-      | some qt =>
-        cases hu : unrank m n qt (r - lowCount m n q) with
-        | none => simp [unrank, hd, hs, hu]
-        | some tail => simp [unrank, hd, hs, hu, List.isPrefixOf]
-    · have hd : decide (lowCount m n q ≤ r) = false := by simp [hle]
-      cases hs : m.step q false with
-      | none => simp [unrank, hd, hs]
-      | some qf =>
-        cases hu : unrank m n qf r with
-        | none => simp [unrank, hd, hs, hu]
-        | some tail => simp [unrank, hd, hs, hu, List.isPrefixOf]
-  | true =>
-    by_cases hle : lowCount m n q ≤ r
-    · have hd : decide (lowCount m n q ≤ r) = true := by simp [hle]
-      cases hs : m.step q true with
-      | none => simp [unrank, hd, hs]
-      | some qt =>
-        cases hu : unrank m n qt (r - lowCount m n q) with
-        | none => simp [unrank, hd, hs, hu]
-        | some tail => simp [unrank, hd, hs, hu, List.isPrefixOf]
-    · have hd : decide (lowCount m n q ≤ r) = false := by simp [hle]
-      cases hs : m.step q false with
-      | none => simp [unrank, hd, hs]
-      | some qf =>
-        cases hu : unrank m n qf r with
-        | none => simp [unrank, hd, hs, hu]
-        | some tail => simp [unrank, hd, hs, hu, List.isPrefixOf]
 
-private theorem descend_bound (m : Machine) : ∀ (pre : List Bool) (n q q' off : Nat),
-    descend m n q pre = some (q', off) →
-    pre.length ≤ n ∧ off + count m (n - pre.length) q' ≤ count m n q
-  | [], n, q, q', off, h => by
-    simp [descend] at h
-    rcases h with ⟨rfl, rfl⟩
-    simp
-  | b :: bs, 0, q, q', off, h => by simp [descend] at h
-  | b :: bs, n + 1, q, q', off, h => by
-    simp only [descend] at h
-    cases hs : m.step q b with
-    | none => simp [hs] at h
-    | some q1 =>
-      simp only [hs, Option.bind_some] at h
-      cases hd : descend m n q1 bs with
-      | none => simp [hd] at h
-      | some p =>
-        rcases p with ⟨last, off1⟩
-        simp [hd] at h
-        rcases h with ⟨rfl, rfl⟩
-        have ih := descend_bound m bs n q1 last off1 hd
-        rcases ih with ⟨hlen, hbound⟩
-        constructor
-        · simp; omega
-        · have hsub : n + 1 - (b :: bs).length = n - bs.length := by simp
-          rw [hsub, count_succ]
-          cases b with
-          | false => simp [lowCount, hs] at hbound ⊢; omega
-          | true => simp [lowCount, hiCount, hs] at hbound ⊢; omega
 
 private theorem prefixRange_generic (m : Machine) : prefixRange m := by
   intro n q pre q' off r hdesc hr

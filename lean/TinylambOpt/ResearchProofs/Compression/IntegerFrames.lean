@@ -1,4 +1,11 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_02867c8f2e
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_28cc636c08
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bf03e87bf9
 import TinylambOpt.ResearchGoals.Compression.IntegerFrames
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_41a657cf58
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_23942b1d24
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1da8da173d
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8ff5692e74
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -22,42 +29,21 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.IntegerFrames
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8ff5692e74.V1 (fromLittle_append fromLittle_lt pack_length peak_le_of_mem)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1da8da173d.V1 (peak_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_23942b1d24.V1 (byteCount_mono)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_41a657cf58.V1 (little_bytes)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_02867c8f2e.V1 (width_spec)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_28cc636c08.V1 (ubytes_mono width_mono)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bf03e87bf9.V1 (log2_mono)
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.Compression.IntegerFrames
 open TinylambOpt.ResearchGoals.Compression.IntegerFrames
 
 set_option maxHeartbeats 0
 
-private theorem fromLittle_append (a b : Bytes) :
-    fromLittle (a ++ b) = fromLittle a + 256 ^ a.length * fromLittle b := by
-  induction a with
-  | nil => simp [fromLittle]
-  | cons x xs ih =>
-      simp only [List.cons_append, fromLittle, List.length_cons]
-      rw [ih]
-      rw [Nat.pow_succ]
-      rw [Nat.mul_add]
-      rw [show 256 * (256 ^ xs.length * fromLittle b) = 256 ^ xs.length * 256 * fromLittle b by ac_rfl]
-      omega
 
-private theorem little_bytes (n k : Nat) : ∀ b ∈ little n k, b < 256 := by
-  intro b hb
-  simp [little] at hb
-  obtain ⟨i, hi, rfl⟩ := hb
-  exact Nat.mod_lt _ (by decide : 0 < 256)
 
-private theorem fromLittle_lt (bs : Bytes) (h : ∀ b ∈ bs, b < 256) :
-    fromLittle bs < 256 ^ bs.length := by
-  induction bs with
-  | nil => simp [fromLittle]
-  | cons x xs ih =>
-      simp only [fromLittle, List.length_cons]
-      rw [Nat.pow_succ]
-      have hx : x < 256 := h x (by simp)
-      have hi := ih (by intro b hb; exact h b (by simp [hb]))
-      have hs := Nat.mul_le_mul_left 256 (Nat.succ_le_of_lt hi)
-      rw [show 256 ^ xs.length * 256 = 256 * 256 ^ xs.length by ac_rfl]
-      omega
 
 private theorem fromLittle_take (bs : Bytes) (k : Nat) (h : ∀ b ∈ bs, b < 256) :
     fromLittle (bs.take k) = fromLittle bs % 256 ^ k := by
@@ -269,9 +255,6 @@ private theorem byteCount_bound (n : Nat) : n ≤ 8 * byteCount n := by
     omega
   omega
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  omega
 
 private theorem byteCount_add_mul (q r : Nat) :
     byteCount (8*q + r) = q + byteCount r := by
@@ -423,50 +406,10 @@ theorem sound_PatchedInverse : PatchedInverse.Goal := by
 
 /-! ## Width, byte charge and ULEB length helpers -/
 
-private theorem pack_length (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length*w) := by
-  simp [pack, little]
 
-private theorem width_spec (n : Nat) (hn : n ≠ 0) :
-    2 ^ (width n - 1) ≤ n ∧ n < 2 ^ width n := by
-  unfold width
-  simp [hn]
-  have h := (Nat.log2_eq_iff hn).mp rfl
-  constructor <;> omega
 
-private theorem log2_mono {a b : Nat} (h : a ≤ b) : a.log2 ≤ b.log2 := by
-  by_cases ha : a = 0
-  · subst a
-    simp
-  · have hb : b ≠ 0 := by omega
-    by_cases hle : a.log2 ≤ b.log2
-    · exact hle
-    · exfalso
-      have hlt' : b.log2 < a.log2 := by omega
-      have hb_lt : b < 2 ^ a.log2 := (Nat.log2_lt hb).mp hlt'
-      have ha_le : 2 ^ a.log2 ≤ a := (Nat.log2_eq_iff ha).mp rfl |>.1
-      omega
 
-private theorem width_mono {a b : Nat} (h : a ≤ b) : width a ≤ width b := by
-  by_cases ha : a = 0
-  · subst a
-    simp [width]
-  · simp [width, ha]
-    by_cases hb : b = 0
-    · subst b
-      omega
-    · simp [hb]
-      have := log2_mono h
-      omega
 
-private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
-  unfold ubytes
-  apply Nat.max_le.mpr
-  constructor
-  · omega
-  · have hw := width_mono h
-    apply Nat.le_trans (Nat.div_le_div_right (by omega : width a + 6 ≤ width b + 6))
-    exact Nat.le_max_right _ _
 
 private theorem ubytes_pos (n : Nat) : 0 < ubytes n := by
   unfold ubytes
@@ -853,13 +796,6 @@ theorem sound_GapDominance : GapDominance.Goal := by
 
 /-! ## Finite width search and GCD budget -/
 
-private theorem peak_le_of_mem (xs : List Nat) (x : Nat) (hx : x ∈ xs) : x ≤ peak xs := by
-  cases hm : xs.max? with
-  | none =>
-      have hnil : xs = [] := List.max?_eq_none_iff.mp hm
-      simp [hnil] at hx
-  | some m =>
-      simpa [peak, hm] using (List.max?_eq_some_iff.mp hm).2 x hx
 
 private theorem peak_lt_width_pow (xs : List Nat) : peak xs < 2 ^ width (peak xs) := by
   by_cases h : peak xs = 0
@@ -1074,12 +1010,6 @@ private theorem foldl_gcd_dvd_of (d acc : Nat) (xs : List Nat) (hacc : d ∣ acc
       · intro y hy
         exact hxs y (by simp [hy])
 
-private theorem peak_cons (x : Nat) (xs : List Nat) : peak (x::xs) = max x (peak xs) := by
-  unfold peak
-  rw [List.max?_cons]
-  cases h : xs.max? with
-  | none => simp
-  | some m => simp
 
 private theorem peak_map_le_aux (f g : Nat → Nat) (hfg : ∀ x, f x ≤ g x) :
     ∀ xs : List Nat, peak (xs.map f) ≤ peak (xs.map g)

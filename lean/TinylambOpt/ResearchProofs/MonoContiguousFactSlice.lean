@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.MonoContiguousFactSlice
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d81317534c
 
 /-!
 Proved
@@ -13,6 +14,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.MonoContiguousFactS
 -/
 
 namespace TinylambOpt.ResearchProofs.MonoContiguousFactSlice
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d81317534c.V1 (filter_length_mono)
 
 open TinylambOpt.ResearchGoals.MonoContiguousFactSlice
 
@@ -25,24 +27,6 @@ private theorem filter_eq_nil_of_all_false {α : Type} (p : α → Bool) {l : Li
       have ht : ∀ a ∈ xs, p a = false := by intro a ha; exact h a (by simp [ha])
       simp [hx, ih ht]
 
-private theorem filter_length_mono {α : Type} (p q : α → Bool) (xs : List α)
-    (h : ∀ a, p a = true → q a = true) :
-    (xs.filter p).length ≤ (xs.filter q).length := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases hp : p x = true
-      · have hq : q x = true := h x hp
-        rw [List.filter_cons_of_pos hp, List.filter_cons_of_pos hq, List.length_cons,
-          List.length_cons]
-        omega
-      · by_cases hq : q x = true
-        · rw [List.filter_cons_of_neg (by simpa using hp),
-            List.filter_cons_of_pos hq, List.length_cons]
-          omega
-        · rw [List.filter_cons_of_neg (by simpa using hp),
-            List.filter_cons_of_neg (by simpa using hq)]
-          exact ih
 
 private theorem bool_eq_false (b : Bool) (h : ¬(b = true)) : b = false := by
   cases b with

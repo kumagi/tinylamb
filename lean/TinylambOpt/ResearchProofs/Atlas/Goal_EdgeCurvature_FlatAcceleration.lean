@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ec822822d8
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EdgeCurvature_FlatAcceleration
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ec822822d8.V1 (delta_length sum_sq_eq_of_all_eq)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -30,31 +32,7 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 示して `x.length - 2` に一致させる。
 -/
 
-private theorem delta_length (x : Series) : (delta x).length = x.length - 1 := by
-  induction x with
-  | nil => simp [delta, adj]
-  | cons a xs ih =>
-      cases xs with
-      | nil => simp [delta, adj]
-      | cons b bs =>
-          simp [delta, adj]
 
-private theorem sum_sq_eq_of_all_eq (l : Series) (a : Int)
-    (h : ∀ v ∈ l, v = a) :
-    (l.map (fun v => v ^ 2)).sum = (l.length : Int) * a ^ 2 := by
-  induction l with
-  | nil => simp
-  | cons v vs ih =>
-      have hv : v = a := h v (by simp)
-      have ht : ∀ w ∈ vs, w = a := by
-        intro w hw
-        exact h w (by simp [hw])
-      simp only [List.map_cons, List.sum_cons, List.length_cons]
-      rw [hv, ih ht]
-      have hcast : ((vs.length + 1 : Nat) : Int) = (vs.length : Int) + 1 := by omega
-      rw [hcast, Int.add_mul]
-      simp
-      omega
 
 theorem sound_EdgeCurvature_FlatAcceleration : EdgeCurvature.FlatAcceleration.Goal := by
   intro x a h

@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.CloudBI.NestedBI
 import TinylambOpt.ResearchProofs.CloudBI.Common
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_14617b046e
 
 /-!
 These models describe SQL scans and aggregates over file metadata and selected column
@@ -23,6 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.CloudBI.NestedBI
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_14617b046e.V1 (filter_all_true)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
 open TinylambOpt.ResearchGoals.CloudBI.NestedBI
@@ -128,13 +130,6 @@ private theorem map_map_p {α β γ : Type} (xs : List α) (f : α → List β) 
   | nil => rfl
   | cons x xs ih => rw [List.map_cons, List.map_cons, List.map_cons, ih]
 
-private theorem filter_all_true {α : Type} (p : α → Bool) (l : List α)
-    (h : ∀ x ∈ l, p x = true) : l.filter p = l := by
-  induction l with
-  | nil => rfl
-  | cons x l ih =>
-      rw [List.filter_cons_of_pos (p := p) (h x (List.mem_cons_self)),
-        ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
 
 private theorem map_congr_mem {α β : Type} (l : List α) (f g : α → β)
     (h : ∀ x ∈ l, f x = g x) : l.map f = l.map g := by

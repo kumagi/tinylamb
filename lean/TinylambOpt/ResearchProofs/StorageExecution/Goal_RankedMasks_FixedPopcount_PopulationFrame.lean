@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_06d4f35e1d
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_FixedPopcount_PopulationFrame
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_06d4f35e1d.V1 (count_succ hiCount run_cons)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.FixedPopcount
@@ -38,16 +40,8 @@ private def check : Bool :=
 
 #eval check
 
-private abbrev hiCount (m : Machine) (n q : Nat) : Nat :=
-  ((m.step q true).map (count m n)).getD 0
 
-private theorem count_succ (m : Machine) (n q : Nat) :
-    count m (n + 1) q = lowCount m n q + hiCount m n q := by
-  simp [count, lowCount, hiCount]
 
-private theorem run_cons (m : Machine) (q : Nat) (b : Bool) (bs : List Bool) :
-    run m q (b :: bs) = (m.step q b).bind (fun q' => run m q' bs) := by
-  simp [run, List.foldlM]
 
 /-! A legal word always has a rank (the run never gets stuck). -/
 private theorem rank_some_of_legal (m : Machine) : ∀ (xs : List Bool) (q : Nat),

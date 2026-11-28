@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d627ff4639
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
 
 /-!
@@ -19,6 +20,7 @@ by exhaustive evaluation over all words of length at most two on a two-letter
 alphabet; the proof below is generic over arbitrary words. -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Lcp_PagePrefix
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d627ff4639.V1 (isPrefixOf_true_iff)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Lcp
@@ -37,14 +39,6 @@ private def smallWords : List Word :=
         !(decide (a ≤ w) && decide (w ≤ b) && p.isPrefixOf a && p.isPrefixOf b) ||
           p.isPrefixOf w))))
 
-private theorem isPrefixOf_true_iff (p a : Word) : p.isPrefixOf a = true ↔ ∃ t, a = p ++ t := by
-  constructor
-  · intro h
-    have hp : List.IsPrefix p a := by simpa using h
-    rcases hp with ⟨t, ht⟩
-    exact ⟨t, ht.symm⟩
-  · rintro ⟨t, rfl⟩
-    simp
 
 theorem sound_Lcp_PagePrefix : PagePrefix.Goal := by
   intro p

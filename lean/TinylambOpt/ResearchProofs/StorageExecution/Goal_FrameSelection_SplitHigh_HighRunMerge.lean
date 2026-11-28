@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
 
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SplitHigh_HighRunMerge
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946.V1 (uleb_len)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
@@ -27,8 +29,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh
 #guard (write (List.replicate 200 (128*256+7) ++ List.replicate 100 (128*256+255))).length ==
   200 + 100 + ubytes 128 + ubytes 300
 
-private theorem uleb_len (n : Nat) : (uleb n).length = ubytes n :=
-  TinylambOpt.ResearchProofs.Compression.Wire.sound_VarintCharge n
 
 private theorem runs_replicate_succ (v : Nat) (n : Nat) :
     runs (List.replicate (n + 1) v) = [(v, n + 1)] := by

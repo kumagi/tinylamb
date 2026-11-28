@@ -71,4 +71,4 @@ import TinylambOpt
 #check TinylambOpt.ResearchGoals.StorageExecution.GatherPlans.Contiguous.PositiveGapRule.Goal
 ```
 
-`cd lean && lake build` が公開モジュールと実行例を検査する。今回の 1,000 件はすべて未証明の提出型である。原値を扱う整数計算は条件に記した範囲での数学的整数、文字列はバイト列。NULL を許すモデルは `Option`、SQL の結合は多重度を保持する。比較の単位は各提出型に明記したバイト・行・読取り回数などで、アクセス機器の料金係数や、辞書・ソート順・補助索引を用意する前提は実装側で確かめる。
+`cd lean && lake build` が公開モジュールと実行例を検査する。現行ツリーでは `ResearchProofs/StorageExecution/AllGoalProofs.lean` および `CheckStorageExecutionProofs.lean` 監査により証明・反例の検証が進められており、完了済みシャードの PROVEN/REFUTED 内訳は各シャード報告を参照する。原値を扱う整数計算は条件に記した範囲での数学的整数、文字列はバイト列。NULL を許すモデルは `Option`、SQL の結合は多重度を保持する。比較の単位は各提出型に明記したバイト・行・読取り回数などで、アクセス機器の料金係数や、辞書・ソート順・補助索引を用意する前提は実装側で確かめる。

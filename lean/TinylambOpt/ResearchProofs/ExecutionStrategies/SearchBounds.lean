@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_78a763bd08
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8f2274feca
 import TinylambOpt.ResearchGoals.ExecutionStrategies.SearchBounds
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1de3f9c769
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -16,44 +19,16 @@ Proved (8 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.SearchBounds
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1de3f9c769.V1 (nodup_eraseDups nodup_keys_dec perm_sum')
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_78a763bd08.V1 (sum_map_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f2274feca.V1 (count_append_singleton split_entry)
 
 open TinylambOpt.ResearchGoals.SearchBounds
 
 private def Desc (xs : List Nat) : Prop := xs.Pairwise (fun a b => b ≤ a)
 
-private theorem sum_map_zero (xs : List Nat) : (xs.map fun _ => 0).sum = 0 := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simpa using ih
 
-private theorem perm_sum {l₁ l₂ : List Nat} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simp [List.sum_cons, ih]
-  | swap a b l => simp [List.sum_cons, Nat.add_left_comm]
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
-private theorem nodup_eraseDups : ∀ (l : List Nat), l.eraseDups.Nodup := by
-  intro l
-  have key : ∀ (n : Nat) (xs : List Nat), xs.length = n → xs.eraseDups.Nodup := by
-    intro n
-    induction n using Nat.strongRecOn with
-    | ind n ih =>
-        intro xs hxn
-        cases xs with
-        | nil => exact List.Pairwise.nil
-        | cons a as =>
-            rw [List.eraseDups_cons]
-            have hlen : (as.filter fun b => !b == a).length < n := by
-              rw [List.length_cons] at hxn
-              have hle := List.length_filter_le (fun b => !b == a) as
-              omega
-            refine List.Pairwise.cons (fun b hb => ?_)
-              (ih (as.filter fun b => !b == a).length hlen _ rfl)
-            have hb' := (List.mem_filter.mp (List.mem_eraseDups.mp hb)).2
-            rw [Nat.not_beq_eq_true_eq] at hb'
-            exact fun heq => hb' heq.symm
-  exact key l.length l rfl
 
 private theorem count_succ (k x : Nat) (xs : List Nat) :
     (x :: xs).count k = (if x == k then xs.count k + 1 else xs.count k) := by
@@ -449,7 +424,7 @@ private theorem sum_le_sum_of_nodup_mem {α : Type} [BEq α] [LawfulBEq α]
         rw [List.mem_erase_of_ne (hnota x hx)]
         exact hsub x (by simp [hx])
       have hih := ih (L.erase a) has hsub'
-      have hsum : (L.map f).sum = ((a :: L.erase a).map f).sum := perm_sum (hper.map f)
+      have hsum : (L.map f).sum = ((a :: L.erase a).map f).sum := perm_sum' (hper.map f)
       simp only [List.map_cons, List.sum_cons] at hsum
       rw [hsum]
       simp only [List.map_cons, List.sum_cons]
@@ -554,7 +529,7 @@ private theorem sum_le_sum_nodup_zero (l L : List Nat) (f : Nat → Nat) (hl : l
       by_cases haL : a ∈ L
       · have hper := List.perm_cons_erase (l := L) haL
         have hsum : (L.map f).sum = f a + ((L.erase a).map f).sum := by
-          have hp := perm_sum (hper.map f)
+          have hp := perm_sum' (hper.map f)
           simpa using hp
         have hnota : a ∉ as := by
           intro h
@@ -652,7 +627,7 @@ private theorem topk_sum (α : List Nat) (hα : Desc α) (is : List Nat)
   let isAsc := is.mergeSort (fun a b : Nat => a ≤ b)
   have hp : isAsc.Perm is := List.mergeSort_perm is (fun a b : Nat => a ≤ b)
   have hsum : (isAsc.map fun i => α.getD i 0).sum = (is.map fun i => α.getD i 0).sum :=
-    perm_sum (hp.map (fun i => α.getD i 0))
+    perm_sum' (hp.map (fun i => α.getD i 0))
   rw [← hsum]
   have hndAsc : isAsc.Nodup := hp.nodup_iff.mpr hnd
   have hasc : isAsc.Pairwise (fun a b : Nat => a ≤ b) := by
@@ -1013,7 +988,7 @@ private theorem csum_insert_new (h : Std.HashMap Nat Nat) (k v : Nat) (hk : ¬ h
     Std.HashMap.toList_insert_perm (m := h) (k := k) (v := v)
   rw [hf] at hpperm
   dsimp [csum, csumL]
-  rw [perm_sum (hpperm.map Prod.snd)]
+  rw [perm_sum' (hpperm.map Prod.snd)]
   simp [Nat.add_comm]
 
 
@@ -1164,39 +1139,6 @@ private theorem foldl_dec_getD (l : List (Nat × Nat))
           simpa using hih
 
 
-private theorem nodup_keys_dec (l : List (Nat × Nat))
-    (hnd : l.Pairwise (fun a b => (a.1 == b.1) = false))
-    (v : Nat) : (l.filter (fun p => p.1 == v)).length ≤ 1 := by
-  induction l with
-  | nil => simp
-  | cons p ps ih =>
-      rw [List.pairwise_cons] at hnd
-      by_cases hpv : p.1 == v
-      · have hno : ∀ q ∈ ps, (q.1 == v) = false := by
-          intro q hq
-          have hnq : (p.1 == q.1) = false := hnd.1 q hq
-          have hnq' : p.1 ≠ q.1 := by
-            intro he
-            have : (p.1 == q.1) = true := by simp [he]
-            rw [hnq] at this
-            contradiction
-          rw [beq_eq_false_iff_ne]
-          intro hqv
-          have hpe : p.1 = v := beq_iff_eq.mp (by simpa using hpv)
-          exact hnq' (hpe.trans hqv.symm)
-        have hf : ps.filter (fun q => q.1 == v) = [] := by
-          rw [List.eq_nil_iff_forall_not_mem]
-          intro q hq
-          rw [List.mem_filter] at hq
-          rcases hq with ⟨hqmem, hqbeq⟩
-          have hfq := hno q hqmem
-          rw [hfq] at hqbeq
-          contradiction
-        simp [hpv, hf]
-      · have := ih hnd.2
-        have hf : (p :: ps).filter (fun q => q.1 == v) = ps.filter (fun q => q.1 == v) := by simp [hpv]
-        rw [hf]
-        exact this
 
 
 private theorem foldl_dec_getD_of_not_mem (l : List (Nat × Nat)) (acc : Std.HashMap Nat Nat) (v : Nat)
@@ -1217,56 +1159,6 @@ private theorem foldl_dec_getD_of_not_mem (l : List (Nat × Nat)) (acc : Std.Has
         simp [hpv]
 
 
-private theorem split_entry (l : List (Nat × Nat))
-    (hnd : l.Pairwise (fun a b => (a.1 == b.1) = false))
-    (v n : Nat) (hmem : ∃ p ∈ l, p.1 == v ∧ p.2 = n) :
-    ∃ l₁ l₂, l = l₁ ++ (v, n) :: l₂ ∧ ∀ p ∈ l₁ ++ l₂, (p.1 == v) = false := by
-  induction l with
-  | nil => simp at hmem
-  | cons p ps ih =>
-      rcases hmem with ⟨q, hqmem, hqv, hqn⟩
-      by_cases hpv : p.1 == v
-      · have hqeq : q = p := by
-          have hqmem' : q = p ∨ q ∈ ps := by simpa using hqmem
-          rcases hqmem' with h | hqps
-          · exact h
-          · have hqe : q.1 = v := beq_iff_eq.mp hqv
-            have hpe : p.1 = v := beq_iff_eq.mp hpv
-            have : (p.1 == q.1) = true := by simp [hpe, hqe]
-            rw [(List.pairwise_cons.mp hnd).1 q hqps] at this
-            contradiction
-        subst q
-        have hpe : p.1 = v := beq_iff_eq.mp hpv
-        have hpn : p.2 = n := hqn
-        have hno : ∀ r ∈ ps, (r.1 == v) = false := by
-          intro r hr
-          rw [beq_eq_false_iff_ne]
-          intro hrv
-          have : (p.1 == r.1) = true := by simp [hpe, hrv]
-          rw [(List.pairwise_cons.mp hnd).1 r hr] at this
-          contradiction
-        refine ⟨[], ps, ?_, ?_⟩
-        · cases p with
-          | mk p1 p2 => simp_all
-        · simpa using hno
-      · have hqps : q ∈ ps := by
-          have hqmem' : q = p ∨ q ∈ ps := by simpa using hqmem
-          rcases hqmem' with h | h
-          · subst q
-            exfalso
-            exact hpv hqv
-          · exact h
-        have hnd_tail := (List.pairwise_cons.mp hnd).2
-        rcases ih hnd_tail ⟨q, hqps, hqv, hqn⟩ with ⟨l₁, l₂, hl, hno⟩
-        have hpvf : (p.1 == v) = false := by by_cases h : p.1 == v <;> simp_all
-        refine ⟨p :: l₁, l₂, ?_, ?_⟩
-        · simp [hl]
-        · intro r hr
-          simp at hr
-          rcases hr with heq | hr
-          · subst r
-            exact hpvf
-          · exact hno r (List.mem_append.mpr hr)
 
 
 private theorem dec_getD_of_list (l : List (Nat × Nat))
@@ -1484,7 +1376,7 @@ private theorem csum_insert_succ (h : Std.HashMap Nat Nat) (k : Nat) :
       Std.HashMap.toList_insert_perm (m := h) (k := k) (v := h.getD k 0 + 1)
     rw [hf] at hp
     dsimp [csum, csumL]
-    rw [perm_sum (hp.map Prod.snd)]
+    rw [perm_sum' (hp.map Prod.snd)]
     have her := csumL_erase h.toList (k, n) hnmem
     dsimp [csumL] at her ⊢
     simp only [List.map_cons, List.sum_cons]
@@ -1521,10 +1413,6 @@ private def MGInv (slots : Nat) (pre : List Nat) (st : Std.HashMap Nat Nat × Na
   st.1.size ≤ slots
 
 
-private theorem count_append_singleton (pre : List Nat) (k v : Nat) :
-    (pre ++ [k]).count v = pre.count v + (if k == v then 1 else 0) := by
-  rw [List.count_append]
-  simp [List.count]
 
 
 private theorem mgStep_inv (slots : Nat) (pre : List Nat) (h : Std.HashMap Nat Nat) (d k : Nat)
@@ -2398,7 +2286,7 @@ theorem SortedDegreeBound_sound :
   have hsumM : (M.map fun p => α.getD p.1 0 * β.getD p.2 0).sum = fanout a b := by
     have hpermSum : (M.map fun p => α.getD p.1 0 * β.getD p.2 0).sum =
         (R.map fun p => α.getD p.1 0 * β.getD p.2 0).sum :=
-      perm_sum (hMperm.map (fun p => α.getD p.1 0 * β.getD p.2 0))
+      perm_sum' (hMperm.map (fun p => α.getD p.1 0 * β.getD p.2 0))
     rw [hpermSum]
     have hpoint : ∀ k ∈ common,
         α.getD ((sortedPairs a).idxOf (a.count k, k)) 0 *

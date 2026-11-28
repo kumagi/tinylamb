@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2c66194535
 import TinylambOpt.ResearchGoals.ResourcePolicies.AggregateReplay
 
 set_option maxHeartbeats 0
@@ -12,13 +13,9 @@ When two spilled batches share no non-NULL value, no value of the second batch i
 erased as a duplicate of the first, so the distinct set of the concatenation is the
 concatenation of the distinct sets: summing local COUNT DISTINCT states is exact. -/
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.Goal_AggregateReplay_DisjointDistinctSpillDomains
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2c66194535.V1 (beq_false)
 open TinylambOpt.ResearchGoals.ResourcePolicies.AggregateReplay
 
-private theorem beq_false {α : Type} [BEq α] [LawfulBEq α] {a b : α}
-    (h : ¬ ((a == b) = true)) : (a == b) = false := by
-  cases hab : a == b with
-  | true => exact absurd hab (by simpa using h)
-  | false => exact rfl
 
 /-- Removing elements equal to any member of a disjoint list is the identity. -/
 private theorem removeAll_of_disjoint : ∀ (as bs : List Int),

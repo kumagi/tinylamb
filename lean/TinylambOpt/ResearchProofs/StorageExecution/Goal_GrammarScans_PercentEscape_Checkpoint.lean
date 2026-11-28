@@ -1,3 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7801350258
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -15,6 +19,10 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_PercentEscape_Checkpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9.V1 (replicate_succ_last)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7801350258.V1 (stepBounded)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (take_add_eq_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V1 (applyT_chain applyT_power_zero chain_length getD_range power_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -53,28 +61,8 @@ example : check := by native_decide
 
 /-! ## Generic table / power correctness (self-contained) -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length] using hq
-  simp [applyT, chain, List.getElem?_eq_getElem hq', List.getElem?_eq_getElem hq]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      by_cases hn : n = 0
-      · simp [power, hn]
-      · have hpos : 0 < n := by omega
-        have hhalf : (power (n / 2) t).length = t.length :=
-          ih (n / 2) (Nat.div_lt_self hpos (by decide : 1 < 2))
-        unfold power
-        rw [dif_neg hn]
-        dsimp only
-        by_cases heven : n % 2 == 0
-        · simp [heven, chain_length, hhalf]
-        · simp [heven, chain_length, hhalf]
 
 private theorem compile_length (x : Rope) : (compile reader x).length = reader.states := by
   induction x with
@@ -85,13 +73,7 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
       rw [power_length]
       exact ihA
 
-private theorem getD_range (i n : Nat) (hi : i < n) : (List.range n)[i]?.getD i = i := by
-  have hi' : i < (List.range n).length := by simpa using hi
-  simp [List.getElem?_eq_getElem hi']
 
-private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
-    applyT (power 0 t) q = q := by
-  simp [power, applyT, getD_range q t.length hq]
 
 private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
     (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
@@ -99,17 +81,6 @@ private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_succ_last (n : Nat) (xs : Bytes) :
-    List.replicate (n + 1) xs = List.replicate n xs ++ [xs] := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      calc
-        List.replicate (Nat.succ n + 1) xs = xs :: List.replicate (n + 1) xs := by
-          rw [List.replicate_succ]
-        _ = xs :: (List.replicate n xs ++ [xs]) := by rw [ih]
-        _ = (xs :: List.replicate n xs) ++ [xs] := by rfl
-        _ = List.replicate (n + 1) xs ++ [xs] := by rw [List.replicate_succ]
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl reader.step q =
@@ -131,18 +102,6 @@ private theorem foldl_flatten_replicate_add (m n : Nat) (xs : Bytes) (q : Nat) :
 
 /-! ## `PercentEscape.reader` specifics -/
 
-private theorem stepBounded : ∀ q b, q < reader.states → reader.step q b < reader.states := by
-  intro q b hq
-  have hq4 : q < 4 := by simpa [reader] using hq
-  simp [reader]
-  by_cases h37 : b = 37
-  · simp [h37]
-  · by_cases hhex : (48 ≤ b ∧ b ≤ 57 ∨ 65 ≤ b ∧ b ≤ 70) ∨ 97 ≤ b ∧ b ≤ 102
-    · by_cases hq12 : q = 1 ∨ q = 2
-      · simp [h37, hhex, hq12]
-        omega
-      · simp [h37, hhex, hq12]
-    · simp [h37, hhex]
 
 private theorem foldl_step_bounded (xs : Bytes) {q : Nat} (hq : q < reader.states) :
     xs.foldl reader.step q < reader.states := by
@@ -367,14 +326,6 @@ private theorem prefixSeek_pe : ∀ x q n, q < reader.states →
           exact iha _ (n % extent a) (foldl_step_bounded
             ((List.replicate (n / extent a) (expand a)).flatten) hq)
 
-private theorem take_add_eq_append (xs : List Nat) (a b : Nat) :
-    xs.take (a + b) = xs.take a ++ (xs.drop a).take b := by
-  induction xs generalizing a b with
-  | nil => simp
-  | cons x xs ih =>
-      cases a with
-      | zero => simp
-      | succ a => simp [Nat.succ_add, ih]
 
 /-! ## The checkpoint theorem -/
 

@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6558fd8c5c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1dac8f3422
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_CappedPair_DominatedTop
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6558fd8c5c.V1 (nat_min_le_min)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1dac8f3422.V1 (desc desc_total desc_trans)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.CappedPair
@@ -22,26 +26,11 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.CappedPair
 -- |p| <= 2, |seen| <= 2, k <= 3, restricted to hypothesis-satisfying inputs)
 -- found no counterexample.
 
-private def desc (a b : Nat) : Bool := a ≥ b
 
 attribute [local instance] boolRelToRel
 
-private theorem desc_trans : ∀ a b c : Nat, desc a b → desc b c → desc a c := by
-  intro a b c hab hbc
-  simp [desc] at hab hbc ⊢
-  omega
 
-private theorem desc_total : ∀ a b : Nat, desc a b || desc b a := by
-  intro a b
-  simp [desc]
-  omega
 
-private theorem nat_min_le_min {a b c d : Nat} (h1 : a ≤ c) (h2 : b ≤ d) :
-    min a b ≤ min c d := by
-  apply Nat.le_min.mpr
-  constructor
-  · exact Nat.le_trans (Nat.min_le_left a b) h1
-  · exact Nat.le_trans (Nat.min_le_right a b) h2
 
 private theorem score_le_hi (t : Nat) (a b : Bounds) (x y : Nat)
     (hx : inside a x) (hy : inside b y) :

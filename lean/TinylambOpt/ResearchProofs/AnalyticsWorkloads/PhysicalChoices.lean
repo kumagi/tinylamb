@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.AnalyticsWorkloads.PhysicalChoices
 import TinylambOpt.ResearchProofs.CheckedAggregateTree
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7186b204f9
 
 /-!
 These models describe plan alternatives for analytical SQL, with row multiplicity and
@@ -29,6 +30,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.AnalyticsWorkloads.PhysicalChoices
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7186b204f9.V1 (combine_assoc row_count row_high_nonneg row_low_le_total row_low_nonpos row_total_le_high)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads.PhysicalChoices
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads (histogram)
@@ -1148,10 +1150,6 @@ private theorem rSum_append (xs ys : List Row) : rSum (xs ++ ys) = rSum xs + rSu
 private theorem rCount_append (xs ys : List Row) : rCount (xs ++ ys) = rCount xs + rCount ys := by
   simp [rCount, List.countP_append]
 
-private theorem combine_assoc (a b c : Summary) : combine (combine a b) c = combine a (combine b c) := by
-  cases a; cases b; cases c
-  simp [combine]
-  omega
 
 private theorem combine_init_right (a : Summary) (hlo : a.low ≤ a.total) (hhi : a.total ≤ a.high) :
     combine a initS = a := by
@@ -1167,22 +1165,7 @@ private theorem combine_init_left (a : Summary) (hlo : a.low ≤ 0) (hhi : 0 ≤
       simp [combine, initS] at hlo hhi ⊢
       omega
 
-private theorem row_low_nonpos (r : Row) : (rowSummary r).low ≤ 0 := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
-private theorem row_high_nonneg (r : Row) : 0 ≤ (rowSummary r).high := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
-private theorem row_low_le_total (r : Row) : (rowSummary r).low ≤ (rowSummary r).total := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
-private theorem row_total_le_high (r : Row) : (rowSummary r).total ≤ (rowSummary r).high := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
 private theorem row_total (r : Row) : (rowSummary r).total = rVal r := by
-  rcases r with ⟨_, v⟩
-  cases v <;> rfl
-private theorem row_count (r : Row) : (rowSummary r).count = if r.value.isSome then 1 else 0 := by
   rcases r with ⟨_, v⟩
   cases v <;> rfl
 

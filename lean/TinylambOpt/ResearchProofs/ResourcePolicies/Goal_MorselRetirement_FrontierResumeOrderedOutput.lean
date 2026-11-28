@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d20558bf8d
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8270d85333
 import TinylambOpt.ResearchGoals.ResourcePolicies.MorselRetirement
 set_option linter.unusedSectionVars false
 
@@ -24,6 +26,8 @@ retirement frontier as late results arrive.
 -/
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.Goal_MorselRetirement_FrontierResumeOrderedOutput
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d20558bf8d.V1 (find?_append_some flatMap_congr isSome_elim takeWhile_subset tw_split)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8270d85333.V1 (takeWhile_append_all takeWhile_only take_length_takeWhile)
 open TinylambOpt.ResearchGoals.ResourcePolicies.MorselRetirement
 
 private theorem find?_append_none {α} (p : α → Bool) (l₁ l₂ : List α)
@@ -38,23 +42,7 @@ private theorem find?_append_none {α} (p : α → Bool) (l₁ l₂ : List α)
       exact h
     · exact absurd h (by rw [List.find?_cons, hpx]; simp)
 
-private theorem find?_append_some {α} (p : α → Bool) (l₁ l₂ : List α) {y}
-    (h : List.find? p l₁ = some y) : List.find? p (l₁ ++ l₂) = some y := by
-  induction l₁ with
-  | nil => cases h
-  | cons x xs ih =>
-    rw [List.cons_append, List.find?_cons]
-    cases hpx : p x
-    · refine ih ?_
-      rw [List.find?_cons, hpx] at h
-      exact h
-    · rw [List.find?_cons, hpx] at h
-      exact h
 
-private theorem isSome_elim {α} {o : Option α} (h : o.isSome = true) : ∃ v, o = some v := by
-  cases o with
-  | none => exact absurd h (by simp)
-  | some v => exact ⟨v, rfl⟩
 
 private theorem lookup_app_some (rs₁ rs₂ : List Report) (i : Nat) (h : ∃ v, lookup rs₁ i = some v) :
     lookup (rs₁ ++ rs₂) i = lookup rs₁ i := by
@@ -78,51 +66,9 @@ private theorem lookup_app_none (rs₁ rs₂ : List Report) (i : Nat)
     cases r with
     | mk j v => exact absurd h (by rw [lookup, hf, Option.map_some]; simp)
 
-private theorem takeWhile_append_all {α} (p : α → Bool) (l₁ l₂ : List α)
-    (h : ∀ x ∈ l₁, p x = true) : (l₁ ++ l₂).takeWhile p = l₁ ++ l₂.takeWhile p := by
-  induction l₁ with
-  | nil => rfl
-  | cons x xs ih =>
-    simp [List.takeWhile, h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem take_length_takeWhile {α} (p : α → Bool) (l : List α) :
-    l.take (l.takeWhile p).length = l.takeWhile p := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-    simp only [List.takeWhile]
-    split <;> rename_i h2
-    · show x :: xs.take (xs.takeWhile p).length = x :: xs.takeWhile p
-      rw [ih]
-    · simp
 
-private theorem takeWhile_only {α} (p : α → Bool) (l : List α) (x : α)
-    (hx : x ∈ l.takeWhile p) : p x = true := by
-  induction l with
-  | nil => cases hx
-  | cons y ys ih =>
-    cases hpy : p y
-    · simp only [List.takeWhile, hpy] at hx
-      cases hx
-    · simp only [List.takeWhile, hpy] at hx
-      rcases List.mem_cons.mp hx with h | h
-      · subst h
-        exact hpy
-      · exact ih h
 
-private theorem takeWhile_subset {α} (p : α → Bool) (l : List α) (x : α)
-    (hx : x ∈ l.takeWhile p) : x ∈ l := by
-  induction l with
-  | nil => cases hx
-  | cons y ys ih =>
-    cases hpy : p y
-    · simp only [List.takeWhile, hpy] at hx
-      cases hx
-    · simp only [List.takeWhile, hpy] at hx
-      rcases List.mem_cons.mp hx with h | h
-      · subst h
-        simp
-      · exact List.mem_cons_of_mem y (ih h)
 
 private theorem drop_map {α β} (n : Nat) (f : α → β) (l : List α) :
     List.drop n (List.map f l) = List.map f (List.drop n l) := by
@@ -160,34 +106,7 @@ private theorem map_congr' {α β} (f g : α → β) (l : List α)
     rw [List.map_cons, List.map_cons, h x (by simp),
       ih (fun y hy => h y (by simp [hy]))]
 
-private theorem tw_split {α} (p : α → Bool) (l : List α) (n : Nat)
-    (h : ∀ x ∈ List.take n l, p x = true) :
-    l.takeWhile p = List.take n l ++ (List.drop n l).takeWhile p := by
-  induction n generalizing l with
-  | zero => simp
-  | succ n ih =>
-    cases l with
-    | nil => simp
-    | cons x xs =>
-      have ht : List.take n.succ (x :: xs) = x :: List.take n xs := rfl
-      have hd : List.drop n.succ (x :: xs) = List.drop n xs := rfl
-      cases hpx : p x
-      · rw [List.takeWhile, hpx, ht, hd]
-        exfalso
-        have h1 := h x (by rw [ht]; simp)
-        rw [hpx] at h1
-        exact absurd h1 (by decide)
-      · rw [List.takeWhile, hpx, ht, hd,
-          ih xs (fun y hy => h y (by rw [ht]; simp [hy]))]
-        rfl
 
-private theorem flatMap_congr {α β} (f g : α → List β) (l : List α)
-    (h : ∀ x ∈ l, f x = g x) : l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-    rw [List.flatMap_cons, List.flatMap_cons, h x (by simp),
-      ih (fun y hy => h y (by simp [hy]))]
 
 theorem sound : FrontierResumeOrderedOutput.Goal := by
   intro old new start count hc

@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7519b6713f
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cee4ddcf26
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -11,36 +13,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.ForumBowtieBindingSums
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7519b6713f.V1 (put_keep_other put_self)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cee4ddcf26.V1 (integrate_congr integrate_snoc put_comm_ne put_put sum_add sum_map_congr sum_mul_left sum_mul_right)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-! Basic list-sum helpers -/
 
-private theorem sum_map_congr {α} (l : List α) (f g : α → Int) (h : ∀ x ∈ l, f x = g x) :
-    (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
-private theorem sum_add {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
-private theorem sum_mul_left {α} (l : List α) (c : Int) (f : α → Int) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.mul_add]
 
-private theorem sum_mul_right {α} (l : List α) (f : α → Int) (c : Int) :
-    (l.map (fun x => f x * c)).sum = (l.map f).sum * c := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_mul]
 
 private theorem sum_const {α} (l : List α) (c : Int) : (l.map (fun _ => c)).sum = (l.length : Int) * c := by
   induction l with
@@ -62,51 +44,12 @@ private theorem sum_swap {α β} (l : List α) (l' : List β) (F : α → β →
 
 /-! `put` lemmas -/
 
-private theorem put_self (b : Bind) (v x : Nat) : put b v x v = x := by simp [put]
 
-private theorem put_put (b : Bind) (v x y : Nat) : put (put b v x) v y = put b v y := by
-  funext i
-  by_cases h : i == v <;> simp [put, h]
 
-private theorem put_comm_ne (b : Bind) (v w x y : Nat) (h : (v != w) = true) :
-    put (put b v x) w y = put (put b w y) v x := by
-  funext i
-  by_cases hv : i == v
-  · by_cases hw : i == w
-    · have hi_v : i = v := Nat.eq_of_beq_eq_true hv
-      have hi_w : i = w := Nat.eq_of_beq_eq_true hw
-      have hvw : v = w := by omega
-      simp [hvw] at h
-    · simp [put, hv, hw]
-  · by_cases hw : i == w <;> simp [put, hv, hw]
 
-private theorem put_keep_other (b : Bind) (v w x : Nat) (hvw : v ≠ w) :
-    put (put b v x) w (b w) = put b v x := by
-  funext i
-  by_cases hi : i == v
-  · have hiv : i = v := Nat.eq_of_beq_eq_true hi
-    subst i
-    have hvw' : (v == w) = false := by cases h' : (v == w) <;> simp_all
-    simp [put, hvw']
-  · by_cases hj : i == w
-    · have hiw : i = w := Nat.eq_of_beq_eq_true hj
-      subst i
-      have hwv' : (w == v) = false := by cases h' : (w == v) <;> simp_all
-      simp [put, hwv']
-    · simp [put, hi, hj]
 
 /-! `integrate` lemmas -/
 
-private theorem integrate_congr (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind → Int)
-    (h : ∀ x, f x = g x) : integrate n vs b f = integrate n vs b g := by
-  induction vs generalizing b with
-  | nil => exact h b
-  | cons v vs ih =>
-      change ((List.range n).map (fun x => integrate n vs (put b v x) f)).sum =
-        ((List.range n).map (fun x => integrate n vs (put b v x) g)).sum
-      apply sum_map_congr
-      intro x hx
-      exact ih (put b v x)
 
 private theorem integrate_swap (n v w : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) :
     integrate n (v :: w :: vs) b f = integrate n (w :: v :: vs) b f := by
@@ -136,16 +79,6 @@ private theorem integrate_rotate (n v : Nat) (vs : List Nat) (b : Bind) (f : Bin
         ((List.range n).map (fun x => integrate n (ws ++ [v]) (put b w x) f)).sum
       exact integrate_congr n [w] b _ _ ih
 
-private theorem integrate_snoc (n : Nat) (vs : List Nat) (v : Nat) (b : Bind) (f : Bind → Int) :
-    integrate n (vs ++ [v]) b f = integrate n vs b (fun b' => integrate n [v] b' f) := by
-  induction vs generalizing b with
-  | nil => rfl
-  | cons w ws ih =>
-      change ((List.range n).map (fun x => integrate n (ws ++ [v]) (put b w x) f)).sum =
-        ((List.range n).map (fun x => integrate n ws (put b w x) (fun b' => integrate n [v] b' f))).sum
-      apply sum_map_congr
-      intro x hx
-      exact ih (put b w x)
 
 private theorem integrate_cons_singleton (n v : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) :
     integrate n (v :: vs) b f = integrate n vs b (fun b' => integrate n [v] b' f) := by

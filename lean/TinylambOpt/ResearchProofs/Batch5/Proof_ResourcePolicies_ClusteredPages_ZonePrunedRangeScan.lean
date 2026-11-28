@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1cb708a485
 import TinylambOpt.ResearchGoals.ResourcePolicies.ClusteredPages
 
 /-!
@@ -10,29 +11,12 @@ unsound.
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 namespace TinylambOpt.ResearchProofs.Batch5.ResourcePolicies.ClusteredPages.Goal_ZonePrunedRangeScan
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1cb708a485.V1 (candidate_of_range rangeRows_append)
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.ClusteredPages
 
 
-private theorem candidate_of_range {lo hi k : Nat} {p : Page}
-    (hk : k ∈ p.keys) (hlo : lo ≤ k) (hhi : k ≤ hi) : candidate lo hi p = true := by
-  unfold candidate
-  simp only [Bool.and_eq_true, Option.any_eq_true]
-  have hne : p.keys ≠ [] := List.ne_nil_of_mem hk
-  have hmin_some : p.keys.min?.isSome = true := (List.isSome_min?_iff).mpr hne
-  have hmax_some : p.keys.max?.isSome = true := (List.isSome_max?_iff).mpr hne
-  obtain ⟨mn, hmn⟩ := Option.isSome_iff_exists.mp hmin_some
-  obtain ⟨mx, hmx⟩ := Option.isSome_iff_exists.mp hmax_some
-  refine ⟨⟨mn, hmn, ?_⟩, ⟨mx, hmx, ?_⟩⟩
-  · have hle : mn ≤ k := (List.min?_eq_some_iff.mp hmn).2 k hk
-    exact decide_eq_true_iff.mpr (by omega)
-  · have hle : k ≤ mx := (List.max?_eq_some_iff.mp hmx).2 k hk
-    exact decide_eq_true_iff.mpr (by omega)
 
-private theorem rangeRows_append (lo hi : Nat) (xs ys : List Nat) :
-    rangeRows lo hi (xs ++ ys) = rangeRows lo hi xs ++ rangeRows lo hi ys := by
-  unfold rangeRows
-  rw [List.filter_append]
 
 theorem sound : TinylambOpt.ResearchGoals.ResourcePolicies.ClusteredPages.ZonePrunedRangeScan.Goal := by
   intro ps lo hi

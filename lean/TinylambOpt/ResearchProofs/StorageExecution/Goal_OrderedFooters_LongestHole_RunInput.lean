@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8dd0ec73a0
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_RunInput
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8dd0ec73a0.V1 (getD_max_le le_getD_max mem_of_mem_takeWhile takeWhile_all_true takeWhile_append_false takeWhile_append_true takeWhile_eq_take_length)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
@@ -90,54 +92,9 @@ private theorem runInput_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) :
 
 /-! ## Elementary list facts -/
 
-private theorem takeWhile_append_true {p : Nat → Bool} (a b : List Nat)
-    (h : ∀ x ∈ a, p x = true) : (a ++ b).takeWhile p = a ++ b.takeWhile p := by
-  induction a with
-  | nil => simp
-  | cons x xs ih =>
-    simp only [List.cons_append]
-    have hx : p x = true := h x (by simp)
-    simp [hx, ih (fun y hy => h y (by simp [hy]))]
 
-private theorem takeWhile_all_true {p : Nat → Bool} (a : List Nat)
-    (h : ∀ x ∈ a, p x = true) : a.takeWhile p = a := by
-  induction a with
-  | nil => simp
-  | cons x xs ih =>
-    have hx : p x = true := h x (by simp)
-    simp [hx, ih (fun y hy => h y (by simp [hy]))]
 
-private theorem takeWhile_append_false {p : Nat → Bool} (a b : List Nat)
-    (h : ∃ x ∈ a, p x = false) : (a ++ b).takeWhile p = a.takeWhile p := by
-  induction a with
-  | nil => rcases h with ⟨x, hx, _⟩; simp at hx
-  | cons x xs ih =>
-    simp only [List.cons_append]
-    by_cases hx : p x = true
-    · simp [hx]
-      apply ih
-      rcases h with ⟨y, hy, hfy⟩
-      simp at hy
-      rcases hy with rfl | hy
-      · simp [hx] at hfy
-      · exact ⟨y, hy, hfy⟩
-    · have hx' : p x = false := by cases hp : p x <;> simp_all
-      simp [hx']
 
-private theorem mem_takeWhile_prop {p : Nat → Bool} {l : List Nat} {x : Nat}
-    (h : x ∈ l.takeWhile p) : p x = true := by
-  induction l with
-  | nil => simp at h
-  | cons a as ih =>
-    simp only [List.takeWhile_cons] at h
-    by_cases ha : p a = true
-    · simp [ha] at h
-      rcases h with h | h
-      · subst a
-        exact ha
-      · exact ih h
-    · have ha' : p a = false := by cases hp : p a <;> simp_all
-      simp [ha'] at h
 
 private theorem exists_false_of_not_all {p : Nat → Bool} {a : List Nat}
     (h : ¬ ∀ x ∈ a, p x = true) : ∃ x ∈ a, p x = false := by
@@ -158,7 +115,7 @@ private theorem takeWhile_len_lt_of_false {p : Nat → Bool} {a : List Nat}
   intro heq
   have hall : a.takeWhile p = a := List.Sublist.eq_of_length hsub heq
   rcases h with ⟨x, hx, hfx⟩
-  have htp := mem_takeWhile_prop (p := p) (x := x) (by rw [hall]; exact hx)
+  have htp := mem_of_mem_takeWhile (p := p) (x := x) (by rw [hall]; exact hx)
   simp [hfx] at htp
 
 private theorem takeWhile_take_length_le {p : Nat → Bool} (l : List Nat) (n : Nat) :
@@ -174,33 +131,8 @@ private theorem takeWhile_take_length_le {p : Nat → Bool} (l : List Nat) (n : 
       · have hx' : p x = false := by cases hp : p x <;> simp_all
         simp [hx']
 
-private theorem takeWhile_eq_take_length {p : Nat → Bool} (l : List Nat) :
-    l.takeWhile p = l.take (l.takeWhile p).length := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-    rw [List.takeWhile_cons]
-    by_cases ha : p a = true
-    · simp [ha]
-      exact ih
-    · have ha' : p a = false := by cases hp : p a <;> simp_all
-      simp [ha']
 
-private theorem getD_max_le {l : List Nat} {b : Nat} (h : ∀ x ∈ l, x ≤ b) :
-    l.max?.getD 0 ≤ b := by
-  cases hm : l.max? with
-  | none => simp [Option.getD]
-  | some m =>
-    simp only [Option.getD]
-    exact h m (List.max?_mem hm)
 
-private theorem le_getD_max {l : List Nat} {x : Nat} (hx : x ∈ l) :
-    x ≤ l.max?.getD 0 := by
-  cases hm : l.max? with
-  | none => simp [List.max?_eq_none_iff.mp hm] at hx
-  | some m =>
-    simp only [Option.getD]
-    exact (List.max?_le_iff hm).mp (Nat.le_refl _) x hx
 
 /-! ## The cross-boundary longest-zero lemma -/
 
@@ -318,7 +250,7 @@ private theorem bridge_run (a b : List Nat) :
         have hsub : a.reverse.take ((a.reverse.takeWhile (· == 0)).length) =
             a.reverse.takeWhile (· == 0) := (takeWhile_eq_take_length a.reverse).symm
         rw [hsub] at hmem_rev
-        exact mem_takeWhile_prop (p := (· == 0)) (x := x) hmem_rev
+        exact mem_of_mem_takeWhile (p := (· == 0)) (x := x) hmem_rev
       have htake : ((a ++ b).drop i).takeWhile (· == 0) =
           a.drop i ++ b.takeWhile (· == 0) := by
         rw [hdrop]
@@ -357,7 +289,7 @@ private theorem stitch_agg : stitch agg := by
         have hsub := List.takeWhile_sublist (p := (· == 0)) (l := a)
         have hall : a.takeWhile (· == 0) = a := List.Sublist.eq_of_length hsub heq
         rcases hf with ⟨x, hx, hfx⟩
-        have htp := mem_takeWhile_prop (p := (· == 0)) (x := x) (by rw [hall]; exact hx)
+        have htp := mem_of_mem_takeWhile (p := (· == 0)) (x := x) (by rw [hall]; exact hx)
         simp [hfx] at htp
       have hcond : ((a.takeWhile (· == 0)).length == a.length) = false := by simp [hne]
       rw [hcond, ht]
@@ -389,7 +321,7 @@ private theorem stitch_agg : stitch agg := by
         have hall : b.reverse.takeWhile (· == 0) = b.reverse :=
           List.Sublist.eq_of_length hsub heq'
         rcases hfR with ⟨x, hx, hfx⟩
-        have htp := mem_takeWhile_prop (p := (· == 0)) (x := x) (by rw [hall]; exact hx)
+        have htp := mem_of_mem_takeWhile (p := (· == 0)) (x := x) (by rw [hall]; exact hx)
         simp [hfx] at htp
       have hcond : ((b.reverse.takeWhile (· == 0)).length == b.length) = false := by
         simp [hne]

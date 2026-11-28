@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e45650a8c8
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -15,11 +16,11 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_RatioClass_MergeShards
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e45650a8c8.V1 (Rw getD_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.RatioClass
 
-private abbrev Rw := Nat × Nat
 
 /-! The RatioClass key `(x/(y+1), x%(y+1))` is **not** injective: distinct rows
 may share a key.  The `mergeShards` comparator is therefore only a total
@@ -140,14 +141,6 @@ private theorem cmpPair_shift (n : Nat) (p q : Rw × Nat) :
 -- ---------------------------------------------------------------------------
 -- Decorated physical layout.
 
-private theorem getD_zipIdx (rs : List Rw) (ri : Rw × Nat) (h : ri ∈ rs.zipIdx) :
-    rs[ri.2]?.getD (0, 0) = ri.1 := by
-  rcases ri with ⟨r, i⟩
-  have hm := List.mem_zipIdx h
-  simp at hm
-  have hg : rs[i]? = some rs[i] := List.getElem?_eq_getElem hm.1
-  rw [hg]
-  simpa using hm.2.symm
 
 private theorem physical_eq_map_fst (rs : List Rw) :
     physical key rs = (rs.zipIdx.mergeSort cmpPair).map Prod.fst := by

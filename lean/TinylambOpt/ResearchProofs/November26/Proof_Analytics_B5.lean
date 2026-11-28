@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7cc6a90ffc
 import TinylambOpt.ResearchGoals.November26.Analytics
 
 set_option maxHeartbeats 0
@@ -5,16 +6,12 @@ set_option maxRecDepth 10000
 
 
 namespace TinylambOpt.ResearchProofs.November26.Analytics.Goal_B5
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7cc6a90ffc.V1 (dropWhile_eq_self)
 open TinylambOpt.ResearchGoals.November26
 open TinylambOpt.ResearchGoals.BenchmarkRematch
 
 abbrev Item := Int × Nat
 
-private theorem dropWhile_eq_self {α : Type} (p : α → Bool) :
-    ∀ xs : List α, (∀ x ∈ xs, p x = false) → xs.dropWhile p = xs
-  | [], h => rfl
-  | x :: xs, h => by
-      simp [h x (by simp), dropWhile_eq_self p xs (fun y hy => h y (by simp [hy]))]
 
 private theorem map_snd_filter_count (k : Nat) : ∀ (items : List Item),
     (∀ q ∈ items, 100 < q.1) →

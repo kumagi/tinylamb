@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d5779d63d0
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_59cf3677b1
 import TinylambOpt.ResearchGoals.QueryRewrites.SparseSetAndWindowEvaluation
 
 /-!
@@ -10,62 +12,16 @@ change the parent aggregate.
 -/
 
 namespace Nov26.Proof_SparseSetAndWindowEvaluation_RollupParentTotalsFromLeafPartitions
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d5779d63d0.V1 (nsum_append nsum_eq_of_filterMap_perm nsum_map_nsum nsum_singleton)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_59cf3677b1.V1 (perm_sum_eq)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 open TinylambOpt.ResearchGoals.QueryRewrites.SparseSetAndWindowEvaluation.RollupParentTotalsFromLeafPartitions
 
-private theorem perm_sum_eq {l1 l2 : List Int} (h : l1.Perm l2) : l1.sum = l2.sum := by
-  induction h with
-  | nil => rfl
-  | cons x h ih => simp [List.sum_cons, ih]
-  | swap x y l => simp [List.sum_cons]; omega
-  | trans h1 h2 ih1 ih2 => exact ih1.trans ih2
 
-private theorem nsum_eq_of_filterMap_perm {xs ys : List (Option Int)}
-    (h : (xs.filterMap id).Perm (ys.filterMap id)) : nsum xs = nsum ys := by
-  unfold nsum
-  cases hx : xs.filterMap id with
-  | nil =>
-      have hy : ys.filterMap id = [] := by rw [hx] at h; exact h.symm.eq_nil
-      simp [hx, hy]
-  | cons a as =>
-      cases hy2 : ys.filterMap id with
-      | nil =>
-          rw [hy2] at h; rw [hx] at h
-          exact (List.not_perm_nil_cons _ _ h.symm).elim
-      | cons b bs =>
-          simp [hx, hy2]
-          have hp : (a :: as).Perm (b :: bs) := by simpa [hx, hy2] using h
-          exact perm_sum_eq hp
 
-private theorem nsum_append (xs ys : List (Option Int)) :
-    nsum (xs ++ ys) = match nsum xs, nsum ys with
-      | none, t => t
-      | t, none => t
-      | some a, some b => some (a + b) := by
-  unfold nsum
-  simp only [List.filterMap_append]
-  cases hx : xs.filterMap id <;> cases hy : ys.filterMap id <;> simp [hx, hy, List.sum_append, Int.add_assoc]
 
-private theorem nsum_singleton (xs : List (Option Int)) : nsum [nsum xs] = nsum xs := by
-  unfold nsum
-  cases h : xs.filterMap id <;> simp [h, List.filterMap]
 
-private theorem nsum_map_nsum (gs : List (List (Option Int))) :
-    nsum (gs.map nsum) = nsum gs.flatten := by
-  induction gs with
-  | nil => simp [nsum]
-  | cons g gs ih =>
-      simp only [List.map_cons, List.flatten_cons]
-      have h1 : nsum (nsum g :: gs.map nsum) = match nsum g, nsum (gs.map nsum) with
-          | none, t => t | t, none => t | some a, some b => some (a + b) := by
-        have := nsum_append [nsum g] (gs.map nsum)
-        simp only [List.singleton_append] at this
-        rw [this, nsum_singleton]
-      rw [h1, ih]
-      have h2 : nsum (g ++ gs.flatten) = match nsum g, nsum gs.flatten with
-          | none, t => t | t, none => t | some a, some b => some (a + b) := nsum_append g gs.flatten
-      rw [h2]
 
 private theorem filterMap_forKey_flatten_perm {keys : List (Option Nat)} {L : List (Option Nat × Option Int)}
     (hnd : keys.Nodup)

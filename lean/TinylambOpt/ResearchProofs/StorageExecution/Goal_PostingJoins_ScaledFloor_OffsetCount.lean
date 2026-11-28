@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,34 +16,17 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_ScaledFloor_OffsetCount
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (getD_eq_getElem getD_toArray optional_none optional_some)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut filter_lt_prefix_filter_lt)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.ScaledFloor
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, hi]
 
-private theorem optional_some {a b : Nat} (h : a < b) : optional a b = [(a, b)] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem optional_none {a b : Nat} (h : ¬ a < b) : optional a b = [] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
 private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
   unfold width
@@ -211,41 +195,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hxa : x < a
-      · have hxb : x < b := by omega
-        simp [hxa, hxb, ih hs']
-      · by_cases hxb : x < b
-        · have hax : a ≤ x := by omega
-          have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hax, hnil, ih hs']
-        · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          have hnil_ab : xs.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq, Bool.and_eq_true]
-            intro hay
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
 private theorem quotient_interval_iff (y t x u : Nat) (hyu : y < u) :
     (decide (t * (x + 1) ≤ y ∧ y < min u ((t + 1) * (x + 1)))) = (y / (x + 1) == t) := by

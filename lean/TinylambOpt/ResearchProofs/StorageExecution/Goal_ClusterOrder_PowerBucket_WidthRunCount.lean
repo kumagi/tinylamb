@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_024d746e9d
 
 /-!
 Ordered SQL scans and limits depend on preserving key order and ties across physical
@@ -15,6 +17,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_PowerBucket_WidthRunCount
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_024d746e9d.V1 (perm_perm_range)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069.V1 (list_eq_map_range_getD)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.PowerBucket
@@ -22,27 +26,7 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 
 /-! ## Permutation helpers -/
 
-private theorem perm_perm_range (key : Key) (rs : List Row) :
-    (perm key rs).Perm (List.range rs.length) := by
-  unfold perm
-  let cmp := fun (x : Row × Nat) (y : Row × Nat) =>
-    let a := key x.1
-    let b := key y.1
-    a.1 < b.1 || (a.1 == b.1 && (a.2 < b.2 || (a.2 == b.2 && x.2 ≤ y.2)))
-  have hsort : (rs.zipIdx.mergeSort cmp).Perm rs.zipIdx := List.mergeSort_perm _ _
-  have hmap : ((rs.zipIdx.mergeSort cmp).map Prod.snd).Perm (rs.zipIdx.map Prod.snd) :=
-    hsort.map Prod.snd
-  have hz : rs.zipIdx.map Prod.snd = List.range rs.length := by
-    simp [List.zipIdx_map_snd, ← List.range_eq_range']
-  simpa [hz] using hmap
 
-private theorem list_eq_map_range_getD {α : Type} (l : List α) (d : α) :
-    l = (List.range l.length).map (fun i => l[i]?.getD d) := by
-  apply List.ext_getElem
-  · simp
-  · intro i h1 h2
-    simp only [List.length_map, List.length_range] at h2
-    simp [List.getElem?_eq_getElem h2]
 
 private theorem physical_perm (key : Key) (rs : List Row) : (physical key rs).Perm rs := by
   unfold physical

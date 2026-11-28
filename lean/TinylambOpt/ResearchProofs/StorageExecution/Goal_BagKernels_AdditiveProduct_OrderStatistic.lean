@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6ad5c2cfbd
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3644dd898b
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_AdditiveProduct_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3644dd898b.V1 (sum_filter_eq_count sum_map_eraseDups_count)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6ad5c2cfbd.V1 (sum_filter_partition)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.AdditiveProduct
@@ -149,77 +153,8 @@ private theorem count_add_map (x k : Nat) (b : List Nat) :
           simp [hbeq, hxle, hykx]
         · simp [hbeq, hxle]
 
-private theorem sum_filter_partition (l : List Nat) (p : Nat → Bool) (f : Nat → Nat) :
-    (l.map f).sum = ((l.filter p).map f).sum + ((l.filter (fun x => !p x)).map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a t ih =>
-      by_cases h : p a
-      · simp [h, ih]
-        omega
-      · simp [h, ih]
-        omega
 
-private theorem sum_filter_eq_count (l : List Nat) (x : Nat) (f : Nat → Nat) :
-    ((l.filter (fun y => y == x)).map f).sum = l.count x * f x := by
-  induction l with
-  | nil => simp
-  | cons a t ih =>
-      by_cases h : a == x
-      · have hax : a = x := by simpa using h
-        simp [hax, ih]
-        rw [Nat.succ_mul]
-        omega
-      · rw [List.count_cons]
-        have hb : (a == x) = false := by simpa using h
-        simp [hb, ih]
 
-private theorem sum_map_eraseDups_count (l : List Nat) (f : Nat → Nat) :
-    (l.map f).sum = (l.eraseDups.map (fun x => l.count x * f x)).sum := by
-  induction hl : l.length using Nat.strongRecOn generalizing l with
-  | ind n ih =>
-      cases l with
-      | nil => simp
-      | cons x xs =>
-          let u : List Nat := xs.filter (fun y : Nat => !y == x)
-          have hulen : u.length < n := by
-            rw [← hl]
-            have hh := List.length_filter_le (fun y : Nat => !y == x) xs
-            dsimp [u]
-            change (xs.filter (fun y : Nat => !y == x)).length < xs.length + 1
-            omega
-          have ihu := ih u.length hulen u rfl
-          have hpart := sum_filter_partition xs (fun y : Nat => y == x) f
-          have hcount_part := sum_filter_eq_count xs x f
-          have hxs : (xs.map f).sum = xs.count x * f x + (u.map f).sum := by
-            rw [hpart, hcount_part]
-          have hxcount : (x :: xs).count x = xs.count x + 1 := by
-            rw [List.count_cons]
-            simp
-          have hycount : ∀ y ∈ u.eraseDups, (x :: xs).count y = u.count y := by
-            intro y hy
-            have hyu : y ∈ u := List.mem_eraseDups.mp hy
-            have hbad : (!y == x) = true := (List.mem_filter.mp hyu).2
-            have hxne : (x == y) = false := by
-              by_cases h : x == y
-              · have : y == x := by simpa [Bool.beq_comm] using h
-                simp [this] at hbad
-              · simpa using h
-            have hu_count : u.count y = xs.count y := by
-              dsimp [u]
-              exact List.count_filter hbad
-            rw [List.count_cons]
-            simp [hxne, hu_count]
-          have hsumy : (u.eraseDups.map (fun y => (x :: xs).count y * f y)).sum =
-              (u.eraseDups.map (fun y => u.count y * f y)).sum := by
-            congr 1
-            apply List.map_congr_left
-            intro y hy
-            rw [hycount y hy]
-          simp only [List.map_cons, List.sum_cons, List.eraseDups_cons]
-          rw [hxs, hxcount, hsumy, ← ihu]
-          rw [Nat.succ_mul]
-          omega
 
 private theorem mass_count (a b : List Nat) (k : Nat) :
     bag.mass (a, b) k = (bag.expand (a, b)).count k := by

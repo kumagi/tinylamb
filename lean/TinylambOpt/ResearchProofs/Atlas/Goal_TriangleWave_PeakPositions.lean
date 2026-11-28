@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_482930c552
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -15,15 +17,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TriangleWave_PeakPositions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_482930c552.V1 (filter_congr_bool)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.TriangleWave
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
     (h : ∀ i, i < n → f i = some (g i)) :
@@ -62,14 +61,6 @@ private theorem filter_map_fst {α : Type} (l : List Nat) (f : Nat → α) (p : 
       · simp [h, ih]
       · simp [h, ih]
 
-private theorem filter_eq_of_pred_eq {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      rw [h x (by simp)]
-      rw [ih (fun y hy => h y (by simp [hy]))]
 
 /-- A triangular-wave sample reaches its amplitude exactly at phase `w`. -/
 private theorem contour_eq (w i : Nat) (hw : 0 < w) :
@@ -136,7 +127,7 @@ theorem sound_TriangleWave_PeakPositions : TriangleWave.PeakPositions.Goal := by
   rw [rows_eq c]
   rw [filter_map_fst (List.range c.n) (val c)
     (fun _ v => v == c.base + c.step * (width c : Int))]
-  apply filter_eq_of_pred_eq
+  apply filter_congr_bool
   intro i hi
   exact peak_pred c i hstep
 

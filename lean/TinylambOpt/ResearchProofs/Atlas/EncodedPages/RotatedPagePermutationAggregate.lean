@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -11,6 +12,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.RotatedPagePermutationAggregate
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.RotatedPage
@@ -43,11 +45,6 @@ private theorem perm_append_comm {α : Type} (l₁ l₂ : List α) :
         simpa [List.append_assoc] using h3'
       exact h1.trans (h2.trans h3)
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 private theorem filterMap_some_pair_map_snd {α : Type} (l : List α) (f : α → Int) :
     (l.filterMap (fun i => some (i, f i))).map Prod.snd = l.map f := by

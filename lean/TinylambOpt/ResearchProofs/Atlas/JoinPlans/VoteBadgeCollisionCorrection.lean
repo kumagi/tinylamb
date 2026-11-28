@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.VoteBadgeCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (cons_append_perm headOf perm_filter_of_nodup)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.VoteBadge
@@ -90,9 +92,6 @@ private theorem rsum_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i 
       omega
 
 /-- Partition-helper definitions mirroring the `collapsed` definition. -/
-private def headOf : List Nat → Nat
-  | h :: _ => h
-  | [] => 0
 
 private def Heads (bs : List (List Nat)) : List Nat := bs.filterMap List.head?
 
@@ -551,10 +550,6 @@ private theorem perm_append {α} {l1 l2 l3 l4 : List α} (h1 : l1.Perm l2) (h2 :
     (l1 ++ l3).Perm (l2 ++ l4) := by
   exact (perm_append_left h1 l3).trans (perm_append_right l2 h2)
 
-private theorem cons_append_perm (a : Nat) (l : List Nat) : (a :: l).Perm (l ++ [a]) := by
-  induction l with
-  | nil => simp
-  | cons x l ih => exact (List.Perm.swap x a l).trans (.cons x ih)
 
 private theorem filter_append_compl (p : Nat → Bool) (l : List Nat) :
     l.Perm ((l.filter p) ++ (l.filter (fun x => !p x))) := by
@@ -569,41 +564,6 @@ private theorem filter_append_compl (p : Nat → Bool) (l : List Nat) :
             (List.Perm.refl (l.filter (fun x => !p x))))
         simpa [ha'] using hstep
 
-private theorem perm_filter_of_nodup {l l' : List Nat} (hnd : l.Nodup) (hnd' : l'.Nodup)
-    (hsub : ∀ x ∈ l, x ∈ l') : l.Perm (l'.filter (fun x => x ∈ l)) := by
-  induction l' generalizing l with
-  | nil =>
-      have hl : l = [] := by
-        cases l with
-        | nil => rfl
-        | cons a as => exact False.elim (by simpa using hsub a (by simp))
-      subst l
-      simp
-  | cons a l' ih =>
-      have hnot : a ∉ l' := (List.nodup_cons.mp hnd').1
-      by_cases ha : a ∈ l
-      · have htail := ih (hnd.erase a) (List.nodup_cons.mp hnd').2 (by
-          intro x hx
-          have hxa : x ≠ a := by intro h; subst x; exact hnd.not_mem_erase hx
-          have hxl := (List.mem_erase_of_ne hxa).mp hx
-          simpa [hxa] using hsub x hxl)
-        have hab : decide (a ∈ l) = true := by simp [ha]
-        have hfilter : (a :: l').filter (fun x => x ∈ l) =
-            a :: l'.filter (fun x : Nat => x ∈ l.erase a) := by
-          rw [List.filter_cons, ite_eq_left hab]
-          congr 1
-          apply List.filter_congr
-          intro x hx
-          have hxa : x ≠ a := by intro h; subst x; exact hnot hx
-          simp [List.mem_erase_of_ne hxa]
-        rw [hfilter]
-        exact (List.perm_cons_erase ha).trans (.cons a htail)
-      · rw [List.filter_cons]
-        simp [ha]
-        apply ih hnd (List.nodup_cons.mp hnd').2
-        intro x hx
-        have hxa : x ≠ a := by intro h; subst x; exact ha hx
-        simpa [hxa] using hsub x hx
 
 private theorem collapse_sum (n : Nat) (b : Bind) (F : Bind → Int)
     (bs : List (List Nat)) (hbs : bs ∈ partitions pattern.freeVars)

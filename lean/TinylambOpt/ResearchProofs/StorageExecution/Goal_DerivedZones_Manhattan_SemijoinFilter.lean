@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a88b2022fe
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Manhattan_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a88b2022fe.V1 (smallBounds sublists)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
@@ -21,13 +23,7 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
 /-! Truth check on a small grid: for every valid bounds pair, key set and
 covered row, filtering the page scores by `ks` must agree with filtering by
 the keys that survive the page's Manhattan score interval. -/
-private def sublists : List Nat → List (List Nat)
-  | [] => [[]]
-  | x :: xs => (sublists xs).flatMap (fun ys => [ys, x :: ys])
 
-private def smallBounds : List Bounds :=
-  (List.range 5).flatMap fun lo =>
-    ((List.range 5).filter fun hi => decide (lo ≤ hi)).map fun hi => ⟨lo, hi⟩
 
 private def counterexamples : List (Nat × Bounds × Bounds × List Nat × Nat × Nat) :=
   (List.range 5).flatMap fun t =>

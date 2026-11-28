@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_02e1206138
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fdb3176f7
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_79696c6de7
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,24 +17,21 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_79696c6de7.V1 (zipIdx_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_02e1206138.V1 (hi)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fdb3176f7.V1 (peak_cons)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.Drawdown
 open TinylambOpt.ResearchGoals.Compression.Wire
 
 private def lo (xs : List Nat) : Nat := xs.min?.getD 0
-private def hi (xs : List Nat) : Nat := peak xs
 
 -- A structurally recursive version of the drawdown component of `agg.reference`.
 private def ddAlt : List Nat → Nat
   | [] => 0
   | x :: xs => max (x - lo (x :: xs)) (ddAlt xs)
 
-private theorem peak_cons (x : Nat) (xs : List Nat) : peak (x :: xs) = max x (peak xs) := by
-  unfold peak
-  cases xs with
-  | nil => simp
-  | cons y ys => simp [List.max?_cons]
 
 private theorem peak_append (a b : List Nat) : peak (a ++ b) = max (peak a) (peak b) := by
   induction a with
@@ -127,15 +127,6 @@ private theorem ddAlt_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
           rw [lo_cons_of_ne y (z :: zs) (by simp)]
           omega
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun p => (p.1, p.2 + m)) := by
-  induction xs generalizing n m with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.zipIdx_cons]
-      congr 1
-      rw [show n + m + 1 = n + 1 + m by omega]
-      exact ih (n + 1) m
 
 private theorem min?_getD_eq_of_ne (l : List Nat) (hl : l ≠ []) (d e : Nat) :
     l.min?.getD d = l.min?.getD e := by

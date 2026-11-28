@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7f66a32a81
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,15 +16,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Drawdown_DuplicatePeriods
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (rowsOf)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7f66a32a81.V1 (max0_nonneg)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.Drawdown
 
 /-! Exhaustive sanity check on all lists of length <= 3 over a small range,
     with n = 2, 3, 4. -/
-private def rowsOf : Nat → List Int → List (List Int)
-  | 0, _ => [[]]
-  | n + 1, pool => pool.flatMap (fun r => (rowsOf n pool).map (r :: ·))
 
 #eval do
   let pool : List Int := [-2, -1, 0, 1, 2]
@@ -132,9 +133,6 @@ private theorem max0_cons (c : Int) (l : List Int) : max0 (c :: l) = max c (max0
       simp
       omega
 
-private theorem max0_nonneg (xs : List Int) : 0 ≤ max0 xs := by
-  unfold max0
-  omega
 
 private theorem le_max0_of_mem {xs : List Int} {a : Int} (ha : a ∈ xs) : a ≤ max0 xs := by
   induction xs with

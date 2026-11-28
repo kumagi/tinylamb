@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.ExecutionStrategies.PairAggregates
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fd022ef234
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6dfe13224b
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -16,15 +18,11 @@ Proved (8 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.PairAggregates
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6dfe13224b.V1 (list_sum_perm_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fd022ef234.V1 (sum_map_zero)
 
 open TinylambOpt.ResearchGoals.PairAggregates
 
-private theorem perm_sum_int {l₁ l₂ : List Int} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using congrArg (fun s => a + s) ih
-  | swap a b l => simp [List.sum_cons, Int.add_left_comm]
-  | trans p1 p2 ih1 ih2 => exact ih1.trans ih2
 
 private theorem pairs_perm_left (f : Int → Int → Int) {xs xs' : List Int} (p : xs.Perm xs') (ys : List Int) :
     pairs xs ys f = pairs xs' ys f := by
@@ -40,7 +38,7 @@ private theorem pairs_perm_right (f : Int → Int → Int) (xs : List Int) {ys y
   | nil => rfl
   | cons x xs ih =>
       have hp : (ys.map (f x)).Perm (ys'.map (f x)) := p.map (f x)
-      have hs := perm_sum_int hp
+      have hs := list_sum_perm_int hp
       have ih' : (List.map (fun x => (List.map (f x) ys).sum) xs).sum =
           (List.map (fun x => (List.map (f x) ys').sum) xs).sum := by simpa [pairs] using ih
       simp only [pairs, List.map_cons, List.sum_cons]
@@ -334,10 +332,6 @@ theorem ResidualInequality_sound : TinylambOpt.ResearchGoals.PairAggregates.Resi
       rw [ih']
       rw [hist_getD_count, hist_getD_count, map_filter_fst, tenant_sub_row]
 
-private theorem sum_map_zero (l : List Nat) : (l.map fun _ => 0).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simpa using ih
 
 private theorem filter_range_min_length (n m : Nat) :
     ((List.range n).filter fun t => t < m).length = min n m := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2b65965bc7
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_IndependentHits_RejectSlack
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2b65965bc7.V1 (isNone_bind_some)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.IndependentHits
@@ -43,9 +45,6 @@ private theorem count_succ (n q : Nat) :
     simp [count, step_false, step_true]
   · simp [count, step_false, step_true, hq]
 
-private theorem isNone_bind_some {α β : Type} (o : Option α) (f : α → β) :
-    (o.bind (fun x => some (f x))).isNone = o.isNone := by
-  cases o <;> simp
 
 theorem sound_RejectSlack : IndependentHits.RejectSlack.Goal := by
   intro n

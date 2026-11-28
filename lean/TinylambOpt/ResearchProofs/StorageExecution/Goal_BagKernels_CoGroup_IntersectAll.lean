@@ -1,4 +1,9 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e8f79eca25
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8e5ff4baeb
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_79738c8fd1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5ae5fe4a25
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -13,39 +18,18 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_CoGroup_IntersectAll
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (eraseDups_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5ae5fe4a25.V1 (mem_keys_of_mass_pos)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_79738c8fd1.V1 (count_expand_eq_mass count_filter_beq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e8f79eca25.V1 (beq_comm_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8e5ff4baeb.V1 (count_flatMap_replicate)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.CoGroup
 
 /-! ## Generic list lemmas -/
 
-private theorem eraseDups_nodup {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup
-  have h : motive l.length := Nat.strongRecOn l.length (fun n ih l hl => by
-    cases l with
-    | nil => simp [List.eraseDups_nil]
-    | cons b bs =>
-        rw [List.eraseDups_cons, List.nodup_cons]
-        constructor
-        · intro hb
-          rw [List.mem_eraseDups] at hb
-          have hb' := (List.mem_filter.mp hb).2
-          simp at hb'
-        · apply ih (bs.filter (fun x => !x == b)).length
-          · have hle := List.length_filter_le (fun x : α => !x == b) bs
-            simp only [List.length_cons] at hl
-            omega
-          · rfl)
-  exact h l rfl
 
-private theorem count_flatMap_replicate (xs : List Nat) (f : Nat → Nat) (k : Nat) :
-    (xs.flatMap (fun x => List.replicate (f x) x)).count k =
-      (xs.map (fun x => if x = k then f x else 0)).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp [ih, List.count_replicate, beq_iff_eq]
 
 private theorem sum_eq_single_of_nodup (xs : List Nat) (hn : xs.Nodup) (k : Nat)
     (f : Nat → Nat) :
@@ -65,54 +49,11 @@ private theorem sum_eq_single_of_nodup (xs : List Nat) (hn : xs.Nodup) (k : Nat)
         · simp [hxk, hkx, hk, hi]
         · simp [hxk, hkx, hk, hi]
 
-private theorem beq_comm_nat (a b : Nat) : (a == b) = (b == a) := by
-  by_cases h : a = b
-  · subst b
-    rfl
-  · have h' : b ≠ a := by intro hba; exact h hba.symm
-    rw [beq_eq_false_iff_ne.mpr h, beq_eq_false_iff_ne.mpr h']
 
-private theorem count_filter_beq (ys : List Nat) (x k : Nat) :
-    (ys.filter (fun y => y == x)).count k = (k == x).toNat * ys.count k := by
-  cases hkx : (k == x)
-  · have hzero : (ys.filter (fun y => y == x)).count k = 0 := by
-      rw [List.count_eq_zero_of_not_mem]
-      intro hm
-      rw [List.mem_filter] at hm
-      have hk_eq_x : k = x := eq_of_beq hm.2
-      subst k
-      simp at hkx
-    rw [hzero]
-    simp
-  · have hcount : (ys.filter (fun y => y == x)).count k = ys.count k := by
-      rw [List.count_filter (a := k) (p := fun y : Nat => y == x) hkx]
-    rw [hcount]
-    simp
 
 /-! ## CoGroup bag facts -/
 
-private theorem count_expand_eq_mass (xs ys : List Nat) (k : Nat) :
-    (bag.expand (xs, ys)).count k = bag.mass (xs, ys) k := by
-  induction xs with
-  | nil => simp [bag]
-  | cons x xs ih =>
-      change List.count k ((x :: xs).flatMap (fun x => ys.filter (fun y => y == x))) =
-        (x :: xs).count k * ys.count k
-      rw [List.flatMap_cons, List.count_append]
-      rw [show List.count k (List.flatMap (fun x => ys.filter (fun y => y == x)) xs) =
-          xs.count k * ys.count k by simpa [bag] using ih]
-      rw [List.count_cons, count_filter_beq]
-      rw [beq_comm_nat x k]
-      cases h : (k == x)
-      · simp [Nat.add_comm]
-      · simp [Nat.add_mul, Nat.add_comm]
 
-private theorem mem_keys_of_mass_pos (xs ys : List Nat) (k : Nat)
-    (h : 0 < bag.mass (xs, ys) k) : k ∈ bag.keys (xs, ys) := by
-  change k ∈ xs
-  dsimp [bag] at h
-  have hxpos : 0 < xs.count k := Nat.pos_of_mul_pos_right h
-  exact List.count_pos_iff.mp hxpos
 
 private theorem nodup_live (p : List Nat × List Nat) : (live bag p).Nodup := by
   unfold live

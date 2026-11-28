@@ -1,3 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_02867c8f2e
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5125cdaef3
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fedd3ab13
 import TinylambOpt.ResearchGoals.Compression.Predictors
 
 /-!
@@ -19,6 +23,10 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.TwoPhase
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_02867c8f2e.V1 (width_spec)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5125cdaef3.V1 (pack_length uleb_len_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c.V1 (byteCount_mono ubytes_pos)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fedd3ab13.V1 (uleb_len_pos unzig_zig)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.Compression.Predictors
@@ -29,13 +37,6 @@ set_option maxRecDepth 10000
 
 /-! ## Generic codec helpers -/
 
-private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
-  cases x with
-  | ofNat n => simp [zig, unzig]
-  | negSucc n =>
-      have h : (2 * n + 1) % 2 = 1 := by omega
-      simp [zig, unzig, h]
-      omega
 
 private theorem restore_encode (p : Predict) (side : Nat → Int) :
     ∀ (i : Nat) (h xs : List Int), restore p side i h (encode p side i h xs) = xs := by
@@ -79,12 +80,6 @@ private theorem encode_cert (p : Predict) (side : Nat → Int) (i : Nat) (h : Li
 
 /-! ## Wire charge helpers -/
 
-private theorem width_spec (n : Nat) (hn : n ≠ 0) :
-    2 ^ (width n - 1) ≤ n ∧ n < 2 ^ width n := by
-  unfold width
-  simp [hn]
-  have h := (Nat.log2_eq_iff hn).mp rfl
-  constructor <;> omega
 
 private theorem width_le_of_lt (n w : Nat) (h : n < 2 ^ w) : width n ≤ w := by
   by_cases hn : n = 0
@@ -114,9 +109,6 @@ private theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
     simp [width]
   · exact (width_spec n hn).2
 
-private theorem ubytes_pos (n : Nat) : 0 < ubytes n := by
-  unfold ubytes
-  omega
 
 private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 128 ^ k := by
   unfold ubytes
@@ -151,9 +143,6 @@ private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 
       rw [Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)]
       omega
 
-private theorem uleb_len_pos (n : Nat) : 0 < (uleb n).length := by
-  unfold uleb
-  split <;> simp
 
 private theorem uleb_len_le_pow (n k : Nat) (hk : 0 < k) (h : n < 128 ^ k) :
     (uleb n).length ≤ k := by
@@ -178,24 +167,6 @@ private theorem uleb_len_le_pow (n k : Nat) (hk : 0 < k) (h : n < 128 ^ k) :
           have ih' := ih (n / 128) hkpos hdiv
           omega
 
-private theorem uleb_len_bound (n : Nat) : n < 128 ^ (uleb n).length := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      by_cases hn : n < 128
-      · simp [uleb, hn]
-      · rw [uleb]
-        simp only [hn, ite_false, List.length_cons]
-        have hlt : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
-        have ih' := ih (n / 128) hlt
-        have hstep : n / 128 + 1 ≤ 128 ^ (uleb (n / 128)).length := Nat.succ_le_of_lt ih'
-        have hmul := Nat.mul_le_mul_left 128 hstep
-        rw [Nat.mul_add] at hmul
-        simp only [Nat.mul_one] at hmul
-        have hn' : n < 128 * (n / 128 + 1) := by
-          have hm := Nat.mod_add_div n 128
-          omega
-        rw [Nat.pow_succ]
-        omega
 
 private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
   apply Nat.le_antisymm
@@ -203,13 +174,7 @@ private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
       ((ubytes_le_iff n (ubytes n) (ubytes_pos n)).mp (Nat.le_refl _))
   · exact (ubytes_le_iff n (uleb n).length (uleb_len_pos n)).mpr (uleb_len_bound n)
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (by omega)
 
-private theorem pack_length (w : Nat) (xs : List Nat) :
-    (pack w xs).length = byteCount (xs.length * w) := by
-  simp [pack, little]
 
 /-! ## ResidualRoundTrip -/
 

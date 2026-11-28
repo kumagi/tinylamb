@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_343bf7fae8
 import TinylambOpt.ResearchGoals.CloudBI.PublicBI
 import TinylambOpt.ResearchProofs.CloudBI.Common
 
@@ -21,6 +22,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.CloudBI.PublicBI
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_343bf7fae8.V1 (map_congr')
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
 open TinylambOpt.ResearchGoals.CloudBI.PublicBI
@@ -323,13 +325,6 @@ private theorem flatten_filterMap_map (bs : List (List Row)) (f : Row → Option
       rw [List.map_cons, List.flatten_cons, ih, List.flatten_cons,
         List.map_append, List.filterMap_append]
 
-private theorem map_congr' {α β : Type} (f g : α → β) (l : List α)
-    (h : ∀ x ∈ l, f x = g x) : l.map f = l.map g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.map_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 /-- Folding `mergeExt` over blocks computes the extrema of the concatenation. -/
 private theorem foldCells (bs : List (List Row)) (c : Nat) :

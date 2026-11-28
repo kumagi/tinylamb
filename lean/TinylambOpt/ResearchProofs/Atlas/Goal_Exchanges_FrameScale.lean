@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a3d69a83e1
 import TinylambOpt.ResearchGoals.Atlas.ExecutorResources
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b6ee835c98
 
 /-!
 SQL operators may batch or defer work under the modeled memory and resource ownership
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Exchanges_FrameScale
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6ee835c98.V1 (sum_map_mul_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a3d69a83e1.V1 (packets_le_iff sum_map_le_nat)
 
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Exchanges
@@ -34,11 +38,6 @@ open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Exchanges
         traffic (cap * n) xs ≤ traffic cap xs &&
           traffic cap xs ≤ n * traffic (cap * n) xs)))
 
-private theorem packets_le_iff (cap v c : Nat) (hcap : 0 < cap) :
-    packets cap v ≤ c ↔ v ≤ cap * c := by
-  unfold packets
-  rw [Nat.div_le_iff_le_mul_add_pred hcap]
-  omega
 
 private theorem packets_coarser (cap n v : Nat) (hcap : 0 < cap) (hn : 0 < n) :
     packets (cap * n) v ≤ packets cap v := by
@@ -59,18 +58,7 @@ private theorem packets_finer (cap n v : Nat) (hcap : 0 < cap) (hn : 0 < n) :
       (by omega)
   simpa [Nat.mul_assoc] using hv
 
-private theorem sum_map_le_nat {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      exact Nat.add_le_add (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
 
-private theorem sum_map_mul_nat {α : Type} (l : List α) (c : Nat) (f : α → Nat) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [Nat.mul_add, ih]
 
 theorem sound_Exchanges_FrameScale : Exchanges.FrameScale.Goal := by
   intro cap xs n hcap hn

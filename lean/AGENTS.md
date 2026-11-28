@@ -9,7 +9,17 @@
   Japanese.
 - Start with [the reusable lemma index](README.md#既存の補題を探す) and search
   `TinylambOpt/` for lemmas about the same model before proving a new helper.
+  Search by statement as well as by name: an existing helper may be hidden
+  behind a different identifier (`foo2`, `gs_foo`, ...), so compare normalized
+  statements rather than only identifier strings.
 - Share lemmas through a module for the model they depend on. The proofs of
   individual goals can import that module directly.
+- Treat declarations as the same lemma when their statements match after
+  whitespace normalization and masking of the declared name, regardless of the
+  declaration name or the `private` modifier. This covers both exact copies
+  (same statement and same proof) and same-statement/different-proof variants.
+  Do not keep a renamed or private clone in a goal file: publish one public
+  declaration in the model's common module, import it from every user, and
+  delete the local definition. Keep exactly one canonical name per statement.
 - Run `lake build` from this directory and use `scripts/verify_lean_goals.sh`
   to check registered proofs and counterexamples.

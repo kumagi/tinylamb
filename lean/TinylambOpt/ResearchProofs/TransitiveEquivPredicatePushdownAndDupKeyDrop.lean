@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.TransitiveEquivPredicatePushdownAndDupKeyDrop
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d0cb32453d
 
 /-!
 Proved
@@ -15,6 +16,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.TransitiveEquivPredicatePushdownAndDupKeyDrop
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d0cb32453d.V1 (filterMap_congr flatMap_congr)
 
 open TinylambOpt.ResearchGoals.TransitiveEquivPredicatePushdownAndDupKeyDrop
 
@@ -93,29 +95,7 @@ private theorem emitRef_eq_emitOpt {a : RowA} {b : RowB} (hk : a.k = b.k) (c : R
       | some kc =>
           by_cases heq : kb == kc <;> simp [emitRef, emitOpt, hbk, hak, hck, heq]
 
-private theorem flatMap_congr {α β : Type} (f g : α → List β) (xs : List α)
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : f x = g x := h x (by simp)
-      have ih' := ih (fun y hy => h y (by simp [hy]))
-      simp [List.flatMap_cons, hx, ih']
 
-private theorem filterMap_congr {α β : Type} (f g : α → Option β) (xs : List α)
-    (h : ∀ x ∈ xs, f x = g x) : xs.filterMap f = xs.filterMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : f x = g x := h x (by simp)
-      have ih' := ih (fun y hy => h y (by simp [hy]))
-      cases hf : f x with
-      | none =>
-          have hg : g x = none := by rw [← hx, hf]
-          simp [hf, hg, ih']
-      | some y =>
-          have hg : g x = some y := by rw [← hx, hf]
-          simp [hf, hg, ih']
 
 private theorem filterMap_filter_eq_self {α β : Type} (p : α → Bool) (f : α → Option β)
     (xs : List α) (h : ∀ x ∈ xs, (f x).isSome = true → p x = true) :

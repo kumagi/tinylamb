@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_79696c6de7
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_PairSubsequence_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_79696c6de7.V1 (zipIdx_add)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.PairSubsequence
@@ -21,15 +23,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.PairSubsequence
 private def pc (xs : List Nat) : Nat :=
   (xs.zipIdx.map (fun p => if p.1 == 1 then (xs.drop (p.2 + 1)).count 2 else 0)).sum
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun p => (p.1, p.2 + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.zipIdx_cons, List.zipIdx_cons]
-      rw [show n + m + 1 = (n + 1) + m by omega]
-      rw [ih (n + 1)]
-      simp
 
 private theorem pc_cons (x : Nat) (xs : List Nat) :
     pc (x :: xs) = (if x == 1 then xs.count 2 else 0) + pc xs := by

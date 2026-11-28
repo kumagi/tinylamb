@@ -1,6 +1,6 @@
 # 非巡回多段結合木のボトムアップ重み伝播（Factorized Join-Tree Count Propagation）
 
-**未証明。** 6 表結合 `place ⋈ person ⋈ person_knows ⋈ person2 ⋈ person_likes ⋈ message` のような非巡回結合木（chain＋star）上で `COUNT(*)` のみを求める場合、中間テーブル `person_knows ⋈ person_likes`（243 万行）のような多対多の直積ペアを一切実体化せず、葉テーブルから根に向かって各行の「下流結合多重度（NULL キー・空サブツリーで 0 吸収、複数子木は積）」をスカラー整数としてボトムアップ伝播して根のグループへ加算する因子化（Factorized / Yannakakis-like count pass）が、全タプル展開後の `COUNT(*)` と任意の深さ・分岐数の木構造に対して完全同値であることを検証する。
+**証明済み。** 6 表結合 `place ⋈ person ⋈ person_knows ⋈ person2 ⋈ person_likes ⋈ message` のような非巡回結合木（chain＋star）上で `COUNT(*)` のみを求める場合、中間テーブル `person_knows ⋈ person_likes`（243 万行）のような多対多の直積ペアを一切実体化せず、葉テーブルから根に向かって各行の「下流結合多重度（NULL キー・空サブツリーで 0 吸収、複数子木は積）」をスカラー整数としてボトムアップ伝播して根のグループへ加算する因子化（Factorized / Yannakakis-like count pass）が、全タプル展開後の `COUNT(*)` と任意の深さ・分岐数の木構造に対して完全同値であることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

@@ -1,4 +1,9 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5d22b0956c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c7d2ad15a1
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c9dd2f4fa9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6750579981
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -15,48 +20,27 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.HubWithChordsCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (cons_append_perm headOf perm_filter_of_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5d22b0956c.V1 (rsum_mul_const)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c7d2ad15a1.V1 (bindings put_self sum_add sum_mul_left sum_mul_right sum_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c9dd2f4fa9.V1 (put_comm_ne)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6750579981.V1 (rsum rsum_add rsum_congr rsum_const_mul rsum_le rsum_nonneg rsum_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.HubWithChords
 
 example : pattern.freeVars = [1, 2, 5, 4, 3, 0] := by rfl
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
 private theorem rsum_zero_const (m : Nat) : rsum m (fun _ => (0 : Int)) = 0 := by
   induction m with
   | zero => simp [rsum]
   | succ m ih => rw [rsum_succ, ih]; simp
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi))]
-      rw [h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.mul_add]
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.add_mul]
 
 private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
     rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by
@@ -73,30 +57,9 @@ private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
         rw [rsum_succ]]
       rw [rsum_add]
 
-private theorem rsum_nonneg (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) :
-    0 ≤ rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ]
-      have hn := h n (Nat.lt_succ_self n)
-      have hi := ih (fun i hi => h i (Nat.lt_succ_of_lt hi))
-      omega
 
-private theorem rsum_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i ≤ g i) :
-    rsum n f ≤ rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      have hn := h n (Nat.lt_succ_self n)
-      have hi := ih (fun i hi => h i (Nat.lt_succ_of_lt hi))
-      omega
 
 /-- Partition-helper definitions mirroring the `collapsed` definition. -/
-private def headOf : List Nat → Nat
-  | h :: _ => h
-  | [] => 0
 
 private def Heads (bs : List (List Nat)) : List Nat := bs.filterMap List.head?
 
@@ -285,7 +248,6 @@ private theorem sum_eq_zero {α} (l : List α) (f : α → Int) (h : ∀ x ∈ l
       rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
       simp
 
-private theorem put_self (b : Bind) (v x : Nat) : put b v x v = x := by simp [put]
 
 private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
   funext i
@@ -295,17 +257,6 @@ private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
     simp [put]
   · simp [put, hi]
 
-private theorem put_comm_ne (b : Bind) (v w x y : Nat) (h : (v != w) = true) :
-    put (put b v x) w y = put (put b w y) v x := by
-  funext i
-  by_cases hv : i == v
-  · by_cases hw : i == w
-    · have hiv : i = v := Nat.eq_of_beq_eq_true hv
-      have hiw : i = w := Nat.eq_of_beq_eq_true hw
-      have hvw : v = w := by omega
-      simp [hvw] at h
-    · simp [put, hv, hw]
-  · by_cases hw : i == w <;> simp [put, hv, hw]
 
 private theorem integrate_swap (n v w : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) :
     integrate n (v :: w :: vs) b f = integrate n (w :: v :: vs) b f := by
@@ -351,9 +302,6 @@ private theorem integrate_perm (n : Nat) {xs ys : List Nat} (h : xs.Perm ys)
   | swap x y l => exact (integrate_swap n x y l b f).symm
   | trans h1 h2 ih1 ih2 => exact (ih1 b).trans (ih2 b)
 
-private def bindings (n : Nat) : List Nat → Bind → List Bind
-  | [], b => [b]
-  | v :: vs, b => (List.range n).flatMap (fun x => bindings n vs (put b v x))
 
 private theorem bindings_sum (n : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) :
     integrate n vs b f = ((bindings n vs b).map f).sum := by
@@ -555,10 +503,6 @@ private theorem perm_append {α} {l1 l2 l3 l4 : List α} (h1 : l1.Perm l2) (h2 :
     (l1 ++ l3).Perm (l2 ++ l4) := by
   exact (perm_append_left h1 l3).trans (perm_append_right l2 h2)
 
-private theorem cons_append_perm (a : Nat) (l : List Nat) : (a :: l).Perm (l ++ [a]) := by
-  induction l with
-  | nil => simp
-  | cons x l ih => exact (List.Perm.swap x a l).trans (.cons x ih)
 
 private theorem filter_append_compl (p : Nat → Bool) (l : List Nat) :
     l.Perm ((l.filter p) ++ (l.filter (fun x => !p x))) := by
@@ -573,41 +517,6 @@ private theorem filter_append_compl (p : Nat → Bool) (l : List Nat) :
             (List.Perm.refl (l.filter (fun x => !p x))))
         simpa [ha'] using hstep
 
-private theorem perm_filter_of_nodup {l l' : List Nat} (hnd : l.Nodup) (hnd' : l'.Nodup)
-    (hsub : ∀ x ∈ l, x ∈ l') : l.Perm (l'.filter (fun x => x ∈ l)) := by
-  induction l' generalizing l with
-  | nil =>
-      have hl : l = [] := by
-        cases l with
-        | nil => rfl
-        | cons a as => exact False.elim (by simpa using hsub a (by simp))
-      subst l
-      simp
-  | cons a l' ih =>
-      have hnot : a ∉ l' := (List.nodup_cons.mp hnd').1
-      by_cases ha : a ∈ l
-      · have htail := ih (hnd.erase a) (List.nodup_cons.mp hnd').2 (by
-          intro x hx
-          have hxa : x ≠ a := by intro h; subst x; exact hnd.not_mem_erase hx
-          have hxl := (List.mem_erase_of_ne hxa).mp hx
-          simpa [hxa] using hsub x hxl)
-        have hab : decide (a ∈ l) = true := by simp [ha]
-        have hfilter : (a :: l').filter (fun x => x ∈ l) =
-            a :: l'.filter (fun x : Nat => x ∈ l.erase a) := by
-          rw [List.filter_cons, ite_eq_left hab]
-          congr 1
-          apply List.filter_congr
-          intro x hx
-          have hxa : x ≠ a := by intro h; subst x; exact hnot hx
-          simp [List.mem_erase_of_ne hxa]
-        rw [hfilter]
-        exact (List.perm_cons_erase ha).trans (.cons a htail)
-      · rw [List.filter_cons]
-        simp [ha]
-        apply ih hnd (List.nodup_cons.mp hnd').2
-        intro x hx
-        have hxa : x ≠ a := by intro h; subst x; exact ha hx
-        simpa [hxa] using hsub x hx
 
 private theorem collapse_sum (n : Nat) (b : Bind) (F : Bind → Int)
     (bs : List (List Nat)) (hbs : bs ∈ partitions pattern.freeVars)
@@ -720,28 +629,9 @@ private theorem collapse_sum (n : Nat) (b : Bind) (F : Bind → Int)
       _ = F x0 := inner_collapse n M (fun v => Root bs v) y (F x0) hMnd hRnot hyrange
   simpa [x0] using hinner.symm
 
-private theorem sum_zero {α} (l : List α) : (l.map (fun _ => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
-private theorem sum_add {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
-private theorem sum_mul_left {α} (l : List α) (c : Int) (f : α → Int) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.mul_add]
 
-private theorem sum_mul_right {α} (l : List α) (f : α → Int) (c : Int) :
-    (l.map (fun x => f x * c)).sum = (l.map f).sum * c := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_mul]
 
 private theorem sum_swap {α β} (l : List α) (l' : List β) (F : α → β → Int) :
     (l.map (fun a => (l'.map (F a)).sum)).sum = (l'.map (fun b => (l.map (fun a => F a b)).sum)).sum := by

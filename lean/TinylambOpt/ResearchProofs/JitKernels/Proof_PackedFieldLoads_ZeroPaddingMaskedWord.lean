@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.JitKernels.PackedFieldLoads
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_41a657cf58
 
 /-!
 **Proved: zero padding leaves masked loads unchanged.** Appending eight zero
@@ -19,6 +20,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.PackedFieldLoads_ZeroPaddingMaskedWord
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_41a657cf58.V1 (little_bytes)
 open TinylambOpt.ResearchGoals.JitKernels.PackedFieldLoads
 open TinylambOpt.ResearchGoals.Compression.Wire
 
@@ -109,11 +111,6 @@ private theorem fromLittle_zeros (zs : Bytes) (hz : ∀ z ∈ zs, z = 0) :
     rw [fromLittle_cons, hz b List.mem_cons_self,
       ih (fun z hmem => hz z (List.mem_cons_of_mem b hmem)), Nat.mul_zero, Nat.add_zero]
 
-private theorem little_bytes (n k : Nat) : ∀ b ∈ little n k, b < 256 := by
-  intro b hb
-  rw [little, List.mem_map] at hb
-  obtain ⟨i, _, rfl⟩ := hb
-  exact Nat.mod_lt _ (by decide : (0 : Nat) < 256)
 
 theorem zeroPad : ZeroPaddingMaskedWord.Goal := by
   intro w xs i hi

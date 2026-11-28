@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -17,6 +18,7 @@ set_option linter.unusedVariables false
 set_option linter.unnecessarySimpa false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_DictionaryDrift_PredicateRank
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (div_eq_one_of_bounds sum_map_zero_nat)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.DictionaryDrift
@@ -96,8 +98,6 @@ private theorem countP_eq_sum {α : Type} (l : List α) (f : α → Bool) :
   | nil => simp
   | cons x xs ih => by_cases h : f x <;> simp [h, ih] <;> omega
 
-private theorem sum_map_zero_nat (l : List Nat) : (l.map (fun _ => (0 : Nat))).sum = 0 := by
-  induction l <;> simp [*]
 
 private theorem sum_range_zero_tail (k m : Nat) (f : Nat → Nat) (hkm : k ≤ m)
     (hz : ∀ r, k ≤ r → r < m → f r = 0) :
@@ -374,14 +374,6 @@ private theorem band_eq_count (a : Lane) (lo hi : Int) :
 
 /-! ## Modular residues and striped sums -/
 
-private theorem div_eq_one_of_bounds (t p : Nat) (hp : 0 < p)
-    (hge : p ≤ t) (hlt : t < 2 * p) : t / p = 1 := by
-  have hlt2 : t / p < 2 := (Nat.div_lt_iff_lt_mul hp).mpr hlt
-  have hnle : ¬ t / p ≤ 0 := by
-    intro h
-    have hh := (Nat.div_le_iff_le_mul hp).mp h
-    omega
-  omega
 
 private theorem mod_step_count (n p r : Nat) (hp : 0 < p) (hr : r < p) :
     (n - r + p - 1) / p = n / p + if r < n % p then 1 else 0 := by

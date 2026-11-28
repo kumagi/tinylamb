@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_eb9f5fd34d
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a9678d0958
 
 /-!
 The SQL optimizer can prune or reorganize its plan search only under the relevant
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.PlanSearch_ReverseScan
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a9678d0958.V1 (inv_close inv_stay pack_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_eb9f5fd34d.V1 (fold_shift inv step)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.ParallelCuts
@@ -23,58 +27,9 @@ minimum number of consecutive blocks of weight at most `cap`.  The minimum is
 invariant under reversing the weight list (reverse every block and the block
 list), hence so is `required`. -/
 
-private def step (cap : Nat) (s : Nat × Nat) (w : Nat) : Nat × Nat :=
-  if s.2 + w ≤ cap then (s.1, s.2 + w) else (s.1 + 1, w)
 
-private def inv (g a : Nat × Nat) : Prop :=
-  g.1 ≤ a.1 ∧ (g.1 = a.1 → g.2 ≤ a.2)
 
-private theorem inv_stay (cap : Nat) (ws : List Nat) (g : Nat × Nat) (a cur : Nat)
-    (h : inv g (a, cur)) (hsum : cur + ws.sum ≤ cap) :
-    inv (ws.foldl (step cap) g) (a, cur + ws.sum) := by
-  dsimp [inv] at h ⊢
-  induction ws generalizing g cur with
-  | nil => simpa using h
-  | cons w ws ih =>
-      simp only [List.sum_cons] at hsum
-      have hcw : cur + w ≤ cap := by omega
-      have hsum' : (cur + w) + ws.sum ≤ cap := by omega
-      by_cases hg : g.2 + w ≤ cap
-      · have h1 : inv (g.1, g.2 + w) (a, cur + w) := by
-          constructor
-          · exact h.1
-          · intro heq
-            have hs := h.2 heq
-            omega
-        simpa [step, hg, Nat.add_assoc] using ih (g.1, g.2 + w) (cur + w) h1 hsum'
-      · have hlt : g.1 < a := by
-          by_cases hh : g.1 < a
-          · exact hh
-          · have heq : g.1 = a := by omega
-            have hs := h.2 heq
-            omega
-        have h1 : inv (g.1 + 1, w) (a, cur + w) := by
-          constructor
-          · omega
-          · intro _
-            omega
-        simpa [step, hg, Nat.add_assoc] using ih (g.1 + 1, w) (cur + w) h1 hsum'
 
-private theorem inv_close (cap : Nat) (g : Nat × Nat) (a cur w : Nat)
-    (h : inv g (a, cur)) (_hw : w ≤ cap) :
-    inv (step cap g w) (a + 1, w) := by
-  dsimp [inv] at h ⊢
-  by_cases hg : g.2 + w ≤ cap
-  · rw [show step cap g w = (g.1, g.2 + w) by simp [step, hg]]
-    constructor
-    · omega
-    · intro heq
-      omega
-  · rw [show step cap g w = (g.1 + 1, w) by simp [step, hg]]
-    constructor
-    · omega
-    · intro heq
-      omega
 
 private theorem inv_block (cap : Nat) (b : List Nat) (g : Nat × Nat) (a cur : Nat)
     (h : inv g (a, cur)) (hbw : ∀ w ∈ b, w ≤ cap) (hsum : b.sum ≤ cap) :
@@ -239,18 +194,7 @@ private theorem fold_noreset (cap k s : Nat) (p : List Nat) (h : s + p.sum ≤ c
       have h' : (s + w) + p.sum ≤ cap := by omega
       simpa [step, hw, Nat.add_assoc] using ih (s + w) h'
 
-private theorem fold_shift (cap : Nat) (xs : List Nat) (c s : Nat) :
-    (xs.foldl (step cap) (c + 1, s)).1 = (xs.foldl (step cap) (c, s)).1 + 1 ∧
-    (xs.foldl (step cap) (c + 1, s)).2 = (xs.foldl (step cap) (c, s)).2 := by
-  induction xs generalizing c s with
-  | nil => simp
-  | cons w ws ih =>
-      by_cases h : s + w ≤ cap
-      · simpa [step, h] using ih c (s + w)
-      · simpa [step, h, Nat.add_assoc] using ih (c + 1) w
 
-private theorem pack_eq (cap : Nat) (xs : List Nat) : pack cap xs = xs.foldl (step cap) (0, 0) := by
-  rfl
 
 private theorem required_nonempty (cap : Nat) (xs : List Nat) (hne : xs ≠ []) :
     required cap xs = (xs.foldl (step cap) (0, 0)).1 + 1 := by

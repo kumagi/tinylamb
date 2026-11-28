@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6ad959ca8e
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,22 +15,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Manhattan_DominatedTop
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6ad959ca8e.V1 (geRel ge_total ge_trans)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
 
 attribute [local instance] boolRelToRel
 
-private def geRel (a b : Nat) : Bool := decide (b ≤ a)
 
-private theorem ge_trans : ∀ a b c : Nat, geRel a b = true → geRel b c = true → geRel a c = true := by
-  intro a b c h₁ h₂
-  simp [geRel] at h₁ h₂ ⊢
-  omega
 
-private theorem ge_total (a b : Nat) : (geRel a b || geRel b a) = true := by
-  simp [geRel]
-  omega
 
 /-- For a list sorted in descending order, the elements above a threshold form a prefix. -/
 private theorem filter_prefix (hi : Nat) : ∀ L : List Nat, L.Pairwise geRel →

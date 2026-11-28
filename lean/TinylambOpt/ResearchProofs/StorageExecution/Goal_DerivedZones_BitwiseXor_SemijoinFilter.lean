@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a88b2022fe
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 import TinylambOpt.ResearchProofs.StorageExecution.SE_DerivedZones_BitwiseXor
 
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_BitwiseXor_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a88b2022fe.V1 (smallBounds sublists)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
@@ -23,13 +25,7 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.BitwiseXor
 /-! Truth check on a small grid: for every hypothesis-satisfying input the
 build-key set restriction to the page's derived XOR interval leaves the
 semijoin filter unchanged. -/
-private def sublists : List Nat → List (List Nat)
-  | [] => [[]]
-  | x :: xs => (sublists xs).flatMap (fun ys => [ys, x :: ys])
 
-private def smallBounds : List Bounds :=
-  (List.range 5).flatMap fun lo =>
-    ((List.range 5).filter fun hi => decide (lo ≤ hi)).map fun hi => ⟨lo, hi⟩
 
 private def counterexamples : List (Nat × Bounds × Bounds × List Nat × Nat × Nat) :=
   (List.range 2).flatMap fun t =>

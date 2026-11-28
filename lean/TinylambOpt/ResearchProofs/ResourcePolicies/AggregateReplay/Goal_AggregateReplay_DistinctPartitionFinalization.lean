@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2c66194535
 import TinylambOpt.ResearchGoals.ResourcePolicies.AggregateReplay
 
 set_option maxHeartbeats 0
@@ -12,13 +13,9 @@ Hash routing sends every occurrence of the same value to the same bucket, so the
 sets of different buckets are disjoint and their sizes sum to the global distinct count:
 once a bucket's partial is finalized it can be reclaimed independently. -/
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.Goal_AggregateReplay_DistinctPartitionFinalization
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2c66194535.V1 (beq_false)
 open TinylambOpt.ResearchGoals.ResourcePolicies.AggregateReplay
 
-private theorem beq_false {α : Type} [BEq α] [LawfulBEq α] {a b : α}
-    (h : ¬ ((a == b) = true)) : (a == b) = false := by
-  cases hab : a == b with
-  | true => exact absurd hab (by simpa using h)
-  | false => exact rfl
 
 private theorem filter_comm : ∀ (l : List Int) (p q : Int → Bool),
     (l.filter p).filter q = (l.filter q).filter p := by

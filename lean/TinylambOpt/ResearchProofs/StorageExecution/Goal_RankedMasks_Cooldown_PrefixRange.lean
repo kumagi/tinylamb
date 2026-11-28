@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1f7432fc64
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_922efa2f4c
 
 /-!
 A validity or selection mask plus its prefix rank can map logical row positions to
@@ -14,19 +16,17 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_Cooldown_PrefixRange
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_922efa2f4c.V1 (lowCount_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1f7432fc64.V1 (step_false)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.Cooldown
 
-private theorem lowCount_eq (n q : Nat) : lowCount model n q = count model n (q - 1) := by
-  simp [lowCount, model]
 
 private theorem count_succ (n q : Nat) :
     count model (n + 1) q = count model n (q - 1) + (if q == 0 then count model n 2 else 0) := by
   by_cases hq : q = 0 <;> simp [count, model, hq]
 
-private theorem step_false (q : Nat) : model.step q false = some (q - 1) := by
-  simp [model]
 
 private theorem step_true_zero : model.step 0 true = some 2 := by
   simp [model]

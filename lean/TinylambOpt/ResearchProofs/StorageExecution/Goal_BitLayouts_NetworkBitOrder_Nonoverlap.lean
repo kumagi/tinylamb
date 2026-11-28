@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3dbe829758
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e7934f1428
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -13,17 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_NetworkBitOrder_Nonoverlap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e7934f1428.V1 (rev8_rev8)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3dbe829758.V1 (rev8)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.NetworkBitOrder
 
-/-- Reversing the bit order inside every byte is an involution. -/
-private def rev8 (p : Nat) : Nat := p / 8 * 8 + (7 - p % 8)
 
-private theorem rev8_rev8 (p : Nat) : rev8 (rev8 p) = p := by
-  unfold rev8
-  have hlt : p % 8 < 8 := Nat.mod_lt p (by decide)
-  omega
 
 theorem sound_Nonoverlap : NetworkBitOrder.Nonoverlap.Goal := by
   intro n w i j a b hi hj ha hb

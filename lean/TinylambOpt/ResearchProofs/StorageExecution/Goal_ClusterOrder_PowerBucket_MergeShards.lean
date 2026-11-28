@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e45650a8c8
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1c8067b72e
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_15617bdb98
 
 /-!
 Ordered SQL scans and limits depend on preserving key order and ties across physical
@@ -16,14 +19,14 @@ set_option linter.unusedSimpArgs false
 set_option linter.unnecessarySimpa false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_PowerBucket_MergeShards
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_15617bdb98.V1 (getD_zipIdx snd_zipIdx_ge snd_zipIdx_lt snd_zipIdx_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e45650a8c8.V1 (map_fst_zipIdx)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1c8067b72e.V1 (Ann Rw cons_append_perm leRow leRow_antisymm)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.PowerBucket
 
-private abbrev Rw := Nat × Nat
-private abbrev Ann := Rw × Nat
 
-private def leRow (x y : Rw) : Bool := x.1 < y.1 || (x.1 == y.1 && x.2 ≤ y.2)
 
 -- The merge comparator of `mergeShards`: lexicographic comparison of keys.
 -- `key (x,y) = (width x, y)` is NOT injective (width 4 = width 5 = 3), so
@@ -49,10 +52,6 @@ private theorem leRow_total : ∀ a b : Rw, (leRow a b || leRow b a) = true := b
   simp [leRow]
   omega
 
-private theorem leRow_antisymm {a b : Rw} : leRow a b = true → leRow b a = true → a = b := by
-  intro hab hba
-  simp [leRow] at hab hba
-  ext <;> omega
 
 private theorem cmpAnn_leRow {a b : Ann} (h : cmpAnn a b = true) :
     leRow (key a.1) (key b.1) = true := by
@@ -135,45 +134,8 @@ private theorem cmpAnn_eq_leKey {x y : Ann} (hxy : x.2 < y.2) :
 --------------------------------------------------------------------------------
 -- Ordinal bookkeeping for `zipIdx`.
 
-private theorem snd_zipIdx_ge (rs : List Rw) (n k : Nat) :
-    k ∈ (rs.zipIdx n).map Prod.snd → n ≤ k := by
-  induction rs generalizing n with
-  | nil => simp
-  | cons r rs ih =>
-      intro h
-      rw [List.zipIdx_cons] at h
-      simp only [List.map_cons, Prod.snd, List.mem_cons] at h
-      rcases h with rfl | hk
-      · omega
-      · have := ih (n + 1) hk
-        omega
 
-private theorem snd_zipIdx_lt (rs : List Rw) (n k : Nat) :
-    k ∈ (rs.zipIdx n).map Prod.snd → k < n + rs.length := by
-  induction rs generalizing n with
-  | nil => simp
-  | cons r rs ih =>
-      intro h
-      rw [List.zipIdx_cons] at h
-      simp only [List.map_cons, Prod.snd, List.mem_cons] at h
-      simp only [List.length_cons]
-      rcases h with rfl | hk
-      · omega
-      · have := ih (n + 1) hk
-        omega
 
-private theorem snd_zipIdx_nodup (rs : List Rw) (n : Nat) :
-    ((rs.zipIdx n).map Prod.snd).Nodup := by
-  induction rs generalizing n with
-  | nil => simp
-  | cons r rs ih =>
-      rw [List.zipIdx_cons]
-      simp only [List.map_cons, Prod.snd, List.nodup_cons]
-      constructor
-      · intro hmem
-        have hge := snd_zipIdx_ge rs (n + 1) n hmem
-        omega
-      · exact ih (n + 1)
 
 private theorem zipIdx_shift (rs : List Rw) (n : Nat) :
     rs.zipIdx n = (rs.zipIdx 0).map (fun ri : Ann => (ri.1, ri.2 + n)) := by
@@ -191,19 +153,7 @@ private theorem zipIdx_shift (rs : List Rw) (n : Nat) :
         simp [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
       rw [ih (n + 1), ← h1]
 
-private theorem getD_zipIdx (rs : List Rw) (ri : Ann) (h : ri ∈ rs.zipIdx) :
-    rs[ri.2]?.getD (0, 0) = ri.1 := by
-  rcases ri with ⟨r, i⟩
-  have hm := List.mem_zipIdx h
-  simp at hm
-  have hg : rs[i]? = some rs[i] := List.getElem?_eq_getElem hm.1
-  rw [hg]
-  simpa [hm.2]
 
-private theorem map_fst_zipIdx (rs : List Rw) : (rs.zipIdx.map Prod.fst) = rs := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih => simp [List.zipIdx_cons]
 
 private theorem physical_eq_map_fst (rs : List Rw) :
     physical key rs = (rs.zipIdx.mergeSort cmpAnn).map Prod.fst := by
@@ -220,12 +170,6 @@ private theorem physical_perm (rs : List Rw) : (physical key rs).Perm rs := by
   have h := (List.mergeSort_perm (rs.zipIdx) cmpAnn).map Prod.fst
   simpa [map_fst_zipIdx] using h
 
-private theorem cons_append_perm {α : Type} (y : α) (xs ys : List α) :
-    (y :: (xs ++ ys)).Perm (xs ++ y :: ys) := by
-  induction xs with
-  | nil => rfl
-  | cons a xs ih =>
-      exact (List.Perm.swap a y (xs ++ ys)).trans (List.Perm.cons a ih)
 
 private theorem merge_perm_append : ∀ (l1 l2 : List Ann), (l1.merge l2 cmpAnn).Perm (l1 ++ l2)
   | [], l2 => by simp

@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.ExecutorResources
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_29a8e0c433
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_20ae6394c0
 
 /-!
 SQL operators may batch or defer work under the modeled memory and resource ownership
@@ -15,6 +17,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Exchanges_ReceiverCoalesce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_20ae6394c0.V1 (list_sum_perm_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_29a8e0c433.V1 (packets_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Exchanges
@@ -43,12 +47,6 @@ decreasing_by
   change (List.filter (fun b => ! b == a) as).length < as.length + 1
   exact Nat.lt_of_le_of_lt (List.length_filter_le _ _) (Nat.lt_succ_self _)
 
-private theorem perm_sum_eq {l₁ l₂ : List Nat} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons x p ih => simpa using congrArg (fun n => x + n) ih
-  | swap x y l => simp [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
-  | trans p1 p2 ih1 ih2 => exact ih1.trans ih2
 
 private theorem eraseDups_perm_of_perm [BEq α] [LawfulBEq α] {l₁ l₂ : List α} (p : l₁.Perm l₂) :
     l₁.eraseDups.Perm l₂.eraseDups := by
@@ -164,10 +162,6 @@ decreasing_by
   simp only [List.length_cons]
   omega
 
-private theorem packets_zero (cap : Nat) (hc : 0 < cap) : packets cap 0 = 0 := by
-  unfold packets
-  have hlt : 0 + cap - 1 < cap := by omega
-  exact Nat.div_eq_of_lt hlt
 
 /-! ceil の劣加法性。 -/
 private theorem packets_add_le (cap a b : Nat) (hc : 0 < cap) :
@@ -294,7 +288,7 @@ theorem sound_Exchanges_ReceiverCoalesce :
   calc
     (((rxs.map Prod.fst).eraseDups.map (fun d => packets cap (volume rxs d))).sum)
         = ((ds.map route).eraseDups.map (fun d => packets cap (volume rxs d))).sum := by
-            exact perm_sum_eq (hrds_perm.map (fun d => packets cap (volume rxs d)))
+            exact list_sum_perm_nat (hrds_perm.map (fun d => packets cap (volume rxs d)))
     _ = ((ds.map route).eraseDups.map (fun d' =>
           packets cap (((ds.filter (fun d => route d == d')).map (fun d => volume xs d)).sum))).sum := by
             apply congrArg List.sum

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_57f09e764f
 import TinylambOpt.ResearchGoals.JitKernels.ExcursionGuards
 
 /-!
@@ -19,17 +20,10 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ExcursionGuards_PrefixExcursionSingleGuard
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_57f09e764f.V1 (some_max some_min)
 open TinylambOpt.ResearchGoals.JitKernels.ExcursionGuards
 
-private theorem some_min (xs : List Int) : ∃ m, (path xs).min? = some m := by
-  cases h : (path xs).min? with
-  | some m => exact ⟨m, rfl⟩
-  | none => exact absurd (List.min?_eq_none_iff.mp h) (by simp [path])
 
-private theorem some_max (xs : List Int) : ∃ m, (path xs).max? = some m := by
-  cases h : (path xs).max? with
-  | some m => exact ⟨m, rfl⟩
-  | none => exact absurd (List.max?_eq_none_iff.mp h) (by simp [path])
 
 theorem sound : PrefixExcursionSingleGuard.Goal := by
   intro lo hi s xs

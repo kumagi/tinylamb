@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c98045c5b5
 import TinylambOpt.ResearchGoals.EngineBoundaries.RadixBudget
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d9a5b0f060
 
 /-!
 Partitioning for a spillable SQL operator must satisfy the modeled size or resource
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.EngineBoundaries.Goal_RadixBudget_LargerGrant
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d9a5b0f060.V1 (bucket_split_perm)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c98045c5b5.V1 (perm_cons_append)
 
 open TinylambOpt.ResearchGoals.EngineBoundaries.RadixBudget
 
@@ -52,26 +56,7 @@ private theorem perm_sum {α} (f : α → Nat) : ∀ {xs ys : List α}, xs.Perm 
   | swap x y l => simp [Nat.add_left_comm]
   | trans h1 h2 ih1 ih2 => exact ih1.trans ih2
 
-private theorem perm_cons_append {α} (x : α) (l t : List α) : (l ++ x :: t).Perm (x :: (l ++ t)) := by
-  induction l with
-  | nil => simp
-  | cons y ys ih =>
-      simp
-      exact (ih.cons y).trans (List.Perm.swap x y (ys ++ t))
 
-private theorem bucket_split_perm (bit : Nat) (rs : Batch) :
-    (bucket bit false rs ++ bucket bit true rs).Perm rs := by
-  induction rs with
-  | nil => simp [bucket]
-  | cons r rs ih =>
-      simp [bucket] at ih ⊢
-      by_cases ht : r.hash.testBit bit = true
-      · simp [ht] at ih ⊢
-        exact (perm_cons_append r (bucket bit false rs) (bucket bit true rs)).trans (ih.cons r)
-      · have hf : r.hash.testBit bit = false := by
-          cases hb : r.hash.testBit bit <;> simp_all
-        simp [hf] at ih ⊢
-        exact ih
 
 private theorem leaves_perm (b d : Nat) (rs : Batch) : (List.flatMap Leaf.rows (leaves b d rs)).Perm rs := by
   induction d generalizing rs with

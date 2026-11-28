@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.CorrelatedAggPartitionKeyFilterPushdown
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_482930c552
 
 /-!
 Proved
@@ -16,6 +17,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.CorrelatedAggPartitionKeyFilterPushdown
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_482930c552.V1 (filter_congr_bool)
 
 open TinylambOpt.ResearchGoals.CorrelatedAggPartitionKeyFilterPushdown
 
@@ -63,15 +65,6 @@ private theorem aboveThreshold_filter_partKey
   unfold aboveThreshold
   rw [partSumCnt_filter_partKey rows f r.partKey hf]
 
-private theorem filter_congr_bool {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx := h x (by simp)
-      have hxs : ∀ y ∈ xs, p y = q y := fun y hy => h y (by simp [hy])
-      rw [List.filter_cons, List.filter_cons, hx]
-      simp [ih hxs]
 
 /-- A row that passes `pEntity` lives in an active partition: its `partKey`
     appears in the mapped list of entity-filtered rows. -/

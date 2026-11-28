@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c0ea36e236
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -16,6 +17,7 @@ set_option linter.unusedVariables false
 set_option linter.unnecessarySimpa false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RaggedStripe_NullCount
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c0ea36e236.V1 (length_filterMap_eq_count_isSome)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.RaggedStripe
@@ -82,13 +84,6 @@ private theorem count_nulls (n w : Nat) (hw : 0 < w) :
       · simp [h, beq_iff_eq]
       · simp [h, beq_iff_eq]
 
-private theorem length_filterMap_eq_count_isSome {α : Type} (f : Nat → Option α) (n : Nat) :
-    ((List.range n).filterMap f).length = (List.range n).countP (fun i => (f i).isSome) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filterMap_append, List.countP_append]
-      cases hfn : f n <;> simp [hfn, ih]
 
 private theorem countP_not (p : Nat → Bool) (n : Nat) :
     (List.range n).countP (fun i => !p i) = n - (List.range n).countP p := by

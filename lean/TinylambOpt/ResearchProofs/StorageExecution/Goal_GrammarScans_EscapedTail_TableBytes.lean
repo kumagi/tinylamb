@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.Compression.Wire
 
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EscapedTail_TableBytes
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -24,8 +26,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.EscapedTail
     successor fits in them. -/
 private def Good (t : Table) : Prop := t.length = 2 ∧ ∀ v ∈ t, v < 2
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
 private theorem step_bounded {q b : Nat} (_hq : q < EscapedTail.reader.states) :
     EscapedTail.reader.step q b < EscapedTail.reader.states := by

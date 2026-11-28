@@ -1,4 +1,9 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2199393a15
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5cd133bbba
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_37eedae050
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2ab5cd02f8
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a6593ed023
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -22,39 +27,21 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.RisePairs
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a6593ed023.V1 (countP_replicate_flatten map_sum_mul_left nodup_eraseDups trichotomy_count)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2ab5cd02f8.V1 (pairs_map)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2199393a15.V1 (pairs_singleton)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5cd133bbba.V1 (beq_comm cart_cons dedup_weight_sum sum_map_eq_count_head)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_37eedae050.V1 (countP_congr_bool countP_map_comp mem_pairs pairs_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 /-! ### Basic list algebra for `pairs` and `cart` -/
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  simp only [pairs, List.zipIdx_cons', List.flatMap_cons, List.flatMap_map,
-    List.drop_succ_cons, List.drop_zero]
-  rfl
 
-private theorem pairs_singleton (a : Int) : pairs [a] = [] := by
-  simp [pairs]
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem countP_congr_bool {α : Type} (P Q : α → Bool) (l : List α)
-    (h : ∀ a ∈ l, P a = Q a) : l.countP P = l.countP Q := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      rw [List.countP_cons, List.countP_cons, h a (by simp),
-        ih (fun b hb => h b (by simp [hb]))]
 
-private theorem cart_cons (a : Int) (xs y : Series) :
-    cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
-  simp [cart]
 
 private theorem pairs_countP_append (P : Int × Int → Bool) (x y : Series) :
     (pairs (x ++ y)).countP P =
@@ -77,43 +64,9 @@ private theorem cart_countP (P : Int × Int → Bool) (x y : Series) :
       simp only [List.countP_append, List.map_cons, List.sum_cons]
       rw [countP_map_comp, ih]
 
-private theorem mem_pairs {x : Series} {p : Int × Int} (h : p ∈ pairs x) :
-    p.1 ∈ x ∧ p.2 ∈ x := by
-  induction x with
-  | nil => simp [pairs] at h
-  | cons a xs ih =>
-      rw [pairs_cons] at h
-      rw [List.mem_append] at h
-      rcases h with h | h
-      · rw [List.mem_map] at h
-        obtain ⟨b, hb, rfl⟩ := h
-        exact ⟨List.mem_cons_self, List.mem_cons_of_mem a hb⟩
-      · obtain ⟨h1, h2⟩ := ih h
-        exact ⟨List.mem_cons_of_mem a h1, List.mem_cons_of_mem a h2⟩
 
-private theorem pairs_map (f : Int → Int) (x : Series) :
-    pairs (x.map f) = (pairs x).map (fun p => (f p.1, f p.2)) := by
-  induction x with
-  | nil => rfl
-  | cons a xs ih =>
-      rw [List.map_cons, pairs_cons, pairs_cons, ih, List.map_append, List.map_map,
-        List.map_map]
-      rfl
 
-private theorem map_sum_mul_left (xs : List Int) (n : Nat) (f : Int → Nat) :
-    (xs.map (fun a => n * f a)).sum = n * (xs.map f).sum := by
-  induction xs with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.map_cons, List.sum_cons, ih, Nat.mul_add]
 
-private theorem countP_replicate_flatten (a : Int) (x : Series) (n : Nat) :
-    ((List.replicate n x).flatten).countP (a < ·) = n * x.countP (a < ·) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      simp [List.replicate_succ, List.countP_append, ih, Nat.succ_mul]
-      omega
 
 /-! ### `choose2` arithmetic -/
 
@@ -142,97 +95,9 @@ private theorem perm_map_sum (f : Int → Nat) {l₁ l₂ : List Int} (p : l₁.
     (l₁.map f).sum = (l₂.map f).sum := by
   exact perm_sum (p.map f)
 
-private theorem nodup_eraseDups (l : List Int) : l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List Int, l.length = n → l.eraseDups.Nodup
-  have H : motive l.length := by
-    apply Nat.strongRecOn
-    intro n ih l hlen
-    cases l with
-    | nil => simp
-    | cons a as =>
-        rw [List.eraseDups_cons]
-        apply List.nodup_cons.mpr
-        constructor
-        · intro ha
-          have hfa : a ∈ as.filter (fun b => !b == a) := List.mem_eraseDups.mp ha
-          simp at hfa
-        · have hle : (as.filter (fun b => !b == a)).length ≤ as.length :=
-            List.length_filter_le (fun b => !b == a) as
-          have hlt : (as.filter (fun b => !b == a)).length < n := by
-            simp at hlen
-            omega
-          exact ih _ hlt _ rfl
-  exact H l rfl
 
-private theorem beq_comm {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have heq : a = b := beq_iff_eq.mp h
-    simp [heq]
-  · intro h
-    have heq : b = a := beq_iff_eq.mp h
-    simp [heq]
 
-private theorem sum_map_eq_count_head (k : Int) (ks : List Int) (f : Int → Nat) :
-    (ks.map f).sum = ks.count k * f k + ((ks.filter (fun b => !(b == k))).map f).sum := by
-  induction ks with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases hx : x == k
-      · have hxeq : x = k := beq_iff_eq.mp hx
-        subst x
-        simp [ih, Nat.succ_mul, Nat.add_assoc, Nat.add_comm]
-      · have hkx : (k == x) = false := by simpa [beq_comm k x] using hx
-        simp [List.count_cons, hx, ih, Nat.add_left_comm]
 
-private theorem dedup_weight_sum (f : Int → Nat) (keys : List Int) :
-    ((keys.eraseDups.map fun k => keys.count k * f k).sum) = (keys.map f).sum := by
-  let motive : Nat → Prop := fun n => ∀ keys : List Int, keys.length = n →
-      ((keys.eraseDups.map fun k => keys.count k * f k).sum) = (keys.map f).sum
-  have H : motive keys.length := by
-    apply Nat.strongRecOn
-    intro n ih keys hlen
-    cases keys with
-    | nil => simp
-    | cons k ks =>
-        let rest := ks.filter (fun b => !(b == k))
-        have hrestlen : rest.length < n := by
-          rw [← hlen]
-          simp [rest]
-          have hle := List.length_filter_le (fun b : Int => !(b == k)) ks
-          omega
-        have ihrest := ih rest.length hrestlen rest rfl
-        rw [List.eraseDups_cons]
-        simp only [List.map_cons, List.sum_cons]
-        have hhead : (List.count k (k :: ks)) * f k = f k + ks.count k * f k := by
-          rw [List.count_cons]
-          simp [Nat.add_mul, Nat.add_comm]
-        rw [hhead]
-        have hrest_count : ∀ a ∈ rest.eraseDups, (List.count a (k :: ks)) = rest.count a := by
-          intro a ha
-          have hane : (a == k) = false := by
-            have hamem : a ∈ rest := List.mem_eraseDups.mp ha
-            have hamem' : a ∈ ks.filter (fun b => !(b == k)) := by simpa [rest] using hamem
-            have haf : (!(a == k)) = true := (List.mem_filter.mp hamem').2
-            simpa using haf
-          have hrestc : rest.count a = ks.count a := by
-            simp [rest, hane]
-          have hka : (k == a) = false := by simpa [beq_comm k a] using hane
-          rw [List.count_cons, hka, hrestc]
-          simp
-        rw [show ((rest.eraseDups.map fun a => List.count a (k :: ks) * f a).sum) =
-             ((rest.eraseDups.map fun a => rest.count a * f a).sum) by
-             apply congrArg List.sum
-             apply List.map_congr_left
-             intro a ha
-             rw [hrest_count a ha]]
-        rw [ihrest]
-        have hks : (ks.map f).sum = ks.count k * f k + (rest.map f).sum := by
-          simpa [rest] using sum_map_eq_count_head k ks f
-        rw [hks]
-        omega
-  exact H keys rfl
 
 private theorem eraseDups_cons_count (a : Int) (xs : Series) :
     ((a :: xs).eraseDups.map (fun v => choose2 ((a :: xs).count v))).sum =
@@ -309,29 +174,6 @@ private theorem eraseDups_cons_count (a : Int) (xs : Series) :
 
 private def eqPair (p : Int × Int) : Bool := p.1 == p.2
 
-private theorem trichotomy_count (a : Int) (xs : Series) :
-    xs.countP (a < ·) + xs.countP (· < a) + xs.count a = xs.length := by
-  induction xs with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.countP_cons, List.count_cons, List.length_cons]
-      by_cases hab : a < b
-      · have hba : ¬ b < a := by omega
-        have hne : (b == a) = false := by
-          simp
-          omega
-        simp [hab, hba, hne]
-        omega
-      · by_cases hba : b < a
-        · have hne : (b == a) = false := by
-            simp
-            omega
-          simp [hab, hba, hne]
-          omega
-        · have heq : b = a := by omega
-          subst b
-          simp
-          omega
 
 private theorem countP_beq_comm_left (a : Int) (xs : Series) :
     xs.countP (fun b => a == b) = xs.count a := by

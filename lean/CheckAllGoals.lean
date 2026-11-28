@@ -18,6 +18,7 @@ import TinylambOpt.ResearchProofs.JitKernels.AllGoalProofs
 import TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.AllGoalProofs
 import TinylambOpt.ResearchProofs.ProposedGoals.TpcdsPart2.AllGoalProofs
 import TinylambOpt.ResearchProofs.DatabaseCorrectness.AllGoalProofs
+import TinylambOpt.ResearchProofs.S3Durability.AllGoalProofs
 import Lean.Util.CollectAxioms
 import Lean.Elab.Command
 
@@ -67,3 +68,5 @@ run_cmd do
   let conflicts := goals.filter (fun g => proven.contains g && refuted.contains g)
   logInfo m!"CONFLICTS {conflicts.size}"
   for g in conflicts do logInfo m!"CONFLICT {g}"
+  if !missing.isEmpty || !bad.isEmpty || !conflicts.isEmpty then
+    throwError "CheckAllGoals failed: missing={missing.size}, badAx={bad.size}, conflicts={conflicts.size}"

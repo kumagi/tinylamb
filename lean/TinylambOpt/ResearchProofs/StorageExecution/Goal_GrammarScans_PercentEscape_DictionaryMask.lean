@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1503572560
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2991da5a54
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +17,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_PercentEscape_DictionaryMask
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2991da5a54.V1 (ed_compile_length ed_power_length flatten_replicate_add fp_applyT_chain)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1503572560.V1 (sampleIds)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -32,7 +36,6 @@ private def samples : List Rope :=
     .rep 2 (.lit [37, 52, 70]), .rep 3 (.lit [37, 52]),
     .cat (.rep 2 (.lit [37, 52])) (.lit [70]) ]
 
-private def sampleIds : List Nat := [0, 1, 2, 9]
 
 private def check : Bool :=
   (List.range reader.states).all fun q =>
@@ -46,30 +49,8 @@ example : check := by native_decide
 
 /-! ## Generic compiled-table facts (valid for any closed reader). -/
 
-private theorem pe_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem pe_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, pe_power_length, ih]
 
-private theorem pe_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
 private def PeClosed (r : Reader) : Prop :=
   ∀ q b, q < r.states → r.step q b < r.states
@@ -80,15 +61,6 @@ private theorem pe_foldl_closed (r : Reader) (h : PeClosed r) (s : Bytes) (q : N
   | nil => exact hq
   | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem pe_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 /-! The compiled table really computes the fold of the expanded phrase;
 this is all the dictionary-mask goal needs. -/
@@ -105,7 +77,7 @@ private theorem pe_power_apply_of (r : Reader) (h : PeClosed r) (x : Rope)
       split
       · rename_i hn
         subst n
-        rw [pe_compile_length]
+        rw [ed_compile_length]
         change (List.range r.states)[q]?.getD q = q
         simp [applyT, List.getElem?_range hq]
       · rename_i hn
@@ -114,7 +86,7 @@ private theorem pe_power_apply_of (r : Reader) (h : PeClosed r) (x : Rope)
         have hm : m < n := Nat.div_lt_self (by omega) (by decide)
         have ih' := ih m hm
         have hlen : ht.length = r.states := by
-          simp [ht, pe_power_length, pe_compile_length]
+          simp [ht, ed_power_length, ed_compile_length]
         split
         · rename_i heven
           change applyT (chain ht ht) q =
@@ -124,8 +96,8 @@ private theorem pe_power_apply_of (r : Reader) (h : PeClosed r) (x : Rope)
             change n = n / 2 + n / 2
             have hd := Nat.div_add_mod n 2
             omega
-          rw [heq, pe_flatten_replicate_add, List.foldl_append]
-          rw [pe_applyT_chain ht ht q (by rw [hlen]; exact hq), ih' q hq]
+          rw [heq, flatten_replicate_add, List.foldl_append]
+          rw [fp_applyT_chain ht ht q (by rw [hlen]; exact hq), ih' q hq]
           exact ih' _ (pe_foldl_closed r h
             ((List.replicate m (expand x)).flatten) q hq)
         · rename_i hodd
@@ -145,13 +117,13 @@ private theorem pe_power_apply_of (r : Reader) (h : PeClosed r) (x : Rope)
           rw [heq, List.replicate_succ', List.flatten_append]
           simp only [List.flatten_cons, List.flatten_nil, List.nil_append]
           rw [List.foldl_append, List.foldl_append]
-          rw [pe_applyT_chain (chain ht ht) (compile r x) q
+          rw [fp_applyT_chain (chain ht ht) (compile r x) q
             (by simp only [chain, List.length_map]; rw [hlen]; exact hq)]
-          rw [pe_applyT_chain ht ht q (by rw [hlen]; exact hq), ih' q hq]
+          rw [fp_applyT_chain ht ht q (by rw [hlen]; exact hq), ih' q hq]
           rw [ih' _ (pe_foldl_closed r h
             ((List.replicate m (expand x)).flatten) q hq)]
           simp only [List.foldl_nil]
-          rw [pe_flatten_replicate_add, List.foldl_append]
+          rw [flatten_replicate_add, List.foldl_append]
           have hq1 := pe_foldl_closed r h
             ((List.replicate m (expand x)).flatten) q hq
           have hq2 := pe_foldl_closed r h
@@ -167,7 +139,7 @@ private theorem pe_compile_apply (r : Reader) (h : PeClosed r) (x : Rope) (q : N
         List.getElem?_range (by simpa using hq), Option.map_some, Option.getD_some]
       rfl
   | cat a b iha ihb =>
-      rw [compile, pe_applyT_chain _ _ q (by simpa [pe_compile_length] using hq),
+      rw [compile, fp_applyT_chain _ _ q (by simpa [ed_compile_length] using hq),
         iha q hq]
       rw [ihb _ (pe_foldl_closed r h (expand a) q hq)]
       simp [expand, List.foldl_append]

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1bab598d99
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_RunBoundaryCRLF
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1bab598d99.V1 (replicate_add)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -88,18 +90,6 @@ theorem foldl_append_step (r : Reader) (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_add (m n : Nat) (xs : Bytes) :
-    List.replicate (m + n) xs = List.replicate m xs ++ List.replicate n xs := by
-  induction m with
-  | zero => simp
-  | succ m ih =>
-      calc
-        List.replicate (Nat.succ m + n) xs
-            = xs :: List.replicate (m + n) xs := by rw [Nat.succ_add, List.replicate_succ]
-        _ = xs :: (List.replicate m xs ++ List.replicate n xs) := by rw [ih]
-        _ = List.replicate (Nat.succ m) xs ++ List.replicate n xs := by
-              rw [List.replicate_succ]
-              simp
 
 theorem foldl_flatten_replicate_succ (r : Reader) (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl r.step q =

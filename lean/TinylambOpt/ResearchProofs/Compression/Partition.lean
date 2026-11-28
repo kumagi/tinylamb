@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Compression.Partition
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_049e221655
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -23,6 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Partition
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_049e221655.V1 (width_mono)
 
 open TinylambOpt.ResearchGoals.Compression.Partition
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -500,16 +502,6 @@ private theorem sum_le_sum {α : Type} (f g : α → Nat) :
       simp only [List.map_cons, List.sum_cons]
       exact Nat.add_le_add (h a (by simp)) (ih (by intro b hb; exact h b (by simp [hb])))
 
-private theorem width_mono : ∀ a b : Nat, a ≤ b → width a ≤ width b := by
-  intro a b hab
-  by_cases ha : a = 0
-  · simp [width, ha]
-  · have hb : b ≠ 0 := by omega
-    simp [width, ha, hb]
-    have hpow : 2 ^ a.log2 ≤ a := (Nat.le_log2 ha).mp (Nat.le_refl _)
-    have hpowb : 2 ^ a.log2 ≤ b := Nat.le_trans hpow hab
-    have hlog : a.log2 ≤ b.log2 := (Nat.le_log2 hb).mpr hpowb
-    omega
 
 private theorem byteCount_mono : ∀ a b : Nat, a ≤ b → byteCount a ≤ byteCount b := by
   intro a b h

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c74c34b78f
 import TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 
 /-!
@@ -15,16 +16,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_HistoricalBand
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c74c34b78f.V1 (score_append score_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.BatchWatermarks
 
-private theorem score_cons (t : Nat) (a : Nat) (w : Int) (rs : List Row) :
-    score t ((a, w) :: rs) = (if a ≤ t then w else 0) + score t rs := by
-  by_cases h : a ≤ t <;> simp [score, visible, h]
 
-private theorem score_append (t : Nat) (xs ys : List Row) :
-    score t (xs ++ ys) = score t xs + score t ys := by
-  simp [score, visible, List.filter_append]
 
 private theorem band_score (lo hi : Nat) (hlohi : lo ≤ hi) (xs : List Row) :
     score hi xs - score lo xs =

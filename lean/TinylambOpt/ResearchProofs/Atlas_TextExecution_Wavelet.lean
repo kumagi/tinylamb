@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c2baff094b
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_48bb20154f
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ce965de83
 
 /-!
 SQL string predicates can use encoded or summarized text when the modeled match,
@@ -21,35 +24,14 @@ Proved
   pairs (upper bit a) (upper bit b)`
 -/
 namespace TinylambOpt.ResearchProofs.Atlas.TextExecution.Wavelet
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ce965de83.V1 (filter_take_drop)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c2baff094b.V1 (filter_take_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_48bb20154f.V1 (filter_eq_nil_of_all filter_eq_self_of_all lt_two_pow_of_testBit_false testBit_true_of_upper two_pow_pos)
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Wavelet
 set_option maxHeartbeats 0
 
-private theorem filter_take_length (p : Nat → Bool) (w : Nat) (xs : List Nat) :
-    (xs.take w).filter p = (xs.filter p).take ((xs.take w).filter p).length := by
-  induction xs generalizing w with
-  | nil => simp
-  | cons x xs ih =>
-      cases w with
-      | zero => simp
-      | succ w =>
-          cases hp : p x
-          · simpa [hp, List.take_succ_cons] using ih w
-          · simpa [hp, List.take_succ_cons] using congrArg (fun t => x :: t) (ih w)
 
-private theorem filter_take_drop (p : Nat → Bool) (l w : Nat) (xs : List Nat) :
-    ((xs.drop l).take w).filter p =
-      ((xs.filter p).drop (((xs.take l).filter p).length)).take
-        (((xs.drop l).take w).filter p).length := by
-  induction xs generalizing l w with
-  | nil => simp
-  | cons x xs ih =>
-      cases l with
-      | zero => simpa using filter_take_length p w (x::xs)
-      | succ l =>
-          cases hp : p x
-          · simpa [hp, List.take_succ_cons, List.drop_succ_cons] using ih l w
-          · simpa [hp, List.take_succ_cons, List.drop_succ_cons] using ih l w
 
 theorem sound_RangeMap : RangeMap.Goal := by
   intro bit l w xs high
@@ -58,53 +40,10 @@ theorem sound_RangeMap : RangeMap.Goal := by
   rw [List.countP_eq_length_filter, List.countP_eq_length_filter]
   exact filter_take_drop (fun x : Nat => x.testBit bit == high) l w xs
 
-private theorem filter_eq_self_of_all {α} (p : α → Bool) (l : List α)
-    (h : ∀ x ∈ l, p x = true) : l.filter p = l := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      have hx : p x = true := h x (by simp)
-      have ht : ∀ y ∈ xs, p y = true := by intro y hy; exact h y (by simp [hy])
-      simp [hx, ih ht]
 
-private theorem filter_eq_nil_of_all {α} (p : α → Bool) (l : List α)
-    (h : ∀ x ∈ l, p x = false) : l.filter p = [] := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      have hx : p x = false := h x (by simp)
-      have ht : ∀ y ∈ xs, p y = false := by intro y hy; exact h y (by simp [hy])
-      simp [hx, ih ht]
 
-private theorem two_pow_pos (n : Nat) : 0 < 2^n := Nat.pow_pos (by decide)
 
-private theorem lt_two_pow_of_testBit_false {d x : Nat} (h : x < 2^(d+1))
-    (hb : x.testBit d = false) : x < 2^d := by
-  have hdiv2 : x / 2^d < 2 := by
-    rw [Nat.div_lt_iff_lt_mul (two_pow_pos d)]
-    have hp : 2^(d+1) = 2*2^d := by rw [Nat.pow_succ, Nat.mul_comm]
-    rw [hp] at h
-    exact h
-  have hb' : (x / 2^d).testBit 0 = false := by
-    rw [← Nat.testBit_add]
-    simpa using hb
-  have hqle : x / 2^d ≤ 1 := Nat.le_of_lt_succ hdiv2
-  have hq0 : x / 2^d = 0 := by
-    rcases Nat.le_one_iff_eq_zero_or_eq_one.mp hqle with hq0 | hq1
-    · exact hq0
-    · have htb : (x / 2^d).testBit 0 = true := by simp [Nat.testBit_zero, hq1]
-      rw [hb'] at htb
-      cases htb
-  have hlt1 : x / 2^d < 1 := by rw [hq0]; decide
-  simpa using (Nat.div_lt_iff_lt_mul (two_pow_pos d)).mp hlt1
 
-private theorem testBit_true_of_upper {d y : Nat} (hlo : 2^d ≤ y) (hhi : y < 2^(d+1)) :
-    y.testBit d = true := by
-  by_cases ht : y.testBit d = true
-  · exact ht
-  · have hf : y.testBit d = false := Bool.eq_false_of_ne_true ht
-    have hylt : y < 2^d := lt_two_pow_of_testBit_false (by simpa [Nat.pow_succ] using hhi) hf
-    exact False.elim (by omega)
 
 theorem sound_DictionaryGrowth : DictionaryGrowth.Goal := by
   intro d old more k hold hmore hk

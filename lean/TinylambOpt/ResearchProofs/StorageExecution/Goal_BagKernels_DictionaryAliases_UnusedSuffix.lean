@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5533d9a871
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DictionaryAliases_UnusedSuffix
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5533d9a871.V1 (mem_idxs_iff_getElem? sum_count_cons_pair sum_map_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.DictionaryAliases
@@ -22,10 +24,6 @@ private abbrev B := bag
 
 /-! ## Generic list facts -/
 
-private theorem sum_map_zero {α : Type} (l : List α) : (l.map (fun _ => 0)).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
     {l : List α} {a : α} (hn : l.Nodup) (ha : a ∈ l) : l.count a = 1 := by
@@ -68,35 +66,6 @@ private theorem idxs_nodup (d : List Nat) (k : Nat) :
     List.Sublist.map Prod.snd List.filter_sublist
   exact hsub.nodup (zipIdx_snd_nodup d 0)
 
-private theorem mem_idxs_iff_getElem? (d : List Nat) (k a : Nat) :
-    a ∈ ((d.zipIdx.filter (fun e => e.1 == k)).map Prod.snd) ↔ d[a]? = some k := by
-  constructor
-  · intro h
-    rcases List.mem_map.mp h with ⟨e, he, heq⟩
-    obtain ⟨x, i⟩ := e
-    simp only at heq
-    subst i
-    have hf := List.mem_filter.mp he
-    have hpred : (x == k) = true := hf.2
-    have hzip := List.mem_zipIdx (k := 0) hf.1
-    have ha : a < d.length := by simpa using hzip.2.1
-    have hx : x = d[a] := by simpa using hzip.2.2
-    have hxk : x = k := eq_of_beq hpred
-    rw [List.getElem?_eq_getElem ha]
-    rw [← hx, hxk]
-  · intro hget
-    obtain ⟨ha, hval⟩ := List.getElem?_eq_some_iff.mp hget
-    apply List.mem_map.mpr
-    refine ⟨(k, a), ?_, rfl⟩
-    apply List.mem_filter.mpr
-    constructor
-    · have hzget : (d.zipIdx)[a]? = some (k, a) := by
-        rw [List.getElem?_zipIdx]
-        simp [List.getElem?_eq_getElem ha, hval]
-      obtain ⟨hidx, hidxval⟩ := List.getElem?_eq_some_iff.mp hzget
-      rw [← hidxval]
-      exact List.getElem_mem hidx
-    · simp
 
 private theorem count_idxs_eq_getElem? (d : List Nat) (k a : Nat) :
     ((d.zipIdx.filter (fun e => e.1 == k)).map Prod.snd).count a =
@@ -112,21 +81,6 @@ private theorem count_idxs_eq_getElem? (d : List Nat) (k a : Nat) :
     intro ha
     exact h ((mem_idxs_iff_getElem? d k a).1 ha)
 
-private theorem sum_count_cons_pair (l : List (Nat × Nat)) (a : Nat) (ids : List Nat) :
-    (l.map (fun e => (a :: ids).count e.2)).sum =
-      (l.map (fun e => ids.count e.2)).sum + (l.map Prod.snd).count a := by
-  induction l with
-  | nil => simp
-  | cons e es ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      by_cases hia : a = e.2
-      · subst a
-        simp [List.count_cons_self]
-        omega
-      · have hne : e.2 ≠ a := by intro h; exact hia h.symm
-        simp [hne, hia]
-        omega
 
 private theorem mass_cons_head (d ids : List Nat) (a k : Nat) :
     bag.mass (d, a :: ids) k = bag.mass (d, ids) k + (decide (d[a]? == some k)).toNat := by

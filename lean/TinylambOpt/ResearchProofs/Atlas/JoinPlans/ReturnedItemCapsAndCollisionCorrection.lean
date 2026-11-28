@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6750579981
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
 /-!
@@ -15,6 +16,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.ReturnedItemCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6750579981.V1 (rsum rsum_add rsum_congr rsum_const_mul rsum_le rsum_nonneg rsum_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.ReturnedItem
@@ -24,30 +26,14 @@ set_option maxRecDepth 10000
 
 /-! Finite-range sum helpers (Std only). -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
 private theorem rsum_const_zero (n : Nat) : rsum n (fun _ => (0 : Int)) = 0 := by
   induction n with
   | zero => simp [rsum]
   | succ n ih => rw [rsum_succ, ih]; simp
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi))]
-      rw [h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
 private theorem rsum_neg (n : Nat) (f : Nat → Int) : rsum n (fun i => - f i) = - rsum n f := by
   induction n with
@@ -59,11 +45,6 @@ private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
   simp only [Int.sub_eq_add_neg]
   rw [rsum_add, rsum_neg]
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, ih, Int.mul_add]
 
 private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
     rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by
@@ -83,25 +64,7 @@ private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
         apply rsum_congr; intro j hj; rw [rsum_succ]]
       rw [rsum_add]
 
-private theorem rsum_nonneg (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) :
-    0 ≤ rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ]
-      have hn := h n (Nat.lt_succ_self n)
-      have hi := ih (fun i hi => h i (Nat.lt_succ_of_lt hi))
-      omega
 
-private theorem rsum_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i ≤ g i) :
-    rsum n f ≤ rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      have hn := h n (Nat.lt_succ_self n)
-      have hi := ih (fun i hi => h i (Nat.lt_succ_of_lt hi))
-      omega
 
 private theorem rsum_le_total (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i)
     (i : Nat) (hi : i < n) : f i ≤ rsum n f := by

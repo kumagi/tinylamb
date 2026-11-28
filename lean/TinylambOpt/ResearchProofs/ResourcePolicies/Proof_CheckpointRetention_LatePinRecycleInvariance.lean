@@ -1,6 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_40637cd372
 import TinylambOpt.ResearchGoals.ResourcePolicies.CheckpointRetention
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.CheckpointRetention.Goal_LatePinRecycleInvariance
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_40637cd372.V1 (floorAt_cons floorAt_min_start)
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.CheckpointRetention
 
@@ -11,19 +13,7 @@ the pin merely inserts `min` into an already smaller accumulator. -/
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.CheckpointRetention
 
-private theorem floorAt_min_start (ps : List Nat) (a b : Nat) :
-    floorAt (min a b) ps = min a (floorAt b ps) := by
-  simpa [floorAt] using
-    (List.foldl_assoc (op := min) (l := ps) (a₁ := a) (a₂ := b))
 
-private theorem floorAt_cons (cp x : Nat) (pins : List Nat) :
-    floorAt cp (x :: pins) = min x (floorAt cp pins) := by
-  cases pins with
-  | nil => simp [floorAt, Nat.min_comm]
-  | cons p ps =>
-      change floorAt (min (min cp x) p) ps = min x (floorAt (min cp p) ps)
-      rw [show min (min cp x) p = min x (min cp p) by omega]
-      exact floorAt_min_start ps x (min cp p)
 
 theorem sound :
     TinylambOpt.ResearchGoals.ResourcePolicies.CheckpointRetention.LatePinRecycleInvariance.Goal := by

@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_817e265078
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2199393a15
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4b3c0bfeb3
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_77d220dd35
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -13,27 +17,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Drawdown_Bidirectional
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_77d220dd35.V1 (spread_nonneg)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_817e265078.V1 (pairs_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2199393a15.V1 (pairs_singleton)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4b3c0bfeb3.V1 (cart_cons cart_singleton le_max0_of_mem le_max_of_mem max0_cons max0_le max0_nonneg max_mem_of_ne_nil min_le_of_mem min_mem_of_ne_nil)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  simp only [pairs, List.zipIdx_cons', List.flatMap_cons, List.flatMap_map,
-    List.drop_succ_cons, List.drop_zero]
-  rfl
 
-private theorem pairs_singleton (a : Int) : pairs [a] = [] := by
-  simp [pairs]
 
-private theorem cart_cons (a : Int) (xs y : Series) :
-    cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
-  simp [cart]
 
-private theorem cart_singleton (xs : Series) (a : Int) :
-    cart xs [a] = xs.map (fun b : Int => (b, a)) := by
-  induction xs with
-  | nil => simp [cart]
-  | cons b bs ih => simp [cart_cons, ih]
 
 private theorem mem_of_mem_pairs {x : Series} {a b : Int} (h : (a, b) ∈ pairs x) :
     a ∈ x ∧ b ∈ x := by
@@ -90,86 +83,14 @@ private theorem pairs_reverse_perm (x : Series) :
       simpa [pairs_cons, List.map_append, List.map_map, Function.comp_def] using
         (hp.trans (h1.trans h2))
 
-private theorem max0_cons (a : Int) (xs : List Int) :
-    max0 (a :: xs) = max 0 (max a (max0 xs)) := by
-  simp only [max0, List.max?_cons]
-  cases hx : xs.max? with
-  | none => simp
-  | some b =>
-      simp only [Option.getD_some, Option.elim_some]
-      change max 0 (max a b) = max 0 (max a (max 0 b))
-      omega
 
-private theorem max0_nonneg (xs : List Int) : 0 ≤ max0 xs := by
-  simp only [max0]
-  omega
 
-private theorem le_max0_of_mem {xs : List Int} {a : Int} (ha : a ∈ xs) : a ≤ max0 xs := by
-  induction xs with
-  | nil => simp at ha
-  | cons x xs ih =>
-      rw [max0_cons]
-      rcases List.mem_cons.mp ha with rfl | ha
-      · omega
-      · have hi := ih ha
-        omega
 
-private theorem max0_le {xs : List Int} {b : Int} (hb : 0 ≤ b)
-    (h : ∀ a ∈ xs, a ≤ b) : max0 xs ≤ b := by
-  induction xs with
-  | nil => simpa [max0] using hb
-  | cons x xs ih =>
-      rw [max0_cons]
-      exact Int.max_le.mpr ⟨hb, Int.max_le.mpr ⟨h x (by simp),
-        ih (by intro a ha; exact h a (by simp [ha]))⟩⟩
 
-private theorem max_mem_of_ne_nil {xs : Series} (h : xs ≠ []) : xs.max?.getD 0 ∈ xs := by
-  cases xs with
-  | nil => contradiction
-  | cons a as =>
-      cases hm : (a :: as).max? with
-      | none => exact False.elim (h (List.max?_eq_none_iff.mp hm))
-      | some M => exact (List.max?_eq_some_iff.mp hm).1
 
-private theorem min_mem_of_ne_nil {xs : Series} (h : xs ≠ []) : xs.min?.getD 0 ∈ xs := by
-  cases xs with
-  | nil => contradiction
-  | cons a as =>
-      cases hm : (a :: as).min? with
-      | none => exact False.elim (h (List.min?_eq_none_iff.mp hm))
-      | some M => exact (List.min?_eq_some_iff.mp hm).1
 
-private theorem le_max_of_mem {xs : Series} {a : Int} (ha : a ∈ xs) : a ≤ xs.max?.getD 0 := by
-  cases xs with
-  | nil => simp at ha
-  | cons b bs =>
-      cases hm : (b :: bs).max? with
-      | none =>
-          have heq : b :: bs = [] := List.max?_eq_none_iff.mp hm
-          cases heq
-      | some M =>
-          have hspec := List.max?_eq_some_iff.mp hm
-          simpa [hm] using hspec.2 a ha
 
-private theorem min_le_of_mem {xs : Series} {a : Int} (ha : a ∈ xs) : xs.min?.getD 0 ≤ a := by
-  cases xs with
-  | nil => simp at ha
-  | cons b bs =>
-      cases hm : (b :: bs).min? with
-      | none =>
-          have heq : b :: bs = [] := List.min?_eq_none_iff.mp hm
-          cases heq
-      | some M =>
-          have hspec := List.min?_eq_some_iff.mp hm
-          simpa [hm] using hspec.2 a ha
 
-private theorem spread_nonneg (x : Series) : 0 ≤ spread x := by
-  by_cases hx : x = []
-  · simp [hx, spread]
-  · have hm := min_mem_of_ne_nil hx
-    have hle := le_max_of_mem hm
-    unfold spread
-    omega
 
 private theorem measure_le_spread (x : Series) : Drawdown.measure x ≤ spread x := by
   unfold Drawdown.measure

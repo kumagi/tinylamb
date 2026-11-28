@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_24d89a8786
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_IndexWeighted_Stitch
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_24d89a8786.V1 (wsum)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.IndexWeighted
 
-/-- The index-weighted moment: sum of each value times its physical ordinal. -/
-private def wsum (xs : List Nat) : Nat :=
-  (xs.zipIdx.map (fun (v, i) => i * v)).sum
 
 /-- Starting the ordinal numbering at `k` adds `k` to every index. -/
 private theorem wsum_offset (k : Nat) (xs : List Nat) :

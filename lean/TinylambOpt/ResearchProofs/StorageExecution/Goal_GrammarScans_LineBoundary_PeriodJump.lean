@@ -1,3 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_47f3a7ffde
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_933b2f1549
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -14,6 +17,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_47f3a7ffde.V1 (applyT_chain power_length replicate_succ_last)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_933b2f1549.V1 (stepBounded)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V2 (samples)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V1 (applyT_power_zero chain_length getD_range)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -21,11 +28,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.LineBoundary
 
 /-! Truth check on small inputs.  Inputs whose hypothesis fails are ignored. -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [13], .lit [10], .lit [13, 10], .lit [65, 13, 10], .lit [10, 13],
-    .cat (.lit [65, 13]) (.lit [10]), .cat (.lit [13]) (.lit [10, 65]),
-    .rep 0 (.lit [13]), .rep 2 (.lit [13, 10]), .rep 3 (.lit []),
-    .rep 2 (.lit [65, 13, 10]), .cat (.rep 2 (.lit [13])) (.lit [10]) ]
 
 private def check : Bool :=
   samples.all fun x => (List.range 3).all fun q =>
@@ -40,27 +42,8 @@ example : check := by native_decide
 
 /-! ## Generic table / power correctness (self-contained) -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length] using hq
-  simp [applyT, chain, List.getElem?_eq_getElem hq]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      by_cases hn : n = 0
-      · simp [power, hn]
-      · have hpos : 0 < n := by omega
-        have hhalf : (power (n / 2) t).length = t.length :=
-          ih (n / 2) (Nat.div_lt_self hpos (by decide : 1 < 2))
-        unfold power
-        simp only [hn, dite_false]
-        by_cases heven : n % 2 == 0
-        · simp [heven, chain_length, hhalf]
-        · simp [heven, chain_length, hhalf]
 
 private theorem compile_length (x : Rope) : (compile reader x).length = reader.states := by
   induction x with
@@ -71,13 +54,7 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
       rw [power_length]
       exact ihA
 
-private theorem getD_range (i n : Nat) (hi : i < n) : (List.range n)[i]?.getD i = i := by
-  have hi' : i < (List.range n).length := by simpa using hi
-  simp [List.getElem?_eq_getElem hi']
 
-private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
-    applyT (power 0 t) q = q := by
-  simp [power, applyT, getD_range q t.length hq]
 
 private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
     (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
@@ -85,17 +62,6 @@ private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_succ_last (n : Nat) (xs : Bytes) :
-    List.replicate (n + 1) xs = List.replicate n xs ++ [xs] := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      calc
-        List.replicate (Nat.succ n + 1) xs = xs :: List.replicate (n + 1) xs := by
-          rw [List.replicate_succ]
-        _ = xs :: (List.replicate n xs ++ [xs]) := by rw [ih]
-        _ = (xs :: List.replicate n xs) ++ [xs] := by rfl
-        _ = List.replicate (n + 1) xs ++ [xs] := by rw [List.replicate_succ]
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl reader.step q =
@@ -117,10 +83,6 @@ private theorem foldl_flatten_replicate_add (m n : Nat) (xs : Bytes) (q : Nat) :
 
 /-! ## `LineBoundary.reader` specifics -/
 
-private theorem stepBounded : ∀ q b, q < reader.states → reader.step q b < reader.states := by
-  intro q b hq
-  by_cases h13 : b = 13 <;> by_cases h10 : b = 10 <;>
-    by_cases hq1 : q = 1 <;> simp [reader, h13, h10, hq1]
 
 private theorem foldl_step_bounded (xs : Bytes) {q : Nat} (hq : q < reader.states) :
     xs.foldl reader.step q < reader.states := by

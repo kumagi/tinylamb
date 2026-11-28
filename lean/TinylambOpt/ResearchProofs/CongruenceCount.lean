@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7e2a8fda6a
 import TinylambOpt.ResearchGoals.CongruenceCount
 
 /-!
@@ -24,6 +25,7 @@ identity (`gcd_bezout`) is proved from scratch via `Nat.gcd.induction`.
 -/
 
 namespace TinylambOpt.ResearchProofs.CongruenceCount
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7e2a8fda6a.V1 (foldl_add_eq_add_sum map_congr')
 
 open TinylambOpt.ResearchGoals.BlockCountModel
 open TinylambOpt.ResearchGoals.CongruenceCount
@@ -31,15 +33,6 @@ open List
 
 /-! ## Small generic helpers -/
 
-private theorem map_congr' {α β : Type} (f g : α → β) :
-    ∀ (l : List α), (∀ x ∈ l, f x = g x) → l.map f = l.map g := by
-  intro l
-  induction l with
-  | nil => intro _; rfl
-  | cons a l ih =>
-      intro h
-      rw [List.map_cons, h a List.mem_cons_self,
-        ih (fun x hx => h x (List.mem_cons_of_mem _ hx)), List.map_cons]
 
 private theorem filter_flatten {α : Type} (p : α → Bool) :
     ∀ (L : List (List α)), (L.flatten).filter p = (L.map (fun l => l.filter p)).flatten := by
@@ -49,13 +42,6 @@ private theorem filter_flatten {α : Type} (p : α → Bool) :
   | cons l L ih =>
       rw [List.flatten_cons, List.filter_append, List.map_cons, ih, List.flatten_cons]
 
-private theorem foldl_add_eq_add_sum (l : List Nat) :
-    ∀ acc : Nat, l.foldl (fun a x => a + x) acc = acc + l.sum := by
-  induction l with
-  | nil => intro acc; rfl
-  | cons a l ih =>
-      intro acc
-      rw [List.foldl_cons, ih (acc + a), List.sum_cons, Nat.add_assoc]
 
 private theorem filter_eq_nil_of_all_false {α : Type} (p : α → Bool) :
     ∀ (xs : List α), (∀ x ∈ xs, p x = false) → List.filter p xs = [] := by

@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_bca8338aad
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +17,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_Checkpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0.V1 (replicate_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_bca8338aad.V1 (expand_length power_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V2 (samples)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length take_add_eq_append)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -22,11 +29,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.EndsInDigit
 /-! Truth check on small inputs (offsets and lengths also cover phrase
 boundaries, empty phrases and repetitions). -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [48], .lit [57], .lit [65], .lit [48, 57], .lit [57, 65, 48],
-    .cat (.lit [48]) (.lit [65]), .cat (.lit [65, 49]) (.lit [57]),
-    .rep 0 (.lit [48]), .rep 2 (.lit [57]), .rep 3 (.lit []),
-    .rep 2 (.lit [48, 65, 57]), .cat (.rep 2 (.lit [65])) (.lit [50]) ]
 
 private def check : Bool :=
   samples.all fun x => (List.range 7).all fun a =>
@@ -94,13 +96,6 @@ private theorem scan_append (xs ys : Bytes) (q : Nat) :
   | nil => simp [scan]
   | cons x xs ih => simp [scan, ih]
 
-private theorem replicate_add (m n : Nat) (xs : Bytes) :
-    List.replicate (m + n) xs = List.replicate m xs ++ List.replicate n xs := by
-  induction m with
-  | zero => simp
-  | succ m ih =>
-      rw [Nat.succ_add, List.replicate_succ, ih]
-      simp [List.replicate_succ]
 
 private theorem scan_replicate (xs : Bytes) (n : Nat) (q : Nat) :
     scan ((List.replicate n xs).flatten) q = if n = 0 then q else scan xs q := by
@@ -122,38 +117,12 @@ private theorem scan_replicate (xs : Bytes) (n : Nat) (q : Nat) :
           rw [ite_eq_right hpos]
           exact scan_idem xs q
 
-private theorem take_add_eq_append (xs : List Nat) (a b : Nat) :
-    xs.take (a + b) = xs.take a ++ (xs.drop a).take b := by
-  induction xs generalizing a b with
-  | nil => simp
-  | cons x xs ih =>
-      cases a with
-      | zero => simp
-      | succ a => simp [Nat.succ_add, ih]
 
-private theorem expand_length (x : Rope) : (expand x).length = extent x := by
-  induction x with
-  | lit s => simp [expand, extent]
-  | cat a b ihA ihB => simp [expand, extent, ihA, ihB]
-  | rep k a ihA => simp [expand, extent, ihA]
 
 /-! Transition tables produced by this reader have two entries, all of them in
 the state space. -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      by_cases hn : n = 0
-      · simp [power, hn]
-      · have hhalf : n / 2 < n := Nat.div_lt_self (Nat.pos_of_ne_zero hn) (by decide)
-        unfold power
-        simp only [hn, dite_false]
-        by_cases he : n % 2 == 0
-        · simp [he, chain_length, ih (n / 2) hhalf]
-        · simp [he, chain_length, ih (n / 2) hhalf]
 
 private theorem compile_length (r : Reader) (x : Rope) : (compile r x).length = r.states := by
   induction x generalizing r with

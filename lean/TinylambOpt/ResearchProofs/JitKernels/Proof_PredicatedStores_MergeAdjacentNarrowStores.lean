@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b2507aad77
 import TinylambOpt.ResearchGoals.JitKernels.PredicatedStores
 
 /-!
@@ -17,10 +18,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.PredicatedStores_MergeAdjacentNarrowStores
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b2507aad77.V1 (store_apply)
 open TinylambOpt.ResearchGoals.JitKernels.PredicatedStores
 
-private theorem store_apply (m : Mem) (base : Nat) (bs : List UInt8) (i : Nat) :
-    store m base bs i = if base ≤ i then bs[i - base]?.getD (m i) else m i := rfl
 
 theorem sound : MergeAdjacentNarrowStores.Goal := by
   intro m a xs ys
