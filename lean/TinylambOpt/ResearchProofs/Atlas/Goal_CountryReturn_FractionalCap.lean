@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CountryReturn_FractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa.V1 (rsumN_add rsumN_const_mul rsumN_mul_const)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828.V1 (rsumN rsumN_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.CountryReturn
@@ -41,7 +45,6 @@ private theorem binN_eq_ind (db : DB) (r x y : Nat) :
 private theorem binN_le_one (db : DB) (r x y : Nat) : binN db r x y ≤ 1 := by
   by_cases h : db r x y = 0 <;> simp [binN, h]
 
-private def rsumN (n : Nat) (f : Nat → Nat) : Nat := ((List.range n).map f).sum
 
 private def s0 (n : Nat) (db : DB) (b : Bind) : Nat := rsumN n (fun y => binN db 0 (b 0) y)
 private def s1 (n : Nat) (db : DB) : Nat := rsumN n (fun x => rsumN n (fun y => binN db 1 x y))
@@ -82,8 +85,6 @@ private theorem rsumN_congr (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → 
   intro i hi
   exact h i (List.mem_range.mp hi)
 
-private theorem rsumN_succ (n : Nat) (f : Nat → Nat) : rsumN (n+1) f = rsumN n f + f n := by
-  simp [rsumN, List.range_succ]
 
 private theorem rsumN_le (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → f i ≤ g i) :
     rsumN n f ≤ rsumN n g := by
@@ -93,23 +94,8 @@ private theorem rsumN_le (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → f i
       rw [rsumN_succ, rsumN_succ]
       exact Nat.add_le_add (ih (fun i hi => h i (Nat.lt_succ_of_lt hi))) (h n (Nat.lt_succ_self n))
 
-private theorem rsumN_const_mul (n : Nat) (c : Nat) (f : Nat → Nat) :
-    rsumN n (fun i => c * f i) = c * rsumN n f := by
-  induction n with
-  | zero => simp [rsumN]
-  | succ n ih => rw [rsumN_succ, rsumN_succ, ih, Nat.mul_add]
 
-private theorem rsumN_mul_const (n : Nat) (f : Nat → Nat) (c : Nat) :
-    rsumN n (fun i => f i * c) = rsumN n f * c := by
-  induction n with
-  | zero => simp [rsumN]
-  | succ n ih => rw [rsumN_succ, rsumN_succ, ih, Nat.add_mul]
 
-private theorem rsumN_add (n : Nat) (f g : Nat → Nat) :
-    rsumN n (fun i => f i + g i) = rsumN n f + rsumN n g := by
-  induction n with
-  | zero => simp [rsumN]
-  | succ n ih => rw [rsumN_succ, rsumN_succ, rsumN_succ, ih]; omega
 
 private theorem rsumN_zero_fun (m : Nat) : rsumN m (fun _ => (0 : Nat)) = 0 := by
   induction m with

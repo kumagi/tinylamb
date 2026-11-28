@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_787b9361a4
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -15,36 +17,20 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_ReciprocalPrice_LeftMultiplicity
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_787b9361a4.V1 (width_fuel)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (valid_lt valid_pairwise)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut getD_eq_getElem getD_toArray lt_min_iff_of_ltu)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.ReciprocalPrice
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) :
-    ys.Pairwise (· ≤ ·) := hv.1
 
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat}
-    (hy : y ∈ ys) : y < u := hv.2 y hy
 
 /-! ## Binary lower bound -/
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -137,27 +123,12 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
             ih lo mid hml (by omega) hf' hbelow habove'
           exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst n
-    simp
-  · have hne : n ≠ 0 := by
-      intro hz
-      simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) := (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      simp [Nat.pow_succ, Nat.mul_comm]
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
   unfold lower
   have hf : ys.length - 0 < 2 ^ (width ys.length + 1) := by
-    simpa using width_pow_bound ys.length
+    simpa using width_fuel ys.length
   have habove0 : ∀ j, ys.length ≤ j → j < ys.toArray.toList.length →
       v ≤ ys.toArray.toList.getD j 0 := by
     intro j hj hjlen
@@ -221,17 +192,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
           (fun x => decide (x < v))).length := by rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem lt_min_iff_of_ltu {u b y : Nat} (hyu : y < u) :
-    y < min u b ↔ y < b := by
-  constructor
-  · intro h
-    exact Nat.lt_of_lt_of_le h (Nat.min_le_right u b)
-  · intro h
-    by_cases hb : b ≤ u
-    · rw [Nat.min_eq_right hb]
-      exact h
-    · rw [Nat.min_eq_left (by omega)]
-      exact hyu
 
 /-! ## Counting matches for `ReciprocalPrice.search` -/
 

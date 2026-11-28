@@ -1,6 +1,6 @@
 # ソート済み辞書の `LIKE 'prefix%'` 単調区間・末尾 `0xFF` 繰り上がり変換
 
-**未証明。** 辞書式ソート済み辞書に対する前方一致検索 `LIKE 'prefix%'` を、下限 `lowerBound pref` と繰り上がり上限 `nextPrefix pref` による連続 ID 区間 `[cLo, cHi)` の比較へ還元する正当性を検証する。
+**証明済み。** 辞書式ソート済み辞書に対する前方一致検索 `LIKE 'prefix%'` を、下限 `lowerBound pref` と繰り上がり上限 `nextPrefix pref` による連続 ID 区間 `[cLo, cHi)` の比較へ還元する正当性を検証する。
 
 ## 提出型
 

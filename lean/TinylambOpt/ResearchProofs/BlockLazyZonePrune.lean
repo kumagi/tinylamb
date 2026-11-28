@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1d2b7273a0
 import TinylambOpt.ResearchGoals.BlockLazyZonePrune
 
 /-!
@@ -11,15 +12,12 @@ The reference model is defined in `TinylambOpt.ResearchGoals.BlockLazyZonePrune`
 -/
 
 namespace TinylambOpt.ResearchProofs.BlockLazyZonePrune
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1d2b7273a0.V1 (dtrue)
 open ResearchGoals.BlockLazyZonePrune
 open List
 
 /-! ## Decide helpers -/
 
-private theorem dtrue {p : Prop} [inst : Decidable p] (h : p) : decide p = true := by
-  cases inst with
-  | isTrue _ => rfl
-  | isFalse hn => exact absurd h hn
 
 private theorem bool_eq_false_of_ne {b : Bool} (h : ¬ b = true) : b = false := by
   cases b with

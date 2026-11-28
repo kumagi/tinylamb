@@ -1,4 +1,11 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ac345941ce
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c.V1 (filter_eq_nil_of_never filter_range_eq)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (allPoints choose2_succ filterMap_some_eq_map filter_map_pair_snd lanePoints list_sum_append_int partialSum_eq_sum partialSum_succ range_count_between tri_succ)
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -22,24 +29,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.OrdinalCounterAndBucketSlices
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ac345941ce.V1 (countP_eq_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-! ## Generic list arithmetic helpers -/
 
-private theorem list_sum_append_int (l₁ l₂ : List Int) :
-    (l₁ ++ l₂).sum = l₁.sum + l₂.sum := by
-  induction l₁ with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
-private theorem range_count_between (n tlo thi : Nat) (hle : tlo ≤ thi) :
-    ((List.range n).filter (fun i => tlo ≤ i && i < thi)).length = min n thi - min n tlo := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi <;> simp [h1, h2, ih] <;> omega
 
 private theorem range_sum_between (n tlo thi : Nat) (f : Nat → Int) (hle : tlo ≤ thi) :
     (((List.range n).filter (fun i => tlo ≤ i && i < thi)).map f).sum =
@@ -68,50 +64,13 @@ private theorem range_sum_between (n tlo thi : Nat) (f : Nat → Int) (hle : tlo
       · simp [h1, h2]
         omega
 
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hcan : k * k - k + k = k * k := Nat.sub_add_cancel hle
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by rw [hmul1, hmul2]; omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
-private theorem partialSum_succ (a : Lane) (k : Nat) :
-    partialSum a (k + 1) = partialSum a k + (a.base + (k : Int) * a.step) := by
-  rw [partialSum, partialSum, tri_succ]
-  simp [Int.natCast_add, Int.add_mul]
-  omega
 
-private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
-    partialSum a k = ((List.range k).map (fun i : Nat => a.base + (i : Int) * a.step)).sum := by
-  induction k with
-  | zero => simp [partialSum, tri, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ k ih =>
-      rw [partialSum_succ, ih]
-      rw [List.range_succ, List.map_append, List.sum_append]
-      simp
 
 /-! ## Lane points and the generic slice theorem -/
 
-private def lanePoints (a : Lane) : List (Nat × Int) :=
-  (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))
 
-private def allPoints (ls : List Lane) : List (Nat × Int) := ls.flatMap lanePoints
 
 private theorem filter_flatMap {α β : Type} (ls : List α) (f : α → List β) (p : β → Bool) :
     (ls.flatMap f).filter p = ls.flatMap (fun x => (f x).filter p) := by
@@ -307,11 +266,6 @@ private theorem countP_map_general {α β : Type} (l : List α) (f : α → β) 
   | nil => rfl
   | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 namespace LinearOrdinal
 
@@ -328,37 +282,8 @@ theorem SliceState_sound : SliceState.Goal := by
   intro c lo hi hle
   exact slice_of_rows_eq layout c lo hi hle (rows_eq c) (lanes_stride c)
 
-private theorem filter_map_pair_snd {α : Type} [BEq α] (xs : List Nat) (f : Nat → α) (v : α) :
-    ((xs.map (fun i => (i, f i))).filter (fun r => r.2 == v)).map Prod.fst =
-      xs.filter (fun i => f i == v) := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => by_cases h : f x == v <;> simp [h, ih]
 
-private theorem filter_range_eq (n k : Nat) :
-    (List.range n).filter (fun i => i == k) = if k < n then [k] else [] := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append, ih]
-      by_cases hk : k = n
-      · subst k
-        simp at ih ⊢
-      · have hnk : n ≠ k := by omega
-        by_cases h : k < n
-        · simp [ih, h, hnk]
-          omega
-        · have hkgt : n < k := by omega
-          simp [ih, h, hkgt, hnk]
-          omega
 
-private theorem filter_eq_nil_of_never {α : Type} (l : List α) (p : α → Bool)
-    (h : ∀ x ∈ l, p x = false) : l.filter p = [] := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      rw [List.filter_cons, h x (by simp), ih (fun y hy => h y (by simp [hy]))]
-      simp
 
 theorem InverseLookup_sound : InverseLookup.Goal := by
   intro c v hs
@@ -470,11 +395,6 @@ private theorem countP_map {α β : Type} (l : List α) (f : α → β) (p : β 
   | nil => rfl
   | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
-private theorem countP_all_false {α : Type} (l : List α) (p : α → Bool)
-    (h : ∀ x ∈ l, p x = false) : l.countP p = 0 := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem countP_all_true {α : Type} (l : List α) (p : α → Bool)
     (h : ∀ x ∈ l, p x = true) : l.countP p = l.length := by
@@ -496,7 +416,7 @@ theorem PlateauFrequency_sound : PlateauFrequency.Goal := by
   have hfirst : (List.range (min c.n c.split)).countP
       (fun (x : Nat) => c.base + (x : Int) * c.step ==
         c.base + c.step * (c.split : Int)) = 0 := by
-    apply countP_all_false
+    apply countP_eq_zero
     intro i hi
     have hil : i < c.split := by
       have him : i < min c.n c.split := List.mem_range.mp hi

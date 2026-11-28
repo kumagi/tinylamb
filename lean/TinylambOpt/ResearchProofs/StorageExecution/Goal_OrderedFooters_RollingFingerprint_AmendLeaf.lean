@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,12 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_AmendLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (B)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.RollingFingerprint
 
 private def M : Nat := 65521
-private def B : Nat := 257
 
 /-! Reachable states always carry components in `[0, M)`; the monoid laws for
 `agg.join` are needed only on this set (e.g. `p * 1 % M = p` requires `p < M`). -/

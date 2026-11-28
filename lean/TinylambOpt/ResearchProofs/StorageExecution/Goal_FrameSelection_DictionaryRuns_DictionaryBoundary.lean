@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9cdb699bb5
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6d9ca3ac9b
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
 
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_DictionaryRuns_DictionaryBoundary
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9cdb699bb5.V1 (little_length uleb_len_eq_ubytes)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6d9ca3ac9b.V1 (eraseDups_replicate_succ runs_replicate_succ)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
@@ -27,17 +31,8 @@ open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.DictionaryRuns
 #guard (write (List.replicate 20000 (2^40 : Nat) ++ List.replicate 3 0)).length ==
   11 + ubytes 20000 + ubytes 3
 
-private theorem uleb_len_eq_ubytes (n : Nat) : (uleb n).length = ubytes n :=
-  TinylambOpt.ResearchProofs.Compression.Wire.sound_VarintCharge n
 
-private theorem little_length (n k : Nat) : (little n k).length = k := by
-  simp [little]
 
-private theorem eraseDups_replicate_succ (x : Nat) (n : Nat) :
-    (List.replicate (n + 1) x).eraseDups = [x] := by
-  induction n with
-  | zero => simp [List.eraseDups_cons]
-  | succ n ih => simp [List.replicate, List.eraseDups_cons]
 
 private theorem eraseDups_replicate_pos (x : Nat) (m : Nat) (hm : 0 < m) :
     (List.replicate m x).eraseDups = [x] := by
@@ -72,15 +67,6 @@ private theorem eraseDups_two_runs (a b : Nat) (h : a ≠ b) :
       rw [filter_replicate_ne a b (Ne.symm h)]
       exact eraseDups_replicate_pos b m hm
 
-private theorem runs_replicate_succ (v : Nat) (n : Nat) :
-    runs (List.replicate (n + 1) v) = [(v, n + 1)] := by
-  induction n with
-  | zero => simp [runs, List.replicate]
-  | succ n ih =>
-      change runs (v :: List.replicate (n + 1) v) = [(v, Nat.succ n + 1)]
-      unfold runs
-      rw [ih]
-      simp
 
 private theorem runs_replicate_pos (v : Nat) (m : Nat) (hm : 0 < m) :
     runs (List.replicate m v) = [(v, m)] := by

@@ -1,6 +1,15 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_fe4468e57e
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_dc1cd17164
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_864a0f69b0
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2587d7cb03
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ead68d5b1b
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_45027e33f0
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e55ff38f15
 import TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 import TinylambOpt.ResearchProofs.Atlas.Goal_Couplings_Rearrangement
 import TinylambOpt.ResearchProofs.Atlas.Goal_Couplings_TransportLower
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4a4ab96c5c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_74cadc491a
 
 /-!
 A query can use a synopsis to avoid inspecting some input only when the claimed bounds
@@ -23,6 +32,15 @@ Refuted by counterexample
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.SynopsisBounds
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_74cadc491a.V1 (count_le_hash_count sum_map_le)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4a4ab96c5c.V1 (perm_flatMap)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_fe4468e57e.V1 (countP_const_false)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_dc1cd17164.V1 (beq_comm_nat countP_bucket_split countP_map_count sum_map_add_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_864a0f69b0.V1 (flatMap_const_nil perm_flatMap_fun perm_prefix_sums)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2587d7cb03.V1 (countP_map_comp samples_mem_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ead68d5b1b.V1 (mul_succ_cast)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_45027e33f0.V1 (centered_partition energy_partition sq_nonneg_int sum_sq_cauchy trimmed_length_add_outside)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e55ff38f15.V1 (choose_diag choose_eq_zero_of_lt choose_split perm_append_singleton_cons perm_sum_int samples_energy_cons samples_energy_one samples_energy_total samples_length samples_nil_of_length_lt samples_self samples_sum_total sum_map_add_const sum_map_square_add sums_cons sums_one_perm)
 
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds.Samples
@@ -35,14 +53,6 @@ set_option maxRecDepth 10000
 
 /-! ### Generic list algebra helpers -/
 
-private theorem sq_nonneg_int (a : Int) : 0 ≤ a ^ 2 := by
-  have hsq : a ^ 2 = a * a := by grind
-  rw [hsq]
-  by_cases h : 0 ≤ a
-  · exact Int.mul_nonneg h h
-  · have hn : 0 ≤ -a := by omega
-    have hmul := Int.mul_nonneg hn hn
-    grind
 
 private theorem sq_le_sq_of_nonneg {a b : Int} (ha : 0 ≤ a) (hab : a ≤ b) : a ^ 2 ≤ b ^ 2 := by
   have hb : 0 ≤ b := by omega
@@ -70,14 +80,6 @@ private theorem sum_map_nonneg {α : Type} (l : List α) (f : α → Int)
       have := ih ht
       omega
 
-private theorem sum_map_add_nat {α : Type} (l : List α) (f g : α → Nat) :
-    (l.map fun x => f x + g x).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
 private theorem sum_map_le_sum {α : Type} (l : List α) (f g : α → Int)
     (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
@@ -90,17 +92,6 @@ private theorem sum_map_le_sum {α : Type} (l : List α) (f g : α → Int)
       have := ih ht
       omega
 
-private theorem beq_comm_nat (a b : Nat) : (a == b) = (b == a) := by
-  by_cases h : a == b
-  · have hab : a = b := of_decide_eq_true h
-    subst b
-    simp
-  · have hne : a ≠ b := by intro heq; exact h (by simp [heq])
-    have h' : (b == a) = false := by
-      apply Bool.eq_false_of_ne_true
-      intro hb
-      exact hne (of_decide_eq_true hb).symm
-    simp [h, h']
 
 private theorem countP_eq_count_nat (xs : List Nat) (a : Nat) :
     xs.countP (fun y => y == a) = xs.count a := by
@@ -111,118 +102,18 @@ private theorem countP_eq_count_nat (xs : List Nat) (a : Nat) :
 
 /-! ### Samples combinatorics -/
 
-private theorem samples_length {α : Type} : ∀ (xs : List α) (k : Nat),
-    (samples k xs).length = choose xs.length k
-  | [], k => by
-      cases k with
-      | zero => rfl
-      | succ k => rfl
-  | x :: xs, k => by
-      cases k with
-      | zero => rfl
-      | succ k =>
-          simp only [samples, List.length_append, List.length_map,
-            samples_length xs (k + 1), samples_length xs k, List.length_cons, choose]
-          omega
 
-private theorem samples_nil_of_length_lt {α : Type} (xs : List α) (k : Nat)
-    (hk : xs.length < k) : samples k xs = [] := by
-  induction xs generalizing k with
-  | nil =>
-      cases k with
-      | zero => simp at hk
-      | succ k => rfl
-  | cons x xs ih =>
-      cases k with
-      | zero => simp at hk
-      | succ k =>
-          simp only [List.length_cons] at hk
-          rw [samples]
-          have h1 : samples (k + 1) xs = [] := ih (k + 1) (by omega)
-          have h2 : samples k xs = [] := ih k (by omega)
-          simp [h1, h2]
 
-private theorem samples_self {α : Type} : ∀ (xs : List α), samples xs.length xs = [xs]
-  | [] => rfl
-  | x :: xs => by
-      change samples (xs.length + 1) (x :: xs) = [x :: xs]
-      rw [samples]
-      have h1 : samples (xs.length + 1) xs = [] :=
-        samples_nil_of_length_lt xs (xs.length + 1) (by omega)
-      have h2 := samples_self xs
-      rw [h1, h2]
-      rfl
 
 private theorem sums_zero (_xs : List Int) : sums ([] : List Int) 0 = [0] := rfl
 
-private theorem sums_cons (x : Int) (xs : List Int) (k : Nat) :
-    sums (x :: xs) (k + 1) = sums xs (k + 1) ++ (sums xs k).map (x + ·) := by
-  simp [sums, samples, List.map_append, List.map_map, Function.comp_def]
 
-private theorem sum_map_add_const (zs : List Int) (x : Int) :
-    (zs.map (x + ·)).sum = zs.length * x + zs.sum := by
-  induction zs with
-  | nil => simp
-  | cons z zs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons] at ih ⊢
-      rw [ih]
-      grind
 
-private theorem sum_map_square_add (zs : List Int) (x : Int) :
-    (zs.map fun z => (x + z) ^ 2).sum =
-      zs.length * x ^ 2 + 2 * x * zs.sum + (zs.map fun z => z ^ 2).sum := by
-  induction zs with
-  | nil => simp
-  | cons z zs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons] at ih ⊢
-      rw [ih]
-      grind
 
-private theorem choose_eq_zero_of_lt (n k : Nat) (h : n < k) : choose n k = 0 := by
-  cases n with
-  | zero =>
-      cases k with
-      | zero => omega
-      | succ k => rfl
-  | succ n =>
-      cases k with
-      | zero => omega
-      | succ k =>
-          rw [choose, choose_eq_zero_of_lt n (k + 1) (by omega)]
-          simp [choose_eq_zero_of_lt n k (by omega)]
 
-private theorem choose_diag (n : Nat) : choose n n = 1 := by
-  induction n with
-  | zero => rfl
-  | succ n ih =>
-      rw [choose, ih, choose_eq_zero_of_lt n (n + 1) (by omega)]
 
-private theorem choose_split (n k : Nat) (hk : 0 < k) (hkn : k ≤ n) :
-    choose n k = choose (n - 1) k + choose (n - 1) (k - 1) := by
-  have hn0 : n ≠ 0 := by
-    intro hn
-    subst n
-    omega
-  obtain ⟨m, rfl⟩ := Nat.exists_eq_succ_of_ne_zero hn0
-  cases k with
-  | zero => omega
-  | succ k =>
-      simp [choose]
-      omega
 
-private theorem countP_map_comp {α β : Type} (ss : List α) (f : α → β) (p : β → Bool) :
-    (ss.map f).countP p = ss.countP (fun s => p (f s)) := by
-  induction ss with
-  | nil => simp
-  | cons s ss ih =>
-      simp only [List.map_cons, List.countP_cons]
-      rw [ih]
 
-private theorem countP_const_false {α : Type} (ss : List α) :
-    ss.countP (fun _ => false) = 0 := by
-  induction ss with
-  | nil => rfl
-  | cons s ss ih => simp [ih]
 
 private theorem empty_sample_count : ∀ (xs : List Bool) (k : Nat),
     (samples k xs).countP (fun s => !s.contains true) = choose (xs.count false) k
@@ -262,23 +153,6 @@ private theorem count_true_le_length (s : List Bool) : s.count true ≤ s.length
   | cons x s ih =>
       cases x <;> simp [List.count_cons] <;> omega
 
-private theorem samples_mem_length {α : Type} : ∀ (xs : List α) (k : Nat) (s : List α),
-    s ∈ samples k xs → s.length = k
-  | [], k, s, hs => by
-      cases k with
-      | zero => simp [samples] at hs; subst s; rfl
-      | succ k => simp [samples] at hs
-  | x :: xs, k, s, hs => by
-      cases k with
-      | zero => simp [samples] at hs; subst s; rfl
-      | succ k =>
-          rw [samples, List.mem_append] at hs
-          rcases hs with hs | hs
-          · exact samples_mem_length xs (k + 1) s hs
-          · rw [List.mem_map] at hs
-            rcases hs with ⟨t, ht, rfl⟩
-            simp only [List.length_cons]
-            rw [samples_mem_length xs k t ht]
 
 private theorem countP_true_count_zero (ss : List (List Bool)) (k h : Nat)
     (hlen : ∀ s ∈ ss, s.length = k) (hh : k < h) :
@@ -384,186 +258,16 @@ theorem sound_Samples_SelectivityLaw : Samples.SelectivityLaw.Goal := by
   intro xs k h hh
   exact selectivity_count xs k h hh
 
-private theorem samples_sum_total (xs : List Int) : ∀ (k : Nat), 0 < k → k ≤ xs.length →
-    (sums xs k).sum = (choose (xs.length - 1) (k - 1) : Int) * xs.sum := by
-  induction xs with
-  | nil =>
-      intro k hk hlen
-      simp only [List.length_nil] at hlen
-      omega
-  | cons x xs ih =>
-      intro k
-      cases k with
-      | zero => omega
-      | succ k =>
-          intro hk hlen
-          simp only [List.length_cons] at hlen
-          rw [sums_cons, List.sum_append]
-          have hlen_sums : (sums xs k).length = choose xs.length k := by
-            simp [sums, samples_length]
-          have hadd : ((sums xs k).map (x + ·)).sum =
-              x * (choose xs.length k : Int) + (sums xs k).sum := by
-            rw [sum_map_add_const, hlen_sums]
-            grind
-          by_cases hk0 : k = 0
-          · subst k
-            simp only [Nat.zero_add]
-            by_cases hnil : xs = []
-            · subst xs
-              simp [sums, samples, choose]
-            · have ih1 := ih 1 Nat.zero_lt_one (List.length_pos_iff.mpr hnil)
-              rw [ih1]
-              simp [sums, samples, choose]
-              grind
-          · have hkpos : 0 < k := by omega
-            by_cases hbound : xs.length = k
-            · have htail : sums xs (k + 1) = [] := by
-                simp [sums, samples_nil_of_length_lt xs (k + 1) (by omega)]
-              have ih0 := ih k hkpos (by omega)
-              rw [htail, hadd, ih0]
-              simp only [List.length_cons, Nat.add_sub_cancel, List.sum_cons]
-              rw [hbound, choose_diag k, choose_diag (k - 1)]
-              grind
-            · have hklen : k ≤ xs.length := by omega
-              have hsucc_len : k + 1 ≤ xs.length := by
-                have hne : k ≠ xs.length := Ne.symm hbound
-                exact Nat.succ_le_of_lt (Nat.lt_of_le_of_ne hklen hne)
-              have ih1 := ih (k + 1) (by omega) hsucc_len
-              have ih0 := ih k hkpos hklen
-              rw [ih1, hadd, ih0]
-              have hsplit := choose_split xs.length k hkpos hklen
-              have hsplitInt : (choose xs.length k : Int) =
-                  (choose (xs.length - 1) k : Int) +
-                    (choose (xs.length - 1) (k - 1) : Int) := by
-                exact_mod_cast hsplit
-              rw [hsplitInt]
-              grind
 
 theorem sound_Samples_SampleMean : Samples.SampleMean.Goal := by
   intro xs k hk hlen
   exact samples_sum_total xs k hk hlen
 
-private theorem perm_sum_int {l₁ l₂ : List Int} (h : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction h with
-  | nil => rfl
-  | cons a p ih => simp [ih]
-  | swap a b l => simp [Int.add_comm, Int.add_left_comm, Int.add_assoc]
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
-private theorem perm_append_singleton_cons (x : Int) : ∀ xs : List Int,
-    (xs ++ [x]).Perm (x :: xs)
-  | [] => by simp
-  | y :: ys => by
-      have hs : (x :: y :: ys).Perm (y :: x :: ys) := List.Perm.swap y x ys
-      have ht := perm_append_singleton_cons x ys
-      exact (ht.cons y).trans hs.symm
 
-private theorem sums_one_perm (xs : List Int) : (sums xs 1).Perm xs := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hc : sums (x :: xs) 1 = sums xs 1 ++ (sums xs 0).map (x + ·) := by
-        simpa using sums_cons x xs 0
-      rw [hc]
-      simpa [sums, samples] using (ih.append_right [x]).trans (perm_append_singleton_cons x xs)
 
-private theorem samples_energy_one (xs : List Int) :
-    ((sums xs 1).map (· ^ 2)).sum = (xs.map (· ^ 2)).sum := by
-  exact perm_sum_int ((sums_one_perm xs).map (· ^ 2))
 
-private theorem samples_energy_cons (x : Int) (xs : List Int) (k : Nat) :
-    ((sums (x :: xs) (k + 1)).map (· ^ 2)).sum =
-      ((sums xs (k + 1)).map (· ^ 2)).sum +
-        x ^ 2 * (choose xs.length k : Int) + 2 * x * (sums xs k).sum +
-          ((sums xs k).map (· ^ 2)).sum := by
-  rw [sums_cons, List.map_append, List.sum_append, List.map_map]
-  change ((sums xs (k + 1)).map (· ^ 2)).sum +
-      ((sums xs k).map fun z => (x + z) ^ 2).sum = _
-  rw [sum_map_square_add]
-  have hlen_sums : (sums xs k).length = choose xs.length k := by
-    simp [sums, samples_length]
-  rw [hlen_sums]
-  grind
 
-private theorem samples_energy_total (xs : List Int) : ∀ (k : Nat), 2 ≤ k → k ≤ xs.length →
-    ((sums xs k).map (· ^ 2)).sum =
-      (choose (xs.length - 1) (k - 1) : Int) * (xs.map (· ^ 2)).sum +
-        (choose (xs.length - 2) (k - 2) : Int) *
-          (xs.sum ^ 2 - (xs.map (· ^ 2)).sum) := by
-  induction xs with
-  | nil =>
-      intro k hk hlen
-      simp only [List.length_nil] at hlen
-      omega
-  | cons x xs ih =>
-      intro k hk hlen
-      cases k with
-      | zero => omega
-      | succ k =>
-          cases k with
-          | zero => omega
-          | succ k =>
-              simp only [List.length_cons] at hlen ⊢
-              have hlen2 : xs.length + 1 - 2 = xs.length - 1 := by omega
-              rw [hlen2]
-              simp only [Nat.add_sub_cancel, List.map_cons, List.sum_cons]
-              let j := k + 1
-              have hjpos : 0 < j := by dsimp [j]; omega
-              have hjlen : j ≤ xs.length := by dsimp [j] at *; omega
-              have hrec := samples_energy_cons x xs j
-              have hF := samples_sum_total xs j hjpos hjlen
-              by_cases hbound : xs.length = j
-              · have htail : sums xs (j + 1) = [] := by
-                  simp [sums, samples_nil_of_length_lt xs (j + 1) (by omega)]
-                have hself : sums xs j = [xs.sum] := by
-                  unfold sums
-                  rw [← hbound, samples_self]
-                  rfl
-                dsimp [j] at hbound hF ⊢
-                rw [hrec, htail, hF, hself]
-                simp only [List.map_nil, List.sum_nil, List.map_cons, List.sum_cons,
-                  Nat.add_sub_cancel]
-                dsimp [j] at ⊢
-                have hidx : k + 1 + 1 - 2 = k := by omega
-                rw [hidx, hbound]
-                simp only [Nat.add_sub_cancel]
-                rw [choose_diag (k + 1), choose_diag k]
-                grind
-              · have hsucc_len : j + 1 ≤ xs.length := by
-                  have hne : j ≠ xs.length := Ne.symm hbound
-                  exact Nat.succ_le_of_lt (Nat.lt_of_le_of_ne hjlen hne)
-                have hhigh := ih (j + 1) (by omega) hsucc_len
-                rw [hrec, hhigh, hF]
-                by_cases hj1 : j = 1
-                · have hk0 : k = 0 := by dsimp [j] at hj1; omega
-                  subst k
-                  dsimp [j] at hhigh hF ⊢
-                  rw [samples_energy_one]
-                  simp only [Nat.add_sub_cancel] at hhigh ⊢
-                  have hsplit := choose_split xs.length 1 Nat.zero_lt_one (by omega)
-                  have hsplitInt : (choose xs.length 1 : Int) =
-                      (choose (xs.length - 1) 1 : Int) +
-                        (choose (xs.length - 1) 0 : Int) := by
-                    exact_mod_cast hsplit
-                  rw [hsplitInt]
-                  simp only [choose]
-                  grind
-                · have hjtwo : 2 ≤ j := by omega
-                  have hlow := ih j hjtwo hjlen
-                  rw [hlow]
-                  simp only [Nat.add_sub_cancel] at hhigh hlow ⊢
-                  have hsplitA := choose_split xs.length j hjpos hjlen
-                  have hsplitAInt : (choose xs.length j : Int) =
-                      (choose (xs.length - 1) j : Int) +
-                        (choose (xs.length - 1) (j - 1) : Int) := by
-                    exact_mod_cast hsplitA
-                  have hsplitB := choose_split (xs.length - 1) (j - 1) (by omega) (by omega)
-                  have hsplitBInt : (choose (xs.length - 1) (j - 1) : Int) =
-                      (choose (xs.length - 2) (j - 1) : Int) +
-                        (choose (xs.length - 2) (j - 2) : Int) := by
-                    exact_mod_cast hsplitB
-                  rw [hsplitAInt, hsplitBInt]
-                  grind
 
 theorem sound_Samples_SampleEnergy : Samples.SampleEnergy.Goal := by
   intro xs k hk hlen
@@ -571,24 +275,7 @@ theorem sound_Samples_SampleEnergy : Samples.SampleEnergy.Goal := by
 
 /-! ### Samples.ShardSampling -/
 
-private theorem perm_flatMap {α β : Type} (f : α → List β) {l₁ l₂ : List α}
-    (p : l₁.Perm l₂) : (l₁.flatMap f).Perm (l₂.flatMap f) := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using ih.append_left (f a)
-  | swap a b l =>
-      simpa using (List.perm_append_comm (l₁ := f b) (l₂ := f a)).append_right (l.flatMap f)
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
-private theorem perm_flatMap_fun {α β : Type} {l : List α} (f g : α → List β)
-    (h : ∀ a ∈ l, (f a).Perm (g a)) : (l.flatMap f).Perm (l.flatMap g) := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.flatMap_cons]
-      have ha := h a (by simp)
-      have ht : ∀ z ∈ l, (f z).Perm (g z) := by intro z hz; exact h z (by simp [hz])
-      exact (ha.append_right (l.flatMap f)).trans ((ih ht).append_left (g a))
 
 private theorem perm_four {α : Type} (a b c d : List α) :
     (a ++ b ++ (c ++ d)).Perm ((a ++ c) ++ (b ++ d)) := by
@@ -614,11 +301,6 @@ private theorem flatMap_append_parts_perm {α β γ : Type} (l : List α) (f g :
           (List.flatMap (h a) (f a) ++ List.flatMap (h a) (g a))
       exact h1.trans (perm_four _ _ _ _)
 
-private theorem flatMap_const_nil {α β : Type} (l : List α) :
-    l.flatMap (fun _ => ([] : List β)) = [] := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
 private theorem flatMap_map_add_list (xs : List Int) (g : Int → List Int) (x : Int) :
     xs.flatMap (fun s => (g s).map (x + ·)) = (xs.flatMap g).map (x + ·) := by
@@ -637,19 +319,6 @@ private theorem flatMap_flatMap_add {α : Type} (l : List α) (f : α → List I
       rw [List.flatMap_cons, List.flatMap_cons, List.map_append, ih,
         flatMap_map_add_list]
 
-private theorem perm_prefix_sums (xs bs : List Int) (x : Int) :
-    ((xs.map (x + ·)).flatMap fun v => bs.map (v + ·)).Perm
-      ((xs.flatMap fun s => bs.map (s + ·)).map (x + ·)) := by
-  induction xs with
-  | nil => simp
-  | cons s ss ih =>
-      simp only [List.map_cons, List.flatMap_cons, List.map_append, List.map_map]
-      have hhead : (bs.map fun t => (x + s) + t) = bs.map fun t => x + (s + t) := by
-        apply List.map_congr_left
-        intro t ht
-        grind
-      rw [hhead]
-      exact (List.Perm.refl _).append ih
 
 private theorem sums_append_perm (a b : List Int) : ∀ (k : Nat),
     (sums (a ++ b) k).Perm ((List.range (k + 1)).flatMap (fun i =>
@@ -857,8 +526,6 @@ private theorem scaled_sum_sq_aux (s : List Int) (n S : Int) :
       rw [ih]
       grind
 
-private theorem mul_succ_cast (c : Nat) (R : Int) : ((c : Int) + 1) * R = (c : Int) * R + R := by
-  grind
 
 private theorem far_count_aux (s : List Int) (n S : Int) (r : Nat) :
     (s.countP (fun x => r < (n * x - S).natAbs) : Int) * ((r : Int) + 1) ^ 2 ≤
@@ -900,91 +567,9 @@ theorem sound_PageMoments_UnroundedTail : PageMoments.UnroundedTail.Goal := by
 
 /-! ### PageMoments.TrimError -/
 
-private theorem sum_sq_cauchy (zs : List Int) :
-    zs.sum ^ 2 ≤ (zs.length : Int) * (zs.map fun z => z ^ 2).sum := by
-  induction zs with
-  | nil => simp
-  | cons z zs ih =>
-      simp only [List.sum_cons, List.length_cons, List.map_cons]
-      have hcast : (((zs.length + 1 : Nat) : Int)) = (zs.length : Int) + 1 := by simp
-      rw [hcast]
-      by_cases hk : zs.length = 0
-      · simp [hk]
-        grind
-      · have hkposNat : 0 < zs.length := Nat.pos_of_ne_zero hk
-        have hkpos : (0 : Int) < zs.length := by exact_mod_cast hkposNat
-        let k : Int := zs.length
-        let Q : Int := (zs.map fun z => z ^ 2).sum
-        let S : Int := zs.sum
-        have hih : S ^ 2 ≤ k * Q := by simpa [k, Q, S] using ih
-        have hv : 0 ≤ k * Q - S ^ 2 := by omega
-        have hsq : 0 ≤ (k * z - S) ^ 2 := sq_nonneg_int (k * z - S)
-        have hident : (k * z - S) ^ 2 + (k * Q - S ^ 2) =
-            k * (k * z ^ 2 - 2 * z * S + Q) := by grind
-        have hprod : 0 ≤ k * (k * z ^ 2 - 2 * z * S + Q) := by
-          rw [← hident]
-          omega
-        have hmain : 0 ≤ k * z ^ 2 - 2 * z * S + Q := by
-          by_cases hnonneg : 0 ≤ k * z ^ 2 - 2 * z * S + Q
-          · exact hnonneg
-          · have hneg : k * z ^ 2 - 2 * z * S + Q < 0 := by omega
-            have hmulneg : k * (k * z ^ 2 - 2 * z * S + Q) < 0 :=
-              Int.mul_neg_of_pos_of_neg (by simpa [k] using hkpos) hneg
-            omega
-        have hlhs : (z + S) ^ 2 = z ^ 2 + 2 * z * S + S ^ 2 := by grind
-        have hrhs : (k + 1) * (z ^ 2 + Q) = z ^ 2 + Q + k * z ^ 2 + k * Q := by grind
-        change (z + S) ^ 2 ≤ (k + 1) * (z ^ 2 + Q)
-        rw [hlhs, hrhs]
-        omega
 
-private theorem energy_partition (s : List Int) (c : Int) (r : Nat) :
-    PageMoments.energy s c =
-      PageMoments.energy (PageMoments.trimmed s c r) c +
-        PageMoments.energy (s.filter fun x => !(x - c).natAbs ≤ r) c := by
-  unfold PageMoments.energy PageMoments.trimmed
-  induction s with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      by_cases h : (x - c).natAbs ≤ r
-      · simp [h, ih]
-        grind
-      · simp [h, ih]
-        grind
 
-private theorem centered_partition (s : List Int) (c : Int) (r : Nat) :
-    s.sum - (s.length : Int) * c =
-      ((PageMoments.trimmed s c r).sum - ((PageMoments.trimmed s c r).length : Int) * c) +
-        ((s.filter fun x => !(x - c).natAbs ≤ r).map fun x => x - c).sum := by
-  unfold PageMoments.trimmed
-  induction s with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      by_cases h : (x - c).natAbs ≤ r
-      · simp [h]
-        have hleft : x + xs.sum - ((xs.length : Int) + 1) * c =
-            (x - c) + (xs.sum - (xs.length : Int) * c) := by grind
-        rw [hleft, ih]
-        grind
-      · simp [h]
-        have hleft : x + xs.sum - ((xs.length : Int) + 1) * c =
-            (x - c) + (xs.sum - (xs.length : Int) * c) := by grind
-        rw [hleft, ih]
-        grind
 
-private theorem trimmed_length_add_outside (s : List Int) (c : Int) (r : Nat) :
-    (PageMoments.trimmed s c r).length + (s.filter fun x => !(x - c).natAbs ≤ r).length = s.length := by
-  unfold PageMoments.trimmed
-  induction s with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      by_cases h : (x - c).natAbs ≤ r
-      · simp [h]
-        omega
-      · simp [h]
-        omega
 
 theorem sound_PageMoments_TrimError : PageMoments.TrimError.Goal := by
   intro s c r
@@ -1017,38 +602,13 @@ theorem sound_PageMoments_TrimError : PageMoments.TrimError.Goal := by
 
 /-! ### HeavyBounds.TwoHashes -/
 
-private theorem sum_map_le_sum_nat {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      have hx := h x (by simp)
-      have ht : ∀ y ∈ xs, f y ≤ g y := by intro y hy; exact h y (by simp [hy])
-      have := ih ht
-      omega
 
-private theorem count_le_hash_count (b : List Nat) (h : Nat → Nat) (x : Nat) :
-    b.count x ≤ (b.map h).count (h x) := by
-  induction b with
-  | nil => simp
-  | cons y ys ih =>
-      rw [List.count_cons, List.map_cons, List.count_cons]
-      by_cases hyb : (y == x) = true
-      · have hy : y = x := of_decide_eq_true hyb
-        subst y
-        simp [ih]
-      · by_cases hhyb : (h y == h x) = true
-        · simp [hyb, hhyb]
-          omega
-        · simp [hyb, hhyb]
-          exact ih
 
 theorem sound_HeavyBounds_TwoHashes : HeavyBounds.TwoHashes.Goal := by
   intro a b h g
   change (a.map fun x => b.count x).sum ≤
     (a.map fun x => min ((b.map h).count (h x)) ((b.map g).count (g x))).sum
-  apply sum_map_le_sum_nat
+  apply sum_map_le
   intro x hx
   have hh := count_le_hash_count b h x
   have hg := count_le_hash_count b g x
@@ -1193,7 +753,7 @@ private theorem joinSize_le_length_mul_cap (a b : List Nat) :
   unfold joinSize
   calc
     (a.map fun x => b.count x).sum ≤ (a.map fun _ => HeavyBounds.cap b).sum := by
-      apply sum_map_le_sum_nat
+      apply sum_map_le
       intro x hx
       by_cases hxb : x ∈ b
       · exact count_le_cap b x hxb
@@ -1636,39 +1196,7 @@ theorem sound_HeavyBounds_MonotoneRefine : HeavyBounds.MonotoneRefine.Goal := by
 
 /-! ### HeavyBounds.AliasError -/
 
-private theorem countP_map_count (b : List Nat) (f : Nat → Nat) (x : Nat) :
-    (b.map f).count (f x) = b.countP (fun y => f x == f y) := by
-  have h : (b.map f).count (f x) = b.countP (fun y => f y == f x) := by
-    induction b with
-    | nil => simp
-    | cons y ys ih =>
-        simp only [List.count_cons, List.map_cons, List.countP_cons]
-        by_cases hy : (f y == f x) = true
-        · simp [hy, ih]
-        · simp [hy, ih]
-  rw [h]
-  congr 1
-  funext y
-  rw [beq_comm_nat]
 
-private theorem countP_bucket_split (b : List Nat) (f : Nat → Nat) (x : Nat) :
-    b.countP (fun y => f x == f y) =
-      b.count x + b.countP (fun y => y != x && f x == f y) := by
-  induction b with
-  | nil => simp
-  | cons y ys ih =>
-      simp only [List.countP_cons, List.count_cons]
-      by_cases hyb : (y == x) = true
-      · have hy : y = x := of_decide_eq_true hyb
-        subst y
-        simp [ih]
-        omega
-      · by_cases hfy : (f x == f y) = true
-        · simp [hyb, hfy, ih]
-          have hyne : ¬ y = x := by intro heq; exact hyb (by simp [heq])
-          simp [hyne]
-          omega
-        · simp [hyb, hfy, ih]
 
 theorem sound_HeavyBounds_AliasError : HeavyBounds.AliasError.Goal := by
   intro a b f

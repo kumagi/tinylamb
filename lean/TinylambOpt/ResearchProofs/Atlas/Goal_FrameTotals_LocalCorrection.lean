@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.Atlas.Goal_FrameTotals_RowIncidence
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6d80c06ae9
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_FrameTotals_LocalCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6d80c06ae9.V1 (zipIdx_append)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.FrameTotals
@@ -32,14 +34,6 @@ def vecs : Nat → List (List Int)
     ((-3 : Int) - 4) * (size x + 1) * (size y + 1))))
 
 /-- zipIdx の append に対する挙動。 -/
-private theorem zipIdx_append {α : Type} (xs ys : List α) (n : Nat) :
-    (xs ++ ys).zipIdx n = xs.zipIdx n ++ ys.zipIdx (n + xs.length) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.cons_append, List.zipIdx_cons, List.length_cons, ih]
-      congr 1
-      ac_rfl
 
 theorem sound_FrameTotals_LocalCorrection : FrameTotals.LocalCorrection.Goal := by
   intro x y a b

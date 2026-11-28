@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_29ff177e6c
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
 
 /-!
@@ -15,36 +16,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PredicateOrder_RepeatedGuard
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_29ff177e6c.V1 (actual_append filter_true_rows survivors survivors_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.PredicateOrder
 
-private def survivors (ts : List (Nat × (Nat → Bool))) (rows : List Nat) : List Nat :=
-  rows.filter (fun r => ts.all (fun t => t.2 r))
 
-private theorem filter_true_rows (rows : List Nat) : rows.filter (fun _ => true) = rows := by
-  induction rows with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
-private theorem survivors_cons (c p ts rows) :
-    survivors ((c, p) :: ts) rows = survivors ts (rows.filter p) := by
-  unfold survivors
-  simp only [List.all_cons]
-  ext r
-  simp [Bool.and_comm]
 
-private theorem actual_append (ts us : List (Nat × (Nat → Bool))) (rows : List Nat) :
-    actual (ts ++ us) rows = actual ts rows + actual us (survivors ts rows) := by
-  induction ts generalizing rows with
-  | nil =>
-      simp [actual, survivors, filter_true_rows]
-  | cons t ts ih =>
-      rcases t with ⟨c, p⟩
-      simp only [List.cons_append, actual]
-      rw [ih]
-      rw [survivors_cons]
-      omega
 
 private theorem survivors_filter_idem (ts : List (Nat × (Nat → Bool)))
     (p : Nat → Bool) (rows : List Nat) :

@@ -1,6 +1,6 @@
 # 最適化トグルビットをキーに含むプランキャッシュ無効化の完全再現性
 
-**未証明。** `PreparedPlanCache` やスレッドローカル `CurrentCompiledPlans` に加え、`TINYLAMB_DISABLE_*` 等の実行時最適化トグルビット列（`BytecodeOptToggleBits`）をキャッシュキーへ組み込むことで、トグル切替時の古いプラン再利用を防ぎつつヒット時は再コンパイルを省く契約を検証する。
+**証明済み。** `PreparedPlanCache` やスレッドローカル `CurrentCompiledPlans` に加え、`TINYLAMB_DISABLE_*` 等の実行時最適化トグルビット列（`BytecodeOptToggleBits`）をキャッシュキーへ組み込むことで、トグル切替時の古いプラン再利用を防ぎつつヒット時は再コンパイルを省く契約を検証する。
 
 ## 提出型
 

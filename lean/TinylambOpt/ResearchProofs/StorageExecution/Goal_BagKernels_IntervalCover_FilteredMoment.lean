@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_464ac713eb
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_48932c4ac7
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c0b50d9418
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,26 +17,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_IntervalCover_FilteredMoment
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c0b50d9418.V1 (sum_eq_zero_of_all_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_48932c4ac7.V1 (eraseDups_eq_self_of_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_464ac713eb.V1 (sum_map_ite_filter)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.IntervalCover
 
-private theorem eraseDups_eq_self_of_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} (h : l.Nodup) : l.eraseDups = l := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.nodup_cons] at h
-      rw [List.eraseDups_cons]
-      have hf : (as.filter fun b => !b == a) = as := by
-        apply List.filter_eq_self.mpr
-        intro b hb
-        have hba : b ≠ a := by
-          intro heq
-          exact h.1 (heq ▸ hb)
-        simp [hba]
-      rw [hf, ih h.2]
 
 private theorem sum_map_add {α : Type} (f g : α → Nat) (l : List α) :
     (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
@@ -51,11 +42,6 @@ private theorem sum_bool_mul_filter {α : Type} (p : α → Bool) (f : α → Na
       · have hf : p a = false := by cases hpa : p a <;> simp_all
         simp [hf, ih]
 
-private theorem sum_map_ite_filter {α : Type} (p : α → Bool) (f : α → Nat) (l : List α) :
-    (l.map (fun x => if p x then f x else 0)).sum = ((l.filter p).map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => by_cases h : p a <;> simp [h, ih]
 
 private theorem filter_range_add_self (s n : Nat) :
     (List.range (s+n)).filter (fun k => s ≤ k && k < s+n) = (List.range n).map (fun i => s+i) := by
@@ -119,13 +105,6 @@ private theorem mass_eq_zero_of_ge_peak (rs : List (Nat × Nat)) {k : Nat}
   have hnot : ¬ (r.1 ≤ k ∧ k < r.1 + r.2) := by omega
   simpa using hnot
 
-private theorem sum_eq_zero_of_all_zero (l : List Nat) (h : ∀ x ∈ l, x = 0) : l.sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      have ha := h a (by simp)
-      have hr : ∀ x ∈ l, x = 0 := by intro x hx; exact h x (by simp [hx])
-      simp [ha, ih hr]
 
 private theorem sum_mass_range_tail (rs : List (Nat × Nat)) (f : Nat → Nat)
     (M M' : Nat) (hM : M = peak (rs.map (fun r => r.1+r.2)))

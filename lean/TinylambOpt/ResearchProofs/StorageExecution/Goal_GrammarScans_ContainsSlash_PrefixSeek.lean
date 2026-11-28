@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_ContainsSlash_PrefixSeek
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0.V1 (ed_applyT_chain)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length power_zero)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -39,13 +43,7 @@ example : check := by native_decide
 
 /-! ## Table facts -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length] using hq
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
 private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
   induction n using Nat.strongRecOn with
@@ -60,9 +58,6 @@ private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.leng
         · rw [chain_length, ihh]
         · rw [chain_length, chain_length, ihh]
 
-private theorem power_zero (t : Table) : power 0 t = List.range t.length := by
-  unfold power
-  simp
 
 private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
     applyT (power 0 t) q = q := by
@@ -174,7 +169,7 @@ private theorem applyT_power_of_compile (xs : Bytes) (t : Table) (hlen : t.lengt
         by_cases heven : m % 2 == 0
         · have heven' : m % 2 = 0 := beq_iff_eq.mp heven
           simp [heven']
-          rw [applyT_chain _ _ q (by simpa [hlenP] using hq)]
+          rw [ed_applyT_chain _ _ q (by simpa [hlenP] using hq)]
           rw [ihH q hq]
           have hqH : ((List.replicate (m / 2) xs).flatten).foldl reader.step q < reader.states := cs_foldl_bounded _ hq
           rw [ihH _ hqH]
@@ -186,8 +181,8 @@ private theorem applyT_power_of_compile (xs : Bytes) (t : Table) (hlen : t.lengt
           simp [hodd]
           have hlenSq : (chain (power (m / 2) t) (power (m / 2) t)).length = reader.states := by
             rw [chain_length, hlenP]
-          rw [applyT_chain _ _ q (by simpa [hlenSq] using hq)]
-          rw [applyT_chain _ _ q (by simpa [hlenP] using hq)]
+          rw [ed_applyT_chain _ _ q (by simpa [hlenSq] using hq)]
+          rw [ed_applyT_chain _ _ q (by simpa [hlenP] using hq)]
           rw [ihH q hq]
           have hqH : ((List.replicate (m / 2) xs).flatten).foldl reader.step q < reader.states := cs_foldl_bounded _ hq
           rw [ihH _ hqH]
@@ -205,7 +200,7 @@ private theorem applyT_compile_cs (x : Rope) {q : Nat} (hq : q < reader.states) 
   | cat a b ihA ihB =>
       have hqa_len : q < (compile reader a).length := by simpa [compile_length] using hq
       rw [show compile reader (.cat a b) = chain (compile reader a) (compile reader b) by rfl]
-      rw [applyT_chain _ _ q hqa_len]
+      rw [ed_applyT_chain _ _ q hqa_len]
       rw [ihA hq]
       have hqa : (expand a).foldl reader.step q < reader.states := cs_foldl_bounded _ hq
       rw [ihB hqa]

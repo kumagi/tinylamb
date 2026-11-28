@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_40080ca647
 import TinylambOpt.ResearchGoals.ClickstreamLayout.Execution
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_40080ca647.V1 (andBool notAnd notOr orBool orOfOrBool)
 
 namespace TinylambOpt.ResearchProofs.Batch5.ClickstreamLayout.Execution.Goal_ClockRange
 
@@ -25,34 +28,10 @@ namespace Scratch.ClickstreamLayout.ClockRange
 open TinylambOpt.ResearchGoals.ClickstreamLayout.Execution
 open ClockRange
 
-private theorem orBool {p q : Prop} [Decidable p] [Decidable q] (h : p ∨ q) : (decide p || decide q) = true := by
-  rw [Bool.or_eq_true_iff]
-  rcases h with hp | hq
-  · exact .inl (by rw [decide_eq_true_eq]; exact hp)
-  · exact .inr (by rw [decide_eq_true_eq]; exact hq)
 
-private theorem andBool {p q : Prop} [Decidable p] [Decidable q] (h : p ∧ q) : (decide p && decide q) = true := by
-  rw [Bool.and_eq_true]
-  exact ⟨by rw [decide_eq_true_eq]; exact h.1, by rw [decide_eq_true_eq]; exact h.2⟩
 
-private theorem orOfOrBool {p q : Prop} [Decidable p] [Decidable q] (h : (decide p || decide q) = true) : p ∨ q := by
-  rcases Bool.or_eq_true_iff.mp h with hp | hq
-  · exact .inl (of_decide_eq_true hp)
-  · exact .inr (of_decide_eq_true hq)
 
-private theorem notOr {p q : Prop} [Decidable p] [Decidable q] (h : ¬ (decide p || decide q) = true) : ¬ p ∧ ¬ q := by
-  rcases Decidable.em p with hp | hp
-  · exact absurd (orBool (Or.inl hp)) h
-  · rcases Decidable.em q with hq | hq
-    · exact absurd (orBool (Or.inr hq)) h
-    · exact ⟨hp, hq⟩
 
-private theorem notAnd {p q : Prop} [Decidable p] [Decidable q] (h : ¬ (decide p && decide q) = true) : ¬ p ∨ ¬ q := by
-  rcases Decidable.em p with hp | hp
-  · right
-    intro hq
-    exact h (andBool ⟨hp, hq⟩)
-  · left; exact hp
 
 private theorem inside_true (l h v : Int) (h1 : l ≤ v) (h2 : v < h) :
     inside l h v = true := by

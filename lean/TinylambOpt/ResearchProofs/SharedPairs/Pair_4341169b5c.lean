@@ -1,0 +1,79 @@
+import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchGoals.Compression.Wire
+
+set_option maxHeartbeats 400000
+set_option maxRecDepth 20000
+set_option linter.unusedSimpArgs false
+set_option linter.deprecated false
+
+namespace TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c
+open TinylambOpt.ResearchGoals.Compression.Wire
+open TinylambOpt.ResearchGoals.Compression.Predictors
+
+namespace V1
+theorem width_eq (n : Nat) (hn : n ≠ 0) : width n = n.log2 + 1 := by
+  unfold width
+  simp [hn]
+
+theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
+  by_cases hn : n = 0
+  · subst hn
+    simp [width]
+  · rw [width_eq n hn]
+    exact Nat.lt_log2_self
+
+theorem width_le_iff (n W : Nat) (hn : n ≠ 0) : width n ≤ W ↔ n < 2 ^ W := by
+  rw [width_eq n hn]
+  constructor
+  · intro h
+    exact (Nat.log2_lt hn).mp (by omega)
+  · intro h
+    have hh := (Nat.log2_lt hn).mpr h
+    omega
+
+theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 128 ^ k := by
+  unfold ubytes
+  constructor
+  · intro h
+    have hw7 : (width n + 6) / 7 ≤ k := (Nat.max_le.mp h).2
+    have hw : width n ≤ 7 * k := by
+      have hh := (Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)).mp hw7
+      omega
+    calc n < 2 ^ width n := lt_two_pow_width n
+      _ ≤ 2 ^ (7 * k) := Nat.pow_le_pow_right (by decide : 0 < 2) hw
+      _ = 128 ^ k := by
+        have h128 : (128 : Nat) = 2 ^ 7 := by decide
+        rw [h128, ← Nat.pow_mul]
+  · intro h
+    apply Nat.max_le.mpr
+    constructor
+    · omega
+    · have hw : width n ≤ 7 * k := by
+        by_cases hn : n = 0
+        · subst hn
+          simp [width]
+        · have hlt : n < 2 ^ (7 * k) := by
+            have h128 : (128 : Nat) = 2 ^ 7 := by decide
+            rw [h128, ← Nat.pow_mul] at h
+            exact h
+          exact (width_le_iff n (7 * k) hn).mpr hlt
+      rw [Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)]
+      omega
+
+theorem ubytes_pos (n : Nat) : 0 < ubytes n := by
+  unfold ubytes
+  omega
+
+theorem uleb_len_succ (n : Nat) (h : ¬ n < 128) :
+    (uleb n).length = 1 + (uleb (n / 128)).length := by
+  rw [uleb]
+  simp [h]
+  omega
+
+theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
+  unfold byteCount
+  exact Nat.div_le_div_right (by omega)
+
+end V1
+
+end TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c

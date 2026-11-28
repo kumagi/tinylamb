@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_257ed455f9
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_BestFrame_NegativePage
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_257ed455f9.V1 (max0_le sum_nonpos)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -24,14 +26,6 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
     | n + 1 => (gen n).flatMap (fun xs => [-3, -2, -1, 0].map (fun v => xs ++ [v]))
   (gen 6).all (fun xs => BestFrame.measure xs == 0)
 
-private theorem sum_nonpos {xs : List Int} (h : ∀ a ∈ xs, a ≤ 0) : xs.sum ≤ 0 := by
-  induction xs with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.sum_cons]
-      have ha := h a (by simp)
-      have hi := ih (fun b hb => h b (by simp [hb]))
-      omega
 
 private theorem mem_of_window_mem {x w : Series} (hw : w ∈ windows x) :
     ∀ v ∈ w, v ∈ x := by
@@ -43,15 +37,6 @@ private theorem mem_of_window_mem {x w : Series} (hw : w ∈ windows x) :
   intro v hv
   exact List.mem_of_mem_drop (List.mem_of_mem_take hv)
 
-private theorem max0_le {xs : List Int} {c : Int} (hc : 0 ≤ c)
-    (h : ∀ a ∈ xs, a ≤ c) : max0 xs ≤ c := by
-  unfold max0
-  apply Int.max_le.mpr
-  constructor
-  · exact hc
-  · cases hm : xs.max? with
-    | none => simpa [hm]
-    | some m => exact (List.max?_le_iff hm).mpr h
 
 theorem sound_BestFrame_NegativePage : BestFrame.NegativePage.Goal := by
   intro x hx

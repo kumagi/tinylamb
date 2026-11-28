@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 import TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common_SpecializationCache
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4e97da471f
 
 /-!
 Reusing compiled SQL expressions depends on which specialization inputs preserve the
@@ -16,17 +17,13 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Goal_ProjectPair_ReplayBatch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4e97da471f.V1 (hone)
 
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.ProjectPair
 open TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common
 open TinylambOpt.ResearchGoals.JitFrontiers.CheckedRewrites
 
-private theorem hone : oneVersion ProjectPair.shape := by
-  intro c r hacc
-  unfold ProjectPair.shape
-  dsimp
-  by_cases hm : c.mode <;> simp [hm]
 private theorem hsu : substitute ProjectPair.shape := by
   apply substitute_of ProjectPair.shape
   · exact hone

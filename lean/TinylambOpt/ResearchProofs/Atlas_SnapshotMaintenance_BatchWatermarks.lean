@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c74c34b78f
 import TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_214b029ca5
 
 /-!
 Snapshot maintenance must preserve the rows visible to a SQL transaction across edits,
@@ -20,17 +22,13 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.SnapshotMaintenance.BatchWatermarks
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_214b029ca5.V1 (score_succ score_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c74c34b78f.V1 (beq_eq_decide score_append score_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.BatchWatermarks
 
 set_option maxHeartbeats 0
 
-private theorem beq_eq_decide (a b : Nat) : (a == b) = decide (a = b) := by
-  by_cases h : a == b
-  · have hab : a = b := beq_iff_eq.mp h
-    simp [hab]
-  · have hab : a ≠ b := by intro he; exact h (by simp [he])
-    simp [hab]
 
 private theorem mem_le_maxD (ns : List Nat) (n : Nat) (hn : n ∈ ns) : n ≤ ns.max?.getD 0 := by
   cases ns with
@@ -46,9 +44,6 @@ private theorem row_le_stamp (r : Row) (rs : List Row) (hr : r ∈ rs) : r.1 ≤
   apply mem_le_maxD
   exact List.mem_map.mpr ⟨r, hr, rfl⟩
 
-private theorem score_append (t : Nat) (xs ys : List Row) :
-    score t (xs ++ ys) = score t xs + score t ys := by
-  simp [score, visible, List.filter_append]
 
 private theorem score_flatten (t : Nat) (runs : List (List Row)) :
     score t runs.flatten = (runs.map (score t)).sum := by
@@ -76,36 +71,8 @@ private theorem score_summaries (t : Nat) (runs : List (List Row)) :
       · simp [summaries, score, visible, h, List.filter_map, Function.comp_def]
       · simp [summaries, score, visible, h, List.filter_map, Function.comp_def]
 
-private theorem score_cons (t : Nat) (a : Nat) (w : Int) (rs : List Row) :
-    score t ((a, w) :: rs) = (if a ≤ t then w else 0) + score t rs := by
-  by_cases h : a ≤ t <;> simp [score, visible, h]
 
-private theorem score_zero (xs : List Row) :
-    score 0 xs = ((xs.filter (fun r => r.1 == 0)).map Prod.snd).sum := by
-  induction xs with
-  | nil => simp [score, visible]
-  | cons r rs ih =>
-      rcases r with ⟨a, w⟩
-      rw [score_cons]
-      have ih' : score 0 rs = ((rs.filter (fun r => decide (r.1 = 0))).map Prod.snd).sum := by
-        simpa [beq_eq_decide] using ih
-      rw [ih']
-      by_cases haeq : a = 0 <;>
-        simp [haeq, beq_eq_decide] <;> omega
 
-private theorem score_succ (xs : List Row) (n : Nat) :
-    score (n + 1) xs = score n xs + ((xs.filter (fun r => r.1 == n + 1)).map Prod.snd).sum := by
-  induction xs with
-  | nil => simp [score, visible]
-  | cons r rs ih =>
-      rcases r with ⟨a, w⟩
-      rw [score_cons, score_cons]
-      have ih' : score (n + 1) rs =
-          score n rs + ((rs.filter (fun r => decide (r.1 = n + 1))).map Prod.snd).sum := by
-        simpa [beq_eq_decide] using ih
-      rw [ih']
-      by_cases h1 : a ≤ n + 1 <;> by_cases h0 : a ≤ n <;> by_cases haeq : a = n + 1 <;>
-        simp [h1, h0, haeq, beq_eq_decide] <;> omega
 
 theorem sound_PartialOpen :
     TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.BatchWatermarks.PartialOpen.Goal := by

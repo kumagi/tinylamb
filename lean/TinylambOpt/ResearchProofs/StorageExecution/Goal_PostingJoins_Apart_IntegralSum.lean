@@ -1,3 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e1ea1a7f73
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_836d081d7e
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,188 +18,27 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Apart_IntegralSum
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e1ea1a7f73.V1 (filter_lt_prefix_filter_lt searchBound_cut)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_836d081d7e.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V3 (opt)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (drop_take_eq_take_drop take_filter_prefix)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut SpansOrdered SpansSpec filter_member_cons_of_ordered filter_member_eq_flatMap getD_eq_getElem getD_toArray inR lt_min_iff_of_ltu member_append member_cons member_lower_bound member_opt_iff opt_append_ordered opt_eq opt_ordered optional_eq_opt sum_flatMap_nat take_sum_split valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.Apart
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private def opt (a b : Nat) : Ranges :=
-  TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b
 
-private theorem opt_eq (a b : Nat) : opt a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem member_opt_iff {a b y : Nat} :
-    member (opt a b) y ↔ a ≤ y ∧ y < b := by
-  by_cases h : a < b
-  · rw [opt_eq, if_pos h]
-    simp [member]
-  · rw [opt_eq, if_neg h]
-    simp [member]
-    omega
 
-private theorem member_append (r₁ r₂ : Ranges) (y : Nat) :
-    member (r₁ ++ r₂) y = (member r₁ y || member r₂ y) := by
-  simp [member, List.any_append]
 
-private theorem opt_ordered (a b : Nat) :
-    (opt a b).Pairwise (fun p q => p.2 ≤ q.1) ∧ ∀ p ∈ opt a b, p.1 ≤ p.2 := by
-  by_cases h : a < b
-  · rw [opt_eq, if_pos h]
-    simp [List.pairwise_cons, Nat.le_of_lt h]
-  · rw [opt_eq, if_neg h]
-    simp
 
-private theorem opt_append_ordered (a b c d u : Nat) (hbc : b ≤ c) :
-    (opt a (min u b) ++ opt c (min u d)).Pairwise (fun p q => p.2 ≤ q.1) ∧
-      ∀ p ∈ opt a (min u b) ++ opt c (min u d), p.1 ≤ p.2 := by
-  have hminb : min u b ≤ c := Nat.le_trans (Nat.min_le_right u b) hbc
-  refine ⟨?_, ?_⟩
-  · by_cases h₁ : a < min u b <;> by_cases h₂ : c < min u d <;>
-      rw [opt_eq, opt_eq] <;> simp [h₁, h₂, List.pairwise_cons] <;> omega
-  · intro p hp
-    simp only [List.mem_append] at hp
-    rcases hp with hp | hp
-    · by_cases h₁ : a < min u b
-      · rw [opt_eq, if_pos h₁] at hp
-        simp only [List.mem_singleton] at hp
-        subst p
-        simp_all
-        omega
-      · rw [opt_eq, if_neg h₁] at hp
-        simp at hp
-    · by_cases h₂ : c < min u d
-      · rw [opt_eq, if_pos h₂] at hp
-        simp only [List.mem_singleton] at hp
-        subst p
-        simp_all
-        omega
-      · rw [opt_eq, if_neg h₂] at hp
-        simp at hp
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat} (hy : y ∈ ys) : y < u := hv.2 y hy
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
-private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
-    (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
-    (hbelow : ∀ j, j < lo → xs.toList.getD j 0 < v)
-    (habove : ∀ j, hi ≤ j → j < xs.toList.length → v ≤ xs.toList.getD j 0)
-    (hs : xs.toList.Pairwise (· ≤ ·)) :
-    Cut xs.toList v (searchBound xs v fuel lo hi) ∧
-      lo ≤ searchBound xs v fuel lo hi ∧ searchBound xs v fuel lo hi ≤ hi := by
-  induction fuel generalizing lo hi with
-  | zero =>
-      have heq : lo = hi := by omega
-      subst hi
-      exact ⟨⟨hbelow, habove⟩, ⟨by simp [searchBound], by simp [searchBound]⟩⟩
-  | succ fuel ih =>
-      by_cases hge : lo ≥ hi
-      · have heq : lo = hi := by omega
-        subst hi
-        simp only [searchBound, hge, ↓reduceIte]
-        exact ⟨⟨hbelow, habove⟩, ⟨by simp [searchBound], by simp [searchBound]⟩⟩
-      · have hlt : lo < hi := by omega
-        let mid := (lo + hi) / 2
-        have hml : lo ≤ mid := by omega
-        have hmh : mid < hi := by omega
-        have hmid : mid < xs.size := by omega
-        have hmidlen : mid < xs.toList.length := by simpa using hmid
-        have hval : xs[mid]?.getD 0 = xs[mid] := by
-          rw [Array.getElem?_eq_getElem hmid, Option.getD_some]
-        have hlistval : xs.toList.getD mid 0 = xs[mid] := by
-          rw [← getD_toArray xs.toList mid, Array.getElem?_eq_getElem hmid, Option.getD_some]
-        have hpow : (2 : Nat) ^ (fuel + 1) = 2 * 2 ^ fuel := by
-          simp [Nat.pow_succ, Nat.mul_comm]
-        rw [searchBound]
-        simp only [hge, ↓reduceIte]
-        change Cut xs.toList v
-            (if xs[mid]?.getD 0 < v then searchBound xs v fuel (mid + 1) hi
-              else searchBound xs v fuel lo mid) ∧
-          lo ≤ (if xs[mid]?.getD 0 < v then searchBound xs v fuel (mid + 1) hi
-            else searchBound xs v fuel lo mid) ∧
-          (if xs[mid]?.getD 0 < v then searchBound xs v fuel (mid + 1) hi
-            else searchBound xs v fuel lo mid) ≤ hi
-        rw [hval]
-        by_cases hv : xs[mid] < v
-        · rw [if_pos hv]
-          have hbelow' : ∀ j, j < mid + 1 → xs.toList.getD j 0 < v := by
-            intro j hj
-            by_cases heq : j = mid
-            · subst j
-              rw [hlistval]
-              exact hv
-            · have hjm : j < mid := by omega
-              have hjlen : j < xs.toList.length := by
-                simpa using (by omega : j < xs.size)
-              by_cases hjl : j < lo
-              · exact hbelow j hjl
-              · have hrel : xs.toList.getD j 0 ≤ xs.toList.getD mid 0 := by
-                  have hpair := hs.rel_getElem_of_lt hjlen hmidlen hjm
-                  rw [← getD_eq_getElem hjlen, ← getD_eq_getElem hmidlen] at hpair
-                  exact hpair
-                rw [hlistval] at hrel
-                omega
-          have hf' : hi - (mid + 1) < 2 ^ fuel := by
-            rw [hpow] at hf
-            omega
-          have hres := ih (mid + 1) hi (by omega) (by omega) hf' hbelow' habove
-          obtain ⟨hc, hlb, hub⟩ := hres
-          exact ⟨hc, by omega, hub⟩
-        · rw [if_neg hv]
-          have habove' : ∀ j, mid ≤ j → j < xs.toList.length → v ≤ xs.toList.getD j 0 := by
-            intro j hj hjlen
-            by_cases heq : j = mid
-            · subst j
-              rw [hlistval]
-              omega
-            · have hmj : mid < j := by omega
-              by_cases hjh : hi ≤ j
-              · exact habove j hjh hjlen
-              · have hrel : xs.toList.getD mid 0 ≤ xs.toList.getD j 0 := by
-                  have hpair := hs.rel_getElem_of_lt hmidlen hjlen hmj
-                  rw [← getD_eq_getElem hmidlen, ← getD_eq_getElem hjlen] at hpair
-                  exact hpair
-                rw [hlistval] at hrel
-                omega
-          have hf' : mid - lo < 2 ^ fuel := by
-            rw [hpow] at hf
-            omega
-          have hres := ih lo mid hml (by omega) hf' hbelow habove'
-          obtain ⟨hc, hlb, hub⟩ := hres
-          exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]
-      omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -274,74 +116,9 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem drop_take_eq_take_drop {α : Type} (xs : List α) (i j : Nat) (hij : i ≤ j) :
-    (xs.drop i).take (j - i) = (xs.take j).drop i := by
-  induction xs generalizing i j with
-  | nil => simp
-  | cons x xs ih =>
-      cases i with
-      | zero => simp
-      | succ i =>
-          cases j with
-          | zero => omega
-          | succ j =>
-              simp only [List.drop_succ_cons, List.take_succ_cons, Nat.succ_sub_succ]
-              exact ih i j (by omega)
 
-private abbrev inR (a b y : Nat) : Bool := a ≤ y && y < b
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hxa : x < a
-      · have hxb : x < b := by omega
-        simp [hxa, hxb, ih hs']
-      · by_cases hxb : x < b
-        · have hax : a ≤ x := by omega
-          have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hax, hnil, ih hs']
-        · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          have hnil_ab : xs.filter (fun y => inR a b y) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [inR, decide_eq_true_eq, Bool.and_eq_true]
-            intro hay
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
-private theorem take_filter_prefix {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
-    ys.take (ys.filter (fun x => decide (x < v))).length =
-      ys.filter (fun x => decide (x < v)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hx : x < v
-      · simp [hx, ih hs']
-      · have hnil : xs.filter (fun y => decide (y < v)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hx, hnil]
 
 private theorem slice_eq_filter {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b : Nat) :
     slice ys a b = ys.filter (fun y => inR a b y) := by
@@ -377,21 +154,7 @@ private theorem slice_length {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b
     rw [hz]
     simp
 
-private theorem sum_flatMap_nat {α : Type} (xs : List α) (f : α → List Nat) :
-    (xs.flatMap f).sum = (xs.map (fun x => (f x).sum)).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [List.flatMap_cons, List.sum_cons, ih, Nat.add_assoc]
 
-private theorem take_sum_split (ys : List Nat) (p q : Nat) (hpq : p ≤ q) :
-    (ys.take q).sum = (ys.take p).sum + ((ys.drop p).take (q - p)).sum := by
-  have hlist : ys.take q = ys.take p ++ (ys.drop p).take (q - p) := by
-    calc
-      ys.take q = (ys.take q).take p ++ (ys.take q).drop p :=
-        (List.take_append_drop p (ys.take q)).symm
-      _ = ys.take p ++ (ys.drop p).take (q - p) := by
-        rw [List.take_take, Nat.min_eq_left hpq, List.drop_take]
-  rw [hlist, List.sum_append]
 
 private theorem slice_sum {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b : Nat) :
     (slice ys a b).sum = sumAt ys (lower ys b) - sumAt ys (lower ys a) := by
@@ -418,73 +181,11 @@ private theorem total_eq_seek_sum {s : Search} {u t x : Nat} {ys : List Nat}
   obtain ⟨a, b⟩ := p
   simp [slice_sum hs]
 
-private def SpansSpec (s : Search) : Prop :=
-  ∀ u t x y, y < u → (member (s.spans u t x) y ↔ s.test t x y = true)
 
-private def SpansOrdered (s : Search) : Prop :=
-  ∀ u t x, (s.spans u t x).Pairwise (fun p q => p.2 ≤ q.1) ∧
-    ∀ p ∈ s.spans u t x, p.1 ≤ p.2
 
-private theorem member_cons {a b : Nat} {rs : Ranges} {y : Nat} :
-    member ((a, b) :: rs) y = (inR a b y || member rs y) := by
-  simp [member]
 
-private theorem member_lower_bound {rs : Ranges} {b y : Nat}
-    (hb : ∀ p ∈ rs, b ≤ p.1) (hm : member rs y = true) : b ≤ y := by
-  unfold member at hm
-  rw [List.any_eq_true] at hm
-  rcases hm with ⟨p, hpm, hpred⟩
-  have hbp := hb p hpm
-  simp only [decide_eq_true_eq, Bool.and_eq_true] at hpred
-  omega
 
-private theorem filter_member_cons_of_ordered {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} {rs : Ranges}
-    (hb : ∀ p ∈ rs, b ≤ p.1) (hrs : rs.Pairwise (fun p q => p.2 ≤ q.1)) :
-    ys.filter (fun y => member ((a, b) :: rs) y) =
-      ys.filter (fun y => inR a b y) ++ ys.filter (fun y => member rs y) := by
-  induction ys with
-  | nil => simp
-  | cons y ys ih =>
-      have hs' : ys.Pairwise (· ≤ ·) := hs.tail
-      have ih' := ih hs'
-      by_cases h₁ : inR a b y = true
-      · have hnot : ¬ member rs y = true := by
-          intro hm
-          have hby := member_lower_bound hb hm
-          simp only [inR, decide_eq_true_eq, Bool.and_eq_true] at h₁
-          omega
-        have h₂ : member rs y = false := by simpa [hnot]
-        simp [member_cons, h₁, h₂]
-        exact ih'
-      · by_cases h₂ : member rs y = true
-        · have hby : b ≤ y := member_lower_bound hb h₂
-          have hnil : ys.filter (fun z => inR a b z) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro z hz
-            simp only [inR, decide_eq_true_eq, Bool.and_eq_true]
-            intro haz
-            have hyz : y ≤ z := List.rel_of_pairwise_cons hs hz
-            omega
-          simpa [member_cons, h₁, h₂, hnil] using ih'
-        · simp [member_cons, h₁, h₂]
-          exact ih'
 
-private theorem filter_member_eq_flatMap {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {rs : Ranges} (hrs : rs.Pairwise (fun p q => p.2 ≤ q.1))
-    (hrs_wf : ∀ p ∈ rs, p.1 ≤ p.2) :
-    ys.filter (fun y => member rs y) =
-      rs.flatMap (fun (a, b) => ys.filter (fun y => inR a b y)) := by
-  induction rs with
-  | nil => simp [member]
-  | cons p rs ih =>
-      obtain ⟨a, b⟩ := p
-      simp only [List.flatMap_cons]
-      have hb : ∀ q ∈ rs, b ≤ q.1 := fun q hq => (List.pairwise_cons.mp hrs).1 q hq
-      have hrs' := (List.pairwise_cons.mp hrs).2
-      have hrs_wf' : ∀ q ∈ rs, q.1 ≤ q.2 :=
-        fun q hq => hrs_wf q (List.mem_cons_of_mem _ hq)
-      rw [filter_member_cons_of_ordered hs hb hrs', ih hrs' hrs_wf']
 
 private theorem seek_eq_filter_member {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
     {rs : Ranges} (hrs : rs.Pairwise (fun p q => p.2 ≤ q.1))
@@ -518,20 +219,7 @@ private theorem integralSum_of_spec {s : Search}
 
 
 
-private theorem optional_eq_opt (a b : Nat) :
-    TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = opt a b := rfl
 
-private theorem lt_min_iff_of_ltu {u b y : Nat} (hyu : y < u) :
-    y < min u b ↔ y < b := by
-  constructor
-  · intro h
-    exact Nat.lt_of_lt_of_le h (Nat.min_le_right u b)
-  · intro h
-    by_cases hb : b ≤ u
-    · rw [Nat.min_eq_right hb]
-      exact h
-    · rw [Nat.min_eq_left (by omega)]
-      exact hyu
 
 /-! For `Apart`, the two stored intervals are `[0, min u (x-t))` for the
 `y + t < x` side and `[x+t+1, u)` for the `x + t < y` side; both are clipped

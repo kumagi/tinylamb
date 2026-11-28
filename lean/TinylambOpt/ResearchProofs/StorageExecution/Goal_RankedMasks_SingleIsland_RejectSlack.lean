@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_608e6518f3
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_bbc5f551fe
 
 /-!
 A validity or selection mask plus its prefix rank can map logical row positions to
@@ -13,6 +15,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_SingleIsland_RejectSlack
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_bbc5f551fe.V1 (count_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_608e6518f3.V1 (bind_cons_isNone)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.SingleIsland
@@ -27,14 +31,7 @@ private def check : Bool :=
 #eval check
 
 -- `count` splits into the false-branch (`lowCount`) and the true-branch.
-private theorem count_succ (m : Machine) (n q : Nat) :
-    count m (n + 1) q =
-      lowCount m n q + ((m.step q true).map (count m n)).getD 0 := by
-  rfl
 
-private theorem bind_cons_isNone (o : Option (List Bool)) (b : Bool) :
-    (o.bind fun bs => some (b :: bs)).isNone = o.isNone := by
-  cases o <;> simp
 
 -- In fact every machine rejects exactly the ranks outside its code space:
 -- unrank follows the same branch partition as count, so an failed step only

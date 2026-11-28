@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_374c754ac8
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2991da5a54
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +17,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_SlashDepth_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2991da5a54.V1 (flatten_replicate_add length_expand sum_replicate_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_374c754ac8.V1 (applyT_chain compile_length power_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -58,43 +62,10 @@ example : check := by native_decide
 
 /-! ## Generic closed-reader facts. -/
 
-private theorem sum_replicate_nat (n m : Nat) :
-    (List.replicate n m).sum = n * m := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [List.replicate_succ, ih, Nat.succ_mul, Nat.add_comm]
 
-private theorem length_expand (x : Rope) : extent x = (expand x).length := by
-  induction x with
-  | lit s => rfl
-  | cat a b iha ihb => simp [extent, expand, iha, ihb]
-  | rep k a iha =>
-      simp only [extent, expand, List.length_flatten, List.map_replicate,
-        sum_replicate_nat, iha]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, power_length, ih]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
 private def Closed (r : Reader) : Prop :=
   ∀ q b, q < r.states → r.step q b < r.states
@@ -105,15 +76,6 @@ private theorem foldl_closed (r : Reader) (h : Closed r) (s : Bytes) (q : Nat)
   | nil => exact hq
   | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem power_apply_of (r : Reader) (h : Closed r) (x : Rope)
     (ha : ∀ q, q < r.states →

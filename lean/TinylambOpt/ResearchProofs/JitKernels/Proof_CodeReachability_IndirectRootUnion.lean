@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6bad92a3b6
 import TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
 set_option maxHeartbeats 0
@@ -24,12 +25,9 @@ step follows by pushing the disjunction through the two cases (the already-marke
 case via the induction hypothesis, the edge case by transporting the witness). -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.CodeReachability_IndirectRootUnion
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6bad92a3b6.V1 (grow_mem)
 open TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
-private theorem grow_mem (heap : List Obj) (live : List Key) (k : Key) :
-    k ∈ grow heap live ↔ k ∈ live ∨ ∃ x ∈ live, k ∈ edges heap x := by
-  show k ∈ (live ++ live.flatMap (edges heap)).eraseDups ↔ _
-  rw [List.mem_eraseDups, List.mem_append, List.mem_flatMap]
 
 theorem sound : IndirectRootUnion.Goal := by
   intro heap a b n

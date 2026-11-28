@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b2b8e6a953
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_108a0a2842
 import TinylambOpt.ResearchGoals.JitKernels.ConflictScatter
 
 /-!
@@ -15,14 +17,10 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ConflictScatter_ZeroDeltaLeaderElision
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b2b8e6a953.V1 (filter_swap)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_108a0a2842.V1 (filtered_map_single)
 open TinylambOpt.ResearchGoals.JitKernels.ConflictScatter
 
-private theorem filter_swap {α : Type} (l : List α) (p q : α → Bool) :
-    (l.filter p).filter q = (l.filter q).filter p := by
-  induction l with
-  | nil => rfl
-  | cons a t ih =>
-      by_cases hpa : p a = true <;> by_cases hqa : q a = true <;> simp [hpa, hqa, ih]
 
 private theorem sum_filter_neZero (l : List (Nat × Int)) :
     ((l.filter (fun u => u.2 != 0)).map Prod.snd).sum = (l.map Prod.snd).sum := by
@@ -49,39 +47,6 @@ decreasing_by
   simp only [List.length_cons]
   exact Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.succ_le_succ (List.length_filter_le _ _))
 
-private theorem filtered_map_single (ks : List Nat) (hf : ks.Nodup) (f : Nat → Int) (k : Nat) :
-    ((ks.map (fun x => (x, f x))).filter (fun u : Nat × Int => u.1 == k)).map Prod.snd =
-      if k ∈ ks then [f k] else [] := by
-  induction ks with
-  | nil => simp
-  | cons a t ih =>
-      obtain ⟨hat, htt⟩ := List.nodup_cons.mp hf
-      by_cases hak : a = k
-      · subst hak
-        have hnil : List.filter (fun u : Nat × Int => u.1 == a) (t.map fun x => (x, f x)) = [] := by
-          rw [List.filter_eq_nil_iff]
-          intro u hu h
-          rcases List.mem_map.mp hu with ⟨y, hy, hyu⟩
-          apply hat
-          have hxy : y = u.1 := congrArg Prod.fst hyu
-          have ha : u.1 = a := by simpa using h
-          rw [← ha, ← hxy]
-          exact hy
-        rw [List.map_cons,
-          List.filter_cons_of_pos (p := fun u : Nat × Int => u.1 == a) (by simp), hnil]
-        simp
-      · rw [List.map_cons,
-          List.filter_cons_of_neg (p := fun u : Nat × Int => u.1 == k)
-            (fun h => hak (by simpa using h)),
-          ih htt]
-        by_cases hkt : k ∈ t
-        · rw [if_pos hkt, if_pos (by simp [hkt])]
-        · have h2 : ¬ k ∈ a :: t := by
-            intro hmem
-            rcases List.mem_cons.mp hmem with h | h
-            · exact hak h.symm
-            · exact hkt h
-          rw [if_neg hkt, if_neg h2]
 
 private theorem delta_combine_sum (us : Updates) (k : Nat) :
     List.sum (List.map Prod.snd (List.filter (fun u : Nat × Int => u.1 == k) (combine us)))

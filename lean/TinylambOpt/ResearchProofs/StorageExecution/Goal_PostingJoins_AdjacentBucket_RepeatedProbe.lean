@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_778f190477
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_df6d0a7a92
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -15,6 +18,10 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_AdjacentBucket_RepeatedProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_df6d0a7a92.V1 (sum_map_add_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_778f190477.V1 (filter_lt_prefix_filter_lt width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (count_cons_add valid_lt valid_pairwise)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut getD_eq_getElem getD_toArray member_optional optional_eq sum_map_perm sum_zero_map)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.AdjacentBucket
@@ -22,40 +29,14 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 
 /-! ## Interval helpers -/
 
-private theorem optional_eq (a b : Nat) : optional a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem member_optional {a b y : Nat} :
-    member (optional a b) y ↔ a ≤ y ∧ y < b := by
-  by_cases h : a < b
-  · simp [optional_eq, h, member]
-  · simp [optional_eq, h, member]
-    omega
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) :
-    ys.Pairwise (· ≤ ·) := hv.1
 
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat}
-    (hy : y ∈ ys) : y < u := hv.2 y hy
 
 /-! ## Binary lower bound on a sorted column -/
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -145,19 +126,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
         obtain ⟨hc, hlb, hub⟩ := hres
         exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) := (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]; omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -276,41 +244,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
     rw [getD_eq_getElem hlen] at hlow hge
     omega
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-    have hs' := hs.tail
-    by_cases hxa : x < a
-    · have hxb : x < b := by omega
-      simp [hxa, hxb, ih hs']
-    · by_cases hxb : x < b
-      · have hax : a ≤ x := by omega
-        have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-          rw [List.filter_eq_nil_iff]
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hxa, hxb, hax, hnil, ih hs']
-      · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-          rw [List.filter_eq_nil_iff]
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        have hnil_ab : xs.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-          rw [List.filter_eq_nil_iff]
-          intro y hy
-          simp only [decide_eq_true_eq, Bool.and_eq_true]
-          intro hay
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
 private theorem lower_sub_eq_filter {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
     {a b : Nat} (hab : a ≤ b) :
@@ -558,28 +491,8 @@ private theorem eraseDups_nodup {α : Type} [DecidableEq α] [LawfulBEq α] (xs 
           · rfl)
   exact hmain xs.length xs rfl
 
-private theorem sum_map_perm {α : Type} (f : α → Nat) {l₁ l₂ : List α}
-    (h : l₁.Perm l₂) : (l₁.map f).sum = (l₂.map f).sum := by
-  induction h with
-  | nil => rfl
-  | cons a h ih => simp [ih]
-  | swap a b l => simp [Nat.add_comm, Nat.add_left_comm, Nat.add_assoc]
-  | trans h₁ h₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
-private theorem sum_map_add_nat {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
-private theorem sum_zero_map {α : Type} (xs : List α) (f : α → Nat)
-    (h : ∀ x ∈ xs, f x = 0) : (xs.map f).sum = 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-    have hx := h x (by simp)
-    have ht := ih (fun y hy => h y (by simp [hy]))
-    simp [hx, ht]
 
 private theorem sum_indicator_nodup {α : Type} [DecidableEq α] (xs : List α)
     (hnd : xs.Nodup) (a : α) (v : Nat) (ha : a ∈ xs) :
@@ -605,15 +518,6 @@ private theorem sum_indicator_nodup {α : Type} [DecidableEq α] (xs : List α)
         · exact hmem
       simp [hba, ih hnd'.2 hmem]
 
-private theorem count_cons_add {α : Type} [DecidableEq α] [LawfulBEq α]
-    (a : α) (xs : List α) (x : α) :
-    (a :: xs).count x = xs.count x + if x = a then 1 else 0 := by
-  by_cases hxa : x = a
-  · subst x
-    rw [List.count_cons_self]
-    simp
-  · rw [List.count_cons_of_ne (Ne.symm hxa)]
-    simp [hxa]
 
 private theorem sum_map_eraseDups_count_mul {α : Type} [DecidableEq α] [LawfulBEq α]
     (xs : List α) (f : α → Nat) :

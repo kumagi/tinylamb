@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TiePairs_FanoutBound
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384.V1 (sum_map_add_nat)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -88,11 +90,6 @@ private theorem count_cons_eq (a b : Int) (xs : Series) :
       simp
     simp [h, hne]
 
-private theorem sum_map_add_nat {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
 private theorem count_pos_of_mem (xs : Series) (a : Int) (ha : a ∈ xs) : 0 < xs.count a := by
   induction xs with

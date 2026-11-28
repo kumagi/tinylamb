@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c1a3069262
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_78a763bd08
 import TinylambOpt.ResearchGoals.PairRank
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d81317534c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4a4ab96c5c
 
 /-!
 Proved
@@ -9,26 +13,16 @@ The reference model is defined in `TinylambOpt.ResearchGoals.PairRank`.
 -/
 
 namespace TinylambOpt.ResearchProofs.PairRank
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c1a3069262.V1 (filter_eq_nil_of_all_false pow_succ_two)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4a4ab96c5c.V1 (perm_flatMap)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d81317534c.V1 (filter_length_mono)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_78a763bd08.V1 (sum_map_zero)
 
 open TinylambOpt.ResearchGoals.PairRank
 
 private def numLE (t : Nat) (xs ys : List Nat) : Nat :=
   (xs.flatMap fun x => ys.filter fun y => x + y ≤ t).length
 
-private theorem filter_length_mono {α : Type} (p q : α → Bool) (xs : List α)
-    (h : ∀ a, p a = true → q a = true) :
-    (xs.filter p).length ≤ (xs.filter q).length := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases hp : p x = true
-      · have hq : q x = true := h x hp
-        simp [List.filter_cons, hp, hq]
-        omega
-      · by_cases hq : q x = true
-        · simp [List.filter_cons, hp, hq]
-          omega
-        · simpa [List.filter_cons, hp, hq] using ih
 
 private theorem numLE_mono {t₁ t₂ : Nat} (h : t₁ ≤ t₂) (xs ys : List Nat) :
     numLE t₁ xs ys ≤ numLE t₂ xs ys := by
@@ -43,14 +37,6 @@ private theorem numLE_mono {t₁ t₂ : Nat} (h : t₁ ≤ t₂) (xs ys : List N
           omega))
       omega
 
-private theorem filter_eq_nil_of_all_false {α : Type} (p : α → Bool) {xs : List α}
-    (h : ∀ x ∈ xs, p x = false) : xs.filter p = [] := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : p x = false := h x (by simp)
-      have ht : ∀ z ∈ xs, p z = false := by intro z hz; exact h z (by simp [hz])
-      simp [List.filter_cons, hx, ih ht]
 
 private theorem filter_eq_self_of_le (t x : Nat) {ys : List Nat}
     (hall : ∀ y ∈ ys, x + y ≤ t) :
@@ -59,10 +45,6 @@ private theorem filter_eq_self_of_le (t x : Nat) {ys : List Nat}
   intro y hy
   exact decide_eq_true (hall y hy)
 
-private theorem sum_map_zero (xs : List Nat) : (xs.map fun _ => 0).sum = 0 := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simpa using ih
 
 private theorem numLE_nil_right (t : Nat) : ∀ xs : List Nat, numLE t xs [] = 0 := by
   intro xs
@@ -170,10 +152,6 @@ termination_by xs.length + ys.length
 private def IsAnswer (count : Nat → Nat) (k t : Nat) : Prop :=
   k < count t ∧ ∀ u < t, count u ≤ k
 
-private theorem pow_succ_two (n : Nat) : 2 ^ (n + 1) = 2 * 2 ^ n := by
-  rw [show n + 1 = Nat.succ n by omega]
-  rw [Nat.pow_succ]
-  omega
 
 private theorem search_is_answer (count : Nat → Nat)
     (hmono : ∀ a b : Nat, a ≤ b → count a ≤ count b)
@@ -308,16 +286,6 @@ private theorem kth_is_answer (L : List Nat) (hsort : Asc L) (k : Nat) (hk : k <
       exact Nat.min_eq_left (by omega)
     omega
 
-private theorem perm_flatMap {α β : Type} (f : α → List β) {l₁ l₂ : List α}
-    (p : l₁.Perm l₂) : (l₁.flatMap f).Perm (l₂.flatMap f) := by
-  induction p with
-  | nil => rfl
-  | cons a p ih =>
-      simpa using ih.append_left (f a)
-  | swap a b l =>
-      have h : (f b ++ f a).Perm (f a ++ f b) := (List.perm_append_comm (l₁ := f b) (l₂ := f a))
-      simpa using h.append_right (l.flatMap f)
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 private theorem perm_flatMap_fun {α β : Type} {l : List α} (f g : α → List β)
     (h : ∀ a ∈ l, (f a).Perm (g a)) : (l.flatMap f).Perm (l.flatMap g) := by

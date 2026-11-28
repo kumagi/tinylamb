@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_27e3dea3bd
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SplitHigh_ParallelEncode
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_27e3dea3bd.V1 (charge_append mergeSort_head_min objective parts_append parts_ne_nil plan_mem_parts)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh
@@ -32,54 +34,9 @@ open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh
   charge write fee (plan write fee 0 (a ++ b)) ≤
     charge write fee (plan write fee 0 a) + charge write fee (plan write fee 0 b))
 
-private def objective (f : Writer) (fee price : Nat) (ps : List (List Nat)) : Nat :=
-  charge f fee ps + price * seekWork ps
 
-private theorem parts_ne_nil (xs : List Nat) : parts xs ≠ [] := by
-  induction xs with
-  | nil => simp [parts]
-  | cons x xs ih =>
-      intro h
-      have hall := List.flatMap_eq_nil_iff.mp h
-      cases hp : parts xs with
-      | nil => exact ih hp
-      | cons ps rest =>
-          have hps := hall ps (by simp [hp])
-          cases ps with
-          | nil => simp at hps
-          | cons a rest => simp at hps
 
-private theorem mergeSort_head_min {α : Type} (le : α → α → Bool)
-    (trans : ∀ a b c : α, le a b = true → le b c = true → le a c = true)
-    (total : ∀ a b : α, (le a b || le b a) = true)
-    {l : List α} {a : α} {t : List α} (h : l.mergeSort le = a :: t) :
-    ∀ b ∈ l, le a b = true := by
-  have hs := List.pairwise_mergeSort trans total l
-  rw [h] at hs
-  have hhead : ∀ b ∈ t, le a b = true := (List.pairwise_cons.mp hs).1
-  intro b hb
-  have hb' : b ∈ l.mergeSort le := by simpa using hb
-  rw [h] at hb'
-  simp only [List.mem_cons] at hb'
-  rcases hb' with rfl | hbt
-  · simpa using total b b
-  · exact hhead b hbt
 
-private theorem plan_mem_parts (f : Writer) (fee price : Nat) (xs : List Nat) :
-    plan f fee price xs ∈ parts xs := by
-  let le := fun a b => decide (objective f fee price a ≤ objective f fee price b)
-  change ((parts xs).mergeSort le).head?.getD [] ∈ parts xs
-  cases hm : (parts xs).mergeSort le with
-  | nil =>
-      have hlen := List.length_mergeSort (parts xs) (le := le)
-      rw [hm] at hlen
-      exact (parts_ne_nil xs (List.length_eq_zero_iff.mp hlen.symm)).elim
-  | cons a t =>
-      change a ∈ parts xs
-      have hmem : a ∈ (parts xs).mergeSort le := by
-        rw [hm]
-        exact List.mem_cons_self
-      exact List.mem_mergeSort.mp hmem
 
 private theorem plan_min (f : Writer) (fee price : Nat) (xs : List Nat)
     (ps : List (List Nat)) (hps : ps ∈ parts xs) :
@@ -110,33 +67,8 @@ private theorem plan_min (f : Writer) (fee price : Nat) (xs : List Nat)
       rw [hm]
       exact hnat
 
-private theorem charge_append (f : Writer) (fee : Nat) (ps qs : List (List Nat)) :
-    charge f fee (ps ++ qs) = charge f fee ps + charge f fee qs := by
-  unfold charge
-  simp [List.map_append, List.sum_append]
 
 -- Appending two partitions of consecutive lists is a partition of the concatenation.
-private theorem parts_append (a b : List Nat) (pa pb : List (List Nat))
-    (ha : pa ∈ parts a) (hb : pb ∈ parts b) : pa ++ pb ∈ parts (a ++ b) := by
-  induction a generalizing pa with
-  | nil =>
-      simp [parts] at ha
-      subst pa
-      simpa using hb
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at ha
-      rcases ha with ⟨ps', hps', hmem⟩
-      have hrec : ps' ++ pb ∈ parts (xs ++ b) := ih ps' hps'
-      simp only [List.cons_append, parts, List.mem_flatMap]
-      refine ⟨ps' ++ pb, hrec, ?_⟩
-      match ps', hmem with
-      | [], hmem =>
-          simp at hmem
-          subst hmem
-          cases pb <;> simp
-      | a1 :: rest, hmem =>
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-          rcases hmem with rfl | rfl <;> cases pb <;> simp_all
 
 theorem sound_ParallelEncode : SplitHigh.ParallelEncode.Goal := by
   unfold SplitHigh.ParallelEncode.Goal parallelEncode

@@ -17,9 +17,11 @@ abbrev V := Option Int
 
 def nonNull (rows : List V) : List Int := rows.filterMap id
 
-/-- 1-based rank (ceil of num/den * n). -/
+/-- 1-based rank: `max 1 (ceil(num/den * n))` for non-empty input (so `p = 0`
+returns the minimum non-NULL value, matching SQL/GoogleSQL `PERCENTILE_DISC`),
+and `0` when `n = 0` or `den = 0`. -/
 def rankOf (num den n : Nat) : Nat :=
-  if den == 0 then 0 else (num * n + den - 1) / den
+  if den == 0 || n == 0 then 0 else max 1 ((num * n + den - 1) / den)
 
 def countLe (xs : List Int) (v : Int) : Nat := (xs.filter (fun x => x <= v)).length
 def countLt (xs : List Int) (v : Int) : Nat := (xs.filter (fun x => x < v)).length
@@ -45,6 +47,7 @@ example : rankOf 1 2 4 = 2 := by native_decide
 example : sortedPick [some 3, none, some 1, some 2] 1 2 = some 2 := by native_decide
 example : rankPick [some 3, none, some 1, some 2] 1 2 = some 2 := by native_decide
 example : sortedPick [some 1, some 1, some 5] 3 4 = some 5 := by native_decide
-example : sortedPick [some 1, some 1, some 5] 0 1 = none := by native_decide
+example : sortedPick [some 1, some 1, some 5] 0 1 = some 1 := by native_decide
+example : sortedPick [none, none] 0 1 = none := by native_decide
 
 end TinylambOpt.ProposedGoals.OrderedSetPercentile

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.QueryRewrites.EncodedScanAggregates
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
@@ -16,6 +17,7 @@ final top-ten fill.
 
 
 namespace TinylambOpt.ResearchProofs.QueryRewrites.EncodedScanAggregates.Goal_SingletonCompletionAfterDuplicateDetection
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (insSorted)
 
 open TinylambOpt.ResearchGoals.QueryRewrites.EncodedScanAggregates
 
@@ -26,9 +28,6 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 
-private def insSorted {α : Type} (le : α → α → Bool) (a : α) : List α → List α
-  | [] => [a]
-  | x :: xs => if le a x = true then a :: x :: xs else x :: insSorted le a xs
 
 theorem sound : TinylambOpt.ResearchGoals.QueryRewrites.EncodedScanAggregates.SingletonCompletionAfterDuplicateDetection.Goal := by
   intro rs

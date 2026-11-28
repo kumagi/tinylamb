@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6b69e55b2c
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_QuadraticGap_SumCeiling
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6b69e55b2c.V1 (gap_bounds sum_bounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.QuadraticGap
@@ -22,14 +24,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.QuadraticGap
 -- gapMin ≤ gap ≤ gapMax および score が bounds 内であることを #eval で確認済み。
 -- よって各スコアが区間内に収まり、和も len*lo .. len*hi に収まる（真）。
 
-/-- For a covered row, the absolute gap lies between the independently derived
-    minimum and maximum endpoint separations. -/
-private theorem gap_bounds {a b : Bounds} {x y : Nat}
-    (hx : inside a x) (hy : inside b y) :
-    gapMin a b ≤ gap x y ∧ gap x y ≤ gapMax a b := by
-  simp only [inside] at hx hy
-  simp only [gapMin, gapMax, gap]
-  constructor <;> omega
 
 /-- Squaring and adding the threshold preserve the interval bounds. -/
 private theorem quadratic_score_bounds {t : Nat} {p : List (Option Row)} {a b : Bounds}
@@ -47,18 +41,6 @@ private theorem quadratic_score_bounds {t : Nat} {p : List (Option Row)} {a b : 
   · exact Nat.add_le_add_right (Nat.pow_le_pow_left hg.1 2) t
   · exact Nat.add_le_add_right (Nat.pow_le_pow_left hg.2 2) t
 
-/-- A list of n values, each between lo and hi, has its sum between n*lo
-    and n*hi. -/
-private theorem sum_bounds {lo hi : Nat} {vs : List Nat}
-    (hv : ∀ v ∈ vs, lo ≤ v ∧ v ≤ hi) :
-    vs.length * lo ≤ vs.sum ∧ vs.sum ≤ vs.length * hi := by
-  induction vs with
-  | nil => simp
-  | cons v vs ih =>
-    have hhead := hv v (by simp)
-    have htail := ih (fun x hx => hv x (by simp [hx]))
-    simp only [List.length_cons, List.sum_cons, Nat.add_mul]
-    omega
 
 theorem sound_SumCeiling : QuadraticGap.SumCeiling.Goal := by
   intro t p a b hc

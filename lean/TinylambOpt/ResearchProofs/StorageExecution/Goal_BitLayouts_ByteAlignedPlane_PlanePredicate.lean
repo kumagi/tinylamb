@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0f48f1d67e
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedPlane_PlanePredicate
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0f48f1d67e.V1 (atByte_little little_byte_bit)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (mem_lanes)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -27,8 +31,6 @@ private theorem align8_ge (n : Nat) : n ≤ align 8 n := by
   have hmod := Nat.mod_lt (n + 7) (by omega : 0 < 8)
   omega
 
-private theorem mem_lanes {b w : Nat} : b ∈ lanes w ↔ b < w := by
-  simp [lanes, List.mem_range]
 
 private def step (m i : Nat) (x acc c : Nat) : Nat :=
   if x.testBit c then acc ||| 2 ^ (c * m + i) else acc
@@ -136,22 +138,7 @@ private theorem image_bit_at (w : Nat) (xs : List Nat) (i b : Nat)
       refine ⟨b, by simp [mem_lanes, hb], ?_⟩
       simp [h]
 
-private theorem atByte_little (n k j : Nat) (hj : j < k) :
-    atByte (little n k) j = (n / 256 ^ j) % 256 := by
-  unfold atByte little
-  have hj' : j < ((List.range k).map (fun i => (n / 256 ^ i) % 256)).length := by
-    simp [List.length_map, List.length_range, hj]
-  rw [List.getElem?_eq_getElem hj']
-  simp
 
-private theorem little_byte_bit (v k j r : Nat) (hj : j < k) (hr : r < 8) :
-    (atByte (little v k) j).testBit r = v.testBit (r + 8 * j) := by
-  rw [atByte_little v k j hj]
-  have h256 : 256 = 2 ^ 8 := by decide
-  have hpow : 256 ^ j = 2 ^ (8 * j) := by rw [h256, Nat.pow_mul]
-  rw [hpow, h256, Nat.testBit_mod_two_pow]
-  simp [hr]
-  rw [Nat.testBit_div_two_pow]
 
 private theorem file_testBit (w : Nat) (xs : List Nat) (j r : Nat)
     (hj : j < byteCount (layout.capacity xs.length w)) (hr : r < 8) :

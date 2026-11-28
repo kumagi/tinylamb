@@ -1,4 +1,10 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f62bad6a9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9d0a557b92
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1ebea5751d
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7e875b98a8
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fa1519b004
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_016b677676
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -18,6 +24,12 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.Linear
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f62bad6a9.V1 (max?_some_of_ne_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_016b677676.V1 (unzig_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fa1519b004.V1 (range_succ_cons ubytes_le_iff uleb_len_le_iff uleb_len_le_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9d0a557b92.V1 (unzig_zig)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1ebea5751d.V1 (byteCount_mono lt_two_pow_width uleb_len_le_one uleb_len_pos uleb_len_succ width_eq width_le_iff)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7e875b98a8.V1 (encode_length)
 
 open TinylambOpt.ResearchGoals.Compression.Predictors
 open TinylambOpt.ResearchGoals.Compression.Predictors.Linear
@@ -27,121 +39,14 @@ set_option maxHeartbeats 0
 
 /-! ## Wire helpers (reproduced locally; no dependency on another proof module) -/
 
-private theorem width_eq (n : Nat) (hn : n ≠ 0) : width n = n.log2 + 1 := by
-  unfold width
-  simp [hn]
 
-private theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
-  by_cases hn : n = 0
-  · subst hn
-    simp [width]
-  · rw [width_eq n hn]
-    exact Nat.lt_log2_self
 
-private theorem width_le_iff (n W : Nat) (hn : n ≠ 0) : width n ≤ W ↔ n < 2 ^ W := by
-  rw [width_eq n hn]
-  constructor
-  · intro h
-    exact (Nat.log2_lt hn).mp (by omega)
-  · intro h
-    have hh := (Nat.log2_lt hn).mpr h
-    omega
 
-private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 128 ^ k := by
-  unfold ubytes
-  constructor
-  · intro h
-    have hw7 : (width n + 6) / 7 ≤ k := (Nat.max_le.mp h).2
-    have hw : width n ≤ 7 * k := by
-      have hh := (Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)).mp hw7
-      omega
-    calc
-      n < 2 ^ width n := lt_two_pow_width n
-      _ ≤ 2 ^ (7 * k) := Nat.pow_le_pow_right (by decide : 0 < 2) hw
-      _ = 128 ^ k := by
-        have h128 : (128 : Nat) = 2 ^ 7 := by decide
-        rw [h128, ← Nat.pow_mul]
-  · intro h
-    apply Nat.max_le.mpr
-    constructor
-    · omega
-    · have hw : width n ≤ 7 * k := by
-        by_cases hn : n = 0
-        · subst hn
-          simp [width]
-        · have hlt : n < 2 ^ (7 * k) := by
-            have h128 : (128 : Nat) = 2 ^ 7 := by decide
-            rw [h128, ← Nat.pow_mul] at h
-            exact h
-          exact (width_le_iff n (7 * k) hn).mpr hlt
-      rw [Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)]
-      omega
 
-private theorem uleb_len_pos (n : Nat) : 0 < (uleb n).length := by
-  unfold uleb
-  split <;> simp
 
-private theorem uleb_len_succ (n : Nat) (h : ¬ n < 128) :
-    (uleb n).length = 1 + (uleb (n / 128)).length := by
-  rw [uleb]
-  simp [h]
-  omega
 
-private theorem uleb_len_le_one (n : Nat) : (uleb n).length ≤ 1 ↔ n < 128 := by
-  by_cases hn : n < 128
-  · have h1 : uleb n = [n] := by rw [uleb]; simp [hn]
-    rw [h1]
-    simp [hn]
-  · have hlen : 2 ≤ (uleb n).length := by
-      rw [uleb_len_succ n hn]
-      have := uleb_len_pos (n / 128)
-      omega
-    constructor
-    · intro h; omega
-    · intro h; omega
 
-private theorem uleb_len_le_succ (n k : Nat) :
-    (uleb n).length ≤ k + 1 ↔ n < 128 ^ (k + 1) := by
-  induction k generalizing n with
-  | zero =>
-      simpa using uleb_len_le_one n
-  | succ k ih =>
-      by_cases hn : n < 128
-      · have h1 : uleb n = [n] := by rw [uleb]; simp [hn]
-        have hlen1 : (uleb n).length = 1 := by rw [h1]; simp
-        constructor
-        · intro _
-          calc
-            n < 128 := hn
-            _ ≤ 128 ^ (k + 1 + 1) := by
-              have hk1 : 1 ≤ k + 1 + 1 := by omega
-              simpa using Nat.pow_le_pow_right (by decide : 0 < 128) hk1
-        · intro _
-          rw [hlen1]
-          omega
-      · rw [uleb_len_succ n hn]
-        have hih := ih (n / 128)
-        constructor
-        · intro h
-          have hd : (uleb (n / 128)).length ≤ k + 1 := by omega
-          have hdiv : n / 128 < 128 ^ (k + 1) := hih.mp hd
-          rw [Nat.div_lt_iff_lt_mul (by decide : 0 < 128)] at hdiv
-          calc
-            n < 128 ^ (k + 1) * 128 := hdiv
-            _ = 128 ^ (k + 1 + 1) := (Nat.pow_succ 128 (k + 1)).symm
-        · intro h
-          have hdiv : n / 128 < 128 ^ (k + 1) := by
-            rw [Nat.div_lt_iff_lt_mul (by decide : 0 < 128)]
-            calc
-              n < 128 ^ (k + 1 + 1) := h
-              _ = 128 ^ (k + 1) * 128 := by rw [Nat.pow_succ]
-          have hd := hih.mpr hdiv
-          omega
 
-private theorem uleb_len_le_iff (n k : Nat) (hk : 0 < k) :
-    (uleb n).length ≤ k ↔ n < 128 ^ k := by
-  obtain ⟨j, rfl⟩ := Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hk)
-  exact uleb_len_le_succ n j
 
 private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
   have hlenpos : 0 < (uleb n).length := uleb_len_pos n
@@ -152,22 +57,7 @@ private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
   · exact (ubytes_le_iff n (uleb n).length hlenpos).mpr
       ((uleb_len_le_iff n (uleb n).length hlenpos).mp (Nat.le_refl _))
 
-private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
-  cases x with
-  | ofNat n => simp [zig, unzig]
-  | negSucc n =>
-      have h : (2 * n + 1) % 2 = 1 := by omega
-      simp [zig, unzig, h]
-      omega
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
 private theorem width_peak_le_of_all_lt (xs : List Nat) (w : Nat)
     (h : ∀ x ∈ xs, x < 2 ^ w) : width (peak xs) ≤ w := by
@@ -183,9 +73,6 @@ private theorem width_peak_le_of_all_lt (xs : List Nat) (w : Nat)
       · simp [hm0, width]
       · exact (width_le_iff m w hm0).mpr hm_lt
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (by omega)
 
 private theorem width_mono {n m : Nat} (h : n ≤ m) : width n ≤ width m := by
   have hlt : n < 2 ^ width m := Nat.lt_of_le_of_lt h (lt_two_pow_width m)
@@ -206,13 +93,7 @@ private theorem ubytes_mono {n m : Nat} (h : n ≤ m) : ubytes n ≤ ubytes m :=
 
 /-! ## Generic encode/restore facts -/
 
-private theorem encode_length (p : Predict) (side : Nat → Int) (i : Nat) (h : List Int)
-    (xs : List Int) : (encode p side i h xs).length = xs.length := by
-  induction xs generalizing i h with
-  | nil => rfl
-  | cons x xs ih => simp [encode, ih]
 
-private theorem unzig_zero : unzig 0 = 0 := by simp [unzig]
 
 /-! ## Certificate bounds the encoded frame -/
 
@@ -328,21 +209,6 @@ theorem sound_RestartSeed : Linear.RestartSeed.Goal := by
 
 /-! ## ConstantStep -/
 
-private theorem range_succ_prepend (n : Nat) :
-    List.range (n + 1) = 0 :: (List.range n).map (fun k => k + 1) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      have ih' : List.range n ++ [n] = 0 :: (List.range n).map (fun k => k + 1) := by
-        simpa [List.range_succ] using ih
-      calc
-        List.range (Nat.succ n + 1) = (List.range n ++ [n]) ++ [n + 1] := by
-          rw [Nat.succ_eq_add_one, List.range_succ, List.range_succ]
-        _ = (0 :: (List.range n).map (fun k => k + 1)) ++ [n + 1] := by rw [ih']
-        _ = 0 :: ((List.range n).map (fun k => k + 1) ++ [n + 1]) := rfl
-        _ = 0 :: (List.range (n + 1)).map (fun k => k + 1) := by
-          rw [List.range_succ, List.map_append]
-          simp
 
 private theorem const_step_aux (a d : Int) (side : Nat → Int) :
     ∀ (n step idx : Nat) (tail : List Int),
@@ -376,7 +242,7 @@ private theorem const_step_aux (a d : Int) (side : Nat → Int) :
         grind
       rw [hnext]
       rw [ih (step + 1) (idx + 1) ((a + d * ((step : Int) - 2)) :: tail)]
-      rw [range_succ_prepend n]
+      rw [range_succ_cons n]
       simp only [List.map_cons, List.map_map]
       simp
       intro k hk

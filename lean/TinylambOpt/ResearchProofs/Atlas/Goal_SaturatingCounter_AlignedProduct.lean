@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2a5e0ea711
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -18,33 +20,12 @@ set_option maxRecDepth 10000
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_SaturatingCounter_AlignedProduct
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2a5e0ea711.V1 (bezout_one_coeff bezout_spec sum_range_single)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V4 (choose2_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V2 (sum_map_zero_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_congr' filterMap_some_eq_map squares_succ sum_map_eq_zero sum_prod sum_range_succ tri_succ)
 
-private theorem bezout_spec (a b : Nat) :
-    (a.gcd b : Int) = (a : Int) * (bezout a b).1 + (b : Int) * (bezout a b).2 := by
-  induction b using Nat.strongRecOn generalizing a with
-  | ind b ih =>
-      by_cases hb : b = 0
-      · subst b; simp [bezout]
-      · have hmod : a % b < b := Nat.mod_lt a (Nat.pos_of_ne_zero hb)
-        have hrec := ih (a % b) hmod b
-        have hfst : (bezout a b).1 = (bezout b (a % b)).2 := by rw [bezout.eq_1]; simp [hb]
-        have hsnd : (bezout a b).2 =
-            (bezout b (a % b)).1 - ((a / b : Nat) : Int) * (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]; simp [hb]
-        rw [hfst, hsnd]
-        rcases hbez : bezout b (a % b) with ⟨x, y⟩
-        have hgcd : a.gcd b = b.gcd (a % b) := by
-          rw [Nat.gcd_comm a b, Nat.gcd_rec b a, Nat.gcd_comm]
-        rw [hgcd, hrec]
-        have hd' : (a : Int) = (b : Int) * ((a / b : Nat) : Int) + ((a % b : Nat) : Int) := by
-          exact_mod_cast (Nat.div_add_mod a b).symm
-        rw [hd']
-        grind
 
-private theorem bezout_one_coeff (d : Nat) :
-    (1 : Int) = (bezout 1 d).1 + (d : Int) * (bezout 1 d).2 := by
-  have h := bezout_spec 1 d
-  simpa using h
 
 private theorem unit_mod_sub_dvd (t : Int) (d : Nat) :
     (d : Int) ∣ ((t * (bezout 1 d).1) % (d : Int) - t) := by
@@ -117,15 +98,7 @@ private theorem first_specs (lo cnt s d m : Nat) (hd : 0 < d) :
   exact ⟨hfirst_mod, hfirst_ge_s, hfirst_ge_lo, hfirst_lt, hfirst_eq_s⟩
 
 /-! list helpers -/
-private theorem sum_range_succ (f : Nat → Int) (n : Nat) :
-    ((List.range (n + 1)).map f).sum = ((List.range n).map f).sum + f n := by
-  rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
-  simp
 
-private theorem sum_map_zero_int {α : Type} (l : List α) : (l.map (fun _ => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 private theorem sum_map_add {α : Type} (l : List α) (f g : α → Int) :
     (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
@@ -200,67 +173,10 @@ private theorem sum_range_between (m j0 len : Nat) (f : Nat → Int) (h : j0 + l
   rw [List.map_map]
   simp [Function.comp_def]
 
-private theorem sum_map_eq_zero {α : Type} (l : List α) (f : α → Int)
-    (h : ∀ a ∈ l, f a = 0) : (l.map f).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun b hb => h b (by simp [hb]))]
-      simp
 
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by rw [hmul1, hmul2]; omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
-private theorem squares_succ (k : Nat) :
-    squares (k + 1) = squares k + (k : Nat) * k := by
-  unfold squares
-  have hkm1 : k + 1 - 1 = k := by omega
-  rw [hkm1]
-  have h2 : 2 * (k + 1) - 1 = 2 * k + 1 := by omega
-  rw [h2]
-  have hp : (k + 1) * k * (2 * k + 1) = k * (k - 1) * (2 * k - 1) + 6 * (k * k) := by
-    by_cases hk : k = 0
-    · simp [hk]
-    · obtain ⟨m, rfl⟩ := Nat.exists_eq_succ_of_ne_zero hk
-      have hm : m + 1 - 1 = m := by omega
-      have h2m : 2 * (m + 1) - 1 = 2 * m + 1 := by omega
-      rw [hm, h2m]
-      change (m + 1 + 1) * (m + 1) * (2 * (m + 1) + 1) =
-        (m + 1) * m * (2 * m + 1) + 6 * ((m + 1) * (m + 1))
-      grind
-  rw [hp, Nat.add_mul_div_left _ _ (by decide : 0 < 6)]
-  simp [Int.natCast_add, Int.natCast_mul]
 
-private theorem sum_prod (cnt : Nat) (x dx y dy : Int) :
-    ((List.range cnt).map (fun (k : Nat) => (x + (k : Int) * dx) * (y + (k : Int) * dy))).sum =
-      (cnt : Int) * x * y + tri cnt * (x * dy + y * dx) + squares cnt * dx * dy := by
-  induction cnt with
-  | zero => simp [tri, squares, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ k ih =>
-      rw [sum_range_succ, ih]
-      rw [show ((k + 1 : Nat) : Int) = (k : Int) + 1 by omega]
-      rw [tri_succ, squares_succ]
-      grind
 
 private theorem aligned_stride_one (lo cnt s d m : Nat) (z w bb bs : Int) (hd : 0 < d) :
     aligned ⟨lo, 1, cnt, z, w⟩ ⟨s, d, m, bb, bs⟩ =
@@ -494,37 +410,8 @@ private theorem aligned_stride_one (lo cnt s d m : Nat) (z w bb bs : Int) (hd : 
       omega
     simp [hnot]
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem sum_range_single (n target : Nat) (v : Int) :
-    ((List.range n).map (fun i => if i = target then v else 0)).sum =
-      if target < n then v else 0 := by
-  induction n generalizing target with
-  | zero => simp
-  | succ n ih =>
-      rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
-      simp only [List.map_singleton, List.sum_singleton]
-      rw [ih]
-      by_cases ht : target = n
-      · subst target; simp
-      · have hne : n ≠ target := by omega
-        by_cases hlt : target < n
-        · have htn : target < n + 1 := by omega
-          simp [hne, hlt, htn]
-        · have htn : ¬ target < n + 1 := by omega
-          simp [hne, show ¬ target < n by omega, htn]
 
 private theorem rows_saturating (c : Config) :
     rows SaturatingCounter.layout c = (List.range c.n).map (fun i : Nat =>

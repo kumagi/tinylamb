@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_de7852d7cd
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_01df07917a
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,18 +16,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TiePairs_Multiplicity
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_01df07917a.V1 (sum_map_add_nat zipIdx_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_de7852d7cd.V1 (beq_comm_int countP_eq_count_comm countP_map_comp tieCount)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 /-! ### Helpers for counting equal-valued row pairs -/
 
-private def tieCount (x : Series) : Nat :=
-  (pairs x).countP (fun p => p.1 == p.2)
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  simpa only [beq_iff_eq] using eq_comm
 
 private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β) (xs : List α) :
     (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
@@ -33,14 +32,6 @@ private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → �
   | nil => rfl
   | cons a as ih => simp [ih]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
 private theorem pairs_cons (a : Int) (xs : Series) :
     pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
@@ -50,21 +41,7 @@ private theorem pairs_cons (a : Int) (xs : Series) :
   rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
   rw [flatMap_map]
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem sum_map_add_nat {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
 private theorem sum_ite_filter_nat {α : Type} (xs : List α) (p : α → Bool) (f : α → Nat) :
     (xs.map (fun x => if p x then f x else 0)).sum = ((xs.filter p).map f).sum := by
@@ -115,12 +92,6 @@ private theorem sum_filter_ne_nat (xs : Series) (hnd : xs.Nodup) (a : Int) (f : 
     exact hpoint b
   rw [hmap, sum_map_add_nat, sum_eq_single_of_mem_nat xs hnd a f, sum_ite_filter_nat]
 
-private theorem countP_eq_count_comm (x : Series) (a : Int) :
-    x.countP (fun b => a == b) = x.count a := by
-  rw [List.count_eq_countP]
-  congr 1
-  funext b
-  exact beq_comm_int a b
 
 private theorem tieCount_cons (a : Int) (x : Series) :
     tieCount (a :: x) = x.count a + tieCount x := by

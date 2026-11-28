@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_baf750bd0c
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixExposure_Multiplicities
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_baf750bd0c.V1 (range_map_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixExposure
@@ -27,14 +29,6 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixExposure
   pure ((lists 4).filter (fun x =>
     measure x != (x.zipIdx.map (fun (v, i) => v * ((x.length - i : Nat) : Int))).sum) |>.length)
 
-private theorem range_map_succ {α : Type} (n : Nat) (f : Nat → α) :
-    (List.range (n + 1)).map f = f 0 :: (List.range n).map (fun i => f (i + 1)) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [show n.succ + 1 = (n + 1).succ by omega]
-      rw [List.range_succ, List.map_append, ih]
-      simp [List.range_succ]
 
 private theorem prefs_cons (a : Int) (xs : Series) :
     prefs (a :: xs) = a :: (prefs xs).map (fun s => a + s) := by

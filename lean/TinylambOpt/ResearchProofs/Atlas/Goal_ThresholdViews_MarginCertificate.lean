@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_05e7b3d245
 import TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 
 /-!
@@ -15,18 +16,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ThresholdViews_MarginCertificate
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_05e7b3d245.V1 (bagsUpTo elems)
 
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.ThresholdViews
 
 /-! 小さい入力（要素を 7 通り、old/patch を長さ 2 以下、k を 0/1）の総当たりで
     符号が反転しないことを確認したうえで、一般命題を証明する。 -/
 
-private def elems : List (Nat × Int) :=
-  [(0,-2),(0,-1),(0,0),(0,1),(0,2),(1,-1),(1,1)]
 
-private def bagsUpTo : Nat → List Bag
-  | 0 => [[]]
-  | n+1 => bagsUpTo n ++ (bagsUpTo n).flatMap (fun xs => elems.map (fun e => e :: xs))
 
 private def hcheck (old patch : Bag) (k : Nat) : Bool :=
   let w := ((old.filter (fun r => r.1 == k)).map Prod.snd).sum

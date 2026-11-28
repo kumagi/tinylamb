@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_RepeatPower
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (M)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.RollingFingerprint
@@ -59,7 +61,6 @@ private theorem repeatPower_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) :
         simp [heq]
 
 -- Rolling fingerprint arithmetic. `M` is the fixed prime modulus and `B` the base.
-private def M : Nat := 65521
 private def B : Nat := 257
 private def P (xs : List Nat) : Nat := B ^ xs.length % M
 private def H (xs : List Nat) : Nat := xs.foldl (fun h x => (B * h + x) % M) 0

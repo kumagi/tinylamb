@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_QuotedField_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50.V1 (gs_flatten_replicate_add gs_foldl_closed)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_power_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -53,19 +57,6 @@ example : check := by native_decide
 /-! Generic table/expansion lemmas (the reader's step stays inside its state
 space, so compiled tables describe byte-wise folding). -/
 
-private theorem gs_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
 private theorem gs_compile_length (r : Reader) (x : Rope) :
     (compile r x).length = r.states := by
@@ -74,28 +65,9 @@ private theorem gs_compile_length (r : Reader) (x : Rope) :
   | cat a b iha ihb => simp [compile, chain, iha]
   | rep k a ih => simp [compile, gs_power_length, ih]
 
-private theorem gs_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
-private def GsClosed (r : Reader) : Prop :=
-  ∀ q b, q < r.states → r.step q b < r.states
 
-private theorem gs_foldl_closed (r : Reader) (h : GsClosed r) (s : Bytes) (q : Nat)
-    (hq : q < r.states) : s.foldl r.step q < r.states := by
-  induction s generalizing q with
-  | nil => exact hq
-  | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem gs_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem gs_power_apply_of (r : Reader) (h : GsClosed r) (x : Rope)
     (ha : ∀ q, q < r.states →

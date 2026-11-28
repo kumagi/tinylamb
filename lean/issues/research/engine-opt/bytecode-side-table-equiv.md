@@ -1,6 +1,6 @@
 # Bytecode 命令列だけでなく側表・型を揃えた集約スロット重複排除
 
-**未証明。** TPC-DS Q90 の再計測で実際に発見・修正した不具合に由来し、`BytecodeProgram` を集約スロット共通部分式除去（CSE）する際、命令列と定数プールだけでなく側表（`Int64Ranges`, `Reciprocals`, `StringSets`）と `ResultType` を含めて同値判定する必要があることを検証する。
+**証明済み。** TPC-DS Q90 の再計測で実際に発見・修正した不具合に由来し、`BytecodeProgram` を集約スロット共通部分式除去（CSE）する際、命令列と定数プールだけでなく側表（`Int64Ranges`, `Reciprocals`, `StringSets`）と `ResultType` を含めて同値判定する必要があることを検証する。
 
 ## 提出型
 

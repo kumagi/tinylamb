@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d6bdc24566
 import TinylambOpt.ResearchGoals.ResourcePolicies.RestartDirectory
 
 set_option maxHeartbeats 0
@@ -24,14 +25,10 @@ not only counts.
 -/
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.RestartDirectory_ExceptionCountWidthChoice
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d6bdc24566.V1 (log2_eq_of_bounds)
 open TinylambOpt.ResearchGoals.ResourcePolicies.RestartDirectory
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-/-- Bounds characterization: `2^k ≤ n < 2^(k+1)` pins `log2 n = k`. -/
-private theorem log2_eq_of_bounds (n k : Nat) (hn : n ≠ 0)
-    (hlo : ¬ (n < 2 ^ k)) (hhi : n < 2 ^ (k + 1)) : Nat.log2 n = k := by
-  rw [Nat.log2_eq_iff hn]
-  exact ⟨by omega, hhi⟩
 
 private theorem log2_4 : Nat.log2 4 = 2 :=
   log2_eq_of_bounds 4 2 (by decide) (by decide) (by decide)

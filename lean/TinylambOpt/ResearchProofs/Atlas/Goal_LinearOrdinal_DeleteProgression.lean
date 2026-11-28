@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_42ea3a0895
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -16,6 +18,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LinearOrdinal_DeleteProgression
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_42ea3a0895.V1 (bezout_spec)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c.V1 (first_le_of_congruence first_root_dvd)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.LinearOrdinal
@@ -78,32 +82,6 @@ private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
 
 /-! ## Extended Euclid and the CRT intersection -/
 
-private theorem bezout_spec (a b : Nat) :
-    (a.gcd b : Int) = (a : Int) * (bezout a b).1 + (b : Int) * (bezout a b).2 := by
-  induction b using Nat.strongRecOn generalizing a with
-  | ind b ih =>
-      by_cases hb : b = 0
-      · subst b
-        simp [bezout]
-      · have hmod : a % b < b := Nat.mod_lt a (Nat.pos_of_ne_zero hb)
-        have hrec := ih (a % b) hmod b
-        have hfst : (bezout a b).1 = (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        have hsnd : (bezout a b).2 =
-            (bezout b (a % b)).1 - ((a / b : Nat) : Int) * (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        rw [hfst, hsnd]
-        rcases hbez : bezout b (a % b) with ⟨x, y⟩
-        simp only
-        have hgcd : a.gcd b = b.gcd (a % b) := by
-          rw [Nat.gcd_comm a b, Nat.gcd_rec b a, Nat.gcd_comm]
-        rw [hgcd, hrec]
-        have hd : (a : Int) = (b : Int) * ((a / b : Nat) : Int) + ((a % b : Nat) : Int) := by
-          exact_mod_cast (Nat.div_add_mod a b).symm
-        rw [hd]
-        grind
 
 private theorem bezout_one_mod (S : Nat) :
     (S : Int) ∣ (bezout 1 S).1 - 1 := by
@@ -136,35 +114,7 @@ private theorem F_congr (mlo : Int) (S : Nat) (hS : 0 < S) :
   rw [← heq]
   exact Int.dvd_add hFroot hrootmlo
 
-private theorem first_root_dvd (low root first period : Int) (hp : 0 < period)
-    (hfirst : first = low + (root - low) % period) : period ∣ first - root := by
-  have hm := Int.mul_ediv_add_emod (root - low) period
-  refine ⟨-((root - low) / period), ?_⟩
-  grind
 
-private theorem first_le_of_congruence (low root first x period : Int) (hp : 0 < period)
-    (hfirst : first = low + (root - low) % period) (hx : low ≤ x)
-    (hxdvd : period ∣ x - root) : first ≤ x := by
-  have hremnon : 0 ≤ (root - low) % period := Int.emod_nonneg _ (by omega)
-  have hremlt : (root - low) % period < period := Int.emod_lt_of_pos _ hp
-  have hflow : low ≤ first := by omega
-  have hfhigh : first < low + period := by omega
-  have hfroot := first_root_dvd low root first period hp hfirst
-  by_cases hle : first ≤ x
-  · exact hle
-  · exfalso
-    have hlt : x < first := by omega
-    have hpos : 0 < first - x := by omega
-    have hltp : first - x < period := by omega
-    have hdiff : period ∣ first - x := by
-      have heq : (first - root) - (x - root) = first - x := by omega
-      rw [← heq]
-      exact Int.dvd_sub hfroot hxdvd
-    obtain ⟨k, hk⟩ := hdiff
-    have hkpos : 0 < k := Int.pos_of_mul_pos_right (by omega) hp
-    have hkge : 1 ≤ k := by omega
-    have hmul := Int.mul_le_mul_of_nonneg_left hkge (Int.le_of_lt hp)
-    omega
 
 private theorem ediv_sub_one_of_dvd (d S : Int) (hS : 0 < S) (hd : S ∣ d) :
     (d - 1) / S = d / S - 1 := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,6 +16,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_ScaledFloor_RepeatedProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V4 (optional_none optional_some)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (optional_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut drop_take_eq_take_drop getD_eq_getElem getD_toArray lt_min_iff_of_ltu member_append member_optional_iff optional_ordered valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.ScaledFloor
@@ -25,34 +29,15 @@ private abbrev opt (a b : Nat) : Ranges := TinylambOpt.ResearchGoals.StorageExec
 
 private theorem opt_eq (a b : Nat) : opt a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem optional_eq (a b : Nat) :
-    TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem optional_none {a b : Nat} (h : ¬ a < b) : TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = [] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem optional_some {a b : Nat} (h : a < b) : TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = [(a, b)] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem member_optional_iff {a b y : Nat} :
-    member (TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b) y ↔ a ≤ y ∧ y < b := by
-  by_cases h : a < b
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h, member]
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h, member]; omega
 
 private theorem member_optional {a b y : Nat} :
     member (TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b) y ↔ a ≤ y ∧ y < b :=
   member_optional_iff
 
-private theorem member_append (r₁ r₂ : Ranges) (y : Nat) :
-    member (r₁ ++ r₂) y = (member r₁ y || member r₂ y) := by
-  simp [member, List.any_append]
 
-private theorem optional_ordered (a b : Nat) :
-    (TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b).Pairwise (fun p q => p.2 ≤ q.1) ∧ ∀ p ∈ TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b, p.1 ≤ p.2 := by
-  by_cases h : a < b
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h, Nat.le_of_lt h]
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
 private theorem optional_append_ordered (a b c d u : Nat) (hbc : b ≤ c) :
     (TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a (min u b) ++ TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional c (min u d)).Pairwise (fun p q => p.2 ≤ q.1) ∧
@@ -66,28 +51,11 @@ private theorem optional_append_ordered (a b c d u : Nat) (hbc : b ≤ c) :
     · by_cases h₁ : a < min u b <;> simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h₁] at hp <;> (rcases hp with rfl; omega)
     · by_cases h₂ : c < min u d <;> simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h₂] at hp <;> (rcases hp with rfl; omega)
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat} (hy : y ∈ ys) : y < u := hv.2 y hy
 
 
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -266,19 +234,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem drop_take_eq_take_drop {α : Type} (xs : List α) (i j : Nat) (hij : i ≤ j) :
-    (xs.drop i).take (j - i) = (xs.take j).drop i := by
-  induction xs generalizing i j with
-  | nil => simp
-  | cons x xs ih =>
-    cases i with
-    | zero => simp
-    | succ i =>
-      cases j with
-      | zero => omega
-      | succ j =>
-        simp only [List.drop_succ_cons, List.take_succ_cons, Nat.succ_sub_succ]
-        exact ih i j (by omega)
 
 
 private theorem valid_pairwise' {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
@@ -319,17 +274,6 @@ private theorem filter_lt_split' {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
             omega
           simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
-private theorem lt_min_iff_of_ltu {u b y : Nat} (hyu : y < u) :
-    y < min u b ↔ y < b := by
-  constructor
-  · intro h
-    exact Nat.lt_of_lt_of_le h (Nat.min_le_right u b)
-  · intro h
-    by_cases hb : b ≤ u
-    · rw [Nat.min_eq_right hb]
-      exact h
-    · rw [Nat.min_eq_left (by omega)]
-      exact hyu
 
 private theorem fan_eq_filter {u t x : Nat} {ys : List Nat} (hv : valid u ys) :
     fan sfsearch u t x ys = (ys.filter (sfsearch.test t x)).length := by

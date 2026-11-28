@@ -1,6 +1,6 @@
 # 右表列非参照 `LEFT OUTER JOIN` の多重度重み縮約（Right Multiplicity Collapse）
 
-**未証明。** `SELECT COUNT(*), COUNT(L.v), SUM(L.v) FROM L LEFT JOIN R ON L.k = R.k WHERE pred(L)` のように右表 `R` の列を出力・WHERE 述語で一切参照しない左外部結合では、`R` との全ペアを生成せずに、`R` の非 NULL キーごとの多重度 `mult(k)` のみを集計し、各左行に重み `w = if L.k IS NULL then 1 else max 1 mult(k)` を掛けて直接集約する手法が完全に同値になることを検証する。
+**証明済み。** `SELECT COUNT(*), COUNT(L.v), SUM(L.v) FROM L LEFT JOIN R ON L.k = R.k WHERE pred(L)` のように右表 `R` の列を出力・WHERE 述語で一切参照しない左外部結合では、`R` との全ペアを生成せずに、`R` の非 NULL キーごとの多重度 `mult(k)` のみを集計し、各左行に重み `w = if L.k IS NULL then 1 else max 1 mult(k)` を掛けて直接集約する手法が完全に同値になることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

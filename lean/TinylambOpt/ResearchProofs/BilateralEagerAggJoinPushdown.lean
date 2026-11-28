@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b39ace16e7
 import TinylambOpt.ResearchGoals.BilateralEagerAggJoinPushdown
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_217e49930e
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6
 
 /-!
 Proved
@@ -14,6 +17,9 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.BilateralEagerAggJoinPushdown
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6.V1 (beq_comm_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_217e49930e.V1 (not_mem_erase_self perm_of_nodup_same_mem)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b39ace16e7.V1 (perm_cons_erase)
 
 open TinylambOpt.ResearchGoals.BilateralEagerAggJoinPushdown
 
@@ -134,20 +140,11 @@ private theorem sfold_insert_one (ks : List Int) (k0 : Int) (a : Stats)
         simp [hkne]
         exact ih (st := sfold (g k) st) hnodup.2 hk0
 
-private theorem beq_int_comm (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have hab : a = b := by simpa using h
-    simp [hab]
-  · intro h
-    have hba : b = a := by simpa using h
-    simp [hba]
 
 private theorem beq_opt_some_some (a b : Int) : ((some a : Option Int) == some b) = (b == a) := by
   calc
     ((some a : Option Int) == some b) = (a == b) := by simp
-    _ = (b == a) := beq_int_comm a b
+    _ = (b == a) := beq_comm_int a b
 
 private theorem mem_addUniqueInt {acc : List Int} {x k : Int} :
     k ∈ addUniqueInt acc x ↔ k = x ∨ k ∈ acc := by
@@ -240,73 +237,8 @@ private theorem mem_distinctSomeKeys {α : Type} (rows : List α) (getKey : α �
   · intro hex
     exact (mem_distinctSomeKeysAux rows getKey ([] : List Int) (k := k)).mpr (Or.inr hex)
 
-private theorem not_mem_erase_self {α : Type} [DecidableEq α] {a : α} {l : List α}
-    (h : l.Nodup) : a ∉ l.erase a := by
-  induction l with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hba : b = a
-      · subst b
-        rw [List.erase_cons_head]
-        exact (List.nodup_cons.mp h).1
-      · have hbeq : ¬(b == a) = true := by
-          intro hb
-          have : b = a := by simpa using hb
-          exact hba this
-        rw [List.erase_cons_tail hbeq]
-        intro hmem
-        have hab : a ≠ b := by
-          intro heq
-          exact hba heq.symm
-        have hmem' : a ∈ bs.erase a := by simpa [hab] using hmem
-        exact ih (List.nodup_cons.mp h).2 hmem'
 
-private theorem perm_cons_erase {α : Type} [DecidableEq α] (a : α) (l : List α) (h : a ∈ l) :
-    (a :: l.erase a).Perm l := by
-  induction l with
-  | nil => simp at h
-  | cons b bs ih =>
-      by_cases hba : b = a
-      · subst b
-        simp
-      · have hab : a ≠ b := by
-          intro heq
-          exact hba heq.symm
-        have hb : a ∈ bs := by simpa [hab] using h
-        have ih' := ih hb
-        simp [hba, hab] at ih' ⊢
-        exact (List.Perm.swap a b (bs.erase a)).symm.trans (List.Perm.cons b ih')
 
-private theorem perm_of_nodup_same_mem {α : Type} [DecidableEq α] {l₁ l₂ : List α}
-    (h1 : l₁.Nodup) (h2 : l₂.Nodup) (hm : ∀ x, x ∈ l₁ ↔ x ∈ l₂) : l₁.Perm l₂ := by
-  induction l₁ generalizing l₂ with
-  | nil =>
-      cases l₂ with
-      | nil => exact List.Perm.nil
-      | cons b bs =>
-          have : b ∈ ([] : List α) := (hm b).mpr (by simp)
-          simp at this
-  | cons a as ih =>
-      have ha2 : a ∈ l₂ := (hm a).mp (by simp)
-      have hperm2 : l₂.Perm (a :: l₂.erase a) := (perm_cons_erase a l₂ ha2).symm
-      apply (List.Perm.cons a ?_).trans hperm2.symm
-      apply ih (List.nodup_cons.mp h1).2 (h2.erase a)
-      intro x
-      constructor
-      · intro hxas
-        have hxl2 : x ∈ l₂ := (hm x).mp (by simp [hxas])
-        have hxne : x ≠ a := by
-          intro heq
-          exact (List.nodup_cons.mp h1).1 (by simpa [heq] using hxas)
-        simpa [hxne] using hxl2
-      · intro hxerase
-        have hxne : x ≠ a := by
-          intro heq
-          subst x
-          exact (not_mem_erase_self h2) hxerase
-        have hxl2 : x ∈ l₂ := by simpa [hxne] using hxerase
-        have hxcons : x ∈ a :: as := (hm x).mpr hxl2
-        simpa [hxne] using hxcons
 
 private theorem sfold_perm {l₁ l₂ : List Stats} (h : l₁.Perm l₂) : ∀ st, sfold l₁ st = sfold l₂ st := by
   induction h with

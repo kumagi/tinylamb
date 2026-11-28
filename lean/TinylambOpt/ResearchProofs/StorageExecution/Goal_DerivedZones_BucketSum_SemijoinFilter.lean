@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3ac5638d44
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,16 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_BucketSum_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3ac5638d44.V1 (sublists)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.BucketSum
 
-/-- Small-grid truth check: division by a positive constant is monotone, so a
-    covered row's bucket score always lies in the derived rectangle and no key
-    set can distinguish the two filtered lists. -/
-private def sublists : List Nat → List (List Nat)
-  | [] => [[]]
-  | x :: xs => (sublists xs).flatMap (fun ys => [ys, x :: ys])
 
 private def smallBounds : List Bounds :=
   (List.range 4).flatMap fun lo =>

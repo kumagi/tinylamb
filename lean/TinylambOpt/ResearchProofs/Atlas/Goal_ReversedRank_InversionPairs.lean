@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ReversedRank_InversionPairs
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384.V1 (sum_map_add_nat)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.ReversedRank
@@ -59,11 +61,6 @@ private theorem sum_boole {α : Type} (xs : List α) (f : α → Bool) :
   | nil => simp
   | cons x xs ih => by_cases h : f x = true <;> simp [h, ih] <;> omega
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
 private theorem qualifies_lt (p q : Point) (hx : p.x < q.x) :
     shape.qualifies p q = (q.y < p.y) := by
@@ -87,7 +84,7 @@ private theorem qualCount_cons (p : Point) (xs : List Point) :
     apply List.map_congr_left
     intro r hr
     rw [List.countP_cons]
-  rw [hmap, sum_map_add, sum_boole]
+  rw [hmap, sum_map_add_nat, sum_boole]
   rw [List.countP_cons, hself]
   simp
   omega

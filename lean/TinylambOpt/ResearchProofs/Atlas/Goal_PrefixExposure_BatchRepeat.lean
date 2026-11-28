@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b094e3d51f
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixExposure_BatchRepeat
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b094e3d51f.V1 (prefs_nil)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixExposure
@@ -36,7 +38,6 @@ private def rowsOf : Nat → List Int → List (List Int)
 
 /-! ### Prefix sums -/
 
-private theorem prefs_nil : prefs ([] : Series) = [] := rfl
 
 private theorem prefs_cons (a : Int) (xs : Series) :
     prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by

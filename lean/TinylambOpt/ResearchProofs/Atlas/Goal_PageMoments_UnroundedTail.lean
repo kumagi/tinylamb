@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ead68d5b1b
 import TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 
 /-!
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PageMoments_UnroundedTail
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ead68d5b1b.V1 (mul_succ_cast)
 
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds.PageMoments
 
@@ -73,8 +75,6 @@ private theorem scaled_sum_sq_aux (s : List Int) (n S : Int) :
       rw [ih]
       grind
 
-private theorem mul_succ_cast (c : Nat) (R : Int) : ((c : Int) + 1) * R = (c : Int) * R + R := by
-  grind
 
 /-- Each far row contributes at least (r+1)^2 to the scaled second moment. -/
 private theorem far_count_aux (s : List Int) (n S : Int) (r : Nat) :

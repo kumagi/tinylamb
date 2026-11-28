@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_SlashDepth_ContextReuse
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (StepBounded applyT_chain applyT_power_zero chain_length getD_range)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -50,13 +52,7 @@ example : compile reader (.lit [47, 47]) = compile reader (.lit [47, 47, 47]) :=
 
 /-! ## Generic table / power correctness -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length]
-  simp [applyT, List.getElem?_eq_getElem hq, chain]
 
 private theorem compile_length (r : Reader) (x : Rope) : (compile r x).length = r.states := by
   induction x generalizing r with
@@ -90,13 +86,7 @@ private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.leng
         · simp [he, chain_length, hp]
         · simp [he, chain_length, hp]
 
-private theorem getD_range (i n : Nat) (hi : i < n) : (List.range n)[i]?.getD i = i := by
-  have hi' : i < (List.range n).length := by simpa using hi
-  simp [List.getElem?_eq_getElem hi']
 
-private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
-    applyT (power 0 t) q = q := by
-  simp [power, applyT, getD_range q t.length hq]
 
 private theorem foldl_append_step (r : Reader) (xs ys : Bytes) (q : Nat) :
     (xs ++ ys).foldl r.step q = ys.foldl r.step (xs.foldl r.step q) := by
@@ -130,7 +120,6 @@ private theorem foldl_flatten_replicate_add (r : Reader) (m n : Nat) (xs : Bytes
       rw [show m + (n + 1) = (m + n) + 1 by omega]
       rw [foldl_flatten_replicate_succ, ih, foldl_flatten_replicate_succ]
 
-private def StepBounded (r : Reader) : Prop := ∀ q b, q < r.states → r.step q b < r.states
 
 private theorem foldl_step_bounded {r : Reader} (hb : StepBounded r) (xs : Bytes) {q : Nat}
     (hq : q < r.states) : xs.foldl r.step q < r.states := by

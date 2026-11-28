@@ -1,6 +1,6 @@
 # バイナリ照合文字列等値キーの結合残差述語除去（Binary-Collation Equi-Join Residual Elision）
 
-**未証明。** 現在の `ResidualJoinPredicates` は `kInt64` と `kDate` の等値キーのみを残差述語から除去しており、`VARCHAR` 文字列の等値結合キー `L.s = R.s` は必ず残差述語に残り、ハッシュ一致後の全候補ペアに対して毎回汎用バイトコード述語評価が走っている。照合順序（collation）が `binary`（厳密バイト一致）であれば、`INNER JOIN` / `LEFT OUTER JOIN` および任意のハッシュ関数（完全衝突を含む）のもとで残差述語を除去してハッシュバケット内の直接バイト列比較へ統合しても完全同値であり、逆に `asciiCaseInsensitive` や `padSpace` では壊れることを検証する。
+**証明済み。** 現在の `ResidualJoinPredicates` は `kInt64` と `kDate` の等値キーのみを残差述語から除去しており、`VARCHAR` 文字列の等値結合キー `L.s = R.s` は必ず残差述語に残り、ハッシュ一致後の全候補ペアに対して毎回汎用バイトコード述語評価が走っている。照合順序（collation）が `binary`（厳密バイト一致）であれば、`INNER JOIN` / `LEFT OUTER JOIN` および任意のハッシュ関数（完全衝突を含む）のもとで残差述語を除去してハッシュバケット内の直接バイト列比較へ統合しても完全同値であり、逆に `asciiCaseInsensitive` や `padSpace` では壊れることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

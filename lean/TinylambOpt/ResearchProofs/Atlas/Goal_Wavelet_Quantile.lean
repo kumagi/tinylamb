@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ffe32aa300
 
 /-!
 SQL string predicates can use encoded or summarized text when the modeled match,
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Wavelet_Quantile
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ffe32aa300.V1 (filter_all_false)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Wavelet
@@ -44,14 +46,6 @@ private theorem filter_eq_self_of_all_true {α : Type} (p : α → Bool) (l : Li
       have ht : ∀ x ∈ as, p x = true := by intro x hx; exact h x (by simp [hx])
       simp [ha, ih ht]
 
-private theorem filter_eq_nil_of_all_false {α : Type} (p : α → Bool) (l : List α)
-    (h : ∀ x ∈ l, p x = false) : l.filter p = [] := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      have ha : p a = false := h a (by simp)
-      have ht : ∀ x ∈ as, p x = false := by intro x hx; exact h x (by simp [hx])
-      simp [ha, ih ht]
 
 private theorem lt_two_pow_of_testBit_false {d x : Nat} (h : x < 2 ^ (d + 1))
     (hb : x.testBit d = false) : x < 2 ^ d := by
@@ -176,7 +170,7 @@ private theorem sorted_eq_lower_append_upper (d : Nat) (ys : Word)
           exact Nat.testBit_of_two_pow_le_and_two_pow_add_one_gt hxge (hb_tail x hx)
         have hl : lower d as = [] := by
           unfold lower
-          exact filter_eq_nil_of_all_false (fun x => !x.testBit d) as (by
+          exact filter_all_false (fun x => !x.testBit d) as (by
             intro x hx
             have h := ht x hx
             simp [h])

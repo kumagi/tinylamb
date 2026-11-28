@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c7cd1ab5a7
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_SlashDepth_RepeatedState
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c7cd1ab5a7.V1 (applyT_chain)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -93,8 +97,6 @@ private theorem it_congr (f g : Nat → Nat) (hfg : ∀ q, q < 3 → f q = g q)
       exact ih _ hgq
 
 /-! Table utilities. -/
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
 private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
   induction n using Nat.strongRecOn with
@@ -110,9 +112,6 @@ private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.leng
         · rw [if_pos he, chain_length, ih (n / 2) hlt]
         · rw [if_neg he, chain_length, chain_length, ih (n / 2) hlt]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, hq]
 
 private theorem applyT_range (q : Nat) (hq : q < 3) : applyT (List.range 3) q = q := by
   simp [applyT, List.getElem?_range hq]

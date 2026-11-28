@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cc53e94f7b
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_54ee4ec1ad
 import TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 
 /-!
@@ -15,6 +17,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GatherPlans_Sector_ShardBoundary
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cc53e94f7b.V1 (Parts pairwise_lt_of_le_nodup parts_covers parts_covers_aux)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_54ee4ec1ad.V1 (choose_le choose_mem_covers pairwise_head?_le)
 
 open TinylambOpt.ResearchGoals.StorageExecution
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
@@ -46,22 +50,6 @@ private theorem points_nodup (xs : List Nat) : (points xs).Nodup := by
   exact (List.mergeSort_perm xs.eraseDups (fun a b : Nat => a ≤ b)).nodup_iff.mpr
     (eraseDups_nodup xs)
 
-private theorem pairwise_lt_of_le_nodup {xs : List Nat}
-    (hle : xs.Pairwise (fun a b => a ≤ b)) (hnd : xs.Nodup) :
-    xs.Pairwise (fun a b => a < b) := by
-  induction xs with
-  | nil => exact .nil
-  | cons x xs ih =>
-    rw [List.pairwise_cons] at hle ⊢
-    constructor
-    · intro b hb
-      have hne : x ≠ b := by
-        intro heq
-        subst b
-        exact (List.nodup_cons.mp hnd).1 hb
-      have hle' := hle.1 b hb
-      omega
-    · exact ih hle.2 (List.nodup_cons.mp hnd).2
 
 private theorem points_sorted (xs : List Nat) : (points xs).Pairwise (fun a b => a < b) := by
   unfold points
@@ -139,14 +127,6 @@ private theorem points_append (xs ys : List Nat)
     have hb' : b ∈ ys := points_mem ys b |>.mp hb
     exact hxy a ha' b hb'
 
-/-- Exact recursive characterization of the plans enumerated by `covers`. -/
-private inductive Parts : List Nat → List Extent → Prop
-  | nil : Parts [] []
-  | singleton : (x : Nat) → (xs : List Nat) → (rest : List Extent) →
-      Parts xs rest → Parts (x :: xs) ((x, x) :: rest)
-  | bridge : (x : Nat) → (xs : List Nat) → (d : Nat) → (b : Nat) →
-      (rest : List Extent) → xs[d]? = some b →
-      Parts (xs.drop (d + 1)) rest → Parts (x :: xs) ((x, b) :: rest)
 
 private theorem parts_head_bridge {a b : Nat} {xs : List Nat} {rest : List Extent}
     (h : Parts xs ((a, b) :: rest)) :
@@ -183,42 +163,7 @@ private theorem covers_parts {xs : List Nat} {ps : List Extent}
       · obtain ⟨d, hget, hrest⟩ := parts_head_bridge hparts_q
         exact .bridge x xs d e.2 rest (by simpa using hget) (by simpa using hrest)
 
-private theorem parts_covers_aux (n : Nat) (xs : List Nat) (ps : List Extent)
-    (hlen : xs.length = n) (h : Parts xs ps) : ps ∈ covers xs := by
-  induction n generalizing xs ps with
-  | zero =>
-    cases xs with
-    | nil =>
-      cases h
-      simp [covers]
-    | cons x xs => simp at hlen
-  | succ n ih =>
-    cases h with
-    | nil => simp [covers]
-    | singleton x xs rest hrest =>
-      have hr : rest ∈ covers xs := ih xs rest (by simp at hlen; omega) hrest
-      rw [covers]
-      exact List.mem_flatMap.mpr ⟨rest, hr, by cases rest <;> simp⟩
-    | bridge x xs d b rest hget hrest =>
-      cases xs with
-      | nil => simp at hget
-      | cons a tail =>
-        have hp : Parts (a :: tail) ((a, b) :: rest) := by
-          cases d with
-          | zero =>
-            simp only [List.getElem?_cons_zero, Option.some.injEq] at hget
-            subst b
-            exact .singleton a tail rest hrest
-          | succ d =>
-            exact .bridge a tail d b rest (by simpa using hget) hrest
-        have hq : (a, b) :: rest ∈ covers (a :: tail) :=
-          ih (a :: tail) ((a, b) :: rest) (by simp at hlen; omega) hp
-        rw [covers]
-        exact List.mem_flatMap.mpr ⟨(a, b) :: rest, hq, by simp⟩
 
-private theorem parts_covers {xs : List Nat} {ps : List Extent}
-    (h : Parts xs ps) : ps ∈ covers xs :=
-  parts_covers_aux xs.length xs ps rfl h
 
 private theorem covers_iff_parts {xs : List Nat} {ps : List Extent} :
     ps ∈ covers xs ↔ Parts xs ps :=
@@ -268,62 +213,8 @@ private theorem covers_nonempty : (xs : List Nat) → covers xs ≠ []
       | nil => simp at this
       | cons hd tl => simp at this
 
-private theorem pairwise_head?_le {α : Type} {le : α → α → Bool}
-    (hrefl : ∀ x, le x x = true)
-    {l : List α} {a b : α} (hpw : l.Pairwise (fun x y => le x y = true))
-    (hhead : l.head? = some a) (hmem : b ∈ l) : le a b = true := by
-  cases l with
-  | nil => simp at hmem
-  | cons x xs =>
-    simp at hhead
-    subst hhead
-    rw [List.pairwise_cons] at hpw
-    rcases List.mem_cons.mp hmem with rfl | hmem
-    · exact hrefl _
-    · exact hpw.1 b hmem
 
-private theorem choose_mem_covers (f : Price) (xs : List Nat) (hne : covers (points xs) ≠ []) :
-    choose f xs ∈ covers (points xs) := by
-  unfold choose
-  have hperm := List.mergeSort_perm (covers (points xs)) (fun a b => decide (cost f a ≤ cost f b))
-  have hne' : (covers (points xs)).mergeSort (fun a b => decide (cost f a ≤ cost f b)) ≠ [] := by
-    intro h
-    have := hperm.symm.length_eq
-    rw [h] at this
-    simp at this
-    exact hne this
-  cases h : (covers (points xs)).mergeSort (fun a b => decide (cost f a ≤ cost f b)) with
-  | nil => exact absurd h hne'
-  | cons hd tl =>
-    have hmem : hd ∈ (covers (points xs)).mergeSort (fun a b => decide (cost f a ≤ cost f b)) := by
-      simp [h]
-    rw [List.mem_mergeSort] at hmem
-    simpa [h] using hmem
 
-private theorem choose_le (f : Price) (xs : List Nat) (ps : List Extent)
-    (hmem : ps ∈ covers (points xs)) :
-    cost f (choose f xs) ≤ cost f ps := by
-  unfold choose
-  let le := fun a b => decide (cost f a ≤ cost f b)
-  have hpair : List.Pairwise (fun a b => le a b = true)
-      ((covers (points xs)).mergeSort le) := by
-    apply List.pairwise_mergeSort
-    · intro a b c hab hbc
-      simp only [le, decide_eq_true_eq] at hab hbc ⊢
-      exact Nat.le_trans hab hbc
-    · intro a b
-      simp only [le, Bool.or_eq_true, decide_eq_true_eq]
-      exact Nat.le_total (cost f a) (cost f b)
-  have hmem' : ps ∈ (covers (points xs)).mergeSort le := List.mem_mergeSort.mpr hmem
-  cases h : (covers (points xs)).mergeSort le with
-  | nil =>
-    simp [h] at hmem'
-  | cons hd tl =>
-    simp only [h, List.head?_cons, Option.getD_some]
-    have hle := pairwise_head?_le (fun x => by simp [le]) hpair
-      (show ((covers (points xs)).mergeSort le).head? = some hd by simp [h]) hmem'
-    simp only [le, decide_eq_true_eq] at hle
-    exact hle
 
 theorem sound_ShardBoundary : Sector.ShardBoundary.Goal := by
   intro shift startup xs ys hxy

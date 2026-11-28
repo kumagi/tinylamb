@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6bad92a3b6
 import TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
 set_option maxHeartbeats 0
@@ -23,15 +24,10 @@ hypothesis) or "an edge target of a key marked at fuel `n`" (induction
 hypothesis on the witness plus the edge inclusion). -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.CodeReachability_PatchOneJumpUpdatesMarkSet
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6bad92a3b6.V1 (grow_mem mark_succ)
 open TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
-private theorem mark_succ (heap : List Obj) (roots : List Key) (n : Nat) :
-    mark heap roots (n+1) = grow heap (mark heap roots n) := rfl
 
-private theorem grow_mem (heap : List Obj) (live : List Key) (k : Key) :
-    k ∈ grow heap live ↔ k ∈ live ∨ ∃ x ∈ live, k ∈ edges heap x := by
-  show k ∈ (live ++ live.flatMap (edges heap)).eraseDups ↔ _
-  rw [List.mem_eraseDups, List.mem_append, List.mem_flatMap]
 
 theorem sound : PatchOneJumpUpdatesMarkSet.Goal := by
   intro a b roots hsub n

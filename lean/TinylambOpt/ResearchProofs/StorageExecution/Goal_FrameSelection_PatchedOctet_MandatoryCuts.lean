@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ad5104cd10
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
 /-!
@@ -14,14 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_PatchedOctet_MandatoryCuts
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ad5104cd10.V1 (uleb_length_pos)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet
 
-private theorem uleb_length_pos (n : Nat) : 0 < (uleb n).length := by
-  unfold uleb
-  split <;> simp
 
 private theorem parts_sum_length (xs : List Nat) : ∀ ps, ps ∈ parts xs → xs.length = (ps.map List.length).sum := by
   induction xs with

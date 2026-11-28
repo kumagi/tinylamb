@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (B)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.RollingFingerprint
@@ -34,7 +36,6 @@ private def smallTrees : List Tree :=
 
 /-- 法（modulus）と基数。 -/
 private def M : Nat := 65521
-private def B : Nat := 257
 
 /-- アキュムレータ付きの多項式ローリングハッシュ。 -/
 private def F (xs : List Nat) (h : Nat) : Nat := xs.foldl (fun h x => (B * h + x) % M) h

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2529834385
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,15 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_ReorderNeighbors
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2529834385.V1 (foldl_or gen stitch_agg)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
 
 /-! ## Small-input truth checks -/
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 65 :: xs])
 
 /-- Exhaustive small-input check of the implication (the join of this model is
 commutative, so the premise always holds and the conclusion is a permutation
@@ -42,22 +41,7 @@ private def probe (n : Nat) : Bool :=
 
 -- Folding `a ||| 2^(x%64)` accumulates an OR of all observed bits, so folding
 -- from an arbitrary starting mask just ORs it with the mask obtained from 0.
-private theorem foldl_or (xs : List Nat) (init : Nat) :
-    xs.foldl (fun a x => a ||| 2 ^ (x % 64)) init =
-      init ||| xs.foldl (fun a x => a ||| 2 ^ (x % 64)) 0 := by
-  induction xs generalizing init with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons]
-      rw [ih (init ||| 2 ^ (x % 64))]
-      simp [ih (2 ^ (x % 64)), Nat.or_assoc]
 
-private theorem stitch_agg : stitch agg := by
-  intro a b
-  simp only [agg, List.length_append]
-  refine Prod.ext rfl ?_
-  rw [List.foldl_append]
-  exact (foldl_or b (a.foldl (fun acc x => acc ||| 2 ^ (x % 64)) 0)).symm
 
 /-! ## Goal -/
 

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c2a4fbb6c2
 import TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
 set_option maxHeartbeats 0
@@ -18,16 +19,9 @@ This lets the JIT fuse a deopt-into-deopt chain without materializing the
 intermediate frame. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.BytecodeStackMaps_StackMapCompositionInlining
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c2a4fbb6c2.V1 (eval_subst)
 open TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
-private theorem eval_subst (regs : Regs) (f : Nat → Recipe) :
-    ∀ r : Recipe, eval regs (subst f r) = eval (fun i => eval regs (f i)) r := by
-  intro r
-  induction r with
-  | reg i => rfl
-  | lit v => rfl
-  | plus a b iha ihb => simp [eval, subst, iha, ihb]
-  | neg a ih => simp [eval, subst, ih]
 
 theorem sound : StackMapCompositionInlining.Goal := by
   intro regs f stack

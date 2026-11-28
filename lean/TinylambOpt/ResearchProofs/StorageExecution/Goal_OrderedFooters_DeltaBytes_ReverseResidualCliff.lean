@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a6baa11d7b
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -15,59 +16,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_DeltaBytes_ReverseResidualCliff
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a6baa11d7b.V1 (lt_two_pow_width ubytes_le_iff width_eq width_le_iff)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.DeltaBytes
 
-private theorem width_eq (n : Nat) (hn : n ≠ 0) : width n = n.log2 + 1 := by
-  unfold width
-  simp [hn]
 
-private theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
-  by_cases hn : n = 0
-  · subst hn
-    simp [width]
-  · rw [width_eq n hn]
-    exact Nat.lt_log2_self
 
-private theorem width_le_iff (n W : Nat) (hn : n ≠ 0) : width n ≤ W ↔ n < 2 ^ W := by
-  rw [width_eq n hn]
-  constructor
-  · intro h
-    exact (Nat.log2_lt hn).mp (by omega)
-  · intro h
-    have hh := (Nat.log2_lt hn).mpr h
-    omega
 
-private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 128 ^ k := by
-  unfold ubytes
-  constructor
-  · intro h
-    have hw7 : (width n + 6) / 7 ≤ k := (Nat.max_le.mp h).2
-    have hw : width n ≤ 7 * k := by
-      have hh := (Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)).mp hw7
-      omega
-    calc n < 2 ^ width n := lt_two_pow_width n
-      _ ≤ 2 ^ (7 * k) := Nat.pow_le_pow_right (by decide : 0 < 2) hw
-      _ = 128 ^ k := by
-        have h128 : (128 : Nat) = 2 ^ 7 := by decide
-        rw [h128, ← Nat.pow_mul]
-  · intro h
-    apply Nat.max_le.mpr
-    constructor
-    · omega
-    · have hw : width n ≤ 7 * k := by
-        by_cases hn : n = 0
-        · subst hn
-          simp [width]
-        · have hlt : n < 2 ^ (7 * k) := by
-            have h128 : (128 : Nat) = 2 ^ 7 := by decide
-            rw [h128, ← Nat.pow_mul] at h
-            exact h
-          exact (width_le_iff n (7 * k) hn).mpr hlt
-      rw [Nat.div_le_iff_le_mul_add_pred (by decide : 0 < 7)]
-      omega
 
 private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
   have hbpos : 0 < ubytes b := by unfold ubytes; omega

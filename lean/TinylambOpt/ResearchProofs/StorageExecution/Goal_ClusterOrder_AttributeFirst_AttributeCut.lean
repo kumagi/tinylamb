@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6bc17a9758
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -15,14 +16,11 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_AttributeFirst_AttributeCut
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6bc17a9758.V1 (rowAt_of_mem_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.AttributeFirst
 
-private theorem rowAt_of_mem_zipIdx {rs : List Row} {x : Row × Nat} (hx : x ∈ rs.zipIdx) :
-    rs[x.2]?.getD (0, 0) = x.1 := by
-  have hget : rs[x.2]? = some x.1 := List.mem_zipIdx_iff_getElem?.mp hx
-  simp [hget]
 
 private theorem perm_perm_range (rs : List Row) : (perm key rs).Perm (List.range rs.length) := by
   unfold perm

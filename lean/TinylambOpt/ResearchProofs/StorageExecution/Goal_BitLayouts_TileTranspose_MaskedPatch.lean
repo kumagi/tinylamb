@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c543ba4ac7
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 
 /-!
@@ -14,47 +15,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_TileTranspose_MaskedPatch
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c543ba4ac7.V1 (rowBits_testBit rowMask_testBit testBit_foldl_if_or testBit_foldl_or)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.TileTranspose
 
 /-! ## Generic test-bit infrastructure -/
 
-private theorem testBit_foldl_if_or {α : Type} (l : List α) (f : α → Nat)
-    (c : α → Bool) (acc p : Nat) :
-    (l.foldl (fun a x => if c x then a ||| f x else a) acc).testBit p =
-      (acc.testBit p || l.any (fun x => c x && (f x).testBit p)) := by
-  induction l generalizing acc with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      have hih := ih (if c x then acc ||| f x else acc)
-      exact hih.trans (by
-        by_cases hc : c x = true
-        · simp [hc, Nat.testBit_or, Bool.or_assoc]
-        · have hc' : c x = false := by cases h : c x <;> simp_all
-          simp [hc'])
 
-private theorem testBit_foldl_or {α : Type} (l : List α) (f : α → Nat)
-    (acc p : Nat) :
-    (l.foldl (fun a x => a ||| f x) acc).testBit p =
-      (acc.testBit p || l.any (fun x => (f x).testBit p)) := by
-  simpa using (testBit_foldl_if_or l f (fun _ => true) acc p)
 
-private theorem rowMask_testBit (l : Layout) (n w i p : Nat) :
-    (rowMask l n w i).testBit p =
-      (lanes w).any (fun b => decide (l.bit n w i b = p)) := by
-  unfold rowMask
-  simpa [Nat.testBit_two_pow] using
-    (testBit_foldl_or (lanes w) (fun b : Nat => 2 ^ l.bit n w i b) 0 p)
 
-private theorem rowBits_testBit (l : Layout) (n w i x p : Nat) :
-    (rowBits l n w i x).testBit p =
-      (lanes w).any (fun b => x.testBit b && decide (l.bit n w i b = p)) := by
-  unfold rowBits
-  simpa [Nat.testBit_two_pow] using
-    (testBit_foldl_if_or (lanes w) (fun b : Nat => 2 ^ l.bit n w i b)
-      (fun b : Nat => x.testBit b) 0 p)
 
 private theorem any_zipIdx_eq_range {α : Type} [OfNat α 0] (xs : List α) (f : α → Nat → Bool) :
     xs.zipIdx.any (fun z => f z.1 z.2) =

@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_29aabcf959
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f197c93076
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,11 +17,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RepeatedSlices_FilteredMoment
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f197c93076.V1 (B)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (range_succ_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_29aabcf959.V1 (sum_map_eq_count_head)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RepeatedSlices
 
-private abbrev B := bag
 
 /-! ## Sanity checks on small inputs (including empty and repeated keys) -/
 
@@ -97,14 +102,6 @@ private theorem mass_cons (a k : Nat) (xs : List Nat) :
   · simp [h, zipIdx_one_sum] <;> omega
   · simp [h, zipIdx_one_sum] <;> omega
 
-private theorem range_succ_cons (n : Nat) :
-    List.range (n + 1) = 0 :: (List.range n).map (fun i => i + 1) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, ih]
-      have h := congrArg (List.map (fun i => i + 1)) ih
-      simpa [List.range_succ, List.map_append] using h
 
 private theorem expand_cons (a : Nat) (xs : List Nat) :
     B.expand (a :: xs) = (a :: xs) ++ B.expand xs := by
@@ -132,20 +129,6 @@ private theorem mem_expand_iff (xs : List Nat) (k : Nat) : k ∈ B.expand xs ↔
 
 /-! ## Generic list lemmas -/
 
-private theorem sum_map_eq_count_head {α : Type} [BEq α] [LawfulBEq α]
-    (k : α) (ks : List α) (f : α → Nat) :
-    (ks.map f).sum = ks.count k * f k + ((ks.filter (fun b => !(b == k))).map f).sum := by
-  induction ks with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases hx : x == k
-      · have hxeq : x = k := beq_iff_eq.mp hx
-        subst x
-        simp [ih, Nat.succ_mul, Nat.add_assoc, Nat.add_comm]
-      · have hkx : (k == x) = false := Bool.eq_false_of_ne_true (by
-          intro h
-          exact hx (beq_iff_eq.mpr (beq_iff_eq.mp h).symm))
-        simp [List.count_cons, hx, ih, Nat.add_left_comm]
 
 private theorem dedup_weight_sum (f : Nat → Nat) (keys : List Nat) :
     ((keys.eraseDups.map fun k => keys.count k * f k).sum) = (keys.map f).sum := by

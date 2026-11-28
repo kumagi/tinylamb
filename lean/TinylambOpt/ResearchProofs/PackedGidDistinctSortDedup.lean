@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.PackedGidDistinctSortDedup
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc
 
 /-!
 Proved
@@ -13,6 +14,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.PackedGidDistinctSortDedup
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc.V1 (nodup_filter_local)
 
 open TinylambOpt.ResearchGoals.PackedGidDistinctSortDedup
 
@@ -384,20 +386,6 @@ private theorem nodup_dedupAdjacent {l : List (Nat × Int)} (h : SortedPair l) :
 private def valsFor (l : List (Nat × Int)) (gid : Nat) : List Int :=
   l.filterMap (fun q => if q.1 == gid then some q.2 else none)
 
-private theorem nodup_filter {α : Type} (p : α → Bool) {l : List α} (h : l.Nodup) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a t ih =>
-      have ha : a ∉ t := (List.nodup_cons.mp h).1
-      have ht : t.Nodup := (List.nodup_cons.mp h).2
-      by_cases hp : p a = true
-      · rw [List.filter_cons_of_pos hp]
-        exact List.nodup_cons.mpr ⟨by
-          intro hat
-          exact ha ((List.mem_filter.mp hat).1), ih ht⟩
-      · rw [List.filter_cons_of_neg hp]
-        exact ih ht
 
 private theorem nodup_map_of_inj {α β : Type} [DecidableEq β] (f : α → β) {l : List α}
     (h : l.Nodup) (hinj : ∀ x ∈ l, ∀ y ∈ l, f x = f y → x = y) : (l.map f).Nodup := by
@@ -452,7 +440,7 @@ private theorem sortedDedup_gid_count (l : List (Nat × Int)) (gid : Nat) :
   have hu_mem : ∀ p : Nat × Int, p ∈ u ↔ p ∈ l := by
     intro p
     exact (mem_dedupAdjacent (x := p) (l := sortPairs l)).trans mem_sortPairs
-  have hf_nodup : f.Nodup := nodup_filter (fun p : Nat × Int => p.1 == gid) hu_nodup
+  have hf_nodup : f.Nodup := nodup_filter_local (fun p : Nat × Int => p.1 == gid) hu_nodup
   have hinj : ∀ x ∈ f, ∀ y ∈ f, Prod.snd x = Prod.snd y → x = y := by
     intro x hx y hy hsnd
     have hxg : (x.1 == gid) = true := (List.mem_filter.mp hx).2

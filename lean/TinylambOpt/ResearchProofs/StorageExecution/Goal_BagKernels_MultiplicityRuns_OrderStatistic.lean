@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_94e4d848c0
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_430be05e84
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_343d7d5dc7
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ebc2860c4d
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +18,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_MultiplicityRuns_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ebc2860c4d.V1 (B count_expand_eq_mass)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_94e4d848c0.V1 (sum_replicate)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_430be05e84.V1 (count_eraseDups eraseDups_perm_of_same_mem nodup_eraseDups)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_343d7d5dc7.V1 (countP_eq_sum_toNat perm_sum sorted_mergeSort)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.MultiplicityRuns
@@ -23,32 +31,9 @@ open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.MultiplicityRuns
 #eval quantile bag [(0,0),(0,2),(1,1)] 2
 #eval ((bag.expand [(0,0),(0,2),(1,1)]).mergeSort)[2]?
 
-private abbrev B := bag
 
-private theorem sum_replicate (n c : Nat) : (List.replicate n c).sum = n * c := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [Nat.succ_mul]
 
-private theorem count_expand_eq_mass (rs : List (Nat × Nat)) (k : Nat) :
-    (B.expand rs).count k = B.mass rs k := by
-  unfold B bag
-  simp only
-  induction rs with
-  | nil => simp
-  | cons r rs ih =>
-    obtain ⟨x, n⟩ := r
-    simp only [List.flatMap_cons, List.count_append, List.count_replicate]
-    rw [ih]
-    simp only [List.filter_cons]
-    by_cases hx : x == k <;> simp [hx]
 
-private theorem countP_eq_sum_toNat (l : List Nat) (p : Nat → Bool) :
-    l.countP p = (l.map (fun x => (p x).toNat)).sum := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-    cases h : p a <;> simp [h, ih, Nat.add_comm]
 
 private theorem mass_cons (x n : Nat) (rs : List (Nat × Nat)) (k : Nat) :
     B.mass ((x, n) :: rs) k = (if x == k then n else 0) + B.mass rs k := by
@@ -69,47 +54,9 @@ private theorem mass_cons_of_ne (x n k : Nat) (rs : List (Nat × Nat))
   simp [hxk]
 
 
-private theorem nodup_eraseDups (l : List Nat) : l.eraseDups.Nodup := by
-  induction hl : l.length using Nat.strongRecOn generalizing l with
-  | ind n ih =>
-    cases l with
-    | nil => simp
-    | cons a as =>
-      have hlen : as.length + 1 = n := by simpa using hl
-      rw [List.eraseDups_cons]
-      apply List.Pairwise.cons
-      · intro b hb
-        have hbmem : b ∈ as.filter (fun c => ! c == a) := by
-          simpa using hb
-        have hne : !(b == a) = true := (List.mem_filter.mp hbmem).2
-        have hba : b ≠ a := by
-          intro heq
-          subst heq
-          simp at hne
-        exact hba.symm
-      · apply ih (as.filter (fun c => ! c == a)).length
-        · have hle := List.length_filter_le (fun c => ! c == a) as
-          omega
-        · rfl
 
-private theorem count_eraseDups (l : List Nat) (k : Nat) :
-    l.eraseDups.count k = if k ∈ l then 1 else 0 := by
-  rw [List.nodup_iff_count_eq_ite.mp (nodup_eraseDups l)]
-  simp [List.mem_eraseDups]
 
-private theorem eraseDups_perm_of_same_mem {l₁ l₂ : List Nat}
-    (h : ∀ k, k ∈ l₁ ↔ k ∈ l₂) : l₁.eraseDups.Perm l₂.eraseDups := by
-  rw [List.perm_iff_count]
-  intro k
-  rw [count_eraseDups, count_eraseDups]
-  simp [h k]
 
-private theorem perm_sum {l₁ l₂ : List Nat} (h : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction h with
-  | nil => rfl
-  | cons x h ih => simpa using ih
-  | swap x y l => simp [Nat.add_left_comm]
-  | trans h₁ h₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 private theorem mass_eq_zero_of_not_mem_keys (rs : List (Nat × Nat)) (k : Nat)
     (h : k ∉ rs.map Prod.fst) : B.mass rs k = 0 := by
@@ -207,11 +154,6 @@ private theorem below_eq_countP (rs : List (Nat × Nat)) (z : Nat) :
   rw [← countP_eq_sum_toNat]
 
 
-private theorem sorted_mergeSort (l : List Nat) : l.mergeSort.Pairwise (fun a b => a ≤ b) := by
-  simpa using (List.pairwise_mergeSort
-    (le := fun a b : Nat => decide (a ≤ b))
-    (by intro a b c hab hbc; simp at hab hbc ⊢; omega)
-    (by intro a b; simp [Nat.le_total]) l)
 
 private theorem mem_expand_mem_keys (rs : List (Nat × Nat)) (k : Nat)
     (h : k ∈ B.expand rs) : k ∈ B.keys rs := by

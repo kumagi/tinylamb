@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3102006b20
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_760cd631ef
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_dbea8a37bf
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,31 +18,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RotationCycle_SelfPairs
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (residue_count_eq_zero_of_ge)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3102006b20.V1 (rotation_mod_iff)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_760cd631ef.V1 (decide_toNat_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_dbea8a37bf.V1 (comb_succ eraseDups_append_singleton_of_mem eraseDups_append_singleton_of_not_mem pairSum pairSum_append_singleton pairSum_eq_rhs perm_sum singleton_removeAll_nil singleton_removeAll_self sum_map_congr sum_map_eq_update zipIdx_add)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle
 
-private theorem decide_toNat_eq (P : Prop) [Decidable P] : (decide P).toNat = if P then 1 else 0 := by
-  by_cases h : P <;> simp [h]
 
-private theorem comb_succ (n : Nat) : comb (n + 1) = comb n + n := by
-  unfold comb
-  simp only [Nat.add_sub_cancel]
-  have h1 : n * (n - 1) = n * n - n := by
-    rw [Nat.mul_sub_left_distrib]
-    simp
-  have h2 : (n + 1) * n = n * n + n := by
-    rw [Nat.add_mul]
-    simp
-  have hnn : n ≤ n * n := by
-    cases n with
-    | zero => simp
-    | succ m =>
-        rw [Nat.succ_mul]
-        omega
-  have hmul : (n + 1) * n = n * (n - 1) + n * 2 := by omega
-  rw [hmul]
-  exact Nat.add_mul_div_right (n * (n - 1)) n (by decide : 0 < 2)
 
 private theorem nodup_eraseDups_filter (l : List Nat) (f : Nat → Bool) :
     (l.filter f).eraseDups.Nodup := by
@@ -63,120 +51,15 @@ private theorem nodup_eraseDups (l : List Nat) : l.eraseDups.Nodup := by
   rw [← hf]
   exact nodup_eraseDups_filter l (fun _ => true)
 
-private theorem sum_map_congr {l : List Nat} {f g : Nat → Nat}
-    (h : ∀ k ∈ l, f k = g k) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a t ih =>
-      simp [h a (by simp), ih (fun k hk => h k (by simp [hk]))]
 
-private theorem sum_map_eq_update {l : List Nat} (hnd : l.Nodup) (a c : Nat)
-    (f g : Nat → Nat) (ha : a ∈ l)
-    (hf : ∀ k, k ∈ l → k ≠ a → f k = g k) (hfa : f a = g a + c) :
-    (l.map f).sum = (l.map g).sum + c := by
-  induction l with
-  | nil => simp at ha
-  | cons b t ih =>
-      rw [List.nodup_cons] at hnd
-      rcases hnd with ⟨hbnot, htnd⟩
-      simp at ha
-      rcases ha with rfl | hat
-      · have hcong : ∀ k ∈ t, f k = g k := by
-          intro k hk
-          apply hf k (by simp [hk])
-          intro hka
-          apply hbnot
-          simpa [hka] using hk
-        rw [List.map_cons, List.map_cons, List.sum_cons, List.sum_cons, hfa,
-          sum_map_congr hcong]
-        omega
-      · have hbne : b ≠ a := by
-          intro h
-          subst b
-          exact hbnot hat
-        have hhead : f b = g b := hf b (by simp) hbne
-        have htail := ih htnd hat (fun k hk hka => hf k (by simp [hk]) hka)
-        simp [hhead, htail, Nat.add_assoc]
 
-private def pairSum (d : Nat) : List Nat → Nat
-  | [] => 0
-  | a :: l => (l.drop d).count a + pairSum d l
 
-private theorem pairSum_append_singleton (l : List Nat) (a : Nat) :
-    pairSum 0 (l ++ [a]) = pairSum 0 l + l.count a := by
-  induction l with
-  | nil => simp [pairSum]
-  | cons b t ih =>
-      simp [pairSum, ih, List.count_append, List.count_cons,
-        Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
-      by_cases h : a = b <;> simp [h, eq_comm]
 
-private theorem zipIdx_add (l : List Nat) (d : Nat) :
-    l.zipIdx d = (l.zipIdx).map (fun p => (p.1, p.2 + d)) := by
-  induction l generalizing d with
-  | nil => simp
-  | cons a t ih =>
-      rw [List.zipIdx_cons (i := d), List.zipIdx_cons (i := 0)]
-      simp only [List.map_cons]
-      congr
-      · simp
-      · rw [ih (d + 1), ih 1]
-        simp only [List.map_map]
-        congr 1
-        funext p
-        cases p with
-        | mk x j => ac_rfl
 
-private theorem pairSum_eq_rhs (l : List Nat) :
-    pairSum 0 l = (l.zipIdx.map (fun (x,i) => (l.drop (i+1)).count x)).sum := by
-  induction l with
-  | nil => simp [pairSum]
-  | cons a t ih =>
-      rw [List.zipIdx_cons]
-      rw [zipIdx_add]
-      simp [pairSum, List.drop_succ_cons, ih, Function.comp_def, List.map_map]
 
-private theorem singleton_removeAll_nil (l : List Nat) (a : Nat) (ha : a ∈ l) :
-    [a].removeAll l = [] := by
-  induction l with
-  | nil => simp at ha
-  | cons b t ih =>
-      by_cases hba : b = a
-      · subst b
-        simp [List.removeAll_cons]
-      · have hab : a ≠ b := by intro h; exact hba h.symm
-        rw [List.removeAll_cons]
-        have hfil : List.filter (fun x => !x == b) [a] = [a] := by simp [hab]
-        rw [hfil]
-        exact ih (by
-          simp at ha
-          rcases ha with h | h
-          · exact (hab h).elim
-          · exact h)
 
-private theorem singleton_removeAll_self (l : List Nat) (a : Nat) (ha : a ∉ l) :
-    [a].removeAll l = [a] := by
-  induction l with
-  | nil => simp
-  | cons b t ih =>
-      by_cases hba : b = a
-      · subst b
-        simp at ha
-      · have hab : a ≠ b := by intro h; exact hba h.symm
-        rw [List.removeAll_cons]
-        have hfil : List.filter (fun x => !x == b) [a] = [a] := by simp [hab]
-        rw [hfil]
-        exact ih (by intro h; apply ha; simp [h])
 
-private theorem eraseDups_append_singleton_of_mem (l : List Nat) (a : Nat) (ha : a ∈ l) :
-    (l ++ [a]).eraseDups = l.eraseDups := by
-  rw [List.eraseDups_append, singleton_removeAll_nil l a ha]
-  simp
 
-private theorem eraseDups_append_singleton_of_not_mem (l : List Nat) (a : Nat) (ha : a ∉ l) :
-    (l ++ [a]).eraseDups = l.eraseDups ++ [a] := by
-  rw [List.eraseDups_append, singleton_removeAll_self l a ha]
-  simp [List.eraseDups_cons]
 
 private theorem combSum_append_singleton (l : List Nat) (a : Nat) :
     (((l ++ [a]).eraseDups.map (fun k => comb ((l ++ [a]).count k))).sum) =
@@ -251,13 +134,6 @@ private theorem nodup_filter {l : List Nat} (hnd : l.Nodup) (f : Nat → Bool) :
       · rw [List.filter_cons_of_neg ha]
         exact ih htnd f
 
-private theorem perm_sum {l₁ l₂ : List Nat} (p : l₁.Perm l₂) (f : Nat → Nat) :
-    (l₁.map f).sum = (l₂.map f).sum := by
-  induction p with
-  | nil => simp
-  | cons x p ih => simpa using ih
-  | swap x y l => simp [Nat.add_left_comm]
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 private theorem not_mem_erase_of_nodup (a : Nat) {l : List Nat} (hnd : l.Nodup) :
     a ∉ l.erase a := by
@@ -302,67 +178,6 @@ private theorem perm_of_nodup_mem {l₁ l₂ : List Nat} (h₁ : l₁.Nodup) (h�
 
 -- rotation arithmetic
 
-private theorem rotation_mod_iff (m s k i : Nat) (hk : k ≤ m) (hi : i < m + 1) :
-    (s + i) % (m + 1) = k ↔
-      (k + (m + 1) - s % (m + 1)) % (m + 1) = i := by
-  have hm : 0 < m + 1 := by omega
-  have hklt : k < m + 1 := by omega
-  have hs : s % (m + 1) < m + 1 := Nat.mod_lt _ hm
-  have hsi : (s + i) % (m + 1) = (s % (m + 1) + i) % (m + 1) := by
-    calc
-      (s + i) % (m + 1) = (s % (m + 1) + i % (m + 1)) % (m + 1) :=
-        Nat.add_mod s i (m + 1)
-      _ = (s % (m + 1) + i) % (m + 1) := by rw [Nat.mod_eq_of_lt hi]
-  constructor
-  · intro h
-    have hEq : (s % (m + 1) + i) % (m + 1) = k := by
-      rw [hsi] at h
-      exact h
-    by_cases hlt : s % (m + 1) + i < m + 1
-    · have hk_eq : s % (m + 1) + i = k := by
-        simpa [Nat.mod_eq_of_lt hlt] using hEq
-      have hsub : k + (m + 1) - s % (m + 1) = i + (m + 1) := by omega
-      rw [hsub]
-      calc
-        (i + (m + 1)) % (m + 1) =
-            (i % (m + 1) + (m + 1) % (m + 1)) % (m + 1) :=
-          Nat.add_mod i (m + 1) (m + 1)
-        _ = i := by simp [Nat.mod_eq_of_lt hi]
-    · have hge : m + 1 ≤ s % (m + 1) + i := by omega
-      have hmod_eq : (s % (m + 1) + i) % (m + 1) =
-          s % (m + 1) + i - (m + 1) := by
-        rw [Nat.mod_eq_sub_mod hge]
-        exact Nat.mod_eq_of_lt (by omega)
-      have hk_eq : s % (m + 1) + i - (m + 1) = k := by
-        simpa [hmod_eq] using hEq
-      have hsub : k + (m + 1) - s % (m + 1) = i := by omega
-      rw [hsub]
-      exact Nat.mod_eq_of_lt hi
-  · intro hd
-    by_cases hle : s % (m + 1) ≤ k
-    · have hge : m + 1 ≤ k + (m + 1) - s % (m + 1) := by omega
-      have hmod_eq : (k + (m + 1) - s % (m + 1)) % (m + 1) =
-          k - s % (m + 1) := by
-        rw [Nat.mod_eq_sub_mod hge]
-        have hsub : k + (m + 1) - s % (m + 1) - (m + 1) = k - s % (m + 1) := by omega
-        rw [hsub]
-        exact Nat.mod_eq_of_lt (by omega)
-      have hki : k - s % (m + 1) = i := by simpa [hmod_eq] using hd
-      have hk_eq : k = s % (m + 1) + i := by omega
-      have hsumlt : s % (m + 1) + i < m + 1 := by omega
-      rw [hsi, hk_eq, Nat.mod_eq_of_lt hsumlt]
-    · have hlt : k + (m + 1) - s % (m + 1) < m + 1 := by omega
-      have hsum_eq : s % (m + 1) + i = k + (m + 1) := by
-        have : k + (m + 1) - s % (m + 1) = i := by
-          simpa [Nat.mod_eq_of_lt hlt] using hd
-        omega
-      have hge : m + 1 ≤ s % (m + 1) + i := by omega
-      have hmod_eq : (s % (m + 1) + i) % (m + 1) =
-          s % (m + 1) + i - (m + 1) := by
-        rw [Nat.mod_eq_sub_mod hge]
-        exact Nat.mod_eq_of_lt (by omega)
-      rw [hsi, hmod_eq]
-      omega
 
 private theorem rotation_mod_iff_all (m s k i : Nat) (hk : k ≤ m) :
     (s + i) % (m + 1) = k ↔
@@ -418,11 +233,6 @@ private theorem mod_step_count (n p r : Nat) (hp : 0 < p) (hr : r < p) :
       have hdiv2 : (n % p + p - 1 - r) / p = 0 := Nat.div_eq_of_lt hlt2
       simp [hlt, hdiv2]
 
-private theorem residue_count_eq_zero_of_ge (N r p : Nat) (hr : N ≤ r) (hp : 0 < p) :
-    (N - r + p - 1) / p = 0 := by
-  have hsub : N - r = 0 := by omega
-  rw [hsub, Nat.zero_add]
-  exact Nat.div_eq_of_lt (Nat.sub_lt hp (by omega : 0 < 1))
 
 private theorem count_residue_mod (n p r : Nat) (hp : 0 < p) (hr : r < p) :
     ((List.range n).filter (fun i => i % p == r)).length = (n - r + p - 1) / p := by

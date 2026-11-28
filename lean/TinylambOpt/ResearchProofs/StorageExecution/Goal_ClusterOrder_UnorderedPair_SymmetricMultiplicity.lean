@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_UnorderedPair_SymmetricMultiplicity
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069.V1 (list_eq_map_range_getD)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.UnorderedPair
@@ -35,13 +37,6 @@ private theorem perm_perm_range (key : Key) (rs : List Row) :
     simp [List.zipIdx_map_snd, ← List.range_eq_range']
   simpa [hz] using hmap
 
-private theorem list_eq_map_range_getD {α : Type} (l : List α) (d : α) :
-    l = (List.range l.length).map (fun i => l[i]?.getD d) := by
-  apply List.ext_getElem
-  · simp
-  · intro i h1 h2
-    simp only [List.length_map, List.length_range] at h2
-    simp [List.getElem?_eq_getElem h2]
 
 private theorem physical_perm (key : Key) (rs : List Row) : (physical key rs).Perm rs := by
   unfold physical

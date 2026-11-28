@@ -1,8 +1,8 @@
-# 起動ロード・融合実行・Bytecode・キャッシュの未証明課題（20 件）
+# 起動ロード・融合実行・Bytecode・キャッシュの研究課題（全件証明済み）（20 件）
 
 **更新: 以下 20 件はすべて `theorem sound : Goal` を証明済み**（登録は [../RESULTS.md](../RESULTS.md) の第四波の項）。
 
-TPC-DS / TPC-H / ClickBench の最適化実装、TLCS v3 永続起動ロード改善・列単位遅延ブロックキャッシュ、および実測中に発見したバグ再発防止から抽出した 20 件の未証明命題です。
+TPC-DS / TPC-H / ClickBench の最適化実装、TLCS v3 永続起動ロード改善・列単位遅延ブロックキャッシュ、および実測中に発見したバグ再発防止から抽出した 20 件の命題です（全件証明済み）。
 各課題は `TinylambOpt.ResearchGoals.<Name>.Goal` を提出型として定義しています。証明は別モジュールでそのファイルを import し、`theorem sound : TinylambOpt.ResearchGoals.<Name>.Goal` として提出してください。
 
 ## 1. 起動ロード・TLCS v3・列単位遅延ブロックキャッシュ（5 件）

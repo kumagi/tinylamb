@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6a10dd27c3
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_WrappedSum_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6a10dd27c3.V1 (mod_le_mod_of_div_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.WrappedSum
@@ -31,13 +33,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.WrappedSum
       let s := scores WrappedSum.kernel 3 p
       (decide (s.filter ks.contains = s.filter ((ks.filter (fun k => r.lo ≤ k && k ≤ r.hi)).contains)), s, r)
 
-private theorem mod_le_mod_of_div_eq {d s₁ s₂ : Nat} (hd : 0 < d)
-    (hdiv : s₁ / d = s₂ / d) (hle : s₁ ≤ s₂) : s₁ % d ≤ s₂ % d := by
-  have h1 := (Nat.div_mod_unique hd).1
-    (And.intro rfl rfl : s₁ / d = s₁ / d ∧ s₁ % d = s₁ % d)
-  have h2 := (Nat.div_mod_unique hd).1
-    (And.intro hdiv.symm rfl : s₂ / d = s₁ / d ∧ s₂ % d = s₂ % d)
-  omega
 
 -- WrappedSum の soundInterval（既存証明を再利用）。
 private theorem sound_SoundInterval : WrappedSum.SoundInterval.Goal := by

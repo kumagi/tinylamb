@@ -1,3 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a75ff784b
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_db1c626699
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -15,6 +18,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_ReverseScan
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a75ff784b.V1 (gs_compile_bound gs_foldl_closed)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_db1c626699.V1 (gs_flatten_replicate_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_chain_bound gs_compile_length gs_expand_reverse gs_length_expand gs_power_length gs_sum_replicate_nat)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -39,106 +45,15 @@ example : check := by native_decide
 
 /-! ## Generic table / power correctness (self-contained) -/
 
-private theorem gs_sum_replicate_nat (n m : Nat) :
-    (List.replicate n m).sum = n * m := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [List.replicate_succ, ih, Nat.succ_mul, Nat.add_comm]
 
-private theorem gs_length_expand (x : Rope) : extent x = (expand x).length := by
-  induction x with
-  | lit s => rfl
-  | cat a b iha ihb => simp [extent, expand, iha, ihb]
-  | rep k a iha =>
-      simp only [extent, expand, List.length_flatten, List.map_replicate,
-        gs_sum_replicate_nat, iha]
 
-private theorem gs_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem gs_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, gs_power_length, ih]
 
-private theorem gs_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
-private def GsClosed (r : Reader) : Prop :=
-  ∀ q b, q < r.states → r.step q b < r.states
 
-private theorem gs_foldl_closed (r : Reader) (h : GsClosed r) (s : Bytes) (q : Nat)
-    (hq : q < r.states) : s.foldl r.step q < r.states := by
-  induction s generalizing q with
-  | nil => exact hq
-  | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem gs_chain_bound (r : Reader) (_h : GsClosed r) (a b : Table)
-    (ha : ∀ q ∈ a, q < r.states) (hb : ∀ q ∈ b, q < r.states) :
-    ∀ q ∈ chain a b, q < r.states := by
-  intro q hq
-  rw [chain, List.mem_map] at hq
-  obtain ⟨i, hi, heq⟩ := hq
-  rw [← heq]
-  unfold applyT
-  by_cases hib : i < b.length
-  · rw [List.getElem?_eq_getElem hib]
-    exact hb b[i] (List.getElem_mem hib)
-  · rw [List.getElem?_eq_none (by omega)]
-    exact ha i hi
 
-private theorem gs_compile_bound (r : Reader) (h : GsClosed r) (x : Rope) :
-    ∀ q ∈ compile r x, q < r.states := by
-  induction x with
-  | lit s =>
-      intro q hq
-      simp only [compile, List.mem_map] at hq
-      obtain ⟨i, hi, rfl⟩ := hq
-      exact gs_foldl_closed r h s i (List.mem_range.mp hi)
-  | cat a b iha ihb =>
-      exact gs_chain_bound r h (compile r a) (compile r b) iha ihb
-  | rep k a ih =>
-      change ∀ q, q ∈ power k (compile r a) → q < r.states
-      induction k using Nat.strongRecOn with
-      | ind k ihk =>
-          unfold power
-          split
-          · intro q hq
-            exact List.mem_range.mp (by simpa [gs_compile_length] using hq)
-          · rename_i hk
-            split
-            · exact gs_chain_bound r h _ _
-                (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))
-                (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))
-            · exact gs_chain_bound r h (chain (power (k / 2) (compile r a))
-                  (power (k / 2) (compile r a))) (compile r a)
-                (gs_chain_bound r h _ _
-                  (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))
-                  (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))) ih
 
-private theorem gs_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem gs_power_apply_of (r : Reader) (h : GsClosed r) (x : Rope)
     (ha : ∀ q, q < r.states →
@@ -222,14 +137,6 @@ private theorem gs_compile_apply (r : Reader) (h : GsClosed r) (x : Rope) (q : N
       rw [compile]
       exact gs_power_apply_of r h a ih k q hq
 
-private theorem gs_expand_reverse (x : Rope) :
-    expand (reverse x) = (expand x).reverse := by
-  induction x with
-  | lit s => simp [reverse, expand]
-  | cat a b iha ihb => simp [reverse, expand, iha, ihb, List.reverse_append]
-  | rep k a iha =>
-      simp only [reverse, expand, iha, List.reverse_flatten]
-      simp
 
 private theorem gs_reverseScan_of_closed (r : Reader) (h : GsClosed r) :
     reverseScan r := by

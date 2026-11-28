@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_aad7d2ef68
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_GrayPair_NeighborMask
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_aad7d2ef68.V1 (range'_eq_range)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.GrayPair
 
-private theorem range'_eq_range (n : Nat) : List.range' 0 n = List.range n := by
-  rw [List.range'_eq_map_range]
-  simp
 
 private theorem range_getD (rs : List Row) :
     (List.range rs.length).map (fun i => rs[i]?.getD (0, 0)) = rs := by

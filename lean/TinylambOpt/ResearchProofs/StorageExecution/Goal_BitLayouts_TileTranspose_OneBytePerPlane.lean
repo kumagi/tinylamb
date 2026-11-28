@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_48932c4ac7
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -14,24 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_TileTranspose_OneBytePerPlane
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_48932c4ac7.V1 (eraseDups_eq_self_of_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.TileTranspose
 
-private theorem eraseDups_eq_self_of_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} (h : l.Nodup) : l.eraseDups = l := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.eraseDups_cons]
-      have hnot : a ∉ as := (List.nodup_cons.mp h).1
-      have hnd : as.Nodup := (List.nodup_cons.mp h).2
-      have hf : (as.filter fun b => !b == a) = as := by
-        exact List.filter_eq_self.mpr (by
-          intro b hb
-          have hne : b ≠ a := by intro he; exact hnot (he ▸ hb)
-          simp [hne])
-      rw [hf, ih hnd]
 
 private theorem removeAll_eq_nil_of_subset {α : Type} [BEq α] [LawfulBEq α]
     {xs ys : List α} (h : ∀ a ∈ xs, a ∈ ys) : xs.removeAll ys = [] := by

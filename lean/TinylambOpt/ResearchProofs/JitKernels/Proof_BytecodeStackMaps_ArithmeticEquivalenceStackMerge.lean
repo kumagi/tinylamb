@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_434dcb45e2
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -19,11 +20,11 @@ left-associated recipe checks intermediate `0` (in range, succeeds with `some 0`
 while the right-associated one checks intermediate `-4` (out of range, `none`). -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.BytecodeStackMaps_ArithmeticEquivalenceStackMerge
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_434dcb45e2.V1 (s)
 open TinylambOpt.ResearchGoals.JitKernels.BytecodeStackMaps
 
 private def A : Recipe := .plus (.plus (.reg 0) (.reg 1)) (.reg 2)
 private def B : Recipe := .plus (.reg 0) (.plus (.reg 1) (.reg 2))
-private def s : Regs := fun i => if i == 0 then 4 else if i == 1 then -4 else 0
 
 private theorem hab : ∀ regs, eval regs A = eval regs B := by
   intro regs

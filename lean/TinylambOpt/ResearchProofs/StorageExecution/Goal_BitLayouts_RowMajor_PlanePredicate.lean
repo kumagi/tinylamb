@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_Nonoverlap
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b314a1ffcc
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_PlanePredicate
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b314a1ffcc.V1 (atByte_little)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -111,13 +113,6 @@ private theorem image_bit_at (w : Nat) (xs : List Nat) (i b : Nat)
       refine ⟨b, by simp [lanes, hb], ?_⟩
       simp [h, layout]
 
-private theorem atByte_little (n k j : Nat) (hj : j < k) :
-    atByte (little n k) j = (n / 256 ^ j) % 256 := by
-  unfold atByte little
-  have hj' : j < ((List.range k).map (fun i => (n / 256 ^ i) % 256)).length := by
-    simp [List.length_map, List.length_range, hj]
-  rw [List.getElem?_eq_getElem hj']
-  simp
 
 private theorem little_testBit (v k j r : Nat) (hj : j < k) (hr : r < 8) :
     (atByte (little v k) j).testBit r = v.testBit (8 * j + r) := by

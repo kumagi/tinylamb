@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_MirroredTail_OverlapDistinct
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_congr' filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.MirroredTail
@@ -27,19 +29,7 @@ private theorem seq_inj (base step : Int) (hs : step ≠ 0) {i j : Nat}
   have hij : (i : Int) = (j : Int) := Int.eq_of_mul_eq_mul_left hs hmul
   exact Int.ofNat_inj.mp hij
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem nodup_filter {α : Type} (p : α → Bool) :
     ∀ {l : List α}, l.Nodup → (l.filter p).Nodup := by

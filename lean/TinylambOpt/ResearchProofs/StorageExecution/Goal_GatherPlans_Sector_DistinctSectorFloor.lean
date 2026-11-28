@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_54ee4ec1ad
 import TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 
 /-!
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GatherPlans_Sector_DistinctSectorFloor
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_54ee4ec1ad.V1 (choose_mem_covers)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 
@@ -270,23 +272,6 @@ private theorem covers_head_fst_le_snd : ∀ (xs : List Nat),
         simp [hq] at hmem
         rcases hmem with hmem | hmem <;> subst ps <;> simp [hcd, hxd]
 
-private theorem choose_mem_covers (f : Price) (xs : List Nat) (hne : covers (points xs) ≠ []) :
-    choose f xs ∈ covers (points xs) := by
-  unfold choose
-  have hperm := List.mergeSort_perm (covers (points xs)) (fun a b => decide (cost f a ≤ cost f b))
-  have hne' : (covers (points xs)).mergeSort (fun a b => decide (cost f a ≤ cost f b)) ≠ [] := by
-    intro h
-    have := hperm.symm.length_eq
-    rw [h] at this
-    simp at this
-    exact hne this
-  cases h : (covers (points xs)).mergeSort (fun a b => decide (cost f a ≤ cost f b)) with
-  | nil => exact absurd h hne'
-  | cons hd tl =>
-    have hmem : hd ∈ (covers (points xs)).mergeSort (fun a b => decide (cost f a ≤ cost f b)) := by
-      simp [h]
-    rw [List.mem_mergeSort] at hmem
-    simpa [h] using hmem
 
 private theorem points_pairwise_le (xs : List Nat) :
     (points xs).Pairwise (fun a b => a ≤ b) := by

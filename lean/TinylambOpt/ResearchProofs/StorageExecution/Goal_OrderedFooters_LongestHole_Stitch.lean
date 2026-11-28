@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9a41c26eb0
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_822744bd3a
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,98 +16,24 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_Stitch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_822744bd3a.V1 (len_sub_le_suf peak_map_le peak_mem_le run_append_singleton suf_cons_ge suf_drop_le suf_snoc)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9a41c26eb0.V1 (d max?_none_iff_nil peak_append_singleton peak_cons peak_le_of_all_le run step suf suf_eq_length_iff_all suf_le_length takeWhile_length_le tw_len_eq_iff_all z)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private def z (x : Nat) : Bool := x == 0
-private def suf (xs : List Nat) : Nat := (xs.reverse.takeWhile z).length
-private def run (xs : List Nat) (i : Nat) : Nat := ((xs.drop i).takeWhile z).length
-private def d (x : Nat) : Nat := if z x then 1 else 0
 
-private def step (st : Nat × Nat × Nat × Nat) (x : Nat) : Nat × Nat × Nat × Nat :=
-  match st with
-  | (n, p, t, l) =>
-      (n + 1, if p == n then n + d x else p,
-        if z x then t + 1 else 0, max l (if z x then t + 1 else 0))
 
-private theorem tw_len_eq_iff_all (p : Nat → Bool) (l : List Nat) :
-    (l.takeWhile p).length = l.length ↔ l.all p = true := by
-  induction l with
-  | nil => simp
-  | cons y ys ih => by_cases h : p y <;> simp [h, ih]
 
-private theorem takeWhile_length_le (p : Nat → Bool) (l : List Nat) :
-    (l.takeWhile p).length ≤ l.length := by
-  induction l with
-  | nil => simp
-  | cons y ys ih => by_cases h : p y <;> simp [h] <;> omega
 
-private theorem suf_eq_length_iff_all (xs : List Nat) :
-    suf xs = xs.length ↔ xs.all z = true := by
-  unfold suf
-  rw [← List.length_reverse (as := xs)]
-  simpa [List.all_reverse] using (tw_len_eq_iff_all z xs.reverse)
 
-private theorem suf_le_length (xs : List Nat) : suf xs ≤ xs.length := by
-  unfold suf
-  rw [← List.length_reverse (as := xs)]
-  exact takeWhile_length_le z xs.reverse
 
-private theorem max?_none_iff_nil (l : List Nat) : l.max? = none ↔ l = [] := by
-  cases l with
-  | nil => simp
-  | cons y ys => simp [List.max?_cons]
 
-private theorem peak_mem_le (l : List Nat) (x : Nat) (hx : x ∈ l) : x ≤ peak l := by
-  unfold peak
-  cases hm : l.max? with
-  | none =>
-      have hnil : l = [] := (max?_none_iff_nil l).mp hm
-      simp [hnil] at hx
-  | some m =>
-      have hall : ∀ b ∈ l, b ≤ m := (List.max?_le_iff hm (x := m)).mp (by omega)
-      simpa [hm] using hall x hx
 
-private theorem peak_le_of_all_le (l : List Nat) (x : Nat) (h : ∀ b ∈ l, b ≤ x) :
-    peak l ≤ x := by
-  cases hm : l.max? with
-  | none =>
-      have hnil : l = [] := (max?_none_iff_nil l).mp hm
-      simp [hnil, peak]
-  | some m =>
-      have hmle : m ≤ x := (List.max?_le_iff hm (x := x)).mpr h
-      simpa [peak, hm] using hmle
 
-private theorem peak_cons (y : Nat) (ys : List Nat) : peak (y :: ys) = max y (peak ys) := by
-  cases h : ys.max? with
-  | none =>
-      have hnil : ys = [] := (max?_none_iff_nil ys).mp h
-      simp [hnil, peak]
-  | some m => simp [peak, List.max?_cons, h]
 
-private theorem peak_append_singleton (l : List Nat) (x : Nat) :
-    peak (l ++ [x]) = max (peak l) x := by
-  induction l with
-  | nil => simp [peak]
-  | cons y ys ih =>
-      rw [List.cons_append, peak_cons, ih, peak_cons]
-      simp [Nat.max_assoc]
 
-private theorem peak_map_le (n : Nat) (f g : Nat → Nat)
-    (h : ∀ i, i ∈ List.range n → f i ≤ g i) :
-    peak ((List.range n).map f) ≤ peak ((List.range n).map g) := by
-  induction n with
-  | zero => simp [peak]
-  | succ n ih =>
-      rw [List.range_succ, List.map_append, List.map_append]
-      simp only [List.map_singleton]
-      rw [peak_append_singleton, peak_append_singleton]
-      exact Nat.max_le.mpr ⟨
-        Nat.le_trans (ih (by intro i hi; exact h i (by simp [List.mem_range] at hi ⊢; omega)))
-          (Nat.le_max_left _ _),
-        Nat.le_trans (h n (by simp)) (Nat.le_max_right _ _)⟩
 
 private theorem rev_tw_rev (xs : List Nat) :
     (xs.reverse.takeWhile z).reverse = xs.drop (xs.length - suf xs) := by
@@ -148,29 +76,8 @@ private theorem run_suffix (xs : List Nat) : run xs (xs.length - suf xs) = suf x
   have hle := suf_le_length xs
   omega
 
-private theorem suf_cons_ge (y : Nat) (ys : List Nat) : suf ys ≤ suf (y :: ys) := by
-  unfold suf
-  rw [List.reverse_cons, List.takeWhile_append]
-  by_cases h : (ys.reverse.takeWhile z).length = ys.reverse.length
-  · rw [if_pos h, h]
-    by_cases hy : z y <;> simp [hy, List.takeWhile_cons]
-  · rw [if_neg h]
-    simp
 
-private theorem suf_drop_le (xs : List Nat) (i : Nat) : suf (xs.drop i) ≤ suf xs := by
-  induction xs generalizing i with
-  | nil => simp [suf]
-  | cons y ys ih =>
-      cases i with
-      | zero => simpa using (suf_cons_ge y ys)
-      | succ j => simpa using (Nat.le_trans (ih j) (suf_cons_ge y ys))
 
-private theorem len_sub_le_suf (a : List Nat) (i : Nat) (hi : i ≤ a.length)
-    (hall : (a.drop i).all z = true) : a.length - i ≤ suf a := by
-  have hs : suf (a.drop i) = (a.drop i).length := (suf_eq_length_iff_all _).mpr hall
-  have hle := suf_drop_le a i
-  rw [List.length_drop] at hs
-  omega
 
 private theorem suf_le_lz (xs : List Nat) : suf xs ≤ longestZero xs := by
   change suf xs ≤ peak ((List.range (xs.length + 1)).map (run xs))
@@ -181,27 +88,7 @@ private theorem suf_le_lz (xs : List Nat) : suf xs ≤ longestZero xs := by
     omega
   · exact run_suffix xs
 
-private theorem run_append_singleton (a : List Nat) (x : Nat) (i : Nat) (hi : i ≤ a.length) :
-    run (a ++ [x]) i = run a i + (if (a.drop i).all z then d x else 0) := by
-  unfold run
-  rw [List.drop_append_of_le_length hi]
-  rw [List.takeWhile_append]
-  by_cases h : (a.drop i).all z = true
-  · have hc : ((a.drop i).takeWhile z).length = (a.drop i).length :=
-      (tw_len_eq_iff_all z (a.drop i)).mpr h
-    rw [if_pos hc]
-    by_cases hx : z x <;> simp [h, hx, d, List.takeWhile_cons, hc]
-  · have hc : ((a.drop i).takeWhile z).length ≠ (a.drop i).length := by
-      intro hc
-      exact h ((tw_len_eq_iff_all z (a.drop i)).mp hc)
-    rw [if_neg hc]
-    simp [h]
 
-private theorem suf_snoc (a : List Nat) (x : Nat) :
-    suf (a ++ [x]) = if z x then suf a + 1 else 0 := by
-  unfold suf
-  rw [List.reverse_append]
-  by_cases h : z x <;> simp [h, List.takeWhile_cons]
 
 private theorem lz_snoc (a : List Nat) (x : Nat) :
     longestZero (a ++ [x]) = max (longestZero a) (if z x then suf a + 1 else 0) := by

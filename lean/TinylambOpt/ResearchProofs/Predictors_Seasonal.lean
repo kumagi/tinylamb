@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a521bc465f
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_406ca3f8f4
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -19,6 +21,8 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.Seasonal
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_406ca3f8f4.V1 (encode_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a521bc465f.V1 (unzig_zig)
 
 open TinylambOpt.ResearchGoals.Compression.Predictors
 open TinylambOpt.ResearchGoals.Compression.Predictors.Seasonal
@@ -28,13 +32,6 @@ set_option maxHeartbeats 0
 
 -- Wire-level facts (local, since the goal modules only declare propositions).
 
-private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
-  cases x with
-  | ofNat n => simp [zig, unzig]
-  | negSucc n =>
-      have hdiv : (2*n+1)/2 = n := by omega
-      simp [zig, unzig, hdiv]
-      omega
 
 private theorem log2_base128 (q r : Nat) (hq : 0 < q) (hr : r < 128) :
     Nat.log2 (128*q + r) = 7 + Nat.log2 q := by
@@ -177,11 +174,6 @@ private theorem frame_length (es : List Nat) :
 
 -- Encoder facts, valid for every predictor.
 
-private theorem encode_length (p : Predict) (side : Nat → Int) (i : Nat) (h xs : List Int) :
-    (encode p side i h xs).length = xs.length := by
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih => simp [encode, ih]
 
 private theorem encode_append (p : Predict) (side : Nat → Int) (i : Nat) (h xs ys : List Int) :
     encode p side i h (xs ++ ys) =

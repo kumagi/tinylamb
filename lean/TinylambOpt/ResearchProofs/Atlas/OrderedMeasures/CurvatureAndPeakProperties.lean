@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_11fa44e7b5
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fb3d8d43a
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1ee9bb02c9
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a0ba83f013
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -21,6 +25,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.CurvatureAndPeakProperties
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_11fa44e7b5.V1 (d2 shiftAffine shiftAffine_cons zipIdx_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fb3d8d43a.V1 (delta_append_singleton getLastD_reverse)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a0ba83f013.V1 (sum_map_const_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1ee9bb02c9.V1 (sq_nonneg)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -34,7 +42,6 @@ private theorem delta_cons₂ (a b : Int) (xs : Series) :
     delta (a :: b :: xs) = (b - a) :: delta (b :: xs) := by
   simp [delta, adj_cons₂]
 
-private def d2 (x : Series) : Series := delta (delta x)
 
 private theorem d2_cons₃ (a b c : Int) (xs : Series) :
     d2 (a :: b :: c :: xs) = (c - 2 * b + a) :: d2 (b :: c :: xs) := by
@@ -71,10 +78,6 @@ private theorem d2_length (x : Series) : (d2 x).length = x.length - 2 := by
   rw [delta_length, delta_length]
   omega
 
-private theorem sq_nonneg (a : Int) : 0 ≤ a ^ 2 := by
-  have h : a ^ 2 = a * a := by grind
-  rw [h, ← Int.natAbs_mul_self (a := a)]
-  exact Int.natCast_nonneg _
 
 private theorem sum_map_nonneg_sq (xs : Series) : 0 ≤ (xs.map (fun v => v ^ 2)).sum := by
   induction xs with
@@ -116,14 +119,6 @@ private theorem sum_sq_eq_zero_of_all_zero (ys : Series) (h : ∀ v ∈ ys, v = 
       rw [ih ht]
       simp [hv]
 
-private theorem sum_map_const_int {α : Type} (xs : List α) (c : Int) :
-    (xs.map (fun _ => c)).sum = (xs.length : Int) * c := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons]
-      rw [ih]
-      grind
 
 private theorem E_of_length_le_two (l : Series) (h : l.length ≤ 2) : E l = 0 := by
   cases l with
@@ -136,23 +131,7 @@ private theorem E_of_length_le_two (l : Series) (h : l.length ≤ 2) : E l = 0 :
           | nil => rfl
           | cons c l3 => simp at h
 
-private theorem getLastD_reverse (x : Series) : x.reverse.getLast?.getD 0 = x.head?.getD 0 := by
-  rw [List.getLast?_reverse]
 
-private theorem delta_append_singleton (x : Series) (a : Int) (hx : x ≠ []) :
-    delta (x ++ [a]) = delta x ++ [a - x.getLast?.getD 0] := by
-  induction x with
-  | nil => contradiction
-  | cons b bs ih =>
-      cases bs with
-      | nil => simp [delta, adj]
-      | cons c cs =>
-          have hne : (c :: cs) ≠ [] := by simp
-          have hi := ih hne
-          change (c - b) :: delta ((c :: cs) ++ [a]) =
-            (c - b) :: (delta (c :: cs) ++ [a - (b :: c :: cs).getLast?.getD 0])
-          rw [hi]
-          simp [List.getLast?_cons]
 
 private theorem delta_reverse (x : Series) :
     delta x.reverse = (delta x).reverse.map (fun v => -v) := by
@@ -198,35 +177,8 @@ private theorem d2_reverse (x : Series) : d2 x.reverse = (d2 x).reverse := by
 /-! ## EdgeCurvature -/
 
 -- AffineTrend: reuse the proven pattern from Goal_EdgeCurvature_AffineTrend.lean.
-private theorem zipIdx_add (xs : Series) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private def shiftAffine (a c : Int) (x : Series) : Series :=
-  x.zipIdx.map (fun (v, i) => v + a * (i : Int) + c)
 
-private theorem shiftAffine_cons (a c : Int) (v : Int) (xs : Series) :
-    shiftAffine a c (v :: xs) = (v + c) :: shiftAffine a (c + a) xs := by
-  unfold shiftAffine
-  simp only [List.zipIdx_cons, List.map_cons]
-  have hzip := zipIdx_add xs 0 1
-  simp only [Nat.zero_add] at hzip
-  rw [hzip]
-  simp only [List.map_map]
-  congr 1
-  · simp
-  · apply List.map_congr_left
-    intro p hp
-    rcases p with ⟨w, i⟩
-    dsimp
-    rw [Int.mul_add]
-    simp
-    omega
 
 private theorem d2_shiftAffine (a c : Int) (x : Series) :
     d2 (shiftAffine a c x) = d2 x := by

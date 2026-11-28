@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_af48ef5038
 import TinylambOpt.ResearchGoals.RestartRaces.Concurrency
 
 /-!
@@ -14,20 +15,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 namespace TinylambOpt.ResearchProofs.RestartRaces.Concurrency_PackedWrites
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_af48ef5038.V1 (map_eq_pointwise)
 
 open TinylambOpt.ResearchGoals.RestartRaces.Concurrency.PackedWrites
 
-private theorem map_eq_pointwise {α β : Type} (l : List α) (f g : α → β)
-    (h : l.map f = l.map g) : ∀ x ∈ l, f x = g x := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      simp only [List.map_cons, List.cons.injEq] at h
-      intro x hx
-      simp only [List.mem_cons] at hx
-      rcases hx with rfl | hx
-      · exact h.1
-      · exact ih h.2 x hx
 
 theorem sound : Goal := by
   intro a b

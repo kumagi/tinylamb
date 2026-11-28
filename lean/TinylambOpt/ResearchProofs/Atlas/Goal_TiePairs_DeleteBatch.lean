@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_fa6b49555f
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_de7852d7cd
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TiePairs_DeleteBatch
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_fa6b49555f.V1 (cart_cons pairs_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_de7852d7cd.V1 (beq_comm_int countP_eq_count_comm countP_map_comp tieCount)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.TiePairs
@@ -21,22 +25,8 @@ open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 /-! ### Pair and cartesian-product plumbing -/
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  simp only [pairs, List.zipIdx_cons', List.flatMap_cons, List.flatMap_map,
-    List.drop_succ_cons, List.drop_zero]
-  rfl
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem cart_cons (a : Int) (xs y : Series) :
-    cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
-  simp [cart]
 
 private theorem pairs_countP_append (P : Int × Int → Bool) (x y : Series) :
     (pairs (x ++ y)).countP P =
@@ -88,19 +78,8 @@ private theorem choose2_succ (n : Nat) : choose2 (n + 1) = choose2 n + n := by
 
 /-! ### Counting equal-value pairs -/
 
-private def tieCount (x : Series) : Nat :=
-  (pairs x).countP (fun p => p.1 == p.2)
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  simpa only [beq_iff_eq] using eq_comm
 
-private theorem countP_eq_count_comm (x : Series) (a : Int) :
-    x.countP (fun b => a == b) = x.count a := by
-  rw [List.count_eq_countP]
-  congr 1
-  funext b
-  exact beq_comm_int a b
 
 private theorem tieCount_cons (a : Int) (x : Series) :
     tieCount (a :: x) = x.count a + tieCount x := by

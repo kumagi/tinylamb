@@ -1,7 +1,9 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_47fea393a4
 import Std
 import TinylambOpt.ResearchGoals.ResourcePolicies.MorselRetirement
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.MorselRetirement.Goal_DispatchWindowOutputCap
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_47fea393a4.V1 (flatMap_length_le_rows)
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.MorselRetirement
 
@@ -15,19 +17,6 @@ set_option linter.unusedSimpArgs false
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.MorselRetirement
 
-private theorem flatMap_length_le_rows (rs : List Report) (rows : Nat)
-    (h : ∀ r ∈ rs, r.2.length ≤ rows) :
-    (rs.flatMap Prod.snd).length ≤ rs.length * rows := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih =>
-      have h1 : r.2.length ≤ rows := h r (by simp)
-      have h2 : (rs.flatMap Prod.snd).length ≤ rs.length * rows :=
-        ih (by intro x hx; exact h x (by simp [hx]))
-      simp only [List.flatMap_cons, List.length_append, List.length_cons]
-      rw [Nat.add_mul]
-      simp only [Nat.one_mul]
-      omega
 
 theorem sound : TinylambOpt.ResearchGoals.ResourcePolicies.MorselRetirement.DispatchWindowOutputCap.Goal := by
   intro rs start window rows hnodup hwin

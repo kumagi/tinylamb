@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b449ad2112
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fd0a6009b2
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +17,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_IntervalCover_IntersectAll
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea.V1 (le_peak max?_some_of_ne_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fd0a6009b2.V1 (count_flatMap_replicate sum_eq_single_of_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b449ad2112.V1 (nodup_eraseDups_self nodup_filter)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.IntervalCover
@@ -78,94 +84,11 @@ private theorem count_expand_eq_mass (rs : List (Nat × Nat)) (k : Nat) :
       change (((List.range n).map (fun i => s + i)) ++ bag.expand rs).count k = bag.mass ((s, n) :: rs) k
       rw [List.count_append, ih, mass_cons, mass_eq_countP, count_range_add]
 
-private theorem count_flatMap_replicate (xs : List Nat) (f : Nat → Nat) (k : Nat) :
-    (xs.flatMap (fun x => List.replicate (f x) x)).count k =
-      (xs.map (fun x => if x = k then f x else 0)).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp [ih, List.count_replicate, beq_iff_eq]
 
-private theorem nodup_filter {α : Type} [DecidableEq α] (l : List α) (hn : l.Nodup) (p : α → Bool) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.filter_cons]
-      by_cases hp : p a = true
-      · simp [hp]
-        constructor
-        · intro hm
-          exact hn.1 (by simpa using hm)
-        · exact ih hn.2
-      · simp [hp]
-        exact ih hn.2
 
-private theorem nodup_eraseDups_self (l : List Nat) : l.eraseDups.Nodup := by
-  suffices H : ∀ n (l : List Nat), l.length ≤ n → l.eraseDups.Nodup from H l.length l (by omega)
-  intro n
-  induction n with
-  | zero =>
-      intro l h
-      cases l with
-      | nil => simp
-      | cons a as => simp at h
-  | succ n ih =>
-      intro l h
-      cases l with
-      | nil => simp [List.eraseDups]
-      | cons a as =>
-          have hlen : as.length ≤ n := by simpa using h
-          rw [List.eraseDups_cons]
-          have hf : (as.filter (fun b => !b == a)).length ≤ n := by
-            have := List.length_filter_le (fun b : Nat => !b == a) as
-            omega
-          have ht : ((as.filter (fun b => !b == a)).eraseDups).Nodup := ih _ hf
-          rw [List.nodup_cons]
-          constructor
-          · intro hm
-            rw [List.mem_eraseDups, List.mem_filter] at hm
-            simp at hm
-          · exact ht
 
-private theorem sum_eq_single_of_nodup (xs : List Nat) (hn : xs.Nodup) (k : Nat) (f : Nat → Nat) :
-    (xs.map (fun x => if x = k then f x else 0)).sum = if k ∈ xs then f k else 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.map_cons, List.sum_cons]
-      by_cases hxk : x = k
-      · subst x
-        have hnot : k ∉ xs := hn.1
-        simpa [hnot] using (ih hn.2)
-      · have hi := ih hn.2
-        have hkx : k ≠ x := fun h => hxk h.symm
-        by_cases hk : k ∈ xs
-        · simp [hxk, hkx, hk, hi]
-        · simp [hxk, hkx, hk, hi]
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
-private theorem le_peak {xs : List Nat} {x : Nat} (hx : x ∈ xs) : x ≤ peak xs := by
-  have hxsne : xs ≠ [] := by
-    intro hnil
-    subst xs
-    simp at hx
-  obtain ⟨m, hm⟩ := max?_some_of_ne_nil (xs := xs) hxsne
-  have hmprops := List.max?_eq_some_iff.mp hm
-  have hxm : x ≤ m := hmprops.2 x hx
-  have hp : peak xs = m := by simp [peak, hm]
-  rw [hp]
-  exact hxm
 
 private theorem exists_cover_of_mass_pos (rs : List (Nat × Nat)) (k : Nat) :
     0 < bag.mass rs k ↔ ∃ r ∈ rs, r.1 ≤ k ∧ k < r.1 + r.2 := by

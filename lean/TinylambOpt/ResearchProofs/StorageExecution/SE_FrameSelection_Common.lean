@@ -1,5 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6bd62cb858
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -18,6 +20,8 @@ properties (ByteFrontier, StrictSavings, HotPointReads, SeekCap,
 ParallelEncode, MandatoryCuts, BoundedRaw). -/
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.SECommon
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a.V1 (charge_ge_mul pageLimit_le_of_cover)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6bd62cb858.V1 (dpStep foldl_range_suffixAt forIn_yield_eq_foldl intervalEdge intervalEdge_shift mergeSort_head_min min?_getD_le_mem_nat objective objective_cons parts_flatten seg seg_succ suffixAt suffixAt_size)
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
@@ -93,28 +97,6 @@ private theorem if_neg {c : Prop} [Decidable c] (hc : ¬c) {α : Type} {t e : α
 
 theorem parts_nil_eq : parts ([] : List Nat) = [[]] := rfl
 
-private theorem parts_flatten (xs : List Nat) (ps : List (List Nat))
-    (h : ps ∈ parts xs) : ps.flatten = xs := by
-  induction xs generalizing ps with
-  | nil =>
-      simp [parts] at h
-      simp [h]
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at h
-      rcases h with ⟨ps', hps', hmem⟩
-      have hflat := ih ps' hps'
-      cases ps' with
-      | nil =>
-          dsimp only at hmem
-          have hsing : ps = [[x]] := by simpa using hmem
-          subst ps
-          simp [hflat]
-      | cons a rest =>
-          dsimp only at hmem
-          have hcases : ps = [x] :: a :: rest ∨ ps = (x :: a) :: rest := by
-            simpa only [List.mem_cons, List.not_mem_nil, or_false] using hmem
-          rcases hcases with rfl | rfl <;>
-            simpa [List.flatten_cons] using congrArg (List.cons x) hflat
 
 theorem parts_length_sum (xs : List Nat) (ps : List (List Nat))
     (h : ps ∈ parts xs) : (ps.map List.length).sum = xs.length := by
@@ -276,18 +258,6 @@ private theorem charge_append (f : Writer) (fee : Nat) (ps qs : List (List Nat))
 
 /-! ## min? helpers -/
 
-private theorem min?_getD_le_mem_nat (l : List Nat) (x : Nat) (hx : x ∈ l) :
-    l.min?.getD 0 ≤ x := by
-  cases l with
-  | nil => simp at hx
-  | cons y ys =>
-      have hs : (y :: ys).min? ≠ none := by
-        intro hnone
-        have : (y :: ys) = [] := List.min?_eq_none_iff.mp hnone
-        simp at this
-      rcases hmn : (y :: ys).min? with _ | M
-      · simp [hmn] at hs
-      · exact ((List.le_min?_iff hmn).1 (Nat.le_refl _)) x hx
 
 private theorem min?_eq_some_getD_of_mem_nat (l : List Nat) (x : Nat) (hx : x ∈ l) :
     l.min? = some (l.min?.getD 0) := by
@@ -324,31 +294,7 @@ private theorem strictSavings_holds' (f : Writer) : strictSavings f := by
       simp only [Nat.mul_add, Nat.mul_one] at ih ⊢
       omega
 
-private theorem pageLimit_le_of_cover (n cap k : Nat) (hcap : 0 < cap)
-    (hk : n ≤ k * cap) : pageLimit n cap ≤ k := by
-  unfold pageLimit
-  rw [Nat.div_le_iff_le_mul_add_pred hcap]
-  have hm : cap * k = k * cap := Nat.mul_comm _ _
-  omega
 
-private theorem charge_ge_mul (f : Writer) (fee : Nat) (ps : List (List Nat))
-    (h : ∀ p ∈ ps, 2 ≤ chosen f p) :
-    (fee + 2) * ps.length ≤ charge f fee ps := by
-  unfold charge
-  induction ps with
-  | nil => simp
-  | cons p ps ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons]
-      have hp : 2 ≤ chosen f p := h p (by simp)
-      have ih' : (fee + 2) * ps.length ≤
-          (ps.map (fun p => fee + chosen f p)).sum := by
-        apply ih
-        intro q hq
-        exact h q (by simp [hq])
-      have hmul : (fee + 2) * (ps.length + 1) =
-          (fee + 2) * ps.length + (fee + 2) := by
-        rw [Nat.mul_add, Nat.mul_one]
-      omega
 
 private theorem mandatoryCuts_holds' (f : Writer) : mandatoryCuts f := by
   intro xs cap fee ps hcap hps hall
@@ -387,53 +333,13 @@ private theorem seekCap_holds' (f : Writer) : seekCap f := by
 
 /-! ## DP machinery -/
 
-private def objective (f : Writer) (fee price : Nat) (ps : List (List Nat)) : Nat :=
-  charge f fee ps + price * seekWork ps
 
-private def seg (n off : Nat) (edge : Nat → Nat → Nat) : Nat :=
-  match n with
-  | 0 => 0
-  | m + 1 =>
-      ((List.range (m + 1)).map (fun d =>
-        edge off (off + d + 1) + seg (m - d) (off + d + 1) edge)).min?.getD 0
 
-private theorem seg_succ (m off : Nat) (edge : Nat → Nat → Nat) :
-    seg (m + 1) off edge =
-      ((List.range (m + 1)).map (fun d =>
-        edge off (off + d + 1) + seg (m - d) (off + d + 1) edge)).min?.getD 0 := by
-  simp [seg]
 
-private def dpStep (edge : Nat → Nat → Nat) (n : Nat)
-    (suffix : Array Nat) (done : Nat) : Array Nat :=
-  suffix.push (((List.range (done + 1)).map (fun d =>
-    edge (n - done - 1) (n - done - 1 + d + 1) +
-      suffix[done - d]?.getD 0)).min?.getD 0)
 
-private def suffixAt (edge : Nat → Nat → Nat) (n : Nat) : Nat → Array Nat
-  | 0 => #[0]
-  | done + 1 => dpStep edge n (suffixAt edge n done) done
 
-private theorem forIn_yield_eq_foldl {α β : Type} (xs : List α) (init : β)
-    (step : β → α → β) :
-    Id.run (forIn xs init fun x s => pure (ForInStep.yield (step s x))) =
-      xs.foldl step init := by
-  induction xs generalizing init with
-  | nil => rfl
-  | cons x xs ih => simp [List.foldl_cons, ih]
 
-private theorem foldl_range_suffixAt (edge : Nat → Nat → Nat) (n done : Nat) :
-    (List.range done).foldl (dpStep edge n) #[0] = suffixAt edge n done := by
-  induction done with
-  | zero => rfl
-  | succ done ih =>
-      rw [List.range_succ, List.foldl_append, ih]
-      simp [suffixAt]
 
-private theorem suffixAt_size (edge : Nat → Nat → Nat) (n done : Nat) :
-    (suffixAt edge n done).size = done + 1 := by
-  induction done with
-  | zero => rfl
-  | succ done ih => simp [suffixAt, dpStep, Array.size_push, ih]
 
 private theorem suffixAt_get (edge : Nat → Nat → Nat) (n done : Nat) (hdone : done ≤ n) :
     ∀ j, j ≤ done → (suffixAt edge n done)[j]? = some (seg j (n - j) edge) := by
@@ -485,18 +391,7 @@ theorem boundaryCost_eq_seg (n : Nat) (edge : Nat → Nat → Nat) :
   rw [suffixAt_get edge n n (Nat.le_refl n) n (Nat.le_refl n)]
   simp
 
-private theorem objective_cons (f : Writer) (fee price : Nat) (xs : List Nat)
-    (k : Nat) (tail : List (List Nat)) (hk : k ≤ xs.length) :
-    objective f fee price (xs.take k :: tail) =
-      fee + chosen f (xs.take k) + price * k ^ 2 + objective f fee price tail := by
-  unfold objective charge seekWork
-  simp only [List.map_cons, List.sum_cons, List.length_take, Nat.min_eq_left hk,
-    Nat.mul_add]
-  omega
 
-private def intervalEdge (f : Writer) (fee price : Nat) (xs : List Nat)
-    (a b : Nat) : Nat :=
-  fee + chosen f ((xs.drop a).take (b - a)) + price * (b - a) ^ 2
 
 private theorem intervalEdge_rfl (f : Writer) (fee price : Nat) (xs : List Nat) :
     (fun a b => fee + chosen f ((xs.drop a).take (b - a)) + price * (b - a) ^ 2) =
@@ -528,13 +423,6 @@ private theorem seg_shift (edge : Nat → Nat → Nat) (n off : Nat) :
       funext a b
       exact congrArg₂' edge (by omega) (by omega)
 
-private theorem intervalEdge_shift (f : Writer) (fee price : Nat) (xs : List Nat)
-    (k : Nat) :
-    (fun a b => intervalEdge f fee price xs (k + a) (k + b)) =
-      intervalEdge f fee price (xs.drop k) := by
-  funext a b
-  have hsub : k + b - (k + a) = b - a := by omega
-  simp [intervalEdge, List.drop_drop, Nat.add_comm, hsub]
 
 private theorem seg_interval_drop (f : Writer) (fee price : Nat) (xs : List Nat)
     (n k : Nat) :
@@ -682,21 +570,6 @@ private theorem exists_cost_le_seg :
 
 /-! ## plan minimality -/
 
-private theorem mergeSort_head_min {α : Type} (le : α → α → Bool)
-    (trans : ∀ a b c : α, le a b = true → le b c = true → le a c = true)
-    (total : ∀ a b : α, (le a b || le b a) = true)
-    {l : List α} {a : α} {t : List α} (h : l.mergeSort le = a :: t) :
-    ∀ b ∈ l, le a b = true := by
-  have hs := List.pairwise_mergeSort trans total l
-  rw [h] at hs
-  have hhead : ∀ b ∈ t, le a b = true := (List.pairwise_cons.mp hs).1
-  intro b hb
-  have hb' : b ∈ l.mergeSort le := by simpa using hb
-  rw [h] at hb'
-  simp only [List.mem_cons] at hb'
-  rcases hb' with rfl | hbt
-  · simpa using total b b
-  · exact hhead b hbt
 
 private theorem plan_mem_parts (f : Writer) (fee price : Nat) (xs : List Nat) :
     plan f fee price xs ∈ parts xs := by

@@ -1,4 +1,14 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_494b20cb64
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9711127f79
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b84ff86b23
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_494b20cb64.V1 (filter_congr_bool lanePoints length_filterMap_isSome length_filter_not range_count_between range_count_lt range_sum_between residue_count_eq_zero_of_ge residue_lt_of_count sum_const_one_range sum_map_le sum_map_sub_nat)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9711127f79.V1 (map_pair_filter range_filter_eq_out range_filter_eq_singleton range_succ_map_sum sum_congr_int sum_ite_filter sum_map_add_int sum_map_sub)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34.V1 (filterMap_congr' filterMap_some_eq_map)
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -38,6 +48,7 @@ set_option linter.unusedVariables false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.LaneStripeAndPatchSlices
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b84ff86b23.V1 (decide_eq_of_iff)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
@@ -55,40 +66,9 @@ private theorem list_map_append {α β : Type} (f : α → β) (l₁ l₂ : List
     (l₁ ++ l₂).map f = l₁.map f ++ l₂.map f := by
   induction l₁ <;> simp [*]
 
-private theorem range_succ_map_sum (f : Nat → Int) (n : Nat) :
-    ((List.range (n+1)).map f).sum = ((List.range n).map f).sum + f n := by
-  rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
-  simp
 
-private theorem sum_map_le {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      exact Nat.add_le_add (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
 
-private theorem sum_map_sub_nat {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, g x ≤ f x) :
-    ((l.map fun x => f x - g x).sum) = (l.map f).sum - (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      have hle : (xs.map g).sum ≤ (xs.map f).sum := sum_map_le xs g f (fun y hy => h y (by simp [hy]))
-      have hx : g x ≤ f x := h x (by simp)
-      rw [List.map_cons, List.map_cons, List.sum_cons, List.sum_cons]
-      rw [ih (fun y hy => h y (by simp [hy]))]
-      let a := f x
-      let b := g x
-      let cc := (List.map f xs).sum
-      let d := (List.map g xs).sum
-      change (a - b) + (cc - d) = (a + cc) - (b + d)
-      omega
 
-private theorem sum_map_sub {α : Type} (l : List α) (f g : α → Int) :
-    ((l.map fun x => f x - g x).sum) = (l.map f).sum - (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
 private theorem sum_map_mul_int (l : List Int) (c : Int) :
     (l.map (fun x => c * x)).sum = c * l.sum := by
@@ -96,11 +76,6 @@ private theorem sum_map_mul_int (l : List Int) (c : Int) :
   | nil => simp
   | cons x xs ih => simp [ih, Int.mul_add]
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
 private theorem filterMap_ite_eq_filter_map {α β : Type} (l : List α) (p : α → Bool) (g : α → β) :
     l.filterMap (fun x => if p x then some (g x) else none) = (l.filter p).map g := by
@@ -108,13 +83,6 @@ private theorem filterMap_ite_eq_filter_map {α β : Type} (l : List α) (p : α
   | nil => simp
   | cons x xs ih => by_cases h : p x = true <;> simp [h, ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
     (h : ∀ i, i < n → f i = some (g i)) :
@@ -124,29 +92,8 @@ private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α
   intro i hi
   exact h i (List.mem_range.mp hi)
 
-private theorem decide_eq_of_iff {a b : Prop} [Decidable a] [Decidable b] (h : a ↔ b) :
-    decide a = decide b := by
-  by_cases ha : a
-  · have hb : b := h.mp ha
-    simp [ha, hb]
-  · have hb : ¬ b := fun hb => ha (h.mpr hb)
-    simp [ha, hb]
 
-private theorem filter_congr_bool {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem map_pair_filter {α β : Type} (xs : List α) (f : α → Nat) (g : α → β)
-    (p : Nat → Bool) :
-    (xs.map (fun x => (f x, g x))).filter (fun r => p r.1) =
-      (xs.filter (fun x => p (f x))).map (fun x => (f x, g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
 -- =====================================================================
 -- Arithmetic helpers: tri, partialSum, lane slices
@@ -194,54 +141,8 @@ private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
       rw [List.range_succ, List.map_append, List.sum_append]
       simp
 
-private theorem range_count_lt (n t : Nat) :
-    ((List.range n).filter (fun i => i < t)).length = min n t := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h : n < t <;> simp [h, ih] <;> omega
 
-private theorem range_count_between (n tlo thi : Nat) (hle : tlo ≤ thi) :
-    ((List.range n).filter (fun i => tlo ≤ i && i < thi)).length = min n thi - min n tlo := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi <;> simp [h1, h2, ih] <;> omega
 
-private theorem range_sum_between (n tlo thi : Nat) (f : Nat → Int) (hle : tlo ≤ thi) :
-    (((List.range n).filter (fun i => tlo ≤ i && i < thi)).map f).sum =
-      ((List.range (min n thi)).map f).sum - ((List.range (min n tlo)).map f).sum := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases h1 : tlo ≤ n <;> by_cases h2 : n < thi
-      · simp [h1, h2]
-        rw [ih]
-        have hmthi : min n thi = n := Nat.min_eq_left (by omega)
-        have hmtlo : min n tlo = tlo := Nat.min_eq_right (by omega)
-        have hmnthi : min (n + 1) thi = n + 1 := Nat.min_eq_left (by omega)
-        have hmntlo : min (n + 1) tlo = tlo := Nat.min_eq_right (by omega)
-        rw [hmthi, hmtlo, hmnthi, hmntlo]
-        simp [List.range_succ]
-        omega
-      · simp [h1, h2]
-        rw [ih]
-        have hnthi : min (n + 1) thi = min n thi := by omega
-        have hntlo : min (n + 1) tlo = min n tlo := by omega
-        rw [hnthi, hntlo]
-      · simp [h1, h2]
-        rw [ih]
-        have hmthi : min n thi = n := Nat.min_eq_left (by omega)
-        have hmtlo : min n tlo = n := Nat.min_eq_left (by omega)
-        have hmnthi : min (n + 1) thi = n + 1 := Nat.min_eq_left (by omega)
-        have hmntlo : min (n + 1) tlo = n + 1 := Nat.min_eq_left (by omega)
-        rw [hmthi, hmtlo, hmnthi, hmntlo]
-        simp [List.range_succ]
-      · simp [h1, h2]
-        omega
 
 private theorem ceilDiv_eq (d s : Nat) (hs : 0 < s) : d + s - 1 - (s - 1) = d := by omega
 
@@ -271,8 +172,6 @@ private theorem beforePos_eq_min (a : Lane) (p : Nat) (hs : 0 < a.stride) :
     filter_congr_bool _ _ _ (fun i _ => decide_eq_of_iff (hiff i))
   rw [hf, range_count_lt]
 
-private def lanePoints (a : Lane) : List (Nat × Int) :=
-  (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))
 
 private theorem lanePoints_filter_eq (a : Lane) (lo hi : Nat) (hs : 0 < a.stride) :
     (lanePoints a).filter (fun r => lo ≤ r.1 && r.1 < hi) =
@@ -559,45 +458,9 @@ private theorem range_filter_mod_eq (n p r : Nat) (hp : 0 < p) (hr : r < p) :
           have hltnew : ¬ r < 0 := by omega
           simp [hn, h, hlt, hltnew]
 
-private theorem sum_map_add_int {α : Type} (l : List α) (f g : α → Int) :
-    ((l.map fun x => f x + g x).sum) = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
-private theorem sum_ite_filter {α : Type} (l : List α) (p : α → Bool) (v : Int) :
-    ((l.map (fun x => if p x then v else 0)).sum) =
-      (((l.filter p).map (fun _ => v)).sum) := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih]
 
-private theorem range_filter_eq_out (p a : Nat) (h : p ≤ a) :
-    (List.range p).filter (fun r => r == a) = [] := by
-  induction p with
-  | zero => simp
-  | succ p ih =>
-      rw [List.range_succ, List.filter_append]
-      have hne : (p == a) = false := beq_eq_false_iff_ne.mpr (by omega)
-      rw [ih (by omega)]
-      simp [hne]
 
-private theorem range_filter_eq_singleton (p a : Nat) (ha : a < p) :
-    (List.range p).filter (fun r => r == a) = [a] := by
-  induction p with
-  | zero => omega
-  | succ p ih =>
-      rw [List.range_succ, List.filter_append]
-      by_cases hap : a < p
-      · have htail : (List.filter (fun r => r == a) [p]) = [] := by
-          have hne : (p == a) = false := beq_eq_false_iff_ne.mpr (by omega)
-          simp [hne]
-        rw [ih hap, htail]
-        simp
-      · have haeq : a = p := by omega
-        subst a
-        rw [range_filter_eq_out p p (by omega)]
-        simp
 
 private theorem range_filter_mod_singleton (n p : Nat) (hp : 0 < p) :
     (List.range p).filter (fun r => n % p == r) = [n % p] := by
@@ -626,11 +489,6 @@ private theorem map_congr {α β : Type} (l : List α) (f g : α → β)
   | nil => rfl
   | cons x xs ih => simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem sum_congr_int {α : Type} (l : List α) (f g : α → Int)
-    (h : ∀ x ∈ l, f x = g x) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem residue_partition_sum (n p : Nat) (hp : 0 < p) (f : Nat → Int) :
   ((List.range (min p n)).map (fun r =>
@@ -714,11 +572,6 @@ private theorem residue_partition_sum (n p : Nat) (hp : 0 < p) (f : Nat → Int)
 -- Striped lanes: partition sums and generic slice state
 -- =====================================================================
 
-private theorem residue_count_eq_zero_of_ge (N r p : Nat) (hr : N ≤ r) (hp : 0 < p) :
-    (N - r + p - 1) / p = 0 := by
-  have hsub : N - r = 0 := by omega
-  rw [hsub, Nat.zero_add]
-  exact Nat.div_eq_of_lt (Nat.sub_lt hp (by omega : 0 < 1))
 
 private theorem residue_partition_sum_range (n p k : Nat) (hp : 0 < p)
     (hkmin : min p n ≤ k) (hkp : k ≤ p) (f : Nat → Int) :
@@ -748,10 +601,6 @@ private theorem residue_partition_sum_range (n p k : Nat) (hp : 0 < p)
         rw [show k + 1 = min p n by omega]
         exact residue_partition_sum n p hp f
 
-private theorem sum_const_one_range (k : Nat) : ((List.range k).map (fun _ => (1 : Int))).sum = (k : Int) := by
-  induction k with
-  | zero => simp
-  | succ k ih => rw [List.range_succ, List.map_append, List.sum_append, ih]; simp
 
 private theorem sum_natCast_eq' {α : Type} (l : List α) (g : α → Nat) :
     ((l.map (fun x => (g x : Int))).sum) = (((l.map g).sum : Nat) : Int) := by
@@ -803,15 +652,6 @@ private theorem filter_map_pair_range (n lo hi : Nat) (f : Nat → Int) :
       ((List.range n).filter (fun i => lo ≤ i && i < hi)).map (fun i => (i, f i)) := by
   simpa using (map_pair_filter (List.range n) (fun i : Nat => i) f (fun x : Nat => lo ≤ x && x < hi))
 
-private theorem residue_lt_of_count (N p r q : Nat) (hp : 0 < p) (hr : r < p)
-    (hq : q < (N - r + p - 1) / p) : r + q * p < N := by
-  by_cases hle : r ≤ N
-  · have hmul : q * p < N - r + p - 1 - (p - 1) := (Nat.lt_div_iff_mul_lt hp).mp hq
-    have hdiff : N - r + p - 1 - (p - 1) = N - r := by omega
-    rw [hdiff] at hmul
-    omega
-  · have hz : (N - r + p - 1) / p = 0 := residue_count_eq_zero_of_ge N r p (by omega) hp
-    omega
 
 private theorem stripedSlice (c : Config) (p : Nat) (hp : 0 < p)
     (make : Nat → Int × Int) (f : Nat → Int)
@@ -949,23 +789,7 @@ private theorem count_residue_mod (n p r : Nat) (hp : 0 < p) (hr : r < p) :
       rw [residue_count_succ n p r hp hr]
       by_cases h : n % p == r <;> simp [h]
 
-private theorem length_filterMap_isSome {α β : Type} (l : List α) (f : α → Option β) :
-    (l.filterMap f).length = (l.filter (fun x => (f x).isSome)).length := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => cases hfx : f x <;> simp [ih, hfx]
 
-private theorem length_filter_not {α : Type} (l : List α) (p : α → Bool) :
-    (l.filter (fun x => !p x)).length = l.length - (l.filter p).length := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases h : p x = true
-      · simp [h, ih]
-      · have hf : p x = false := by cases h' : p x <;> simp_all
-        simp [hf, ih]
-        have hle : (List.filter p xs).length ≤ xs.length := List.length_filter_le p xs
-        omega
 
 
 private theorem sum_filter_const {α : Type} (l : List α) (p : α → Bool) (v : Int) :

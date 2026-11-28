@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_188a52c310
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_35507135b9
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_71706266f7
 import TinylambOpt.ResearchGoals.Compression.TemporalText
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0446192a4b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -16,6 +20,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.TemporalText.PackedSeekAndAlignedAppend
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0446192a4b.V1 (mapM_append word_append word_lt_pow)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_188a52c310.V1 (digits_spec)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_35507135b9.V1 (digits_inj digits_paint lval lval_append_singleton lval_digit lval_digits_lt mapM_get mapM_length map_range_getD valueAux_eq value_cons value_decDigits value_digits value_lt_pow value_rev)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_71706266f7.V1 (mod_mul_256)
 
 open TinylambOpt.ResearchGoals.Compression.TemporalText
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -47,35 +55,6 @@ private theorem fromLittle_append_singleton (l : Bytes) (b : Nat) :
       simp only [List.length_cons, Nat.pow_succ]
       rw [Nat.mul_comm (256 ^ xs.length) 256, Nat.mul_assoc]
       omega
-private theorem mod_mul_256 (v m : Nat) (hm : 0 < m) :
-    v % (m * 256) = v % m + m * ((v / m) % 256) := by
-  let r := v % m
-  let q := v / m
-  let s := q % 256
-  let t := q / 256
-  have hr : r < m := by simpa [r] using Nat.mod_lt v hm
-  have hs : s < 256 := by simpa [s] using Nat.mod_lt q (by decide : 0 < 256)
-  have hq : q = s + 256 * t := by
-    dsimp [s, t]
-    exact (Nat.mod_add_div q 256).symm
-  have hv : v = r + m * q := by
-    dsimp [r, q]
-    exact (Nat.mod_add_div v m).symm
-  have hs_le : s ≤ 255 := Nat.lt_succ_iff.mp (by simpa using hs)
-  have hsum_lt : r + m * s < m * 256 := by
-    have hm_le : m * s ≤ m * 255 := Nat.mul_le_mul_left m hs_le
-    omega
-  have hrewrite : v = (r + m * s) + (m * 256) * t := by
-    rw [hv, hq]
-    rw [Nat.mul_add, Nat.mul_assoc]
-    omega
-  have hleft : v % (m * 256) = r + m * s := by
-    calc
-      v % (m * 256) = ((r + m * s) + (m * 256) * t) % (m * 256) := by rw [hrewrite]
-      _ = (r + m * s) % (m * 256) := by rw [Nat.add_mul_mod_self_left]
-      _ = r + m * s := Nat.mod_eq_of_lt hsum_lt
-  have hright : v % m + m * ((v / m) % 256) = r + m * s := by rfl
-  exact hleft.trans hright.symm
 private theorem fromLittle_little (v k : Nat) :
     fromLittle ((List.range k).map (fun j => (v / 256 ^ j) % 256)) = v % 256 ^ k := by
   induction k with
@@ -87,25 +66,6 @@ private theorem fromLittle_little (v k : Nat) :
       simp only [List.length_map, List.length_range]
       rw [ih, Nat.pow_succ]
       exact (mod_mul_256 v (256 ^ k) (Nat.pow_pos (by decide : 0 < 256))).symm
-private theorem word_lt_pow (w : Nat) (xs : List Nat) : word w xs < 2 ^ (xs.length * w) := by
-  induction xs with
-  | nil => simp [word]
-  | cons x xs ih =>
-      have hxmod : x % 2 ^ w < 2 ^ w := Nat.mod_lt x (Nat.two_pow_pos w)
-      have hsum : x % 2 ^ w + 2 ^ w * word w xs < 2 ^ w * (word w xs + 1) := by
-        rw [Nat.mul_succ, Nat.add_comm (2 ^ w * word w xs) (2 ^ w)]
-        exact Nat.add_lt_add_right hxmod _
-      have hle : 2 ^ w * (word w xs + 1) ≤ 2 ^ w * 2 ^ (xs.length * w) :=
-        Nat.mul_le_mul_left (2 ^ w) (Nat.succ_le_of_lt ih)
-      have hp_exp : (xs.length + 1) * w = w + xs.length * w := by
-        rw [Nat.add_mul, Nat.one_mul]
-        omega
-      have hp : 2 ^ ((xs.length + 1) * w) = 2 ^ w * 2 ^ (xs.length * w) := by
-        rw [hp_exp, Nat.pow_add]
-      rw [word]
-      change x % 2 ^ w + 2 ^ w * word w xs < 2 ^ ((xs.length + 1) * w)
-      rw [hp]
-      exact Nat.lt_of_lt_of_le hsum hle
 private theorem fromLittle_pack (w : Nat) (xs : List Nat) :
     fromLittle (pack w xs) = word w xs := by
   unfold pack little
@@ -153,20 +113,6 @@ private theorem word_digit (w i : Nat) (xs : List Nat) (h : ∀ x ∈ xs, x < 2 
             rw [hp_exp, Nat.pow_add]
           rw [hp, ← Nat.div_div_eq_div_mul, word_shift w (x :: xs) h]
           exact ih xs ht (Nat.lt_of_succ_lt_succ (by simpa using hi))
-private theorem word_append (w : Nat) (a b : List Nat) :
-    word w (a ++ b) = word w a + 2 ^ (w * a.length) * word w b := by
-  induction a with
-  | nil => simp [word]
-  | cons x xs ih =>
-      rw [List.cons_append, word, ih, word]
-      have hp_exp : w * (xs.length + 1) = w + w * xs.length := by
-        rw [Nat.mul_add, Nat.mul_one]
-        omega
-      have hp : 2 ^ (w * (xs.length + 1)) = 2 ^ w * 2 ^ (w * xs.length) := by
-        rw [hp_exp, Nat.pow_add]
-      rw [List.length_cons, hp]
-      simp only [Nat.mul_add, Nat.add_assoc]
-      ac_rfl
 private theorem fromLittle_take_mod (bs : Bytes) (m : Nat) (hbs : ∀ b ∈ bs, b < 256) :
     fromLittle (bs.take m) = fromLittle bs % 256 ^ m := by
   induction bs generalizing m with
@@ -400,330 +346,20 @@ private theorem pack_append_47 {xs ys : List Nat} (h : xs.length % 8 = 0) :
 
 /-! ## ASCII parser and decimal helpers (from ResearchProofs.Compression.TemporalText) -/
 
-private theorem digits_spec (fmt : List (Option Nat)) (s : Bytes) (ds : List Nat)
-    (h : digits fmt s = some ds) :
-    s.length = fmt.length ∧ ds.length = (fmt.filter (fun x => x.isNone)).length ∧
-      ∀ d ∈ ds, d < 10 := by
-  induction fmt generalizing s ds with
-  | nil =>
-      cases s with
-      | nil =>
-          simp [digits] at h
-          subst ds
-          simp
-      | cons b bs => simp [digits] at h
-  | cons f fmt ih =>
-      cases s with
-      | nil => simp [digits] at h
-      | cons b bs =>
-          cases f with
-          | none =>
-              simp [digits] at h
-              rcases h with ⟨hcond, ds', hd, rfl⟩
-              have ih' := ih bs ds' hd
-              simp only [List.length_cons, List.filter_cons, Option.isNone_none, ite_true,
-                List.length_cons]
-              constructor
-              · omega
-              constructor
-              · omega
-              · intro d hdmem
-                simp only [List.mem_cons] at hdmem
-                rcases hdmem with rfl | hdmem
-                · omega
-                · exact ih'.2.2 d hdmem
-          | some t =>
-              simp [digits] at h
-              rcases h with ⟨ht, hd⟩
-              have ih' := ih bs ds hd
-              simpa [Option.isNone_some] using ih'
-private theorem digits_inj (fmt : List (Option Nat)) :
-    ∀ s₁ s₂ ds, digits fmt s₁ = some ds → digits fmt s₂ = some ds → s₁ = s₂ := by
-  induction fmt with
-  | nil =>
-      intro s₁ s₂ ds h₁ h₂
-      cases s₁ <;> cases s₂ <;> simp [digits] at h₁ h₂ ⊢
-  | cons f fmt ih =>
-      intro s₁ s₂ ds h₁ h₂
-      cases s₁ with
-      | nil => simp [digits] at h₁
-      | cons b₁ bs₁ =>
-          cases s₂ with
-          | nil => simp [digits] at h₂
-          | cons b₂ bs₂ =>
-              cases f with
-              | none =>
-                  simp [digits] at h₁ h₂
-                  rcases h₁ with ⟨hb₁, ds₁, hd₁, heq₁⟩
-                  rcases h₂ with ⟨hb₂, ds₂, hd₂, heq₂⟩
-                  have hhead : b₁ - 48 = b₂ - 48 := by
-                    have := congrArg List.head? (heq₁.trans heq₂.symm)
-                    simpa using this
-                  have htail : ds₁ = ds₂ := by
-                    have := congrArg List.tail? (heq₁.trans heq₂.symm)
-                    simpa using this
-                  have hb : b₁ = b₂ := by omega
-                  rw [hb, ih bs₁ bs₂ ds₁ hd₁ (by simpa [htail] using hd₂)]
-              | some t =>
-                  simp [digits] at h₁ h₂
-                  rcases h₁ with ⟨hb₁, hd₁⟩
-                  rcases h₂ with ⟨hb₂, hd₂⟩
-                  rw [← hb₁, ← hb₂]
-                  rw [ih bs₁ bs₂ ds hd₁ hd₂]
-private theorem digits_paint (fmt : List (Option Nat)) (ds : List Nat)
-    (hlen : ds.length = (fmt.filter (fun x => x.isNone)).length)
-    (hlt : ∀ d ∈ ds, d < 10) : digits fmt (paint fmt ds) = some ds := by
-  induction fmt generalizing ds with
-  | nil =>
-      have hdnil : ds = [] := List.eq_nil_of_length_eq_zero (by simpa using hlen)
-      subst ds
-      rfl
-  | cons f fmt ih =>
-      cases f with
-      | none =>
-          cases ds with
-          | nil => simp at hlen
-          | cons d ds' =>
-              have ih' : digits fmt (paint fmt ds') = some ds' := by
-                apply ih ds'
-                · simpa using hlen
-                · intro x hx; exact hlt x (by simp [hx])
-              simp [digits, paint, ih']
-              have hdlt := hlt d (by simp)
-              omega
-      | some t =>
-          simp [digits, paint]
-          apply ih ds
-          · simpa using hlen
-          · exact hlt
-private theorem valueAux_eq (ds : List Nat) (acc : Nat) :
-    ds.foldl (fun n d => 10 * n + d) acc = acc * 10 ^ ds.length + value ds := by
-  induction ds generalizing acc with
-  | nil =>
-      change acc = acc * 1 + 0
-      omega
-  | cons d ds ih =>
-      rw [List.foldl_cons]
-      unfold value
-      rw [List.foldl_cons]
-      change ds.foldl (fun n x => 10 * n + x) (10 * acc + d) =
-        acc * 10 ^ (ds.length + 1) + ds.foldl (fun n x => 10 * n + x) (10 * 0 + d)
-      simp only [Nat.mul_zero, Nat.zero_add]
-      rw [ih (10 * acc + d), ih d]
-      rw [Nat.pow_succ']
-      simp only [Nat.add_mul, Nat.mul_assoc]
-      ac_rfl
 
-private theorem value_cons (d : Nat) (ds : List Nat) :
-    value (d :: ds) = d * 10 ^ ds.length + value ds := by
-  change ds.foldl (fun n d => 10 * n + d) (10 * 0 + d) = d * 10 ^ ds.length + value ds
-  simp only [Nat.mul_zero, Nat.zero_add]
-  rw [valueAux_eq]
 
-private theorem value_lt_pow (ds : List Nat) (hlt : ∀ d ∈ ds, d < 10) :
-    value ds < 10 ^ ds.length := by
-  induction ds with
-  | nil => simp [value]
-  | cons d ds ih =>
-      have hd : d < 10 := hlt d (by simp)
-      have hi := ih (fun x hx => hlt x (by simp [hx]))
-      rw [value_cons]
-      calc
-        d * 10 ^ ds.length + value ds < d * 10 ^ ds.length + 10 ^ ds.length :=
-          Nat.add_lt_add_left hi _
-        _ = (d + 1) * 10 ^ ds.length := by rw [Nat.succ_mul]
-        _ ≤ 10 * 10 ^ ds.length := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hd)
-        _ = 10 ^ (ds.length + 1) := by rw [Nat.pow_succ']
-private def lval : List Nat → Nat
-  | [] => 0
-  | d :: ds => d + 10 * lval ds
 
-private theorem lval_append_singleton (l : List Nat) (x : Nat) :
-    lval (l ++ [x]) = lval l + 10 ^ l.length * x := by
-  induction l with
-  | nil => simp [lval]
-  | cons a as ih =>
-      simp only [List.cons_append, lval, List.length_cons, ih]
-      rw [Nat.mul_add, Nat.pow_succ']
-      ac_rfl
 
-private theorem value_rev (ds : List Nat) : value ds = lval ds.reverse := by
-  induction ds with
-  | nil => rfl
-  | cons d ds ih =>
-      rw [value_cons, ih]
-      rw [List.reverse_cons]
-      rw [lval_append_singleton]
-      simp only [List.length_reverse]
-      ac_rfl
 
-private theorem lval_digits_lt (v n : Nat) :
-    lval ((List.range n).map (fun i => v / 10 ^ i % 10)) = v % 10 ^ n := by
-  induction n with
-  | zero => simp [lval, Nat.mod_one]
-  | succ n ih =>
-      rw [List.range_succ, List.map_append, List.map_singleton, lval_append_singleton, ih]
-      simp only [List.length_map, List.length_range]
-      rw [Nat.pow_succ']
-      let p := 10 ^ n
-      let d := v / p % 10
-      let q := v / p / 10
-      have hp : 0 < p := Nat.pow_pos (by decide : 0 < 10)
-      have hr : v % p < p := Nat.mod_lt _ hp
-      have hdlt : d < 10 := Nat.mod_lt _ (by decide : 0 < 10)
-      have hlt : v % p + p * d < 10 * p := by
-        have hdle : d ≤ 9 := by omega
-        have hpdle : p * d ≤ p * 9 := Nat.mul_le_mul_left p hdle
-        calc
-          v % p + p * d < p + p * 9 := Nat.add_lt_add_of_lt_of_le hr hpdle
-          _ = 10 * p := by
-            rw [Nat.mul_comm p 9, Nat.add_comm, ← Nat.succ_mul]
-      have hv1 : v = v % p + p * (v / p) := (Nat.mod_add_div v p).symm
-      have hv2 : v / p = d + 10 * q := by
-        dsimp [d, q]
-        exact (Nat.mod_add_div (v / p) 10).symm
-      have hrewrite : v = (v % p + p * d) + (10 * p) * q := by
-        calc
-          v = v % p + p * (v / p) := hv1
-          _ = v % p + p * (d + 10 * q) := by rw [hv2]
-          _ = (v % p + p * d) + (10 * p) * q := by
-            rw [Nat.mul_add]
-            ac_rfl
-      calc
-        v % p + p * d = (v % p + p * d) % (10 * p) := (Nat.mod_eq_of_lt hlt).symm
-        _ = ((v % p + p * d) + (10 * p) * q) % (10 * p) := by
-          rw [Nat.add_mul_mod_self_left]
-        _ = v % (10 * p) := by rw [← hrewrite]
 
-private theorem value_decDigits (v : Nat) (hv : v < 10 ^ 14) :
-    value ((List.range 14).reverse.map (fun i => v / 10 ^ i % 10)) = v := by
-  rw [value_rev]
-  have hrev : ((List.range 14).reverse.map (fun i => v / 10 ^ i % 10)).reverse =
-      (List.range 14).map (fun i => v / 10 ^ i % 10) := by
-    rw [List.map_reverse, List.reverse_reverse]
-  rw [hrev, lval_digits_lt]
-  exact Nat.mod_eq_of_lt hv
 
-private theorem lval_digit (l : List Nat) (hlt : ∀ d ∈ l, d < 10) :
-    ∀ i, i < l.length → lval l / 10 ^ i % 10 = l[i]?.getD 0 := by
-  induction l with
-  | nil => simp
-  | cons d rest ih =>
-      intro i hi
-      cases i with
-      | zero =>
-          simp only [lval, List.getElem?_cons_zero, Option.getD_some, Nat.pow_zero, Nat.div_one]
-          rw [Nat.add_mul_mod_self_left]
-          exact Nat.mod_eq_of_lt (hlt d (by simp))
-      | succ i =>
-          have hi' : i < rest.length := by simpa using hi
-          have hd : d < 10 := hlt d (by simp)
-          have hdiv10 : (d + 10 * lval rest) / 10 = lval rest := by
-            rw [Nat.mul_comm 10 (lval rest)]
-            rw [Nat.add_mul_div_right _ _ (by decide : 0 < 10)]
-            rw [Nat.div_eq_of_lt hd]
-            omega
-          rw [Nat.pow_succ']
-          rw [← Nat.div_div_eq_div_mul]
-          change ((d + 10 * lval rest) / 10) / 10 ^ i % 10 = (d :: rest)[i + 1]?.getD 0
-          rw [hdiv10]
-          simpa [List.getElem?_cons_succ] using
-            ih (fun x hx => hlt x (by simp [hx])) i hi'
 
-private theorem map_range_getD (l : List Nat) :
-    (List.range l.length).map (fun i => l[i]?.getD 0) = l := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      rw [List.length_cons, List.range_succ_eq_map, List.map_cons, List.map_map]
-      simp only [List.getElem?_cons_zero, Option.getD_some, List.cons.injEq]
-      constructor
-      · trivial
-      · have hmap :
-            List.map ((fun i => (a :: as)[i]?.getD 0) ∘ Nat.succ) (List.range as.length) =
-              List.map (fun i => as[i]?.getD 0) (List.range as.length) := by
-            apply List.map_congr_left
-            intro i hi
-            simp only [Function.comp_apply, List.getElem?_cons_succ]
-        rw [hmap, ih]
 
-private theorem value_digits (ds : List Nat) (hlt : ∀ d ∈ ds, d < 10) :
-    ((List.range ds.length).reverse.map (fun i => value ds / 10 ^ i % 10)) = ds := by
-  let l := ds.reverse
-  have hl : ∀ d ∈ l, d < 10 := by
-    intro d hd
-    exact hlt d (by simpa [l] using hd)
-  calc
-    (List.range ds.length).reverse.map (fun i => value ds / 10 ^ i % 10)
-        = (List.range l.length).reverse.map (fun i => lval l / 10 ^ i % 10) := by
-            simp only [l, List.length_reverse]
-            congr 2
-            funext i
-            rw [value_rev]
-    _ = (List.range l.length).reverse.map (fun i => l[i]?.getD 0) := by
-            apply List.map_congr_left
-            intro i hi
-            have hiR : i ∈ List.range l.length := by simpa using (List.mem_reverse.mp hi)
-            exact lval_digit l hl i (List.mem_range.mp hiR)
-    _ = ((List.range l.length).map (fun i => l[i]?.getD 0)).reverse := by
-            rw [List.map_reverse]
-    _ = l.reverse := by rw [map_range_getD]
-    _ = ds := by simp [l]
 
 /-! ## mapM over Option -/
 
-private theorem mapM_length {α β : Type} (f : α → Option β) :
-    ∀ (l : List α) (vs : List β), l.mapM f = some vs → vs.length = l.length := by
-  intro l
-  induction l with
-  | nil =>
-      intro vs h
-      simp at h
-      subst vs
-      rfl
-  | cons a as ih =>
-      intro vs h
-      simp only [List.mapM_cons] at h
-      cases hf : f a with
-      | none => simp [hf] at h
-      | some x =>
-          cases hm : as.mapM f with
-          | none => simp [hf, hm] at h
-          | some xs =>
-              simp [hf, hm] at h
-              subst vs
-              simp [ih xs hm]
 
-private theorem mapM_get {α β : Type} (f : α → Option β) :
-    ∀ (l : List α) (vs : List β), l.mapM f = some vs →
-      ∀ i : Nat, (l[i]?).map f = (vs[i]?).map some := by
-  intro l
-  induction l with
-  | nil =>
-      intro vs h i
-      simp at h
-      subst vs
-      simp
-  | cons a as ih =>
-      intro vs h i
-      simp only [List.mapM_cons] at h
-      cases hf : f a with
-      | none => simp [hf] at h
-      | some x =>
-          cases hm : as.mapM f with
-          | none => simp [hf, hm] at h
-          | some xs =>
-              simp [hf, hm] at h
-              subst vs
-              cases i with
-              | zero => simp [hf]
-              | succ i => simpa [List.getElem?_cons_succ] using ih xs hm i
 
-private theorem mapM_append {α β : Type} (f : α → Option β) (l₁ l₂ : List α)
-    (v₁ v₂ : List β) (h₁ : l₁.mapM f = some v₁) (h₂ : l₂.mapM f = some v₂) :
-    (l₁ ++ l₂).mapM f = some (v₁ ++ v₂) := by
-  rw [List.mapM_append, h₁, h₂]
-  rfl
 
 /-! ## temporal-text glue -/
 

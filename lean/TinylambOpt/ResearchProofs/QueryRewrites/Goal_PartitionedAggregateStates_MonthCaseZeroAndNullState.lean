@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a2c2f0dc6c
 import TinylambOpt.ResearchGoals.QueryRewrites.PartitionedAggregateStates
 
 /-!
@@ -13,6 +14,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.QueryRewrites.Goal_PartitionedAggregateStates_MonthCaseZeroAndNullState
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a2c2f0dc6c.V1 (sum_filterMap_eq_of_nsum_eq)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 
@@ -22,20 +24,6 @@ private theorem filterMap_map_id {α β : Type} (xs : List α) (f : α → Optio
   | nil => simp
   | cons x xs ih => cases f x <;> simp [ih, List.filterMap_cons]
 
-private theorem sum_filterMap_eq_of_nsum_eq {xs ys : List (Option Int)} (h : nsum xs = nsum ys) :
-    (xs.filterMap id).sum = (ys.filterMap id).sum := by
-  unfold nsum at h
-  by_cases hx : (xs.filterMap id).isEmpty
-  · rw [List.isEmpty_iff] at hx
-    by_cases hy : (ys.filterMap id).isEmpty
-    · rw [List.isEmpty_iff] at hy
-      simp [hx, hy]
-    · simp [hx, hy] at h
-  · by_cases hy : (ys.filterMap id).isEmpty
-    · rw [List.isEmpty_iff] at hy
-      simp [hx, hy] at h
-    · simp [hx, hy] at h ⊢
-      exact h
 
 private theorem nsum_cons_congr (x : Option Int) {xs ys : List (Option Int)} (h : nsum xs = nsum ys) :
     nsum (x :: xs) = nsum (x :: ys) := by

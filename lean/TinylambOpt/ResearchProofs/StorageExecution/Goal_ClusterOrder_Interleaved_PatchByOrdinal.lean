@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1e98cc6db2
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_Interleaved_PatchByOrdinal
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1e98cc6db2.V1 (set_map_getD_of_mem)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.Interleaved
@@ -22,33 +24,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.Interleaved
 is a permutation of the original ordinals. The Lexicographic proof applies
 unchanged to the Morton-ordered key. -/
 
-private theorem set_map_getD_of_mem (idx : List Nat) (rs : List Row) (i : Nat) (v : Row)
-    (hi : i < rs.length) (hnd : idx.Nodup) (himem : i ∈ idx) :
-    (idx.map (fun j => rs[j]?.getD (0, 0))).set (idx.idxOf i) v =
-      idx.map (fun j => (rs.set i v)[j]?.getD (0, 0)) := by
-  induction idx with
-  | nil => simp at himem
-  | cons j js ih =>
-      rw [List.nodup_cons] at hnd
-      simp only [List.mem_cons] at himem
-      by_cases hji : j = i
-      · subst i
-        simp [List.getElem?_set_self hi]
-        intro k hk
-        have hkj : k ≠ j := by
-          intro h
-          subst k
-          exact hnd.1 hk
-        rw [List.getElem?_set_ne (Ne.symm hkj)]
-      · have hnot : (j == i) = false := by
-          simp [hji]
-        simp [List.idxOf_cons, hnot, List.set_cons_succ]
-        constructor
-        · rw [List.getElem?_set_ne (Ne.symm hji)]
-        · apply ih hnd.2
-          rcases himem with rfl | h
-          · exact (hji rfl).elim
-          · exact h
 
 private theorem perm_nodup_mem (rs : List Row) (i : Nat) (hi : i < rs.length) :
     (perm key rs).Nodup ∧ i ∈ perm key rs := by

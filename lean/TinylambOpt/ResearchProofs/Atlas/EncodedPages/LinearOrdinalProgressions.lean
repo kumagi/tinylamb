@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9711127f79
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b514aed755
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_42ea3a0895
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -22,39 +25,19 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.LinearOrdinalProgressions
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9711127f79.V1 (map_pair_filter perm_length sum_map_ite_zero sum_range_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_42ea3a0895.V1 (bezout_spec)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b514aed755.V1 (choose2_succ contains_step_one filterMap_congr' filterMap_some_eq_map filter_congr_bool lcm_dvd_of_dvd_of_dvd list_sum_perm mul_div_gcd_eq_lcm partialSum_eq_sum partialSum_succ range_filterMap_all rows_range_map sum_filter_compl sum_map_add_int sum_map_mul_int sum_map_sub tri_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.LinearOrdinal
 
 /--! ## Generic list helpers -/
 
-private theorem list_sum_perm {l₁ l₂ : List Int} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using ih
-  | swap a b l => simp; omega
-  | trans p₁ p₂ ih₁ ih₂ => rw [ih₁, ih₂]
 
-private theorem perm_length {α : Type} {l₁ l₂ : List α} (p : l₁.Perm l₂) :
-    l₁.length = l₂.length := p.length_eq
 
-private theorem sum_map_add_int {α : Type} (l : List α) (f g : α → Int) :
-    ((l.map fun x => f x + g x).sum) = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
-private theorem sum_map_sub {α : Type} (l : List α) (f g : α → Int) :
-    ((l.map fun x => f x - g x).sum) = (l.map f).sum - (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
 
-private theorem sum_map_mul_int (l : List Int) (c : Int) :
-    (l.map (fun x => c * x)).sum = c * l.sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih, Int.mul_add]
 
 private theorem sum_map_const_int {α : Type} (l : List α) (v : Int) :
     (l.map (fun _ => v)).sum = (l.length : Int) * v := by
@@ -62,76 +45,16 @@ private theorem sum_map_const_int {α : Type} (l : List α) (v : Int) :
   | nil => simp
   | cons x xs ih => simp [ih, Int.natCast_add, Int.add_mul]; omega
 
-private theorem sum_range_succ (f : Nat → Int) (n : Nat) :
-    ((List.range (n + 1)).map f).sum = ((List.range n).map f).sum + f n := by
-  rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
-  simp
 
-private theorem sum_map_ite_zero {α : Type} (l : List α) (p : α → Bool) (f : α → Int) :
-    ((l.filter p).map f).sum = (l.map (fun x => if p x then f x else 0)).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih]
 
-private theorem sum_filter_add_compl {α : Type} (l : List α) (p : α → Bool) (f : α → Int) :
-    ((l.filter p).map f).sum + ((l.filter (fun x => !p x)).map f).sum = (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih] <;> omega
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
-private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
-    (h : ∀ i, i < n → f i = some (g i)) :
-    (List.range n).filterMap f = (List.range n).map g := by
-  rw [← filterMap_some_eq_map (List.range n) g]
-  apply filterMap_congr'
-  intro i hi
-  exact h i (List.mem_range.mp hi)
 
-private theorem rows_range_map (lay : Layout) (c : Config) (f : Nat → Int)
-    (h : ∀ i, i < c.n → lay.read c i = some (f i)) :
-    rows lay c = (List.range c.n).map (fun i => (i, f i)) := by
-  unfold rows
-  exact range_filterMap_all c.n (fun i => (lay.read c i).map (fun v => (i, v)))
-    (fun i => (i, f i)) (by intro i hi; simp [h i hi])
 
 /--! ## Arithmetic on lanes -/
 
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hcan : k * k - k + k = k * k := Nat.sub_add_cancel hle
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by rw [hmul1, hmul2]; omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
 private theorem squares_succ (k : Nat) :
     squares (k + 1) = squares k + (k : Nat) * k := by
@@ -153,20 +76,7 @@ private theorem squares_succ (k : Nat) :
   rw [hp, Nat.add_mul_div_left _ _ (by decide : 0 < 6)]
   simp [Int.natCast_add, Int.natCast_mul]
 
-private theorem partialSum_succ (a : Lane) (k : Nat) :
-    partialSum a (k + 1) = partialSum a k + (a.base + (k : Int) * a.step) := by
-  rw [partialSum, partialSum, tri_succ]
-  simp [Int.natCast_add, Int.add_mul]
-  omega
 
-private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
-    partialSum a k = ((List.range k).map (fun i : Nat => a.base + (i : Int) * a.step)).sum := by
-  induction k with
-  | zero => simp [partialSum, tri, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ k ih =>
-      rw [partialSum_succ, ih]
-      rw [List.range_succ, List.map_append, List.sum_append]
-      simp
 
 private theorem sum_squares_eq (k : Nat) :
     ((List.range k).map (fun i : Nat => (i : Int) * (i : Int))).sum = (squares k : Int) := by
@@ -252,32 +162,6 @@ private theorem contains_iff_mem (a : Progression) (v : Int) :
         apply Int.emod_eq_zero_of_dvd
         exact ⟨(k : Int), Int.mul_comm _ _⟩
 
-private theorem bezout_spec (a b : Nat) :
-    (a.gcd b : Int) = (a : Int) * (bezout a b).1 + (b : Int) * (bezout a b).2 := by
-  induction b using Nat.strongRecOn generalizing a with
-  | ind b ih =>
-      by_cases hb : b = 0
-      · subst b
-        simp [bezout]
-      · have hmod : a % b < b := Nat.mod_lt a (Nat.pos_of_ne_zero hb)
-        have hrec := ih (a % b) hmod b
-        have hfst : (bezout a b).1 = (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        have hsnd : (bezout a b).2 =
-            (bezout b (a % b)).1 - ((a / b : Nat) : Int) * (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        rw [hfst, hsnd]
-        rcases hbez : bezout b (a % b) with ⟨x, y⟩
-        simp only [hbez]
-        have hgcd : a.gcd b = b.gcd (a % b) := by
-          rw [Nat.gcd_comm a b, Nat.gcd_rec b a, Nat.gcd_comm]
-        rw [hgcd, hrec]
-        have hd : (a : Int) = (b : Int) * ((a / b : Nat) : Int) + ((a % b : Nat) : Int) := by
-          exact_mod_cast (Nat.div_add_mod a b).symm
-        rw [hd]
-        grind
 
 private theorem reduced_coprime (a b : Nat) (ha : 0 < a) (hb : 0 < b) :
     (a / a.gcd b).gcd (b / a.gcd b) = 1 := by
@@ -483,15 +367,6 @@ private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
   simp [contains, lastVal]
   omega
 
-private theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  unfold contains lastVal
-  simp
-  by_cases hn : 0 < n
-  · have hncast : ((n - 1 : Nat) : Int) = (n : Int) - 1 := by omega
-    rw [hncast]
-    omega
-  · simp [hn]
 
 private theorem contains_bounds (a : Progression) (v : Int) (h : contains a v = true) :
     a.lo ≤ v ∧ v ≤ lastVal a := by
@@ -545,21 +420,7 @@ private theorem common_gap_dvd (a b : Progression) (v : Int)
   rw [← heq]
   exact Int.dvd_sub h2 h1
 
-private theorem mul_div_gcd_eq_lcm (a b : Nat) (ha : 0 < a) :
-    a * (b / a.gcd b) = Nat.lcm a b := by
-  have hg : 0 < a.gcd b := Nat.gcd_pos_of_pos_left b ha
-  apply Nat.eq_of_mul_eq_mul_left (n := a.gcd b) hg
-  rw [Nat.gcd_mul_lcm]
-  calc
-    a.gcd b * (a * (b / a.gcd b)) = a * (a.gcd b * (b / a.gcd b)) := by grind
-    _ = a * b := by rw [Nat.mul_comm (a.gcd b), Nat.div_mul_cancel (Nat.gcd_dvd_right a b)]
 
-private theorem lcm_dvd_of_dvd_of_dvd (a b : Int) (X : Int) (ha : a ∣ X) (hb : b ∣ X) :
-    (Int.lcm a b : Int) ∣ X := by
-  have hxa : a ∣ (X.natAbs : Int) := Int.dvd_natAbs.mpr ha
-  have hxb : b ∣ (X.natAbs : Int) := Int.dvd_natAbs.mpr hb
-  have h : Int.lcm a b ∣ X.natAbs := Int.lcm_dvd hxa hxb
-  exact Int.dvd_natAbs.mp (by exact_mod_cast h)
 
 private theorem intersection_contains (a b : Progression) (v : Int) :
     contains (intersection a b) v = true ↔ contains a v = true ∧ contains b v = true := by
@@ -768,13 +629,6 @@ private theorem intersection_contains (a b : Progression) (v : Int) :
 
 /--! ## Common list / progression helpers for the three goals -/
 
-private theorem map_pair_filter {α β : Type} (xs : List α) (f : α → Nat) (g : α → β)
-    (p : Nat → Bool) :
-    (xs.map (fun x => (f x, g x))).filter (fun r => p r.1) =
-      (xs.filter (fun x => p (f x))).map (fun x => (f x, g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
 
 private def valsList (p : Progression) : List Int :=
@@ -1253,13 +1107,6 @@ theorem sound_AlignedProduct :
   
 /--! ## Goal: ResidueJoin -/
 
-private theorem filter_congr_bool {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
 
 private theorem countP_eq_of_inj (n : Nat) (f : Nat → Int) (hf : Function.Injective f) (v : Int) :
     (List.range n).countP (fun j => f j == v) = if h : ∃ j, j < n ∧ f j = v then 1 else 0 := by
@@ -1713,7 +1560,7 @@ theorem sound_DeleteProgression :
     apply List.map_congr_left
     intro i hi
     exact hstep i]
-  have hc := sum_filter_add_compl (List.range c.n) (fun i : Nat => contains mask (i : Int))
+  have hc := sum_filter_compl (List.range c.n) (fun i : Nat => contains mask (i : Int))
     (fun i : Nat => c.base + (i : Int) * c.step)
   dsimp [fl] at hc ⊢
   simp only [List.map_map]

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fb3d8d43a
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EdgeCurvature_Backward
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fb3d8d43a.V1 (delta_append_singleton getLastD_reverse)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -24,23 +26,7 @@ private theorem delta_cons₂ (a b : Int) (xs : Series) :
     delta (a :: b :: xs) = (b - a) :: delta (b :: xs) := by
   simp [delta, adj_cons₂]
 
-private theorem getLastD_reverse (x : Series) : x.reverse.getLast?.getD 0 = x.head?.getD 0 := by
-  rw [List.getLast?_reverse]
 
-private theorem delta_append_singleton (x : Series) (a : Int) (hx : x ≠ []) :
-    delta (x ++ [a]) = delta x ++ [a - x.getLast?.getD 0] := by
-  induction x with
-  | nil => contradiction
-  | cons b bs ih =>
-      cases bs with
-      | nil => simp [delta, adj]
-      | cons c cs =>
-          have hne : (c :: cs) ≠ [] := by simp
-          have hi := ih hne
-          change (c - b) :: delta ((c :: cs) ++ [a]) =
-            (c - b) :: (delta (c :: cs) ++ [a - (b :: c :: cs).getLast?.getD 0])
-          rw [hi]
-          simp [List.getLast?_cons]
 
 private theorem delta_reverse (x : Series) :
     delta x.reverse = (delta x).reverse.map (fun v => -v) := by

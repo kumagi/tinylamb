@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d9d40227e3
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_RatioClass_SidecarBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d9d40227e3.V1 (genRows)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.RatioClass
@@ -21,9 +23,6 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 
 -- Truth check on small inputs (including rows whose second component drives the
 -- quotient/remainder key).
-private def genRows : Nat → List (List Row)
-  | 0 => [[]]
-  | n + 1 => (genRows n).flatMap (fun xs => [(0, 0), (1, 0), (0, 1), (2, 3), (7, 7)].map (fun r => r :: xs))
 
 #eval (List.range 4).all (fun n => (genRows n).all (fun rs =>
   (layoutBytes key rs < both rs) == (both (physical key rs) + orderBytes rs.length + 1 < both rs)))

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ba95ea6547
 import TinylambOpt.ResearchGoals.JitKernels.ConflictScatter
 
 /-!
@@ -15,12 +16,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ConflictScatter_DisjointWaveCommit
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ba95ea6547.V1 (delta_append)
 open TinylambOpt.ResearchGoals.JitKernels.ConflictScatter
 
-private theorem delta_append (a b : Updates) (k : Nat) :
-    delta (a ++ b) k = delta a k + delta b k := by
-  unfold delta
-  rw [List.filter_append, List.map_append, List.sum_append]
 
 private theorem delta_eq_zero (us : Updates) (k : Nat) (h : k ∉ us.map Prod.fst) :
     delta us k = 0 := by

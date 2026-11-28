@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,129 +16,21 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_ReciprocalPrice_RepeatedProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V4 (optional_none optional_some)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (optional_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut count_cons_add eraseDups_nodup getD_eq_getElem getD_toArray searchBound_cut sum_count_mul_eq sum_indicator_nodup sum_map_add_nat sum_map_eraseDups_count_mul sum_zero_map valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.ReciprocalPrice
 
-private theorem optional_eq (a b : Nat) :
-    TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem optional_none {a b : Nat} (h : ¬ a < b) : TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = [] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem optional_some {a b : Nat} (h : a < b) : TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional a b = [(a, b)] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat} (hy : y ∈ ys) : y < u := hv.2 y hy
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
-private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
-    (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
-    (hbelow : ∀ j, j < lo → xs.toList.getD j 0 < v)
-    (habove : ∀ j, hi ≤ j → j < xs.toList.length → v ≤ xs.toList.getD j 0)
-    (hs : xs.toList.Pairwise (· ≤ ·)) :
-    Cut xs.toList v (searchBound xs v fuel lo hi) ∧
-      lo ≤ searchBound xs v fuel lo hi ∧ searchBound xs v fuel lo hi ≤ hi := by
-  induction fuel generalizing lo hi with
-  | zero =>
-    have h2 : (2 : Nat) ^ 0 = 1 := by simp
-    have heq : lo = hi := by omega
-    subst hi
-    exact ⟨⟨hbelow, habove⟩, ⟨by simp [searchBound], by simp [searchBound]⟩⟩
-  | succ fuel ih =>
-    by_cases hge : lo ≥ hi
-    · have heq : lo = hi := by omega
-      subst hi
-      simp only [searchBound, hge, ↓reduceIte]
-      exact ⟨⟨hbelow, habove⟩, ⟨by simp [searchBound], by simp [searchBound]⟩⟩
-    · have hlt : lo < hi := by omega
-      let mid := (lo + hi) / 2
-      have hml : lo ≤ mid := by omega
-      have hmh : mid < hi := by omega
-      have hmid : mid < xs.size := by omega
-      have hmidlen : mid < xs.toList.length := by simpa using hmid
-      have hval : xs[mid]?.getD 0 = xs[mid] := by
-        rw [Array.getElem?_eq_getElem hmid, Option.getD_some]
-      have hlistval : xs.toList.getD mid 0 = xs[mid] := by
-        rw [← getD_toArray xs.toList mid, Array.getElem?_eq_getElem hmid, Option.getD_some]
-      have hpow : (2 : Nat) ^ (fuel + 1) = 2 * 2 ^ fuel := by
-        simp [Nat.pow_succ, Nat.mul_comm]
-      rw [searchBound]
-      simp only [hge, ↓reduceIte]
-      change Cut xs.toList v
-          (if xs[mid]?.getD 0 < v then searchBound xs v fuel (mid + 1) hi
-            else searchBound xs v fuel lo mid) ∧
-        lo ≤ (if xs[mid]?.getD 0 < v then searchBound xs v fuel (mid + 1) hi
-          else searchBound xs v fuel lo mid) ∧
-        (if xs[mid]?.getD 0 < v then searchBound xs v fuel (mid + 1) hi
-          else searchBound xs v fuel lo mid) ≤ hi
-      rw [hval]
-      by_cases hv : xs[mid] < v
-      · rw [ite_eq_left hv]
-        have hbelow' : ∀ j, j < mid + 1 → xs.toList.getD j 0 < v := by
-          intro j hj
-          by_cases heq : j = mid
-          · subst j
-            rw [hlistval]
-            exact hv
-          · have hjm : j < mid := by omega
-            have hjlen : j < xs.toList.length := by
-              simpa using (by omega : j < xs.size)
-            by_cases hjl : j < lo
-            · exact hbelow j hjl
-            · have hrel : xs.toList.getD j 0 ≤ xs.toList.getD mid 0 := by
-                have hpair := hs.rel_getElem_of_lt hjlen hmidlen hjm
-                rw [← getD_eq_getElem hjlen, ← getD_eq_getElem hmidlen] at hpair
-                exact hpair
-              rw [hlistval] at hrel
-              omega
-        have hf' : hi - (mid + 1) < 2 ^ fuel := by
-          rw [hpow] at hf
-          omega
-        have hres := ih (mid + 1) hi (by omega) (by omega) hf' hbelow' habove
-        obtain ⟨hc, hlb, hub⟩ := hres
-        exact ⟨hc, by omega, hub⟩
-      · rw [ite_eq_right hv]
-        have habove' : ∀ j, mid ≤ j → j < xs.toList.length → v ≤ xs.toList.getD j 0 := by
-          intro j hj hjlen
-          by_cases heq : j = mid
-          · subst j
-            rw [hlistval]
-            omega
-          · have hmj : mid < j := by omega
-            by_cases hjh : hi ≤ j
-            · exact habove j hjh hjlen
-            · have hrel : xs.toList.getD mid 0 ≤ xs.toList.getD j 0 := by
-                have hpair := hs.rel_getElem_of_lt hmidlen hjlen hmj
-                rw [← getD_eq_getElem hmidlen, ← getD_eq_getElem hjlen] at hpair
-                exact hpair
-              rw [hlistval] at hrel
-              omega
-        have hf' : mid - lo < 2 ^ fuel := by
-          rw [hpow] at hf
-          omega
-        have hres := ih lo mid hml (by omega) hf' hbelow habove'
-        obtain ⟨hc, hlb, hub⟩ := hres
-        exact ⟨hc, hlb, by omega⟩
 
 private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
   unfold width
@@ -226,97 +119,12 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem eraseDups_nodup {α : Type} [DecidableEq α] [LawfulBEq α] (xs : List α) :
-    xs.eraseDups.Nodup := by
-  induction h : xs.length using Nat.strongRecOn generalizing xs with
-  | ind n ih =>
-    cases xs with
-    | nil => simp
-    | cons a xs =>
-      rw [List.eraseDups_cons, List.nodup_cons]
-      constructor
-      · intro ha
-        have hf := List.mem_eraseDups.mp ha
-        have hm := List.mem_filter.mp hf
-        simp at hm
-      · apply ih ((xs.filter fun b => !(b == a)).length)
-        · have hle := List.length_filter_le (l := xs) (p := fun b => !(b == a))
-          have hn : n = xs.length + 1 := by simpa using h.symm
-          omega
-        · rfl
 
-private theorem sum_map_add_nat {α : Type} (xs : List α) (f g : α → Nat) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem sum_zero_map {α : Type} (xs : List α) (f : α → Nat)
-    (h : ∀ x ∈ xs, f x = 0) : (xs.map f).sum = 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-    have hx := h x (by simp)
-    have ht := ih (fun y hy => h y (by simp [hy]))
-    simp [hx, ht]
 
-private theorem sum_indicator_nodup {α : Type} [DecidableEq α] (xs : List α)
-    (hnd : xs.Nodup) (a : α) (v : Nat) (ha : a ∈ xs) :
-    (xs.map (fun x => if x = a then v else 0)).sum = v := by
-  induction xs with
-  | nil => simp at ha
-  | cons b bs ih =>
-    have hnd' := List.nodup_cons.mp hnd
-    by_cases hba : b = a
-    · subst b
-      have hz := sum_zero_map bs (fun x => if x = a then v else 0)
-        (fun x hx => by
-          have hxa : x ≠ a := by
-            intro heq
-            subst x
-            exact hnd'.1 hx
-          simp [hxa])
-      simp [hz]
-    · have hmem : a ∈ bs := by
-        grind
-      simp [hba, ih hnd'.2 hmem]
 
-private theorem count_cons_add {α : Type} [DecidableEq α] [LawfulBEq α]
-    (a : α) (xs : List α) (x : α) :
-    (a :: xs).count x = xs.count x + if x = a then 1 else 0 := by
-  by_cases hxa : x = a
-  · subst x
-    simp [List.count_cons_self]
-  · rw [List.count_cons_of_ne (Ne.symm hxa)]
-    simp [hxa]
 
-private theorem sum_count_mul_eq {α : Type} [DecidableEq α] [LawfulBEq α]
-    (ds xs : List α) (f : α → Nat) (hnd : ds.Nodup)
-    (hmem : ∀ x ∈ xs, x ∈ ds) :
-    (ds.map (fun x => xs.count x * f x)).sum = (xs.map f).sum := by
-  induction xs with
-  | nil =>
-      simpa using (sum_zero_map ds (fun _ => 0) (by simp))
-  | cons a xs ih =>
-    have hmem' : ∀ x ∈ xs, x ∈ ds := fun x hx => hmem x (by simp [hx])
-    have ha : a ∈ ds := hmem a (by simp)
-    have ih' := ih hmem'
-    rw [List.map_cons, List.sum_cons, ← ih']
-    rw [show ds.map (fun x => (a :: xs).count x * f x) =
-        ds.map (fun x => xs.count x * f x + (if x = a then f a else 0)) from by
-      apply List.map_congr_left
-      intro x hx
-      rw [count_cons_add]
-      by_cases hxa : x = a <;> simp [hxa, Nat.add_mul]]
-    rw [sum_map_add_nat, sum_indicator_nodup ds hnd a (f a) ha]
-    omega
 
-private theorem sum_map_eraseDups_count_mul {α : Type} [DecidableEq α] [LawfulBEq α]
-    (xs : List α) (f : α → Nat) :
-    (xs.eraseDups.map (fun x => xs.count x * f x)).sum = (xs.map f).sum := by
-  exact sum_count_mul_eq xs.eraseDups xs f (eraseDups_nodup xs)
-    (fun x hx => by simpa [List.mem_eraseDups] using hx)
 
 /-! ## Fanout of the reciprocal-price search equals the filtered multiplicity. -/
 

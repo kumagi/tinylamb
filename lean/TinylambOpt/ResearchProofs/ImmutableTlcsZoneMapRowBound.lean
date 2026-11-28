@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1d2b7273a0
 import TinylambOpt.ResearchGoals.ImmutableTlcsZoneMapRowBound
 
 /-!
@@ -14,12 +15,9 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.ImmutableTlcsZoneMapRowBound
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1d2b7273a0.V1 (dtrue)
 open ResearchGoals.ImmutableTlcsZoneMapRowBound
 
-private theorem dtrue {p : Prop} [inst : Decidable p] (h : p) : decide p = true := by
-  cases inst with
-  | isTrue _ => rfl
-  | isFalse hn => exact absurd h hn
 
 /-! ## Per-row and per-block zone-map soundness -/
 

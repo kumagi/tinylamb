@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8881bf04a7
 import TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GatherPlans_StripedWorkers_ReadAmplification
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8881bf04a7.V1 (choose_mem choose_min covers_nonempty)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans.StripedWorkers
@@ -32,20 +34,6 @@ def probe : Bool :=
       used (choose (fun l r => a * span l r + price stripe workers l r) xs))))))
 
 -- `covers` is never empty: every point set admits at least one covering plan.
-private theorem covers_nonempty : ∀ xs : List Nat, covers xs ≠ [] := by
-  intro xs
-  induction xs with
-  | nil => simp [covers]
-  | cons x xs ih =>
-      rw [covers]
-      cases hcov : covers xs with
-      | nil => contradiction
-      | cons p ps =>
-          cases p with
-          | nil => simp
-          | cons a tl =>
-              rcases a with ⟨_, _⟩
-              simp
 
 -- For the striped-worker model an extent costs its span plus a bounded
 -- activation charge, so a weighted plan's cost splits into a term linear in
@@ -73,59 +61,8 @@ private theorem cost_decomp (c stripe workers : Nat) (ps : List Extent) :
       ac_rfl
 
 -- `choose` returns a member of `covers (points xs)`.
-private theorem choose_mem (f : Price) (xs : List Nat) :
-    choose f xs ∈ covers (points xs) := by
-  unfold choose
-  let r : List Extent → List Extent → Bool := fun p q => decide (cost f p ≤ cost f q)
-  change ((covers (points xs)).mergeSort r).head?.getD [] ∈ covers (points xs)
-  have hperm := List.mergeSort_perm (covers (points xs)) r
-  have hne : (covers (points xs)).mergeSort r ≠ [] := by
-    intro hnil
-    have hlen := hperm.length_eq
-    simp [hnil] at hlen
-    exact covers_nonempty (points xs) (List.length_eq_zero_iff.mp hlen.symm)
-  cases hms : (covers (points xs)).mergeSort r with
-  | nil => contradiction
-  | cons p tl =>
-      have hp : p ∈ covers (points xs) := hperm.mem_iff.mp (by simp [hms])
-      simpa [hms] using hp
 
 -- The plan selected by `choose` has minimum cost among all covering plans.
-private theorem choose_min (f : Price) (xs : List Nat) (q : List Extent)
-    (hq : q ∈ covers (points xs)) : cost f (choose f xs) ≤ cost f q := by
-  unfold choose
-  let r : List Extent → List Extent → Bool := fun p q => decide (cost f p ≤ cost f q)
-  change cost f (((covers (points xs)).mergeSort r).head?.getD []) ≤ cost f q
-  have htrans : ∀ p q s : List Extent, r p q = true → r q s = true → r p s = true := by
-    intro p q s hpq hqs
-    simp [r] at hpq hqs ⊢
-    exact Nat.le_trans hpq hqs
-  have htotal : ∀ p q : List Extent, (r p q || r q p) = true := by
-    intro p q
-    by_cases h : cost f p ≤ cost f q
-    · simp [r, h]
-    · have h' : cost f q ≤ cost f p := Nat.le_of_not_ge h
-      simp [r, h, h']
-  have hpair := List.pairwise_mergeSort htrans htotal (covers (points xs))
-  have hperm := List.mergeSort_perm (covers (points xs)) r
-  have hne : (covers (points xs)).mergeSort r ≠ [] := by
-    intro hnil
-    have hlen := hperm.length_eq
-    simp [hnil] at hlen
-    exact covers_nonempty (points xs) (List.length_eq_zero_iff.mp hlen.symm)
-  cases hms : (covers (points xs)).mergeSort r with
-  | nil => contradiction
-  | cons p tl =>
-      rw [hms] at hpair
-      have hqsorted : q ∈ p :: tl := by
-        simpa [hms] using (hperm.mem_iff.mpr hq)
-      simp only [List.mem_cons] at hqsorted
-      rcases hqsorted with hpq | hqtl
-      · subst q
-        simp
-      · have hp_le_q := List.rel_of_pairwise_cons hpair hqtl
-        simp [r] at hp_le_q
-        simpa [hms] using hp_le_q
 
 -- Raising the per-cell charge cannot increase the optimizer's total overread:
 -- add the two optimality inequalities; the activation totals cancel out.

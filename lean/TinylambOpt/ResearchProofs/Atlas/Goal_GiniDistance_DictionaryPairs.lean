@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0b525cf8d6
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_190e64e9a2
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,15 +17,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_GiniDistance_DictionaryPairs
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (rowsOf)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_190e64e9a2.V1 (sum_map_add_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0b525cf8d6.V1 (distance_symm)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.GiniDistance
 
 /-! ### Exhaustive sanity check on small inputs -/
 
-private def rowsOf : Nat → List Int → List (List Int)
-  | 0, _ => [[]]
-  | n + 1, pool => pool.flatMap (fun r => (rowsOf n pool).map (r :: ·))
 
 private def smallPool : List Int := [-2, -1, 0, 1, 2]
 
@@ -110,10 +113,6 @@ private theorem distance_self (a : Int) : distance a a = 0 := by
   unfold distance
   simp
 
-private theorem distance_symm (a b : Int) : distance a b = distance b a := by
-  unfold distance
-  have h : a - b = -(b - a) := by omega
-  rw [h, Int.natAbs_neg]
 
 private theorem zipIdx_succ (ys : Series) (i : Nat) :
     ys.zipIdx (i + 1) = (ys.zipIdx i).map (fun (v, j) => (v, j + 1)) := by
@@ -144,14 +143,6 @@ private theorem measure_cons (a : Int) (ys : Series) :
   intro b hb
   rfl
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih]
-      omega
 
 private theorem sum_map_const_mul {α : Type} (xs : List α) (c : Int) (f : α → Int) :
     (xs.map (fun x => c * f x)).sum = c * (xs.map f).sum := by
@@ -190,7 +181,7 @@ private theorem cart_self_sum (x : Series) :
       simp only [List.map_cons, List.sum_cons]
       rw [distance_self]
       simp
-      rw [sum_map_add, ih]
+      rw [sum_map_add_int, ih]
       have hsym : (ys.map (fun u => distance u a)).sum =
           (ys.map (fun b => distance a b)).sum := by
         apply congrArg List.sum

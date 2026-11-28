@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b2d6c54e76
 import TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 
 /-!
@@ -14,17 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GatherPlans_StripedWorkers_TwoRequests
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b2d6c54e76.V1 (covers_pair points_pair)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans.StripedWorkers
 
-private theorem points_pair (x y : Nat) (hxy : x < y) : points [x,y] = [x,y] := by
-  unfold points
-  have hne : y ≠ x := Nat.ne_of_gt hxy
-  simp [List.eraseDups_cons, hne, List.mergeSort_pair, Nat.le_of_lt hxy]
 
-private theorem covers_pair (x y : Nat) : covers [x,y] = [[(x,x),(y,y)], [(x,y)]] := by
-  simp [covers]
 
 theorem sound_TwoRequests : StripedWorkers.TwoRequests.Goal := by
   intro stripe workers x y hxy

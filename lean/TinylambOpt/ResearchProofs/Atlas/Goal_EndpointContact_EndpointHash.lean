@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_385b98671f
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 
 /-!
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EndpointContact_EndpointHash
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_385b98671f.V1 (sum_filter_eq_sum_if)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594.V1 (sum_map_add sum_map_sub)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.EndpointContact
@@ -26,25 +30,8 @@ private theorem point_beq_true_iff (a b : Point) :
   change ((a.x == b.x) && (a.y == b.y)) = true ↔ _
   simp only [Bool.and_eq_true, beq_iff_eq]
 
-private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool) :
-    ((rs.filter f).map Prod.snd).sum =
-      (rs.map (fun r => if f r then r.2 else 0)).sum := by
-  induction rs with
-  | nil => rfl
-  | cons r rs ih =>
-    by_cases h : f r = true <;> simp [h, ih]
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih] <;> omega
 
-private theorem sum_map_sub {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x - g x)).sum = (xs.map f).sum - (xs.map g).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [ih] <;> omega
 
 private theorem sum_congr {α : Type} (xs : List α) (f g : α → Int)
     (h : ∀ x ∈ xs, f x = g x) : (xs.map f).sum = (xs.map g).sum :=

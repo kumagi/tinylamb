@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.AnalyticsWorkloads.DictionaryJoinsAndLateLabels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee
 
 /-!
 These models describe plan alternatives for analytical SQL, with row multiplicity and
@@ -26,6 +27,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.AnalyticsWorkloads.DictionaryJoinsAndLateLabels
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee.V1 (rp_beq_comm)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads.DictionaryJoinsAndLateLabels
@@ -1117,18 +1119,6 @@ private theorem foldl_scaled_decomp {K : Type} [BEq K] [LawfulBEq K]
           by_cases hp : p k = true <;> simp [hp', hp, plus_zero_left, plus_assoc, plus_comm, plus_left_comm]
         · by_cases hp : p k = true <;> simp [hp', hp, plus_zero_left, plus_assoc, plus_comm, plus_left_comm]
 
-private theorem beq_comm_bool {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  by_cases h : (a == b) = true
-  · have hab : a = b := LawfulBEq.eq_of_beq h
-    have hba : (b == a) = true := beq_iff_eq.mpr hab.symm
-    simp [h, hba]
-  · have hf : (a == b) = false := by cases hb : a == b <;> simp_all
-    have hba : (b == a) = false := by
-      cases hb : b == a
-      · rfl
-      · have : a = b := (LawfulBEq.eq_of_beq hb).symm
-        exact False.elim (h (beq_iff_eq.mpr this))
-    simp [hf, hba]
 
 private theorem hm_foldl_scaled_insert {K : Type} [BEq K] [Hashable K] [EquivBEq K] [LawfulHashable K] [LawfulBEq K]
     (m : Std.HashMap K Totals) (k : K) (d : Totals) (p : K → Bool) (f : K → Nat) :
@@ -1178,8 +1168,8 @@ private theorem hm_foldl_scaled_insert {K : Type} [BEq K] [Hashable K] [EquivBEq
   by_cases hp : p k = true
   · simp only [hp, ↓reduceIte]
     rw [scale_add]
-    simp [plus_zero_left, beq_comm_bool, plus_assoc, plus_comm, plus_left_comm]
-  · simp [hp, plus_zero_left, beq_comm_bool, plus_assoc, plus_comm, plus_left_comm]
+    simp [plus_zero_left, rp_beq_comm, plus_assoc, plus_comm, plus_left_comm]
+  · simp [hp, plus_zero_left, rp_beq_comm, plus_assoc, plus_comm, plus_left_comm]
 
 private theorem foldl_G_acc {α K : Type} [BEq K] [Hashable K]
     (xs : List α) (m0 : Std.HashMap K Totals) (key : α → K) (contrib : α → Totals)

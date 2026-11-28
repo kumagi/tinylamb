@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d3194cad65
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Lcp_DictionarySize
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d3194cad65.V1 (genWords)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Lcp
@@ -72,11 +74,6 @@ private theorem fb_main (prev : Word) (ws : List Word) :
           simp [fb, lcpEdges] at h1 h2 ⊢
           omega
 
-/-- Brute-force check over all word lists of length ≤ 3 with symbols 0..3. -/
-private def genWords (n : Nat) : List Word :=
-  match n with
-  | 0 => [[]]
-  | k + 1 => List.flatMap (fun w => (List.range 4).map (fun x => w ++ [x])) (genWords k)
 
 private def bruteDictionarySize : Bool :=
   let words : List Word := (List.range 4).flatMap genWords

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Following_IntegralSum
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut drop_take_eq_take_drop getD_eq_getElem getD_toArray sum_flatMap_nat take_filter_prefix take_sum_split valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.Following
@@ -24,28 +26,11 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 bound cuts the sorted key column exactly at the filter boundary, so the stored
 prefix-sum difference recovers the payload sum of all matching postings. -/
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat} (hy : y ∈ ys) : y < u := hv.2 y hy
 
 
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -224,19 +209,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem drop_take_eq_take_drop {α : Type} (xs : List α) (i j : Nat) (hij : i ≤ j) :
-    (xs.drop i).take (j - i) = (xs.take j).drop i := by
-  induction xs generalizing i j with
-  | nil => simp
-  | cons x xs ih =>
-    cases i with
-    | zero => simp
-    | succ i =>
-      cases j with
-      | zero => omega
-      | succ j =>
-        simp only [List.drop_succ_cons, List.take_succ_cons, Nat.succ_sub_succ]
-        exact ih i j (by omega)
 
 private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
     {a b : Nat} (hab : a ≤ b) :
@@ -275,22 +247,6 @@ private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (·
           omega
         simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
-private theorem take_filter_prefix {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
-    ys.take (ys.filter (fun x => decide (x < v))).length =
-      ys.filter (fun x => decide (x < v)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-    have hs' := hs.tail
-    by_cases hx : x < v
-    · simp [hx, ih hs']
-    · have hnil : xs.filter (fun y => decide (y < v)) = [] := by
-        apply List.filter_eq_nil_iff.mpr
-        intro y hy
-        simp only [decide_eq_true_eq]
-        have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-        omega
-      simp [hx, hnil]
 
 private theorem slice_eq_filter {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b : Nat) :
     slice ys a b = ys.filter (fun y => decide (a ≤ y && y < b)) := by
@@ -326,21 +282,7 @@ private theorem slice_length {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b
     rw [hz]
     simp
 
-private theorem sum_flatMap_nat {α : Type} (xs : List α) (f : α → List Nat) :
-    (xs.flatMap f).sum = (xs.map (fun x => (f x).sum)).sum := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp [List.flatMap_cons, List.sum_cons, ih, Nat.add_assoc]
 
-private theorem take_sum_split (ys : List Nat) (p q : Nat) (hpq : p ≤ q) :
-    (ys.take q).sum = (ys.take p).sum + ((ys.drop p).take (q - p)).sum := by
-  have hlist : ys.take q = ys.take p ++ (ys.drop p).take (q - p) := by
-    calc
-      ys.take q = (ys.take q).take p ++ (ys.take q).drop p :=
-        (List.take_append_drop p (ys.take q)).symm
-      _ = ys.take p ++ (ys.drop p).take (q - p) := by
-        rw [List.take_take, Nat.min_eq_left hpq, List.drop_take]
-  rw [hlist, List.sum_append]
 
 private theorem slice_sum {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b : Nat) :
     (slice ys a b).sum = sumAt ys (lower ys b) - sumAt ys (lower ys a) := by

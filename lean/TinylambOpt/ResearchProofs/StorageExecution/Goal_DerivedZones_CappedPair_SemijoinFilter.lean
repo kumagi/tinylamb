@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6558fd8c5c
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_CappedPair_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6558fd8c5c.V1 (nat_min_le_min)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.CappedPair
@@ -44,12 +46,6 @@ private theorem semijoinFilter_of_sound {f : Kernel} (hs : soundInterval f) : se
       simp [List.mem_filter, hmem]
     simp [List.contains_eq_mem, hmem, hnot]
 
-private theorem nat_min_le_min {a b c d : Nat} (h1 : a ≤ c) (h2 : b ≤ d) :
-    min a b ≤ min c d := by
-  apply Nat.le_min.mpr
-  constructor
-  · exact Nat.le_trans (Nat.min_le_left a b) h1
-  · exact Nat.le_trans (Nat.min_le_right a b) h2
 
 private theorem cappedPair_sound : soundInterval kernel := by
   intro t a b x y hax hby

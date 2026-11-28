@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,13 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_Stitch
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc.V1 (gen minFrom)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BalanceFloor
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs, 3 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -35,9 +34,6 @@ private theorem scanl_min?_some (start : Int) (l : List Int) :
   | nil => exact ⟨start, by simp⟩
   | cons x xs => simp [List.scanl_cons]
 
-private def minFrom (start : Int) : List Int → Int
-  | [] => start
-  | x :: xs => min start (minFrom (start + x) xs)
 
 private theorem minFrom_eq (start : Int) (l : List Int) :
     minFrom start l = (l.scanl (· + ·) start).min?.getD start := by

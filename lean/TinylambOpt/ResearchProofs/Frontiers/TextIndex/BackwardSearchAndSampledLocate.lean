@@ -1,5 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6268fd9341
 import TinylambOpt.ResearchGoals.Frontiers.TextIndex
 import TinylambOpt.ResearchProofs.Frontiers.TextIndex
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_017665cc99
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -15,6 +17,8 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Frontiers.TextIndex.BackwardSearchAndSampledLocate
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_017665cc99.V1 (drop_pred_of_preceding)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6268fd9341.V1 (mem_sa_iff pairwise_drop_lt_of_le_of_nodup sa_pairwise)
 
 open TinylambOpt.ResearchGoals.Frontiers.TextIndex
 
@@ -23,59 +27,11 @@ private theorem sa_perm (s : Word) : (sa s).Perm (List.range (s.length+1)) := by
   exact List.mergeSort_perm (List.range (s.length+1))
     (fun i j : Nat => decide (s.drop i ≤ s.drop j))
 
-private theorem mem_sa_iff {s : Word} {i : Nat} : i ∈ sa s ↔ i ≤ s.length := by
-  unfold sa
-  rw [List.mem_mergeSort]
-  rw [List.mem_range]
-  omega
 
 private theorem sa_nodup (s : Word) : (sa s).Nodup := by
   exact (sa_perm s).symm.nodup List.nodup_range
 
-private theorem sa_pairwise (s : Word) :
-    (sa s).Pairwise (fun i j => (decide (s.drop i ≤ s.drop j) : Bool) = true) := by
-  unfold sa
-  apply List.pairwise_mergeSort
-  · intro a b c hab hbc
-    have hab' : s.drop a ≤ s.drop b := of_decide_eq_true hab
-    have hbc' : s.drop b ≤ s.drop c := of_decide_eq_true hbc
-    exact decide_eq_true_eq.mpr (List.le_trans hab' hbc')
-  · intro a b
-    rcases List.le_total (s.drop a) (s.drop b) with h | h
-    · simp [h]
-    · simp [h]
 
-private theorem pairwise_drop_lt_of_le_of_nodup (s : Word) {l : List Nat}
-    (hle : l.Pairwise (fun i j => (decide (s.drop i ≤ s.drop j) : Bool) = true)) (hnd : l.Nodup)
-    (hall : ∀ i ∈ l, i ≤ s.length) :
-    l.Pairwise (fun i j => s.drop i < s.drop j) := by
-  induction l with
-  | nil => exact List.Pairwise.nil
-  | cons a t ih =>
-      rw [List.pairwise_cons] at hle ⊢
-      have hnd' := (List.nodup_cons.mp hnd).2
-      have hanot : a ∉ t := (List.nodup_cons.mp hnd).1
-      have hall' : ∀ i ∈ t, i ≤ s.length := by
-        intro i hi
-        exact hall i (by simp [hi])
-      refine ⟨?_, ih hle.2 hnd' hall'⟩
-      intro b hb
-      have hleab : (decide (s.drop a ≤ s.drop b) : Bool) = true := hle.1 b hb
-      have hle' : s.drop a ≤ s.drop b := of_decide_eq_true hleab
-      have hab : a ≠ b := by
-        intro heq
-        subst b
-        exact hanot hb
-      have hne : s.drop a ≠ s.drop b := by
-        intro hd
-        have hleneq := congrArg List.length hd
-        simp only [List.length_drop] at hleneq
-        have ha := hall a (by simp)
-        have hbnd := hall b (by simp [hb])
-        omega
-      rcases List.le_iff_lt_or_eq.mp hle' with hlt | heq
-      · exact hlt
-      · exact False.elim (hne heq)
 
 private theorem sa_sorted_lt (s : Word) :
     (sa s).Pairwise (fun i j => s.drop i < s.drop j) := by
@@ -312,25 +268,6 @@ private theorem idxOf_eq_of_getElem? {l : List Nat} (hnd : l.Nodup) {r x : Nat}
   have hget' := List.getElem_idxOf hlt
   exact (hnd.getElem_inj (hi := hlt) (hj := hr)).mp (hget'.trans hget.symm)
 
-private theorem drop_pred_of_preceding {s : Word} {i a : Nat}
-    (h : preceding s i = some a) : s.drop (i - 1) = a :: s.drop i := by
-  unfold preceding at h
-  by_cases hi0 : i == 0
-  · simp [hi0] at h
-  · have hget : s[i - 1]? = some a := by simpa [hi0] using h
-    have hpos : 0 < i := by
-      by_cases hi : i = 0
-      · simp [hi] at hi0
-      · omega
-    have htake : s.take i = s.take (i - 1) ++ [a] := by
-      rw [← Nat.sub_add_cancel (Nat.succ_le_of_lt hpos), List.take_add_one]
-      simp [hget]
-    have h1 := List.take_append_drop (i - 1) s
-    have h2 := List.take_append_drop i s
-    rw [htake] at h2
-    have h3 : s.take (i - 1) ++ (a :: s.drop i) = s.take (i - 1) ++ s.drop (i - 1) := by
-      simpa [List.append_assoc] using h2.trans h1.symm
-    exact List.append_cancel_left h3.symm
 
 private theorem lf_step (s : Word) {rr pos : Nat}
     (hrr : (sa s)[rr]? = some pos) (hpos : 0 < pos) :

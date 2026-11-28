@@ -1,6 +1,6 @@
 # 等値結合推移閉包の先行セミジョイン枝刈りと重複結合キー除去（Transitive Equivalence Semijoin & Duplicate Key Drop）
 
-**未証明。** 実行時の `EXPLAIN ANALYZE` で観測された `HashJoin keys=2`（`C1`: `c.post_id = v.post_id`, `L1`: `k.person2 = l.person_id`, `L2`: `fm.forum_id = m.forum`, `J5`: `a2.movie_id = mi.movie_id`, `C5`: `p.owner_user_id = b.user_id`）の多くは推移律による同値キー重複であり、`probe_rows_rejected = 0` のままハッシュ・比較・プローブコストを増やしている。内部結合鎖 `A ⋈_{a.k = b.k} B ⋈_{b.k = c.k ∧ a.k = c.k} C` では `A` のキー集合を `C` へ推移セミジョイン押込みした上で第 2 結合の冗長キー `a.k = c.k` を安全に落とせること、および `LEFT JOIN` を挟む場合は冗長キー除去が結果を破壊しうることを検証する。
+**証明済み。** 実行時の `EXPLAIN ANALYZE` で観測された `HashJoin keys=2`（`C1`: `c.post_id = v.post_id`, `L1`: `k.person2 = l.person_id`, `L2`: `fm.forum_id = m.forum`, `J5`: `a2.movie_id = mi.movie_id`, `C5`: `p.owner_user_id = b.user_id`）の多くは推移律による同値キー重複であり、`probe_rows_rejected = 0` のままハッシュ・比較・プローブコストを増やしている。内部結合鎖 `A ⋈_{a.k = b.k} B ⋈_{b.k = c.k ∧ a.k = c.k} C` では `A` のキー集合を `C` へ推移セミジョイン押込みした上で第 2 結合の冗長キー `a.k = c.k` を安全に落とせること、および `LEFT JOIN` を挟む場合は冗長キー除去が結果を破壊しうることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

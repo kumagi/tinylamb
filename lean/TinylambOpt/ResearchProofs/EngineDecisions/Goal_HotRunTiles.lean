@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7d888cbe71
 import TinylambOpt.ResearchGoals.EngineDecisions.Executor
 
 /-!
@@ -15,6 +16,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 set_option linter.unnecessarySimpa false
 namespace TinylambOpt.ResearchProofs.EngineDecisions.Goal_HotRunTiles
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7d888cbe71.V1 (nodup_erase nodup_perm_ext not_mem_erase_self_of_nodup)
 open TinylambOpt.ResearchGoals.EngineDecisions.Executor.HotRunTiles
 
 private def allPairs (l r : Nat) : List PairId :=
@@ -23,80 +25,8 @@ private def allPairs (l r : Nat) : List PairId :=
 private def tileOrd (N width t : Nat) : List Nat :=
   (List.range (min width (N - t*width))).map fun j => t*width+j
 
-private theorem not_mem_erase_self_of_nodup {α : Type} [BEq α] [LawfulBEq α] {a : α} {l : List α}
-    (hn : l.Nodup) : a ∉ l.erase a := by
-  induction l with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hba : b == a
-      · have hb : b = a := beq_iff_eq.mp hba
-        subst b
-        have hn' := List.nodup_cons.mp hn
-        simpa [List.erase_cons_head] using hn'.1
-      · have hne : a ≠ b := by
-          intro h
-          subst b
-          simp at hba
-        have hn' := List.nodup_cons.mp hn
-        rw [List.erase_cons_tail hba]
-        intro hmem
-        rcases List.mem_cons.mp hmem with hab | hmem
-        · exact hne hab
-        · exact ih hn'.2 hmem
 
-private theorem nodup_erase {α : Type} [BEq α] [LawfulBEq α] {a : α} {l : List α}
-    (hn : l.Nodup) : (l.erase a).Nodup := by
-  induction l with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hba : b == a
-      · have hb : b = a := beq_iff_eq.mp hba
-        subst b
-        have hn' := List.nodup_cons.mp hn
-        simpa [List.erase_cons_head] using hn'.2
-      · have hn' := List.nodup_cons.mp hn
-        rw [List.erase_cons_tail hba, List.nodup_cons]
-        constructor
-        · intro hbmem
-          exact hn'.1 (List.mem_of_mem_erase hbmem)
-        · exact ih hn'.2
 
-private theorem nodup_perm_ext {α : Type} [BEq α] [LawfulBEq α] (l₁ l₂ : List α)
-    (hnd₁ : l₁.Nodup) (hnd₂ : l₂.Nodup) (hmem : ∀ x, x ∈ l₁ ↔ x ∈ l₂) : l₁.Perm l₂ := by
-  induction l₁ generalizing l₂ with
-  | nil =>
-      have hl2 : l₂ = [] := by
-        cases l₂ with
-        | nil => rfl
-        | cons b bs =>
-            have : b ∈ b :: bs := by simp
-            have : b ∈ ([] : List α) := (hmem b).mpr this
-            simp at this
-      subst l₂
-      exact List.Perm.nil
-  | cons a as ih =>
-      rw [List.cons_perm_iff_perm_erase]
-      constructor
-      · exact (hmem a).mp (by simp)
-      · have hnd' := List.nodup_cons.mp hnd₁
-        apply ih (l₂.erase a) hnd'.2
-        · exact nodup_erase hnd₂
-        · intro x
-          constructor
-          · intro hx
-            have hxa : x ≠ a := by
-              intro h; subst x; exact hnd'.1 hx
-            have hx2 : x ∈ l₂ := (hmem x).mp (by simp [hx])
-            simpa [List.mem_erase_of_ne hxa] using hx2
-          · intro hx
-            have hxa : x ≠ a := by
-              intro h; subst x
-              exact not_mem_erase_self_of_nodup hnd₂ hx
-            have hx2 : x ∈ l₂ := List.mem_of_mem_erase hx
-            have hx1 : x ∈ a :: as := (hmem x).mpr hx2
-            rcases List.mem_cons.mp hx1 with rfl | hxas
-            · contradiction
-            · exact hxas
 
 private theorem tile_eq_ord (l r width t : Nat) :
     tile l r width t = (tileOrd (l*r) width t).map (fun x => (x/r, x%r)) := by

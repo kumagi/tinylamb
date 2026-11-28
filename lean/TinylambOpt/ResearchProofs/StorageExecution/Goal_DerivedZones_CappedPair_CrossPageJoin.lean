@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_fbc35bfe13
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_CappedPair_CrossPageJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_fbc35bfe13.V1 (coversB singletonPages smallBounds smallPages)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.CappedPair
@@ -21,24 +23,9 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.CappedPair
 -- 真偽確認: t, u と各 Bounds の lo/hi を 0..3、ページを空/NULL/少数行に限定して
 -- 全組み合わせを走査する。仮説 (bounds が分離) を満たしてスコアが一致する
 -- 組は存在しない (#eval の結果は [])。
-private def smallBounds : List Bounds :=
-  (List.range 4).flatMap fun lo =>
-    ((List.range 4).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
-private def singletonPages : List (List (Option Row)) :=
-  [none, some (0, 0), some (3, 1), some (1, 3), some (2, 2)].map fun r => [r]
 
-private def smallPages : List (List (Option Row)) :=
-  [[]] ++ singletonPages ++ [[some (3, 1), none, some (1, 2)]]
 
-/-- Decidable boolean form of `covers`, used only by the brute-force scan. -/
-private def coversB (p : List (Option Row)) (a b : Bounds) : Bool :=
-  p.all fun r =>
-    match r with
-    | none => true
-    | some (x, y) =>
-        decide (a.lo ≤ x) && decide (x ≤ a.hi) &&
-          decide (b.lo ≤ y) && decide (y ≤ b.hi)
 
 private def counterexamples :
     List (Nat × Nat × List (Option Row) × List (Option Row) × Bounds × Bounds × Bounds × Bounds) :=

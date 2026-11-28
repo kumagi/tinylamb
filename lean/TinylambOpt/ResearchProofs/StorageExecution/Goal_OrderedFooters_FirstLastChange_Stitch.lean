@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_74a1bcbd77
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,13 +16,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_FirstLastChange_Stitch
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (gen)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_74a1bcbd77.V1 (getLast_cons_eq_getD)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.FirstLastChange
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -29,11 +30,6 @@ private def probe (n : Nat) : Bool :=
 
 #eval probe 4
 
-private theorem getLast_cons_eq_getD (x : Nat) (xs : List Nat) :
-    (x :: xs).getLast (by simp) = xs.getLast?.getD x := by
-  have h := List.getLast?_eq_some_getLast (l := x :: xs) (by simp)
-  rw [List.getLast?_cons] at h
-  simpa using h.symm
 
 private theorem getLast?_append_right (a b : List Nat) (hb : b ≠ []) :
     (a ++ b).getLast? = b.getLast? := by

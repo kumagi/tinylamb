@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bdf06ec135
 import TinylambOpt.ResearchGoals.JitKernels.ExcursionGuards
 
 /-!
@@ -20,6 +21,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ExcursionGuards_FailIndexAfterCleanPrefix
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bdf06ec135.V1 (path_shift)
 open TinylambOpt.ResearchGoals.JitKernels.ExcursionGuards
 
 private theorem foldl_sum (s : Int) (xs : List Int) :
@@ -43,16 +45,6 @@ private theorem path_append_form (a b : List Int) :
   show (a++b).scanl (·+·) 0 = _
   rw [List.scanl_append, foldl_sum, Int.zero_add, path]
 
-private theorem path_shift (u : Int) :
-    ∀ (t : List Int), t.scanl (·+·) u = (path t).map (u + ·) := by
-  intro t
-  induction t generalizing u with
-  | nil => simp [path]
-  | cons c s ih =>
-    simp only [List.scanl_cons, path, Int.zero_add, Int.add_zero, List.map_cons]
-    rw [ih (u + c), ih c, List.map_map, List.cons.injEq]
-    refine ⟨rfl, congrArg (fun h => List.map h (path s))
-      (funext (fun x => by simp only [Function.comp_apply]; omega))⟩
 
 private theorem length_path (xs : List Int) : (path xs).length = xs.length + 1 := by
   unfold path

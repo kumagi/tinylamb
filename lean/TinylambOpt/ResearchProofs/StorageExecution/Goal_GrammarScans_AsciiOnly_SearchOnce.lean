@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d76d530118
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_75bbd44ef1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1bab598d99
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -13,6 +17,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_AsciiOnly_SearchOnce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1bab598d99.V1 (replicate_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_75bbd44ef1.V1 (applyT_chain_len2)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d76d530118.V1 (power_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -41,25 +49,8 @@ example : check := by native_decide
 
 /-! ## Table plumbing -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain_len2 (a b : Table) (ha : a.length = 2) (_hb : b.length = 2)
-    (q : Nat) (hq : q < 2) : applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length, ha] using hq
-  have hqa : q < a.length := by simpa [ha] using hq
-  simp [applyT, chain, List.getElem?_eq_getElem hqa]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      by_cases hn : n = 0
-      · simp [power, hn]
-      · have hdiv : n / 2 < n := Nat.div_lt_self (Nat.pos_of_ne_zero hn) (by decide)
-        have ihh := ih (n / 2) hdiv
-        unfold power
-        simp only [hn, dite_false]
-        split <;> simp [chain_length, ihh]
 
 private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
     applyT (power 0 t) q = q := by
@@ -78,13 +69,6 @@ private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_add (m n : Nat) (xs : Bytes) :
-    List.replicate (m + n) xs = List.replicate m xs ++ List.replicate n xs := by
-  induction m with
-  | zero => simp
-  | succ m ih =>
-      rw [Nat.succ_add]
-      simp only [List.replicate_succ, List.cons_append, ih]
 
 private theorem foldl_flatten_replicate_add (m n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (m + n) xs).flatten).foldl reader.step q =

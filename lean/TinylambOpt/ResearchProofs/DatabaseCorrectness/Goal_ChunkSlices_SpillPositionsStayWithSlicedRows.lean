@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6cf06ad0ae
 import TinylambOpt.ResearchGoals.DatabaseCorrectness.ChunkSlices
 
 /-! Physical row positions stay paired with their data cells across a spill and
@@ -6,16 +7,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.DatabaseCorrectness.ChunkSlices.Goal_SpillPositionsStayWithSlicedRows
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6cf06ad0ae.V1 (rows_portion)
 
 open TinylambOpt.ResearchGoals.DatabaseCorrectness.ChunkSlices
 
-private theorem rows_portion (c : Layout) (i n : Nat) :
-    rows (portion c i n) = ((rows c).drop i).take n := by
-  cases c with
-  | flat xs => rfl
-  | constant size x =>
-      change List.replicate (min n (size - i)) x = ((List.replicate size x).drop i).take n
-      rw [List.drop_replicate, List.take_replicate]
 
 private theorem zip_drop_take {α β : Type} (xs : List α) (ys : List β) (off n : Nat) :
     (((xs.zip ys).drop off).take n) =

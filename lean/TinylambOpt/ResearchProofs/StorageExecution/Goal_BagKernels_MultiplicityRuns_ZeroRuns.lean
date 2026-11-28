@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_05d98defa5
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4d7b5330db
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 
 /-!
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_MultiplicityRuns_ZeroRuns
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_05d98defa5.V1 (count_eq_one_of_mem_nodup filter_const_true nodup_eraseDups nodup_filter_eraseDups)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4d7b5330db.V1 (mem_keys_of_mass_pos)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.MultiplicityRuns
@@ -29,58 +33,10 @@ example : (live bag ([(1,0),(2,3),(1,2)].filter (fun r => 0 < r.2))).Perm
 example : (live bag ([(5,0),(5,0),(7,1),(5,4),(9,0)].filter (fun r => 0 < r.2))).Perm
     (live bag [(5,0),(5,0),(7,1),(5,4),(9,0)]) := by decide
 
-private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} {a : α} (hn : l.Nodup) (ha : a ∈ l) : l.count a = 1 := by
-  induction l with
-  | nil => cases ha
-  | cons b bs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.mem_cons] at ha
-      rw [List.count_cons]
-      by_cases hba : b = a
-      · subst b
-        rw [List.count_eq_zero_of_not_mem hn.1]
-        simp
-      · have ha' : a ∈ bs := by cases ha <;> simp_all
-        have hbeq : (b == a) = false := by simp [hba]
-        simp [hbeq, ih hn.2 ha']
 
-private theorem nodup_filter_eraseDups {α : Type} [BEq α] [LawfulBEq α]
-    (l : List α) (p : α → Bool) : (l.filter p).eraseDups.Nodup := by
-  induction l generalizing p with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hb : p b = true
-      · simp only [List.filter_cons, hb, ite_true]
-        rw [List.eraseDups_cons, List.nodup_cons]
-        constructor
-        · simp [List.mem_eraseDups]
-        · simpa [List.filter_filter] using ih (fun x => (! x == b) && p x)
-      · simp only [List.filter_cons, hb]
-        exact ih p
 
-private theorem filter_const_true {α : Type} (l : List α) : l.filter (fun _ => true) = l := by
-  induction l with
-  | nil => simp
-  | cons a as ih => simp [ih]
 
-private theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  rw [← filter_const_true l]
-  exact nodup_filter_eraseDups l (fun _ => true)
 
-private theorem mem_keys_of_mass_pos (rs : List (Nat × Nat)) (k : Nat)
-    (h : 0 < bag.mass rs k) : k ∈ bag.keys rs := by
-  induction rs with
-  | nil => simp [bag] at h
-  | cons r rs ih =>
-      obtain ⟨x, n⟩ := r
-      simp only [bag, List.map_cons, List.mem_cons]
-      by_cases hx : x == k
-      · exact Or.inl (eq_of_beq hx).symm
-      · right
-        apply ih
-        simpa [bag, hx] using h
 
 private theorem mem_live_iff_mass_pos (rs : List (Nat × Nat)) (k : Nat) :
     k ∈ live bag rs ↔ 0 < bag.mass rs k := by

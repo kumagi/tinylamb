@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.Atlas.Goal_ZeroFrames_PrefixCollision
 
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ZeroFrames_EarliestPrune
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (countP_map_comp flatMap_map pairs_cons tieCount tieCount_cons zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -28,42 +30,11 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-! ### Counting equal prefix pairs -/
 
-private def tieCount (x : Series) : Nat := (pairs x).countP (fun p => p.1 == p.2)
 
-private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β) (xs : List α) :
-    (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons a as ih => simp [ih]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  rw [List.zipIdx_cons]
-  simp only [List.flatMap_cons, List.drop]
-  rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
-  rw [flatMap_map]
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem tieCount_cons (a : Int) (x : Series) :
-    tieCount (a :: x) = x.countP (fun b => a == b) + tieCount x := by
-  unfold tieCount
-  rw [pairs_cons, List.countP_append, countP_map_comp]
 
 private theorem tieCount_nodup_zero_iff (l : List Int) : tieCount l = 0 ↔ l.Nodup := by
   induction l with

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e45650a8c8
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -14,11 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_AttributeFirst_MergeShards
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e45650a8c8.V1 (Rw getD_zipIdx map_fst_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.AttributeFirst
 
-private abbrev Rw := Nat × Nat
 
 -- The merge comparator of `mergeShards`, specialized to this key.
 private def leKey (x y : Rw) : Bool :=
@@ -110,19 +111,7 @@ private theorem cmpKey_total (a b : Rw × Nat) : (cmpKey a b || cmpKey b a) = tr
           · exact Or.inl (Or.inr ⟨hf, Or.inr ⟨hs, hi⟩⟩)
           · exact Or.inr (Or.inr ⟨hf.symm, Or.inr ⟨hs.symm, by omega⟩⟩)
 
-private theorem getD_zipIdx (rs : List Rw) (ri : Rw × Nat) (h : ri ∈ rs.zipIdx) :
-    rs[ri.2]?.getD (0, 0) = ri.1 := by
-  rcases ri with ⟨r, i⟩
-  have hm := List.mem_zipIdx h
-  simp at hm
-  have hg : rs[i]? = some rs[i] := List.getElem?_eq_getElem hm.1
-  rw [hg]
-  simpa using hm.2.symm
 
-private theorem map_fst_zipIdx (rs : List Rw) : (rs.zipIdx.map Prod.fst) = rs := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih => simp [List.zipIdx_cons]
 
 private theorem physical_eq_map_fst (rs : List Rw) :
     physical key rs = (rs.zipIdx.mergeSort cmpKey).map Prod.fst := by

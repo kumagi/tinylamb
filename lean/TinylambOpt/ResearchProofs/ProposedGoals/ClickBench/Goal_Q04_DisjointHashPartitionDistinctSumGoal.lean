@@ -1,4 +1,5 @@
 import TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a4a855ae58
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -6,6 +7,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.Goal_Q04_DisjointHashPartitionDistinctSumGoal
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a4a855ae58.V1 (sum_map_add' sum_map_zero)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 open TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
@@ -66,16 +68,7 @@ private theorem filter_eraseDups_eq {α : Type} [BEq α] [LawfulBEq α]
             rw [hl]
             exact hrec
 
-private theorem sum_map_zero {α : Type} (l : List α) : (l.map (fun _ => 0)).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
-private theorem sum_map_add {α : Type} (l : List α) (f g : α → Nat) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
 
 private theorem sum_range_eq_zero_of_le {k n : Nat} (h : n ≤ k) :
     ((List.range n).map (fun i => if k == i then 1 else 0)).sum = 0 := by
@@ -133,7 +126,7 @@ private theorem sum_filter_range_eq_length {α : Type} [BEq α] [LawfulBEq α]
         _ = ((List.range numParts).map (fun p =>
               (xs.filter (fun x => part x == p)).length)).sum +
               ((List.range numParts).map (fun p => if part a == p then 1 else 0)).sum := by
-                  rw [sum_map_add]
+                  rw [sum_map_add']
         _ = xs.length + 1 := by
               rw [ih htail, sum_range_eq_one_of_lt (hbound a (by simp))]
         _ = (a :: xs).length := by simp

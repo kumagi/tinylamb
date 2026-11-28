@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_61d1e26496
 import TinylambOpt.ResearchGoals.JitKernels.ParallelMoves
 
 /-!
@@ -24,32 +25,17 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ParallelMoves_TwoCycle
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_61d1e26496.V1 (pcopy pcopy_cons pcopy_eq_parallelCopy pcopy_nil put_apply put_other put_same serial_cons serial_nil)
 open TinylambOpt.ResearchGoals.JitKernels.ParallelMoves
 
-private theorem put_apply (s : File) (d v r : Nat) :
-    put s d v r = if r == d then v else s r := rfl
 
-private theorem put_same (s : File) (d v : Nat) : put s d v d = v := by
-  simp [put_apply]
 
-private theorem put_other (s : File) (d v r : Nat) (h : r ≠ d) : put s d v r = s r := by
-  simp [put_apply, h]
 
-private def pcopy (s file : File) (u : List Move) : File :=
-  u.foldl (fun acc (d, r) => put acc d (s r)) file
 
-private theorem pcopy_cons (s file : File) (m : Move) (u : List Move) :
-    pcopy s file (m :: u) = pcopy s (put file m.1 (s m.2)) u := rfl
 
-private theorem pcopy_nil (s file : File) : pcopy s file [] = file := rfl
 
-private theorem pcopy_eq_parallelCopy (s : File) (u : List Move) :
-    parallelCopy s u = pcopy s s u := rfl
 
-private theorem serial_nil (s : File) : serial s [] = s := rfl
 
-private theorem serial_cons (s : File) (m : Move) (u : List Move) :
-    serial s (m :: u) = serial (put s m.1 (s m.2)) u := rfl
 
 theorem sound : TwoCycleScratchRotation.Goal := by
   intro s a b tmp hta htb r hr

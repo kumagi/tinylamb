@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f5a1006d29
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_64a776aa5d
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,31 +18,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_CutWeight
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_64a776aa5d.V1 (sum_map_eq_count_head)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a.V1 (sum_map_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f5a1006d29.V1 (beq_comm)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.EdgeDegrees
 
-private theorem beq_comm {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have heq : a = b := beq_iff_eq.mp h
-    simp [heq]
-  · intro h
-    have heq : b = a := beq_iff_eq.mp h
-    simp [heq]
 
-private theorem sum_map_eq_count_head {α : Type} [BEq α] [LawfulBEq α]
-    (k : α) (ks : List α) (f : α → Nat) :
-    (ks.map f).sum = ks.count k * f k + ((ks.filter (fun b => !(b == k))).map f).sum := by
-  induction ks with
-  | nil => simp
-  | cons x xs ih =>
-      by_cases hx : x == k
-      · have hxeq : x = k := beq_iff_eq.mp hx
-        subst x
-        simp [ih, Nat.succ_mul, Nat.add_assoc, Nat.add_comm]
-      · simp [List.count_cons, hx, ih, Nat.add_left_comm]
 
 -- For any list, the distinct-key histogram weighted by `f` is the plain key sum.
 private theorem dedup_weight_sum {α : Type} [BEq α] [LawfulBEq α]
@@ -127,11 +113,6 @@ private theorem length_filter_eq_sum {α : Type} (p : α → Bool) (l : List α)
   | nil => simp
   | cons a as ih => cases h : p a <;> simp [h, ih, Nat.add_comm]
 
-private theorem sum_map_add_nat {α : Type} (l : List α) (f g : α → Nat) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a as ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
 private theorem sum_map_mul_const {α : Type} (l : List α) (g : α → Nat) (c : Nat) :
     (l.map (fun x => c * g x)).sum = c * (l.map g).sum := by
@@ -166,6 +147,6 @@ theorem sound_CutWeight : EdgeDegrees.CutWeight.Goal := by
             exact hedge a b
     _ = 2 * (es.map (fun e : Nat × Nat => (decide (inside e.1 && inside e.2)).toNat)).sum +
           (es.map (fun e : Nat × Nat => (decide (xor (inside e.1) (inside e.2))).toNat)).sum := by
-            rw [sum_map_add_nat, sum_map_mul_const]
+            rw [sum_map_add, sum_map_mul_const]
 
 end TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_CutWeight

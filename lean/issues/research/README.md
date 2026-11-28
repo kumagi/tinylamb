@@ -1,5 +1,7 @@
 # 次の SQL 最適化の未証明課題
 
+[分析クエリの統計と実行方式を選ぶための15命題](analytical-optimizer-statistics.md)。JOB・CEB の条件付き結合基数、LDBC・H2O の先行集約と状態数、圧縮 scan・スピル・探索の判断を扱う。
+
 [現行 RDBMS の正しさを問う107件](database-correctness.md)。再監査は証明104件・反証3件。MERGE の順序で成功とエラーが変わる実測、ソート再試行の前提、108組の SQL 照合を収録。
 
 [JIT 高速化の境界を問う281件](jit-kernels.md)。30モデルの索引と、31件について登録済みの式を直接評価した有限探索。
@@ -81,7 +83,7 @@ TPC-H 7 件、Slices/FileMasks/Refresh/BridgeStates の派生 21 件。全 50 �
 
 ## SQL 実行を改善する追加の課題（第三波・証明済み）
 
-第三波の 6 件はすべて証明済み（`research/RESULTS.md` を参照）。
+第三波の 6 件はすべて証明済み（[RESULTS.md](RESULTS.md) を参照）。
 
 - [重なり区間数を端点の走査で求める](interval-count-sweep.md)
 - [再帰 UNION DISTINCT で新しく発見した頂点だけを展開する](recursive-delta.md)

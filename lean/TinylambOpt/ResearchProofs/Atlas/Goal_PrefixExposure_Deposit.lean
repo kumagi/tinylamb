@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_621bf66ac1
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixExposure_Deposit
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_621bf66ac1.V1 (prefs_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixExposure
@@ -31,10 +33,6 @@ open TinylambOpt.ResearchGoals.PairAggregates (choose2)
       b * (choose2 (x.length + 1) : Int)))
   pure ((bad.filter (fun d => d != 0)).length)
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
-  simp [prefs, List.range_succ_eq_map, List.take_succ_cons, List.map_map,
-    Function.comp_def]
 
 private theorem measure_cons (a : Int) (xs : Series) :
     PrefixExposure.measure (a :: xs) =

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.SemijoinGuardedCheckedEagerSum
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6
 
 /-!
 Proved
@@ -14,6 +15,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.SemijoinGuardedCheckedEagerSum
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9321ecd6f6.V1 (beq_comm_int)
 
 open TinylambOpt.ResearchGoals.SemijoinGuardedCheckedEagerSum
 
@@ -927,14 +929,6 @@ private def rowVal (rs : List RRow) (l : LRow) : Int :=
   | some lk, some x => x * Int.ofNat (fanout rs lk)
   | _, _ => 0
 
-private theorem beq_comm_int (a b : Int) : (a == b) = (b == a) := by
-  by_cases h : a = b
-  · subst b
-    simp
-  · have h' : b ≠ a := by intro hh; exact h hh.symm
-    have hab : (a == b) = false := by simp [h]
-    have hba : (b == a) = false := by simp [h']
-    rw [hab, hba]
 
 private theorem kBool_some_some (k lk x : Int) :
     kBool k ({ k := some lk, v := some x } : LRow) = (k == lk) := by

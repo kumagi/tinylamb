@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a50ffefd0f
 import TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
 
 set_option maxHeartbeats 0
@@ -18,12 +19,9 @@ preserves the probe result, so SQL execution may skip payload loads for
 tag-mismatching lanes. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ControlByteProbe_FirstEmptyMasksPackedHits
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a50ffefd0f.V1 (mem_takeWhile not_true_eq_false takeWhile_neg takeWhile_pos)
 open TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
 
-private theorem not_true_eq_false {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b with
-  | false => rfl
-  | true => exact absurd rfl h
 
 private theorem findSome?_filter (k : Nat) (l : List Slot) (p : Slot → Bool)
     (h : ∀ x ∈ l, p x = false → value k x = none) :
@@ -38,26 +36,8 @@ private theorem findSome?_filter (k : Nat) (l : List Slot) (p : Slot → Bool)
           h a (List.mem_cons_self) (not_true_eq_false hp),
           ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
 
-private theorem takeWhile_pos {α : Type} {p : α → Bool} {a : α} {as : List α}
-    (h : p a = true) : (a :: as).takeWhile p = a :: as.takeWhile p := by
-  simp [List.takeWhile, h]
 
-private theorem takeWhile_neg {α : Type} {p : α → Bool} {a : α} {as : List α}
-    (h : p a = false) : (a :: as).takeWhile p = [] := by
-  simp [List.takeWhile, h]
 
-private theorem mem_takeWhile {α : Type} {p : α → Bool} {l : List α} {x}
-    (h : x ∈ l.takeWhile p) : x ∈ l := by
-  induction l with
-  | nil => exact absurd h List.not_mem_nil
-  | cons a as ih =>
-    by_cases hp : p a = true
-    · rw [takeWhile_pos hp] at h
-      cases List.mem_cons.mp h with
-      | inl he => exact List.mem_cons.mpr (Or.inl he)
-      | inr h' => exact List.mem_cons_of_mem a (ih h')
-    · rw [takeWhile_neg (not_true_eq_false hp)] at h
-      exact absurd h List.not_mem_nil
 
 theorem sound : FirstEmptyMasksPackedHits.Goal := by
   intro xs k f hcoh

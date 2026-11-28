@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b36109911c
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 
 /-!
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_AsciiOnly_RejectEarly
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b36109911c.V1 (GcClosed gc_applyT_chain gc_compile_length gc_power_length)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -54,33 +56,9 @@ example : check := by native_decide
 
 /-! ## Shared transition-table and rope facts. -/
 
-private theorem gc_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem gc_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, gc_power_length, ih]
 
-private theorem gc_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
-private def GcClosed (r : Reader) : Prop :=
-  ∀ q b, q < r.states → r.step q b < r.states
 
 private theorem gc_foldl_closed (r : Reader) (h : GcClosed r) (s : Bytes) (q : Nat)
     (hq : q < r.states) : s.foldl r.step q < r.states := by

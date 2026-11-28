@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1808fa6055
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_257ed455f9
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4fdc28b301
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7f66a32a81
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -21,13 +25,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.BestFrame
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7f66a32a81.V1 (max0_nonneg)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4fdc28b301.V1 (prefs_cons suffs_cons windows_cons_prefix)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1808fa6055.V1 (prefs_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_257ed455f9.V1 (max0_le sum_nonpos)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-! ### max0 and maximum helpers -/
 
-private theorem max0_nonneg (xs : List Int) : 0 ≤ max0 xs := by
-  simpa [max0] using (Int.le_max_left (0 : Int) (xs.max?.getD 0))
 
 private theorem le_max0_of_mem {xs : List Int} {a : Int} (ha : a ∈ xs) : a ≤ max0 xs := by
   unfold max0
@@ -40,15 +46,6 @@ private theorem le_max0_of_mem {xs : List Int} {a : Int} (ha : a ∈ xs) : a ≤
       simp only [hm, Option.getD_some]
       omega
 
-private theorem max0_le {xs : List Int} {c : Int} (hc : 0 ≤ c)
-    (h : ∀ a ∈ xs, a ≤ c) : max0 xs ≤ c := by
-  unfold max0
-  apply Int.max_le.mpr
-  constructor
-  · exact hc
-  · cases hm : xs.max? with
-    | none => simpa [hm]
-    | some m => exact (List.max?_le_iff hm).mpr h
 
 private theorem max0_append (xs ys : List Int) :
     max0 (xs ++ ys) = max (max0 xs) (max0 ys) := by
@@ -147,14 +144,6 @@ private theorem sum_map_nonneg {α : Type} (xs : List α) (f : α → Int)
       have hi := ih (fun b hb => h b (by simp [hb]))
       omega
 
-private theorem sum_nonpos {xs : List Int} (h : ∀ a ∈ xs, a ≤ 0) : xs.sum ≤ 0 := by
-  induction xs with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.sum_cons]
-      have ha := h a (by simp)
-      have hi := ih (fun b hb => h b (by simp [hb]))
-      omega
 
 /-! ### Windows, prefixes and suffixes -/
 
@@ -173,20 +162,7 @@ private theorem mem_of_window_mem {x w : Series} (hw : w ∈ windows x) :
   intro v hv
   exact List.mem_of_mem_drop (List.mem_of_mem_take hv)
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
-  unfold prefs
-  rw [List.length_cons, List.range_succ_eq_map]
-  simp only [List.map_cons, List.flatMap_cons, List.map_map, Function.comp_def,
-    List.take_succ_cons, List.take_zero, List.sum_cons, List.sum_nil,
-    Nat.add_zero, Int.add_zero]
 
-private theorem suffs_cons (a : Int) (xs : Series) :
-    suffs (a :: xs) = (a + xs.sum) :: suffs xs := by
-  unfold suffs
-  rw [List.length_cons, List.range_succ_eq_map]
-  simp only [List.map_cons, List.map_map, Function.comp_def, List.drop_succ_cons,
-    List.drop_zero, List.sum_cons, Nat.add_zero]
 
 private theorem suffs_append (x y : Series) :
     suffs (x ++ y) = (suffs x).map (fun s => s + y.sum) ++ suffs y := by
@@ -732,8 +708,6 @@ private theorem prefs_get {x : Series} {m : Nat} (hm : m < x.length) :
   rw [List.getElem?_map, List.getElem?_range hm]
   simp
 
-private theorem prefs_length (x : Series) : (prefs x).length = x.length := by
-  simp [prefs]
 
 private theorem z_length (x : Series) : (0 :: prefs x).length = x.length + 1 := by
   simp [prefs_length]
@@ -922,19 +896,6 @@ theorem sound_PrefixDrawdown : BestFrame.PrefixDrawdown.Goal := by
 
 /-! ### Deletion fence -/
 
-private theorem windows_cons_prefix (a : Int) (xs : Series) :
-    windows (a :: xs) =
-      [[a]] ++ ((List.range xs.length).map (fun i => a :: xs.take (i + 1))) ++ windows xs := by
-  unfold windows
-  rw [List.length_cons, List.range_succ_eq_map]
-  simp only [List.flatMap_cons, List.map_cons, List.flatMap_map, List.map_map,
-    Function.comp_def, List.flatMap_append, List.take_succ_cons, List.take_zero,
-    Nat.add_zero, Nat.succ_eq_add_one]
-  congr 2
-  · simp [List.range_succ_eq_map, List.drop_zero, List.take_succ_cons,
-      List.take_zero, Nat.add_assoc]
-  · funext i
-    simp [List.drop_drop, Nat.add_comm, Nat.add_left_comm, Nat.add_assoc]
 
 private def dropPen (x : Series) (keep : Int → Bool) : Int :=
   ((x.filter (fun v => !keep v)).map (fun v => max 0 (-v))).sum

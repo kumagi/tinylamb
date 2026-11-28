@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_713c4a4518
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_ExceptionOverlay_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (countP_le_of_imp)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_713c4a4518.V1 (eraseDups_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.ExceptionOverlay
@@ -35,18 +39,6 @@ private theorem sort_pairwise (l : List Nat) : (l.mergeSort).Pairwise (fun a b =
     intro a b h
     simpa [leNat] using h)
 
-private theorem countP_le_of_imp {p q : Nat → Bool} (h : ∀ x, p x = true → q x = true) :
-    ∀ l : List Nat, l.countP p ≤ l.countP q
-  | [] => by simp
-  | a :: l => by
-      simp only [List.countP_cons]
-      have hp : (if p a = true then 1 else 0) ≤ (if q a = true then 1 else 0) := by
-        by_cases hpa : p a = true
-        · have hqa : q a = true := h a hpa
-          simp [hpa, hqa]
-        · simp [hpa]
-      have hi := countP_le_of_imp h l
-      omega
 
 private theorem rank_bounds {zs : List Nat} (hs : zs.Pairwise (fun a b => a ≤ b)) {i : Nat}
     (hi : i < zs.length) :
@@ -169,31 +161,10 @@ private theorem quantile_aux (xs d : List Nat) (i : Nat)
     have hnot : ¬ i < (xs.filter (fun y => y ≤ x)).length := by omega
     simp [hnot]
 
-private theorem nodup_eraseDups (l : List Nat) : l.eraseDups.Nodup := by
-  induction hl : l.length using Nat.strongRecOn generalizing l with
-  | ind n ih =>
-    cases l with
-    | nil => simp
-    | cons a as =>
-      have hlen : as.length + 1 = n := by simpa using hl
-      rw [List.eraseDups_cons]
-      apply List.Pairwise.cons
-      · intro b hb
-        have hbmem : b ∈ as.filter (fun c => ! c == a) := by simpa using hb
-        have hne : !(b == a) = true := (List.mem_filter.mp hbmem).2
-        have hba : b ≠ a := by
-          intro heq
-          subst heq
-          simp at hne
-        exact hba.symm
-      · apply ih (as.filter (fun c => ! c == a)).length
-        · have hle := List.length_filter_le (fun c => ! c == a) as
-          omega
-        · rfl
 
 private theorem count_eraseDups (l : List Nat) (k : Nat) :
     l.eraseDups.count k = if k ∈ l then 1 else 0 := by
-  rw [List.nodup_iff_count_eq_ite.mp (nodup_eraseDups l)]
+  rw [List.nodup_iff_count_eq_ite.mp (eraseDups_nodup l)]
   simp [List.mem_eraseDups]
 
 private theorem perm_filter_lt_succ (l : List Nat) (n : Nat) :
@@ -201,13 +172,13 @@ private theorem perm_filter_lt_succ (l : List Nat) (n : Nat) :
       (l.eraseDups.filter (fun i => i < n) ++ (if n ∈ l then [n] else [])) := by
   rw [List.perm_iff_count]
   intro k
-  have h₁ : (l.eraseDups.filter (fun i => i < n + 1)).Nodup := (nodup_eraseDups l).filter _
+  have h₁ : (l.eraseDups.filter (fun i => i < n + 1)).Nodup := (eraseDups_nodup l).filter _
   have h₂ : (l.eraseDups.filter (fun i => i < n) ++ (if n ∈ l then [n] else [])).Nodup := by
     change List.Pairwise (fun a b : Nat => a ≠ b)
       (l.eraseDups.filter (fun i => i < n) ++ (if n ∈ l then [n] else []))
     rw [List.pairwise_append]
     constructor
-    · exact List.Pairwise.filter _ (nodup_eraseDups l)
+    · exact List.Pairwise.filter _ (eraseDups_nodup l)
     constructor
     · by_cases h : n ∈ l <;> simp [h]
     · intro a ha b hb
@@ -436,7 +407,7 @@ private theorem sum_count_filter (ks xs : List Nat) (hsub : ∀ x ∈ xs, x ∈ 
       rw [hmap, sum_map_add_nat, ih']
       have ha_ks : a ∈ ks.eraseDups := by simpa [List.mem_eraseDups] using hsub a (by simp)
       have hsingle : (ks.eraseDups.map (fun k => (if k = a then 1 else 0) * (f k).toNat)).sum = (f a).toNat :=
-        sum_indicator_nodup ks.eraseDups (nodup_eraseDups ks) a ha_ks _
+        sum_indicator_nodup ks.eraseDups (eraseDups_nodup ks) a ha_ks _
       rw [hsingle]
       by_cases hfa : f a = true <;> simp [hfa]
 

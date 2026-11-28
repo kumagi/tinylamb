@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.ExecutionStrategies.IndexPreimages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7b0237a851
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -21,6 +22,7 @@ Proved (9 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.IndexPreimages
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7b0237a851.V1 (filter_eq_nil_of_all_false)
 
 open TinylambOpt.ResearchGoals.IndexPreimages
 
@@ -376,14 +378,6 @@ private theorem no_peer_after_later (cur a b : Key)
                   omega
 
 
-private theorem filter_nil_of_false {α : Type} (p : α → Bool) {xs : List α}
-    (h : ∀ x ∈ xs, p x = false) : xs.filter p = [] := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : p x = false := h x (by simp)
-      have ht : ∀ y ∈ xs, p y = false := by intro y hy; exact h y (by simp [hy])
-      simp [List.filter_cons, hx, ih ht]
 
 
 private theorem morton_top (n x y : Nat) :
@@ -1120,7 +1114,7 @@ theorem CursorRanges_sound : TinylambOpt.ResearchGoals.IndexPreimages.CursorRang
       · by_cases hla : later cur a = true
         · have haa : cmpKey cur a == .lt := later_after cur a hla
           have hnoPeer : as.filter (peer cur) = [] := by
-            apply filter_nil_of_false
+            apply filter_eq_nil_of_all_false
             intro b hb
             exact no_peer_after_later cur a b hla (by simpa using harel b hb)
           have hcongr : as.filter (fun r => cmpKey cur r == .lt) = as.filter (later cur) := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b2b8e6a953
 import TinylambOpt.ResearchGoals.JitKernels.ConflictScatter
 
 /-!
@@ -15,14 +16,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ConflictScatter_PrivatizedStripeMerge
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b2b8e6a953.V1 (filter_swap)
 open TinylambOpt.ResearchGoals.JitKernels.ConflictScatter
 
-private theorem filter_swap {α : Type} (l : List α) (p q : α → Bool) :
-    (l.filter p).filter q = (l.filter q).filter p := by
-  induction l with
-  | nil => rfl
-  | cons a t ih =>
-      by_cases hpa : p a = true <;> by_cases hqa : q a = true <;> simp [hpa, hqa, ih]
 
 private theorem delta_map_fst (X : List ((Nat × Int) × Nat)) (k : Nat) :
     delta (X.map Prod.fst) k

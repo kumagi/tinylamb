@@ -1,5 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a782d9595b
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7c8f6be3ac
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -15,34 +18,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_OrdinalResidual_MandatoryCuts
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a.V1 (charge_ge_mul pageLimit_le_of_cover)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7c8f6be3ac.V1 (parts_flatten)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a782d9595b.V1 (uleb_len_eq_ubytes)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.OrdinalResidual
 
-private theorem uleb_len_eq_ubytes (n : Nat) : (uleb n).length = ubytes n :=
-  TinylambOpt.ResearchProofs.Compression.Wire.sound_VarintCharge n
 
-private theorem parts_flatten (xs : List Nat) (ps : List (List Nat))
-    (h : ps ∈ parts xs) : ps.flatten = xs := by
-  induction xs generalizing ps with
-  | nil =>
-      simp [parts] at h
-      simp [h]
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at h
-      rcases h with ⟨ps', hps', hmem⟩
-      have hflat := ih ps' hps'
-      match ps', hmem with
-      | [], hmem =>
-          simp at hmem
-          subst hmem
-          simp [hflat]
-      | a :: rest, hmem =>
-          rw [List.flatten_cons] at hflat
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-          rcases hmem with rfl | rfl <;> simp [hflat]
 
 private theorem parts_length_sum (xs : List Nat) (ps : List (List Nat))
     (h : ps ∈ parts xs) : (ps.map List.length).sum = xs.length := by
@@ -64,31 +49,7 @@ private theorem frame_len_ge_two (f : Writer) (xs : List Nat) :
 private theorem chosen_ge_two (f : Writer) (xs : List Nat) : 2 ≤ chosen f xs := by
   exact Nat.le_min.mpr ⟨frame_len_ge_two f xs, raw_len_ge_two xs⟩
 
-private theorem pageLimit_le_of_cover (n cap k : Nat) (hcap : 0 < cap)
-    (hk : n ≤ k * cap) : pageLimit n cap ≤ k := by
-  unfold pageLimit
-  rw [Nat.div_le_iff_le_mul_add_pred hcap]
-  have hm : cap * k = k * cap := Nat.mul_comm _ _
-  omega
 
-private theorem charge_ge_mul (f : Writer) (fee : Nat) (ps : List (List Nat))
-    (h : ∀ p ∈ ps, 2 ≤ chosen f p) :
-    (fee + 2) * ps.length ≤ charge f fee ps := by
-  unfold charge
-  induction ps with
-  | nil => simp
-  | cons p ps ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons]
-      have hp : 2 ≤ chosen f p := h p (by simp)
-      have ih' : (fee + 2) * ps.length ≤
-          (ps.map (fun p => fee + chosen f p)).sum := by
-        apply ih
-        intro q hq
-        exact h q (by simp [hq])
-      have hmul : (fee + 2) * (ps.length + 1) =
-          (fee + 2) * ps.length + (fee + 2) := by
-        rw [Nat.mul_add, Nat.mul_one]
-      omega
 
 /-- The mandatory-cut bound is a property of any frame writer, since each
     frame pays for its tag/length header and each raw cell is four bytes. -/

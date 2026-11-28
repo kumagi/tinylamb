@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_487cfe2916
 import TinylambOpt.ResearchGoals.Frontiers.RankedJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_19269b0c75
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -13,80 +15,15 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Frontiers.RankedJoinsProduct
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_19269b0c75.V1 (mem_drop_index)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_487cfe2916.V1 (countLE_take countP_le_eq_sum_do countP_lt_eq_pred count_eq_of_countLE sortedInt)
 
 open TinylambOpt.ResearchGoals.Frontiers.RankedJoins
 
-private theorem sortedInt (xs : List Int) : xs.mergeSort.Pairwise (fun a b : Int => a ≤ b) := by
-  have h := List.pairwise_mergeSort (le := fun a b : Int => decide (a ≤ b))
-    (by intro a b c hab hbc; by_cases h1 : a ≤ b <;> by_cases h2 : b ≤ c <;> simp_all; omega)
-    (by intro a b; by_cases h : a ≤ b <;> simp [h] <;> omega) xs
-  exact h.imp (by intro a b hab; simpa using hab)
 
-private theorem countLE_take : ∀ (s : List Int), s.Pairwise (fun a b => a ≤ b) →
-    ∀ (v : Int) (k : Nat),
-    (s.take k).countP (fun y => y ≤ v) = min k (s.countP (fun y => y ≤ v)) := by
-  intro s
-  induction s with
-  | nil => intro hs v k; simp
-  | cons a s ih =>
-      intro hs v k
-      have hs' := List.Pairwise.of_cons hs
-      cases k with
-      | zero => simp
-      | succ k =>
-          by_cases ha : a ≤ v
-          · have hrel := ih hs' v k
-            simp [ha, hrel]
-          · have hnone : ∀ y ∈ s, ¬ (decide (y ≤ v)) = true := by
-              intro y hy hbt
-              have hay := (List.pairwise_cons.mp hs).1 y hy
-              have hyv : y ≤ v := by simpa using hbt
-              omega
-            have hcnt0 : s.countP (fun y => y ≤ v) = 0 := List.countP_eq_zero.mpr hnone
-            have hcntTake0 : (s.take k).countP (fun y => y ≤ v) = 0 :=
-              List.countP_eq_zero.mpr (by
-                intro y hy hbt
-                exact hnone y ((List.take_sublist k s).subset hy) hbt)
-            rw [List.take_succ_cons]
-            simp [ha, hcnt0, hcntTake0]
 
-private theorem countP_lt_eq_pred (s : List Int) (c : Int) :
-    s.countP (fun y => y < c) = s.countP (fun y => y ≤ c - 1) := by
-  apply List.countP_congr
-  intro y hy
-  simp
-  omega
 
-private theorem countP_le_eq_sum_do (s : List Int) (c : Int) :
-    s.countP (fun y => y ≤ c) = s.countP (fun y => y < c) + s.countP (fun y => y == c) := by
-  induction s with
-  | nil => simp
-  | cons a s ih =>
-      by_cases hac : a ≤ c
-      · by_cases hal : a < c
-        · have haeq : (a == c) = false := by simp; omega
-          simp [hac, hal, haeq, ih]
-          omega
-        · have haeq : (a == c) = true := by simp; omega
-          simp [hac, hal, haeq, ih]
-          omega
-      · have hal : ¬ a < c := by omega
-        have haeq : (a == c) = false := by simp; omega
-        simp [hac, hal, haeq, ih]
 
-private theorem count_eq_of_countLE {A B : List Int}
-    (hcnt : ∀ v, A.countP (fun y => y ≤ v) = B.countP (fun y => y ≤ v)) :
-    A.Perm B := by
-  apply List.perm_iff_count.mpr
-  intro c
-  have hleA := countP_le_eq_sum_do A c
-  have hleB := countP_le_eq_sum_do B c
-  rw [countP_lt_eq_pred] at hleA
-  rw [countP_lt_eq_pred] at hleB
-  have hleA' := hleA
-  rw [hcnt c, hcnt (c-1)] at hleA'
-  have heqA : A.countP (fun y => y == c) = B.countP (fun y => y == c) := by omega
-  simpa [List.count_eq_countP] using heqA
 
 private theorem cnt_qualified (ok : Int → Int → Bool) (X Y : List Int) (v : Int) :
     (qualified X Y ok).countP (fun z => z ≤ v) =
@@ -142,24 +79,6 @@ private theorem le_sum_of_mem {α} (l : List α) (f : α → Nat) {x : α} (hx :
       · have hh := ih hx
         omega
 
-private theorem mem_drop_index {l : List Int} {n : Nat} {y : Int} :
-    y ∈ l.drop n → ∃ j, n + j < l.length ∧ l[n+j]? = some y := by
-  induction n generalizing l with
-  | zero =>
-      intro hy
-      rcases List.mem_iff_getElem?.mp hy with ⟨j, hj⟩
-      rcases List.getElem?_eq_some_iff.mp hj with ⟨hjlt, _⟩
-      exact ⟨j, by simpa using hjlt, by simpa using hj⟩
-  | succ n ih =>
-      intro hy
-      cases l with
-      | nil => simp at hy
-      | cons a l =>
-          change y ∈ List.drop n l at hy
-          rcases ih hy with ⟨j, hjlt, hjval⟩
-          refine ⟨j, ?_, ?_⟩
-          · simpa [Nat.succ_add] using hjlt
-          · simpa [Nat.succ_add] using hjval
 
 private theorem mem_take_index {l : List Int} {n : Nat} {y : Int}
     (hy : y ∈ l.take n) : ∃ j, j < n ∧ l[j]? = some y := by

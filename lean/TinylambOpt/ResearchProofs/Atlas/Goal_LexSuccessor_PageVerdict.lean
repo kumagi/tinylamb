@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -14,6 +15,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LexSuccessor_PageVerdict
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (sum_map_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (sum_map_add)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.LexSuccessor
@@ -33,16 +36,7 @@ private theorem inBox_iff (q : Box) (r : Point) :
     exact And.intro (And.intro (And.intro (decide_eq_true h.1) (decide_eq_true h.2.1))
       (decide_eq_true h.2.2.1)) (decide_eq_true h.2.2.2)
 
-private theorem sum_map_add {β : Type} (bs : List β) (f g : β → Int) :
-    (bs.map (fun b => f b + g b)).sum = (bs.map f).sum + (bs.map g).sum := by
-  induction bs with
-  | nil => simp
-  | cons b bs ih => simp [ih]; omega
 
-private theorem sum_map_zero {β : Type} (bs : List β) : (bs.map (fun _ => (0 : Int))).sum = 0 := by
-  induction bs with
-  | nil => rfl
-  | cons b bs ih => simp [ih]
 
 private theorem sum_map_left_mul (rs : Rows) (c : Int) :
     (rs.map (fun r => c * r.2)).sum = c * (rs.map Prod.snd).sum := by

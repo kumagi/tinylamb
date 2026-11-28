@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.CheckedAggregateTree
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7186b204f9
 
 /-!
 Proved
@@ -10,6 +11,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.CheckedAggregateTre
 -/
 
 namespace TinylambOpt.ResearchProofs.CheckedAggregateTree
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7186b204f9.V1 (combine_assoc row_count row_high_nonneg row_low_le_total row_low_nonpos row_total_le_high)
 
 open TinylambOpt.ResearchGoals.CheckedAggregateTree
 open TinylambOpt.CheckedEagerSum (InRange)
@@ -155,13 +157,6 @@ private def step (s : Summary) (r : Row) : Summary := combine s (rowSummary r)
 
 private def sumRows (rows : List Row) : Summary := rows.foldl step initSummary
 
-private theorem combine_assoc (a b c : Summary) :
-    combine (combine a b) c = combine a (combine b c) := by
-  cases a
-  cases b
-  cases c
-  simp [combine]
-  omega
 
 private theorem combine_init_right (a : Summary) (hlo : a.low ≤ a.total) (hhi : a.total ≤ a.high) :
     combine a initSummary = a := by
@@ -177,29 +172,14 @@ private theorem combine_init_left (a : Summary) (hlo : a.low ≤ 0) (hhi : 0 ≤
       simp [combine, initSummary] at hlo hhi ⊢
       omega
 
-private theorem rowSummary_low_nonpos (r : Row) : (rowSummary r).low ≤ 0 := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
 
-private theorem rowSummary_high_nonneg (r : Row) : 0 ≤ (rowSummary r).high := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
 
-private theorem rowSummary_low_le_total (r : Row) : (rowSummary r).low ≤ (rowSummary r).total := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
 
-private theorem rowSummary_total_le_high (r : Row) : (rowSummary r).total ≤ (rowSummary r).high := by
-  rcases r with ⟨_, v⟩
-  cases v <;> simp [rowSummary] <;> omega
 
 private theorem rowSummary_total (r : Row) : (rowSummary r).total = rowVal r := by
   rcases r with ⟨_, v⟩
   cases v <;> rfl
 
-private theorem rowSummary_count (r : Row) : (rowSummary r).count = if r.value.isSome then 1 else 0 := by
-  rcases r with ⟨_, v⟩
-  cases v <;> rfl
 
 private theorem foldl_combine_eq (s a : Summary) (rows : List Row) :
     rows.foldl step (combine s a) = combine s (rows.foldl step a) := by
@@ -219,9 +199,9 @@ private theorem sumRows_cons (r : Row) (rs : List Row) :
   calc
     rs.foldl step (combine initSummary (rowSummary r))
         = rs.foldl step (rowSummary r) := by
-            rw [combine_init_left _ (rowSummary_low_nonpos r) (rowSummary_high_nonneg r)]
+            rw [combine_init_left _ (row_low_nonpos r) (row_high_nonneg r)]
     _ = rs.foldl step (combine (rowSummary r) initSummary) := by
-            rw [combine_init_right _ (rowSummary_low_le_total r) (rowSummary_total_le_high r)]
+            rw [combine_init_right _ (row_low_le_total r) (row_total_le_high r)]
     _ = combine (rowSummary r) (rs.foldl step initSummary) :=
             foldl_combine_eq (rowSummary r) initSummary rs
 

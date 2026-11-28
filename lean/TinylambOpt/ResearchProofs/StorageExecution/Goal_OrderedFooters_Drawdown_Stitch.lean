@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_02e1206138
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8185d4edc
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8c49fcc38
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0588529c35
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,25 +18,21 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_Stitch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0588529c35.V1 (lo_cons_ne sub_min)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_02e1206138.V1 (hi)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8185d4edc.V1 (peak_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8c49fcc38.V1 (lo)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.Drawdown
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private def lo (xs : List Nat) : Nat := xs.min?.getD 0
-private def hi (xs : List Nat) : Nat := peak xs
 
 private def ddRaw (xs : List Nat) : List Nat :=
   xs.zipIdx.map (fun (x, i) => x - ((xs.drop i).min?.getD x))
 
 private def dd (xs : List Nat) : Nat := peak (ddRaw xs)
 
-private theorem peak_cons (x : Nat) (xs : List Nat) : peak (x :: xs) = max x (peak xs) := by
-  unfold peak
-  rw [List.max?_cons]
-  cases h : xs.max? with
-  | none => simp
-  | some m => simp
 
 private theorem hi_cons (x : Nat) (xs : List Nat) : hi (x :: xs) = max x (hi xs) := by
   exact peak_cons x xs
@@ -43,13 +43,6 @@ private theorem lo_singleton (x : Nat) : lo [x] = x := by
 private theorem hi_singleton (x : Nat) : hi [x] = x := by
   simp [hi, peak, List.max?_cons]
 
-private theorem lo_cons_ne (x : Nat) (xs : List Nat) (hxs : xs ≠ []) :
-    lo (x :: xs) = min x (lo xs) := by
-  cases h : xs.min? with
-  | none =>
-      have : xs = [] := by cases xs <;> simp_all
-      contradiction
-  | some m => simp [lo, List.min?_cons, h]
 
 private theorem lo_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
     lo (a ++ b) = min (lo a) (lo b) := by
@@ -95,11 +88,6 @@ private theorem ddRaw_cons (x : Nat) (xs : List Nat) :
   simp only [List.map_map]
   simp
 
-private theorem sub_min' (x a b : Nat) : x - min a b = max (x - a) (x - b) := by
-  by_cases hab : a ≤ b
-  · rw [Nat.min_eq_left hab, Nat.max_eq_left (by omega)]
-  · have hba : b ≤ a := by omega
-    rw [Nat.min_eq_right hba, Nat.max_eq_right (by omega)]
 
 private theorem max_sub' (x y m : Nat) : max x y - m = max (x - m) (y - m) := by
   by_cases hxy : x ≤ y
@@ -141,7 +129,7 @@ private theorem dd_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
       · rw [List.cons_append, dd_cons_ne x (xs ++ b) (by simp [hxs])]
         rw [ih b hxs hb, lo_append xs b hxs hb]
         rw [dd_cons_ne x xs hxs, hi_cons]
-        rw [sub_min', max_sub']
+        rw [sub_min, max_sub']
         ac_rfl
 
 private theorem ref_eq (xs : List Nat) :

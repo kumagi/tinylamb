@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_eb475bf5e7
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_AmendLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_eb475bf5e7.V1 (flatten_set)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
@@ -350,16 +352,6 @@ private theorem combine_eq_reference_flatten (ps : List (List Nat)) :
     combine agg ps = agg.reference ps.flatten := by
   simpa [combine] using foldl_ref_append ps []
 
-private theorem flatten_set (ps : List (List Nat)) (i : Nat) (xs : List Nat) (hi : i < ps.length) :
-    (ps.set i xs).flatten = (ps.take i).flatten ++ (xs ++ (ps.drop (i + 1)).flatten) := by
-  induction ps generalizing i with
-  | nil => simp at hi
-  | cons p ps ih =>
-      cases i with
-      | zero => simp
-      | succ i =>
-          simp at hi ⊢
-          simpa [List.append_assoc] using ih i hi
 
 theorem sound_AmendLeaf : LongestHole.AmendLeaf.Goal := by
   intro ps i xs hi

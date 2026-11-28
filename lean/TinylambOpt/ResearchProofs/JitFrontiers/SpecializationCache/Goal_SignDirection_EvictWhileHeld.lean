@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 import TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common_SpecializationCache
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a9c3e219d9
 
 /-!
 Reusing compiled SQL expressions depends on which specialization inputs preserve the
@@ -16,33 +17,13 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Goal_SignDirection_EvictWhileHeld
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a9c3e219d9.V1 (hone)
 
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache
 open TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.SignDirection
 open TinylambOpt.ResearchProofs.JitFrontiers.SpecializationCache.Common
 open TinylambOpt.ResearchGoals.JitFrontiers.CheckedRewrites
 
-private theorem hone : oneVersion SignDirection.shape := by
-  intro c r hacc
-  unfold SignDirection.shape
-  dsimp
-  cases h : TinylambOpt.ResearchGoals.JitFrontiers.SpecializationCache.get r c.slot <;> simp [mapV]
-  rename_i x
-  by_cases hx : x = c.literal
-  · subst x
-    simp
-  · by_cases hm : c.mode
-    · by_cases hlt : x < c.literal
-      · simp [hm, hlt]
-        omega
-      · have hgt : c.literal < x := by omega
-        have hltb : decide (x < c.literal) = false := by simp [hlt]
-        simp [hm, hgt, hltb, hx]
-    · by_cases hlt : x < c.literal
-      · have hltb : decide (x < c.literal) = true := by simp [hlt]
-        simp [hm, hltb, hx]
-      · have hltb : decide (x < c.literal) = false := by simp [hlt]
-        simp [hm, hltb]
 private theorem hsu : substitute SignDirection.shape := by
   apply substitute_of SignDirection.shape
   · exact hone

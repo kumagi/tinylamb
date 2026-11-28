@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0929880295
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,17 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0929880295.V1 (B M hpow hpow_append)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.RollingFingerprint
 
-private def M : Nat := 65521
-private def B : Nat := 257
-private def hpow (xs : List Nat) : Nat := B ^ xs.length % M
 private def hval (xs : List Nat) : Nat := xs.foldl (fun h x => (B * h + x) % M) 0
 
-private theorem hpow_append (a b : List Nat) : hpow (a ++ b) = hpow a * hpow b % M := by
-  simp [hpow, List.length_append, Nat.pow_add, Nat.mul_mod]
 
 private theorem hval_snoc (xs : List Nat) (x : Nat) : hval (xs ++ [x]) = (B * hval xs + x) % M := by
   simp [hval, List.foldl_append]

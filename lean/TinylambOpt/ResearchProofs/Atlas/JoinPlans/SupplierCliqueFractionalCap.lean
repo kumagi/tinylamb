@@ -1,4 +1,15 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_8f6d824e18
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5302bf05e6
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7519b6713f
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a413debf4d
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8cd0c634dd
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f6d824e18.V1 (list_sum_zero)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5302bf05e6.V1 (list_sum_filter_eq put_comm_ne put_put_ne_left put_put_same rsum rsum_add rsum_congr rsum_const_mul rsum_const_zero rsum_le rsum_mul_const rsum_nonneg rsum_succ rsum_zero)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7519b6713f.V1 (put_keep_other put_self)
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -15,6 +26,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.SupplierCliqueFractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8cd0c634dd.V1 (integrate_add list_sum_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a413debf4d.V1 (nat_sum_cast)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 
@@ -23,21 +36,9 @@ private abbrev SC : Pattern := SCdef
 
 /-! Finite-range sum helpers (Std only). -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem rsum_zero (f : Nat → Int) : rsum 0 f = 0 := by simp [rsum]
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi))]
-      rw [h n (Nat.lt_succ_self n)]
 
 private theorem rsum_congr_all {f g : Nat → Int} (h : ∀ i, f i = g i) (n : Nat) :
     rsum n f = rsum n g := by
@@ -45,13 +46,6 @@ private theorem rsum_congr_all {f g : Nat → Int} (h : ∀ i, f i = g i) (n : N
   intro i hi
   exact h i
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, rsum_succ, ih]
-      omega
 
 private theorem rsum_neg (n : Nat) (f : Nat → Int) : rsum n (fun i => - f i) = - rsum n f := by
   induction n with
@@ -64,44 +58,10 @@ private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
   rw [show (fun i => f i - g i) = (fun i => f i + - g i) by funext i; rw [Int.sub_eq_add_neg]]
   rw [rsum_add, rsum_neg, Int.sub_eq_add_neg]
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih, Int.add_mul]
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih, Int.mul_add]
 
-private theorem rsum_le (n : Nat) (f g : Nat → Int) (h : ∀ i, i < n → f i ≤ g i) :
-    rsum n f ≤ rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      have hn := h n (Nat.lt_succ_self n)
-      have hi := ih (fun i hi => h i (Nat.lt_succ_of_lt hi))
-      omega
 
-private theorem rsum_nonneg (n : Nat) (f : Nat → Int) (h : ∀ i, i < n → 0 ≤ f i) :
-    0 ≤ rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ]
-      have hn := h n (Nat.lt_succ_self n)
-      have hi := ih (fun i hi => h i (Nat.lt_succ_of_lt hi))
-      omega
 
-private theorem rsum_const_zero (m : Nat) : rsum m (fun _ => (0 : Int)) = 0 := by
-  induction m with
-  | zero => simp [rsum]
-  | succ m ih => rw [rsum_succ, ih]; simp
 
 private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
     rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by
@@ -141,11 +101,6 @@ private theorem list_sum_congr {α} (l : List α) (f g : α → Int) (h : ∀ x 
       simp only [List.map_cons, List.sum_cons]
       rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
-private theorem list_sum_add {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
 private theorem list_sum_neg {α} (l : List α) (f : α → Int) :
     (l.map (fun x => - f x)).sum = - (l.map f).sum := by
@@ -159,28 +114,9 @@ private theorem list_sum_mul_right {α} (l : List α) (f : α → Int) (c : Int)
   | nil => simp
   | cons a l ih => simp [ih, Int.add_mul]
 
-private theorem cast_list_sum (l : List Nat) : ((l.sum : Nat) : Int) = (l.map (fun x : Nat => (x : Int))).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
-private theorem put_self (b : Bind) (v x : Nat) : put b v x v = x := by simp [put]
 
-private theorem put_put_same (b : Bind) (v x y : Nat) : put (put b v x) v y = put b v y := by
-  funext i
-  by_cases h : i == v <;> simp [put, h]
 
-private theorem put_comm_ne (b : Bind) (v w x y : Nat) (h : (v != w) = true) :
-    put (put b v x) w y = put (put b w y) v x := by
-  funext i
-  by_cases hv : i == v
-  · by_cases hw : i == w
-    · have hiv : i = v := Nat.eq_of_beq_eq_true hv
-      have hiw : i = w := Nat.eq_of_beq_eq_true hw
-      have hvw : v = w := by omega
-      simp [hvw] at h
-    · simp [put, hv, hw]
-  · by_cases hw : i == w <;> simp [put, hv, hw]
 
 private theorem integrate_congr (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind → Int)
     (h : ∀ x, f x = g x) : integrate n vs b f = integrate n vs b g := by
@@ -243,18 +179,6 @@ private theorem integrate_cons_singleton (n v : Nat) (vs : List Nat) (b : Bind) 
 private theorem integrate_singleton_rsum (n v : Nat) (b : Bind) (f : Bind → Int) :
     integrate n [v] b f = rsum n (fun x => f (put b v x)) := by rfl
 
-private theorem integrate_add (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind → Int) :
-    integrate n vs b (fun x => f x + g x) = integrate n vs b f + integrate n vs b g := by
-  induction vs generalizing b with
-  | nil => simp [integrate]
-  | cons v vs ih =>
-      change ((List.range n).map (fun x => integrate n vs (put b v x) (fun x => f x + g x))).sum =
-        ((List.range n).map (fun x => integrate n vs (put b v x) f)).sum +
-        ((List.range n).map (fun x => integrate n vs (put b v x) g)).sum
-      rw [show (fun x => integrate n vs (put b v x) (fun x => f x + g x)) =
-          (fun x => integrate n vs (put b v x) f + integrate n vs (put b v x) g) by
-          funext x; exact ih (put b v x)]
-      rw [list_sum_add]
 
 private theorem integrate_neg (n : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) :
     integrate n vs b (fun x => - f x) = - integrate n vs b f := by
@@ -274,10 +198,6 @@ private theorem integrate_sub (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind �
   rw [show (fun x => f x + - g x) = (fun x => f x + - (g x)) by rfl]
   rw [integrate_add, integrate_neg, Int.sub_eq_add_neg]
 
-private theorem list_sum_zero {α} (l : List α) : (l.map (fun _ => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
 private theorem integrate_zero (n : Nat) (vs : List Nat) (b : Bind) :
     integrate n vs b (fun _ => (0 : Int)) = 0 := by
@@ -309,36 +229,8 @@ private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
     simp [put]
   · simp [put, hi]
 
-private theorem put_keep_other (b : Bind) (v w x : Nat) (hvw : v ≠ w) :
-    put (put b v x) w (b w) = put b v x := by
-  funext i
-  by_cases hi : i == v
-  · have hiv : i = v := Nat.eq_of_beq_eq_true hi
-    subst i
-    have hvw' : (v == w) = false := by cases h' : (v == w) <;> simp_all
-    simp [put, hvw']
-  · by_cases hj : i == w
-    · have hiw : i = w := Nat.eq_of_beq_eq_true hj
-      subst i
-      have hwv' : (w == v) = false := by cases h' : (w == v) <;> simp_all
-      simp [put, hwv']
-    · simp [put, hi, hj]
 
-private theorem put_put_ne_left (b : Bind) (v w x y : Nat) (hvw : v ≠ w) :
-    put (put b v x) w y v = x := by
-  have hvw' : (v == w) = false := by cases h' : (v == w) <;> simp_all
-  simp [put, hvw']
 
-private theorem list_sum_filter_eq (l : List Nat) (p : Nat → Bool) (g : Nat → Int)
-    (h : ∀ x ∈ l, p x = false → g x = 0) :
-    ((l.filter p).map g).sum = (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      by_cases hp : p a = true
-      · simp [hp, ih (fun x hx => h x (by simp [hx]))]
-      · have hp' : p a = false := by cases h' : p a <;> simp_all
-        simp [hp', h a (by simp) hp', ih (fun x hx => h x (by simp [hx]))]
 
 /-- The indicator matrix of a DB. -/
 
@@ -383,7 +275,7 @@ private theorem countP_eq_rsum_ind (n : Nat) (db : DB) (r x : Nat) :
 private theorem mass_eq_rsum_ind (n : Nat) (db : DB) (r : Nat) :
     ((((List.range n).map (fun x => (List.range n).countP (fun y => db r x y != 0))).sum : Nat) : Int) =
       rsum n (fun x => rsum n (fun y => ind db r x y)) := by
-  rw [cast_list_sum]
+  rw [nat_sum_cast]
   rw [show (List.map (fun x : Nat => (x : Int)) ((List.range n).map
       (fun x => (List.range n).countP (fun y => db r x y != 0)))) =
       (List.range n).map (fun x => ((List.range n).countP (fun y => db r x y != 0) : Int)) by

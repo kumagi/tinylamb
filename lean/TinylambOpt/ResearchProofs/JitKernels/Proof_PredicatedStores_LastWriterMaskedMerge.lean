@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3f2d0bb923
 import TinylambOpt.ResearchGoals.JitKernels.PredicatedStores
 
 /-!
@@ -18,10 +19,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.PredicatedStores_LastWriterMaskedMerge
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3f2d0bb923.V1 (masked_apply)
 open TinylambOpt.ResearchGoals.JitKernels.PredicatedStores
 
-private theorem masked_apply (m : Mem) (a : Nat) (xs : List (Option UInt8)) (i : Nat) :
-    masked m a xs i = if a ≤ i then xs[i - a]?.join.getD (m i) else m i := rfl
 
 theorem sound : LastWriterMaskedMerge.Goal := by
   intro m a xs ys hlen

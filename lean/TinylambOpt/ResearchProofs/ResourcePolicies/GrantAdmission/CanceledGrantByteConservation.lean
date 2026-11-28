@@ -1,18 +1,11 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_0a277862d1
 import TinylambOpt.ResearchGoals.ResourcePolicies.GrantAdmission
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.GrantAdmission
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_0a277862d1.V1 (sum_map_filter_add_sum_map_filter_not)
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.GrantAdmission
 
-private theorem sum_map_filter_add_sum_map_filter_not (f : Ticket → Nat) (p : Ticket → Bool) (ts : List Ticket) :
-    ((ts.filter p).map f).sum + ((ts.filter (fun t => !p t)).map f).sum = (ts.map f).sum := by
-  induction ts with
-  | nil => simp
-  | cons t ts ih =>
-      by_cases hp : p t = true
-      · simp [hp, ih]; omega
-      · have hp' : p t = false := by cases h : p t <;> simp_all
-        simp [hp', ih]; omega
 
 theorem canceledGrantByteConservation : CanceledGrantByteConservation.Goal := by
   intro ts owner gen

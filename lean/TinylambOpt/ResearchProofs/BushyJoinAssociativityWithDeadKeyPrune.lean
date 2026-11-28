@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.BushyJoinAssociativityWithDeadKeyPrune
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d0cb32453d
 
 /-!
 Proved
@@ -14,6 +15,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.BushyJoinAssociativityWithDeadKeyPrune
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d0cb32453d.V1 (filterMap_congr flatMap_congr)
 
 open TinylambOpt.ResearchGoals.BushyJoinAssociativityWithDeadKeyPrune
 
@@ -84,30 +86,7 @@ private theorem filterMap_flatMap {α β γ : Type} (f : α → List β) (g : β
   | nil => rfl
   | cons x xs ih => simp [List.flatMap_cons, List.filterMap_append, ih]
 
-private theorem flatMap_congr {α β : Type} (f g : α → List β) (xs : List α)
-    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : f x = g x := h x (by simp)
-      have ih' : ∀ y ∈ xs, f y = g y := fun y hy => h y (by simp [hy])
-      simpa [List.flatMap_cons, hx] using ih ih'
 
-private theorem filterMap_congr {α β : Type} (f g : α → Option β) (xs : List α)
-    (h : ∀ x ∈ xs, f x = g x) : xs.filterMap f = xs.filterMap g := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : f x = g x := h x (by simp)
-      have ih' : ∀ y ∈ xs, f y = g y := fun y hy => h y (by simp [hy])
-      rw [List.filterMap_cons, List.filterMap_cons]
-      cases hgx : g x with
-      | none =>
-          have hfx : f x = none := by rw [hx, hgx]
-          simp [hfx, ih ih']
-      | some y =>
-          have hfx : f x = some y := by rw [hx, hgx]
-          simp [hfx, ih ih']
 
 /-- The key equivalence: for a fixed `AB` tuple, going through `C` then `D`
     emits exactly the same stream as joining `C` and `D` first and pruning `k2`. -/

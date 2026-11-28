@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -17,6 +18,8 @@ Proved (10 claims, including the following)
 set_option maxHeartbeats 0
 
 namespace Helpers_Following
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (any_eq_false_of)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (sum_map_zero)
 open List Nat
 open TinylambOpt.ResearchGoals.Compression.Wire
   TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -548,14 +551,6 @@ theorem slice_length (ys : List Nat) (a b : Nat)
     rw [hb]
     omega
 -- ===== P2a.lean =====
-private theorem any_eq_false_of {α : Type} (rs : List α) (f : α → Bool)
-    (h : ∀ p ∈ rs, f p = false) : rs.any f = false := by
-  induction rs with
-  | nil => rfl
-  | cons p t ih =>
-      rw [List.any_cons, ih (fun q hq => h q (List.mem_cons_of_mem p hq)),
-        h p (by simp)]
-      simp
 theorem exists_of_member {rs : List (Nat × Nat)} {y : Nat} (h : member rs y = true) :
     ∃ p ∈ rs, p.1 ≤ y ∧ y < p.2 := by
   rw [member, List.any_eq_true] at h
@@ -795,10 +790,6 @@ private theorem map_sum_add (l : List Nat) (f g : Nat → Nat) :
       rw [List.map_cons, List.sum_cons, ih, List.map_cons, List.map_cons,
         List.sum_cons, List.sum_cons]
       omega
-private theorem sum_map_zero (l : List Nat) : (l.map (fun _ => 0)).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a t ih => rw [List.map_cons, List.sum_cons, ih]
 private theorem nodup_eraseDups_aux : ∀ (n : Nat) (ds : List Nat), ds.length ≤ n →
     List.Nodup (ds.eraseDups) := by
   intro n

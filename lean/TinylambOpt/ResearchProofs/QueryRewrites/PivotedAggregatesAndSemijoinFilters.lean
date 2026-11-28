@@ -1,5 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_b39ace16e7
 import TinylambOpt.ResearchGoals.QueryRewrites.PivotedAggregatesAndSemijoinFilters
 import TinylambOpt.ResearchProofs.QueryRewrites.KeyGrouping
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_217e49930e
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6dfe13224b
 
 /-!
 These claims cover pivoting two years into aggregate states, filtering groups
@@ -10,6 +13,9 @@ while preserving the relevant groups and totals.
 
 
 namespace TinylambOpt.ResearchProofs.QueryRewrites.PivotedAggregatesAndSemijoinFilters
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6dfe13224b.V1 (list_sum_perm_int)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_217e49930e.V1 (not_mem_erase_self perm_of_nodup_same_mem)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_b39ace16e7.V1 (perm_cons_erase)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads (Totals zero weighted plus summarize)
 open TinylambOpt.ResearchGoals.QueryRewrites.PivotedAggregatesAndSemijoinFilters
@@ -537,73 +543,8 @@ private theorem mem_refRevs (sales : List SaleRev) (store i : Nat) (rev : Int) :
     · rw [refRel_eq]
       exact hrev.symm
 
-private theorem not_mem_erase_self {α : Type} [DecidableEq α] {a : α} {l : List α}
-    (h : l.Nodup) : a ∉ l.erase a := by
-  induction l with
-  | nil => simp
-  | cons b bs ih =>
-      by_cases hba : b = a
-      · subst b
-        rw [List.erase_cons_head]
-        exact (List.nodup_cons.mp h).1
-      · have hbeq : ¬(b == a) = true := by
-          intro hb
-          have heq : b = a := by simpa using hb
-          exact hba heq
-        rw [List.erase_cons_tail hbeq]
-        intro hmem
-        have hab : a ≠ b := by
-          intro heq
-          exact hba heq.symm
-        have hmem' : a ∈ bs.erase a := by simpa [hab] using hmem
-        exact ih (List.nodup_cons.mp h).2 hmem'
 
-private theorem perm_cons_erase {α : Type} [DecidableEq α] (a : α) (l : List α) (h : a ∈ l) :
-    (a :: l.erase a).Perm l := by
-  induction l with
-  | nil => simp at h
-  | cons b bs ih =>
-      by_cases hba : b = a
-      · subst b
-        simp
-      · have hab : a ≠ b := by
-          intro heq
-          exact hba heq.symm
-        have hb : a ∈ bs := by simpa [hab] using h
-        have ih' := ih hb
-        simp [hba, hab] at ih' ⊢
-        exact (List.Perm.swap a b (bs.erase a)).symm.trans (List.Perm.cons b ih')
 
-private theorem perm_of_nodup_same_mem {α : Type} [DecidableEq α] {l₁ l₂ : List α}
-    (h1 : l₁.Nodup) (h2 : l₂.Nodup) (hm : ∀ x, x ∈ l₁ ↔ x ∈ l₂) : l₁.Perm l₂ := by
-  induction l₁ generalizing l₂ with
-  | nil =>
-      cases l₂ with
-      | nil => exact List.Perm.nil
-      | cons b bs =>
-          have : b ∈ ([] : List α) := (hm b).mpr (by simp)
-          simp at this
-  | cons a as ih =>
-      have ha2 : a ∈ l₂ := (hm a).mp (by simp)
-      have hperm2 : l₂.Perm (a :: l₂.erase a) := (perm_cons_erase a l₂ ha2).symm
-      apply (List.Perm.cons a ?_).trans hperm2.symm
-      apply ih (List.nodup_cons.mp h1).2 (h2.erase a)
-      intro x
-      constructor
-      · intro hxas
-        have hxl2 : x ∈ l₂ := (hm x).mp (by simp [hxas])
-        have hxne : x ≠ a := by
-          intro heq
-          exact (List.nodup_cons.mp h1).1 (by simpa [heq] using hxas)
-        simpa [hxne] using hxl2
-      · intro hxerase
-        have hxne : x ≠ a := by
-          intro heq
-          subst x
-          exact (not_mem_erase_self h2) hxerase
-        have hxl2 : x ∈ l₂ := by simpa [hxne] using hxerase
-        have hxcons : x ∈ a :: as := (hm x).mpr hxl2
-        simpa [hxne] using hxcons
 
 private theorem items_perm (sales : List SaleRev) (store : Nat) :
     ((salesByPair sales).toList.filterMap fun p =>
@@ -636,12 +577,6 @@ private theorem items_perm (sales : List SaleRev) (store : Nat) :
         exact hrel (by simpa using hb)
       simp [hrelb, hrev]
 
-private theorem perm_sum_int {l₁ l₂ : List Int} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons x p ih => simp [ih]
-  | swap x y l => simp [Int.add_comm, Int.add_left_comm, Int.add_assoc]
-  | trans p1 p2 ih1 ih2 => exact ih1.trans ih2
 
 theorem GroupAvgThresholdTwoPassSplit_sound :
     TinylambOpt.ResearchGoals.QueryRewrites.PivotedAggregatesAndSemijoinFilters.GroupAvgThresholdTwoPassSplit.Goal := by
@@ -651,7 +586,7 @@ theorem GroupAvgThresholdTwoPassSplit_sound :
   let itemsB := refRevs sales store
   have hp : itemsA.Perm itemsB := items_perm sales store
   have hlen : itemsA.length = itemsB.length := List.Perm.length_eq hp
-  have hsum : (itemsA.map Prod.snd).sum = (itemsB.map Prod.snd).sum := perm_sum_int (hp.map Prod.snd)
+  have hsum : (itemsA.map Prod.snd).sum = (itemsB.map Prod.snd).sum := list_sum_perm_int (hp.map Prod.snd)
   change (itemsA.filter fun p => 10 * p.2 * (itemsA.length : Int) ≤ (itemsA.map Prod.snd).sum).Perm
     (itemsB.filter fun p => 10 * p.2 * (itemsB.length : Int) ≤ (itemsB.map Prod.snd).sum)
   rw [hlen, hsum]

@@ -1,5 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_aec3a8ad4d
 import Std
 import TinylambOpt.ResearchGoals.JitKernels.FloatingReduction
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_aec3a8ad4d.V1 (unpackFinite_of_mem)
 
 /-! Shared facts about Lean's IEEE-754 `Float` model used by the floating-reduction
 JIT-kernel goals. `Float` operations have a logical model (`Float.Model`) which
@@ -275,9 +278,6 @@ open TinylambOpt.ResearchProofs.JitKernels.FloatingReductionCommon
 open Float.Model
 open Float.Model.UnpackedFloat
 
-private theorem unpackFinite_of_mem {x : Float} (hx : finite x = true) :
-    x.toModel.unpack.isFinite = true := by
-  simpa [_root_.TinylambOpt.ResearchGoals.JitKernels.FloatingReduction.finite, Float.isFinite, Float.Model.isFinite] using hx
 
 private theorem foldl_unpack_inf_of_inf (acc : Float) (xs : List Float) (s : Sign)
     (hs : acc.toModel.unpack = .infinity s) (hxs : ∀ x ∈ xs, finite x) :

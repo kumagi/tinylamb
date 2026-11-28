@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_27e3dea3bd
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_XorPredecessor_HotPointReads
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_27e3dea3bd.V1 (mergeSort_head_min objective parts_ne_nil)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.XorPredecessor
@@ -31,38 +33,8 @@ private def gen : Nat → List (List Nat)
       (List.range 6).any (fun q =>
         decide (p < q) && decide (seekWork (plan write fee q xs) > seekWork (plan write fee p xs)))))))
 
-private def objective (f : Writer) (fee price : Nat) (ps : List (List Nat)) : Nat :=
-  charge f fee ps + price * seekWork ps
 
-private theorem parts_ne_nil (xs : List Nat) : parts xs ≠ [] := by
-  induction xs with
-  | nil => simp [parts]
-  | cons x xs ih =>
-      intro h
-      have hall := List.flatMap_eq_nil_iff.mp h
-      cases hp : parts xs with
-      | nil => exact ih hp
-      | cons ps rest =>
-          have hps := hall ps (by simp [hp])
-          cases ps with
-          | nil => simp at hps
-          | cons a rest => simp at hps
 
-private theorem mergeSort_head_min {α : Type} (le : α → α → Bool)
-    (trans : ∀ a b c : α, le a b = true → le b c = true → le a c = true)
-    (total : ∀ a b : α, (le a b || le b a) = true)
-    {l : List α} {a : α} {t : List α} (h : l.mergeSort le = a :: t) :
-    ∀ b ∈ l, le a b = true := by
-  have hs := List.pairwise_mergeSort trans total l
-  rw [h] at hs
-  have hhead : ∀ b ∈ t, le a b = true := (List.pairwise_cons.mp hs).1
-  intro b hb
-  have hb' : b ∈ l.mergeSort le := by simpa using hb
-  rw [h] at hb'
-  simp only [List.mem_cons] at hb'
-  rcases hb' with rfl | hbt
-  · simpa using total b b
-  · exact hhead b hbt
 
 private theorem plan_mem_parts (f : Writer) (fee price : Nat) (xs : List Nat) :
     plan f fee price xs ∈ parts xs := by

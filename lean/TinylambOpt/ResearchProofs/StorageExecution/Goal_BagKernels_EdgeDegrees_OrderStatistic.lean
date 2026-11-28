@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_94e4d848c0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_94e4d848c0.V1 (sum_replicate)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.EdgeDegrees
@@ -63,10 +65,6 @@ private theorem perm_sum {l₁ l₂ : List Nat} (h : l₁.Perm l₂) : l₁.sum 
   | swap x y l => simp [Nat.add_left_comm]
   | trans h₁ h₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
-private theorem sum_replicate (n c : Nat) : (List.replicate n c).sum = n * c := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [Nat.succ_mul]
 
 private theorem sum_flatMap (l : List Nat) (g : Nat → List Nat) :
     (l.flatMap g).sum = (l.map (fun x => (g x).sum)).sum := by

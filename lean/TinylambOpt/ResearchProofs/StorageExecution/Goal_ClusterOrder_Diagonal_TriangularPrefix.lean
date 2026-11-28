@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 
 /-!
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_Diagonal_TriangularPrefix
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069.V1 (list_eq_map_range_getD rowAt_of_mem_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder.Diagonal
@@ -35,18 +37,7 @@ private theorem tagLe_total (key : Key) (x y : Row × Nat) :
   simp only [tagLe, decide_eq_true_eq, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq]
   omega
 
-private theorem rowAt_of_mem_zipIdx {rs : List Row} {x : Row × Nat} (hx : x ∈ rs.zipIdx) :
-    rs[x.2]?.getD (0, 0) = x.1 := by
-  have hget : rs[x.2]? = some x.1 := List.mem_zipIdx_iff_getElem?.mp hx
-  simp [hget]
 
-private theorem list_eq_map_range_getD {α : Type} (l : List α) (d : α) :
-    l = (List.range l.length).map (fun i => l[i]?.getD d) := by
-  apply List.ext_getElem
-  · simp
-  · intro i h1 h2
-    simp only [List.length_map, List.length_range] at h2
-    simp [List.getElem?_eq_getElem h2]
 
 private theorem perm_perm_range (rs : List Row) : (perm key rs).Perm (List.range rs.length) := by
   unfold perm

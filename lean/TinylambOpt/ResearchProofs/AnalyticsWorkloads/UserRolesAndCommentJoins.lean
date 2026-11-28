@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_15c65a14b2
 import TinylambOpt.ResearchGoals.AnalyticsWorkloads.UserRolesAndCommentJoins
 
 /-!
@@ -25,6 +26,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.AnalyticsWorkloads.UserRolesAndCommentJoins
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_15c65a14b2.V1 (flatMap_ext map_const_replicate)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads.UserRolesAndCommentJoins
@@ -918,18 +920,7 @@ private theorem dst_getD (ps : List PostValue) (v : Nat) :
     rfl
   simpa using congrArg List.length hf
 
-private theorem map_const_replicate {α β : Type} (xs : List α) (y : β) :
-    xs.map (fun _ => y) = List.replicate xs.length y := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [ih, List.replicate_succ]
 
-private theorem flatMap_ext {α β : Type} (l : List α) (f g : α → List β)
-    (h : ∀ a ∈ l, f a = g a) : l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp [List.flatMap_cons, h a (by simp), ih (by intro x hx; exact h x (by simp [hx]))]
 
 private theorem map_flatMap_vals (xs : List PostValue) (n : Nat) :
     xs.flatMap (fun a => List.replicate n a.2.2) =

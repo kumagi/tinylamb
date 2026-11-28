@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_80ba42bfd0
 import TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_BatchWatermarks_PartialOpen
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_80ba42bfd0.V1 (score_append score_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance
 open TinylambOpt.ResearchGoals.Atlas.SnapshotMaintenance.BatchWatermarks
@@ -34,13 +36,7 @@ def sublists : List Row → List (List Row)
         score t (summaries [a, b]) +
           (([a, b].filter (fun r => t < stamp r)).map (score t)).sum)))
 
-private theorem score_append (t : Nat) (xs ys : List Row) :
-    score t (xs ++ ys) = score t xs + score t ys := by
-  simp [score, visible]
 
-private theorem score_cons (t a : Nat) (w : Int) (rs : List Row) :
-    score t ((a, w) :: rs) = (if a ≤ t then w else 0) + score t rs := by
-  by_cases h : a ≤ t <;> simp [score, visible, h]
 
 private theorem score_eq_sum_of_all_le (t : Nat) (r : List Row)
     (h : ∀ (a : Nat) (w : Int), (a, w) ∈ r → a ≤ t) :

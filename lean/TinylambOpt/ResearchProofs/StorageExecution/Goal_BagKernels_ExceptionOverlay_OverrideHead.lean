@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d1368a15d3
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_713c4a4518
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,30 +17,15 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_ExceptionOverlay_OverrideHead
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_713c4a4518.V1 (eraseDups_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d1368a15d3.V1 (countP_split count_map_eq_countP_map lookup_isSome_iff_mem_fst nodup_filter_bool)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.ExceptionOverlay
 
 /-! ## Generic list lemmas -/
 
-private theorem count_map_eq_countP_map (l : List Nat) (f : Nat → Nat) (k : Nat) :
-    (l.map f).count k = l.countP (fun i => f i == k) := by
-  rw [List.count_eq_countP]
-  induction l with
-  | nil => simp
-  | cons a as ih => simp [ih, List.countP_cons]
 
-private theorem countP_split {α : Type} (l : List α) (p q : α → Bool) :
-    l.countP p = (l.filter q).countP p + (l.filter (fun x => !q x)).countP p := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      by_cases hq : q a = true
-      · simp [List.countP_cons, hq, ih]
-        omega
-      · have hqfalse : q a = false := Bool.eq_false_of_ne_true hq
-        simp [List.countP_cons, hqfalse, ih]
-        omega
 
 private theorem count_map_point_update (l : List Nat) (f g : Nat → Nat) (i k : Nat)
     (hnd : l.Nodup) (hi : i ∈ l) (hfg : ∀ j ∈ l, j ≠ i → f j = g j) :
@@ -68,51 +55,8 @@ private theorem count_map_point_update (l : List Nat) (f g : Nat → Nat) (i k :
 
 /-! ## Lookup / dictionary facts -/
 
-private theorem lookup_isSome_iff_mem_fst (es : List (Nat × Nat)) (i : Nat) :
-    (es.lookup i).isSome = true ↔ i ∈ es.map Prod.fst := by
-  induction es with
-  | nil => simp
-  | cons q qs ih =>
-      rcases q with ⟨j, v⟩
-      rw [List.lookup_cons]
-      by_cases hij : i == j
-      · have hijEq : i = j := beq_iff_eq.mp hij
-        simp [hijEq]
-      · have hneq : i ≠ j := by intro h; exact hij (beq_iff_eq.mpr h)
-        simp [hij, hneq, ih]
 
-private theorem eraseDups_nodup (l : List Nat) : l.eraseDups.Nodup := by
-  induction hl : l.length using Nat.strongRecOn generalizing l with
-  | ind n ih =>
-    cases l with
-    | nil => simp
-    | cons a as =>
-      rw [List.eraseDups_cons, List.nodup_cons]
-      constructor
-      · intro hb
-        rw [List.mem_eraseDups, List.mem_filter] at hb
-        have hneq : (!a == a) = true := hb.2
-        simp at hneq
-      · apply ih (as.filter (fun b => !b == a)).length
-        · have hle := List.length_filter_le (fun b => !b == a) as
-          simp only [List.length_cons] at hl
-          omega
-        · rfl
 
-private theorem nodup_filter_bool {α : Type} (l : List α) (p : α → Bool) (hn : l.Nodup) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      rw [List.nodup_cons] at hn
-      rcases hn with ⟨hanot, htnd⟩
-      by_cases ha : p a = true
-      · rw [List.filter_cons_of_pos ha]
-        exact List.nodup_cons.mpr ⟨by
-          intro h
-          exact hanot (List.mem_filter.mp h).1, ih htnd⟩
-      · rw [List.filter_cons_of_neg ha]
-        exact ih htnd
 
 private theorem good_perm_ps (n : Nat) (es : List (Nat × Nat)) :
     ((List.range n).filter (fun i => (es.lookup i).isSome)).Perm

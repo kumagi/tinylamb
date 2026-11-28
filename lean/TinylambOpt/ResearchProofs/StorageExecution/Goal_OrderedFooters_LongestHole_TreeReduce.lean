@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -17,6 +18,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (takeWhile_append_false takeWhile_append_true)
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (takeWhile_all_true)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole
@@ -38,40 +41,8 @@ private def trees : List Tree :=
 
 /-! `takeWhile` と `max?` に関する補助補題。 -/
 
-private theorem takeWhile_append_true {p : Nat → Bool} (a b : List Nat)
-    (h : ∀ x ∈ a, p x = true) : (a ++ b).takeWhile p = a ++ b.takeWhile p := by
-  induction a with
-  | nil => simp
-  | cons x xs ih =>
-    simp only [List.cons_append, List.takeWhile_cons]
-    have hx : p x = true := h x (by simp)
-    simp [hx, ih (fun y hy => h y (by simp [hy]))]
 
-private theorem takeWhile_all_true {p : Nat → Bool} (a : List Nat)
-    (h : ∀ x ∈ a, p x = true) : a.takeWhile p = a := by
-  induction a with
-  | nil => simp
-  | cons x xs ih =>
-    have hx : p x = true := h x (by simp)
-    simp [List.takeWhile_cons, hx, ih (fun y hy => h y (by simp [hy]))]
 
-private theorem takeWhile_append_false {p : Nat → Bool} (a b : List Nat)
-    (h : ∃ x ∈ a, p x = false) : (a ++ b).takeWhile p = a.takeWhile p := by
-  induction a with
-  | nil => rcases h with ⟨x, hx, _⟩; simp at hx
-  | cons x xs ih =>
-    simp only [List.cons_append, List.takeWhile_cons]
-    by_cases hx : p x = true
-    · simp [hx]
-      have h' : ∃ y ∈ xs, p y = false := by
-        rcases h with ⟨y, hy, hfy⟩
-        simp at hy
-        rcases hy with rfl | hy
-        · simp [hx] at hfy
-        · exact ⟨y, hy, hfy⟩
-      exact ih h'
-    · have hx' : p x = false := by cases hp : p x <;> simp_all
-      simp [hx']
 
 private theorem mem_takeWhile_prop {p : Nat → Bool} {l : List Nat} {x : Nat}
     (h : x ∈ l.takeWhile p) : p x = true := by

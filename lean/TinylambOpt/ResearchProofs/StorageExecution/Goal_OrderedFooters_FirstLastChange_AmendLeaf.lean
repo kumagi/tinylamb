@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -14,17 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_FirstLastChange_AmendLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (flatten_set gen pages)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.FirstLastChange
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs])
 
-private def pages (n : Nat) : List (List (List Nat)) :=
-  let ls := gen n
-  [[]] ++ ls.map (fun a => [a]) ++ ls.flatMap (fun a => ls.map (fun b => [a, b]))
 
 private def probe (n : Nat) : Bool :=
   let psys := pages n
@@ -108,16 +104,6 @@ private theorem combine_eq_ref (ps : List (List Nat)) :
   unfold combine
   simpa using foldl_ref_append [] ps
 
-private theorem flatten_set (ps : List (List Nat)) (i : Nat) (xs : List Nat) (hi : i < ps.length) :
-    (ps.set i xs).flatten = (ps.take i).flatten ++ xs ++ (ps.drop (i + 1)).flatten := by
-  induction ps generalizing i with
-  | nil => simp at hi
-  | cons p ps ih =>
-      cases i with
-      | zero => simp
-      | succ j =>
-          have hj : j < ps.length := by simpa using hi
-          simp [ih j hj, List.append_assoc]
 
 theorem sound_AmendLeaf : FirstLastChange.AmendLeaf.Goal := by
   intro ps i xs hi

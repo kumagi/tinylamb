@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_1706ba566e
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_15c65a14b2
 import TinylambOpt.ResearchGoals.QueryRewrites.JoinMultiplicityAndZoneFilters
 
 /-!
@@ -8,6 +10,8 @@ reduce join inputs, or carry multiplicities instead of materializing pairs.
 
 
 namespace TinylambOpt.ResearchProofs.QueryRewrites.JoinMultiplicityAndZoneFilters
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_1706ba566e.V1 (histogram_getD_fold)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_15c65a14b2.V1 (flatMap_ext map_const_replicate)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads (Totals zero weighted plus summarize histogram)
 open TinylambOpt.ResearchGoals.QueryRewrites.JoinMultiplicityAndZoneFilters (PostRec LinkRec UserRow)
@@ -62,20 +66,6 @@ private theorem summarize_replicate (n : Nat) (v : Option Int) :
         · rw [Int.add_mul]
           simp [Int.add_comm]
 
-private theorem histogram_getD_fold {α : Type} [BEq α] [Hashable α] [LawfulBEq α] [LawfulHashable α]
-    (xs : List α) (m : Std.HashMap α Nat) (k : α) :
-    (xs.foldl (fun m x => m.insert x (m.getD x 0 + 1)) m).getD k 0 =
-      m.getD k 0 + (xs.filter fun x => x == k).length := by
-  induction xs generalizing m with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.foldl_cons, ih]
-      by_cases hx : x == k
-      · have hxe : x = k := beq_iff_eq.mp hx
-        subst k
-        simp [Std.HashMap.getD_insert]
-        omega
-      · simp [Std.HashMap.getD_insert, hx]
 
 private theorem histogram_getD_count {α : Type} [BEq α] [Hashable α] [LawfulBEq α] [LawfulHashable α]
     (xs : List α) (k : α) :
@@ -89,11 +79,6 @@ private theorem edge_degree_getD (es : List (Nat × Nat)) (id : Nat) :
   rw [histogram_getD_count, List.filter_map, List.length_map]
   congr 1
 
-private theorem map_const_replicate {α β : Type} (xs : List α) (y : β) :
-    xs.map (fun _ => y) = List.replicate xs.length y := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [ih, List.replicate_succ]
 
 private theorem weighted_eq_summarize_filter (es : List (Nat × Nat)) (id : Nat) (v : Option Int) :
     weighted ((histogram (es.map Prod.fst)).getD id 0) v =
@@ -260,12 +245,6 @@ private theorem dst_getD (posts : List PostRec) (v : Nat) :
   simpa using
     (bridge_fold_dst_getD posts ({} : Std.HashMap Nat Totals) ({} : Std.HashMap Nat Nat) v)
 
-private theorem flatMap_ext {α β : Type} (l : List α) (f g : α → List β)
-    (h : ∀ a ∈ l, f a = g a) : l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp [List.flatMap_cons, h a (by simp), ih (by intro x hx; exact h x (by simp [hx]))]
 
 private theorem map_flatMap_vals (xs : List PostRec) (n : Nat) :
     xs.flatMap (fun a => List.replicate n a.2.2) =

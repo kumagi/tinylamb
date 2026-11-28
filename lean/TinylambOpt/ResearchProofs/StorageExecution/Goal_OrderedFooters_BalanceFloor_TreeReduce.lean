@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_9011cf8a19
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_9011cf8a19.V1 (treeReduce_of_stitch)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BalanceFloor
@@ -165,13 +167,6 @@ private theorem stitch_agg : stitch agg := by
     (((a ++ b).map balStep).sum, mpref ((a ++ b).map balStep))
   rw [List.map_append, List.sum_append, mpref_append]
 
-private theorem treeReduce_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) : treeReduce f := by
-  intro t
-  induction t with
-  | leaf xs => rfl
-  | node a b iha ihb =>
-      change f.join (rootState f a) (rootState f b) = f.reference (plain a ++ plain b)
-      rw [iha, ihb, h]
 
 theorem sound_TreeReduce : BalanceFloor.TreeReduce.Goal := by
   exact treeReduce_of_stitch agg stitch_agg

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a773a7a866
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,21 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_FrameTotals_UniformShift
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a773a7a866.V1 (sum_map_add sum_map_const)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
-private theorem sum_map_add {α : Type} (xs : List α) (f g : α → Int) :
-    (xs.map (fun x => f x + g x)).sum = (xs.map f).sum + (xs.map g).sum := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp only [List.map_cons, List.sum_cons, ih]; grind
 
-private theorem sum_map_const {α : Type} (xs : List α) (c : Int) :
-    (xs.map (fun _ => c)).sum = (xs.length : Int) * c := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => simp only [List.map_cons, List.sum_cons, List.length_cons, ih]; grind
 
 private theorem prefs_cons (a : Int) (xs : Series) :
     prefs (a :: xs) = a :: (prefs xs).map (a + ·) := by

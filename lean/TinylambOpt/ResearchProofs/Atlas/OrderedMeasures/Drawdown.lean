@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_4b3c0bfeb3
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_77d220dd35
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_89108d11b3
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -20,59 +23,28 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.Drawdown
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_89108d11b3.V1 (flatMap_map max_cons_eq_of_ne_nil mem_flatten_replicate min_cons_eq_of_ne_nil pairs_nil rp_pairs_cons rp_pairs_singleton zipIdx_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_77d220dd35.V1 (spread_nonneg)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_4b3c0bfeb3.V1 (cart_cons cart_singleton le_max0_of_mem le_max_of_mem max0_cons max0_le max0_nonneg max_mem_of_ne_nil min_le_of_mem min_mem_of_ne_nil)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-! ### Generic helpers (pairs, max0, extremes) -/
 
-private theorem flatMap_map {α β γ : Type} (f : β → List γ) (g : α → β) (xs : List α) :
-    (xs.map g).flatMap f = xs.flatMap (fun x => f (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons a as ih => simp [ih]
 
-private theorem zipIdx_add {α : Type} (xs : List α) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  rw [List.zipIdx_cons]
-  simp only [List.flatMap_cons, List.drop]
-  rw [show (1 : Nat) = 0 + 1 by omega, zipIdx_add]
-  rw [flatMap_map]
 
-private theorem pairs_nil : pairs [] = [] := by
-  unfold pairs
-  rw [List.zipIdx_nil]
-  rfl
 
-private theorem pairs_singleton (a : Int) : pairs [a] = [] := by
-  simpa [pairs_nil] using pairs_cons a []
 
-private theorem cart_cons (a : Int) (xs y : Series) :
-    cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
-  simp [cart]
 
 private theorem pairs_map (f : Int → Int) (x : Series) :
     pairs (x.map f) = (pairs x).map (fun p => (f p.1, f p.2)) := by
   induction x with
   | nil => rfl
   | cons a xs ih =>
-      simp only [List.map_cons, pairs_cons, ih, List.map_append, List.map_map,
+      simp only [List.map_cons, rp_pairs_cons, ih, List.map_append, List.map_map,
         Function.comp_def]
 
-private theorem cart_singleton (xs : Series) (a : Int) :
-    cart xs [a] = xs.map (fun b : Int => (b, a)) := by
-  induction xs with
-  | nil => simp [cart]
-  | cons b bs ih => simp [cart_cons, ih]
 
 private theorem cart_singleton_map_diff (xs : Series) (a : Int) :
     ((cart xs [a]).map (fun p : Int × Int => p.1 - p.2)) =
@@ -85,7 +57,7 @@ private theorem mem_of_mem_pairs {x : Series} {a b : Int} (h : (a, b) ∈ pairs 
   induction x with
   | nil => simp [pairs] at h
   | cons c cs ih =>
-      rw [pairs_cons] at h
+      rw [rp_pairs_cons] at h
       rcases List.mem_append.mp h with h | h
       · rcases List.mem_map.mp h with ⟨d, hd, heq⟩
         cases heq
@@ -98,7 +70,7 @@ private theorem pairs_append_perm (x y : Series) :
   induction x with
   | nil => simp [pairs, cart]
   | cons a xs ih =>
-      rw [List.cons_append, pairs_cons, pairs_cons, cart_cons]
+      rw [List.cons_append, rp_pairs_cons, rp_pairs_cons, cart_cons]
       simp only [List.map_append]
       let A : List (Int × Int) := xs.map (fun b : Int => (a, b))
       let B : List (Int × Int) := y.map (fun b : Int => (a, b))
@@ -116,38 +88,9 @@ private theorem pairs_append_perm (x y : Series) :
         simpa [List.append_assoc] using h3
       simpa [List.append_assoc, A, B, P, Q, C] using (h1'.trans (h2'.trans h3'))
 
-private theorem max0_cons (a : Int) (xs : List Int) :
-    max0 (a :: xs) = max 0 (max a (max0 xs)) := by
-  simp only [max0, List.max?_cons]
-  cases hx : xs.max? with
-  | none => simp
-  | some b =>
-      simp only [Option.getD_some, Option.elim_some]
-      change max 0 (max a b) = max 0 (max a (max 0 b))
-      omega
 
-private theorem max0_nonneg (xs : List Int) : 0 ≤ max0 xs := by
-  simp only [max0]
-  omega
 
-private theorem le_max0_of_mem {xs : List Int} {a : Int} (ha : a ∈ xs) : a ≤ max0 xs := by
-  induction xs with
-  | nil => simp at ha
-  | cons x xs ih =>
-      rw [max0_cons]
-      rcases List.mem_cons.mp ha with rfl | ha
-      · omega
-      · have hi := ih ha
-        omega
 
-private theorem max0_le {xs : List Int} {b : Int} (hb : 0 ≤ b)
-    (h : ∀ a ∈ xs, a ≤ b) : max0 xs ≤ b := by
-  induction xs with
-  | nil => simpa [max0] using hb
-  | cons x xs ih =>
-      rw [max0_cons]
-      exact Int.max_le.mpr ⟨hb, Int.max_le.mpr ⟨h x (by simp),
-        ih (by intro a ha; exact h a (by simp [ha]))⟩⟩
 
 private theorem max0_perm {l₁ l₂ : List Int} (p : l₁.Perm l₂) : max0 l₁ = max0 l₂ := by
   apply Int.le_antisymm
@@ -171,66 +114,12 @@ private theorem max0_map_sublist {α : Type} (f : α → Int) {xs ys : List α}
   intro a ha
   exact le_max0_of_mem ((h.map f).mem ha)
 
-private theorem max_mem_of_ne_nil {xs : Series} (h : xs ≠ []) : xs.max?.getD 0 ∈ xs := by
-  cases xs with
-  | nil => contradiction
-  | cons a as =>
-      cases hm : (a :: as).max? with
-      | none => exact False.elim (h (List.max?_eq_none_iff.mp hm))
-      | some M => exact (List.max?_eq_some_iff.mp hm).1
 
-private theorem min_mem_of_ne_nil {xs : Series} (h : xs ≠ []) : xs.min?.getD 0 ∈ xs := by
-  cases xs with
-  | nil => contradiction
-  | cons a as =>
-      cases hm : (a :: as).min? with
-      | none => exact False.elim (h (List.min?_eq_none_iff.mp hm))
-      | some M => exact (List.min?_eq_some_iff.mp hm).1
 
-private theorem le_max_of_mem {xs : Series} {a : Int} (ha : a ∈ xs) : a ≤ xs.max?.getD 0 := by
-  cases xs with
-  | nil => simp at ha
-  | cons b bs =>
-      cases hm : (b :: bs).max? with
-      | none =>
-          have heq : b :: bs = [] := List.max?_eq_none_iff.mp hm
-          cases heq
-      | some M =>
-          have hspec := List.max?_eq_some_iff.mp hm
-          simpa [hm] using hspec.2 a ha
 
-private theorem min_le_of_mem {xs : Series} {a : Int} (ha : a ∈ xs) : xs.min?.getD 0 ≤ a := by
-  cases xs with
-  | nil => simp at ha
-  | cons b bs =>
-      cases hm : (b :: bs).min? with
-      | none =>
-          have heq : b :: bs = [] := List.min?_eq_none_iff.mp hm
-          cases heq
-      | some M =>
-          have hspec := List.min?_eq_some_iff.mp hm
-          simpa [hm] using hspec.2 a ha
 
-private theorem max_cons_eq_of_ne_nil (a : Int) {xs : Series} (hxs : xs ≠ []) :
-    (a :: xs).max?.getD 0 = max a (xs.max?.getD 0) := by
-  cases hm : xs.max? with
-  | none => exact False.elim (hxs (List.max?_eq_none_iff.mp hm))
-  | some M => simp [List.max?_cons, hm]
 
-private theorem min_cons_eq_of_ne_nil (a : Int) {xs : Series} (hxs : xs ≠ []) :
-    (a :: xs).min?.getD 0 = min a (xs.min?.getD 0) := by
-  cases hm : xs.min? with
-  | none => exact False.elim (hxs (List.min?_eq_none_iff.mp hm))
-  | some M => simp [List.min?_cons, hm]
 
-private theorem spread_nonneg (x : Series) : 0 ≤ spread x := by
-  by_cases hx : x = []
-  · subst x
-    simp [spread]
-  · have hm := min_mem_of_ne_nil hx
-    have hle := le_max_of_mem hm
-    unfold spread
-    omega
 
 private theorem max0_cart_diff (x y : Series) (hx : x ≠ []) (hy : y ≠ []) :
     max0 ((cart x y).map (fun p : Int × Int => p.1 - p.2)) =
@@ -284,15 +173,6 @@ private theorem measure_append_ge_left (x y : Series) :
   have hp' : p ∈ pairs (x ++ y) := (pairs_append_perm x y).symm.subset hprhs
   exact le_max0_of_mem (List.mem_map.mpr ⟨p, hp', rfl⟩)
 
-private theorem mem_flatten_replicate {a : Int} {k : Nat} {x : Series}
-    (h : a ∈ (List.replicate k x).flatten) : a ∈ x := by
-  induction k with
-  | zero => simp at h
-  | succ k ih =>
-      simp only [List.replicate, List.flatten_cons, List.mem_append] at h
-      rcases h with h | h
-      · exact h
-      · exact ih h
 
 private theorem measure_le_of_mem (l x : Series) (hall : ∀ a ∈ l, a ∈ x) :
     Drawdown.measure l ≤ spread x := by
@@ -312,7 +192,7 @@ private theorem measure_cons (a : Int) (xs : Series) :
     Drawdown.measure (a :: xs) =
       max (max0 (xs.map (fun b : Int => a - b))) (Drawdown.measure xs) := by
   unfold Drawdown.measure
-  rw [pairs_cons]
+  rw [rp_pairs_cons]
   simp only [List.map_append, List.map_map, Function.comp_def]
   rw [max0_append]
 
@@ -323,7 +203,7 @@ private theorem pairs_reverse_perm (x : Series) :
   | cons a xs ih =>
       rw [List.reverse_cons]
       have hp := pairs_append_perm xs.reverse [a]
-      simp only [pairs_singleton, List.append_nil] at hp
+      simp only [rp_pairs_singleton, List.append_nil] at hp
       rw [cart_singleton] at hp
       have hrev : ((xs.reverse).map (fun b : Int => (b, a))).Perm
           (xs.map (fun b : Int => (b, a))) := by
@@ -332,7 +212,7 @@ private theorem pairs_reverse_perm (x : Series) :
       have h2 := List.perm_append_comm
         (l₁ := (pairs xs).map (fun p : Int × Int => (p.2, p.1)))
         (l₂ := xs.map (fun b : Int => (b, a)))
-      simpa [pairs_cons, List.map_append, List.map_map, Function.comp_def] using
+      simpa [rp_pairs_cons, List.map_append, List.map_map, Function.comp_def] using
         (hp.trans (h1.trans h2))
 
 private theorem measure_reverse_append_singleton (a : Int) (xs : Series) :
@@ -342,7 +222,7 @@ private theorem measure_reverse_append_singleton (a : Int) (xs : Series) :
   have hp := (pairs_append_perm xs.reverse [a]).map (fun p : Int × Int => p.1 - p.2)
   have hm := max0_perm hp
   rw [hm]
-  simp only [pairs_singleton, List.append_nil, List.map_append]
+  simp only [rp_pairs_singleton, List.append_nil, List.map_append]
   rw [max0_append]
   have hcartmax : max0 ((cart xs.reverse [a]).map (fun p : Int × Int => p.1 - p.2)) =
       max0 (xs.map (fun b : Int => b - a)) := by
@@ -513,12 +393,12 @@ private theorem pairs_filter_sublist (x : Series) (keep : Int → Bool) :
   | nil => simp [pairs]
   | cons a xs ih =>
       by_cases h : keep a
-      · simp [h, pairs_cons]
+      · simp [h, rp_pairs_cons]
         exact List.Sublist.append
           ((List.Sublist.map (fun b : Int => (a, b)) (List.filter_sublist : (xs.filter keep).Sublist xs))) ih
       · simp [h]
         refine ih.trans ?_
-        rw [pairs_cons]
+        rw [rp_pairs_cons]
         simp
 
 theorem sound_DeleteMonotone :

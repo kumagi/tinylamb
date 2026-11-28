@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3425cdc151
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_14a1914627
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -14,6 +17,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_MovieCredits_TriangleNorm
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (rsum)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_14a1914627.V1 (cs_list)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3425cdc151.V1 (cs_aux cs_sum_sq_nonneg list_sum_congr)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.MovieCredits
@@ -21,13 +27,7 @@ open TinylambOpt.ResearchGoals.Atlas.JoinPlans.MovieCredits
 /-! Finite-range integer sums (Std only), a Cauchy-Schwarz inequality for lists
 of integer pairs, and the triangle bound `tr(A B C)^2 ≤ ||A||² ||B||² ||C||²`. -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem list_sum_congr {α} (l : List α) (f g : α → Int) (h : ∀ x ∈ l, f x = g x) :
-    (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp only [List.map_cons, List.sum_cons, h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
 private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
   simp [rsum, List.range_succ, List.sum_append]
@@ -115,48 +115,8 @@ private theorem int_mul_self_nonneg (z : Int) : 0 ≤ z * z := by
     rw [show z * z = (-z) * (-z) by grind]
     exact h
 
-private theorem cs_aux (l : List (Int × Int)) (a b : Int) :
-  (l.map (fun p => p.1*p.1)).sum * (b*b) + (l.map (fun p => p.2*p.2)).sum * (a*a) -
-    2*(l.map (fun p => p.1*p.2)).sum*a*b =
-  (l.map (fun p => (a*p.2 - p.1*b)^2)).sum := by
-  induction l with
-  | nil => simp
-  | cons p l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      grind
 
-private theorem cs_sum_sq_nonneg (l : List (Int × Int)) (a b : Int) :
-    0 ≤ (l.map (fun p => (a*p.2 - p.1*b)^2)).sum := by
-  induction l with
-  | nil => simp
-  | cons p l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      have hp : 0 ≤ (a*p.2 - p.1*b)^2 := Int.sq_nonneg _
-      omega
 
-private theorem cs_list : ∀ l : List (Int × Int),
-    (l.map (fun p => p.1 * p.2)).sum ^ 2 ≤
-      (l.map (fun p => p.1 * p.1)).sum * (l.map (fun p => p.2 * p.2)).sum
-  | [] => by simp
-  | (a,b)::l => by
-      simp only [List.map_cons, List.sum_cons]
-      have ih := cs_list l
-      have hdiff : 0 ≤ (a*a + (l.map (fun p => p.1*p.1)).sum) *
-              (b*b + (l.map (fun p => p.2*p.2)).sum) -
-            (a*b + (l.map (fun p => p.1*p.2)).sum)^2 := by
-          rw [show (a*a + (l.map (fun p => p.1*p.1)).sum) *
-                (b*b + (l.map (fun p => p.2*p.2)).sum) -
-                (a*b + (l.map (fun p => p.1*p.2)).sum)^2 =
-              ((l.map (fun p => p.1*p.1)).sum * (l.map (fun p => p.2*p.2)).sum -
-                (l.map (fun p => p.1*p.2)).sum^2) +
-              ((l.map (fun p => p.1*p.1)).sum * (b*b) + (l.map (fun p => p.2*p.2)).sum * (a*a) -
-                2*(l.map (fun p => p.1*p.2)).sum*a*b) by grind]
-          rw [cs_aux]
-          have h1 : 0 ≤ (l.map (fun p => p.1*p.1)).sum * (l.map (fun p => p.2*p.2)).sum -
-                (l.map (fun p => p.1*p.2)).sum^2 := by omega
-          have h2 : 0 ≤ (l.map (fun p => (a*p.2 - p.1*b)^2)).sum := cs_sum_sq_nonneg l a b
-          omega
-      omega
 
 private theorem cs_rsum (n : Nat) (f g : Nat → Int) :
     (rsum n (fun i => f i * g i)) ^ 2 ≤

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.EmptyStringKeyPartitionSplit
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb
 
 /-!
 Proved
@@ -16,6 +17,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.EmptyStringKeyPartitionSplit
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb.V1 (dfalse)
 
 open List
 open TinylambOpt.ResearchGoals.EmptyStringKeyPartitionSplit
@@ -127,8 +129,6 @@ private theorem entryLe_trans (a b c : Entry) (h1 : entryLe a b) (h2 : entryLe b
   exact (leEntry_iff_rankLe a c).mpr
     (rankLe_trans _ _ _ ((leEntry_iff_rankLe a b).mp h1) ((leEntry_iff_rankLe b c).mp h2))
 
-private theorem bool_not_true_eq_false {b : Bool} (h : ¬ b = true) : b = false := by
-  cases b <;> simp_all
 
 private theorem insertSortedE_cons_pos (x y : Entry) (ys : List Entry) (h : leEntry x y = true) :
     insertSortedE x (y :: ys) = x :: y :: ys := by
@@ -154,7 +154,7 @@ private theorem insertSortedE_perm (x : Entry) : ∀ l : List Entry, insertSorte
   | cons y ys ih =>
       by_cases h : leEntry x y
       · rw [insertSortedE_cons_pos _ _ _ h]
-      · rw [insertSortedE_cons_neg _ _ _ (bool_not_true_eq_false h)]
+      · rw [insertSortedE_cons_neg _ _ _ (dfalse h)]
         exact (List.Perm.cons y ih).trans (List.Perm.swap x y ys)
 
 private theorem insertSortedE_pairwise (x : Entry) :
@@ -172,7 +172,7 @@ private theorem insertSortedE_pairwise (x : Entry) :
         rcases List.mem_cons.mp hz with rfl | hzys
         · exact h
         · exact entryLe_trans x y z h (hy z hzys)
-      · rw [insertSortedE_cons_neg _ _ _ (bool_not_true_eq_false h)]
+      · rw [insertSortedE_cons_neg _ _ _ (dfalse h)]
         refine List.pairwise_cons.mpr ⟨?_, ih hys⟩
         intro z hz
         have hzmem : z ∈ x :: ys := (insertSortedE_perm x ys).mem_iff.mp hz

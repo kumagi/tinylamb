@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2c66194535
 import TinylambOpt.ResearchGoals.ResourcePolicies.AggregateReplay
 
 set_option maxHeartbeats 0
@@ -13,13 +14,9 @@ attempt's spill: with distinct ids in `rs`, every record of `retry` whose id occ
 `rs` is dropped by `eraseDupsBy`, so deduplicating the concatenation recovers `rs`
 exactly and the group merge is unchanged. -/
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.Goal_AggregateReplay_RetryRecordDeduplication
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2c66194535.V1 (beq_false)
 open TinylambOpt.ResearchGoals.ResourcePolicies.AggregateReplay
 
-private theorem beq_false {α : Type} [BEq α] [LawfulBEq α] {a b : α}
-    (h : ¬ ((a == b) = true)) : (a == b) = false := by
-  cases hab : a == b with
-  | true => exact absurd hab (by simpa using h)
-  | false => exact rfl
 
 /-- Every trailing record whose id already appears in the leading nodup prefix is erased. -/
 private theorem eraseApp : ∀ (rs : List Record) (l : List Record),

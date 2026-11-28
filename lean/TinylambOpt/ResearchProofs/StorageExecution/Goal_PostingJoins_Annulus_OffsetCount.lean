@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_697367a765
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 
 /-!
@@ -15,48 +17,22 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Annulus_OffsetCount
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_697367a765.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V3 (member_optional_iff)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (optional_none optional_some)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut countP_lt_split countP_or_of_disjoint getD_eq_getElem getD_toArray member_append optional_sum valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.Annulus
 
-private theorem optional_none {a b : Nat} (h : ¬ a < b) : optional a b = [] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem optional_some {a b : Nat} (h : a < b) : optional a b = [(a, b)] := by
-  simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
-private theorem member_optional_iff {a b y : Nat} :
-    member (optional a b) y ↔ a ≤ y ∧ y < b := by
-  by_cases h : a < b
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h, member]
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h, member]
-    omega
 
-private theorem member_append (r₁ r₂ : Ranges) (y : Nat) :
-    member (r₁ ++ r₂) y = (member r₁ y || member r₂ y) := by
-  simp [member, List.any_append]
 
-private theorem valid_pairwise {u : Nat} {ys : List Nat} (hv : valid u ys) : ys.Pairwise (· ≤ ·) := hv.1
-private theorem valid_lt {u : Nat} {ys : List Nat} (hv : valid u ys) {y : Nat} (hy : y ∈ ys) : y < u := hv.2 y hy
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, List.getElem?_eq_getElem hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, List.getElem?_eq_getElem hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, List.getElem?_eq_none (by omega : xs.length ≤ i)]
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -147,20 +123,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
         obtain ⟨hc, hlb, hub⟩ := hres
         exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]; omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -242,36 +204,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
     _ = ((ys.take k).filter (fun x => decide (x < v))).length := by rw [htake]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [hfull_list]
 
-private theorem countP_lt_split {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.countP (fun y => decide (y < b)) =
-      ys.countP (fun y => decide (y < a)) + ys.countP (fun y => decide (a ≤ y && y < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hxa : x < a
-      · have hxb : x < b := by omega
-        simp [hxa, hxb, ih hs'] <;> omega
-      · by_cases hxb : x < b
-        · have hax : a ≤ x := by omega
-          have hnil_a : xs.countP (fun y => decide (y < a)) = 0 := by
-            apply List.countP_eq_zero.mpr
-            intro y hy
-            have hxy := List.rel_of_pairwise_cons hs hy
-            simp [show ¬ y < a by omega]
-          simp [hxa, hxb, hax, hnil_a, ih hs'] <;> omega
-        · have hnil_a : xs.countP (fun y => decide (y < a)) = 0 := by
-            apply List.countP_eq_zero.mpr
-            intro y hy
-            have hxy := List.rel_of_pairwise_cons hs hy
-            simp [show ¬ y < a by omega]
-          have hnil_ab : xs.countP (fun y => decide (a ≤ y && y < b)) = 0 := by
-            apply List.countP_eq_zero.mpr
-            intro y hy
-            have hxy := List.rel_of_pairwise_cons hs hy
-            simpa using (show ¬ (a ≤ y ∧ y < b) by omega)
-          simp [hxa, hxb, hnil_a, hnil_ab, ih hs'] <;> omega
 
 private theorem lower_interval_count {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
     {a b : Nat} (hab : a ≤ b) :
@@ -281,23 +213,6 @@ private theorem lower_interval_count {ys : List Nat} (hs : ys.Pairwise (· ≤ �
   rw [countP_lt_split hs hab]
   omega
 
-private theorem countP_or_of_disjoint {α : Type} (p q : α → Bool) (xs : List α)
-    (hdisj : ∀ x ∈ xs, p x = true → q x = false) :
-    xs.countP p + xs.countP q = xs.countP (fun x => p x || q x) := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      have htail : ∀ y ∈ xs, p y = true → q y = false := fun y hy => hdisj y (by simp [hy])
-      have hih := ih htail
-      by_cases hp : p x = true
-      · have hq : q x = false := hdisj x (by simp) hp
-        simp [hp, hq] at hih ⊢
-        omega
-      · by_cases hq : q x = true
-        · simp [hp, hq] at hih ⊢
-          omega
-        · simp [hp, hq] at hih ⊢
-          omega
 
 private theorem spans_spec (u t x y : Nat) (hyu : y < u) :
     member (search.spans u t x) y ↔ search.test t x y = true := by
@@ -352,11 +267,6 @@ private theorem spans_spec (u t x y : Nat) (hyu : y < u) :
       · omega
       · exact (Nat.lt_min).mpr ⟨hyu, by omega⟩
 
-private theorem optional_sum {a b : Nat} (f : Nat × Nat → Nat) :
-    ((optional a b).map f).sum = if a < b then f (a, b) else 0 := by
-  by_cases h : a < b
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
-  · simp [TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.optional, h]
 
 theorem sound_OffsetCount : Annulus.OffsetCount.Goal := by
   intro u t x ys hv

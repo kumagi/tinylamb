@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5d07730a89
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_PrefixOnes_CutOrdinal
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5d07730a89.V1 (step_false)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PrefixOnes
@@ -26,8 +28,6 @@ private def check : Bool :=
 
 #eval check
 
-private theorem step_false (q : Nat) : model.step q false = some 1 := by
-  simp [model]
 
 private theorem step_true_zero : model.step 0 true = some 0 := by
   simp [model]

@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.UnconditionalBlockSumAvgReuse
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_14617b046e
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ffe32aa300
 
 /-!
 Proved
@@ -13,26 +15,14 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.UnconditionalBlockSumAvgReuse
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ffe32aa300.V1 (filter_all_false)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_14617b046e.V1 (filter_all_true)
 
 open TinylambOpt.ResearchGoals.UnconditionalBlockSumAvgReuse
 
 /-! ## Small list helpers -/
 
-private theorem filter_all_true {α : Type} (p : α → Bool) (l : List α)
-    (h : ∀ x ∈ l, p x = true) : l.filter p = l := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      have ha : p a = true := h a (by simp)
-      have hl : ∀ x ∈ l, p x = true := fun x hx => h x (by simp [hx])
-      simp [ha, ih hl]
 
-private theorem filter_all_false {α : Type} (p : α → Bool) (l : List α)
-    (h : ∀ x ∈ l, p x = false) : l.filter p = [] := by
-  rw [List.filter_eq_nil_iff]
-  intro x hx hp
-  rw [h x hx] at hp
-  simp at hp
 
 private theorem foldl_if_filter {α β : Type} (p : α → Bool) (f : β → α → β) :
     ∀ (l : List α) (init : β),

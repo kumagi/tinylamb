@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3864f62e4a
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_e1752afaa2
 import TinylambOpt.ResearchGoals.JitKernels.DeltaLaneScan
 
 /-!
@@ -16,20 +18,11 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.DeltaLaneScan_HorizontalScanChunkSeed
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3864f62e4a.V1 (values_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_e1752afaa2.V1 (scanl_head)
 open TinylambOpt.ResearchGoals.JitKernels.DeltaLaneScan
 
-private theorem scanl_head (acc : Int) (l : List Int) :
-    l.scanl (·+·) acc = acc :: (l.scanl (·+·) acc).drop 1 := by
-  induction l with
-  | nil => rfl
-  | cons d t ih => rw [List.scanl_cons]; rfl
 
-private theorem values_cons (b d : Int) (t : List Int) :
-    values b (d::t) = (b+d) :: values (b+d) t := by
-  unfold values
-  rw [List.scanl_cons]
-  rw [show List.drop 1 (b :: List.scanl (·+·) (b+d) t) = List.scanl (·+·) (b+d) t from rfl,
-    ← scanl_head]
 
 theorem sound : HorizontalScanChunkSeed.Goal := by
   intro b a

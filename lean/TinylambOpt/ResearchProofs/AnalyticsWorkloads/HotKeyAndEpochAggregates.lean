@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2dc632a62a
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2d899ea9b2
 import TinylambOpt.ResearchGoals.AnalyticsWorkloads.HotKeyAndEpochAggregates
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 These models describe plan alternatives for analytical SQL, with row multiplicity and
@@ -26,6 +29,9 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.AnalyticsWorkloads.HotKeyAndEpochAggregates
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (flatMap_congr_self)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2dc632a62a.V1 (sumOptList_char)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2d899ea9b2.V1 (beq_int_comm_h5 cons_append_perm_h2 filterMap_none_nil if_beq_zero_eq nnCount nnCount_eq_length nnSum nnSum_eq_sum nnSum_eq_zero_of_nnCount_eq_zero split_filter_perm_h2 sumOptListAux sumStep)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads.HotKeyAndEpochAggregates
@@ -231,13 +237,6 @@ private def bucketTail {β : Type} (cnt : β → Nat) (t : Nat) (gs : List β) :
 private def sortedByBuckets {β : Type} (cnt : β → Nat) (t : Nat) (gs : List β) : List β :=
   (gs.filter fun g => t < cnt g).mergeSort (leCnt cnt) ++ bucketTail cnt t gs
 
-private theorem flatMap_congr_self {α β : Type} (l : List α) (f g : α → List β)
-    (h : ∀ x ∈ l, f x = g x) : l.flatMap f = l.flatMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.flatMap_cons]
-      rw [h x (by simp), ih (by intro y hy; exact h y (by simp [hy]))]
 
 private theorem hybridOrder_eq (gs : List GroupCount) (t : Nat) :
     hybridOrder gs t = sortedByBuckets (fun g : GroupCount => g.2) t gs := by
@@ -275,26 +274,7 @@ private theorem mem_bucketTail_le {β : Type} (cnt : β → Nat) (t : Nat) (gs :
   have hpn : cnt p = n := by simpa using (List.mem_filter.mp hp).2
   omega
 
-private theorem cons_append_perm_h2 {α : Type} (a : α) : ∀ (l₁ l₂ : List α),
-    (a :: (l₁ ++ l₂)).Perm (l₁ ++ (a :: l₂))
-  | [], l₂ => by simp
-  | b :: l₁, l₂ =>
-      (List.Perm.swap a b (l₁ ++ l₂)).symm.trans ((cons_append_perm_h2 a l₁ l₂).cons b)
 
-private theorem split_filter_perm_h2 {β : Type} (p q : β → Bool) (rows : List β)
-    (hd : ∀ r ∈ rows, ¬(p r = true ∧ q r = true)) :
-    (rows.filter fun r => p r || q r).Perm ((rows.filter p) ++ (rows.filter q)) := by
-  induction rows with
-  | nil => simp
-  | cons r rows ih =>
-      have ih' := ih (by intro z hz; exact hd z (by simp [hz]))
-      by_cases hp : p r
-      · by_cases hq : q r
-        · exact False.elim (hd r (by simp) ⟨hp, hq⟩)
-        · simpa [hp, hq] using ih'.cons r
-      · by_cases hq : q r
-        · simpa [hp, hq] using (ih'.cons r).trans (cons_append_perm_h2 r (rows.filter p) (rows.filter q))
-        · simpa [hp, hq] using ih'
 
 private theorem bucketTail_perm {β : Type} (cnt : β → Nat) (t : Nat) (gs : List β) :
     (bucketTail cnt t gs).Perm (gs.filter fun g => cnt g ≤ t) := by
@@ -2312,15 +2292,6 @@ private theorem h2c_weighted_pairs (rs : List RRow) (k : Int) (l : LRow) :
         simp [hrk] at ih ⊢
         exact ih
 
-private theorem beq_int_comm_h5 (a b : Int) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have : a = b := by simpa using h
-    simp [this]
-  · intro h
-    have : b = a := by simpa using h
-    simp [this]
 
 private theorem rTotals_cnt (rs : List RRow) (k : Int) :
     (rTotals rs k).cnt = (rs.filter fun r => r.k == some k).length := by
@@ -2391,10 +2362,6 @@ private theorem pairsFM_nil_of_cnt_zero (rs : List RRow) (k : Int) (l : LRow)
   simp [zero] at hfst
   exact List.eq_nil_of_length_eq_zero hfst.1.symm
 
-private theorem filterMap_none_nil {α β : Type} : ∀ xs : List α,
-    xs.filterMap (fun _ => (none : Option β)) = []
-  | [] => rfl
-  | a :: xs => by simp [filterMap_none_nil xs]
 
 private theorem refJoinedPairs_cons (l : LRow) (ls : List LRow) (rs : List RRow) (g : Int) :
     refJoinedPairs (l :: ls) rs g =
@@ -2617,83 +2584,13 @@ private theorem hybridGroups_good (ls : List LRow) (rs : List RRow) (hot : Int �
     exact hv e he
 
 
-private def nnCount : List (Option Int) → Nat
-  | [] => 0
-  | none :: xs => nnCount xs
-  | some _ :: xs => nnCount xs + 1
 
-private def nnSum : List (Option Int) → Int
-  | [] => 0
-  | none :: xs => nnSum xs
-  | some v :: xs => v + nnSum xs
 
-private theorem nnSum_eq_zero_of_nnCount_eq_zero {xs : List (Option Int)}
-    (h : nnCount xs = 0) : nnSum xs = 0 := by
-  induction xs with
-  | nil => simp [nnSum]
-  | cons x xs ih =>
-      cases x with
-      | none => simpa [nnCount, nnSum] using ih h
-      | some v => simp [nnCount] at h
 
-private def sumStep (a v : Option Int) : Option Int :=
-  match a, v with
-  | none, y => y
-  | x, none => x
-  | some a, some b => some (a + b)
 
-private theorem sumOptListAux (acc : Option Int) (xs : List (Option Int)) :
-    xs.foldl sumStep acc =
-      match acc with
-      | none => if nnCount xs = 0 then none else some (nnSum xs)
-      | some a => if nnCount xs = 0 then some a else some (a + nnSum xs) := by
-  induction xs generalizing acc with
-  | nil => cases acc <;> simp [nnCount, nnSum]
-  | cons x xs ih =>
-      cases acc with
-      | none =>
-          cases x with
-          | none =>
-              change xs.foldl sumStep none = (if nnCount xs = 0 then none else some (nnSum xs))
-              exact ih (acc := none)
-          | some v =>
-              simp [sumStep, nnCount, nnSum]
-              rw [ih (acc := some v)]
-              by_cases h : nnCount xs = 0
-              · rw [nnSum_eq_zero_of_nnCount_eq_zero h]
-                simp [h]
-              · simp [h]
-      | some a =>
-          cases x with
-          | none =>
-              change xs.foldl sumStep (some a) =
-                (if nnCount xs = 0 then some a else some (a + nnSum xs))
-              exact ih (acc := some a)
-          | some v =>
-              simp [sumStep, nnCount, nnSum]
-              rw [ih (acc := some (a + v))]
-              by_cases h : nnCount xs = 0
-              · rw [nnSum_eq_zero_of_nnCount_eq_zero h]
-                simp [h]
-              · simp [h]
-                omega
 
-private theorem sumOptList_char (xs : List (Option Int)) :
-    sumOptList xs = if nnCount xs = 0 then none else some (nnSum xs) := by
-  change xs.foldl sumStep none = if nnCount xs = 0 then none else some (nnSum xs)
-  exact sumOptListAux none xs
 
-private theorem nnCount_eq_length (xs : List (Option Int)) :
-    nnCount xs = (xs.filterMap id).length := by
-  induction xs with
-  | nil => simp [nnCount]
-  | cons x xs ih => cases x <;> simp [nnCount, ih]
 
-private theorem nnSum_eq_sum (xs : List (Option Int)) :
-    nnSum xs = (xs.map fun v => v.getD 0).sum := by
-  induction xs with
-  | nil => simp [nnSum]
-  | cons x xs ih => cases x <;> simp [nnSum, ih]
 
 private theorem finish_eq_of_getD (h₁ h₂ : Groups) (g : Int)
     (heq : h₁.getD g (zero, zero) = h₂.getD g (zero, zero)) :
@@ -2701,9 +2598,6 @@ private theorem finish_eq_of_getD (h₁ h₂ : Groups) (g : Int)
   unfold finish
   rw [heq]
 
-private theorem if_beq_zero_eq (n : Nat) (x : Int) :
-    (if (n == 0) = true then (none : Option Int) else some x) = (if n = 0 then none else some x) := by
-  by_cases hn : n = 0 <;> simp [hn]
 
 private theorem finish_naive_ref (ls : List LRow) (rs : List RRow) (g : Int) :
     finish (naiveFold rs {} ls) g = refGroup ls rs g := by

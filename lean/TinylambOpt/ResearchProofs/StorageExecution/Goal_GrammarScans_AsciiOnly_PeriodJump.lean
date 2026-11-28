@@ -1,4 +1,6 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f5f00ef88c
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9724ee3e84
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_AsciiOnly_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9724ee3e84.V1 (power_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f5f00ef88c.V1 (samples)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -21,11 +25,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.AsciiOnly
 
 /-! Small-input truth check; inputs violating the cycle hypothesis are ignored. -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [65], .lit [200], .lit [65, 200], .lit [200, 65],
-    .cat (.lit [65]) (.lit [200]), .cat (.lit [200]) (.lit [65]),
-    .rep 0 (.lit [200]), .rep 2 (.lit [65]), .rep 3 (.lit []),
-    .rep 2 (.lit [65, 200]), .cat (.rep 2 (.lit [65])) (.lit [200]) ]
 
 private def check : Bool :=
   samples.all fun x => (List.range 2).all fun q =>
@@ -100,12 +99,6 @@ private theorem bad_flatten_replicate (k : Nat) (s : Bytes) :
 /-! The only compiled tables are the identity-like [0,1] and the
     constant-one table [1,1]. -/
 
-private theorem power_zero (t : Table) : power 0 t = List.range t.length := by
-  unfold power
-  split
-  · rfl
-  · rename_i h
-    omega
 
 private theorem power_id : ∀ n : Nat, power n [0, 1] = [0, 1] := by
   intro n

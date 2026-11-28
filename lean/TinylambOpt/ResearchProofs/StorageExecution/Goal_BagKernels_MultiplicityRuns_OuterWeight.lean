@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c6a1112933
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_MultiplicityRuns_OuterWeight
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c6a1112933.V1 (length_filter_eq_sum max_one_eq split_count sum_map_add)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.MultiplicityRuns
@@ -36,16 +38,6 @@ example : lhs [(3,2),(7,3)] [(7,1)] = rhs [(3,2),(7,3)] [(7,1)] := by decide
 example : lhs [(3,2),(3,4),(7,0)] [(3,1),(5,2)] = rhs [(3,2),(3,4),(7,0)] [(3,1),(5,2)] := by decide
 example : lhs [(3,0),(7,3)] [] = rhs [(3,0),(7,3)] [] := by decide
 
-private theorem split_count (l : List Nat) (x : Nat) (f : Nat → Nat) :
-    (l.map f).sum = l.count x * f x + ((l.filter fun y => !(y == x)).map f).sum := by
-  induction l with
-  | nil => simp
-  | cons y l ih =>
-      by_cases hy : y = x
-      · subst y
-        simp [ih, Nat.add_mul, Nat.add_assoc, Nat.add_comm]
-      · have hbeq : (y == x) = false := by simp [hy]
-        simp [hbeq, hy, ih, Nat.add_left_comm]
 
 private theorem sum_count_of_sub_aux : ∀ n (ks : List Nat), ks.length = n →
     ∀ (xs : List Nat) (f : Nat → Nat), (∀ x ∈ xs, x ∈ ks) →
@@ -165,24 +157,8 @@ private theorem weighted_eq_sum_expand (rs : List (Nat × Nat)) (f : Nat → Nat
     intro x hx
     exact mem_expand_mem_keys hx)
 
-private theorem length_filter_eq_sum (l : List Nat) (p : Nat → Bool) :
-    (l.filter p).length = (l.map fun x => if p x then 1 else 0).sum := by
-  induction l with
-  | nil => simp
-  | cons x l ih => by_cases hp : p x <;> simp [hp, ih, Nat.add_comm]
 
-private theorem sum_map_add (l : List Nat) (g h : Nat → Nat) :
-    (l.map fun x => g x + h x).sum = (l.map g).sum + (l.map h).sum := by
-  induction l with
-  | nil => simp
-  | cons x l ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem max_one_eq (n : Nat) : max 1 n = n + if n = 0 then 1 else 0 := by
-  by_cases h : n = 0
-  · simp [h]
-  · have hle : 1 ≤ n := by omega
-    rw [Nat.max_eq_right hle]
-    simp [h]
 
 theorem sound_OuterWeight : OuterWeight.Goal := by
   intro a c

@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bdf06ec135
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_57f09e764f
 import TinylambOpt.ResearchGoals.JitKernels.ExcursionGuards
 
 /-!
@@ -17,17 +19,11 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ExcursionGuards_ReverseChunkRange
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bdf06ec135.V1 (path_shift)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_57f09e764f.V1 (some_max some_min)
 open TinylambOpt.ResearchGoals.JitKernels.ExcursionGuards
 
-private theorem some_min (xs : List Int) : ∃ m, (path xs).min? = some m := by
-  cases h : (path xs).min? with
-  | some m => exact ⟨m, rfl⟩
-  | none => exact absurd (List.min?_eq_none_iff.mp h) (by simp [path])
 
-private theorem some_max (xs : List Int) : ∃ m, (path xs).max? = some m := by
-  cases h : (path xs).max? with
-  | some m => exact ⟨m, rfl⟩
-  | none => exact absurd (List.max?_eq_none_iff.mp h) (by simp [path])
 
 private theorem foldr_flip_sum :
     ∀ (t : List Int) (c : Int), List.foldr (flip (·+·)) c t = c + t.sum := by
@@ -40,16 +36,6 @@ private theorem foldr_flip_sum :
     simp only [flip]
     omega
 
-private theorem path_shift (u : Int) :
-    ∀ (t : List Int), t.scanl (·+·) u = (path t).map (u + ·) := by
-  intro t
-  induction t generalizing u with
-  | nil => simp [path]
-  | cons c s ih =>
-    simp only [List.scanl_cons, path, Int.zero_add, Int.add_zero, List.map_cons]
-    rw [ih (u + c), ih c, List.map_map, List.cons.injEq]
-    refine ⟨rfl, congrArg (fun h => List.map h (path s))
-      (funext (fun x => by simp only [Function.comp_apply]; omega))⟩
 
 private theorem scanr_map_sum :
     ∀ (xs : List Int) (c : Int),

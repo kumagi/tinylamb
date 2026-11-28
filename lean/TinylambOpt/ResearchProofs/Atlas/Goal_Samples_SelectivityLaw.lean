@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2587d7cb03
 import TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 
 /-!
@@ -15,37 +16,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Samples_SelectivityLaw
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2587d7cb03.V1 (countP_map_comp samples_mem_length)
 
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds
 open TinylambOpt.ResearchGoals.Atlas.SynopsisBounds.Samples
 
-/-- Counting under a mapped list is counting the pulled-back predicate. -/
-private theorem countP_map_comp {α β : Type} (ss : List α) (f : α → β) (p : β → Bool) :
-    (ss.map f).countP p = ss.countP (fun s => p (f s)) := by
-  induction ss with
-  | nil => simp
-  | cons s ss ih =>
-      simp only [List.map_cons, List.countP_cons]
-      rw [ih]
 
-/-- Every enumerated sample has exactly the requested length. -/
-private theorem samples_mem_length {α : Type} : ∀ (xs : List α) (k : Nat) (s : List α),
-    s ∈ samples k xs → s.length = k
-  | [], k, s, hs => by
-      cases k with
-      | zero => simp [samples] at hs; subst s; rfl
-      | succ k => simp [samples] at hs
-  | x :: xs, k, s, hs => by
-      cases k with
-      | zero => simp [samples] at hs; subst s; rfl
-      | succ k =>
-          rw [samples, List.mem_append] at hs
-          rcases hs with hs | hs
-          · exact samples_mem_length xs (k + 1) s hs
-          · rw [List.mem_map] at hs
-            rcases hs with ⟨t, ht, rfl⟩
-            simp only [List.length_cons]
-            rw [samples_mem_length xs k t ht]
 
 private theorem count_true_le_length (s : List Bool) : s.count true ≤ s.length := by
   induction s with

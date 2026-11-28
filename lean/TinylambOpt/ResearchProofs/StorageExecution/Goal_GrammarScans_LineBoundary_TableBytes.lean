@@ -1,5 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c7cd1ab5a7
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_TableBytes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c7cd1ab5a7.V1 (applyT_chain)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length power_unfold)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.LineBoundary
@@ -24,21 +28,8 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 of a compiled table is below 3 <= 2 ^ width (states-1) = 4. The bit-packing
 inverse law then recovers the table from its packed bytes. -/
 
-private theorem chain_length (a b : Table) : (chain a b).length = a.length := by
-  simp [chain]
 
-private theorem applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  have hq' : q < (chain a b).length := by simpa [chain_length] using hq
-  simp [applyT, List.getElem?_eq_getElem hq, chain]
 
-private theorem power_unfold (n : Nat) (t : Table) (hn : n ≠ 0) :
-    power n t =
-      let h := power (n / 2) t
-      let sq := chain h h
-      if n % 2 == 0 then sq else chain sq t := by
-  rw [power.eq_def n t]
-  simp [hn]
 
 private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
   induction n using Nat.strongRecOn with

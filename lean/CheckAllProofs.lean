@@ -3,8 +3,9 @@ import Lean.Util.CollectAxioms
 import Lean.Elab.Command
 
 /-!
-This audit checks exported Lean theorems for dependencies on admitted proofs. It
-verifies that the SQL equivalence and execution results do not rely on sorry.
+This audit checks Goal coverage across the exported Lean environment: every
+`*.Goal` constant must have a corresponding theorem referencing it.
+(Sorry/axiom auditing is performed by `CheckProofs.lean`.)
 -/
 
 open Lean

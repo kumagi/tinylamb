@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_a50d125769
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_PatchedOctet_StrictSavings
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_a50d125769.V1 (charge_add_saved)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet
@@ -33,15 +35,6 @@ private theorem page_saving (p : List Nat) :
     rw [Nat.min_eq_right h']
     omega
 
-private theorem charge_add_saved (f : Writer) (fee : Nat) (ps : List (List Nat)) :
-    charge f fee ps + (ps.map (saved f)).sum =
-      (ps.map (fun p => fee + chosen f p + saved f p)).sum := by
-  induction ps with
-  | nil => simp [charge]
-  | cons p ps ih =>
-      have ih' := ih
-      simp only [charge, List.map_cons, List.sum_cons] at ih' ⊢
-      omega
 
 theorem sound_StrictSavings : StrictSavings.Goal := by
   intro ps fee

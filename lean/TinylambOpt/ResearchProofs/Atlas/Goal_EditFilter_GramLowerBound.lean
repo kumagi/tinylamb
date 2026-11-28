@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_74cadc491a
 
 /-!
 SQL string predicates can use encoded or summarized text when the modeled match,
@@ -16,6 +17,7 @@ set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EditFilter_GramLowerBound
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_74cadc491a.V1 (sum_map_le sum_map_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.EditFilter
@@ -42,13 +44,6 @@ private theorem nodupEraseDups : ∀ xs : List Word, xs.eraseDups.Nodup := by
               omega
             · rfl
 
-private theorem sum_map_le_map {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      exact Nat.add_le_add (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
 
 private theorem sum_map_add {α : Type} (l : List α) (f g : α → Nat) :
     (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
@@ -56,14 +51,6 @@ private theorem sum_map_add {α : Type} (l : List α) (f g : α → Nat) :
   | nil => simp
   | cons x xs ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
-private theorem sum_map_zero {α : Type} (l : List α) (f : α → Nat)
-    (h : ∀ x ∈ l, f x = 0) : (l.map f).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h x (by simp)]
-      simpa using ih (fun y hy => h y (by simp [hy]))
 
 private theorem sum_map_filter_eq {α : Type} (l : List α) (f : α → Nat) (p : α → Bool)
     (hz : ∀ x ∈ l, p x = false → f x = 0) :
@@ -88,7 +75,7 @@ private theorem shared_le_of_counts (A X Y : List Word) (f : Word → Nat) (q : 
   calc
     (A.eraseDups.map (fun g => min (A.count g) (X.count g))).sum
         ≤ (A.eraseDups.map (fun g => min (A.count g) (Y.count g) + f g)).sum := by
-            apply sum_map_le_map
+            apply sum_map_le
             intro g hg
             have hg' := hcnt g
             omega
@@ -350,14 +337,14 @@ private theorem shared_cons_cons_ge_add_one (h : Word) (X Y : List Word) :
   have hmemh : h ∈ K := by simp [K, List.mem_eraseDups]
   have hsum_ge : (K.map (fun g => min ((h::X).count g) ((h::Y).count g))).sum ≥
       (K.map (fun g => min (X.count g) (Y.count g))).sum + 1 := by
-    -- prove by induction on K with nodup and hmemh? Use sum_map_le_map style
+    -- prove by induction on K with nodup and hmemh? Use sum_map_le style
     have hpoint : ∀ g ∈ K, min (X.count g) (Y.count g) + (if h == g then 1 else 0) ≤
         min ((h::X).count g) ((h::Y).count g) := by
       intro g hg
       simp [List.count_cons]
     have hstep : (K.map (fun g => min (X.count g) (Y.count g) + (if h == g then 1 else 0))).sum ≤
         (K.map (fun g => min ((h::X).count g) ((h::Y).count g))).sum := by
-      apply sum_map_le_map
+      apply sum_map_le
       intro g hg
       exact hpoint g hg
     rw [sum_map_add] at hstep
@@ -372,7 +359,7 @@ private theorem shared_le_length_left (X Y : List Word) : shared X Y ≤ X.lengt
     rw [List.mem_eraseDups]
     exact hg)
   rw [← h]
-  apply sum_map_le_map
+  apply sum_map_le
   intro g hg
   exact Nat.min_le_left _ _
 
@@ -434,7 +421,7 @@ private theorem deficit_triangle (A B C : List Word) :
           (K.map (fun g => min (A.count g) (B.count g) + min (B.count g) (C.count g))).sum := by
               rw [sum_map_add]
       _ ≤ (K.map (fun g => min (A.count g) (C.count g) + B.count g)).sum := by
-              apply sum_map_le_map
+              apply sum_map_le
               intro g hg
               omega
       _ = (K.map (fun g => min (A.count g) (C.count g))).sum +

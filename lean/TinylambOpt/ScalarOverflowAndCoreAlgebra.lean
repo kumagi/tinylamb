@@ -37,7 +37,7 @@ namespace TinylambOpt
 def plainJoin {L R : Type} (onPred : L → R → SqlBool) (L_tbl : Rel L) (R_tbl : Rel R) : Rel (L × R) :=
   L_tbl.flatMap (fun l => (R_tbl.filter (fun r => (onPred l r).inWhere)).map (fun r => (l, r)))
 
-private theorem filter_const_true {α : Type} : ∀ xs : List α, xs.filter (fun _ => true) = xs
+theorem filter_const_true {α : Type} : ∀ xs : List α, xs.filter (fun _ => true) = xs
   | [] => rfl
   | x :: xs => by simp [filter_const_true xs]
 

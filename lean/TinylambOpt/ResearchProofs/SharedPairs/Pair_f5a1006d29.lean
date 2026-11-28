@@ -1,0 +1,22 @@
+
+set_option maxHeartbeats 400000
+set_option maxRecDepth 20000
+set_option linter.unusedSimpArgs false
+set_option linter.deprecated false
+
+namespace TinylambOpt.ResearchProofs.SharedPairs.Pair_f5a1006d29
+
+namespace V1
+theorem beq_comm {α : Type} [BEq α] [LawfulBEq α] (a b : α) : (a == b) = (b == a) := by
+  apply Bool.eq_iff_iff.mpr
+  constructor
+  · intro h
+    have heq : a = b := beq_iff_eq.mp h
+    simp [heq]
+  · intro h
+    have heq : b = a := beq_iff_eq.mp h
+    simp [heq]
+
+end V1
+
+end TinylambOpt.ResearchProofs.SharedPairs.Pair_f5a1006d29

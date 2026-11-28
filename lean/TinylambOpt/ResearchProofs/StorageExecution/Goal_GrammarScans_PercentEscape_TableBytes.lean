@@ -1,5 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_706ad708f5
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bc3d1a43c3
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d8793f9f35
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +19,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_PercentEscape_TableBytes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d8793f9f35.V1 (gs_compile_length gs_power_length)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_706ad708f5.V1 (samples)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bc3d1a43c3.V1 (GsClosed gs_applyT_chain)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -23,13 +29,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans.PercentEscape
 
 /-! Truth check on small inputs. The reader has four states, so the chosen bit
 width is two and each compiled table entry must be below four. -/
-private def samples : List Rope :=
-  [ .lit [], .lit [37], .lit [37, 52], .lit [37, 70, 65], .lit [37, 52, 70],
-    .lit [65, 37, 102], .lit [37, 37], .lit [37, 52, 70, 37],
-    .cat (.lit [37]) (.lit [52, 70]), .cat (.lit [65]) (.lit [37, 70]),
-    .rep 0 (.lit [37]), .rep 2 (.lit [37, 52]), .rep 3 (.lit []),
-    .rep 2 (.lit [37, 52, 70]), .rep 3 (.lit [37, 37]),
-    .cat (.rep 2 (.lit [37, 52])) (.lit [70]) ]
 
 private def check : Bool :=
   samples.all fun x =>
@@ -43,30 +42,9 @@ example : check := by native_decide
 
 /-! Generic table lemmas, proved locally so this file is self-contained. -/
 
-private theorem gs_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp
-      · rename_i hn
-        split <;> simp only [chain, List.length_map] <;>
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem gs_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, gs_power_length, ih]
 
-private theorem gs_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
-private def GsClosed (r : Reader) : Prop :=
-  ∀ q b, q < r.states → r.step q b < r.states
 
 private theorem gs_foldl_closed (r : Reader) (h : GsClosed r) (s : Bytes) (q : Nat)
     (hq : q < r.states) : s.foldl r.step q < r.states := by

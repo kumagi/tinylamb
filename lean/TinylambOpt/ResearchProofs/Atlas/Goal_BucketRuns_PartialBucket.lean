@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_f312251891
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ff5e4d3db2
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -14,27 +17,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_BucketRuns_PartialBucket
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ff5e4d3db2.V1 (countP_map_snd)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_f312251891.V1 (range_filterMap_all)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.BucketRuns
 
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
 
-private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
-    (h : ∀ i, i < n → f i = some (g i)) :
-    (List.range n).filterMap f = (List.range n).map g := by
-  rw [← filterMap_some_eq_map (List.range n) g]
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ]
-      simp only [List.filterMap_append]
-      rw [ih (fun i hi => h i (by omega))]
-      simp [h n (by omega)]
 
 private theorem rows_map (c : Config) :
     rows layout c = (List.range c.n).map (fun i =>
@@ -44,11 +34,6 @@ private theorem rows_map (c : Config) :
   intro i hi
   simp [layout]
 
-private theorem countP_map_snd {α β : Type} [BEq β] (l : List α) (f : α → β) (v : β) :
-    (l.map (fun x => (x, f x))).countP (fun r => r.2 == v) = l.countP (fun x => f x == v) := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [List.countP_cons, ih]
 
 private theorem value_eq_iff (c : Config) (j i : Nat) (hstep : c.step ≠ 0) :
     (c.base + c.step * ((i / width c : Nat) : Int) == c.base + c.step * (j : Int)) = true ↔

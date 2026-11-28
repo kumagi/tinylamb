@@ -1,4 +1,7 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3dbe829758
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c543ba4ac7
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e7934f1428
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -16,6 +19,9 @@ set_option linter.unusedSimpArgs false
 set_option linter.unnecessarySimpa false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_NetworkBitOrder_MaskedPatch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e7934f1428.V1 (rev8_rev8)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3dbe829758.V1 (rev8)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c543ba4ac7.V1 (rowBits_testBit rowMask_testBit testBit_foldl_if_or testBit_foldl_or)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
@@ -32,26 +38,7 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.NetworkBitOrder
 
 /-! ## Generic test-bit infrastructure -/
 
-private theorem testBit_foldl_if_or {α : Type} (l : List α) (f : α → Nat)
-    (c : α → Bool) (acc p : Nat) :
-    (l.foldl (fun a x => if c x then a ||| f x else a) acc).testBit p =
-      (acc.testBit p || l.any (fun x => c x && (f x).testBit p)) := by
-  induction l generalizing acc with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      have hih := ih (if c x then acc ||| f x else acc)
-      exact hih.trans (by
-        by_cases hc : c x = true
-        · simp [hc, Nat.testBit_or, Bool.or_assoc]
-        · have hc' : c x = false := by cases h : c x <;> simp_all
-          simp [hc'])
 
-private theorem testBit_foldl_or {α : Type} (l : List α) (f : α → Nat)
-    (acc p : Nat) :
-    (l.foldl (fun a x => a ||| f x) acc).testBit p =
-      (acc.testBit p || l.any (fun x => (f x).testBit p)) := by
-  simpa using (testBit_foldl_if_or l f (fun _ => true) acc p)
 
 /-- A conditional-OR fold started from `acc` is `acc` OR the same fold from zero. -/
 private theorem foldl_cond_or_acc {α : Type} (l : List α) (p : α → Bool)
@@ -68,20 +55,7 @@ private theorem foldl_cond_or_acc {α : Type} (l : List α) (p : α → Bool)
       · simp only [List.foldl_cons, hp, ite_false]
         exact ih acc
 
-private theorem rowMask_testBit (l : Layout) (n w i p : Nat) :
-    (rowMask l n w i).testBit p =
-      (lanes w).any (fun b => decide (l.bit n w i b = p)) := by
-  unfold rowMask
-  simpa [Nat.testBit_two_pow] using
-    (testBit_foldl_or (lanes w) (fun b : Nat => 2 ^ l.bit n w i b) 0 p)
 
-private theorem rowBits_testBit (l : Layout) (n w i x p : Nat) :
-    (rowBits l n w i x).testBit p =
-      (lanes w).any (fun b => x.testBit b && decide (l.bit n w i b = p)) := by
-  unfold rowBits
-  simpa [Nat.testBit_two_pow] using
-    (testBit_foldl_if_or (lanes w) (fun b : Nat => 2 ^ l.bit n w i b)
-      (fun b : Nat => x.testBit b) 0 p)
 
 private theorem any_zipIdx_eq_range {α : Type} (xs : List α) (f : α → Nat → Bool) :
     xs.zipIdx.any (fun z => f z.1 z.2) =
@@ -149,18 +123,7 @@ private theorem image_testBit (l : Layout) (w : Nat) (xs : List Nat) (p : Nat) :
 
 /-! ## NetworkBitOrder injectivity -/
 
-/-- Reversing the three low bits of each byte is an involution. -/
-private def rev8 (p : Nat) : Nat := p / 8 * 8 + (7 - p % 8)
 
-private theorem rev8_involutive (p : Nat) : rev8 (rev8 p) = p := by
-  unfold rev8
-  have hmod : p % 8 < 8 := Nat.mod_lt p (by omega)
-  have h1 : (p / 8 * 8 + (7 - p % 8)) / 8 = p / 8 := by omega
-  have h2 : (p / 8 * 8 + (7 - p % 8)) % 8 = 7 - p % 8 := by omega
-  rw [h1, h2]
-  have h3 : 7 - (7 - p % 8) = p % 8 := by omega
-  rw [h3]
-  simpa [Nat.mul_comm] using Nat.div_add_mod p 8
 
 /-- For rows below `n`, the tight position `i*w + b` is unique, and the byte-wise
 bit reversal is injective, so distinct (row, lane) pairs own distinct bit cells. -/
@@ -170,7 +133,7 @@ private theorem injective_bits : ∀ n w i j a b, i < n → j < n → a < w → 
   change rev8 (i * w + a) = rev8 (j * w + b) at h
   have hpq : i * w + a = j * w + b := by
     have hh := congrArg rev8 h
-    simpa [rev8_involutive] using hh
+    simpa [rev8_rev8] using hh
   have hw : 0 < w := by omega
   have hab : a = b := by
     have hm := congrArg (fun t : Nat => t % w) hpq

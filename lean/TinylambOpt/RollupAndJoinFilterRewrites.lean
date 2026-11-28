@@ -1,5 +1,6 @@
 import TinylambOpt.UnionAndJoinRewrites
 import TinylambOpt.PredicateAndRelationalLowering
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc
 
 /-!
 These proofs relate multi-level rollups to merged partial states and show when filters
@@ -26,6 +27,7 @@ Named results include `rollup_two_level_state_combine_sound`,
 -/
 
 namespace TinylambOpt
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc.V1 (nodup_filter_local)
 
 /-!
 ## 共通の小道具
@@ -72,16 +74,6 @@ private theorem foldStates_congr {K : Type} (dom : List K) {f g : K → AggState
       rw [h k (List.mem_cons_self ..)]
       exact congrArg (stateMerge (g k)) (ih (fun k' hk' => h k' (List.mem_cons_of_mem k hk')))
 
-private theorem nodup_filter_local {α : Type} (p : α → Bool) {l : List α}
-    (h : l.Nodup) : (l.filter p).Nodup := by
-  induction l with
-  | nil => exact List.nodup_nil
-  | cons x xs ih =>
-      have hx : x ∉ xs := (List.nodup_cons.mp h).1
-      have hxs : xs.Nodup := (List.nodup_cons.mp h).2
-      by_cases hp : p x
-      · simp [List.filter, hp, List.nodup_cons, hx, ih hxs]
-      · simpa [List.filter, hp] using ih hxs
 
 private theorem stateOfKey_append {Row K : Type} [DecidableEq K]
     (key : Row → K) (valOf : Row → Option Int) (r1 r2 : Rel Row) (k : K) :

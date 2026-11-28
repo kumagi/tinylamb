@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c63d80d07d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Drawdown_CrossExtreme
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c63d80d07d.V1 (max0_append max0_cons measure_cons pairs_cons zipIdx_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -30,37 +32,9 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
       if lhs != rhs then bad := (x, y) :: bad
   pure bad
 
-private theorem zipIdx_succ {α : Type} (l : List α) (n : Nat) :
-    l.zipIdx (n + 1) = (l.zipIdx n).map (fun x => (x.1, x.2 + 1)) := by
-  induction l generalizing n with
-  | nil => simp
-  | cons a l ih => simp [List.zipIdx, ih, Nat.add_assoc]
 
-private theorem pairs_cons (a : Int) (xs : Series) :
-    pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by
-  unfold pairs
-  simp [List.zipIdx]
-  rw [zipIdx_succ]
-  rw [List.flatMap_map]
 
-private theorem max0_cons (c : Int) (l : List Int) : max0 (c :: l) = max c (max0 l) := by
-  unfold max0
-  rw [List.max?_cons]
-  cases h : l.max? with
-  | none =>
-      simp
-      omega
-  | some m =>
-      simp
-      omega
 
-private theorem max0_append (l₁ l₂ : List Int) :
-    max0 (l₁ ++ l₂) = max (max0 l₁) (max0 l₂) := by
-  induction l₁ with
-  | nil => simp [max0]
-  | cons a l₁ ih =>
-      rw [List.cons_append, max0_cons, ih, max0_cons]
-      omega
 
 private theorem measure_nonneg (x : Series) : 0 ≤ Drawdown.measure x := by
   unfold Drawdown.measure max0
@@ -72,17 +46,6 @@ private theorem measure_singleton (a : Int) : Drawdown.measure [a] = 0 := by
 private theorem max_singleton (a : Int) : ([a].max?.getD 0) = a := by
   simp
 
-private theorem measure_cons (a : Int) (xs : Series) :
-    Drawdown.measure (a :: xs) =
-      max (Drawdown.measure xs) (max0 (xs.map (fun b => a - b))) := by
-  unfold Drawdown.measure
-  rw [pairs_cons]
-  rw [List.map_append]
-  rw [max0_append]
-  rw [List.map_map]
-  change max (max0 (xs.map (fun b => a - b))) (max0 ((pairs xs).map (fun p => p.1 - p.2))) =
-    max (max0 ((pairs xs).map (fun p => p.1 - p.2))) (max0 (xs.map (fun b => a - b)))
-  omega
 
 private theorem min_cons_getD (a : Int) (l : Series) (hl : l ≠ []) :
     (a :: l).min?.getD 0 = min a (l.min?.getD 0) := by

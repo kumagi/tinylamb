@@ -1,4 +1,14 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6645b993f5
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_c7d2ad15a1
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_7a7a5fb6db
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_3ecc10d1a4
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_69db0f41d6
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_09a132bdfe
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5e34cf8e66
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e7e58a8771
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_57b3ff4719
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d07a72f2e3
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -22,6 +32,16 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.TwoHopAntiWitnessCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d07a72f2e3.V1 (integrate_mul_left)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_57b3ff4719.V1 (put_pinned)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e7e58a8771.V1 (erase_erase_filter filter_and_ne_of_not_mem filter_and_ne_of_not_mem2 filter_ne_eq_erase product_filter_mul put_comm_ne put_src_dst_value)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5e34cf8e66.V1 (put_dst_dst_value sum_filter_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6645b993f5.V1 (carts carts_length carts_mem_cons compatProp domain domain_nodup encode heads map_eq_on_mem nat_sum_congr nat_sum_const nodup_filter nodup_flatMap nodup_map not_mem_erase_self_of_nodup perm_of_nodup_mem prod_indicator put_get_other rootOf rsum rsum_add rsum_sub rsum_succ satisfies sum_congr sum_filter_indicator sum_flatMap sum_if_prop sum_mul_ite_const sum_perm_int supportList supportList_length supportList_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_c7d2ad15a1.V1 (bindings put_self sum_add sum_mul_left sum_mul_right sum_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_7a7a5fb6db.V1 (put_put_same)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_3ecc10d1a4.V1 (bin)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_69db0f41d6.V1 (Respects product_respects_eq respects_value)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_09a132bdfe.V1 (sum_sub)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.TwoHopAntiWitness
@@ -29,44 +49,12 @@ open TinylambOpt.ResearchGoals.Frontiers.Contractions (total dot)
 
 /-! Basic finite sums and integration. -/
 
-private abbrev rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem sum_congr {α} (l : List α) (f g : α → Int)
-    (h : ∀ x ∈ l, f x = g x) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
-private theorem sum_zero {α} (l : List α) : (l.map (fun _ => (0 : Int))).sum = 0 := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp [ih]
 
-private theorem sum_add {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_assoc, Int.add_left_comm]
 
-private theorem sum_sub {α} (l : List α) (f g : α → Int) :
-    (l.map (fun x => f x - g x)).sum = (l.map f).sum - (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]; omega
 
-private theorem sum_mul_left {α} (l : List α) (c : Int) (f : α → Int) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.mul_add]
 
-private theorem sum_mul_right {α} (l : List α) (f : α → Int) (c : Int) :
-    (l.map (fun x => f x * c)).sum = (l.map f).sum * c := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.add_mul]
 
 private theorem sum_swap {α β} (l : List α) (l' : List β) (F : α → β → Int) :
     (l.map (fun a => (l'.map (F a)).sum)).sum =
@@ -77,8 +65,6 @@ private theorem sum_swap {α β} (l : List α) (l' : List β) (F : α → β →
       exact (sum_zero l').symm
   | cons a l ih => simp [ih, sum_add]
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
 private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
     rsum n f = rsum n g := by
@@ -88,17 +74,7 @@ private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f
       rw [rsum_succ, rsum_succ, ih (fun i hi => h i (Nat.lt_succ_of_lt hi)),
         h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
-private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i - g i) = rsum n f - rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih => rw [rsum_succ, rsum_succ, rsum_succ, ih]; omega
 
 private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
     rsum n (fun i => c * f i) = c * rsum n f := sum_mul_left (List.range n) c f
@@ -131,24 +107,9 @@ private theorem rsum_product (n m : Nat) (f g : Nat → Int) :
             exact rsum_const_mul m (f i) g
     _ = rsum n f * rsum m g := rsum_mul_const n f (rsum m g)
 
-private theorem put_self (b : Bind) (v x : Nat) : put b v x v = x := by simp [put]
 
-private theorem put_put_same (b : Bind) (v x y : Nat) : put (put b v x) v y = put b v y := by
-  funext i
-  by_cases h : i == v <;> simp [put, h]
 
-private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
-  funext i
-  by_cases h : i == v
-  · have hi : i = v := Nat.eq_of_beq_eq_true h
-    subst i
-    simp [put]
-  · simp [put, h]
 
-private theorem put_comm_ne (b : Bind) (v w x y : Nat) (h : v ≠ w) :
-    put (put b v x) w y = put (put b w y) v x := by
-  funext i
-  by_cases hi : i = v <;> by_cases hj : i = w <;> simp_all [put]
 
 private theorem integrate_congr (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind → Int)
     (h : ∀ x, f x = g x) : integrate n vs b f = integrate n vs b g := by
@@ -233,11 +194,6 @@ private theorem integrate_sub (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind �
   | nil => simp [integrate]
   | cons v vs ih => simp [integrate, ih, sum_sub]
 
-private theorem integrate_mul_left (n : Nat) (vs : List Nat) (b : Bind) (c : Int) (f : Bind → Int) :
-    integrate n vs b (fun x => c * f x) = c * integrate n vs b f := by
-  induction vs generalizing b with
-  | nil => simp [integrate]
-  | cons v vs ih => simp [integrate, ih, sum_mul_left]
 
 private theorem integrate_mul_right (n : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) (c : Int) :
     integrate n vs b (fun x => f x * c) = integrate n vs b f * c := by
@@ -261,25 +217,8 @@ private theorem integrate_list_sum {α} (n : Nat) (vs : List Nat) (b : Bind)
 
 /-! Variable elimination is exact for scoped factors. -/
 
-private def Respects (f : Factor) : Prop :=
-  ∀ b b', (∀ v, f.scope.contains v = true → b v = b' v) → f.get b = f.get b'
 
-private theorem respects_value (db : DB) (a : Atom) :
-    Respects ⟨[a.src, a.dst], value db a⟩ := by
-  intro b b' h
-  simp only [value]
-  rw [h a.src (by simp), h a.dst (by simp)]
 
-private theorem product_respects_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
-    {b b' : Bind} (heq : ∀ f ∈ fs, ∀ v, f.scope.contains v = true → b v = b' v) :
-    product fs b = product fs b' := by
-  induction fs with
-  | nil => rfl
-  | cons f fs ih =>
-      simp only [product, List.map_cons, List.prod_cons]
-      rw [h f (by simp) b b' (heq f (by simp))]
-      change f.get b' * product fs b = f.get b' * product fs b'
-      rw [ih (fun g hg => h g (by simp [hg])) (fun g hg => heq g (by simp [hg]))]
 
 private theorem product_put_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
     (hnot : ∀ f ∈ fs, f.scope.contains v = false) (b : Bind) (x : Nat) :
@@ -325,13 +264,6 @@ private theorem mem_partition_notp (p : Factor → Bool) {l : List Factor} {a : 
   · simp [hp] at hn
   · simpa using hp
 
-private theorem product_filter_mul (p : α → Bool) (l : List α) (g : α → Int) :
-    ((l.filter p).map g).prod * ((l.filter (fun x => !p x)).map g).prod = (l.map g).prod := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      by_cases h : p a = true <;>
-        simp [h, ih, Int.mul_assoc, Int.mul_comm, Int.mul_left_comm]
 
 private theorem product_partition_get (p : Factor → Bool) (l : List Factor) (b : Bind) :
     product (List.partition p l).fst b * product (List.partition p l).snd b = product l b := by
@@ -414,19 +346,8 @@ private theorem elimination_eq_reference (p : Pattern) (n : Nat) (db : DB) (b : 
 
 /-! Anchored repair: telescope the product, then pin the changed atom. -/
 
-private theorem put_get_other (b : Bind) (v w x : Nat) (h : w ≠ v) :
-    put b v x w = b w := by
-  have h' : (w == v) = false := by
-    cases hw : w == v <;> simp_all
-  simp [put, h']
 
-private theorem put_src_dst_value (b : Bind) (src dst u v : Nat) (hne : src ≠ dst) :
-    put (put b src u) dst v src = u := by
-  rw [put_get_other (put b src u) dst src v hne]
-  simp [put]
 
-private theorem put_dst_dst_value (b : Bind) (src dst u v : Nat) :
-    put (put b src u) dst v dst = v := by simp [put]
 
 private theorem integrate_fixed (n : Nat) (vs : List Nat) (b : Bind) (v : Nat)
     (hv : v ∉ vs) (F : Nat → Bind → Int) :
@@ -455,99 +376,10 @@ private theorem integrate_fixed2 (n : Nat) (vs : List Nat) (b : Bind) (v w : Nat
     _ = integrate n vs b (fun x => F (b v) (b w) x) :=
           integrate_fixed n vs b w hw (fun u x => F (b v) u x)
 
-private theorem sum_filter_eq {α} (l : List α) (p : α → Bool) (g : α → Int)
-    (h : ∀ x ∈ l, p x = false → g x = 0) :
-    ((l.filter p).map g).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases hx : p x = true
-      · simp [hx, ih (fun y hy hp => h y (by simp [hy]) hp)]
-      · have hx0 : p x = false := by cases h' : p x <;> simp_all
-        have hz : g x = 0 := h x (by simp) hx0
-        simp [hx, hz, ih (fun y hy hp => h y (by simp [hy]) hp)]
 
-private theorem filter_ne_eq_erase (vs : List Nat) (a : Nat) (hnd : vs.Nodup) :
-    vs.filter (fun v => v != a) = vs.erase a := by
-  induction vs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hp := List.pairwise_cons.mp hnd
-      have hnd' : xs.Nodup := hp.2
-      by_cases hxa : x == a
-      · have hx : x = a := Nat.eq_of_beq_eq_true hxa
-        subst x
-        have hna : a ∉ xs := by intro h; exact hp.1 a h rfl
-        simp [List.erase_cons_head, hna, ih hnd']
-      · have hxa' : (x != a) = true := by simpa using hxa
-        simp [List.erase_cons_tail hxa, hxa', ih hnd']
 
-private theorem filter_and_ne_of_not_mem (l : List Nat) (a b : Nat) (ha : a ∉ l) :
-    l.filter (fun v => v != a && v != b) = l.filter (fun v => v != b) := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      have hxna : x ≠ a := by intro h; subst x; exact ha (by simp)
-      have hxne : (x != a) = true := by simpa using hxna
-      have haxs : a ∉ xs := by intro h; exact ha (by simp [h])
-      by_cases hxb : x == b
-      · have hx : x = b := Nat.eq_of_beq_eq_true hxb
-        subst x
-        simp [ih haxs]
-      · have hxb' : (x != b) = true := by simpa using hxb
-        simp [hxne, hxb', ih haxs]
 
-private theorem filter_and_ne_of_not_mem2 (l : List Nat) (a b : Nat) (hb : b ∉ l) :
-    l.filter (fun v => v != a && v != b) = l.filter (fun v => v != a) := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      have hxb : x ≠ b := by intro h; subst x; exact hb (by simp)
-      have hxb' : (x != b) = true := by simpa using hxb
-      have hbxs : b ∉ xs := by intro h; exact hb (by simp [h])
-      by_cases hxa : x == a
-      · have hx : x = a := Nat.eq_of_beq_eq_true hxa
-        subst x
-        simp [ih hbxs]
-      · have hxa' : (x != a) = true := by simpa using hxa
-        simp [hxa', hxb', ih hbxs]
 
-private theorem erase_erase_filter (vs : List Nat) (a b : Nat) (hnd : vs.Nodup) :
-    (vs.erase a).erase b = vs.filter (fun v => v != a && v != b) := by
-  induction vs with
-  | nil => rfl
-  | cons x xs ih =>
-      have hp := List.pairwise_cons.mp hnd
-      have hnd' : xs.Nodup := hp.2
-      by_cases hxa : x == a
-      · have hx : x = a := Nat.eq_of_beq_eq_true hxa
-        subst x
-        have hna : a ∉ xs := by intro h; exact hp.1 a h rfl
-        rw [List.erase_cons_head]
-        change xs.erase b = (a :: xs).filter (fun v => v != a && v != b)
-        simp only [List.filter_cons]
-        rw [if_neg (by simp)]
-        rw [filter_and_ne_of_not_mem xs a b hna]
-        exact (filter_ne_eq_erase xs b hnd').symm
-      · by_cases hxb : x == b
-        · have hx : x = b := Nat.eq_of_beq_eq_true hxb
-          subst x
-          have hnb : b ∉ xs := by intro h; exact hp.1 b h rfl
-          have hbne : b ≠ a := by simpa using hxa
-          have hnb' : b ∉ xs.erase a := by
-            intro hb
-            exact hnb ((List.mem_erase_of_ne (a := b) (b := a) hbne).mp hb)
-          have hih := ih hnd'
-          rw [List.erase_of_not_mem hnb'] at hih
-          rw [List.erase_cons_tail hxa, List.erase_cons_head]
-          change xs.erase a = (b :: xs).filter (fun v => v != a && v != b)
-          simp only [List.filter_cons]
-          rw [if_neg (by simp)]
-          simpa using hih
-        · have hxa' : (x != a) = true := by simpa using hxa
-          have hxb' : (x != b) = true := by simpa using hxb
-          rw [List.erase_cons_tail hxa, List.erase_cons_tail hxb]
-          simp [hxa', hxb', ih hnd']
 
 private theorem integrate_pivot (n : Nat) (vs : List Nat) (src dst : Nat) (b : Bind)
     (f : Bind → Int) (hnd : vs.Nodup) (hne : src ≠ dst) :
@@ -618,7 +450,7 @@ private theorem integrate_pivot (n : Nat) (vs : List Nat) (src dst : Nat) (b : B
       change ((List.range n).map (fun w => integrate n (vs.erase dst) (put b dst w) f)).sum = _
       apply sum_congr
       intro w hw
-      rw [hvars, put_same b src]
+      rw [hvars, put_pinned b src]
     · have hdstm : dst ∉ vs := by simpa using hdst
       rw [if_neg hsrc, if_neg hdst]
       have hvars : vs.filter (fun v => v != src && v != dst) = vs := by
@@ -628,7 +460,7 @@ private theorem integrate_pivot (n : Nat) (vs : List Nat) (src dst : Nat) (b : B
         have hvd : v ≠ dst := by intro h; subst v; exact hdstm hv
         simp [hvs, hvd]
       simp only [List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Int.add_zero]
-      rw [hvars, put_same b src, put_same b dst]
+      rw [hvars, put_pinned b src, put_pinned b dst]
 
 private def cpExcl (atoms : List Atom) (old new : DB) (i : Nat) (b : Bind) : Int :=
   ((atoms.take i).map (fun a => value new a b)).prod *
@@ -1099,46 +931,9 @@ theorem sound_CoLikes_DistinctMessages : CoLikes.DistinctMessages.Goal := by
 
 /-! Finite-support tools for the fractional edge-cover bound. -/
 
-private theorem nodup_map {α β} (l : List α) (f : α → β)
-    (hinj : ∀ a ∈ l, ∀ b ∈ l, f a = f b → a = b) (hnd : l.Nodup) : (l.map f).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      rw [List.nodup_cons] at hnd
-      rw [List.map_cons, List.nodup_cons]
-      constructor
-      · intro hm
-        rcases List.mem_map.mp hm with ⟨b, hb, hfb⟩
-        have hab : a = b := hinj a (by simp) b (by simp [hb]) hfb.symm
-        subst b
-        exact hnd.1 hb
-      · exact ih (fun x hx y hy => hinj x (by simp [hx]) y (by simp [hy])) hnd.2
 
-private theorem nodup_filter {α} (p : α → Bool) (l : List α) (hnd : l.Nodup) :
-    (l.filter p).Nodup := hnd.filter p
 
-private theorem nodup_flatMap {α β} (l : List α) (f : α → List β)
-    (hnd : l.Nodup) (hf : ∀ a ∈ l, (f a).Nodup)
-    (hd : ∀ a ∈ l, ∀ b ∈ l, a ≠ b → ∀ x ∈ f a, ∀ y ∈ f b, x ≠ y) :
-    (l.flatMap f).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      rw [List.flatMap_cons, List.nodup_append]
-      refine ⟨hf a (by simp), ih (List.nodup_cons.mp hnd).2
-        (fun b hb => hf b (by simp [hb]))
-        (fun b hb c hc hbc x hx y hy => hd b (by simp [hb]) c (by simp [hc]) hbc x hx y hy), ?_⟩
-      intro x hx y hy hxy
-      rcases List.mem_flatMap.mp hy with ⟨c, hc, hyc⟩
-      have hac : a ≠ c := by
-        intro h
-        subst c
-        exact (List.nodup_cons.mp hnd).1 hc
-      exact hd a (by simp) c (by simp [hc]) hac x hx y hyc hxy
 
-private def bindings (n : Nat) : List Nat → Bind → List Bind
-  | [], b => [b]
-  | v :: vs, b => (List.range n).flatMap (fun x => bindings n vs (put b v x))
 
 private theorem bindings_fixed (n : Nat) (vs : List Nat) (b : Bind) :
     ∀ y ∈ bindings n vs b, ∀ v ∉ vs, y v = b v := by
@@ -1178,12 +973,6 @@ private theorem bindings_nodup (n : Nat) (vs : List Nat) (b : Bind) (hnd : vs.No
         subst z
         exact hxy (haa.symm.trans hbb)
 
-private theorem sum_flatMap {α β} (l : List α) (f : α → List β) (g : β → Int) :
-    ((l.flatMap f).map g).sum = (l.map (fun a => ((f a).map g).sum)).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih => simp only [List.flatMap_cons, List.map_append, List.sum_append, List.map_cons,
-      List.sum_cons, ih]
 
 private theorem bindings_sum (n : Nat) (vs : List Nat) (b : Bind) (f : Bind → Int) :
     integrate n vs b f = ((bindings n vs b).map f).sum := by
@@ -1197,75 +986,14 @@ private theorem bindings_sum (n : Nat) (vs : List Nat) (b : Bind) (f : Bind → 
       intro x hx
       exact ih (put b v x)
 
-private theorem nat_sum_const {α} (l : List α) (c : Nat) :
-    (l.map (fun _ => c)).sum = l.length * c := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Nat.add_mul, Nat.add_comm]
 
-private theorem nat_sum_congr {α} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x = g x) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
-private def domain (p : Pattern) (n : Nat) (b : Bind) (v : Nat) : List Nat :=
-  if p.freeVars.contains v then List.range n else [b v]
 
-private theorem domain_nodup (p : Pattern) (n : Nat) (b : Bind) (v : Nat) :
-    (domain p n b v).Nodup := by
-  by_cases h : p.freeVars.contains v = true
-  · rw [domain, if_pos h]
-    exact List.nodup_range
-  · have hf : p.freeVars.contains v = false := by cases h' : p.freeVars.contains v <;> simp_all
-    rw [domain, if_neg h]
-    simp
 
-private def supportList (p : Pattern) (n : Nat) (db : DB) (b : Bind) (a : Atom) : List (Nat × Nat) :=
-  (domain p n b a.src).flatMap (fun x =>
-    ((domain p n b a.dst).filter (fun y => db a.rel x y != 0)).map (fun y => (x, y)))
 
-private theorem supportList_length (p : Pattern) (n : Nat) (db : DB) (b : Bind) (a : Atom) :
-    (supportList p n db b a).length = support n db a p b := by
-  unfold supportList support domain
-  rw [List.length_flatMap]
-  apply nat_sum_congr
-  intro x hx
-  rw [List.length_map, ← List.countP_eq_length_filter]
 
-private theorem supportList_nodup (p : Pattern) (n : Nat) (db : DB) (b : Bind) (a : Atom) :
-    (supportList p n db b a).Nodup := by
-  apply nodup_flatMap
-  · exact domain_nodup p n b a.src
-  · intro x hx
-    apply nodup_map
-    · intro y hy z hz h
-      exact Prod.mk.inj h |>.2
-    · exact nodup_filter _ _ (domain_nodup p n b a.dst)
-  · intro x hx y hy hxy u hu v hv huv
-    rcases List.mem_map.mp hu with ⟨uy, _, huy⟩
-    rcases List.mem_map.mp hv with ⟨vy, _, hvy⟩
-    rw [← huy, ← hvy] at huv
-    exact hxy (Prod.mk.inj huv).1
 
-private def carts {α} : List (List α) → List (List α)
-  | [] => [[]]
-  | l :: ls => l.flatMap (fun x => (carts ls).map (fun xs => x :: xs))
 
-private theorem carts_length {α} (ls : List (List α)) :
-    (carts ls).length = (ls.map List.length).prod := by
-  induction ls with
-  | nil => simp [carts]
-  | cons l ls ih =>
-      rw [carts, List.length_flatMap]
-      rw [show l.map (fun a => ((carts ls).map (fun xs => a :: xs)).length) =
-          l.map (fun _ => (carts ls).length) by
-        apply List.map_congr_left
-        intro a ha
-        exact List.length_map _]
-      rw [nat_sum_const, ih, List.map_cons, List.prod_cons]
 
 private theorem carts_nodup {α} (ls : List (List α)) (h : ∀ l ∈ ls, l.Nodup) :
     (carts ls).Nodup := by
@@ -1286,10 +1014,6 @@ private theorem carts_nodup {α} (ls : List (List α)) (h : ∀ l ∈ ls, l.Nodu
         rw [← has, ← hbs] at hab
         exact hxy (List.cons.inj hab).1
 
-private theorem carts_mem_cons {α} (l : List α) (ls : List (List α)) (x : α) (xs : List α)
-    (hx : x ∈ l) (hxs : xs ∈ carts ls) : x :: xs ∈ carts (l :: ls) := by
-  rw [carts]
-  exact List.mem_flatMap.mpr ⟨x, hx, List.mem_map.mpr ⟨xs, hxs, rfl⟩⟩
 
 private theorem prod_perm {α} {l₁ l₂ : List α} (h : l₁.Perm l₂) (f : α → Nat) :
     (l₁.map f).prod = (l₂.map f).prod := by
@@ -1420,24 +1144,9 @@ private theorem binding_domain_mem (p : Pattern) (n : Nat) (b : Bind) :
     rw [domain, if_neg h]
     simp [bindings_fixed n p.freeVars b y hy v hv]
 
-private def bin (db : DB) : DB := fun r x y => if db r x y == 0 then 0 else 1
 
-private def satisfies (p : Pattern) (db : DB) (x : Bind) : Bool :=
-  p.atoms.all (fun a => value db a x != 0)
 
-private theorem prod_indicator {α} (l : List α) (q : α → Bool) :
-    (l.map (fun a => if q a then (1 : Int) else 0)).prod = if l.all q then 1 else 0 := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      by_cases ha : q a = true <;> simp [ha, ih]
 
-private theorem sum_filter_indicator {α} (l : List α) (q : α → Bool) :
-    ((l.filter q).map (fun _ => (1 : Int))).sum = (l.filter q).length := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      by_cases ha : q a = true <;> simp [ha, ih] <;> omega
 
 private def satBindings (p : Pattern) (n : Nat) (db : DB) (b : Bind) : List Bind :=
   (bindings n p.freeVars b).filter (satisfies p (bin db))
@@ -1473,8 +1182,6 @@ private theorem supportList_mem (p : Pattern) (n : Nat) (db : DB) (b : Bind) (a 
   refine ⟨x a.dst, ?_, rfl⟩
   exact List.mem_filter.mpr ⟨binding_domain_mem p n b x hx a.dst, hnz⟩
 
-private def encode (C : List Atom) (x : Bind) : List (Nat × Nat) :=
-  C.map (fun a => (x a.src, x a.dst))
 
 private theorem encode_mem_carts (p : Pattern) (n : Nat) (db : DB) (b : Bind)
     (C : List Atom) :
@@ -1495,16 +1202,6 @@ private theorem encode_mem_carts (p : Pattern) (n : Nat) (db : DB) (b : Bind)
       exact carts_mem_cons _ _ _ _ (supportList_mem p n db b a x hb hnz)
         (ih (fun t ht => hCp t (by simp [ht])) x hx)
 
-private theorem map_eq_on_mem {α β} {C : List α} {f g : α → β}
-    (h : C.map f = C.map g) : ∀ a ∈ C, f a = g a := by
-  induction C with
-  | nil => simp
-  | cons a C ih =>
-      simp only [List.map_cons, List.cons.injEq] at h
-      intro x hx
-      rcases List.mem_cons.mp hx with rfl | hx
-      · exact h.1
-      · exact ih h.2 x hx
 
 private theorem encode_injective (p : Pattern) (n : Nat) (b : Bind) (C : List Atom)
     (hcov : ∀ v ∈ p.freeVars, ∃ a ∈ C, a.src = v ∨ a.dst = v) :
@@ -1838,13 +1535,8 @@ theorem sound_FractionalCap :
 /-! CollisionCorrection: inclusion-exclusion over equality partitions of the
 four free variables. -/
 
-private def heads (bs : List (List Nat)) : List Nat := bs.filterMap List.head?
 
-private def rootOf (bs : List (List Nat)) (v : Nat) : Nat :=
-  ((bs.find? (fun B => B.contains v)).bind List.head?).getD v
 
-private def compatProp (vs : List Nat) (bs : List (List Nat)) (x : Bind) : Prop :=
-  ∀ v ∈ vs, ∀ w ∈ vs, (bs.any (fun B => B.contains v && B.contains w)) = true → x v = x w
 
 private noncomputable instance (vs : List Nat) (bs : List (List Nat)) (x : Bind) :
     Decidable (compatProp vs bs x) := Classical.propDecidable _
@@ -1952,72 +1644,9 @@ private theorem mem_bindings_iff (n : Nat) (vs : List Nat) (b : Bind) (hnd : vs.
             rw [h.2 w hwfull]
             simp [put, hwv]
 
-private theorem sum_perm_int {α} {l₁ l₂ : List α} (h : l₁.Perm l₂) (f : α → Int) :
-    (l₁.map f).sum = (l₂.map f).sum := by
-  induction h with
-  | nil => rfl
-  | cons x h ih => simp [ih]
-  | swap x y l => simp [Int.add_assoc, Int.add_comm, Int.add_left_comm]
-  | trans h1 h2 ih1 ih2 => exact ih1.trans ih2
 
-private theorem not_mem_erase_self_of_nodup {α} [BEq α] [LawfulBEq α] {a : α} {l : List α}
-    (hnd : l.Nodup) : a ∉ l.erase a := by
-  induction l with
-  | nil => simp
-  | cons b bs ih =>
-      have hbnd : b ∉ bs := (List.nodup_cons.mp hnd).1
-      have hndbs : bs.Nodup := (List.nodup_cons.mp hnd).2
-      by_cases h : a == b
-      · have hab : a = b := beq_iff_eq.mp h
-        subst b
-        simpa using hbnd
-      · have hne : a ≠ b := by intro he; subst b; simp at h
-        have hba : (b == a) = false := by
-          cases hba' : b == a
-          · rfl
-          · have : b = a := beq_iff_eq.mp hba'
-            exact False.elim (hne this.symm)
-        simp [List.erase, hba, hne, ih hndbs]
 
-private theorem perm_of_nodup_mem {α} [DecidableEq α] {l₁ l₂ : List α}
-    (h₁ : l₁.Nodup) (h₂ : l₂.Nodup) (hm : ∀ x, x ∈ l₁ ↔ x ∈ l₂) : l₁.Perm l₂ := by
-  induction l₁ generalizing l₂ with
-  | nil =>
-      have hl2 : l₂ = [] := by
-        cases l₂ with
-        | nil => rfl
-        | cons a as =>
-            have ha2 : a ∈ a :: as := by simp
-            have ha1 := (hm a).mpr ha2
-            simp at ha1
-      subst l₂
-      exact List.Perm.nil
-  | cons a l₁ ih =>
-      have ha2 : a ∈ l₂ := (hm a).mp (by simp)
-      have hnot1 : a ∉ l₁ := (List.nodup_cons.mp h₁).1
-      have hnd1 : l₁.Nodup := (List.nodup_cons.mp h₁).2
-      have hnd2e : (l₂.erase a).Nodup := h₂.erase a
-      have hm' : ∀ x, x ∈ l₁ ↔ x ∈ l₂.erase a := by
-        intro x
-        constructor
-        · intro hx
-          have hx2 : x ∈ l₂ := (hm x).mp (by simp [hx])
-          have hxa : x ≠ a := by intro he; subst x; exact hnot1 hx
-          exact (List.mem_erase_of_ne hxa).mpr hx2
-        · intro hx
-          have hx2 : x ∈ l₂ := List.mem_of_mem_erase hx
-          have hxcons : x ∈ a :: l₁ := (hm x).mpr hx2
-          rcases List.mem_cons.mp hxcons with heq | hxl
-          · subst x
-            exact False.elim (not_mem_erase_self_of_nodup h₂ hx)
-          · exact hxl
-      exact (List.Perm.cons a (ih hnd1 hnd2e hm')).trans (List.perm_cons_erase ha2).symm
 
-private theorem sum_if_prop {α} (l : List α) (p : α → Prop) [DecidablePred p] (f : α → Int) :
-    (l.map (fun x => if p x then f x else 0)).sum = ((l.filter p).map f).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => by_cases hp : p a <;> simp [hp, ih]
 
 private theorem collapsed_eq_integrate (n : Nat) (db : DB) (b : Bind)
     (bs : List (List Nat)) (hb : bs ∈ partitions pattern.freeVars) :
@@ -2112,16 +1741,6 @@ private theorem mobius_sum (x : Bind) :
   by_cases h42 : x 4 = x 2 <;>
     simp [pattern, partitions, mobius, factorial, compatProp, h13, h14, h12, h34, h32, h42] <;> native_decide
 
-private theorem sum_mul_ite_const {α} (l : List α) (p : α → Prop) [DecidablePred p]
-    (c : α → Int) (K : Int) :
-    (l.map (fun a => c a * if p a then K else 0)).sum =
-      K * (l.map (fun a => if p a then c a else 0)).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-      by_cases hp : p a
-      · simp [hp, ih, Int.mul_add, Int.add_mul, Int.mul_comm, Int.mul_left_comm, Int.mul_assoc]
-      · simp [hp, ih]
 
 theorem sound_CollisionCorrection :
     TinylambOpt.ResearchGoals.Atlas.JoinPlans.TwoHopAntiWitness.CollisionCorrection.Goal := by

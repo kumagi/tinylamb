@@ -1,4 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_ae7c134435
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9dff00a398
+import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -15,6 +19,12 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_AdjacentBucket_MaskedJoin
+open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (eraseDups_nodup)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9dff00a398.V1 (countP_range_getD filter_mem_length_eq rhs_eq_range zipIdx_eq_map_range)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_ae7c134435.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V3 (optional_none optional_some)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (getD_eq_getElem getD_toArray)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut filter_lt_prefix_filter_lt optional_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -26,48 +36,14 @@ The binary lower bound on the sorted right key column cuts each of the two
 neighbouring buckets exactly; deleting right positions by index subtracts
 exactly the matching deleted positions. -/
 
-private theorem optional_eq (a b : Nat) : optional a b = if a < b then [(a, b)] else [] := rfl
 
-private theorem optional_some {a b : Nat} (h : a < b) : optional a b = [(a, b)] := by
-  simp [optional_eq, h]
 
-private theorem optional_none {a b : Nat} (h : ¬ a < b) : optional a b = [] := by
-  simp [optional_eq, h]
 
 /-- ## Binary lower bound -/
 
-private def Cut (xs : List Nat) (v i : Nat) : Prop :=
-  (∀ j, j < i → xs.getD j 0 < v) ∧
-  (∀ j, i ≤ j → j < xs.length → v ≤ xs.getD j 0)
 
-private theorem getD_eq_getElem {xs : List Nat} {i : Nat} (hi : i < xs.length) :
-    xs.getD i 0 = xs[i] := by
-  simp [List.getD, hi]
 
-private theorem getD_toArray (xs : List Nat) (i : Nat) :
-    xs.toArray[i]?.getD 0 = xs.getD i 0 := by
-  by_cases hi : i < xs.length
-  · have ha : i < xs.toArray.size := by simpa using hi
-    rw [Array.getElem?_eq_getElem ha, Option.getD_some, List.getElem_toArray ha]
-    simp [List.getD, hi]
-  · have ha : xs.toArray.size ≤ i := by simpa using hi
-    rw [Array.getElem?_eq_none ha]
-    simp [List.getD, hi]
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) := (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]
-      omega
-    rw [hpow]
-    omega
 
 private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
     (hlo : lo ≤ hi) (hhi : hi ≤ xs.size) (hf : hi - lo < 2 ^ fuel)
@@ -222,41 +198,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
         rw [List.filter_append]
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-      have hs' := hs.tail
-      by_cases hxa : x < a
-      · have hxb : x < b := by omega
-        simp [hxa, hxb, ih hs']
-      · by_cases hxb : x < b
-        · have hax : a ≤ x := by omega
-          have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hax, hnil, ih hs']
-        · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq]
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          have hnil_ab : xs.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro y hy
-            simp only [decide_eq_true_eq, Bool.and_eq_true]
-            intro hay
-            have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-            omega
-          simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
 /-- ## Interval contribution of one emitted range -/
 
@@ -445,70 +386,10 @@ private theorem fan_eq_countP (u t x : Nat) (ys : List Nat) (hv : valid u ys) :
 
 /-- ## Generic counting over zipIdx -/
 
-private theorem zipIdx_eq_map_range (ys : List Nat) (off : Nat) :
-    ys.zipIdx off = (List.range ys.length).map (fun i => (ys.getD i 0, off + i)) := by
-  induction ys generalizing off with
-  | nil => simp [List.zipIdx]
-  | cons y ys ih =>
-      rw [List.zipIdx_cons, ih (off + 1)]
-      rw [show (y :: ys).length = ys.length + 1 by simp, List.range_succ_eq_map]
-      simp only [List.map_cons, List.getD_cons_zero]
-      rw [List.map_map]
-      simp [Function.comp_apply, List.getD_cons_succ, Nat.succ_eq_add_one]
-      congr 1
-      intro i hi
-      omega
 
-private theorem countP_range_getD (ys : List Nat) (p : Nat → Bool) :
-    (List.range ys.length).countP (fun i => p (ys.getD i 0)) = ys.countP p := by
-  induction ys with
-  | nil => simp
-  | cons y ys ih =>
-      rw [show (y :: ys).length = ys.length + 1 by simp, List.range_succ_eq_map,
-        List.countP_cons, List.countP_map]
-      change (List.countP (fun i => p (ys.getD i 0)) (List.range ys.length) +
-        (if p y = true then 1 else 0)) = List.countP p (y :: ys)
-      rw [ih, List.countP_cons]
 
-private theorem rhs_eq_range (ys ds : List Nat) (p : Nat → Bool) :
-    ((ys.zipIdx.filter (fun q => !ds.contains q.2)).map Prod.fst).countP p =
-      (List.range ys.length).countP (fun i => p (ys.getD i 0) && !ds.contains i) := by
-  rw [zipIdx_eq_map_range ys 0]
-  simp [List.filter_map, List.map_map, List.countP_eq_length_filter, List.filter_filter,
-    Function.comp_apply, Prod.fst]
 
-private theorem eraseDups_nodup (xs : List Nat) : xs.eraseDups.Nodup := by
-  refine (WellFounded.induction (measure List.length).wf (C := fun xs => xs.eraseDups.Nodup) xs ?_)
-  intro xs ih
-  cases xs with
-  | nil => simp
-  | cons a xs =>
-      rw [List.eraseDups_cons, List.nodup_cons]
-      constructor
-      · intro ha
-        have hf := List.mem_eraseDups.mp ha
-        simp at hf
-      · apply ih
-        change (xs.filter (fun b => !b == a)).length < xs.length + 1
-        have hle := List.length_filter_le (fun b => !b == a) xs
-        omega
 
-private theorem filter_mem_length_eq (xs ys : List Nat) (p : Nat → Bool)
-    (hxs : xs.Nodup) (hys : ys.Nodup) :
-    (xs.filter (fun i => p i && decide (i ∈ ys))).length =
-      (ys.filter (fun i => p i && decide (i ∈ xs))).length := by
-  have hm : (xs.filter (fun i => decide (i ∈ ys))).Perm
-      (ys.filter (fun i => decide (i ∈ xs))) := by
-    apply (List.perm_ext_iff_of_nodup (hxs.filter _) (hys.filter _)).2
-    intro i
-    simp only [List.mem_filter]
-    constructor
-    · intro h
-      exact ⟨of_decide_eq_true h.2, decide_eq_true h.1⟩
-    · intro h
-      exact ⟨of_decide_eq_true h.2, decide_eq_true h.1⟩
-  have hp := hm.filter p
-  simpa only [List.filter_filter] using hp.length_eq
 
 private theorem deleted_count_eq (ys ds : List Nat) (p : Nat → Bool) :
     ds.eraseDups.countP (fun i => ys[i]?.any p) =

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2529834385
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -14,15 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_FrameSlice
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2529834385.V1 (foldl_or gen stitch_agg)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
 
 /-! Ground check on small inputs (both probes must return `true`). -/
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 65 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -89,22 +88,7 @@ end Generic
 /-! Stitch for BitOccupancy: the length adds and folding the OR-of-bits update
 over a concatenation just ORs together the two accumulated masks. -/
 
-private theorem foldl_or (xs : List Nat) (init : Nat) :
-    xs.foldl (fun a x => a ||| 2 ^ (x % 64)) init =
-      init ||| xs.foldl (fun a x => a ||| 2 ^ (x % 64)) 0 := by
-  induction xs generalizing init with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.foldl_cons]
-      rw [ih (init ||| 2 ^ (x % 64))]
-      simp [ih (2 ^ (x % 64)), Nat.or_assoc]
 
-private theorem stitch_agg : stitch agg := by
-  intro a b
-  simp only [agg, List.length_append]
-  refine Prod.ext rfl ?_
-  rw [List.foldl_append]
-  exact (foldl_or b (a.foldl (fun acc x => acc ||| 2 ^ (x % 64)) 0)).symm
 
 theorem sound_FrameSlice : BitOccupancy.FrameSlice.Goal := by
   exact frameSlice_of_stitch agg stitch_agg

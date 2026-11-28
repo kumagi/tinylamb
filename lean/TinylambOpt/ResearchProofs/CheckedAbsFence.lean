@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.CheckedAbsFence
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb
 
 /-!
 Proved
@@ -11,6 +12,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.CheckedAbsFence`.
 -/
 
 namespace TinylambOpt.ResearchProofs.CheckedAbsFence
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb.V1 (dfalse)
 
 open TinylambOpt.ResearchGoals.CheckedAbsFence
 
@@ -25,8 +27,6 @@ only drops pages that would have collected no hits and no failure.
 private theorem dtrue {b : Bool} (h : ¬ b = false) : b = true := by
   cases b <;> simp_all
 
-private theorem dfalse {b : Bool} (h : ¬ b = true) : b = false := by
-  cases b <;> simp_all
 
 private theorem toInt_ge (i : Int64) : (-(2 ^ 63) : Int) ≤ i.toInt :=
   BitVec.le_toInt i.toBitVec

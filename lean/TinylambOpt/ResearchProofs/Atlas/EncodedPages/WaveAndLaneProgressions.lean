@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b6ee835c98
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_08e8c6db9b
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -22,330 +24,46 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.WaveAndLaneProgressions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_08e8c6db9b.V1 (bezout_spec choose2_succ common_gap_dvd common_pos_value contains_bounds contains_const_iff contains_dvd contains_iff_mem contains_of_step_zero contains_step_one contains_values_lane deleted_at_most_one inter_step_dvd inter_step_dvd_second inter_step_pos_both intersection_const_left_n intersection_step_pos lanePoints mem_of_bounds_dvd mem_progList partialSum_eq_sum partialSum_succ positions_mem progList progMem progVal span_contains_iff squares_succ sum_affine sum_product_affine sum_squares_eq tri_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6ee835c98.V1 (ceilDiv_eq countP_between_eq_sub countP_eq_sum decide_eq_of_iff filterMap_congr' filterMap_some_eq_map filter_congr_bool filter_map_indices first_le_of_congruence first_root_dvd list_sum_perm list_sum_perm_nat map_pair_filter nodup_filter' nodup_map_of_injective nodup_of_length_le_one nodup_pairs_range pairwise_range_rel perm_length pos_lt_iff range_filterMap_all range_filter_beq reduced_coprime residue_count_eq_zero_of_ge residue_lt_of_count sum_filter_compl sum_filter_const_int sum_ite_nat sum_map_add_int sum_map_add_nat sum_map_const_int sum_map_ite_zero sum_map_le_nat sum_map_mul_nat sum_map_sub sum_map_sub_nat sum_map_zero_nat sum_natCast_eq sum_range_const_nat sum_range_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 
-private theorem list_sum_perm {l₁ l₂ : List Int} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using ih
-  | swap a b l => simp; omega
-  | trans p₁ p₂ ih₁ ih₂ => rw [ih₁, ih₂]
-
-private theorem list_sum_perm_nat {l₁ l₂ : List Nat} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using ih
-  | swap a b l => simp; omega
-  | trans p₁ p₂ ih₁ ih₂ => rw [ih₁, ih₂]
-
-private theorem perm_length {α : Type} {l₁ l₂ : List α} (p : l₁.Perm l₂) :
-    l₁.length = l₂.length := p.length_eq
-
-private theorem filterMap_some_eq_map {α β : Type} (l : List α) (f : α → β) :
-    l.filterMap (fun x => some (f x)) = l.map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp [ih]
-
-private theorem filterMap_congr' {α β : Type} {l : List α} {f g : α → Option β}
-    (h : ∀ x ∈ l, f x = g x) : l.filterMap f = l.filterMap g := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filterMap_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
-
-private theorem range_filterMap_all {α : Type} (n : Nat) (f : Nat → Option α) (g : Nat → α)
-    (h : ∀ i, i < n → f i = some (g i)) :
-    (List.range n).filterMap f = (List.range n).map g := by
-  rw [← filterMap_some_eq_map (List.range n) g]
-  apply filterMap_congr'
-  intro i hi
-  exact h i (List.mem_range.mp hi)
-
-private theorem decide_eq_of_iff {a b : Prop} [Decidable a] [Decidable b] (h : a ↔ b) :
-    decide a = decide b := by
-  by_cases ha : a
-  · have hb : b := h.mp ha
-    simp [ha, hb]
-  · have hb : ¬ b := fun hb => ha (h.mpr hb)
-    simp [ha, hb]
-
-private theorem filter_congr_bool {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, p x = q x) : l.filter p = l.filter q := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.filter_cons]
-      rw [h x (by simp), ih (fun y hy => h y (by simp [hy]))]
-
-private theorem map_pair_filter {α β : Type} (xs : List α) (f : α → Nat) (g : α → β)
-    (p : Nat → Bool) :
-    (xs.map (fun x => (f x, g x))).filter (fun r => p r.1) =
-      (xs.filter (fun x => p (f x))).map (fun x => (f x, g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
-
-private theorem sum_map_add_int {α : Type} (l : List α) (f g : α → Int) :
-    ((l.map fun x => f x + g x).sum) = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
-
-private theorem sum_map_sub {α : Type} (l : List α) (f g : α → Int) :
-    ((l.map fun x => f x - g x).sum) = (l.map f).sum - (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
-
-private theorem sum_map_add_nat {α : Type} (l : List α) (f g : α → Nat) :
-    ((l.map fun x => f x + g x).sum) = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]; omega
-
-private theorem sum_map_le_nat {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      exact Nat.add_le_add (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
-
-private theorem sum_map_sub_nat {α : Type} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, g x ≤ f x) :
-    ((l.map fun x => f x - g x).sum) = (l.map f).sum - (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      have hle : (xs.map g).sum ≤ (xs.map f).sum :=
-        sum_map_le_nat xs g f (fun y hy => h y (by simp [hy]))
-      have hx : g x ≤ f x := h x (by simp)
-      simp only [List.map_cons, List.sum_cons]
-      rw [ih (fun y hy => h y (by simp [hy]))]
-      omega
-
-private theorem countP_eq_sum {α : Type} (l : List α) (p : α → Bool) :
-    l.countP p = (l.map (fun x => if p x then 1 else 0)).sum := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih] <;> omega
-
-private theorem countP_between_eq_sub {α : Type} (l : List α) (p q : α → Bool)
-    (h : ∀ x ∈ l, q x = true → p x = true) :
-    l.countP (fun x => p x && !q x) = l.countP p - l.countP q := by
-  have hqlen : l.countP q = (l.filter q).length := List.countP_eq_length_filter
-  have hqa : l.countP q = (l.filter q).countP p := by
-    rw [hqlen]
-    exact (List.countP_eq_length.mpr (fun x hx =>
-      h x (List.mem_filter.mp hx).1 (List.mem_filter.mp hx).2)).symm
-  have hleft : l.countP (fun x => p x && !q x) = (l.filter fun a => !q a).countP p := by
-    rw [← List.countP_filter (p := p) (q := fun a => !q a)]
-  have hpart := List.countP_eq_countP_filter_add l p q
-  rw [hleft, hpart, hqa]
-  exact (Nat.add_sub_cancel_left _ _).symm
-
-private theorem sum_map_ite_zero {α : Type} (l : List α) (p : α → Bool) (f : α → Int) :
-    ((l.filter p).map f).sum = (l.map (fun x => if p x then f x else 0)).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih]
-
-private theorem sum_map_const_int {α : Type} (l : List α) (v : Int) :
-    (l.map (fun _ => v)).sum = (l.length : Int) * v := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih, Int.natCast_add, Int.add_mul]; omega
-
-private theorem sum_range_succ (f : Nat → Int) (n : Nat) :
-    ((List.range (n + 1)).map f).sum = ((List.range n).map f).sum + f n := by
-  rw [show n + 1 = Nat.succ n by omega, List.range_succ, List.map_append, List.sum_append]
-  simp
-
-private theorem sum_natCast_eq {α : Type} (l : List α) (g : α → Nat) :
-    ((l.map (fun x => (g x : Int))).sum) = (((l.map g).sum : Nat) : Int) := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih, Int.natCast_add]
 
 
-private def lanePoints (a : Lane) : List (Nat × Int) :=
-  (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))
 
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hcan : k * k - k + k = k * k := Nat.sub_add_cancel hle
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by rw [hmul1, hmul2]; omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
-private theorem squares_succ (k : Nat) :
-    squares (k + 1) = squares k + (k : Nat) * k := by
-  unfold squares
-  have hkm1 : k + 1 - 1 = k := by omega
-  rw [hkm1]
-  have h2 : 2 * (k + 1) - 1 = 2 * k + 1 := by omega
-  rw [h2]
-  have hp : (k + 1) * k * (2 * k + 1) = k * (k - 1) * (2 * k - 1) + 6 * (k * k) := by
-    by_cases hk : k = 0
-    · simp [hk]
-    · obtain ⟨m, rfl⟩ := Nat.exists_eq_succ_of_ne_zero hk
-      have hm : m + 1 - 1 = m := by omega
-      have h2m : 2 * (m + 1) - 1 = 2 * m + 1 := by omega
-      rw [hm, h2m]
-      change (m + 1 + 1) * (m + 1) * (2 * (m + 1) + 1) =
-        (m + 1) * m * (2 * m + 1) + 6 * ((m + 1) * (m + 1))
-      grind
-  rw [hp, Nat.add_mul_div_left _ _ (by decide : 0 < 6)]
-  simp [Int.natCast_add, Int.natCast_mul]
 
-private theorem partialSum_succ (a : Lane) (k : Nat) :
-    partialSum a (k + 1) = partialSum a k + (a.base + (k : Int) * a.step) := by
-  rw [partialSum, partialSum, tri_succ]
-  simp [Int.natCast_add, Int.add_mul]
-  omega
 
-private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
-    partialSum a k = ((List.range k).map (fun i : Nat => a.base + (i : Int) * a.step)).sum := by
-  induction k with
-  | zero => simp [partialSum, tri, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ k ih =>
-      rw [partialSum_succ, ih]
-      rw [List.range_succ, List.map_append, List.sum_append]
-      simp
 
-private theorem sum_squares_eq (k : Nat) :
-    ((List.range k).map (fun i : Nat => (i : Int) * (i : Int))).sum = (squares k : Int) := by
-  induction k with
-  | zero => simp [squares]
-  | succ k ih =>
-      rw [List.range_succ, List.map_append, List.sum_append, ih, squares_succ]
-      simp [Int.natCast_add, Int.natCast_mul]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /--! ## Finite progressions and CRT intersections (mirrors EncodedPages4) -/
 
-private def progVal (a : Progression) (k : Nat) : Int := a.lo + (k : Int) * a.step
 
-private def progMem (a : Progression) (v : Int) : Prop :=
-  ∃ k, k < a.n ∧ v = progVal a k
 
-private theorem contains_iff_mem (a : Progression) (v : Int) :
-    contains a v = true ↔ progMem a v := by
-  unfold contains lastVal progMem progVal
-  constructor
-  · intro h
-    have h' : 0 < a.n ∧ a.lo ≤ v ∧ v ≤ a.lo + ((a.n - 1 : Nat) : Int) * a.step ∧
-        (a.step == 0 || (v - a.lo) % (a.step : Int) == 0) = true := by
-      simpa only [Bool.and_eq_true, decide_eq_true_eq, and_assoc] using h
-    rcases h' with ⟨hn, hlo, hhi, hmod⟩
-    by_cases hs : a.step == 0
-    · have hs' : a.step = 0 := Nat.eq_of_beq_eq_true hs
-      refine ⟨0, hn, ?_⟩
-      simp only [hs', Int.mul_zero, Int.add_zero] at hhi hlo ⊢
-      omega
-    · have hs' : a.step ≠ 0 := by simpa using hs
-      have hpos : (0 : Int) < a.step := by exact_mod_cast Nat.pos_of_ne_zero hs'
-      have hmod' : (v - a.lo) % (a.step : Int) = 0 := by
-        simpa [hs] using hmod
-      let q := (v - a.lo) / a.step
-      have hqmul : a.step * q = v - a.lo := by
-        simpa only [Int.mul_comm] using Int.ediv_mul_cancel_of_emod_eq_zero hmod'
-      have hqmul' : q * a.step = v - a.lo := by simpa only [Int.mul_comm] using hqmul
-      have hqnon : 0 ≤ q := Int.nonneg_of_mul_nonneg_right (by omega) hpos
-      have hqle : q ≤ (a.n - 1 : Nat) := by
-        apply Int.le_of_mul_le_mul_left (b := q) (c := (a.n - 1 : Nat)) _ hpos
-        change a.step * ((v - a.lo) / a.step) ≤ a.step * (a.n - 1 : Nat)
-        have hh : a.step * ((v - a.lo) / a.step) = v - a.lo := by
-          simpa only [Int.mul_comm] using Int.ediv_mul_cancel_of_emod_eq_zero hmod'
-        rw [hh]
-        have hh2 := Int.sub_le_sub_right hhi a.lo
-        have hcancel : a.lo + ((a.n - 1 : Nat) : Int) * a.step - a.lo =
-            ((a.n - 1 : Nat) : Int) * a.step := by omega
-        rw [hcancel] at hh2
-        simpa only [Int.mul_comm] using hh2
-      have hqnat : q.toNat < a.n := by
-        have hle : q.toNat ≤ a.n - 1 := (Int.toNat_le (m := q) (n := a.n - 1)).mpr hqle
-        omega
-      refine ⟨q.toNat, hqnat, ?_⟩
-      rw [Int.toNat_of_nonneg hqnon]
-      symm
-      calc
-        a.lo + q * a.step = a.lo + (v - a.lo) := congrArg (fun x : Int => a.lo + x) hqmul'
-        _ = v := by omega
-  · rintro ⟨k, hk, rfl⟩
-    change (decide (0 < a.n) && decide (a.lo ≤ a.lo + (k : Int) * a.step) &&
-      decide (a.lo + (k : Int) * a.step ≤ a.lo + ((a.n - 1 : Nat) : Int) * a.step) &&
-      (a.step == 0 || (a.lo + (k : Int) * a.step - a.lo) % (a.step : Int) == 0)) = true
-    have hsub : a.lo + (k : Int) * a.step - a.lo = (k : Int) * a.step := by omega
-    rw [hsub]
-    by_cases hs : a.step = 0
-    · simp [hs]
-      omega
-    · have hpos : (0 : Int) < a.step := by exact_mod_cast Nat.pos_of_ne_zero hs
-      have hkint : (k : Int) ≤ (a.n - 1 : Nat) := by exact_mod_cast (by omega)
-      have hmul : a.step * (k : Int) ≤ a.step * (a.n - 1 : Nat) := by
-        simpa only [Int.mul_comm] using Int.mul_le_mul_of_nonneg_left hkint (Int.le_of_lt hpos)
-      have hmul' : (k : Int) * a.step ≤ ((a.n - 1 : Nat) : Int) * a.step := by
-        simpa only [Int.mul_comm] using hmul
-      simp only [Bool.and_eq_true, decide_eq_true_eq, and_assoc]
-      refine ⟨by omega, ?_, ?_, ?_⟩
-      · exact Int.le_add_of_nonneg_right (Int.mul_nonneg (by omega) (Int.le_of_lt hpos))
-      · exact Int.add_le_add_left hmul' a.lo
-      · rw [Bool.or_eq_true]
-        right
-        change (((k : Int) * a.step) % a.step == 0) = true
-        rw [beq_iff_eq]
-        apply Int.emod_eq_zero_of_dvd
-        exact ⟨(k : Int), Int.mul_comm _ _⟩
 
-private theorem bezout_spec (a b : Nat) :
-    (a.gcd b : Int) = (a : Int) * (bezout a b).1 + (b : Int) * (bezout a b).2 := by
-  induction b using Nat.strongRecOn generalizing a with
-  | ind b ih =>
-      by_cases hb : b = 0
-      · subst b
-        simp [bezout]
-      · have hmod : a % b < b := Nat.mod_lt a (Nat.pos_of_ne_zero hb)
-        have hrec := ih (a % b) hmod b
-        have hfst : (bezout a b).1 = (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        have hsnd : (bezout a b).2 =
-            (bezout b (a % b)).1 - ((a / b : Nat) : Int) * (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        rw [hfst, hsnd]
-        rcases hbez : bezout b (a % b) with ⟨x, y⟩
-        simp only [hbez]
-        have hgcd : a.gcd b = b.gcd (a % b) := by
-          rw [Nat.gcd_comm a b, Nat.gcd_rec b a, Nat.gcd_comm]
-        rw [hgcd, hrec]
-        have hd : (a : Int) = (b : Int) * ((a / b : Nat) : Int) + ((a % b : Nat) : Int) := by
-          exact_mod_cast (Nat.div_add_mod a b).symm
-        rw [hd]
-        grind
 
-private theorem reduced_coprime (a b : Nat) (ha : 0 < a) (hb : 0 < b) :
-    (a / a.gcd b).gcd (b / a.gcd b) = 1 := by
-  exact Nat.gcd_div_gcd_div_gcd_of_pos_left ha
 
 private theorem bezout_reduced_inverse (a b : Nat) (ha : 0 < a) (hb : 0 < b) :
     ((((a / a.gcd b : Nat) : Int) * (bezout (a / a.gcd b) (b / a.gcd b)).1) - 1) %
@@ -367,95 +85,7 @@ private theorem bezout_reduced_inverse (a b : Nat) (ha : 0 < a) (hb : 0 < b) :
   rw [hspec]
   grind
 
-private theorem mem_of_bounds_dvd (a : Progression) (v : Int) (hn : 0 < a.n) (hs : 0 < a.step)
-    (hlo : a.lo ≤ v) (hhi : v ≤ lastVal a) (hdvd : (a.step : Int) ∣ v - a.lo) :
-    contains a v = true := by
-  obtain ⟨q, hq⟩ := hdvd
-  have hpos : (0 : Int) < a.step := by exact_mod_cast hs
-  have hqnon : 0 ≤ q := Int.nonneg_of_mul_nonneg_right (by omega) hpos
-  have hqle : q ≤ (a.n - 1 : Nat) := by
-    apply Int.le_of_mul_le_mul_left (b := q) (c := (a.n - 1 : Nat)) _ hpos
-    rw [← hq]
-    unfold lastVal at hhi
-    rw [Int.mul_comm ((a.n - 1 : Nat) : Int) a.step] at hhi
-    omega
-  apply (contains_iff_mem a v).mpr
-  refine ⟨q.toNat, ?_, ?_⟩
-  · have hle : q.toNat ≤ a.n - 1 := (Int.toNat_le (m := q) (n := a.n - 1)).mpr hqle
-    omega
-  · unfold progVal
-    rw [Int.toNat_of_nonneg hqnon]
-    change v = a.lo + q * a.step
-    rw [Int.mul_comm a.step q] at hq
-    omega
 
-private theorem span_contains_iff (first step high x : Int) (hs : 0 < step) :
-    let n := if first ≤ high then ((high - first) / step).toNat + 1 else 0
-    contains ⟨first, step.toNat, n⟩ x = true ↔
-      first ≤ x ∧ x ≤ high ∧ (step : Int) ∣ x - first := by
-  dsimp only
-  constructor
-  · intro hx
-    have hm := (contains_iff_mem ⟨first, step.toNat, if first ≤ high then ((high - first) / step).toNat + 1 else 0⟩ x).mp hx
-    obtain ⟨k, hk, hval⟩ := hm
-    unfold progVal at hval
-    have hstepcast : (step.toNat : Int) = step := Int.toNat_of_nonneg (by omega)
-    simp only [hstepcast] at hval
-    by_cases hfh : first ≤ high
-    · change k < (if first ≤ high then ((high - first) / step).toNat + 1 else 0) at hk
-      rw [if_pos hfh] at hk
-      have ht : 0 ≤ (high - first) / step :=
-        Int.ediv_nonneg (by omega) (Int.le_of_lt hs)
-      have htcast : (((high - first) / step).toNat : Int) = (high - first) / step :=
-        Int.toNat_of_nonneg ht
-      have hkq : (k : Int) ≤ (high - first) / step :=
-        (Int.le_ediv_iff_mul_le hs).mpr (by
-          have hkNat : k ≤ ((high - first) / step).toNat := by omega
-          have hkInt : (k : Int) ≤ (((high - first) / step).toNat : Int) := by exact_mod_cast hkNat
-          calc
-            (k : Int) * step ≤ (((high - first) / step).toNat : Int) * step :=
-              Int.mul_le_mul_of_nonneg_right hkInt (Int.le_of_lt hs)
-            _ = ((high - first) / step) * step := by rw [htcast]
-            _ ≤ high - first := Int.ediv_mul_le _ (by omega))
-      have hkle : (k : Int) * step ≤ high - first :=
-        (Int.le_ediv_iff_mul_le hs).mp hkq
-      refine ⟨?_, ?_, ?_⟩
-      · rw [hval]
-        exact Int.le_add_of_nonneg_right (Int.mul_nonneg (by omega) (Int.le_of_lt hs))
-      · calc
-          x = first + (k : Int) * step := hval
-          _ ≤ first + (high - first) := Int.add_le_add_left hkle first
-          _ = high := by omega
-      · refine ⟨(k : Int), ?_⟩
-        calc
-          x - first = (k : Int) * step := by omega
-          _ = step * (k : Int) := Int.mul_comm _ _
-    · simp [hfh] at hk
-  · rintro ⟨hlo, hhi, hdvd⟩
-    have hfh : first ≤ high := by omega
-    rw [if_pos hfh]
-    obtain ⟨q, hq⟩ := hdvd
-    have hqnon : 0 ≤ q := Int.nonneg_of_mul_nonneg_right (by omega) hs
-    have htcast : (((high - first) / step).toNat : Int) = (high - first) / step :=
-      Int.toNat_of_nonneg (Int.ediv_nonneg (by omega) (Int.le_of_lt hs))
-    have hqle : q ≤ (high - first) / step := by
-      apply (Int.le_ediv_iff_mul_le hs).mpr
-      calc
-        q * step = x - first := by rw [Int.mul_comm q step]; exact hq.symm
-        _ ≤ high - first := Int.sub_le_sub_right hhi first
-    apply (contains_iff_mem ⟨first, step.toNat, ((high - first) / step).toNat + 1⟩ x).mpr
-    refine ⟨q.toNat, ?_, ?_⟩
-    · have hle : q.toNat ≤ ((high - first) / step).toNat := by
-        apply (Int.toNat_le (m := q) (n := ((high - first) / step).toNat)).mpr
-        rw [htcast]
-        exact hqle
-      exact Nat.lt_succ_of_le hle
-    · unfold progVal
-      rw [Int.toNat_of_nonneg hqnon]
-      change x = first + q * (step.toNat : Int)
-      rw [Int.toNat_of_nonneg (by omega : 0 ≤ step)]
-      rw [Int.mul_comm step q] at hq
-      omega
 
 private theorem root_dvd (as bs : Nat) (ha : 0 < as) (hb : 0 < bs) (alo blo gap : Int)
     (hgapdef : gap = blo - alo) (hgap : (as.gcd bs : Int) ∣ gap) :
@@ -512,40 +142,6 @@ private theorem root_dvd (as bs : Nat) (ha : 0 < as) (hb : 0 < bs) (alo blo gap 
     rw [hroot]
     exact hbs
 
-private theorem first_root_dvd (low root first period : Int) (hp : 0 < period)
-    (hfirst : first = low + (root - low) % period) : period ∣ first - root := by
-  have hm := Int.mul_ediv_add_emod (root - low) period
-  refine ⟨-((root - low) / period), ?_⟩
-  grind
-
-private theorem first_le_of_congruence (low root first x period : Int) (hp : 0 < period)
-    (hfirst : first = low + (root - low) % period) (hx : low ≤ x)
-    (hxdvd : period ∣ x - root) : first ≤ x := by
-  have hremnon : 0 ≤ (root - low) % period := Int.emod_nonneg _ (by omega)
-  have hremlt : (root - low) % period < period := Int.emod_lt_of_pos _ hp
-  have hflow : low ≤ first := by omega
-  have hfhigh : first < low + period := by omega
-  have hfroot := first_root_dvd low root first period hp hfirst
-  by_cases hle : first ≤ x
-  · exact hle
-  · exfalso
-    have hlt : x < first := by omega
-    have hpos : 0 < first - x := by omega
-    have hltp : first - x < period := by omega
-    have hdiff : period ∣ first - x := by
-      have heq : (first - root) - (x - root) = first - x := by omega
-      rw [← heq]
-      exact Int.dvd_sub hfroot hxdvd
-    obtain ⟨k, hk⟩ := hdiff
-    have hkpos : 0 < k := Int.pos_of_mul_pos_right (by omega) hp
-    have hkge : 1 ≤ k := by omega
-    have hmul := Int.mul_le_mul_of_nonneg_left hkge (Int.le_of_lt hp)
-    omega
-
-private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
-  simp [contains, lastVal]
-  omega
 
 
 
@@ -554,62 +150,11 @@ private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
 
 
 
-private theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  rw [contains_iff_mem]
-  unfold progMem progVal
-  simp only
-  constructor
-  · rintro ⟨k, hk, hv⟩
-    refine ⟨?_, ?_, ?_⟩
-    · omega
-    · rw [hv]
-      simp
-      exact Int.le_add_of_nonneg_right (Int.natCast_nonneg k)
-    · rw [hv]
-      simp
-      have hk' : (k : Int) < (n : Int) := by exact_mod_cast hk
-      omega
-  · rintro ⟨hn, hlo, hlt⟩
-    let k := (v - lo).toNat
-    have hnon : 0 ≤ v - lo := by omega
-    have hkcast : (k : Int) = v - lo := Int.toNat_of_nonneg hnon
-    have hklt : k < n := by
-      have h' : (k : Int) < (n : Int) := by rw [hkcast]; exact hlt
-      exact_mod_cast h'
-    refine ⟨k, hklt, ?_⟩
-    simp
-    omega
 
-private theorem contains_of_step_zero (a : Progression) (ha : a.step = 0) (v : Int) :
-    contains a v = true ↔ 0 < a.n ∧ v = a.lo := by
-  rcases a with ⟨lo, st, n⟩
-  simp at ha
-  subst st
-  simpa using (contains_const_iff lo n v)
 
-private theorem contains_bounds (a : Progression) (v : Int) (h : contains a v = true) :
-    a.lo ≤ v ∧ v ≤ lastVal a := by
-  have hm := (contains_iff_mem a v).mp h
-  obtain ⟨k, hk, hval⟩ := hm
-  unfold progVal at hval
-  have hsnon : (0 : Int) ≤ (a.step : Int) := by exact_mod_cast (Nat.zero_le a.step)
-  have hkint : (k : Int) ≤ ((a.n - 1 : Nat) : Int) := by exact_mod_cast (by omega)
-  have hmul' : (k : Int) * (a.step : Int) ≤ ((a.n - 1 : Nat) : Int) * (a.step : Int) :=
-    Int.mul_le_mul_of_nonneg_right hkint hsnon
-  unfold lastVal
-  constructor
-  · rw [hval]
-    exact Int.le_add_of_nonneg_right (Int.mul_nonneg (by exact_mod_cast Nat.zero_le k) hsnon)
-  · rw [hval]
-    exact Int.add_le_add_left hmul' a.lo
 
-private theorem contains_dvd (a : Progression) (v : Int) (h : contains a v = true) :
-    (a.step : Int) ∣ v - a.lo := by
-  obtain ⟨k, _, hval⟩ := (contains_iff_mem a v).mp h
-  unfold progVal at hval
-  refine ⟨(k : Int), ?_⟩
-  grind
+
+
 
 private theorem period_dvd_delta (s t : Nat) (hs : 0 < s) (ht : 0 < t) (delta : Int)
     (hds : (s : Int) ∣ delta) (hdt : (t : Int) ∣ delta) :
@@ -634,34 +179,6 @@ private theorem period_dvd_delta (s t : Nat) (hs : 0 < s) (ht : 0 < t) (delta : 
   push_cast
   grind
 
-private theorem common_gap_dvd (a b : Progression) (v : Int)
-    (ha : contains a v = true) (hb : contains b v = true) :
-    (a.step.gcd b.step : Int) ∣ b.lo - a.lo := by
-  obtain ⟨i, _, hi⟩ := (contains_iff_mem a v).mp ha
-  obtain ⟨j, _, hj⟩ := (contains_iff_mem b v).mp hb
-  unfold progVal at hi hj
-  have hg1 : ((a.step.gcd b.step : Nat) : Int) ∣ (b.step : Int) := by
-    exact_mod_cast (Nat.gcd_dvd_right a.step b.step)
-  have hg2 : ((a.step.gcd b.step : Nat) : Int) ∣ (a.step : Int) := by
-    exact_mod_cast (Nat.gcd_dvd_left a.step b.step)
-  have h1' : ((a.step.gcd b.step : Nat) : Int) ∣ (j : Int) * (b.step : Int) :=
-    Int.dvd_mul_of_dvd_right hg1
-  have h1 : ((a.step.gcd b.step : Nat) : Int) ∣ (b.step : Int) * (j : Int) := by
-    simpa [Int.mul_comm] using h1'
-  have h2' : ((a.step.gcd b.step : Nat) : Int) ∣ (i : Int) * (a.step : Int) :=
-    Int.dvd_mul_of_dvd_right hg2
-  have h2 : ((a.step.gcd b.step : Nat) : Int) ∣ (a.step : Int) * (i : Int) := by
-    simpa [Int.mul_comm] using h2'
-  have heq : (a.step : Int) * (i : Int) - (b.step : Int) * (j : Int) = b.lo - a.lo := by
-    have hi' : (a.step : Int) * (i : Int) = v - a.lo := by
-      rw [Int.mul_comm]
-      omega
-    have hj' : (b.step : Int) * (j : Int) = v - b.lo := by
-      rw [Int.mul_comm]
-      omega
-    omega
-  rw [← heq]
-  exact Int.dvd_sub h2 h1
 
 private theorem intersection_contains (a b : Progression) (v : Int) :
     contains (intersection a b) v = true ↔ contains a v = true ∧ contains b v = true := by
@@ -850,49 +367,12 @@ private theorem intersection_contains (a b : Progression) (v : Int) :
         have hg := common_gap_dvd a b v ha hb
         exact hgapmod (Int.emod_eq_zero_of_dvd hg)
 
-private theorem nodup_map_of_injective {α β : Type} (l : List α) (f : α → β)
-    (h : ∀ a ∈ l, ∀ b ∈ l, f a = f b → a = b) (hl : l.Nodup) : (l.map f).Nodup := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      simp only [List.map_cons, List.nodup_cons] at hl ⊢
-      constructor
-      · intro hm
-        rcases List.mem_map.mp hm with ⟨b, hb, hbeq⟩
-        have hab : a = b := h a (by simp) b (by simp [hb]) hbeq.symm
-        exact hl.1 (by simpa [hab] using hb)
-      · exact ih (fun x hx y hy hxy => h x (by simp [hx]) y (by simp [hy]) hxy) hl.2
 
-private theorem residue_count_eq_zero_of_ge (N r p : Nat) (hr : N ≤ r) (hp : 0 < p) :
-    (N - r + p - 1) / p = 0 := by
-  have hsub : N - r = 0 := by omega
-  rw [hsub, Nat.zero_add]
-  exact Nat.div_eq_of_lt (Nat.sub_lt hp (by omega : 0 < 1))
 
-private theorem residue_lt_of_count (N p r q : Nat) (hp : 0 < p) (hr : r < p)
-    (hq : q < (N - r + p - 1) / p) : r + q * p < N := by
-  by_cases hle : r ≤ N
-  · have hmul : q * p < N - r + p - 1 - (p - 1) := (Nat.lt_div_iff_mul_lt hp).mp hq
-    have hdiff : N - r + p - 1 - (p - 1) = N - r := by omega
-    rw [hdiff] at hmul
-    omega
-  · have hz : (N - r + p - 1) / p = 0 := residue_count_eq_zero_of_ge N r p (by omega) hp
-    omega
 
 /-! ## Enumerating progression intersections -/
 
-private def progList (p : Progression) : List Int := (List.range p.n).map (progVal p)
 
-private theorem mem_progList (p : Progression) (v : Int) :
-    v ∈ progList p ↔ contains p v = true := by
-  rw [contains_iff_mem]
-  unfold progList
-  rw [List.mem_map]
-  constructor
-  · rintro ⟨k, hk, hkv⟩
-    exact ⟨k, List.mem_range.mp hk, hkv.symm⟩
-  · rintro ⟨k, hk, hkv⟩
-    exact ⟨k, List.mem_range.mpr hk, hkv.symm⟩
 
 private theorem progList_nodup (p : Progression) (hp : 0 < p.step) : (progList p).Nodup := by
   unfold progList
@@ -904,34 +384,7 @@ private theorem progList_nodup (p : Progression) (hp : 0 < p.step) : (progList p
     Int.eq_of_mul_eq_mul_right (by exact_mod_cast (Nat.ne_of_gt hp)) hmul
   exact_mod_cast hij
 
-private theorem intersection_step_pos (a b : Progression) : 0 < (intersection a b).step := by
-  by_cases han : a.n = 0
-  · simp [intersection, han]
-  by_cases hbn : b.n = 0
-  · simp [intersection, han, hbn]
-  by_cases has : a.step = 0
-  · simp [intersection, han, hbn, has]
-  by_cases hbs : b.step = 0
-  · simp [intersection, han, hbn, has, hbs]
-  have hg : 0 < a.step.gcd b.step := Nat.gcd_pos_of_pos_left b.step (Nat.pos_of_ne_zero has)
-  have hdiv : 0 < a.step / a.step.gcd b.step :=
-    Nat.div_pos (Nat.le_of_dvd (Nat.pos_of_ne_zero has) (Nat.gcd_dvd_left a.step b.step)) hg
-  have hper : 0 < (a.step / a.step.gcd b.step) * b.step := Nat.mul_pos hdiv (Nat.pos_of_ne_zero hbs)
-  by_cases hgap : (b.lo - a.lo) % (a.step.gcd b.step : Int) = 0
-  · simp [intersection, han, hbn, has, hbs, hgap, hper]
-  · simp [intersection, han, hbn, has, hbs, hgap]
 
-private theorem nodup_filter' {α : Type} (l : List α) (p : α → Bool) (hl : l.Nodup) :
-    (l.filter p).Nodup := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      rcases List.nodup_cons.mp hl with ⟨hx, hxs⟩
-      by_cases hp : p x
-      · simp [hp]
-        exact ⟨hx, ih hxs⟩
-      · simp [hp]
-        exact ih hxs
 
 private theorem progList_inter (a b : Progression) (ha : 0 < a.step) :
     (progList (intersection a b)).Perm ((progList a).filter (fun v => contains b v)) := by
@@ -948,11 +401,6 @@ private theorem progList_inter (a b : Progression) (ha : 0 < a.step) :
   · rintro ⟨hva, hvb⟩
     exact (intersection_contains a b v).mpr ⟨hva, hvb⟩
 
-private theorem filter_map_indices {α β : Type} (l : List α) (f : α → β) (p : β → Bool) :
-    (l.map f).filter p = (l.filter (fun x => p (f x))).map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p (f x) <;> simp [h, ih]
 
 private theorem inter_count_indices (a b : Progression) (ha : 0 < a.step) :
     ((List.range a.n).filter (fun i => contains b (progVal a i))).length =
@@ -967,64 +415,9 @@ private theorem inter_count_indices (a b : Progression) (ha : 0 < a.step) :
   rw [hlen] at hl
   simpa using hl.symm
 
-private theorem range_filter_beq (n k : Nat) :
-    (List.range n).filter (fun i => i == k) = if k < n then [k] else [] := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append, ih]
-      by_cases hk : k = n
-      · subst k
-        simp
-      · have hnk : n ≠ k := by omega
-        by_cases hkn : k < n
-        · simp [hk, hnk, hkn]
-          omega
-        · have hgt : n < k := by omega
-          simp [hk, hnk, hkn, hgt]
-          omega
 
 /-! ## Values of a lane as a finite progression -/
 
-private theorem contains_values_lane (a : Lane) (v : Int) :
-    contains (values a) v = true ↔ ∃ i < a.n, v = a.base + (i : Int) * a.step := by
-  constructor
-  · intro h
-    rcases (contains_iff_mem (values a) v).mp h with ⟨k, hk, hv⟩
-    unfold progVal at hv
-    dsimp [values] at hv hk
-    by_cases hneg : a.step < 0
-    · have hAbs : ((a.step.natAbs : Nat) : Int) = -a.step := by
-        have ht := Int.natAbs_of_nonneg (show 0 ≤ -a.step by omega)
-        simpa [Int.natAbs_neg] using ht
-      simp [hneg, hAbs, show ¬ 0 ≤ a.step by omega] at hv
-      refine ⟨a.n - 1 - k, ?_, ?_⟩
-      · omega
-      · have hcast : ((a.n - 1 - k : Nat) : Int) = (a.n : Int) - 1 - (k : Int) := by omega
-        rw [hcast]
-        grind
-    · have hAbs : ((a.step.natAbs : Nat) : Int) = a.step :=
-        Int.natAbs_of_nonneg (by omega)
-      simp [hneg, hAbs] at hv
-      exact ⟨k, hk, by omega⟩
-  · rintro ⟨i, hi, rfl⟩
-    rw [contains_iff_mem]
-    unfold progMem progVal
-    dsimp [values] at hi ⊢
-    by_cases hneg : a.step < 0
-    · have hAbs : ((a.step.natAbs : Nat) : Int) = -a.step := by
-        have ht := Int.natAbs_of_nonneg (show 0 ≤ -a.step by omega)
-        simpa [Int.natAbs_neg] using ht
-      simp [hneg, hAbs, show ¬ 0 ≤ a.step by omega]
-      refine ⟨a.n - 1 - i, ?_, ?_⟩
-      · omega
-      · have hcast : ((a.n - 1 - i : Nat) : Int) = (a.n : Int) - 1 - (i : Int) := by omega
-        rw [hcast]
-        grind
-    · have hAbs : ((a.step.natAbs : Nat) : Int) = a.step :=
-        Int.natAbs_of_nonneg (by omega)
-      simp [hneg, hAbs]
-      exact ⟨i, hi, rfl⟩
 
 private theorem laneValues_perm (a : Lane) (ha : a.step ≠ 0) :
     ((List.range a.n).map (fun i : Nat => a.base + (i : Int) * a.step)).Perm (progList (values a)) := by
@@ -1073,28 +466,9 @@ private theorem lane_count_values (a b : Lane) (ha : a.step ≠ 0) :
 
 /-! ## Equi-join counts -/
 
-private theorem sum_map_mul_left_nat {α : Type} (l : List α) (c : Nat) (f : α → Nat) :
-    (l.map (fun x => c * f x)).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih, Nat.mul_add]
 
-private theorem sum_map_zero_nat (l : List Nat) : (l.map (fun _ : Nat => (0 : Nat))).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
-private theorem sum_range_const_nat (n v : Nat) :
-    ((List.range n).map (fun _ : Nat => v)).sum = n * v := by
-  induction n with
-  | zero => simp
-  | succ n ih => rw [List.range_succ, List.map_append, List.sum_append, ih]; simp [Nat.succ_mul]
 
-private theorem sum_ite_nat {α : Type} (l : List α) (p : α → Bool) (v : Nat) :
-    (l.map (fun x => if p x then v else 0)).sum = v * (l.filter p).length := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih, Nat.mul_add] <;> omega
 
 private theorem countP_lane_values (b : Lane) (v : Int) :
     (List.range b.n).countP (fun j : Nat => v == b.base + (j : Int) * b.step) =
@@ -1152,18 +526,6 @@ private theorem countP_lane_values (b : Lane) (v : Int) :
         exact hc ((contains_values_lane b v).mpr ⟨j, List.mem_range.mp hj, heq⟩)]
       simp [hc]
 
-private theorem intersection_const_left_n (a b : Progression) (ha : a.step = 0)
-    (hanp : 0 < a.n) :
-    (intersection a b).n = if contains b a.lo = true then 1 else 0 := by
-  by_cases hbn : b.n = 0
-  · have hc : contains b a.lo = false := by
-      cases h' : contains b a.lo
-      · rfl
-      · obtain ⟨k, hk, _⟩ := (contains_iff_mem b a.lo).mp h'
-        omega
-    simp [intersection, hbn, hc]
-  · unfold intersection
-    simp [Nat.ne_of_gt hanp, hbn, ha]
 
 private theorem lane_indicator_sum (a b : Lane) :
     ((List.range a.n).map (fun i : Nat =>
@@ -1228,7 +590,7 @@ private theorem lane_residue (a b : Lane) :
       apply List.map_congr_left
       intro i hi
       exact hmult _]
-    rw [sum_map_mul_left_nat]
+    rw [sum_map_mul_nat]
     rw [hind]
     unfold joinCount
     simp [hb0, Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
@@ -1247,25 +609,7 @@ private theorem lane_residue (a b : Lane) :
 
 /-! ## Rows as a permutation of striped lanes -/
 
-private theorem nodup_pairs_range (n : Nat) (f : Nat → Int) :
-    ((List.range n).map (fun i => (i, f i))).Nodup := by
-  apply List.Pairwise.map (R := fun i j : Nat => i ≠ j) (S := fun x y : Nat × Int => x ≠ y)
-    (fun i : Nat => (i, f i))
-    (fun i j hij he => hij (congrArg Prod.fst he)) List.nodup_range
 
-private theorem pairwise_range_rel (p : Nat) (R : Nat → Nat → Prop)
-    (h : ∀ a < p, ∀ b < p, a ≠ b → R a b) : (List.range p).Pairwise R := by
-  induction p with
-  | zero => simp
-  | succ p ih =>
-      rw [show p + 1 = Nat.succ p by omega, List.range_succ, List.pairwise_append]
-      refine ⟨ih (fun a ha b hb hab => h a (by omega) b (by omega) hab), by simp, ?_⟩
-      intro a ha
-      have ha' : a < p := List.mem_range.mp ha
-      intro b hb
-      have hb' : b = p := by simpa using hb
-      subst b
-      exact h a (by omega) p (by omega) (by omega)
 
 private theorem stripedLanes_nodup (c : Config) (p : Nat) (hp : 0 < p) (make : Nat → Int × Int) :
     ((striped c p make).flatMap lanePoints).Nodup := by
@@ -1299,21 +643,7 @@ private theorem stripedLanes_nodup (c : Config) (p : Nat) (hp : 0 < p) (make : N
       rw [hy1, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hb']
     exact hab (by rw [← hamod, ← hbmod, hpos])
 
-private theorem ceilDiv_eq (d s : Nat) (hs : 0 < s) : d + s - 1 - (s - 1) = d := by omega
 
-private theorem pos_lt_iff (start stride i p : Nat) (hs : 0 < stride) :
-    start + i * stride < p ↔ i < (p - start + stride - 1) / stride := by
-  by_cases hps : p ≤ start
-  · have hp0 : p - start = 0 := by omega
-    have hzero : (p - start + stride - 1) / stride = 0 := by
-      rw [hp0, Nat.zero_add]
-      exact Nat.div_eq_of_lt (by omega)
-    rw [hzero]
-    omega
-  · rw [Nat.lt_div_iff_mul_lt hs]
-    have hrewrite : p - start + stride - 1 - (stride - 1) = p - start := by omega
-    rw [hrewrite]
-    omega
 
 private theorem stripedRowsPerm (c : Config) (p : Nat) (hp : 0 < p)
     (make : Nat → Int × Int) (f : Nat → Int)
@@ -1626,17 +956,7 @@ end Boustrophedon
 
 /-! ## Deleting positions in an arithmetic progression -/
 
-private theorem sum_filter_compl {α : Type} (l : List α) (p : α → Bool) (f : α → Int) :
-    ((l.filter p).map f).sum + ((l.filter (fun x => !p x)).map f).sum = (l.map f).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih] <;> omega
 
-private theorem positions_mem (a : Lane) (i : Nat) (hi : i < a.n) :
-    contains (positions a) (a.start + i * a.stride) = true := by
-  rw [contains_iff_mem]
-  unfold progMem progVal positions
-  exact ⟨i, hi, rfl⟩
 
 private theorem inter_count_positions (a : Lane) (ha : 0 < a.stride) (m : Progression) :
     ((List.range a.n).filter (fun i : Nat => contains m (a.start + i * a.stride))).length =
@@ -1644,49 +964,6 @@ private theorem inter_count_positions (a : Lane) (ha : 0 < a.stride) (m : Progre
   have h := inter_count_indices (positions a) m (by dsimp [positions]; exact ha)
   simpa [positions, progVal, Int.mul_comm] using h
 
-private theorem inter_step_dvd (a : Lane) (ha : 0 < a.stride) (m : Progression)
-    (hm : 0 < m.step) (hpos : 0 < (intersection (positions a) m).n) :
-    (intersection (positions a) m).step % a.stride = 0 := by
-  let g := a.stride.gcd m.step
-  let per := (a.stride / g) * m.step
-  have hgpos : 0 < g := Nat.gcd_pos_of_pos_left m.step ha
-  have hdivpos : 0 < a.stride / g :=
-    Nat.div_pos (Nat.le_of_dvd ha (Nat.gcd_dvd_left a.stride m.step)) hgpos
-  have hperpos : 0 < per := Nat.mul_pos hdivpos hm
-  have hga : g ∣ a.stride := Nat.gcd_dvd_left a.stride m.step
-  have hgm : g ∣ m.step := Nat.gcd_dvd_right a.stride m.step
-  have hmul1 : per * g = a.stride * m.step := by
-    dsimp [per]
-    calc
-      ((a.stride / g) * m.step) * g = (a.stride / g) * g * m.step := by ac_rfl
-      _ = a.stride * m.step := by rw [Nat.div_mul_cancel hga]
-  have hmul2 : (a.stride * (m.step / g)) * g = a.stride * m.step := by
-    calc
-      (a.stride * (m.step / g)) * g = a.stride * ((m.step / g) * g) := by ac_rfl
-      _ = a.stride * m.step := by rw [Nat.div_mul_cancel hgm]
-  have hper : per = a.stride * (m.step / g) :=
-    Nat.mul_right_cancel hgpos (hmul1.trans hmul2.symm)
-  have han : a.n ≠ 0 := by
-    intro h
-    have hz : (intersection (positions a) m).n = 0 := by simp [intersection, positions, h]
-    omega
-  have hmn : m.n ≠ 0 := by
-    intro h
-    have hz : (intersection (positions a) m).n = 0 := by simp [intersection, h]
-    omega
-  by_cases hgap : (m.lo - a.start) % (g : Int) = 0
-  · dsimp [g] at hgap ⊢
-    have hI : (intersection (positions a) m).step = per := by
-      unfold intersection
-      simp [positions, han, hmn, Nat.ne_of_gt ha, Nat.ne_of_gt hm, hgap]
-      dsimp [per, g]
-    rw [hI, hper]
-    exact Nat.mod_eq_zero_of_dvd ⟨m.step / g, rfl⟩
-  · dsimp [g] at hgap ⊢
-    have hI : (intersection (positions a) m).n = 0 := by
-      unfold intersection
-      simp [positions, han, hmn, Nat.ne_of_gt ha, Nat.ne_of_gt hm, hgap]
-    omega
 
 private theorem inter_lo_index (a : Lane) (ha : 0 < a.stride) (m : Progression)
     (hpos : 0 < (intersection (positions a) m).n) :
@@ -1702,87 +979,11 @@ private theorem inter_lo_index (a : Lane) (ha : 0 < a.stride) (m : Progression)
   rcases hmemP with ⟨i, hi, hv⟩
   exact ⟨i, hi, hv⟩
 
-private theorem common_pos_value (a : Lane) (ha : 0 < a.stride) (q : Progression)
-    (hmem : ∀ v : Int, contains q v = true → contains (positions a) v = true)
-    (hdvd : q.step % a.stride = 0) (hqn : 0 < q.n) (k : Nat) (hk : k < q.n) :
-    a.base + ((progVal q k - a.start) / (a.stride : Int)) * a.step =
-      firstAt a q + (k : Int) * slopeAt a q := by
-  have hmemQlo : contains q q.lo = true := by
-    rw [contains_iff_mem]
-    unfold progMem progVal
-    exact ⟨0, hqn, by simp⟩
-  have hmemP : contains (positions a) q.lo = true := hmem q.lo hmemQlo
-  rw [contains_iff_mem] at hmemP
-  unfold progMem progVal positions at hmemP
-  rcases hmemP with ⟨i0, hi0, hlo⟩
-  have hstep : q.step = (q.step / a.stride) * a.stride :=
-    (Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hdvd)).symm
-  have hqk : progVal q k = q.lo + (k : Int) * (q.step : Int) := rfl
-  have hcastlo : (q.lo - a.start : Int) = (i0 : Int) * (a.stride : Int) := by grind
-  have hn : (a.stride : Int) ≠ 0 := by exact_mod_cast (Nat.ne_of_gt ha)
-  have hdivlo : (q.lo - a.start) / (a.stride : Int) = (i0 : Int) := by
-    rw [hcastlo, Int.mul_comm (i0 : Int) (a.stride : Int)]
-    exact Int.mul_ediv_cancel_left _ hn
-  have hcaststep : (q.step : Int) = ((q.step / a.stride : Nat) : Int) * (a.stride : Int) := by
-    exact_mod_cast hstep
-  have hval : progVal q k - a.start =
-      ((i0 : Int) + (k : Int) * (q.step / a.stride : Int)) * (a.stride : Int) := by
-    rw [hqk]
-    calc
-      q.lo + (k : Int) * (q.step : Int) - a.start =
-          (q.lo - a.start) + (k : Int) * (q.step : Int) := by grind
-      _ = (i0 : Int) * (a.stride : Int) +
-          (k : Int) * (((q.step / a.stride : Nat) : Int) * (a.stride : Int)) := by
-            rw [hcastlo, hcaststep]
-      _ = ((i0 : Int) + (k : Int) * (q.step / a.stride : Int)) * (a.stride : Int) := by grind
-  have hdiv : (progVal q k - a.start) / (a.stride : Int) =
-      (i0 : Int) + (k : Int) * (q.step / a.stride : Int) := by
-    rw [hval]
-    rw [Int.mul_comm (((i0 : Int) + (k : Int) * (q.step / a.stride : Int))) (a.stride : Int)]
-    exact Int.mul_ediv_cancel_left _ hn
-  dsimp [firstAt, slopeAt]
-  rw [hdivlo, hdiv]
-  rw [hstep]
-  push_cast
-  grind
 
 
-private theorem sum_filter_const_int {α : Type} (l : List α) (p : α → Bool) (v : Int) :
-    ((l.filter p).map (fun _ => v)).sum = ((l.filter p).length : Int) * v := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih, Int.natCast_add, Int.add_mul] <;> omega
 
-private theorem sum_affine (n : Nat) (x d : Int) :
-    ((List.range n).map (fun k : Nat => x + (k : Int) * d)).sum = (n : Int) * x + tri n * d := by
-  induction n with
-  | zero => simp [tri, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ n ih =>
-      rw [List.range_succ, List.map_append, List.sum_append, ih]
-      rw [tri_succ]
-      push_cast
-      grind
 
-private theorem nodup_of_length_le_one {α : Type} (l : List α) (h : l.length ≤ 1) : l.Nodup := by
-  cases l with
-  | nil => simp
-  | cons x xs =>
-      cases xs with
-      | nil => simp
-      | cons y ys => simp at h
 
-private theorem deleted_at_most_one (a : Lane) (ha : 0 < a.stride) (m : Progression)
-    (hm : m.step = 0) : (intersection (positions a) m).n ≤ 1 := by
-  unfold intersection
-  by_cases han : a.n = 0
-  · simp [positions, han]
-  by_cases hmn : m.n = 0
-  · simp [positions, hmn]
-  by_cases hcs : contains (positions a) m.lo
-  · by_cases hc2 : contains (⟨a.start, a.stride, a.n⟩ : Progression) m.lo <;>
-      simp [positions, han, hmn, Nat.ne_of_gt ha, hm, hcs, hc2]
-  · by_cases hc2 : contains (⟨a.start, a.stride, a.n⟩ : Progression) m.lo <;>
-      simp [positions, han, hmn, Nat.ne_of_gt ha, hm, hcs, hc2]
 
 private theorem lane_delete (a : Lane) (ha : 0 < a.stride) (m : Progression) :
     ((((List.range a.n).map (fun i : Nat =>
@@ -2125,30 +1326,6 @@ private theorem inner_align (a b : Lane) (hb : 0 < b.stride) (i : Nat) :
     dsimp [pos] at hc
     simp [hc]
 
-private theorem inter_step_pos_both (a b : Lane) (ha : 0 < a.stride) (hb : 0 < b.stride)
-    (hpos : 0 < (intersection (positions a) (positions b)).n) :
-    0 < (intersection (positions a) (positions b)).step := by
-  let I := intersection (positions a) (positions b)
-  change 0 < I.n at hpos
-  by_cases hs : I.step = 0
-  · exfalso
-    have hle1 : I.n = 0 := by
-      dsimp [I] at hs ⊢
-      unfold intersection at hs ⊢
-      by_cases han : a.n = 0
-      · simp [positions, han]
-      by_cases hbn : b.n = 0
-      · simp [positions, hbn]
-      have hgpos : 0 < a.stride.gcd b.stride := Nat.gcd_pos_of_pos_left b.stride ha
-      have hdivpos : 0 < a.stride / a.stride.gcd b.stride :=
-        Nat.div_pos (Nat.le_of_dvd ha (Nat.gcd_dvd_left a.stride b.stride)) hgpos
-      have hperpos : 0 < (a.stride / a.stride.gcd b.stride) * b.stride := Nat.mul_pos hdivpos hb
-      by_cases hgap : (b.start - a.start) % (a.stride.gcd b.stride : Int) = 0
-      · simp [positions, han, hbn, Nat.ne_of_gt ha, Nat.ne_of_gt hb, hgap] at hs
-        omega
-      · simp [positions, han, hbn, Nat.ne_of_gt ha, Nat.ne_of_gt hb, hgap]
-    omega
-  · exact Nat.pos_of_ne_zero hs
 
 private theorem common_indices (a b : Lane) (ha : 0 < a.stride) (hb : 0 < b.stride) :
     ((List.range a.n).filter (fun i : Nat => contains (positions b) (a.start + i * a.stride))).Perm
@@ -2291,46 +1468,7 @@ private theorem common_indices (a b : Lane) (ha : 0 < a.stride) (hb : 0 < b.stri
         exact hval
       simpa [hprog] using hpb
 
-private theorem inter_step_dvd_second (a b : Lane) (ha : 0 < a.stride) (hb : 0 < b.stride)
-    (hpos : 0 < (intersection (positions a) (positions b)).n) :
-    (intersection (positions a) (positions b)).step % b.stride = 0 := by
-  let g := a.stride.gcd b.stride
-  let per := (a.stride / g) * b.stride
-  have hgpos : 0 < g := Nat.gcd_pos_of_pos_left b.stride ha
-  have hdivpos : 0 < a.stride / g :=
-    Nat.div_pos (Nat.le_of_dvd ha (Nat.gcd_dvd_left a.stride b.stride)) hgpos
-  have hperpos : 0 < per := Nat.mul_pos hdivpos hb
-  have han : a.n ≠ 0 := by
-    intro h
-    have hz : (intersection (positions a) (positions b)).n = 0 := by simp [intersection, positions, h]
-    omega
-  have hbn : b.n ≠ 0 := by
-    intro h
-    have hz : (intersection (positions a) (positions b)).n = 0 := by simp [intersection, positions, h]
-    omega
-  by_cases hgap : (b.start - a.start) % (g : Int) = 0
-  · dsimp [g] at hgap ⊢
-    have hI : (intersection (positions a) (positions b)).step = per := by
-      unfold intersection
-      simp [positions, han, hbn, Nat.ne_of_gt ha, Nat.ne_of_gt hb, hgap]
-      dsimp [per, g]
-    rw [hI]
-    exact Nat.mod_eq_zero_of_dvd ⟨a.stride / g, by dsimp [per]; rw [Nat.mul_comm]⟩
-  · dsimp [g] at hgap ⊢
-    have hI : (intersection (positions a) (positions b)).n = 0 := by
-      unfold intersection
-      simp [positions, han, hbn, Nat.ne_of_gt ha, Nat.ne_of_gt hb, hgap]
-    omega
 
-private theorem sum_product_affine (n : Nat) (x y dx dy : Int) :
-    ((List.range n).map (fun k : Nat => (x + (k : Int) * dx) * (y + (k : Int) * dy))).sum =
-      (n : Int) * x * y + tri n * (x * dy + y * dx) + squares n * dx * dy := by
-  induction n with
-  | zero => simp [tri, squares, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ n ih =>
-      rw [List.range_succ, List.map_append, List.sum_append, ih, tri_succ, squares_succ]
-      push_cast
-      grind
 
 private theorem intersection_n_sym (a b : Lane) (ha : 0 < a.stride) (hb : 0 < b.stride) :
     (intersection (positions a) (positions b)).n = (intersection (positions b) (positions a)).n := by

@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_2eaf68f5c0
 import TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 
 /-!
@@ -14,19 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_RankedMasks_RunLimit_EraseSeparator
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_2eaf68f5c0.V1 (run_append run_cons)
 
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks
 open TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.RunLimit
 
-private theorem run_cons (m : Machine) (q : Nat) (b : Bool) (bs : List Bool) :
-    run m q (b :: bs) = (m.step q b).bind (fun q' => run m q' bs) := by
-  simp [run, List.foldlM]
 
-private theorem run_append (m : Machine) (q : Nat) (a b : List Bool) :
-    run m q (a ++ b) = (run m q a).bind (fun q' => run m q' b) := by
-  induction a generalizing q with
-  | nil => simp [run]
-  | cons x xs ih => simp [run_cons, ih, Option.bind_assoc]
 
 private theorem legal_model_run (xs : List Bool) (h : legal model 0 xs = true) :
     ∃ q, run model 0 xs = some q := by

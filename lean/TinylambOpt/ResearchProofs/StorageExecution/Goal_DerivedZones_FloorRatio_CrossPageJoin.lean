@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6cfb5e36c2
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_FloorRatio_CrossPageJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6cfb5e36c2.V1 (points smallBounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.FloorRatio
@@ -21,12 +23,7 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.FloorRatio
 /-! Truth check on a small grid. A score produced by any covered page comes
 from a single row inside the two zones, so singleton pages suffice to find a
 counterexample. -/
-private def smallBounds : List Bounds :=
-  (List.range 4).flatMap fun lo =>
-    ((List.range 4).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
-private def points (r : Bounds) : List Nat :=
-  (List.range 4).filter (fun x => decide (r.lo ≤ x ∧ x ≤ r.hi))
 
 private def cpjCounterexamples :
     List (Bounds × Bounds × Bounds × Bounds × Nat × Nat × Nat × Nat × Nat × Nat) :=

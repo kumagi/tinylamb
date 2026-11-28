@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d5f6ee5260
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_d038ebd65c
 import TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
 
 set_option maxHeartbeats 0
@@ -5,24 +7,13 @@ set_option maxRecDepth 10000
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.Goal_Q13_AllEmptyBlockSkipFrequencyGoal
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d5f6ee5260.V1 (countWhere_flatten)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_d038ebd65c.V1 (countWhere_filter_and)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 open TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
 
-private theorem countWhere_flatten {α : Type} (blocks : List (List α)) (p : α → Bool) :
-    countWhere blocks.flatten p = (blocks.map (fun b => countWhere b p)).sum := by
-  induction blocks with
-  | nil => simp [countWhere]
-  | cons b bs ih =>
-      simp only [List.flatten_cons, countWhere, List.filter_append, List.length_append,
-        List.map_cons, List.sum_cons]
-      have ih' : (bs.flatten.filter p).length = (bs.map (fun x => (x.filter p).length)).sum := by
-        simpa [countWhere] using ih
-      rw [ih']
 
-private theorem countWhere_filter_and {α : Type} (xs : List α) (p q : α → Bool) :
-    countWhere (xs.filter p) q = countWhere xs (fun x => p x && q x) := by
-  simp [countWhere, List.filter_filter, Bool.and_comm]
 
 theorem sound : Q13_AllEmptyBlockSkipFrequencyGoal := by
   intro blocks s hs

@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8762d4e70a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac9a00cd2
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -15,23 +17,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PriceCorridor_SlidingStrip
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac9a00cd2.V1 (sum_filter_eq_sum_if)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8762d4e70a.V1 (sum_map_sub)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.PriceCorridor
 
-private theorem sum_filter_eq_sum_if (rs : Rows) (f : Point × Int → Bool)
-    (g : Point × Int → Int) :
-    ((rs.filter f).map g).sum = (rs.map (fun r => if f r then g r else 0)).sum := by
-  induction rs with
-  | nil => rfl
-  | cons r rs ih =>
-    by_cases h : f r = true <;> simp [h, ih]
 
-private theorem sum_map_sub {β : Type} (bs : List β) (f g : β → Int) :
-    (bs.map (fun b => f b - g b)).sum = (bs.map f).sum - (bs.map g).sum := by
-  induction bs with
-  | nil => simp
-  | cons b bs ih => simp [ih] <;> omega
 
 theorem sound_PriceCorridor_SlidingStrip : SlidingStrip.Goal := by
   intro p rs

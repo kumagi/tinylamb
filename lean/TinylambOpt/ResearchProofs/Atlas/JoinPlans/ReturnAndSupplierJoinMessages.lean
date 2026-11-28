@@ -1,4 +1,10 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_69db0f41d6
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_5302bf05e6
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_69db0f41d6.V1 (Respects product_respects_eq respects_value)
+
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_5302bf05e6.V1 (rsum rsum_add rsum_comm rsum_congr rsum_const_mul rsum_const_zero rsum_mul_const rsum_succ rsum_zero)
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -237,14 +243,7 @@ private theorem mem_iff_contains {α : Type} [BEq α] [LawfulBEq α] (a : α) (l
           simp at h
         simp [h, hax, ih]
 
-private def Respects (f : Factor) : Prop :=
-  ∀ b b', (∀ v, f.scope.contains v = true → b v = b' v) → f.get b = f.get b'
 
-private theorem respects_value (db : DB) (a : Atom) :
-    Respects ⟨[a.src, a.dst], value db a⟩ := by
-  intro b b' h
-  simp only [value]
-  rw [h a.src (by simp), h a.dst (by simp)]
 
 private theorem respects_put (f : Factor) (hf : Respects f) (v x : Nat) (b : Bind)
     (hnot : f.scope.contains v = false) : f.get (put b v x) = f.get b := by
@@ -257,16 +256,6 @@ private theorem respects_put (f : Factor) (hf : Respects f) (v x : Nat) (b : Bin
     simp at hw
   · simp [put, h]
 
-private theorem product_respects_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
-    {b b' : Bind} (heq : ∀ f ∈ fs, ∀ v, f.scope.contains v = true → b v = b' v) :
-    product fs b = product fs b' := by
-  induction fs with
-  | nil => rfl
-  | cons f fs ih =>
-      simp only [product, List.map_cons, List.prod_cons]
-      rw [h f (by simp) b b' (heq f (by simp))]
-      change f.get b' * product fs b = f.get b' * product fs b'
-      rw [ih (fun g hg => h g (by simp [hg])) (fun g hg => heq g (by simp [hg]))]
 
 private theorem product_put_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
     (hnot : ∀ f ∈ fs, f.scope.contains v = false) (b : Bind) (x : Nat) :
@@ -502,43 +491,12 @@ end PromoInventory
 
 /-! Finite-range sum helpers used by the closed-form join identities. -/
 
-private def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem rsum_zero (f : Nat → Int) : rsum 0 f = 0 := by simp [rsum]
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ]
-      rw [ih (fun i hi => h i (Nat.lt_succ_of_lt hi))]
-      rw [h n (Nat.lt_succ_self n)]
 
-private theorem rsum_add (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, rsum_succ, ih]
-      omega
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih, Int.mul_add]
 
-private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
-    rsum n (fun i => f i * c) = rsum n f * c := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih, Int.add_mul]
 
 private theorem rsum_neg (n : Nat) (f : Nat → Int) : rsum n (fun i => - f i) = - rsum n f := by
   simpa using (rsum_const_mul n (-1) f)
@@ -548,30 +506,7 @@ private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
   simp only [Int.sub_eq_add_neg]
   rw [rsum_add, rsum_neg]
 
-private theorem rsum_const_zero (m : Nat) : rsum m (fun _ => (0 : Int)) = 0 := by
-  induction m with
-  | zero => simp [rsum]
-  | succ m ih => rw [rsum_succ, ih]; simp
 
-private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
-    rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by
-  induction n with
-  | zero =>
-      rw [rsum_zero]
-      rw [show rsum m (fun j => rsum 0 (fun i => f i j)) = rsum m (fun _ => (0 : Int)) by
-        apply rsum_congr
-        intro j hj
-        rw [rsum_zero]]
-      exact (rsum_const_zero m).symm
-  | succ n ih =>
-      rw [rsum_succ]
-      rw [ih]
-      rw [show rsum m (fun j => rsum (n+1) (fun i => f i j)) =
-          rsum m (fun j => rsum n (fun i => f i j) + f n j) by
-        apply rsum_congr
-        intro j hj
-        rw [rsum_succ]]
-      rw [rsum_add]
 
 private theorem rsum_product (n m : Nat) (f : Nat → Int) (g : Nat → Int) :
     rsum n (fun i => rsum m (fun j => f i * g j)) = rsum n f * rsum m g := by

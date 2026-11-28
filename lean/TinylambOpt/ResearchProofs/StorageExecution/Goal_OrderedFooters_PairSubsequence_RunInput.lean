@@ -1,3 +1,5 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_64b971049f
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6cef47c894
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 
 /-!
@@ -13,6 +15,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_PairSubsequence_RunInput
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_64b971049f.V1 (cross cross_append cross_cons cross_nil stitch_agg zipIdx_shift)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6cef47c894.V1 (replicate_singleton_flatten)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.PairSubsequence
@@ -31,45 +35,11 @@ private def rhs (rs : List (Nat × Nat)) :=
 
 /-! ## The pair-count fold stitches -/
 
-private def cross (xs : List Nat) : Nat :=
-  (xs.zipIdx.map (fun (v, i) => if v == 1 then (xs.drop (i + 1)).count 2 else 0)).sum
 
-private theorem zipIdx_shift (xs : List Nat) (n m : Nat) :
-    xs.zipIdx (n + m) = (xs.zipIdx n).map (fun (v, i) => (v, i + m)) := by
-  induction xs generalizing n with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.zipIdx_cons, List.map_cons]
-      congr 1
-      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using ih (n + 1)
 
-private theorem cross_nil : cross [] = 0 := by simp [cross]
 
-private theorem cross_cons (x : Nat) (xs : List Nat) :
-    cross (x :: xs) = (if x == 1 then xs.count 2 else 0) + cross xs := by
-  unfold cross
-  rw [List.zipIdx_cons]
-  simp only [List.map_cons, List.sum_cons, Nat.zero_add]
-  rw [show xs.zipIdx 1 = (xs.zipIdx).map (fun (v, i) => (v, i + 1)) by
-    simpa using zipIdx_shift xs 0 1]
-  simp [List.map_map, Function.comp_def]
 
-private theorem cross_append (a b : List Nat) :
-    cross (a ++ b) = cross a + cross b + a.count 1 * b.count 2 := by
-  induction a with
-  | nil => simp [cross_nil]
-  | cons x xs ih =>
-      simp only [List.cons_append, cross_cons, List.count_append, ih, List.count_cons]
-      by_cases hx : x == 1
-      · simp [hx, Nat.add_mul, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
-      · simp [hx, Nat.add_comm]
 
-private theorem stitch_agg : stitch agg := by
-  intro a b
-  change (a.count 1 + b.count 1, a.count 2 + b.count 2,
-    cross a + cross b + a.count 1 * b.count 2) =
-    ((a ++ b).count 1, (a ++ b).count 2, cross (a ++ b))
-  rw [List.count_append, List.count_append, cross_append]
 
 /-! ## Generic binary-power derivation from a stitching fold -/
 
@@ -112,11 +82,6 @@ private theorem repeatPower_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) :
 
 /-! ## General run-input derivation -/
 
-private theorem replicate_singleton_flatten (v n : Nat) :
-    (List.replicate n [v]).flatten = List.replicate n v := by
-  induction n with
-  | zero => simp
-  | succ n => simp
 
 private theorem foldl_run_states {σ : Type} (f : Fold σ) (h : stitch f)
     (l : List Nat) (rs : List (Nat × Nat)) :

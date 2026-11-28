@@ -1,3 +1,4 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_6b69e55b2c
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 
 /-!
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Distance_SumCeiling
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_6b69e55b2c.V1 (gap_bounds sum_bounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Distance
@@ -53,12 +55,6 @@ private def counterexamples : List (Nat × List (Option Row) × Bounds × Bounds
 
 -- 独立な列の min/max から得られる区間が、各スコア（切断絶対差）を挟む。
 -- Distance の soundInterval と同じ gap 評価を流用する。
-private theorem gap_bounds {a b : Bounds} {x y : Nat}
-    (hx : inside a x) (hy : inside b y) :
-    gapMin a b ≤ gap x y ∧ gap x y ≤ gapMax a b := by
-  simp only [inside] at hx hy
-  simp only [gapMin, gapMax, gap]
-  constructor <;> omega
 
 /-- Every non-NULL score of a covered page lies in the derived interval. -/
 private theorem score_bounds {t : Nat} {p : List (Option Row)} {a b : Bounds}
@@ -72,18 +68,6 @@ private theorem score_bounds {t : Nat} {p : List (Option Row)} {a b : Bounds}
   dsimp [kernel]
   exact gap_bounds hcovxy.1 hcovxy.2
 
-/-- A list of n values, each between lo and hi, has its sum between n*lo
-    and n*hi. -/
-private theorem sum_bounds {lo hi : Nat} {vs : List Nat}
-    (hv : ∀ v ∈ vs, lo ≤ v ∧ v ≤ hi) :
-    vs.length * lo ≤ vs.sum ∧ vs.sum ≤ vs.length * hi := by
-  induction vs with
-  | nil => simp
-  | cons v vs ih =>
-    have hhead := hv v (by simp)
-    have htail := ih (fun x hx => hv x (by simp [hx]))
-    simp only [List.length_cons, List.sum_cons, Nat.add_mul]
-    omega
 
 theorem sound_SumCeiling : Distance.SumCeiling.Goal := by
   intro t p a b hc

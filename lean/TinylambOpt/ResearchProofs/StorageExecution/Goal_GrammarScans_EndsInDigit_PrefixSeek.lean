@@ -1,5 +1,8 @@
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_bc3d1a43c3
+import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d8793f9f35
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +19,9 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_PrefixSeek
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d8793f9f35.V1 (gs_flatten_replicate_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_bc3d1a43c3.V1 (gs_chain_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_compile_length gs_length_expand gs_power_length gs_sum_replicate_nat gs_take_flatten_replicate_part)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -41,47 +47,11 @@ example : check := by native_decide
 
 /-! ## Shared transition-table and rope facts (from GrammarScansA) -/
 
-private theorem gs_sum_replicate_nat (n m : Nat) :
-    (List.replicate n m).sum = n * m := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [List.replicate_succ, ih, Nat.succ_mul, Nat.add_comm]
 
-private theorem gs_length_expand (x : Rope) : extent x = (expand x).length := by
-  induction x with
-  | lit s => rfl
-  | cat a b iha ihb => simp [extent, expand, iha, ihb]
-  | rep k a iha =>
-      simp only [extent, expand, List.length_flatten, List.map_replicate,
-        gs_sum_replicate_nat, iha]
 
-private theorem gs_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem gs_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, gs_power_length, ih]
 
-private theorem gs_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
-private def GsClosed (r : Reader) : Prop :=
-  ∀ q b, q < r.states → r.step q b < r.states
 
 private theorem gs_foldl_closed (r : Reader) (h : GsClosed r) (s : Bytes) (q : Nat)
     (hq : q < r.states) : s.foldl r.step q < r.states := by
@@ -89,19 +59,6 @@ private theorem gs_foldl_closed (r : Reader) (h : GsClosed r) (s : Bytes) (q : N
   | nil => exact hq
   | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem gs_chain_bound (r : Reader) (h : GsClosed r) (a b : Table)
-    (ha : ∀ q ∈ a, q < r.states) (hb : ∀ q ∈ b, q < r.states) :
-    ∀ q ∈ chain a b, q < r.states := by
-  intro q hq
-  rw [chain, List.mem_map] at hq
-  obtain ⟨i, hi, heq⟩ := hq
-  rw [← heq]
-  unfold applyT
-  by_cases hib : i < b.length
-  · rw [List.getElem?_eq_getElem hib]
-    exact hb b[i] (List.getElem_mem hib)
-  · rw [List.getElem?_eq_none (by omega)]
-    exact ha i hi
 
 private theorem gs_compile_bound (r : Reader) (h : GsClosed r) (x : Rope) :
     ∀ q ∈ compile r x, q < r.states := by
@@ -132,15 +89,6 @@ private theorem gs_compile_bound (r : Reader) (h : GsClosed r) (x : Rope) :
                   (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))
                   (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))) ih
 
-private theorem gs_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem gs_power_apply_of (r : Reader) (h : GsClosed r) (x : Rope)
     (ha : ∀ q, q < r.states →
@@ -231,41 +179,6 @@ private theorem gs_power_apply (r : Reader) (h : GsClosed r) (x : Rope) (n : Nat
   have hv := gs_compile_apply r h (Rope.rep n x) q hq
   simpa only [compile, expand] using hv
 
-private theorem gs_take_flatten_replicate_part (k n : Nat) (s : List Nat)
-    (hs : 0 < s.length) (hlt : n < k * s.length) :
-    ((List.replicate k s).flatten).take n =
-      (List.replicate (n / s.length) s).flatten ++ s.take (n % s.length) := by
-  induction k using Nat.strongRecOn generalizing n with
-  | ind k ih =>
-      cases k with
-      | zero => simp at hlt
-      | succ k =>
-          rw [List.replicate_succ, List.flatten_cons, List.take_append]
-          by_cases hn : n ≤ s.length
-          · by_cases heq : n = s.length
-            · subst n
-              rw [Nat.sub_self, List.take_zero, List.append_nil,
-                Nat.div_self hs, Nat.mod_self s.length]
-              simp [List.replicate_succ, List.flatten_cons]
-            · have hltn : n < s.length := by omega
-              rw [Nat.sub_eq_zero_of_le hn, List.take_zero, List.append_nil,
-                Nat.div_eq_of_lt hltn, Nat.mod_eq_of_lt hltn]
-              simp
-          · have hgt : s.length < n := by omega
-            have hsub : n - s.length < k * s.length := by
-              rw [Nat.succ_mul] at hlt
-              omega
-            have ih' := ih k (Nat.lt_succ_self k) (n - s.length) hsub
-            rw [ih']
-            have hrec : n = s.length + (n - s.length) := by omega
-            have hdiv : n / s.length = (n - s.length) / s.length + 1 :=
-              (congrArg (fun t => t / s.length) hrec).trans
-                (Nat.add_div_left (n - s.length) hs)
-            have hmod : n % s.length = (n - s.length) % s.length :=
-              (congrArg (fun t => t % s.length) hrec).trans
-                (Nat.add_mod_left s.length (n - s.length))
-            rw [hdiv, hmod, List.replicate_succ, List.flatten_cons]
-            simp [List.append_assoc, List.take_of_length_le (Nat.le_of_lt hgt)]
 
 private theorem gs_prefixSeek_of_closed (r : Reader) (h : GsClosed r) :
     prefixSeek r := by
