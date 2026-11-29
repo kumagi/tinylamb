@@ -31,9 +31,9 @@
 - 現行位置: `lean/TinylambOpt.lean:954-961`, `lean/CheckProofs.lean`, `lean/CheckAllGoals.lean:2`, `lean/DumpLemmaIndex.lean:8`
 - 理由: 2026-11-24 監査時点では `ProposedProofs` の import が 0 件だったが、2026-11-25 に `lean/TinylambOpt.lean:954-961` へ 8 件の `TinylambOpt.ProposedProofs.*` import（sorry なし確認済み）が追加され、`CheckProofs.lean` の guarded 環境に含まれた。また `CheckAllGoals.lean` / `DumpLemmaIndex.lean` および検証スクリプトも `ProposedProofs.BenchmarkRematch.AllGoalProofs` を import / ビルドしている。
 
-### #9238 [normal] type/row_block_codec.cpp:265 の col_count 無上限 reserve が Status 境界を越えて bad_alloc
-- 現行位置: `type/row_block_codec.cpp:309-314`
-- 理由: サイトは特定可能。弱検査直後の raw reserve 現存で sizeof(Value) 倍増幅 bad_alloc が StatusOr 境界を越える。隣接配列側のみクランプ済み
+### #9238 [normal] type/row_block_codec.cpp:265 の col_count 無上限 reserve が Status 境界を越えて bad_alloc (2026-11-29 解消済み / fixed)
+- 現行位置: `type/row_block_codec.cpp:329-335` (`DecodeSpillRow`)
+- 理由: 2026-11-24 監査時点では弱検査直後の raw reserve が現存していたが、commit `04442843` (2026-11-29) にて `kUpfrontColumnReserve = 4096` によるクランプが追加され解消済み。
 
 ## stale-gone (後続修正で論点が消滅している 14 件)
 

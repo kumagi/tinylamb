@@ -2300,9 +2300,9 @@ EncodedCol EncFreqI64(const std::vector<int64_t>& vals, size_t budget) {
 // hundreds costs 10B/entry) but a zipf tail still concentrates into 15 slots
 // covering most rows at 4 bits each. No exception bitmap: the sentinel code
 // marks the exception rows, so the nibble stream alone decides hot vs cold.
-// The inline exact frequency table turns any predicate over the hot head
-// into a 15-entry code-window fold with zero nibble reads (kHuffDict's
-// histogram trick at dict size).
+// The inline frequency table is verified by ValidateWalk for integrity;
+// COUNT/SUM compressed-domain folds walk the nibble stream once to build
+// the live histogram rather than trusting the stored counts directly.
 //   [d u16 BE][nexc u16 BE][hot 15 x 8B BE ascending, slots >= d zero]
 //   [freq 15 x u16 BE, freq[c] >= 1 for c < d, 0 above]
 //   [ischeme u8][iparam u32 BE]
@@ -8725,14 +8725,12 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
         if (s == Scheme::kFreq) {
           return 0.75;
         }
-        // kTopk folds ANY predicate over the hot head as a 15-entry code
-        // window with zero nibble reads (the exact inline frequency table)
-        // plus one pass over the nexc tail: the 2/3 head gate bounds the
-        // tail at a third of the block, so the fold is at worst O(15 + n/3)
-        // against kFreq's full-column bitmap walk and at the typical >= 90%
-        // coverage O(15 + 0.1n). Priced at kOpDict's window tier (0.60),
-        // not kFreq's 0.75 (whose single top rarely covers this much) and
-        // not kHuffDict's 0.16 (whose histogram covers ALL rows, no tail).
+        // kTopk folds COUNT/SUM via a single nibble-stream histogram pass plus
+        // one pass over the nexc exception tail -- O(n + nexc), without full
+        // row materialization: the 2/3 head gate bounds the tail at a third of
+        // the block, and nibble reads touch 0.5 B/row. Priced at kOpDict's
+        // window tier (0.60), not kFreq's 0.75 and not kHuffDict's 0.16
+        // (whose histogram covers all rows with no tail).
         if (s == Scheme::kTopk) {
           return 0.60;
         }

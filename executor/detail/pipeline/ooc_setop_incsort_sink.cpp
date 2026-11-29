@@ -794,6 +794,17 @@ OocMergeAppendSource::OocMergeAppendSource(
 
 Status OocMergeAppendSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(common_type_status_);
+  key_orders_.clear();
+  key_orders_.reserve(order_keys_.size());
+  for (const auto& k : order_keys_) {
+    key_orders_.emplace_back(k.ascending, k.nulls_first, k.collation);
+  }
+  for (Cursor& c : cursors_) {
+    c.chunk.Reset();
+    c.row_idx = 0;
+    c.eof = false;
+    c.cached_keys.clear();
+  }
   auto pull_cursor = [&](size_t idx) -> Status {
     Cursor& c = cursors_[idx];
     if (c.stream.source != nullptr) {

@@ -16,6 +16,7 @@
 
 #include "selection.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -304,12 +305,35 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
   // The JIT kernel compares with signed integer semantics over raw int64
   // storage.  Only fire when the runtime batch really carries a signed
   // INT64 layout: an unsigned column under a signed schema would compare
-  // UINT64 > INT64_MAX keys wrong with ICmpSLT/SGT.
+  // UINT64 > INT64_MAX keys wrong with ICmpSLT/SGT.  When the zone map is
+  // uninitialized (e.g. a producer populated the column without updating
+  // zone maps), verify zero NULLs directly from the column's null bitmap.
+  const auto column_has_no_nulls = [](const DataChunk& chunk,
+                                      size_t col_idx) -> bool {
+    const ZoneMap& zone = chunk.ZoneMapAt(col_idx);
+    if (zone.Initialized()) {
+      return zone.NullCount() == 0;
+    }
+    const ColumnVector& col = chunk.ColumnAt(col_idx);
+    const auto& bitmap = col.NullBitmap();
+    const size_t full_words = std::min(col.Size() / 64, bitmap.size());
+    for (size_t w = 0; w < full_words; ++w) {
+      if (bitmap[w] != 0) {
+        return false;
+      }
+    }
+    const size_t rem = col.Size() % 64;
+    if (rem != 0 && full_words < bitmap.size() &&
+        (bitmap[full_words] & ((uint64_t{1} << rem) - 1)) != 0) {
+      return false;
+    }
+    return true;
+  };
   if (jit_filter_ && input.HasNamedLayout(schema_) &&
       input.ColumnAt(jit_column_).Type() == ValueType::kInt64 &&
       !input.ColumnAt(jit_column_).IsUnsigned() &&
-      input.ZoneMapAt(jit_column_).Initialized() &&
-      input.ZoneMapAt(jit_column_).NullCount() == 0) {
+      !input.ColumnAt(jit_column_).IsHeterogeneous() &&
+      column_has_no_nulls(input, jit_column_)) {
     jit_keep_bytes_.resize(input.Size());
     jit_filter_->Filter(input.ColumnAt(jit_column_).IntegerData().data(),
                         jit_keep_bytes_.data(), jit_keep_bytes_.size(),

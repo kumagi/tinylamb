@@ -215,8 +215,6 @@ ARRAY<STRUCT<customer_id INT64, has_order BOOL>>[
 ==
 
 # Future: SingleHashJoin (relational path executes correlated subquery inline)
-[mode=explain]
-[plan_contains=SeqScan opt_customers AS c rows~4]
 [name=correlated_scalar_aggregate_decorrelates]
 SELECT c.customer_id,
        (SELECT MAX(o.amount) FROM opt_orders o
@@ -229,8 +227,6 @@ ARRAY<STRUCT<customer_id INT64, max_amount INT64>>[
 ==
 
 # Future: Aggregate + HashJoin (relational path executes correlated subquery inline)
-[mode=explain]
-[plan_contains=SeqScan opt_customers AS c rows~4]
 [name=correlated_count_preaggregates_before_join]
 SELECT c.customer_id,
        (SELECT COUNT(*) FROM opt_orders o

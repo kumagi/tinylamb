@@ -57,8 +57,10 @@ class IteratorBase {
   // Installs a dynamic join filter (common/runtime_filter.hpp) on the column
   // this iterator scans, so rows whose key has no counterpart on the join's
   // build side are skipped before row decode. Default is a no-op: only
-  // FullScanIterator supports it. Contract: called once, before the first row
-  // is produced; the group must outlive the iterator.
+  // FullScanIterator supports it. May be called after construction (including
+  // while positioned on a row); supporting implementations must re-seek from
+  // the current position so the current row is also checked against the new
+  // filter. The group must outlive the iterator.
   virtual void SetRuntimeFilter(const RuntimeFilterGroup* group, slot_t column,
                                 ValueType type) {
     (void)group;

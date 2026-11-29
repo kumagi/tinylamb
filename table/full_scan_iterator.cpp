@@ -502,17 +502,28 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
         pos_.page_id = ~0ULL;
         return std::nullopt;
       }
+      // Drop the PageRef latch before entering TlcsFile: loading/caching a
+      // block calls ProcessMemoryBudget::TryReserveWithReclaim, which
+      // docs/lock_order.md (ADR 0003) forbids while holding any PageRef latch.
+      const page_id_t pid = pos_.page_id;
+      page_.reset();
       // #1111: pin the block's shared cached encoded images; the decode and
       // Row -> Serialize round trip now happen at most once per block.
-      auto rows =
-          tlcs->GetCachedEncodedBlockByPid(pos_.page_id, table_->GetSchema());
+      auto rows = tlcs->GetCachedEncodedBlockByPid(pid, table_->GetSchema());
       if (!rows.HasValue()) {
         status_ = rows.GetStatus();
         pos_.page_id = ~0ULL;
         return std::nullopt;
       }
       stub_decoded_rows_ = rows.MoveValue();
-      stub_decoded_pid_ = pos_.page_id;
+      stub_decoded_pid_ = pid;
+      if (!PinPage(pid)) {
+        pos_.page_id = ~0ULL;
+        return std::nullopt;
+      }
+      // Re-evaluate stub status and physical-read eligibility under the new
+      // latch in case a concurrent writer hydrated or chained the page.
+      continue;
     }
     if (!physical_read_eligible_.has_value()) {
       physical_read_eligible_ = PhysicalReadEligible(*txn_, **page_);
@@ -836,6 +847,7 @@ bool FullScanIterator::AdvancePage() {
     }
   }
   if (next_page == 0) {
+    page_.reset();
     return false;
   }
   pos_ = RowPosition(next_page, 0);
@@ -843,26 +855,26 @@ bool FullScanIterator::AdvancePage() {
 }
 
 bool FullScanIterator::PinPage(page_id_t page_id) {
+  // Release any previously pinned page latch before acquiring blocks_mu_ in
+  // GetPage (docs/lock_order.md rule 2: blocks_mu_ -> Page content latch).
+  page_.reset();
   physical_read_eligible_.reset();
   const Status visible = txn_->GetPageManager()->CheckTableTailPage(
       txn_->ID(), table_->first_pid_, page_id);
   if (visible != Status::kSuccess) {
     status_ = visible;
-    page_.reset();
     return false;
   }
   StatusOr<PageRef> ref =
       txn_->GetPageManager()->GetPage(page_id, /*shared=*/true);
   if (!ref.HasValue()) {
     status_ = ref.GetStatus();
-    page_.reset();
     return false;
   }
   if (ref.Value().IsNull() || ref.Value()->Type() != PageType::kRowPage) {
     status_ =
         StatusError(StatusCode::kCorrupt, "full scan reached a non-row page: " +
                                               std::to_string(page_id));
-    page_.reset();
     return false;
   }
   page_ = std::make_unique<PageRef>(ref.MoveValue());

@@ -177,6 +177,12 @@ std::string& OwnedValuePayload::Mutable() {
   return string->text;
 }
 
+bool OwnedValuePayload::HasRetainedMutableReference() const noexcept {
+  return payload_ != nullptr && !payload_->is_array &&
+         static_cast<const StringPayload*>(payload_)->hash.load(
+             std::memory_order_relaxed) == UINT64_MAX;
+}
+
 void OwnedValuePayload::assign(std::string_view text) {
   // Copy before releasing shared storage: text can refer to our old buffer,
   // including a string nested inside an array being overwritten. An empty
@@ -632,12 +638,16 @@ std::string Value::MoveString() {
   if (type != ValueType::kVarChar) {
     throw std::runtime_error("MoveString called on non-varchar value");
   }
+  const bool keep_mutable_storage = owned_data.HasRetainedMutableReference();
   const std::string_view owned = owned_data;
   const std::string_view visible = value.varchar_value;
   std::string result =
       owned.data() == visible.data() && owned.size() == visible.size()
           ? owned_data.Take()
           : std::string(visible);
+  if (!keep_mutable_storage) {
+    owned_data.clear();
+  }
   type = ValueType::kNull;
   collation_ = 0;
   value.int_value = 0;
@@ -2383,14 +2393,10 @@ uint64_t std::hash<tinylamb::Value>::operator()(
                  (std::hash<int64_t>()(iv.months) << 1);
         }
       }
-      if (v.IsCaseInsensitive()) {
-        // EqualUnderCollation folds ASCII case, so two CI-tagged strings that
-        // differ only in case are peers.  Fold before hashing as well: a
-        // caller that hashes tagged Values directly (without the explicit
-        // CanonicalDistinctValue step used by grouping) then lands them in
-        // the same bucket.  Unequal strings may collide; that is harmless.
-        return tinylamb::HashFoldedForCollation(v.value.varchar_value);
-      }
+      // Match Value::operator== (raw-byte comparison for non-interval VARCHARs,
+      // ignoring collation tag) so equal Values always hash equally in standard
+      // unordered containers. Collation-aware callers fold or canonicalize
+      // explicitly (HashFoldedForCollation / CanonicalDistinctValue).
       return v.owned_data.StringHash(v.value.varchar_value);
     case tinylamb::ValueType::kDouble: {
       // Canonicalize before hashing so group-key buckets agree with SQL

@@ -143,10 +143,13 @@ std::vector<std::string> ExtractStructValues(std::string_view json) {
 // a pair of non-NULL, differing fields decides FALSE outright; any field
 // pair involving NULL yields UNKNOWN unless another pair decided FALSE.
 Value StructJsonCompare(std::string_view lhs, std::string_view rhs) {
+  if (!IsStructJson(lhs) || !IsStructJson(rhs)) {
+    return Value(lhs == rhs);
+  }
   auto v1 = ExtractStructValues(lhs);
   auto v2 = ExtractStructValues(rhs);
   if (v1.empty() && v2.empty()) {
-    return Value(true);
+    return Value(lhs == rhs);
   }
   if (v1.empty() || v1.size() != v2.size()) {
     return Value(false);
@@ -392,11 +395,26 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       const bool equal = is_nan(left) && is_nan(right);
       return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
     }
+    if (HaveConflictingCollations(left, right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Collation conflict between comparison operands");
+    }
     if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
         IsStructJson(left.value.varchar_value) &&
         IsStructJson(right.value.varchar_value)) {
-      auto v1 = ExtractStructValues(left.value.varchar_value);
-      auto v2 = ExtractStructValues(right.value.varchar_value);
+      const bool ci = left.IsCaseInsensitive() || right.IsCaseInsensitive();
+      const std::string folded_left_str =
+          ci ? FoldCase(left.value.varchar_value) : std::string();
+      const std::string folded_right_str =
+          ci ? FoldCase(right.value.varchar_value) : std::string();
+      const std::string_view lhs_json =
+          ci ? std::string_view(folded_left_str)
+             : std::string_view(left.value.varchar_value);
+      const std::string_view rhs_json =
+          ci ? std::string_view(folded_right_str)
+             : std::string_view(right.value.varchar_value);
+      auto v1 = ExtractStructValues(lhs_json);
+      auto v2 = ExtractStructValues(rhs_json);
       bool equal = false;
       if (v1.empty() && v2.empty()) {
         equal = true;
@@ -802,6 +820,11 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                          "LIKE requires string operands");
     }
     const std::string_view pattern = folded_right->value.varchar_value;
+    if (HasTrailingUnescapedBackslash(pattern)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "generic::out_of_range: LIKE pattern ends with a backslash");
+    }
     if ((folded_left->IsCaseInsensitive() ||
          folded_right->IsCaseInsensitive()) &&
         pattern.find('_') != std::string_view::npos) {
@@ -1273,11 +1296,6 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     }
   }
   switch (op) {
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kDivide:
-    case BinaryOperation::kModulo:
     case BinaryOperation::kEquals:
       if (folded_left->type == ValueType::kVarChar &&
           folded_right->type == ValueType::kVarChar &&
@@ -1336,6 +1354,11 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       ASSIGN_OR_RETURN(bool, result, folded_left->TryGreater(*folded_right));
       return Value(result);
     }
+    case BinaryOperation::kAdd:
+    case BinaryOperation::kSubtract:
+    case BinaryOperation::kMultiply:
+    case BinaryOperation::kDivide:
+    case BinaryOperation::kModulo:
     case BinaryOperation::kAnd:
     case BinaryOperation::kOr:
     case BinaryOperation::kXor:

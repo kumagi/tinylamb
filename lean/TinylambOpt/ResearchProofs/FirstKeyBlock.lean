@@ -19,7 +19,7 @@ this file contains only the proof. Run `lake build` (no extra flags, no
 
 ## The specification
 
-Modeled on the first-key extraction of `plan/detail/optimize_block_filter.cpp`:
+Modeled on the block-header first-key extraction spec in `ResearchGoals.FirstKeyBlock`:
 a `Block` carries a header bitset over 64-bit key-space (bit 63 is the clamp
 for keys ≥ 64) and a list of rows. The scan keeps a `seen` summary (the OR of
 every flag it has consumed), skips a whole block when `header` covers `seen`,

@@ -629,6 +629,11 @@ inline StatusOr<std::regex> CompileCheckedRegex(const std::string& pattern) {
       }>(pattern);
 }
 
+// Compiles a STRING-oriented regular expression where an unescaped '.' outside
+// character classes matches a single UTF-8 code point (excluding ECMAScript
+// LineTerminators) rather than a single byte.
+StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern);
+
 // Runtime toggle for benchmarking / regression verification of fast regex
 // search. Lean proofs:
 //   - lean/TinylambOpt/RegexMandatoryLiteral.lean (mandatory_search_sound)
@@ -673,7 +678,8 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
 // programs, never input strings or results. Views need live only for this call.
 StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
                                           std::string_view pattern,
-                                          std::string_view replacement);
+                                          std::string_view replacement,
+                                          bool byte_mode = false);
 
 // P464 test hook: number of full replacement-program compiles (cache misses)
 // executed on this thread since start.
@@ -688,7 +694,8 @@ StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
 StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
                                                    std::string_view pattern,
                                                    std::string_view replacement,
-                                                   std::string* scratch);
+                                                   std::string* scratch,
+                                                   bool byte_mode = false);
 
 struct DelimitedRegexCapture {
   std::vector<std::string> prefixes;

@@ -24,6 +24,7 @@ import urllib.request
 
 from tpcds import Worker, cell_equal, compare, normalize, freeze_build_inputs
 
+ROOT = Path(__file__).resolve().parents[2]
 COMMIT = '0b1ff23f94d68b9790e910a4340e4ec020930ca8'
 TIMESTAMPS = {'EventTime', 'ClientEventTime', 'LocalEventTime'}
 
@@ -559,6 +560,7 @@ def run(args):
     reference_session = check_clickhouse_utc(client) if reference == 'clickhouse' else {'timezone': 'UTC'}
     version = client.query('SELECT version()')
     binary = args.binary.resolve()
+    tracked_diff = subprocess.check_output(['git', '-C', str(ROOT), 'diff', '--binary'])
     manifest = {'dataset': metadata, 'binary_sha256': sha(binary),
                 'threads': args.threads, 'cpus': sorted(cpus), 'server_pid': args.server_pid,
                 'warmups': args.warmups, 'repeats': args.repeats,
@@ -568,8 +570,8 @@ def run(args):
                 'reference_session': reference_session,
                 'query_result_cache': False, 'validation': 'untimed bag/rank/membership checks',
                 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                'git_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
-                'tracked_diff_sha256': hashlib.sha256(subprocess.check_output(['git', 'diff', '--binary'])).hexdigest(),
+                'git_head': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
+                'tracked_diff_sha256': hashlib.sha256(tracked_diff).hexdigest(),
                 'harness_sha256': sha(Path(__file__))}
     cache = binary.parent / 'CMakeCache.txt'
     if cache.exists():
@@ -601,14 +603,14 @@ def run(args):
         if manifest['reference_database_sha256'] != manifest['reference_database']['database_sha256']:
             raise ValueError('DuckDB database changed after initialization')
     shutil.copy2(binary, out / 'tinylamb_tpcds_compare')
-    (out / 'source.patch').write_bytes(subprocess.check_output(['git', 'diff', '--binary']))
+    (out / 'source.patch').write_bytes(tracked_diff)
     for source in ('clickbench.py', 'clickbench_test.py', 'tpcds.py', 'requirements-tpcds.txt'):
         shutil.copy2(Path(__file__).parent / source, out / source)
     if cache.exists():
         shutil.copy2(cache, out / 'CMakeCache.txt')
         manifest['build_inputs'] = freeze_build_inputs(binary, cache.read_text(), out)
     additional = out / 'additional-source'
-    for relative in subprocess.check_output(['git', 'ls-files', '--others', '--exclude-standard', '-z']).decode().split('\0'):
+    for relative in subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '--others', '--exclude-standard', '-z']).decode().split('\0'):
         path = Path(relative)
         if path.suffix not in ('.cpp', '.hpp') or not path.parts or path.parts[0] not in {
                 'benchmark', 'common', 'database', 'executor', 'expression', 'index',
@@ -616,7 +618,7 @@ def run(args):
             continue
         frozen = additional / path
         frozen.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, frozen)
+        shutil.copy2(ROOT / path, frozen)
     binary = out / 'tinylamb_tpcds_compare'
     dump(out / 'run.json', manifest)
     (out / 'queries').mkdir(exist_ok=True)

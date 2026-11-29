@@ -2752,7 +2752,7 @@ ARRAY<STRUCT<part_id INT64,
 [name=analytic_stats_double_column_rows_unbounded_current_row]
 [labels=analytic_stat_double_column]
 select a,
-       covar_pop(a, a) OVER order_window as var_pop_a
+       covar_pop(a, a) OVER order_window as covar_pop_a
 FROM (
   select 1 a union all
   select 2 union all
@@ -2763,9 +2763,9 @@ FROM (
 WINDOW order_window AS (ORDER BY a ASC
                         ROWS BETWEEN UNBOUNDED PRECEDING
                                  AND CURRENT ROW)
-ORDER BY a, var_pop_a
+ORDER BY a, covar_pop_a
 --
-ARRAY<STRUCT<a INT64, var_pop_a DOUBLE>>[known order:
+ARRAY<STRUCT<a INT64, covar_pop_a DOUBLE>>[known order:
   {1, 0},
   {1, 0},
   {2, 0.22222222222222221},
@@ -2870,7 +2870,7 @@ ARRAY<STRUCT<row_id INT64,
 ==
 
 # Grand total covariance.
-[name=analytic_stats_double_column_rows_unbounded_current_row_stddev_samp]
+[name=analytic_stats_double_column_rows_unbounded_current_row_covar_samp]
 [labels=analytic_stat_double_column]
 select row_id, val,
        covar_samp(val, val) over ()
@@ -2889,7 +2889,7 @@ ARRAY<STRUCT<row_id INT64, val INT64, DOUBLE>>[known order:
 ==
 
 # Grand total covariance per partition.
-[name=analytic_stats_double_column_rows_unbounded_current_row_var_samp]
+[name=analytic_stats_double_column_rows_unbounded_current_row_covar_samp_per_partition]
 [labels=analytic_stat_double_column]
 select row_id, val,
        covar_samp(val, val) over (partition by row_id)
@@ -3158,7 +3158,7 @@ ARRAY<STRUCT<row_id INT64, val INT64, DOUBLE>>[known order:
 ]
 ==
 
-# RANGE window frames are currently supported for cumulative var_pop.
+# RANGE window frames are currently supported for cumulative covar_pop.
 [name=analytic_stats_double_column_range_unbounded]
 [labels=analytic_stat_double_column]
 select row_id, val,
@@ -3247,7 +3247,7 @@ ARRAY<STRUCT<row_id INT64, val INT64, DOUBLE>>[known order:
 ==
 
 # Test with duplication of peer tuple values across partitions.
-# All peers in the same partition get the same cumulative stddev_samp value, but
+# All peers in the same partition get the same cumulative covar_samp value, but
 # tuples in different partitions are completely unrelated.
 [name=analytic_stats_double_column_range_partition]
 [labels=analytic_stat_double_column]

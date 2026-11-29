@@ -7,7 +7,7 @@ Proof aggregator:
 Each Goal is verified in its corresponding `Goal_BagKernels_*.lean` module and
 audited by `lean/CheckStorageExecutionProofs.lean` without `sorry` or extra axioms.
 
-Result: **49 PROVEN, 1 REFUTED**.
+Result: **50 PROVEN, 0 REFUTED**.
 
 ## RotationCycle
 
@@ -16,7 +16,7 @@ Result: **49 PROVEN, 1 REFUTED**.
 | `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.RangePerCycle.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_RangePerCycle.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.DistinctOutput.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_DistinctOutput.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.FilteredMoment.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_FilteredMoment.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.OrderStatistic.Goal` | REFUTED | Refuted in `Goal_BagKernels_RotationCycle_OrderStatistic.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.OrderStatistic.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_OrderStatistic.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.JoinFanout.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_JoinFanout.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.AntiRevenue.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_AntiRevenue.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RotationCycle.SelfPairs.Goal` | PROVEN | Proved in `Goal_BagKernels_RotationCycle_SelfPairs.lean` (registered in `AllGoalProofs.lean`). |

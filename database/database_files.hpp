@@ -8,7 +8,8 @@
 namespace tinylamb::database_files {
 
 void RegisterCreated(std::string_view dbname);
-void RemoveWalSegmentFiles(const std::filesystem::path& wal_base);
-void RemoveCompanionStorageFiles(const std::string& db_file_path);
+void UnregisterCreated(std::string_view dbname);
+bool RemoveWalSegmentFiles(const std::filesystem::path& wal_base);
+bool RemoveCompanionStorageFiles(const std::string& db_file_path);
 
 }  // namespace tinylamb::database_files

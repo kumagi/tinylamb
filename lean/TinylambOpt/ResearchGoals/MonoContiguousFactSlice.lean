@@ -7,7 +7,7 @@ If NULLs (`none`) appear in the middle of an otherwise sorted array and sort as
 Modeled claims
 
 - `Goal` — Monotone contiguous compressed fact binary-search slice
-  (`executor/detail/fused_grouped_join.cpp` `mono_contiguous_rf`, TPC-DS Q65): over a
+  (`executor/detail/fused_group_probe.cpp` `mono_contiguous_rf`, TPC-DS Q65): over a
   non-null key-sorted fact column, `bsLower lo .. bsUpper hi` selects a contiguous
   range covering every row satisfying any predicate whose support lies within `[lo,
   hi]` (even when `lo > hi`).
@@ -53,7 +53,7 @@ def sliceFilter (rows : List (Int × Int)) (lo hi : Int) (pred : Int → Bool) :
   ((rows.drop lb).take (ub - lb)).filter (fun r => pred r.1)
 
 /-- Monotone contiguous compressed fact binary-search slice
-    (`executor/detail/fused_grouped_join.cpp` `mono_contiguous_rf`, TPC-DS Q65):
+    (`executor/detail/fused_group_probe.cpp` `mono_contiguous_rf`, TPC-DS Q65):
     over a non-null key-sorted fact column, `bsLower lo .. bsUpper hi` selects a
     contiguous range covering every row satisfying any predicate whose support lies
     within `[lo, hi]` (even when `lo > hi`). -/

@@ -514,8 +514,10 @@ int main(int argc, char** argv) {
         // One worker only, diagnostics only. Never use traced latency/TPS in
         // comparisons: trace formatting and output alter the generator's pace.
         if (trace_sql && i == 0) {
-          dynamic_cast<Session*>(session.get())
-              ->TraceTransaction(++trace_sequence, t);
+          if (auto* pg_session = dynamic_cast<Session*>(session.get());
+              pg_session != nullptr) {
+            pg_session->TraceTransaction(++trace_sequence, t);
+          }
         }
         const auto before = Clock::now();
         const auto r = workload.Execute(t);

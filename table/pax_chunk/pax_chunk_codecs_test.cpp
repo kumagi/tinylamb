@@ -219,6 +219,41 @@ TEST(PaxChunkCodecsTest, Simple8bCountAndSumFoldFullSkippedAndPartialWords) {
   EXPECT_EQ(positive_sum, 14);
 }
 
+TEST(PaxChunkCodecsTest, Simple8bZeroWidthWordHonorsAllComparisonOps) {
+  using Compare = PaxChunk::CompareOp;
+  const std::vector<int64_t> values(240, 5);
+  const auto encoded = EncSimple8bI64(values);
+  ASSERT_FALSE(encoded.buf.empty());
+  const char* region = encoded.buf.data();
+  const char* end = region + encoded.buf.size();
+  const auto rows = static_cast<uint32_t>(values.size());
+  struct Case {
+    Compare op;
+    int64_t lit;
+    uint64_t expected_count;
+    int64_t expected_sum;
+  };
+  const std::vector<Case> cases = {
+      {Compare::kEq, 5, 240U, 1200},  {Compare::kEq, 10, 0U, 0},
+      {Compare::kLe, 10, 240U, 1200}, {Compare::kLe, 5, 240U, 1200},
+      {Compare::kLe, 4, 0U, 0},       {Compare::kLt, 10, 240U, 1200},
+      {Compare::kLt, 5, 0U, 0},       {Compare::kGe, 0, 240U, 1200},
+      {Compare::kGe, 5, 240U, 1200},  {Compare::kGe, 6, 0U, 0},
+      {Compare::kGt, 0, 240U, 1200},  {Compare::kGt, 5, 0U, 0},
+  };
+
+  for (const auto& tc : cases) {
+    uint64_t count = 999;
+    int64_t sum = 999;
+    const bool ok = Simple8bRegionCountSum(region, rows, encoded.param, end,
+                                           tc.op, tc.lit, &count, &sum);
+
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(count, tc.expected_count);
+    EXPECT_EQ(sum, tc.expected_sum);
+  }
+}
+
 TEST(PaxChunkCodecsTest, LearnedLookupFindsFirstDuplicateAndChecksItsWindow) {
   const Schema schema("learned_lookup", {Column("k", ValueType::kInt64)});
   PaxChunk::Footer footer;
@@ -1282,13 +1317,15 @@ TEST(PaxChunkCodecsTest, AuditHuffDictCheckpointBitPositionsArePinned) {
     ScopedForceScheme() {
       const char* value = ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME");
       had_value = value != nullptr;
-      if (had_value) { saved_value = value;
-}
+      if (had_value) {
+        saved_value = value;
+      }
       ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", "HUFFDICT", 1);
     }
     ~ScopedForceScheme() {
       if (had_value) {
-        ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", saved_value.c_str(), 1);
+        ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME",
+                                     saved_value.c_str(), 1);
       } else {
         ::tinylamb::platform::UnsetEnv("TINYLAMB_FORCE_SCHEME");
       }
@@ -1344,8 +1381,8 @@ TEST(PaxChunkCodecsTest, AuditHuffDictCheckpointBitPositionsArePinned) {
 // ReadRowInto must surface kCorruption instead of emitting a silent NULL.
 TEST(PaxChunkCodecsTest, ReadRowIntoRejectsVarcharColumnWithIntScheme) {
   const Schema schema("t", {Column("v", ValueType::kVarChar)});
-  auto chunk = AuditSingleColumnChunk(Scheme::kDeltaFor, 1,
-                                      std::vector<char>{'x'}, 0);
+  auto chunk =
+      AuditSingleColumnChunk(Scheme::kDeltaFor, 1, std::vector<char>{'x'}, 0);
   Row row;
   EXPECT_EQ(chunk.ReadRowInto(0, schema, &row), Status::kCorruption);
 }
@@ -2023,6 +2060,85 @@ TEST(PaxChunkCodecsTest, RangeMetadataRequiresWholeDisjointVisibleChunks) {
   ASSERT_TRUE(empty);
   EXPECT_EQ(empty_sum, 0);
   EXPECT_EQ(empty_rows, 0U);
+}
+
+TEST(PaxChunkCodecsTest,
+     TemplateAndDStreamNeCountMatchesSelectionWithExceptions) {
+  std::vector<std::string> tpl_owned;
+  tpl_owned.reserve(113);
+  for (int i = 0; i < 110; ++i) {
+    tpl_owned.push_back("ORD-" + std::to_string(1000 + i));
+  }
+  tpl_owned.emplace_back("EXC-ALPHA");
+  tpl_owned.emplace_back("EXC-BETA");
+  tpl_owned.emplace_back("EXC-ALPHA");
+  std::vector<std::string_view> tpl_views(tpl_owned.begin(), tpl_owned.end());
+  const EncodedCol tpl_enc = EncTemplateStr(tpl_views);
+  ASSERT_FALSE(tpl_enc.buf.empty());
+  ASSERT_EQ(tpl_enc.param, 3U);
+  const PaxChunk tpl_chunk = AuditSingleColumnChunk(
+      Scheme::kTemplate, static_cast<uint16_t>(tpl_views.size()), tpl_enc.buf,
+      tpl_enc.param);
+
+  for (const StrScanOp op : {StrScanOp::kEq, StrScanOp::kNe}) {
+    for (const std::string_view needle :
+         {"ORD-1005", "EXC-ALPHA", "EXC-BETA", "MISSING"}) {
+      EXPECT_EQ(VarcharFilterCount(tpl_chunk, 0, op, needle),
+                VarcharFilterSelection(tpl_chunk, 0, op, needle).count);
+    }
+  }
+
+  std::vector<std::string> ds_owned;
+  ds_owned.reserve(102);
+  for (int i = 0; i < 100; ++i) {
+    ds_owned.push_back("item-" + std::to_string(100 + i));
+  }
+  const std::string exc_a(2600, 'A');
+  const std::string exc_b(2600, 'B');
+  ds_owned.push_back(exc_a);
+  ds_owned.push_back(exc_b);
+  std::vector<std::string_view> ds_views(ds_owned.begin(), ds_owned.end());
+  const EncodedCol ds_enc = EncDStreamStr(ds_views);
+  ASSERT_FALSE(ds_enc.buf.empty());
+  ASSERT_EQ(ds_enc.param, 2U);
+  const PaxChunk ds_chunk = AuditSingleColumnChunk(
+      Scheme::kDStream, static_cast<uint16_t>(ds_views.size()), ds_enc.buf,
+      ds_enc.param);
+
+  for (const StrScanOp op :
+       {StrScanOp::kEq, StrScanOp::kNe, StrScanOp::kPrefix}) {
+    for (const std::string_view needle :
+         {std::string_view("item-142"), std::string_view("item-"),
+          std::string_view(exc_a), std::string_view("AAA"),
+          std::string_view("MISSING")}) {
+      EXPECT_EQ(VarcharFilterCount(ds_chunk, 0, op, needle),
+                VarcharFilterSelection(ds_chunk, 0, op, needle).count);
+    }
+  }
+}
+
+TEST(PaxChunkCodecsTest,
+     MetadataRangeAggregateIgnoresTrailingRowCountsEntries) {
+  const Schema schema("ranges", {Column("k", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64)});
+  const auto run = fuzz::MakeRun(
+      {Row({Value(1), Value(10)}), Row({Value(2), Value(20)})}, schema, 1);
+  const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
+  ASSERT_TRUE(built.HasValue()) << built.GetStatus();
+  PaxChunk::Footer footer = built.Value().GetFooter();
+  ASSERT_EQ(footer.row_group_count, 1U);
+  footer.row_counts.push_back(99);
+  const PaxChunk extra_rc(built.Value().Data(), std::move(footer));
+  const std::vector<const PaxChunk*> chunks{&extra_rc};
+  int64_t sum = 0;
+  uint64_t rows = 0;
+
+  const bool ok =
+      MetadataRangeAggregate(chunks, schema, 1, 2, 1, &sum, &rows, 1);
+
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(sum, 30);
+  EXPECT_EQ(rows, 2U);
 }
 
 }  // namespace

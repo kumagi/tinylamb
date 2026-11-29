@@ -262,30 +262,42 @@ std::filesystem::path ResolveGoogleSqlExecutable() {
 
 GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
   const std::filesystem::path exe_path = ResolveGoogleSqlExecutable();
+  struct ScopedHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~ScopedHandle() { Reset(); }
+    void Reset() {
+      if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+        ::CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+      }
+    }
+    HANDLE Release() {
+      HANDLE out = h;
+      h = INVALID_HANDLE_VALUE;
+      return out;
+    }
+  };
+
+  std::wstring cmdline = L"\"" + exe_path.wstring() + L"\" --mode=parse -";
+
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
   sa.bInheritHandle = TRUE;
   sa.lpSecurityDescriptor = nullptr;
 
-  HANDLE stdin_read = INVALID_HANDLE_VALUE;
-  HANDLE stdin_write = INVALID_HANDLE_VALUE;
-  if (!::CreatePipe(&stdin_read, &stdin_write, &sa, 0)) {
+  ScopedHandle stdin_read;
+  ScopedHandle stdin_write;
+  if (!::CreatePipe(&stdin_read.h, &stdin_write.h, &sa, 0)) {
     return RetryableParserFailure("cannot create GoogleSQL pipe");
   }
-  (void)::SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+  (void)::SetHandleInformation(stdin_write.h, HANDLE_FLAG_INHERIT, 0);
 
-  HANDLE stdout_read = INVALID_HANDLE_VALUE;
-  HANDLE stdout_write = INVALID_HANDLE_VALUE;
-  if (!::CreatePipe(&stdout_read, &stdout_write, &sa, 0)) {
-    ::CloseHandle(stdin_read);
-    ::CloseHandle(stdin_write);
+  ScopedHandle stdout_read;
+  ScopedHandle stdout_write;
+  if (!::CreatePipe(&stdout_read.h, &stdout_write.h, &sa, 0)) {
     return RetryableParserFailure("cannot create GoogleSQL pipe");
   }
-  if (!::SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0)) {
-    ::CloseHandle(stdin_read);
-    ::CloseHandle(stdin_write);
-    ::CloseHandle(stdout_read);
-    ::CloseHandle(stdout_write);
+  if (!::SetHandleInformation(stdout_read.h, HANDLE_FLAG_INHERIT, 0)) {
     return RetryableParserFailure(
         "cannot clear inherit flag on GoogleSQL stdout pipe");
   }
@@ -293,20 +305,17 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = stdin_read;
-  si.hStdOutput = stdout_write;
-  si.hStdError = stdout_write;
+  si.hStdInput = stdin_read.h;
+  si.hStdOutput = stdout_write.h;
+  si.hStdError = stdout_write.h;
 
   PROCESS_INFORMATION pi{};
-  std::wstring cmdline = L"\"" + exe_path.wstring() + L"\" --mode=parse -";
   const BOOL started =
       ::CreateProcessW(exe_path.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-  ::CloseHandle(stdin_read);
-  ::CloseHandle(stdout_write);
+  stdin_read.Reset();
+  stdout_write.Reset();
   if (!started) {
-    ::CloseHandle(stdin_write);
-    ::CloseHandle(stdout_read);
     return RetryableParserFailure("cannot start GoogleSQL");
   }
 
@@ -315,26 +324,29 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
   std::thread writer;
   std::thread reader;
   try {
-    writer = std::thread([stdin_write, sql]() {
+    const HANDLE stdin_write_raw = stdin_write.h;
+    writer = std::thread([stdin_write_raw, sql]() {
       size_t written = 0;
       while (written < sql.size()) {
         const DWORD chunk = static_cast<DWORD>(
             std::min<size_t>(sql.size() - written, 64U * 1024U));
         DWORD n = 0;
-        if (!::WriteFile(stdin_write, sql.data() + written, chunk, &n,
+        if (!::WriteFile(stdin_write_raw, sql.data() + written, chunk, &n,
                          nullptr)) {
           break;
         }
         written += n;
       }
-      ::CloseHandle(stdin_write);
+      ::CloseHandle(stdin_write_raw);
     });
+    (void)stdin_write.Release();
 
-    reader = std::thread([stdout_read, &output, &output_truncated]() {
+    const HANDLE stdout_read_raw = stdout_read.h;
+    reader = std::thread([stdout_read_raw, &output, &output_truncated]() {
       std::array<char, 4096> buffer{};
       for (;;) {
         DWORD n = 0;
-        if (!::ReadFile(stdout_read, buffer.data(),
+        if (!::ReadFile(stdout_read_raw, buffer.data(),
                         static_cast<DWORD>(buffer.size()), &n, nullptr) ||
             n == 0) {
           break;
@@ -345,18 +357,16 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
           break;
         }
       }
-      ::CloseHandle(stdout_read);
+      ::CloseHandle(stdout_read_raw);
     });
+    (void)stdout_read.Release();
 
   } catch (...) {
     (void)::TerminateProcess(pi.hProcess, 1);
     (void)::WaitForSingleObject(pi.hProcess, INFINITE);
     if (writer.joinable()) {
       writer.join();
-    } else {
-      ::CloseHandle(stdin_write);
     }
-    ::CloseHandle(stdout_read);
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
     return RetryableParserFailure("cannot start parser pipe workers");
@@ -552,10 +562,23 @@ class
       for (int iter = 0; iter < 100; ++iter) {
         int st = 0;
         const pid_t w = ::waitpid(child, &st, WNOHANG);
-        if (w == child || (w < 0 && errno != EINTR)) {
+        if (w == child) {
           ::unlink(sock.c_str());
           ::rmdir(dir.c_str());
-          disabled_ = true;
+          // Only permanently disable when the child exited with a non-zero
+          // status (e.g., binary does not support --zygote_sock). Clean exit
+          // or signal may be transient and should fall back without disabling
+          // the fast path permanently.
+          if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+            disabled_ = true;
+          }
+          return {};
+        }
+        if (w < 0 && errno != EINTR) {
+          // ECHILD (e.g., SIGCHLD=SIG_IGN or external reaper) is not proof
+          // that the zygote binary is unsupported; fall back transiently.
+          ::unlink(sock.c_str());
+          ::rmdir(dir.c_str());
           return {};
         }
         const int probe_fd = platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0, {});
@@ -851,6 +874,16 @@ GoogleSqlParseResult ParseRawSubprocess(
   close(output_pipe[1]);
   output_pipe[1] = -1;
 
+  // Put the parent's pipe ends in non-blocking mode so a single write() of a
+  // multi-MB SQL buffer (or read()) can never block inside the poll loop and
+  // defeat output draining or the parse deadline.
+  if (const int flags = ::fcntl(input_pipe[1], F_GETFL, 0); flags >= 0) {
+    (void)::fcntl(input_pipe[1], F_SETFL, flags | O_NONBLOCK);
+  }
+  if (const int flags = ::fcntl(output_pipe[0], F_GETFL, 0); flags >= 0) {
+    (void)::fcntl(output_pipe[0], F_SETFL, flags | O_NONBLOCK);
+  }
+
   bool input_open = true;
   bool output_open = true;
   size_t written = 0;
@@ -1085,14 +1118,18 @@ std::string ToLowerCopy(std::string_view s) {
   return result;
 }
 
-// Returns a same-length copy of `sql` with every byte inside a string
-// literal (single/double/triple-quoted, including raw/bytes variants), a
-// backtick identifier, or a comment replaced by spaces.  Keyword searches on
-// the mask therefore cannot match inside literals, identifiers or comments;
-// positions found in the mask index the original text identically.
+// Returns a same-length copy of `sql` with every byte inside a comment
+// replaced by spaces, and -- when `mask_literals` is true (the default) --
+// every byte inside a string literal (single/double/triple-quoted, including
+// raw/bytes variants) or a backtick identifier replaced by spaces as well.
+// With `mask_literals=true`, keyword searches on the mask cannot match inside
+// literals, identifiers or comments; positions found in the mask index the
+// original text identically.  Pass `mask_literals=false` only when callers
+// need comments blanked while preserving literal/backtick tokens verbatim.
 // Pre-rewrites that ignored this masking corrupted queries such as
 // SELECT 'with ties' (the rewrite deleted bytes from inside the literal).
-std::string MaskLiteralsAndComments(std::string_view sql) {
+std::string MaskLiteralsAndComments(std::string_view sql,
+                                    bool mask_literals = true) {
   std::string masked(sql);
   const auto blank = [&masked](size_t begin, size_t end) {
     for (size_t k = begin; k < end && k < masked.size(); ++k) {
@@ -1164,7 +1201,9 @@ std::string MaskLiteralsAndComments(std::string_view sql) {
         }
         ++i;
       }
-      blank(begin, std::min(i, sql.size()));
+      if (mask_literals) {
+        blank(begin, std::min(i, sql.size()));
+      }
       continue;
     }
     if (c == '\'' || c == '"') {
@@ -1179,7 +1218,9 @@ std::string MaskLiteralsAndComments(std::string_view sql) {
         ++i;
       }
       i = std::min(sql.size(), i + 1);
-      blank(begin, i);
+      if (mask_literals) {
+        blank(begin, i);
+      }
       continue;
     }
     if (c == '$') {
@@ -1197,7 +1238,9 @@ std::string MaskLiteralsAndComments(std::string_view sql) {
         const std::string tag(sql.substr(i, j - i + 1));
         const size_t end = sql.find(tag, j + 1);
         i = end == std::string_view::npos ? sql.size() : end + tag.size();
-        blank(begin, std::min(i, sql.size()));
+        if (mask_literals) {
+          blank(begin, std::min(i, sql.size()));
+        }
         continue;
       }
       // Not a dollar quote (parameter placeholder or similar); leave the
@@ -1212,7 +1255,9 @@ std::string MaskLiteralsAndComments(std::string_view sql) {
         ++i;
       }
       i = std::min(sql.size(), i + 1);
-      blank(begin, i);
+      if (mask_literals) {
+        blank(begin, i);
+      }
       continue;
     }
     ++i;
@@ -1539,18 +1584,22 @@ std::string NormalizeGroupByDistinct(std::string_view sql) {
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
            c == '$';
   };
-  for (size_t pos = mask.find("group"); pos != std::string::npos;
-       pos = mask.find("group", pos + 1)) {
+  std::string result;
+  size_t copied = 0;
+  for (size_t pos = mask.find("group"); pos != std::string::npos;) {
     if (pos > 0 && ident_char(mask[pos - 1])) {
+      pos = mask.find("group", pos + 1);
       continue;  // "mygroup": not the GROUP keyword.
     }
     size_t p = skip_ws(pos + 5);
     if (p + 2 > mask.size() || mask.compare(p, 2, "by") != 0 ||
         (p + 2 < mask.size() && ident_char(mask[p + 2]))) {
+      pos = mask.find("group", pos + 1);
       continue;
     }
     p = skip_ws(p + 2);
     if (p + 8 > mask.size() || mask.compare(p, 8, "distinct") != 0) {
+      pos = mask.find("group", pos + 1);
       continue;
     }
     const size_t distinct_end = p + 8;
@@ -1558,6 +1607,7 @@ std::string NormalizeGroupByDistinct(std::string_view sql) {
     // modifier.  Rewriting it would remove the identifier prefix and turn
     // the query into the invalid token `GROUP BY_1`.
     if (distinct_end < lower.size() && ident_char(lower[distinct_end])) {
+      pos = mask.find("group", pos + 1);
       continue;
     }
     size_t after = distinct_end;
@@ -1565,21 +1615,27 @@ std::string NormalizeGroupByDistinct(std::string_view sql) {
            (std::isspace(static_cast<unsigned char>(lower[after])) != 0)) {
       ++after;
     }
+    if (copied == 0) {
+      result.reserve(sql.size());
+    }
+    result.append(sql.substr(copied, pos - copied));
     // `all` must be a whole word: `GROUP BY DISTINCT allocate` names a column,
     // and matching its "all" prefix would rewrite it into `GROUP BY ALLOCATE`.
     if (lower.compare(after, 3, "all") == 0 &&
         (after + 3 >= lower.size() || !ident_char(lower[after + 3]))) {
-      std::string result(sql.substr(0, pos));
       result += "GROUP BY ALL";
-      result += NormalizeGroupByDistinct(sql.substr(after + 3));
-      return result;
+      copied = after + 3;
+    } else {
+      result += "GROUP BY";
+      copied = distinct_end;
     }
-    std::string result(sql.substr(0, pos));
-    result += "GROUP BY";
-    result += NormalizeGroupByDistinct(sql.substr(distinct_end));
-    return result;
+    pos = mask.find("group", copied);
   }
-  return std::string(sql);
+  if (copied == 0) {
+    return std::string(sql);
+  }
+  result.append(sql.substr(copied));
+  return result;
 }
 
 namespace {
@@ -1615,9 +1671,9 @@ bool BoundaryKeywordBeforeOperand(std::string_view word) {
 // is not an operand this rewrite understands. Literal interiors are
 // detected through the position-preserving mask (blanked).
 size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
-                        size_t pos) {
+                        std::string_view comment_mask, size_t pos) {
   size_t j = pos;
-  while (j > 0 && IsSqlSpace(sql[j - 1])) {
+  while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
     --j;
   }
   if (j == 0) {
@@ -1637,6 +1693,20 @@ size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
     if (atom_begin > 0 || mask[atom_begin] == sql[atom_begin]) {
       // `atom_begin` sits on the boundary char before the opening quote.
       ++atom_begin;
+    }
+    if (sql[j - 1] != '`') {
+      auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
+      auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
+      if (atom_begin >= 2 &&
+          ((is_r(sql[atom_begin - 2]) && is_b(sql[atom_begin - 1])) ||
+           (is_b(sql[atom_begin - 2]) && is_r(sql[atom_begin - 1]))) &&
+          (atom_begin == 2 || !IsIdentChar(sql[atom_begin - 3]))) {
+        atom_begin -= 2;
+      } else if (atom_begin >= 1 &&
+                 (is_r(sql[atom_begin - 1]) || is_b(sql[atom_begin - 1])) &&
+                 (atom_begin == 1 || !IsIdentChar(sql[atom_begin - 2]))) {
+        atom_begin -= 1;
+      }
     }
   } else if (sql[j - 1] == ')') {
     // Parenthesized expression (or call tail): match backward.
@@ -1698,22 +1768,83 @@ size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
 
 // Scans forward from `pos` (inclusive) over the atom starting there and
 // returns one-past-the-end, or npos when the shape is not understood.
-size_t LikeOperandEnd(std::string_view sql, std::string_view mask, size_t pos) {
+size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
+                      std::string_view comment_mask, size_t pos) {
   const size_t size = sql.size();
   size_t j = pos;
-  while (j < size && IsSqlSpace(sql[j])) {
+  while (j < size && IsSqlSpace(comment_mask[j])) {
     ++j;
   }
   if (j >= size) {
     return std::string::npos;
   }
-  const char c = sql[j];
-  if (c == '\'' || c == '"' || c == '`') {
+  auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
+  auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
+  size_t lit_pos = j;
+  bool raw = false;
+  if (j + 2 < size &&
+      ((is_r(sql[j]) && is_b(sql[j + 1])) ||
+       (is_b(sql[j]) && is_r(sql[j + 1]))) &&
+      (sql[j + 2] == '\'' || sql[j + 2] == '"')) {
+    lit_pos = j + 2;
+    raw = true;
+  } else if (j + 1 < size && (is_r(sql[j]) || is_b(sql[j])) &&
+             (sql[j + 1] == '\'' || sql[j + 1] == '"')) {
+    lit_pos = j + 1;
+    raw = is_r(sql[j]);
+  }
+  const char c = sql[lit_pos];
+  auto scan_balanced = [&](size_t start, char open, char close) -> size_t {
+    size_t depth = 0;
+    size_t k = start;
+    while (k < size) {
+      if (mask[k] == sql[k]) {  // outside literals and comments
+        if (sql[k] == open) {
+          ++depth;
+        } else if (sql[k] == close) {
+          --depth;
+          if (depth == 0) {
+            return k + 1;
+          }
+        }
+      }
+      ++k;
+    }
+    return std::string::npos;
+  };
+  auto consume_postfix = [&](size_t end) -> size_t {
+    // Postfix chain: array/JSON subscript (`[...]`), dotted field access
+    // (`.field`), and function-call argument list (`(...)`).
+    while (end < size) {
+      if (sql[end] == '[' && mask[end] == '[') {
+        end = scan_balanced(end, '[', ']');
+        if (end == std::string::npos) {
+          return std::string::npos;
+        }
+      } else if (end + 1 < size && sql[end] == '.' && mask[end] == '.' &&
+                 IsIdentChar(sql[end + 1])) {
+        end += 2;
+        while (end < size && IsIdentChar(sql[end])) {
+          ++end;
+        }
+      } else if (sql[end] == '(' && mask[end] == '(') {
+        end = scan_balanced(end, '(', ')');
+        if (end == std::string::npos) {
+          return std::string::npos;
+        }
+      } else {
+        break;
+      }
+    }
+    return end;
+  };
+  if (c == '\'' || c == '"' || (lit_pos == j && c == '`')) {
     // Scan the literal itself with its quoting rules. Comparing against the
     // mask (mask[j] != sql[j]) stopped at the first space *inside* a literal
     // such as 'a b%': MaskLiteralsAndComments blanks those bytes too, so the
     // right operand was truncated and LOWER(...) was left unbalanced. Match
     // the quote handling used by MaskLiteralsAndComments instead.
+    j = lit_pos;
     const char quote = c;
     const bool triple = quote != '`' && j + 2 < size && sql[j + 1] == quote &&
                         sql[j + 2] == quote;
@@ -1724,9 +1855,9 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask, size_t pos) {
         return j + 3;
       }
       if (!triple && sql[j] == quote) {
-        return j + 1;
+        return quote == '`' ? consume_postfix(j + 1) : j + 1;
       }
-      if (sql[j] == '\\' && j + 1 < size) {
+      if (!raw && sql[j] == '\\' && j + 1 < size) {
         ++j;
       }
       ++j;
@@ -1734,100 +1865,92 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask, size_t pos) {
     return std::string::npos;
   }
   if (c == '(') {
-    size_t depth = 0;
-    while (j < size) {
-      if (mask[j] == sql[j]) {  // outside literals
-        if (sql[j] == '(') {
-          ++depth;
-        } else if (sql[j] == ')') {
-          --depth;
-          if (depth == 0) {
-            return j + 1;
-          }
-        }
-      }
-      ++j;
-    }
-    return std::string::npos;
+    const size_t end = scan_balanced(j, '(', ')');
+    return end == std::string::npos ? std::string::npos : consume_postfix(end);
   }
   if (IsIdentChar(c)) {
     while (j < size && IsIdentChar(sql[j])) {
       ++j;
     }
-    // Dotted path to the right (t.col).
-    while (j + 1 < size && sql[j] == '.' && IsIdentChar(sql[j + 1])) {
-      j += 2;
-      while (j < size && IsIdentChar(sql[j])) {
-        ++j;
-      }
-    }
-    // Function call tail.
-    if (j < size && sql[j] == '(') {
-      return LikeOperandEnd(sql, mask, j);
-    }
-    return j;
+    return consume_postfix(j);
   }
   return std::string::npos;
 }
 
 std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
-  const std::string mask = MaskLiteralsAndComments(sql);
-  std::string lower_mask(mask);
-  for (char& c : lower_mask) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  std::vector<size_t> matches;
-  for (size_t pos = lower_mask.find("ilike"); pos != std::string::npos;
-       pos = lower_mask.find("ilike", pos + 1)) {
-    // Word-bounded on both sides (mask and sql agree at these positions).
-    if (pos > 0 && (IsIdentChar(mask[pos - 1]) || mask[pos - 1] == '"')) {
-      continue;
-    }
-    if (pos + 5 < mask.size() && IsIdentChar(mask[pos + 5])) {
-      continue;
-    }
-    matches.push_back(pos);
-  }
-  if (matches.empty()) {
-    return std::string(sql);
-  }
   std::string result(sql);
-  // Right-to-left so earlier offsets stay valid across rewrites.
-  for (const size_t ilike_pos : std::ranges::reverse_view(matches)) {
+  std::string mask;
+  std::string comment_mask;
+  std::string lower_mask;
+  auto rebuild_masks = [&]() {
+    mask = MaskLiteralsAndComments(result);
+    comment_mask = MaskLiteralsAndComments(result, /*mask_literals=*/false);
+    lower_mask = mask;
+    for (char& c : lower_mask) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+  };
+  rebuild_masks();
+
+  auto find_last_ilike = [&](size_t limit) -> size_t {
+    size_t last = std::string::npos;
+    for (size_t pos = lower_mask.find("ilike");
+         pos != std::string::npos && pos < limit;
+         pos = lower_mask.find("ilike", pos + 1)) {
+      // Word-bounded on both sides (mask and result agree at these positions).
+      if (pos > 0 && (IsIdentChar(mask[pos - 1]) || mask[pos - 1] == '"')) {
+        continue;
+      }
+      if (pos + 5 < mask.size() && IsIdentChar(mask[pos + 5])) {
+        continue;
+      }
+      last = pos;
+    }
+    return last;
+  };
+
+  size_t search_limit = result.size();
+  while (true) {
+    const size_t ilike_pos = find_last_ilike(search_limit);
+    if (ilike_pos == std::string::npos) {
+      break;
+    }
     size_t operand_end = ilike_pos;
     bool negated = false;
     {
       // Optional NOT immediately before the left operand.
       size_t k = ilike_pos;
-      while (k > 0 && IsSqlSpace(sql[k - 1])) {
+      while (k > 0 && IsSqlSpace(comment_mask[k - 1])) {
         --k;
       }
       if (k >= 3) {
-        std::string word(sql.substr(k - 3, 3));
+        std::string word(result.substr(k - 3, 3));
         for (char& c : word) {
           c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         }
         const bool word_not = word == "NOT";
         const bool bounded_left =
-            k == 3 || (!IsIdentChar(sql[k - 4]) && sql[k - 4] != '"' &&
-                       sql[k - 4] != '\'');
+            k == 3 || (!IsIdentChar(result[k - 4]) && result[k - 4] != '"' &&
+                       result[k - 4] != '\'');
         if (word_not && bounded_left) {
           negated = true;
           operand_end = k - 3;
         }
       }
     }
-    const size_t left_begin = LikeOperandBegin(sql, mask, operand_end);
+    const size_t left_begin =
+        LikeOperandBegin(result, mask, comment_mask, operand_end);
     if (left_begin == std::string::npos) {
+      search_limit = ilike_pos;
       continue;
     }
     // The char before the left atom must be a structural boundary.
     size_t before = left_begin;
-    while (before > 0 && IsSqlSpace(sql[before - 1])) {
+    while (before > 0 && IsSqlSpace(comment_mask[before - 1])) {
       --before;
     }
     if (before > 0) {
-      const char b = sql[before - 1];
+      const char b = result[before - 1];
       const bool operator_boundary =
           b == '(' || b == ',' || b == '=' || b == '<' || b == '>' ||
           b == '!' || b == '+' || b == '-' || b == '*' || b == '/';
@@ -1835,43 +1958,46 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
       if (IsIdentChar(b)) {
         size_t word_end = before;
         size_t word_begin = before;
-        while (word_begin > 0 && IsIdentChar(sql[word_begin - 1])) {
+        while (word_begin > 0 && IsIdentChar(result[word_begin - 1])) {
           --word_begin;
         }
-        std::string word(sql.substr(word_begin, word_end - word_begin));
+        std::string word(result.substr(word_begin, word_end - word_begin));
         for (char& c : word) {
           c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         }
         keyword_boundary = BoundaryKeywordBeforeOperand(word);
       }
       if (!operator_boundary && !keyword_boundary) {
+        search_limit = ilike_pos;
         continue;
       }
     }
     const size_t right_begin = ilike_pos + 5;
-    const size_t right_end = LikeOperandEnd(sql, mask, right_begin);
+    const size_t right_end =
+        LikeOperandEnd(result, mask, comment_mask, right_begin);
     if (right_end == std::string::npos) {
+      search_limit = ilike_pos;
       continue;
     }
     // After the right atom the statement must continue at a structural
     // boundary (end, `;`, `,`, depth-0 close, or a clause keyword).
     size_t after = right_end;
-    while (after < sql.size() && IsSqlSpace(sql[after])) {
+    while (after < result.size() && IsSqlSpace(comment_mask[after])) {
       ++after;
     }
-    if (after < sql.size()) {
-      const char a = sql[after];
+    if (after < result.size()) {
+      const char a = result[after];
       bool structural = a == ';' || a == ',' || a == ')' || a == ']';
       if (!structural && IsIdentChar(a)) {
         size_t word_end = after;
-        while (word_end < sql.size() && IsIdentChar(sql[word_end])) {
+        while (word_end < result.size() && IsIdentChar(result[word_end])) {
           ++word_end;
         }
         static constexpr std::array<std::string_view, 18> kFollowers = {
             "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
             "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
             "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS"};
-        std::string word(sql.substr(after, word_end - after));
+        std::string word(result.substr(after, word_end - after));
         for (char& c : word) {
           c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         }
@@ -1883,6 +2009,7 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
         }
       }
       if (!structural) {
+        search_limit = ilike_pos;
         continue;
       }
     }
@@ -1891,7 +2018,8 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
     const std::string right =
         result.substr(right_begin, right_end - right_begin);
     std::string rewritten = result.substr(0, left_begin);
-    rewritten += "LOWER(";
+    constexpr std::string_view kLowerPrefix = "LOWER(";
+    rewritten += kLowerPrefix;
     rewritten += left;
     rewritten += ")";
     rewritten += negated ? " NOT LIKE" : " LIKE";
@@ -1900,12 +2028,20 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
     rewritten += ")";
     rewritten += result.substr(right_end);
     result = std::move(rewritten);
+    // Recompute masks against the rewritten string so any outer or nested
+    // ILIKE sees accurate operand spans. `operand_end + kLowerPrefix.size()`
+    // sits right after `LOWER(<left>`, preserving any ILIKE inside `left`
+    // while excluding the newly emitted LIKE.
+    search_limit = operand_end + kLowerPrefix.size();
+    rebuild_masks();
   }
   return result;
 }
 
 std::string NormalizeCreateTableEngine(std::string_view sql) {
   const std::string mask = MaskLiteralsAndComments(sql);
+  const std::string comment_mask =
+      MaskLiteralsAndComments(sql, /*mask_literals=*/false);
   const std::string lower_mask = ToLowerCopy(mask);
   const size_t n = lower_mask.size();
   auto skip_ws = [&](size_t p) {
@@ -2102,7 +2238,13 @@ std::string NormalizeCreateTableEngine(std::string_view sql) {
           // `using` / `engine` arms above.
           size_t clause_end = 0;
           if (extract_token_value(eq_pos, &engine_val, &clause_end)) {
-            size_t close_pos = skip_ws(clause_end);
+            // Skip only whitespace and comments, not string literals (which
+            // lower_mask blanks), so adjacent concatenated literals such as
+            // `'inno' 'db'` or doubled quotes `'inno''db'` are never dropped.
+            size_t close_pos = clause_end;
+            while (close_pos < n && IsSqlSpace(comment_mask[close_pos])) {
+              ++close_pos;
+            }
             if (close_pos < n && lower_mask[close_pos] == ')') {
               std::string out(sql.substr(0, clause_start));
               out += "OPTIONS (engine = '";

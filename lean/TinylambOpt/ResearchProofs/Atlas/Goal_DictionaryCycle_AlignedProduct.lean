@@ -22,7 +22,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.DictionaryCycle
 
 /-- Brute-force sanity check (small inputs, `0 < b.stride`) confirms the goal holds.
     The proof reuses the established generic aligned-product lemma instantiated
-    for `DictionaryCycle.layout` in `Auto_EncodedPages_E3`. -/
+    for `DictionaryCycle.layout` in `EncodedPages.DictionaryAndSignProgressions`. -/
 theorem sound_DictionaryCycle_AlignedProduct :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.DictionaryCycle.AlignedProduct.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.DictionaryAndSignProgressions.DictionaryCycle_AlignedProduct

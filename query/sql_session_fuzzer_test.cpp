@@ -1,20 +1,20 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "common/platform/process.hpp"
 #include "query/sql_session_fuzzer.hpp"
 
-#include <filesystem>
-#include <system_error>
 #include <dirent.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -43,13 +43,16 @@ void RunSeededSessionRange(uint64_t begin_seed, uint64_t end_seed,
   int commits = 0;
   int crashes = 0;
   int checkpoints = 0;
+  int skipped = 0;
   for (uint64_t seed = begin_seed; seed < end_seed; ++seed) {
     // Same fold as SessionFuzzTry (identical for seeds below 2^32): a recorded
     // full-width libFuzzer seed must replay the same session.
     std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
     SessionStats stats;
     std::string report = RunSessionIteration(
-        rng, ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_VERBOSE") != nullptr, &stats);
+        rng,
+        ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_VERBOSE") != nullptr,
+        &stats);
     ASSERT_EQ(report, "") << "failing seed=" << seed << "\n" << report;
     total_checks += stats.checks;
     indexes_created += stats.indexes_created;
@@ -57,14 +60,20 @@ void RunSeededSessionRange(uint64_t begin_seed, uint64_t end_seed,
     commits += stats.commits;
     crashes += stats.crashes;
     checkpoints += stats.checkpoints;
+    skipped += stats.skipped;
   }
   if (check_coverage) {
     const uint64_t seed_count =
         end_seed > begin_seed ? end_seed - begin_seed : 0;
-    EXPECT_GT(total_checks, 0) << "no state checks ran; harness is broken";
-    EXPECT_GT(indexes_created, 0) << "index DDL never ran; harness is broken";
-    EXPECT_GT(commits, 0) << "no commit boundaries; harness is broken";
-    if (seed_count >= 16) {
+    const uint64_t executed = seed_count > static_cast<uint64_t>(skipped)
+                                  ? seed_count - static_cast<uint64_t>(skipped)
+                                  : 0;
+    if (executed > 0) {
+      EXPECT_GT(total_checks, 0) << "no state checks ran; harness is broken";
+      EXPECT_GT(indexes_created, 0) << "index DDL never ran; harness is broken";
+      EXPECT_GT(commits, 0) << "no commit boundaries; harness is broken";
+    }
+    if (executed >= 16) {
       EXPECT_GT(tables_dropped, 0) << "DROP TABLE never ran; harness is broken";
       EXPECT_GT(crashes, 0) << "no crash boundaries; harness is broken";
       EXPECT_GT(checkpoints, 0) << "no checkpoints ran; harness is broken";
@@ -73,7 +82,8 @@ void RunSeededSessionRange(uint64_t begin_seed, uint64_t end_seed,
 }
 
 void ReplayCommittedRegressionShard(size_t shard, size_t total_shards) {
-  const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_REGRESSION_DIR");
+  const char* dir =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "set TINYLAMB_SESSION_REGRESSION_DIR to replay .test files";
   }
@@ -133,13 +143,13 @@ TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard0) {
   RunSeededSessionRange(first, last, only == nullptr);
 }
 
-#define TINYLAMB_SESSION_SHARD(idx, lo, hi)                                 \
-  TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard##idx) {               \
-    if (::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ONLY_SEED") !=       \
-        nullptr) {                                                          \
-      GTEST_SKIP() << "overridden by TINYLAMB_SESSION_ONLY_SEED";           \
-    }                                                                       \
-    RunSeededSessionRange(lo, hi, true);                                    \
+#define TINYLAMB_SESSION_SHARD(idx, lo, hi)                           \
+  TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard##idx) {         \
+    if (::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ONLY_SEED") != \
+        nullptr) {                                                    \
+      GTEST_SKIP() << "overridden by TINYLAMB_SESSION_ONLY_SEED";     \
+    }                                                                 \
+    RunSeededSessionRange(lo, hi, true);                              \
   }
 TINYLAMB_SESSION_SHARD(1, 8, 16)
 TINYLAMB_SESSION_SHARD(2, 16, 24)
@@ -151,13 +161,17 @@ TINYLAMB_SESSION_SHARD(7, 56, 64)
 #undef TINYLAMB_SESSION_SHARD
 
 TEST(SqlSessionFuzzer, ResourcePressureSkipsWithoutFailure) {
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE", "1", 1), 0);
+  ASSERT_EQ(::tinylamb::platform::SetEnv(
+                "TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE", "1", 1),
+            0);
   // The seed is fixed on purpose: this trace must be reproducible.
   std::mt19937 rng(0);  // NOLINT(cert-msc32-c,cert-msc51-cpp)
   SessionTrace trace;
   EXPECT_EQ(RunSessionIteration(rng, false, nullptr, &trace), "");
   EXPECT_TRUE(trace.steps.empty());
-  EXPECT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE"), 0);
+  EXPECT_EQ(::tinylamb::platform::UnsetEnv(
+                "TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE"),
+            0);
 }
 
 // Minimal probe for the abort-undo phantom-row bug: a committed empty table,
@@ -307,7 +321,8 @@ TEST(SqlSessionFuzzer,
 // single iteration is not enough.  Opt-in via env vars.
 TEST(SqlSessionFuzzer, RepeatSeedForNondeterministicBugs) {
   const char* seed_env = ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_SEED");
-  const char* count_env = ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_REPEAT");
+  const char* count_env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_REPEAT");
   if (seed_env == nullptr || count_env == nullptr) {
     GTEST_SKIP() << "set TINYLAMB_SESSION_SEED + TINYLAMB_SESSION_REPEAT";
   }
@@ -389,6 +404,76 @@ TEST(SqlSessionFuzzer, TestFileRoundTripDetectsMismatch) {
   ASSERT_TRUE(ParseSessionTest(broken_text, &seed2, &parsed2, &summary2));
   EXPECT_NE(ReplaySessionTrace(parsed2), "")
       << "tampered dump replayed clean; pipeline is broken";
+}
+
+TEST(SqlSessionFuzzer, ParseSessionTestValidatesCheckStepsAndOrdering) {
+  uint64_t seed = 0;
+  SessionTrace parsed;
+  std::string summary;
+
+  const std::string pre_step_check =
+      "-- tinylamb-session-test\n"
+      "-- seed: 1\n"
+      "-- check: tbl0\n"
+      "-- stmt: CREATE TABLE tbl0 (u INT64);\n";
+  EXPECT_FALSE(ParseSessionTest(pre_step_check, &seed, &parsed, &summary));
+
+  const std::string out_of_order =
+      "-- tinylamb-session-test\n"
+      "-- seed: 2\n"
+      "-- stmt: CREATE TABLE tbl0 (u INT64);\n"
+      "-- stmt: INSERT INTO tbl0 VALUES (1);\n"
+      "-- check: tbl0\n"
+      "-- checkstep: 1\n"
+      "-- check: tbl0\n"
+      "-- checkstep: 0\n";
+  EXPECT_FALSE(ParseSessionTest(out_of_order, &seed, &parsed, &summary));
+
+  const std::string out_of_range =
+      "-- tinylamb-session-test\n"
+      "-- seed: 3\n"
+      "-- stmt: CREATE TABLE tbl0 (u INT64);\n"
+      "-- check: tbl0\n"
+      "-- checkstep: 5\n";
+  EXPECT_FALSE(ParseSessionTest(out_of_range, &seed, &parsed, &summary));
+
+  const std::string explicit_step =
+      "-- tinylamb-session-test\n"
+      "-- seed: 4\n"
+      "-- stmt: CREATE TABLE tbl0 (u INT64);\n"
+      "-- stmt: INSERT INTO tbl0 VALUES (1);\n"
+      "-- check: tbl0\n"
+      "-- checkstep: 0\n";
+  ASSERT_TRUE(ParseSessionTest(explicit_step, &seed, &parsed, &summary));
+  ASSERT_EQ(parsed.checks.size(), 1U);
+  EXPECT_EQ(parsed.checks[0].after_step, 0U);
+}
+
+// Default eight-seed shards are below the 16-seed per-shard floor; run seeds
+// until DROP TABLE, crash recovery, and checkpointing are all observed (capped
+// at 16) so a generator regression dropping any boundary fails default ctest.
+TEST(SqlSessionFuzzer, SeededSessionsCoverDropCrashAndCheckpoint) {
+  constexpr uint64_t kMaxSeeds = 16;
+  int tables_dropped = 0;
+  int crashes = 0;
+  int checkpoints = 0;
+
+  for (uint64_t seed = 0;
+       seed < kMaxSeeds &&
+       (tables_dropped == 0 || crashes == 0 || checkpoints == 0);
+       ++seed) {
+    std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
+    SessionStats stats;
+    std::string report = RunSessionIteration(rng, false, &stats);
+    ASSERT_EQ(report, "") << "failing seed=" << seed << "\n" << report;
+    tables_dropped += stats.tables_dropped;
+    crashes += stats.crashes;
+    checkpoints += stats.checkpoints;
+  }
+
+  EXPECT_GT(tables_dropped, 0) << "DROP TABLE never ran; harness is broken";
+  EXPECT_GT(crashes, 0) << "no crash boundaries; harness is broken";
+  EXPECT_GT(checkpoints, 0) << "no checkpoints ran; harness is broken";
 }
 
 TEST(SqlSessionFuzzer,

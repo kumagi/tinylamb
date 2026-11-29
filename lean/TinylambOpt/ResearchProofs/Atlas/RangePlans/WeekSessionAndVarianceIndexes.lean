@@ -5,6 +5,7 @@ import TinylambOpt.ResearchGoals.Atlas.RangePlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_180b12e5a0
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_ea283b34c7
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_22daf1740a
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0a812b3806.V1 (natAbs_add_one_iff neighbor_ne point_beq_eq point_beq_false_of_ne point_beq_true_iff qualifies_iff sum_filter_map_cons)
 
@@ -31,6 +32,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.RangePlans.WeekSessionAndVarianceIndexes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_22daf1740a.V1 (prefixMass_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_ea283b34c7.V1 (sum_map_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b.V1 (scan_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_180b12e5a0.V1 (filter_nil_of_forall_not)
@@ -56,10 +58,6 @@ private theorem memBox_eq (q : Box) (v : Point) :
 
 
 
-private theorem prefixMass_cons (r : Point × Int) (rs : Rows) (x y : Int) :
-    prefixMass (r :: rs) x y =
-      (if r.1.x < x && r.1.y < y then r.2 else 0) + prefixMass rs x y := by
-  by_cases h : r.1.x < x && r.1.y < y <;> simp [prefixMass, h]
 
 private theorem prefixMass_box (q : Box) (rs : Rows)
     (hq : q.x0 < q.x1 ∧ q.y0 < q.y1) :

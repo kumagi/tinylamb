@@ -423,6 +423,14 @@ TEST_F(DynamicFilterJoinTest, OuterAndSemiAndAntiJoinsAreUnaffected) {
 }
 
 TEST_F(DynamicFilterJoinTest, NullSafeEquiJoinStillMatchesNullToNull) {
+  {
+    TransactionContext writer = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim, writer.GetTable("dim"));
+    ASSERT_SUCCESS(
+        dim->Insert(writer.txn_, Row({Value(), Value(int64_t{99})}))
+            .GetStatus());
+    ASSERT_SUCCESS(writer.txn_.PreCommit());
+  }
   std::vector<Row> rows;
   // IS NOT DISTINCT FROM matches NULL to NULL, so a filter that rejected NULL
   // keys would drop real matches. The runtime filter must not engage.
@@ -430,10 +438,9 @@ TEST_F(DynamicFilterJoinTest, NullSafeEquiJoinStillMatchesNullToNull) {
       Run("SELECT f.v, d.tag FROM fact f JOIN dim d "
           "ON f.k IS NOT DISTINCT FROM d.k ORDER BY f.v",
           &rows));
-  // No dim row has a NULL key, so only the non-NULL matches survive -- the
-  // fact row whose key is NULL matches nothing.
   EXPECT_EQ(Text(rows),
-            (std::vector<std::string>{"100|10", "101|10", "200|20"}));
+            (std::vector<std::string>{"100|10", "101|10", "200|20",
+                                      "9000|99"}));
 }
 
 TEST_F(DynamicFilterJoinTest, ErrorInTheJoinPredicateStillSurfaces) {

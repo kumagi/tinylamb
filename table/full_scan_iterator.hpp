@@ -213,14 +213,10 @@ class FullScanIterator : public IteratorBase {
   FullScanIterator& operator=(FullScanIterator&&) = delete;
   ~FullScanIterator() override;
   bool operator==(const FullScanIterator& rhs) const {
-    EnsureLSTableRowMaterialized();
-    rhs.EnsureLSTableRowMaterialized();
-    EnsureStubRowMaterialized();
-    rhs.EnsureStubRowMaterialized();
     return table_ == rhs.table_ && txn_ == rhs.txn_ && pos_ == rhs.pos_ &&
-           current_row_ == rhs.current_row_ && projection_ == rhs.projection_ &&
-           pages_ == rhs.pages_ && page_index_ == rhs.page_index_ &&
-           key_filter_ == rhs.key_filter_ && key_column_ == rhs.key_column_ &&
+           projection_ == rhs.projection_ && pages_ == rhs.pages_ &&
+           page_index_ == rhs.page_index_ && key_filter_ == rhs.key_filter_ &&
+           key_column_ == rhs.key_column_ &&
            peek_compares_ == rhs.peek_compares_ &&
            runtime_filter_ == rhs.runtime_filter_ &&
            runtime_filter_column_ == rhs.runtime_filter_column_ &&
@@ -319,8 +315,9 @@ class FullScanIterator : public IteratorBase {
                                          const char* row) const;
   [[nodiscard]] StatusOr<bool> PassesPeekFilters(std::string_view row);
   [[nodiscard]] StatusOr<bool> PassesExtraRuntimeFilters(std::string_view row);
-  // Resolves the next visible row image (the SeekVisibleRow ladder) and
-  // advances pos_ past it; nullopt at exhaustion or on a latched failure.
+  // Resolves the next visible row image (the SeekVisibleRow ladder), leaving
+  // pos_ ON the returned row (operator++ advances past it); nullopt at
+  // exhaustion or on a latched failure.
   [[nodiscard]] std::optional<std::string_view> NextVisibleImage();
   void SeekVisibleRow();
   void ReseekWithRuntimeFilters();

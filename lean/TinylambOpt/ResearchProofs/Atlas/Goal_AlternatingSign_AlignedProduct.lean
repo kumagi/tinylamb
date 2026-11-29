@@ -23,7 +23,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.AlternatingSign
 /-- Brute-force check over 343 small configurations and 9604 lanes (all
     `0 < b.stride`, `n ≤ 6`, values in `[-3,3]`) found no counterexample.
     The proof reuses the established generic row/lane aligned-product lemma
-    instantiated for `AlternatingSign.layout` in `Auto_EncodedPages_E3`. -/
+    instantiated for `AlternatingSign.layout` in `EncodedPages.DictionaryAndSignProgressions`. -/
 theorem sound_AlternatingSign_AlignedProduct :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.AlternatingSign.AlignedProduct.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.DictionaryAndSignProgressions.AlternatingSign_AlignedProduct

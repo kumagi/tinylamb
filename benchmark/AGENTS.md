@@ -25,6 +25,10 @@ not fetched for normal builds).
   `tinylamb_ooc_baseline_measure` (**`EXCLUDE_FROM_ALL`**): measures pooled
   tracked memory (`ProcessMemoryBudget`) and unaccounted RSS across load and
   self-join execution.
+- `lean_opt_benchmark.cpp` →
+  `tinylamb_lean_opt_benchmark` (**`EXCLUDE_FROM_ALL`**): comparative OFF-vs-ON
+  benchmark spanning the integrated Lean optimization workloads under
+  `lean/TinylambOpt/`.
 - `tpcds_benchmark.cpp`, `tpcds_compare.cpp`, `tpcc_tcp_benchmark.cpp`,
   `spsc_aggregation_benchmark.cpp`, `wasm_spike/` — TPC-DS, external-client
   TPC-C, SPSC aggregation, and WASM execution spike runners/benchmarks.

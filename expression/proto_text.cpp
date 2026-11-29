@@ -593,7 +593,10 @@ bool AbsentAnnotatedDateReadsNull(std::string_view field) {
          name == "f_date_decimal";
 }
 
-std::optional<Value> DefaultForAbsentField(std::string_view field) {
+bool IsKnownMessageField(std::string_view lower_name);
+
+std::optional<Value> DefaultForAbsentField(std::string_view field,
+                                           std::string_view inferred_type) {
   const std::string lower = ToLowerCopy(field);
   for (const DefaultValueEntry& entry : kFieldDefaults) {
     if (lower == entry.name) {
@@ -603,6 +606,21 @@ std::optional<Value> DefaultForAbsentField(std::string_view field) {
         return Value::DateFromDays(ParseDateDays(entry.text));
       }
       return Value(entry.text);
+    }
+  }
+  // Explicit proto2 [default = ...] annotations from test_schema.proto
+  // (proto3 messages never have non-zero defaults).
+  const std::string lower_type = ToLowerCopy(inferred_type);
+  if (lower_type == "googlesql_test.kitchensinkpb.nested") {
+    if (lower == "nested_int64") {
+      return Value(int64_t{88});
+    }
+  } else if (lower_type == "googlesql_test.kitchensinkpb") {
+    if (lower == "int32_val") {
+      return Value(int64_t{77});
+    }
+    if (lower == "uint32_val") {
+      return Value(int64_t{777});
     }
   }
   return std::nullopt;
@@ -627,6 +645,9 @@ std::string InferElementFormatType(FieldFormat format) {
 // columns must be homogeneous).
 std::string InferRepeatedElementType(std::string_view field) {
   const std::string name = ToLowerCopy(field);
+  if (IsKnownMessageField(name) || name == "key_value_array") {
+    return "PROTO";
+  }
   if (name == "str_value") {
     return "STRING";
   }
@@ -1216,11 +1237,16 @@ StatusOr<bool> TryProtoTextExtractField(std::string_view text,
     const size_t dot = inner.rfind('.');
     repeated_leaf = dot == std::string::npos ? inner : inner.substr(dot + 1);
   }
-  // Repetition shows up anywhere in the name for the modelled protos
-  // ("repeated_int64_val", "nested_repeated_value", extension leaves).
+  // Repetition shows up in the schema or name for the modelled protos
+  // ("repeated_int64_val", "nested_repeated_value", "*_array", "array_*",
+  // "string_int32_map", extension leaves).
+  const auto unique_field_schema =
+      extension_key ? std::nullopt : FindUniqueProtoField(lower_key);
   const bool is_repeated_field =
       lower_key.find("repeated") != std::string::npos ||
-      lower_key == "str_value" ||
+      lower_key == "str_value" || lower_key.ends_with("_array") ||
+      lower_key.starts_with("array_") || lower_key == "string_int32_map" ||
+      (unique_field_schema.has_value() && unique_field_schema->repeated) ||
       ToLowerCopy(repeated_leaf).find("repeated") != std::string::npos;
 
   std::vector<Value> scalars;
@@ -1240,8 +1266,9 @@ StatusOr<bool> TryProtoTextExtractField(std::string_view text,
   if (messages.empty() && scalars.empty()) {
     // Reading a required field of a modelled proto that lacks it is an
     // error (GoogleSQL rejects the projection outright).
+    std::string inferred;
     if (!extension_key) {
-      const std::string inferred = InferProtoTypeName(text, {std::string(key)});
+      inferred = InferProtoTypeName(text, {std::string(key)});
       if (!inferred.empty() && RequiredProtoField(inferred, std::string(key))) {
         return StatusError(StatusCode::kInvalidArgument,
                            "Protocol buffer missing required field " +
@@ -1249,7 +1276,7 @@ StatusOr<bool> TryProtoTextExtractField(std::string_view text,
       }
     }
     // Schema-level defaults take precedence over per-type defaults.
-    const std::optional<Value> fallback = DefaultForAbsentField(key);
+    const std::optional<Value> fallback = DefaultForAbsentField(key, inferred);
     const FieldFormat format = ClassifyFieldFormat(key);
     if (fallback.has_value()) {
       ASSIGN_OR_RETURN(Value, converted,
@@ -1476,6 +1503,29 @@ StatusOr<std::optional<std::string>> SetFieldInBody(
     std::string_view body, const std::vector<std::string>& path, size_t depth,
     const Value& new_value, const std::string& type_name);
 
+std::string CanonicalizeProtoFieldName(const std::string& type_name,
+                                       const std::string& field_name) {
+  if (!type_name.empty()) {
+    if (const auto* fields = FindProtoMessageFields(type_name);
+        fields != nullptr) {
+      for (const ProtoFieldSchema& field : *fields) {
+        if (NameEquals(field.name, field_name)) {
+          return field.name;
+        }
+      }
+    }
+  }
+  if (const auto unique = FindUniqueProtoField(field_name);
+      unique.has_value()) {
+    return unique->name;
+  }
+  if (const auto unique = FindUniqueProtoField(ToLowerCopy(field_name));
+      unique.has_value()) {
+    return unique->name;
+  }
+  return field_name;
+}
+
 std::string RenderEntry(const ProtoTextEntry& entry) {
   if (entry.is_message) {
     return entry.name + " { " + entry.text + " }";
@@ -1523,6 +1573,8 @@ StatusOr<std::optional<std::string>> SetFieldInBody(
 
     std::vector<ProtoTextEntry> replacement;
     replacement.reserve(value_to_store.ArrayElements().size());
+    const std::string canonical_target =
+        CanonicalizeProtoFieldName(type_name, target);
     if (value_to_store.IsArray()) {
       for (const Value& element : value_to_store.ArrayElements()) {
         if (element.IsNull()) {
@@ -1530,18 +1582,18 @@ StatusOr<std::optional<std::string>> SetFieldInBody(
               "Cannot encode a null value in repeated protocol message field ";
           message += type_name;
           message.push_back('.');
-          message += target;
+          message += canonical_target;
           return StatusError(StatusCode::kInvalidArgument, message);
         }
         if (element.type == ValueType::kVarChar &&
             LooksLikeProtoText(RawTextOfValue(element))) {
-          replacement.push_back({target, true,
+          replacement.push_back({canonical_target, true,
                                  NormalizeProtoText(RawTextOfValue(element))
                                      .value_or(RawTextOfValue(element))});
         } else {
-          replacement.push_back(
-              {target, false,
-               FormatScalarValueInProtoText(type_name, target, element)});
+          replacement.push_back({canonical_target, false,
+                                 FormatScalarValueInProtoText(
+                                     type_name, canonical_target, element)});
         }
       }
     } else if (value_to_store.type == ValueType::kVarChar &&
@@ -1549,13 +1601,13 @@ StatusOr<std::optional<std::string>> SetFieldInBody(
                 RawTextOfValue(value_to_store).empty())) {
       // Message-looking strings nest; an empty string constructs an empty
       // submessage.
-      replacement.push_back({target, true,
+      replacement.push_back({canonical_target, true,
                              NormalizeProtoText(RawTextOfValue(value_to_store))
                                  .value_or(RawTextOfValue(value_to_store))});
     } else {
-      replacement.push_back(
-          {target, false,
-           FormatScalarValueInProtoText(type_name, target, value_to_store)});
+      replacement.push_back({canonical_target, false,
+                             FormatScalarValueInProtoText(
+                                 type_name, canonical_target, value_to_store)});
     }
 
     std::string out;
@@ -1746,16 +1798,17 @@ StatusOr<std::string> TryConstructProtoText(
   std::string out;
   auto append_entry = [&](const std::string& name, const std::string& text,
                           bool is_message) {
+    const std::string canonical = CanonicalizeProtoFieldName(type_name, name);
     if (!out.empty()) {
       out.push_back(' ');
     }
     if (is_message) {
-      out += name;
+      out += canonical;
       out += " { ";
       out += text;
       out += " }";
     } else {
-      out += name;
+      out += canonical;
       out += ": ";
       out += text;
     }

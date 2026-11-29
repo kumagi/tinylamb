@@ -34,7 +34,7 @@ class TransactionContext;
 namespace tinylamb::relational_detail {
 
 bool Truthy(const Value& value);
-int ThreeValuedEquals(const Value& left, const Value& right);
+StatusOr<int> ThreeValuedEquals(const Value& left, const Value& right);
 StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope);
 Status ValidateExpressionColumnsInScope(const Expression& expression,
                                         const Schema& schema,
@@ -284,8 +284,8 @@ struct AggregateAccumulator {
     platform::ExtendedFloat sxy = 0;  // Σxy
   };
   StatState stat_;
-  bool saw_any_ = false;                        // ANY_VALUE captured its value
-  bool saw_null_param_ = false;                 // KLL INIT: NULL precision seen
+  bool saw_any_ = false;                // ANY_VALUE captured its value
+  bool saw_null_param_ = false;         // KLL INIT: NULL precision seen
   std::vector<Value> quantile_values_;  // APPROX_QUANTILES inputs
   int64_t quantile_count_ = 0;
   bool quantile_count_valid_ = false;
@@ -358,7 +358,8 @@ struct AggregateAccumulator {
   void ElementwiseApply(const Value& array) {
     ExcShimCheck("ElementwiseApply", TryElementwiseApply(array));
   }
-  [[nodiscard]] Value FinishApproxTop(const std::vector<BufferedRow>& rows) const;
+  [[nodiscard]] Value FinishApproxTop(
+      const std::vector<BufferedRow>& rows) const;
 };
 
 bool DecodeSketch(std::string_view bytes, int* typecode, int64_t* precision,

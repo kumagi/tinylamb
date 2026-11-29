@@ -348,7 +348,7 @@ StatusOr<QueryResult> SqlEngine::Execute(TransactionContext& ctx,
                        result_column_names_, result_column_types_);
   } catch (const std::exception& e) {
     last_error_ = e.what();
-    return Status::kUnknown;
+    return Status(Status::kUnknown, last_error_);
   }
 }
 
@@ -2334,6 +2334,18 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
         // the ordinal constant, so the clause survives the substitution.
         key = ReapplyCollation(
             ColumnValueExp(ColumnName(output_names[ordinal - 1])), key);
+      } else if (const std::optional<CollatedOrdinal> collated =
+                     AsCollatedOrdinal(key);
+                 collated.has_value()) {
+        if (collated->ordinal < 1 ||
+            std::cmp_greater(collated->ordinal, output_names.size())) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "ORDER BY ordinal out of range");
+        }
+        const auto ordinal = static_cast<size_t>(collated->ordinal);
+        key = ApplyCollationSpec(
+            ColumnValueExp(ColumnName(output_names[ordinal - 1])),
+            collated->spec);
       }
       auto collation = CollationOfExpression(key);
       keys.push_back(SortExecutor::Key{.expression = std::move(key),
@@ -2478,7 +2490,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   for (const SelectSource& source : select.Sources()) {
     const std::string relation =
         source.alias.empty() ? source.table : source.alias;
-    if (!seen_relations.insert(relation).second) {
+    if (!seen_relations.insert(AsciiToLower(relation)).second) {
       last_error_ = "duplicate FROM relation; use distinct aliases";
       return Status::kUnknown;
     }
@@ -3122,25 +3134,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
                 .depth_spec = opt_depth,
             });
       } else {
-        const std::string rec_cte_tag =
-            "rec_cte_" + std::to_string(rec_cte_idx++);
-        const cascades::GroupId next_group =
-            memo.EnsureDerivedGroup(current_relations, rec_cte_tag);
-        memo.AddExpression(
-            next_group,
-            cascades::LogicalExpression{
-                .operation = cascades::LogicalOperator::kRecursiveCte,
-                .children = {current_group},
-                .table = alias,
-                .relational_statement = rec_body,
-                .output_schema = std::move(cte_schema),
-                .cte_name = cte_name,
-                .depth_limit = depth_spec != nullptr && depth_spec->upper > 0
-                                   ? static_cast<size_t>(depth_spec->upper)
-                                   : 0,
-                .depth_spec = std::move(opt_depth),
-            });
-        current_group = next_group;
+        // RecursiveCtePlan::EmitExecutor and GetSchema() do not join with a
+        // child plan; fall back to the relational route when a recursive CTE
+        // is combined with other FROM sources.
+        return StatusError(StatusCode::kNotImplemented,
+                           "recursive CTE " + cte_name +
+                               " joined with other sources needs the "
+                               "relational route");
       }
     }
   }
@@ -3725,8 +3725,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         relational_detail::HasWindowFunctions(*select)) {
       last_error_ =
           "SELECT ... FOR UPDATE requires a single base table with no "
-          "join, aggregate, DISTINCT, GROUP BY, HAVING, window function, "
-          "set operation, sampled source, or CTE";
+          "join, aggregate, DISTINCT, GROUP BY, HAVING, QUALIFY, "
+          "window function, set operation, UNNEST, LATERAL, sampled source, "
+          "or CTE";
       return Status(Status::kInvalidArgument, last_error_);
     }
   }
@@ -4059,9 +4060,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   }
   result_column_names_.reserve(select->SelectList().size());
   for (const NamedExpression& item : select->SelectList()) {
-    // A literal `*` select item expands to every source column at execution;
-    // pinning the literal `*` as the single output name makes the pgwire
-    // RowDescription report `*` / `?column?` for the real N columns.
+    // Expand `*` (and `t.*`, respecting `EXCEPT` modifiers) to the resolved
+    // source column names here so pgwire RowDescription sees the real N
+    // column names rather than a single `*` / `?column?`. Falls back to
+    // literal `*` only when no source columns can be resolved up front
+    // (e.g., derived tables or CTEs expanded later in PrepareStatement).
     if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
         item.expression->AsColumnValue().GetColumnName().name == "*") {
       const std::string& qualifier =
@@ -4093,8 +4096,29 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           continue;
         }
         const Schema& s = table.Value()->GetSchema();
+        const std::string& rel = !source.alias.empty() ? source.alias : name;
         for (size_t i = 0; i < s.ColumnCount(); ++i) {
-          result_column_names_.push_back(s.GetColumn(i).Name().name);
+          const std::string& col_name = s.GetColumn(i).Name().name;
+          if (item.star_modifiers) {
+            bool excluded = false;
+            for (const std::string& ex : item.star_modifiers->except_columns) {
+              const size_t dot = ex.find('.');
+              if (dot != std::string::npos) {
+                if (eq_ci(std::string_view(ex).substr(0, dot), rel) &&
+                    eq_ci(std::string_view(ex).substr(dot + 1), col_name)) {
+                  excluded = true;
+                  break;
+                }
+              } else if (eq_ci(ex, col_name)) {
+                excluded = true;
+                break;
+              }
+            }
+            if (excluded) {
+              continue;
+            }
+          }
+          result_column_names_.push_back(col_name);
           // NOLINTNEXTLINE(modernize-use-emplace) explicit construction is
           // clear
         }
@@ -4237,16 +4261,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // drops LEFT-preserved rows and turns USING into a trivially-true
   // `col = col`; the relational interpreter implements the exact
   // semantics (LateralExpandRelation / Join), so route there instead.
-  const bool unnest_join_needs_relational = std::any_of(
-      select->Sources().begin(), select->Sources().end(),
-      [](const SelectSource& s) {
-        if (!s.unnest) {
-          return false;
-        }
-        return s.join_type == JoinType::kLeft ||
-               s.join_type == JoinType::kRight ||
-               s.join_type == JoinType::kFull || !s.using_columns.empty();
-      });
+  const bool unnest_join_needs_relational =
+      has_unnest &&
+      std::any_of(select->Sources().begin(), select->Sources().end(),
+                  [](const SelectSource& s) {
+                    return s.join_type == JoinType::kLeft ||
+                           s.join_type == JoinType::kRight ||
+                           s.join_type == JoinType::kFull ||
+                           !s.using_columns.empty() ||
+                           (!s.unnest && s.join_condition != nullptr) ||
+                           s.from_nested_join;
+                  });
   const bool has_lateral =
       std::any_of(select->Sources().begin(), select->Sources().end(),
                   [](const SelectSource& s) { return s.is_lateral; });
@@ -4721,7 +4746,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     const SelectSource& source = select->Sources()[i];
     const std::string& relation =
         source.alias.empty() ? source.table : source.alias;
-    if (!seen_relations.insert(relation).second) {
+    if (!seen_relations.insert(AsciiToLower(relation)).second) {
       last_error_ = "duplicate FROM relation; use distinct aliases";
       return Status::kUnknown;
     }
@@ -4970,15 +4995,21 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     }
     if (has_star && !expanded.empty()) {
       query.select_ = std::move(expanded);
+      result_column_names_.clear();
       if (has_table_sample) {
-        result_column_names_.clear();
         result_column_types_.clear();
-        result_column_names_.reserve(query.select_.size());
-        for (const NamedExpression& item : query.select_) {
+      }
+      result_column_names_.reserve(query.select_.size());
+      for (const NamedExpression& item : query.select_) {
+        if (!item.name.empty()) {
+          result_column_names_.push_back(item.name);
+        } else if (item.expression &&
+                   item.expression->Type() == TypeTag::kColumnValue) {
           result_column_names_.push_back(
-              !item.name.empty()
-                  ? item.name
-                  : (item.expression ? item.expression->ToString() : "?"));
+              item.expression->AsColumnValue().GetColumnName().name);
+        } else {
+          result_column_names_.push_back(
+              item.expression ? item.expression->ToString() : "?");
         }
       }
     }

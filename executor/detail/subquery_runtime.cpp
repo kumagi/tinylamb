@@ -2162,7 +2162,7 @@ void StashBuildDomainFilter(
 
 bool SubqueryEnvDisabled(const char* name) {
   const char* v = ::tinylamb::platform::GetEnv(name);
-  return v != nullptr && std::strcmp(v, "1") == 0;
+  return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
 // Lean proof: lean/TinylambOpt/ResearchProofs/IntervalCountSweep.lean (sound)
@@ -2679,11 +2679,12 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           scan_predicates.push_back(predicate);
         }
       }
-      StatusOr<Relation> loaded =
-          LoadSource(context, from, &outer, ctes,
-                     projection.empty() ? nullptr : &projection,
-                     scan_predicates.empty() ? nullptr : &scan_predicates,
-                     domain_filter_ptr);
+      const bool want_columnar_corr = (domain_filter_ptr != nullptr);
+      StatusOr<Relation> loaded = LoadSource(
+          context, from, &outer, ctes,
+          projection.empty() ? nullptr : &projection,
+          scan_predicates.empty() ? nullptr : &scan_predicates,
+          domain_filter_ptr, /*tuple_filter=*/nullptr, want_columnar_corr);
       if (!loaded.HasValue()) {
         return std::nullopt;
       }
@@ -2691,6 +2692,9 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         applied_scan_predicates = std::move(scan_predicates);
       }
       source = loaded.MoveValue();
+      if (source.HasColumnarOnly() && !source.EnsureRowsMaterialized().ok()) {
+        return std::nullopt;
+      }
     } else {
       // Multi-source build: prune the correlation table's scan to the outer
       // key domain.  The registered outer relation (the WHERE-filter
@@ -3520,7 +3524,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         const auto workers = std::min<size_t>(
             {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
              16UL, std::max<size_t>(1, build_rows / 4096)});
-        if (workers > 1) {
+        const WorkerScanFilterPrograms worker_programs =
+            workers > 1 ? CompileWorkerFilter(local_filter, source.schema)
+                        : WorkerScanFilterPrograms{};
+        if (workers > 1 && worker_programs.complete) {
           // T4539: nullopt = take the generic path (builder contract).
           if (!source.EnsureRowsMaterialized().ok()) {
             return std::nullopt;
@@ -3561,30 +3568,11 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                         if (!column_compares_pass(row)) {
                           continue;
                         }
-                        bool matches = true;
-                        for (const SimpleComparePredicate& pred :
-                             shared_filter.simple) {
-                          if (!MatchSimpleCompare(row, pred)) {
-                            matches = false;
-                            break;
-                          }
-                        }
-                        bool decided = matches;
-                        if (matches && shared_filter.residual_bytecode) {
-                          StatusOr<Value> result = TryEvaluateRowAuto(
-                              *shared_filter.residual_bytecode, row);
-                          if (result.HasValue()) {
-                            matches = !result.Value().IsNull() &&
-                                      result.Value().Truthy();
-                          } else {
-                            decided = false;
-                          }
-                        } else if (matches && !shared_filter.residual.empty()) {
-                          decided = false;
-                        }
-                        if (matches && !decided) {
+                        const int verdict = MatchScanFilterWorker(
+                            row, source.schema, shared_filter, worker_programs);
+                        if (verdict == 2) {
                           local.deferred.push_back(row);
-                        } else if (matches) {
+                        } else if (verdict == 1) {
                           int64_t key = 0;
                           if (integer_key) {
                             key =

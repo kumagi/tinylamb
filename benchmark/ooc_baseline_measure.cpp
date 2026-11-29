@@ -58,7 +58,7 @@ int main() {
   std::cout << "=== Static sizeof() Audit (P0 / ooca-v2.md) ===\n";
   std::cout << std::left << std::setw(36) << "Structure" << " | " << std::right
             << std::setw(8) << "sizeof" << " | " << std::setw(12) << "1TB units"
-            << " | " << std::setw(12) << "1TB ExTr"
+            << " | " << std::setw(12) << "1TB est. GiB"
             << " | Note\n";
   std::cout << std::string(96, '-') << "\n";
 

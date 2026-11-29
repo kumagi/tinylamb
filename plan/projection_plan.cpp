@@ -209,58 +209,50 @@ size_t ProjectionPlan::EmitRowCount() const { return src_->EmitRowCount(); }
 
 bool ProjectionPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                  const std::vector<bool>& ascending) const {
-  if (expressions.size() != ascending.size()) {
-    return false;
-  }
-  std::vector<Expression> child_expressions;
-  child_expressions.reserve(expressions.size());
-  for (const Expression& expression : expressions) {
-    Expression translated = expression;
-    if (expression && expression->Type() == TypeTag::kColumnValue) {
-      const std::string& name =
-          expression->AsColumnValue().GetColumnName().name;
-      bool matched = false;
-      for (const NamedExpression& column : columns_) {
-        if (column.name == name) {
-          if (matched) {
-            return false;
-          }
-          matched = true;
-          translated = column.expression;
-        }
-      }
-    }
-    child_expressions.push_back(std::move(translated));
-  }
-  return src_->IsOrderedBy(child_expressions, ascending);
+  return IsOrderedBy(expressions, ascending, {});
 }
 
 bool ProjectionPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.size() != ascending.size()) {
+  if (expressions.size() != ascending.size() ||
+      (!nulls_first.empty() && nulls_first.size() != expressions.size())) {
     return false;
   }
+  const std::string_view src_relation = src_->GetSchema().Name();
   std::vector<Expression> child_expressions;
   child_expressions.reserve(expressions.size());
   for (const Expression& expression : expressions) {
     Expression translated = expression;
     if (expression && expression->Type() == TypeTag::kColumnValue) {
-      const std::string& name =
-          expression->AsColumnValue().GetColumnName().name;
+      const ColumnName& requested = expression->AsColumnValue().GetColumnName();
       bool matched = false;
-      for (const NamedExpression& column : columns_) {
-        if (column.name == name) {
+      for (size_t i = 0; i < columns_.size(); ++i) {
+        const ColumnName& out_name = output_schema_.GetColumn(i).Name();
+        bool matches = false;
+        if (requested.schema.empty()) {
+          matches = (out_name.name == requested.name);
+        } else if (!out_name.schema.empty()) {
+          matches = (out_name.schema == requested.schema &&
+                     out_name.name == requested.name);
+        } else if (columns_[i].name.empty() && !src_relation.empty()) {
+          matches = (src_relation == requested.schema &&
+                     out_name.name == requested.name);
+        }
+        if (matches) {
           if (matched) {
             return false;
           }
           matched = true;
-          translated = column.expression;
+          translated = columns_[i].expression;
         }
       }
     }
     child_expressions.push_back(std::move(translated));
+  }
+  if (nulls_first.empty()) {
+    return src_->IsOrderedBy(child_expressions, ascending);
   }
   // Renaming outputs never moves NULLs, so null placement passes through
   // positionally alongside the translated keys.

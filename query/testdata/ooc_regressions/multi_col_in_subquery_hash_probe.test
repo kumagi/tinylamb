@@ -7,4 +7,4 @@ create t2 50 2 20
 ins_bulk t0 1 1500 667
 ins_bulk t2 1 1500 10
 commit
-q ord=0 heavy=0 take=-1 nv=2 vs=1060448584 ex=0 snap=0 :: SELECT a.k AS c1, a.v AS c2, a.t AS c3 FROM t2 a WHERE (a.g, a.t) IN (SELECT b.g, b.t FROM t0 b) AND a.t = 'A'
+q ord=0 heavy=0 take=-1 nv=2 vs=1060448584 ex=0 snap=0 :: SELECT a.k AS c1, a.v AS c2, a.t AS c3 FROM t2 a WHERE (a.g, a.t) IN (SELECT b.g, b.t FROM t0 b) AND a.t = 'a'

@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fd121a053c
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -25,6 +26,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.GrayTilePowerOfTwoAndProgressions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fd121a053c.V1 (choose2_succ contains_const_iff contains_step_one partialSum_eq_sum partialSum_succ tri_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a.V1 (bit_mod_two ceilDiv_eq countP_eq_sum_nat count_eq_one_of_nodup_mem decide_eq_of_iff div_eq_one_of_bounds filterMap_congr' filterMap_some_eq_map filter_or_singleton_stats first_le_of_congruence first_root_dvd gray grayCode gray_div_two gray_lt_pow_iff gray_mod_two gray_surj_pow gray_ungray gray_xor_half int_lcm_dvd list_sum_perm mod_step_count nodup_map_of_injective perm_length perm_of_nodup_mem perm_sum_nat pos_lt_iff range_filterMap_all range_filter_mod_eq reduced_coprime reverse_range_perm stripedValue stripedValue_residue striped_sum striped_sum_partition succ_div_step succ_mod_step sum_filter_compl sum_map_add_int sum_map_const_int sum_map_ite_zero sum_map_mul_int sum_map_sub sum_map_zero sum_nat_mul_indicator sum_range_succ sum_update ungray)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
@@ -54,28 +56,7 @@ private theorem rows_range_map (lay : Layout) (c : Config) (f : Nat → Int)
 
 /--! ## Arithmetic on lanes -/
 
-private theorem choose2_succ (k : Nat) :
-    TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
-      TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
-  unfold TinylambOpt.ResearchGoals.PairAggregates.choose2
-  by_cases hk : k = 0
-  · simp [hk]
-  · have hkm1 : k + 1 - 1 = k := by omega
-    rw [hkm1]
-    have hmul1 : (k + 1) * k = k * k + k := by rw [Nat.add_mul, Nat.one_mul]
-    have hmul2 : k * (k - 1) = k * k - k := by rw [Nat.mul_sub_left_distrib, Nat.mul_one]
-    have hle : k ≤ k * k := by
-      have := Nat.mul_le_mul_left k (show 1 ≤ k by omega)
-      simpa using this
-    have hcan : k * k - k + k = k * k := Nat.sub_add_cancel hle
-    have hEq : (k + 1) * k = k * (k - 1) + 2 * k := by rw [hmul1, hmul2]; omega
-    rw [hEq]
-    exact Nat.add_mul_div_left (k * (k - 1)) k (by decide : 0 < 2)
 
-private theorem tri_succ (k : Nat) : tri (k + 1) = tri k + (k : Int) := by
-  dsimp [tri]
-  rw [choose2_succ]
-  simp [Int.natCast_add]
 
 private theorem squares_succ (k : Nat) :
     squares (k + 1) = squares k + (k : Nat) * k := by
@@ -97,20 +78,7 @@ private theorem squares_succ (k : Nat) :
   rw [hp, Nat.add_mul_div_left _ _ (by decide : 0 < 6)]
   simp [Int.natCast_add, Int.natCast_mul]
 
-private theorem partialSum_succ (a : Lane) (k : Nat) :
-    partialSum a (k + 1) = partialSum a k + (a.base + (k : Int) * a.step) := by
-  rw [partialSum, partialSum, tri_succ]
-  simp [Int.natCast_add, Int.add_mul]
-  omega
 
-private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
-    partialSum a k = ((List.range k).map (fun i : Nat => a.base + (i : Int) * a.step)).sum := by
-  induction k with
-  | zero => simp [partialSum, tri, TinylambOpt.ResearchGoals.PairAggregates.choose2]
-  | succ k ih =>
-      rw [partialSum_succ, ih]
-      rw [List.range_succ, List.map_append, List.sum_append]
-      simp
 
 private theorem sum_squares_eq (k : Nat) :
     ((List.range k).map (fun i : Nat => (i : Int) * (i : Int))).sum = (squares k : Int) := by
@@ -391,20 +359,7 @@ private theorem root_dvd (as bs : Nat) (ha : 0 < as) (hb : 0 < bs) (alo blo gap 
 
 
 
-private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
-  simp [contains, lastVal]
-  omega
 
-private theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  unfold contains lastVal
-  simp
-  by_cases hn : 0 < n
-  · have hncast : ((n - 1 : Nat) : Int) = (n : Int) - 1 := by omega
-    rw [hncast]
-    omega
-  · simp [hn]
 
 private theorem contains_bounds (a : Progression) (v : Int) (h : contains a v = true) :
     a.lo ≤ v ∧ v ≤ lastVal a := by

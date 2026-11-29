@@ -152,10 +152,13 @@ void ColumnVector::Append(const Value& value) {
     type_ = value.type;
     unsigned_ = value.IsUnsigned();
     MaterializeInferredStorage();
+  } else if (!is_null && type_ == ValueType::kInt64 &&
+             value.type == ValueType::kInt64 &&
+             value.IsUnsigned() != unsigned_ && size_ == 0) {
+    unsigned_ = value.IsUnsigned();
   } else if (!is_null &&
-             (type_ != value.type ||
-              (type_ == ValueType::kInt64 && value.IsUnsigned() != unsigned_ &&
-               size_ > 0 && allow_heterogeneous_))) {
+             (type_ != value.type || (type_ == ValueType::kInt64 &&
+                                      value.IsUnsigned() != unsigned_))) {
     // A different type -- or an INT64 cell whose signedness differs from the
     // column's -- cannot share the typed integer storage: the column keeps a
     // single unsigned flag, so -1 appended after a UINT64 would read back as
@@ -216,10 +219,13 @@ void ColumnVector::Append(Value&& value) {
     type_ = value.type;
     unsigned_ = value.IsUnsigned();
     MaterializeInferredStorage();
+  } else if (!is_null && type_ == ValueType::kInt64 &&
+             value.type == ValueType::kInt64 &&
+             value.IsUnsigned() != unsigned_ && size_ == 0) {
+    unsigned_ = value.IsUnsigned();
   } else if (!is_null &&
-             (type_ != value.type ||
-              (type_ == ValueType::kInt64 && value.IsUnsigned() != unsigned_ &&
-               size_ > 0 && allow_heterogeneous_))) {
+             (type_ != value.type || (type_ == ValueType::kInt64 &&
+                                      value.IsUnsigned() != unsigned_))) {
     // See Append(const Value&): mixed INT64 signedness keeps per-value cells.
     if (allow_heterogeneous_) {
       PromoteToHeterogeneous();
@@ -282,7 +288,13 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
     type_ = source.type_;
     unsigned_ = source.unsigned_;
     MaterializeInferredStorage();
-  } else if (!is_null && source.type_ != type_) {
+  } else if (!is_null && type_ == ValueType::kInt64 &&
+             source.type_ == ValueType::kInt64 &&
+             source.unsigned_ != unsigned_ && size_ == 0) {
+    unsigned_ = source.unsigned_;
+  } else if (!is_null &&
+             (source.type_ != type_ ||
+              (type_ == ValueType::kInt64 && source.unsigned_ != unsigned_))) {
     if (allow_heterogeneous_) {
       PromoteToHeterogeneous();
       EnsureNullBit(size_, false);
@@ -339,7 +351,12 @@ void ColumnVector::AppendRange(const ColumnVector& source) {
     type_ = source.type_;
     unsigned_ = source.unsigned_;
     MaterializeInferredStorage();
-  } else if (source.type_ != ValueType::kNull && type_ != source.type_) {
+  } else if (source.type_ == ValueType::kInt64 && type_ == ValueType::kInt64 &&
+             source.unsigned_ != unsigned_ && size_ == 0) {
+    unsigned_ = source.unsigned_;
+  } else if (source.type_ != ValueType::kNull &&
+             (type_ != source.type_ ||
+              (type_ == ValueType::kInt64 && source.unsigned_ != unsigned_))) {
     if (allow_heterogeneous_) {
       for (size_t i = 0; i < source.size_; ++i) {
         AppendFrom(source, i);
@@ -408,11 +425,34 @@ void ColumnVector::AppendBoolBatch(const uint8_t* bits, size_t count) {
   if (count == 0 || bits == nullptr) {
     return;
   }
+  if (heterogeneous_) {
+    nested_.reserve(size_ + count);
+    for (size_t i = 0; i < count; ++i) {
+      EnsureNullBit(size_, false);
+      nested_.emplace_back(static_cast<int64_t>(bits[i] != 0 ? 1 : 0));
+      ++size_;
+    }
+    return;
+  }
   if (type_ == ValueType::kNull) {
     type_ = ValueType::kInt64;
+    unsigned_ = false;
     MaterializeInferredStorage();
+  } else if (type_ == ValueType::kInt64 && unsigned_ && size_ == 0) {
+    unsigned_ = false;
   }
-  if (type_ != ValueType::kInt64 && type_ != ValueType::kDate) {
+  if ((type_ != ValueType::kInt64 && type_ != ValueType::kDate) ||
+      (type_ == ValueType::kInt64 && unsigned_)) {
+    if (allow_heterogeneous_) {
+      PromoteToHeterogeneous();
+      nested_.reserve(size_ + count);
+      for (size_t i = 0; i < count; ++i) {
+        EnsureNullBit(size_, false);
+        nested_.emplace_back(static_cast<int64_t>(bits[i] != 0 ? 1 : 0));
+        ++size_;
+      }
+      return;
+    }
     CHECK_MSG(false, "bool batch append on non-integer column vector");
   }
   const size_t old_size = size_;
@@ -1007,6 +1047,19 @@ bool DataChunk::HasNamedLayout(const Schema& schema) const {
   if (!HasLayout(schema) || column_names_.size() != schema.ColumnCount()) {
     return false;
   }
+  bool any_named = false;
+  for (const std::string& name : column_names_) {
+    if (!name.empty()) {
+      any_named = true;
+      break;
+    }
+  }
+  if (!any_named) {
+    // A chunk initialized with an all-unnamed positional schema (e.g.
+    // ConstantExecutor(rows)) carries no conflicting column names; types
+    // already matched via HasLayout(schema).
+    return true;
+  }
   for (size_t i = 0; i < column_names_.size(); ++i) {
     const std::string& expected = schema.GetColumn(i).Name().name;
     if (column_names_[i].size() != expected.size()) {
@@ -1159,6 +1212,14 @@ void DataChunk::AppendRowFromColumns(
 
 void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
                              size_t count) {
+  if (&source == this) {
+    if (count == 0) {
+      return;
+    }
+    const DataChunk snapshot = source;
+    AppendGather(snapshot, selection, count);
+    return;
+  }
   for (size_t i = 0; i < count; ++i) {
     if (selection[i] >= source.Size()) {
       CHECK_MSG(false, "data chunk append row out of range");

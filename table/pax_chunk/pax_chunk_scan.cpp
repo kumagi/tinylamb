@@ -752,11 +752,11 @@ bool RleDictMatch(PaxChunk::CompareOp op, int64_t v, int64_t lit) {
 // ---- Huffman dictionary (kHuffDict) compressed-domain kernel ---------------
 //
 // The inline frequency table turns the region into an exact histogram, so ANY
-// predicate folds in closed form over the d symbols -- the O(d) scan below
-// never touches the bitstream and never materializes a row, whatever the row
-// order (kRleDict needs run structure, kOpDict's window still walks the packed
-// codes per row). d <= 1024 caps the fold at one pass over the dictionary and
-// frequency tables.
+// kHuffDict compressed-domain fold. Walks the canonical Huffman bitstream once
+// to build an exact per-symbol histogram `sfreq[]` (rather than trusting the
+// stored freq table, which may disagree on an unvalidated chunk), then folds
+// COUNT / filtered SUM over the d <= 1024 dictionary entries. Mirrors
+// ReduceColumn and TopKRegionCountSum.
 bool HuffDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
                             const char* region_end, PaxChunk::CompareOp op,
                             int64_t lit, uint64_t* count_out,
@@ -766,18 +766,37 @@ bool HuffDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
       !ParseHuffDictRegion(region, n, param, region_end, &p)) {
     return false;
   }
+  HuffDictTables ht;
+  HuffDictBuildTables(p, &ht);
+  WordBitReader br(reinterpret_cast<const char*>(p.stream),
+                   reinterpret_cast<const char*>(p.stream + p.stream_len));
+  std::vector<uint64_t> sfreq(p.d, 0);
+  uint64_t invalid_zero_cnt = 0;
+  for (uint32_t row = 0; row < n; ++row) {
+    const uint32_t sym = HuffDictDecodeSym(ht, br);
+    if (sym < p.d) {
+      ++sfreq[sym];
+    } else {
+      ++invalid_zero_cnt;
+    }
+  }
   uint64_t cnt = 0;
   uint64_t sum = 0;
   for (uint32_t s = 0; s < p.d; ++s) {
+    if (sfreq[s] == 0) {
+      continue;
+    }
     const int64_t v = HuffDictAt(p, s);
     if (!RleDictMatch(op, v, lit)) {
       continue;
     }
-    const uint64_t f = HuffDictFreqAt(p, s);
-    cnt += f;
+    cnt += sfreq[s];
     if (sum_out != nullptr) {
-      sum += static_cast<uint64_t>(v) * f;
+      sum += static_cast<uint64_t>(v) * sfreq[s];
     }
+  }
+  if (invalid_zero_cnt > 0 && RleDictMatch(op, 0, lit)) {
+    cnt += invalid_zero_cnt;
   }
   *count_out = cnt;
   if (sum_out != nullptr) {
@@ -786,17 +805,13 @@ bool HuffDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
   return true;
 }
 
-// kTopk compressed-domain fold. The 15 ascending hot entries with their
-// exact inline counts are an exact histogram (kHuffDict's trick), so the
-// predicate passes a contiguous window of codes and COUNT / filtered SUM
-// fold over the window with ZERO nibble reads; the exception tail then
-// folds through its own inner region -- O(15 + nexc), no row decode, no
-// run/progression structure required. For EQ the two halves are mutually
-// exclusive BY CONSTRUCTION: every occurrence of a hot value carries its
-// code, so an exception value is never hot -- a literal inside the hot
-// table answers from one frequency read alone, and a literal outside it
-// lives only in the tail. Nulls participate as raw 0 exactly like the
-// decode path (a null cell evaluates the same predicate).
+// kTopk compressed-domain fold. Walks the nibble stream once to build an
+// exact per-code histogram `nfreq[]` (rather than trusting the stored freq
+// table, which may disagree on an unvalidated chunk), folds COUNT / filtered
+// SUM over the 15 hot entries using `nfreq[]`, and folds the exception tail
+// through its own inner region -- O(n + nexc), no full row decode required.
+// Nulls participate as raw 0 exactly like the decode path (a null cell
+// evaluates the same predicate).
 bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
                         const char* region_end, PaxChunk::CompareOp op,
                         int64_t lit, uint64_t* count_out, int64_t* sum_out) {
@@ -821,21 +836,41 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
     return static_cast<int64_t>(
         ReadBE64(region + 4 + (static_cast<size_t>(c) * 8)));
   };
-  // Tail fold, decoded lazily: the EQ-on-hot closed form must not pay for
-  // it (stack-resident for the head-gate's typical tail sizes, one heap
-  // vector for the rare long tail -- a per-query allocation dominates the
-  // fold otherwise).
-  bool tail_done = false;
-  uint64_t tail_cnt = 0;
-  uint64_t tail_sum = 0;  // two's-complement u64 accumulator
-  const auto eval_tail = [&]() -> bool {
-    if (tail_done) {
-      return true;
+  // Histogram the actual nibble stream rather than trusting the stored freq
+  // table: a PaxChunk constructed without ValidateWalk can carry a freq table
+  // that disagrees with the nibbles (or unsorted hot values / mismatched
+  // exception count).
+  std::array<uint64_t, 15> nfreq{};
+  uint64_t invalid_zero_cnt = 0;
+  uint32_t exc_nibbles = 0;
+  for (uint32_t row = 0; row < n; ++row) {
+    const auto byte = static_cast<uint8_t>(region[kTopkHeader + (row >> 1)]);
+    const uint32_t code = (row & 1) == 0 ? (byte >> 4) : (byte & 0x0F);
+    if (code < d) {
+      ++nfreq[code];
+    } else if (code == 15) {
+      ++exc_nibbles;
+    } else {
+      ++invalid_zero_cnt;
     }
-    tail_done = true;
-    if (nexc == 0) {
-      return true;
+  }
+  uint64_t cnt = 0;
+  uint64_t sum = 0;  // two's-complement u64 accumulator
+  for (uint32_t c = 0; c < d; ++c) {
+    if (nfreq[c] == 0) {
+      continue;
     }
+    const int64_t v = hot_at(c);
+    if (!RleDictMatch(op, v, lit)) {
+      continue;
+    }
+    cnt += nfreq[c];
+    sum += static_cast<uint64_t>(v) * nfreq[c];
+  }
+  if (invalid_zero_cnt > 0 && RleDictMatch(op, 0, lit)) {
+    cnt += invalid_zero_cnt;
+  }
+  if (nexc > 0) {
     std::array<int64_t, 256> exc_stack{};
     std::vector<int64_t> exc_heap;
     int64_t* exc = nullptr;
@@ -849,64 +884,16 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
                            nexc, region_end, exc)) {
       return false;
     }
-    for (uint32_t e = 0; e < nexc; ++e) {
+    const uint32_t used_exc = std::min(exc_nibbles, nexc);
+    for (uint32_t e = 0; e < used_exc; ++e) {
       if (RleDictMatch(op, exc[e], lit)) {
-        ++tail_cnt;
-        tail_sum += static_cast<uint64_t>(exc[e]);
+        ++cnt;
+        sum += static_cast<uint64_t>(exc[e]);
       }
     }
-    return true;
-  };
-  uint64_t cnt = 0;
-  uint64_t sum = 0;  // two's-complement u64 accumulator
-  if (op == PaxChunk::CompareOp::kEq) {
-    // EQ is one binary search + one frequency read for the hot half, plus
-    // the exception tail (see below).
-    uint32_t lo = 0;
-    uint32_t hi = d;
-    while (lo < hi) {
-      const uint32_t mid = lo + ((hi - lo) / 2);
-      if (hot_at(mid) < lit) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    if (lo < d && hot_at(lo) == lit) {
-      const uint64_t fq =
-          ReadBE16(region + 124 + (static_cast<size_t>(lo) * 2));
-      cnt = fq;
-      sum = static_cast<uint64_t>(hot_at(lo)) * fq;
-    }
-    // "Exceptions are never hot" is an encoder invariant that ValidateWalk
-    // does not re-check (it never decodes the exception values), while the
-    // decode path counts a hostile exception equal to a hot value. Always
-    // fold the tail so this fast path agrees with the decode path.
-    if (!eval_tail()) {
-      return false;
-    }
-    cnt += tail_cnt;
-    sum += tail_sum;
-  } else {
-    // Hot fold: each entry is one compare + one count read; the ascending
-    // order makes the passing codes one contiguous run but a linear scan is
-    // already O(15), so no bisect is worth it.
-    for (uint32_t c = 0; c < d; ++c) {
-      const int64_t v = hot_at(c);
-      if (!RleDictMatch(op, v, lit)) {
-        continue;
-      }
-      const uint64_t fq = ReadBE16(region + 124 + (static_cast<size_t>(c) * 2));
-      cnt += fq;
-      sum += static_cast<uint64_t>(v) * fq;
-    }
-    // Cold tail: exception values live outside the hot set but can still
-    // sit inside the predicate window.
-    if (!eval_tail()) {
-      return false;
-    }
-    cnt += tail_cnt;
-    sum += tail_sum;
+  }
+  if (exc_nibbles > nexc && RleDictMatch(op, 0, lit)) {
+    cnt += static_cast<uint64_t>(exc_nibbles - nexc);
   }
   *count_out = cnt;
   if (sum_out != nullptr) {
@@ -3840,7 +3827,10 @@ std::span<const int64_t> PaxChunk::DecodedIntCell(slot_t col,
   if (const auto it = cells.find(index); it != cells.end()) {
     return it->second;
   }
-  if (rows == 0 || rows > (size_t{1} << 20) - decoded_cells_->values) {
+  constexpr size_t kBudget = size_t{1} << 20;
+  const size_t remaining =
+      decoded_cells_->values < kBudget ? kBudget - decoded_cells_->values : 0;
+  if (rows == 0 || rows > remaining) {
     return {};
   }
   std::vector<int64_t> decoded(rows);
@@ -5355,8 +5345,8 @@ bool MetadataRangeAggregate(const std::vector<const PaxChunk*>& chunks,
       }
     }
     uint64_t cnt = 0;
-    for (uint16_t rc : f.row_counts) {
-      cnt += rc;
+    for (uint32_t g = 0; g < f.row_group_count; ++g) {
+      cnt += f.row_counts[g];
     }
     if (s < static_cast<platform::Int128>(
                 std::numeric_limits<int64_t>::min()) ||
@@ -7485,10 +7475,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           break;
         }
-        case 22: {  // OP-DICT: kDict's byte layout with a sorted dictionary.
-                    // Sortedness itself is not structural (a hostile cell
-                    // with an unsorted dict decodes losslessly but reports
-                    // wrong windows), so the gates mirror case 4 exactly.
+        case 22: {  // OP-DICT: kDict's byte layout with a strictly ascending
+                    // dictionary. Binary-search kernels (OpDictWindowForValue)
+                    // rely on sortedness, so pin it here.
           if (prm == 0 || prm > 65535) {
             trace(101, prm);
             return w;
@@ -7498,9 +7487,75 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           const int cw = BitsNeeded(prm - 1);
+          const uint64_t codes_bytes = (n * static_cast<uint64_t>(cw) + 7) / 8;
           // int64 dicts pay 8B/entry, varchar dicts 4B+len; floor at 4B.
-          region_need =
-              2 + ((n * static_cast<uint64_t>(cw) + 7) / 8) + (4 * prm);
+          region_need = 2 + codes_bytes + (4 * prm);
+          if (region_need > have) {
+            trace(101, have);
+            return w;
+          }
+          const uint64_t dict_off = off + 2 + codes_bytes;
+          const uint64_t dict_end = off + have;
+          // Footer does not carry per-column types, so a kOpDict cell can hold
+          // either an int64 dictionary (prm x 8B BE, strictly ascending) or a
+          // varchar dictionary (prm x [len u32 BE][bytes], strictly ascending).
+          // Test both layouts independently without short-circuiting:
+          // - if only one tiles [dict_off, dict_end), require that layout's
+          //   entries to be strictly ascending;
+          // - if both tile (e.g. prm 4-byte strings == prm * 8B), require both
+          //   interpretations to be strictly ascending so an unsorted varchar
+          //   dict cannot slip past under an accidental int64 ordering.
+          const bool i64_tiles = (dict_end - dict_off == prm * 8);
+          bool i64_sorted = i64_tiles;
+          if (i64_tiles) {
+            int64_t prev_v = 0;
+            for (uint64_t e = 0; e < prm; ++e) {
+              const auto v = static_cast<int64_t>(rd(dict_off + (e * 8), 8));
+              if (e > 0 && v <= prev_v) {
+                i64_sorted = false;
+                break;
+              }
+              prev_v = v;
+            }
+          }
+          bool str_tiles = true;
+          bool str_sorted = true;
+          {
+            uint64_t p = dict_off;
+            std::string_view prev_s;
+            for (uint64_t e = 0; e < prm; ++e) {
+              if (p + 4 > dict_end) {
+                str_tiles = false;
+                str_sorted = false;
+                break;
+              }
+              const uint64_t slen = rd(p, 4);
+              p += 4;
+              if (slen > dict_end - p) {
+                str_tiles = false;
+                str_sorted = false;
+                break;
+              }
+              const std::string_view cur(b.data() + p,
+                                         static_cast<size_t>(slen));
+              if (e > 0 && cur <= prev_s) {
+                str_sorted = false;
+              }
+              prev_s = cur;
+              p += slen;
+            }
+            if (str_tiles && p != dict_end) {
+              str_tiles = false;
+              str_sorted = false;
+            }
+          }
+          const bool dict_ok = (i64_tiles || str_tiles) &&
+                               (!i64_tiles || i64_sorted) &&
+                               (!str_tiles || str_sorted);
+          if (!dict_ok) {
+            trace(101, prm);
+            return w;
+          }
           break;
         }
         case 23: {  // RLE-DICT: [d u16][dict d x 8B][runs u32]
@@ -7911,11 +7966,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           break;
         }
         case 30: {  // OP-RLE: kRleDict's byte layout ([d u16][dict d x 8B]
-                    // [runs u32][{code cb}{len u32}] x runs) with a sorted
-                    // dictionary. Sortedness itself is not structural (a
-                    // hostile cell with an unsorted dict decodes
-                    // losslessly but reports wrong code windows), so the
-                    // gates mirror case 23 exactly.
+                    // [runs u32][{code cb}{len u32}] x runs) with a strictly
+                    // ascending int64 dictionary. OpRleRegionCountSum binary-
+                    // searches the dictionary, so pin sortedness here.
           if (prm == 0 || prm > n) {
             trace(108, prm);
             return w;
@@ -7935,6 +7988,15 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           if (runs_off + 4 > off + have || rd(runs_off, 4) != prm) {
             trace(108, runs_off);
             return w;
+          }
+          int64_t prev_v = 0;
+          for (uint64_t e = 0; e < d; ++e) {
+            const auto v = static_cast<int64_t>(rd(off + 2 + (e * 8), 8));
+            if (e > 0 && v <= prev_v) {
+              trace(108, static_cast<uint64_t>(v));
+              return w;
+            }
+            prev_v = v;
           }
           region_need = 2 + (d * 8) + 4 + (prm * (cb + 4));
           break;
@@ -8877,7 +8939,9 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
       pos += units * payload_per_unit;
       if (pos > footer_size) {
         trace(72, pos);
-        std::cerr << "validate: overflow in " << what << "\n";
+        if (dbg) {
+          std::cerr << "validate: overflow in " << what << "\n";
+        }
         return false;
       }
     }

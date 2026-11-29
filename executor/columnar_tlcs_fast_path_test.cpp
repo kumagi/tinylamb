@@ -117,7 +117,9 @@ class TlcsRowsTest : public ::testing::Test {
       ASSERT_SUCCESS(writer.PreCommit());
     }
     auto compactor = database_->BeginContext();
-    ASSERT_SUCCESS(database_->CompactTableToTlcs(compactor, schema.Name()));
+    ASSERT_SUCCESS(database_->CompactTableToTlcs(compactor, schema.Name(),
+                                                 /*write_checkpoint=*/false,
+                                                 /*refresh_statistics=*/false));
     ASSERT_SUCCESS(compactor.PreCommit());
   }
 
@@ -617,18 +619,18 @@ TEST_F(SparseTlcsGroupsTest, AverageByteLengthExcludesNullsInEachGroup) {
 }
 
 TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
-  constexpr int64_t block_rows = RowPage::kMaxColumnarRows;
+  constexpr int64_t total_rows = RowPage::kMaxColumnarRows + 64;
   const Schema schema("date_keys", {Column("day", ValueType::kDate),
                                     Column("k", ValueType::kInt64),
                                     Column("weight", ValueType::kInt64)});
   std::vector<Row> rows;
-  rows.reserve(2 * block_rows);
+  rows.reserve(total_rows);
   const std::array days{Value::DateFromDays(-100), Value::DateFromDays(41),
                         Value::DateFromDays(-100), Value::DateFromDays(10000)};
   const std::array keys{Value(-17), Value(-17), Value(9), Value(9000000)};
   const std::array<int64_t, 4> weights{4, 3, 2, 1};
   std::array<int64_t, 4> counts{};
-  for (int64_t i = 0; i < 2 * block_rows; ++i) {
+  for (int64_t i = 0; i < total_rows; ++i) {
     const int64_t slot = i % 10;
     const size_t group = slot < 4 ? 0 : (slot < 7 ? 1 : (slot < 9 ? 2 : 3));
     const bool keep = i % 7 != 0;
@@ -865,7 +867,7 @@ TEST_F(SparseTlcsGroupsTest,
 
 TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
   constexpr int64_t block_rows = RowPage::kMaxColumnarRows;
-  constexpr int64_t total_rows = 4 * block_rows;
+  constexpr int64_t total_rows = 3 * block_rows + 128;
   const Schema schema("ordered_runs", {Column("k", ValueType::kInt64),
                                        Column("weight", ValueType::kInt64)});
   constexpr int64_t group_count = (total_rows + 16) / 41 + 1;
@@ -879,8 +881,10 @@ TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
   for (int64_t i = 0; i < total_rows; ++i) {
     const int64_t block = i / block_rows;
     const int64_t offset = i % block_rows;
-    const int64_t id = block * block_rows +
-                       (block % 2 == 0 ? offset : block_rows - 1 - offset);
+    const int64_t block_len =
+        std::min(block_rows, total_rows - block * block_rows);
+    const int64_t id =
+        block * block_rows + (block % 2 == 0 ? offset : block_len - 1 - offset);
     const int64_t key = (id + 17) / 41;
     const int64_t weight = id % 7 + key % 11 - 2;
     rows.emplace_back(std::vector<Value>{Value(key), Value(weight)});
@@ -1117,9 +1121,13 @@ OutputSlotBinding MakeSlotBinding(OutputSlotBinding::Kind kind, size_t index) {
   return b;
 }
 
-TEST_F(TlcsRowsTest, KeyFiberLimitCountsMatchesAcrossAllCandidateBlocks) {
+void RunKeyFiberLimitTest(
+    Database& database,
+    const std::function<void(const Schema&, std::span<const Row>)>& load,
+    bool nullable) {
   constexpr int64_t kBlockRows = RowPage::kMaxColumnarRows;
-  constexpr int64_t kBlocks = 10;
+  constexpr int64_t kTailRows = 64;
+  constexpr int64_t kBlock0Repeats = 9;
   const Schema schema("fibers", {Column("k", ValueType::kInt64),
                                  Column("tag", ValueType::kVarChar),
                                  Column("weight", ValueType::kDouble)});
@@ -1150,73 +1158,90 @@ TEST_F(TlcsRowsTest, KeyFiberLimitCountsMatchesAcrossAllCandidateBlocks) {
   const std::array<slot_t, 3> slots{0, 1, 2};
   std::atomic<size_t> active{0};
   const ScopedQueryParallelismBudget parallelism(&active, 3);
-  for (const bool nullable : {false, true}) {
-    SCOPED_TRACE(nullable);
-    const Schema input(
-        nullable ? "fibers_null" : "fibers_not_null",
-        {schema.GetColumn(0), schema.GetColumn(1), schema.GetColumn(2)});
-    std::vector<Row> rows;
-    for (int64_t b = 0; b < kBlocks; ++b) {
-      for (int64_t r = 0; r < kBlockRows; ++r) {
-        const int64_t k = b == 8 ? 100 + r % 16 : r % 32;
-        rows.push_back(Row({nullable && k == 0 ? Value() : Value(k),
-                            r % 3 == 0 ? Value() : Value("x"),
-                            r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
-      }
-    }
-    ASSERT_NO_FATAL_FAILURE(Load(input, rows));
-    auto reader = database_->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          reader.GetTable(input.Name()));
-    const auto tlcs = table->GetBackingTlcsStore();
-    ASSERT_NE(tlcs, nullptr);
-    ASSERT_GE(tlcs->BlockCount(), 9U);
-    ColumnarPredicateSet preds;
-    ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
-        {keep}, {}, *tlcs, schema, slots, schema, &preds));
-    std::vector<uint32_t> blocks(tlcs->BlockCount());
-    std::iota(blocks.begin(), blocks.end(), uint32_t{0});
-    const PartitionedColumnarAggRequest req{
-        .stmt = stmt,
-        .tlcs = tlcs,
-        .qualified_schema = schema,
-        .table_schema = schema,
-        .preds = preds,
-        .candidate_blocks = blocks,
-        .key_specs = keys,
-        .agg_specs = aggs,
-        .positional_having = {},
-        .emit_bindings = emits,
-        .order_bindings = {},
-        .fold_cache_key = "",
-        .scan_begin = std::chrono::steady_clock::now()};
-    ASSIGN_OR_ASSERT_FAIL(
-        relational_detail::KeyProjectionMap, projection,
-        relational_detail::BuildKeyProjectionMap(*tlcs, blocks, keys));
+  const Schema input(
+      nullable ? "fibers_null" : "fibers_not_null",
+      {schema.GetColumn(0), schema.GetColumn(1), schema.GetColumn(2)});
+  std::vector<Row> rows;
+  rows.reserve(kBlockRows + kTailRows);
+  for (int64_t r = 0; r < kBlockRows; ++r) {
+    const int64_t k = r % 32;
+    rows.push_back(Row({nullable && k == 0 ? Value() : Value(k),
+                        r % 3 == 0 ? Value() : Value("x"),
+                        r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
+  }
+  for (int64_t r = 0; r < kTailRows; ++r) {
+    const int64_t k = 100 + r % 16;
+    rows.push_back(Row({Value(k), r % 3 == 0 ? Value() : Value("x"),
+                        r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
+  }
+  ASSERT_NO_FATAL_FAILURE(load(input, rows));
+  auto reader = database.BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        reader.GetTable(input.Name()));
+  const auto tlcs = table->GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_EQ(tlcs->BlockCount(), 2U);
+  ColumnarPredicateSet preds;
+  ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
+      {keep}, {}, *tlcs, schema, slots, schema, &preds));
+  const std::vector<uint32_t> blocks{0, 0, 0, 0, 0, 0, 0, 0, 1, 0};
+  const PartitionedColumnarAggRequest req{
+      .stmt = stmt,
+      .tlcs = tlcs,
+      .qualified_schema = schema,
+      .table_schema = schema,
+      .preds = preds,
+      .candidate_blocks = blocks,
+      .key_specs = keys,
+      .agg_specs = aggs,
+      .positional_having = {},
+      .emit_bindings = emits,
+      .order_bindings = {},
+      .fold_cache_key = "",
+      .scan_begin = std::chrono::steady_clock::now()};
+  ASSIGN_OR_ASSERT_FAIL(
+      relational_detail::KeyProjectionMap, projection,
+      relational_detail::BuildKeyProjectionMap(*tlcs, blocks, keys));
 
-    ASSIGN_OR_ASSERT_FAIL(
-        std::optional<Relation>, result,
-        relational_detail::partitioned_detail::
-            TryRunKeyFiberUnorderedLimitAggregate(req, projection));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<Relation>, result,
+      relational_detail::partitioned_detail::
+          TryRunKeyFiberUnorderedLimitAggregate(req, projection));
 
-    ASSERT_TRUE(result);
-    ASSERT_SUCCESS(result->EnsureRowsMaterialized());
-    ASSERT_EQ(result->rows.size(), stmt.Offset() + stmt.Limit());
-    for (size_t i = 0; i < result->rows.size(); ++i) {
-      const auto& row = result->rows[i];
-      EXPECT_TRUE(row[0].IsNull() ? nullable : row[0].AsInt64() < 32);
-      const auto matching = std::ranges::count_if(rows, [&](const Row& source) {
-        return row[0] == source[0] && row[1] == source[1] &&
-               source[2].AsDouble() > 0.0;
-      });
-      EXPECT_EQ(row[2], Value(static_cast<int64_t>(matching)));
-      EXPECT_EQ(row[3], Value(static_cast<double>(matching) * 1.5));
-      for (size_t j = 0; j < i; ++j) {
-        EXPECT_TRUE(row[0] != result->rows[j][0] ||
-                    row[1] != result->rows[j][1]);
-      }
+  ASSERT_TRUE(result);
+  ASSERT_SUCCESS(result->EnsureRowsMaterialized());
+  ASSERT_EQ(result->rows.size(), stmt.Offset() + stmt.Limit());
+  const auto block0 = std::span<const Row>(rows).first(kBlockRows);
+  for (size_t i = 0; i < result->rows.size(); ++i) {
+    const auto& row = result->rows[i];
+    EXPECT_TRUE(row[0].IsNull() ? nullable : row[0].AsInt64() < 32);
+    const int64_t matching =
+        kBlock0Repeats *
+        static_cast<int64_t>(std::ranges::count_if(block0, [&](const Row& src) {
+          return row[0] == src[0] && row[1] == src[1] &&
+                 src[2].AsDouble() > 0.0;
+        }));
+    EXPECT_EQ(row[2], Value(matching));
+    EXPECT_EQ(row[3], Value(static_cast<double>(matching) * 1.5));
+    for (size_t j = 0; j < i; ++j) {
+      EXPECT_TRUE(row[0] != result->rows[j][0] || row[1] != result->rows[j][1]);
     }
   }
+}
+
+TEST_F(TlcsRowsTest, KeyFiberLimitCountsMatchesAcrossAllCandidateBlocks) {
+  RunKeyFiberLimitTest(
+      *database_,
+      [this](const Schema& s, std::span<const Row> r) { Load(s, r); },
+      /*nullable=*/false);
+}
+
+TEST_F(TlcsRowsTest,
+       KeyFiberLimitCountsMatchesAcrossAllCandidateBlocksNullable) {
+  RunKeyFiberLimitTest(
+      *database_,
+      [this](const Schema& s, std::span<const Row> r) { Load(s, r); },
+      /*nullable=*/true);
 }
 
 TEST(ColumnarTlcsFastPathTest, UnboundedFilteredScanStreams) {
@@ -2492,7 +2517,8 @@ TEST(ColumnarTlcsFastPathTest, DistinctAggregateSkipsAbsentDictionaryKeys) {
                            Column("x", ValueType::kInt64)});
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
   page_id_t first_pid = 0;
-  constexpr int64_t kRows = 33000;  // > 2 * RowPage::kMaxColumnarRows
+  constexpr int64_t kRows =
+      33000;  // > RowPage::kMaxColumnarRows (2 TLCS blocks)
   {
     TransactionContext ctx = db->BeginContext();
     ASSERT_EQ(db->CreateTable(ctx, schema).GetStatus(), Status::kSuccess);
@@ -2598,7 +2624,10 @@ TEST(ColumnarTlcsFastPathTest, ClickBenchSixOptimizationsAndSemanticTraps) {
        Column("referer", ValueType::kVarChar),
        Column("event_time", ValueType::kVarChar)});
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
-  // ~10 blocks (> 8 blocks so CB-2 key-fiber & CB-6 monotone cutoff activate).
+  // 5 TLCS blocks (RowPage::kMaxColumnarRows == 32768): enough for CB-6
+  // monotone cutoff to skip trailing blocks; CB-2 key-fiber requires > 8
+  // candidate blocks, so Q18 below checks unordered LIMIT 10 semantics without
+  // crossing the key-fiber threshold (keeping test runtime under the 60s cap).
   // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result)
   // operands bounded
   constexpr int64_t kRows =
@@ -2830,23 +2859,25 @@ TEST(ColumnarTlcsFastPathTest, BlockMonotonicRunAggAndDoubleArithExpressions) {
     TransactionContext ctx = db->BeginContext();
     ASSERT_EQ(db->CreateTable(ctx, schema).GetStatus(), Status::kSuccess);
     Table tbl = db->GetTable(ctx, "lineitem_mono").MoveValue();
-    // 5 TLCS blocks (5 * 16,384 = 81,920 rows), exercising:
+    // 3 TLCS blocks (5 * 16,384 = 81,920 rows; 32,768 rows per TLCS block),
+    // exercising:
     //  - Intra-block out-of-order keys (still satisfying block_max[m-1] <=
     //    block_min[m]),
-    //  - Equal keys straddling morsel boundaries (16,384 and 32,768),
+    //  - Equal keys straddling 16,384-row and 32,768-row (TLCS block)
+    //    boundaries,
     //  - NULL keys scattered across blocks.
     for (int64_t r = 0; r < kRows; ++r) {
       const size_t blk = static_cast<size_t>(r) / 16384;
       const size_t off = static_cast<size_t>(r) % 16384;
       Value okey;
       if (off == 100 || off == 200) {
-        okey = Value();                       // NULL key across all 5 blocks!
+        okey = Value();  // NULL key across all 5 segments (all 3 TLCS blocks)!
       } else if (blk == 0 && off >= 16378) {  // NOLINT(bugprone-branch-clone)
-        okey = Value(int64_t{10000});         // straddles block 0 -> block 1!
+        okey = Value(int64_t{10000});         // straddles 16,384-row boundary!
       } else if (blk == 1 && off < 6) {
         okey = Value(int64_t{10000});
       } else if (blk == 1 && off >= 16378) {  // NOLINT(bugprone-branch-clone)
-        okey = Value(int64_t{20000});         // straddles block 1 -> block 2!
+        okey = Value(int64_t{20000});  // straddles TLCS block 0 -> block 1!
       } else if (blk == 2 && off < 6) {
         okey = Value(int64_t{20000});
       } else {

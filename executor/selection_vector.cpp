@@ -19,6 +19,10 @@ ValidityBitmap::ValidityBitmap(size_t count, bool default_val) : size_(count) {
 
 ValidityBitmap::ValidityBitmap(std::vector<uint64_t> words, size_t count)
     : words_(std::move(words)), size_(count) {
+  const size_t expected_words = count == 0 ? 0 : ((count - 1) / 64) + 1;
+  if (words_.size() != expected_words) {
+    words_.resize(expected_words, 0);
+  }
   MaskTrailingBits();
 }
 
@@ -51,6 +55,10 @@ void ValidityBitmap::Clear() {
 }
 
 void ValidityBitmap::MaskTrailingBits() {
+  const size_t expected_words = size_ == 0 ? 0 : ((size_ - 1) / 64) + 1;
+  if (words_.size() > expected_words) {
+    words_.resize(expected_words);
+  }
   if (size_ == 0 || words_.empty()) {
     return;
   }
@@ -150,12 +158,16 @@ void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
     return;
   }
   for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
+    const size_t word_start = word_idx * 64;
+    if (word_start >= size_) {
+      break;
+    }
     uint64_t w = words_[word_idx];
     if (w == 0) {
       continue;
     }
-    const uint32_t word_base = base + static_cast<uint32_t>(word_idx * 64);
-    const size_t valid_bits = std::min<size_t>(64, size_ - (word_idx * 64));
+    const uint32_t word_base = base + static_cast<uint32_t>(word_start);
+    const size_t valid_bits = std::min<size_t>(64, size_ - word_start);
     if (valid_bits < 64) {
       w &= (uint64_t{1} << valid_bits) - 1ULL;
     }
@@ -196,8 +208,11 @@ size_t ValidityBitmap::RankScatter(const uint32_t* src, uint32_t* dst) const {
   }
   size_t out_pos = 0;
   for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
-    uint64_t w = words_[word_idx];
     const size_t base = word_idx * 64;
+    if (base >= size_) {
+      break;
+    }
+    uint64_t w = words_[word_idx];
     const size_t valid_bits = std::min<size_t>(64, size_ - base);
     if (valid_bits < 64) {
       w &= (uint64_t{1} << valid_bits) - 1ULL;

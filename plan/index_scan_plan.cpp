@@ -536,8 +536,9 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       if (offset < 0) {
         continue;
       }
-      const ValueType column_type =
-          schema.GetColumn(static_cast<size_t>(offset)).Type();
+      const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+      const ValueType column_type = col.Type();
+      const bool column_unsigned = col.IsUnsigned();
       std::vector<Value> points;
       points.reserve(in.list_.size());
       bool indexable = true;
@@ -546,7 +547,8 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
         if (point == nullptr || point->IsNull()) {
           continue;
         }
-        if (point->type != column_type) {
+        if (point->type != column_type || point->IsCaseInsensitive() ||
+            point->IsUnsigned() != column_unsigned) {
           indexable = false;
           break;
         }
@@ -585,9 +587,12 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       continue;
     }
     const int offset = schema.Offset(column->GetColumnName());
-    if (offset < 0 ||
-        constant->type !=
-            schema.GetColumn(static_cast<size_t>(offset)).Type()) {
+    if (offset < 0) {
+      continue;
+    }
+    const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+    if (constant->type != col.Type() || constant->IsCaseInsensitive() ||
+        constant->IsUnsigned() != col.IsUnsigned()) {
       continue;
     }
     ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *constant,

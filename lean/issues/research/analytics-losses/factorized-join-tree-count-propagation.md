@@ -20,5 +20,5 @@
 
 ## 実装との照合先
 
-- `executor/detail/fused_grouped_join.cpp` (Lines 23055–23087 `greedy hook` 連鎖・最終結合前の行配列展開)
-- `executor/detail/build_input.cpp` (greedy 結合計画構築部)
+- `executor/detail/build_input.cpp` (Lines 7587–7630 `greedy hook` 連鎖・最終結合前の行配列展開、および greedy 結合計画構築部)
+- `executor/detail/fused_grouped_join.cpp` (Lines 8985–9011 `[fusion] fused` 診断出力、`count_star_only` / `raw_sum_fusion` 経路)

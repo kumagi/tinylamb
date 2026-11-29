@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6a4a4f9a73
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_22daf1740a
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_OverdueOrLost_PrefixIndex
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_22daf1740a.V1 (prefixMass_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6a4a4f9a73.V1 (inBox scan_cons stencilWeight sum_map_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
@@ -22,11 +24,6 @@ open TinylambOpt.ResearchGoals.Atlas.RangePlans.OverdueOrLost
 
 
 
-private theorem prefixMass_cons (r : Point × Int) (rs : Rows) (x y : Int) :
-    prefixMass (r :: rs) x y =
-      (if r.1.x < x && r.1.y < y then r.2 else 0) + prefixMass rs x y := by
-  unfold prefixMass
-  by_cases h : r.1.x < x && r.1.y < y <;> simp [h]
 
 private theorem cornerMass_box (r : Point × Int) (q : Box)
     (hq : q.x0 < q.x1 ∧ q.y0 < q.y1) :

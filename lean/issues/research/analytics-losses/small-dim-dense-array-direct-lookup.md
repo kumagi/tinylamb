@@ -22,5 +22,5 @@
 
 ## 実装との照合先
 
-- `executor/detail/fused_grouped_join.cpp` (Line 23060 `pk=` / `use_dense_int_rows` — 現状 2 段以上同時直接引きが未発動)
+- `executor/detail/fused_grouped_join.cpp` (Line 3759 `use_dense_int_rows`, Lines 8987–9007 `dense=` / `pk=` — 現状 2 段以上同時直接引きが未発動)
 - `executor/detail/build_input.cpp` (Lines 1358–1389 次元プリロード)

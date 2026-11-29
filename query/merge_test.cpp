@@ -213,7 +213,8 @@ TEST_F(MergeTest, NullJoinKeysNeverMatch) {
 }
 
 TEST_F(MergeTest, ForeignKeyFailureAfterDeletePreventsPartialCommit) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE parent (k INT64 PRIMARY KEY)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE parent (k INT64 PRIMARY KEY)");
   RunSql(
       engine_.get(), context_.get(),
       "CREATE TABLE child (fk INT64, FOREIGN KEY (fk) REFERENCES parent (k))");
@@ -525,6 +526,51 @@ TEST_F(MergeTest, UpdateFromReportsUpdateCommand) {
   EXPECT_EQ(CellText(affected[0], 0), "\"Update Rows\"");
   EXPECT_EQ(CellText(affected[0], 1), "2");
   EXPECT_EQ(engine_->LastStatementType(), StatementType::kUpdate);
+}
+
+TEST_F(MergeTest, MatchedConditionEvaluatesLaterMatchingSourceRow) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE mt (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ms (k INT64, flag BOOL, v INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO mt VALUES (1, 0);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ms VALUES (1, false, 10), (1, true, 20);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO mt USING ms ON mt.k = ms.k "
+         "WHEN MATCHED AND ms.flag THEN UPDATE SET v = ms.v;");
+
+  const std::vector<Row> rows =
+      RunSql(engine_.get(), context_.get(), "SELECT k, v FROM mt ORDER BY k;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(CellText(rows[0], 0), "1");
+  EXPECT_EQ(CellText(rows[0], 1), "20");
+}
+
+TEST_F(MergeTest, MatchedConditionRejectsMultipleSatisfiedSourceRows) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE mt2 (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ms2 (k INT64, flag BOOL, v INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO mt2 VALUES (1, 0);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ms2 VALUES (1, false, 10), (1, true, 20), "
+         "(1, true, 30);");
+
+  try {
+    RunSql(engine_.get(), context_.get(),
+           "MERGE INTO mt2 USING ms2 ON mt2.k = ms2.k "
+           "WHEN MATCHED AND ms2.flag THEN UPDATE SET v = ms2.v;");
+    FAIL() << "expected a multi-match rejection";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string(error.what()).find("more than once"),
+              std::string::npos)
+        << error.what();
+  }
+
+  const std::vector<Row> rows =
+      RunSql(engine_.get(), context_.get(), "SELECT k, v FROM mt2 ORDER BY k;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(CellText(rows[0], 1), "0");
 }
 
 }  // namespace tinylamb

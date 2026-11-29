@@ -45,13 +45,14 @@ static constexpr size_t kPageBodySize = kPageSize - kPageHeaderSize;
 // Unlike ASSIGN_OR_* (which deliberately declares `value` in the caller's
 // scope), these macros introduce no caller-visible name, so they are proper
 // single statements: safe as a braceless if/else body.
-#define RETURN_IF_FAIL(expr)                                                 \
-  do {                                                                       \
-    ::tinylamb::Status TINYLAMB_DETAIL_CONCAT(tinylamb_tmp_status_, __LINE__) = (expr);  \
-    if (TINYLAMB_DETAIL_CONCAT(tinylamb_tmp_status_, __LINE__) !=            \
-        ::tinylamb::Status::kSuccess) {                                     \
-      return TINYLAMB_DETAIL_CONCAT(tinylamb_tmp_status_, __LINE__);         \
-    }                                                                        \
+#define RETURN_IF_FAIL(expr)                                         \
+  do {                                                               \
+    ::tinylamb::Status TINYLAMB_DETAIL_CONCAT(tinylamb_tmp_status_,  \
+                                              __LINE__) = (expr);    \
+    if (TINYLAMB_DETAIL_CONCAT(tinylamb_tmp_status_, __LINE__) !=    \
+        ::tinylamb::Status::kSuccess) {                              \
+      return TINYLAMB_DETAIL_CONCAT(tinylamb_tmp_status_, __LINE__); \
+    }                                                                \
   } while (false)
 
 enum class StatusCode : uint8_t {
@@ -77,12 +78,16 @@ enum class StatusCode : uint8_t {
   // Distinct from kRuntimeError so clients can tell a cancel/timeout from
   // a server fault (PostgreSQL SQLSTATE 57014 query_canceled).
   kQueryCanceled = 17,
+  // Catalog object (table, view, ...) already exists; distinct from kConflicts
+  // (retryable write-intent / serialization conflict, SQLSTATE 40001) so
+  // clients do not spin retrying permanent DDL collisions (SQLSTATE 42P07).
+  kAlreadyExists = 18,
   // Iteration bound, not a real status: every code above must precede this
   // sentinel so status_or_test can walk the whole declared range and fail
   // when a new enumerator forgets its ToString case. Untrusted 1-byte status
   // values must be validated by the decoder (ToString returns
   // "INVALID STATUS" for the sentinel); it is never produced by the engine.
-  kStatusCodeCount = 18,
+  kStatusCodeCount = 19,
 };
 
 // A status code plus an optional human-readable message. Equality (and every
@@ -121,6 +126,7 @@ class Status {
   static const inline StatusCode kMemoryLimitExceeded{
       StatusCode::kMemoryLimitExceeded};
   static const inline StatusCode kQueryCanceled{StatusCode::kQueryCanceled};
+  static const inline StatusCode kAlreadyExists{StatusCode::kAlreadyExists};
 
   [[nodiscard]] StatusCode GetCode() const { return code_; }
   [[nodiscard]] bool ok() const { return code_ == StatusCode::kSuccess; }
@@ -288,6 +294,8 @@ inline std::string_view ToString(StatusCode s) {
       return "MemoryLimitExceeded";
     case StatusCode::kQueryCanceled:
       return "QueryCanceled";
+    case StatusCode::kAlreadyExists:
+      return "AlreadyExists";
     case StatusCode::kStatusCodeCount:
       return "INVALID STATUS";
   }
@@ -308,6 +316,13 @@ inline std::string_view ToString(StatusCode s) {
       return "23505";  // unique_violation
     case StatusCode::kQueryCanceled:
       return "57014";  // query_canceled (statement timeout)
+    case StatusCode::kAlreadyExists: {
+      const std::string_view msg = s.GetMessage();
+      if (msg.starts_with("column ")) {
+        return "42701";  // duplicate_column
+      }
+      return "42P07";  // duplicate_table (permanent catalog name collision)
+    }
     case StatusCode::kNotImplemented:
       return "0A000";  // feature_not_supported
     case StatusCode::kInvalidArgument:
@@ -326,8 +341,19 @@ inline std::string_view ToString(StatusCode s) {
       // kMemoryLimitExceeded/kNoSpace), not a SQL syntax error and not
       // silent truncation. PostgreSQL's program_limit_exceeded is 54000.
       return "54000";
-    case StatusCode::kIsInfinity:
+    case StatusCode::kIsInfinity: {
+      // Division / modulo by zero across AST, bytecode, JIT, Value, and
+      // function_eval all surface as kIsInfinity with a "division by zero" or
+      // "modulo by zero" message; map those to PostgreSQL 22012
+      // (division_by_zero) while keeping numeric overflow / non-finite results
+      // on 22003 (numeric_value_out_of_range).
+      const std::string_view msg = s.GetMessage();
+      if (msg.find("division by zero") != std::string_view::npos ||
+          msg.find("modulo by zero") != std::string_view::npos) {
+        return "22012";  // division_by_zero
+      }
       return "22003";  // numeric_value_out_of_range
+    }
     case StatusCode::kRuntimeError:
     case StatusCode::kIOError:
     case StatusCode::kCorrupt:

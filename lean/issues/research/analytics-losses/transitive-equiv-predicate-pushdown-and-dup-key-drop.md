@@ -24,5 +24,5 @@
 
 ## 実装との照合先
 
-- `executor/detail/fused_grouped_join.cpp` (Lines 2790–2803 `[fusion] join_keys=2`)
-- `executor/detail/build_input.cpp` (`TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER`, Lines 10955–11055)
+- `executor/detail/fused_grouped_join.cpp` (Lines 996–1005 `[fusion] join_keys=`)
+- `executor/detail/build_input.cpp` (`TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER`, Lines 1566–1610)

@@ -5687,6 +5687,11 @@ run_zero_payload_first:
             }
             nrel.rows.resize(out_idx);
             invalidate_driver_filter_cache(neighbours[0].rel);
+            for (auto& edges : exact_filtered_by) {
+              std::erase_if(edges, [&](const ExactFilteredEdge& e) {
+                return e.driver_rel == neighbours[0].rel;
+              });
+            }
             neighbours[0].exact_filtered = true;
             exact_it = neighbours.begin();
           }
@@ -6764,13 +6769,15 @@ run_zero_payload_first:
   // Lean proofs:
   // lean/TinylambOpt/ResearchProofs/QueryRewrites/JoinMultiplicityAndZoneFilters.lean
   // (SelfJoinBridgeBipartiteWeights, FilteredSemiJoinCountBeforeGroup).
-  // For 3..5-table ANSI INNER JOINs with multi-column GROUP BY (e.g. LDBC L2,
-  // BigBench B3), the downstream typed-stream / greedy path avoids per-row
-  // string key encoding; restrict 3..5-table ANSI entry to <= 1 group key.
+  // For 3..5-table ANSI INNER JOINs with multi-column GROUP BY (e.g. BigBench
+  // B3), the downstream typed-stream / greedy path avoids per-row string key
+  // encoding; allow 2-key GROUP BY too now that TryFactorizedJoinTreeAggregate
+  // has a 64-bit packed `two_int_gk` fast path (e.g. LDBC L2: f.id,
+  // m.creation_yr).
   if (!star_joined && fusion != nullptr && fusion->eligible && !fusion->fired &&
       (plain_inner_sources ||
        (all_inner_equi_sources &&
-        (non_absorbed_count >= 6 || fusion->group_keys.size() <= 1))) &&
+        (non_absorbed_count >= 6 || fusion->group_keys.size() <= 2))) &&
       (!deferred_probe_rel.has_value() ||
        estimated_rows[*deferred_probe_rel] <= 4000000) &&
       !selects_star && *where_fully_applied && outer == nullptr &&
@@ -7614,7 +7621,8 @@ run_zero_payload_first:
       const size_t next_rows = rel_row_count(next);
       const bool flip_fused_sides =
           !result.HasSpill() &&
-          (deferred_probe_rel == next || relations[next].HasSpill() ||
+          ((deferred_probe_rel == next && next_rows >= result.TotalRows()) ||
+           relations[next].HasSpill() ||
            ((next_rows >= kFlipMinBuildRows &&
              next_rows > result.TotalRows() * kFlipRatio) ||
             (group_keys_in_result && result.TotalRows() <= 524288 &&

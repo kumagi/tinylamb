@@ -66,6 +66,30 @@ class CloudBIQueriesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.validate([(None,)], [("None",)])
 
+    def test_validate_measurements_complete(self):
+        with self.assertRaises(ValueError):
+            bench.validate_measurements_complete({"complete": False, "records": []})
+        with self.assertRaises(ValueError):
+            bench.validate_measurements_complete({
+                "complete": False, "error": "FileNotFoundError: missing",
+                "records": [{"suite": "PBench"}],
+            })
+        with self.assertRaises(ValueError):
+            bench.validate_measurements_complete({
+                "complete": True, "engines_requested": ["tinylamb", "duckdb"],
+                "engines_completed": ["tinylamb"], "records": [{"suite": "PBench"}],
+            })
+        with self.assertRaises(ValueError):
+            bench.validate_measurements_complete({"complete": True, "records": []})
+        bench.validate_measurements_complete({
+            "complete": True,
+            "engines_requested": ["tinylamb"],
+            "engines_completed": ["tinylamb"],
+            "records": [{"suite": "PBench"}],
+        })
+        # Legacy completed measurements.json without `complete` key still passes.
+        bench.validate_measurements_complete({"records": [{"suite": "PBench"}]})
+
 
 if __name__ == "__main__":
     unittest.main()

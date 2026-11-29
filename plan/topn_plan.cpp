@@ -12,9 +12,27 @@
 
 #include "common/constants.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 
 namespace tinylamb {
+
+namespace {
+
+// Collation compatibility is checked separately via OrderCollation() /
+// SatisfiesOrderingCollation(); unwrap an outer COLLATE(expr, spec) so a
+// collated TopNKey matches a bare column ordering request (mirrors SortPlan).
+const ExpressionBase* UnwrapCollateKey(const Expression& expr) {
+  if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
+      return fn.Args()[0].get();
+    }
+  }
+  return expr.get();
+}
+
+}  // namespace
 
 size_t TopNPlan::EmitRowCount() const {
   // LIMIT 0 yields zero rows: TopNExecutor never emits for an empty bound,
@@ -53,7 +71,8 @@ bool TopNPlan::IsOrderedBy(const std::vector<Expression>& expressions,
   for (size_t i = 0; i < expressions.size(); ++i) {
     if (!keys_[i].expression || !expressions[i] ||
         keys_[i].ascending != ascending[i] ||
-        keys_[i].expression->ToString() != expressions[i]->ToString()) {
+        UnwrapCollateKey(keys_[i].expression)->ToString() !=
+            UnwrapCollateKey(expressions[i])->ToString()) {
       return false;
     }
   }
@@ -71,7 +90,8 @@ bool TopNPlan::IsOrderedBy(
   for (size_t i = 0; i < expressions.size(); ++i) {
     if (keys_[i].ascending != ascending[i] || !keys_[i].expression ||
         !expressions[i] ||
-        keys_[i].expression->ToString() != expressions[i]->ToString()) {
+        UnwrapCollateKey(keys_[i].expression)->ToString() !=
+            UnwrapCollateKey(expressions[i])->ToString()) {
       return false;
     }
     const bool provided = keys_[i].nulls_first.value_or(keys_[i].ascending);

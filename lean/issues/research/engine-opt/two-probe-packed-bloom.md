@@ -14,4 +14,4 @@
 
 ## 実装との照合先
 
-- `executor/detail/build_input.cpp` (`packed_bloom`, `b0`/`b1` 2-probe bitset)
+- `executor/detail/ordered_join_input.cpp` (`packed_bloom`, `b0`/`b1` 2-probe bitset)

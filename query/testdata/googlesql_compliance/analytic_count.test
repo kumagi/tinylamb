@@ -786,7 +786,7 @@ ARRAY<STRUCT<row_id INT64, str_val STRING, INT64>>[unknown order:
 ==
 
 [name=analytic_count_float_double_1]
-[labels=analytic_count_over_range_between offset_preceding_and_current_row,analytic_count_over_range_between_offset_preceding_and_unbounded_following]
+[labels=analytic_count_over_range_between_offset_preceding_and_current_row,analytic_count_over_range_between_offset_preceding_and_unbounded_following]
 SELECT row_id, double_val,
        COUNT(double_val * 2.0) OVER (ORDER BY row_id RANGE 2 PRECEDING),
        COUNT(CAST(double_val as float)) OVER (ORDER BY row_id

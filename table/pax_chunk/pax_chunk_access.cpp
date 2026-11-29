@@ -295,7 +295,8 @@ Simple8bVerdict Simple8bWordVerdict(uint32_t bits, uint64_t base_u, int64_t lit,
   if (bits == 0) {
     // All offsets are 0: the word's values are all exactly the base.
     const auto base_s = static_cast<int64_t>(base_u);
-    return base_s == lit ? Simple8bVerdict::kAll : Simple8bVerdict::kNone;
+    return Simple8bPasses(base_s, op, lit) ? Simple8bVerdict::kAll
+                                           : Simple8bVerdict::kNone;
   }
   switch (op) {
     case ScanOp::kEq:
@@ -357,7 +358,7 @@ int64_t Int64AtArith(const char* r, uint32_t param, uint32_t n, uint32_t idx,
   if (region_end != nullptr && r + 23 + bmp_bytes > region_end) {
     return 0;
   }
-  if (nexc != param || (nexc > 0 && !InnerSchemeOk(ischeme))) {
+  if (nexc != param || nexc > n || (nexc > 0 && !InnerSchemeOk(ischeme))) {
     return 0;
   }
   const auto bit = static_cast<uint8_t>(
@@ -409,7 +410,7 @@ int64_t Int64AtPla(const char* r, uint32_t param, uint32_t n, uint32_t idx,
   const auto ischeme = static_cast<uint8_t>(hdr[0]);
   const uint32_t iparam = ReadBE32(hdr + 1);
   const uint32_t nexc = ReadBE16(hdr + 5);
-  if (nexc != 0 && !InnerSchemeOk(ischeme)) {
+  if (nexc > n || (nexc != 0 && !InnerSchemeOk(ischeme))) {
     return 0;
   }
   // First segment whose exclusive end is past idx.
@@ -603,7 +604,7 @@ int64_t Int64AtMod(const char* r, uint32_t param, uint32_t n, uint32_t idx,
   if (region_end != nullptr && r + 31 + bmp_bytes > region_end) {
     return 0;
   }
-  if (nexc != param || (nexc > 0 && !InnerSchemeOk(ischeme))) {
+  if (nexc != param || nexc > n || (nexc > 0 && !InnerSchemeOk(ischeme))) {
     return 0;
   }
   const auto bit = static_cast<uint8_t>(
@@ -714,7 +715,8 @@ int64_t Int64AtLane(const char* r, uint32_t param, uint32_t n, uint32_t idx,
   p.ischeme = static_cast<uint8_t>(r[hdr - 7]);
   p.iparam = ReadBE32(r + hdr - 6);
   p.nexc = ReadBE16(r + hdr - 2);
-  if (p.nexc != param || (p.nexc > 0 && !InnerSchemeOk(p.ischeme))) {
+  if (p.nexc != param || p.nexc > n ||
+      (p.nexc > 0 && !InnerSchemeOk(p.ischeme))) {
     return 0;
   }
   const auto bit = static_cast<uint8_t>(
@@ -3904,13 +3906,16 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
   }
   return false;
 }
-// offset VALUE lands inside the data area (or exactly at its end for a
-// zero-size region). The array-index checks several callers already perform
-// only prove the offset exists; a hostile offset VALUE (e.g. 0xFFFFFFFF)
-// still formed a wild pointer before any dereference. Returns nullptr on a
-// hostile offset so callers fail closed (kCorruption / skip) instead of
-// dereferencing. need_bytes is a caller's minimum payload (0 = only the
-// pointer-formation check); fine-grained per-scheme bounds live in the
+
+// RegionStartAt returns a pointer to the start of column `col` in row group `g`
+// after verifying that the footer index is in range and that the stored offset
+// VALUE lands inside the data area (or exactly at its end for a zero-size
+// region) with at least `need_bytes` remaining. The array-index checks several
+// callers already perform only prove the offset exists; a hostile offset VALUE
+// (e.g. 0xFFFFFFFF) still formed a wild pointer before any dereference. Returns
+// nullptr on a hostile offset so callers fail closed (kCorruption / skip)
+// instead of dereferencing. need_bytes is a caller's minimum payload (0 = only
+// the pointer-formation check); fine-grained per-scheme bounds live in the
 // decoders via region_end, since the minimum region size is scheme- and
 // rowcount-dependent (a 1-row ByteSlice cell is 2 bytes).
 const char* RegionStartAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
@@ -4291,11 +4296,13 @@ bool TemplateSegmentBulk(const char* r, Scheme s, uint32_t param, uint32_t cnt,
       if (end != nullptr && r + 8 + (static_cast<size_t>(cnt) * param) > end) {
         return false;
       }
-      const auto base = static_cast<int64_t>(ReadBE64(r));
+      const uint64_t base = ReadBE64(r);
+      const char* const payloads = r + 8;
       for (uint32_t i = 0; i < cnt; ++i) {
-        uint64_t off = 0;
-        std::memcpy(&off, r + 8 + (static_cast<size_t>(i) * param), param);
-        out[i] = base + static_cast<int64_t>(off);
+        const char* const vp = payloads + (static_cast<size_t>(i) * param);
+        const uint64_t off =
+            ReadForByteOffset(vp, param, end != nullptr && end - vp >= 8);
+        out[i] = static_cast<int64_t>(base + off);
       }
       return true;
     }

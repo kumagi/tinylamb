@@ -2,6 +2,7 @@
 
 #include "server/postgres_protocol.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -735,6 +736,54 @@ TEST(PostgresProtocolTest, BindSqlParametersRejectsInvalidTextBoolDateFloat) {
   EXPECT_FALSE(bad_bool.HasValue());
   EXPECT_FALSE(bad_date.HasValue());
   EXPECT_FALSE(bad_float.HasValue());
+}
+
+TEST(PostgresProtocolTest, BinaryDataRowRejectsUnsignedInt64Overflow) {
+  const Row overflow_row({Value(int64_t{-1}).WithUnsigned()});
+  const Row max_signed_unsigned_row(
+      {Value(std::numeric_limits<int64_t>::max()).WithUnsigned()});
+  DataChunk chunk;
+  chunk.Append(overflow_row);
+  const std::vector<uint16_t> binary_fmt = {1};
+  std::string single_wire = "prefix";
+  std::string batch_wire = "prefix";
+  size_t rows_written = 0;
+
+  const StatusOr<std::string> row_res = TryDataRow(overflow_row, binary_fmt);
+  const StatusOr<std::string> ok_res =
+      TryDataRow(max_signed_unsigned_row, binary_fmt);
+  const Status single_st =
+      AppendDataRowFromChunk(&single_wire, chunk, 0, binary_fmt);
+  const Status batch_st = AppendDataRowsFromChunk(
+      &batch_wire, chunk, 0, chunk.Size(), 0, binary_fmt, &rows_written);
+
+  EXPECT_FALSE(row_res.HasValue());
+  EXPECT_EQ(row_res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_TRUE(ok_res.HasValue());
+  EXPECT_EQ(single_st.GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(single_wire, "prefix");
+  EXPECT_EQ(batch_st.GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(batch_wire, "prefix");
+  EXPECT_EQ(rows_written, 0U);
+}
+
+TEST(PostgresProtocolTest, BindSqlParametersIntegralFloatPreservesFloat64Type) {
+  const uint64_t one_bits = std::bit_cast<uint64_t>(1.0);
+  std::string bin_one(8, '\0');
+  for (size_t i = 0; i < 8; ++i) {
+    bin_one[i] =
+        static_cast<char>((one_bits >> (56U - i * 8U)) & uint64_t{0xffU});
+  }
+  const std::vector<uint32_t> types = {701, 701, 700, 701, 701};
+  const std::vector<uint16_t> fmts = {1, 0, 0, 0, 0};
+  const std::vector<std::optional<std::string>> params = {bin_one, "0", "-5",
+                                                          "3.25", "1e2"};
+
+  const auto bound =
+      BindSqlParameters("SELECT $1, $2, $3, $4, $5", types, fmts, params);
+
+  ASSERT_TRUE(bound.HasValue());
+  EXPECT_EQ(bound.Value(), "SELECT 1.0, 0.0, -5.0, 3.25, 1e2");
 }
 
 }  // namespace tinylamb::pgwire

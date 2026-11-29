@@ -19,7 +19,10 @@ the server CMake target is not restricted to Linux.
   interprets backslash escapes in string literals.
 - `postgres_server.{hpp,cpp}` + `postgres_server_main.cpp` — platform event loop +
   read-worker pool (`PostgresServerOptions`: `port 54321`, `max_connections
-  1024`, `max_message 16 MiB`,   `idle_timeout 3600s`, `force_recovery` for torn
+  1024`, `max_message 16 MiB`, configurable `idle_timeout` defaulting to `3600s`
+  via `--idle-timeout SECONDS` with `0` disabling the sweep, `password` via
+  `TINYLAMB_SERVER_PASSWORD`, `allow_unauthenticated_remote` via
+  `--allow-unauthenticated-remote`, `force_recovery` for torn
   WAL tails). Executes both **`Q` (Simple Query)** and **Extended Query
   (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`)** with Text and
   Binary result formats; unsupported frontend message types are rejected with
@@ -66,6 +69,14 @@ Simple-Query multi-statement + Extended-Query (`Parse`/`Bind`/`Describe`/
 `Execute`/`Close`/`Sync`/`Flush`) + streaming responses (Text and Binary result
 formats). Do not claim full PostgreSQL wire compatibility — unsupported
 frontend message types are rejected with `0A000`.
+Authentication: when `password` (`TINYLAMB_SERVER_PASSWORD`) is non-empty,
+startup sends `AuthenticationCleartextPassword` and requires a `PasswordMessage`
+(`'p'`) verified in constant time (consecutive failures per client IP trigger
+exponential backoff lockout; invalid credentials or lockout return FATAL `28P01`
+and close, malformed frames return FATAL `08P01` and close). When `password` is empty,
+loopback listeners accept unauthenticated connections while non-loopback
+listeners fail closed at `Listen()` unless `allow_unauthenticated_remote`
+(`--allow-unauthenticated-remote`) is set.
 `Execute`/`Prepare` on `SqlEngine` is the only DB entry; no direct storage
 calls from here. One registered exception: `--force`/`force_recovery` sets
 the process-static `RecoveryManager::SetTornTailTruncationAllowed(true)`.

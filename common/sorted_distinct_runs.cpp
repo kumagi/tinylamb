@@ -179,7 +179,7 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
     Run* borrowed = &other_level.value();
     std::optional<Run> carry;
     size_t level = i;
-    while (staged[level].HasValue()) {
+    while (level < staged.size() && staged[level].HasValue()) {
       const Run& incoming = carry ? *carry : *borrowed;
       ASSIGN_OR_RETURN(Run, merged, Merge(staged[level].Get(), incoming));
       staged[level].borrowed = nullptr;
@@ -187,6 +187,9 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
       carry = std::move(merged);
       borrowed = nullptr;
       ++level;
+    }
+    if (level >= staged.size()) {
+      staged.resize(level + 1);
     }
     if (carry) {
       staged[level].owned = std::move(carry);

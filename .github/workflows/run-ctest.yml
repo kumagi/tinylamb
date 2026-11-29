@@ -19,6 +19,8 @@ jobs:
           python3 -m unittest -q scripts.bench_gate_test scripts.check_layering_test scripts.check_ooc_invariants_test
 
       - name: build and test
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake clang

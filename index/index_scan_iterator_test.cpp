@@ -145,7 +145,8 @@ TEST_F(IndexScanIteratorTest, DumpShowsModeAndColumnNames) {
   std::ostringstream broken;
   broken << IndexSchema(
       "Broken", {0}, {},
-      static_cast<IndexMode>(200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+      static_cast<IndexMode>(
+          200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
   const std::string broken_text = broken.str();
   EXPECT_NE(broken_text.find("Invalid(200)"), std::string::npos) << broken_text;
   // "Invalid(200)" is a substring of "kInvalid(200)": pin the exact token so
@@ -156,9 +157,6 @@ TEST_F(IndexScanIteratorTest, DumpShowsModeAndColumnNames) {
   EXPECT_NE(pk.str().find(" Unique]"), std::string::npos) << pk.str();
 }
 
-// A catalog re-open must not resurrect INCLUDE duplicates (or a key repeated
-// under INCLUDE) that the IndexSchema constructor had already removed: an
-// index-only scan would otherwise emit the same column twice.
 TEST(IndexSchemaDecodeTest, GenerateCompositeKeyPreservesEncodedValues) {
   Row row({Value(int64_t{42}), Value(std::string(32, 'x')), Value()});
   IndexSchema schema("composite", {0, 1, 2});
@@ -168,6 +166,9 @@ TEST(IndexSchemaDecodeTest, GenerateCompositeKeyPreservesEncodedValues) {
   EXPECT_EQ(schema.GenerateKey(row), expected);
 }
 
+// A catalog re-open must not resurrect INCLUDE duplicates (or a key repeated
+// under INCLUDE) that the IndexSchema constructor had already removed: an
+// index-only scan would otherwise emit the same column twice.
 TEST(IndexSchemaDecodeTest, DeduplicatesStoredIncludes) {
   std::stringstream stream;
   {

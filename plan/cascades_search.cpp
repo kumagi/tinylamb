@@ -35,6 +35,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -240,6 +241,19 @@ void Memo::InvalidateLogicalPropertyDependents(GroupId group) {
 
 namespace {
 
+std::string EquivalenceClassKey(const std::unordered_set<std::string>& ec) {
+  std::vector<std::string> members(ec.begin(), ec.end());
+  std::ranges::sort(members);
+  std::string key;
+  for (const std::string& member : members) {
+    key += std::to_string(member.size());
+    key += ':';
+    key += member;
+    key += '\x1f';
+  }
+  return key;
+}
+
 // Appends `ec` to `props.equivalence_classes` unless a class with the same
 // member set was already pushed through `seen_keys`. Join groups derive
 // properties once per expression, and every join expression re-reports its
@@ -252,15 +266,7 @@ void PushEquivalenceClass(LogicalProperties& props,
   if (ec.size() < 2) {
     return;
   }
-  std::vector<std::string> members(ec.begin(), ec.end());
-  std::ranges::sort(members);
-  std::string key;
-  key.reserve(members.size());
-  for (const std::string& member : members) {
-    key += member;
-    key += '\x1f';
-  }
-  if (!seen_keys->insert(std::move(key)).second) {
+  if (!seen_keys->insert(EquivalenceClassKey(ec)).second) {
     return;
   }
   props.equivalence_classes.push_back(std::move(ec));
@@ -292,15 +298,7 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
   std::unordered_set<std::string> seen_ec_keys;
   if (!rebuild) {
     for (const auto& ec : props.equivalence_classes) {
-      std::vector<std::string> members(ec.begin(), ec.end());
-      std::ranges::sort(members);
-      std::string key;
-      key.reserve(members.size());
-      for (const std::string& member : members) {
-        key += member;
-        key += '\x1f';
-      }
-      seen_ec_keys.insert(std::move(key));
+      seen_ec_keys.insert(EquivalenceClassKey(ec));
     }
   }
   const auto push_ec = [&](std::unordered_set<std::string> ec) {
@@ -1621,6 +1619,7 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
           if (ambiguous || match == nullptr) {
             translated.clear();
             child.ordering.clear();
+            child.collation.clear();
             break;
           }
           translated.push_back(
@@ -1667,11 +1666,24 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
       if (!expression.target_list.empty() &&
           expression.target_list.size() == expression.sort_ascending.size()) {
         bool keys_are_columns = true;
+        Collation resolved = Collation::kNone;
         for (const NamedExpression& key : expression.target_list) {
+          const ExpressionBase* unwrapped = key.expression.get();
+          const Collation key_collation = CollationOfExpression(key.expression);
+          resolved = ResolveCollation(resolved, key_collation);
           if (key.expression &&
-              key.expression->Type() == TypeTag::kColumnValue) {
+              key.expression->Type() == TypeTag::kFunctionCallExp &&
+              key_collation != Collation::kNone) {
+            const auto& fn = key.expression->AsFunctionCallExpression();
+            if (fn.FuncName() == "collate" && fn.Args().size() == 2 &&
+                fn.Args()[0]) {
+              unwrapped = fn.Args()[0].get();
+            }
+          }
+          if (unwrapped != nullptr &&
+              unwrapped->Type() == TypeTag::kColumnValue) {
             child.ordering.push_back(
-                key.expression->AsColumnValue().GetColumnName());
+                unwrapped->AsColumnValue().GetColumnName());
             continue;
           }
           keys_are_columns = false;
@@ -1680,8 +1692,10 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
         if (keys_are_columns) {
           child.sort_ascending = expression.sort_ascending;
           child.sort_nulls_first = expression.sort_nulls_first;
+          child.collation = std::string(CollationName(resolved));
         } else {
           child.ordering.clear();
+          child.collation.clear();
         }
       }
       const size_t needed =

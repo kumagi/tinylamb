@@ -23,7 +23,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 /-- Exhaustive small-input check (175 configurations x 540 lanes, `0 < b.stride`)
     gives total difference `0`, so the goal is true. The proof is the generic
     aligned-product lemma over the lane decomposition of `DictionaryDrift`
-    rows, already established in `Auto_EncodedPages_E3`. -/
+    rows, already established in `EncodedPages.DictionaryAndSignProgressions`. -/
 theorem sound_DictionaryDrift_AlignedProduct :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.DictionaryDrift.AlignedProduct.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.DictionaryAndSignProgressions.DictionaryDrift_AlignedProduct

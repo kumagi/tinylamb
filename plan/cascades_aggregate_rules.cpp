@@ -281,7 +281,12 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
               std::ranges::all_of(aggs, [&](const AggregateExpression* agg) {
                 return agg->GetType() == ext_type &&
                        !agg->NeedsGroupContext() && !agg->HasWhereFilter() &&
-                       agg->InnerGroupBy().empty() && agg->Child() &&
+                       agg->InnerGroupBy().empty() &&
+                       agg->InnerOrderBy().empty() &&
+                       !agg->InnerLimit().has_value() &&
+                       agg->Having() == AggregateHavingModifier::kNone &&
+                       !agg->SecondaryArg() && agg->TrailingArgs().empty() &&
+                       agg->Child() &&
                        agg->Child()->Type() == TypeTag::kColumnValue &&
                        agg->Child()->AsColumnValue().GetColumnName() == ext_col;
               });

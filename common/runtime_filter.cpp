@@ -300,8 +300,8 @@ RuntimeFilterGroup::RuntimeFilterGroup(
       has_bounds_(lo <= hi) {
   if (has_bounds_) {
     const uint64_t span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
-    has_dense_bits_ = span <= kMaxDenseSpan &&
-                      dense_bits_.size() == (span >> 6) + 1;
+    has_dense_bits_ =
+        span <= kMaxDenseSpan && dense_bits_.size() == (span >> 6) + 1;
   }
   std::erase(parts_, nullptr);
   for (const auto& part : parts_) {
@@ -457,6 +457,9 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
       size_t distinct_count = 0;
       const auto base_u = static_cast<uint64_t>(lo_);
       for (const int64_t key : keys_) {
+        if (key < lo_ || key > hi_) {
+          continue;
+        }
         const uint64_t off = static_cast<uint64_t>(key) - base_u;
         const uint64_t mask = uint64_t{1} << (off & 63);
         uint64_t& word = dense_bits[off >> 6];

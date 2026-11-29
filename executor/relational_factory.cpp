@@ -1827,15 +1827,24 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     const size_t workers = std::max<size_t>(
         1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
                                     std::thread::hardware_concurrency()))));
-    return std::make_shared<SharedBuildParallelHashJoin>(
+    auto join = std::make_shared<SharedBuildParallelHashJoin>(
         left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
         right, workers, JoinKind::kInner,
         right_src_->GetSchema().ColumnCount());
+    if (residual_note_) {
+      join->SetJoinResidual(residual_note_,
+                            left_src_->GetSchema() + right_schema);
+    }
+    return join;
   }
   auto join = std::make_shared<HashJoin>(
       left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx), right,
       hash_mode_, std::thread::hardware_concurrency(), hybrid_partitions);
   join->SetJoinAnnotations(key_null_safe_, residual_note_);
+  if (residual_note_) {
+    join->SetJoinResidual(residual_note_,
+                          left_src_->GetSchema() + right_schema);
+  }
   if (dynamic_filter) {
     join->EnableDynamicFilter(DynamicFilterBuildsLeft());
   }

@@ -47,18 +47,17 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
   bool saw_unknown = false;
   // Collated LIKE rejects the '_' wildcard outright (validation error, not a
   // per-row UNKNOWN).
-  if (op == BinaryOperation::kLike || op == BinaryOperation::kNotLike) {
-    if (any_ci) {
-      for (const Value& candidate : candidates) {
-        if (!candidate.IsNull() && candidate.type == ValueType::kVarChar &&
-            std::string_view(candidate.value.varchar_value).find('_') !=
-                std::string_view::npos) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "LIKE pattern has '_' which is not allowed when its operands "
-              "have collation: " +
-                  std::string(candidate.value.varchar_value));
-        }
+  if ((op == BinaryOperation::kLike || op == BinaryOperation::kNotLike) &&
+      any_ci) {
+    for (const Value& candidate : candidates) {
+      if (!candidate.IsNull() && candidate.type == ValueType::kVarChar &&
+          std::string_view(candidate.value.varchar_value).find('_') !=
+              std::string_view::npos) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "LIKE pattern has '_' which is not allowed when its operands "
+            "have collation: " +
+                std::string(candidate.value.varchar_value));
       }
     }
   }

@@ -951,11 +951,16 @@ void PageManager::AccountTreeMemoryLocked(LsmTreeState& tree) noexcept {
     if (!ProcessMemoryBudget::Global().TryReserveNoFault(
             MemoryPoolKind::kStorage, delta, /*respect_soft_limit=*/false)) {
       // T1835: ReserveEmergency is centrally capped; a rejected reserve
-      // stays real-but-untracked, so the pairing flag only tracks grants.
+      // stays real-but-untracked, so record untracked bytes separately and
+      // never refund them to the normal pool ledger on shrink.
       if (ProcessMemoryBudget::Global().ReserveEmergency(
               MemoryPoolKind::kStorage, delta)) {
         tree.accounted_emergency_bytes += delta;
         total_lsm_mem_emergency_bytes_.fetch_add(delta,
+                                                 std::memory_order_relaxed);
+      } else {
+        tree.accounted_untracked_bytes += delta;
+        total_lsm_mem_untracked_bytes_.fetch_add(delta,
                                                  std::memory_order_relaxed);
       }
     }
@@ -970,7 +975,15 @@ void PageManager::AccountTreeMemoryLocked(LsmTreeState& tree) noexcept {
       ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                      em_rel);
     }
-    const size_t norm_rel = delta - em_rel;
+    const size_t rem_after_em = delta - em_rel;
+    const size_t untracked_rel =
+        std::min(rem_after_em, tree.accounted_untracked_bytes);
+    if (untracked_rel > 0) {
+      tree.accounted_untracked_bytes -= untracked_rel;
+      total_lsm_mem_untracked_bytes_.fetch_sub(untracked_rel,
+                                               std::memory_order_relaxed);
+    }
+    const size_t norm_rel = rem_after_em - untracked_rel;
     if (norm_rel > 0) {
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
     }
@@ -987,7 +1000,12 @@ void PageManager::ReleaseAllTreeMemoryLocked() noexcept {
     ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                    em_bytes);
   }
-  const size_t norm_bytes = bytes > em_bytes ? bytes - em_bytes : 0;
+  const size_t rem_after_em = bytes > em_bytes ? bytes - em_bytes : 0;
+  const size_t untracked_bytes = std::min(
+      rem_after_em,
+      total_lsm_mem_untracked_bytes_.exchange(0, std::memory_order_acq_rel));
+  const size_t norm_bytes =
+      rem_after_em > untracked_bytes ? rem_after_em - untracked_bytes : 0;
   if (norm_bytes > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_bytes);
   }
@@ -1668,12 +1686,15 @@ void PageManager::AccountPageMemoryLocked(Page& p) noexcept {
     resident_bytes_.fetch_add(delta, std::memory_order_relaxed);
     if (!ProcessMemoryBudget::Global().TryReserveNoFault(
             MemoryPoolKind::kStorage, delta, /*respect_soft_limit=*/false)) {
-      // T1835: pairing flag tracks granted reserves only (see page_manager
-      // LSM accounting site).
+      // T1835: pairing flag tracks granted reserves only; rejected emergency
+      // reserves stay real-but-untracked so they are skipped on release.
       if (ProcessMemoryBudget::Global().ReserveEmergency(
               MemoryPoolKind::kStorage, delta)) {
         p.accounted_emergency_bytes_ += delta;
         resident_emergency_bytes_.fetch_add(delta, std::memory_order_relaxed);
+      } else {
+        p.accounted_untracked_bytes_ += delta;
+        resident_untracked_bytes_.fetch_add(delta, std::memory_order_relaxed);
       }
     }
   } else {
@@ -1686,7 +1707,15 @@ void PageManager::AccountPageMemoryLocked(Page& p) noexcept {
       ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                      em_rel);
     }
-    const size_t norm_rel = delta - em_rel;
+    const size_t rem_after_em = delta - em_rel;
+    const size_t untracked_rel =
+        std::min(rem_after_em, p.accounted_untracked_bytes_);
+    if (untracked_rel > 0) {
+      p.accounted_untracked_bytes_ -= untracked_rel;
+      resident_untracked_bytes_.fetch_sub(untracked_rel,
+                                          std::memory_order_relaxed);
+    }
+    const size_t norm_rel = rem_after_em - untracked_rel;
     if (norm_rel > 0) {
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
     }
@@ -1707,7 +1736,15 @@ void PageManager::ReleasePageMemoryOnEraseLocked(Page& p) noexcept {
     ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                    em_rel);
   }
-  const size_t norm_rel = prev - em_rel;
+  const size_t rem_after_em = prev - em_rel;
+  const size_t untracked_rel =
+      std::min(rem_after_em, p.accounted_untracked_bytes_);
+  if (untracked_rel > 0) {
+    p.accounted_untracked_bytes_ -= untracked_rel;
+    resident_untracked_bytes_.fetch_sub(untracked_rel,
+                                        std::memory_order_relaxed);
+  }
+  const size_t norm_rel = rem_after_em - untracked_rel;
   if (norm_rel > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
   }
@@ -1718,10 +1755,13 @@ void PageManager::AccountEvictedDirDeltaLocked(ssize_t bytes_delta) noexcept {
     const auto add = static_cast<size_t>(bytes_delta);
     if (!ProcessMemoryBudget::Global().TryReserveNoFault(
             MemoryPoolKind::kStorage, add, /*respect_soft_limit=*/false)) {
-      // T1835: pairing flag tracks granted reserves only.
+      // T1835: pairing flag tracks granted reserves only; rejected reserves
+      // are recorded as untracked and skipped on release.
       if (ProcessMemoryBudget::Global().ReserveEmergency(
               MemoryPoolKind::kStorage, add)) {
         evicted_dir_emergency_bytes_ += add;
+      } else {
+        evicted_dir_untracked_bytes_ += add;
       }
     }
   } else if (bytes_delta < 0) {
@@ -1732,7 +1772,13 @@ void PageManager::AccountEvictedDirDeltaLocked(ssize_t bytes_delta) noexcept {
       ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                      em_rel);
     }
-    const size_t norm_rel = sub - em_rel;
+    const size_t rem_after_em = sub - em_rel;
+    const size_t untracked_rel =
+        std::min(rem_after_em, evicted_dir_untracked_bytes_);
+    if (untracked_rel > 0) {
+      evicted_dir_untracked_bytes_ -= untracked_rel;
+    }
+    const size_t norm_rel = rem_after_em - untracked_rel;
     if (norm_rel > 0) {
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
     }
@@ -1747,7 +1793,12 @@ void PageManager::ReleaseAllAccountedMemory() noexcept {
     ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                    em_bytes);
   }
-  const size_t norm_bytes = bytes > em_bytes ? bytes - em_bytes : 0;
+  const size_t rem_after_em = bytes > em_bytes ? bytes - em_bytes : 0;
+  const size_t untracked_bytes = std::min(
+      rem_after_em,
+      resident_untracked_bytes_.exchange(0, std::memory_order_acq_rel));
+  const size_t norm_bytes =
+      rem_after_em > untracked_bytes ? rem_after_em - untracked_bytes : 0;
   if (norm_bytes > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_bytes);
   }
@@ -1758,8 +1809,13 @@ void PageManager::ReleaseAllAccountedMemory() noexcept {
     ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                    dir_em_rel);
   }
-  const size_t dir_norm_rel =
+  const size_t dir_rem_after_em =
       dir_bytes > dir_em_rel ? dir_bytes - dir_em_rel : 0;
+  const size_t dir_untracked = std::exchange(evicted_dir_untracked_bytes_, 0);
+  const size_t dir_untracked_rel = std::min(dir_rem_after_em, dir_untracked);
+  const size_t dir_norm_rel = dir_rem_after_em > dir_untracked_rel
+                                  ? dir_rem_after_em - dir_untracked_rel
+                                  : 0;
   if (dir_norm_rel > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage,
                                           dir_norm_rel);
@@ -1870,12 +1926,12 @@ Status PageManager::WaitForDurableLSN(lsn_t lsn) {
   return waiter(lsn);
 }
 
-SpillStore* PageManager::GetOrCreateUncommittedSpillStore() {
+std::shared_ptr<SpillStore> PageManager::GetOrCreateUncommittedSpillStore() {
   std::scoped_lock lk(uncommitted_spill_store_mu_);
   if (uncommitted_spill_store_ == nullptr) {
-    uncommitted_spill_store_ = std::make_unique<SpillStore>();
+    uncommitted_spill_store_ = std::make_shared<SpillStore>();
   }
-  return uncommitted_spill_store_.get();
+  return uncommitted_spill_store_;
 }
 
 void PageManager::DropUncommittedSpillSegment(uint64_t seg_id) noexcept {
@@ -1983,7 +2039,7 @@ StatusOr<std::shared_ptr<Page>> PageManager::EnsureEvictedPageResident(
     }
 
     if (uncommitted_seg_id.has_value()) {
-      SpillStore* sp_store = GetOrCreateUncommittedSpillStore();
+      std::shared_ptr<SpillStore> sp_store = GetOrCreateUncommittedSpillStore();
       auto check_concurrent_reload =
           [&]() -> std::pair<bool, std::shared_ptr<Page>> {
         std::scoped_lock lk(blocks_mu_);
@@ -2392,7 +2448,8 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
           if (!item.has_uncommitted) {
             continue;
           }
-          SpillStore* sp_store = GetOrCreateUncommittedSpillStore();
+          std::shared_ptr<SpillStore> sp_store =
+              GetOrCreateUncommittedSpillStore();
           StatusOr<SpillSegmentId> allocated = sp_store->AllocateSegment();
           if (!allocated.HasValue()) {
             item.spill_failed = true;
@@ -2690,6 +2747,7 @@ void PageManager::DropAllState() {
     free_ids_.Clear();
     pending_destroyed_pages_.clear();
     last_replay_pid_ = 0;
+    same_page_replay_streak_ = 0;
     recovery_destroy_floors_.clear();
   }
   {
@@ -2734,13 +2792,11 @@ StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
           // row-page fields ApproxHeapBytes()/IsColumnarStub() read here are
           // mutated by writers under the page content latch only, so reading
           // them with blocks_mu_ alone is a data race. Take the page latch
-          // non-blockingly while holding blocks_mu_. Note the acquisition
-          // order is the reverse of EvictBatch (page latch first there);
-          // try_to_lock keeps this inversion deadlock-free: if a writer owns
-          // the latch, skip the refresh — a later GetPage will recompute it,
-          // and the accounting is an approximation anyway. Never *wait* for the
-          // latch here, since a latch holder must not take blocks_mu_
-          // (docs/lock_order.md).
+          // non-blockingly while holding blocks_mu_ (matching EvictBatch and
+          // docs/lock_order.md rule 2): if a writer owns the latch, skip the
+          // refresh — a later GetPage will recompute it, and the accounting is
+          // an approximation anyway. Never *wait* for the latch here while
+          // holding blocks_mu_ (docs/lock_order.md).
           std::shared_lock<std::shared_mutex> page_lk(*page_sp->Latch(),
                                                       std::try_to_lock);
           if (page_lk.owns_lock() && !page_sp->IsEvicted()) {
@@ -4346,14 +4402,9 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
                                               const LogRecord& r) {
   // Lock-order note: each switch case takes its mutexes in a self-contained
   // scope and exactly one case runs per record. The only nested acquisition is
-  // `blocks_mu_` -> `try_to_lock` page latch in kSystemAllocPage and
-  // kSystemDestroyPage, which follows the canonical outer->inner order in
-  // docs/lock_order.md.
-  auto lock_page_if_needed = [](Page* p) {
-    return p->IsExclusivelyOwnedByCurrentThread()
-               ? std::unique_lock<std::shared_mutex>()
-               : std::unique_lock<std::shared_mutex>(*p->Latch());
-  };
+  // `blocks_mu_` -> `try_to_lock` page latch (in `with_resident_page_locked`,
+  // kSystemAllocPage, and kSystemDestroyPage), which follows the canonical
+  // outer->inner order in docs/lock_order.md.
   auto acquire_resident = [&](page_id_t pid) -> std::shared_ptr<Page> {
     {
       std::scoped_lock lk(blocks_mu_);
@@ -4371,38 +4422,65 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     }
     return nullptr;
   };
+  auto with_resident_page_locked = [&](page_id_t pid, auto&& fn) {
+    while (true) {
+      std::shared_ptr<Page> p = acquire_resident(pid);
+      if (p == nullptr) {
+        return;
+      }
+      bool retry = false;
+      std::unique_lock<std::shared_mutex> page_lk;
+      {
+        std::scoped_lock lk(blocks_mu_);
+        auto bit = blocks_.find(pid);
+        if (bit == blocks_.end() || bit->second != p || p->IsEvicted()) {
+          // Re-acquire if EvictBatch evicted or replaced pid before we took
+          // blocks_mu_; mutating a detached Page would lose the undo once the
+          // page is later faulted back in from its uncommitted spill overlay.
+          retry = true;
+        } else if (!p->IsExclusivelyOwnedByCurrentThread()) {
+          page_lk = std::unique_lock(*p->Latch(), std::try_to_lock);
+          if (!page_lk.owns_lock()) {
+            retry = true;
+          }
+        }
+      }
+      if (retry) {
+        std::this_thread::yield();
+        continue;
+      }
+      fn(*p);
+      return;
+    }
+  };
   switch (r.type) {
     case LogType::kInsertRow: {
-      if (std::shared_ptr<Page> page = acquire_resident(r.pid)) {
-        auto page_lk = lock_page_if_needed(page.get());
+      with_resident_page_locked(r.pid, [&](Page& page) {
         // Aborting an INSERT must restore the empty slot it came from, not
         // DELETE a pre-existing row: DeleteRow records the removed row length
         // in hole_sizes_ as an undo reservation, leaving a phantom locked hole
         // that makes later inserts report kNoSpace on a full page.
-        page->body.row_page.RestoreLiveSlot(r.slot, {});
-      }
+        page.body.row_page.RestoreLiveSlot(r.slot, {});
+      });
       break;
     }
     case LogType::kUpdateRow:
     case LogType::kDeleteRow: {
-      if (std::shared_ptr<Page> page = acquire_resident(r.pid)) {
-        auto page_lk = lock_page_if_needed(page.get());
-        RestoreAbortedRow(page->body.row_page, r.slot, r.undo_data);
-      }
+      with_resident_page_locked(r.pid, [&](Page& page) {
+        RestoreAbortedRow(page.body.row_page, r.slot, r.undo_data);
+      });
       break;
     }
     case LogType::kSetRowPageNext: {
-      if (std::shared_ptr<Page> page = acquire_resident(r.pid)) {
-        auto page_lk = lock_page_if_needed(page.get());
-        page->body.row_page.SetNextPageImpl(r.undo_pid);
-      }
+      with_resident_page_locked(r.pid, [&](Page& page) {
+        page.body.row_page.SetNextPageImpl(r.undo_pid);
+      });
       break;
     }
     case LogType::kSetRowPagePrev: {
-      if (std::shared_ptr<Page> page = acquire_resident(r.pid)) {
-        auto page_lk = lock_page_if_needed(page.get());
-        page->body.row_page.SetPrevPageImpl(r.undo_pid);
-      }
+      with_resident_page_locked(r.pid, [&](Page& page) {
+        page.body.row_page.SetPrevPageImpl(r.undo_pid);
+      });
       break;
     }
     case LogType::kSystemAllocPage: {
@@ -4458,23 +4536,41 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
       break;
     }
     case LogType::kSystemDestroyPage: {
-      if (std::shared_ptr<Page> p = acquire_resident(r.pid)) {
-        while (true) {
+      while (true) {
+        std::shared_ptr<Page> p = acquire_resident(r.pid);
+        if (p == nullptr) {
+          break;
+        }
+        bool retry = false;
+        {
           std::scoped_lock lk(blocks_mu_);
-          const bool caller_owns_page = p->IsExclusivelyOwnedByCurrentThread();
-          std::unique_lock<std::shared_mutex> page_lk;
-          if (!caller_owns_page) {
-            page_lk = std::unique_lock(*p->Latch(), std::try_to_lock);
-            if (!page_lk.owns_lock()) {
-              std::this_thread::yield();
-              continue;
+          auto bit = blocks_.find(r.pid);
+          if (bit == blocks_.end() || bit->second != p) {
+            // Re-acquire if EvictBatch evicted or replaced r.pid before we
+            // took blocks_mu_; mutating a detached Page would corrupt resident
+            // accounting and miss restoring the live page state.
+            retry = true;
+          } else {
+            const bool caller_owns_page =
+                p->IsExclusivelyOwnedByCurrentThread();
+            std::unique_lock<std::shared_mutex> page_lk;
+            if (!caller_owns_page) {
+              page_lk = std::unique_lock(*p->Latch(), std::try_to_lock);
+              if (!page_lk.owns_lock()) {
+                retry = true;
+              }
+            }
+            if (!retry) {
+              p->type_ = PageType::kRowPage;
+              p->body.row_page.ResetLiveToCommitted();
+              AccountPageMemoryLocked(*p);
+              NotePageTouchedLocked(*p);
+              break;
             }
           }
-          p->type_ = PageType::kRowPage;
-          p->body.row_page.ResetLiveToCommitted();
-          AccountPageMemoryLocked(*p);
-          NotePageTouchedLocked(*p);
-          break;
+        }
+        if (retry) {
+          std::this_thread::yield();
         }
       }
       break;
@@ -5198,10 +5294,44 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       uint64_t seq;
       size_t rel_off;
       uint32_t length;
+      bool is_evicted_copy{false};
+      EvictedPageDesc src_desc{};
     };
     std::vector<DirtyMeta> dirty_metas;
     dirty_metas.reserve(batch.size());
     lsn_t batch_dirty_lsn = 0;
+
+    auto copy_evicted_to_target_gen =
+        [&](page_id_t pid, const EvictedPageDesc& ev_desc) -> Status {
+      std::shared_ptr<const ManagedBlockFile> bf =
+          GetBlockFileHandle(ev_desc.file_gen);
+      if (bf == nullptr) {
+        return Status::kIOError;
+      }
+      std::string raw(ev_desc.disk_length, '\0');
+      Status st = PreadAllFd(bf->fd, raw.data(), ev_desc.disk_length,
+                             ev_desc.disk_offset);
+      if (st != Status::kSuccess) {
+        return st;
+      }
+      const size_t rel = dirty_io_buf.size();
+      dirty_io_buf.append(raw);
+      dirty_metas.push_back(DirtyMeta{
+          .out_idx = out_records.size(),
+          .pid = pid,
+          .seq = 0,
+          .rel_off = rel,
+          .length = ev_desc.disk_length,
+          .is_evicted_copy = true,
+          .src_desc = ev_desc,
+      });
+      out_records.push_back(PendingBlockWrite{
+          .pid = pid,
+          .disk_length = ev_desc.disk_length,
+          .disk_offset = 0,
+      });
+      return Status::kSuccess;
+    };
 
     for (BatchItem& item : batch) {
       if (item.is_evicted) {
@@ -5243,6 +5373,15 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
             }
             item.is_evicted = false;
             item.page = p_or.MoveValue();
+          } else if (item.ev_desc.file_gen != target_blocks_gen) {
+            // Checkpoint header records a single blocks generation
+            // (`target_blocks_gen`); copy retained old-generation records into
+            // `target_blocks_gen` so recovery never reads them from the wrong
+            // blocks file.
+            write_status = copy_evicted_to_target_gen(item.pid, item.ev_desc);
+            if (write_status != Status::kSuccess) {
+              break;
+            }
           } else {
             out_records.push_back(PendingBlockWrite{
                 .pid = item.pid,
@@ -5272,8 +5411,10 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           continue;
         }
         if (rp.evicted_) {
-          if (compacted_blocks) {
-            // Rare race: copy evicted payload into compacted file after unlock.
+          if (compacted_blocks ||
+              (use_disk_blocks && rp.disk_file_gen_ != target_blocks_gen)) {
+            // Rare race: copy evicted payload into target_blocks_gen after
+            // releasing blocks_mu_.
             item.is_evicted = true;
             item.ev_desc = EvictedPageDesc{
                 .disk_offset = rp.disk_offset_,
@@ -5327,7 +5468,9 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           });
         } else if (!item.is_evicted && use_disk_blocks) {
           const bool needs_write =
-              rp.disk_dirty_ || rp.disk_offset_ == RowPage::kInvalidDiskOffset;
+              rp.disk_dirty_ ||
+              rp.disk_offset_ == RowPage::kInvalidDiskOffset ||
+              rp.disk_file_gen_ != target_blocks_gen;
           if (!needs_write) {
             out_records.push_back(PendingBlockWrite{
                 .pid = item.pid,
@@ -5363,32 +5506,41 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           });
         }
       }
-      if (item.is_evicted && compacted_blocks &&
+      if (item.is_evicted &&
+          (compacted_blocks ||
+           (use_disk_blocks && item.ev_desc.file_gen != target_blocks_gen)) &&
           write_status == Status::kSuccess &&
           out_records.size() <= batch.size()) {
         // Handle the race branch above if item became evicted under blocks_mu_.
         if (out_records.empty() || out_records.back().pid != item.pid) {
-          std::shared_ptr<const ManagedBlockFile> bf =
-              GetBlockFileHandle(item.ev_desc.file_gen);
-          if (bf == nullptr) {
-            write_status = Status::kIOError;
-            break;
+          if (compacted_blocks) {
+            std::shared_ptr<const ManagedBlockFile> bf =
+                GetBlockFileHandle(item.ev_desc.file_gen);
+            if (bf == nullptr) {
+              write_status = Status::kIOError;
+              break;
+            }
+            std::string raw(item.ev_desc.disk_length, '\0');
+            write_status =
+                PreadAllFd(bf->fd, raw.data(), item.ev_desc.disk_length,
+                           item.ev_desc.disk_offset);
+            if (write_status != Status::kSuccess) {
+              break;
+            }
+            const uint64_t new_off =
+                compacted_write_off + compacted_io_buf.size();
+            compacted_io_buf.append(raw);
+            out_records.push_back(PendingBlockWrite{
+                .pid = item.pid,
+                .disk_length = item.ev_desc.disk_length,
+                .disk_offset = new_off,
+            });
+          } else {
+            write_status = copy_evicted_to_target_gen(item.pid, item.ev_desc);
+            if (write_status != Status::kSuccess) {
+              break;
+            }
           }
-          std::string raw(item.ev_desc.disk_length, '\0');
-          write_status =
-              PreadAllFd(bf->fd, raw.data(), item.ev_desc.disk_length,
-                         item.ev_desc.disk_offset);
-          if (write_status != Status::kSuccess) {
-            break;
-          }
-          const uint64_t new_off =
-              compacted_write_off + compacted_io_buf.size();
-          compacted_io_buf.append(raw);
-          out_records.push_back(PendingBlockWrite{
-              .pid = item.pid,
-              .disk_length = item.ev_desc.disk_length,
-              .disk_offset = new_off,
-          });
         }
       }
     }
@@ -5418,6 +5570,30 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           for (const DirtyMeta& dm : dirty_metas) {
             const uint64_t off = write_base + dm.rel_off;
             out_records[dm.out_idx].disk_offset = off;
+            if (dm.is_evicted_copy) {
+              if (const EvictedPageDesc* cur = evicted_pages_.Find(dm.pid);
+                  cur != nullptr && cur->file_gen == dm.src_desc.file_gen &&
+                  cur->disk_offset == dm.src_desc.disk_offset &&
+                  cur->disk_length == dm.src_desc.disk_length) {
+                evicted_pages_.Set(dm.pid,
+                                   EvictedPageDesc{.disk_offset = off,
+                                                   .disk_length = dm.length,
+                                                   .file_gen = write_gen});
+              } else if (auto bit = blocks_.find(dm.pid);
+                         bit != blocks_.end() && bit->second != nullptr) {
+                RowPage& rp = bit->second->body.row_page;
+                if (!rp.evicted_ && rp.committed_allocated_ &&
+                    !rp.disk_dirty_ &&
+                    rp.disk_file_gen_ == dm.src_desc.file_gen &&
+                    rp.disk_offset_ == dm.src_desc.disk_offset &&
+                    rp.disk_length_ == dm.src_desc.disk_length) {
+                  rp.disk_offset_ = off;
+                  rp.disk_length_ = dm.length;
+                  rp.disk_file_gen_ = write_gen;
+                }
+              }
+              continue;
+            }
             auto bit = blocks_.find(dm.pid);
             if (bit != blocks_.end() && bit->second != nullptr) {
               RowPage& rp = bit->second->body.row_page;
@@ -5434,20 +5610,22 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       }
     }
 
+    // Fold this batch into the stream-level totals before any intermediate
+    // compacted-blocks flush so an earlier batch's dirty LSN is never skipped.
+    streamed_dirty_lsn = std::max(streamed_dirty_lsn, batch_dirty_lsn);
+    streamed_dirty_write = streamed_dirty_write || !dirty_metas.empty();
+
     if (write_status == Status::kSuccess && compacted_blocks &&
         compacted_io_buf.size() >= kEvictionBatchTargetBytes) {
-      if (batch_dirty_lsn > 0) {
-        write_status = WaitForDurableLSN(
-            std::max(batch_dirty_lsn, ReflectedCommitDurableTarget()));
+      const lsn_t flush_wait_lsn = std::max(
+          {max_dirty_lsn, streamed_dirty_lsn, ReflectedCommitDurableTarget()});
+      if (flush_wait_lsn > 0) {
+        write_status = WaitForDurableLSN(flush_wait_lsn);
       }
       if (write_status == Status::kSuccess) {
         write_status = flush_compacted_buf();
       }
     }
-
-    // Fold this batch into the stream-level totals the final gate reads.
-    streamed_dirty_lsn = std::max(streamed_dirty_lsn, batch_dirty_lsn);
-    streamed_dirty_write = streamed_dirty_write || !dirty_metas.empty();
 
     if (write_status == Status::kSuccess && !out_records.empty()) {
       write_status =
@@ -5995,8 +6173,15 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     }
   }
 
-  std::scoped_lock all_lk(eviction_mu_, blocks_file_mu_, lsm_file_mu_,
-                          blocks_mu_, trees_mu_);
+  // Acquire in strict increasing lock order (docs/lock_order.md):
+  // eviction_mu_ -> blocks_mu_ -> trees_mu_ -> blocks_file_mu_ -> lsm_file_mu_
+  // so leaf companion-file mutexes are innermost and std::scoped_lock's
+  // deadlock-avoidance retry reordering cannot invert the documented order.
+  std::scoped_lock evict_lk(eviction_mu_);
+  std::scoped_lock blocks_lk(blocks_mu_);
+  std::scoped_lock trees_lk(trees_mu_);
+  std::scoped_lock blocks_file_lk(blocks_file_mu_);
+  std::scoped_lock lsm_file_lk(lsm_file_mu_);
   for (const auto& [_, page] : blocks_) {
     if (page != nullptr && page.use_count() > 1) {
       return StatusError(
@@ -6203,7 +6388,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
       run.generation = tree->next_generation++;
       run.run_id = next_lsm_run_id_.fetch_add(1, std::memory_order_relaxed);
       run.entry_count = entry_count;
-      // lsm_file_mu_ is already held by all_lk above.
+      // lsm_file_mu_ is already held by lsm_file_lk above.
       run.file = active_lsm_file_;
       run.blocks.resize(blk_count);
       for (uint32_t b = 0; b < blk_count; ++b) {
@@ -6590,9 +6775,19 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
   }
   const bool switched_page = (r.pid != last_replay_pid_);
   last_replay_pid_ = r.pid;
-  if (switched_page && resident_bytes_.load(std::memory_order_relaxed) >
-                           EffectiveBufferPoolLimit()) {
-    MaybeEvictIfOverBudget(EffectiveBufferPoolLimit() * 7 / 8);
+  const size_t limit = EffectiveBufferPoolLimit();
+  const size_t resident = resident_bytes_.load(std::memory_order_relaxed);
+  if (switched_page) {
+    same_page_replay_streak_ = 0;
+  } else if (resident > limit) {
+    ++same_page_replay_streak_;
+  }
+  constexpr uint32_t kMaxSamePageReplayStreak = 64;
+  if (resident > limit &&
+      (switched_page || same_page_replay_streak_ >= kMaxSamePageReplayStreak ||
+       (resident - limit) > (limit / 2))) {
+    same_page_replay_streak_ = 0;
+    MaybeEvictIfOverBudget(limit * 7 / 8);
   }
   return Status::kSuccess;
 }

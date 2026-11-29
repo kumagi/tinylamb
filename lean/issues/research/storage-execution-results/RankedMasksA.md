@@ -7,7 +7,7 @@ Proof aggregator:
 Each Goal is verified in its corresponding `Goal_RankedMasks_*.lean` module and
 audited by `lean/CheckStorageExecutionProofs.lean` without `sorry` or extra axioms.
 
-Result: **49 PROVEN, 1 REFUTED**.
+Result: **50 PROVEN, 0 REFUTED**.
 
 ## FixedPopcount
 
@@ -60,7 +60,7 @@ Result: **49 PROVEN, 1 REFUTED**.
 |---|---|---|
 | `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.Ordinal.Goal` | PROVEN | Proved in `Goal_RankedMasks_PairedHoles_Ordinal.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.Decoder.Goal` | PROVEN | Proved in `Goal_RankedMasks_PairedHoles_Decoder.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.RejectSlack.Goal` | REFUTED | Refuted in `Goal_RankedMasks_PairedHoles_RejectSlack.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.RejectSlack.Goal` | PROVEN | Proved in `Goal_RankedMasks_PairedHoles_RejectSlack.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.PrefixRange.Goal` | PROVEN | Proved in `Goal_RankedMasks_PairedHoles_PrefixRange.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.SplitCode.Goal` | PROVEN | Proved in `Goal_RankedMasks_PairedHoles_SplitCode.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.RankedMasks.PairedHoles.EraseZeroPair.Goal` | PROVEN | Proved in `Goal_RankedMasks_PairedHoles_EraseZeroPair.lean` (registered in `AllGoalProofs.lean`). |

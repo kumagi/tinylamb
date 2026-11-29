@@ -20,7 +20,6 @@ the files with the most uncovered lines.
 import argparse
 import collections
 import os
-import atexit
 import subprocess
 import sys
 import tempfile
@@ -40,12 +39,21 @@ def main() -> int:
         default=None,
         help="lcov .info file (default: a unique temporary file, removed at exit)")
     args = parser.parse_args()
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     if args.info is None:
-        fd, args.info = tempfile.mkstemp(prefix="cov_prod_", suffix=".info")
-        os.close(fd)
-        os.unlink(args.info)  # lcov creates it
-        atexit.register(lambda p=args.info: os.path.exists(p) and os.unlink(p))
+        # Use a private temporary directory so lcov creates cov_prod.info
+        # without an unlink-before-create TOCTOU race and cleanup runs even
+        # on interruption or error.
+        tmp_dir = tempfile.TemporaryDirectory(prefix="cov_prod_")
+        args.info = os.path.join(tmp_dir.name, "cov_prod.info")
+    try:
+        return _run(args)
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
 
+
+def _run(args: argparse.Namespace) -> int:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ignore_flags = [
         "--ignore-errors",

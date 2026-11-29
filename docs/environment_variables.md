@@ -74,7 +74,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_JOIN_FLIP` | Hash-join build/probe flip. |
 | `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Presence-based A/B hatch: disable smaller-build inner join flip in `executor/detail/row_join.cpp`. |
 | `TINYLAMB_DISABLE_DISTINCT_ON_TOP1` | Disable the ordered-winner fast path for `DISTINCT ON`; enabled when the value starts with `1`. |
-| `TINYLAMB_DISABLE_BLOCK_KLEENE` | Presence-based A/B hatch: disable block Kleene predicate evaluation in parallel scans. |
+| `TINYLAMB_DISABLE_BLOCK_KLEENE` | Disable block Kleene predicate evaluation in parallel scans when the value starts with `1` (matched by both `executor/parallel_scan.cpp` and `query/plan_cache.hpp`). |
 | `TINYLAMB_DISABLE_FAST_LIKE` | Disable the literal-pattern LIKE fast path when the value starts with `1`; re-read by the explicit runtime reload helper. |
 | `TINYLAMB_DISABLE_FAST_REGEX` | Disable the fast regex search path when the value starts with `1`; re-read by the explicit runtime reload helper. |
 | `TINYLAMB_DISABLE_OUTER_JOIN_COUNTS` | Disable the grouped outer-join count-to-histogram rewrite; enabled when the value is nonempty and does not start with `0`. |
@@ -82,7 +82,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_QUALIFY_PUSHDOWN` | Disable partition-only QUALIFY-to-WHERE pushdown; enabled when the value is nonempty and does not start with `0`. |
 | `TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE` | Disable the sliding DISTINCT window inverse path when the value starts with `1`. |
 | `TINYLAMB_DISABLE_OUTER_FETCH_TIES` | Disable streaming `FETCH ... WITH TIES` when set to a nonempty value not starting with `0`; unset, empty, or `0`-prefixed values keep the streaming path enabled. |
-| `TINYLAMB_DISABLE_WINDOW_HALO` | Disable bounded window halo optimization. The executor disables it when the value starts with `1`; the planner disables its halo rule for any nonempty value not starting with `0`. Use `1` to disable both. |
+| `TINYLAMB_DISABLE_WINDOW_HALO` | Disable bounded window halo optimization (both planner rule and executor path) when set to a nonempty value not starting with `0`. |
 | `TINYLAMB_DISABLE_GROUPED_JOIN_FUSION` | Grouped-join fusion. |
 | `TINYLAMB_DISABLE_PARALLEL_PROBE` | Parallel hash-join probe. |
 | `TINYLAMB_DISABLE_CORRELATED_DOMAIN_FILTER` | Correlated-subquery domain filter. |
@@ -166,6 +166,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | Variable | Meaning |
 | --- | --- |
 | `TINYLAMB_MAX_CONNECTIONS` | PostgreSQL server connection cap. |
+| `TINYLAMB_SERVER_PASSWORD` | Shared password required from PostgreSQL server clients via v3 cleartext authentication (`AuthenticationCleartextPassword`); unset or empty disables password auth on loopback and causes non-loopback listeners to fail closed unless `--allow-unauthenticated-remote` is passed. |
 | `TINYLAMB_PARSE_TIMEOUT_SEC` | External GoogleSQL parse child timeout in seconds (default 5). |
 | `TINYLAMB_DISABLE_AUTO_ZYGOTE` | Disable automatic GoogleSQL parser-zygote startup only when the value is exactly `1`; explicit socket or binary overrides also skip auto-start. |
 
@@ -244,6 +245,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN` | Presence-based A/B hatch: disable composite-key semi-join fast path in `executor/detail/build_input.cpp`. |
 | `TINYLAMB_DISABLE_DEMAND_SCALAR` | Presence-based A/B hatch: disable demand-driven scalar subquery evaluation in `executor/detail/subquery_runtime.cpp` (and tracked in `query/plan_cache.hpp`). |
 | `TINYLAMB_DISABLE_DIRECTION_BUCKETS` | Presence-based A/B hatch: disable direction-bucket optimization in relational execution. |
+| `TINYLAMB_DISABLE_DISTINCT_WITNESS_PAIR` | Presence-based A/B hatch: disable the distinct-witness-pair count fast path in `executor/relational_witness_counts.cpp`. |
 | `TINYLAMB_DISABLE_EPOCH_TWO_KEY_AGG` | Presence-based A/B hatch: disable epoch-reused two-key aggregate table fast path. |
 | `TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE` | Presence-based A/B hatch: disable factorized join-tree execution in `executor/detail/analytics_factorized_join.cpp`. |
 | `TINYLAMB_DISABLE_FANOUT_WORK_SPLIT` | Presence-based A/B hatch: disable cumulative-weight fanout work splitting in `executor/detail/fused_grouped_join.cpp`. |
@@ -257,7 +259,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Presence-based A/B hatch: disable packed order-key encoding. |
 | `TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE` | Presence-based A/B hatch: disable post-join dead-column pruning in `executor/detail/build_input.cpp`. |
 | `TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD` | Presence-based A/B hatch: disable promo-return threshold fast path. |
-| `TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY` | Presence-based A/B hatch: disable correlated `ANY`/`ALL` range-summary rewrite. |
+| `TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY` | Disable correlated `ANY`/`ALL` range-summary rewrite when set to a non-empty value not starting with `0` (e.g. `1`); unset, empty, or `0` keeps it enabled. |
 | `TINYLAMB_DISABLE_RADIX_SORT` | Presence-based A/B hatch: disable radix sort fast path. |
 | `TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX` | Presence-based A/B hatch: disable persistent range-distinct index fast path. |
 | `TINYLAMB_DISABLE_REBUCKET_ORDERS` | Presence-based A/B hatch: disable rebucket-orders optimization. |
@@ -268,7 +270,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN` | Presence-based A/B hatch: disable shared base-table scans for self-joins in `executor/detail/build_input.cpp`. |
 | `TINYLAMB_DISABLE_SIMD_IN_RANGE` | Presence-based A/B hatch: disable SIMD `IN`/`BETWEEN` range evaluation in `expression/bytecode.cpp`. |
 | `TINYLAMB_DISABLE_SINGLE_SCAN_BUCKETS` | Presence-based A/B hatch: disable single-scan bucket optimization. |
-| `TINYLAMB_DISABLE_SKYLINE_ANTIJOIN` | Presence-based A/B hatch: disable skyline sweep anti-join optimization. |
+| `TINYLAMB_DISABLE_SKYLINE_ANTIJOIN` | Disable skyline sweep anti-join optimization when set to a non-empty value not starting with `0` (e.g. `1`); unset, empty, or `0` keeps it enabled (`executor/relational_projection.cpp`). |
 | `TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP` | Presence-based A/B hatch: disable small-dimension dense lookup fast path. |
 | `TINYLAMB_DISABLE_SURROGATE_INTERSECT` | Presence-based A/B hatch: disable surrogate-key intersect fast path. |
 | `TINYLAMB_DISABLE_SURROGATE_ROLLUP` | Presence-based A/B hatch: disable surrogate-key rollup fast path. |

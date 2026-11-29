@@ -40,7 +40,7 @@ def main() -> None:
     )
     try:
         stdout, _ = proc.communicate(timeout=600)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as first_exc:
         if os.name == "posix":
             # Kill grandchildren too; they may have inherited stdout and keep
             # communicate() waiting for EOF after only the direct child dies.
@@ -52,16 +52,34 @@ def main() -> None:
             proc.kill()
         try:
             stdout, _ = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as second_exc:
             # Keep timeout handling bounded even if an inherited pipe remains
-            # open outside the process group.
+            # open outside the process group, while preserving any partial
+            # output already collected before the pipe hung.
+            partial = (
+                second_exc.output
+                if second_exc.output is not None
+                else first_exc.output
+            )
+            if isinstance(partial, bytes):
+                stdout = partial.decode("utf-8", errors="replace")
+            else:
+                stdout = partial or ""
             if proc.stdout is not None:
                 proc.stdout.close()
             proc.kill()
             proc.wait()
-            stdout = ""
+            print(
+                f"Error: {binary} timed out after 600 s "
+                "(stdout drain timed out; output may be truncated)",
+                file=sys.stderr,
+            )
+            if stdout:
+                print(stdout, file=sys.stderr)
+            sys.exit(1)
         print(f"Error: {binary} timed out after 600 s", file=sys.stderr)
-        print(stdout, file=sys.stderr)
+        if stdout:
+            print(stdout, file=sys.stderr)
         sys.exit(1)
     if proc.returncode not in (0, 1):
         if proc.returncode < 0:

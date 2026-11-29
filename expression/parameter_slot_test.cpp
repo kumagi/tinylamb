@@ -247,6 +247,24 @@ TEST(ParameterSlotTest, ContainsParameterSlotWalksAllContainers) {
       std::vector<Expression>{std::make_shared<ParameterSlot>(0, Value(1))})));
   EXPECT_TRUE(ContainsParameterSlot(UnaryExpressionExp(
       std::make_shared<ParameterSlot>(0, Value(1)), UnaryOperation::kIsNull)));
+  EXPECT_FALSE(ContainsParameterSlot(ColumnValueExp("x")));
+  EXPECT_FALSE(
+      ContainsParameterSlot(std::make_shared<IntervalExpression>(1, "day")));
+  EXPECT_FALSE(ContainsParameterSlot(std::make_shared<LambdaExpression>(
+      std::vector<std::string>{"e"},
+      BinaryExpressionExp(ColumnValueExp("e"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1))))));
+
+  auto lambda_slot = std::make_shared<ParameterSlot>(0, Value(1));
+  Expression lambda_with_slot = std::make_shared<LambdaExpression>(
+      std::vector<std::string>{"e"},
+      BinaryExpressionExp(ColumnValueExp("e"), BinaryOperation::kEquals,
+                          lambda_slot));
+  EXPECT_TRUE(ContainsParameterSlot(lambda_with_slot));
+  std::vector<Expression> collected;
+  AppendParameterSlots(lambda_with_slot, &collected);
+  ASSERT_EQ(collected.size(), 1U);
+  EXPECT_EQ(collected.front().get(), lambda_slot.get());
 }
 
 TEST(ParameterSlotTest, SlotizeRejectsParameterValueMismatch) {

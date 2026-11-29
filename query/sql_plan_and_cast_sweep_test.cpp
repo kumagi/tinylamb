@@ -195,8 +195,9 @@ TEST_F(SqlPlanAndCastSweepTest, ReorderedArithmeticUpdateReplaysAllSlots) {
 }
 
 // Redundant-cast elimination and cast-aware predicate handling in the
-// optimizer (cascades.cpp cast rewriter): these shapes must produce correct
-// results whether or not the cast is folded away.
+// optimizer (cascades_predicate_rules.cpp cast_pushdown_on_comparison
+// rewriter): these shapes must produce correct results whether or not the
+// cast is folded away.
 TEST_F(SqlPlanAndCastSweepTest, CastEliminationShapes) {
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO pc VALUES (1, 'one'), (2, 'two'), (3, 'three')");

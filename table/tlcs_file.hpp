@@ -622,6 +622,31 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       slot_t, std::shared_ptr<const std::vector<VarcharBlockBound>>>
       varchar_bounds_cache_;
   mutable size_t varchar_bounds_bytes_{0};
+
+  // 2-hit admission-filtered sharded decoded-column-block cache for warm
+  // streaming scans: 1st decode of `(block_idx, cid)` only flips a bit in
+  // `seen_once` (0 bytes cached on cold single-query runs); 2nd+ decode admits
+  // the decoded chunk into the bounded `kColumnar`-charged shard cache so
+  // repeated warm scans avoid re-decompressing hot blocks while ZoneMap-pruned
+  // blocks are never decoded or cached.
+  static constexpr size_t kStreamCacheShards = 64;
+  struct StreamCacheEntry {
+    std::shared_ptr<const DecodedColumnChunk> chunk;
+    size_t bytes{0};
+    std::list<uint64_t>::iterator lru_it;
+  };
+  struct StreamCacheShard {
+    mutable std::mutex mu;
+    mutable std::array<uint64_t, 64> seen_once{};
+    mutable std::list<uint64_t> lru;
+    mutable std::unordered_map<uint64_t, StreamCacheEntry> map;
+    mutable size_t bytes{0};
+  };
+  mutable std::array<StreamCacheShard, kStreamCacheShards> stream_cache_shards_;
+  mutable std::atomic<size_t> stream_cache_bytes_{0};
+  [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
+  [[nodiscard]] static size_t EstimateDecodedChunkBytes(
+      const DecodedColumnChunk& chunk) noexcept;
 };
 
 // Staged streaming `.tlcs` write state returned by `WriteTlcsTempFile` so the

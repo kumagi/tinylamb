@@ -148,21 +148,95 @@ Expression SubstituteProjectionColumns(  // NOLINT(misc-no-recursion)
     *valid = false;
     return nullptr;
   }
+  if (expression->Type() == TypeTag::kAggregateExp) {
+    const AggregateExpression& agg = expression->AsAggregateExpression();
+    Expression new_child =
+        IsCountStar(agg) ? agg.Child()
+                         : SubstituteProjectionColumns(agg.Child(), projection,
+                                                       projection_alias, valid);
+    if (!*valid) {
+      return nullptr;
+    }
+    auto rewritten_agg = std::make_shared<AggregateExpression>(
+        agg.GetType(), std::move(new_child), agg.Distinct());
+    rewritten_agg->SetIgnoreNulls(agg.IgnoreNulls());
+    if (agg.Having() != AggregateHavingModifier::kNone) {
+      Expression having_cond = SubstituteProjectionColumns(
+          agg.HavingCondition(), projection, projection_alias, valid);
+      if (!*valid) {
+        return nullptr;
+      }
+      rewritten_agg->SetHaving(agg.Having(), std::move(having_cond));
+    }
+    if (!agg.InnerOrderBy().empty()) {
+      std::vector<WindowOrderTerm> inner_order_by;
+      inner_order_by.reserve(agg.InnerOrderBy().size());
+      for (const WindowOrderTerm& term : agg.InnerOrderBy()) {
+        Expression expr = SubstituteProjectionColumns(
+            term.expression, projection, projection_alias, valid);
+        if (!*valid) {
+          return nullptr;
+        }
+        inner_order_by.push_back(WindowOrderTerm{
+            .expression = std::move(expr),
+            .ascending = term.ascending,
+            .nulls_first = term.nulls_first,
+        });
+      }
+      rewritten_agg->SetInnerOrderBy(std::move(inner_order_by));
+    }
+    rewritten_agg->SetInnerLimit(agg.InnerLimit());
+    if (agg.SecondaryArg()) {
+      Expression secondary = SubstituteProjectionColumns(
+          agg.SecondaryArg(), projection, projection_alias, valid);
+      if (!*valid) {
+        return nullptr;
+      }
+      rewritten_agg->SetSecondaryArg(std::move(secondary));
+    }
+    if (!agg.TrailingArgs().empty()) {
+      std::vector<Expression> trailing;
+      trailing.reserve(agg.TrailingArgs().size());
+      for (const Expression& arg : agg.TrailingArgs()) {
+        Expression expr = SubstituteProjectionColumns(arg, projection,
+                                                      projection_alias, valid);
+        if (!*valid) {
+          return nullptr;
+        }
+        trailing.push_back(std::move(expr));
+      }
+      rewritten_agg->SetTrailingArgs(std::move(trailing));
+    }
+    if (agg.HasWhereFilter()) {
+      Expression filter = SubstituteProjectionColumns(
+          agg.WhereFilter(), projection, projection_alias, valid);
+      if (!*valid) {
+        return nullptr;
+      }
+      rewritten_agg->SetWhereFilter(std::move(filter));
+    }
+    rewritten_agg->SetArrayElementSqlType(agg.ArrayElementSqlType());
+    if (agg.HasInnerGroupBy()) {
+      std::vector<Expression> inner_group_by;
+      inner_group_by.reserve(agg.InnerGroupBy().size());
+      for (const Expression& key : agg.InnerGroupBy()) {
+        Expression expr = SubstituteProjectionColumns(key, projection,
+                                                      projection_alias, valid);
+        if (!*valid) {
+          return nullptr;
+        }
+        inner_group_by.push_back(std::move(expr));
+      }
+      rewritten_agg->SetInnerGroupBy(std::move(inner_group_by));
+    }
+    return rewritten_agg;
+  }
   const std::vector<Expression> children = ExpressionChildren(expression);
   if (children.empty()) {
     return expression;
   }
   std::vector<Expression> rewritten;
   rewritten.reserve(children.size());
-  if (expression->Type() == TypeTag::kAggregateExp) {
-    const AggregateExpression& agg = expression->AsAggregateExpression();
-    if (IsCountStar(agg) && !agg.HasWhereFilter() &&
-        agg.Having() == AggregateHavingModifier::kNone &&
-        agg.InnerOrderBy().empty() && !agg.SecondaryArg() &&
-        agg.TrailingArgs().empty()) {
-      return expression;
-    }
-  }
   for (const Expression& child : children) {
     rewritten.push_back(SubstituteProjectionColumns(child, projection,
                                                     projection_alias, valid));
@@ -1345,10 +1419,14 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
                 agg.NeedsGroupContext() || agg.HasInnerGroupBy()) {
               return false;
             }
+            // Do not push AVG through UNION ALL: reconstructing AVG via
+            // SUM(branch_avg * branch_count) / SUM(branch_count) introduces
+            // extra floating-point rounding (1 ULP drift), and replacing it
+            // with branch SUM() would alter overflow semantics for INT64 and
+            // finite FLOAT64 inputs.
             const AggregationType op = agg.GetType();
             if (op != AggregationType::kCount && op != AggregationType::kSum &&
-                op != AggregationType::kAvg && op != AggregationType::kMin &&
-                op != AggregationType::kMax) {
+                op != AggregationType::kMin && op != AggregationType::kMax) {
               return false;
             }
             const bool count_star =

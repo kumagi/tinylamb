@@ -166,7 +166,9 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct, std::string_view* zone,
           ++digits;
           s.remove_prefix(1);
         }
-        if (digits == 0 || digits > 9) {
+        // Truncate fractional digits past nanoseconds, matching
+        // binary_expression.cpp and proto_text.cpp.
+        if (digits == 0) {
           return false;
         }
         while (digits++ < 9) {
@@ -1481,8 +1483,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                                          upper == "UINT32" || upper == "UINT64";
             if (hex_negative &&
                 (unsigned_target || magnitude > 0x8000000000000000ULL)) {
-              return StatusError(StatusCode::kInvalidArgument,
-                                 "Bad " + upper + " value: " + s);
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "Bad " + AsciiLowerCopy(upper) + " value: " + s);
             }
             if (hex_negative) {
               // Two's-complement of the magnitude; the narrowed widths must
@@ -1502,7 +1505,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             // Above the signed range only UINT64 can represent the value.
             if (upper != "UINT64") {
               return StatusError(StatusCode::kIsInfinity,
-                                 upper + " out of range: " + s);
+                                 AsciiLowerCopy(upper) + " out of range: " + s);
             }
             return Value(static_cast<int64_t>(magnitude)).WithUnsigned();
           }
@@ -1698,7 +1701,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         }
         // Length-parameterized element types (STRING(N)/BYTES(N)) bound each
         // string element.
-        size_t length_limit = 0;
+        std::optional<size_t> length_limit;
         std::string length_base;
         {
           const std::string upper_element = ToUpper(element_type);
@@ -1740,13 +1743,13 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             elements.emplace_back();
             continue;
           }
-          if (length_limit > 0 && element.type == ValueType::kVarChar &&
-              element.value.varchar_value.size() > length_limit) {
+          if (length_limit.has_value() && element.type == ValueType::kVarChar &&
+              element.value.varchar_value.size() > *length_limit) {
             if (!safe) {
               return StatusError(
                   StatusCode::kInvalidArgument,
-                  length_base + "(" + std::to_string(length_limit) +
-                      ") has maximum length " + std::to_string(length_limit) +
+                  length_base + "(" + std::to_string(*length_limit) +
+                      ") has maximum length " + std::to_string(*length_limit) +
                       " but got a value with length " +
                       std::to_string(element.value.varchar_value.size()));
             }

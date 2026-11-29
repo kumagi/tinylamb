@@ -1040,9 +1040,10 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
           break;
         }
         if (!boundary.has_value() && IsNaNOrderKey(key)) {
-          // NaN key: no candidate compares, so window_eval's end bound is
-          // nullopt (empty frame).  Skip the scan and any stale
-          // hi_last_reached_ carry-over.
+          // NaNs form one peer group: the offset bound collapses to the
+          // peer group tail, matching window_eval and GoogleSQL RANGE
+          // semantics (analytic_window_frames.test:2435-2449).
+          hi_idx = peer_end_;
           break;
         }
         while (true) {
@@ -2076,9 +2077,11 @@ class SkewCallStream {
       return int64_t{0};
     };
 
-    // Dynamic `NTH_VALUE(expr, dynamic_n)` over whole / unbounded ROWS frames:
+    // Dynamic `NTH_VALUE(expr, dynamic_n)` over whole-partition or explicit
+    // ROWS frames (unframed ORDER BY defaults to RANGE .. CURRENT ROW below):
     if (dynamic_nth &&
-        (!call_.has_frame || call_.frame_unit == WindowFrameUnit::kRows)) {
+        ((!call_.has_frame && is_whole_partition) ||
+         (call_.has_frame && call_.frame_unit == WindowFrameUnit::kRows))) {
       if (is_whole_partition) {
         sliding_start_delta_ = std::numeric_limits<int64_t>::min() / 2;
         sliding_end_delta_ = std::numeric_limits<int64_t>::max() / 2;
@@ -3469,6 +3472,7 @@ class WindowBufferedSource final : public PipelineSource {
     }
     if (cursor_ >= rows_.size()) {
       std::remove_reference_t<decltype(rows_)>().swap(rows_);
+      prev_batch_bytes_ = 0;
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
         grant_cache_.reset();
@@ -3478,9 +3482,16 @@ class WindowBufferedSource final : public PipelineSource {
     }
     const size_t count = std::min(max_rows, rows_.size() - cursor_);
     out->Reset(output_schema_, count);
-    size_t freed_bytes = 0;
+    // The previous batch's copied rows in `out` were just freed by Reset();
+    // release their grant charge now while keeping the upcoming batch charged
+    // until the next pull or source destruction.
+    if (grant_cache_.has_value() && prev_batch_bytes_ > 0) {
+      grant_cache_->Release(prev_batch_bytes_);
+    }
+    prev_batch_bytes_ = 0;
+    size_t batch_bytes = 0;
     for (size_t i = 0; i < count; ++i) {
-      freed_bytes += EstimateRowMemoryBytes(rows_[cursor_ + i]);
+      batch_bytes += EstimateRowMemoryBytes(rows_[cursor_ + i]);
       // Rows captured by RowAt() carry the source column's collation as a
       // per-value tag (ColumnVector::ValueAt stamps it from ColumnCollation()),
       // and Append() observes that tag back into the output ColumnVector. The
@@ -3489,17 +3500,10 @@ class WindowBufferedSource final : public PipelineSource {
       out->Append(rows_[cursor_ + i], RowPosition());
       rows_[cursor_ + i].values_.clear();
     }
-    if (grant_cache_.has_value() && freed_bytes > 0) {
-      grant_cache_->Release(freed_bytes);
-    }
+    prev_batch_bytes_ = batch_bytes;
     cursor_ += count;
     if (cursor_ >= rows_.size()) {
       std::remove_reference_t<decltype(rows_)>().swap(rows_);
-      if (grant_cache_.has_value()) {
-        grant_cache_->ReleaseAll();
-        grant_cache_.reset();
-      }
-      guard_.reset();
     }
     return true;
   }
@@ -3515,6 +3519,7 @@ class WindowBufferedSource final : public PipelineSource {
   Schema output_schema_;
   std::vector<Row> rows_;
   size_t cursor_{0};
+  size_t prev_batch_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t num_outputs_{0};
@@ -4320,6 +4325,7 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
   }
 
   if (!ooc_mode_) {
+    const size_t prev_size = in_mem_rows_.size();
     try {
       if (in_mem_rows_.capacity() == 0) {
         in_mem_rows_.reserve(input.Size());
@@ -4328,9 +4334,17 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
         in_mem_rows_.push_back(input.RowAt(r));
       }
     } catch (const std::bad_alloc&) {
+      in_mem_rows_.resize(prev_size);
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(chunk_bytes);
+      }
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "window in-memory input allocation failed");
     } catch (const std::length_error&) {
+      in_mem_rows_.resize(prev_size);
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(chunk_bytes);
+      }
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "window in-memory input is too large");
     }

@@ -1990,16 +1990,21 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       prep.min_k = lkp.store->column_min_int[lkp.store_pk_col];
       prep.max_k = lkp.store->column_max_int[lkp.store_pk_col];
-      prep.span = std::max<uint64_t>(
-          1ULL, static_cast<uint64_t>(prep.max_k) -
-                    static_cast<uint64_t>(prep.min_k) + 1ULL);
+      const uint64_t raw_diff = prep.max_k >= prep.min_k
+                                    ? static_cast<uint64_t>(prep.max_k) -
+                                          static_cast<uint64_t>(prep.min_k)
+                                    : 0ULL;
+      const __uint128_t span_u128 = static_cast<__uint128_t>(raw_diff) + 1U;
+      prep.span = raw_diff == std::numeric_limits<uint64_t>::max()
+                      ? std::numeric_limits<uint64_t>::max()
+                      : raw_diff + 1ULL;
       const auto nb_count = static_cast<uint32_t>(prep.blocks.size());
       uint32_t cur_nb = 0;
       for (size_t b = 0; b < PreparedDeferredPkLookup::kDirBuckets; ++b) {
-        const int64_t b_min =
-            prep.min_k +
-            static_cast<int64_t>((static_cast<__uint128_t>(prep.span) * b) >>
-                                 PreparedDeferredPkLookup::kDirShift);
+        const auto delta = static_cast<__int128>(
+            (span_u128 * b) >> PreparedDeferredPkLookup::kDirShift);
+        const auto b_min =
+            static_cast<int64_t>(static_cast<__int128>(prep.min_k) + delta);
         while (cur_nb + 1 < nb_count && prep.blk_max_keys[cur_nb] < b_min) {
           ++cur_nb;
         }
@@ -3385,30 +3390,51 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           const ProgramShape rshape = ClassifyProgram(*rprog);
           std::vector<slot_t> rcells;
           CollectLoadCells(*rprog, &rcells);
-          const size_t rcnt = right_build_count();
-          precomputed_right_disj.assign(rcnt, 0);
-          Row rscratch;
-          rscratch.values_.resize(left_width + right_width);
-          Value rtmp;
-          bool r_ok = true;
-          for (size_t ri = 0; ri < rcnt; ++ri) {
-            for (const slot_t cell : rcells) {
-              rscratch.values_[cell] = read_right_cell(
-                  static_cast<uint32_t>(ri), cell - left_width, &rtmp);
+          const size_t r_space =
+              right_col_only ? total_right_rows : right_ptr->rows.size();
+          if (r_space > 0 && r_space <= 524288) {
+            precomputed_right_disj.assign(r_space, 0);
+            Row rscratch;
+            rscratch.values_.resize(left_width + right_width);
+            Value rtmp;
+            bool r_ok = true;
+            auto eval_right_idx = [&](size_t ri) -> bool {
+              for (const slot_t cell : rcells) {
+                rscratch.values_[cell] = read_right_cell(
+                    static_cast<uint32_t>(ri), cell - left_width, &rtmp);
+              }
+              StatusOr<Value> rv =
+                  EvaluateProgramValue(*rprog, rshape, rscratch);
+              if (!rv.HasValue()) {
+                return false;
+              }
+              precomputed_right_disj[ri] = Truthy(rv.Value()) ? 1U : 0U;
+              return true;
+            };
+            if (right_col_only) {
+              for (size_t ri = 0; ri < total_right_rows; ++ri) {
+                if (!eval_right_idx(ri)) {
+                  r_ok = false;
+                  break;
+                }
+              }
+            } else {
+              for (const Row* br : build_rows) {
+                const auto ri =
+                    static_cast<size_t>(br - right_ptr->rows.data());
+                if (ri >= r_space || !eval_right_idx(ri)) {
+                  r_ok = false;
+                  break;
+                }
+              }
             }
-            StatusOr<Value> rv = EvaluateProgramValue(*rprog, rshape, rscratch);
-            if (!rv.HasValue()) {
-              r_ok = false;
-              break;
+            if (r_ok) {
+              left_disj_shape = ClassifyProgram(*lprog);
+              left_disj_program = std::move(lprog);
+              use_split_disj_residual = true;
+            } else {
+              precomputed_right_disj.clear();
             }
-            precomputed_right_disj[ri] = Truthy(rv.Value()) ? 1U : 0U;
-          }
-          if (r_ok) {
-            left_disj_shape = ClassifyProgram(*lprog);
-            left_disj_program = std::move(lprog);
-            use_split_disj_residual = true;
-          } else {
-            precomputed_right_disj.clear();
           }
         }
       }
@@ -3424,7 +3450,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       return true;
     }
     if (use_split_disj_residual) {
-      if (precomputed_right_disj[r_idx] == 0) {
+      if (r_idx >= precomputed_right_disj.size() ||
+          precomputed_right_disj[r_idx] == 0) {
         ASSIGN_OR_RETURN(Value, lverdict,
                          EvaluateProgramValue(*left_disj_program,
                                               left_disj_shape, left_row));
@@ -4114,7 +4141,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             dense_int_charge.reset();
           }
         }
-        if (!right_ptr->HasSpill() && b_count <= 524288) {
+        const size_t max_unique_int_rows =
+            Relation::HasAmpleMemoryBudget() ? 4194304ULL : 524288ULL;
+        if (!right_ptr->HasSpill() && b_count <= max_unique_int_rows) {
           size_t cap = 16;
           while (cap < b_count * 2) {
             cap <<= 1;
@@ -4173,8 +4202,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       if (can_pack) {
         packed_2x32_int_key = true;
+        const size_t max_unique_packed_rows =
+            Relation::HasAmpleMemoryBudget() ? 4194304ULL : 524288ULL;
         if (!left.HasSpill() && !right_ptr->HasSpill() && b_count > 0 &&
-            b_count <= 524288) {
+            b_count <= max_unique_packed_rows) {
           size_t cap = 16;
           while (cap < b_count * 2) {
             cap <<= 1;

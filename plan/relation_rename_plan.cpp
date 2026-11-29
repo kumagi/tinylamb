@@ -21,20 +21,22 @@
 namespace tinylamb {
 namespace {
 
-// Rewrites column qualifiers equal to `from` into `to` inside a requested
-// ordering expression so it can be matched against the child's physical
-// schema.
+// Rewrites column qualifiers equal to `from` (or unqualified columns that
+// resolve to `renamed_schema`) into `to` inside a requested ordering
+// expression so it can be matched against the child's physical schema.
 Expression TranslateQualifier(const Expression& expression,
-                              const std::string& from, const std::string& to) {
+                              const std::string& from, const std::string& to,
+                              const Schema& renamed_schema) {
   if (!expression || expression->Type() != TypeTag::kColumnValue) {
     return expression;
   }
   ColumnName column = expression->AsColumnValue().GetColumnName();
-  if (column.schema != from) {
-    return expression;
+  if (column.schema == from ||
+      (column.schema.empty() && renamed_schema.Offset(column) >= 0)) {
+    column.schema = to;
+    return ColumnValueExp(column);
   }
-  column.schema = to;
-  return ColumnValueExp(column);
+  return expression;
 }
 
 }  // namespace
@@ -65,7 +67,8 @@ bool RelationRenamePlan::IsOrderedBy(const std::vector<Expression>& expressions,
   std::vector<Expression> translated;
   translated.reserve(expressions.size());
   for (const Expression& expression : expressions) {
-    translated.push_back(TranslateQualifier(expression, relation_, physical_));
+    translated.push_back(
+        TranslateQualifier(expression, relation_, physical_, renamed_schema_));
   }
   return src_->IsOrderedBy(translated, ascending);
 }
@@ -77,7 +80,8 @@ bool RelationRenamePlan::IsOrderedBy(
   std::vector<Expression> translated;
   translated.reserve(expressions.size());
   for (const Expression& expression : expressions) {
-    translated.push_back(TranslateQualifier(expression, relation_, physical_));
+    translated.push_back(
+        TranslateQualifier(expression, relation_, physical_, renamed_schema_));
   }
   return src_->IsOrderedBy(translated, ascending, nulls_first);
 }

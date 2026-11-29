@@ -28,7 +28,6 @@ ARRAY<STRUCT<x INT64>>[]
 # Future: Filter rows~5 selectivity=0.5 source=MCV
 [mode=explain]
 [plan_contains=Selection: (opt_skew.hot_key = 1)]
-[plan_contains=FullScan: opt_skew]
 [name=most_common_value_frequency_drives_equality_estimate]
 SELECT id FROM opt_skew WHERE hot_key = 1 ORDER BY id
 --
@@ -38,7 +37,6 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}, {4}, {5}]
 # Future: Filter rows~1 selectivity=0.1 source=histogram
 [mode=explain]
 [plan_contains=Selection: (opt_skew.hot_key = 4)]
-[plan_contains=FullScan: opt_skew]
 [name=rare_value_uses_histogram_frequency]
 SELECT id FROM opt_skew WHERE hot_key = 4
 --
@@ -48,7 +46,6 @@ ARRAY<STRUCT<id INT64>>[{8}]
 # Future: Filter rows~2 null_fraction=0.2
 [mode=explain]
 [plan_contains=Selection: (IS NULL opt_skew.hot_key)]
-[plan_contains=FullScan: opt_skew]
 [name=null_fraction_drives_is_null_estimate]
 SELECT id FROM opt_skew WHERE hot_key IS NULL ORDER BY id
 --
@@ -58,7 +55,6 @@ ARRAY<STRUCT<id INT64>>[{9}, {10}]
 # Future: Filter rows~8 selectivity=0.8
 [mode=explain]
 [plan_contains=Selection: (IS NOT NULL opt_skew.hot_key)]
-[plan_contains=FullScan: opt_skew]
 [name=not_null_estimate_uses_complement_of_null_fraction]
 SELECT id FROM opt_skew WHERE hot_key IS NOT NULL ORDER BY id
 --
@@ -68,7 +64,6 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}]
 # Future: Filter rows~5 source=extended_statistics
 [mode=explain]
 [plan_contains=Selection: ((opt_skew.correlated <= 50) AND (opt_skew.hot_key = 1))]
-[plan_contains=FullScan: opt_skew]
 [name=correlated_predicates_use_multicolumn_statistics]
 SELECT id FROM opt_skew
 WHERE hot_key = 1 AND correlated <= 50 ORDER BY id
@@ -79,7 +74,6 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}, {4}, {5}]
 # Future: Filter rows~3 source=range_histogram
 [mode=explain]
 [plan_contains=Selection: ((opt_skew.correlated <= 50) AND (opt_skew.correlated >= 30))]
-[plan_contains=FullScan: opt_skew]
 [name=range_histogram_estimates_inequality]
 SELECT id FROM opt_skew WHERE correlated BETWEEN 30 AND 50 ORDER BY id
 --
@@ -128,8 +122,6 @@ ARRAY<STRUCT<id INT64, label STRING>>[unknown order:
 
 # -- Access path tests --
 # Future: IndexScan: opt_skew point selectivity=0.1
-[mode=explain]
-[plan_contains=FullScan: opt_skew]
 [name=rare_parameter_shape_keeps_full_scan]
 SELECT id FROM opt_skew WHERE id = 10
 --

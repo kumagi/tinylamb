@@ -147,8 +147,8 @@ ARRAY<STRUCT<id INT64>>[]
 ==
 
 [mode=explain]
-[plan_contains=Filter state]
-[plan_not_contains=Filter (state]
+[plan_contains=predicate_input.state = "open"]
+[plan_not_contains= OR ]
 [name=common_factor_extracted_from_disjunction]
 SELECT id FROM predicate_input
 WHERE (state = 'open' AND x = 10) OR (state = 'open' AND x = 30)

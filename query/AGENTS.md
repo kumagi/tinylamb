@@ -21,7 +21,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   `TINYLAMB_GOOGLESQL_EXECUTABLE --mode=parse -`, feeds stdin and enforces a
   timeout. Uses a 16-shard parse cache (capacity 1024) and one-second negative
   cache. Literal/comment-masked prepasses rewrite GROUP BY DISTINCT,
-  DISTINCT ON and FETCH WITH TIES syntax.
+  ILIKE / NOT ILIKE (`LOWER() LIKE LOWER()`), CREATE TABLE
+  `USING`/`ENGINE=`/`WITH(engine=...)` (`OPTIONS(engine=...)`),
+  DISTINCT ON, and FETCH WITH TIES syntax.
 - `googlesql_ast.{hpp,cpp}` + `googlesql_ast_visitor.{hpp,cpp}` — AST dump to
   Statement IR. Missing set-operation text is recovered from source byte ranges.
 - `statement.hpp` — statement types and `SelectStatement`, `SelectSource`,
@@ -32,7 +34,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   SELECT/UPDATE/DELETE retain parameter slots and rebind on replay. A SELECT
   replay slower than 50 ms and eight times its first replay is replanned.
   INSERT uses a per-execution slot clone in the process-global cache.
-  EXPLAIN and non-templatable SQL do not participate. Plans based on measured
+  EXPLAIN never participates; non-templatable SQL with literals is parsed
+  verbatim, while literal-free SELECTs may replay audited immutable artifacts
+  from the compiled-plan cache. Plans based on measured
   clustered order (`AnyResolvedTableHasClusteredOrder`) must not be cached:
   row mutation can invalidate the order proof and any folded LIMIT/sort.
 - `query_data.{hpp,cpp}` — optimizer input, compiled into `tinylamb_executor`

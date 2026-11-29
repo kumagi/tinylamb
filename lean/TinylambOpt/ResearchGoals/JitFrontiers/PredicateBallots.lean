@@ -67,8 +67,8 @@ def skipRhs (k : Test) : Prop := ∀ m a b c, well a → well b → well c → g
   gate m (k.emit a b)=gate m (k.emit a c)
 
 /-- Every requested RHS lane has two possible RHS tags that change its observable result. -/
-def minimalDemand (k : Test) : Prop := ∀ a i, well a → i<64 → (k.demand a).getLsbD i=true ↔
-  ∃ u v, k.scalar (lane a i) u ≠ k.scalar (lane a i) v
+def minimalDemand (k : Test) : Prop := ∀ a i, well a → i<64 → ((k.demand a).getLsbD i=true ↔
+  ∃ u v, k.scalar (lane a i) u ≠ k.scalar (lane a i) v)
 
 /-- LIMIT 1 must choose the earliest of a qualifying lane and a failing lane. -/
 def limitBeforeFault (k : Test) : Prop := ∀ m a b, well a → well b → let out:=gate m (k.emit a b)

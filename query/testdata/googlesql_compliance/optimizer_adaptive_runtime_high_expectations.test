@@ -104,7 +104,7 @@ ARRAY<STRUCT<id INT64>>[{8}, {7}, {6}]
 ==
 
 [mode=explain_analyze]
-[plan_contains=HashAggregate (groups=6, input_rows=8]
+[plan_contains=input_rows=8 groups=6]
 [name=hash_aggregate_reports_groups_and_input]
 SELECT k, COUNT(*) AS n FROM opt_probe GROUP BY k
 --
@@ -168,7 +168,7 @@ ARRAY<STRUCT<id INT64>>[{7}, {8}]
 
 [mode=explain_analyze]
 [plan_contains=MemoryPeak]
-[plan_contains=spill_partitions=0]
+[plan_contains=relation_spills=0]
 [plan_contains=HashJoin]
 [name=join_reports_memory_peak_and_no_spill]
 SELECT COUNT(*) AS n FROM opt_probe p1 JOIN opt_probe p2 ON p1.k = p2.k

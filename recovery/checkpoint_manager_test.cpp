@@ -566,6 +566,18 @@ TEST_F(CheckpointManagerTest, ConcurrentStartStopDoesNotDeadlock) {
   manager.Stop();
 }
 
+TEST_F(CheckpointManagerTest,
+       WriteCheckpointOnEmptyWalIsNoOpAndReopensCleanly) {
+  ASSERT_EQ(logger_->BufferedLSN(), 0U);
+  ASSERT_EQ(std::filesystem::file_size(prefix_ + ".db"), 0U);
+
+  ASSIGN_OR_ASSERT_FAIL(lsn_t, replay_start, cm_->WriteCheckpoint());
+
+  EXPECT_EQ(replay_start, 0U);
+  EXPECT_EQ(std::filesystem::file_size(prefix_ + ".db"), 0U);
+  Open(0);
+}
+
 TEST(CheckpointManagerNullTest, WriteCheckpointWithoutLoggerReturnsError) {
   CheckpointManager manager("null_logger_ckpt-" + RandomString(), nullptr,
                             nullptr, 0);

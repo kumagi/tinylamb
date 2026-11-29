@@ -109,9 +109,9 @@ PostgreSQL-compatible TCP server
 ================================
 
 `tinylamb_server` exposes the same SQL engine through PostgreSQL's version 3
-wire protocol. It uses a non-blocking `epoll` event loop and accepts multiple
-TCP clients. The standard-input `tinylamb` executable remains available for
-scripts and debugging.
+wire protocol. It uses a non-blocking cross-platform event loop
+(`platform::EventPoller`) and accepts multiple TCP clients. The standard-input
+`tinylamb` executable remains available for scripts and debugging.
 
 ```console
 cmake --build build -j --target tinylamb_server
@@ -122,24 +122,29 @@ cmake --build build -j --target tinylamb_server
 psql -X "host=127.0.0.1 port=54321 user=tinylamb dbname=warehouse sslmode=prefer"
 ```
 
-The server supports PostgreSQL startup negotiation, trust authentication,
+The server supports PostgreSQL startup negotiation, trust authentication
+(default on loopback) or cleartext password authentication when
+`TINYLAMB_SERVER_PASSWORD` is set,
 simple queries and extended-query messages (`Parse`/`Bind`/`Describe`/`Execute`/
 `Close`/`Sync`/`Flush`), text and binary result rows and NULLs, command tags,
 error responses, and `BEGIN`/`COMMIT`/`ROLLBACK`. Read-only `SELECT` messages and ordinary
 session statements (`INSERT`/`UPDATE`/`DELETE`/`MERGE`, transaction control,
 and `SET`) run on a shared worker pool, with one in-flight task per session,
-so independent clients do not block the epoll I/O loop. `WITH`/`EXPLAIN`
+so independent clients do not block the I/O event loop. `WITH`/`EXPLAIN`
 that can wrap writes, DDL/catalog changes, and sessions that created TEMP
 objects stay on the event-loop path. The pool is configured with the
 historical `--read-workers` flag (also called `read_worker_threads`): the
 default is the detected hardware concurrency capped at 16. The flag accepts
 0..1024 (0 runs inline on the event loop); values above the server cap of 16
-are clamped to 16 with a warning at startup. TLS/GSS encryption
+are clamped to 16 with a warning at startup. Idle clients are disconnected after
+`--idle-timeout` seconds (default `3600`, `0` disables). TLS/GSS encryption
 requests are declined and
 clients continue over plain TCP. The default bind address is
-`127.0.0.1`; binding to a non-loopback address should only be done on a trusted
-network. `COPY`, catalog compatibility for
-psql backslash commands such as `\dt`, and PostgreSQL user/password management
+`127.0.0.1`; listening on a non-loopback address requires
+`TINYLAMB_SERVER_PASSWORD` unless `--allow-unauthenticated-remote` is passed,
+and should only be done on a trusted network because connections are unencrypted.
+`COPY`, catalog compatibility for
+psql backslash commands such as `\dt`, and multi-user PostgreSQL role management
 are not implemented yet.
 
 Read scaling can be measured with the bundled PostgreSQL-protocol benchmark

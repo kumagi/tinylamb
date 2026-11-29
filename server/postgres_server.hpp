@@ -44,6 +44,12 @@ struct PostgresServerOptions {
   // Clients sending nothing for this long are disconnected. Zero disables
   // the sweep.
   std::chrono::seconds idle_timeout{3600};
+  // Optional shared password enforced via PostgreSQL v3
+  // AuthenticationCleartextPassword. When empty, loopback listeners accept
+  // connections without a password; non-loopback listeners fail closed unless
+  // password is set or allow_unauthenticated_remote is true.
+  std::string password{};
+  bool allow_unauthenticated_remote{false};
 };
 
 // Upper bound on the shared read/DML worker pool regardless of the requested

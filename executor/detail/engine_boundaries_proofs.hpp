@@ -172,8 +172,9 @@ namespace tinylamb::benchmark_rematch {
   if (part_buf_bytes == 0 || memory_budget < part_buf_bytes) {
     return 1;
   }
+  const size_t max_partitions = memory_budget / part_buf_bytes;
   size_t p = 1;
-  while ((p << 1U) * part_buf_bytes <= memory_budget) {
+  while (p <= max_partitions / 2) {
     p <<= 1U;
   }
   return p;

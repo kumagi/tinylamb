@@ -59,8 +59,13 @@ std::shared_ptr<QueryMemoryCharge> TryReserveQueryMemory(size_t bytes) {
   if (!QueryMemoryBudget::Global().TryReserve(bytes)) {
     return nullptr;
   }
-  return std::make_shared<QueryMemoryCharge>(
-      QueryMemoryCharge::kAlreadyReserved{}, bytes);
+  try {
+    return std::make_shared<QueryMemoryCharge>(
+        QueryMemoryCharge::kAlreadyReserved{}, bytes);
+  } catch (...) {
+    QueryMemoryBudget::Global().Release(bytes);
+    throw;
+  }
 }
 
 Relation::Relation(Relation&& other) noexcept
@@ -226,10 +231,11 @@ size_t Relation::MaxResidentRelationBytes() noexcept {
   if (rem == static_cast<size_t>(-1)) {
     return size_t{2} << 30;
   }
-  if (rem >= (size_t{2} << 30)) {
-    return std::min<size_t>(rem / 4, size_t{4} << 30);
+  if (rem <= (size_t{256} << 20)) {
+    return kMaxResidentRelationBytes;
   }
-  return kMaxResidentRelationBytes;
+  return std::clamp<size_t>(rem / 2, kMaxResidentRelationBytes,
+                            size_t{4} << 30);
 }
 
 void Relation::FlushPendingCharge() {

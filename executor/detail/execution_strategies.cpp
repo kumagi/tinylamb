@@ -442,8 +442,9 @@ std::optional<int64_t> PeriodicSeek(int64_t lo, int64_t hi, int64_t period,
   if (period <= 0 || phase < 0 || phase >= period || lo > hi) {
     return std::nullopt;
   }
-  const int64_t rem = ((lo % period) + period) % period;
-  const int64_t delta = (phase - rem + period) % period;
+  const __int128 p128 = period;
+  const __int128 rem = ((static_cast<__int128>(lo) % p128) + p128) % p128;
+  const __int128 delta = (static_cast<__int128>(phase) - rem + p128) % p128;
   const __int128 cand = static_cast<__int128>(lo) + delta;
   if (cand > hi) {
     return std::nullopt;

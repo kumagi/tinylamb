@@ -24,7 +24,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.GrayTile
     (`n ≤ 8`, `width ≤ 5`, `base/step/b.base/b.step ∈ [-2,2]`,
     `b.start ≤ 3`, `0 < b.stride ≤ 3`, `b.n ≤ 4`) found no counterexample.
     The proof reuses the established generic row/lane aligned-product lemma
-    instantiated for `GrayTile.layout` in `Auto_EncodedPages_P9`. -/
+    instantiated for `GrayTile.layout` in `EncodedPages.WaveLaneAndGrayTileProgressions.GrayTile`. -/
 theorem sound_GrayTile_AlignedProduct :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.GrayTile.AlignedProduct.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.WaveLaneAndGrayTileProgressions.GrayTile.GrayTile_AlignedProduct

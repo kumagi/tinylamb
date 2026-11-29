@@ -557,7 +557,7 @@ CMake: add_library(tinylamb_distributed ...) + tinylamb::distributed ALIAS、
 
 ## 14. 非目標
 
-- Byzantine 耐性、認証・TLS(既存サーバも未対応)
+- Byzantine 耐性、認証・TLS(認証は `TINYLAMB_SERVER_PASSWORD` による cleartext 認証を実装済み、TLS は未対応)
 - マルチシャード分散トランザクション(Phase 5 以降)
 - Chain Replication / CRAQ(読み出しスケールの将来候補として言及のみ)
 - SQL レベルの分散結合、グローバルスキーマ管理

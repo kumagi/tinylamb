@@ -823,8 +823,8 @@ class PaxChunk final {
                  // bitcast cells and no nulls (raw 0 would silently make
                  // an unsorted column look monotone).
                  // [s u8][ng u16 BE]
-                 // [dir: ng x (msb u64 BE][base u64 BE][row_start u16 BE][w
-                 //   u8]) -- 19B per group, msb strictly ascending,
+                 // [dir: ng x (msb u64 BE, base u64 BE, row_start u16 BE, w
+                 //   u8) -- 19B per group, msb strictly ascending,
                  //   row_start[0] == 0 strictly ascending, base < 2^s,
                  //   w <= s and w == BitsNeeded(largest delta in the
                  //   group) (0 = every lsbits equals base); the group's
@@ -2458,7 +2458,7 @@ std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
 // aggregate columns only for the selected rows (late materialization), and the
 // WASM pushdown surface can build/consume the same representation.
 struct PaxSelectionVector {
-  std::vector<uint64_t> bits;  // row_count/64 words, row-major
+  std::vector<uint64_t> bits;  // (row_count + 63) / 64 words, row-major
   uint64_t count = 0;          // number of set bits
 };
 

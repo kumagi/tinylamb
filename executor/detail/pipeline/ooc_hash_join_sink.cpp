@@ -1030,6 +1030,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     rf_builder.Reserve(join_ctx_->build_rows.size());
   }
 
+  const bool small_build_rf =
+      (spec.kind == JoinKind::kInner && !join_ctx_->any_null_safe &&
+       !join_ctx_->build_rows.empty() &&
+       join_ctx_->build_rows.size() <= kSmallBuildThreshold &&
+       build_cols.size() == 1);
+  size_t small_build_distinct_keys = 0;
+
   for (size_t i = join_ctx_->build_rows.size(); i > 0; --i) {
     const size_t idx = i - 1;
     const Row& row = join_ctx_->build_rows[idx];
@@ -1037,6 +1044,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         row, build_cols, join_ctx_->key_mode, join_ctx_->int_key_type,
         &key_scratch_, ns, join_ctx_->any_null_safe);
     if (k.valid) {
+      if (small_build_rf &&
+          join_ctx_->hash_index.Find(k.hash, k.int_key, key_scratch_) ==
+              JoinHashIndex::kNil) {
+        ++small_build_distinct_keys;
+      }
       join_ctx_->hash_index.Insert(k.hash, k.int_key, key_scratch_, idx);
       // Mirror ExtractJoinKey's guard: a build row may be narrower than the
       // schema (partial projection), so the key slot must be range-checked
@@ -1051,11 +1063,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     }
   }
 
-  join_ctx_->small_build_runtime_filter =
-      (spec.kind == JoinKind::kInner && !join_ctx_->any_null_safe &&
-       !join_ctx_->build_rows.empty() &&
-       join_ctx_->build_rows.size() <= kSmallBuildThreshold &&
-       build_cols.size() == 1);
+  join_ctx_->small_build_runtime_filter = small_build_rf;
+  join_ctx_->small_build_distinct_keys = small_build_distinct_keys;
 
   if (collect_rf) {
     const ValueType effective_type =
@@ -1951,6 +1960,14 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   const size_t total_cap = GraceTotalStagingCapFor(active_budget);
   QueryMemoryGrant::LocalBatchCache* cache_ptr =
       grant_cache_.has_value() ? &*grant_cache_ : nullptr;
+  struct CacheReleaseGuard {
+    QueryMemoryGrant::LocalBatchCache* cache;
+    ~CacheReleaseGuard() {
+      if (cache != nullptr) {
+        cache->ReleaseAll();
+      }
+    }
+  } cache_release_guard{cache_ptr};
   std::vector<std::unique_ptr<SpillSegmentWriter>> p_writers(fanout);
   std::vector<DataChunk> p_chunks(fanout);
   std::vector<size_t> p_chunk_bytes(fanout, 0);
@@ -1990,6 +2007,40 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     }
   }
 
+  std::vector<SpillSegmentId> finished_probe_segs(fanout,
+                                                  kInvalidSpillSegmentId);
+  struct ProbeSegGuard {
+    SpillStore* store;
+    std::vector<SpillSegmentId>* segs;
+    bool committed{false};
+    ~ProbeSegGuard() {
+      if (!committed && store != nullptr && segs != nullptr) {
+        for (SpillSegmentId seg : *segs) {
+          if (seg != kInvalidSpillSegmentId) {
+            store->DropSegment(seg);
+          }
+        }
+      }
+    }
+  } probe_seg_guard{&ctx->spill_store, &finished_probe_segs};
+
+  for (size_t b = 0; b < fanout; ++b) {
+    RETURN_IF_FAIL(FlushGraceBucket(b, p_writers, p_chunks, p_chunk_bytes,
+                                    &total_chunk_bytes, cache_ptr, &scratch));
+    const OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
+    if (p_row_counts[b] == 0) {
+      p_writers[b]->Abort();
+      continue;
+    }
+    if (bb.row_count == 0 &&
+        !ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
+      p_writers[b]->Abort();
+      continue;
+    }
+    ASSIGN_OR_RETURN(SpillSegmentId, pseg, p_writers[b]->Finish(false));
+    finished_probe_segs[b] = pseg;
+  }
+
   try {
     pending_pairs_.reserve(pending_pairs_.size() + fanout);
   } catch (const std::bad_alloc&) {
@@ -1997,11 +2048,8 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
                        "Grace hash join pending_pairs_ out of memory");
   }
   for (size_t b = 0; b < fanout; ++b) {
-    RETURN_IF_FAIL(FlushGraceBucket(b, p_writers, p_chunks, p_chunk_bytes,
-                                    &total_chunk_bytes, cache_ptr, &scratch));
     OocBuildSpillBucket& bb = join_ctx_->build_buckets[b];
     if (p_row_counts[b] == 0) {
-      p_writers[b]->Abort();
       if (bb.row_count > 0 &&
           ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
         pending_pairs_.push_back(PendingJoinPair{
@@ -2022,44 +2070,38 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
       }
       continue;
     }
-
     if (bb.row_count == 0) {
       if (ShouldKeepProbeOnlyUnmatched(spec.kind, spec.build_left)) {
-        ASSIGN_OR_RETURN(SpillSegmentId, pseg, p_writers[b]->Finish(false));
         pending_pairs_.push_back(PendingJoinPair{
             .build_seg = kInvalidSpillSegmentId,
             .build_rows = 0,
             .build_bytes = 0,
             .build_parent_bytes = join_ctx_->total_build_bytes,
-            .probe_seg = pseg,
+            .probe_seg = finished_probe_segs[b],
             .probe_rows = p_row_counts[b],
             .probe_bytes = p_est_bytes[b],
             .depth = 0,
             .bit_offset = join_ctx_->root_fanout_bits,
         });
-      } else {
-        p_writers[b]->Abort();
+        finished_probe_segs[b] = kInvalidSpillSegmentId;
       }
       continue;
     }
-
-    ASSIGN_OR_RETURN(SpillSegmentId, pseg, p_writers[b]->Finish(false));
     pending_pairs_.push_back(PendingJoinPair{
         .build_seg = bb.segment_id,
         .build_rows = bb.row_count,
         .build_bytes = bb.estimated_bytes,
         .build_parent_bytes = join_ctx_->total_build_bytes,
-        .probe_seg = pseg,
+        .probe_seg = finished_probe_segs[b],
         .probe_rows = p_row_counts[b],
         .probe_bytes = p_est_bytes[b],
         .depth = 0,
         .bit_offset = join_ctx_->root_fanout_bits,
     });
     bb.segment_id = kInvalidSpillSegmentId;
+    finished_probe_segs[b] = kInvalidSpillSegmentId;
   }
-  if (cache_ptr != nullptr) {
-    cache_ptr->ReleaseAll();
-  }
+  probe_seg_guard.committed = true;
   return Status::kSuccess;
 }
 
@@ -2295,12 +2337,14 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   if (opened_) {
     return Status::kSuccess;
   }
-  opened_ = true;
-  if (join_ctx_->resident_guard.has_value()) {
-    consumer_guard_ = std::move(join_ctx_->resident_guard);
-    join_ctx_->resident_guard.reset();
-  } else if (ctx != nullptr) {
-    consumer_guard_.emplace(&ctx->grant);
+  probe_eof_ = false;
+  if (!consumer_guard_.has_value()) {
+    if (join_ctx_->resident_guard.has_value()) {
+      consumer_guard_ = std::move(join_ctx_->resident_guard);
+      join_ctx_->resident_guard.reset();
+    } else if (ctx != nullptr) {
+      consumer_guard_.emplace(&ctx->grant);
+    }
   }
   if (join_ctx_->spec.kind == JoinKind::kInner && join_ctx_->finalized &&
       join_ctx_->build_total_rows == 0) {
@@ -2308,6 +2352,7 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
     probe_eof_ = true;
     join_ctx_->ReleaseResidentMemory();
     consumer_guard_.reset();
+    opened_ = true;
     return Status::kSuccess;
   }
   join_ctx_->probe_opened = true;
@@ -2342,6 +2387,7 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   } else {
     EnableFilteredProbe();
   }
+  opened_ = true;
   return Status::kSuccess;
 }
 
@@ -2643,9 +2689,8 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
     if (join_ctx_->small_build_runtime_filter) {
       const size_t total_rejected = join_ctx_->dynamic_filter_rejected +
                                     join_ctx_->dynamic_filter_null_rejected;
-      out << child_pad
-          << "RuntimeFilter type=exact_set keys=" << join_ctx_->build_total_rows
-          << "\n"
+      out << child_pad << "RuntimeFilter type=exact_set keys="
+          << join_ctx_->small_build_distinct_keys << "\n"
           << child_pad << "probe_rows_rejected=" << total_rejected << "\n"
           << child_pad << "probe_rows_null_rejected="
           << join_ctx_->dynamic_filter_null_rejected << "\n";

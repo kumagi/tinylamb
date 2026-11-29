@@ -1,7 +1,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#ifndef _WIN32
+// NOLINTNEXTLINE(modernize-deprecated-headers) POSIX tzset
+#include <time.h>
+#endif
 #include <limits>
 #include <memory>
 #include <optional>
@@ -708,6 +713,23 @@ TEST(FunctionCallAstTest, StringScalarParity) {
       FunctionCallExp("initcap", {ConstantValueExp(Value("hello world"))})
           ->Evaluate(dummy_row, dummy_schema);
   EXPECT_EQ(init_val, Value("Hello World"));
+  EXPECT_EQ(FunctionCallExp("initcap", {ConstantValueExp(Value("o'brien a=b"))})
+                ->Evaluate(dummy_row, dummy_schema),
+            Value("O'brien A=b"));
+  EXPECT_EQ(FunctionCallExp("initcap", {ConstantValueExp(Value("foo`bar-baz"))})
+                ->Evaluate(dummy_row, dummy_schema),
+            Value("Foo`bar-Baz"));
+
+  // soundex skips leading non-alpha characters
+  EXPECT_EQ(FunctionCallExp("soundex", {ConstantValueExp(Value("123Robert"))})
+                ->Evaluate(dummy_row, dummy_schema),
+            Value("R163"));
+  EXPECT_EQ(FunctionCallExp("soundex", {ConstantValueExp(Value("---abc"))})
+                ->Evaluate(dummy_row, dummy_schema),
+            Value("A120"));
+  EXPECT_EQ(FunctionCallExp("soundex", {ConstantValueExp(Value("12345"))})
+                ->Evaluate(dummy_row, dummy_schema),
+            Value(""));
 
   // translate
   auto trans_val =
@@ -1608,6 +1630,374 @@ TEST(FunctionCallTest, FormatRejectsExcessiveWidthAndPrecisionWithoutOom) {
                  Value(int64_t{3}), Value(std::string("hello"))});
   ASSERT_TRUE(ok.HasValue());
   EXPECT_EQ(ok.Value(), Value(std::string("  hel")));
+}
+
+TEST(FunctionCallTest, DateAddSubSupportsQuarterAndWeekInAst) {
+  Row dummy_row;
+  Schema dummy_schema;
+  const Value jan15 = Value::Date("2024-01-15");
+
+  const auto add_q =
+      FunctionCallExp("date_add", {ConstantValueExp(jan15),
+                                   IntervalExpressionExp(1, "quarter")})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto sub_q =
+      FunctionCallExp("date_sub", {ConstantValueExp(jan15),
+                                   IntervalExpressionExp(1, "quarters")})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto add_w =
+      FunctionCallExp("date_add", {ConstantValueExp(jan15),
+                                   IntervalExpressionExp(1, "week")})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto sub_w =
+      FunctionCallExp("date_sub", {ConstantValueExp(jan15),
+                                   IntervalExpressionExp(2, "weeks")})
+          ->TryEvaluate(dummy_row, dummy_schema);
+
+  ASSERT_TRUE(add_q.HasValue()) << add_q.GetStatus();
+  EXPECT_EQ(add_q.Value(), Value::Date("2024-04-15"));
+  ASSERT_TRUE(sub_q.HasValue()) << sub_q.GetStatus();
+  EXPECT_EQ(sub_q.Value(), Value::Date("2023-10-15"));
+  ASSERT_TRUE(add_w.HasValue()) << add_w.GetStatus();
+  EXPECT_EQ(add_w.Value(), Value::Date("2024-01-22"));
+  ASSERT_TRUE(sub_w.HasValue()) << sub_w.GetStatus();
+  EXPECT_EQ(sub_w.Value(), Value::Date("2024-01-01"));
+}
+
+TEST(FunctionCallTest, ExtractSupportsQuarterWeekAndTimePartsInAst) {
+  Row dummy_row;
+  Schema dummy_schema;
+  const Value may15 = Value::Date("2024-05-15");
+  const Value dt("2024-05-15 14:35:42.123456");
+
+  auto eval = [&](const std::string& fn, const Value& arg) {
+    return FunctionCallExp(fn, {ConstantValueExp(arg)})
+        ->TryEvaluate(dummy_row, dummy_schema);
+  };
+
+  const auto quarter = eval("extract_quarter", may15);
+  const auto week = eval("extract_week", may15);
+  const auto week_mon = eval("extract_week(monday)", may15);
+  const auto dow = eval("extract_dayofweek", may15);
+  const auto weekday = eval("extract_weekday", may15);
+  const auto doy = eval("extract_dayofyear", may15);
+  const auto isoyear = eval("extract_isoyear", may15);
+  const auto isoweek = eval("extract_isoweek", may15);
+  const auto hour = eval("extract_hour", dt);
+  const auto minute = eval("extract_minute", dt);
+  const auto second = eval("extract_second", dt);
+  const auto milli = eval("extract_millisecond", dt);
+  const auto micro = eval("extract_microsecond", dt);
+  const auto date_part_expr =
+      FunctionCallExp("extract_date", {ConstantValueExp(dt)});
+  const auto time_part_expr =
+      FunctionCallExp("extract_time", {ConstantValueExp(dt)});
+  const auto datetime_part_expr =
+      FunctionCallExp("extract_datetime", {ConstantValueExp(dt)});
+  const auto quarter_expr =
+      FunctionCallExp("extract_quarter", {ConstantValueExp(may15)});
+  const auto date_part = date_part_expr->TryEvaluate(dummy_row, dummy_schema);
+  const auto time_part = time_part_expr->TryEvaluate(dummy_row, dummy_schema);
+  const auto datetime_part =
+      datetime_part_expr->TryEvaluate(dummy_row, dummy_schema);
+  const auto bogus = eval("extract_bogus", may15);
+
+  ASSERT_TRUE(quarter.HasValue()) << quarter.GetStatus();
+  EXPECT_EQ(quarter.Value(), Value(int64_t{2}));
+  ASSERT_TRUE(week.HasValue()) << week.GetStatus();
+  EXPECT_EQ(week.Value(), Value(int64_t{19}));
+  ASSERT_TRUE(week_mon.HasValue()) << week_mon.GetStatus();
+  EXPECT_EQ(week_mon.Value(), Value(int64_t{20}));
+  ASSERT_TRUE(dow.HasValue()) << dow.GetStatus();
+  EXPECT_EQ(dow.Value(), Value(int64_t{4}));
+  ASSERT_TRUE(weekday.HasValue()) << weekday.GetStatus();
+  EXPECT_EQ(weekday.Value(), Value(int64_t{3}));
+  ASSERT_TRUE(doy.HasValue()) << doy.GetStatus();
+  EXPECT_EQ(doy.Value(), Value(int64_t{136}));
+  ASSERT_TRUE(isoyear.HasValue()) << isoyear.GetStatus();
+  EXPECT_EQ(isoyear.Value(), Value(int64_t{2024}));
+  ASSERT_TRUE(isoweek.HasValue()) << isoweek.GetStatus();
+  EXPECT_EQ(isoweek.Value(), Value(int64_t{20}));
+  ASSERT_TRUE(hour.HasValue()) << hour.GetStatus();
+  EXPECT_EQ(hour.Value(), Value(int64_t{14}));
+  ASSERT_TRUE(minute.HasValue()) << minute.GetStatus();
+  EXPECT_EQ(minute.Value(), Value(int64_t{35}));
+  ASSERT_TRUE(second.HasValue()) << second.GetStatus();
+  EXPECT_EQ(second.Value(), Value(int64_t{42}));
+  ASSERT_TRUE(milli.HasValue()) << milli.GetStatus();
+  EXPECT_EQ(milli.Value(), Value(int64_t{123}));
+  ASSERT_TRUE(micro.HasValue()) << micro.GetStatus();
+  EXPECT_EQ(micro.Value(), Value(int64_t{123456}));
+  ASSERT_TRUE(date_part.HasValue()) << date_part.GetStatus();
+  EXPECT_EQ(date_part.Value(), may15);
+  EXPECT_EQ(date_part_expr->ResultType(dummy_schema).GetType(), TypeTag::kDate);
+  EXPECT_EQ(date_part_expr->ResultType(dummy_schema, dummy_schema).GetType(),
+            TypeTag::kDate);
+  ASSERT_TRUE(time_part.HasValue()) << time_part.GetStatus();
+  EXPECT_EQ(time_part.Value(), Value("14:35:42.123456"));
+  EXPECT_EQ(time_part_expr->ResultType(dummy_schema).GetType(),
+            TypeTag::kVarChar);
+  EXPECT_EQ(time_part_expr->ResultType(dummy_schema, dummy_schema).GetType(),
+            TypeTag::kVarChar);
+  ASSERT_TRUE(datetime_part.HasValue()) << datetime_part.GetStatus();
+  EXPECT_EQ(datetime_part.Value(), Value("2024-05-15 14:35:42.123456"));
+  EXPECT_EQ(datetime_part_expr->ResultType(dummy_schema).GetType(),
+            TypeTag::kVarChar);
+  EXPECT_EQ(
+      datetime_part_expr->ResultType(dummy_schema, dummy_schema).GetType(),
+      TypeTag::kVarChar);
+  EXPECT_EQ(quarter_expr->ResultType(dummy_schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(quarter_expr->ResultType(dummy_schema, dummy_schema).GetType(),
+            TypeTag::kBigInt);
+  EXPECT_FALSE(bogus.HasValue());
+}
+
+TEST(FunctionCallTest, ErrorAndSafeConvertBytesToStringInAst) {
+  Row dummy_row;
+  Schema dummy_schema;
+  const auto err_expr =
+      FunctionCallExp("error", {ConstantValueExp(Value("boom"))});
+  const auto err_null_expr =
+      FunctionCallExp("error", {ConstantValueExp(Value())});
+  const auto safe_conv_expr =
+      FunctionCallExp("safe_convert_bytes_to_string",
+                      {ConstantValueExp(Value(std::string("a\xff"
+                                                          "b")))});
+  const auto safe_conv_null_expr = FunctionCallExp(
+      "safe_convert_bytes_to_string", {ConstantValueExp(Value())});
+
+  const auto err_res = err_expr->TryEvaluate(dummy_row, dummy_schema);
+  const auto err_null_res = err_null_expr->TryEvaluate(dummy_row, dummy_schema);
+  const auto conv_res = safe_conv_expr->TryEvaluate(dummy_row, dummy_schema);
+  const auto conv_null_res =
+      safe_conv_null_expr->TryEvaluate(dummy_row, dummy_schema);
+
+  ASSERT_FALSE(err_res.HasValue());
+  EXPECT_EQ(err_res.GetStatus().GetMessage(), "generic::out_of_range: boom");
+  ASSERT_FALSE(err_null_res.HasValue());
+  EXPECT_EQ(err_null_res.GetStatus().GetMessage(), "ERROR: user-raised");
+  ASSERT_TRUE(conv_res.HasValue()) << conv_res.GetStatus();
+  EXPECT_EQ(conv_res.Value(), Value(std::string("a\xEF\xBF\xBD"
+                                                "b")));
+  ASSERT_TRUE(conv_null_res.HasValue()) << conv_null_res.GetStatus();
+  EXPECT_TRUE(conv_null_res.Value().IsNull());
+}
+
+TEST(FunctionCallTest, FormatTimestampSupportsLongOutputsInAst) {
+  Row dummy_row;
+  Schema dummy_schema;
+  std::string long_fmt;
+  std::string expected;
+  for (int i = 0; i < 48; ++i) {
+    long_fmt += "%Y";
+    expected += "2020";
+  }
+  const auto expr = FunctionCallExp(
+      "format_timestamp", {ConstantValueExp(Value(std::move(long_fmt))),
+                           ConstantValueExp(Value("2020-01-01 00:00:00+00"))});
+
+  const auto result = expr->TryEvaluate(dummy_row, dummy_schema);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  EXPECT_EQ(result.Value(), Value(std::move(expected)));
+}
+
+TEST(FunctionCallTest, ParseTimestampAndDatetimeRejectImpossibleDatesInAst) {
+  Row dummy_row;
+  Schema dummy_schema;
+  const auto bad_ts = FunctionCallExp(
+      "parse_timestamp", {ConstantValueExp(Value("%Y-%m-%d %H:%M:%S")),
+                          ConstantValueExp(Value("2024-02-30 12:00:00")),
+                          ConstantValueExp(Value("UTC"))});
+  const auto bad_dt = FunctionCallExp(
+      "parse_datetime", {ConstantValueExp(Value("%Y-%m-%d %H:%M:%S")),
+                         ConstantValueExp(Value("2023-02-29 12:00:00"))});
+  const auto good_dt = FunctionCallExp(
+      "parse_datetime", {ConstantValueExp(Value("%Y-%m-%d %H:%M:%S")),
+                         ConstantValueExp(Value("2024-02-29 12:00:00"))});
+
+  const auto bad_ts_res = bad_ts->TryEvaluate(dummy_row, dummy_schema);
+  const auto bad_dt_res = bad_dt->TryEvaluate(dummy_row, dummy_schema);
+  const auto good_dt_res = good_dt->TryEvaluate(dummy_row, dummy_schema);
+
+  EXPECT_FALSE(bad_ts_res.HasValue());
+  EXPECT_FALSE(bad_dt_res.HasValue());
+  ASSERT_TRUE(good_dt_res.HasValue()) << good_dt_res.GetStatus();
+  EXPECT_EQ(good_dt_res.Value(), Value("2024-02-29 12:00:00"));
+}
+
+TEST(FunctionCallTest, LikeRejectsTrailingUnescapedBackslash) {
+  Row dummy_row;
+  Schema dummy_schema;
+  const auto bad_like = BinaryExpressionExp(ConstantValueExp(Value("a\\")),
+                                            BinaryOperation::kLike,
+                                            ConstantValueExp(Value("a\\")));
+  const auto good_like = BinaryExpressionExp(ConstantValueExp(Value("a\\")),
+                                             BinaryOperation::kLike,
+                                             ConstantValueExp(Value("a\\\\")));
+
+  const auto bad_res = bad_like->TryEvaluate(dummy_row, dummy_schema);
+  const auto good_res = good_like->TryEvaluate(dummy_row, dummy_schema);
+
+  ASSERT_FALSE(bad_res.HasValue());
+  EXPECT_NE(
+      ToString(bad_res.GetStatus()).find("LIKE pattern ends with a backslash"),
+      std::string::npos);
+  ASSERT_TRUE(good_res.HasValue()) << good_res.GetStatus();
+  EXPECT_EQ(good_res.Value(), Value(true));
+}
+
+TEST(FunctionCallTest, RegexpStringFunctionsMatchDotAsUtf8CodePoint) {
+  Row dummy_row;
+  Schema dummy_schema;
+  const Value text(
+      std::string("a\xC3\xA9"
+                  "b"));
+  const Value pat("a.b");
+
+  const auto contains =
+      FunctionCallExp("regexp_contains",
+                      {ConstantValueExp(text), ConstantValueExp(pat)})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto match = FunctionCallExp("regexp_match", {ConstantValueExp(text),
+                                                      ConstantValueExp(pat)})
+                         ->TryEvaluate(dummy_row, dummy_schema);
+  const auto extract =
+      FunctionCallExp("regexp_extract",
+                      {ConstantValueExp(text), ConstantValueExp(pat)})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto extract_all =
+      FunctionCallExp("regexp_extract_all",
+                      {ConstantValueExp(text), ConstantValueExp(pat)})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto byte_extract_all =
+      FunctionCallExp("byte_regexp_extract_all",
+                      {ConstantValueExp(text), ConstantValueExp(pat)})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto replace =
+      FunctionCallExp("regexp_replace",
+                      {ConstantValueExp(text), ConstantValueExp(pat),
+                       ConstantValueExp(Value("X"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+
+  ASSERT_TRUE(contains.HasValue()) << contains.GetStatus();
+  EXPECT_EQ(contains.Value(), Value(true));
+  ASSERT_TRUE(match.HasValue()) << match.GetStatus();
+  EXPECT_EQ(match.Value(), Value(true));
+  ASSERT_TRUE(extract.HasValue()) << extract.GetStatus();
+  EXPECT_EQ(extract.Value(), text);
+  ASSERT_TRUE(extract_all.HasValue()) << extract_all.GetStatus();
+  EXPECT_EQ(extract_all.Value(), Value::Array({text}, "STRING"));
+  ASSERT_TRUE(byte_extract_all.HasValue()) << byte_extract_all.GetStatus();
+  EXPECT_EQ(byte_extract_all.Value(), Value::Array({}, "BYTES"));
+  ASSERT_TRUE(replace.HasValue()) << replace.GetStatus();
+  EXPECT_EQ(replace.Value(), Value("X"));
+}
+
+struct ScopedHostTz {
+  explicit ScopedHostTz(const char* tz) : env_(std::in_place, "TZ", tz) {
+    RefreshTz();
+  }
+  ScopedHostTz(const ScopedHostTz&) = delete;
+  ScopedHostTz& operator=(const ScopedHostTz&) = delete;
+  ~ScopedHostTz() {
+    env_.reset();
+    RefreshTz();
+  }
+  static void RefreshTz() {
+#ifdef _WIN32
+    _tzset();
+#else
+    tzset();
+#endif
+  }
+  std::optional<ScopedEnvVar> env_;
+};
+
+TEST(FunctionCallTest, FormatAndParseEpochSecondsIgnoreHostTz) {
+  ScopedHostTz tokyo("Asia/Tokyo");
+  Row dummy_row;
+  Schema dummy_schema;
+
+  const auto fmt_epoch_one =
+      FunctionCallExp("format_timestamp",
+                      {ConstantValueExp(Value("%s")),
+                       ConstantValueExp(Value("1970-01-01 00:00:01+00"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto fmt_epoch_tokyo_arg =
+      FunctionCallExp("format_timestamp",
+                      {ConstantValueExp(Value("%s")),
+                       ConstantValueExp(Value("1970-01-01 00:00:01+00")),
+                       ConstantValueExp(Value("Asia/Tokyo"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto fmt_epoch_es =
+      FunctionCallExp("format_timestamp",
+                      {ConstantValueExp(Value("%%s=%Es")),
+                       ConstantValueExp(Value("2024-01-02 03:04:05+00"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto fmt_datetime_epoch =
+      FunctionCallExp("format_datetime",
+                      {ConstantValueExp(Value("%s")),
+                       ConstantValueExp(Value("2024-01-02 03:04:05"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto parse_epoch_one =
+      FunctionCallExp("parse_timestamp", {ConstantValueExp(Value("%s")),
+                                          ConstantValueExp(Value("1"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto parse_epoch_tokyo_arg =
+      FunctionCallExp("parse_timestamp",
+                      {ConstantValueExp(Value("%Es")),
+                       ConstantValueExp(Value("1704164645")),
+                       ConstantValueExp(Value("Asia/Tokyo"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto parse_epoch_neg =
+      FunctionCallExp("parse_timestamp", {ConstantValueExp(Value("ts=%s")),
+                                          ConstantValueExp(Value("ts=-1"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+  const auto parse_dt_epoch =
+      FunctionCallExp("parse_datetime", {ConstantValueExp(Value("%s")),
+                                         ConstantValueExp(Value("1"))})
+          ->TryEvaluate(dummy_row, dummy_schema);
+
+  ASSERT_TRUE(fmt_epoch_one.HasValue()) << fmt_epoch_one.GetStatus();
+  EXPECT_EQ(fmt_epoch_one.Value(), Value("1"));
+  ASSERT_TRUE(fmt_epoch_tokyo_arg.HasValue())
+      << fmt_epoch_tokyo_arg.GetStatus();
+  EXPECT_EQ(fmt_epoch_tokyo_arg.Value(), Value("1"));
+  ASSERT_TRUE(fmt_epoch_es.HasValue()) << fmt_epoch_es.GetStatus();
+  EXPECT_EQ(fmt_epoch_es.Value(), Value("%s=1704164645"));
+  ASSERT_TRUE(fmt_datetime_epoch.HasValue()) << fmt_datetime_epoch.GetStatus();
+  EXPECT_EQ(fmt_datetime_epoch.Value(), Value("1704164645"));
+  ASSERT_TRUE(parse_epoch_one.HasValue()) << parse_epoch_one.GetStatus();
+  EXPECT_EQ(parse_epoch_one.Value(), Value("1970-01-01 00:00:01+00"));
+  ASSERT_TRUE(parse_epoch_tokyo_arg.HasValue())
+      << parse_epoch_tokyo_arg.GetStatus();
+  EXPECT_EQ(parse_epoch_tokyo_arg.Value(), Value("2024-01-02 03:04:05+00"));
+  ASSERT_TRUE(parse_epoch_neg.HasValue()) << parse_epoch_neg.GetStatus();
+  EXPECT_EQ(parse_epoch_neg.Value(), Value("1969-12-31 23:59:59+00"));
+  ASSERT_TRUE(parse_dt_epoch.HasValue()) << parse_dt_epoch.GetStatus();
+  EXPECT_EQ(parse_dt_epoch.Value(), Value("1970-01-01 00:00:01"));
+}
+
+TEST_F(ScalarFunctionSqlTest, FormatAndParseEpochSecondsIgnoreHostTz) {
+  ScopedHostTz tokyo("Asia/Tokyo");
+
+  const Value fmt_ts_one = Scalar(
+      "SELECT FORMAT_TIMESTAMP('%s', TIMESTAMP '1970-01-01 00:00:01+00')");
+  const Value fmt_ts_2024 = Scalar(
+      "SELECT FORMAT_TIMESTAMP('%s', TIMESTAMP '2024-01-02 03:04:05+00')");
+  const Value fmt_dt_2024 =
+      Scalar("SELECT FORMAT_DATETIME('%s', DATETIME '2024-01-02 03:04:05')");
+  const Value parse_ts_one =
+      Scalar("SELECT STRING(PARSE_TIMESTAMP('%s', '1'))");
+  const Value parse_ts_2024 =
+      Scalar("SELECT STRING(PARSE_TIMESTAMP('%s', '1704164645'))");
+
+  EXPECT_EQ(fmt_ts_one, Value("1"));
+  EXPECT_EQ(fmt_ts_2024, Value("1704164645"));
+  EXPECT_EQ(fmt_dt_2024, Value("1704164645"));
+  EXPECT_EQ(parse_ts_one, Value("1970-01-01 00:00:01+00"));
+  EXPECT_EQ(parse_ts_2024, Value("2024-01-02 03:04:05+00"));
 }
 
 }  // namespace

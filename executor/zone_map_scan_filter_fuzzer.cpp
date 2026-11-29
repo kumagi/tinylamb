@@ -461,6 +461,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
       }
     }
+    const Value cdt = Value::DateFromDays(c.NextInterestingInt() % 1000);
+    if (!zm_dt.MayMatch(op, cdt)) {
+      const Expression e =
+          BinaryExpressionExp(ColumnValueExp("dt"), op, ConstantValueExp(cdt));
+      for (const Row& row : rows) {
+        auto r = e->TryEvaluate(row, schema);
+        if (r.HasValue() && ValueIsTrue(r.Value())) {
+          Fail("ZoneMap", "MayMatch(date) falsely pruned matching row");
+        }
+      }
+    }
   }
 
   // Oracle 3: TrigramBlockSummary LIKE pruning soundness

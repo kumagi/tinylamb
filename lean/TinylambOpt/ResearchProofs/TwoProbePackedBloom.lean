@@ -3,7 +3,7 @@ import TinylambOpt.ResearchGoals.TwoProbePackedBloom
 /-!
 Proved
 
-- `Goal` — Two-probe biased-2x32 packed Bloom filter (`executor/detail/build_input.cpp`
+- `Goal` — Two-probe biased-2x32 packed Bloom filter (`executor/detail/ordered_join_input.cpp`
   `packed_bloom`): biasing non-negative offsets within `[0, 2^32)` avoids signed
   sign-extension bit corruption and yields exact SQL equi-join parity for any 64-bit
   hash function and bit width `1 ≤ m ≤ 20`.

@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -808,8 +810,28 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
       next_seq_ += static_cast<uint64_t>(preserve_input_order_);
       continue;
     }
-    index_map_.emplace(std::move(key), unique_rows_.size());
-    unique_rows_.push_back(std::move(row));
+    const size_t new_index = unique_rows_.size();
+    try {
+      unique_rows_.push_back(std::move(row));
+      try {
+        index_map_.emplace(std::move(key), new_index);
+      } catch (...) {
+        unique_rows_.pop_back();
+        throw;
+      }
+    } catch (const std::bad_alloc&) {
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(add_bytes);
+      }
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "distinct in-memory allocation failed");
+    } catch (const std::length_error&) {
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(add_bytes);
+      }
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "distinct in-memory buffer is too large");
+    }
     ++next_seq_;
     mem_bytes_ += add_bytes;
     ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_);

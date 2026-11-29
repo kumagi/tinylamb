@@ -235,7 +235,7 @@ inline constexpr std::array<std::string_view, 22> kTpchBenchmarkQueries = {
               (SELECT avg(c_acctbal) FROM customer WHERE c_acctbal > 0.00
                AND substr(c_phone, 1, 2)
                  IN ('13', '31', '23', '29', '30', '18', '17'))
-            AND c_custkey NOT IN (SELECT o_custkey FROM orders)) custsale
+            AND NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)) custsale
       GROUP BY cntrycode ORDER BY cntrycode;)sql"};
 
 // TPC-H clause 2.4.11.3: FRACTION = 0.0001 / scale_factor.

@@ -26,7 +26,7 @@
 namespace tinylamb {
 namespace {
 
-constexpr const char* kTestHeader = "-- tinylamb-plancache-test v1";
+constexpr const char* kTestHeader = "-- tinylamb-plancache-test v2";
 constexpr int64_t kNullRepr = INT64_MIN;
 
 class Gen {
@@ -108,25 +108,38 @@ bool RunSql(Database& db, TransactionContext& ctx, const std::string& sql) {
   return result.Value().GetStatus() == Status::kSuccess;
 }
 
-std::vector<std::string> FormatRows(
+std::vector<std::string> FormatQueryRows(
     const std::vector<std::vector<Value>>& rows) {
   std::vector<std::string> out;
+  out.reserve(rows.size());
   for (const auto& cells : rows) {
     std::string row;
     for (const Value& v : cells) {
       row += Fmt(v) + ",";
     }
-    out.push_back(row);
+    out.push_back(std::move(row));
   }
   std::sort(out.begin(), out.end());
   return out;
 }
 
-// The mirror's answer for each query over the given rows.
-std::vector<std::string> MirrorAnswers(
+std::vector<std::vector<std::string>> FormatRows(
+    const std::vector<std::vector<std::vector<Value>>>& per_query_rows) {
+  std::vector<std::vector<std::string>> out;
+  out.reserve(per_query_rows.size());
+  for (const auto& rows : per_query_rows) {
+    out.push_back(FormatQueryRows(rows));
+  }
+  return out;
+}
+
+// The mirror's answer for each query over the given rows (parallel to queries).
+std::vector<std::vector<std::string>> MirrorAnswers(
     const std::vector<MRow>& rows, const std::vector<std::string>& queries) {
-  std::vector<std::string> out;
+  std::vector<std::vector<std::string>> out;
+  out.reserve(queries.size());
   for (const std::string& q : queries) {
+    std::vector<std::string> q_out;
     std::vector<MRow> selected;
     for (const MRow& r : rows) {
       bool keep = true;
@@ -173,7 +186,8 @@ std::vector<std::string> MirrorAnswers(
       }
     }
     if (q.find("COUNT(*)") != std::string::npos) {
-      out.push_back(FmtInt(static_cast<int64_t>(selected.size())) + ",");
+      q_out.push_back(FmtInt(static_cast<int64_t>(selected.size())) + ",");
+      out.push_back(std::move(q_out));
       continue;
     }
     for (const MRow& r : selected) {
@@ -183,10 +197,11 @@ std::vector<std::string> MirrorAnswers(
       } else {
         row = FmtInt(r.u) + ",";
       }
-      out.push_back(row);
+      q_out.push_back(std::move(row));
     }
+    std::sort(q_out.begin(), q_out.end());
+    out.push_back(std::move(q_out));
   }
-  std::sort(out.begin(), out.end());
   return out;
 }
 
@@ -196,7 +211,7 @@ constexpr const char* kDdl = "CREATE TABLE t (u INT64, k INT64, a INT64);";
 // deletes the .db/.log files when the iteration ends).  Returns false if the
 // engine rejected anything (caller skips the iteration).
 bool BuildDatabase(const std::vector<std::string>& setup, ScopedDb* out) {
-  if (!*out) {
+  if (out == nullptr || !*out) {
     return false;
   }
   TransactionContext ctx = (*out)->BeginContext();
@@ -211,22 +226,22 @@ bool BuildDatabase(const std::vector<std::string>& setup, ScopedDb* out) {
   return ctx.txn_.PreCommit() == Status::kSuccess;
 }
 
-std::vector<std::vector<Value>> ExecuteAll(
+std::vector<std::vector<std::vector<Value>>> ExecuteAll(
     Database& db, const std::vector<std::string>& queries, bool* ok) {
   TransactionContext ctx = db.BeginContext();
-  std::vector<std::vector<Value>> all;
-  all.reserve(queries.size());
+  std::vector<std::vector<std::vector<Value>>> per_query;
+  per_query.reserve(queries.size());
   for (const std::string& q : queries) {
     std::string error;
     auto rows = RunQuery(db, ctx, q, &error);
     if (!rows.has_value()) {
       *ok = false;
-      return all;
+      return per_query;
     }
-    all.insert(all.end(), rows->begin(), rows->end());
+    per_query.push_back(std::move(*rows));
   }
   *ok = true;
-  return all;
+  return per_query;
 }
 
 }  // namespace
@@ -363,7 +378,7 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
   }
   bool ok = false;
   const auto phase1_before = PlanCacheStats().fills.load();
-  const std::vector<std::vector<Value>> r1 = ExecuteAll(*db_a, t.queries, &ok);
+  const auto r1 = ExecuteAll(*db_a, t.queries, &ok);
   if (!ok) {
     if (verbose) {
       std::cerr << "[plancache_fuzz][skip-query]\n";
@@ -374,7 +389,7 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
     return "[PLANCACHE FUZZ COVERAGE ERROR] phase1 observed no fills";
   }
   const auto phase2_before = PlanCacheStats().replays.load();
-  const std::vector<std::vector<Value>> r2 = ExecuteAll(*db_a, t.queries, &ok);
+  const auto r2 = ExecuteAll(*db_a, t.queries, &ok);
   if (!ok) {
     return "[PLANCACHE FUZZ QUERY ERROR] phase2";
   }
@@ -395,7 +410,7 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
     }
   }
   const auto phase3_before = PlanCacheStats().replays.load();
-  const std::vector<std::vector<Value>> r3 = ExecuteAll(*db_a, t.queries, &ok);
+  const auto r3 = ExecuteAll(*db_a, t.queries, &ok);
   if (!ok) {
     return "[PLANCACHE FUZZ QUERY ERROR] phase3";
   }
@@ -411,7 +426,7 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
     return "[PLANCACHE FUZZ SETUP ERROR] db_b";
   }
   const auto phase4_before = PlanCacheStats().fills.load();
-  const std::vector<std::vector<Value>> r4 = ExecuteAll(*db_b, t.queries, &ok);
+  const auto r4 = ExecuteAll(*db_b, t.queries, &ok);
   if (!ok) {
     return "[PLANCACHE FUZZ QUERY ERROR] phase4";
   }
@@ -419,11 +434,11 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
     return "[PLANCACHE FUZZ COVERAGE ERROR] phase4 observed no fills";
   }
 
-  const std::vector<std::string> m1 = FormatRows(r1);
-  const std::vector<std::string> m2 = FormatRows(r2);
-  const std::vector<std::string> m3 = FormatRows(r3);
-  const std::vector<std::string> m4 = FormatRows(r4);
-  const std::vector<std::string> expected = MirrorAnswers(mirror, t.queries);
+  const auto m1 = FormatRows(r1);
+  const auto m2 = FormatRows(r2);
+  const auto m3 = FormatRows(r3);
+  const auto m4 = FormatRows(r4);
+  const auto expected = MirrorAnswers(mirror, t.queries);
 
   if (stats != nullptr) {
     stats->queries_compared = static_cast<int>(t.queries.size()) * 4;
@@ -448,17 +463,22 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
   };
 
   std::string report;
-  report.reserve(t.queries.size());
-  if (m1 != m2) {
-    report += "[PLANCACHE MISMATCH] miss-vs-hit diverged" + diff(m1, m2) + "\n";
-  }
-  if (m3 != m4) {
-    report += "[PLANCACHE MISMATCH] drifted-hit vs fresh-miss diverged" +
-              diff(m3, m4) + "\n";
-  }
-  if (m3 != expected) {
-    report += "[PLANCACHE MISMATCH] drifted results differ from mirror" +
-              diff(m3, expected) + "\n";
+  for (size_t qi = 0; qi < t.queries.size(); ++qi) {
+    if (m1[qi] != m2[qi]) {
+      report += "[PLANCACHE MISMATCH] query[" + std::to_string(qi) +
+                "] miss-vs-hit diverged: " + t.queries[qi] +
+                diff(m1[qi], m2[qi]) + "\n";
+    }
+    if (m3[qi] != m4[qi]) {
+      report += "[PLANCACHE MISMATCH] query[" + std::to_string(qi) +
+                "] drifted-hit vs fresh-miss diverged: " + t.queries[qi] +
+                diff(m3[qi], m4[qi]) + "\n";
+    }
+    if (m3[qi] != expected[qi]) {
+      report += "[PLANCACHE MISMATCH] query[" + std::to_string(qi) +
+                "] drifted results differ from mirror: " + t.queries[qi] +
+                diff(m3[qi], expected[qi]) + "\n";
+    }
   }
   if (!report.empty()) {
     for (const auto& query : t.queries) {
@@ -484,15 +504,13 @@ std::string ReplayPlanCacheTrace(const PlanCacheTrace& trace, bool verbose) {
   // cache; otherwise keep the result oracle below authoritative instead of
   // rejecting the trace for environment-dependent coverage.
   const auto phase1_before = PlanCacheStats().fills.load();
-  const std::vector<std::vector<Value>> r1 =
-      ExecuteAll(*db_a, trace.queries, &ok);
+  const auto r1 = ExecuteAll(*db_a, trace.queries, &ok);
   if (!ok) {
     return "replay query failed";
   }
   const bool phase1_filled = PlanCacheStats().fills.load() > phase1_before;
   const auto phase2_before = PlanCacheStats().replays.load();
-  const std::vector<std::vector<Value>> r2 =
-      ExecuteAll(*db_a, trace.queries, &ok);
+  const auto r2 = ExecuteAll(*db_a, trace.queries, &ok);
   if (!ok) {
     return "replay query failed (hit phase)";
   }
@@ -512,8 +530,7 @@ std::string ReplayPlanCacheTrace(const PlanCacheTrace& trace, bool verbose) {
   }
   const auto phase3_fills_before = PlanCacheStats().fills.load();
   const auto phase3_before = PlanCacheStats().replays.load();
-  const std::vector<std::vector<Value>> r3 =
-      ExecuteAll(*db_a, trace.queries, &ok);
+  const auto r3 = ExecuteAll(*db_a, trace.queries, &ok);
   if (!ok) {
     return "replay query failed (drift phase)";
   }
@@ -531,8 +548,7 @@ std::string ReplayPlanCacheTrace(const PlanCacheTrace& trace, bool verbose) {
     return "replay db_b setup failed";
   }
   const auto phase4_before = PlanCacheStats().fills.load();
-  const std::vector<std::vector<Value>> r4 =
-      ExecuteAll(*db_b, trace.queries, &ok);
+  const auto r4 = ExecuteAll(*db_b, trace.queries, &ok);
   if (!ok) {
     return "replay query failed (fresh phase)";
   }
@@ -540,12 +556,15 @@ std::string ReplayPlanCacheTrace(const PlanCacheTrace& trace, bool verbose) {
     return "[PLANCACHE REPLAY COVERAGE ERROR] phase4 observed no fills";
   }
 
-  const std::vector<std::string> m1 = FormatRows(r1);
-  const std::vector<std::string> m2 = FormatRows(r2);
-  const std::vector<std::string> m3 = FormatRows(r3);
-  const std::vector<std::string> m4 = FormatRows(r4);
-  std::vector<std::string> expected = trace.expected;
-  std::sort(expected.begin(), expected.end());
+  const auto m1 = FormatRows(r1);
+  const auto m2 = FormatRows(r2);
+  const auto m3 = FormatRows(r3);
+  const auto m4 = FormatRows(r4);
+  std::vector<std::vector<std::string>> expected = trace.expected;
+  expected.resize(trace.queries.size());
+  for (auto& rows : expected) {
+    std::sort(rows.begin(), rows.end());
+  }
   if (m1 != m2 || m3 != m4 || m3 != expected) {
     std::string report = "[PLANCACHE REPLAY MISMATCH]\n";
     report +=
@@ -555,6 +574,12 @@ std::string ReplayPlanCacheTrace(const PlanCacheTrace& trace, bool verbose) {
         "\n";
     report +=
         "  mirror match: " + std::string(m3 == expected ? "yes" : "NO") + "\n";
+    for (size_t qi = 0; qi < trace.queries.size(); ++qi) {
+      if (m1[qi] != m2[qi] || m3[qi] != m4[qi] || m3[qi] != expected[qi]) {
+        report += "  diverged query[" + std::to_string(qi) +
+                  "]: " + trace.queries[qi] + "\n";
+      }
+    }
     return report;
   }
   if (verbose) {
@@ -576,8 +601,10 @@ std::string SerializePlanCacheTest(uint64_t seed, const PlanCacheTrace& trace,
   for (const std::string& sql : trace.mutations) {
     out += "-- mutation: " + sql + "\n";
   }
-  for (const std::string& row : trace.expected) {
-    out += "-- expect: " + row + "\n";
+  for (size_t qi = 0; qi < trace.expected.size(); ++qi) {
+    for (const std::string& row : trace.expected[qi]) {
+      out += "-- expect[" + std::to_string(qi) + "]: " + row + "\n";
+    }
   }
   if (!failure_summary.empty()) {
     out += "-- failure: " + failure_summary + "\n";
@@ -591,6 +618,7 @@ bool ParsePlanCacheTest(std::string_view text, uint64_t* seed,
   *trace = PlanCacheTrace{};
   failure_summary->clear();
   bool saw_header = false;
+  bool saw_expect = false;
   size_t pos = 0;
   while (pos <= text.size()) {
     const size_t eol = text.find('\n', pos);
@@ -632,8 +660,36 @@ bool ParsePlanCacheTest(std::string_view text, uint64_t* seed,
       trace->queries.push_back(value);
     } else if (consume("-- mutation: ", &value)) {
       trace->mutations.push_back(value);
-    } else if (consume("-- expect: ", &value)) {
-      trace->expected.push_back(value);
+    } else if (line.starts_with("-- expect[")) {
+      const size_t close = line.find("]: ", 10);
+      if (close == std::string::npos || close == 10) {
+        return false;
+      }
+      const std::string idx_str = line.substr(10, close - 10);
+      for (const char ch : idx_str) {
+        if (ch < '0' || ch > '9') {
+          return false;
+        }
+      }
+      size_t query_idx = 0;
+      try {
+        size_t used = 0;
+        const unsigned long long parsed_idx = std::stoull(idx_str, &used);
+        if (used != idx_str.size()) {
+          return false;
+        }
+        query_idx = static_cast<size_t>(parsed_idx);
+      } catch (const std::exception&) {
+        return false;
+      }
+      if (query_idx >= trace->queries.size()) {
+        return false;
+      }
+      if (trace->expected.size() < trace->queries.size()) {
+        trace->expected.resize(trace->queries.size());
+      }
+      trace->expected[query_idx].push_back(line.substr(close + 3));
+      saw_expect = true;
     } else if (consume("-- failure: ", &value)) {
       *failure_summary = value;
     } else {
@@ -642,8 +698,14 @@ bool ParsePlanCacheTest(std::string_view text, uint64_t* seed,
   }
   // An empty query/expect pair would make replay compare zero rows and call
   // a corrupted regression file "fixed". Require a real test body.
-  return saw_header && !trace->setup.empty() && !trace->queries.empty() &&
-         !trace->expected.empty();
+  if (!saw_header || trace->setup.empty() || trace->queries.empty() ||
+      !saw_expect) {
+    return false;
+  }
+  if (trace->expected.size() < trace->queries.size()) {
+    trace->expected.resize(trace->queries.size());
+  }
+  return true;
 }
 
 void PlanCacheFuzzTry(const uint8_t* data, size_t size, bool verbose) {

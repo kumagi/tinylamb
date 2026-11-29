@@ -610,6 +610,13 @@ TEST(AnalyticsFactorizedJoinTest,
       EXPECT_EQ(got_v, exp_v) << "offset=" << offset << " limit=" << limit;
     }
   }
+  // Equal-key comparator without explicit index tiebreak must return the
+  // trailing [offset, offset + limit) slice in the offset-heavy reverse path.
+  const std::vector<int> tied(100, 7);
+  auto tied_less = [&](size_t a, size_t b) { return tied[a] < tied[b]; };
+  EXPECT_EQ(relational_detail::SelectOffsetHeavyReverseTopNIndices(
+                tied.size(), /*offset=*/95, /*limit=*/10, tied_less),
+            (std::vector<size_t>{95, 96, 97, 98, 99}));
 
   // LazyDictionary.lean
   relational_detail::LazyDictionaryPredicateCache cache(100);

@@ -305,9 +305,11 @@ See the result directory's `validation/` logs and `verification.json`.
 `scripts/run_clang_tidy.py` runs the existing `.clang-tidy` checks against all
 project translation units in the compilation database, including tests and
 benchmarks. It keeps distinct compilation configurations, omits fetched
-third-party/generated sources, records every exit code, and fails on either
-diagnostics or an analyzer crash. `--files` permits focused rechecks without
-changing the enabled checks or hiding diagnostics from project headers.
+third-party/generated sources, records every exit code and diagnostic in
+`summary.json`, and exits non-zero on a clang-tidy crash or compilation failure
+(pass `--warnings-as-errors` to make warnings fatal). `--files` permits focused
+rechecks without changing the enabled checks or hiding diagnostics from project
+headers.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \

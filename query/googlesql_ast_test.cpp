@@ -1673,4 +1673,23 @@ TEST(GooglesqlSessionRegistryTest, StringConstantsAreSessionScoped) {
   SetUdfSessionScope(0);
 }
 
+TEST(GoogleSqlAstTest, RejectsCreateTableWithColumnsAndAsSelect) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql = "CREATE TABLE t (a INT64) AS SELECT 1 AS a";
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  StatusOr<std::unique_ptr<GoogleSqlAstNode>> ast =
+      GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue());
+
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
+
+  ASSERT_FALSE(visited.HasValue());
+  EXPECT_NE(visited.GetStatus().GetMessage().find("both column definitions"),
+            std::string::npos)
+      << visited.GetStatus().GetMessage();
+}
+
 }  // namespace tinylamb

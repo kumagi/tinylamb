@@ -976,7 +976,9 @@ TEST(TpccWorkloadFailPathTest, DeliveryAndStockLevelAbortWhenRowsMissing) {
   };
 
   {
-    // The queued orders are gone, so the delivery order read returns no rows.
+    // The orders rows referenced by the new_order queue are gone, so the
+    // delivery order read returns no rows even though the queue entries are
+    // still present.
     std::unique_ptr<Database> database = MakeDb();
     ASSERT_NE(database, nullptr);
     RunSql(*database, "DELETE FROM orders WHERE o_id >= 8;");

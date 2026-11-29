@@ -165,8 +165,8 @@ class IndexScanIterator : public IteratorBase {
   bool invalidated_{false};
   // The mutable members in this class are lazy caches filled by the const
   // resolve paths (ResolveRow / DecodeVisibleRow / TryReadIndexOnly) and by
-  // operator* const: sticky status, the resolved row, the heap-image cache
-  // and the index-only chain-probe memo.  They are per-iterator state: copy
+  // operator* const: sticky status, the resolved row, and the heap-image
+  // cache.  They are per-iterator state: copy
   // and move constructors are deleted above, and callers are expected to use
   // each iterator from a single thread (one iterator per scan/partition).  No
   // mutex or atomic is required -- `mutable` only lets these caches be written
@@ -209,12 +209,6 @@ class IndexScanIterator : public IteratorBase {
   // empty list here; the SQL scan path does not.
   std::vector<IntegerPeekCompare> integer_peeks_;
   std::optional<std::vector<slot_t>> projection_;
-  // One-slot memo for the chain probe in TryReadIndexOnly: consecutive
-  // entries usually land on the same row page.  A cached verdict stays sound
-  // for the scan's lifetime -- see the implementation.
-  // Sentinel must not be a valid page id: page 0 needs its first chain check.
-  mutable page_id_t chain_checked_page_{std::numeric_limits<page_id_t>::max()};
-  mutable bool chain_checked_free_{false};
   uint64_t advance_steps_{0};
   [[nodiscard]] bool CheckTimeoutOnStep();
 };

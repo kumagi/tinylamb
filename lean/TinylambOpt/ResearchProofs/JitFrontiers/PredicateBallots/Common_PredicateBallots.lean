@@ -152,4 +152,25 @@ theorem limitBeforeFault_of (k : Test)
         simp [Bool.and_comm]]
   rw [List.head?_filter]
 
+def scalarVaries (f : T → T → T) (x : T) : Bool :=
+  [T.yes, T.no, T.null, T.fault].any fun u =>
+    [T.yes, T.no, T.null, T.fault].any fun v => decide (f x u ≠ f x v)
+
+theorem scalarVaries_eq_true_iff (f : T → T → T) (x : T) :
+    scalarVaries f x = true ↔ ∃ u v, f x u ≠ f x v := by
+  simp only [scalarVaries, List.any_eq_true, List.mem_cons, List.not_mem_nil, or_false,
+    decide_eq_true_eq]
+  constructor
+  · rintro ⟨u, -, v, -, hne⟩
+    exact ⟨u, v, hne⟩
+  · rintro ⟨u, v, hne⟩
+    refine ⟨u, ?_, v, ?_, hne⟩ <;> cases u <;> cases v <;> simp
+
+theorem minimalDemand_of (k : Test)
+    (hd : ∀ a, well a → ∀ i, i < 64 →
+      (k.demand a).getLsbD i = scalarVaries k.scalar (lane a i)) :
+    minimalDemand k := by
+  intro a i ha hi
+  rw [hd a ha i hi, scalarVaries_eq_true_iff]
+
 end TinylambOpt.ResearchProofs.JitFrontiers.PredicateBallots.Common

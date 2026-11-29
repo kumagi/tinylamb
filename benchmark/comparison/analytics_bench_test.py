@@ -215,8 +215,29 @@ class ClickHouseTest(unittest.TestCase):
         seen = []
         engine._request = lambda sql, payload=None: seen.append(sql)
         engine.create_table(table)
-        self.assertEqual(seen, ["CREATE TABLE IF NOT EXISTS bench.t (id Int64, "
-                                "note Nullable(String)) ENGINE = MergeTree ORDER BY id"])
+        self.assertEqual(seen, [
+            "DROP TABLE IF EXISTS bench.t",
+            "CREATE TABLE IF NOT EXISTS bench.t (id Int64, "
+            "note Nullable(String)) ENGINE = MergeTree ORDER BY id",
+        ])
+
+    @unittest.skipUnless(importlib.util.find_spec("duckdb"), "duckdb not installed")
+    def test_duckdb_create_table_drops_existing_rows_on_reuse(self):
+        table = ab.Table("t", (ab.Column("id", "I"), ab.Column("note", "S")), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            csv_path = work / "t.csv"
+            ab.write_csv(csv_path, table, [(1, "a"), (2, "b")])
+            args = argparse.Namespace(duckdb_path=str(work / "reuse.duckdb"), threads=1)
+            for _ in range(2):
+                engine = ab.DuckDBEngine(args, work)
+                engine.setup()
+                try:
+                    engine.create_table(table)
+                    engine.load(table, csv_path)
+                    self.assertEqual(engine.query("SELECT COUNT(*) FROM t"), [(2,)])
+                finally:
+                    engine.close()
 
     def test_auto_start_config_matches_existing_benchmark_profile(self):
         config = ab.CLICKHOUSE_CONFIG.format(root="/tmp/ch", http=28131,

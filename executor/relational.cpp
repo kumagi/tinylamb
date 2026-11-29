@@ -327,6 +327,26 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   }
   Relation delta(context.execution_runtime());
   delta.schema = result.schema;
+  std::vector<ValueType> column_types;
+  column_types.reserve(working_names.size());
+  for (size_t i = 0; i < working_names.size(); ++i) {
+    column_types.push_back(result.schema.GetColumn(i).Type());
+  }
+  auto adopt_column_type = [&](size_t col_idx, ValueType resolved) {
+    column_types[col_idx] = resolved;
+    std::vector<Column> cols;
+    cols.reserve(result.schema.ColumnCount());
+    for (size_t i = 0; i < result.schema.ColumnCount(); ++i) {
+      Column col = result.schema.GetColumn(i);
+      if (i == col_idx) {
+        col.SetType(resolved);
+      }
+      cols.push_back(std::move(col));
+    }
+    Schema updated(result.schema.Name(), std::move(cols));
+    result.schema = updated;
+    delta.schema = std::move(updated);
+  };
 
   // UNION (DISTINCT) has to drop a row any earlier round already produced.
   // The working-table index answers that with one lookup; the linear scan it
@@ -337,6 +357,11 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     return distinct && !seen.Insert(row);
   };
   auto add_anchor = [&](const Row& row) {
+    for (size_t i = 0; i < column_types.size() && i < row.values_.size(); ++i) {
+      if (column_types[i] == ValueType::kNull && !row.values_[i].IsNull()) {
+        adopt_column_type(i, row.values_[i].type);
+      }
+    }
     if (already_seen(row)) {
       return;
     }
@@ -417,26 +442,64 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
       for (size_t index : alignment) {
         required_width = std::max(required_width, index + 1);
       }
-      Status width_status = Status::kSuccess;
-      std::string width_error;
+      Status row_status = Status::kSuccess;
       RETURN_IF_FAIL(branch.ForEachRow([&](const Row& row) {
-        if (width_status != Status::kSuccess) {
+        if (row_status != Status::kSuccess) {
           return;
         }
         if (name_matched ? row.values_.size() < required_width
                          : row.values_.size() != working_names.size()) {
-          width_status = Status(StatusCode::kInvalidArgument);
-          width_error = "recursive CTE " + name + " term produces " +
-                        std::to_string(row.values_.size()) +
-                        " columns but the working table reads " +
-                        std::to_string(name_matched ? required_width
-                                                    : working_names.size());
+          row_status = StatusError(
+              StatusCode::kInvalidArgument,
+              "recursive CTE " + name + " term produces " +
+                  std::to_string(row.values_.size()) +
+                  " columns but the working table reads " +
+                  std::to_string(name_matched ? required_width
+                                              : working_names.size()));
           return;
         }
         Row payload;
         payload.values_.reserve(working_names.size() + (track_depth ? 1U : 0U));
-        for (size_t index : alignment) {
-          payload.values_.push_back(row.values_[index]);
+        for (size_t out_col = 0; out_col < alignment.size(); ++out_col) {
+          Value cell = row.values_[alignment[out_col]];
+          if (!cell.IsNull()) {
+            const ValueType target_type = column_types[out_col];
+            if (target_type == ValueType::kNull) {
+              adopt_column_type(out_col, cell.type);
+              next.schema = result.schema;
+            } else if (cell.type != target_type) {
+              if (target_type == ValueType::kDouble &&
+                  cell.type == ValueType::kInt64) {
+                cell = Value(cell.IsUnsigned()
+                                 ? static_cast<double>(static_cast<uint64_t>(
+                                       cell.value.int_value))
+                                 : static_cast<double>(cell.value.int_value));
+              } else if (target_type == ValueType::kDate &&
+                         cell.type == ValueType::kVarChar) {
+                StatusOr<Value> date_val =
+                    Value::TryDate(cell.value.varchar_value);
+                if (!date_val.HasValue()) {
+                  row_status = date_val.GetStatus();
+                  return;
+                }
+                cell = date_val.MoveValue();
+              } else if (target_type == ValueType::kVarChar &&
+                         (cell.type == ValueType::kInt64 ||
+                          cell.type == ValueType::kDouble ||
+                          cell.type == ValueType::kDate)) {
+                cell = Value(cell.AsString());
+              } else {
+                row_status = StatusError(
+                    StatusCode::kInvalidArgument,
+                    "recursive CTE " + name + " column " +
+                        working_names[out_col] +
+                        " type mismatch: cannot coerce recursive term value "
+                        "to anchor type");
+                return;
+              }
+            }
+          }
+          payload.values_.push_back(std::move(cell));
         }
         if (already_seen(payload)) {
           return;
@@ -446,8 +509,8 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
         }
         next.AddRow(std::move(payload));
       }));
-      if (width_status != Status::kSuccess) {
-        return Status(width_status.GetCode(), std::move(width_error));
+      if (row_status != Status::kSuccess) {
+        return row_status;
       }
     }
     RETURN_IF_FAIL(next.FinishSpill());
@@ -724,19 +787,29 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
 
   // Clear parent runtime visibility while parallel branch teams run so any
   // nested ParallelPool task without a thread-local override cannot race on
-  // parent ExecutionRuntime maps.
+  // parent ExecutionRuntime maps. Only the outermost team (where saved_raw is
+  // non-null) touches the shared TransactionContext::execution_runtime_ field,
+  // strictly before launching workers and strictly after joining them; nested
+  // parallel teams already see saved_raw == nullptr and use thread-local
+  // ScopedRuntimeOverride exclusively, avoiding concurrent writes.
   struct ParentRuntimeReset {
     TransactionContext& ctx;
     ExecutionRuntime* saved_raw;
     ParentRuntimeReset(TransactionContext& c, ExecutionRuntime* s)
         : ctx(c), saved_raw(s) {
-      ctx.set_execution_runtime(nullptr);
+      if (saved_raw != nullptr) {
+        ctx.set_execution_runtime(nullptr);
+      }
     }
     ParentRuntimeReset(const ParentRuntimeReset&) = delete;
     ParentRuntimeReset& operator=(const ParentRuntimeReset&) = delete;
     ParentRuntimeReset(ParentRuntimeReset&&) = delete;
     ParentRuntimeReset& operator=(ParentRuntimeReset&&) = delete;
-    ~ParentRuntimeReset() { ctx.set_execution_runtime(saved_raw); }
+    ~ParentRuntimeReset() {
+      if (saved_raw != nullptr) {
+        ctx.set_execution_runtime(saved_raw);
+      }
+    }
   } reset_guard(context, saved_raw_runtime);
   TransactionContext::ScopedRuntimeOverride clear_caller_tls(context, nullptr);
 
@@ -748,8 +821,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
         break;
       }
       try {
-        TransactionContext::ScopedRuntimeOverride rt_guard(
-            context, parent_runtime != nullptr ? &worker_runtimes[b] : nullptr);
+        TransactionContext::ScopedRuntimeOverride rt_guard(context,
+                                                           &worker_runtimes[b]);
         StatusOr<Relation> executed = ExecuteQuery(
             context, *branches[b], nullptr, ctes, nullptr, columnar_output);
         if (!executed.HasValue()) {
@@ -1288,6 +1361,12 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         TryExecuteRetireWitnessExists(context, statement, inherited_ctes));
     if (retire_exists) {
       return std::move(*retire_exists);
+    }
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, distinct_witness_pair,
+        TryExecuteDistinctWitnessPairCount(context, statement, inherited_ctes));
+    if (distinct_witness_pair) {
+      return std::move(*distinct_witness_pair);
     }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, rebucket_hist,
@@ -2931,6 +3010,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     relational_detail::FlatIntKeyMap<size_t> int_offsets;
     bool single_int_key = false;
     slot_t int_key_column{0};
+    ValueType int_key_type{ValueType::kNull};
 
     std::vector<std::optional<slot_t>> group_offsets;
     group_offsets.reserve(stmt.GroupBy().size());
@@ -2955,6 +3035,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
             key_type == ValueType::kInt64 || key_type == ValueType::kDate;
         if (single_int_key) {
           int_key_column = *first_key;
+          int_key_type = key_type;
         }
       }
     }
@@ -3000,7 +3081,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       bool inserted = false;
       if (single_int_key) {
         const Value& key_value = row[int_key_column];
-        if (!key_value.IsNull()) {
+        if (!key_value.IsNull() && key_value.type == int_key_type &&
+            !(key_value.IsUnsigned() && key_value.value.int_value < 0)) {
           bool emplaced = false;
           size_t* slot =
               int_offsets.TryEmplace(key_value.value.int_value, &emplaced);
@@ -3011,8 +3093,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           group_index = *slot;
           inserted = emplaced;
         } else {
-          // NULL must stay its own group: the raw int64 slot cannot encode
-          // null-ness, so NULL keys route through the row-keyed index.
+          // NULL and unsigned values >= 2^63 (which share raw bit patterns
+          // with negative signed int64s) route through the row-keyed index.
           key_values.clear();
           key_values.push_back(CanonicalDistinctValue(key_value));
           auto found = offsets.find(key_values);
@@ -3181,29 +3263,35 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           typed_statement, having_residual, qualified_schema,
           aggregate_expressions, scan_predicates,
           /*allow_composite_select=*/true);
+      auto lookup_stream_rf = [&](slot_t proj_key_slot)
+          -> std::tuple<const RuntimeFilterGroup*, ValueType,
+                        std::optional<slot_t>> {
+        if (context.execution_runtime() == nullptr) {
+          return {nullptr, ValueType::kNull, std::nullopt};
+        }
+        const slot_t full_key_slot =
+            projection.empty() ? proj_key_slot : projection[proj_key_slot];
+        const auto stored = context.execution_runtime()->table_key_filters.find(
+            TableKeyFilterKey(source));
+        if (stored != context.execution_runtime()->table_key_filters.end() &&
+            stored->second.OwnedBy(statement) && !stored->second.empty() &&
+            stored->second.column == full_key_slot &&
+            full_key_slot < table_schema.ColumnCount() &&
+            !table_schema.GetColumn(full_key_slot).IsUnsigned() &&
+            table_schema.GetColumn(full_key_slot).Type() ==
+                stored->second.type) {
+          return {stored->second.filter.get(), stored->second.type,
+                  full_key_slot};
+        }
+        return {nullptr, ValueType::kNull, std::nullopt};
+      };
       if (typed_plan.eligible) {
         const RuntimeFilterGroup* stream_rf = nullptr;
         ValueType stream_rf_type = ValueType::kNull;
         std::optional<slot_t> stream_key_col;
-        if (context.execution_runtime() != nullptr &&
-            typed_plan.key_offsets.size() == 1) {
-          const slot_t proj_key_slot = typed_plan.key_offsets[0];
-          const slot_t full_key_slot =
-              projection.empty() ? proj_key_slot : projection[proj_key_slot];
-          const auto stored =
-              context.execution_runtime()->table_key_filters.find(
-                  TableKeyFilterKey(source));
-          if (stored != context.execution_runtime()->table_key_filters.end() &&
-              stored->second.OwnedBy(statement) && !stored->second.empty() &&
-              stored->second.column == full_key_slot &&
-              full_key_slot < table_schema.ColumnCount() &&
-              !table_schema.GetColumn(full_key_slot).IsUnsigned() &&
-              table_schema.GetColumn(full_key_slot).Type() ==
-                  stored->second.type) {
-            stream_rf = stored->second.filter.get();
-            stream_rf_type = stored->second.type;
-            stream_key_col = full_key_slot;
-          }
+        if (typed_plan.key_offsets.size() == 1) {
+          std::tie(stream_rf, stream_rf_type, stream_key_col) =
+              lookup_stream_rf(typed_plan.key_offsets[0]);
         }
         StatusOr<Relation> typed = RunTypedParallelStreamAggregate(
             context, typed_statement, having_residual, *table.Value(),
@@ -3218,6 +3306,24 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         return LimitedRows(statement, std::move(typed_output), &context, outer,
                            &ctes);
       }
+      // Lean proof:
+      // lean/TinylambOpt/ResearchProofs/SF30ScalingAndJoinCliffs.lean
+      //   (SemiJoinDomainPushdownBeforeGroupBy)
+      const RuntimeFilterGroup* tlcs_stream_rf = nullptr;
+      std::optional<slot_t> tlcs_stream_key_col;
+      if (!typed_statement.HasLimit() && typed_statement.Offset() == 0 &&
+          typed_statement.GroupBy().size() == 1 &&
+          typed_statement.GroupBy()[0] &&
+          typed_statement.GroupBy()[0]->Type() == TypeTag::kColumnValue) {
+        const auto key_off = LocalColumnOffset(
+            qualified_schema,
+            typed_statement.GroupBy()[0]->AsColumnValue().GetColumnName());
+        if (key_off.has_value()) {
+          ValueType unused_type = ValueType::kNull;
+          std::tie(tlcs_stream_rf, unused_type, tlcs_stream_key_col) =
+              lookup_stream_rf(static_cast<slot_t>(*key_off));
+        }
+      }
       ASSIGN_OR_RETURN(
           std::optional<Relation>, columnar_tlcs_result,
           relational_detail::TryRunColumnarTlcsAggregate(
@@ -3226,7 +3332,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
               /*typed_plan=*/nullptr, aggregate_expressions, scan_predicates,
               /*resident_store_hint=*/nullptr, context.execution_runtime(),
               /*publish_lstable_marker=*/false, /*fold_cache_key=*/{},
-              scan_begin));
+              scan_begin, tlcs_stream_rf, tlcs_stream_key_col));
       if (columnar_tlcs_result) {
         RETURN_IF_FAIL(columnar_tlcs_result->FinishSpill());
         return LimitedRows(statement, std::move(*columnar_tlcs_result),
@@ -4912,9 +5018,13 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
           correlated_index_probes_ > correlated_distinct_keys_
               ? correlated_index_probes_ - correlated_distinct_keys_
               : 0;
+      // `hits` counts repeat parameter tuples (`probes - distinct_keys`);
+      // `result_cache_hits` reports the exact `correlated_result_cache_hits_`
+      // counter from Dump() (probes answered from the cached correlated index).
       output << "CorrelatedCache distinct_keys=" << correlated_distinct_keys_
              << " probes=" << correlated_index_probes_
-             << " hits=" << duplicate_parameter_probes << '\n';
+             << " hits=" << duplicate_parameter_probes
+             << " result_cache_hits=" << correlated_result_cache_hits_ << '\n';
     }
   }
 }

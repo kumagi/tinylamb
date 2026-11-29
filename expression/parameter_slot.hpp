@@ -31,6 +31,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/interval_expression.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
@@ -297,8 +298,105 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       }
       return true;
     }
-    default:
+    case TypeTag::kAggregateExp: {
+      const auto& la = left->AsAggregateExpression();
+      const auto& ra = right->AsAggregateExpression();
+      if (la.GetType() != ra.GetType() || la.Distinct() != ra.Distinct() ||
+          la.IgnoreNulls() != ra.IgnoreNulls() || la.Having() != ra.Having() ||
+          la.InnerLimit() != ra.InnerLimit() ||
+          la.ArrayElementSqlType() != ra.ArrayElementSqlType() ||
+          la.TrailingArgs().size() != ra.TrailingArgs().size() ||
+          la.InnerOrderBy().size() != ra.InnerOrderBy().size() ||
+          la.InnerGroupBy().size() != ra.InnerGroupBy().size() ||
+          !SameQuerySubtrees(la.Child(), ra.Child()) ||
+          !SameQuerySubtrees(la.SecondaryArg(), ra.SecondaryArg()) ||
+          !SameQuerySubtrees(la.WhereFilter(), ra.WhereFilter()) ||
+          !SameQuerySubtrees(la.HavingCondition(), ra.HavingCondition())) {
+        return false;
+      }
+      for (size_t i = 0; i < la.TrailingArgs().size(); ++i) {
+        if (!SameQuerySubtrees(la.TrailingArgs()[i], ra.TrailingArgs()[i])) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < la.InnerOrderBy().size(); ++i) {
+        if (la.InnerOrderBy()[i].ascending != ra.InnerOrderBy()[i].ascending ||
+            la.InnerOrderBy()[i].nulls_first !=
+                ra.InnerOrderBy()[i].nulls_first ||
+            !SameQuerySubtrees(la.InnerOrderBy()[i].expression,
+                               ra.InnerOrderBy()[i].expression)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < la.InnerGroupBy().size(); ++i) {
+        if (!SameQuerySubtrees(la.InnerGroupBy()[i], ra.InnerGroupBy()[i])) {
+          return false;
+        }
+      }
       return true;
+    }
+    case TypeTag::kWindowFunctionExp: {
+      const auto& lw = left->AsWindowFunctionCallExpression();
+      const auto& rw = right->AsWindowFunctionCallExpression();
+      if (lw.function != rw.function || lw.distinct != rw.distinct ||
+          lw.inner_limit != rw.inner_limit || lw.frame_unit != rw.frame_unit ||
+          lw.has_frame != rw.has_frame || lw.exclusion != rw.exclusion ||
+          lw.respect_nulls != rw.respect_nulls ||
+          lw.ignore_nulls != rw.ignore_nulls ||
+          lw.frame_start.type != rw.frame_start.type ||
+          lw.frame_end.type != rw.frame_end.type ||
+          lw.args.size() != rw.args.size() ||
+          lw.inner_order_by.size() != rw.inner_order_by.size() ||
+          lw.partition_by.size() != rw.partition_by.size() ||
+          lw.order_by.size() != rw.order_by.size() ||
+          !SameQuerySubtrees(lw.where_filter, rw.where_filter) ||
+          !SameQuerySubtrees(lw.frame_start.offset, rw.frame_start.offset) ||
+          !SameQuerySubtrees(lw.frame_end.offset, rw.frame_end.offset)) {
+        return false;
+      }
+      for (size_t i = 0; i < lw.args.size(); ++i) {
+        if (!SameQuerySubtrees(lw.args[i], rw.args[i])) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < lw.inner_order_by.size(); ++i) {
+        if (lw.inner_order_by[i].ascending != rw.inner_order_by[i].ascending ||
+            lw.inner_order_by[i].nulls_first !=
+                rw.inner_order_by[i].nulls_first ||
+            !SameQuerySubtrees(lw.inner_order_by[i].expression,
+                               rw.inner_order_by[i].expression)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < lw.partition_by.size(); ++i) {
+        if (!SameQuerySubtrees(lw.partition_by[i], rw.partition_by[i])) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < lw.order_by.size(); ++i) {
+        if (lw.order_by[i].ascending != rw.order_by[i].ascending ||
+            lw.order_by[i].nulls_first != rw.order_by[i].nulls_first ||
+            !SameQuerySubtrees(lw.order_by[i].expression,
+                               rw.order_by[i].expression)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kLambdaExp: {
+      const auto& ll = left->AsLambdaExpression();
+      const auto& rl = right->AsLambdaExpression();
+      return ll.Parameters() == rl.Parameters() &&
+             SameQuerySubtrees(ll.Body(), rl.Body());
+    }
+    case TypeTag::kConstantValue:
+    case TypeTag::kColumnValue:
+    case TypeTag::kIntervalExp:
+      return true;
+    default:
+      // Fail closed for unknown/future expression node types so structurally
+      // different unsupported subtrees are never treated as identical.
+      return false;
   }
 }
 
@@ -438,8 +536,15 @@ inline bool ContainsParameterSlot(  // NOLINT(misc-no-recursion)
                    return ContainsParameterSlot(term.expression);
                  });
     }
-    default:
+    case TypeTag::kColumnValue:
+    case TypeTag::kIntervalExp:
       return false;
+    case TypeTag::kLambdaExp:
+      return ContainsParameterSlot(expression->AsLambdaExpression().Body());
+    default:
+      // Fail closed for any unknown/future expression node type so callers do
+      // not treat an unhandled subtree as parameter-free or plan-cacheable.
+      return true;
   }
 }
 
@@ -817,6 +922,9 @@ inline void AppendParameterSlots(  // NOLINT(misc-no-recursion)
       AppendParameterSlots(window.frame_end.offset, slots);
       return;
     }
+    case TypeTag::kLambdaExp:
+      AppendParameterSlots(expression->AsLambdaExpression().Body(), slots);
+      return;
     default:
       return;
   }

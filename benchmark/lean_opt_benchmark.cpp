@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -33,9 +34,11 @@ using namespace tinylamb;
 
 struct ScopedDbCleanup {  // NOLINT(cppcoreguidelines-special-member-functions):
                           // scope-owned cleanup.
+  static inline std::mutex active_mu;
   static inline ScopedDbCleanup* active = nullptr;
   std::string prefix;
   explicit ScopedDbCleanup(std::string p) : prefix(std::move(p)) {
+    std::scoped_lock lk(active_mu);
     active = this;
   }
   void Cleanup() {
@@ -61,6 +64,7 @@ struct ScopedDbCleanup {  // NOLINT(cppcoreguidelines-special-member-functions):
   }
   ~ScopedDbCleanup() {
     Cleanup();
+    std::scoped_lock lk(active_mu);
     if (active == this) {
       active = nullptr;
     }
@@ -68,8 +72,11 @@ struct ScopedDbCleanup {  // NOLINT(cppcoreguidelines-special-member-functions):
 };
 
 [[noreturn]] void AbortWithCleanup() {
-  if (ScopedDbCleanup::active != nullptr) {
-    ScopedDbCleanup::active->Cleanup();
+  {
+    std::scoped_lock lk(ScopedDbCleanup::active_mu);
+    if (ScopedDbCleanup::active != nullptr) {
+      ScopedDbCleanup::active->Cleanup();
+    }
   }
   std::abort();
 }

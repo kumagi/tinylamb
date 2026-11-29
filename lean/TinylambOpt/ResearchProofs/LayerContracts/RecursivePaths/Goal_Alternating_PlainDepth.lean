@@ -22,7 +22,7 @@ needs five alternating steps although the graph only has four vertices. -/
 def gC : List Edge :=
   [⟨0,1,0⟩, ⟨1,2,0⟩, ⟨2,3,0⟩, ⟨0,0,1⟩, ⟨1,1,1⟩, ⟨2,2,1⟩, ⟨3,3,1⟩]
 
-theorem sound : ¬ Alternating.PlainDepth.Goal := by
+theorem refute : ¬ Alternating.PlainDepth.Goal := by
   intro h
   have h5 : 3 ∈ query Alternating.model gC 0 5 id := by decide
   have h4 : 3 ∉ query Alternating.model gC 0 (vertices gC 0).length id := by decide

@@ -295,6 +295,15 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
     }
   }
 
+  if (snap_lsn == 0) {
+    // Nothing has ever been logged to the WAL, so there is no committed state
+    // to persist. Writing a fuzzy checkpoint snapshot with an empty WAL would
+    // leave a nonempty <db>.db next to a 0-byte WAL, which PageStorage::Create
+    // and RecoveryManager::RecoverFrom intentionally reject as kCorrupt to
+    // catch missing or truncated WAL files.
+    return lsn_t{0};
+  }
+
   const lsn_t replay_start_lsn = std::min(snap_lsn, oldest_active_first_lsn);
 
   // Wait for the LSN captured under the transaction-table lock, not a fresh

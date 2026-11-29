@@ -758,11 +758,15 @@ Status AggregateAccumulator::TryRecordLimitParam(
   if (trailing_values.empty()) {
     return Status::kSuccess;
   }
+  const std::string which =
+      expression->GetType() == AggregationType::kApproxTopSum
+          ? "APPROX_TOP_SUM"
+          : "APPROX_TOP_COUNT";
   const Value& number = trailing_values.back();
   if (number.IsNull()) {
     return StatusError(
         StatusCode::kInvalidArgument,
-        "The second argument to APPROX_TOP function must not be NULL");
+        "The second argument to " + which + " function must not be NULL");
   }
   int64_t n = 0;
   if (number.type == ValueType::kInt64) {
@@ -772,17 +776,14 @@ Status AggregateAccumulator::TryRecordLimitParam(
     if (!std::isfinite(d) || std::floor(d) != d) {
       return StatusError(
           StatusCode::kInvalidArgument,
-          "The second argument to APPROX_TOP must be an integer");
+          "The second argument to " + which + " must be an integer");
     }
     n = static_cast<int64_t>(d);
   } else {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "The second argument to APPROX_TOP must be an integer");
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "The second argument to " + which + " must be an integer");
   }
-  const std::string which =
-      expression->GetType() == AggregationType::kApproxTopSum
-          ? "APPROX_TOP_SUM"
-          : "APPROX_TOP_COUNT";
   if (n < 1) {
     return StatusError(
         StatusCode::kInvalidArgument,

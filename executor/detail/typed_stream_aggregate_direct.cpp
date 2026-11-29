@@ -131,11 +131,42 @@ struct CompiledComparePred {
   bool is_int{false};
   bool is_double{false};
   bool is_string{false};
+  // Store-wide dictionary match lookup for string constant predicates
+  // (e.g. `LIKE '%data%'`, `= 'US'`): evaluates `MatchTypedStringCompare`
+  // once per distinct dictionary entry instead of once per row.
+  const LSTableColumnDictionary* dict_ptr{nullptr};
+  std::vector<uint8_t> dict_match;
+  bool dict_all_pass{false};
+  bool dict_all_fail{false};
 };
 
 inline BlockFilterStatus CheckCompareBlockStatus(
     const CompiledComparePred& pred, const LSTablePageBlock& blk) noexcept {
-  if (!pred.cmp.constant_payload || pred.is_string) {
+  if (!pred.cmp.constant_payload) {
+    return BlockFilterStatus::kMixed;
+  }
+  if (pred.is_string) {
+    if (pred.dict_ptr != nullptr) {
+      const LSTableColumnBlock& col = blk.columns[pred.full_left];
+      if (col.dict == pred.dict_ptr) {
+        if (pred.dict_all_fail) {
+          return BlockFilterStatus::kAllFail;
+        }
+        if (pred.dict_all_pass && !col.has_null) {
+          return BlockFilterStatus::kAllPass;
+        }
+        if (col.is_const_code) {
+          const bool hit = col.const_code < pred.dict_match.size() &&
+                           pred.dict_match[col.const_code] != 0;
+          if (!hit) {
+            return BlockFilterStatus::kAllFail;
+          }
+          if (!col.has_null) {
+            return BlockFilterStatus::kAllPass;
+          }
+        }
+      }
+    }
     return BlockFilterStatus::kMixed;
   }
   const LSTableColumnBlock& col = blk.columns[pred.full_left];
@@ -238,6 +269,10 @@ inline bool EvalCompiledCompareRow(const CompiledComparePred& pred,
   }
   if (pred.cmp.constant_payload) {
     if (pred.is_string) {
+      if (pred.dict_ptr != nullptr && lcol.col->dict == pred.dict_ptr) {
+        const uint32_t code = lcol.col->DictionaryCodeAt(r);
+        return code < pred.dict_match.size() && pred.dict_match[code] != 0;
+      }
       return MatchTypedStringCompare(lcol.VarChar(r), pred.cmp);
     }
     if (pred.is_double) {
@@ -327,6 +362,31 @@ struct CompiledLSTableBlockFilter {
           return false;
         }
         out->is_string = true;
+        out->dict_ptr = nullptr;
+        out->dict_match.clear();
+        out->dict_all_pass = false;
+        out->dict_all_fail = false;
+        if (full_left < store.dictionaries.size()) {
+          const LSTableColumnDictionary& dict = store.dictionaries[full_left];
+          const bool has_codes = dict.active || dict.packed_code_bits != 0 ||
+                                 dict.wide_code_bytes != 0;
+          const size_t n_entries = dict.StringEntryCount();
+          if (has_codes && n_entries > 0 && n_entries <= 65536) {
+            out->dict_ptr = &dict;
+            out->dict_match.resize(n_entries, 0);
+            bool any_true = false;
+            bool any_false = false;
+            for (size_t code = 0; code < n_entries; ++code) {
+              const bool matched =
+                  MatchTypedStringCompare(dict.StringEntryAt(code), out->cmp);
+              out->dict_match[code] = static_cast<uint8_t>(matched);
+              any_true = any_true || matched;
+              any_false = any_false || !matched;
+            }
+            out->dict_all_pass = !any_false;
+            out->dict_all_fail = !any_true;
+          }
+        }
       } else if (cmp.is_double) {
         if (ltype != ValueType::kDouble || !IsStandardCompareOp(cmp.op)) {
           return false;

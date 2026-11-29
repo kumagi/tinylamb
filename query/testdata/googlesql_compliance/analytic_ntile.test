@@ -510,7 +510,7 @@ ARRAY<STRUCT<bytes_val BYTES, INT64>>[unknown order:
 ==
 
 [required_features=ANALYTIC_FUNCTIONS,NUMERIC_TYPE]
-[name=ntile__numeric]
+[name=ntile_numeric]
 [parameters="99999999999999999999999999999.999999999" as max_val,
             "-99999999999999999999999999999.999999999" as min_val]
 SELECT NTILE(2) OVER(ORDER BY numeric_val)

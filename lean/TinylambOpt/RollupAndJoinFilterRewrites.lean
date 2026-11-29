@@ -23,7 +23,7 @@ Named results include `rollup_two_level_state_combine_sound`,
 - D: 共有 CTE の selection 述語和押し込みと実体化判断（Q23 / Q39）
 - E: 外部結合前のチャネル別事前集約（Q78）
 
-`lake build` が通れば、すべて `sorry` ゼロである。
+`lake build` に加えて `CheckProofs.lean`（`scripts/verify_lean_goals.sh`）で `sorryAx` ゼロを検証する。
 -/
 
 namespace TinylambOpt

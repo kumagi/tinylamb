@@ -50,7 +50,7 @@ private def alignedProductHolds (c : Config) (b : Lane) : Bool :=
 
 /-- The goal holds. The proof reuses the established generic row/lane
     aligned-product lemma instantiated for `DeletedSpan.layout` in
-    `Auto_EncodedPages_P7`. -/
+    `EncodedPages.OrdinalProgressionsAndDeletedSpans`. -/
 theorem sound_DeletedSpan_AlignedProduct :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.DeletedSpan.AlignedProduct.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.OrdinalProgressionsAndDeletedSpans.sound_DeletedSpan_AlignedProduct

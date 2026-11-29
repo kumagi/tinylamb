@@ -502,7 +502,11 @@ TEST(ExecutionStrategiesTest, FrontiersClaude1125AndAnalyticsProofs) {
   EXPECT_EQ(RestartedDeltaRankLE(sorted, 3, 100), 9U);
 
   // Slices & PublicBI: ComplementGroupSum + WitnessedBlockExtrema
-  EXPECT_EQ(ComplementGroupSum(1000, 230), 770);
+  EXPECT_EQ(ComplementGroupSum(1000, 230), std::optional<int64_t>{770});
+  EXPECT_EQ(ComplementGroupSum(std::numeric_limits<int64_t>::min(), 1),
+            std::nullopt);
+  EXPECT_EQ(ComplementGroupSum(std::numeric_limits<int64_t>::max(), -1),
+            std::nullopt);
   EXPECT_TRUE(CanSkipBlockForExtremum(50, 80, 40, /*is_min=*/true));
   EXPECT_FALSE(CanSkipBlockForExtremum(30, 80, 40, /*is_min=*/true));
   EXPECT_TRUE(CanSkipBlockForExtremum(10, 35, 40, /*is_min=*/false));

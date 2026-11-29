@@ -38,7 +38,7 @@ SQL の問い合わせは、求める結果を宣言する。実行エンジン�
 | `ParallelScan` | ワーカー w がモーセル w, w+W, w+2W, … を担当する（W はワーカー数） | [並列走査](30-scan-source.md#4-parallelscan並列表走査) |
 | `IndexScan` | キー範囲を順方向または逆方向に読む | [索引走査](30-scan-source.md#5-indexscan範囲索引走査) |
 | `IndexOnlyScan` | 索引キーと付加列から出力を組み立てる | [索引のみ走査](30-scan-source.md#6-indexonlyscan索引のみ走査) |
-| `BitmapIndexScan` | 索引条件を物理行位置集合へ変換する | [ビットマップ走査](30-scan-source.md#7-bitmapindexscan-と-bitmapheapscan) |
+| `BitmapIndexScan` | 索引条件を物理行位置集合へ変換する（`ExecutorBase` ではなく `ScanPositions()` を持つ補助クラス） | [ビットマップ走査](30-scan-source.md#7-bitmapindexscan-と-bitmapheapscan) |
 | `BitmapHeapScan` | 行位置集合を並べ、表から行を再検査する | [ビットマップ走査](30-scan-source.md#7-bitmapindexscan-と-bitmapheapscan) |
 | `MultiIndexCoveringScan` | 複数索引範囲を行位置で交差させ索引像から行を組み立てる | [複数索引被覆走査](30-scan-source.md#14-multiindexcoveringscan複数索引被覆走査) |
 | `TableSampleExecutor` | `TABLESAMPLE` の確率・リザーバ・系統サンプル行を返す | [表サンプル](30-scan-source.md#15-tablesampleexecutor表サンプル) |

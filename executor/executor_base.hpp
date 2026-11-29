@@ -42,6 +42,9 @@ class ExecutorBase {
   virtual ~ExecutorBase() = default;
   virtual size_t NextBatch(DataChunk* destination,
                            size_t max_rows = kDefaultVectorSize) = 0;
+  // Row-at-a-time sink adapter over NextBatch(). Returns false both at clean
+  // EOF and when a sticky execution error is recorded; callers must inspect
+  // GetStatus() after false to distinguish EOF from failure.
   bool Next(Row* dst, RowPosition* rp = nullptr);
   // Batch consumption that first drains rows buffered by Next(); callers
   // that may mix row-at-a-time and batch fetching on the same executor

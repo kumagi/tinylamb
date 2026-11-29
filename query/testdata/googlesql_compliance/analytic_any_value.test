@@ -734,7 +734,7 @@ ARRAY<STRUCT<
 
 [required_features=ANALYTIC_FUNCTIONS,RANGE_TYPE]
 [name=analytic_any_value_distinct_rangetype_date]
-SELECT row_id, range_date_val, ANY_VALUE(range_date_val) OVER test_window
+SELECT row_id, range_date_val, ANY_VALUE(DISTINCT range_date_val) OVER test_window
 FROM (
   SELECT 1 AS row_id, true AS bool_val, CAST(NULL as RANGE<DATE>) AS range_date_val
   UNION ALL
@@ -760,7 +760,7 @@ ARRAY<STRUCT<
 
 [required_features=ANALYTIC_FUNCTIONS,RANGE_TYPE]
 [name=analytic_any_value_distinct_rangetype_timestamp]
-SELECT row_id, range_timestamp_val, ANY_VALUE(range_timestamp_val) OVER test_window
+SELECT row_id, range_timestamp_val, ANY_VALUE(DISTINCT range_timestamp_val) OVER test_window
 FROM (
   SELECT 1 AS row_id, true AS bool_val, CAST(NULL as RANGE<TIMESTAMP>) AS range_timestamp_val
   UNION ALL
@@ -800,7 +800,7 @@ ARRAY<STRUCT<
 
 [required_features=ANALYTIC_FUNCTIONS,RANGE_TYPE,CIVIL_TIME]
 [name=analytic_any_value_distinct_rangetype_datetime]
-SELECT row_id, range_datetime_val, ANY_VALUE(range_datetime_val) OVER test_window
+SELECT row_id, range_datetime_val, ANY_VALUE(DISTINCT range_datetime_val) OVER test_window
 FROM (
   SELECT 1 AS row_id, true AS bool_val, CAST(NULL as RANGE<DATETIME>) AS range_datetime_val
   UNION ALL

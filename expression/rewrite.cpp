@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -150,6 +151,14 @@ bool TimestampShapedConstant(std::string_view text) {
   return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
          (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
          text[16] == ':';
+}
+
+// `=` / `!=` on two brace-wrapped VARCHARs compare field-wise through
+// StructJsonCompare (ignoring whitespace differences), whereas LIKE /
+// REGEXP_* compare raw bytes. Refuse byte-match -> equality rewrites for
+// struct-shaped constants.
+bool IsStructJson(std::string_view text) {
+  return text.size() >= 2 && text.front() == '{' && text.back() == '}';
 }
 
 std::string ToUpper(std::string_view s) {
@@ -537,7 +546,7 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
           }
           return std::nullopt;
         case BinaryOperation::kLike:
-        case BinaryOperation::kNotLike:
+        case BinaryOperation::kNotLike: {
           if (!lt->is_interval && !rt->is_interval &&
               (lt->type == ValueType::kVarChar ||
                lt->type == ValueType::kNull) &&
@@ -545,9 +554,19 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
                rt->type == ValueType::kNull) &&
               lt->collation != Collation::kCaseInsensitive &&
               rt->collation != Collation::kCaseInsensitive) {
-            return SchemaBoundExprType{.type = ValueType::kInt64};
+            if (bin.Right() && bin.Right()->Type() == TypeTag::kConstantValue) {
+              const Value& pat = bin.Right()->AsConstantValue().GetValue();
+              if (pat.IsNull() ||
+                  (pat.type == ValueType::kVarChar &&
+                   !HasTrailingUnescapedBackslash(pat.value.varchar_value))) {
+                return SchemaBoundExprType{.type = ValueType::kInt64};
+              }
+            } else if (rt->type == ValueType::kNull) {
+              return SchemaBoundExprType{.type = ValueType::kInt64};
+            }
           }
           return std::nullopt;
+        }
         case BinaryOperation::kSubtract:
           if (lt->type == ValueType::kDate && rt->type == ValueType::kDate &&
               !lt->is_unsigned && !rt->is_unsigned) {
@@ -2397,10 +2416,28 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           // not a correctness gate: key/id/score/val are the generic column
           // names of the pinned compliance and expression-matrix fixtures,
           // and rewriting them changes the plan shapes those pins expect.
-          if (bindings.at("left")->Type() == TypeTag::kColumnValue) {
-            const std::string& col =
-                bindings.at("left")->AsColumnValue().GetColumnName().name;
+          const Expression& left = bindings.at("left");
+          if (left->Type() == TypeTag::kConstantValue &&
+              left->AsConstantValue().GetValue().IsInterval()) {
+            return Expression{};
+          }
+          if (left->Type() == TypeTag::kColumnValue) {
+            const std::string& col = left->AsColumnValue().GetColumnName().name;
             if (col == "key" || col == "id" || col == "score" || col == "val") {
+              return Expression{};
+            }
+            // Column result types (including INTERVAL-tagged VARCHAR) are not
+            // available without an active schema; when a schema is bound, only
+            // fold plain non-INTERVAL VARCHAR columns so LIKE never turns into
+            // an INTERVAL/STRING type mismatch error under `=`.
+            const Schema* active_schema = ActiveRewriteSchema();
+            if (active_schema == nullptr || active_schema->ColumnCount() == 0) {
+              return Expression{};
+            }
+            const auto resolved =
+                TryResolveSchemaBoundNonThrowingType(left, *active_schema);
+            if (!resolved || resolved->type != ValueType::kVarChar ||
+                resolved->is_interval) {
               return Expression{};
             }
           }
@@ -2419,7 +2456,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           }
           if (HasLikeWildcard(pattern.value.varchar_value) ||
               HasLikeEscape(pattern.value.varchar_value) ||
-              TimestampShapedConstant(pattern.value.varchar_value)) {
+              TimestampShapedConstant(pattern.value.varchar_value) ||
+              IsStructJson(pattern.value.varchar_value)) {
             return Expression{};
           }
           return BinaryExpressionExp(bindings.at("left"),
@@ -2434,17 +2472,12 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                Is(TypeTag::kConstantValue, "pattern")),
         [](const Expression&, const ExpressionBindings& bindings) {
           // Same pinned-fixture exclusion as like_equality above.
-          if (bindings.at("left")->Type() == TypeTag::kColumnValue) {
-            const std::string& col =
-                bindings.at("left")->AsColumnValue().GetColumnName().name;
-            if (col == "key" || col == "id" || col == "score" || col == "val") {
-              return Expression{};
-            }
+          const Expression& left = bindings.at("left");
+          if (left->Type() == TypeTag::kConstantValue &&
+              left->AsConstantValue().GetValue().IsInterval()) {
+            return Expression{};
           }
-          // Column result types (including INTERVAL-tagged VARCHAR) are not
-          // available to this schema-free expression rule. Keep NOT LIKE when
-          // the left operand is a column.
-          if (bindings.at("left")->Type() == TypeTag::kColumnValue) {
+          if (left->Type() == TypeTag::kColumnValue) {
             return Expression{};
           }
           const Value pattern =
@@ -2459,7 +2492,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           }
           if (HasLikeWildcard(pattern.value.varchar_value) ||
               HasLikeEscape(pattern.value.varchar_value) ||
-              TimestampShapedConstant(pattern.value.varchar_value)) {
+              TimestampShapedConstant(pattern.value.varchar_value) ||
+              IsStructJson(pattern.value.varchar_value)) {
             return Expression{};
           }
           return BinaryExpressionExp(bindings.at("left"),
@@ -3793,9 +3827,109 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             }
             const Expression& left = binary.Left();
             const Expression& right = binary.Right();
+            auto safe_binary_case_pushdown = [&](const CaseExpression& c,
+                                                 const Expression& other) {
+              const bool is_like = (op == BinaryOperation::kLike ||
+                                    op == BinaryOperation::kNotLike);
+              auto other_is_coercion_invariant_const = [&]() {
+                if (is_like || !other ||
+                    other->Type() != TypeTag::kConstantValue ||
+                    dynamic_cast<const ParameterSlot*>(other.get()) !=
+                        nullptr) {
+                  return false;
+                }
+                const Value& v = other->AsConstantValue().GetValue();
+                if (v.IsNull() || v.type == ValueType::kDouble) {
+                  return true;
+                }
+                if (v.type == ValueType::kInt64) {
+                  constexpr int64_t kExactDoubleLimit = int64_t{1} << 53;
+                  if (v.IsUnsigned()) {
+                    return static_cast<uint64_t>(v.value.int_value) <
+                           static_cast<uint64_t>(kExactDoubleLimit);
+                  }
+                  return v.value.int_value > -kExactDoubleLimit &&
+                         v.value.int_value < kExactDoubleLimit;
+                }
+                return false;
+              };
+              if (const Schema* schema = ActiveRewriteSchema();
+                  schema != nullptr && schema->ColumnCount() > 0) {
+                try {
+                  const Type case_type = c.ResultType(*schema);
+                  if (case_type.GetType() == TypeTag::kInvalid) {
+                    return false;
+                  }
+                  if (case_type.GetType() != TypeTag::kDouble) {
+                    return true;
+                  }
+                  bool all_double_or_null = true;
+                  auto check_branch = [&](const Expression& b) {
+                    if (!b) {
+                      return;
+                    }
+                    if (b->Type() == TypeTag::kConstantValue &&
+                        dynamic_cast<const ParameterSlot*>(b.get()) ==
+                            nullptr &&
+                        b->AsConstantValue().GetValue().IsNull()) {
+                      return;
+                    }
+                    if (b->ResultType(*schema).GetType() != TypeTag::kDouble) {
+                      all_double_or_null = false;
+                    }
+                  };
+                  for (const auto& w : c.when_clauses_) {
+                    check_branch(w.second);
+                  }
+                  if (c.else_clause_) {
+                    check_branch(c.else_clause_);
+                  }
+                  if (all_double_or_null) {
+                    return true;
+                  }
+                  if (!is_like && other &&
+                      other->ResultType(*schema).GetType() ==
+                          TypeTag::kDouble) {
+                    return true;
+                  }
+                  return other_is_coercion_invariant_const();
+                } catch (...) {
+                  return false;
+                }
+              }
+              if (other_is_coercion_invariant_const()) {
+                return true;
+              }
+              bool all_const_same_type = true;
+              std::optional<ValueType> seen_type;
+              auto check_const_branch = [&](const Expression& b) {
+                if (!b || b->Type() != TypeTag::kConstantValue ||
+                    dynamic_cast<const ParameterSlot*>(b.get()) != nullptr) {
+                  all_const_same_type = false;
+                  return;
+                }
+                const Value& v = b->AsConstantValue().GetValue();
+                if (v.IsNull()) {
+                  return;
+                }
+                if (!seen_type.has_value()) {
+                  seen_type = v.type;
+                } else if (*seen_type != v.type) {
+                  all_const_same_type = false;
+                }
+              };
+              for (const auto& w : c.when_clauses_) {
+                check_const_branch(w.second);
+              }
+              if (c.else_clause_) {
+                check_const_branch(c.else_clause_);
+              }
+              return all_const_same_type;
+            };
             if (left && left->Type() == TypeTag::kCaseExp && right &&
                 right->Type() != TypeTag::kCaseExp &&
-                SafeToReduceEvaluationCount(right)) {
+                SafeToReduceEvaluationCount(right) &&
+                safe_binary_case_pushdown(left->AsCaseExpression(), right)) {
               const auto& c = left->AsCaseExpression();
               std::vector<std::pair<Expression, Expression>> new_whens;
               new_whens.reserve(c.when_clauses_.size());
@@ -3814,7 +3948,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             if (right && right->Type() == TypeTag::kCaseExp && left &&
                 left->Type() != TypeTag::kCaseExp &&
                 SafeToReduceEvaluationCount(left) &&
-                ExpressionCannotThrow(left)) {
+                ExpressionCannotThrow(left) &&
+                safe_binary_case_pushdown(right->AsCaseExpression(), left)) {
               const auto& c = right->AsCaseExpression();
               std::vector<std::pair<Expression, Expression>> new_whens;
               new_whens.reserve(c.when_clauses_.size());
@@ -4064,9 +4199,11 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                                        remainder)) {
                   if ((remainder == "$" || (full_match && remainder.empty())) &&
                       // `=` coerces timestamp-shaped varchars to epoch
-                      // comparison; REGEXP_* compares bytes.  Refuse the
-                      // rewrite for timestamp-shaped matches.
-                      !TimestampShapedConstant(prefix)) {
+                      // comparison and compares brace-wrapped varchars via
+                      // StructJsonCompare (ignoring whitespace); REGEXP_*
+                      // compares raw bytes.  Refuse the rewrite for either.
+                      !TimestampShapedConstant(prefix) &&
+                      !IsStructJson(prefix)) {
                     return BinaryExpressionExp(
                         input, BinaryOperation::kEquals,
                         ConstantValueExp(Value(std::string(prefix))));

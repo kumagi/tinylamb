@@ -29,7 +29,8 @@ struct PlanCacheTrace {
   std::vector<std::string> setup;      // CREATE + initial INSERTs
   std::vector<std::string> queries;    // the differential query set
   std::vector<std::string> mutations;  // DML applied between phase 2 and 3
-  std::vector<std::string> expected;   // mirror dump per query after drift
+  std::vector<std::vector<std::string>>
+      expected;  // mirror dump per query after drift (parallel to queries)
 
   bool operator==(const PlanCacheTrace&) const = default;
 };

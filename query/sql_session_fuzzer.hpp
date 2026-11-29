@@ -95,6 +95,7 @@ struct SessionStats {
   int crashes{0};
   int checkpoints{0};
   int conflicts{0};
+  int skipped{0};
 };
 
 // Runs one seeded session.  Returns "" when every check held, otherwise a

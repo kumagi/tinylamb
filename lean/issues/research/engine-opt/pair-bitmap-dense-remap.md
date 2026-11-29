@@ -14,4 +14,4 @@
 
 ## 実装との照合先
 
-- `executor/detail/build_input.cpp` (`pair_bits`, `pair_outer_dense`)
+- `executor/detail/ordered_join_input.cpp` (`pair_bits`, `pair_outer_dense`)

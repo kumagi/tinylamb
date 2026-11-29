@@ -134,12 +134,11 @@ Decoder& Decoder::operator>>(ValueType& v) {
 }
 
 Decoder& Decoder::operator>>(bool& v) {
-  // Normalize any non-zero byte to `true`: reading the raw byte as the object
-  // representation of bool would be UB for values other than 0/1 (e.g. a
-  // corrupted stream carrying 0xFF).
+  // Reject non-canonical bool bytes at the decode boundary: Encoder only emits
+  // 0x00 / 0x01, and reading arbitrary raw bytes as bool would be UB.
   uint8_t raw = 0;
   is_->read(reinterpret_cast<char*>(&raw), sizeof(raw));
-  if (is_->gcount() != static_cast<std::streamsize>(sizeof(raw))) {
+  if (is_->gcount() != static_cast<std::streamsize>(sizeof(raw)) || raw > 1) {
     v = false;
     is_->setstate(std::ios::failbit);
     return *this;

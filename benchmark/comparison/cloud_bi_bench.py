@@ -432,6 +432,8 @@ def run(args):
     if target.exists():
         raise FileExistsError(target)
     report = dict(started_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  finished_utc=None, complete=False,
+                  engines_requested=list(args.engines), engines_completed=[],
                   platform=platform.platform(), python=platform.python_version(), threads=args.threads,
                   cpu=next((l.split(":",1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
                             if l.startswith("model name")), None), repeats=args.repeats, warmup=1,
@@ -491,12 +493,33 @@ def run(args):
                 if name in ("duckdb", "clickhouse"):
                     measure(engine, "Iceberg native", native_cases(engine, native),
                             args.repeats, report["records"])
+                report["engines_completed"].append(name)
+            except Exception as exc:
+                report["failed_engine"] = name
+                report["error"] = f"{type(exc).__name__}: {exc}"
+                raise
             finally:
                 engine.close()
-                target.write_text(json.dumps(report, indent=2) + "\n")
+                if report["records"] or report["engines_completed"]:
+                    target.write_text(json.dumps(report, indent=2) + "\n")
+    report["complete"] = True
+    report["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    target.write_text(json.dumps(report, indent=2) + "\n")
     plot(report, args.output / "latency.png")
     plot_published(cost, args.output / "published-cost.png")
     return any("error" in r for r in report["records"])
+
+
+def validate_measurements_complete(data):
+    if data.get("complete") is False or data.get("error"):
+        detail = data.get("error") or "run did not finish"
+        raise ValueError(f"incomplete measurements.json: {detail}")
+    requested = data.get("engines_requested")
+    if requested is not None and set(data.get("engines_completed", [])) != set(requested):
+        missing = [e for e in requested if e not in set(data.get("engines_completed", []))]
+        raise ValueError(f"incomplete measurements.json: missing engines {missing}")
+    if not data.get("records"):
+        raise ValueError("incomplete measurements.json: no measurement records")
 
 
 def main():
@@ -513,6 +536,7 @@ def main():
     args = parser.parse_args()
     if args.plot_only:
         data = json.loads((args.output / "measurements.json").read_text())
+        validate_measurements_complete(data)
         plot(data, args.output / "latency.png")
         plot_published(data["published_costbench"], args.output / "published-cost.png")
         return 0

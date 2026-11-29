@@ -1059,8 +1059,8 @@ TEST_F(WindowSqlCov, SpilledOocRangeFramesWithNullAndNaNKeysFollowAst) {
        .expected = {{Value(30), Value()},
                     {Value(20), Value()},
                     {Value(10), Value()},
-                    {Value(1), Value()},
-                    {Value(2), Value()}}},
+                    {Value(1), Value(3)},
+                    {Value(2), Value(3)}}},
       {.sql = "SELECT v, SUM(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED "
               "PRECEDING "
               "AND 15 FOLLOWING) FROM wn WHERE g = 1 ORDER BY k;",

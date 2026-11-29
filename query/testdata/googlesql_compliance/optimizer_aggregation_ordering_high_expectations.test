@@ -115,7 +115,7 @@ ARRAY<STRUCT<bucket INT64, total INT64>>[{1, 875}]
 ==
 
 [mode=explain]
-[plan_contains=TopN (limit=2]
+[plan_contains=TopN limit=2]
 [plan_not_contains=Sort:]
 [name=top_groups_use_topn_after_aggregate]
 SELECT dept_id, SUM(amount) AS total

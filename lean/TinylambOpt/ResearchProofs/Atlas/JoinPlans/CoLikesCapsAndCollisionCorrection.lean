@@ -28,8 +28,8 @@ open TinylambOpt.ResearchGoals.Atlas.JoinPlans.CoLikes
 /-!
   The two remaining CoLikes goals.  `FractionalCap` is the fractional
   edge-cover (AGM) bound and `CollisionCorrection` is the Möbius inversion
-  formula for equality partitions.  Both are true; the proofs below are
-  self-contained and use only Std lists and finite sums.
+  formula for equality partitions.  Both are true; the proofs below use
+  `SharedPairs` helpers over Std lists and finite sums.
 -/
 
 /-! ## Finite-sum infrastructure -/

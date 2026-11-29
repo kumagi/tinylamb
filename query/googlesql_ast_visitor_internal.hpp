@@ -87,6 +87,14 @@ SqlUdf* FindUdf(const std::string& name);
 // session / read worker fails to expand it with "unknown function").
 std::optional<std::string> FirstSessionLocalUdfReference(
     const GoogleSqlAstNode& node);
+// Lowered name of the first unshadowed table reference in `node` that resolves
+// to a session-local TEMP view in the current ViewRegistry(), or nullopt.
+std::optional<std::string> FirstSessionTempViewReference(
+    const GoogleSqlAstNode& node);
+// True when `node` contains an unshadowed table reference matching
+// `lowered_table` (used by ALTER TABLE RENAME to check session TEMP views).
+bool AstReferencesTable(const GoogleSqlAstNode& node,
+                        std::string_view lowered_table);
 // Drops every definition owned by `session_id` (server disconnect).
 void PurgeUdfSessionDefinitions(uint64_t session_id);
 
@@ -161,8 +169,9 @@ struct GroupingSetBranchContext {
 };
 
 // Branch contexts borrow these fingerprints for one synchronous expansion.
-class GroupingSetKeyTexts {  // NOLINT(cppcoreguidelines-special-member-functions):
-                             // scope-owned cleanup.
+class
+    GroupingSetKeyTexts {  // NOLINT(cppcoreguidelines-special-member-functions):
+                           // scope-owned cleanup.
 
  public:
   explicit GroupingSetKeyTexts(

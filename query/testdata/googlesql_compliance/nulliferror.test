@@ -47,7 +47,7 @@ SELECT NULLIFERROR(Y+Y) FROM (SELECT 1/0 AS Y)
 --
 ERROR: generic::out_of_range: division by zero: 1 / 0
 ==
-# Note that the inner error is absorbed, so the outer returns false
+# Note that the inner error is absorbed, so the outer returns NULL
 [name=nested_try_expr_has_constant_folding_error]
 SELECT NULLIFERROR(NULLIFERROR(CAST('inner' AS DATE)));
 --

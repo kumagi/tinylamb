@@ -980,6 +980,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
             next = candidate;
             next_connected = cand_connected;
             next_bindable = cand_bindable;
+            next_expands = cand_expands;
           }
         }
         order.push_back(next);

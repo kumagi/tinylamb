@@ -440,12 +440,14 @@ std::string CheckRadar(const DiffOracleTrace& trace, DiffOracleStats* stats,
   ScopedDb plain("diff_oracle_radar_plain");
   ScopedDb indexed("diff_oracle_radar_indexed");
   if (!plain || !indexed) {
-    // No database: nothing ran. Report the skip through `skipped` so the
-    // caller does not bulk-count the iteration's queries as agreed.
+    // No database: nothing ran. Report the skip through `skipped` when the
+    // caller tracks quota skips; otherwise return a non-empty diagnostic so a
+    // regression guard cannot mistake a skipped replay for a clean pass.
     if (skipped != nullptr) {
       *skipped = true;
+      return {};
     }
-    return {};
+    return "radar replay skipped: failed to open database";
   }
   TransactionContext plain_ctx = plain->BeginContext();
   TransactionContext indexed_ctx = indexed->BeginContext();
@@ -510,6 +512,9 @@ std::string CheckRadar(const DiffOracleTrace& trace, DiffOracleStats* stats,
 
 std::string ReplayDiffOracleTrace(const DiffOracleTrace& trace, bool verbose,
                                   bool* skipped) {
+  if (skipped != nullptr) {
+    *skipped = false;
+  }
   if (trace.kind == "radar") {
     return CheckRadar(trace, nullptr, skipped);
   }
@@ -521,8 +526,9 @@ std::string ReplayDiffOracleTrace(const DiffOracleTrace& trace, bool verbose,
     // Resource pressure (quota): no query ran, not "all arms agreed".
     if (skipped != nullptr) {
       *skipped = true;
+      return {};
     }
-    return {};
+    return "diff-oracle replay skipped: failed to open database";
   }
   TransactionContext ctx = db->BeginContext();
   std::string error;

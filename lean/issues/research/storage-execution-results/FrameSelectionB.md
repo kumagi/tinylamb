@@ -7,7 +7,7 @@ Proof aggregator:
 Each Goal is verified in its corresponding `Goal_FrameSelection_*.lean` module and
 audited by `lean/CheckStorageExecutionProofs.lean` without `sorry` or extra axioms.
 
-Result: **42 PROVEN, 8 REFUTED**.
+Result: **45 PROVEN, 5 REFUTED**.
 
 ## OrdinalResidual
 
@@ -37,7 +37,7 @@ Result: **42 PROVEN, 8 REFUTED**.
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh.MandatoryCuts.Goal` | PROVEN | Proved in `Goal_FrameSelection_SplitHigh_MandatoryCuts.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh.BoundedRaw.Goal` | PROVEN | Proved in `Goal_FrameSelection_SplitHigh_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh.GreedyCut.Goal` | REFUTED | Refuted in `Goal_FrameSelection_SplitHigh_GreedyCut.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh.CommonUpper.Goal` | REFUTED | Refuted in `Goal_FrameSelection_SplitHigh_CommonUpper.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh.CommonUpper.Goal` | PROVEN | Proved in `Goal_FrameSelection_SplitHigh_CommonUpper.lean` (registered in `AllGoalProofs.lean`). |
 
 ## MinimumDelta
 
@@ -50,7 +50,7 @@ Result: **42 PROVEN, 8 REFUTED**.
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.ParallelEncode.Goal` | PROVEN | Proved in `Goal_FrameSelection_MinimumDelta_ParallelEncode.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.ConstantAmbiguity.Goal` | PROVEN | Proved in `Goal_FrameSelection_MinimumDelta_ConstantAmbiguity.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.MandatoryCuts.Goal` | PROVEN | Proved in `Goal_FrameSelection_MinimumDelta_MandatoryCuts.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.BoundedRaw.Goal` | REFUTED | Refuted in `Goal_FrameSelection_MinimumDelta_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.BoundedRaw.Goal` | PROVEN | Proved in `Goal_FrameSelection_MinimumDelta_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.GreedyCut.Goal` | REFUTED | Refuted in `Goal_FrameSelection_MinimumDelta_GreedyCut.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta.ArithmeticKeys.Goal` | PROVEN | Proved in `Goal_FrameSelection_MinimumDelta_ArithmeticKeys.lean` (registered in `AllGoalProofs.lean`). |
 
@@ -65,7 +65,7 @@ Result: **42 PROVEN, 8 REFUTED**.
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.ParallelEncode.Goal` | PROVEN | Proved in `Goal_FrameSelection_SparsePlanes_ParallelEncode.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.ShiftedOutlier.Goal` | PROVEN | Proved in `Goal_FrameSelection_SparsePlanes_ShiftedOutlier.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.MandatoryCuts.Goal` | PROVEN | Proved in `Goal_FrameSelection_SparsePlanes_MandatoryCuts.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.BoundedRaw.Goal` | REFUTED | Refuted in `Goal_FrameSelection_SparsePlanes_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.BoundedRaw.Goal` | PROVEN | Proved in `Goal_FrameSelection_SparsePlanes_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.GreedyCut.Goal` | REFUTED | Refuted in `Goal_FrameSelection_SparsePlanes_GreedyCut.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes.OneHotOutlier.Goal` | PROVEN | Proved in `Goal_FrameSelection_SparsePlanes_OneHotOutlier.lean` (registered in `AllGoalProofs.lean`). |
 

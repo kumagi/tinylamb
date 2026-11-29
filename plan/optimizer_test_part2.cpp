@@ -1227,7 +1227,7 @@ TEST_F(OptimizerTest, IndexJoinRulePushesOneRangeBoundIntoTheProbe) {
             BinaryOperation::kGreaterThan);
   // The range bound is enforced by the probe, so no residual is left.
   EXPECT_EQ(product->ResidualNote(), nullptr);
-  EXPECT_NE(product->ToString().find("probe:{ProbeRight.a, ProbeLeft.y >"
+  EXPECT_NE(product->ToString().find("probe:{ProbeRight.a, ProbeLeft.y <"
                                      " ProbeRight.b}"),
             std::string::npos)
       << product->ToString();
@@ -1512,7 +1512,7 @@ TEST_F(OptimizerTest, IndexJoinRuleKeepsUnprobedPredicatesResidual) {
       << rendered;
   EXPECT_NE(rendered.find("ProbeLeft.x = ProbeRight.c"), std::string::npos)
       << rendered;
-  EXPECT_NE(rendered.find("probe:{ProbeRight.a, ProbeLeft.y >"
+  EXPECT_NE(rendered.find("probe:{ProbeRight.a, ProbeLeft.y <"
                           " ProbeRight.b}"),
             std::string::npos)
       << rendered;

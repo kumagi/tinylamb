@@ -63,6 +63,7 @@ TEST(StatusOrTest, ConvertingValuesAndErrorsRemainDistinct) {
   EXPECT_EQ(SqlStateForStatus(Status::kConflicts), "40001");
   EXPECT_EQ(SqlStateForStatus(Status::kDuplicates), "23505");
   EXPECT_EQ(ToString(StatusCode::kQueryCanceled), "QueryCanceled");
+  EXPECT_EQ(ToString(StatusCode::kAlreadyExists), "AlreadyExists");
   // Exhaustiveness: the pins above fix each spelling, but only this range
   // walk notices a NEW StatusCode -- it fails with "INVALID STATUS" until
   // the enumerator gets a ToString case (and a spelling pin above).
@@ -79,10 +80,20 @@ TEST(StatusOrTest, ConvertingValuesAndErrorsRemainDistinct) {
   EXPECT_EQ(static_cast<uint32_t>(StatusCode::kCorruption),
             static_cast<uint32_t>(StatusCode::kCorrupt));
   EXPECT_EQ(static_cast<uint32_t>(StatusCode::kStatusCodeCount),
-            static_cast<uint32_t>(StatusCode::kQueryCanceled) + 1);
+            static_cast<uint32_t>(StatusCode::kAlreadyExists) + 1);
   EXPECT_EQ(ToString(StatusCode::kStatusCodeCount), "INVALID STATUS");
   EXPECT_EQ(SqlStateForStatus(Status::kQueryCanceled), "57014");
   EXPECT_EQ(SqlStateForStatus(Status::kQueryCanceled, "XX000"), "57014");
+  EXPECT_EQ(SqlStateForStatus(Status::kAlreadyExists), "42P07");
+  EXPECT_EQ(SqlStateForStatus(Status::kAlreadyExists, "40001"), "42P07");
+  EXPECT_EQ(SqlStateForStatus(StatusError(StatusCode::kAlreadyExists,
+                                          "table column already exists"),
+                              "40001"),
+            "42P07");
+  EXPECT_EQ(SqlStateForStatus(StatusError(StatusCode::kAlreadyExists,
+                                          "column b already exists in t"),
+                              "40001"),
+            "42701");
   // P2839: kNotImplemented is feature_not_supported, never a syntax error.
   EXPECT_EQ(SqlStateForStatus(Status::kNotImplemented, "42601"), "0A000");
   // P2838: statuses with definite meaning map identically no matter which
@@ -101,10 +112,39 @@ TEST(StatusOrTest, ConvertingValuesAndErrorsRemainDistinct) {
   // is a fallback self-test any more.
   EXPECT_EQ(SqlStateForStatus(Status::kTooBigData, "42601"), "54000");
   EXPECT_EQ(SqlStateForStatus(Status::kIsInfinity, "42601"), "22003");
+  EXPECT_EQ(
+      SqlStateForStatus(StatusError(StatusCode::kIsInfinity, "double overflow"),
+                        "42601"),
+      "22003");
+  EXPECT_EQ(
+      SqlStateForStatus(
+          StatusError(StatusCode::kIsInfinity, "division by zero"), "42601"),
+      "22012");
+  EXPECT_EQ(SqlStateForStatus(
+                StatusError(StatusCode::kIsInfinity, "division by zero in MOD"),
+                "42601"),
+            "22012");
+  EXPECT_EQ(
+      SqlStateForStatus(StatusError(StatusCode::kIsInfinity, "modulo by zero"),
+                        "42601"),
+      "22012");
   EXPECT_EQ(SqlStateForStatus(Status::kRuntimeError, "42601"), "XX000");
   EXPECT_EQ(SqlStateForStatus(Status::kIOError, "42601"), "XX000");
   EXPECT_EQ(SqlStateForStatus(Status::kCorrupt, "42601"), "XX000");
   // Unmapped statuses still honor the site-chosen fallback.
   EXPECT_EQ(SqlStateForStatus(Status::kUnknown, "42601"), "42601");
+}
+
+TEST(StatusOrTest, AssignOrReturnDoesNotCollideWithCallerTmpVariable) {
+  auto compute = []() -> StatusOr<int> {
+    const int val_tmp = 10;
+    ASSIGN_OR_RETURN(int, val, StatusOr<int>(32));
+    return val_tmp + val;
+  };
+
+  const StatusOr<int> result = compute();
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_EQ(result.Value(), 42);
 }
 }  // namespace tinylamb

@@ -531,6 +531,25 @@ TEST_F(SelectRewritesTest, InlineSingleUseCtesReplacesSingleReference) {
   EXPECT_EQ(multi->WithQueries().size(), 1U);
 }
 
+TEST_F(SelectRewritesTest, InlineSingleUseCtesDoesNotStopEarlyAsMapShrinks) {
+  auto stmt = ParseSelect(
+      "WITH a AS (SELECT id FROM items), "
+      "b AS (SELECT id FROM items), "
+      "c AS (SELECT id FROM items) "
+      "SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id");
+  ASSERT_NE(stmt, nullptr);
+  EXPECT_EQ(stmt->WithQueries().size(), 3U);
+
+  const bool changed = InlineSingleUseCtes(stmt.get());
+
+  EXPECT_TRUE(changed);
+  EXPECT_TRUE(stmt->WithQueries().empty());
+  ASSERT_EQ(stmt->Sources().size(), 3U);
+  EXPECT_NE(stmt->Sources()[0].query, nullptr);
+  EXPECT_NE(stmt->Sources()[1].query, nullptr);
+  EXPECT_NE(stmt->Sources()[2].query, nullptr);
+}
+
 TEST_F(SelectRewritesTest, DisjunctiveSemiFilterRequiresDirectComparisons) {
   const std::string prefix =
       "WITH a AS (SELECT category AS ak, SUM(price) AS a_total "
@@ -2574,11 +2593,21 @@ TEST_F(SelectRewritesTest, PushOuterSemiJoinDomainSkipsCorrelatedInSubquery) {
       *ctx_,
       "SELECT l.k FROM dom_l l WHERE l.k IN "
       "(SELECT r.k FROM dom_r r WHERE EXISTS "
-      "(SELECT 1 FROM dom_s s WHERE s.k = l.k)) AND l.status = 5");
+      "(SELECT 1 FROM dom_s s WHERE s.k = r.k)) AND l.status = 5");
   ASSERT_TRUE(res.HasValue()) << engine.LastError();
   auto rows = res.Value().Collect();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+
+  auto corr_res = engine.Execute(
+      *ctx_,
+      "SELECT l.k FROM dom_l l WHERE l.k IN "
+      "(SELECT r.k FROM dom_r r WHERE EXISTS "
+      "(SELECT 1 FROM dom_s s WHERE s.k = l.k)) AND l.status = 5");
+  ASSERT_TRUE(corr_res.HasValue()) << engine.LastError();
+  auto corr_rows = corr_res.Value().Collect();
+  ASSERT_EQ(corr_rows.size(), 1U);
+  EXPECT_EQ(corr_rows[0][0], Value(int64_t{1}));
 }
 
 }  // namespace

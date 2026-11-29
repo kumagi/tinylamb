@@ -183,6 +183,12 @@ class Logger final {
   // files. Must be called before the database serves any traffic.
   Status TruncateTo(lsn_t valid_end);
 
+  // Clears the torn-footer durability gate when recovery confirms that all
+  // records up to `verified_end` are intact without needing truncation, and
+  // advances DurableLSN() to `min(verified_end, FlushedLSN())`. Returns true
+  // if the gate was active (i.e. a repaired torn footer was just confirmed).
+  bool ConfirmRecoveryEnd(lsn_t verified_end);
+
   // Copies up to |len| bytes of the virtual WAL stream starting at |lsn|
   // from the in-memory ring buffer into |dst|, and returns true when the
   // WHOLE range was served. False means at least one byte is not resident

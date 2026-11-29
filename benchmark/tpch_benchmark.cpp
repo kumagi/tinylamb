@@ -166,7 +166,8 @@ void Usage(std::ostream& output, std::string_view program) {
       << "  --dbgen PATH       override the CMake-built DBGEN executable\n"
       << "  --dbgen-config DIR directory containing dists.dss\n"
       << "  --batch-rows N     rows per load transaction (default: 50000)\n"
-      << "  --load-workers N   parallel table loaders (default: #tables)\n"
+      << "  --load-workers N   parallel table loaders (default: min(#tables, "
+         "hardware concurrency))\n"
       << "  --query N          run only query 1..22\n"
       << "  --generate-only    stop after DBGEN and cardinality validation\n"
       << "  --load-only        stop after loading all eight tables\n"
@@ -622,6 +623,9 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
     *error = "cannot open " + TablePath(options, table.name).string();
     return false;
   }
+  // Database::BeginContext() and Database::GetTable() are internally
+  // synchronized (TransactionManager::Begin and table_incarnations_mu_), and
+  // each parallel worker loads a distinct table into its own context.
   tinylamb::TransactionContext context = database.BeginContext();
   tinylamb::StatusOr<tinylamb::Table> found =
       database.GetTable(context, table.name);

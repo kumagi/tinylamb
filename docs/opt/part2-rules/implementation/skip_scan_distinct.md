@@ -9,7 +9,7 @@
 
 ## 変換前後の関係
 
-直下の走査計画が単一列の全範囲カバリング `IndexOnlyScanPlan`（間に単純な `ProjectionPlan` が挟まれている場合を含む）である場合、スキャンノードそのものを `SkipScanDistinctPlan` へと置換します。
+直下の走査計画が単一列の全範囲カバリング `IndexOnlyScanPlan`（間にその先頭キー列 1 列のみを参照する `ColumnValueExp` の `ProjectionPlan` が挟まれている場合を含む）である場合、スキャンノードそのものを `SkipScanDistinctPlan` へと置換します。
 
 ```mermaid
 graph TD
@@ -31,8 +31,10 @@ graph TD
             return alternatives;
           }
           Plan scan_plan = children[0].plan;
+          const ProjectionPlan* stripped_projection = nullptr;
           if (const auto* projection =
                   dynamic_cast<const ProjectionPlan*>(scan_plan.get())) {
+            stripped_projection = projection;
             scan_plan = projection->GetSource();
           }
           const auto* index_only =
@@ -43,12 +45,12 @@ graph TD
 ```
 
 1. **子ノード数と行位置要求**: 子ノードが 1 つであり、かつ `required.require_row_position`（RID または行位置の保持要求）が存在しないこと。
-2. **対象スキャンの種別**: 子プラン（射影 1 層の透過を許容）が `IndexOnlyScanPlan` であること。
+2. **対象スキャンの種別と射影の透過条件**: 子プランが `IndexOnlyScanPlan` であること。間に `ProjectionPlan` が 1 層挟まっている場合は、出力が 1 列の `ColumnValueExp` であり、かつスキャン先頭列（offset 0）を直接参照している場合のみ剥がすことを許容します（計算式を含む射影は剥がしません）。
 3. **インデックス構造と走査範囲**:
    - インデックスが削除エントリを保持しないこと（`!index.RetainsDeletedEntries()`）。
    - インデックスキーが単一列であること（`index.sc_.key_.size() == 1`）。
    - スキャン範囲が全範囲走査であること（`BeginKey()` および `EndKey()` が空）。
-4. **対象列の一致**: スキャンの出力スキーマが 1 列のみであり、その列がテーブル本体の先頭インデックスキー列とオフセット一致すること。
+4. **対象列の一致**: スキャンの出力スキーマが 1 列のみであり、剥がした `ProjectionPlan` がある場合もその 1 列目の `ColumnValueExp` がスキャン先頭列（offset 0）を指し、その列がテーブル本体の先頭インデックスキー列とオフセット一致すること。
 
 ```cpp
           const Index& index = index_only->GetIndex();
@@ -62,6 +64,16 @@ graph TD
             return alternatives;
           }
           const ColumnName distinct_column = scan_schema.GetColumn(0).Name();
+          if (stripped_projection != nullptr) {
+            const auto& proj_cols = stripped_projection->Columns();
+            if (proj_cols.size() != 1 || !proj_cols[0].expression ||
+                proj_cols[0].expression->Type() != TypeTag::kColumnValue ||
+                scan_schema.Offset(
+                    proj_cols[0].expression->AsColumnValue().GetColumnName()) !=
+                    0) {
+              return alternatives;
+            }
+          }
           const Table* table = index_only->ScanSource();
           const int offset = table->GetSchema().Offset(distinct_column);
           if (offset < 0 ||
@@ -85,14 +97,27 @@ graph TD
 条件を満たした場合、`SkipScanDistinctPlan` を構築します。
 
 ```cpp
-          // IndexOnlyScanPlan carries no projection of its own.
+          // IndexOnlyScanPlan carries no projection of its own; synthesize the
+          // distinct key as the skip-scan output item.
           std::vector<NamedExpression> select_items;
-          select_items.emplace_back(distinct_column.name,
+          select_items.reserve(1);
+          const std::string output_name =
+              (stripped_projection != nullptr &&
+               !stripped_projection->Columns()[0].name.empty())
+                  ? stripped_projection->Columns()[0].name
+                  : distinct_column.name;
+          select_items.emplace_back(output_name,
                                     ColumnValueExp(distinct_column));
+          const Schema output_schema = stripped_projection != nullptr
+                                           ? stripped_projection->GetSchema()
+                                           : scan_schema;
           Plan skip_scan = std::make_shared<SkipScanDistinctPlan>(
               *table, index, index_only->GetStats(), index_only->IsAscending(),
-              std::move(select_items), scan_schema);
-          const double rows = index_only->GetStats().EstimateDistinctRows({0});
+              std::move(select_items), output_schema);
+          double rows = index_only->GetStats().EstimateDistinctRows({0});
+          if (!std::isfinite(rows) || rows < 0.0) {
+            rows = 0.0;
+          }
           return std::vector<PlanAlternative>{
               PlanAlternative{.plan = std::move(skip_scan),
                               .local_cost = rows,

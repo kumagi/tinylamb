@@ -1,13 +1,13 @@
 import TinylambOpt.ResearchGoals.JitKernels.VersionDispatch
 
 /-!
-This module audits the exact guarded-version dispatch goals. It proves the
-sound guard, canonicalization, coalescing, pruning, uniform-row, and matching-set
-properties, and gives concrete refutations for reordering, arbitrary common-bit
-coalescing, and unchecked last-hit reuse. The positive results identify when SQL
-execution may change guard representation or dispatch-chain layout without
-changing the modeled selected code; the negative results show which additional
-conditions such changes require.
+This module audits eight of the guarded-version dispatch goals. It proves the
+sound guard, canonicalization, pruning, and uniform-row properties (coalescing
+and matching-set dispatch are proved in `Goal_VersionDispatch_FoldNeighborVersions`
+and `Goal_VersionDispatch_DistinctBodiesMutualExclusion`), and gives concrete
+refutations for reordering, arbitrary common-bit coalescing, and unchecked
+last-hit reuse. The positive results identify when SQL execution may change guard
+representation or dispatch-chain layout without changing the modeled selected code.
 -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.VersionDispatchProof

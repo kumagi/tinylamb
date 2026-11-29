@@ -228,6 +228,19 @@ TEST_F(TransactionTest, FinishHooksRunOnCommitAbortAndMove) {
   EXPECT_EQ(moved_hook->status_, TransactionStatus::kCommitted);
 }
 
+TEST_F(TransactionTest,
+       OutlivingTransactionDiscardsFinishHooksOnManagerTeardown) {
+  auto hook = std::make_shared<RecordingFinishHook>();
+  std::optional<Transaction> outliving;
+  outliving.emplace(tm_->Begin());
+  outliving->AddFinishHook(hook);
+
+  tm_.reset();
+  outliving.reset();
+
+  EXPECT_EQ(hook->calls_, 0U);
+}
+
 TEST_F(TransactionTest, TransactionIdsIncrement) {
   // Arrange -- nothing more than fixture setup
   // Act -- begin three sequential transactions

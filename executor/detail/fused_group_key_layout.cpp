@@ -139,7 +139,15 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
     // right relation (PK or promoted unique-nonnull column), every right row
     // has a distinct dimension key tuple, so subgid(ri) = ri is an exact
     // bijection without hashing wide VARCHAR dimension attributes.
-    if (right_row_count > 0 &&
+    // Soundness guard: column PK/UNIQUE constraints only guarantee uniqueness
+    // on an unjoined base relation; a joined right side (e.g. forum ⋈
+    // forum_member in LDBC L2) inherits column constraints in its schema even
+    // though 1:N joins duplicate those keys.
+    const bool right_is_unjoined = input.right.hash_joins == 0 &&
+                                   input.right.nested_loop_joins == 0 &&
+                                   input.right_arg.hash_joins == 0 &&
+                                   input.right_arg.nested_loop_joins == 0;
+    if (right_is_unjoined && right_row_count > 0 &&
         right_row_count <= std::numeric_limits<uint32_t>::max()) {
       bool any_unique_nonnull = false;
       for (const size_t col : col_indices) {

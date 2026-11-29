@@ -272,7 +272,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       // WAL tail truncation / corruption robustness test (terminal op):
       // Reopening a truncated or bit-flipped WAL must never crash or UB.
       scoped->EmulateCrash();
-      scoped.Reset();
+      scoped.ReleaseHandle();
       const std::filesystem::path db_path(scoped.name());
       const std::filesystem::path parent = db_path.has_parent_path()
                                                ? db_path.parent_path()

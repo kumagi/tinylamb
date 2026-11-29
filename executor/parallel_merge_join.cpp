@@ -448,7 +448,7 @@ void ParallelMergeJoin::ExecuteParallelMerge() {
 }
 
 void ParallelMergeJoin::EnsureMaterialized() {
-  if (materialized_) {
+  if (materialized_ || GetStatus() != Status::kSuccess) {
     return;
   }
   // ExecuteParallelMerge only emits for inner/outer/semi/anti; other kinds
@@ -479,6 +479,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
     if (const Status st = Transaction::CheckThreadStatementTimeout();
         st != Status::kSuccess) {
       FailWith(st);
+      materialized_ = true;
       return;
     }
     // No reserve: reserve(size()+batch) exhausts capacity every batch and
@@ -491,6 +492,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
     if (const Status st = Transaction::CheckThreadStatementTimeout();
         st != Status::kSuccess) {
       FailWith(st);
+      materialized_ = true;
       return;
     }
     // No reserve: same anti-pattern as the left side above.
@@ -528,11 +530,12 @@ void ParallelMergeJoin::EnsureMaterialized() {
   const bool left_failed = left_ != nullptr && FailWithChildOf(*left_);
   const bool right_failed = right_ != nullptr && FailWithChildOf(*right_);
   if (left_failed || right_failed) {
+    materialized_ = true;
     return;
   }
 
-  // Latch only after the work completes so a failed materialization can be
-  // retried instead of silently yielding an empty output.
+  // Child inputs are non-rewindable; failures above latch materialized_ so a
+  // subsequent NextBatch() surfaces the sticky error instead of re-draining.
   ComputeSteeringPartitions();
   ExecuteParallelMerge();
   materialized_ = true;

@@ -3,7 +3,7 @@
 //
 // What is under test, in the order the layers own it:
 //
-//  * plan/cascades.cpp `semi_reduction_pushdown_semi_join` /
+//  * plan/cascades_predicate_rules.cpp `semi_reduction_pushdown_semi_join` /
 //    `..._anti_join` record the probe side's join-key columns on a derived
 //    probe group (Group::semi_reduction_probe_keys). Purely logical: which
 //    columns may bound the build side, never how the build is shrunk.

@@ -1085,7 +1085,10 @@ const std::vector<std::vector<std::string>>& ExtendedSeedPool() {
 }  // namespace
 
 std::string RunGriffinIteration(std::mt19937& rng, bool verbose,
-                                GriffinTrace* trace) {
+                                GriffinTrace* trace, bool* skipped_out) {
+  if (skipped_out != nullptr) {
+    *skipped_out = false;
+  }
   GriffinTrace local;
   GriffinTrace& t = (trace != nullptr) ? *trace : local;
 
@@ -1101,6 +1104,9 @@ std::string RunGriffinIteration(std::mt19937& rng, bool verbose,
 
   ScopedDb db_holder("griffin_fuzz");
   if (db_holder.get() == nullptr) {
+    if (skipped_out != nullptr) {
+      *skipped_out = true;
+    }
     return "";  // resource pressure: iteration skipped
   }
   Database& db = *db_holder;
@@ -1148,7 +1154,16 @@ std::string ReplayGriffinTrace(const GriffinTrace& trace, bool verbose,
   const auto seed32 = static_cast<uint32_t>(trace.seed);
   GriffinTrace regenerated;
   std::mt19937 rng(seed32);
-  RunGriffinIteration(rng, false, &regenerated);
+  bool regen_skipped = false;
+  RunGriffinIteration(rng, false, &regenerated, &regen_skipped);
+  if (regen_skipped) {
+    if (skipped_out != nullptr) {
+      *skipped_out = true;
+      return "";
+    }
+    return "griffin replay skipped: failed to open database during "
+           "regeneration";
+  }
   // A live failure truncates the recorded session at the diverging
   // statement; once the bug is fixed regeneration runs the full shuffled
   // session, so the recorded statements only need to match the regenerated
@@ -1177,8 +1192,9 @@ std::string ReplayGriffinTrace(const GriffinTrace& trace, bool verbose,
   if (db_holder.get() == nullptr) {
     if (skipped_out != nullptr) {
       *skipped_out = true;
+      return "";  // resource pressure: replay skipped, not a mismatch
     }
-    return "";  // resource pressure: replay skipped, not a mismatch
+    return "griffin replay skipped: failed to open database";
   }
   Database& db = *db_holder;
   TransactionContext ctx = db.BeginContext();

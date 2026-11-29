@@ -92,7 +92,7 @@ uint64_t WorkloadTracker::TotalEvents() const {
   std::scoped_lock lock(mu_);
   uint64_t total = 0;
   for (const auto& [name, w] : counts_) {
-    total += w.Total();
+    total = ColumnWorkload::SatAdd(total, w.Total());
   }
   return total;
 }
@@ -105,11 +105,8 @@ AccessHint WorkloadTracker::InferLocked(const ColumnWorkload& w) {
   // Saturating sum: counters only ever grow, so four near-UINT64_MAX values
   // must not wrap `total` back below kMinSamples and flip a stable inference
   // to kUnknown.
-  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-  const auto sat_add = [](uint64_t x, uint64_t y) {
-    return x > kMax - y ? kMax : x + y;
-  };
-  const uint64_t total = sat_add(sat_add(f, a), sat_add(p, s));
+  const uint64_t total = ColumnWorkload::SatAdd(ColumnWorkload::SatAdd(f, a),
+                                                ColumnWorkload::SatAdd(p, s));
   if (total < kMinSamples) {
     return AccessHint::kUnknown;
   }

@@ -512,15 +512,25 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
         case BinaryOperation::kGreaterThanEquals:
           ord_date_lo = std::max(ord_date_lo, d);
           return true;
-        case BinaryOperation::kGreaterThan:
-          ord_date_lo = std::max(ord_date_lo, d + 1);
+        case BinaryOperation::kGreaterThan: {
+          int64_t next = 0;
+          if (__builtin_add_overflow(d, 1, &next)) {
+            return false;
+          }
+          ord_date_lo = std::max(ord_date_lo, next);
           return true;
+        }
         case BinaryOperation::kLessThanEquals:
           ord_date_hi = std::min(ord_date_hi, d);
           return true;
-        case BinaryOperation::kLessThan:
-          ord_date_hi = std::min(ord_date_hi, d - 1);
+        case BinaryOperation::kLessThan: {
+          int64_t prev = 0;
+          if (__builtin_sub_overflow(d, 1, &prev)) {
+            return false;
+          }
+          ord_date_hi = std::min(ord_date_hi, prev);
           return true;
+        }
         case BinaryOperation::kEquals:
           ord_date_lo = std::max(ord_date_lo, d);
           ord_date_hi = std::min(ord_date_hi, d);
@@ -1096,9 +1106,10 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     if (part_diff < 20000000) {
       part_mult.arr.assign(static_cast<size_t>(part_diff) + 1, 0);
       part_mult.map.ForEach([&](int64_t k, uint32_t m) {
-        part_mult.arr[static_cast<size_t>(
-            static_cast<uint64_t>(k) -
-            static_cast<uint64_t>(part_mult.min_k))] = m;
+        part_mult
+            .arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                     static_cast<uint64_t>(part_mult.min_k))] =
+            m;
       });
     }
   }

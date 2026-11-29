@@ -22,10 +22,12 @@
 
 namespace tinylamb::platform {
 
-// Access to the system IANA time-zone database. Linux uses the C++20 tzdb
-// (std::chrono::locate_zone); Apple's libc++ does not ship it, so macOS
-// queries CoreFoundation (CFTimeZone), backed by ICU zone data (validated
-// against the system zoneinfo tree); Windows uses the C++20 tzdb too.
+// Access to the system IANA time-zone database. Linux parses the compiled
+// TZif files under /usr/share/zoneinfo (RFC 8536) directly so historical and
+// standing DST rules match zdump/glibc instead of libstdc++'s tzdata.zi
+// parser; Apple's libc++ does not ship tzdb, so macOS queries CoreFoundation
+// (CFTimeZone), backed by ICU zone data (validated against the system zoneinfo
+// tree); Windows uses the C++20 tzdb.
 
 // Whether `name` is a known IANA zone identifier (exact, case-sensitive).
 // Returns false when the system cannot resolve the name.

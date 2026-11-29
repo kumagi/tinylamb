@@ -88,9 +88,13 @@ struct RankPageMeta {
     return {};
   }
   const auto n = static_cast<int64_t>(sorted_totals.size());
-  const auto it =
-      std::upper_bound(sorted_totals.begin(), sorted_totals.end(), total_sum,
-                       [n](int64_t s, int64_t x) { return 5 * n * x > 6 * s; });
+  const auto it = std::upper_bound(
+      sorted_totals.begin(), sorted_totals.end(), total_sum,
+      [n](int64_t s, int64_t x) {
+        return static_cast<__int128>(5) * static_cast<__int128>(n) *
+                   static_cast<__int128>(x) >
+               static_cast<__int128>(6) * static_cast<__int128>(s);
+      });
   return sorted_totals.subspan(static_cast<size_t>(it - sorted_totals.begin()));
 }
 
@@ -141,9 +145,14 @@ template <typename HourFn>
 [[nodiscard]] inline std::vector<uint64_t> FilterShiftedWeekHalo(
     std::span<const uint64_t> right_weeks, uint64_t lo, uint64_t hi,
     uint64_t shift) {
+  const unsigned __int128 lo_shifted = static_cast<unsigned __int128>(lo) +
+                                       static_cast<unsigned __int128>(shift);
+  const unsigned __int128 hi_shifted = static_cast<unsigned __int128>(hi) +
+                                       static_cast<unsigned __int128>(shift);
   std::vector<uint64_t> kept;
   for (const uint64_t w : right_weeks) {
-    if (w >= lo + shift && w <= hi + shift) {
+    const unsigned __int128 w128 = static_cast<unsigned __int128>(w);
+    if (w128 >= lo_shifted && w128 <= hi_shifted) {
       kept.push_back(w);
     }
   }

@@ -92,7 +92,8 @@ TEST(ConstraintTest, Size_ForAllConstraintKinds_MatchesByteFootprint) {
       Constraint(Constraint::kDefault, Value(1.5)),
   };
   for (const Constraint& c : constraints) {
-    EXPECT_EQ(c.Size(), encoded_size(c)) << "ctype=" << static_cast<int>(c.ctype);
+    EXPECT_EQ(c.Size(), encoded_size(c))
+        << "ctype=" << static_cast<int>(c.ctype);
   }
 }
 
@@ -195,6 +196,48 @@ TEST(ConstraintTest, Equality_IsConsistentWithHash_ForValueBearingKinds) {
 
   // Equal-by-== objects must hash equally (unordered container contract).
   EXPECT_EQ(hasher(foreign_a), hasher(foreign_a2));
+}
+
+TEST(ConstraintTest, ForeignKeyReference_RoundTripsDelimiterIdentifiers) {
+  struct Case {
+    std::string table;
+    std::vector<std::string> columns;
+  };
+  const std::vector<Case> cases = {
+      {"parent", {"id"}},       {"parent", {"a", "b"}},
+      {"p", {"a,b"}},           {"p(x", {"a"}},
+      {"p)y", {"c(1)", "d)2"}}, {"t\"q", {"c\"1", " a,b) "}},
+      {"bare_table", {}},       {"bare(table)", {}},
+  };
+
+  for (const Case& tc : cases) {
+    const std::string encoded = FormatForeignKeyReference(tc.table, tc.columns);
+    std::string parsed_table;
+    std::vector<std::string> parsed_cols;
+    ASSERT_TRUE(ParseForeignKeyReference(
+        Constraint(Constraint::kForeign, Value(std::string(encoded))),
+        &parsed_table,
+        &parsed_cols))
+        << "encoded=" << encoded;
+    EXPECT_EQ(parsed_table, tc.table);
+    EXPECT_EQ(parsed_cols, tc.columns);
+  }
+}
+
+TEST(ConstraintTest, ForeignKeyReference_RejectsMalformedPayloads) {
+  const std::vector<std::string> invalid = {
+      "",          "()",       "t()",     "t(a,)",   "t(,a)",     "t(a",
+      "t(a)extra", "\"unterm", "\"\"(a)", "t(\"\")", "t(\"a\"b)", "\"t\"x(a)",
+  };
+
+  for (const std::string& payload : invalid) {
+    std::string table;
+    std::vector<std::string> cols;
+    EXPECT_FALSE(ParseForeignKeyReference(
+        Constraint(Constraint::kForeign, Value(std::string(payload))), &table,
+        &cols))
+        << "payload=" << payload;
+  }
 }
 
 }  // namespace tinylamb

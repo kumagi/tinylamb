@@ -825,11 +825,15 @@ std::vector<std::string> SortedDump(const std::vector<Row>& rows) {
 // a flip trace stays route-aligned across .test replay. Gated by env so
 // the long sweeps opt in explicitly.
 bool RouteFlipFor(size_t ordinal) {
-  static const bool enabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ROUTE_FLIP") != nullptr &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_FORCE_RELATIONAL") ==
-          nullptr;
-  return enabled && (ordinal % 3U) == 2U;
+  static const bool force_relational =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_FORCE_RELATIONAL") !=
+      nullptr;
+  if (force_relational) {
+    return true;
+  }
+  static const bool route_flip =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ROUTE_FLIP") != nullptr;
+  return route_flip && (ordinal % 3U) == 2U;
 }
 
 std::optional<std::vector<Row>> RunSelect(Database& db, TransactionContext& ctx,
@@ -1409,8 +1413,8 @@ struct OwnerInfo {
   bool written;
 };
 
-// Keys txn |x| actually wrote (scan-held bare intents excluded), in commit
-// order.
+// Keys txn |x| actually wrote (scan-held bare intents excluded), in (table, u)
+// key order.
 std::vector<std::pair<std::string, int64_t>> WrittenKeys(
     const std::map<std::pair<std::string, int64_t>, OwnerInfo>& owner, int x) {
   std::vector<std::pair<std::string, int64_t>> keys;
@@ -1430,6 +1434,9 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
   SessionTrace& t = *trace;
   ScopedDb sdb("sql_session_fuzz");
   if (!sdb) {
+    if (stats != nullptr) {
+      ++stats->skipped;
+    }
     return "";
   }
   Database* db = sdb.get();
@@ -1871,6 +1878,9 @@ std::string RunSessionIteration(std::mt19937& rng, bool verbose,
 
   ScopedDb sdb("sql_session_fuzz");
   if (!sdb) {
+    if (stats != nullptr) {
+      ++stats->skipped;
+    }
     return "";
   }
   // Held as a pointer so a crash step can rebind to the reopened Database.
@@ -3114,6 +3124,8 @@ std::string SerializeSessionTest(uint64_t seed, const SessionTrace& trace,
       out +=
           (trace.checks[check_index].txn == 1 ? "-- check2: " : "-- check: ") +
           trace.checks[check_index].table + "\n";
+      out += "-- checkstep: " +
+             std::to_string(trace.checks[check_index].after_step) + "\n";
       if (!trace.checks[check_index].sql_override.empty()) {
         out += (trace.checks[check_index].txn == 1 ? "-- checksql2: "
                                                    : "-- checksql: ") +
@@ -3128,6 +3140,8 @@ std::string SerializeSessionTest(uint64_t seed, const SessionTrace& trace,
   while (check_index < trace.checks.size()) {
     out += (trace.checks[check_index].txn == 1 ? "-- check2: " : "-- check: ") +
            trace.checks[check_index].table + "\n";
+    out += "-- checkstep: " +
+           std::to_string(trace.checks[check_index].after_step) + "\n";
     if (!trace.checks[check_index].sql_override.empty()) {
       out += (trace.checks[check_index].txn == 1 ? "-- checksql2: "
                                                  : "-- checksql: ") +
@@ -3228,11 +3242,29 @@ bool ParseSessionTest(std::string_view text, uint64_t* seed,
       trace->steps.push_back({.txn = 1, .must_fail = true, .sql = value});
     } else if (consume("-- check: ", &value) ||
                consume("-- check2: ", &value)) {
+      if (trace->steps.empty()) {
+        return false;
+      }
       SessionCheck check;
       check.table = value;
       check.txn = line.starts_with("-- check2:") ? 1 : 0;
-      check.after_step = trace->steps.empty() ? 0 : trace->steps.size() - 1;
+      check.after_step = trace->steps.size() - 1;
       trace->checks.push_back(std::move(check));
+    } else if (consume("-- checkstep: ", &value)) {
+      if (trace->checks.empty() || value.empty() || value[0] == '-') {
+        return false;
+      }
+      size_t used = 0;
+      size_t parsed_step = 0;
+      try {
+        parsed_step = std::stoull(value, &used);
+      } catch (const std::exception&) {
+        return false;
+      }
+      if (used != value.size()) {
+        return false;
+      }
+      trace->checks.back().after_step = parsed_step;
     } else if (consume("-- checksql: ", &value) ||
                consume("-- checksql2: ", &value)) {
       if (trace->checks.empty()) {
@@ -3255,7 +3287,19 @@ bool ParseSessionTest(std::string_view text, uint64_t* seed,
       return false;
     }
   }
-  return saw_header && !trace->steps.empty();
+  if (!saw_header || trace->steps.empty()) {
+    return false;
+  }
+  for (size_t i = 0; i < trace->checks.size(); ++i) {
+    if (trace->checks[i].after_step >= trace->steps.size()) {
+      return false;
+    }
+    if (i > 0 &&
+        trace->checks[i].after_step < trace->checks[i - 1].after_step) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::string RefreshSessionRegressionFile(

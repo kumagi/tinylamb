@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -127,7 +128,9 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
     Database* database, TransactionContext& ctx, const Table& target) {
   std::vector<ReferencedByCheck> checks;
   const std::string target_name = std::string(target.GetSchema().Name());
-  for (const std::string& name : database->ListTables(ctx)) {
+  ASSIGN_OR_RETURN(std::vector<std::string>, table_names,
+                   database->TryListTables(ctx));
+  for (const std::string& name : table_names) {
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_child, (ctx.GetTable(name)));
     Table* child = h_child.get();
     (void)ctx.GetTable(child->GetSchema().Name());
@@ -712,14 +715,21 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
           in_block = true;
           ++i;
         } else if (c == '-' && next == '-') {
-          if (line_comment == std::string_view::npos &&
-              (i == 0 ||
-               std::isspace(static_cast<unsigned char>(value[i - 1])))) {
-            line_comment = i;
-          }
+          const size_t comment_start = i;
           // The rest of this line is comment text; skip it.
-          while (i + 1 < value.size() && value[i + 1] != '\n') {
+          while (i + 1 < value.size() && value[i + 1] != '\n' &&
+                 value[i + 1] != '\r') {
             ++i;
+          }
+          // Only a trailing line comment (reaching the end of `value` with no
+          // following line) can be removed from the suffix; a mid-statement
+          // line comment followed by another line (e.g. `ANALYZE t -- note\n,
+          // u`) is skipped in place by `trim` during token scanning.
+          // Outside quoted identifiers and block comments, `--` opens a SQL
+          // line comment regardless of the preceding token (e.g. `ANALYZE
+          // t;--c`).
+          if (i + 1 >= value.size()) {
+            line_comment = comment_start;
           }
         }
       }
@@ -815,28 +825,40 @@ StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
                                   const AnalyzeRequest& request) {
   std::vector<std::string> tables = request.tables;
   if (tables.empty()) {
-    tables = database.ListTables(ctx);
+    ASSIGN_OR_RETURN(std::vector<std::string>, all_tables,
+                     database.TryListTables(ctx));
+    tables = std::move(all_tables);
   }
   std::vector<Row> rows;
   rows.reserve(tables.size());
   bool any_compacted = false;
+  bool any_refreshed = false;
   for (const std::string& table : tables) {
     if (database.AutoCompactTableForAnalyze(ctx, table)) {
       any_compacted = true;
     }
     const Status refreshed = database.RefreshStatistics(ctx, table);
     if (refreshed != Status::kSuccess) {
+      if (any_refreshed) {
+        database.BumpSchemaEpoch();
+      }
       return refreshed;
     }
+    any_refreshed = true;
     ctx.EraseCachedRelation(table);
-    ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, stats,
-                     ctx.GetStats(table));
-    // Compiled-plan validity keys on SchemaEpoch(); without a bump, every
-    // cached plan keeps replaying the pre-ANALYZE access path forever.
-    database.BumpSchemaEpoch();
+    StatusOr<std::shared_ptr<TableStatistics>> stats = ctx.GetStats(table);
+    if (!stats.HasValue()) {
+      database.BumpSchemaEpoch();
+      return stats.GetStatus();
+    }
     rows.emplace_back(std::vector<Value>{
         Value(std::string("ANALYZE")), Value(std::string(table)),
-        Value(static_cast<int64_t>(stats->Rows()))});
+        Value(static_cast<int64_t>(stats.Value()->Rows()))});
+  }
+  if (any_refreshed) {
+    // Compiled-plan validity keys on SchemaEpoch(); bump once after refreshing
+    // all tables so cached plans invalidate once instead of N times.
+    database.BumpSchemaEpoch();
   }
   if (any_compacted) {
     RETURN_IF_FAIL(database.WriteCheckpoint().GetStatus());
@@ -1262,7 +1284,7 @@ StatusOr<Executor> ExecuteNestedArrayUpdate(TransactionContext& ctx,
           if (item.insert_query != nullptr) {
             StatusOr<relational_detail::Relation> produced_query =
                 relational_detail::ExecuteQuery(ctx, *item.insert_query,
-                                                nullptr, {});
+                                                &outer_scope, {});
             if (!produced_query.HasValue()) {
               return Status(
                   Status::kInvalidArgument,
@@ -2201,43 +2223,60 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
     for (size_t row_index : matches) {
       source_matched[row_index] = true;
     }
-    // First MATCHED clause whose condition holds for the first matching
-    // source row applies; UPDATE/DELETE with several matching source rows is
-    // rejected (one action per target row must stay well-defined).
-    relational_detail::Scope source_scope{.row = &source_rows[matches[0]],
-                                          .schema = &source_schema,
-                                          .outer = nullptr};
-    target_scope.outer = &source_scope;
-    for (const MergeWhenClause& clause : bound_clauses) {
-      if (clause.match_type != MergeWhenClause::MatchType::kMatched) {
-        continue;
-      }
-      if (clause.condition) {
-        ASSIGN_OR_RETURN(bool, condition,
-                         (eval_truth(clause.condition, target_scope)));
-        if (!condition) {
+    // Evaluate WHEN MATCHED clauses in declaration order for every matching
+    // source row. Each (target, source) pair selects its first satisfied
+    // MATCHED clause; if more than one matching source row triggers an
+    // UPDATE or DELETE on the same target row, reject the statement.
+    const MergeWhenClause* chosen_clause = nullptr;
+    size_t chosen_source_index = 0;
+    for (size_t row_index : matches) {
+      relational_detail::Scope source_scope{.row = &source_rows[row_index],
+                                            .schema = &source_schema,
+                                            .outer = nullptr};
+      target_scope.outer = &source_scope;
+      for (const MergeWhenClause& clause : bound_clauses) {
+        if (clause.match_type != MergeWhenClause::MatchType::kMatched) {
           continue;
         }
-      }
-      if (clause.action.kind == MergeActionKind::kUpdate ||
-          clause.action.kind == MergeActionKind::kDelete) {
-        if (matches.size() > 1) {
-          return Status(
-              Status::kInvalidArgument,
-              "MERGE attempted to UPDATE or DELETE the same target row more "
-              "than once (matched multiple source rows)");
+        if (clause.condition) {
+          ASSIGN_OR_RETURN(bool, condition,
+                           (eval_truth(clause.condition, target_scope)));
+          if (!condition) {
+            continue;
+          }
         }
+        if (clause.action.kind == MergeActionKind::kUpdate ||
+            clause.action.kind == MergeActionKind::kDelete) {
+          if (chosen_clause != nullptr) {
+            target_scope.outer = nullptr;
+            return Status(
+                Status::kInvalidArgument,
+                "MERGE attempted to UPDATE or DELETE the same target row more "
+                "than once (matched multiple source rows)");
+          }
+          chosen_clause = &clause;
+          chosen_source_index = row_index;
+        }
+        break;
       }
-      if (clause.action.kind == MergeActionKind::kUpdate) {
-        ASSIGN_OR_RETURN(Row, updated,
-                         (build_update_row(row, clause.action, target_scope)));
+      target_scope.outer = nullptr;
+    }
+    if (chosen_clause != nullptr) {
+      relational_detail::Scope source_scope{
+          .row = &source_rows[chosen_source_index],
+          .schema = &source_schema,
+          .outer = nullptr};
+      target_scope.outer = &source_scope;
+      if (chosen_clause->action.kind == MergeActionKind::kUpdate) {
+        ASSIGN_OR_RETURN(
+            Row, updated,
+            (build_update_row(row, chosen_clause->action, target_scope)));
         pending_updates.emplace_back(position, std::move(updated));
-      } else if (clause.action.kind == MergeActionKind::kDelete) {
+      } else if (chosen_clause->action.kind == MergeActionKind::kDelete) {
         pending_deletes.push_back(position);
       }
-      break;
+      target_scope.outer = nullptr;
     }
-    target_scope.outer = nullptr;
   }
   // A failed page read ends the scan like EOF; MERGE must not act on a
   // truncated target (unmatched rows would be inserted as duplicates).
@@ -2363,33 +2402,126 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
   };
   // Reverse edge, same as Update::Execute (executor/update.cpp): an UPDATE
   // that rekeys a referenced parent row must be rejected while a child row
-  // still references its old key. The DELETE clause above already enforces
-  // this; without the same check here a MERGE/UPDATE...FROM update leaves
-  // dangling children.
+  // still references its old key. Apply the same supplied/vacated,
+  // non-unique-survivor, and self-reference pre/post-image corrections as
+  // Update::Execute so valid rekeys (duplicate survivors, key swaps, or
+  // self-references updated in the same statement) succeed.
   if (!ref_checks.empty() && !pending_updates.empty()) {
+    std::vector<Row> preimages;
+    preimages.reserve(pending_updates.size());
+    for (const auto& [position, updated] : pending_updates) {
+      ASSIGN_OR_RETURN(Row, current, (table->Read(ctx.txn_, position)));
+      preimages.push_back(std::move(current));
+    }
+    const std::string target_lower = AsciiToLower(schema.Name());
+    const auto is_same_table = [&target_lower, &table](const Table* other) {
+      return other != nullptr &&
+             (other == table.get() ||
+              AsciiToLower(other->GetSchema().Name()) == target_lower);
+    };
     for (const ReferencedByCheck& check : ref_checks) {
+      std::unordered_set<std::string> supplied_keys;
+      std::unordered_map<std::string, size_t> vacated_keys;
+      for (size_t i = 0; i < pending_updates.size(); ++i) {
+        const Row& updated = pending_updates[i].second;
+        const Row& current = preimages[i];
+        if (check.parent_offset < updated.values_.size() &&
+            !updated.values_[check.parent_offset].IsNull()) {
+          supplied_keys.insert(
+              ForeignKeyString(updated.values_[check.parent_offset]));
+        }
+        if (check.parent_offset >= updated.values_.size() ||
+            check.parent_offset >= current.values_.size()) {
+          continue;
+        }
+        const Value& new_key = updated.values_[check.parent_offset];
+        const Value& old_key = current.values_[check.parent_offset];
+        if (new_key == old_key || old_key.IsNull()) {
+          continue;
+        }
+        ++vacated_keys[ForeignKeyString(old_key)];
+      }
+      for (const Row& inserted : pending_inserts) {
+        if (check.parent_offset < inserted.values_.size() &&
+            !inserted.values_[check.parent_offset].IsNull()) {
+          supplied_keys.insert(
+              ForeignKeyString(inserted.values_[check.parent_offset]));
+        }
+      }
+      for (auto it = vacated_keys.begin(); it != vacated_keys.end();) {
+        if (supplied_keys.contains(it->first)) {
+          it = vacated_keys.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (!vacated_keys.empty() &&
+          check.parent_offset >= schema.ColumnCount()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "referenced key offset exceeds target schema width");
+      }
+      if (!vacated_keys.empty() &&
+          !schema.GetColumn(check.parent_offset).GetConstraint().IsUnique()) {
+        const std::vector<slot_t> projection{
+            static_cast<slot_t>(check.parent_offset)};
+        auto current = table->BeginFullScan(ctx.txn_, projection);
+        size_t steps = 0;
+        for (; current.IsValid(); ++current) {
+          if ((++steps & 255U) == 0 && ctx.txn_.HasStatementTimeout()) {
+            RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+          }
+          const Row& parent = *current;
+          if (parent.values_.empty() || parent[0].IsNull()) {
+            continue;
+          }
+          auto found = vacated_keys.find(ForeignKeyString(parent[0]));
+          if (found == vacated_keys.end()) {
+            continue;
+          }
+          if (found->second > 0) {
+            --found->second;
+            continue;
+          }
+          vacated_keys.erase(found);
+          if (vacated_keys.empty()) {
+            break;
+          }
+        }
+        RETURN_IF_FAIL(current.GetStatus());
+      }
+      if (vacated_keys.empty()) {
+        continue;
+      }
+      const bool self_ref = is_same_table(check.child);
       ASSIGN_OR_RETURN(
           std::optional<std::string>, referenced,
           FindReferencedParentKey(
               *check.child, ctx.txn_, check.child_offset,
               [&](const std::function<Status(const Value&)>& emit) -> Status {
-                for (const auto& [position, updated] : pending_updates) {
-                  ASSIGN_OR_RETURN(Row, current,
-                                   (table->Read(ctx.txn_, position)));
+                for (size_t i = 0; i < pending_updates.size(); ++i) {
+                  const Row& updated = pending_updates[i].second;
+                  const Row& current = preimages[i];
                   if (check.parent_offset >= updated.values_.size() ||
                       check.parent_offset >= current.values_.size()) {
                     continue;
                   }
-                  const Value& new_key = updated.values_[check.parent_offset];
                   const Value& old_key = current.values_[check.parent_offset];
-                  if (new_key == old_key || old_key.IsNull()) {
+                  if (old_key.IsNull() ||
+                      !vacated_keys.contains(ForeignKeyString(old_key))) {
                     continue;
                   }
                   RETURN_IF_FAIL(emit(old_key));
                 }
                 return Status::kSuccess;
               },
-              [](const std::function<Status(const RowPosition&)>&) -> Status {
+              [&](const std::function<Status(const RowPosition&)>& emit)
+                  -> Status {
+                if (!self_ref) {
+                  return Status::kSuccess;
+                }
+                for (const auto& [position, updated] : pending_updates) {
+                  RETURN_IF_FAIL(emit(position));
+                }
                 return Status::kSuccess;
               }));
       if (referenced.has_value()) {
@@ -2397,6 +2529,25 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
                       "MERGE UPDATE on table " + std::string(schema.Name()) +
                           " violates foreign key constraint (referenced by " +
                           std::string(check.child->GetSchema().Name()) + ")");
+      }
+      if (self_ref) {
+        // The probe skipped this statement's own rows (pre-images); a
+        // rewritten row whose post-image still references a vacated key is a
+        // violation the scan cannot see.
+        for (const auto& [position, updated] : pending_updates) {
+          if (check.child_offset >= updated.values_.size()) {
+            continue;
+          }
+          const Value& child_key = updated.values_[check.child_offset];
+          if (!child_key.IsNull() &&
+              vacated_keys.contains(ForeignKeyString(child_key))) {
+            return Status(
+                Status::kConflicts,
+                "MERGE UPDATE on table " + std::string(schema.Name()) +
+                    " violates foreign key constraint (referenced by " +
+                    std::string(check.child->GetSchema().Name()) + ")");
+          }
+        }
       }
     }
   }
@@ -2441,6 +2592,15 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
         continue;
       }
       const Value& key = insert_row.values_[check.child_offset];
+      // A self-referencing row that supplies its own parent key satisfies the
+      // FK at statement end, matching UPDATE's self-key handling.
+      if (is_self_reference(check.parent) && !key.IsNull() &&
+          check.parent_offset < insert_row.values_.size() &&
+          !insert_row.values_[check.parent_offset].IsNull() &&
+          ForeignKeyString(insert_row.values_[check.parent_offset]) ==
+              ForeignKeyString(key)) {
+        continue;
+      }
       ASSIGN_OR_RETURN(bool, viol, (IsForeignKeyViolation(fk_counts[c], key)));
       if (viol) {
         return Status(Status::kConflicts,
@@ -2730,6 +2890,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
   // GoogleSQL: IF NOT EXISTS turns "name already taken" into a no-op
   // success and OR REPLACE drops the existing table first. The visitor
   // rejects the two flags together, so the checks below never interleave.
+  bool drop_existing_before_create = false;
   if (create.IfNotExists() || create.OrReplace()) {
     const bool table_exists =
         database_->GetTable(ctx, create.TableName()).HasValue();
@@ -2744,11 +2905,18 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       // OR REPLACE replaces a physical table; a name held by a view
       // (definition only, no table) keeps failing with the ordinary
       // "already exists" error instead of silently deleting the view.
+      // For CTAS, defer the drop until after the source SELECT materializes
+      // so self-referencing `CREATE OR REPLACE TABLE t AS SELECT * FROM t`
+      // can still read the existing table.
       if (table_exists) {
-        RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
-        RETURN_IF_FAIL(database_->DeleteMaterializedViewDefinition(
-            ctx, create.TableName()));
-        ctx.EraseCachedRelation(create.TableName());
+        if (create.IsAsSelect()) {
+          drop_existing_before_create = true;
+        } else {
+          RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
+          RETURN_IF_FAIL(database_->DeleteMaterializedViewDefinition(
+              ctx, create.TableName()));
+          ctx.EraseCachedRelation(create.TableName());
+        }
       }
     }
   }
@@ -2801,6 +2969,12 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
           })) {
         columns.back().SetUnsigned(true);
       }
+    }
+    if (drop_existing_before_create) {
+      RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
+      RETURN_IF_FAIL(
+          database_->DeleteMaterializedViewDefinition(ctx, create.TableName()));
+      ctx.EraseCachedRelation(create.TableName());
     }
     ASSIGN_OR_RETURN(
         Table, table,
@@ -3190,11 +3364,18 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
   }
   ASSIGN_OR_RETURN(std::vector<ForeignKeyCheck>, fk_checks,
                    (ResolveForeignKeyChecks(ctx, *table)));
+  std::vector<ReferencedByCheck> ref_checks;
+  if (exec_mode == InsertExecutionMode::kUpsert ||
+      exec_mode == InsertExecutionMode::kReplace) {
+    ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, resolved_ref_checks,
+                     (ResolveReferencedByChecks(database_, ctx, *table)));
+    ref_checks = std::move(resolved_ref_checks);
+  }
   return Executor(std::make_shared<Insert>(
       ctx.txn_, table.get(),
       std::make_shared<ConstantExecutor>(std::move(rows)), exec_mode,
       CompliancePrimaryKeyMode(), upsert_offsets, insert.AssertRowsModified(),
-      std::move(fk_checks)));
+      std::move(fk_checks), std::move(ref_checks)));
 }
 
 StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
@@ -3830,7 +4011,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
           Row({Value("CREATE MATERIALIZED VIEW"), Value(0)})));
     }
     last_error_ = "materialized view " + create.ViewName() + " already exists";
-    return Status::kConflicts;
+    return Status::kAlreadyExists;
   }
   // Materialize through the relational engine so the star-expanded
   // output schema is available (same contract as CREATE TABLE AS SELECT).
@@ -3911,46 +4092,66 @@ StatusOr<Executor> SqlEngine::ExecuteDropMaterializedView(
 
 namespace {
 
-using TempViewSnapshotMap = std::unordered_map<
-    txn_id_t,
-    std::unordered_map<std::string, std::optional<StoredViewDefinition>>>;
+struct TempViewTxnKey {
+  const Transaction* txn = nullptr;
+  txn_id_t tid = 0;
 
-TempViewSnapshotMap& TxnTempViewSnapshots() {
-  static thread_local TempViewSnapshotMap snaps;
-  return snaps;
+  bool operator==(const TempViewTxnKey&) const = default;
+};
+
+struct TempViewTxnKeyHash {
+  size_t operator()(const TempViewTxnKey& k) const noexcept {
+    const size_t h1 = std::hash<const Transaction*>{}(k.txn);
+    const size_t h2 = std::hash<txn_id_t>{}(k.tid);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+  }
+};
+
+using TempViewHookMap = std::unordered_map<
+    TempViewTxnKey,
+    std::unordered_map<std::string, std::weak_ptr<TransactionFinishHook>>,
+    TempViewTxnKeyHash>;
+
+TempViewHookMap& TxnTempViewHooks() {
+  static thread_local TempViewHookMap hooks;
+  return hooks;
 }
 
 void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
                              const std::string& lowered_name,
                              std::optional<StoredViewDefinition> prev_entry) {
-  auto& snaps = TxnTempViewSnapshots();
-  auto& txn_snaps = snaps[txn.ID()];
-  if (!txn_snaps.emplace(lowered_name, std::move(prev_entry)).second) {
-    return;
+  auto& hooks = TxnTempViewHooks();
+  const TempViewTxnKey txn_key{&txn, txn.ID()};
+  if (auto tit = hooks.find(txn_key); tit != hooks.end()) {
+    if (auto kit = tit->second.find(lowered_name); kit != tit->second.end()) {
+      if (!kit->second.expired()) {
+        return;
+      }
+      tit->second.erase(kit);
+    }
   }
   class TempViewTxnUndoHook final : public TransactionFinishHook {
    public:
-    TempViewTxnUndoHook(Database* db_in, txn_id_t tid, std::string key,
-                        TempViewSnapshotMap* snaps_in)
-        : db_(db_in), tid_(tid), key_(std::move(key)), snaps_(snaps_in) {}
+    TempViewTxnUndoHook(Database* db_in, uint64_t session_scope,
+                        std::string key,
+                        std::optional<StoredViewDefinition> orig)
+        : db_(db_in),
+          session_scope_(session_scope),
+          key_(std::move(key)),
+          orig_(std::move(orig)) {}
     void OnTransactionFinished(TransactionStatus status) noexcept override {
       try {
-        std::optional<StoredViewDefinition> orig;
-        bool had_snap = false;
-        if (auto tit = snaps_->find(tid_); tit != snaps_->end()) {
-          if (auto kit = tit->second.find(key_); kit != tit->second.end()) {
-            orig = std::move(kit->second);
-            had_snap = true;
-            tit->second.erase(kit);
-          }
-          if (tit->second.empty()) {
-            snaps_->erase(tit);
-          }
-        }
-        if (status == TransactionStatus::kAborted && had_snap) {
+        if (status == TransactionStatus::kAborted) {
+          struct ScopeGuard {
+            uint64_t saved;
+            explicit ScopeGuard(uint64_t target) : saved(UdfSessionScope()) {
+              SetUdfSessionScope(target);
+            }
+            ~ScopeGuard() { SetUdfSessionScope(saved); }
+          } scope_guard(session_scope_);
           auto& reg = ViewRegistry();
-          if (orig.has_value()) {
-            reg[key_] = *orig;
+          if (orig_.has_value()) {
+            reg[key_] = *orig_;
           } else {
             reg.erase(key_);
           }
@@ -3964,12 +4165,34 @@ void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
 
    private:
     Database* db_;
-    txn_id_t tid_;
+    uint64_t session_scope_;
     std::string key_;
-    TempViewSnapshotMap* snaps_;
+    std::optional<StoredViewDefinition> orig_;
   };
-  txn.AddFinishHook(std::make_shared<TempViewTxnUndoHook>(
-      db, txn.ID(), lowered_name, &snaps));
+  auto hook = std::make_shared<TempViewTxnUndoHook>(
+      db, UdfSessionScope(), lowered_name, std::move(prev_entry));
+  std::weak_ptr<TransactionFinishHook> weak_hook(hook);
+  txn.AddFinishHook(std::move(hook));
+  // Prune expired buckets from finished transactions or torn-down managers so
+  // recycled txn IDs never see stale entries and the thread-local map stays
+  // bounded.
+  if (hooks.size() >= 64) {
+    for (auto it = hooks.begin(); it != hooks.end();) {
+      for (auto kit = it->second.begin(); kit != it->second.end();) {
+        if (kit->second.expired()) {
+          kit = it->second.erase(kit);
+        } else {
+          ++kit;
+        }
+      }
+      if (it->second.empty()) {
+        it = hooks.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  hooks[txn_key][lowered_name] = std::move(weak_hook);
 }
 
 }  // namespace
@@ -4028,13 +4251,22 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
               " is a session-local SQL UDF; a persistent view cannot "
               "reference it");
     }
+    if (std::optional<std::string> temp_view =
+            ast_visitor_detail::FirstSessionTempViewReference(*query_node);
+        temp_view.has_value()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "CREATE VIEW: view " + *temp_view +
+              " is a session-local TEMP view; a persistent view cannot "
+              "reference it");
+    }
   }
   if (!create.IsTemp()) {
     // Check and persist under the catalog lock before publishing the session
     // definition; a conflicting CREATE must not shadow the existing object.
     const Status stored = database_->PutViewDefinition(
         ctx, create.ViewName(), create.QueryText(), create.OrReplace());
-    if (stored == Status::kConflicts) {
+    if (stored == Status::kAlreadyExists) {
       last_error_ = "view " + create.ViewName() + " already exists";
     }
     RETURN_IF_FAIL(stored);
@@ -4057,15 +4289,15 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
         }
         if (!create.OrReplace()) {
           last_error_ = "view " + create.ViewName() + " already exists";
-          return Status::kConflicts;
+          return Status::kAlreadyExists;
         }
       }
       prev_entry = it->second;
     }
-    RegisterViewDefinition(create.ViewName(), *query_node, create.QueryText(),
-                           /*is_temp=*/true);
     RegisterTempViewTxnUndo(database_, ctx.txn_, lowered_name,
                             std::move(prev_entry));
+    RegisterViewDefinition(create.ViewName(), *query_node, create.QueryText(),
+                           /*is_temp=*/true);
     // Conservatively bump the shared schema epoch so cached plans/templates
     // that previously bound a shadowed table name re-plan against this TEMP
     // view (trade-off: also invalidates other sessions' plan cache entries).
@@ -4085,6 +4317,9 @@ StatusOr<Executor> SqlEngine::ExecuteCreateObject(
   plan_cache_fingerprint_.clear();
   plan_cache_parameters_.clear();
   RETURN_IF_FAIL(create.RunSideEffect());
+  // Scalar UDF / constant / TVF bodies are inlined at parse time; bump the
+  // schema epoch so cached plans holding an older definition are invalidated.
+  database_->BumpSchemaEpoch();
   std::vector<Value> cells;
   result_column_names_.clear();
   for (const NamedExpression& item : create.ResultProjection()) {
@@ -4111,9 +4346,9 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
   if (auto it = registry.find(dropped_name);
       it != registry.end() && it->second.is_temp) {
     StoredViewDefinition prev_entry = it->second;
-    registry.erase(it);
     RegisterTempViewTxnUndo(database_, ctx.txn_, dropped_name,
                             std::move(prev_entry));
+    registry.erase(it);
     database_->BumpSchemaEpoch();
     return Executor(std::make_shared<ConstantExecutor>(
         Row({Value("DROP VIEW"), Value(0)})));
@@ -4148,7 +4383,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
   for (size_t i = 0; i < table->IndexCount(); ++i) {
     if (lowercase(table->GetIndex(i).sc_.name_) == lowercase(create.Name())) {
       if (!create.IfNotExists()) {
-        return StatusError(StatusCode::kDuplicates,
+        return StatusError(StatusCode::kAlreadyExists,
                            "index already exists: " + create.Name());
       }
       return Executor(std::make_shared<ConstantExecutor>(
@@ -4190,6 +4425,28 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
   const AlterTableAction& action = alter.Action();
   switch (action.kind) {
     case AlterTableAction::Kind::kRenameTo: {
+      // Session-local TEMP views live in ViewRegistry(), invisible to
+      // Database::RenameTable. Verify the source table exists first so
+      // non-existent tables keep returning kNotExists, then reject target
+      // collisions and base-table dependencies against session TEMP views.
+      RETURN_IF_FAIL(database_->GetTable(ctx, alter.TableName()).GetStatus());
+      const std::string lowered_old = AsciiToLower(alter.TableName());
+      const std::string lowered_target = AsciiToLower(action.new_name);
+      const auto& views = ViewRegistry();
+      if (auto it = views.find(lowered_target);
+          it != views.end() && it->second.is_temp) {
+        return StatusError(StatusCode::kAlreadyExists,
+                           "view " + action.new_name + " already exists");
+      }
+      for (const auto& [view_name, def] : views) {
+        if (def.is_temp && def.query != nullptr &&
+            ast_visitor_detail::AstReferencesTable(*def.query, lowered_old)) {
+          return StatusError(StatusCode::kConflicts,
+                             "cannot rename table " + alter.TableName() +
+                                 " because view " + view_name +
+                                 " references it");
+        }
+      }
       RETURN_IF_FAIL(
           database_->RenameTable(ctx, alter.TableName(), action.new_name));
       ctx.EraseCachedRelation(alter.TableName());
@@ -4197,6 +4454,25 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
           Row({Value("ALTER TABLE"), Value(0)})));
     }
     case AlterTableAction::Kind::kRenameColumn: {
+      // Session-local TEMP views live in ViewRegistry(), invisible to
+      // Database::RenameColumn. Reject non-case-only renames on tables
+      // referenced by a session TEMP view so the view's stored AST is not
+      // silently broken.
+      RETURN_IF_FAIL(database_->GetTable(ctx, alter.TableName()).GetStatus());
+      if (AsciiToLower(action.old_column) != AsciiToLower(action.new_name)) {
+        const std::string lowered_table = AsciiToLower(alter.TableName());
+        const auto& views = ViewRegistry();
+        for (const auto& [view_name, def] : views) {
+          if (def.is_temp && def.query != nullptr &&
+              ast_visitor_detail::AstReferencesTable(*def.query,
+                                                     lowered_table)) {
+            return StatusError(StatusCode::kConflicts,
+                               "cannot rename column " + action.old_column +
+                                   " because view " + view_name +
+                                   " references it");
+          }
+        }
+      }
       RETURN_IF_FAIL(database_->RenameColumn(
           ctx, alter.TableName(), action.old_column, action.new_name));
       ctx.EraseCachedRelation(alter.TableName());

@@ -77,6 +77,14 @@ ParallelIndexScan::ParallelIndexScan(
     if (split == cursor) {
       continue;  // Duplicate boundary: the morsel would be empty.
     }
+    // IndexScanIterator::EncodeParts stops at the first NULL, so a split key
+    // containing a NULL (e.g. [NULL, 1024] on a composite index) would
+    // truncate to an empty/prefix seek bound and cause the next morsel to
+    // re-scan earlier rows. Skip such boundaries so those rows stay in one
+    // morsel.
+    if (std::ranges::any_of(split, [](const Value& v) { return v.IsNull(); })) {
+      continue;
+    }
     Morsel morsel;
     morsel.begin_key = cursor;
     morsel.end_key = split;

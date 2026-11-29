@@ -7,7 +7,7 @@ unseen pairs.
 Modeled claims
 
 - `Goal` — Exact 2D dense outer-key remap + bit-matrix
-  (`executor/detail/build_input.cpp` `pair_bits` / `pair_outer_dense`): remapping
+  (`executor/detail/ordered_join_input.cpp` `pair_bits` / `pair_outer_dense`): remapping
   sparse outer keys injectively via `eraseDups`/`findIdx?` and optionally swapping
   axes yields an exact filter with zero false positives and zero false negatives.
 -/
@@ -71,7 +71,7 @@ def probePairBitmap (pairs : List (Int × Int)) (swap : Bool) (q : Int × Int) :
             false
   | _, _ => false
 
-/-- Exact 2D dense outer-key remap + bit-matrix (`executor/detail/build_input.cpp`
+/-- Exact 2D dense outer-key remap + bit-matrix (`executor/detail/ordered_join_input.cpp`
     `pair_bits` / `pair_outer_dense`): remapping sparse outer keys injectively
     via `eraseDups`/`findIdx?` and optionally swapping axes yields an exact filter
     with zero false positives and zero false negatives. -/

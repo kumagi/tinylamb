@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.AnalyticsWorkloads.DictionaryJoinsAndLateLabels
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_16fbeb3841
 
 /-!
 These models describe plan alternatives for analytical SQL, with row multiplicity and
@@ -27,6 +28,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.AnalyticsWorkloads.DictionaryJoinsAndLateLabels
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_16fbeb3841.V1 (min?_none_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee.V1 (rp_beq_comm)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
@@ -163,8 +165,6 @@ private theorem foldl_max_spec (a : Int) (xs : List Int) :
         · simpa [hbx] using hx_le_m
         · exact hm_le b (by simp [hbtail])
 
-private theorem min?_none_iff (l : List Int) : l.min? = none ↔ l = [] := by
-  cases l <;> simp [List.min?]
 
 private theorem max?_none_iff (l : List Int) : l.max? = none ↔ l = [] := by
   cases l <;> simp [List.max?]

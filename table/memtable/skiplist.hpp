@@ -117,12 +117,19 @@ class SkipList final {
   // per-shard mutex must be held despite the cache-friendly layout.
   [[nodiscard]] const RowEntry* Find(std::string_view key) const;
 
-  // Mutable view of the live entry (same validity rules as the const Find).
+  // Scoped mutable access to the live entry for `key` (same locking rules as
+  // const Find) without exposing a raw mutable pointer into the arena.
   // MemTable uses it to STEAL an entry's value into a replacement's
   // `older_versions` chain before Upsert overwrites the node (issue 2525).
-  [[nodiscard]] RowEntry* Find(std::string_view key) {
-    // Same-pointer cast is safe: *this is non-const here.
-    return const_cast<RowEntry*>(const_cast<const SkipList*>(this)->Find(key));
+  template <typename Fn>
+  bool VisitMutable(std::string_view key, Fn&& fn) {
+    const RowEntry* found = Find(key);
+    if (found == nullptr) {
+      return false;
+    }
+    // Safe: *this is non-const and the reference does not outlive this call.
+    fn(*const_cast<RowEntry*>(found));
+    return true;
   }
 
   [[nodiscard]] bool Contains(std::string_view key) const {

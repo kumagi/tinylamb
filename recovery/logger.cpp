@@ -980,6 +980,12 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
   // closes dst_, so a Logger constructor failure must not leave the fd
   // stored nowhere, and a spawn failure must not double-close.
   logger->dst_ = fd;
+  // Note: when the highest existing segment is completely full
+  // (segment_offset == segment_size_), `file_size` lands on the exact start
+  // boundary of `start_segment + 1` while `current_segment_` remains at
+  // `start_segment` so reopen does not eagerly create an empty successor file.
+  // LoggerWork rolls lazily on the first write past the boundary, and
+  // SyncSegment / shutdown clamp `logical_end` to `segment_size_`.
   logger->current_segment_ = start_segment;
   logger->fixed_size_segments_ = fixed_size;
   logger->footer_generation_ = fixed_tail.generation;
@@ -1110,6 +1116,29 @@ void Logger::AdvanceDurable(lsn_t to) {
     }
   }
   durable_cv_.notify_all();
+}
+
+bool Logger::ConfirmRecoveryEnd(lsn_t verified_end) {
+  bool cleared = false;
+  {
+    std::scoped_lock lock(durable_mu_);
+    if (pending_truncation_.load(std::memory_order_acquire)) {
+      pending_truncation_.store(false, std::memory_order_release);
+      if (!failed_.load(std::memory_order_acquire)) {
+        const lsn_t target = std::min(
+            verified_end, flushed_lsn_.load(std::memory_order_acquire));
+        if (target > durable_lsn_.load(std::memory_order_relaxed)) {
+          durable_lsn_.store(target, std::memory_order_release);
+        }
+      }
+      cleared = true;
+    }
+  }
+  if (cleared) {
+    durable_cv_.notify_all();
+    NotifyWorker();
+  }
+  return cleared;
 }
 
 void Logger::SetBeforeSyncHookForTest(std::function<int(int)> hook) {
@@ -1810,7 +1839,8 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
     const lsn_t buffered_lsn = buffered_lsn_.load(std::memory_order_relaxed);
     const lsn_t flushed_lsn = flushed_lsn_.load(std::memory_order_acquire);
 
-    if (buffered_lsn - flushed_lsn == buffer_.size()) {
+    if (buffered_lsn > flushed_lsn &&
+        buffered_lsn - flushed_lsn >= buffer_.size()) {
       // D1: the enqueue latch is held until the ENTIRE record has landed in
       // the ring buffer, so no other producer can fragment this record's byte
       // stream.  Waiting for flush progress while holding the latch is safe
@@ -1832,10 +1862,14 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
       // LoggerWork) treat a non-zero park count as work to do.
       work_cv_.notify_all();
       work_cv_.wait(work_lk, [&] {
-        return failed_.load(std::memory_order_acquire) ||
-               buffered_lsn_.load(std::memory_order_acquire) -
-                       flushed_lsn_.load(std::memory_order_acquire) <
-                   buffer_.size();
+        if (failed_.load(std::memory_order_acquire)) {
+          return true;
+        }
+        // buffered_lsn is immutable while we hold enqueue_latch_; guard
+        // against unsigned underflow if cur_flushed ever exceeds it.
+        const lsn_t cur_flushed = flushed_lsn_.load(std::memory_order_acquire);
+        return cur_flushed >= buffered_lsn ||
+               buffered_lsn - cur_flushed < buffer_.size();
       });
       --full_buffer_waiters_;
       RETURN_IF_FAIL(CheckFailed());
@@ -1854,6 +1888,12 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
     payload.remove_prefix(write_size);
   }
   enq_lk.unlock();
+  // Dekker fence pairing with LoggerWork's worker_sleeping_ store + seq_cst
+  // fence: guarantees that either we observe worker_sleeping_ == true here and
+  // call NotifyWorker(), or the worker observes our buffered_lsn_ release store
+  // in its wait_for predicate (preventing a lost wakeup on weakly ordered
+  // CPUs such as ARM64).
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   // Wake the flush worker only when it is (or was just about to be) asleep:
   // a producer that observes the worker still draining can skip the wakeup,
   // because the worker re-reads buffered_lsn_ before it can block again and
@@ -1927,6 +1967,9 @@ void Logger::LoggerWork() {
         // none drained): its park count is part of this predicate and its
         // park notifies under this same mutex.
         worker_sleeping_.store(true, std::memory_order_release);
+        // Dekker fence pairing with AddLog's buffered_lsn_ store + seq_cst
+        // fence before checking worker_sleeping_.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         work_cv_.wait_for(work_lk, idle_wait, [&] {
           return finish_.load(std::memory_order_acquire) ||
                  flushed_lsn_.load(std::memory_order_acquire) <
@@ -2063,8 +2106,8 @@ void Logger::LoggerWork() {
     const lsn_t segment_start =
         current_segment_ * static_cast<lsn_t>(segment_size_);
     const lsn_t flushed = flushed_lsn_.load(std::memory_order_relaxed);
-    const auto logical_end = static_cast<size_t>(
-        flushed >= segment_start ? flushed - segment_start : 0);
+    const auto logical_end = static_cast<size_t>(std::min<lsn_t>(
+        flushed >= segment_start ? flushed - segment_start : 0, segment_size_));
     if (dst_ < 0 ||
         (fixed_size_segments_ && WriteFixedTail(logical_end) != 0) ||
         FdataSync(dst_) != 0) {

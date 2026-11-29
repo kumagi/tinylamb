@@ -23,12 +23,14 @@ namespace tinylamb::relational_detail {
 //
 // Two slot layouts, chosen by T:
 //  - unsigned integral T (the group-index shape): a 16-byte {key, value}
-//    slot whose occupancy is value == std::numeric_limits<uint64_t>::max()
-//    (uint64 max).  At the shared capacity a 2.9M-group fold holds ~64 MiB of
-//    16-byte slots vs ~96 MiB of 24-byte slots (4 vs 2.67 per cache line),
-//    which shrinks both the probe traffic and the Grow() rehash pass by a
-//    third. Callers must never store std::numeric_limits<uint64_t>::max()
-//    itself (group indices never do).
+//    slot whose empty sentinel is value == std::numeric_limits<T>::max()
+//    (occupied iff value != std::numeric_limits<T>::max()).  At the shared
+//    capacity a 2.9M-group fold holds ~64 MiB of 16-byte slots vs ~96 MiB of
+//    24-byte slots (4 vs 2.67 per cache line), which shrinks both the probe
+//    traffic and the Grow() rehash pass by a third. Callers must never store
+//    std::numeric_limits<T>::max() itself (for narrow unsigned types such as
+//    uint8_t/uint16_t/uint32_t, callers must ensure group indices or bitmasks
+//    cannot reach T's max value).
 //  - any other T (including signed integers): the historical 24-byte
 //    {key, value, used} slot.
 //

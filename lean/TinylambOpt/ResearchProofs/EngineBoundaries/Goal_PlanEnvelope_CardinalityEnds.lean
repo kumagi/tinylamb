@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.EngineBoundaries.PlanEnvelope
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1561e1719a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f097bc15a9
 
 /-!
 A cached or specialized plan needs the modeled validity conditions before it can serve a
@@ -15,16 +16,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.EngineBoundaries.Goal_PlanEnvelope_CardinalityEnds
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f097bc15a9.V1 (cost_add)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1561e1719a.V1 (min_cons_of_le)
 
 open TinylambOpt.ResearchGoals.EngineBoundaries.PlanEnvelope
 
-private theorem cost_add (p : Plan) (lo n g : Nat) (hlo : lo ≤ n) :
-    cost p n g = cost p lo g + p.perRow * (n - lo) := by
-  unfold cost
-  have hmul : p.perRow * lo + p.perRow * (n - lo) = p.perRow * n := by
-    rw [← Nat.mul_add, Nat.add_sub_of_le hlo]
-  omega
 
 theorem sound : CardinalityEnds.Goal := by
   intro p q lo hi n g hl hhi hloCheap hhiCheap

@@ -175,6 +175,10 @@ void SpillStore::MaybeTruncateWhenEmptyLocked() noexcept {
 
 StatusOr<SpillSegmentId> SpillStore::AllocateSegment() {
   std::scoped_lock lk(mu_);
+  if (next_segment_id_ == kInvalidSpillSegmentId) {
+    return StatusError(StatusCode::kNoSpace,
+                       "spill segment id space exhausted");
+  }
   const SpillSegmentId id = next_segment_id_++;
   const auto [it, inserted] = segments_.emplace(id, SegmentState{});
   if (!inserted) {
@@ -257,10 +261,16 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
                          "concurrent Append on the same spill segment");
     }
 
+    const uint64_t allocated_bytes =
+        static_cast<uint64_t>(seg.blocks.size()) * kBlockSize;
+    if (seg.logical_bytes > allocated_bytes ||
+        allocated_bytes - seg.logical_bytes >= kBlockSize) {
+      return StatusError(StatusCode::kCorrupt,
+                         "spill segment block accounting mismatch");
+    }
     const auto intra = static_cast<size_t>(seg.logical_bytes % kBlockSize);
     const size_t tail_free =
-        (seg.logical_bytes ==
-         static_cast<uint64_t>(seg.blocks.size()) * kBlockSize)
+        seg.blocks.empty() || seg.logical_bytes == allocated_bytes
             ? 0
             : (kBlockSize - intra);
     const size_t remaining_after_tail = len > tail_free ? (len - tail_free) : 0;
@@ -653,7 +663,7 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
     if (it == segments_.end() || it->second.pending_drop) {
       return;
     }
-    const SegmentState& seg = it->second;
+    SegmentState& seg = it->second;
     const size_t completed_blocks = static_cast<size_t>(
         std::min<uint64_t>(up_to_offset / kBlockSize, seg.blocks.size()));
     if (completed_blocks <= seg.advised_blocks) {
@@ -667,9 +677,15 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
                   stack_blocks.begin());
       pending_blocks = stack_blocks.data();
     } else {
-      heap_blocks.assign(
-          seg.blocks.begin() + static_cast<ptrdiff_t>(first),
-          seg.blocks.begin() + static_cast<ptrdiff_t>(completed_blocks));
+      try {
+        heap_blocks.assign(
+            seg.blocks.begin() + static_cast<ptrdiff_t>(first),
+            seg.blocks.begin() + static_cast<ptrdiff_t>(completed_blocks));
+      } catch (const std::bad_alloc&) {
+        return;
+      } catch (const std::length_error&) {
+        return;
+      }
       pending_blocks = heap_blocks.data();
     }
     // Reserve the whole range under mu_ BEFORE issuing any advice outside the

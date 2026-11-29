@@ -65,7 +65,7 @@ struct PackedSlots {
       return true;
     }
     const uint32_t start = slot == 0 ? 0 : ends[slot - 1];
-    return ends[slot] == start || ends[slot] > blob.size() ||
+    return ends[slot] <= start || ends[slot] > blob.size() ||
            start > blob.size();
   }
 
@@ -108,10 +108,10 @@ struct PackedSlots {
     }
     const uint32_t start = slot == 0 ? 0 : ends[slot - 1];
     const uint32_t old_end = ends[slot];
-    // ends[] is populated from page images without a monotonicity guarantee
-    // at this layer; a corrupt image must not wrap old_len toward 4 GiB or
-    // push replace()/memcpy() past blob.size() (LATENT: writers keep ends
-    // monotone, DecodeUncommittedOverlay now validates them too).
+    // Defense in depth: DecodeCommittedBlockRecord and DecodeUncommittedOverlay
+    // both reject non-monotone or out-of-range ends[] with kCorrupt, and this
+    // clamp guards direct callers against wrapping old_len toward 4 GiB or
+    // pushing replace()/memcpy() past blob.size().
     const uint32_t old_len = old_end >= start ? old_end - start : 0;
     const size_t pos =
         start <= blob.size() ? static_cast<size_t>(start) : blob.size();

@@ -986,6 +986,7 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
 
   agg_table_ =
       std::make_unique<AggregateGroupTable>(&input_schema_, &aggregates_);
+  flushed_groups_ = 0;
   mem_bytes_ = 0;
   total_input_rows_ = 0;
   spilled_ = false;
@@ -1115,6 +1116,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
   }
 
   if (all_combinable_) {
+    if (flushed_groups_ > 0) {
+      RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+    }
     if (!spilled_ && always_spill) {
       RecursivePartitioner::Options opts;
       opts.spill_store = &ctx->spill_store;
@@ -1169,9 +1173,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 
       const bool cap_exceeded = (pre_agg_cap > 0 && mem_bytes_ > pre_agg_cap &&
                                  agg_table_->size() >= 2);
-      const bool grant_flush =
-          grant_exhausted &&
-          (spilled_ ? !agg_table_->empty() : agg_table_->size() >= 2);
+      const bool grant_flush = grant_exhausted && !agg_table_->empty();
       if (cap_exceeded || grant_flush) {
         if (!spilled_) {
           RecursivePartitioner::Options opts;

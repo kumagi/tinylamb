@@ -219,4 +219,18 @@ TEST_F(SqlDmlPathsCoverageTest, StructTextInsertDecodesJsonEscapes) {
              {Row({Value(std::string("\xF0\x9F\x98\x80"))})});
 }
 
+TEST_F(SqlDmlPathsCoverageTest, NestedArrayInsertSelectSeesOuterRowScope) {
+  Query("CREATE TABLE na (k INT64, arr ARRAY<INT64>)");
+  Query("INSERT INTO na VALUES (1, [10]), (2, [20])");
+
+  Query(
+      "UPDATE na SET (INSERT arr SELECT x + k FROM UNNEST([100]) AS x) "
+      "WHERE k = 1");
+
+  ExpectRows("SELECT x FROM na, UNNEST(na.arr) AS x WHERE na.k = 1 ORDER BY x",
+             {Row({Value(10)}), Row({Value(101)})});
+  ExpectRows("SELECT x FROM na, UNNEST(na.arr) AS x WHERE na.k = 2 ORDER BY x",
+             {Row({Value(20)})});
+}
+
 }  // namespace tinylamb

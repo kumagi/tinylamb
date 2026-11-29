@@ -188,6 +188,9 @@ Relation UnnestValueToRelation(const SelectSource& source,
         }
         if (c == '>' || c == ')') {
           --bracket;
+          if (bracket < 0) {
+            break;
+          }
         }
         if (c == ',' && bracket == 0) {
           parts.push_back(current);
@@ -293,7 +296,10 @@ Relation UnnestValueToRelation(const SelectSource& source,
             int y = 0, m = 0, d = 0;
             if (sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
                     declared_text.c_str(), "%d-%d-%d", &y, &m, &d) == 3) {
-              parsed = Value::Date(declared_text);
+              if (StatusOr<Value> date_val = Value::TryDate(declared_text);
+                  date_val.HasValue()) {
+                parsed = date_val.MoveValue();
+              }
             }
           } else if (declared_type == "TIMESTAMP" ||
                      declared_type == "timestamp" ||
@@ -687,9 +693,24 @@ StatusOr<bool> TrySelectiveIndexSource(
         }
       }
       if (matches && (runtime_filter != nullptr) && runtime_filter->enabled()) {
-        const Value& key = row[runtime_filter->column];
-        matches = !runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                          key.IsNull(), key.value.int_value);
+        if (runtime_filter->column < row.Count()) {
+          const Value& key = row[runtime_filter->column];
+          matches = !runtime_filter->Reject(static_cast<int8_t>(key.type),
+                                            key.IsNull(), key.value.int_value);
+        }
+        if (matches) {
+          for (const ScanRuntimeFilter& ext : runtime_filter->extra) {
+            if (!ext.enabled() || ext.column >= row.Count()) {
+              continue;
+            }
+            const Value& ek = row[ext.column];
+            if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
+                           ek.value.int_value)) {
+              matches = false;
+              break;
+            }
+          }
+        }
       }
       if (matches) {
         bytes += (row.values_.capacity() * sizeof(Value)) +

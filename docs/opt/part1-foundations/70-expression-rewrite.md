@@ -28,9 +28,15 @@
 
 SELECT 句と ORDER BY キーには、`inner_join_not_null_inference` を除外した
 `value_context_rules` を適用します（第 1 章 1-5 節（1））。WHERE 述語、
-ON 条件、バイトコード生成、スキャン事前フィルタでは、
-`ContainsNotOfOrderedDoubleComparison` が真となる木に限り、`not_comparison` を
-除外した `NotComparisonFreeRules()` を適用します（70-3（b）節）。
+ON 条件、スキャン事前フィルタでは、`ContainsNotOfOrderedDoubleComparison` が
+真となる木に限り、`not_comparison` を除外した `NotComparisonFreeRules()` を
+適用します（70-3（b）節）。バイトコード生成（`BytecodeCompiler::Compile`）では、
+述語文脈（`Context::kFilter`）において同様に `Default()` または
+`NotComparisonFreeRules()` を用いる一方、値文脈（`Context::kValue`）では
+`MakeValueRules` によって `inner_join_not_null_inference` および
+`boolean_identity` / `absorption_*` / `identity_add_zero` など計 16 本を
+さらに除外した `DefaultValueRules()` / `NotComparisonValueRules()` へ差し替えて
+書き換えます。
 
 この最下層での正規化は、上位の論理最適化を補助します。例えば、
 `canonicalize_comparison` は定数を右辺に集め、`or_of_ranges_to_in` は等値 OR を
@@ -193,8 +199,14 @@ const ExpressionRuleSet& NotComparisonFreeRules();
 
 呼び出し側（バイトコードコンパイラやスキャン事前フィルタ）はスキーマ情報を
 持つため、対象の式木に「DOUBLE 型となり得るオペランドを含む順序比較の NOT」が
-あるかを判定できます。該当する構造があれば、`Default()` から
+あるかを判定できます。該当する構造があれば、スキャン事前フィルタおよび
+バイトコードコンパイラの述語文脈（`Context::kFilter`）では `Default()` から
 `not_comparison` を除外した `NotComparisonFreeRules()` で書き換えます。
+一方、バイトコードコンパイラの値文脈（`Context::kValue`）では、真偽値への正規化
+や暗黙の型昇格を失う書き換えを避けるため、`MakeValueRules` で
+`inner_join_not_null_inference`・`boolean_identity`・`absorption_*`・
+`identity_add_zero` 等 16 本をさらに除外した `DefaultValueRules()`（または
+NaN 該当時は `NotComparisonValueRules()`）を使用します。
 
 ## 70-4. 自明な Rule 34 本の一括解説
 

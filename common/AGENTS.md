@@ -70,8 +70,8 @@ rely on libstdc++-only library features (`std::chrono::locate_zone`,
 - `event_poller.hpp` — level-triggered `EventPoller` (epoll / kqueue / WSAPoll) and the
   cross-thread `Waker` (eventfd / pipe / Windows loopback socket pair).
 - `cpu_affinity.hpp` — `CpuSet` thread pinning; unsupported (no-op) on macOS.
-- `time_zone.hpp` — IANA zone lookup (C++20 tzdb on Linux, `CFTimeZone` on
-  macOS; links CoreFoundation).
+- `time_zone.hpp` — IANA zone lookup (direct TZif parsing on Linux, `CFTimeZone`
+  on macOS linking CoreFoundation, C++20 tzdb on Windows).
 - `synced_stream.hpp` — `SyncedOStream` (`std::osyncstream` or a locked
   fallback).
 

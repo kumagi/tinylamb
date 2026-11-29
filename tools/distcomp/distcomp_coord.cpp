@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -502,6 +503,7 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   struct OutGenEntry {
     uint64_t gen = 0;
     uint32_t active = 0;
+    std::shared_ptr<std::mutex> publish_mu = std::make_shared<std::mutex>();
   };
   static std::mutex out_gen_mu;
   static std::unordered_map<std::string, OutGenEntry> out_gen_map;
@@ -510,11 +512,13 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
                            : (fs::path(cwd) / o_path);
   const std::string out_key = abs_o_key.lexically_normal().string();
   uint64_t my_out_gen = 0;
+  std::shared_ptr<std::mutex> my_publish_mu;
   {
     std::scoped_lock lk(out_gen_mu);
     auto& entry = out_gen_map[out_key];
     my_out_gen = ++entry.gen;
     ++entry.active;
+    my_publish_mu = entry.publish_mu;
   }
   struct OutGenGuard {
     std::string key;
@@ -611,13 +615,41 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   // Do not commit remote artifacts if the requester already disconnected
   // (canceled build) or a newer compile has superseded this output path,
   // otherwise a stale compile could overwrite a newer build's .o/.d.
+  // Serialize the generation check and artifact publication per output path
+  // (lock order: publish_mu -> out_gen_mu) so an older compile cannot win a
+  // TOCTOU race and overwrite a newer compile's .o/.d after checking.
+  bool client_dead = false;
   bool superseded = false;
+  bool write_o_failed = false;
+  bool write_d_failed = false;
+  std::string failed_d_path;
   {
-    std::scoped_lock lk(out_gen_mu);
-    const auto git = out_gen_map.find(out_key);
-    superseded = (git != out_gen_map.end() && git->second.gen != my_out_gen);
+    std::scoped_lock publish_lk(*my_publish_mu);
+    {
+      std::scoped_lock lk(out_gen_mu);
+      const auto git = out_gen_map.find(out_key);
+      superseded = (git != out_gen_map.end() && git->second.gen != my_out_gen);
+    }
+    if (!IsClientAlive(ufd)) {
+      client_dead = true;
+    } else if (!superseded && exit_code == 0) {
+      fs::path abs_o = fs::path(o_path).is_absolute()
+                           ? fs::path(o_path)
+                           : (fs::path(cwd) / o_path);
+      if (!WriteFileAtomic(abs_o.string(), o_bytes)) {
+        write_o_failed = true;
+      } else if (!d_path.empty()) {
+        fs::path abs_d = fs::path(d_path).is_absolute()
+                             ? fs::path(d_path)
+                             : (fs::path(cwd) / d_path);
+        if (!WriteFileAtomic(abs_d.string(), d_bytes)) {
+          write_d_failed = true;
+          failed_d_path = abs_d.string();
+        }
+      }
+    }
   }
-  if (!IsClientAlive(ufd)) {
+  if (client_dead) {
     ::close(ufd);
     return;
   }
@@ -627,24 +659,14 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
         "path\n");
     return;
   }
-
-  if (exit_code == 0) {
-    fs::path abs_o = fs::path(o_path).is_absolute() ? fs::path(o_path)
-                                                    : (fs::path(cwd) / o_path);
-    if (!WriteFileAtomic(abs_o.string(), o_bytes)) {
-      fallback_local("write-object-failed", 1,
-                     static_cast<int64_t>(o_bytes.size()), o_path);
-      return;
-    }
-    if (!d_path.empty()) {
-      fs::path abs_d = fs::path(d_path).is_absolute()
-                           ? fs::path(d_path)
-                           : (fs::path(cwd) / d_path);
-      if (!WriteFileAtomic(abs_d.string(), d_bytes)) {
-        fallback_local("depfile-write-failed", 0, 0, abs_d.string());
-        return;
-      }
-    }
+  if (write_o_failed) {
+    fallback_local("write-object-failed", 1,
+                   static_cast<int64_t>(o_bytes.size()), o_path);
+    return;
+  }
+  if (write_d_failed) {
+    fallback_local("depfile-write-failed", 0, 0, failed_d_path);
+    return;
   }
 
   std::string resp;
@@ -787,11 +809,13 @@ int main(int argc, char** argv) {
     client_threads.resize(out);
   };
 
+  int exit_code = 0;
   for (;;) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
       if (errno == EINTR) continue;
       std::perror("accept");
+      exit_code = 1;
       break;
     }
     struct ucred cred{};
@@ -826,5 +850,5 @@ int main(int argc, char** argv) {
     if (entry.thread.joinable()) entry.thread.join();
   }
   CloseTrace();
-  return 0;
+  return exit_code;
 }

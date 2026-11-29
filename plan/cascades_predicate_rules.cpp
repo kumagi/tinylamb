@@ -1972,6 +1972,11 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           for (int side = 0; side < 2; ++side) {
             const GroupId pushed_id = side == 0 ? left_id : right_id;
             const GroupId other_id = side == 0 ? right_id : left_id;
+            if (memo.Get(input_id).tag.starts_with("topn_proven_join:") ||
+                memo.Get(pushed_id).tag.starts_with(
+                    "topn_proven_one_to_one:")) {
+              continue;
+            }
             const std::string pushed_rel =
                 side == 0 ? left_relations.front() : right_relations.front();
             const std::string other_rel =
@@ -2061,26 +2066,26 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             if (!other_not_null) {
               continue;
             }
-            // The declared-FK fallback below is scan-free: it trusts the
-            // catalog, so it cannot look at the rows that actually survive
-            // on the other side. Any single-relation predicate of the query
-            // already lives in the other-side group's scan filter
-            // (push_selection_through_join merges it there), and such a
-            // filter can remove exactly the row the FOREIGN KEY
-            // certificate guarantees -- `WHERE b.v > 5` on b drops the
-            // guaranteed parent, so a fact row inside the pushed
-            // top-(limit+offset) prefix would emit a row the plain join
-            // filters away. The other side must therefore be
-            // filter-free for the FK fallback; the snapshot proof
-            // (MarkProvenOneToOneJoins) is the filter-aware alternative,
-            // and its own WHERE gate keeps it to predicates that cannot
-            // rescue a filtered other side.
-            if (memo.Get(other_id).filter) {
-              continue;
-            }
-            // At least one match per pushed row: FOREIGN KEY or snapshot.
+            // At least one match per pushed row: snapshot proof or FOREIGN KEY.
             bool proven = memo.IsProvenOneToOne(pushed_rel, other_rel);
             if (!proven) {
+              // The declared-FK fallback below is scan-free: it trusts the
+              // catalog, so it cannot look at the rows that actually survive
+              // on the other side. Any single-relation predicate of the query
+              // already lives in the other-side group's scan filter
+              // (push_selection_through_join merges it there), and such a
+              // filter can remove exactly the row the FOREIGN KEY
+              // certificate guarantees -- `WHERE b.v > 5` on b drops the
+              // guaranteed parent, so a fact row inside the pushed
+              // top-(limit+offset) prefix would emit a row the plain join
+              // filters away. The other side must therefore be
+              // filter-free for the FK fallback; the snapshot proof
+              // (MarkProvenOneToOneJoins) is the filter-aware alternative,
+              // and its own WHERE gate keeps it to predicates that cannot
+              // rescue a filtered other side.
+              if (memo.Get(other_id).filter) {
+                continue;
+              }
               const std::vector<LogicalExpression> pushed_exprs =
                   memo.Get(pushed_id).expressions;
               for (const auto& candidate : pushed_exprs) {
@@ -2167,12 +2172,15 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             tag += ":";
             tag += other_rel;
             tag += ":";
+            tag += std::to_string(input_id);
+            tag += ":";
             tag += keys_sig;
             const GroupId pushed_topn_group =
                 memo.EnsureDerivedGroup(pushed_relations, tag);
             if (pushed_topn_group == pushed_id || pushed_topn_group == group) {
               continue;
             }
+            InheritBranchLocal(memo, pushed_topn_group, group);
             memo.AddExpression(
                 pushed_topn_group,
                 LogicalExpression{.operation = LogicalOperator::kTopN,
@@ -2194,6 +2202,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             pushed_join_tag += ':';
             pushed_join_tag += other_rel;
             pushed_join_tag += ':';
+            pushed_join_tag += std::to_string(input_id);
+            pushed_join_tag += ':';
             pushed_join_tag += join_predicate->ToString();
             pushed_join_tag += ':';
             pushed_join_tag += keys_sig;
@@ -2202,6 +2212,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             if (pushed_join_group == group || pushed_join_group == input_id) {
               continue;
             }
+            InheritBranchLocal(memo, pushed_join_group, group);
             memo.AddExpression(pushed_join_group, std::move(pushed_join));
             memo.AddExpression(
                 group, LogicalExpression{.operation = LogicalOperator::kTopN,
@@ -2940,8 +2951,9 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 if (!column.schema.empty() && column.schema == relation) {
                   const int offset = schema.Offset(ColumnName("", column.name));
                   if (offset >= 0) {
-                    const ValueType source =
-                        schema.GetColumn(static_cast<size_t>(offset)).Type();
+                    const Column& col_meta =
+                        schema.GetColumn(static_cast<size_t>(offset));
+                    const ValueType source = col_meta.Type();
                     std::string upper;
                     for (char c : cast.TargetTypeName()) {
                       upper.push_back(static_cast<char>(
@@ -2949,9 +2961,11 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                     }
                     const bool redundant =
                         (source == ValueType::kInt64 &&
+                         !col_meta.IsUnsigned() &&
                          (upper == "INT64" || upper == "INT" ||
                           upper == "INTEGER")) ||
                         (source == ValueType::kVarChar &&
+                         !col_meta.IsInterval() &&
                          (upper == "STRING" || upper == "VARCHAR" ||
                           upper == "TEXT")) ||
                         (source == ValueType::kDouble &&

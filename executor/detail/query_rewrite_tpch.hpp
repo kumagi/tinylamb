@@ -60,23 +60,30 @@ struct DateValuePage {
 [[nodiscard]] inline std::optional<int64_t> SumDateBoundBlockSubtotals(
     std::span<const DateValuePage> pages, int64_t cutoff) noexcept {
   bool has_any = false;
-  int64_t acc = 0;
+  __int128 acc = 0;
   for (const DateValuePage& page : pages) {
     if (page.max_date.has_value() && *page.max_date <= cutoff) {
       if (page.whole_page_nsum.has_value()) {
-        acc += *page.whole_page_nsum;
+        acc += static_cast<__int128>(*page.whole_page_nsum);
         has_any = true;
       }
       continue;
     }
     for (const auto& [d, val] : page.rows) {
       if (d <= cutoff && val.has_value()) {
-        acc += *val;
+        acc += static_cast<__int128>(*val);
         has_any = true;
       }
     }
   }
-  return has_any ? std::optional<int64_t>(acc) : std::nullopt;
+  if (!has_any) {
+    return std::nullopt;
+  }
+  if (acc > static_cast<__int128>(std::numeric_limits<int64_t>::max()) ||
+      acc < static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+    return std::nullopt;
+  }
+  return static_cast<int64_t>(acc);
 }
 
 // Q3: NonnegativeRevenueUpperBoundPruning.Goal
@@ -227,14 +234,23 @@ CandidateRestrictedNullableSum(
     std::span<const std::pair<PartSuppKey, std::optional<int64_t>>> lines) {
   std::unordered_set<PartSuppKey, PartSuppKeyHash> allowed(
       candidate_pairs.begin(), candidate_pairs.end());
-  std::unordered_map<PartSuppKey, std::optional<int64_t>, PartSuppKeyHash> out;
-  out.reserve(allowed.size());
+  std::unordered_map<PartSuppKey, __int128, PartSuppKeyHash> acc;
+  acc.reserve(allowed.size());
   for (const auto& [k, qty] : lines) {
     if (!allowed.contains(k) || !qty.has_value()) {
       continue;
     }
-    auto& slot = out[k];
-    slot = slot.has_value() ? (*slot + *qty) : *qty;
+    acc[k] += static_cast<__int128>(*qty);
+  }
+  std::unordered_map<PartSuppKey, std::optional<int64_t>, PartSuppKeyHash> out;
+  out.reserve(acc.size());
+  for (const auto& [k, sum] : acc) {
+    if (sum > static_cast<__int128>(std::numeric_limits<int64_t>::max()) ||
+        sum < static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+      out.emplace(k, std::nullopt);
+    } else {
+      out.emplace(k, static_cast<int64_t>(sum));
+    }
   }
   return out;
 }

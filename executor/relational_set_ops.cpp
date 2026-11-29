@@ -975,7 +975,7 @@ inline bool ResolveNonNullSetLeafCached(const ColumnarColumn* col,
   while (cur->encoding == ColumnarColumn::Encoding::kGathered) {
     const ChunkGatherIndex* gi = cur->gather_index.get();
     if (gi == nullptr || gi->source_table == nullptr ||
-        r >= gi->src_rows.size()) {
+        r >= gi->src_rows.size() || r >= gi->src_chunks.size()) {
       return false;
     }
     const auto r32 = static_cast<uint32_t>(r);
@@ -1546,7 +1546,7 @@ void HashColumnarSetSlice(const ColumnarChunk& chunk, uint32_t row_begin,
     if (col.encoding == ColumnarColumn::Encoding::kGathered) {
       const ChunkGatherIndex* gi = col.gather_index.get();
       if (gi == nullptr || gi->source_table == nullptr ||
-          row_end > gi->src_rows.size()) {
+          row_end > gi->src_rows.size() || row_end > gi->src_chunks.size()) {
         for (size_t i = 0; i < n; ++i) {
           hr[i] = mix_one(hr[i], kNullCellHash);
         }
@@ -1571,7 +1571,7 @@ void HashColumnarSetSlice(const ColumnarChunk& chunk, uint32_t row_begin,
                 [[unlikely]] {
               const ChunkGatherIndex* ngi = leaf->gather_index.get();
               if (ngi == nullptr || ngi->source_table == nullptr ||
-                  lr >= ngi->src_rows.size()) {
+                  lr >= ngi->src_rows.size() || lr >= ngi->src_chunks.size()) {
                 leaf = nullptr;
                 break;
               }
@@ -1662,7 +1662,9 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
       if (all_1hop) {
         if (sc.encoding != ColumnarColumn::Encoding::kGathered ||
             sc.gather_index == nullptr ||
-            sc.gather_index->source_table == nullptr) {
+            sc.gather_index->source_table == nullptr ||
+            sc.gather_index->src_rows.size() < ch.rows ||
+            sc.gather_index->src_chunks.size() < ch.rows) {
           all_1hop = false;
         } else {
           const ColumnarTable* ltbl = sc.gather_index->source_table.get();
@@ -1812,8 +1814,16 @@ ColumnarChunk MaterializeSetChunk(
           const auto [ci, ri] = refs[i];
           const ColumnarColumn& sc = chunks[ci].columns[c];
           const ChunkGatherIndex* gi = sc.gather_index.get();
+          if (ri >= gi->src_rows.size() || ri >= gi->src_chunks.size())
+              [[unlikely]] {
+            mark_null_fast(i);
+            out_ptr[i] = 0;
+            continue;
+          }
           const uint32_t tr = gi->src_rows[ri];
-          if (tr == ChunkGatherIndex::kNullRow) [[unlikely]] {
+          if (tr == ChunkGatherIndex::kNullRow ||
+              gi->src_chunks[ri] >= gi->source_table->chunks.size())
+              [[unlikely]] {
             mark_null_fast(i);
             out_ptr[i] = 0;
             continue;
@@ -1834,8 +1844,16 @@ ColumnarChunk MaterializeSetChunk(
           const auto [ci, ri] = refs[i];
           const ColumnarColumn& sc = chunks[ci].columns[c];
           const ChunkGatherIndex* gi = sc.gather_index.get();
+          if (ri >= gi->src_rows.size() || ri >= gi->src_chunks.size())
+              [[unlikely]] {
+            mark_null_fast(i);
+            out_ptr[i] = 0.0;
+            continue;
+          }
           const uint32_t tr = gi->src_rows[ri];
-          if (tr == ChunkGatherIndex::kNullRow) [[unlikely]] {
+          if (tr == ChunkGatherIndex::kNullRow ||
+              gi->src_chunks[ri] >= gi->source_table->chunks.size())
+              [[unlikely]] {
             mark_null_fast(i);
             out_ptr[i] = 0.0;
             continue;

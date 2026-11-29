@@ -35,13 +35,15 @@ set(_tinylamb_win_triple x86_64-w64-windows-gnu)
 set(_tinylamb_win_flags "--target=${_tinylamb_win_triple} -D_UCRT")
 set(CMAKE_C_FLAGS_INIT "${_tinylamb_win_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${_tinylamb_win_flags}")
-# Link the runtime consistently: the previous -Wl,-Bstatic -lwinpthread
-# -Wl,-Bdynamic combination made winpthread static while libstdc++ stayed
-# dynamic, and libstdc++-6.dll resolves pthread symbols against a different
-# winpthread implementation at process start. Fully static executables avoid
-# that mixed-runtime startup failure.
+# Link the runtime consistently across both executables and shared libraries:
+# the previous -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic combination made
+# winpthread static while libstdc++ stayed dynamic, and libstdc++-6.dll
+# resolves pthread symbols against a different winpthread implementation at
+# process start. Passing -static to both exe and shared links keeps all targets
+# in the build tree on the same static MinGW/C++ runtime (while still importing
+# the Windows UCRT DLLs via their .a import libraries).
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld -static")
-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld -static")
 
 set(CMAKE_FIND_ROOT_PATH "${TINYLAMB_WIN_SYSROOT}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

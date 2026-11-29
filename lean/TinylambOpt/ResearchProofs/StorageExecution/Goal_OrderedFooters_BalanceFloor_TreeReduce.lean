@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_9011cf8a19
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_16fbeb3841
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_16fbeb3841.V1 (min?_none_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9011cf8a19.V1 (treeReduce_of_stitch)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -35,10 +37,6 @@ private theorem scanl_ne_nil (f : β → α → β) (b : β) (l : List α) : l.s
   | nil => simp
   | cons x xs => simp [List.scanl]
 
-private theorem min?_eq_none_iff (l : List Int) : l.min? = none ↔ l = [] := by
-  cases l with
-  | nil => simp
-  | cons x xs => simp [List.min?]
 
 private theorem min?_append_opt (xs ys : List Int) :
     (xs ++ ys).min? = optMin xs.min? ys.min? := by
@@ -104,7 +102,7 @@ private theorem scanl_min_le_final (s : Int) (ys : List Int) :
       rw [List.scanl_cons]
       have hne : (ys.scanl (· + ·) (s + y)).min? ≠ none := by
         intro h
-        have : ys.scanl (· + ·) (s + y) = [] := (min?_eq_none_iff _).mp h
+        have : ys.scanl (· + ·) (s + y) = [] := (min?_none_iff _).mp h
         exact scanl_ne_nil _ _ _ this
       cases h : (ys.scanl (· + ·) (s + y)).min? with
       | none => contradiction
@@ -139,7 +137,7 @@ private theorem scanl_append_min (s : Int) (ys zs : List Int) :
       have hne : A ≠ none := by
         dsimp [A]
         intro h
-        have : ys.scanl (· + ·) s = [] := (min?_eq_none_iff _).mp h
+        have : ys.scanl (· + ·) s = [] := (min?_none_iff _).mp h
         exact scanl_ne_nil _ _ _ this
       contradiction
   | some a =>

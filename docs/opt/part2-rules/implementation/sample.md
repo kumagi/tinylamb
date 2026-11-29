@@ -37,7 +37,7 @@ if (children.size() != 1 || !logical.sample_size) {
 - **単位**: `PERCENT` / `ROWS`（`TableSampleUnit`）。
 - **順序契約**: `IsOrderedBy` は `RESERVOIR` と `SYSTEM` のとき無条件に `false`（母集合からの非決定的抽出のため順序保証を放棄）。`BERNOULLI` は行ごとの包含判定なので子の順序を透過します。
 - **重複契約**: `EnforcesDistinct` は子を透過（サンプリングは重複を生まないため）。
-- **統計**: `GetStats()` / `ScanSource()` は子を透過し、`EmitRowCount()` のみがサンプル後の行数を返します。
+- **統計**: `ScanSource()` は子を透過しますが、`GetStats()` は子の統計をサンプル後の行数（`EmitRowCount()`）へスケールし、出力スキーマに合わせて再構築したコピー（`SampleStatistics`）を返します。
 
 - `local_cost`: 子の `estimated_rows`（サンプルは全行を走査してから間引くため、アクセスコストは母集合サイズに比例）。
 - `estimated_rows`: `sample->EmitRowCount()`（spec の単位・サイズから決まる値）。

@@ -53,7 +53,8 @@ struct GriffinTrace {
 // Runs one iteration from `rng`. Returns "" when every oracle held, otherwise
 // a diagnostic. `trace` always receives the executed case.
 std::string RunGriffinIteration(std::mt19937& rng, bool verbose,
-                                GriffinTrace* trace = nullptr);
+                                GriffinTrace* trace = nullptr,
+                                bool* skipped_out = nullptr);
 
 // Re-runs the recorded session directly (no regeneration) and, in parallel,
 // regenerates the iteration from `trace.seed` to detect a tampered file.

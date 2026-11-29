@@ -189,7 +189,12 @@ class ScopedDb {
     remove_companions(name_);
   }
 
-  void Reset() { db_.reset(); }
+  void Reset() { Cleanup(); }
+
+  // Releases the live Database handle without deleting on-disk artifacts so a
+  // caller (e.g. a WAL-corruption fuzzer) can inspect or mutate the persisted
+  // files before reopening. ~ScopedDb() still removes all artifacts on exit.
+  void ReleaseHandle() { db_.reset(); }
 
   void Cleanup() {
     if (db_ != nullptr) {
@@ -461,6 +466,11 @@ inline std::string MakeFlakyVerify(std::string_view detail) {
   return out;
 }
 
+inline bool IsHostDiskSpaceError(std::string_view text) {
+  return text.find("Disk quota exceeded") != std::string_view::npos ||
+         text.find("No space left on device") != std::string_view::npos;
+}
+
 // Persists a fuzz finding to the working directory and optionally to
 // `TINYLAMB_FUZZ_FINDINGS_DIR`. A skipped verification saves an .unverified
 // trace and lets the worker continue. Verified findings use .test and stop
@@ -475,6 +485,17 @@ inline void EmitFuzzFinding(std::string_view tag, uint64_t seed,
   if (verify.find(kFlakyVerifyMarker) != std::string_view::npos) {
     std::cerr << "[" << tag
               << "] skipping flaky finding (replay holds): " << filename << "\n"
+              << std::flush;
+    return;
+  }
+  // Host volume pressure (e.g. /tmp tmpfs hitting the WAL 20% free-space
+  // guard or ENOSPC) is an environment event, not a database logic bug.
+  // Never persist an empty/truncated repro or abort the worker over it.
+  if (test_text.empty() || IsHostDiskSpaceError(report) ||
+      IsHostDiskSpaceError(verify)) {
+    std::cerr << "[" << tag
+              << "] skipping host disk-space/empty finding: " << filename
+              << "\n"
               << std::flush;
     return;
   }
@@ -500,13 +521,23 @@ inline void EmitFuzzFinding(std::string_view tag, uint64_t seed,
       report_path.resize(report_path.size() - 5);
     }
     report_path += ".report.txt";
-    std::ofstream rfile(report_path);
-    const bool need_nl = !report.empty() && report.back() != '\n';
-    rfile << "[" << tag << "] seed=" << seed << "\n"
-          << report << (need_nl ? "\n" : "") << saved_message << base_path
-          << (verify.empty() ? "" : "\n" + std::string(verify)) << "\n";
-    rfile.flush();
-    return ok && rfile.good();
+    bool report_ok = false;
+    {
+      std::ofstream rfile(report_path);
+      const bool need_nl = !report.empty() && report.back() != '\n';
+      rfile << "[" << tag << "] seed=" << seed << "\n"
+            << report << (need_nl ? "\n" : "") << saved_message << base_path
+            << (verify.empty() ? "" : "\n" + std::string(verify)) << "\n";
+      rfile.flush();
+      report_ok = rfile.good();
+    }
+    if (!ok || !report_ok) {
+      std::error_code rm_ec;
+      std::filesystem::remove(base_path, rm_ec);
+      std::filesystem::remove(report_path, rm_ec);
+      return false;
+    }
+    return true;
   };
 
   if (!write_pair(filename)) {

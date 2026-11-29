@@ -85,16 +85,18 @@ struct Relation {
   void ReleaseCharge();
   [[nodiscard]] static bool HasAmpleMemoryBudget();
   void EnsureSpill();
-  // Floor cap for a single Relation's unspilled resident buffer under tight
-  // OOC budgets (<= 2 GiB). Under larger configured memory budgets, scales to
-  // 1/8 of ProcessMemoryBudget (up to 4 GiB) via MaxResidentRelationBytes().
+  // Floor cap (64 MiB) for a single Relation's unspilled resident buffer when
+  // QueryMemoryBudget::Global().Remaining() <= 256 MiB. Otherwise
+  // MaxResidentRelationBytes() returns clamp(Remaining() / 2, 64 MiB, 4 GiB),
+  // or 2 GiB when the query memory budget is unlimited.
   static constexpr size_t kMaxResidentRelationBytes = size_t{64} << 20;
   [[nodiscard]] static size_t MaxResidentRelationBytes() noexcept;
 
   void AddRow(Row row);
   void AddRowWithKnownBytes(Row row, size_t bytes, size_t flush_granularity) {
     if (columnar == nullptr && !spill && !spill_tail_ && extra_spills.empty() &&
-        charged_bytes_ + bytes <= MaxResidentRelationBytes() &&
+        (charged_bytes_ + bytes <= kMaxResidentRelationBytes ||
+         charged_bytes_ + bytes <= MaxResidentRelationBytes()) &&
         QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_) &&
         pending_charge_ + bytes < flush_granularity) [[likely]] {
       uniform_cell_types = false;

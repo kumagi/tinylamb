@@ -112,7 +112,7 @@ SELECT CAST(4 AS int64) as row_id,
        CAST(2 AS uint32) as uint32_val,
        CAST(2 AS uint64) as uint64_val,
        CAST("NaN" AS float) as float_val,
-       CAST("+Inf" AS double) as double_val, #positive 0 of type double
+       CAST("+Inf" AS double) as double_val, #positive infinity of type double
        CAST("2" AS string) as str_val,
        CAST("2" AS BYTES) as bytes_val,
        CAST('2014-01-02' AS DATE) as date_val,

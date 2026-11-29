@@ -75,7 +75,7 @@ return std::vector<PlanAlternative>{
 - `intersect_to_semijoin`: `kIntersect` を `kSemiJoin` へ変換する論理規則です。
 - `intersect_to_semijoin / except_to_antijoin`: 集合積を物理集合演算とするか半結合とするかをコスト判定する論理変換規則です。
 - `push_filter_past_setop`, `setop_empty_simplification`: フィルタの先行適用や、空リレーションを含む場合の `kEmpty` への簡約を行う論理規則群です。
-- `semi_hash_join`, `semi_nested_loop_join`: 半結合に変換された場合に選択される物理結合規則群です。
+- `semi_hash_join`, `semi_merge_join`: 半結合に変換された場合に選択される物理結合規則群です。
 
 ## 検証テスト
 

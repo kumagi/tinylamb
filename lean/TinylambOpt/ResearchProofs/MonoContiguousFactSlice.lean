@@ -5,7 +5,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Sig_d81317534c
 Proved
 
 - `Goal` — Monotone contiguous compressed fact binary-search slice
-  (`executor/detail/fused_grouped_join.cpp` `mono_contiguous_rf`, TPC-DS Q65): over a
+  (`executor/detail/fused_group_probe.cpp` `mono_contiguous_rf`, TPC-DS Q65): over a
   non-null key-sorted fact column, `bsLower lo .. bsUpper hi` selects a contiguous
   range covering every row satisfying any predicate whose support lies within `[lo,
   hi]` (even when `lo > hi`).

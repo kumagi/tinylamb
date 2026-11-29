@@ -257,7 +257,7 @@ struct Fragment {
 enum class OutputKind {
   kScalar,          // aggregate value + count, no rows
   kGroups,          // group keys + aggregate values
-  kSelection,       // row bitmask of the surviving rows
+  kSelection,       // count of the surviving rows
   kProjectedBatch,  // the projected columns, expanded
   kRowBatch,        // whole rows (runs / memtable snapshots)
   kTopK,            // (value, row index) pairs
@@ -344,8 +344,7 @@ struct ExecResult {
   uint64_t rows_decoded = 0;
   uint64_t output_rows = 0;
   std::vector<size_t> residual_conjuncts;
-  // The surviving rows, as a bitmask over the artifact's rows (Selection).
-  std::vector<uint64_t> selection_bits;
+  // Count of surviving rows (kSelection).
   uint64_t selection_count = 0;
   // Scalar output (kScalar).
   int64_t scalar_value = 0;
@@ -354,10 +353,9 @@ struct ExecResult {
   std::vector<GroupOutput> groups;
   // Top-K output (kTopK).
   std::vector<TopKEntry> top_k;
-  // Projected output (kProjectedBatch): the values in column-major order,
-  // `projected_width` columns per row.
+  // Projected output (kProjectedBatch): the values in row-major order,
+  // `projected_width` contiguous columns per row.
   std::vector<int64_t> projected_values;
-  std::vector<uint32_t> projected_rows;
   uint32_t projected_width = 0;
   // Row output (kRowBatch).
   std::vector<Row> rows;
@@ -388,9 +386,10 @@ struct KeyValueRows {
 };
 
 // Materializes `value_col` and the key column of the rows that survive the
-// fragment's filter. kNotImplemented when the key column or the value
+// fragment's filter. Returns kNotImplemented when the key column or the value
 // column is not an int64 column (the v1 IR's join surface is the integer
-// domain).
+// domain), or when any conjunct in `fragment` is not supported by `runtime`
+// and `schema` (KeyValueRows carries no residual conjunct list).
 [[nodiscard]] StatusOr<KeyValueRows> MaterializeKeyValue(
     Runtime runtime, const ArtifactSet& artifacts, const Fragment& fragment,
     const Schema& schema, slot_t value_col);

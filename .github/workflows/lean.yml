@@ -17,5 +17,7 @@ jobs:
         working-directory: lean
       - run: lake env lean CheckProofs.lean
         working-directory: lean
+      - run: lake build TinylambOpt.ResearchProofs.JitKernels.AllGoalProofs
+        working-directory: lean
       - run: bash scripts/verify_lean_goals.sh
         working-directory: lean

@@ -52,7 +52,7 @@ known vector and incremental update behavior.
 
 ## TLCS v3 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
 
-`<db>.tlcs.<first_pid>` uses magic `TLCS0001` and `kFormatVersion = 3`. The
+`<db>.db.tlcs.<first_pid>` uses magic `TLCS0001` and `kFormatVersion = 3`. The
 trailing `0001` in the magic is a historical label; the authoritative format
 version is the `version` field in the header. `TlcsFile::Open` accepts v3 and
 rejects older versions, including v2, per ADR 0011:

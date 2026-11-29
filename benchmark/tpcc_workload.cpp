@@ -720,10 +720,21 @@ Status TpccWorkload::RunSql(Transaction& context, std::string_view sql,
                             std::vector<Row>* rows,
                             TpccTransactionResult* result) {
   if (external_session_ != nullptr) {
-    ++result->sql_statements;
     Status status = context.BeginStatus();
     if (status == Status::kSuccess) {
-      status = external_session_->Execute(sql, rows);
+      ++result->sql_statements;
+      try {
+        status = external_session_->Execute(sql, rows);
+      } catch (const std::exception& ex) {
+        result->error = std::string(ToString(result->type)) + ": " + ex.what() +
+                        " [" + std::string(sql) + "]";
+        return Status::kRuntimeError;
+      } catch (...) {
+        result->error = std::string(ToString(result->type)) +
+                        ": unexpected SQL execution exception [" +
+                        std::string(sql) + "]";
+        return Status::kRuntimeError;
+      }
     }
     if (status != Status::kSuccess) {
       result->error = std::string(ToString(result->type)) + ": " +
@@ -812,12 +823,24 @@ bool TpccWorkload::RequireRows(const std::vector<Row>& rows,
   return false;
 }
 
+// Wire contract: DML statements (INSERT/UPDATE/DELETE) return a single row
+// with at least two columns where column 1 holds the affected-row count
+// (both Tinylamb's in-process SqlEngine and external session adapters
+// normalize DML results to this shape).
 bool TpccWorkload::RequireAffected(const std::vector<Row>& rows,
                                    int64_t minimum, std::string_view operation,
                                    TpccTransactionResult* result) {
-  if (RequireRows(rows, operation, result) &&
-      rows.front().values_.size() >= 2 &&
-      IntValue(rows.front()[1]) >= minimum) {
+  if (!RequireRows(rows, operation, result)) {
+    return false;
+  }
+  if (rows.front().values_.size() < 2) {
+    result->error = std::string(operation) +
+                    " returned malformed affected-row shape (expected >= 2 "
+                    "columns, got " +
+                    std::to_string(rows.front().values_.size()) + ")";
+    return false;
+  }
+  if (IntValue(rows.front()[1]) >= minimum) {
     return true;
   }
   result->error = std::string(operation) + " affected too few rows";
@@ -1007,10 +1030,9 @@ TpccTransactionResult TpccWorkload::NewOrder() {
     for (size_t line : lines) {
       const int item_id = item_ids[line];
       const int quantity = quantities[line];
-      sql << " WHEN s_i_id = " << item_id
-          << " THEN CASE WHEN s_quantity > " << quantity + 10
-          << " THEN s_quantity - " << quantity << " ELSE s_quantity + 91 - "
-          << quantity << " END";
+      sql << " WHEN s_i_id = " << item_id << " THEN CASE WHEN s_quantity > "
+          << quantity + 10 << " THEN s_quantity - " << quantity
+          << " ELSE s_quantity + 91 - " << quantity << " END";
     }
     sql << " ELSE s_quantity END, s_ytd = s_ytd + CASE";
     for (size_t line : lines) {
@@ -1329,12 +1351,8 @@ TpccTransactionResult TpccWorkload::Delivery() {
       if (RunSql(context, sql.str(), &rows, &result) != Status::kSuccess) {
         return fail();
       }
-      if (rows.empty()) {
+      if (rows.empty() || !rows.front().IsValid()) {
         continue;
-      }
-      if (!rows.front().IsValid()) {
-        result.error = "delivery queue query returned an invalid row";
-        return fail();
       }
       const int order_id = static_cast<int>(IntValue(rows.front()[0]));
       rows.clear();

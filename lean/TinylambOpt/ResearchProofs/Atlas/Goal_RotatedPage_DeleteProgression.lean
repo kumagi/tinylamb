@@ -44,7 +44,7 @@ the unrotated suffix `[s, n)` remapped to `[0, n-s)`, and the second lane holds
 the wrapped prefix `[0, s)` remapped to `[n-s, n)`.  Deleting a progression of
 physical ordinals therefore subtracts `deletedSum` from each lane's
 `partialSum`, which is exactly the generic stride-one lane deletion lemma
-proved for RotatedPage in `Auto_EncodedPages_P8`. -/
+proved for RotatedPage in `EncodedPages.RotatedPageAlignment`. -/
 theorem sound_RotatedPage_DeleteProgression : RotatedPage.DeleteProgression.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.RotatedPageAlignment.sound_DeleteProgression
 

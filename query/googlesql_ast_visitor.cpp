@@ -2183,6 +2183,129 @@ std::optional<std::string> FirstSessionLocalUdfReference(
   return std::nullopt;
 }
 
+namespace {
+
+template <typename Pred>
+std::optional<std::string>
+FirstUnshadowedTableRef(  // NOLINT(misc-no-recursion)
+    const GoogleSqlAstNode& node,
+    std::unordered_set<std::string>* shadowed_ctes, const Pred& pred) {
+  if (node.kind == "Query") {
+    if (const GoogleSqlAstNode* with = node.Child("WithClause")) {
+      const bool recursive =
+          Lower(with->detail).find("recursive") != std::string::npos;
+      std::vector<std::pair<const GoogleSqlAstNode*, std::string>> entries;
+      const auto raw_entries = with->Children("WithClauseEntry");
+      entries.reserve(raw_entries.size());
+      std::unordered_set<std::string> newly_added;
+      auto cleanup = [&]() {
+        for (const std::string& name : newly_added) {
+          shadowed_ctes->erase(name);
+        }
+      };
+      // WITH lists are resolved in dependency order (not declaration order), so
+      // register every CTE name in this WITH clause before visiting any body.
+      for (const GoogleSqlAstNode* entry : raw_entries) {
+        std::string cte_name;
+        if (const GoogleSqlAstNode* aliased = entry->Child("AliasedQuery")) {
+          if (const GoogleSqlAstNode* id = aliased->Child("Identifier")) {
+            StatusOr<std::string> parsed = Identifier(*id);
+            if (parsed.HasValue()) {
+              cte_name = Lower(parsed.MoveValue());
+            }
+          }
+        }
+        if (!cte_name.empty() && shadowed_ctes->insert(cte_name).second) {
+          newly_added.insert(cte_name);
+        }
+        entries.emplace_back(entry, std::move(cte_name));
+      }
+      for (const auto& [entry, cte_name] : entries) {
+        // A non-recursive CTE is not visible inside its own definition: a
+        // self-named reference resolves to an enclosing WITH (if already
+        // shadowed) or to a catalog/temp object.
+        const bool temporarily_unshadow =
+            !recursive && !cte_name.empty() && newly_added.contains(cte_name);
+        if (temporarily_unshadow) {
+          shadowed_ctes->erase(cte_name);
+        }
+        auto hit = FirstUnshadowedTableRef(*entry, shadowed_ctes, pred);
+        if (temporarily_unshadow) {
+          shadowed_ctes->insert(cte_name);
+        }
+        if (hit.has_value()) {
+          cleanup();
+          return hit;
+        }
+      }
+      for (const auto& child : node.children) {
+        if (child.get() == with) {
+          continue;
+        }
+        if (auto hit = FirstUnshadowedTableRef(*child, shadowed_ctes, pred);
+            hit.has_value()) {
+          cleanup();
+          return hit;
+        }
+      }
+      cleanup();
+      return std::nullopt;
+    }
+  }
+  if (node.kind == "TablePathExpression") {
+    if (const GoogleSqlAstNode* path = node.Child("PathExpression")) {
+      StatusOr<std::string> name = Path(*path);
+      if (name.HasValue()) {
+        std::string lowered = Lower(name.MoveValue());
+        if (!shadowed_ctes->contains(lowered) && pred(lowered)) {
+          return lowered;
+        }
+      }
+    }
+  }
+  for (const auto& child : node.children) {
+    if (auto hit = FirstUnshadowedTableRef(*child, shadowed_ctes, pred);
+        hit.has_value()) {
+      return hit;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<std::string> FirstSessionTempViewReference(
+    const GoogleSqlAstNode& node) {
+  const auto& views = ViewRegistry();
+  bool has_temp = false;
+  for (const auto& [name, def] : views) {
+    (void)name;
+    if (def.is_temp) {
+      has_temp = true;
+      break;
+    }
+  }
+  if (!has_temp) {
+    return std::nullopt;
+  }
+  std::unordered_set<std::string> shadowed_ctes;
+  return FirstUnshadowedTableRef(
+      node, &shadowed_ctes, [&](const std::string& lowered) {
+        auto it = views.find(lowered);
+        return it != views.end() && it->second.is_temp;
+      });
+}
+
+bool AstReferencesTable(const GoogleSqlAstNode& node,
+                        std::string_view lowered_table) {
+  std::unordered_set<std::string> shadowed_ctes;
+  return FirstUnshadowedTableRef(node, &shadowed_ctes,
+                                 [&](const std::string& lowered) {
+                                   return lowered == lowered_table;
+                                 })
+      .has_value();
+}
+
 void PurgeUdfSessionDefinitions(uint64_t session_id) {
   auto& definitions = UdfRegistryStateForThread().definitions;
   for (auto it = definitions.begin(); it != definitions.end();) {
@@ -4413,12 +4536,25 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
     for (size_t i = 0; i < header.size();) {
       if (std::isspace(static_cast<unsigned char>(header[i])) != 0) {
         ++i;
-      } else if (header.compare(i, 2, "--") == 0) {
-        const size_t end = header.find('\n', i + 2);
-        i = end == std::string::npos ? header.size() : end;
+      } else if (header[i] == '#' || header.compare(i, 2, "--") == 0) {
+        i += (header[i] == '#' ? 1 : 2);
+        while (i < header.size() && header[i] != '\n' && header[i] != '\r') {
+          ++i;
+        }
       } else if (header.compare(i, 2, "/*") == 0) {
-        const size_t end = header.find("*/", i + 2);
-        i = end == std::string::npos ? header.size() : end + 2;
+        int depth = 1;
+        i += 2;
+        while (i < header.size() && depth > 0) {
+          if (header.compare(i, 2, "/*") == 0) {
+            ++depth;
+            i += 2;
+          } else if (header.compare(i, 2, "*/") == 0) {
+            --depth;
+            i += 2;
+          } else {
+            ++i;
+          }
+        }
       } else {
         const size_t begin = i;
         while (i < header.size() &&

@@ -256,7 +256,7 @@ constexpr std::array<std::string_view, 22> kTpchQueries = {
               (SELECT avg(c_acctbal) FROM customer WHERE c_acctbal > 0.00
                AND substr(c_phone, 1, 2)
                  IN ('13', '31', '23', '29', '30', '18', '17'))
-            AND c_custkey NOT IN (SELECT o_custkey FROM orders)) custsale
+            AND NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)) custsale
       GROUP BY cntrycode ORDER BY cntrycode;)sql"};
 
 static_assert(kTpchQueries == kTpchBenchmarkQueries,
@@ -1089,6 +1089,28 @@ TEST_F(SqlEngineTpchTest,
   EXPECT_EQ(rows[1][0], Value("N"));
   EXPECT_EQ(rows[1][1], Value(static_cast<int64_t>(1)));
   EXPECT_NEAR(rows[1][2].value.double_value, 18.0, 1e-9);
+  EXPECT_EQ(context.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineTpchTest, Q22NotExistsIgnoresNullOrderCustkey) {
+  TransactionContext context = database_->BeginContext();
+  CreateSchema(*database_, context);
+  Run(*database_, context,
+      "INSERT INTO customer VALUES "
+      "(1,'Customer#1','Addr',1,'13-111',100.0,'BUILDING',''), "
+      "(2,'Customer#2','Addr',1,'31-222',50.0,'BUILDING','');");
+  Run(*database_, context,
+      "INSERT INTO orders VALUES "
+      "(1,2,'F',100.0,DATE '1995-01-01','1-URGENT','Clerk',0,''), "
+      "(2,NULL,'F',100.0,DATE '1995-01-01','1-URGENT','Clerk',0,'');");
+  Run(*database_, context, "ANALYZE;");
+
+  std::vector<Row> rows = Run(*database_, context, kTpchQueries[21]);
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value("13"));
+  EXPECT_EQ(rows[0][1], Value(static_cast<int64_t>(1)));
+  EXPECT_NEAR(rows[0][2].value.double_value, 100.0, 1e-6);
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
 

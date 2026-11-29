@@ -1093,8 +1093,8 @@ StatusOr<Relation> Project(TransactionContext& context,
       // AggregateAccumulator::Merge.  DISTINCT on SUM/AVG has no set-union
       // merge and keeps the serial pass.  Spilled inputs also stay serial:
       // input.rows would only cover the resident prefix.
+      const bool columnar_input = input.HasColumnarOnly();
       bool parallel_grouping = ungrouped_slots.empty() && !input.HasSpill() &&
-                               !input.HasColumnarOnly() &&
                                input.TotalRows() >= kParallelGroupMinRows;
       std::vector<std::optional<slot_t>> parallel_key_offsets;
       std::vector<std::optional<slot_t>> parallel_child_offsets;
@@ -1217,6 +1217,31 @@ StatusOr<Relation> Project(TransactionContext& context,
           FlatIntKeyMap<size_t> int_merge_offsets;
           const size_t chunk_rows = 8192;
           const size_t chunk_count = (total_rows + chunk_rows - 1) / chunk_rows;
+          struct ColSlice {
+            size_t chunk_idx{0};
+            size_t r0{0};
+            size_t r1{0};
+          };
+          std::vector<ColSlice> col_slices;
+          if (columnar_input) {
+            constexpr size_t kColSliceRows = 4096;
+            for (size_t ci = 0; ci < input.columnar->chunks.size(); ++ci) {
+              const size_t nrows = input.columnar->chunks[ci].rows;
+              for (size_t r0 = 0; r0 < nrows; r0 += kColSliceRows) {
+                col_slices.push_back(
+                    {ci, r0, std::min(nrows, r0 + kColSliceRows)});
+              }
+            }
+          }
+          auto own_row_strings = [](Row* r) {
+            for (Value& v : r->values_) {
+              if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
+                  !v.value.varchar_value.empty()) {
+                v.owned_data.assign(v.value.varchar_value);
+                v.value.varchar_value = v.owned_data;
+              }
+            }
+          };
           struct WorkerLocal {
             GroupKeyMap offsets;
             FlatIntKeyMap<size_t> int_offsets;
@@ -1242,104 +1267,134 @@ StatusOr<Relation> Project(TransactionContext& context,
                   // and evaluator state are single-threaded contracts).
                   std::vector<Value> key_values;
                   key_values.reserve(parallel_key_offsets.size());
-                  // Static rotation: worker w folds chunks w, w+W, w+2W, ... .
-                  for (size_t chunk = w; chunk < chunk_count;
-                       chunk += workers) {
-                    const size_t begin = chunk * chunk_rows;
-                    const size_t end = std::min(total_rows, begin + chunk_rows);
-                    for (size_t ri = begin; ri < end; ++ri) {
-                      const Row& row = input.rows[ri];
-                      size_t group_index = 0;
-                      if (single_int_key && !row[single_int_slot].IsNull() &&
-                          row[single_int_slot].type == single_int_type &&
-                          !row[single_int_slot].IsUnsigned()) {
-                        bool inserted = false;
-                        size_t* slot = local.int_offsets.TryEmplace(
-                            row[single_int_slot].value.int_value, &inserted);
-                        if (inserted) {
-                          *slot = local.groups.size();
-                          GroupState group;
-                          group.accumulator_offset = local.states.size();
-                          for (size_t i = 0; i < aggregate_expressions.size();
-                               ++i) {
-                            local.states.emplace_back(aggregate_expressions[i],
-                                                      parallel_shapes[i]);
-                          }
-                          group.representative = row;
-                          local.groups.push_back(std::move(group));
+                  auto process_row = [&](const Row& row) -> bool {
+                    size_t group_index = 0;
+                    if (single_int_key && !row[single_int_slot].IsNull() &&
+                        row[single_int_slot].type == single_int_type &&
+                        !row[single_int_slot].IsUnsigned()) {
+                      bool inserted = false;
+                      size_t* slot = local.int_offsets.TryEmplace(
+                          row[single_int_slot].value.int_value, &inserted);
+                      if (inserted) {
+                        *slot = local.groups.size();
+                        GroupState group;
+                        group.accumulator_offset = local.states.size();
+                        for (size_t i = 0; i < aggregate_expressions.size();
+                             ++i) {
+                          local.states.emplace_back(aggregate_expressions[i],
+                                                    parallel_shapes[i]);
                         }
-                        group_index = *slot;
-                      } else {
-                        key_values.clear();
-                        for (size_t ki = 0; ki < parallel_key_offsets.size();
-                             ++ki) {
-                          if (parallel_key_offsets[ki].has_value()) {
-                            key_values.push_back(CanonicalDistinctValue(
-                                row[*parallel_key_offsets[ki]]));
-                            continue;
-                          }
-                          StatusOr<Value> computed = TryEvaluateRowAuto(
-                              parallel_key_programs[ki], row);
-                          if (!computed.HasValue()) {
-                            local.error = computed.GetStatus();
-                            return;
-                          }
-                          key_values.push_back(
-                              CanonicalDistinctValue(computed.Value()));
+                        group.representative = row;
+                        if (columnar_input) {
+                          own_row_strings(&group.representative);
                         }
-                        Row key(std::move(key_values));
-                        key_values.clear();
-                        auto [iter, inserted] =
-                            local.offsets.emplace(key, local.groups.size());
-                        if (inserted) {
-                          GroupState group;
-                          group.accumulator_offset = local.states.size();
-                          for (size_t i = 0; i < aggregate_expressions.size();
-                               ++i) {
-                            local.states.emplace_back(aggregate_expressions[i],
-                                                      parallel_shapes[i]);
-                          }
-                          group.representative = row;
-                          local.groups.push_back(std::move(group));
-                        }
-                        group_index = iter->second;
+                        local.groups.push_back(std::move(group));
                       }
-                      GroupState& group = local.groups[group_index];
-                      for (size_t i = 0; i < aggregate_expressions.size();
-                           ++i) {
-                        AggregateAccumulator& accumulator =
-                            local.states[group.accumulator_offset + i];
-                        if (parallel_count_star[i]) {
-                          Status st = accumulator.Add(Value(1));
-                          if (st != Status::kSuccess) {
-                            local.error = st;
-                            return;
-                          }
-                          continue;
-                        }
-                        if (parallel_child_offsets[i].has_value()) {
-                          Status st =
-                              accumulator.Add(row[*parallel_child_offsets[i]]);
-                          if (st != Status::kSuccess) {
-                            local.error = st;
-                            return;
-                          }
+                      group_index = *slot;
+                    } else {
+                      key_values.clear();
+                      for (size_t ki = 0; ki < parallel_key_offsets.size();
+                           ++ki) {
+                        if (parallel_key_offsets[ki].has_value()) {
+                          key_values.push_back(CanonicalDistinctValue(
+                              row[*parallel_key_offsets[ki]]));
                           continue;
                         }
                         StatusOr<Value> computed =
-                            TryEvaluateRowAuto(parallel_child_programs[i], row);
+                            TryEvaluateRowAuto(parallel_key_programs[ki], row);
                         if (!computed.HasValue()) {
                           local.error = computed.GetStatus();
-                          return;
+                          return false;
                         }
-                        Status st = accumulator.Add(computed.Value());
+                        key_values.push_back(
+                            CanonicalDistinctValue(computed.Value()));
+                      }
+                      Row key(std::move(key_values));
+                      key_values.clear();
+                      if (columnar_input) {
+                        own_row_strings(&key);
+                      }
+                      auto [iter, inserted] = local.offsets.emplace(
+                          std::move(key), local.groups.size());
+                      if (inserted) {
+                        GroupState group;
+                        group.accumulator_offset = local.states.size();
+                        for (size_t i = 0; i < aggregate_expressions.size();
+                             ++i) {
+                          local.states.emplace_back(aggregate_expressions[i],
+                                                    parallel_shapes[i]);
+                        }
+                        group.representative = row;
+                        if (columnar_input) {
+                          own_row_strings(&group.representative);
+                        }
+                        local.groups.push_back(std::move(group));
+                      }
+                      group_index = iter->second;
+                    }
+                    GroupState& group = local.groups[group_index];
+                    for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
+                      AggregateAccumulator& accumulator =
+                          local.states[group.accumulator_offset + i];
+                      if (parallel_count_star[i]) {
+                        Status st = accumulator.Add(Value(1));
                         if (st != Status::kSuccess) {
                           local.error = st;
+                          return false;
+                        }
+                        continue;
+                      }
+                      if (parallel_child_offsets[i].has_value()) {
+                        Status st =
+                            accumulator.Add(row[*parallel_child_offsets[i]]);
+                        if (st != Status::kSuccess) {
+                          local.error = st;
+                          return false;
+                        }
+                        continue;
+                      }
+                      StatusOr<Value> computed =
+                          TryEvaluateRowAuto(parallel_child_programs[i], row);
+                      if (!computed.HasValue()) {
+                        local.error = computed.GetStatus();
+                        return false;
+                      }
+                      Status st = accumulator.Add(computed.Value());
+                      if (st != Status::kSuccess) {
+                        local.error = st;
+                        return false;
+                      }
+                    }
+                    ++local.input_rows;
+                    local.aggregate_updates += aggregate_expressions.size();
+                    return true;
+                  };
+                  if (columnar_input) {
+                    Row scratch_row;
+                    for (size_t si = w; si < col_slices.size(); si += workers) {
+                      const ColSlice& sl = col_slices[si];
+                      const ColumnarChunk& cch =
+                          input.columnar->chunks[sl.chunk_idx];
+                      for (size_t ri = sl.r0; ri < sl.r1; ++ri) {
+                        cch.MaterializeRowInto(ri, &scratch_row);
+                        if (!process_row(scratch_row)) {
                           return;
                         }
                       }
-                      ++local.input_rows;
-                      local.aggregate_updates += aggregate_expressions.size();
+                    }
+                  } else {
+                    // Static rotation: worker w folds chunks w, w+W, w+2W, ...
+                    // .
+                    for (size_t chunk = w; chunk < chunk_count;
+                         chunk += workers) {
+                      const size_t begin = chunk * chunk_rows;
+                      const size_t end =
+                          std::min(total_rows, begin + chunk_rows);
+                      for (size_t ri = begin; ri < end; ++ri) {
+                        if (!process_row(input.rows[ri])) {
+                          return;
+                        }
+                      }
                     }
                   }
                 } catch (...) {
@@ -1940,7 +1995,8 @@ StatusOr<Relation> Project(TransactionContext& context,
       resolved_order_expressions.size());
   for (size_t order_index = 0; order_index < resolved_order_expressions.size();
        ++order_index) {
-    if (order_index < order_by.size() && order_by[order_index].ordinal_resolved) {
+    if (order_index < order_by.size() &&
+        order_by[order_index].ordinal_resolved) {
       continue;
     }
     auto& resolved_order_expression = resolved_order_expressions[order_index];
@@ -4198,7 +4254,7 @@ StatusOr<bool> TryApplySkylineAntiJoin(
     Relation* input) {
   const char* disable =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN");
-  if ((disable != nullptr && std::strcmp(disable, "1") == 0) ||
+  if ((disable != nullptr && disable[0] != '\0' && disable[0] != '0') ||
       outer != nullptr || where_predicates.size() != 1 ||
       !where_predicates[0] || statement.Sources().size() != 1) {
     return false;

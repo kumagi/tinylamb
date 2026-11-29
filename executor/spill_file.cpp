@@ -190,6 +190,12 @@ Status SpillFile::Append(const Row& row) {
   // the rows already in the file remain readable.
   RETURN_IF_FAIL(row.CheckSerializable());
   RETURN_IF_FAIL(OpenForWrite());
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+    finished_ = true;
+    finish_error_ = StatusError(StatusCode::kIOError,
+                                "injected spill I/O failure during write");
+    return finish_error_;
+  }
   Encoder enc(stream_);
   enc << row;
   const Status encode_status = enc.GetStatus();
@@ -223,6 +229,12 @@ Status SpillFile::Append(const Row& row, const RowPosition& position) {
   }
   RETURN_IF_FAIL(row.CheckSerializable());
   RETURN_IF_FAIL(OpenForWrite());
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+    finished_ = true;
+    finish_error_ = StatusError(StatusCode::kIOError,
+                                "injected spill I/O failure during write");
+    return finish_error_;
+  }
   Encoder enc(stream_);
   enc << row << position;
   Status encode_status = enc.GetStatus();
@@ -374,6 +386,10 @@ Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
     io_buffer_.shrink_to_fit();
     return Status::kSuccess;
   }
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+    return StatusError(StatusCode::kIOError,
+                       "injected spill I/O failure during read");
+  }
   // Decode into a temporary first: decoding straight into *out would leave a
   // partially decoded (wrong) row behind on failure, which a caller reusing
   // that Row could then observe. Keep the count diagnostic so a truncated body
@@ -413,6 +429,10 @@ Status SpillFile::EnsureReader() {
 }
 
 StatusOr<uint64_t> SpillFile::ReadStoredCount() {
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+    return StatusError(StatusCode::kIOError,
+                       "injected spill I/O failure during read");
+  }
   uint64_t stored = 0;
   std::array<char, sizeof(stored)> stored_bytes{};
   stream_.read(stored_bytes.data(),

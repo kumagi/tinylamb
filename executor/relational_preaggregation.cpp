@@ -158,7 +158,8 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
   if (!dim_idx || !benefits_from_surrogate) {
     return std::optional<Relation>{};
   }
-  constexpr uint64_t kMaxDimRows = 500000;
+  const uint64_t kMaxDimRows =
+      Relation::HasAmpleMemoryBudget() ? 4000000ULL : 500000ULL;
   if (tables[*dim_idx]->BackingColumnarRowCount() > kMaxDimRows) {
     return std::optional<Relation>{};
   }
@@ -1182,8 +1183,15 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
   };
 
   // Constant-fold simple numeric literals and +, -, * arithmetic (e.g. 135+10).
-  const std::function<std::optional<double>(const Expression&)> eval_num_const =
-      [&](const Expression& e) -> std::optional<double> {
+  // Preserve exact int64_t values for INT64 literals and integer arithmetic so
+  // large integers (|v| > 2^53) are never rounded through double.
+  struct NumConst {
+    bool is_int{false};
+    int64_t int_val{0};
+    double double_val{0.0};
+  };
+  const std::function<std::optional<NumConst>(const Expression&)>
+      eval_num_const = [&](const Expression& e) -> std::optional<NumConst> {
     if (!e) {
       return std::nullopt;
     }
@@ -1193,10 +1201,13 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         return std::nullopt;
       }
       if (v.type == ValueType::kInt64) {
-        return static_cast<double>(v.value.int_value);
+        return NumConst{.is_int = true,
+                        .int_val = v.value.int_value,
+                        .double_val = static_cast<double>(v.value.int_value)};
       }
       if (v.type == ValueType::kDouble) {
-        return v.value.double_value;
+        return NumConst{
+            .is_int = false, .int_val = 0, .double_val = v.value.double_value};
       }
       return std::nullopt;
     }
@@ -1204,7 +1215,20 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       const auto& u = e->AsUnaryExpression();
       if (u.Op() == UnaryOperation::kMinus) {
         auto v = eval_num_const(u.Child());
-        return v ? std::optional<double>(-*v) : std::nullopt;
+        if (!v) {
+          return std::nullopt;
+        }
+        if (v->is_int) {
+          if (v->int_val == std::numeric_limits<int64_t>::min()) {
+            return std::nullopt;
+          }
+          const int64_t neg = -v->int_val;
+          return NumConst{.is_int = true,
+                          .int_val = neg,
+                          .double_val = static_cast<double>(neg)};
+        }
+        return NumConst{
+            .is_int = false, .int_val = 0, .double_val = -v->double_val};
       }
       return std::nullopt;
     }
@@ -1215,16 +1239,48 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       if (!l || !r) {
         return std::nullopt;
       }
+      if (l->is_int && r->is_int) {
+        __int128 res = 0;
+        switch (b.Op()) {
+          case BinaryOperation::kAdd:
+            res = static_cast<__int128>(l->int_val) +
+                  static_cast<__int128>(r->int_val);
+            break;
+          case BinaryOperation::kSubtract:
+            res = static_cast<__int128>(l->int_val) -
+                  static_cast<__int128>(r->int_val);
+            break;
+          case BinaryOperation::kMultiply:
+            res = static_cast<__int128>(l->int_val) *
+                  static_cast<__int128>(r->int_val);
+            break;
+          default:
+            return std::nullopt;
+        }
+        if (res < std::numeric_limits<int64_t>::min() ||
+            res > std::numeric_limits<int64_t>::max()) {
+          return std::nullopt;
+        }
+        const auto iv = static_cast<int64_t>(res);
+        return NumConst{.is_int = true,
+                        .int_val = iv,
+                        .double_val = static_cast<double>(iv)};
+      }
+      double res = 0.0;
       switch (b.Op()) {
         case BinaryOperation::kAdd:
-          return *l + *r;
+          res = l->double_val + r->double_val;
+          break;
         case BinaryOperation::kSubtract:
-          return *l - *r;
+          res = l->double_val - r->double_val;
+          break;
         case BinaryOperation::kMultiply:
-          return *l * *r;
+          res = l->double_val * r->double_val;
+          break;
         default:
           return std::nullopt;
       }
+      return NumConst{.is_int = false, .int_val = 0, .double_val = res};
     }
     return std::nullopt;
   };
@@ -1388,7 +1444,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         return bp.pred_nodes.size() - 1;
       }
       std::optional<std::pair<slot_t, ValueType>> col_info;
-      std::optional<double> cval;
+      std::optional<NumConst> cval;
       BinaryOperation op = b.Op();
       if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue) {
         col_info =
@@ -1404,7 +1460,14 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         }
         op = *flipped;
       }
-      if (!col_info || !cval || !std::isfinite(*cval)) {
+      if (!col_info || !cval ||
+          (!cval->is_int && !std::isfinite(cval->double_val))) {
+        return std::nullopt;
+      }
+      constexpr int64_t kMaxExactDoubleInt = int64_t{1} << 53;
+      if (col_info->second == ValueType::kDouble && cval->is_int &&
+          (cval->int_val < -kMaxExactDoubleInt ||
+           cval->int_val > kMaxExactDoubleInt)) {
         return std::nullopt;
       }
       if (op != BinaryOperation::kEquals && op != BinaryOperation::kNotEquals &&
@@ -1420,12 +1483,19 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       node.col = col_info->first;
       node.type = col_info->second;
       node.op = op;
-      node.rhs = *cval;
-      if (col_info->second == ValueType::kInt64 &&
-          *cval >= static_cast<double>(std::numeric_limits<int64_t>::min()) &&
-          *cval < 9223372036854775808.0 && std::trunc(*cval) == *cval) {
-        node.rhs_int = static_cast<int64_t>(*cval);
-        node.rhs_is_exact_int = true;
+      node.rhs = cval->double_val;
+      if (col_info->second == ValueType::kInt64) {
+        if (cval->is_int) {
+          node.rhs_int = cval->int_val;
+          node.rhs_is_exact_int = true;
+        } else if (cval->double_val >=
+                       static_cast<double>(
+                           std::numeric_limits<int64_t>::min()) &&
+                   cval->double_val < 9223372036854775808.0 &&
+                   std::trunc(cval->double_val) == cval->double_val) {
+          node.rhs_int = static_cast<int64_t>(cval->double_val);
+          node.rhs_is_exact_int = true;
+        }
       }
       bp.pred_nodes.push_back(node);
       return bp.pred_nodes.size() - 1;
@@ -1442,7 +1512,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       if (c && c->Type() == TypeTag::kBinaryExp) {
         const auto& b = c->AsBinaryExpression();
         std::optional<std::pair<slot_t, ValueType>> ci;
-        std::optional<double> cv;
+        std::optional<NumConst> cv;
         BinaryOperation op = b.Op();
         if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue) {
           ci = resolve_numeric_col(b.Left()->AsColumnValue().GetColumnName());
@@ -1456,9 +1526,22 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
             ci = std::nullopt;
           }
         }
-        if (ci && ci->second == ValueType::kInt64 && cv && std::isfinite(*cv) &&
-            std::trunc(*cv) == *cv && *cv >= -9e15 && *cv <= 9e15) {
-          const auto iv = static_cast<int64_t>(*cv);
+        constexpr int64_t kMaxDispatchBound = 9000000000000000LL;
+        std::optional<int64_t> iv_opt;
+        if (ci && ci->second == ValueType::kInt64 && cv) {
+          if (cv->is_int) {
+            if (cv->int_val >= -kMaxDispatchBound &&
+                cv->int_val <= kMaxDispatchBound) {
+              iv_opt = cv->int_val;
+            }
+          } else if (std::isfinite(cv->double_val) &&
+                     std::trunc(cv->double_val) == cv->double_val &&
+                     cv->double_val >= -9e15 && cv->double_val <= 9e15) {
+            iv_opt = static_cast<int64_t>(cv->double_val);
+          }
+        }
+        if (iv_opt) {
+          const int64_t iv = *iv_opt;
           auto it = int_bounds.find(ci->first);
           if (it == int_bounds.end()) {
             it = int_bounds
@@ -1539,6 +1622,51 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
     }
     global_lo = std::min(global_lo, buckets[bi].dispatch_lo);
     global_hi = std::max(global_hi, buckets[bi].dispatch_hi);
+  }
+  if (!use_dispatch) {
+    // Dispatch was disabled globally, so re-attach any absorbed INT64 range
+    // conjuncts onto each bucket's predicate tree so they are not dropped.
+    for (BucketPlan& bp : buckets) {
+      if (!bp.has_dispatch_range) {
+        continue;
+      }
+      PredNode lo_node;
+      lo_node.kind = PredNode::Kind::kCmp;
+      lo_node.col = bp.dispatch_col;
+      lo_node.type = ValueType::kInt64;
+      lo_node.op = BinaryOperation::kGreaterThanEquals;
+      lo_node.rhs = static_cast<double>(bp.dispatch_lo);
+      lo_node.rhs_int = bp.dispatch_lo;
+      lo_node.rhs_is_exact_int = true;
+      const size_t lo_idx = bp.pred_nodes.size();
+      bp.pred_nodes.push_back(lo_node);
+
+      PredNode hi_node;
+      hi_node.kind = PredNode::Kind::kCmp;
+      hi_node.col = bp.dispatch_col;
+      hi_node.type = ValueType::kInt64;
+      hi_node.op = BinaryOperation::kLessThanEquals;
+      hi_node.rhs = static_cast<double>(bp.dispatch_hi);
+      hi_node.rhs_int = bp.dispatch_hi;
+      hi_node.rhs_is_exact_int = true;
+      const size_t hi_idx = bp.pred_nodes.size();
+      bp.pred_nodes.push_back(hi_node);
+
+      PredNode range_and;
+      range_and.kind = PredNode::Kind::kAnd;
+      range_and.left = lo_idx;
+      range_and.right = hi_idx;
+      const size_t range_idx = bp.pred_nodes.size();
+      bp.pred_nodes.push_back(range_and);
+
+      PredNode combined;
+      combined.kind = PredNode::Kind::kAnd;
+      combined.left = range_idx;
+      combined.right = bp.pred_root;
+      bp.pred_root = bp.pred_nodes.size();
+      bp.pred_nodes.push_back(combined);
+      bp.has_dispatch_range = false;
+    }
   }
   std::array<uint16_t, 256> dispatch_lut{};
   bool use_dispatch_lut = false;

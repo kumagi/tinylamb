@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_b84ff86b23
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fd121a053c
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c.V2 (choose2_succ)
 
@@ -26,6 +27,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.SparseSampleResidueJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fd121a053c.V1 (contains_const_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_b84ff86b23.V1 (decide_eq_of_iff)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
@@ -46,29 +48,6 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 
 
-private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
-  constructor
-  · intro h
-    have hn : 0 < n := by
-      by_cases hn : 0 < n
-      · exact hn
-      · have hn0 : n = 0 := by omega
-        simp [contains, hn0] at h
-    have hlo : lo ≤ v := by
-      by_cases h' : lo ≤ v
-      · exact h'
-      · simp [contains, h'] at h
-    have hhi : v ≤ lo := by
-      have hlast : lastVal ⟨lo, 0, n⟩ = lo := by simp [lastVal]
-      by_cases h' : v ≤ lastVal ⟨lo, 0, n⟩
-      · simpa [hlast] using h'
-      · simp [contains, h'] at h
-    have : v = lo := by omega
-    exact ⟨hn, this⟩
-  · rintro ⟨hn, rfl⟩
-    have : lastVal ⟨v, 0, n⟩ = v := by simp [lastVal]
-    simp [contains, hn, this]
 
 private theorem contains_bounds (a : Progression) (v : Int) (h : contains a v = true) :
     a.lo ≤ v ∧ v ≤ lastVal a := by

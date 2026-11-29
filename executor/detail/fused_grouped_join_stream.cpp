@@ -1593,8 +1593,8 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
             } else {
               const auto [first, last] = buckets.equal_range(key);
               for (auto found = first; found != last; ++found) {
-                accumulate(static_cast<size_t>(found->second -
-                                               dimension.rows.data()));
+                accumulate(
+                    static_cast<size_t>(found->second - dimension.rows.data()));
               }
             }
           }
@@ -3078,7 +3078,7 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
             }
 
             bool any_null = worker_saw_null[0] != 0;
-            size_t total_unique = any_null ? 1 : 0;
+            size_t total_unique = 0;
             if (!active_blocks.empty()) {
               uint64_t* __restrict merged = (*worker_bitsets)[0].data();
               for (size_t w = 1; w < use_workers; ++w) {
@@ -3139,6 +3139,9 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
                   total_unique += p;
                 }
               }
+            }
+            if (any_null) {
+              ++total_unique;
             }
 
             std::vector<Column> dist_output_columns;

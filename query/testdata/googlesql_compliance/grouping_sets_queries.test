@@ -1948,9 +1948,15 @@ ARRAY<STRUCT<a INT64, b STRING, INT64, ub STRING, INT64>>[known order:
 [name=cube_with_constant_select_list]
 SELECT "abc", 111, "ddd"
 FROM simple_table
-GROUP BY GROUPING SETS(a, b)
+GROUP BY CUBE(a, b)
 --
 ARRAY<STRUCT<STRING, INT64, STRING>>[unknown order:
+  {"abc", 111, "ddd"},
+  {"abc", 111, "ddd"},
+  {"abc", 111, "ddd"},
+  {"abc", 111, "ddd"},
+  {"abc", 111, "ddd"},
+  {"abc", 111, "ddd"},
   {"abc", 111, "ddd"},
   {"abc", 111, "ddd"},
   {"abc", 111, "ddd"},
@@ -2801,7 +2807,7 @@ ARRAY<STRUCT<a1 INT64, INT64>>[unknown order:
 SELECT a+1 AS a1, GROUPING(a+1)
 FROM simple_table
 GROUP BY GROUPING SETS(1, a+1, a1)
-ORDER BY GROUPING(a+1)
+ORDER BY GROUPING(a1)
 --
 ARRAY<STRUCT<a1 INT64, INT64>>[unknown order:
   {NULL, 0},

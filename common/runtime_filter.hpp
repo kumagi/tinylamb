@@ -348,6 +348,11 @@ class RuntimeFilterGroup final {
   [[nodiscard]] std::string Describe() const;
 
  private:
+  // `parts_` is immutable after construction and holds heap-allocated filters;
+  // `exact_keys_` borrows from an `ExactSetRuntimeFilter` owned by `parts_`
+  // and therefore stays valid for the lifetime of this group (including across
+  // moves of `parts_`). Must be declared after `parts_` so destruction order
+  // tears down `exact_keys_` before `parts_`.
   std::vector<std::unique_ptr<RuntimeFilter>> parts_;
   std::vector<uint64_t> dense_bits_;
   const std::vector<int64_t>* exact_keys_{nullptr};

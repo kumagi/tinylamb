@@ -316,7 +316,9 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
       if (!cn.schema.empty() && IdentifierEquals(cn.schema, match->sb_alias)) {
         return true;
       }
-      if (cn.schema.empty() && IdentifierEquals(cn.name, match->sb_ave_name)) {
+      if (cn.schema.empty() &&
+          (IdentifierEquals(cn.name, match->sb_ave_name) ||
+           IdentifierEquals(cn.name, match->sb_key_name))) {
         return true;
       }
       return false;
@@ -821,15 +823,25 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
         case BinaryOperation::kGreaterThanEquals:
           date_lo = std::max(date_lo, d);
           return true;
-        case BinaryOperation::kGreaterThan:
-          date_lo = std::max(date_lo, d + 1);
+        case BinaryOperation::kGreaterThan: {
+          int64_t next = 0;
+          if (__builtin_add_overflow(d, 1, &next)) {
+            return false;
+          }
+          date_lo = std::max(date_lo, next);
           return true;
+        }
         case BinaryOperation::kLessThanEquals:
           date_hi = std::min(date_hi, d);
           return true;
-        case BinaryOperation::kLessThan:
-          date_hi = std::min(date_hi, d - 1);
+        case BinaryOperation::kLessThan: {
+          int64_t prev = 0;
+          if (__builtin_sub_overflow(d, 1, &prev)) {
+            return false;
+          }
+          date_hi = std::min(date_hi, prev);
           return true;
+        }
         case BinaryOperation::kEquals:
           date_lo = std::max(date_lo, d);
           date_hi = std::min(date_hi, d);

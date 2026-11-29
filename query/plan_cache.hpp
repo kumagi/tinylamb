@@ -578,7 +578,7 @@ class
   if (env_starts_with_1("TINYLAMB_DISABLE_DISTINCT_ON_TOP1")) {
     bits |= uint64_t{1} << 10U;
   }
-  if (env_on("TINYLAMB_DISABLE_OUTER_OR_BRANCHES")) {
+  if (env_starts_with_1("TINYLAMB_DISABLE_OUTER_OR_BRANCHES")) {
     bits |= uint64_t{1} << 11U;
   }
   if (env_on("TINYLAMB_DISABLE_OUTER_FETCH_TIES")) {
@@ -587,7 +587,7 @@ class
   if (env_on("TINYLAMB_DISABLE_OUTER_JOIN_COUNTS")) {
     bits |= uint64_t{1} << 13U;
   }
-  if (env_on("TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE")) {
+  if (env_starts_with_1("TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE")) {
     bits |= uint64_t{1} << 14U;
   }
   if (env_on("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME")) {
@@ -613,17 +613,14 @@ class
   }
   if (env_on("TINYLAMB_DISABLE_WINDOW_HALO")) {
     bits |= uint64_t{1} << 22U;
-    const char* v =
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_HALO");
-    if (v != nullptr && v[0] == '1') {
-      bits |= uint64_t{1} << 25U;
-    }
   }
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") !=
       nullptr) {
     bits |= uint64_t{1} << 23U;
   }
-  if (env_on("TINYLAMB_DISABLE_BLOCK_KLEENE")) {
+  if (const char* v =
+          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
+      v != nullptr && v[0] == '1') {
     bits |= uint64_t{1} << 24U;
   }
   return bits;

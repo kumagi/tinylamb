@@ -41,7 +41,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.RestartedDelta
   pure bad.toList
 
 /-- The goal is established by the fully proved lane-decomposition lemma
-`Auto_EncodedPages_E7.RD.RD_DeleteProgression`, which applies the generic
+`EncodedPages.DeltaProgressionsAndTombstoneEpochs.RD.RD_DeleteProgression`, which applies the generic
 `deleteProgression_of_perm` argument to the two stride-one lanes of
 `RestartedDelta.layout`. -/
 theorem sound_RestartedDelta_DeleteProgression :

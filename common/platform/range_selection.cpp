@@ -15,13 +15,16 @@ namespace {
 
 uint32_t SelectScalar(const int64_t* values, uint32_t count, int64_t lower,
                       int64_t upper, uint32_t* output) {
+  if (lower > upper) {
+    return 0;
+  }
   uint32_t selected = 0;
   const auto lo = static_cast<uint64_t>(lower);
   const uint64_t span = static_cast<uint64_t>(upper) - lo;
   for (uint32_t row = 0; row < count; ++row) {
     if (static_cast<uint64_t>(values[row]) - lo <= span) {
       output[selected++] = row;
-}
+    }
   }
   return selected;
 }
@@ -65,9 +68,10 @@ __attribute__((target("avx2"))) uint32_t SelectAvx2(const int64_t* values,
     }
   }
   for (; row < count; ++row) {
-    if (values[row] >= lower && values[row] <= upper) { output[selected++] = row;
-}
-}
+    if (values[row] >= lower && values[row] <= upper) {
+      output[selected++] = row;
+    }
+  }
   return selected;
 }
 
@@ -89,9 +93,10 @@ SelectAvx512(const int64_t* values, uint32_t count, int64_t lower,
     selected += std::popcount(static_cast<uint32_t>(mask));
   }
   for (; row < count; ++row) {
-    if (values[row] >= lower && values[row] <= upper) { output[selected++] = row;
-}
-}
+    if (values[row] >= lower && values[row] <= upper) {
+      output[selected++] = row;
+    }
+  }
   return selected;
 }
 template <bool lower_inclusive, bool upper_inclusive>
@@ -120,7 +125,7 @@ CompactDoubleAvx512(const int64_t* values, uint32_t* positions, uint32_t count,
     if ((lower_inclusive ? v >= lower : v > lower) &&
         (upper_inclusive ? v <= upper : v < upper)) {
       positions[out++] = row;
-}
+    }
   }
   return out;
 }
@@ -132,16 +137,19 @@ CompactDoubleAvx512(const int64_t* values, uint32_t* positions, uint32_t count,
 uint32_t SelectInt64ClosedRange(const int64_t* values, uint32_t count,
                                 int64_t lower, int64_t upper,
                                 uint32_t* output) {
-  if (lower > upper || count == 0) { return 0;
-}
+  if (lower > upper || count == 0) {
+    return 0;
+  }
   using Kernel = decltype(&SelectScalar);
   static const Kernel kernel = []() -> Kernel {
 #ifdef TINYLAMB_RANGE_X86
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl")) {
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl")) {
       return SelectAvx512;
-}
-    if (__builtin_cpu_supports("avx2")) { return SelectAvx2;
-}
+    }
+    if (__builtin_cpu_supports("avx2")) {
+      return SelectAvx2;
+    }
 #endif
     return SelectScalar;
   }();
@@ -158,17 +166,19 @@ uint32_t CompactDoubleRange(const int64_t* values, uint32_t* positions,
       Kernel functions[4];
     };
 #ifdef TINYLAMB_RANGE_X86
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl")) {
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl")) {
       return Kernels{
           {CompactDoubleAvx512<false, false>, CompactDoubleAvx512<false, true>,
            CompactDoubleAvx512<true, false>, CompactDoubleAvx512<true, true>}};
-}
+    }
 #endif
     return Kernels{
         {CompactDoubleScalar<false, false>, CompactDoubleScalar<false, true>,
          CompactDoubleScalar<true, false>, CompactDoubleScalar<true, true>}};
   }();
-  return kernels.functions[(2 * static_cast<int>(lower_inclusive)) + static_cast<int>(upper_inclusive)](
+  return kernels.functions[(2 * static_cast<int>(lower_inclusive)) +
+                           static_cast<int>(upper_inclusive)](
       values, positions, count, lower, upper);
 }
 

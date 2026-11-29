@@ -54,18 +54,19 @@ std::ostream& operator<<(std::ostream& o, const IndexMode& mode) {
 }
 
 std::string IndexSchema::GenerateKey(const Row& row) const {
+  static const Value kNullValue;
   std::string key;
   size_t estimate = 0;
   for (const auto k : key_) {
-    const Value& value = row[k];
+    const Value& value = k < row.values_.size() ? row[k] : kNullValue;
     size_t bytes = value.IsNull() ? 1 : 9;
     if (value.type == ValueType::kVarChar) {
       if (value.IsInterval()) {
         bytes = 25;
       } else {
         const size_t length = value.AsStringView().size();
-        const size_t groups =
-            std::max<size_t>(1, (length / 8) + static_cast<size_t>(length % 8 != 0));
+        const size_t groups = std::max<size_t>(
+            1, (length / 8) + static_cast<size_t>(length % 8 != 0));
         bytes = 1 + (groups * 9);
       }
     } else if (value.type == ValueType::kArray) {
@@ -91,7 +92,8 @@ std::string IndexSchema::GenerateKey(const Row& row) const {
   }
   key.reserve(estimate);
   for (const auto& k : key_) {
-    key += row[k].EncodeMemcomparableFormat();
+    const Value& value = k < row.values_.size() ? row[k] : kNullValue;
+    key += value.EncodeMemcomparableFormat();
   }
   return key;
 }

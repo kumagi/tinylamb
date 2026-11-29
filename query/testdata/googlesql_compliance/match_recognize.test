@@ -1191,11 +1191,11 @@ ARRAY<STRUCT<m ARRAY<>>>[{ARRAY<INT64>[known order:1, 2, 3]}]
 ==
 
 [required_features=MATCH_RECOGNIZE,HAVING_IN_AGGREGATE]
-[name=match_recognize_implicit_ordering_with_agg_having_min]
+[name=match_recognize_implicit_ordering_with_agg_having_max]
 SELECT * FROM t1 MATCH_RECOGNIZE(
   ORDER BY rowid
   MEASURES
-    ANY_VALUE(match_row_number() HAVING MAX rowid) AS having_min
+    ANY_VALUE(match_row_number() HAVING MAX rowid) AS having_max
   PATTERN ( a* no_match* b* )
   DEFINE
     a AS x = 1,
@@ -1203,7 +1203,7 @@ SELECT * FROM t1 MATCH_RECOGNIZE(
     b AS x = 2
 )
 --
-ARRAY<STRUCT<having_min INT64>>[{16}]
+ARRAY<STRUCT<having_max INT64>>[{16}]
 ==
 
 [required_features=MATCH_RECOGNIZE,MULTILEVEL_AGGREGATION]

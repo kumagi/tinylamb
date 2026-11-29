@@ -1394,7 +1394,7 @@ TEST_F(PlanTest, LookupRangeAcceptsOnlyInt64AndDate) {
   EXPECT_EQ(SeekOf(product.Lookup()).range_operation,
             BinaryOperation::kLessThanEquals);
   EXPECT_EQ(SeekOf(product.Lookup()).right_columns.size(), 2U);
-  EXPECT_NE(product.ToString().find("probe:{Sc2.d1, Sc1.c1 <= Sc2.d4}"),
+  EXPECT_NE(product.ToString().find("probe:{Sc2.d1, Sc1.c1 >= Sc2.d4}"),
             std::string::npos)
       << product.ToString();
   // The opposite side is the interval's other end: a lower bound joins the

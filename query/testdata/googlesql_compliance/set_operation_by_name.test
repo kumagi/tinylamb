@@ -37,12 +37,12 @@ ARRAY<STRUCT<b INT64, a INT64, z INT64, y INT64>>[unknown order:
 [name=left]
 [default required_features=CORRESPONDING_FULL,BY_NAME]
 SELECT 1 AS b, 2 AS a, 5 AS z
-FULL UNION ALL BY NAME
+LEFT UNION ALL BY NAME
 SELECT 6 AS y, 3 AS b, 4 AS a
 --
-ARRAY<STRUCT<b INT64, a INT64, z INT64, y INT64>>[unknown order:
-  {1, 2, 5, NULL},
-  {3, 4, NULL, 6}
+ARRAY<STRUCT<b INT64, a INT64, z INT64>>[unknown order:
+  {1, 2, 5},
+  {3, 4, NULL}
 ]
 ==
 

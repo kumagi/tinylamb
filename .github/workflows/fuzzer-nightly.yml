@@ -20,6 +20,7 @@ jobs:
           # runner's default c++ is GCC.
           CC=clang CXX=clang++ cmake -S . -B build-fuzz \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DTINYLAMB_ENABLE_SANITIZERS=ON \
             -DTINYLAMB_ENABLE_FUZZ=ON \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
           cmake --build build-fuzz -j"$(nproc)" --target \
@@ -32,6 +33,8 @@ jobs:
             sql_plan_cache_fuzzer_libfuzzer sql_diff_oracle_fuzzer_libfuzzer
 
       - name: short fuzz run
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           mkdir -p fuzz-artifacts
           failed=0
