@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_32c8a3578f
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_7aec5e2224
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8e6c1a7fcb
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -17,6 +18,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedRow_DictionaryProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8e6c1a7fcb.V1 (align8_ge)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_32c8a3578f.V1 (atByte_little bits_le_byteCount byte_testBit_little)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_7aec5e2224.V1 (bits_sum bits_sum_lt bits_sum_testBit foldPaint_testBit_true paintBits paintBits_testBit_true)
 
@@ -31,9 +33,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.ByteAlignedRow
 
 /-! ## byte-alignment arithmetic -/
 
-private theorem align8_ge (n : Nat) : n ≤ align 8 n := by
-  unfold align
-  omega
 
 private theorem block_injective {A i j b c : Nat} (hA : 0 < A) (hb : b < A) (hc : c < A)
     (h : i*A + b = j*A + c) : i = j ∧ b = c := by

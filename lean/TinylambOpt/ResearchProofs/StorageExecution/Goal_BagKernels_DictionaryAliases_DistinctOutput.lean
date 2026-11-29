@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5533d9a871
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_29c8b6a8a6
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3a69c05eb4
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DictionaryAliases_DistinctOutput
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3a69c05eb4.V1 (decideToNat_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5533d9a871.V1 (mem_idxs_iff_getElem? sum_count_cons_pair sum_map_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_29c8b6a8a6.V1 (count_eq_one_of_mem_nodup nodup_eraseDups zipIdx_snd_nodup)
 
@@ -54,9 +56,6 @@ private theorem mass_cons_head (d ids : List Nat) (a k : Nat) :
   have hcnt := count_idxs_eq_getElem? d k a
   simpa [bag, hcnt] using hsum
 
-private theorem decide_toNat_eq_if (p : Prop) [Decidable p] :
-    (decide p).toNat = if p then 1 else 0 := by
-  by_cases hp : p <;> simp [hp]
 
 
 private theorem count_expand_eq_mass (d ids : List Nat) (k : Nat) :
@@ -71,7 +70,7 @@ private theorem count_expand_eq_mass (d ids : List Nat) (k : Nat) :
       rw [List.count_filterMap, List.countP_cons]
       have hih : ids.countP (fun i => d[i]? == some k) = bag.mass (d, ids) k := by
         simpa [bag, List.count_filterMap] using ih
-      rw [hih, mass_cons_head, decide_toNat_eq_if]
+      rw [hih, mass_cons_head, decideToNat_eq]
 
 private theorem mem_keys_of_mass_pos (d ids : List Nat) (k : Nat)
     (h : 0 < bag.mass (d, ids) k) : k ∈ bag.keys (d, ids) := by

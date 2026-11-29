@@ -2,7 +2,7 @@
 
 - 状態: done   /   執筆基準リビジョン: `3880673` (2026-09-12)
 - 注: 比較の否定に関する記述と引用は 2026-11-21 時点の実装に更新。
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`(`built.Add(Rule("push_not_through_expression", …)`)
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）(`built.Add(Rule("push_not_through_expression", …)`)
   登録式。依存ヘルパーなし(ラムダ内部の自己再帰ラムダ `normalize_not`)。
 
 ## 概要

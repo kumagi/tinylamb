@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_ROOT_AND_FRONTIERS_PROOFS_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_ROOT_AND_FRONTIERS_PROOFS_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -130,14 +131,15 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/Frontiers/WorkloadBases_All.lean
 // ============================================================================
 
-// Frontiers / TextIndex: exact suffix-array / backward-search range check.
+// Frontiers / TextIndex: O(log n) binary-search first-match prefix probe over
+// sorted terms.
 [[nodiscard]] inline std::optional<size_t> FindFirstMatchingPrefixIndex(
     std::span<const std::string_view> sorted_terms,
     std::string_view prefix) noexcept {
-  for (size_t i = 0; i < sorted_terms.size(); ++i) {
-    if (sorted_terms[i].starts_with(prefix)) {
-      return i;
-    }
+  const auto it =
+      std::lower_bound(sorted_terms.begin(), sorted_terms.end(), prefix);
+  if (it != sorted_terms.end() && it->starts_with(prefix)) {
+    return static_cast<size_t>(it - sorted_terms.begin());
   }
   return std::nullopt;
 }

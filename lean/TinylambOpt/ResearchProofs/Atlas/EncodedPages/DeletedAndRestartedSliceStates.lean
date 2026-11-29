@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_8e50e44130
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_6746184ba5
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9c94dbd0e8
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_74d74c164c
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_be836debff.V1 (filterMap_range_split)
 
@@ -40,6 +42,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.DeletedAndRestartedSliceStates
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_74d74c164c.V1 (filter_map_pair_snd)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9c94dbd0e8.V1 (lane_slice_sum)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_6746184ba5.V1 (choose2_succ partialSum_eq_sum partialSum_succ tri_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (filterMap_congr' perm_length sum_map_add sum_map_zero_nat)
 
@@ -92,12 +96,6 @@ private theorem flatMap_congr_left {α β : Type} (l : List α) (f g : α → Li
   | cons a as ih => simp [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
 
-private theorem filter_map_pair_snd {α : Type} [BEq α] (xs : List Nat) (f : Nat → α) (v : α) :
-    ((xs.map (fun i => (i, f i))).filter (fun r => r.2 == v)).map Prod.fst =
-      xs.filter (fun i => f i == v) := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => by_cases h : f x == v <;> simp [h, ih]
 
 private theorem countP_sum_indicator {α : Type} (l : List α) (p : α → Bool) :
     l.countP p = ((l.map (fun x => if p x then 1 else 0)).sum : Nat) := by
@@ -170,50 +168,6 @@ private theorem lane_slice_count (a : Lane) (lo hi : Nat) (hle : lo ≤ hi) (hs 
   have htle : tlo ≤ thi := by dsimp [tlo, thi]; apply Nat.div_le_div_right; omega
   rw [hfilter, range_count_between a.n tlo thi htle]
 
-private theorem lane_slice_sum (a : Lane) (lo hi : Nat) (hle : lo ≤ hi) (hs : 0 < a.stride) :
-    (((lanePoints a).filter (fun r => lo ≤ r.1 && r.1 < hi)).map Prod.snd).sum =
-      partialSum a (beforePos a hi) - partialSum a (beforePos a lo) := by
-  rw [lanePoints_filter_eq a lo hi hs, List.map_map]
-  let f : Nat → Int := fun i => a.base + (i : Int) * a.step
-  let thi := (hi - a.start + a.stride - 1) / a.stride
-  let tlo := (lo - a.start + a.stride - 1) / a.stride
-  have hiff_hi : ∀ i, a.start + i * a.stride < hi ↔ i < thi :=
-    fun i => pos_lt_iff a.start a.stride i hi hs
-  have hiff_lo : ∀ i, a.start + i * a.stride < lo ↔ i < tlo :=
-    fun i => pos_lt_iff a.start a.stride i lo hs
-  have hfilter : (List.range a.n).filter (fun i : Nat => lo ≤ a.start + i * a.stride ∧ a.start + i * a.stride < hi) =
-      (List.range a.n).filter (fun i : Nat => tlo ≤ i && i < thi) := by
-    apply filter_congr_bool
-    intro i _
-    change decide (lo ≤ a.start + i * a.stride ∧ a.start + i * a.stride < hi) =
-      decide (tlo ≤ i ∧ i < thi)
-    apply decide_eq_of_iff
-    constructor
-    · intro h
-      constructor
-      · by_cases hn : tlo ≤ i
-        · exact hn
-        · have hitlo : i < tlo := by omega
-          have hlt : a.start + i * a.stride < lo := hiff_lo i |>.mpr hitlo
-          omega
-      · exact hiff_hi i |>.mp h.2
-    · intro h
-      constructor
-      · by_cases hlt : a.start + i * a.stride < lo
-        · have hitlo : i < tlo := hiff_lo i |>.mp hlt
-          omega
-        · omega
-      · exact hiff_hi i |>.mpr h.2
-  have htle : tlo ≤ thi := by dsimp [tlo, thi]; apply Nat.div_le_div_right; omega
-  rw [hfilter]
-  change (((List.range a.n).filter (fun i : Nat => tlo ≤ i && i < thi)).map f).sum =
-    partialSum a (beforePos a hi) - partialSum a (beforePos a lo)
-  rw [range_sum_between a.n tlo thi f htle]
-  have bh : beforePos a hi = min a.n thi := by
-    rw [beforePos_eq_min a hi hs, filter_congr_bool _ _ _ (fun i _ => decide_eq_of_iff (hiff_hi i)), range_count_lt]
-  have bl : beforePos a lo = min a.n tlo := by
-    rw [beforePos_eq_min a lo hs, filter_congr_bool _ _ _ (fun i _ => decide_eq_of_iff (hiff_lo i)), range_count_lt]
-  rw [bh, bl, ← partialSum_eq_sum, ← partialSum_eq_sum]
 
 
 

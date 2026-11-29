@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchGoals.AnalyticalOperators.RevenueAggregatesAndJoinWitnesses
 import TinylambOpt.ResearchProofs.CloudBI.Common
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd1baa32a
 
 /-!
 These models connect SQL operators to their reference rows, order, or aggregate results.
@@ -28,6 +29,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 100000
 
 namespace TinylambOpt.ResearchProofs.AnalyticalOperators.RevenueAggregatesAndJoinWitnesses
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd1baa32a.V1 (rr_isEmpty_map)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee.V1 (rp_beq_comm)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
@@ -1569,8 +1571,6 @@ private theorem rr_sr_length (rows : List (Nat × Option Int))
   simpa using hp.length_eq
 
 
-private theorem rr_isEmpty_map {α β : Type} (f : α → β) (l : List α) : (l.map f).isEmpty = l.isEmpty := by
-  cases l <;> simp
 
 
 theorem RevenueRuns_sound : TinylambOpt.ResearchGoals.AnalyticalOperators.RevenueAggregatesAndJoinWitnesses.RevenueRuns.Goal := by

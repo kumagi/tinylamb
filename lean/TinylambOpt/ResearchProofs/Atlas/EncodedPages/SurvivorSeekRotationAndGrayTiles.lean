@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -19,6 +20,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.SurvivorSeekRotationAndGrayTiles
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a.V1 (bit_mod_two first_le_of_congruence first_root_dvd gray gray_div_two gray_lt_pow_iff gray_mod_two gray_surj_pow gray_ungray gray_xor_half ungray)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34.V1 (filterMap_congr' filterMap_some_eq_map)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
@@ -242,26 +244,9 @@ theorem RP_PermutationAggregate :
 
 /-! ## Gray code -/
 
-private def gray (r : Nat) : Nat := r ^^^ (r / 2)
 
-private theorem gray_div_two (r : Nat) : gray r / 2 = gray (r / 2) := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [← Nat.testBit_succ]
-  simp only [gray, Nat.testBit_xor]
-  rw [Nat.testBit_succ, Nat.testBit_succ]
 
-private theorem bit_mod_two (x : Nat) : (if x.testBit 0 then 1 else 0) = x % 2 := by
-  rw [Nat.testBit_zero]
-  have hlt : x % 2 < 2 := Nat.mod_lt _ (by decide)
-  by_cases h : x % 2 = 1
-  · simp [h]
-  · have h0 : x % 2 = 0 := by omega
-    simp [h0]
 
-private theorem gray_mod_two (r : Nat) : gray r % 2 = (r % 2) ^^^ ((r / 2) % 2) := by
-  rw [← bit_mod_two, gray, Nat.testBit_xor, ← bit_mod_two, ← bit_mod_two]
-  cases r.testBit 0 <;> cases (r / 2).testBit 0 <;> decide
 
 private theorem gray_inj (a b : Nat) (h : gray a = gray b) : a = b := by
   induction hsum : a + b using Nat.strongRecOn generalizing a b with
@@ -298,83 +283,13 @@ private theorem gray_inj (a b : Nat) (h : gray a = gray b) : a = b := by
         have hb := Nat.div_add_mod b 2
         omega
 
-private theorem gray_xor_half (g u : Nat) (hu : gray u = g / 2) : (g ^^^ u) / 2 = u := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [← Nat.testBit_succ, Nat.testBit_xor]
-  have hbit := congrArg (fun x => x.testBit i) hu
-  change (u ^^^ (u / 2)).testBit i = (g / 2).testBit i at hbit
-  rw [Nat.testBit_xor] at hbit
-  have hgsucc : (g / 2).testBit i = g.testBit (i + 1) := (Nat.testBit_succ g i).symm
-  have husucc : (u / 2).testBit i = u.testBit (i + 1) := (Nat.testBit_succ u i).symm
-  rw [hgsucc, husucc] at hbit
-  cases hg : g.testBit (i + 1) <;> cases hu1 : u.testBit (i + 1) <;>
-    cases hui : u.testBit i <;> simp_all
 
-private def ungray : Nat → Nat
-  | 0 => 0
-  | Nat.succ g => Nat.succ g ^^^ ungray (Nat.succ g / 2)
 termination_by x => x
 decreasing_by
   exact Nat.div_lt_self (Nat.succ_pos _) (by decide : 1 < 2)
 
-private theorem gray_ungray (x : Nat) : gray (ungray x) = x := by
-  induction x using Nat.strongRecOn with
-  | ind x ih =>
-      cases x with
-      | zero => rw [ungray.eq_1]; rfl
-      | succ x' =>
-          have hlt : (x' + 1) / 2 < x' + 1 := Nat.div_lt_self (by omega) (by decide : 1 < 2)
-          have hu : gray (ungray ((x' + 1) / 2)) = (x' + 1) / 2 := ih ((x' + 1) / 2) hlt
-          have hhalf : ((x' + 1) ^^^ ungray ((x' + 1) / 2)) / 2 = ungray ((x' + 1) / 2) :=
-            gray_xor_half (x' + 1) (ungray ((x' + 1) / 2)) hu
-          change gray (ungray (Nat.succ x')) = Nat.succ x'
-          rw [ungray.eq_2]
-          unfold gray
-          rw [hhalf]
-          rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
 
-private theorem gray_lt_pow_iff (s d : Nat) : gray s < 2 ^ d ↔ s < 2 ^ d := by
-  induction d generalizing s with
-  | zero =>
-      simp only [Nat.pow_zero, Nat.lt_one_iff]
-      constructor
-      · intro h
-        have hz : gray s = 0 := by omega
-        unfold gray at hz
-        have hsq : s = s / 2 := by
-          have hx := congrArg (fun x => x ^^^ (s / 2)) hz
-          simpa [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero] using hx
-        by_cases hs : s = 0
-        · omega
-        · have hlt : s / 2 < s := Nat.div_lt_self (Nat.pos_of_ne_zero hs) (by decide : 1 < 2)
-          omega
-      · intro hs
-        subst s
-        simp [gray]
-  | succ d ih =>
-      constructor
-      · intro h
-        have hdiv : gray (s / 2) < 2 ^ d := by
-          rw [← gray_div_two]
-          have hmul : gray s < 2 * 2 ^ d := by
-            rw [show 2 ^ (d + 1) = 2 * 2 ^ d by rw [Nat.pow_succ, Nat.mul_comm]] at h
-            exact h
-          omega
-        have hs2 : s / 2 < 2 ^ d := (ih (s / 2)).mp hdiv
-        have hsle : s ≤ (s / 2) * 2 + 1 := by
-          have hm := Nat.div_add_mod s 2
-          have hmod : s % 2 < 2 := Nat.mod_lt _ (by decide)
-          omega
-        rw [show 2 ^ (d + 1) = 2 * 2 ^ d by rw [Nat.pow_succ, Nat.mul_comm]]
-        omega
-      · intro hs
-        exact Nat.xor_lt_two_pow hs (Nat.lt_of_le_of_lt (Nat.div_le_self s 2) hs)
 
-private theorem gray_surj_pow (d r : Nat) (hr : r < 2 ^ d) :
-    ∃ s, s < 2 ^ d ∧ gray s = r := by
-  refine ⟨ungray r, ?_, gray_ungray r⟩
-  exact (gray_lt_pow_iff (ungray r) d).mp (by simpa [gray_ungray] using hr)
 
 private theorem rows_grayTile (c : Config) :
     (rows GrayTile.layout c).map Prod.snd =
@@ -712,38 +627,7 @@ private theorem root_dvd (as bs : Nat) (ha : 0 < as) (hb : 0 < bs) (alo blo gap 
     rw [hroot]
     exact hbs
 
-private theorem first_root_dvd (low root first period : Int) (hp : 0 < period)
-    (hfirst : first = low + (root - low) % period) : period ∣ first - root := by
-  have hm := Int.mul_ediv_add_emod (root - low) period
-  refine ⟨-((root - low) / period), ?_⟩
-  grind
 
-private theorem first_le_of_congruence (low root first x period : Int) (hp : 0 < period)
-    (hfirst : first = low + (root - low) % period) (hx : low ≤ x)
-    (hxdvd : period ∣ x - root) : first ≤ x := by
-  have hflow : low ≤ first := by
-    have hremnon : 0 ≤ (root - low) % period := Int.emod_nonneg _ (by omega)
-    omega
-  have hfhigh : first < low + period := by
-    have hremlt : (root - low) % period < period := Int.emod_lt_of_pos _ hp
-    omega
-  have hfroot := first_root_dvd low root first period hp hfirst
-  by_cases hle : first ≤ x
-  · exact hle
-  · exfalso
-    have hlt : x < first := by omega
-    have hpos : 0 < first - x := by omega
-    have hltp : first - x < period := by omega
-    have hdiff : period ∣ first - x := by
-      have heq : (first - root) - (x - root) = first - x := by omega
-      rw [← heq]
-      exact Int.dvd_sub hfroot hxdvd
-    obtain ⟨k, hk⟩ := hdiff
-    have hkpos : 0 < k := Int.pos_of_mul_pos_right (by omega) hp
-    have hkge : 1 ≤ k := by omega
-    have hpnon : (0 : Int) ≤ period := by omega
-    have hmul := Int.mul_le_mul_of_nonneg_left hkge hpnon
-    omega
 
 private theorem period_dvd_of_both (a b : Progression) (ha : 0 < a.step) (hb : 0 < b.step)
     (v : Int) (ha' : contains a v = true) (hb' : contains b v = true) :

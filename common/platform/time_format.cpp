@@ -126,6 +126,9 @@ bool LocalTime(std::time_t seconds, struct tm* out) {
 #ifdef __GLIBC__
 
 const char* ParseTime(const char* input, const char* format, struct tm* tm) {
+  if (tm != nullptr) {
+    tm->tm_gmtoff = 0;
+  }
   return ::strptime(input, format, tm);
 }
 
@@ -277,7 +280,14 @@ bool StartsWithIgnoreCase(const char* s, const char* prefix, size_t* len) {
   return true;
 }
 
-const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
+struct StrptimeState {
+  bool have_twelve_hour{false};
+  int meridiem{-1};  // -1 none, 0 AM, 1 PM
+  int century{-1};   // -1 none
+};
+
+const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm,
+                             StrptimeState* shared_state = nullptr) {
   static constexpr std::array<const char*, 12> kMonthsFull = {
       "January", "February", "March",     "April",   "May",      "June",
       "July",    "August",   "September", "October", "November", "December"};
@@ -293,12 +303,14 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
   // glibc semantics: %p is a FLAG applied after the whole format parsed,
   // and only to a 12-hour (%I / %l) hour; applying it in place made
   // "%p%I" disagree with Linux ("PM 3" -> 03:00 instead of 15:00).
-  bool have_twelve_hour = false;
-  int meridiem = -1;  // -1 none, 0 AM, 1 PM
+  StrptimeState local_state;
+  StrptimeState& state = shared_state != nullptr ? *shared_state : local_state;
+  bool& have_twelve_hour = state.have_twelve_hour;
+  int& meridiem = state.meridiem;
   // glibc keeps the century parsed by %C as separate state: a following %y
   // only fills in the low two digits, and %C itself preserves low digits
   // that an earlier %y supplied. -1 means no century has been parsed.
-  int century = -1;
+  int& century = state.century;
   for (const char* fp = fmt; *fp != '\0'; ++fp) {
     if (IsSpace(*fp)) {
       while (IsSpace(*rp)) ++rp;
@@ -337,8 +349,8 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
         // used on non-glibc builds disagreed with it.
         // After %C, glibc instead keeps that century and only fills in the
         // low two digits, e.g. "2084" with "%C%y" is 2084, not 1984.
-        tm->tm_year = century >= 0 ? (century - 19) * 100 + y
-                                   : (y <= 68 ? y + 100 : y);
+        tm->tm_year =
+            century >= 0 ? (century - 19) * 100 + y : (y <= 68 ? y + 100 : y);
         break;
       }
       case 'C': {
@@ -398,6 +410,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
         rp = ParseIntField(rp, 2, 0, 23, &h);
         if (rp == nullptr) return nullptr;
         tm->tm_hour = h;
+        have_twelve_hour = false;
         break;
       }
       case 'k': {  // glibc: space-padded 24-hour clock
@@ -405,6 +418,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
         rp = ParseIntField(rp, 2, 0, 23, &h);
         if (rp == nullptr) return nullptr;
         tm->tm_hour = h;
+        have_twelve_hour = false;
         break;
       }
       case 'I':
@@ -448,6 +462,7 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
         if (!LocalTime(t, tm)) {
           return nullptr;
         }
+        have_twelve_hour = false;
         break;
       }
       case 'U':
@@ -471,19 +486,19 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
         break;
       }
       case 'r':  // C locale: %I:%M:%S %p
-        rp = PortableStrptime(rp, "%I:%M:%S %p", tm);
+        rp = PortableStrptime(rp, "%I:%M:%S %p", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'c':  // C locale
-        rp = PortableStrptime(rp, "%a %b %e %H:%M:%S %Y", tm);
+        rp = PortableStrptime(rp, "%a %b %e %H:%M:%S %Y", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'x':
-        rp = PortableStrptime(rp, "%m/%d/%y", tm);
+        rp = PortableStrptime(rp, "%m/%d/%y", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'X':
-        rp = PortableStrptime(rp, "%H:%M:%S", tm);
+        rp = PortableStrptime(rp, "%H:%M:%S", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'M': {
@@ -532,26 +547,26 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
         break;
       }
       case 'F':
-        rp = PortableStrptime(rp, "%Y-%m-%d", tm);
+        rp = PortableStrptime(rp, "%Y-%m-%d", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'T':
-        rp = PortableStrptime(rp, "%H:%M:%S", tm);
+        rp = PortableStrptime(rp, "%H:%M:%S", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'R':
-        rp = PortableStrptime(rp, "%H:%M", tm);
+        rp = PortableStrptime(rp, "%H:%M", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       case 'D':
-        rp = PortableStrptime(rp, "%m/%d/%y", tm);
+        rp = PortableStrptime(rp, "%m/%d/%y", tm, &state);
         if (rp == nullptr) return nullptr;
         break;
       default:
         return nullptr;
     }
   }
-  if (have_twelve_hour && meridiem == 1) {
+  if (shared_state == nullptr && have_twelve_hour && meridiem == 1) {
     tm->tm_hour += 12;  // %I parsed 12 as 0, so 12 PM -> 12 and 3 PM -> 15
   }
   return rp;
@@ -560,12 +575,14 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm) {
 }  // namespace
 
 const char* ParseTime(const char* input, const char* format, struct tm* tm) {
-  // Hand everything except "%z"/"%Z" to the system strptime, piecewise.
+  // Hand everything except "%z"/"%Z" to PortableStrptime piecewise while
+  // carrying %p/%I/%C state across "%z"/"%Z" splits.
   std::string piece;
   const char* rp = input;
+  StrptimeState state;
   auto flush = [&]() -> bool {
     if (piece.empty()) return true;
-    rp = PortableStrptime(rp, piece.c_str(), tm);
+    rp = PortableStrptime(rp, piece.c_str(), tm, &state);
     piece.clear();
     return rp != nullptr;
   };
@@ -580,8 +597,7 @@ const char* ParseTime(const char* input, const char* format, struct tm* tm) {
       continue;
     }
     const char* spec = fp + 1;
-    if ((*spec == 'E' || *spec == 'O') &&
-        (spec[1] == 'z' || spec[1] == 'Z')) {
+    if ((*spec == 'E' || *spec == 'O') && (spec[1] == 'z' || spec[1] == 'Z')) {
       ++spec;
     }
     if (*spec == 'z' || *spec == 'Z') {
@@ -594,11 +610,14 @@ const char* ParseTime(const char* input, const char* format, struct tm* tm) {
     piece.push_back(*fp);
   }
   if (!flush()) return nullptr;
+  if (state.have_twelve_hour && state.meridiem == 1) {
+    tm->tm_hour += 12;  // %I parsed 12 as 0, so 12 PM -> 12 and 3 PM -> 15
+  }
   return rp;
 }
 
 size_t FormatTime(char* out, size_t size, const char* format,
-                  const struct tm* tm) noexcept {
+                  const struct tm* tm) noexcept try {
   // Expand "%z"/"%Ez"/"%Oz" and "%Z"/"%EZ"/"%OZ" from the struct itself,
   // then let strftime render the rest.
   std::string expanded;
@@ -639,7 +658,7 @@ size_t FormatTime(char* out, size_t size, const char* format,
     expanded.push_back(*fp);
   }
   if (expanded.empty()) {
-    if (size > 0) out[0] = '\0';
+    if (size > 0 && out != nullptr) out[0] = '\0';
     return 0;
   }
 #if defined(__GNUC__) || defined(__clang__)
@@ -650,6 +669,11 @@ size_t FormatTime(char* out, size_t size, const char* format,
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+} catch (const std::bad_alloc&) {
+  if (size > 0 && out != nullptr) {
+    out[0] = '\0';
+  }
+  return 0;
 }
 
 #endif

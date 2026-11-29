@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_983a583296
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f96da4828a
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SharedDivisor_MandatoryCuts
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f96da4828a.V1 (charge_ge chosen_ge_two frame_len_ge_two raw_len_ge_two uleb_len_pos)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_983a583296.V1 (pageLimit_le_of_cover parts_flatten parts_length_sum)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -22,41 +24,13 @@ open TinylambOpt.ResearchGoals.StorageExecution
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SharedDivisor
 
-private theorem uleb_len_pos (n : Nat) : 0 < (uleb n).length := by
-  rw [uleb.eq_1]
-  by_cases hn : n < 128
-  · simp [hn]
-  · simp [hn]
-
-private theorem frame_len_ge_two (f : Writer) (xs : List Nat) :
-    2 ≤ (frame f xs).length := by
-  simp [frame]
-  have h := uleb_len_pos xs.length
-  omega
-
-private theorem raw_len_ge_two (xs : List Nat) : 2 ≤ (raw xs).length := by
-  simp [raw]
-  have h := uleb_len_pos xs.length
-  omega
-
-private theorem chosen_ge_two (f : Writer) (xs : List Nat) : 2 ≤ chosen f xs := by
-  exact Nat.le_min.mpr ⟨frame_len_ge_two f xs, raw_len_ge_two xs⟩
 
 
 
 
-private theorem charge_ge_mul (f : Writer) (fee : Nat) (ps : List (List Nat)) :
-    (fee + 2) * ps.length ≤ charge f fee ps := by
-  unfold charge
-  induction ps with
-  | nil => simp
-  | cons p ps ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons]
-      have hp : 2 ≤ chosen f p := chosen_ge_two f p
-      have hmul : (fee + 2) * (ps.length + 1) =
-          (fee + 2) * ps.length + (fee + 2) := by
-        rw [Nat.mul_add, Nat.mul_one]
-      omega
+
+
+
 
 theorem sound_MandatoryCuts : SharedDivisor.MandatoryCuts.Goal := by
   intro xs cap fee ps hcap hps hall
@@ -76,7 +50,7 @@ theorem sound_MandatoryCuts : SharedDivisor.MandatoryCuts.Goal := by
   have hpl : pageLimit xs.length cap ≤ ps.length :=
     pageLimit_le_of_cover xs.length cap ps.length hcap hle
   have hch : (fee + 2) * ps.length ≤ charge write fee ps :=
-    charge_ge_mul write fee ps
+    charge_ge write fee ps
   exact Nat.le_trans (Nat.mul_le_mul_left _ hpl) hch
 
 end TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SharedDivisor_MandatoryCuts

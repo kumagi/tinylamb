@@ -21,7 +21,7 @@
 namespace tinylamb {
 
 // An empty right side makes every probe miss: the cursor must report a clean
-// exhaustion, not a failure, and must not lose the left side's error either.
+// exhaustion, not a failure.
 TEST_F(ExecutorTest, LookupJoinEmptyRightSideExhaustsCleanly) {
   TransactionContext ctx = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(
@@ -239,7 +239,7 @@ TEST_F(ExecutorTest, Insert) {
                            Row({Value(232), Value("out"), Value(40.9)}),
                            Row({Value(0), Value("arise"), Value(9.2)})});
 
-  // Act 2 -- iterate FullScan to verify all 12 rows are present in SampleTable
+  // Act 2 -- iterate FullScan to verify all 11 rows are present in SampleTable
   FullScan fs(ctx.txn_, *tbl);
   while (!rows.empty()) {
     Row got;

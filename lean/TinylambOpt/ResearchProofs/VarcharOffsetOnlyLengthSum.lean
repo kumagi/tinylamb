@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.VarcharOffsetOnlyLengthSum
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d71b62bcc4
 
 /-!
 Proved
@@ -14,6 +15,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.VarcharOffsetOnlyLengthSum
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d71b62bcc4.V1 (bool_ne_false)
 
 open TinylambOpt.ResearchGoals.VarcharOffsetOnlyLengthSum
 
@@ -45,8 +47,6 @@ private theorem string_ne_empty_length_pos (s : String) (h : (s != "") = true) :
     exact hs ((string_length_zero_iff s).mp hz)
   omega
 
-private theorem bool_ne_false (b : Bool) (h : ¬ b = true) : b = false := by
-  cases b <;> simp_all
 
 /-! ### Reference-list head lemmas -/
 

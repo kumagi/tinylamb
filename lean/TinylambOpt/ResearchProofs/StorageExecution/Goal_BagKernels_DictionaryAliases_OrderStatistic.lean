@@ -2,6 +2,7 @@ import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_4bcb736eaf
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9fa9199849
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DictionaryAliases_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9fa9199849.V1 (find?_sorted leNat leNat_total leNat_trans rank_bounds sort_pairwise)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (countP_le_of_imp)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_f1e0f4db9a.V1 (sum_map_add)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_4bcb736eaf.V1 (sum_map_zero)
@@ -227,82 +229,12 @@ private theorem expand_subset_live (d ids : List Nat) {x : Nat} (hx : x ∈ bag.
   · rw [mass_eq_count]
     simp [List.count_pos_iff.mpr hx]
 
-private abbrev leNat (a b : Nat) : Bool := decide (a ≤ b)
-
-private theorem leNat_trans : ∀ a b c : Nat, leNat a b = true → leNat b c = true → leNat a c = true := by
-  intro a b c hab hbc
-  simp [leNat] at hab hbc ⊢
-  omega
-
-private theorem leNat_total : ∀ a b : Nat, (leNat a b || leNat b a) = true := by
-  intro a b
-  simp [leNat]
-  omega
-
-private theorem sort_pairwise (l : List Nat) : (l.mergeSort).Pairwise (fun a b => a ≤ b) := by
-  exact (List.pairwise_mergeSort leNat_trans leNat_total l).imp (by
-    intro a b h
-    simpa [leNat] using h)
 
 
-private theorem rank_bounds {zs : List Nat} (hs : zs.Pairwise (fun a b => a ≤ b)) {i : Nat}
-    (hi : i < zs.length) :
-    zs.countP (fun y => y < zs[i]) ≤ i ∧ i < zs.countP (fun y => y ≤ zs[i]) := by
-  induction zs generalizing i with
-  | nil => simp at hi
-  | cons a tl ih =>
-      cases hs with
-      | cons hforall htail =>
-          by_cases hi0 : i = 0
-          · subst i
-            have hzero : tl.countP (fun y => y < a) = 0 := by
-              apply List.countP_eq_zero.mpr
-              intro y hy
-              have hay : a ≤ y := hforall y hy
-              simp [Nat.not_lt.mpr hay]
-            constructor
-            · simp [hzero]
-            · simp
-          · have hilen : i < tl.length + 1 := by simpa [List.length_cons] using hi
-            have hitl : i - 1 < tl.length := by omega
-            have ihres := ih htail hitl
-            have hsome : some ((a :: tl)[i]) = some (tl[i - 1]) := by
-              rw [← List.getElem?_eq_getElem hi]
-              simp [List.getElem?_cons, hi0]
-            have hget : (a :: tl)[i] = tl[i - 1] := Option.some.inj hsome
-            have hmem : tl[i - 1] ∈ tl := List.getElem_mem hitl
-            have hav : a ≤ tl[i - 1] := hforall _ hmem
-            constructor
-            · rw [hget, List.countP_cons]
-              by_cases hv : a < tl[i - 1] <;> simp [hv] <;> omega
-            · rw [hget, List.countP_cons]
-              simp [hav]
-              omega
 
-private theorem find?_sorted {d : List Nat} (hs : d.Pairwise (fun a b => a ≤ b)) (pred : Nat → Bool)
-    {v : Nat} (hv : v ∈ d) (hp : pred v = true)
-    (hb : ∀ x, x ∈ d → x < v → pred x = false) :
-    d.find? pred = some v := by
-  induction d with
-  | nil => simp at hv
-  | cons a tl ih =>
-      cases hs with
-      | cons hforall htail =>
-          by_cases hva : a = v
-          · subst a
-            simp [hp]
-          · have hv' : v ∈ tl := by
-              cases List.mem_cons.mp hv with
-              | inl h => exact False.elim (hva h.symm)
-              | inr h => exact h
-            have hav : a < v := by
-              have hle : a ≤ v := hforall v hv'
-              omega
-            have hpa : pred a = false := hb a (by simp) hav
-            simp [hpa]
-            exact ih htail hv' (by
-              intro x hx hxv
-              exact hb x (by simp [hx]) hxv)
+
+
+
 
 private theorem quantile_aux (xs d : List Nat) (i : Nat)
     (hds : d.Pairwise (fun a b => a ≤ b))

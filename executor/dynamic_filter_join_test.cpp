@@ -75,8 +75,9 @@ namespace {
 
 // Restores the previous value on scope exit so a failed EXPECT/EXPLAIN cannot
 // leave TINYLAMB_DISABLE_PARALLEL_SCAN set for a concurrent or later test.
-class ScopedDisableParallelScan {  // NOLINT(cppcoreguidelines-special-member-functions):
-                                   // scope-owned cleanup.
+class
+    ScopedDisableParallelScan {  // NOLINT(cppcoreguidelines-special-member-functions):
+                                 // scope-owned cleanup.
 
  public:
   ScopedDisableParallelScan() {
@@ -665,8 +666,7 @@ TEST_F(DynamicFilterExecutorTest, FilterReachesTheTableScanThroughAProbeChild) {
       std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
       std::make_shared<FullScan>(context_->txn_, *table_),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/1,
-      /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   const std::vector<Row> rows = Drain(join.get());
   ASSERT_EQ(join->DynamicFilterPublished(), true);
@@ -690,7 +690,7 @@ TEST_F(DynamicFilterExecutorTest, FilterFallsBackToTheJoinWhenTheChildRefuses) {
                            Row({Value(int64_t{7}), Value(int64_t{70})}),
                            Row({Value(), Value(int64_t{99})})}),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/1, /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   const std::vector<Row> rows = Drain(join.get());
   EXPECT_EQ(join->DynamicFilterPublished(), false);
@@ -707,7 +707,7 @@ TEST_F(DynamicFilterExecutorTest, DecoratedProbeChildStillForwardsTheFilter) {
   auto join = std::make_shared<HashJoin>(
       std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
       probe, std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/1, /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   const std::vector<Row> rows = Drain(join.get());
   EXPECT_TRUE(probe->attached);
@@ -725,7 +725,7 @@ TEST_F(DynamicFilterExecutorTest, EmptyBuildSideRejectsAllProbeRows) {
       std::vector<slot_t>{0},
       std::make_shared<FullScan>(context_->txn_, *table_),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/1, /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   const std::vector<Row> rows = Drain(join.get());
   EXPECT_TRUE(rows.empty());
@@ -740,7 +740,7 @@ TEST_F(DynamicFilterExecutorTest, AllNullBuildSideRejectsAllProbeRows) {
       std::vector<slot_t>{0},
       std::make_shared<FullScan>(context_->txn_, *table_),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/1, /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   EXPECT_TRUE(Drain(join.get()).empty());
   EXPECT_EQ(join->DynamicFilterPublished(), true);
@@ -790,8 +790,7 @@ TEST_F(DynamicFilterExecutorTest, NullSafeKeysNeverFilter) {
             std::vector<Row>{Row({Value()}), Row({Value(int64_t{2})})}),
         std::vector<slot_t>{0}, std::make_shared<ConstantExecutor>(probe_rows),
         std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-        /*right_width=*/1,
-        /*left_width=*/1);
+        /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
     join->SetJoinAnnotations({null_safe}, Expression());
     join->EnableDynamicFilter(/*build_left=*/true);
     const std::vector<Row> rows = Drain(join.get());
@@ -823,7 +822,7 @@ TEST_F(DynamicFilterExecutorTest, CompositeKeyFallsBackToThePlainHashJoin) {
           Row({Value(int64_t{1}), Value(int64_t{5}), Value(int64_t{1})}),
           Row({Value(int64_t{1}), Value(int64_t{6}), Value(int64_t{2})})}),
       std::vector<slot_t>{0, 1}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/2, /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/3, /*left_width=*/2);
   join->EnableDynamicFilter(/*build_left=*/true);
   const std::vector<Row> rows = Drain(join.get());
   EXPECT_EQ(join->DynamicFilterPublished(), false);
@@ -836,8 +835,8 @@ TEST_F(DynamicFilterExecutorTest, BatchPathAgreesWithTheRowPath) {
   auto probe = std::make_shared<FullScan>(context_->txn_, *table_);
   auto join = std::make_shared<HashJoin>(
       build, std::vector<slot_t>{0}, probe, std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kInner, /*right_width=*/1,
-      /*left_width=*/1);
+      HashJoinMode::kInMemory, JoinKind::kInner, /*worker_count=*/1,
+      /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   DataChunk chunk;
   std::vector<std::string> batched;
@@ -865,7 +864,7 @@ TEST_F(DynamicFilterExecutorTest, ExplainNamesTheFilterAndItsOrientation) {
       std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
       std::make_shared<FullScan>(context_->txn_, *table_),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
-      /*right_width=*/1, /*left_width=*/1);
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
   join->EnableDynamicFilter(/*build_left=*/true);
   ASSERT_TRUE(Drain(join.get()).size() == 3U);
   std::ostringstream text;
@@ -978,13 +977,15 @@ TEST_F(RuntimeFilterScanTest, MinMaxAndBloomKeepEveryMatchAndPruneMost) {
     }
     return out;
   };
-  // k=1 is the only key in the build domain that the probe table carries, and
-  // it carries it twice: both rows must survive.
+  // k=1 (two rows) and k=2 (even, present in the build domain) are real
+  // matches and must survive.
   EXPECT_NE(std::ranges::find(survivors, "1|10"), survivors.end()) << render();
   EXPECT_NE(std::ranges::find(survivors, "1|11"), survivors.end()) << render();
-  // 3|30, 9|90 and 2|20 are absent from an even-keyed domain; the min/max
-  // enclosure [0, 8192] rules out 9|90 and the NULL key, while 2|20 and 3|30
-  // rely on the Bloom part (which may false-positive at ~1%).
+  EXPECT_NE(std::ranges::find(survivors, "2|20"), survivors.end()) << render();
+  // 3|30, 9|90 and the NULL key (99|) are absent from the build domain; the
+  // min/max enclosure [0, 8192] rules out the NULL key, while absent in-range
+  // odd keys like 3|30 and 9|90 rely on the Bloom filter (~1% false-positive
+  // rate).
   EXPECT_LT(survivors.size(), 6U);
   EXPECT_EQ(std::ranges::find(survivors, "9|90"), survivors.end()) << render();
   EXPECT_EQ(std::ranges::find(survivors, "99|"), survivors.end()) << render();

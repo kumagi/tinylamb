@@ -52,17 +52,23 @@ struct ClockProbeResult {
     case ClockSlotKind::kAbsolute:
       return {.matched = (lo <= slot.payload && slot.payload < hi),
               .decoded_dependent = true};
-    case ClockSlotKind::kDelta:
-      if (base + dmax < lo || hi <= base + dmin) {
+    case ClockSlotKind::kDelta: {
+      const __int128 lo128 = lo;
+      const __int128 hi128 = hi;
+      const __int128 min_v =
+          static_cast<__int128>(base) + static_cast<__int128>(dmin);
+      const __int128 max_v =
+          static_cast<__int128>(base) + static_cast<__int128>(dmax);
+      if (max_v < lo128 || hi128 <= min_v) {
         return {.matched = false, .decoded_dependent = false};
       }
-      if (lo <= base + dmin && base + dmax < hi) {
+      if (lo128 <= min_v && max_v < hi128) {
         return {.matched = true, .decoded_dependent = false};
       }
-      {
-        const int64_t v = base + slot.payload;
-        return {.matched = (lo <= v && v < hi), .decoded_dependent = true};
-      }
+      const __int128 v =
+          static_cast<__int128>(base) + static_cast<__int128>(slot.payload);
+      return {.matched = (lo128 <= v && v < hi128), .decoded_dependent = true};
+    }
   }
   return {};
 }

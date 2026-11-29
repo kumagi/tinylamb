@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_ad51807076
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3a69c05eb4
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RotationCycle_AntiRevenue
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3a69c05eb4.V1 (decideToNat_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_ad51807076.V1 (eraseDups_eq_self_of_nodup eraseDups_range filter_sum_eq_map_ite sum_count_add sum_eq_zero_of_pointwise sum_map_add sum_map_eq_range_count sum_range_singleton)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -29,9 +31,6 @@ private def checkAntiRevenue (a c : Nat × Nat × Nat) : Bool :=
   (List.range 6).all (fun n2 => (List.range 5).all (fun m2 => (List.range 6).all (fun s2 =>
     checkAntiRevenue (n, m, s) (n2, m2, s2)))))))
 
-private theorem toNat_decide_eq_if (p : Prop) [Decidable p] :
-    (decide p).toNat = if p then 1 else 0 := by
-  by_cases h : p <;> simp [h]
 
 
 
@@ -164,7 +163,7 @@ private theorem count_expand_eq_mass (n m s k : Nat) :
   · have hkle : k ≤ m := by omega
     rw [count_mod_eq n (m + 1) s k (by omega) hk]
     simp [hkle]
-    rw [toNat_decide_eq_if]
+    rw [decideToNat_eq]
   · have hnotk : ¬ k ≤ m := by omega
     have hnot : ∀ i ∈ List.range n, (s + i) % (m + 1) ≠ k := by
       intro i hi heq

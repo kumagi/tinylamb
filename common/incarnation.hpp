@@ -17,9 +17,9 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 
 namespace tinylamb {
 
@@ -136,7 +136,8 @@ class TableIncarnation {
       constexpr auto kMaxMillis = static_cast<unsigned long long>(
           std::chrono::duration_cast<Milliseconds>(Clock::duration::max())
               .count());
-      const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DDL_QUIESCENCE_TIMEOUT_MS");
+      const char* env =
+          ::tinylamb::platform::GetEnv("TINYLAMB_DDL_QUIESCENCE_TIMEOUT_MS");
       if (env == nullptr || *env == '\0') {
         return kDefault;
       }
@@ -350,8 +351,11 @@ class TableIncarnation {
       if (it == columnar_cache_->columns.end()) {
         columnar_cache_->columns.emplace(
             col, ColumnarCacheState::CachedColumnSlot{
-                     .generation=generation, .last_used=tick, .bytes=bytes, .entry=std::move(entry),
-                     .dynamic_bytes=std::move(dynamic_bytes)});
+                     .generation = generation,
+                     .last_used = tick,
+                     .bytes = bytes,
+                     .entry = std::move(entry),
+                     .dynamic_bytes = std::move(dynamic_bytes)});
       } else {
         old = std::move(it->second.entry);
         it->second.generation = generation;
@@ -455,7 +459,10 @@ class TableIncarnation {
         columnar_cache_->views.pop_back();
       }
       columnar_cache_->views.push_back(ColumnarCacheState::CachedViewSlot{
-          .generation=generation, .last_used=tick, .projection=std::move(projection), .store=std::move(store)});
+          .generation = generation,
+          .last_used = tick,
+          .projection = std::move(projection),
+          .store = std::move(store)});
     }
   }
   [[nodiscard]] std::shared_ptr<const void> GetBlockLayoutRaw(
@@ -669,7 +676,8 @@ class TableIncarnation {
                 (slot.dynamic_bytes
                      ? slot.dynamic_bytes->load(std::memory_order_relaxed)
                      : 0);
-            candidates.push_back(Candidate{.col=col, .last_used=slot.last_used, .bytes=entry_bytes});
+            candidates.push_back(Candidate{
+                .col = col, .last_used = slot.last_used, .bytes = entry_bytes});
           }
         }
         if (candidates.empty()) {
@@ -719,7 +727,16 @@ class TableIncarnation {
   }
 
   static uint64_t NextLayoutGenerationSeed() noexcept {
-    static std::atomic<uint64_t> seed{1};
+    static std::atomic<uint64_t> seed = []() -> uint64_t {
+      const uint64_t now = static_cast<uint64_t>(
+          std::chrono::system_clock::now().time_since_epoch().count());
+      const auto pid = static_cast<uint64_t>(platform::GetPid());
+      uint64_t mixed = (now ^ (pid * 0x9E3779B97F4A7C15ULL)) << 32;
+      if (mixed == 0) {
+        mixed = kLayoutGenerationStride;
+      }
+      return mixed | 1ULL;
+    }();
     return seed.fetch_add(kLayoutGenerationStride, std::memory_order_acq_rel);
   }
 

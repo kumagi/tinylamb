@@ -5,6 +5,8 @@ import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_9fc00d9a77
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_25616c9890
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_baf750bd0c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_12e9034fa7
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8bf4770ec9
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -23,6 +25,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.JumpAndZeroFrameProperties
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8bf4770ec9.V1 (prefs_cons)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_12e9034fa7.V1 (delta_sum)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_baf750bd0c.V1 (range_map_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b34d5af22a.V1 (edgeBridge)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_25616c9890.V1 (rp_countP_map_comp)
@@ -48,12 +52,6 @@ private theorem countP_beq_comm (a : Int) (xs : List Int) :
 
 
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
-  unfold prefs
-  simp only [List.length_cons]
-  rw [range_map_succ]
-  simp [List.take_succ_cons, List.map_map]
 
 
 private theorem sum_nonneg_int (xs : List Int) (h : ∀ v ∈ xs, 0 ≤ v) : 0 ≤ xs.sum := by
@@ -147,17 +145,6 @@ private theorem seam_eq_bridge_sum (x y : Series) (f : Int → Int → Int) :
     seam x y f = ((edgeBridge x y).map (fun p : Int × Int => f p.1 p.2)).sum := by
   cases x <;> cases y <;> simp [seam, edgeBridge, List.getLast?_cons, List.head?_cons]
 
-private theorem sum_delta (x : Series) :
-    (delta x).sum = x.getLast?.getD 0 - x.head?.getD 0 := by
-  induction x with
-  | nil => rfl
-  | cons a xs ih =>
-      cases xs with
-      | nil => simp [delta, adj]
-      | cons b bs =>
-          simp only [delta, adj_cons₂, List.map_cons, List.sum_cons,
-            List.head?_cons, List.getLast?_cons, Option.getD_some] at ih ⊢
-          omega
 
 /-! ### PositiveJumps -/
 

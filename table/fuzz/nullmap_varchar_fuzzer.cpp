@@ -36,13 +36,38 @@
 namespace tinylamb::fuzz {
 namespace {
 
+struct ScopedForceScheme {
+  std::optional<std::string> prev;
+
+  explicit ScopedForceScheme(const char* name) {
+    if (const char* cur = ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME");
+        cur != nullptr) {
+      prev = cur;
+    }
+    ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", name, 1);
+  }
+
+  ~ScopedForceScheme() {
+    if (prev.has_value()) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", prev->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_FORCE_SCHEME");
+    }
+  }
+
+  ScopedForceScheme(const ScopedForceScheme&) = delete;
+  ScopedForceScheme& operator=(const ScopedForceScheme&) = delete;
+};
+
 bool TryShape(const Schema& sc, const StrCase& c, uint8_t shape,
               PaxChunk* out) {
-  ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", c.name, 1);
-  PaxChunk chunk =
-      PaxChunk::BuildFromSortedRun(MakeRun(MakeStorageRowsForScheme(shape, c.expected), sc), sc)
-          .MoveValue();
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_FORCE_SCHEME");
+  PaxChunk chunk;
+  {
+    ScopedForceScheme guard(c.name);
+    chunk = PaxChunk::BuildFromSortedRun(
+                MakeRun(MakeStorageRowsForScheme(shape, c.expected), sc), sc)
+                .MoveValue();
+  }
   const auto& enc = chunk.GetFooter().encodings;
   if (enc.size() > c.col && enc[c.col] == static_cast<uint8_t>(c.expected)) {
     *out = std::move(chunk);

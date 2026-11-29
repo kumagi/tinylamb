@@ -84,9 +84,8 @@ class PushdownDb {
     db_.reset();
     std::error_code ec;
     const std::filesystem::path base(name_);
-    const auto parent = base.parent_path().empty()
-                            ? std::filesystem::path(".")
-                            : base.parent_path();
+    const auto parent = base.parent_path().empty() ? std::filesystem::path(".")
+                                                   : base.parent_path();
     const std::string prefix = base.filename().string();
     for (std::filesystem::directory_iterator it(parent, ec), end;
          !ec && it != end; it.increment(ec)) {
@@ -175,7 +174,8 @@ class PushdownDb {
         !add_idx("t2", "t2_pk", {0}, IndexMode::kUnique) ||
         !add_idx("t3", "t3_pk", {0}, IndexMode::kUnique) ||
         // Secondary indexes are what make NoREC's WHERE side take a range,
-        // prefix, or join lookup while the CASE reference still reads every row.
+        // prefix, or join lookup while the CASE reference still reads every
+        // row.
         !add_idx("t1", "t1_val", {1}, IndexMode::kNonUnique) ||
         !add_idx("t1", "t1_flag", {2}, IndexMode::kNonUnique) ||
         !add_idx("t1", "t1_note", {3}, IndexMode::kNonUnique) ||
@@ -364,9 +364,9 @@ bool RunNoRecPushdownCheck(Database& db, std::mt19937_64& rng,
       // A truncated reference stream caused by a row-decoding error is a
       // failure, not a valid "fewer than 3 rows" answer to compare against.
       if (actual_rows < 3 && ref_res.Value().GetStatus() != Status::kSuccess) {
-        *mismatch_report = "[NoREC QUERY ERROR]\n  reference: " + ref_sql +
-                           "\n  error=" +
-                           ToString(ref_res.Value().GetStatus()) + "\n";
+        *mismatch_report =
+            "[NoREC QUERY ERROR]\n  reference: " + ref_sql +
+            "\n  error=" + ToString(ref_res.Value().GetStatus()) + "\n";
         return false;
       }
       if (*opt_cnt != actual_rows) {
@@ -827,7 +827,7 @@ void Worker(int thread_id, uint64_t base_seed, bool trace_cases,
   auto db_holder = PushdownDb::Create(thread_id);
   if (!db_holder) {
     std::cerr << "\n[FAILURE: Thread " << thread_id
-              << " failed to initialize in-memory database]\n";
+              << " failed to initialize temporary database]\n";
     stop_requested.store(true);
     stats.failures.fetch_add(1, std::memory_order_relaxed);
     return;

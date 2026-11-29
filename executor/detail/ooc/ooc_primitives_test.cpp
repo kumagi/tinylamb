@@ -595,11 +595,6 @@ TEST(OocPrimitivesSorterTest, MultiPassExternalMergeUnderTightBudget) {
   EXPECT_EQ(store.Stats().current_active_bytes, 0U);
 }
 
-// P34/61: the K-way merge compares per-stream cached key cells in a loser
-// tree with an explicit stream-index tie-break.  Runs are written in
-// insertion order and stable-sorted, so a fully-tied input must merge out in
-// original insertion order (global sort stability across runs).  The old
-// binary heap over Rows broke ties by heap sifting, not by run order.
 TEST(OocPrimitivesSorterTest, FinishRetriesAfterAnIntermediateGroupWasMerged) {
   TempDirGuard dir("ooc_sort_retry");
   SpillStore store(SpillStoreOptions{.temp_dir = dir.path});

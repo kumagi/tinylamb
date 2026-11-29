@@ -319,11 +319,20 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       fast_proj_unsigned[c] =
           qualified_schema.GetColumn(c).IsUnsigned() ? 1 : 0;
     }
-    const size_t early_workers = std::max<size_t>(
+    size_t early_workers = std::max<size_t>(
         1, std::min<size_t>(
                {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
                 std::max<size_t>(1, direct_lstable_store->blocks.size()),
                 size_t{16}}));
+    // Match the canonical single-worker guarantee (see lines 1226-1283):
+    // floating-point SUM/AVG reassociation and checked SUM(INT64) range-local
+    // overflow checks require row-order folding on a single worker.
+    if (plan.slim && std::ranges::any_of(plan.slim_kinds, [](SlimAggKind k) {
+          return k == SlimAggKind::kSumInt64 || k == SlimAggKind::kSumDouble ||
+                 k == SlimAggKind::kAvgDouble;
+        })) {
+      early_workers = 1;
+    }
     ASSIGN_OR_RETURN(
         std::optional<Relation>, scalar_fast_result,
         TryRunDirectLSTableScalarFast(
@@ -2134,7 +2143,11 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       }
       bool found_dup = false;
       for (const FastDictDoubleTerm& existing : fast_dict_terms) {
-        if (existing.is_int_term == term.is_int_term &&
+        const bool existing_is_int_slot =
+            plan.slim_kinds[existing.primary_agg_idx] == SlimAggKind::kSumInt64;
+        const bool cur_is_int_slot = kind == SlimAggKind::kSumInt64;
+        if (existing_is_int_slot == cur_is_int_slot &&
+            existing.is_int_term == term.is_int_term &&
             existing.byte_length == term.byte_length &&
             existing.shape == term.shape &&
             existing.int_shape == term.int_shape &&
@@ -2315,8 +2328,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                   arena->slot_types[c] == ValueType::kVarChar) {
                 Value v;
                 v.type = ValueType::kVarChar;
-                v.value.varchar_value =
-                    arena->Varchar(index, varchar_ordinal[c]);
+                v.value.varchar_value = arena->Varchar(index, c);
                 return v;
               }
               return ArenaCellValue(*arena, cells, c, qualified_schema);
@@ -2369,8 +2381,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                 bool matched = false;
                 if (list.is_string) {
                   matched = MatchTypedStringInList(
-                      arena->Varchar(index, varchar_ordinal[list.column]),
-                      list);
+                      arena->Varchar(index, list.column), list);
                 } else if (list.is_double) {
                   const auto v = std::bit_cast<double>(cells[list.column]);
                   for (const double item : list.double_values) {

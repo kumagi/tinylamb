@@ -171,7 +171,8 @@ std::string AggregateExpression::ToString() const {
   // T4808: inner GROUP BY was invisible in the text form, so two aggregates
   // differing only by GROUP BY rendered identically -- the ToString-based
   // dedup/rewrite keys the reader contract (round 155 CLEAN) promises to
-  // include it. Rendered before ORDER BY, matching GoogleSQL syntax.
+  // include it. GROUP BY is rendered before ORDER BY (note: inner LIMIT is
+  // emitted earlier in this canonical text key, not in GoogleSQL clause order).
   // TouchedColumns treats a null inner GROUP BY / ORDER BY expression as a
   // valid (optional) state (#2484). ToString walks the same vectors, so it
   // must guard the deref too. Render a placeholder for null items instead of

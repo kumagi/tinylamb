@@ -3747,6 +3747,9 @@ std::optional<CertifiedInt64ColBounds> QueryCertifiedInt64Bounds(
   if (!ctx.txn_.IsReadOnly() && !ctx.txn_.WriteSetEmpty()) {
     return std::nullopt;
   }
+  if (!ctx.txn_.IsReadOnly() && ctx.txn_.RequiresHistoricalRead()) {
+    return std::nullopt;
+  }
   const uint64_t generation = table.LayoutGeneration();
   if (generation == 0) {
     return std::nullopt;
@@ -5643,10 +5646,29 @@ bool RewriteSelfJoinUniqueDimCorrelatedAgg(SelectStatement* stmt,
   if (std::ranges::find(needed_cols, agg_ref) == needed_cols.end()) {
     needed_cols.push_back(agg_ref);
   }
+  auto is_bare_select_alias = [&](const Expression& expr) {
+    if (!expr || expr->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const ColumnName& cn = expr->AsColumnValue().GetColumnName();
+    if (!cn.schema.empty()) {
+      return false;
+    }
+    return std::ranges::any_of(
+        stmt->SelectList(), [&](const NamedExpression& item) {
+          return !item.name.empty() && IdentifierEqualsCI(item.name, cn.name);
+        });
+  };
+
   bool cols_ok = true;
   CollectResolvedColsInExpr(lhs_expr, rels, &needed_cols, &cols_ok);
   for (const NamedExpression& item : stmt->SelectList()) {
     CollectResolvedColsInExpr(item.expression, rels, &needed_cols, &cols_ok);
+  }
+  for (const auto& term : stmt->OrderBy()) {
+    if (term.expression && !is_bare_select_alias(term.expression)) {
+      CollectResolvedColsInExpr(term.expression, rels, &needed_cols, &cols_ok);
+    }
   }
   if (!cols_ok) {
     return false;
@@ -5713,6 +5735,18 @@ bool RewriteSelfJoinUniqueDimCorrelatedAgg(SelectStatement* stmt,
     }
     new_outer_sel.emplace_back(item.name, std::move(ne));
   }
+  auto new_order_by = stmt->OrderBy();
+  for (auto& term : new_order_by) {
+    if (!term.expression || is_bare_select_alias(term.expression)) {
+      continue;
+    }
+    Expression remapped_order;
+    if (!RemapColumnsInExpr(term.expression, rels, base_alias, col_map,
+                            &remapped_order)) {
+      return false;
+    }
+    term.expression = std::move(remapped_order);
+  }
 
   const Expression grp_val_ref =
       ColumnValueExp(ColumnName(grp_alias, agg_out_name));
@@ -5733,10 +5767,172 @@ bool RewriteSelfJoinUniqueDimCorrelatedAgg(SelectStatement* stmt,
                     join_eq)});
   outer.SetSelectList(std::move(new_outer_sel));
   outer.SetWhereClause(cmp_expr);
-  outer.SetOrderBy(stmt->OrderBy());
+  outer.SetOrderBy(std::move(new_order_by));
   *stmt = std::move(outer);
   return true;
 }
+
+namespace {
+
+bool SelectReferencesOuterScope(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt,
+    const std::unordered_set<std::string>& outer_quals,
+    const std::unordered_set<std::string>& outer_cols, TransactionContext& ctx,
+    int depth);
+
+bool ExprReferencesOuterScope(  // NOLINT(misc-no-recursion)
+    const Expression& expr, const std::unordered_set<std::string>& outer_quals,
+    const std::unordered_set<std::string>& outer_cols, TransactionContext& ctx,
+    int depth) {
+  if (!expr) {
+    return false;
+  }
+  if (depth > 64) {
+    return true;
+  }
+  if (expr->Type() == TypeTag::kColumnValue) {
+    const ColumnName& cn = expr->AsColumnValue().GetColumnName();
+    if (cn.name == "*") {
+      return !cn.schema.empty() && outer_quals.contains(AsciiLower(cn.schema));
+    }
+    if (!cn.schema.empty()) {
+      return outer_quals.contains(AsciiLower(cn.schema));
+    }
+    return outer_cols.contains(AsciiLower(cn.name));
+  }
+  if (expr->Type() == TypeTag::kQueryExp) {
+    const auto& qe = expr->AsQueryExpression();
+    if (qe.Test() && ExprReferencesOuterScope(qe.Test(), outer_quals,
+                                              outer_cols, ctx, depth + 1)) {
+      return true;
+    }
+    if (qe.Query() != nullptr &&
+        SelectReferencesOuterScope(*qe.Query(), outer_quals, outer_cols, ctx,
+                                   depth + 1)) {
+      return true;
+    }
+    return false;
+  }
+  return std::ranges::any_of(
+      ExpressionChildren(expr), [&](const Expression& child) {
+        return ExprReferencesOuterScope(child, outer_quals, outer_cols, ctx,
+                                        depth + 1);
+      });
+}
+
+bool SelectReferencesOuterScope(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt,
+    const std::unordered_set<std::string>& outer_quals,
+    const std::unordered_set<std::string>& outer_cols, TransactionContext& ctx,
+    int depth) {
+  if (depth > 32) {
+    return true;
+  }
+  for (const auto& [_, body] : stmt.WithQueries()) {
+    if (body != nullptr &&
+        SelectReferencesOuterScope(*body, outer_quals, outer_cols, ctx,
+                                   depth + 1)) {
+      return true;
+    }
+  }
+  std::unordered_set<std::string> local_quals;
+  std::unordered_set<std::string> local_cols;
+  for (const SelectSource& src : stmt.Sources()) {
+    const std::string qual = src.alias.empty() ? src.table : src.alias;
+    if (!qual.empty()) {
+      local_quals.insert(AsciiLower(qual));
+    }
+    if (src.query == nullptr && src.unnest == nullptr && !src.table.empty()) {
+      StatusOr<std::shared_ptr<Table>> tbl = ctx.GetTable(src.table);
+      if (tbl.HasValue() && tbl.Value() != nullptr) {
+        const Schema& sch = tbl.Value()->GetSchema();
+        for (slot_t c = 0; c < sch.ColumnCount(); ++c) {
+          local_cols.insert(AsciiLower(sch.GetColumn(c).Name().name));
+        }
+      }
+    }
+  }
+  std::unordered_set<std::string> rem_quals;
+  for (const std::string& q : outer_quals) {
+    if (!local_quals.contains(q)) {
+      rem_quals.insert(q);
+    }
+  }
+  std::unordered_set<std::string> rem_cols;
+  for (const std::string& c : outer_cols) {
+    if (!local_cols.contains(c)) {
+      rem_cols.insert(c);
+    }
+  }
+  for (const SelectSource& src : stmt.Sources()) {
+    if (src.query != nullptr &&
+        SelectReferencesOuterScope(*src.query, outer_quals, outer_cols, ctx,
+                                   depth + 1)) {
+      return true;
+    }
+    if (src.join_condition &&
+        ExprReferencesOuterScope(src.join_condition, rem_quals, rem_cols, ctx,
+                                 depth + 1)) {
+      return true;
+    }
+    if (src.unnest && ExprReferencesOuterScope(src.unnest, rem_quals, rem_cols,
+                                               ctx, depth + 1)) {
+      return true;
+    }
+  }
+  for (const NamedExpression& item : stmt.SelectList()) {
+    if (ExprReferencesOuterScope(item.expression, rem_quals, rem_cols, ctx,
+                                 depth + 1)) {
+      return true;
+    }
+  }
+  if (ExprReferencesOuterScope(stmt.WhereClause(), rem_quals, rem_cols, ctx,
+                               depth + 1) ||
+      ExprReferencesOuterScope(stmt.Having(), rem_quals, rem_cols, ctx,
+                               depth + 1) ||
+      ExprReferencesOuterScope(stmt.Qualify(), rem_quals, rem_cols, ctx,
+                               depth + 1)) {
+    return true;
+  }
+  for (const Expression& expr : stmt.GroupBy()) {
+    if (ExprReferencesOuterScope(expr, rem_quals, rem_cols, ctx, depth + 1)) {
+      return true;
+    }
+  }
+  for (const Expression& expr : stmt.DistinctOn()) {
+    if (ExprReferencesOuterScope(expr, rem_quals, rem_cols, ctx, depth + 1)) {
+      return true;
+    }
+  }
+  for (const auto& term : stmt.OrderBy()) {
+    if (ExprReferencesOuterScope(term.expression, rem_quals, rem_cols, ctx,
+                                 depth + 1)) {
+      return true;
+    }
+  }
+  for (const auto& br : stmt.UnionAll()) {
+    if (br != nullptr && SelectReferencesOuterScope(
+                             *br, outer_quals, outer_cols, ctx, depth + 1)) {
+      return true;
+    }
+  }
+  if (const auto& tree = stmt.GetSetOperationTree(); tree != nullptr) {
+    if (tree->first != nullptr &&
+        SelectReferencesOuterScope(*tree->first, outer_quals, outer_cols, ctx,
+                                   depth + 1)) {
+      return true;
+    }
+    for (const auto& br : tree->branches) {
+      if (br != nullptr && SelectReferencesOuterScope(
+                               *br, outer_quals, outer_cols, ctx, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
 //   (semijoin_domain_pushdown_in_subquery_sound)
@@ -5811,6 +6007,23 @@ bool RewritePushOuterSemiJoinDomainIntoInSubquery(SelectStatement* stmt,
   const auto& qe = conjs[in_idx]->AsQueryExpression();
   if (qe.Test()->Type() != TypeTag::kColumnValue) {
     return false;
+  }
+  {
+    std::unordered_set<std::string> outer_quals;
+    std::unordered_set<std::string> outer_cols;
+    for (const ResolvedBaseRel& r : rels) {
+      outer_quals.insert(AsciiLower(r.qualifier));
+      if (!r.has_explicit_alias) {
+        outer_quals.insert(AsciiLower(r.table_name));
+      }
+      for (slot_t c = 0; c < r.schema.ColumnCount(); ++c) {
+        outer_cols.insert(AsciiLower(r.schema.GetColumn(c).Name().name));
+      }
+    }
+    if (SelectReferencesOuterScope(*qe.Query(), outer_quals, outer_cols, ctx,
+                                   0)) {
+      return false;
+    }
   }
   const auto key_ref =
       ResolveColRef(qe.Test()->AsColumnValue().GetColumnName(), rels);
@@ -7178,7 +7391,8 @@ bool RewriteDistributeGroupedSumOverUnionAll(SelectStatement* root,
       }
       if (ne.expression->Type() == TypeTag::kAggregateExp) {
         const auto& agg = ne.expression->AsAggregateExpression();
-        if (agg.Distinct() ||
+        if (agg.Distinct() || agg.HasWhereFilter() || agg.NeedsGroupContext() ||
+            agg.IgnoreNulls() || agg.HasInnerGroupBy() ||
             (agg.GetType() != AggregationType::kSum &&
              agg.GetType() != AggregationType::kMin &&
              agg.GetType() != AggregationType::kMax) ||
@@ -9044,8 +9258,9 @@ bool RewriteCorrelatedSelfAvgToWindow(SelectStatement* root,
 //              FROM B LEFT OUTER JOIN (SELECT P.pk AS __m_pk FROM P WHERE Cp)
 //              __m_dim ON fk = __m_dim.__m_pk WHERE C) M
 // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-//   (scalar_agg_cross_join_merge_case1_sound,
-//    scalar_agg_cross_join_merge_case2_sound)
+//   (scalar_agg_cross_join_merge_case1_count_sound,
+//    scalar_agg_cross_join_merge_case1_sum_sound,
+//    scalar_agg_cross_join_merge_case2_left_join_sound)
 bool RewriteScalarAggCrossJoinMerge(SelectStatement* root,
                                     TransactionContext& ctx) {
   if (root == nullptr || root->Sources().size() < 2 ||
@@ -9086,7 +9301,8 @@ bool RewriteScalarAggCrossJoinMerge(SelectStatement* root,
         return false;
       }
       const auto& agg = item.expression->AsAggregateExpression();
-      if (agg.HasWhereFilter()) {
+      if (agg.HasWhereFilter() || agg.NeedsGroupContext() ||
+          agg.IgnoreNulls() || agg.HasInnerGroupBy()) {
         return false;
       }
       const AggregationType at = agg.GetType();
@@ -9407,10 +9623,15 @@ bool RewriteScalarAggCrossJoinMerge(SelectStatement* root,
   const Schema& extra_schema = extra_tbl_or.Value()->GetSchema();
   const std::string extra_qual =
       extra_src->alias.empty() ? extra_src->table : extra_src->alias;
+  const std::string extra_qual_lower = AsciiLower(extra_qual);
+  const std::string extra_table_lower = AsciiLower(extra_src->table);
   auto col_belongs_to_extra = [&](const ColumnName& cn) -> bool {
-    if (!cn.schema.empty() && cn.schema != extra_qual &&
-        cn.schema != extra_src->table) {
-      return false;
+    if (!cn.schema.empty()) {
+      const std::string schema_lower = AsciiLower(cn.schema);
+      if (schema_lower != extra_qual_lower &&
+          schema_lower != extra_table_lower) {
+        return false;
+      }
     }
     return extra_schema.Offset(ColumnName("", cn.name)) >= 0;
   };

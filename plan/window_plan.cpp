@@ -39,9 +39,10 @@ namespace tinylamb {
 namespace {
 
 // Window outputs are Null-typed: the executor's column vectors adopt the
-// first non-null computed type (DataChunk's inferred storage). The window
-// call's own ResultType is a placeholder (always VARCHAR) that must not leak
-// into schemas; dynamic evaluation stays the authority.
+// first non-null computed type (DataChunk's inferred storage). Even though
+// WindowFunctionCallExpression::ResultType now resolves a static type per
+// window function, the plan keeps kNull so dynamic evaluation remains the
+// runtime authority.
 Schema BuildWindowSchema(const Schema& input,
                          const std::vector<NamedExpression>& outputs) {
   std::vector<Column> columns;

@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_f5f00ef88c
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_9724ee3e84
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_66b9190a51
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_AsciiOnly_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_66b9190a51.V1 (power_const power_id)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_9724ee3e84.V1 (power_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_f5f00ef88c.V1 (samples)
 
@@ -100,36 +102,7 @@ private theorem bad_flatten_replicate (k : Nat) (s : Bytes) :
     constant-one table [1,1]. -/
 
 
-private theorem power_id : ∀ n : Nat, power n [0, 1] = [0, 1] := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      unfold power
-      split
-      · decide
-      · rename_i hn
-        have hlt : n / 2 < n := Nat.div_lt_self (by omega) (by decide)
-        have hh := ih (n / 2) hlt
-        simp [hh, chain, applyT]
 
-private theorem power_const : ∀ n : Nat, power n [1, 1] = if n = 0 then [0, 1] else [1, 1] := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      unfold power
-      split
-      · rename_i hn
-        subst n
-        decide
-      · rename_i hn
-        have hlt : n / 2 < n := Nat.div_lt_self (by omega) (by decide)
-        have hh := ih (n / 2) hlt
-        by_cases hhalf : n / 2 = 0
-        · have hn1 : n = 1 := by omega
-          subst n
-          simp [hh, chain, applyT]
-        · have hh' : power (n / 2) [1, 1] = [1, 1] := by simpa [hhalf] using hh
-          simp [hh', chain, applyT]
 
 private theorem compile_table (x : Rope) :
     compile reader x = if (∃ b ∈ expand x, 128 ≤ b) then [1, 1] else [0, 1] := by

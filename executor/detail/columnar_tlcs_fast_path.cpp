@@ -183,7 +183,11 @@ class SingleIntWorkerTable {
     return counts_only_[gid];
   }
   [[nodiscard]] int64_t NullCount() const noexcept {
-    return count_star_only_ ? null_count_only_ : null_aggs_[0].count;
+    if (!has_null_) {
+      return 0;
+    }
+    return count_star_only_ ? null_count_only_
+                            : (null_aggs_.empty() ? 0 : null_aggs_[0].count);
   }
   [[nodiscard]] bool IsCountStarOnly() const noexcept {
     return count_star_only_;
@@ -2166,8 +2170,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   stderr,
                   "[TLCS-AGG-OK] mono-block-run scan=%.2fms merge=%.2fms "
                   "blocks=%zu surv=%zu\n",
-                  ColumnarMsSince(scan_begin), ColumnarMsSince(merge_begin), mblocks.size(),
-                  emit_count);
+                  ColumnarMsSince(scan_begin), ColumnarMsSince(merge_begin),
+                  mblocks.size(), emit_count);
             }
             if (plan_runtime != nullptr) {
               const double scan_ms = ColumnarMsSince(scan_begin);
@@ -4063,19 +4067,21 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             survivors.begin(),
             survivors.begin() + static_cast<std::ptrdiff_t>(emit_count),
             survivors.end(), cmp_rows);
-      } else if (
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
-              nullptr &&
-          !bounded_topk && fast_order_kind == FastSingleOrderKind::kInt &&
-          plan_order.size() == 1 && survivors.size() >= 1024 &&
-          // Lean proof:
-          // lean/TinylambOpt/ResearchProofs/StableRadix.lean
-          // (sound)
-          TryStableRadixSortNullableInt64(
-              survivors, plan_order[0].order.Ascending(),
-              plan_order[0].order.NullsFirst(),
-              [](const FinalGroupRow& r) noexcept { return r.num_null; },
-              [](const FinalGroupRow& r) noexcept { return r.num_int; })) {
+      } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
+                     nullptr &&
+                 !bounded_topk &&
+                 fast_order_kind == FastSingleOrderKind::kInt &&
+                 plan_order.size() == 1 && survivors.size() >= 1024 &&
+                 // Lean proof:
+                 // lean/TinylambOpt/ResearchProofs/StableRadix.lean
+                 // (sound)
+                 TryStableRadixSortNullableInt64(
+                     survivors, plan_order[0].order.Ascending(),
+                     plan_order[0].order.NullsFirst(),
+                     [](const FinalGroupRow& r) noexcept { return r.num_null; },
+                     [](const FinalGroupRow& r) noexcept {
+                       return r.num_int;
+                     })) {
       } else {
         std::sort(survivors.begin(), survivors.end(), cmp_rows);
       }
@@ -4142,10 +4148,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       (void)std::fprintf(stderr,
                          "[TLCS-AGG-OK] grouped dir=%.2fms scan=%.2fms "
                          "merge=%.2fms cands=%zu/%u rows=%zu/%zu groups=%zu\n",
-                         dir_ms, ColumnarMsSince(scan_begin), ColumnarMsSince(merge_begin),
-                         candidate_blocks.size(), tlcs->BlockCount(),
-                         total_scanned.load(), total_matching.load(),
-                         total_merged_groups);
+                         dir_ms, ColumnarMsSince(scan_begin),
+                         ColumnarMsSince(merge_begin), candidate_blocks.size(),
+                         tlcs->BlockCount(), total_scanned.load(),
+                         total_matching.load(), total_merged_groups);
     }
     if (plan_runtime != nullptr) {
       const double scan_ms = ColumnarMsSince(scan_begin);
@@ -4505,7 +4511,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           }
 
           // Build NULL-safe (`IS NOT DISTINCT FROM`) open-addressed lookup
-          // table over the `n_win <= 256` winning physical key tuples!
+          // table over the `n_win <= 1024` winning physical key tuples!
           std::vector<RuntimeKeyCell> win_phys_keys(n_win * n_phys);
           std::vector<RuntimeKeyCell> win_full_keys(n_win * key_specs.size());
           bool key_conv_ok = true;
@@ -5205,23 +5211,22 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                           continue;
                         }
                         const uint64_t cnt = wc[c];
-                        const uint64_t len =
-                            vch->dict->StringEntryAt(c).size();
+                        const uint64_t len = vch->dict->StringEntryAt(c).size();
                         if (ls.kind == ColAggKind::kSumByteLen) {
                           const __int128 prod = static_cast<__int128>(cnt) *
                                                 static_cast<__int128>(len);
                           const __int128 next =
                               static_cast<__int128>(st.int_val) + prod;
                           if (next > std::numeric_limits<int64_t>::max()) {
-                            p2_status[tid] = StatusError(
-                                StatusCode::kIsInfinity,
-                                "integer overflow in SUM");
+                            p2_status[tid] =
+                                StatusError(StatusCode::kIsInfinity,
+                                            "integer overflow in SUM");
                             return;
                           }
                           st.int_val = static_cast<int64_t>(next);
                         } else {
-                          st.double_val +=
-                              static_cast<double>(cnt) * static_cast<double>(len);
+                          st.double_val += static_cast<double>(cnt) *
+                                           static_cast<double>(len);
                         }
                         st.count += static_cast<int64_t>(cnt);
                         st.has_value = true;
@@ -5341,7 +5346,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 std::atomic<size_t> next_ds{0};
                 RETURN_IF_FAIL(RunParallelTasks(dworkers, [&](size_t dtid) {
                   QueryMemoryCharge set_charge;
-                  FlatIntKeyMap<uint8_t> dset;
+                  FlatIntKeyMap<uint16_t> dset;
                   while (true) {
                     const size_t s =
                         next_ds.fetch_add(1, std::memory_order_relaxed);
@@ -5358,15 +5363,21 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                     dset.Clear();
                     for (size_t w = 0; w < p2_workers; ++w) {
                       for (const WinDistPair& pr : dist_shards[s][w]) {
-                        // Pack `(win_id <= 255)` + 64-bit `dv` via secondary
-                        // per-win bitmask inside `FlatIntKeyMap<uint8_t>` when
-                        // `n_win <= 8`, or hash-mixed `(win_id, dv)` when `dv`
-                        // fits 56 bits; use exact `unordered_set` fallback
-                        // when 64-bit full width with `n_win > 1` is needed.
+                        // For `n_win <= 8`, pack per-win membership as an
+                        // 8-bit bitmask inside `FlatIntKeyMap<uint16_t>` keyed
+                        // by 64-bit `dv` (uint16_t avoids colliding with
+                        // FlatIntKeyMap<uint8_t>'s 0xFF empty-slot sentinel
+                        // when all 8 bits are set); larger `n_win` takes the
+                        // exact `unordered_set<PairKey, PairHash>` path below.
                         if (n_win <= 8) {
-                          uint8_t* ptr = dset.TryEmplace(pr.dv);
+                          uint16_t* ptr =
+                              dset.TryEmplaceCharged(pr.dv, set_charge);
+                          if (ptr == nullptr) {
+                            dstatus[dtid] = Status::kMemoryLimitExceeded;
+                            return;
+                          }
                           const auto bit =
-                              static_cast<uint8_t>(1U << pr.win_id);
+                              static_cast<uint16_t>(1U << pr.win_id);
                           if ((*ptr & bit) == 0U) {
                             *ptr |= bit;
                             ++thread_dcounts[dtid][pr.win_id];
@@ -5390,6 +5401,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                                          0x9e3779b97f4a7c15ULL)));
                         }
                       };
+                      QueryMemoryCharge exact_charge;
+                      if (!exact_charge.TryAdd(total_pairs * 48)) {
+                        dstatus[dtid] = Status::kMemoryLimitExceeded;
+                        return;
+                      }
                       std::unordered_set<PairKey, PairHash> exact_set;
                       exact_set.reserve(total_pairs);
                       for (size_t w = 0; w < p2_workers; ++w) {
@@ -5404,8 +5420,17 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   }
                 }));
                 for (size_t dtid = 0; dtid < dworkers; ++dtid) {
-                  for (size_t w = 0; w < n_win; ++w) {
-                    sharded_dist_counts[w] += thread_dcounts[dtid][w];
+                  if (dstatus[dtid] == StatusCode::kMemoryLimitExceeded) {
+                    merge_mem_exceeded = true;
+                    break;
+                  }
+                  RETURN_IF_FAIL(dstatus[dtid]);
+                }
+                if (!merge_mem_exceeded) {
+                  for (size_t dtid = 0; dtid < dworkers; ++dtid) {
+                    for (size_t w = 0; w < n_win; ++w) {
+                      sharded_dist_counts[w] += thread_dcounts[dtid][w];
+                    }
                   }
                 }
               }

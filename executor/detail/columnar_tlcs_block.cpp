@@ -52,7 +52,7 @@ struct FastNumericPred {
 
 template <typename PredFn>
 void ApplyFirstPred(uint32_t rc, std::vector<uint32_t>* cand_rows,
-                    PredFn&& pred) noexcept {
+                    PredFn&& pred) {
   cand_rows->resize(rc);
   uint32_t* out = cand_rows->data();
   size_t k = 0;

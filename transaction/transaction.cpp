@@ -520,6 +520,12 @@ void Transaction::FinishRunningNoexcept() noexcept {
         }
       }
       if (!IsFinished()) {
+        MarkAbortStarted();
+        try {
+          manager->RemoveWaitForEdgesOf(txn_id_);
+        } catch (...) {
+          failed_.store(true, std::memory_order_release);
+        }
         if (manager->recovery_ == nullptr && HasLogRecord() &&
             manager->page_manager_ != nullptr) {
           manager->fail_stop_.store(true, std::memory_order_release);
@@ -619,7 +625,7 @@ Transaction::Transaction(Transaction&& o) noexcept
       snapshot_ts_(o.snapshot_ts_),
       read_set_count_(o.read_set_count_),
       staged_bytes_(o.staged_bytes_),
-      shard_epoch_(o.shard_epoch_),
+      shard_epoch_(NextShardEpoch()),
       write_epoch_(o.write_epoch_.load(std::memory_order_acquire)),
       read_state_mutex_(std::move(o.read_state_mutex_)),
       // chain_mu_ is not in the init list on purpose: it stays per-object.
@@ -641,12 +647,13 @@ Transaction::Transaction(Transaction&& o) noexcept
       finish_hooks_(std::move(o.finish_hooks_)),
       serialization_scratch_(std::move(o.serialization_scratch_)),
       read_set_(std::move(o.read_set_)),
+      mutated_incarnations_(std::move(o.mutated_incarnations_)),
+      layout_generation_checks_(std::move(o.layout_generation_checks_)),
       version_read_caches_(std::move(o.version_read_caches_)),
       write_set_(std::move(o.write_set_)),
       write_set_spill_store_(std::move(o.write_set_spill_store_)),
       wal_reread_mode_(o.wal_reread_mode_),
       has_log_(o.has_log_.load(std::memory_order_relaxed)),
-      has_table_drop_(o.has_table_drop_.load(std::memory_order_acquire)),
       finish_hooks_finalized_(
           o.finish_hooks_finalized_.load(std::memory_order_acquire)),
       status_(o.status_.load(std::memory_order_relaxed)),
@@ -672,6 +679,7 @@ Transaction::Transaction(Transaction&& o) noexcept
   o.wal_reread_mode_ = false;
   o.staged_bytes_ = 0;
   o.read_set_count_ = 0;
+  o.shard_epoch_ = 0;
 }
 
 Status Transaction::PreCommit() { return PreCommitImpl(nullptr); }
@@ -729,22 +737,37 @@ Status Transaction::Abort() {
     return Status::kRuntimeError;
   }
   if (transaction_manager_->recovery_ == nullptr) {
+    MarkAbortStarted();
+    transaction_manager_->RemoveWaitForEdgesOf(txn_id_);
+    Status undo_error = Status::kSuccess;
     if (HasLogRecord() && transaction_manager_->page_manager_ != nullptr) {
       transaction_manager_->fail_stop_.store(true, std::memory_order_release);
     }
     if (transaction_manager_->page_manager_ != nullptr &&
         !staged_records_.empty()) {
-      transaction_manager_->page_manager_->ApplyTransactionAbort(
-          txn_id_, staged_records_);
+      try {
+        transaction_manager_->page_manager_->ApplyTransactionAbort(
+            txn_id_, staged_records_);
+      } catch (...) {
+        undo_error = StatusError(StatusCode::kRuntimeError,
+                                 "abort undo threw without recovery");
+        transaction_manager_->fail_stop_.store(true, std::memory_order_release);
+      }
       staged_records_.clear();
     }
     staged_charge_.ReleaseAll();
     staged_bytes_ = 0;
     wal_reread_mode_ = false;
-    transaction_manager_->AbortVersions(*this);
+    try {
+      transaction_manager_->AbortVersions(*this);
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
     status_.store(TransactionStatus::kAborted, std::memory_order_release);
     transaction_manager_->ForgetTransaction(*this);
     FinalizeFinishHooks();
+    if (undo_error != Status::kSuccess) {
+      return undo_error;
+    }
     return HasLogRecord() ? Status::kRuntimeError : Status::kSuccess;
   }
   return transaction_manager_->Abort(*this);
@@ -980,7 +1003,7 @@ Transaction::VersionCacheShard& Transaction::ThreadShard() {
   // entries when a destroyed transaction's address or id is reused.
   thread_local uint64_t owner_epoch = 0;
   thread_local VersionCacheShard* shard = nullptr;
-  if (owner_epoch == shard_epoch_ && shard != nullptr) {
+  if (shard_epoch_ != 0 && owner_epoch == shard_epoch_ && shard != nullptr) {
     return *shard;
   }
   std::scoped_lock state_guard(*read_state_mutex_);
@@ -989,12 +1012,14 @@ Transaction::VersionCacheShard& Transaction::ThreadShard() {
   if (!entry) {
     entry = std::make_unique<VersionCacheShard>();
   }
-  owner_epoch = shard_epoch_;
-  shard = entry.get();
-  return *shard;
+  if (shard_epoch_ != 0) {
+    owner_epoch = shard_epoch_;
+    shard = entry.get();
+  }
+  return *entry;
 }
 
-uint64_t Transaction::NextShardEpoch() {
+uint64_t Transaction::NextShardEpoch() noexcept {
   static std::atomic<uint64_t> counter{1};
   return counter.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1041,10 +1066,15 @@ StatusOr<std::string_view> Transaction::ReadVersion(
       const auto found = shard.entries.find(rp);
       if (found != shard.entries.end() &&
           CacheEntryCurrent(found->second.epoch)) {
-        return std::string_view(found->second.value);
+        return std::string_view(*found->second.value);
       }
     }
   }
+  // Sample write_epoch_ BEFORE reading from the version shard so a concurrent
+  // InvalidatePageVersions() (which erases shards and then bumps write_epoch_)
+  // cannot race with cache insertion and leave a pre-invalidation value
+  // stamped with the post-invalidation epoch.
+  const uint64_t epoch_before = write_epoch_.load(std::memory_order_acquire);
   StatusOr<std::optional<std::string>> visible =
       transaction_manager_->ReadVersion(*this, rp, physical, resolve_head);
   if (!visible.HasValue()) {
@@ -1071,56 +1101,71 @@ StatusOr<std::string_view> Transaction::ReadVersion(
   VersionCacheShard& shard = ThreadShard();
   std::scoped_lock shard_lock(shard.mutex);
   constexpr size_t kMaxVersionReadCache = 4096;
+  constexpr size_t kMaxVersionReadCacheBytes = 1ULL << 20;  // 1 MiB / shard
   constexpr size_t kMaxRetiredViews = 4096;
-  if (!read_only_) {
-    // Read-write transactions never consult the cache (the lookup above is
-    // read_only_-gated for the read-your-writes guarantee), so a keyed map
-    // entry would be write-only overhead.  The retired pool is already the
-    // bounded keep-alive for handed-out views; park the served string there
-    // directly and bound it the same way.
-    shard.retired.push_back(std::move(*served));
-    if (shard.retired.size() > kMaxRetiredViews) {
-      shard.retired.erase(shard.retired.begin(),
-                          shard.retired.begin() + static_cast<std::ptrdiff_t>(
-                                                      shard.retired.size() -
-                                                      (kMaxRetiredViews / 2)));
+  constexpr size_t kMinRetiredViews = 16;
+  constexpr size_t kMaxRetiredViewBytes = 1ULL << 20;  // 1 MiB / shard
+  auto trim_retired = [&shard]() {
+    while (shard.retired.size() > kMaxRetiredViews ||
+           (shard.retired.size() > kMinRetiredViews &&
+            shard.retired_bytes > kMaxRetiredViewBytes)) {
+      const size_t front_bytes = shard.retired.front()->size();
+      shard.retired_bytes = shard.retired_bytes > front_bytes
+                                ? shard.retired_bytes - front_bytes
+                                : 0;
+      shard.retired.pop_front();
     }
-    return std::string_view(shard.retired.back());
+  };
+  if (!read_only_ ||
+      write_epoch_.load(std::memory_order_acquire) != epoch_before) {
+    // Read-write transactions never consult the cache (the lookup above is
+    // read_only_-gated for the read-your-writes guarantee), and a read-only
+    // transaction whose write_epoch_ advanced concurrently (e.g.
+    // InvalidatePageVersions) must not cache a pre-invalidation value. Park
+    // the served string in the retired pool directly so the returned view
+    // stays valid without polluting shard.entries.
+    shard.retired_bytes += served->size();
+    shard.retired.push_back(std::make_unique<std::string>(std::move(*served)));
+    trim_retired();
+    return std::string_view(*shard.retired.back());
   }
-  const uint64_t epoch = write_epoch_.load(std::memory_order_acquire);
+  const uint64_t epoch = epoch_before;
   // Retire the previously cached string for this key (if any): a caller may
   // still hold a view into it from an earlier read of the same row.
   auto existing = shard.entries.find(rp);
   if (existing != shard.entries.end()) {
+    const size_t old_bytes = existing->second.value->size();
+    shard.entries_bytes =
+        shard.entries_bytes > old_bytes ? shard.entries_bytes - old_bytes : 0;
+    shard.retired_bytes += old_bytes;
     shard.retired.push_back(std::move(existing->second.value));
   }
+  const size_t new_bytes = served->size();
   auto [iter, inserted] = shard.entries.insert_or_assign(
-      rp, VersionCacheEntry{.epoch = epoch, .value = std::move(*served)});
-  if (shard.entries.size() > kMaxVersionReadCache) {
-    // Evict a single entry (never the one just inserted): the retired pool
-    // keeps the evicted string readable for callers that still hold a view
-    // into it.
+      rp, VersionCacheEntry{
+              .epoch = epoch,
+              .value = std::make_unique<std::string>(std::move(*served)),
+          });
+  shard.entries_bytes += new_bytes;
+  while (shard.entries.size() > kMaxVersionReadCache ||
+         (shard.entries.size() > 1 &&
+          shard.entries_bytes > kMaxVersionReadCacheBytes)) {
+    // Evict entries (never the one just inserted): the retired pool keeps the
+    // evicted strings readable for callers that still hold a view into them.
     auto victim = shard.entries.begin();
     if (victim == iter) {
       ++victim;
     }
+    const size_t victim_bytes = victim->second.value->size();
+    shard.entries_bytes = shard.entries_bytes > victim_bytes
+                              ? shard.entries_bytes - victim_bytes
+                              : 0;
+    shard.retired_bytes += victim_bytes;
     shard.retired.push_back(std::move(victim->second.value));
     shard.entries.erase(victim);
   }
-  // The retired pool exists so recently evicted strings stay alive while a
-  // consumer finishes with their views.  Once it grows past its bound the
-  // oldest half is beyond any plausible in-flight view window and is freed;
-  // this bounds the NUMBER of retired strings at roughly twice the
-  // live-entry count. Each string is a full row image, so a workload of very
-  // wide VARCHAR rows can still consume far more than 2x the live bytes;
-  // the bound is on entry count, not memory.
-  if (shard.retired.size() > kMaxRetiredViews) {
-    shard.retired.erase(shard.retired.begin(),
-                        shard.retired.begin() +
-                            static_cast<std::ptrdiff_t>(
-                                shard.retired.size() - (kMaxRetiredViews / 2)));
-  }
-  return std::string_view(iter->second.value);
+  trim_retired();
+  return std::string_view(*iter->second.value);
 }
 
 void Transaction::RegisterVersionWrite(const RowPosition& rp,

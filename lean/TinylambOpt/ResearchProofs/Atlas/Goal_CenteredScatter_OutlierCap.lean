@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1f12f7a0e6
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CenteredScatter_OutlierCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1f12f7a0e6.V1 (measure_eq_moment)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (flatMap_map le_max_of_mem measure_cons min_le_of_mem pairs_cons sum_map_sq_sub zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
@@ -31,17 +33,6 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 
 
-private theorem moment (x : Series) :
-    CenteredScatter.measure x =
-      (x.length : Int) * (x.map (fun v => v^2)).sum - x.sum^2 := by
-  induction x with
-  | nil => simp [CenteredScatter.measure, pairs]
-  | cons a xs ih =>
-      rw [measure_cons, sum_map_sq_sub, ih]
-      simp only [List.length_cons, List.sum_cons, List.map_cons]
-      have hcast : (((xs.length + 1 : Nat) : Int)) = (xs.length : Int) + 1 := by simp
-      rw [hcast]
-      grind
 
 
 
@@ -92,7 +83,7 @@ private theorem sum_centered (lo hi : Int) (x : Series) :
 private theorem bound_of_bounds (lo hi : Int) (x : Series)
     (hx : ∀ a ∈ x, lo ≤ a ∧ a ≤ hi) :
     4 * CenteredScatter.measure x ≤ (x.length : Int)^2 * (hi - lo)^2 := by
-  rw [moment]
+  rw [measure_eq_moment]
   have hsum := sum_centered_le lo hi x hx
   rw [sum_centered lo hi x] at hsum
   have hA : 0 ≤ (x.length : Int) * (hi - lo)^2 -

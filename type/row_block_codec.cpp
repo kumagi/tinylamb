@@ -132,16 +132,25 @@ size_t EstimateValueMemoryBytes(const Value& val) noexcept {
     case ValueType::kInt64:
     case ValueType::kDate:
     case ValueType::kDouble:
+      // Scalar overwrites intentionally retain any prior OwnedValuePayload
+      // behind the type tag; include its heap footprint so OOC memory
+      // accounting never undercounts reused Value slots.
+      total += val.owned_data.RetainedHeapBytes();
       break;
-    case ValueType::kVarChar:
+    case ValueType::kVarChar: {
       // OwnedValuePayload only allocates a StringPayload for a non-empty
-      // string; an empty VARCHAR owns no heap header at all, so charging the
-      // conservative bound for every value (including empty strings in a
-      // string-heavy workload) would inflate the OOC budget estimate.
-      if (!val.value.varchar_value.empty()) {
-        total += kHeapPayloadOverhead + val.value.varchar_value.size();
-      }
+      // string; an empty VARCHAR owns no heap header at all unless a reused
+      // slot still retains a prior StringPayload buffer. Charge the larger of
+      // the retained capacity footprint and the live string_view footprint so
+      // both reused shrunk slots and borrowed views are accounted accurately.
+      const size_t retained = val.owned_data.RetainedHeapBytes();
+      const size_t live =
+          val.value.varchar_value.empty()
+              ? size_t{0}
+              : kHeapPayloadOverhead + val.value.varchar_value.size();
+      total += std::max(retained, live);
       break;
+    }
     case ValueType::kArray: {
       const auto& elements = val.ArrayElements();
       total += kHeapPayloadOverhead + val.ArrayElementSqlType().size();
@@ -161,6 +170,9 @@ size_t EstimateValueMemoryBytes(const Value& val) noexcept {
 
 size_t EstimateRowMemoryBytes(const Row& row) noexcept {
   size_t total = sizeof(Row);
+  if (row.values_.capacity() > row.values_.size()) {
+    total += (row.values_.capacity() - row.values_.size()) * sizeof(Value);
+  }
   for (const Value& v : row.values_) {
     total += EstimateValueMemoryBytes(v);
   }
@@ -311,7 +323,12 @@ StatusOr<Row> DecodeSpillRow(std::string_view* src) {
                        "corrupt column count in row spill stream");
   }
   std::vector<Value> vals;
-  vals.reserve(col_count);
+  // A corrupt col_count can still be close to the remaining byte count, so
+  // sizeof(Value) * col_count would be a huge upfront allocation. Reserve only
+  // a small prefix and grow incrementally as columns are decoded.
+  constexpr uint32_t kUpfrontColumnReserve = 4096;
+  vals.reserve(col_count < kUpfrontColumnReserve ? col_count
+                                                 : kUpfrontColumnReserve);
   for (uint32_t i = 0; i < col_count; ++i) {
     ASSIGN_OR_RETURN(Value, v, DecodeSpillValue(src));
     vals.push_back(std::move(v));

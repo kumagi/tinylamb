@@ -41,8 +41,7 @@ graph TD
 
 ## 実装の詳細
 
-キー型は `SupportsLateMaterializationKeyType` (非 unsigned の固定幅と
-文字列) に制限されます。build 側は key + RowPosition のみを保持し、
+キー型は `SupportsLateMaterializationKeyType` (signed `INT64` と `DATE` のみ; `UINT64` や `VARCHAR` 等は対象外) に制限されます。build 側は key + RowPosition のみを保持し、
 probe で生き残った位置だけをヒープへ再アクセスするため、
 ワイド表 × 高選択率の結合で I/O とメモリが大幅に減ります。
 

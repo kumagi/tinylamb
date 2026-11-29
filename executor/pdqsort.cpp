@@ -88,9 +88,9 @@ int CompareMaterializedKeys(const MaterializedKeys& lhs,
   return 0;
 }
 
-// `validate` preserves the two public overloads' existing gate: the pair
-// overload always validates before sorting, the plain-Row overload only does
-// so when the caller supplies an error status.
+// Materialize sort keys, validate every key image before sorting (even when
+// `error` is null, so a failed key evaluation never reaches std::sort), and
+// permute `rows` into sorted order.
 template <typename Rows, typename Project>
 void SortByMaterializedKeys(Rows& rows, const Schema& schema,
                             const std::vector<SortExecutor::Key>& keys,
@@ -121,8 +121,9 @@ void SortByMaterializedKeys(Rows& rows, const Schema& schema,
   for (const MaterializedKeys& image : images) {
     const Status checked = ObserveSortKeys(orders, image.values);
     if (!checked.ok()) {
-      if (validation_error->ok()) { *validation_error = checked;
-}
+      if (validation_error->ok()) {
+        *validation_error = checked;
+      }
       return;
     }
   }

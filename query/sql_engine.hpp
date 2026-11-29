@@ -64,7 +64,9 @@ class QueryResult {
         column_types_(std::move(column_types)) {}
 
   bool Next(Row* row);
-  // Lean proof: lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean (sound)
+  // Lean proof:
+  // lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
+  // (sound)
   size_t NextBatch(DataChunk* chunk, size_t max_rows = kDefaultVectorSize);
   // Streaming methods preserve rows emitted before a later executor failure.
   // Check GetStatus() after iteration before treating the result as complete.
@@ -170,6 +172,16 @@ class SqlEngine {
 
   void SetForceRelationalFallback(bool force) {
     force_relational_fallback_ = force;
+  }
+  void SetForceCascadesGroupedRoute(bool force) {
+    force_cascades_grouped_route_ = force;
+  }
+  [[nodiscard]] bool ForceCascadesGroupedRoute() const {
+    return force_cascades_grouped_route_;
+  }
+  void SetBypassTemplateCache(bool bypass) { bypass_template_cache_ = bypass; }
+  [[nodiscard]] bool BypassTemplateCache() const {
+    return bypass_template_cache_;
   }
   // SELECT ... FOR UPDATE lock acquisition policy.  GoogleSQL has no
   // NOWAIT/SKIP LOCKED grammar (the frontend's parser stops at FOR UPDATE), so
@@ -336,10 +348,11 @@ class SqlEngine {
   };
 
   // Re-registers persisted view definitions into the session ViewRegistry
-  // when the catalog's schema epoch moved (CREATE/DROP VIEW bump it).  The
-  // registry is thread_local, so the "registered at (database, epoch)" stamp
-  // is per-thread (T485): a quiet statement's cost stays one compare, no
-  // matter how many SqlEngine wrappers that thread constructs.
+  // when the catalog's schema epoch or session scope moved (CREATE/DROP VIEW
+  // bump the epoch). The registry is thread_local, so the "registered at
+  // (database, epoch, UdfSessionScope())" stamp is per-thread (T485): a quiet
+  // statement's cost stays one compare, no matter how many SqlEngine wrappers
+  // that thread constructs.
   Status EnsureViewsRegistered(TransactionContext& ctx);
 
   Database* database_;
@@ -363,14 +376,17 @@ class SqlEngine {
   bool dml_fold_applied_{false};
   std::vector<Value> plan_cache_parameters_;
   bool force_relational_fallback_{false};
+  bool force_cascades_grouped_route_{false};
+  bool bypass_template_cache_{false};
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   std::vector<SharedGroupingCore> shared_grouping_cores_;
 
   // DML subquery folding prepares the inner SELECT recursively. That nested
   // prepare would otherwise leave `last_statement_type_` and the result
   // column metadata describing the inner SELECT, so the server would stream
-  // an UPDATE/DELETE/INSERT as a SELECT. Restore the whole per-statement
-  // metadata bundle on scope exit.
+  // an UPDATE/DELETE/INSERT as a SELECT, or let the inner prepare read/fill
+  // the outer statement's armed plan-cache candidate. Save and disarm on
+  // entry, and restore the whole per-statement metadata bundle on scope exit.
   struct NestedPrepareState {
    private:
     SqlEngine& engine_;
@@ -384,6 +400,11 @@ class SqlEngine {
     bool parse_failure_retryable_;
     std::string fingerprint_;
     std::vector<Value> parameters_;
+    bool dml_fold_applied_;
+    size_t fused_sibling_aggregates_;
+    size_t cte_restriction_pushdowns_;
+    size_t inner_prefix_pullups_;
+    size_t cte_materialization_attempts_;
 
    public:
     explicit NestedPrepareState(SqlEngine& engine)
@@ -397,7 +418,14 @@ class SqlEngine {
           parse_input_offset_(engine.last_parse_input_offset_),
           parse_failure_retryable_(engine.last_parse_failure_retryable_),
           fingerprint_(engine.plan_cache_fingerprint_),
-          parameters_(engine.plan_cache_parameters_) {}
+          parameters_(engine.plan_cache_parameters_),
+          dml_fold_applied_(engine.dml_fold_applied_),
+          fused_sibling_aggregates_(engine.fused_sibling_aggregates_),
+          cte_restriction_pushdowns_(engine.cte_restriction_pushdowns_),
+          inner_prefix_pullups_(engine.inner_prefix_pullups_),
+          cte_materialization_attempts_(engine.cte_materialization_attempts_) {
+      engine_.clear_plan_cache_candidate();
+    }
     NestedPrepareState(const NestedPrepareState&) = delete;
     NestedPrepareState& operator=(const NestedPrepareState&) = delete;
     NestedPrepareState(NestedPrepareState&&) = delete;
@@ -413,6 +441,15 @@ class SqlEngine {
       engine_.last_parse_failure_retryable_ = parse_failure_retryable_;
       engine_.plan_cache_fingerprint_ = std::move(fingerprint_);
       engine_.plan_cache_parameters_ = std::move(parameters_);
+      // Preserve any fold set inside this scope (callers set
+      // `dml_fold_applied_ = true` before `~NestedPrepareState` runs, and any
+      // nested fold must also suppress caching of the enclosing statement).
+      engine_.dml_fold_applied_ =
+          dml_fold_applied_ || engine_.dml_fold_applied_;
+      engine_.fused_sibling_aggregates_ = fused_sibling_aggregates_;
+      engine_.cte_restriction_pushdowns_ = cte_restriction_pushdowns_;
+      engine_.inner_prefix_pullups_ = inner_prefix_pullups_;
+      engine_.cte_materialization_attempts_ = cte_materialization_attempts_;
     }
   };
 };

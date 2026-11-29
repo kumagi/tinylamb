@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_0f48f1d67e
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8e6c1a7fcb
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedPlane_PlanePredicate
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8e6c1a7fcb.V1 (align8_ge)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0f48f1d67e.V1 (atByte_little little_byte_bit)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (mem_lanes)
 
@@ -24,12 +26,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.ByteAlignedPlane
 
 /-- `align 8 n` rounds up to a multiple of eight, hence is at least `n`. -/
-private theorem align8_ge (n : Nat) : n ≤ align 8 n := by
-  unfold align
-  have hdiv := Nat.div_add_mod (n + 7) 8
-  rw [Nat.mul_comm 8 ((n + 7) / 8)] at hdiv
-  have hmod := Nat.mod_lt (n + 7) (by omega : 0 < 8)
-  omega
 
 
 private def step (m i : Nat) (x acc c : Nat) : Nat :=

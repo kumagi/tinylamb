@@ -460,6 +460,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
               }
             } else if (spec_.preds.nulls.empty() &&
                        spec_.preds.inlists.empty() &&
+                       spec_.preds.derived_compares.empty() &&
                        spec_.preds.compares.size() == 1 &&
                        spec_.preds.compares[0].constant_payload &&
                        !spec_.preds.compares[0].is_double &&
@@ -1234,32 +1235,40 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
           return TopKWinnerComesFirst(a, b, spec_.sort_specs);
         });
 
-    std::unordered_map<uint32_t, std::unique_ptr<TlcsFile::DecodedBlock>>
-        decoded_cache;
+    // Decode one winning block at a time so peak decoded-block residency is
+    // O(1) block instead of O(keep) blocks when winners scatter across blocks.
+    const size_t emit_count =
+        final_end > spec_.offset ? final_end - spec_.offset : 0;
+    std::vector<Row> ordered_rows(emit_count);
+    std::unordered_map<uint32_t, std::vector<size_t>> winners_by_block;
+    winners_by_block.reserve(std::min<size_t>(emit_count, 256));
     for (size_t i = spec_.offset; i < final_end; ++i) {
-      const uint32_t bidx = merged[i].block_idx;
-      if (decoded_cache.contains(bidx)) {
-        continue;
-      }
-      auto blk = std::make_unique<TlcsFile::DecodedBlock>();
-      RETURN_IF_FAIL(spec_.tlcs->DecodeBlockColumns(
-          bidx, spec_.visible_to_full, spec_.table_schema, blk.get(), true));
-      decoded_cache.emplace(bidx, std::move(blk));
+      winners_by_block[merged[i].block_idx].push_back(i);
     }
-
-    size_t off = spec_.offset;
-    while (off < final_end) {
-      const size_t batch =
-          std::min<size_t>(final_end - off, kDefaultVectorSize);
-      DataChunk chunk(spec_.output_schema, batch);
-      for (size_t r = 0; r < batch; ++r) {
-        const TopKWinner& w = merged[off + r];
-        const auto& blk = *decoded_cache.at(w.block_idx);
-        for (size_t c = 0; c < spec_.visible_to_full.size(); ++c) {
-          chunk.ColumnAt(c).Append(
+    const size_t n_vis = spec_.visible_to_full.size();
+    for (const auto& [bidx, positions] : winners_by_block) {
+      TlcsFile::DecodedBlock blk;
+      RETURN_IF_FAIL(spec_.tlcs->DecodeBlockColumns(
+          bidx, spec_.visible_to_full, spec_.table_schema, &blk, true));
+      for (const size_t pos : positions) {
+        const TopKWinner& w = merged[pos];
+        std::vector<Value> vals;
+        vals.reserve(n_vis);
+        for (size_t c = 0; c < n_vis; ++c) {
+          vals.push_back(
               relational_detail::ValueFromChunkRow(blk.columns[c], w.row_idx));
         }
-        chunk.CommitBatchAppend(1);
+        ordered_rows[pos - spec_.offset] = Row(std::move(vals));
+      }
+    }
+
+    size_t off = 0;
+    while (off < emit_count) {
+      const size_t batch =
+          std::min<size_t>(emit_count - off, kDefaultVectorSize);
+      DataChunk chunk(spec_.output_schema, batch);
+      for (size_t r = 0; r < batch; ++r) {
+        chunk.Append(std::move(ordered_rows[off + r]));
       }
       queued_chunks_.push_back(std::move(chunk));
       off += batch;
@@ -1565,6 +1574,9 @@ bool TryBuildDirectColumnarScanSpec(
       preds.inlists.insert(preds.inlists.end(), sub.inlists.begin(),
                            sub.inlists.end());
       preds.nulls.insert(preds.nulls.end(), sub.nulls.begin(), sub.nulls.end());
+      preds.derived_compares.insert(preds.derived_compares.end(),
+                                    sub.derived_compares.begin(),
+                                    sub.derived_compares.end());
     } else if (frame.kind == Frame::Kind::kProjection) {
       const auto* proj = dynamic_cast<const ProjectionPlan*>(
           frame

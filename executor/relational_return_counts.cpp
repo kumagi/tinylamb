@@ -485,14 +485,16 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
               Expression probe_add =
                   BinaryExpressionExp(ConstantValueExp(base_date),
                                       BinaryOperation::kAdd, ab.Right());
-              const Value eval_v = probe_add->Evaluate(Row({}), Schema("", {}));
-              if (!eval_v.IsNull() && eval_v.type == ValueType::kDate) {
+              const StatusOr<Value> eval_or =
+                  probe_add->TryEvaluate(Row({}), Schema("", {}));
+              if (eval_or.HasValue() && !eval_or.Value().IsNull() &&
+                  eval_or.Value().type == ValueType::kDate) {
                 d3_idx = hr->first;
                 d3_date_slot = hr->second;
                 d1_idx = lr->first;
                 d1_date_slot = lr->second;
                 date_delta_days =
-                    eval_v.value.int_value - base_date.value.int_value;
+                    eval_or.Value().value.int_value - base_date.value.int_value;
                 continue;
               }
             }
@@ -554,8 +556,10 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     });
   };
 
-  if (!find_edge(*fact_idx, *inv_idx, &fact_item_slot, &inv_item_slot) ||
+  slot_t fact_inv_item_slot = 0;
+  if (!find_edge(*fact_idx, *inv_idx, &fact_inv_item_slot, &inv_item_slot) ||
       !find_edge(*fact_idx, item_idx, &fact_item_slot, &item_pk_slot) ||
+      fact_inv_item_slot != fact_item_slot ||
       !find_edge(*fact_idx, *d1_idx, &fact_d1_slot, &d1_pk_slot) ||
       !find_edge(*fact_idx, *d3_idx, &fact_d3_slot, &d3_pk_slot) ||
       !find_edge(*inv_idx, wh_idx, &inv_wh_slot, &wh_pk_slot)) {
@@ -682,12 +686,15 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   }
   std::vector<D1Info> d1_arr;
   std::vector<uint8_t> d1_present;
-  if (static_cast<uint64_t>(d1_max_sk - d1_min_sk) + 1 <= 200000) {
-    const size_t span = static_cast<size_t>(d1_max_sk - d1_min_sk) + 1;
+  const uint64_t d1_diff =
+      static_cast<uint64_t>(d1_max_sk) - static_cast<uint64_t>(d1_min_sk);
+  if (d1_min_sk <= d1_max_sk && d1_diff < 200000ULL) {
+    const size_t span = static_cast<size_t>(d1_diff) + 1;
     d1_arr.resize(span);
     d1_present.assign(span, 0);
     d1_map.ForEach([&](int64_t k, const D1Info& info) {
-      const auto off = static_cast<size_t>(k - d1_min_sk);
+      const auto off = static_cast<size_t>(static_cast<uint64_t>(k) -
+                                           static_cast<uint64_t>(d1_min_sk));
       d1_arr[off] = info;
       d1_present[off] = 1;
     });
@@ -697,7 +704,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       return nullptr;
     }
     if (!d1_present.empty()) {
-      const auto off = static_cast<size_t>(k - d1_min_sk);
+      const auto off = static_cast<size_t>(static_cast<uint64_t>(k) -
+                                           static_cast<uint64_t>(d1_min_sk));
       return d1_present[off] ? &d1_arr[off] : nullptr;
     }
     return d1_map.Find(k);
@@ -776,11 +784,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   }
   constexpr int64_t kMissingInt = std::numeric_limits<int64_t>::min();
   std::vector<int64_t> d2_week_arr;
-  if (static_cast<uint64_t>(d2_max_sk - d2_min_sk) + 1 <= 200000) {
-    d2_week_arr.assign(static_cast<size_t>(d2_max_sk - d2_min_sk) + 1,
-                       kMissingInt);
+  const uint64_t d2_diff =
+      static_cast<uint64_t>(d2_max_sk) - static_cast<uint64_t>(d2_min_sk);
+  if (d2_min_sk <= d2_max_sk && d2_diff < 200000ULL) {
+    d2_week_arr.assign(static_cast<size_t>(d2_diff) + 1, kMissingInt);
     d2_map.ForEach([&](int64_t k, int64_t wk) {
-      d2_week_arr[static_cast<size_t>(k - d2_min_sk)] = wk;
+      d2_week_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                      static_cast<uint64_t>(d2_min_sk))] = wk;
     });
   }
   auto lookup_d2 = [&](int64_t k) -> int64_t {
@@ -788,7 +798,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       return kMissingInt;
     }
     if (!d2_week_arr.empty()) {
-      return d2_week_arr[static_cast<size_t>(k - d2_min_sk)];
+      return d2_week_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                             static_cast<uint64_t>(d2_min_sk))];
     }
     const int64_t* p = d2_map.Find(k);
     return p ? *p : kMissingInt;
@@ -861,12 +872,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     }
   }
   std::vector<int64_t> d3_date_arr;
-  if (d3_map.Size() > 0 &&
-      static_cast<uint64_t>(d3_max_sk - d3_min_sk) + 1 <= 200000) {
-    d3_date_arr.assign(static_cast<size_t>(d3_max_sk - d3_min_sk) + 1,
-                       kMissingInt);
+  const uint64_t d3_diff =
+      static_cast<uint64_t>(d3_max_sk) - static_cast<uint64_t>(d3_min_sk);
+  if (d3_map.Size() > 0 && d3_min_sk <= d3_max_sk && d3_diff < 200000ULL) {
+    d3_date_arr.assign(static_cast<size_t>(d3_diff) + 1, kMissingInt);
     d3_map.ForEach([&](int64_t k, int64_t dt) {
-      d3_date_arr[static_cast<size_t>(k - d3_min_sk)] = dt;
+      d3_date_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                      static_cast<uint64_t>(d3_min_sk))] = dt;
     });
   }
   auto lookup_d3 = [&](int64_t k) -> int64_t {
@@ -874,7 +886,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       return kMissingInt;
     }
     if (!d3_date_arr.empty()) {
-      return d3_date_arr[static_cast<size_t>(k - d3_min_sk)];
+      return d3_date_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                             static_cast<uint64_t>(d3_min_sk))];
     }
     const int64_t* p = d3_map.Find(k);
     return p ? *p : kMissingInt;
@@ -892,7 +905,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         return false;
       }
       if (!bits.empty()) {
-        return bits[static_cast<size_t>(k - min_k)] != 0;
+        return bits[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                        static_cast<uint64_t>(min_k))] != 0;
       }
       return set.Find(k) != nullptr;
     }
@@ -950,9 +964,10 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                 g_min = std::min(g_min, c_pk.min_int);
                 g_max = std::max(g_max, c_pk.max_int);
               }
-              if (all_minmax && g_min <= g_max &&
-                  static_cast<uint64_t>(g_max - g_min) + 1 <= 2500000) {
-                const size_t span = static_cast<size_t>(g_max - g_min) + 1;
+              const uint64_t g_diff =
+                  static_cast<uint64_t>(g_max) - static_cast<uint64_t>(g_min);
+              if (all_minmax && g_min <= g_max && g_diff < 2500000ULL) {
+                const size_t span = static_cast<size_t>(g_diff) + 1;
                 std::vector<std::atomic<uint8_t>> seen(span);
                 for (auto& a : seen) {
                   a.store(0, std::memory_order_relaxed);
@@ -1005,8 +1020,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                         if (c_pk.has_null && c_pk.IsNull(r)) {
                           continue;
                         }
-                        const auto off =
-                            static_cast<size_t>(c_pk.IntAt(r) - g_min);
+                        const auto off = static_cast<size_t>(
+                            static_cast<uint64_t>(c_pk.IntAt(r)) -
+                            static_cast<uint64_t>(g_min));
                         if (seen[off].exchange(1, std::memory_order_relaxed) !=
                             0) {
                           dup_pk.store(true, std::memory_order_relaxed);
@@ -1026,8 +1042,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                         if (!hit) {
                           continue;
                         }
-                        const auto off =
-                            static_cast<size_t>(c_pk.IntAt(r) - g_min);
+                        const auto off = static_cast<size_t>(
+                            static_cast<uint64_t>(c_pk.IntAt(r)) -
+                            static_cast<uint64_t>(g_min));
                         if (seen[off].exchange(1, std::memory_order_relaxed) !=
                             0) {
                           dup_pk.store(true, std::memory_order_relaxed);
@@ -1085,11 +1102,14 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       if (df.set.Size() == 0) {
         return std::optional<Relation>{};
       }
-      const uint64_t span = static_cast<uint64_t>(df.max_k - df.min_k) + 1;
-      if (span <= 2500000) {
-        df.bits.assign(static_cast<size_t>(span), 0);
+      const uint64_t diff =
+          static_cast<uint64_t>(df.max_k) - static_cast<uint64_t>(df.min_k);
+      if (diff < 2500000ULL) {
+        const size_t span = static_cast<size_t>(diff) + 1;
+        df.bits.assign(span, 0);
         df.set.ForEach([&](int64_t k, uint8_t) {
-          df.bits[static_cast<size_t>(k - df.min_k)] = 1;
+          df.bits[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                      static_cast<uint64_t>(df.min_k))] = 1;
         });
       }
     }
@@ -1206,6 +1226,7 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   const size_t cs_blocks = cs_store->blocks.size();
   const size_t cs_workers = std::max<size_t>(1, ParallelWorkerCount(cs_blocks));
   std::vector<std::vector<LiveSale>> worker_sales(cs_workers);
+  std::atomic<bool> qty_overflow{false};
   auto scan_cs = [&](size_t w) {
     auto& out_vec = worker_sales[w];
     for (size_t b = w; b < cs_blocks; b += cs_workers) {
@@ -1260,10 +1281,19 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         }
         const bool r1_null = c_r1.has_null && c_r1.IsNull(r);
         const bool r2_null = c_r2.has_null && c_r2.IsNull(r);
+        const __int128 scaled = static_cast<__int128>(c_qt.IntAt(r)) *
+                                static_cast<__int128>(qty_scale);
+        if (scaled <
+                static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+            scaled >
+                static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+          qty_overflow.store(true, std::memory_order_relaxed);
+          return;
+        }
         LiveSale ls;
         ls.item_sk = isk;
         ls.week_seq = d1i->week_seq;
-        ls.qty_limit = c_qt.IntAt(r) * qty_scale;
+        ls.qty_limit = static_cast<int64_t>(scaled);
         ls.promo_cnt_val = pc;
         ls.ret_k1 =
             r1_null ? std::numeric_limits<int64_t>::min() : c_r1.IntAt(r);
@@ -1273,7 +1303,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       }
     }
   };
-  if (RunParallelTasks(cs_workers, scan_cs) != Status::kSuccess) {
+  if (RunParallelTasks(cs_workers, scan_cs) != Status::kSuccess ||
+      qty_overflow.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
 
@@ -1499,12 +1530,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       worker_groups(inv_workers);
 
   std::vector<uint8_t> live_item_bits;
-  if (live_item_min <= live_item_max &&
-      static_cast<uint64_t>(live_item_max - live_item_min) + 1 <= 2000000) {
-    live_item_bits.assign(
-        static_cast<size_t>(live_item_max - live_item_min) + 1, 0);
+  const uint64_t live_item_diff = static_cast<uint64_t>(live_item_max) -
+                                  static_cast<uint64_t>(live_item_min);
+  if (live_item_min <= live_item_max && live_item_diff < 2000000ULL) {
+    live_item_bits.assign(static_cast<size_t>(live_item_diff) + 1, 0);
     live_items.ForEach([&](int64_t k, uint8_t) {
-      live_item_bits[static_cast<size_t>(k - live_item_min)] = 1;
+      live_item_bits[static_cast<size_t>(
+          static_cast<uint64_t>(k) - static_cast<uint64_t>(live_item_min))] = 1;
     });
   }
   auto is_live_item = [&](int64_t isk) noexcept -> bool {
@@ -1512,7 +1544,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       return false;
     }
     if (!live_item_bits.empty()) {
-      return live_item_bits[static_cast<size_t>(isk - live_item_min)] != 0;
+      return live_item_bits[static_cast<size_t>(
+                 static_cast<uint64_t>(isk) -
+                 static_cast<uint64_t>(live_item_min))] != 0;
     }
     return live_items.Find(isk) != nullptr;
   };

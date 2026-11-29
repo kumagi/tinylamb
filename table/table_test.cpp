@@ -1479,10 +1479,12 @@ TEST_F(TableTest,
   }
   EXPECT_EQ(seen, key_set);
 
-  auto morsels = tbl->BuildScanMorsels(ctx.txn_, 2);
-  EXPECT_FALSE(morsels.empty());
-  Iterator m_iter = tbl->BeginMorselScan(ctx.txn_, morsels.front(), proj);
-  EXPECT_TRUE(m_iter.IsValid());
+  {
+    auto morsels = tbl->BuildScanMorsels(ctx.txn_, 2);
+    EXPECT_FALSE(morsels.empty());
+    Iterator m_iter = tbl->BeginMorselScan(ctx.txn_, morsels.front(), proj);
+    EXPECT_TRUE(m_iter.IsValid());
+  }
 
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }

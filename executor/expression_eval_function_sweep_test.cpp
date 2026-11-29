@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -35,9 +36,11 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/timestamp_trunc_kernel.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
+#include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -477,7 +480,7 @@ TEST_F(RelationalFunctionSweepTest, RegexpReplacementViewsKeepConversions) {
 // escapes were already expanded by the visitor — so valid UTF-8 maps to
 // itself and only invalid sequences become U+FFFD.
 TEST_F(RelationalFunctionSweepTest, SafeConvertBytesToStringKeepsRawBytes) {
-  // "\x41\x41\x42" as data is eight ASCII characters, not "AAB".
+  // "\x41\x41\x42" as data is twelve ASCII characters, not "AAB".
   const std::string escaped = R"(\x41\x41\x42)";
   EXPECT_EQ(
       Evaluate("safe_convert_bytes_to_string", {Value(std::string(escaped))}),
@@ -802,7 +805,8 @@ TEST_F(RelationalFunctionSweepTest, PackedUtcTruncationKeysMatchReference) {
   using relational_detail::FormatUtcTimestampTruncKey;
   using relational_detail::TryUtcTimestampTruncKey;
   const std::string previous = GetDefaultTimeZone();
-  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local scope guard.
+  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local
+                    // scope guard.
     explicit Restore(std::string value) : zone(std::move(value)) {}
     Restore(const Restore&) = delete;
     Restore& operator=(const Restore&) = delete;
@@ -1068,7 +1072,8 @@ TEST_F(RelationalFunctionSweepTest, CivilFunctionsEvaluateOperandsOnce) {
         : IntervalExpression(1, "DAY"),
           date(std::move(value)),
           calls(evaluations) {}
-    [[nodiscard]] StatusOr<Value> TryEvaluate(const Row& /*unused*/, const Schema& /*unused*/) const override {
+    [[nodiscard]] StatusOr<Value> TryEvaluate(
+        const Row& /*unused*/, const Schema& /*unused*/) const override {
       ++calls;
       return date;
     }
@@ -1132,7 +1137,8 @@ TEST_F(RelationalFunctionSweepTest, BucketRejectsOverflowingWidth) {
 }
 
 TEST_F(RelationalFunctionSweepTest, ExplicitTemporalZonesAreAppliedOnce) {
-  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local scope guard.
+  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local
+                    // scope guard.
     std::string zone = GetDefaultTimeZone();
     ~Restore() { SetDefaultTimeZone(zone); }
   } restore{};
@@ -1169,7 +1175,8 @@ TEST_F(RelationalFunctionSweepTest, ExplicitTemporalZonesAreAppliedOnce) {
 
 TEST_F(RelationalFunctionSweepTest, AuditTimestampArithmeticUsesAbsoluteTime) {
   const std::string previous = GetDefaultTimeZone();
-  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local scope guard.
+  struct Restore {  // NOLINT(cppcoreguidelines-special-member-functions): local
+                    // scope guard.
     explicit Restore(std::string saved) : zone(std::move(saved)) {}
     Restore(const Restore&) = delete;
     Restore& operator=(const Restore&) = delete;
@@ -1209,6 +1216,468 @@ TEST_F(RelationalFunctionSweepTest, AuditTimestampArithmeticUsesAbsoluteTime) {
         EXPECT_EQ(result, Value(subtract ? pin.subtracted : pin.added));
       }
     }
+  }
+}
+
+TEST_F(RelationalFunctionSweepTest,
+       CivilDiffCountsWeekBoundariesAtTheRequestedWeekday) {
+  struct Case {
+    const char* part;
+    const char* before;
+    const char* boundary;
+    int64_t expected;
+  };
+  const std::vector<Case> cases{
+      {"year", "2017-12-31", "2018-01-01", 1},
+      {"quarter", "2017-12-31", "2018-01-01", 1},
+      {"month", "2017-12-31", "2018-01-01", 1},
+      {"isoyear", "2017-12-31", "2018-01-01", 1},
+      {"week", "2017-12-31", "2018-01-01", 0},
+      {"week(sunday)", "2017-12-30", "2017-12-31", 1},
+      {"isoweek", "2017-12-31", "2018-01-01", 1},
+      {"week(monday)", "2017-12-31", "2018-01-01", 1},
+      {"week(tuesday)", "2018-01-01", "2018-01-02", 1},
+      {"week(wednesday)", "2018-01-02", "2018-01-03", 1},
+      {"week(thursday)", "2018-01-03", "2018-01-04", 1},
+      {"week(friday)", "2018-01-04", "2018-01-05", 1},
+      {"week(saturday)", "2018-01-05", "2018-01-06", 1},
+  };
+
+  for (const auto& [part, before, boundary, expected] : cases) {
+    SCOPED_TRACE(part);
+    auto forward =
+        Evaluate("date_diff", {Value(boundary), Value(before), Value(part)});
+    auto reverse =
+        Evaluate("date_diff", {Value(before), Value(boundary), Value(part)});
+
+    EXPECT_EQ(forward, Value(expected));
+    EXPECT_EQ(reverse, Value(-expected));
+  }
+}
+
+TEST_F(RelationalFunctionSweepTest, CivilDiffAtLeapDayAndFractionalBoundaries) {
+  const Value before("2024-02-29 23:59:59.999999999");
+  const Value boundary("2024-03-01 00:00:00.000001001");
+  const std::vector<std::pair<const char*, int64_t>> cases{
+      {"day", 1},          {"hour", 1},        {"minute", 1},
+      {"second", 1},       {"millisecond", 1}, {"microsecond", 2},
+      {"nanosecond", 1002}};
+
+  for (const auto& [part, expected] : cases) {
+    SCOPED_TRACE(part);
+    auto diff = Evaluate("datetime_diff", {boundary, before, Value(part)});
+
+    EXPECT_EQ(diff, Value(expected));
+  }
+
+  const auto null_input =
+      Evaluate("datetime_diff", {boundary, Value(), Value("day")});
+  const auto overflow =
+      Evaluate("datetime_diff",
+               {Value("9999-12-31"), Value("0001-01-01"), Value("nanosecond")});
+  const auto bad_unit =
+      Evaluate("datetime_diff", {boundary, before, Value("fortnight")});
+
+  EXPECT_EQ(null_input, Value());
+  EXPECT_EQ(overflow, std::nullopt);
+  EXPECT_EQ(bad_unit, std::nullopt);
+}
+
+TEST_F(RelationalFunctionSweepTest, TemporalBucketsFloorBeforeExplicitOrigin) {
+  struct Case {
+    const char* function;
+    Value input;
+    int64_t width;
+    const char* unit;
+    Value origin;
+    Value expected;
+  };
+  const std::vector<Case> cases{
+      {"date_bucket", Value::Date("2024-02-29"), 2, "day",
+       Value::Date("2024-03-01"), Value::Date("2024-02-28")},
+      {"date_bucket", Value::Date("2024-02-29"), 1, "week",
+       Value::Date("2024-03-01"), Value::Date("2024-02-23")},
+      {"date_bucket", Value::Date("2024-02-29"), 1, "quarter",
+       Value::Date("2024-03-01"), Value::Date("2023-12-01")},
+      {"datetime_bucket", Value("2024-02-29 23:59:59"), 2, "hour",
+       Value("2024-03-01 00:00:00"), Value("2024-02-29 22:00:00")},
+      {"datetime_bucket", Value("2024-02-29 23:59:59"), 2, "minute",
+       Value("2024-03-01 00:00:00"), Value("2024-02-29 23:58:00")},
+      {"datetime_bucket", Value("2024-02-29 23:59:59.999999999"), 2,
+       "millisecond", Value("2024-03-01 00:00:00"),
+       Value("2024-02-29 23:59:59.998")},
+      {"datetime_bucket", Value("2024-02-29 23:59:59.999999999"), 2,
+       "microsecond", Value("2024-03-01 00:00:00"),
+       Value("2024-02-29 23:59:59.999998")},
+      {"datetime_bucket", Value("2024-02-29 23:59:59.999999999"), 2,
+       "nanosecond", Value("2024-03-01 00:00:00"),
+       Value("2024-02-29 23:59:59.999999998")},
+      {"timestamp_bucket", Value("2024-03-01 01:15:00+02"), 2, "hour",
+       Value("2024-03-01 00:00:00+00"), Value("2024-02-29 22:00:00+00")},
+  };
+  const relational_detail::Scope scope{};
+
+  for (const auto& [function, input, width, unit, origin, expected] : cases) {
+    SCOPED_TRACE(testing::Message() << function << ' ' << unit);
+    const auto call = FunctionCallExp(
+        function, {ConstantValueExp(input),
+                   std::make_shared<IntervalExpression>(width, unit),
+                   ConstantValueExp(origin)});
+
+    auto actual =
+        relational_detail::TryEvaluate(call, scope, nullptr, *context_, {});
+
+    ASSERT_TRUE(actual.HasValue()) << actual.GetStatus();
+    EXPECT_EQ(actual.Value(), expected);
+  }
+}
+
+TEST_F(RelationalFunctionSweepTest, ArrayToStringFormatsScalarTypesAndNulls) {
+  const double infinity = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value ints =
+      Value::Array({Value(-1), Value(-1).WithUnsigned(), Value()}, "INT64");
+  const Value floats = Value::Array(
+      {Value(0.5), Value(infinity), Value(-infinity), Value(nan)}, "FLOAT64");
+  const Value dates = Value::Array(
+      {Value::Date("2024-02-29"), Value(), Value::Date("2024-03-01")}, "DATE");
+  const Value nested =
+      Value::Array({Value::Array({Value(1)}, "INT64")}, "ARRAY<INT64>");
+
+  const auto int_text =
+      Evaluate("array_to_string", {ints, Value("|"), Value("N")});
+  const auto float_text = Evaluate("array_to_string", {floats, Value("|")});
+  const auto date_text = Evaluate("array_to_string", {dates, Value("|")});
+  const auto nested_text = Evaluate("array_to_string", {nested, Value("|")});
+
+  EXPECT_EQ(int_text, Value("-1|18446744073709551615|N"));
+  EXPECT_EQ(float_text, Value("0.5|inf|-inf|nan"));
+  EXPECT_EQ(date_text, Value("2024-02-29|2024-03-01"));
+  EXPECT_EQ(nested_text, std::nullopt);
+}
+
+TEST_F(RelationalFunctionSweepTest, QuantifiedArraysRespectNullAndEmptyInputs) {
+  const Value mixed = Arr({Value(1), Value(), Value(5)});
+  const Value scalar(3);
+  const Value collation = Value("ALPHA").WithCollation(
+      static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Value names = Arr({Value("alpha"), Value("Beta"), Value()}, "STRING");
+  struct Case {
+    std::vector<Value> arguments;
+    Value expected;
+  };
+  const std::vector<Case> cases{
+      {{scalar, mixed, Value(">"), Value("ANY")}, Value(1)},
+      {{scalar, mixed, Value("<"), Value("ALL")}, Value(0)},
+      {{scalar, mixed, Value(">="), Value("ANY")}, Value(1)},
+      {{Value(8), mixed, Value(">"), Value("ALL")}, Value()},
+      {{scalar, mixed, Value("="), Value("ANY")}, Value()},
+      {{Value(1), mixed, Value("!="), Value("ALL")}, Value(0)},
+      {{scalar, Value(), Value("="), Value("SOME")}, Value(0)},
+      {{scalar, Value(), Value("="), Value("ALL")}, Value(1)},
+      {{Value(), Arr({}), Value(">"), Value("ALL")}, Value(1)},
+      {{scalar, Value(3), Value("="), Value("ANY")}, Value(1)},
+      {{collation, names, Value("="), Value("ANY")}, Value(1)},
+      {{collation, names, Value("<>"), Value("ALL")}, Value(0)},
+  };
+
+  for (const auto& [arguments, expected] : cases) {
+    SCOPED_TRACE(arguments[2].AsString() + arguments[3].AsString());
+    const auto result = Evaluate("__quantified__", arguments);
+
+    EXPECT_EQ(result, expected);
+  }
+}
+
+TEST_F(RelationalFunctionSweepTest,
+       HllMergesCanonicalPeersAndRejectsCorruptSketches) {
+  using relational_detail::AggregateAccumulator;
+  const auto init_exp =
+      AggregateExpressionExp(AggregationType::kHllInit, nullptr);
+  const auto merge_exp =
+      AggregateExpressionExp(AggregationType::kHllMerge, nullptr);
+  const auto partial_exp =
+      AggregateExpressionExp(AggregationType::kHllMergePartial, nullptr);
+  AggregateAccumulator first(&init_exp->AsAggregateExpression());
+  AggregateAccumulator second(&init_exp->AsAggregateExpression());
+  AggregateAccumulator dates(&init_exp->AsAggregateExpression());
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+  const Value other_nan(std::bit_cast<double>(uint64_t{0x7ff8000000000001}));
+  for (const Value& value : {Value(-0.0), nan, Value(5.5), Value()}) {
+    ASSERT_EQ(first.Add(value), Status::kSuccess);
+  }
+  for (const Value& value : {Value(0.0), other_nan, Value(6.5), Value()}) {
+    ASSERT_EQ(second.Add(value), Status::kSuccess);
+  }
+  ASSERT_EQ(dates.Add(Value::Date("2024-01-01")), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(Value, a, first.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, b, second.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, date_sketch, dates.TryFinish());
+  AggregateAccumulator merged(&merge_exp->AsAggregateExpression());
+  AggregateAccumulator partial(&partial_exp->AsAggregateExpression());
+
+  for (const Value& sketch : {a, b}) {
+    ASSERT_EQ(merged.Add(sketch), Status::kSuccess);
+    ASSERT_EQ(partial.Add(sketch), Status::kSuccess);
+  }
+  auto count = merged.TryFinish();
+  ASSIGN_OR_ASSERT_FAIL(Value, merged_partial, partial.TryFinish());
+  const auto extracted = Evaluate("hll_count.extract", {merged_partial});
+  const auto null_sketch = Evaluate("hll_count.extract", {Value()});
+  const auto truncated =
+      Evaluate("hll_count.extract",
+               {Value(std::string(merged_partial.AsStringView().substr(
+                   0, merged_partial.AsStringView().size() - 2)))});
+  const auto wrong_type = merged.Add(date_sketch);
+
+  ASSERT_TRUE(count.HasValue()) << count.GetStatus();
+  EXPECT_EQ(count.Value(), Value(4));
+  EXPECT_EQ(extracted, Value(4));
+  EXPECT_EQ(null_sketch, Value(0));
+  EXPECT_EQ(truncated, std::nullopt);
+  EXPECT_EQ(wrong_type.GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST_F(RelationalFunctionSweepTest,
+       KllMergePreservesDuplicatesAndQuantileType) {
+  using relational_detail::AggregateAccumulator;
+  const auto init =
+      AggregateExpressionExp(AggregationType::kKllInitInt64, nullptr);
+  const auto merge =
+      AggregateExpressionExp(AggregationType::kKllMergePartial, nullptr);
+  AggregateAccumulator first(&init->AsAggregateExpression());
+  AggregateAccumulator second(&init->AsAggregateExpression());
+  for (const int64_t value : {-5, 4, 4}) {
+    ASSERT_EQ(first.Add(Value(value)), Status::kSuccess);
+  }
+  for (const int64_t value : {4, 9}) {
+    ASSERT_EQ(second.Add(Value(value)), Status::kSuccess);
+  }
+  ASSIGN_OR_ASSERT_FAIL(Value, a, first.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, b, second.TryFinish());
+  AggregateAccumulator merged(&merge->AsAggregateExpression());
+  ASSERT_EQ(merged.Add(a), Status::kSuccess);
+  ASSERT_EQ(merged.Add(b), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(Value, sketch, merged.TryFinish());
+
+  const auto quantiles =
+      Evaluate("kll_quantiles.extract_int64", {sketch, Value(4)});
+  const auto wrong_type =
+      Evaluate("kll_quantiles.extract_int64", {sketch, Value(2.5)});
+  const auto zero = Evaluate("kll_quantiles.extract_int64", {sketch, Value(0)});
+  const auto null =
+      Evaluate("kll_quantiles.extract_int64", {Value(), Value(4)});
+
+  EXPECT_EQ(quantiles,
+            Arr({Value(-5), Value(4), Value(4), Value(4), Value(9)}));
+  EXPECT_EQ(wrong_type, std::nullopt);
+  EXPECT_EQ(zero, std::nullopt);
+  EXPECT_EQ(null, Value());
+}
+
+TEST_F(RelationalFunctionSweepTest, ArrayAggregatesKeepNullElementsAndLanes) {
+  using relational_detail::AggregateAccumulator;
+  const auto concat_exp =
+      AggregateExpressionExp(AggregationType::kArrayConcatAgg, nullptr);
+  const auto sum_exp =
+      AggregateExpressionExp(AggregationType::kElementwiseSum, nullptr);
+  const auto avg_exp =
+      AggregateExpressionExp(AggregationType::kElementwiseAvg, nullptr);
+  AggregateAccumulator concat(&concat_exp->AsAggregateExpression());
+  AggregateAccumulator sum(&sum_exp->AsAggregateExpression());
+  AggregateAccumulator average(&avg_exp->AsAggregateExpression());
+  AggregateAccumulator overflow(&sum_exp->AsAggregateExpression());
+  AggregateAccumulator empty(&concat_exp->AsAggregateExpression());
+  const auto a = Arr({Value(3), Value(), Value(7)});
+  const auto b = Arr({Value(5), Value(), Value(), Value(9)});
+  const auto max = Arr({Value(std::numeric_limits<int64_t>::max())});
+  ASSERT_EQ(overflow.Add(max), Status::kSuccess);
+
+  for (const auto& value : {Arr({}), a, Value(), b}) {
+    ASSERT_EQ(concat.Add(value), Status::kSuccess);
+    ASSERT_EQ(sum.Add(value), Status::kSuccess);
+    ASSERT_EQ(average.Add(value), Status::kSuccess);
+  }
+  const auto concat_value = concat.TryFinish();
+  const auto sum_value = sum.TryFinish();
+  const auto avg_value = average.TryFinish();
+  const auto empty_value = empty.TryFinish();
+  const auto concat_bad = concat.Add(Value(3));
+  const auto sum_bad = sum.Add(Value(3));
+  const auto avg_bad = average.Add(Value(3));
+  const auto too_large = overflow.Add(Arr({Value(1)}));
+
+  ASSERT_TRUE(concat_value.HasValue()) << concat_value.GetStatus();
+  ASSERT_TRUE(sum_value.HasValue()) << sum_value.GetStatus();
+  ASSERT_TRUE(avg_value.HasValue()) << avg_value.GetStatus();
+  ASSERT_TRUE(empty_value.HasValue()) << empty_value.GetStatus();
+  EXPECT_EQ(concat_value.Value(), Arr({Value(3), Value(), Value(7), Value(5),
+                                       Value(), Value(), Value(9)}));
+  EXPECT_EQ(sum_value.Value(), Arr({Value(8), Value(), Value(7), Value(9)}));
+  EXPECT_EQ(avg_value.Value(),
+            Arr({Value(4.0), Value(), Value(7.0), Value(9.0)}, "DOUBLE"));
+  EXPECT_TRUE(empty_value.Value().IsNull());
+  EXPECT_EQ(concat_bad.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(sum_bad.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(avg_bad.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(too_large.GetCode(), StatusCode::kIsInfinity);
+}
+
+TEST_F(RelationalFunctionSweepTest, EuclideanDistanceValidatesCoordinates) {
+  const auto a = Arr({Value(2).WithUnsigned(), Value(), Value(1.0)}, "DOUBLE");
+  const auto b = Arr({Value(2), Value(3.0), Value(5.0)}, "DOUBLE");
+  const auto short_array = Arr({Value(4)});
+  const auto bad_array = Arr({Value("text")}, "STRING");
+  const auto pairs_a = Arr({Value(R"({"axis":1,"weight":3})")}, "STRUCT");
+  const auto pairs_b = Arr({Value(R"({"axis":1,"weight":1.5})")}, "STRUCT");
+  const auto distance = [&](const Value& left, const Value& right) {
+    return Evaluate("euclidean_distance", {left, right});
+  };
+
+  const auto dense = distance(a, b);
+  const auto encoded = distance(pairs_a, pairs_b);
+  const auto null = distance(Value(), b);
+  const auto empty = distance(Arr({}), Arr({}));
+  const auto different_length = distance(a, short_array);
+  const auto bad_element = distance(short_array, bad_array);
+  const auto scalar = distance(Value(4), short_array);
+
+  EXPECT_EQ(dense, Value(5.0));
+  EXPECT_EQ(encoded, Value(1.5));
+  EXPECT_EQ(null, Value());
+  EXPECT_EQ(empty, Value(0.0));
+  EXPECT_EQ(different_length, std::nullopt);
+  EXPECT_EQ(bad_element, std::nullopt);
+  EXPECT_EQ(scalar, std::nullopt);
+}
+
+TEST_F(RelationalFunctionSweepTest, GenerateDateArrayHandlesLeapAndStepBounds) {
+  const auto feb28 = Value::Date("2024-02-28");
+  const auto feb29 = Value::Date("2024-02-29");
+  const auto mar1 = Value::Date("2024-03-01");
+  const auto mar2 = Value::Date("2024-03-02");
+  const auto series = [&](std::vector<Value> args) {
+    return Evaluate("generate_date_array", args);
+  };
+  const auto by_interval = [&](const Value& start, const Value& end,
+                               int64_t step, const char* unit) {
+    const auto call =
+        FunctionCallExp("generate_date_array",
+                        {ConstantValueExp(start), ConstantValueExp(end),
+                         std::make_shared<IntervalExpression>(step, unit)});
+    return relational_detail::TryEvaluate(call, relational_detail::Scope{},
+                                          nullptr, *context_, {});
+  };
+
+  const auto forwards = series({Value("2024-02-28"), mar1});
+  const auto backwards = series({mar2, feb28, Value(-2)});
+  const auto empty = series({feb28, mar2, Value(-2)});
+  const auto null_step = series({feb28, mar2, Value()});
+  const auto zero_step = series({feb28, mar2, Value(0)});
+  const auto bad_start = series({Value("invalid"), mar2});
+  const auto bad_end = series({feb28, Value(4)});
+  const auto huge_step =
+      series({Value::DateFromDays(-2), Value::DateFromDays(-3),
+              Value(std::numeric_limits<int64_t>::min())});
+  const auto months = by_interval(Value::Date("2024-01-31"),
+                                  Value::Date("2024-03-01"), 1, "month");
+  const auto hours = by_interval(feb28, mar2, 1, "hour");
+
+  EXPECT_EQ(forwards, Arr({feb28, feb29, mar1}, "DATE"));
+  EXPECT_EQ(backwards, Arr({mar2, feb29}, "DATE"));
+  EXPECT_EQ(empty, Arr({}, "DATE"));
+  EXPECT_EQ(null_step, Value());
+  EXPECT_EQ(zero_step, std::nullopt);
+  EXPECT_EQ(bad_start, std::nullopt);
+  EXPECT_EQ(bad_end, std::nullopt);
+  EXPECT_EQ(huge_step, Arr({Value::DateFromDays(-2)}, "DATE"));
+  ASSERT_TRUE(months.HasValue()) << months.GetStatus();
+  EXPECT_EQ(months.Value(), Arr({Value::Date("2024-01-31"), feb29}, "DATE"));
+  EXPECT_EQ(hours.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST_F(RelationalFunctionSweepTest, ApproxQuantilesValidatesCounts) {
+  using relational_detail::AggregateAccumulator;
+  using relational_detail::AggregateInput;
+  const auto quantiles =
+      AggregateExpressionExp(AggregationType::kApproxQuantiles, nullptr);
+  const auto& expression = quantiles->AsAggregateExpression();
+  const auto input = [](Value value, std::vector<Value> params) {
+    return AggregateInput{.value = std::move(value),
+                          .order_keys = {},
+                          .condition = {},
+                          .auxiliary = {},
+                          .trailing_values = std::move(params)};
+  };
+  const std::vector<std::vector<Value>> invalid{
+      {},           {Value()},        {Value("3")},
+      {Value(0)},   {Value(100001)},  {Value(-1.0)},
+      {Value(2.5)}, {Value(100001.0)}};
+  std::vector<Status> errors;
+  AggregateAccumulator valid(&expression);
+  AggregateAccumulator empty(&expression);
+
+  for (const auto& params : invalid) {
+    AggregateAccumulator rejected(&expression);
+    errors.push_back(rejected.Add(input(Value(8), params)));
+  }
+  for (const auto& value : {Value(9), Value(2), Value(5), Value()}) {
+    ASSERT_EQ(valid.Add(input(value, {Value(2.0)})), Status::kSuccess);
+  }
+  const auto result = valid.TryFinish();
+  const auto missing = empty.TryFinish();
+
+  for (size_t i = 0; i < errors.size(); ++i) {
+    EXPECT_EQ(errors[i].GetCode(), StatusCode::kInvalidArgument) << i;
+  }
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(missing.HasValue()) << missing.GetStatus();
+  EXPECT_EQ(result.Value(), Arr({Value(2), Value(5), Value(9)}));
+  EXPECT_TRUE(missing.Value().IsNull());
+}
+
+TEST_F(RelationalFunctionSweepTest,
+       PartialBitAndLogicalAggregatesRetainDomains) {
+  using relational_detail::AggregateAccumulator;
+  using Agg = AggregationType;
+  struct Case {
+    Agg kind;
+    Value first;
+    Value second;
+    Value expected;
+  };
+  const std::vector<Case> cases{
+      {Agg::kLogicalAnd, Value(1), Value(0), Value(0)},
+      {Agg::kLogicalOr, Value(0), Value(1), Value(1)},
+      {Agg::kBitAnd, Value(7), Value(-2).WithUnsigned(),
+       Value(6).WithUnsigned()},
+      {Agg::kBitOr, Value(4), Value(3), Value(7)},
+      {Agg::kBitXor, Value(7), Value(2), Value(5)}};
+  for (const auto& [kind, first, second, expected] : cases) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    const auto expr = AggregateExpressionExp(kind, nullptr);
+    AggregateAccumulator accumulated(&expr->AsAggregateExpression());
+    AggregateAccumulator peer(&expr->AsAggregateExpression());
+    AggregateAccumulator empty(&expr->AsAggregateExpression());
+    ASSERT_EQ(accumulated.Add(first), Status::kSuccess);
+    ASSERT_EQ(peer.Add(second), Status::kSuccess);
+    std::string bytes;
+    ASSERT_EQ(empty.SerializePartialState(&bytes), Status::kSuccess);
+    ASSERT_EQ(peer.SerializePartialState(&bytes), Status::kSuccess);
+    std::string_view source(bytes);
+
+    const auto null_part = accumulated.MergeSerializedPartialState(&source);
+    const auto value_part = accumulated.MergeSerializedPartialState(&source);
+    const auto result = accumulated.TryFinish();
+    const auto truncated = accumulated.MergeSerializedPartialState(&source);
+
+    ASSERT_EQ(null_part, Status::kSuccess);
+    ASSERT_EQ(value_part, Status::kSuccess);
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    EXPECT_TRUE(source.empty());
+    EXPECT_EQ(result.Value(), expected);
+    EXPECT_EQ(result.Value().IsUnsigned(), expected.IsUnsigned());
+    EXPECT_NE(truncated, Status::kSuccess);
   }
 }
 

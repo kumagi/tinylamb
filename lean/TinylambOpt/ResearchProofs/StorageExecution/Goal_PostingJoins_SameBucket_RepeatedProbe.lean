@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c7a7e0d3a2
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e5645eefe9
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -17,6 +19,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_SameBucket_RepeatedProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e5645eefe9.V1 (width_pow_bound)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c7a7e0d3a2.V1 (sum_indicator_nodup)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384.V1 (sum_map_add_nat)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V3 (eraseDups_nodup filter_lt_prefix_filter_lt)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (count_cons_add)
@@ -33,20 +37,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.SameBucket
 
 
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]; omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -160,26 +150,6 @@ private theorem slice_length {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b
 
 
 
-private theorem sum_indicator_nodup {α : Type} [DecidableEq α] (xs : List α)
-    (hnd : xs.Nodup) (a : α) (v : Nat) (ha : a ∈ xs) :
-    (xs.map (fun x => if x = a then v else 0)).sum = v := by
-  induction xs with
-  | nil => simp at ha
-  | cons b bs ih =>
-    have hnd' := List.nodup_cons.mp hnd
-    by_cases hba : b = a
-    · subst b
-      have hz := sum_zero_map bs (fun x => if x = a then v else 0)
-        (fun x hx => by
-          have hxa : x ≠ a := by
-            intro heq
-            subst x
-            exact hnd'.1 hx
-          simp [hxa])
-      simp [hz]
-    · have hba' : a ≠ b := Ne.symm hba
-      have hmem : a ∈ bs := by simpa [hba'] using ha
-      simp [hba, hba', ih hnd'.2 hmem]
 
 
 

@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace tinylamb::tlcs_compression {
@@ -195,9 +196,10 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
                                        uint8_t* inner_subtag_out,
                                        std::vector<uint8_t>* payload_out);
 
-// Zero-memset variant backed by a thread-local uninitialized scratch buffer.
-// The returned span in `payload_out` remains valid until the next call to
-// `DecompressZstdFrameRaw` on the same thread.
+// Zero-copy variant backed by a thread-local uninitialized scratch buffer
+// (avoids per-call allocation and zero-initialization; bytes are overwritten by
+// Zstd decompression). The returned span in `payload_out` remains valid until
+// the next call to `DecompressZstdFrameRaw` on the same thread.
 [[nodiscard]] bool DecompressZstdFrameRaw(
     std::span<const uint8_t> encoded, uint8_t* inner_tag_out,
     uint8_t* inner_subtag_out, std::span<const uint8_t>* payload_out);
@@ -261,6 +263,8 @@ struct ClockWindowPlan {
 
 struct HashExceptionsTable {
   std::vector<uint64_t> mode_hash_by_code;
+  // Used when codes are sparse (max_code >> n) to keep memory O(n).
+  std::unordered_map<uint32_t, uint64_t> sparse_mode_hash_by_code;
   // Sorted by row_id ascending: (row_id, actual_hash) for non-mode rows.
   std::vector<std::pair<uint32_t, uint64_t>> exceptions;
 

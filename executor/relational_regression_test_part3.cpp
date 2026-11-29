@@ -164,8 +164,8 @@ TEST_F(RelationalRegressionTest, WindowFunctions_ArgumentAndFrameValidation) {
       "SELECT SUM(k) OVER (ORDER BY k RANGE BETWEEN -1 PRECEDING AND CURRENT "
       "ROW) FROM KeyTable;");
   check_fails(
-      "SELECT SUM(k) OVER (ORDER BY k RANGE BETWEEN NULL PRECEDING AND CURRENT "
-      "ROW) FROM KeyTable;");
+      "SELECT SUM(k) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND NULL "
+      "FOLLOWING) FROM KeyTable;");
 }
 
 TEST_F(RelationalRegressionTest, DerivedSingleColumnEquiJoinUsesHashJoin) {
@@ -1450,9 +1450,6 @@ TEST_F(RelationalRegressionTest,
 }
 
 TEST_F(RelationalRegressionTest, MultiBucketScalarCrossJoinMatchesCanonical) {
-  // Lean proof:
-  //   lean/TinylambOpt/ResearchProofs/QueryRewrites/PivotedAggregatesAndSemijoinFilters.lean
-  //   (SingleScanConditionalCountDistinct_sound)
   RelationalRun(*rs_,
                 "CREATE TABLE BucketSales (qty INT64, lp FLOAT64, "
                 "cp FLOAT64, wc FLOAT64)");

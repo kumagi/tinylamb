@@ -23,9 +23,10 @@ namespace tinylamb::relational_detail {
 bool HasWindowFunctions(const SelectStatement& statement);
 
 // Hash of a PARTITION BY key tuple, consistent with the partition equality in
-// the safe direction: equal tuples hash equally. VARCHAR components are folded
-// under kCaseInsensitive when any component carries a CI tag before hashing
-// (std::hash<Value> alone cannot fold a one-sided CI peer into the same
+// the safe direction: equal tuples hash equally. All VARCHAR components are
+// unconditionally folded under kCaseInsensitive before hashing (since
+// EqualUnderCollation folds both sides whenever either carries a CI tag, and
+// std::hash<Value> alone cannot fold a one-sided CI peer into the same
 // bucket), then `std::hash<Value>` canonicalizes NULL, NaN and interval-shaped
 // text like `ValuesEqual`, so a hash collision can never merge two partitions
 // -- the equality decides -- while an equal pair always lands in one bucket.

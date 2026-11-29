@@ -987,8 +987,7 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
             for (const IntegerPeekCompare& pred : *peek_ptr) {
               const LSTableColumnBlock& pcol = blk.columns[pred.column];
               if (pcol.IsNull(r) ||
-                  !MatchIntegerCompare(pcol.int_cells[r], pred.op,
-                                       pred.constant)) {
+                  !MatchIntegerCompare(pcol.IntAt(r), pred.op, pred.constant)) {
                 peek_ok = false;
                 break;
               }
@@ -1060,7 +1059,7 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
                   break;
                 }
               } else if (col.type == ValueType::kDouble) {
-                const auto v = std::bit_cast<double>(col.int_cells[r]);
+                const auto v = std::bit_cast<double>(col.IntAt(r));
                 const double c = pred.double_payload
                                      ? pred.double_constant
                                      : static_cast<double>(pred.int_constant);
@@ -1093,7 +1092,7 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
                   break;
                 }
               } else {
-                if (!MatchIntegerCompare(col.int_cells[r], pred.op,
+                if (!MatchIntegerCompare(col.IntAt(r), pred.op,
                                          pred.int_constant)) {
                   simple_ok = false;
                   break;
@@ -1474,7 +1473,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
               for (const IntegerPeekCompare& pred : *peek_ptr) {
                 const LSTableColumnBlock& pcol = blk->columns[pred.column];
                 if (pcol.IsNull(r) ||
-                    !MatchIntegerCompare(pcol.int_cells[r], pred.op,
+                    !MatchIntegerCompare(pcol.IntAt(r), pred.op,
                                          pred.constant)) {
                   peek_ok = false;
                   break;
@@ -1513,7 +1512,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                   break;
                 }
                 if (is_double_cmp) {
-                  const auto v = std::bit_cast<double>(col.int_cells[r]);
+                  const auto v = std::bit_cast<double>(col.IntAt(r));
                   const double c = pred.double_payload
                                        ? pred.double_constant
                                        : static_cast<double>(pred.int_constant);
@@ -1546,7 +1545,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                     break;
                   }
                 } else {
-                  if (!MatchIntegerCompare(col.int_cells[r], pred.op,
+                  if (!MatchIntegerCompare(col.IntAt(r), pred.op,
                                            pred.int_constant)) {
                     simple_ok = false;
                     break;
@@ -1568,17 +1567,17 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
               }
               switch (col.type) {
                 case ValueType::kInt64:
-                  cell = Value(col.int_cells[r]);
+                  cell = Value(col.IntAt(r));
                   if (col.is_unsigned) {
                     cell.SetUnsigned();
                   }
                   break;
                 case ValueType::kDate:
                   cell.type = ValueType::kDate;
-                  cell.value.int_value = col.int_cells[r];
+                  cell.value.int_value = col.IntAt(r);
                   break;
                 case ValueType::kDouble:
-                  cell = Value(std::bit_cast<double>(col.int_cells[r]));
+                  cell = Value(std::bit_cast<double>(col.IntAt(r)));
                   break;
                 case ValueType::kVarChar:
                   cell = Value(std::string(col.VarcharAt(r)));

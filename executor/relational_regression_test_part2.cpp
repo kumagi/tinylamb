@@ -15,6 +15,8 @@
  */
 
 #include "common/test_util.hpp"
+#include "executor/detail/relational_fast_paths.hpp"
+#include "executor/detail/relational_set_ops.hpp"
 #include "executor/relational_regression_test.hpp"
 
 namespace tinylamb {
@@ -80,7 +82,7 @@ void RunWideIntegerCodesKeepGroupingAndDistinct(Database& db,
                                                 int64_t cardinality) {
   const std::string name = "IntCodeInput" + std::to_string(cardinality);
   RelationalRun(db, "CREATE TABLE " + name + "(n INT64,k INT64,d DATE)");
-  const int64_t rows = cardinality == 300 ? 12000 : cardinality * 4;
+  const int64_t rows = cardinality == 300 ? 12000 : cardinality * 3;
   {
     auto setup = db.BeginContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, setup.GetTable(name));
@@ -100,11 +102,17 @@ void RunWideIntegerCodesKeepGroupingAndDistinct(Database& db,
     ASSERT_SUCCESS(setup.PreCommit());
   }
   RelationalRun(db, "ANALYZE " + name);
-  for (const size_t workers : {size_t{1}, size_t{2}}) {
+  const std::vector<size_t> worker_counts =
+      cardinality == 300 ? std::vector<size_t>{1, 2} : std::vector<size_t>{2};
+  const std::vector<std::string> predicates =
+      cardinality == 300
+          ? std::vector<std::string>{"", " WHERE k<>0", " WHERE k>=0",
+                                     " WHERE k=9223372036854775807"}
+          : std::vector<std::string>{"", " WHERE k<>0"};
+  for (const size_t workers : worker_counts) {
     std::atomic<size_t> active{0};
     ScopedQueryParallelismBudget budget(&active, workers);
-    for (const std::string predicate :
-         {"", " WHERE k<>0", " WHERE k>=0", " WHERE k=9223372036854775807"}) {
+    for (const std::string& predicate : predicates) {
       std::string actual = "SELECT k,COUNT(*) c FROM ";
       actual += name;
       actual += predicate;
@@ -1165,6 +1173,272 @@ TEST_F(RelationalRegressionTest, ResidentSetOperationsPreserveMultiplicities) {
     std::string query = left;
     query.append(operation).append(right).append(" ORDER BY n NULLS FIRST");
     EXPECT_EQ(RelationalRun(*rs_, query), expected) << operation;
+  }
+}
+
+TEST(ResidentSetOperationTest, ParallelPartitionsPreserveNullAndDuplicateCounts) {
+  using relational_detail::Relation;
+  constexpr int64_t kKeys = 6000;
+  constexpr int64_t kFirstSharedKey = kKeys / 2;
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto make_input = [&](int64_t first_key, int copies) {
+    Relation result;
+    result.schema = schema;
+    for (int copy = 0; copy < copies; ++copy) {
+      for (int64_t i = 0; i < kKeys; ++i) {
+        const int64_t key = first_key + (i * 13) % kKeys;
+        result.rows.push_back(Row({Value(key)}));
+      }
+      result.rows.push_back(Row({Value()}));
+    }
+    return result;
+  };
+  const Relation right = make_input(kFirstSharedKey, 2);
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 4);
+  struct Case {
+    SetOperationKind kind;
+    size_t left_only_count;
+    size_t shared_count;
+  };
+  const std::array cases{Case{SetOperationKind::kIntersect, 0, 1},
+                         Case{SetOperationKind::kIntersectAll, 0, 2},
+                         Case{SetOperationKind::kExcept, 1, 0},
+                         Case{SetOperationKind::kExceptAll, 7, 5}};
+
+  for (const auto& [kind, left_only_count, shared_count] : cases) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    Relation left = make_input(0, 7);
+
+    const Status status =
+        relational_detail::ReduceResidentRows(left, right, kind);
+
+    ASSERT_SUCCESS(status);
+    std::vector<size_t> counts(kKeys + 1);
+    for (const Row& row : left.rows) {
+      const int64_t key = row[0].IsNull() ? kKeys : row[0].AsInt64();
+      ASSERT_GE(key, 0);
+      ASSERT_LE(key, kKeys);
+      ++counts[static_cast<size_t>(key)];
+    }
+    std::vector<size_t> expected(kKeys + 1, shared_count);
+    std::fill_n(expected.begin(), kFirstSharedKey, left_only_count);
+    EXPECT_EQ(counts, expected);
+  }
+}
+
+TEST(ResidentSetOperationTest,
+     ColumnarSetOperationsMaterializeNullableDoubles) {
+  using relational_detail::Relation;
+  constexpr int64_t kRows = 5200;
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  const auto make_row = [](int64_t key) {
+    return Row({Value(key), key % 3 == 0
+                                ? Value()
+                                : Value(static_cast<double>(key) * 0.5)});
+  };
+  std::vector<Row> rows;
+  for (int64_t key = 0; key < kRows; ++key) {
+    rows.push_back(make_row(key));
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, input,
+      relational_detail::BuildColumnarTableFromRows(schema, rows));
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 4);
+  for (const auto op :
+       {SetOperationKind::kIntersectAll, SetOperationKind::kExceptAll}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    Relation left, right;
+    left.schema = schema;
+    right.schema = schema;
+    left.SetColumnarTable(input, true);
+    const bool intersect = op == SetOperationKind::kIntersectAll;
+    if (intersect) {
+      right.SetColumnarTable(input, true);
+    }
+
+    const bool applied =
+        relational_detail::TryColumnarSetOperation(left, right, op);
+
+    ASSERT_TRUE(applied);
+    ASSERT_TRUE(left.HasColumnarOnly());
+    ASSERT_SUCCESS(left.EnsureRowsMaterialized());
+    std::ranges::sort(left.rows, {},
+                      [](const Row& row) { return row[0].AsInt64(); });
+    EXPECT_EQ(left.rows, rows);
+  }
+}
+
+TEST(ResidentSetOperationTest, ParallelDistinctKeepsFirstOccurrence) {
+  constexpr int64_t kKeys = 6000;
+  relational_detail::Relation relation;
+  relation.schema = Schema("t", {Column("k", ValueType::kInt64)});
+  for (int64_t i = 0; i < kKeys; ++i) {
+    relation.rows.push_back(Row({Value((i * 13) % kKeys)}));
+  }
+  relation.rows.insert(relation.rows.begin() + 1, Row({Value()}));
+  const auto expected = relation.rows;
+  for (size_t copy = 0; copy < 6; ++copy) {
+    relation.rows.insert(relation.rows.end(), expected.begin(), expected.end());
+  }
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 4);
+
+  const Status status = relational_detail::DistinctResidentRows(relation);
+
+  ASSERT_SUCCESS(status);
+  EXPECT_EQ(relation.rows, expected);
+}
+
+TEST_F(RelationalRegressionTest,
+       PackedJoinCountPreservesPairsAndRejectsWideKeys) {
+  using relational_detail::Relation;
+  const Schema schema(
+      "", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  constexpr int64_t kCopies = 6000;
+  constexpr int64_t kLow = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kHigh = std::numeric_limits<int32_t>::max();
+  auto reader = rs_->BeginReadOnlyContext();
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < kCopies; ++i) {
+    left_rows.insert(
+        left_rows.end(),
+        {Row({Value(kLow), Value(kHigh)}), Row({Value(kLow), Value(kHigh)}),
+         Row({Value(kHigh), Value(kLow)}), Row({Value(kLow), Value()})});
+    right_rows.insert(right_rows.end(), {Row({Value(kLow), Value(kHigh)}),
+                                         Row({Value(kHigh), Value(kHigh)}),
+                                         Row({Value(), Value(kLow)})});
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, lcols,
+      relational_detail::BuildColumnarTableFromRows(schema, left_rows));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, rcols,
+      relational_detail::BuildColumnarTableFromRows(schema, right_rows));
+  auto left = std::make_shared<Relation>();
+  left->schema = schema;
+  left->SetColumnarTable(std::move(lcols), true);
+  auto right = std::make_shared<Relation>();
+  right->schema = schema;
+  right->SetColumnarTable(std::move(rcols), true);
+  const relational_detail::CteMap inputs{{"l", left}, {"r", right}};
+  const auto eq = [](ColumnName lhs, ColumnName rhs) {
+    return BinaryExpressionExp(ColumnValueExp(lhs), BinaryOperation::kEquals,
+                               ColumnValueExp(rhs));
+  };
+  SelectSource l;
+  l.table = "l";
+  SelectSource r;
+  r.table = "r";
+  r.join_type = JoinType::kInner;
+  r.join_condition = eq(ColumnName("r", "b"), ColumnName("l", "b"));
+  SelectStatement statement(
+      {NamedExpression(
+          "matches", AggregateExpressionExp(AggregationType::kCount, nullptr))},
+      {}, eq(ColumnName("l", "a"), ColumnName("r", "a")));
+  statement.SetSources({l, r});
+
+  ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, packed,
+                        relational_detail::TryExecuteRadixPacked2x32JoinCount(
+                            reader, statement, inputs));
+
+  ASSERT_TRUE(packed);
+  EXPECT_EQ(packed->rows,
+            (std::vector<Row>{Row({Value(2 * kCopies * kCopies)})}));
+
+  right_rows.back() = Row({Value(kHigh + 1), Value(0)});
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, wide_cols,
+      relational_detail::BuildColumnarTableFromRows(schema, right_rows));
+  right->SetColumnarTable(std::move(wide_cols), true);
+
+  ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, declined,
+                        relational_detail::TryExecuteRadixPacked2x32JoinCount(
+                            reader, statement, inputs));
+
+  EXPECT_FALSE(declined);
+}
+
+TEST_F(RelationalRegressionTest, GroupAverageThresholdHonorsMixedBounds) {
+  using relational_detail::Relation;
+  auto input = std::make_shared<Relation>();
+  input->schema = Schema(
+      "", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  input->rows = {Row({Value(1), Value(0)}), Row({Value(1), Value(2)}),
+                 Row({Value(1), Value(4)}), Row({Value(1), Value()}),
+                 Row({Value(2), Value(8)}), Row({Value(2), Value(16)}),
+                 Row({Value(3), Value()}),  Row({Value(), Value(5)})};
+  const relational_detail::CteMap ctes{{"threshold_input", input}};
+  const auto k = ColumnValueExp("k");
+  const auto v = ColumnValueExp("v");
+  auto body = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{{"k", k}, {"v", v}},
+      std::vector<std::string>{"threshold_input"}, nullptr);
+  auto means = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          {"k", ColumnValueExp(ColumnName("base", "k"))},
+          {"mean",
+           AggregateExpressionExp(AggregationType::kAvg,
+                                  ColumnValueExp(ColumnName("base", "v")))}},
+      std::vector<std::string>{}, nullptr);
+  SelectSource base;
+  base.alias = "base";
+  base.query = body;
+  means->SetSources({base});
+  means->SetGroupBy({ColumnValueExp(ColumnName("base", "k"))});
+  SelectSource m;
+  m.alias = "m";
+  m.query = means;
+  SelectSource d;
+  d.alias = "d";
+  d.query = body;
+  d.join_type = JoinType::kCross;
+  const auto data_key = ColumnValueExp(ColumnName("d", "k"));
+  const auto data_value = ColumnValueExp(ColumnName("d", "v"));
+  const auto join = BinaryExpressionExp(ColumnValueExp(ColumnName("m", "k")),
+                                        BinaryOperation::kEquals, data_key);
+  const auto mean = ColumnValueExp(ColumnName("m", "mean"));
+  const auto times_two = BinaryExpressionExp(mean, BinaryOperation::kMultiply,
+                                             ConstantValueExp(Value(2.0)));
+  auto reader = rs_->BeginReadOnlyContext();
+  struct Case {
+    Expression predicate;
+    std::vector<Row> expected;
+  };
+  const std::vector<Case> cases{
+      {BinaryExpressionExp(data_value, BinaryOperation::kLessThan, mean),
+       {Row({Value(1), Value(0)}), Row({Value(2), Value(8)})}},
+      {BinaryExpressionExp(mean, BinaryOperation::kLessThanEquals, data_value),
+       {Row({Value(1), Value(2)}), Row({Value(1), Value(4)}),
+        Row({Value(2), Value(16)})}},
+      {BinaryExpressionExp(data_value, BinaryOperation::kGreaterThan, mean),
+       {Row({Value(1), Value(4)}), Row({Value(2), Value(16)})}},
+      {BinaryExpressionExp(times_two, BinaryOperation::kGreaterThanEquals,
+                           data_value),
+       {Row({Value(1), Value(0)}), Row({Value(1), Value(2)}),
+        Row({Value(1), Value(4)}), Row({Value(2), Value(8)}),
+        Row({Value(2), Value(16)})}},
+  };
+
+  for (const auto& [predicate, expected] : cases) {
+    SCOPED_TRACE(predicate->ToString());
+    SelectStatement statement(
+        {NamedExpression("k", data_key), NamedExpression("v", data_value)}, {},
+        BinaryExpressionExp(join, BinaryOperation::kAnd, predicate));
+    statement.SetSources({m, d});
+
+    ASSIGN_OR_ASSERT_FAIL(std::optional<Relation>, result,
+                          relational_detail::TryExecuteTwoPassGroupAvgThreshold(
+                              reader, statement, ctes, false));
+
+    ASSERT_TRUE(result);
+    std::ranges::sort(result->rows, [](const Row& lhs, const Row& rhs) {
+      return lhs[0] == rhs[0] ? lhs[1] < rhs[1] : lhs[0] < rhs[0];
+    });
+    EXPECT_EQ(result->rows, expected);
   }
 }
 

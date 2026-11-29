@@ -302,8 +302,7 @@ class OocSetOpOutputSource final : public PipelineSource {
         }
         ready_cursor_ += avail;
         if (ready_cursor_ >= ready_rows_.size()) {
-          ready_rows_.clear();
-          ready_rows_.shrink_to_fit();
+          std::vector<Row>().swap(ready_rows_);
           ready_cursor_ = 0;
           if (grant_cache_.has_value()) {
             grant_cache_->ReleaseAll();
@@ -347,8 +346,8 @@ class OocSetOpOutputSource final : public PipelineSource {
         // Same T4854 bound as the incremental-sort keys: a wider set row
         // would wrap OocSortKey::column_index (slot_t) and make a sorter key
         // alias another column, corrupting EXCEPT/INTERSECT emit decisions.
-        if (width_ > static_cast<size_t>(std::numeric_limits<slot_t>::max()) +
-                         1) {
+        if (width_ >
+            static_cast<size_t>(std::numeric_limits<slot_t>::max()) + 1) {
           return StatusError(StatusCode::kInvalidArgument,
                              "set operation sorter key column out of range");
         }
@@ -695,7 +694,8 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
       output_schema_(std::move(output_schema)),
       common_types_(common_types) {
   common_type_status_ = InferCommonTypes(
-      inputs_.size(), [&](size_t i) -> const Schema& { return inputs_[i].schema; },
+      inputs_.size(),
+      [&](size_t i) -> const Schema& { return inputs_[i].schema; },
       &common_types_);
 }
 
@@ -703,6 +703,7 @@ Status OocConcatSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(common_type_status_);
   opened_ = true;
   active_idx_ = 0;
+  cur_child_eof_ = false;
   if (!inputs_.empty()) {
     if (inputs_[0].source != nullptr) {
       RETURN_IF_FAIL(inputs_[0].source->Open(ctx));
@@ -719,22 +720,28 @@ StatusOr<bool> OocConcatSource::NextBatch(PipelineContext* ctx, DataChunk* out,
   if (!opened_) {
     RETURN_IF_FAIL(Open(ctx));
   }
+  if (max_rows == 0) {
+    out->Reset(output_schema_, 0);
+    return false;
+  }
   while (active_idx_ < inputs_.size()) {
     OocSetOpInputStream& cur = inputs_[active_idx_];
-    bool stream_eof = false;
-    DataChunk batch;
-    ASSIGN_OR_RETURN(bool, got,
-                     PullStreamChunk(ctx, cur.source.get(), cur.operators,
-                                     &batch, max_rows, &stream_eof));
-    if (got && !batch.Empty()) {
-      RETURN_IF_FAIL(
-          CoerceChunkToSchema(&batch, output_schema_, common_types_));
-      *out = std::move(batch);
-      return true;
+    if (!cur_child_eof_) {
+      DataChunk batch;
+      ASSIGN_OR_RETURN(bool, got,
+                       PullStreamChunk(ctx, cur.source.get(), cur.operators,
+                                       &batch, max_rows, &cur_child_eof_));
+      if (got && !batch.Empty()) {
+        RETURN_IF_FAIL(
+            CoerceChunkToSchema(&batch, output_schema_, common_types_));
+        *out = std::move(batch);
+        return true;
+      }
     }
     // Exhausted current child: release its resources before advancing.
     cur.operators.clear();
     cur.source.reset();
+    cur_child_eof_ = false;
     ++active_idx_;
     if (active_idx_ < inputs_.size()) {
       if (inputs_[active_idx_].source != nullptr) {
@@ -770,7 +777,8 @@ OocMergeAppendSource::OocMergeAppendSource(
       output_schema_(std::move(output_schema)),
       common_types_(common_types) {
   common_type_status_ = InferCommonTypes(
-      inputs.size(), [&](size_t i) -> const Schema& { return inputs[i].schema; },
+      inputs.size(),
+      [&](size_t i) -> const Schema& { return inputs[i].schema; },
       &common_types_);
   cursors_.reserve(inputs.size());
   for (OocSetOpInputStream& in : inputs) {
@@ -1059,8 +1067,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
           ++it->second[s];
         }
       }
-      in_mem_rows_[s].clear();
-      in_mem_rows_[s].shrink_to_fit();
+      std::vector<Row>().swap(in_mem_rows_[s]);
     }
     std::vector<Row> ready;
     size_t ready_bytes = 0;
@@ -1222,10 +1229,12 @@ IncrementalSortSource::IncrementalSortSource(
       schema_(std::move(schema)),
       prefix_keys_(std::move(prefix_keys)),
       suffix_keys_(std::move(suffix_keys)) {
-  for (const auto& key : prefix_keys_) { prefix_orders_.push_back(MakeSortKeyOrder(key));
-}
-  for (const auto& key : suffix_keys_) { suffix_orders_.push_back(MakeSortKeyOrder(key));
-}
+  for (const auto& key : prefix_keys_) {
+    prefix_orders_.push_back(MakeSortKeyOrder(key));
+  }
+  for (const auto& key : suffix_keys_) {
+    suffix_orders_.push_back(MakeSortKeyOrder(key));
+  }
 }
 
 Status IncrementalSortSource::Open(PipelineContext* ctx) {
@@ -1270,7 +1279,8 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     }
     size_t slot = 0;
     if (off < 0) {
-      if (base_cols > max_slot || computed_indices.size() > max_slot - base_cols) {
+      if (base_cols > max_slot ||
+          computed_indices.size() > max_slot - base_cols) {
         return StatusError(StatusCode::kInvalidArgument,
                            "sort key column index out of range");
       }
@@ -1306,14 +1316,20 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
       }
     }
     *out_row = in_chunk_.RowAt(in_idx_++);
-    if (!computed_indices.empty()) { out_row->values_.resize(base_cols);
-}
+    if (!computed_indices.empty() && out_row->values_.size() != base_cols) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "IncrementalSortSource upstream row width does not match schema");
+    }
     for (size_t ci : computed_indices) {
-      ASSIGN_OR_RETURN(Value, kv, EvalRowExpression(suffix_keys_[ci].expression, schema_, *out_row));
+      ASSIGN_OR_RETURN(
+          Value, kv,
+          EvalRowExpression(suffix_keys_[ci].expression, schema_, *out_row));
       out_row->values_.push_back(std::move(kv));
     }
     for (size_t i = 0; i < sort_keys.size(); ++i) {
-      RETURN_IF_FAIL(suffix_orders_[i].Observe((*out_row)[sort_keys[i].column_index]));
+      RETURN_IF_FAIL(
+          suffix_orders_[i].Observe((*out_row)[sort_keys[i].column_index]));
     }
     return true;
   };
@@ -1355,8 +1371,7 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
       return false;
     }
     for (size_t i = 0; i < a.Count(); ++i) {
-      const SortKeyOrder order{true, std::nullopt,
-                               prefix_keys_[i].collation};
+      const SortKeyOrder order{true, std::nullopt, prefix_keys_[i].collation};
       if (order.Compare(a[i], b[i]) != 0) {
         return false;
       }
@@ -1412,7 +1427,9 @@ StatusOr<bool> IncrementalSortSource::NextBatch(PipelineContext* ctx,
   out->Reset(schema_, max_rows);
   while (out->Size() < max_rows) {
     if (singleton_row_.has_value()) {
-      singleton_row_->values_.resize(base_cols);
+      if (singleton_row_->Count() > base_cols) {
+        singleton_row_->values_.resize(base_cols);
+      }
       out->Append(std::move(*singleton_row_), RowPosition());
       singleton_row_.reset();
       continue;
@@ -1585,13 +1602,12 @@ StatusOr<RowPosition> TryDecodeRowPositionKey(const Row& r) {
   const int64_t slot_value = r[2].value.int_value;
   if (hi_value < 0 || hi_value > kPageIdHalfMax || lo_value < 0 ||
       lo_value > kPageIdHalfMax || slot_value < 0 ||
-      std::cmp_greater_equal(slot_value,
-                             std::numeric_limits<slot_t>::max())) {
+      std::cmp_greater_equal(slot_value, std::numeric_limits<slot_t>::max())) {
     return StatusError(StatusCode::kCorrupt, "out-of-range row-position key");
   }
-  const RowPosition pos{(static_cast<uint64_t>(hi_value) << 32) |
-                            static_cast<uint64_t>(lo_value),
-                        static_cast<slot_t>(slot_value)};
+  const RowPosition pos{
+      (static_cast<uint64_t>(hi_value) << 32) | static_cast<uint64_t>(lo_value),
+      static_cast<slot_t>(slot_value)};
   if (!pos.IsValid()) {
     return StatusError(StatusCode::kCorrupt, "invalid row-position key");
   }

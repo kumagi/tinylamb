@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_cc274a7446
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c102a1e698
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -15,6 +16,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RowMajor_Lossless
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c102a1e698.V1 (atByte_little)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_cc274a7446.V1 (bit_sum_mod byte_testBit row_pos_ne)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -27,12 +29,6 @@ Reading bytes through `little` recovers those bits, and the weighted sum of
 the low `w` bits is `xs[i] % 2^w`. -/
 
 
-private theorem atByte_little (n k j : Nat) :
-    atByte (little n k) j = if j < k then (n / 256 ^ j) % 256 else 0 := by
-  simp [atByte, little]
-  split
-  · simp [*]
-  · simp [*]
 
 private theorem file_bit (n k p : Nat) (hp : p < 8*k) :
     (atByte (little n k) (p/8)).testBit (p%8) = n.testBit p := by

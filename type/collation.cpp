@@ -139,7 +139,7 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
       if (const int cmp = left_key.compare(right_key); cmp != 0) {
         return cmp < 0 ? -1 : 1;
       }
-      // The two keys are identical (e.g. ENUM "TESTENUM1" vs the raw string
+      // The two keys are identical (e.g. ENUM "TESTENUM0" vs the raw string
       // "TESTENUM\x01"). They are peers in the key space; falling through to
       // the raw-byte comparison would order them by the ENUM member's
       // spelling instead and break the strict-weak-ordering key contract.

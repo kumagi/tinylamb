@@ -42,13 +42,44 @@ class CliMainTest : public ::testing::Test {
     std::filesystem::remove_all(dir_, ec);
     EXPECT_FALSE(ec) << "TearDown: remove_all(" << dir_
                      << ") failed: " << ec.message();
+    // Best-effort removal of the per-pid parent directory once empty.
+    std::error_code parent_ec;
+    std::filesystem::remove(dir_.parent_path(), parent_ec);
   }
 
  protected:
+  static std::string ShellQuote(const std::string& s) {
+#ifdef _WIN32
+    std::string out = "\"";
+    out.reserve(s.size() + 2);
+    for (char c : s) {
+      if (c == '"') {
+        out += "\"\"";
+      } else {
+        out.push_back(c);
+      }
+    }
+    out.push_back('"');
+    return out;
+#else
+    std::string out = "'";
+    out.reserve((s.size() * 4) + 2);
+    for (char c : s) {
+      if (c == '\'') {
+        out += "'\\''";
+      } else {
+        out += c;
+      }
+    }
+    out += "'";
+    return out;
+#endif
+  }
+
   // Runs the sibling `tinylamb` executable with `sql` on stdin. Returns the
   // process exit status and fills stdout/stderr.
   int RunCli(std::string_view sql, std::string* out, std::string* err) {
-    return RunCliRaw(sql, "'" + (dir_ / "db").string() + "'", dir_ / "stdout",
+    return RunCliRaw(sql, ShellQuote((dir_ / "db").string()), dir_ / "stdout",
                      out, err);
   }
 
@@ -76,27 +107,22 @@ class CliMainTest : public ::testing::Test {
       in << sql;
       EXPECT_TRUE(in.good()) << "cannot write " << input;
     }
-    const auto shell_quote = [](const std::string& s) {
-      std::string out = "'";
-      out.reserve((s.size() * 4) + 2);
-      for (char c : s) {
-        if (c == '\'') {
-          out += "'\\''";
-        } else {
-          out += c;
-        }
-      }
-      out += "'";
-      return out;
-    };
-    // This harness drives the CLI through a POSIX shell so that stdin and the
-    // two output streams are redirected exactly as in the installation. A
-    // Windows port needs an equivalent launcher; the WEXITSTATUS decode below
-    // is already guarded so the test target at least compiles there.
+    // Redirect stdin/stdout/stderr through the platform shell so that streams
+    // behave identically to an interactive invocation. Quote every path
+    // individually so spaces or special characters in build/temp paths never
+    // split the command.
+#ifdef _WIN32
     const std::string command =
-        "/bin/sh -c " +
-        shell_quote(exe.string() + " " + args + " < " + input.string() + " > " +
-                    stdout_path.string() + " 2> " + stderr_path.string());
+        "cmd.exe /S /C \"" + ShellQuote(exe.string()) + " " + args + " < " +
+        ShellQuote(input.string()) + " > " + ShellQuote(stdout_path.string()) +
+        " 2> " + ShellQuote(stderr_path.string()) + "\"";
+#else
+    const std::string command =
+        "/bin/sh -c " + ShellQuote(ShellQuote(exe.string()) + " " + args +
+                                   " < " + ShellQuote(input.string()) + " > " +
+                                   ShellQuote(stdout_path.string()) + " 2> " +
+                                   ShellQuote(stderr_path.string()));
+#endif
     // NOLINTNEXTLINE(cert-env33-c,concurrency-mt-unsafe): synchronous child.
     const int status = std::system(command.c_str());
     // /dev/full READS back as an endless NUL stream (never EOF), so only
@@ -231,7 +257,7 @@ TEST_F(CliMainTest, TwoPositionalArgsRejected) {
   std::string out;
   std::string err;
   const int code =
-      RunCliRaw("SELECT 1;", "'" + (dir_ / "db").string() + "' extra",
+      RunCliRaw("SELECT 1;", ShellQuote((dir_ / "db").string()) + " extra",
                 dir_ / "stdout", &out, &err);
   EXPECT_EQ(code, 2);
   EXPECT_NE(err.find("usage:"), std::string::npos) << err;
@@ -240,9 +266,10 @@ TEST_F(CliMainTest, TwoPositionalArgsRejected) {
 TEST_F(CliMainTest, ForceFlagAcceptedAndScriptRuns) {
   std::string out;
   std::string err;
-  const int code = RunCliRaw(
-      "CREATE TABLE f (k INT64); INSERT INTO f VALUES (1);",
-      "--force '" + (dir_ / "db").string() + "'", dir_ / "stdout", &out, &err);
+  const int code =
+      RunCliRaw("CREATE TABLE f (k INT64); INSERT INTO f VALUES (1);",
+                "--force " + ShellQuote((dir_ / "db").string()),
+                dir_ / "stdout", &out, &err);
   EXPECT_EQ(code, 0) << err;
   // Database::Create appends the canonical suffixes: <arg>.db + WAL.
   EXPECT_TRUE(std::filesystem::exists(dir_ / "db.db")) << err;
@@ -259,7 +286,7 @@ TEST_F(CliMainTest, QuotedSemicolonsStayOneStatement) {
       "CREATE TABLE q (v VARCHAR);"
       "INSERT INTO q VALUES ('a;b');"
       "SELECT v FROM q;",
-      "'" + (dir_ / "db").string() + "'", dir_ / "stdout", &out, &err);
+      ShellQuote((dir_ / "db").string()), dir_ / "stdout", &out, &err);
   EXPECT_EQ(code, 0) << err;
   EXPECT_NE(out.find("\"a;b\""), std::string::npos) << out;
 }

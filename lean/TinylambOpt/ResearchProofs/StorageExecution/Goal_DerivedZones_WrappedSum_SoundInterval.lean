@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_01ceff0098
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_WrappedSum_SoundInterval
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_01ceff0098.V1 (mod_le_mod_of_div_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.WrappedSum
@@ -21,13 +23,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.WrappedSum
 -- 真偽確認: t と各端点・x, y を 0..5 で全網羅し反例なし（真）を確認済み。
 -- 周期内では除算の商が等しいため剰余は単調、周期またぎなら [0,t] が安全。
 
-private theorem mod_le_mod_of_div_eq {d s₁ s₂ : Nat} (hd : 0 < d)
-    (hdiv : s₁ / d = s₂ / d) (hle : s₁ ≤ s₂) : s₁ % d ≤ s₂ % d := by
-  have h1 := (Nat.div_mod_unique hd).1
-    (And.intro rfl rfl : s₁ / d = s₁ / d ∧ s₁ % d = s₁ % d)
-  have h2 := (Nat.div_mod_unique hd).1
-    (And.intro hdiv.symm rfl : s₂ / d = s₁ / d ∧ s₂ % d = s₂ % d)
-  omega
 
 theorem sound_SoundInterval : WrappedSum.SoundInterval.Goal := by
   intro t a b x y hx hy

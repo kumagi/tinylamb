@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_ff30d84a6b
 import TinylambOpt.ResearchGoals.JitKernels.CodeReachability
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -33,13 +34,10 @@ keys that are all already members of a duplicate-free list is a no-op for
 `eraseDups` (`append_eraseDups_eq_self`, via `eraseDups_append`/`removeAll`). -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.CodeReachability_BoundedCodeClosure
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8.V1 (bool_eq_false_of_not)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_ff30d84a6b.V1 (Rev drop_mem filter_all_false filter_eq_self grow_mem mark_mono_fuel mark_nodup mark_rev mark_step mark_succ mem_map_key_of_edge nodup_drop nodup_eraseDups)
 open TinylambOpt.ResearchGoals.JitKernels.CodeReachability
 
-private theorem not_true_eq_false {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b with
-  | false => rfl
-  | true => exact absurd rfl h
 
 
 
@@ -56,7 +54,7 @@ private theorem eraseDups_of_nodup : (l : List Key) → l.Nodup → l.eraseDups 
       rw [List.eraseDups_cons,
         filter_eq_self (fun b => !(b == a)) as
           (fun b hb => by
-            rw [not_true_eq_false
+            rw [bool_eq_false_of_not
               (show ¬((b == a) = true) from
                 fun he => absurd ((LawfulBEq.eq_of_beq he : b = a) ▸ hb) hnm)]
             exact Bool.not_false),

@@ -4,6 +4,8 @@ import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_3644dd898b
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_f197c93076
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9fa9199849
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5d816736b1
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -19,6 +21,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RepeatedSlices_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5d816736b1.V1 (quantile_aux)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9fa9199849.V1 (find?_sorted leNat leNat_total leNat_trans rank_bounds sort_pairwise)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (countP_eq_sum_toNat countP_le_of_imp)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_f197c93076.V1 (B)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_3644dd898b.V1 (sum_filter_eq_count sum_map_eraseDups_count)
@@ -28,144 +32,13 @@ open TinylambOpt.ResearchProofs.SharedPairs.Pair_343d7d5dc7.V1 (perm_sum)
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.RepeatedSlices
 
-private abbrev leNat (a b : Nat) : Bool := decide (a ≤ b)
-
-private theorem leNat_trans : ∀ a b c : Nat, leNat a b = true → leNat b c = true → leNat a c = true := by
-  intro a b c hab hbc
-  simp [leNat] at hab hbc ⊢
-  omega
-
-private theorem leNat_total : ∀ a b : Nat, (leNat a b || leNat b a) = true := by
-  intro a b
-  simp [leNat]
-  omega
-
-private theorem sort_pairwise (l : List Nat) : (l.mergeSort).Pairwise (fun a b => a ≤ b) := by
-  exact (List.pairwise_mergeSort leNat_trans leNat_total l).imp (by
-    intro a b h
-    simpa [leNat] using h)
 
 
-private theorem rank_bounds {zs : List Nat} (hs : zs.Pairwise (fun a b => a ≤ b)) {i : Nat}
-    (hi : i < zs.length) :
-    zs.countP (fun y => y < zs[i]) ≤ i ∧ i < zs.countP (fun y => y ≤ zs[i]) := by
-  induction zs generalizing i with
-  | nil => simp at hi
-  | cons a tl ih =>
-      cases hs with
-      | cons hforall htail =>
-          by_cases hi0 : i = 0
-          · subst i
-            have hzero : tl.countP (fun y => y < a) = 0 := by
-              apply List.countP_eq_zero.mpr
-              intro y hy
-              have hay : a ≤ y := hforall y hy
-              simp [Nat.not_lt.mpr hay]
-            constructor
-            · simp [hzero]
-            · simp
-          · have hilen : i < tl.length + 1 := by simpa [List.length_cons] using hi
-            have hitl : i - 1 < tl.length := by omega
-            have ihres := ih htail hitl
-            have hsome : some ((a :: tl)[i]) = some (tl[i - 1]) := by
-              rw [← List.getElem?_eq_getElem hi]
-              simp [List.getElem?_cons, hi0]
-            have hget : (a :: tl)[i] = tl[i - 1] := Option.some.inj hsome
-            have hmem : tl[i - 1] ∈ tl := List.getElem_mem hitl
-            have hav : a ≤ tl[i - 1] := hforall _ hmem
-            constructor
-            · rw [hget, List.countP_cons]
-              by_cases hv : a < tl[i - 1] <;> simp [hv] <;> omega
-            · rw [hget, List.countP_cons]
-              simp [hav]
-              omega
 
-private theorem find?_sorted {d : List Nat} (hs : d.Pairwise (fun a b => a ≤ b)) (pred : Nat → Bool)
-    {v : Nat} (hv : v ∈ d) (hp : pred v = true)
-    (hb : ∀ x, x ∈ d → x < v → pred x = false) :
-    d.find? pred = some v := by
-  induction d with
-  | nil => simp at hv
-  | cons a tl ih =>
-      cases hs with
-      | cons hforall htail =>
-          by_cases hva : a = v
-          · subst a
-            simp [hp]
-          · have hv' : v ∈ tl := by
-              cases List.mem_cons.mp hv with
-              | inl h => exact False.elim (hva h.symm)
-              | inr h => exact h
-            have hav : a < v := by
-              have hle : a ≤ v := hforall v hv'
-              omega
-            have hpa : pred a = false := hb a (by simp) hav
-            simp [hpa]
-            exact ih htail hv' (by
-              intro x hx hxv
-              exact hb x (by simp [hx]) hxv)
 
-private theorem quantile_aux (xs d : List Nat) (i : Nat)
-    (hds : d.Pairwise (fun a b => a ≤ b))
-    (hsub : ∀ x, x ∈ xs → x ∈ d) :
-    d.find? (fun x => decide (i < (xs.filter (fun y => y ≤ x)).length)) = xs.mergeSort[i]? := by
-  let zs := xs.mergeSort
-  have hlen : zs.length = xs.length := by simp [zs]
-  have hperm : zs.Perm xs := by simpa [zs] using List.mergeSort_perm xs leNat
-  have hsp : zs.Pairwise (fun a b => a ≤ b) := by simpa [zs] using sort_pairwise xs
-  by_cases hi : i < xs.length
-  · have hizs : i < zs.length := by omega
-    let v := zs[i]
-    have hv_zs : v ∈ zs := by
-      dsimp [v]
-      exact List.getElem_mem hizs
-    have hv_xs : v ∈ xs := (hperm.mem_iff).mp hv_zs
-    have hv_d : v ∈ d := hsub v hv_xs
-    have hrank := rank_bounds hsp hizs
-    have hrank' : zs.countP (fun y => y < v) ≤ i ∧ i < zs.countP (fun y => y ≤ v) := by
-      simpa [v] using hrank
-    have hp : decide (i < (xs.filter (fun y => y ≤ v)).length) = true := by
-      have hcp : xs.countP (fun y => y ≤ v) = zs.countP (fun y => y ≤ v) :=
-        (List.Perm.countP_eq (fun y => y ≤ v) hperm).symm
-      have hcnt : i < (xs.filter (fun y => y ≤ v)).length := by
-        rw [← List.countP_eq_length_filter]
-        rw [hcp]
-        exact hrank'.2
-      simp [hcnt]
-    have hbefore : ∀ x, x ∈ d → x < v →
-        decide (i < (xs.filter (fun y => y ≤ x)).length) = false := by
-      intro x hx hxv
-      have hcp : xs.countP (fun y => y ≤ x) = zs.countP (fun y => y ≤ x) :=
-        (List.Perm.countP_eq (fun y => y ≤ x) hperm).symm
-      have hmono : zs.countP (fun y => y ≤ x) ≤ zs.countP (fun y => y < v) := by
-        apply countP_le_of_imp
-        intro y hy
-        simp at hy ⊢
-        omega
-      have hcnt : (xs.filter (fun y => y ≤ x)).length ≤ i := by
-        rw [← List.countP_eq_length_filter]
-        rw [hcp]
-        omega
-      have hnot : ¬ i < (xs.filter (fun y => y ≤ x)).length := by omega
-      simp [hnot]
-    have hf : d.find? (fun x => decide (i < (xs.filter (fun y => y ≤ x)).length)) = some v :=
-      find?_sorted hds _ hv_d hp hbefore
-    have hg' : xs.mergeSort[i]? = some v := by
-      have hg : zs[i]? = some v := by
-        dsimp [v]
-        exact List.getElem?_eq_getElem hizs
-      simpa [zs] using hg
-    rw [hg']
-    exact hf
-  · have hgez : zs.length ≤ i := by omega
-    have hnone : zs[i]? = none := List.getElem?_eq_none hgez
-    have hnone' : xs.mergeSort[i]? = none := by simpa [zs] using hnone
-    rw [hnone']
-    apply List.find?_eq_none.mpr
-    intro x hx
-    have hbnd : (xs.filter (fun y => y ≤ x)).length ≤ xs.length := List.length_filter_le _ _
-    have hnot : ¬ i < (xs.filter (fun y => y ≤ x)).length := by omega
-    simp [hnot]
+
+
+
 
 
 

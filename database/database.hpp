@@ -68,8 +68,10 @@ class Database final : public CatalogReader {
   // cleanup environment calls it at binary exit so throwaway databases never
   // outlive the run; benchmarks and servers keep files unless they call it
   // themselves.
-  // Names are never unregistered: a reopen cycle (EmulateCrash + Create)
-  // keeps the same base name and stays covered.
+  // RemoveCreatedDatabaseFiles() unregisters bases whose cleanup succeeds
+  // (keeping preserved bases and any base whose removal failed so a later call
+  // can retry); a reopen cycle (EmulateCrash + Create) re-registers its base
+  // name and stays covered.
   static void RemoveCreatedDatabaseFiles();
   // Test cleanup variant: bases present before the test binary started must
   // survive even if the process reopened them through Create().
@@ -211,6 +213,7 @@ class Database final : public CatalogReader {
 
   // Catalog table names in ascending key order.
   std::vector<std::string> ListTables(TransactionContext& ctx);
+  StatusOr<std::vector<std::string>> TryListTables(TransactionContext& ctx);
 
   void EmulateCrash();
 

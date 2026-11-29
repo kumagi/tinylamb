@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.CheckedAbsFence
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_903982c05b
 
 /-!
 Proved
@@ -12,6 +13,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.CheckedAbsFence`.
 -/
 
 namespace TinylambOpt.ResearchProofs.CheckedAbsFence
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_903982c05b.V1 (getElem?_mem)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1d5b8ff3cb.V1 (dfalse)
 
 open TinylambOpt.ResearchGoals.CheckedAbsFence
@@ -698,21 +700,6 @@ private theorem go_spec (prune : Bool) (limit : Int) :
 
 /-! ## Bridging the real `run` -/
 
-private theorem getSomeMem {α : Type} :
-    ∀ (l : List α) (i : Nat) (a : α), l[i]? = some a → a ∈ l := by
-  intro l i a h
-  induction l generalizing i with
-  | nil => cases i <;> simp at h
-  | cons x xs ih =>
-      cases i with
-      | zero =>
-          rw [List.getElem?_cons_zero] at h
-          have hxa : x = a := Option.some.inj h
-          subst hxa
-          exact List.mem_cons_self
-      | succ i' =>
-          rw [List.getElem?_cons_succ] at h
-          exact List.mem_cons_of_mem x (ih i' h)
 
 /-- The per-cell function `run`'s compiled loop uses (named via its matcher constant). -/
 private theorem hinner (limit : Int) (i : Nat) :
@@ -847,7 +834,7 @@ theorem sound : TinylambOpt.ResearchGoals.CheckedAbsFence.Goal := by
     intro pi hpi
     obtain ⟨p, i⟩ := pi
     rw [List.mem_zipIdx_iff_getElem?] at hpi
-    exact getSomeMem ps i p hpi
+    exact getElem?_mem ps i p hpi
   have hskipovf : ∀ pi ∈ List.zipIdx ps, ¬np limit pi = true → ovfIn pi.2 pi.1.cells 0 = none := by
     intro pi hpi hnp
     obtain ⟨p, i⟩ := pi

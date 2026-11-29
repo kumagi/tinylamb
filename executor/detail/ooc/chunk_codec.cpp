@@ -83,8 +83,14 @@ Status ValidateChunkColumns(const DataChunk& chunk) {
   for (size_t i = 0; i < chunk.ColumnCount(); ++i) {
     const ColumnVector& column = chunk.ColumnAt(i);
     if (column.Size() != chunk.Size() ||
-        (column.Type() == ValueType::kVarChar && !column.IsHeterogeneous() &&
-         column.StringData().size() != chunk.Size())) {
+        (!column.IsHeterogeneous() &&
+         ((column.Type() == ValueType::kVarChar &&
+           column.StringData().size() != chunk.Size()) ||
+          ((column.Type() == ValueType::kInt64 ||
+            column.Type() == ValueType::kDate) &&
+           column.IntegerData().size() != chunk.Size()) ||
+          (column.Type() == ValueType::kDouble &&
+           column.DoubleData().size() != chunk.Size())))) {
       return StatusError(StatusCode::kInvalidArgument,
                          "inconsistent column width in DataChunk spill input");
     }
@@ -179,24 +185,30 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
         break;
       case ValueType::kInt64:
       case ValueType::kDate: {
+        if (col.IntegerData().size() < row_count) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "inconsistent integer column width in DataChunk spill input");
+        }
         const size_t bytes = static_cast<size_t>(row_count) * sizeof(int64_t);
         const size_t off = dst->size();
         dst->resize(off + bytes);
-        if (col.IntegerData().size() >= row_count) {
+        if (bytes > 0) {
           std::memcpy(dst->data() + off, col.IntegerData().data(), bytes);
-        } else {
-          std::memset(dst->data() + off, 0, bytes);
         }
         break;
       }
       case ValueType::kDouble: {
+        if (col.DoubleData().size() < row_count) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "inconsistent double column width in DataChunk spill input");
+        }
         const size_t bytes = static_cast<size_t>(row_count) * sizeof(double);
         const size_t off = dst->size();
         dst->resize(off + bytes);
-        if (col.DoubleData().size() >= row_count) {
+        if (bytes > 0) {
           std::memcpy(dst->data() + off, col.DoubleData().data(), bytes);
-        } else {
-          std::memset(dst->data() + off, 0, bytes);
         }
         break;
       }

@@ -194,6 +194,7 @@ class LsmBlockCache {
   struct Entry {
     std::shared_ptr<const DecodedLsmBlock> block;
     size_t bytes{0};
+    size_t emergency_bytes{0};
     std::list<CacheKey>::iterator lru_it;
   };
 

@@ -53,13 +53,25 @@ StatusOr<Value> TryEvaluateUnary(UnaryOperation operation, const Value& child) {
           (child.type != ValueType::kInt64 || child.value.int_value < 0 ||
            child.value.int_value > 1);
       if (non_bool) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            std::string(operation == UnaryOperation::kIsTrue ||
-                                operation == UnaryOperation::kIsNotTrue
-                            ? "IS TRUE"
-                            : "IS FALSE") +
-                " requires a BOOL operand");
+        const char* op_name = "IS FALSE";
+        switch (operation) {
+          case UnaryOperation::kIsTrue:
+            op_name = "IS TRUE";
+            break;
+          case UnaryOperation::kIsNotTrue:
+            op_name = "IS NOT TRUE";
+            break;
+          case UnaryOperation::kIsFalse:
+            op_name = "IS FALSE";
+            break;
+          case UnaryOperation::kIsNotFalse:
+            op_name = "IS NOT FALSE";
+            break;
+          default:
+            break;
+        }
+        return StatusError(StatusCode::kInvalidArgument,
+                           std::string(op_name) + " requires a BOOL operand");
       }
       // Three-valued logic: the bare forms are FALSE on NULL, the negated
       // forms TRUE on NULL; over a non-NULL operand IS TRUE / IS NOT FALSE

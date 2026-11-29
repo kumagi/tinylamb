@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_9711127f79
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_b514aed755
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_42ea3a0895
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5467fb35c8
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -25,6 +26,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.LinearOrdinalProgressions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5467fb35c8.V1 (contains_const_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9711127f79.V1 (map_pair_filter perm_length sum_map_ite_zero sum_range_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_42ea3a0895.V1 (bezout_spec)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_b514aed755.V1 (choose2_succ contains_step_one filterMap_congr' filterMap_some_eq_map filter_congr_bool lcm_dvd_of_dvd_of_dvd list_sum_perm mul_div_gcd_eq_lcm partialSum_eq_sum partialSum_succ range_filterMap_all rows_range_map sum_filter_compl sum_map_add_int sum_map_mul_int sum_map_sub tri_succ)
@@ -362,10 +364,6 @@ private theorem first_le_of_congruence (low root first x period : Int) (hp : 0 <
     have hmul := Int.mul_le_mul_of_nonneg_left hkge (Int.le_of_lt hp)
     omega
 
-private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
-  simp [contains, lastVal]
-  omega
 
 
 private theorem contains_bounds (a : Progression) (v : Int) (h : contains a v = true) :

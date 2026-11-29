@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_7e2a8fda6a
 import TinylambOpt.ResearchGoals.BigramChainSkip
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8
 
 /-!
 # Soundness of bigram-chain LIKE page skipping
@@ -24,6 +25,7 @@ The proof is organised as
 -/
 
 namespace TinylambOpt.ResearchProofs.BigramChainSkip
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8.V1 (bool_eq_false_of_not)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_7e2a8fda6a.V1 (all_eq_false_iff all_eq_true_iff any_eq_true_iff foldl_add_eq_add_sum map_congr')
 
 open TinylambOpt.ResearchGoals.BlockCountModel
@@ -35,10 +37,6 @@ open List
 
 
 
-private theorem bfalse {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b with
-  | true => exact absurd rfl h
-  | false => rfl
 
 /-! ## Structural lemmas about `grams` -/
 
@@ -193,7 +191,7 @@ private theorem cls_skip_of_eq {frags : List Bytes} {m : W} (h : cls frags m = .
   by_cases hc : candidate frags m
   · rw [ite_eq_left hc] at h
     exact absurd h (by decide)
-  · exact bfalse hc
+  · exact bool_eq_false_of_not hc
 
 private theorem cls_ne_all (frags : List Bytes) (m : W) : cls frags m ≠ .all := by
   unfold cls
@@ -466,7 +464,7 @@ theorem sound : TinylambOpt.ResearchGoals.BigramChainSkip.Goal := by
     have hnc : candidate frags p.1.header = false := by
       rcases Classical.em (candidate frags p.1.header = true) with hc | hc
       · exact absurd ((mem_insIdx (cls frags) pages 0 p.2).mpr ⟨p, hpz, rfl, cls_inspect hc⟩) hnr
-      · exact bfalse hc
+      · exact bool_eq_false_of_not hc
     exact candidate_false frags p.1.header hnc
 
 end TinylambOpt.ResearchProofs.BigramChainSkip

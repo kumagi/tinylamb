@@ -1,5 +1,6 @@
 import TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a4a855ae58
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0169b4dd68
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -7,14 +8,12 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.Goal_Q04_DisjointHashPartitionDistinctSumGoal
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0169b4dd68.V1 (filter_filter_comm)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a4a855ae58.V1 (sum_map_add' sum_map_zero)
 
 open TinylambOpt.ResearchGoals.QueryRewrites
 open TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
 
-private theorem filter_filter_comm {α : Type} (p q : α → Bool) (l : List α) :
-    (l.filter p).filter q = (l.filter q).filter p := by
-  simp [List.filter_filter, Bool.and_comm]
 
 private theorem filter_filter_ne_of_false {α : Type} [BEq α] [LawfulBEq α]
     (a : α) (l : List α) (p : α → Bool) (hp : p a = false) :

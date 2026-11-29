@@ -11,6 +11,7 @@
 
 #include "common/parallel_work.hpp"
 #include "executor/detail/columnar_table.hpp"
+#include "executor/distinct.hpp"
 #include "executor/set_operation.hpp"
 
 namespace tinylamb::relational_detail {
@@ -153,7 +154,10 @@ bool NormalizeMovableSetRelations(std::span<Relation*> inputs) {
           for (size_t i = 0; i < width; ++i) {
             if (types[i] == ValueType::kDouble &&
                 row[i].type == ValueType::kInt64 && !row[i].IsNull()) {
-              row[i] = Value(static_cast<double>(row[i].value.int_value));
+              row[i] = Value(row[i].IsUnsigned()
+                                 ? static_cast<double>(static_cast<uint64_t>(
+                                       row[i].value.int_value))
+                                 : static_cast<double>(row[i].value.int_value));
             }
           }
         }
@@ -323,7 +327,7 @@ Status DistinctResidentRows(Relation& relation) {
   const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 16384) : 1;
   if (workers <= 1) {
     auto hash = [&](size_t index) {
-      return MixSetHash(std::hash<Row>{}(relation.rows[index]));
+      return MixSetHash(DistinctRowHash{}(relation.rows[index]));
     };
     auto equal = [&](size_t left, size_t right) {
       return SetOperationRowEqual{}(relation.rows[left], relation.rows[right]);
@@ -367,7 +371,7 @@ Status DistinctResidentRows(Relation& relation) {
     const size_t end = n * (w + 1) / workers;
     const size_t base = w * partitions;
     for (size_t i = begin; i < end; ++i) {
-      const uint64_t h = MixSetHash(std::hash<Row>{}(relation.rows[i]));
+      const uint64_t h = MixSetHash(DistinctRowHash{}(relation.rows[i]));
       buckets[base + ((h >> 32) & p_mask)].push_back(
           HashedRowRef{.row = i, .hash = h});
     }
@@ -449,7 +453,7 @@ Status ReduceResidentRows(Relation& left, const Relation& right,
       (nl + nr) >= 16384 ? ParallelWorkerCount((nl + nr) / 16384) : 1;
   if (workers <= 1) {
     auto hash = [](const Row* row) {
-      return MixSetHash(std::hash<Row>{}(*row));
+      return MixSetHash(DistinctRowHash{}(*row));
     };
     auto equal = [](const Row* a, const Row* b) {
       return SetOperationRowEqual{}(*a, *b);
@@ -514,12 +518,12 @@ Status ReduceResidentRows(Relation& left, const Relation& right,
     const size_t l_end = nl * (w + 1) / workers;
     const size_t base = w * partitions;
     for (size_t i = r_begin; i < r_end; ++i) {
-      const uint64_t h = MixSetHash(std::hash<Row>{}(right.rows[i]));
+      const uint64_t h = MixSetHash(DistinctRowHash{}(right.rows[i]));
       right_buckets[base + ((h >> 32) & p_mask)].push_back(
           HashedRowRef{.row = i, .hash = h});
     }
     for (size_t i = l_begin; i < l_end; ++i) {
-      const uint64_t h = MixSetHash(std::hash<Row>{}(left.rows[i]));
+      const uint64_t h = MixSetHash(DistinctRowHash{}(left.rows[i]));
       left_buckets[base + ((h >> 32) & p_mask)].push_back(
           HashedRowRef{.row = i, .hash = h});
     }
@@ -1631,7 +1635,18 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
     bool all_flat = true;
     bool any_null = false;
     bool all_1hop = true;
-    std::unordered_set<const ColumnarTable*> verified_leaf_tables;
+    struct LeafColKey {
+      const ColumnarTable* table{nullptr};
+      size_t col{0};
+      bool operator==(const LeafColKey&) const = default;
+    };
+    struct LeafColKeyHash {
+      size_t operator()(const LeafColKey& k) const noexcept {
+        return std::hash<const ColumnarTable*>{}(k.table) ^
+               (std::hash<size_t>{}(k.col) * 0x9e3779b97f4a7c15ULL);
+      }
+    };
+    std::unordered_set<LeafColKey, LeafColKeyHash> verified_leaf_cols;
     for (const ColumnarChunk& ch : chunks) {
       if (ch.rows == 0) {
         continue;
@@ -1651,8 +1666,8 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
           all_1hop = false;
         } else {
           const ColumnarTable* ltbl = sc.gather_index->source_table.get();
-          if (verified_leaf_tables.insert(ltbl).second) {
-            const size_t gcol = sc.gather_col;
+          const size_t gcol = sc.gather_col;
+          if (verified_leaf_cols.insert(LeafColKey{ltbl, gcol}).second) {
             for (const ColumnarChunk& sch : ltbl->chunks) {
               if (sch.rows == 0) {
                 continue;

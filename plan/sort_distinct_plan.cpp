@@ -14,7 +14,8 @@ SortDistinctPlan::SortDistinctPlan(Plan child)
     : child_(std::move(child)), stats_(EstimateDistinctPlanStats(child_)) {}
 
 void SortDistinctPlan::Dump(std::ostream& output, int indent) const {
-  output << "SortDistinct\n" << Indent(static_cast<size_t>(indent) + 2);
+  output << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
+         << "SortDistinct\n";
   DumpChild(output, *child_, indent + 2);
 }
 

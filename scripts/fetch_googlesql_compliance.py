@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Refresh query/testdata/googlesql_compliance from google/googlesql.
 
-Omits differential-privacy / anonymization files. Origin is Apache-2.0.
+Omits differential-privacy / anonymization / aggregation-threshold / pipe-DP
+and Graph (GQL) files (see SKIP below). Origin is Apache-2.0.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import tempfile
 import time
@@ -60,6 +62,12 @@ def main() -> None:
                 partial.unlink()
         except OSError:
             pass
+    for stale_stage in out.glob(".googlesql-fetch-*"):
+        try:
+            if stale_stage.is_dir() and stale_stage.stat().st_mtime < stale_before:
+                shutil.rmtree(stale_stage, ignore_errors=True)
+        except OSError:
+            pass
     request = urllib.request.Request(
         repo, headers=HEADERS
     )
@@ -80,39 +88,37 @@ def main() -> None:
     wanted = set(names)
 
     stage_root = Path(tempfile.mkdtemp(prefix=".googlesql-fetch-", dir=out))
-
-    def fetch(name: str) -> tuple[str, str | None]:
-        dest = stage_root / name
-        try:
-            request = urllib.request.Request(raw + name, headers=HEADERS)
-            with urllib.request.urlopen(request, timeout=60) as response:
-                payload = response.read()
-            tmp = dest.with_name(
-                dest.name + f".part.{os.getpid()}.{threading.get_ident()}")
+    try:
+        def fetch(name: str) -> tuple[str, str | None]:
+            dest = stage_root / name
             try:
-                tmp.write_bytes(payload)
-                os.replace(tmp, dest)
-            finally:
-                tmp.unlink(missing_ok=True)
-            return name, None
-        except Exception as exc:  # noqa: BLE001
-            return name, str(exc)
+                request = urllib.request.Request(raw + name, headers=HEADERS)
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    payload = response.read()
+                tmp = dest.with_name(
+                    dest.name + f".part.{os.getpid()}.{threading.get_ident()}")
+                try:
+                    tmp.write_bytes(payload)
+                    os.replace(tmp, dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                return name, None
+            except Exception as exc:  # noqa: BLE001
+                return name, str(exc)
 
-    errors = []
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        for name, error in pool.map(fetch, names):
-            if error:
-                errors.append((name, error))
-    if errors:
-        # Staged downloads are discarded, so failed requests leave the checked-in
-        # testdata untouched.
-        for staged in stage_root.iterdir():
-            staged.unlink(missing_ok=True)
-        stage_root.rmdir()
-        raise SystemExit(f"failed {len(errors)} files: {errors[:5]}")
-    for name in names:
-        os.replace(stage_root / name, out / name)
-    stage_root.rmdir()
+        errors = []
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for name, error in pool.map(fetch, names):
+                if error:
+                    errors.append((name, error))
+        if errors:
+            # Staged downloads are discarded, so failed requests leave the checked-in
+            # testdata untouched.
+            raise SystemExit(f"failed {len(errors)} files: {errors[:5]}")
+        for name in names:
+            os.replace(stage_root / name, out / name)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
     # Prune only files this script could have fetched (upstream *.test).
     # Other files in the directory are local fixtures/documentation; deleting
     # them would silently break tests that reference them.

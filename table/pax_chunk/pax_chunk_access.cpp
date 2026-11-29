@@ -77,8 +77,8 @@ int64_t Int64AtForBp(const char* r, uint32_t param, uint32_t /*unused*/,
   }
   const uint64_t base = ReadBE64(r);
   const char* vp = r + 8 + (static_cast<size_t>(idx) * param);
-  const uint64_t off =
-      ReadForByteOffset(vp, param, region_end != nullptr && region_end - vp >= 8);
+  const uint64_t off = ReadForByteOffset(
+      vp, param, region_end != nullptr && region_end - vp >= 8);
   // Two's-complement wrap: base + offset legitimately wraps for extreme
   // bases; signed + would be UB (UBSan traps on [INT64_MIN, x] data).
   return static_cast<int64_t>(base + off);
@@ -525,7 +525,7 @@ platform::UInt128 ModFloorSum(platform::UInt128 n, platform::UInt128 a,
   platform::UInt128 ans = 0;
   while (true) {
     if (b >= m) {
-      ans += (n / 2) * (n - 1) * (b / m);
+      ans += (n * (n - 1) / 2) * (b / m);
       b %= m;
     }
     if (a >= m) {
@@ -2897,17 +2897,29 @@ bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c) {
 }
 
 // Null-bitmap pointer for cell (g, c), or nullptr when the cell provably
-// has no nulls (feature off, or a truncated footer where CellIsNull would
-// also report "not null"). Replaces per-row CellIsNull calls in scan loops:
+// has no nulls (feature off or null_any == false) OR when the footer/bitmap
+// is truncated or out of range (no bitmap available). Callers that need
+// conservative NULL semantics on a malformed/truncated footer (treating
+// missing bitmap bytes as "may contain NULL") must use CellIsNull or check
+// RgColHasNull first. Replaces per-row CellIsNull calls in scan loops:
 // CellIsNull re-walks all preceding row groups for its offset, so calling
 // it per row is O(row_groups) per row.
-const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g,
-                             uint32_t c) {
-  if (!f.null_present || c >= f.column_count || g >= f.row_group_count ||
-      g >= f.row_counts.size()) {
+const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
+                             bool* truncated) {
+  if (truncated != nullptr) {
+    *truncated = false;
+  }
+  if (!f.null_present) {
     return nullptr;
   }
   if (f.null_summary_valid && !f.null_any) {
+    return nullptr;
+  }
+  if (c >= f.column_count || g >= f.row_group_count ||
+      g >= f.row_counts.size()) {
+    if (truncated != nullptr) {
+      *truncated = true;
+    }
     return nullptr;
   }
   const uint32_t cc = f.column_count;
@@ -2924,6 +2936,9 @@ const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g,
       static_cast<size_t>(c) * static_cast<size_t>((f.row_counts[g] + 7U) / 8U);
   const auto bytes = static_cast<size_t>((f.row_counts[g] + 7U) / 8U);
   if (off + bytes > f.null_bitmaps.size()) {
+    if (truncated != nullptr) {
+      *truncated = true;
+    }
     return nullptr;
   }
   return f.null_bitmaps.data() + off;
@@ -5685,6 +5700,7 @@ bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
       if (param == 0 ||
           (region_end != nullptr &&
            r + 8 + (static_cast<size_t>(param) * 8) > region_end)) {
+        *pos = n;
         return false;
       }
       const uint64_t base_u = ReadBE64(r);

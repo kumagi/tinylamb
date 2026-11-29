@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_aba13dc4c9
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_15b03d0043
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_144e72d2ef
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -28,6 +30,8 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.SideResidue
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (unzig_zig)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_144e72d2ef.V1 (byteCount_mono encode_lt_of_certificate)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_aba13dc4c9.V1 (encode_length max?_some_of_ne_nil pack_length ubytes_pos width_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_15b03d0043.V1 (log2_div_128)
 
@@ -42,13 +46,6 @@ abbrev P := TinylambOpt.ResearchGoals.Compression.Predictors.SideResidue.predict
 
 /-! ## self-contained Wire charge lemmas -/
 
-private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
-  cases x with
-  | ofNat n => simp [zig, unzig]
-  | negSucc n =>
-      have h : (2 * n + 1) % 2 = 1 := by omega
-      simp [zig, unzig, h]
-      omega
 
 
 private theorem lt_two_pow_width (n : Nat) : n < 2 ^ width n := by
@@ -130,9 +127,6 @@ private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
         omega
 
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (by omega)
 
 
 /-! ## generic encode/restore helpers -/
@@ -150,27 +144,6 @@ private theorem encode_restore (p : Predict) (side : Nat → Int) (i : Nat) (h :
       rw [hfirst, ih]
 
 
-private theorem encode_lt_of_certificate (p : Predict) (side : Nat → Int) (i : Nat)
-    (h : List Int) (xs : List Int) (w : Nat) (hc : certificate p side i h xs w) :
-    ∀ e ∈ encode p side i h xs, e < 2 ^ w := by
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih =>
-      dsimp [certificate] at hc
-      have hhead : zig (x - p i h side) < 2 ^ w := by
-        have hh := hc 0 (by simp)
-        simpa using hh
-      have hctail : certificate p side (i + 1) (x :: h) xs w := by
-        intro j hj
-        have hc1 := hc (j + 1) (by simpa using Nat.succ_lt_succ hj)
-        simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm,
-          List.take_succ_cons, List.reverse_cons, List.append_assoc] using hc1
-      have htail := ih (i + 1) (x :: h) hctail
-      simp only [encode, List.mem_cons]
-      intro e he
-      rcases he with rfl | he
-      · exact hhead
-      · exact htail e he
 
 private theorem history_irrelevant (p : Predict) (side : Nat → Int)
     (hind : ∀ i h, p i h side = p i [] side) :

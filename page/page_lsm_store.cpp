@@ -630,30 +630,37 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
     auto vit = map_.find(victim);
     if (vit != map_.end()) {
       const size_t vb = vit->second.bytes;
+      const size_t em_rel =
+          std::min(vit->second.emergency_bytes, emergency_bytes_);
       map_.erase(vit);
       cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-      const size_t em_rel = std::min(vb, emergency_bytes_);
       emergency_bytes_ -= em_rel;
       ReleaseStorageBytes(vb, em_rel);
     }
   }
   lru_.push_back(key);
+  std::unordered_map<CacheKey, Entry, CacheKeyHash>::iterator inserted_it;
   try {
     const auto [it, inserted] =
         map_.emplace(key, Entry{.block = loaded,
                                 .bytes = entry_bytes,
+                                .emergency_bytes = 0,
                                 .lru_it = std::prev(lru_.end())});
     if (!inserted) {
       lru_.pop_back();
       lru_.splice(lru_.end(), lru_, it->second.lru_it);
       return it->second.block;
     }
+    inserted_it = it;
   } catch (...) {
     lru_.pop_back();
     throw;
   }
   // Publish accounting only after both cache containers own the entry.
-  ReserveStorageBytes(entry_bytes, &emergency_bytes_);
+  size_t entry_emergency = 0;
+  ReserveStorageBytes(entry_bytes, &entry_emergency);
+  inserted_it->second.emergency_bytes = entry_emergency;
+  emergency_bytes_ += entry_emergency;
   cached_bytes_.fetch_add(entry_bytes, std::memory_order_relaxed);
   return loaded;
 } catch (...) {
@@ -680,10 +687,11 @@ size_t LsmBlockCache::EvictToTarget(size_t target_bytes,
       continue;
     }
     const size_t vb = it->second.bytes;
+    const size_t em_rel =
+        std::min(it->second.emergency_bytes, emergency_bytes_);
     map_.erase(it);
     cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
     freed += vb;
-    const size_t em_rel = std::min(vb, emergency_bytes_);
     emergency_bytes_ -= em_rel;
     ReleaseStorageBytes(vb, em_rel);
   }
@@ -697,9 +705,10 @@ void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
       auto mit = map_.find(*it);
       if (mit != map_.end()) {
         const size_t vb = mit->second.bytes;
+        const size_t em_rel =
+            std::min(mit->second.emergency_bytes, emergency_bytes_);
         map_.erase(mit);
         cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
-        const size_t em_rel = std::min(vb, emergency_bytes_);
         emergency_bytes_ -= em_rel;
         ReleaseStorageBytes(vb, em_rel);
       }

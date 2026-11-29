@@ -16,13 +16,16 @@
 
 #ifndef TINYLAMB_TABLE_FUZZER_HPP
 #define TINYLAMB_TABLE_FUZZER_HPP
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 
 #include "common/byte_stream.hpp"
 #include "common/random_string.hpp"
 #include "database/database.hpp"
+#include "database/database_files.hpp"
 #include "database/page_storage.hpp"
 #include "index/index_schema.hpp"
 #include "table.hpp"
@@ -38,13 +41,35 @@ namespace tinylamb {
 inline void Try(const uint8_t* data, size_t size, bool verbose) {
   ByteStream stream(data, size);
   std::string db_name = RandomString();
+  std::unique_ptr<Database> db;
+  struct CleanupGuard {
+    const std::string& name;
+    std::unique_ptr<Database>& db_ref;
+    ~CleanupGuard() {
+      if (db_ref != nullptr) {
+        db_ref->DeleteAll();
+        db_ref.reset();
+      }
+      std::error_code ec;
+      for (const char* suffix :
+           {".db", ".tmp", ".db.tmp", ".db.ckpt", ".db.ckpt.tmp", ".ckpt",
+            ".ckpt.tmp", ".log", ".log.meta", ".log.meta.tmp",
+            ".last_checkpoint", ".last_checkpoint.tmp"}) {
+        std::filesystem::remove(name + suffix, ec);
+      }
+      database_files::RemoveCompanionStorageFiles(name + ".db");
+      database_files::RemoveCompanionStorageFiles(name);
+      database_files::RemoveWalSegmentFiles(name + ".log");
+    }
+  } cleanup_guard{db_name, db};
+
   auto db_or = Database::Create(db_name);
   if (!db_or.HasValue()) {
     // File creation / out-of-space failures are environmental, not engine
     // bugs: bail out rather than tripping MoveValue()'s contract check.
     return;
   }
-  auto db = db_or.MoveValue();
+  db = db_or.MoveValue();
 
   Schema schema("FuzzerTable", {Column("f_id", ValueType::kInt64,
                                        Constraint(Constraint::kIndex)),
@@ -111,8 +136,8 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
       }
     }
     assert(ctx.txn_.PreCommit() == Status::kSuccess);
-    // A 1-in-4 chance of ending the whole run kept almost every input from
-    // reaching the deep operation sequences kMaxOps is meant to explore.
+    // Crash-recovery sampling at 1-in-32 (reduced from an earlier 1-in-4 rate
+    // that cut off most runs before reaching deep kMaxOps sequences).
     if (stream.Pick(32) == 0) {
       db->EmulateCrash();
       db.reset();
@@ -139,7 +164,6 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
       db = std::move(recovered);
     }
   }
-  db->DeleteAll();
 }
 
 }  // namespace tinylamb

@@ -8,6 +8,9 @@ pushdown over `lstable::PaxChunk` (`FullScan::ExecuteLSTableFragment` /
 sink adapter on `ExecutorBase` buffers up to `kDefaultVectorSize` (1024) rows
 via `NextBatch(&row_buffer_, kDefaultVectorSize)` for outermost row-consumer
 boundaries only; internal operators pull batches exclusively via `NextBatch`.
+`row_buffer_` is per-executor-instance and unprotected, so `ExecutorBase`
+instances (including `Next()` and `NextBatchDraining()`) are not thread-safe
+and must not be shared concurrently across threads.
 Callers that mix row-at-a-time and batch fetching on one executor must use
 `NextBatchDraining()`, which drains the `Next()` buffer first so buffered rows
 are never skipped. Morsel-driven parallel scans/joins/aggregations with disk
@@ -123,10 +126,14 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
   (`std::unordered_map<std::vector<Value>, size_t, PartitionKeyHash,
   PartitionKeyEq>`), so grouping is expected O(rows) instead of O(rows x
   partitions); groups are appended in first-seen order, so the layout and every
-  output position are unchanged. Equality stays `ValuesEqual` (all NULLs are one
-  partition, all NaNs one peer group, interval-shaped text compares as the
-  interval it renders) and the hash is `std::hash<Value>`, which canonicalizes
-  the same way -- a hash collision cannot merge two partitions because
+  output position are unchanged. Equality stays `EqualUnderCollation` (via
+  `PartitionKeyEq`: CI-tagged VARCHARs fold like the direct-partition and OOC
+  paths; all NULLs are one partition, all NaNs one peer group, interval-shaped
+  text compares as the interval it renders) and the hash is
+  `WindowPartitionKeyHash`, which folds
+  VARCHAR components under `kCaseInsensitive` before delegating to
+  `std::hash<Value>` (which canonicalizes NULL, NaN, and interval-shaped text
+  the same way) -- a hash collision cannot merge two partitions because
   `PartitionKeyEq` decides. Ordering inside each partition is a `stable_sort`
   over precomputed `order_values` with `peer_end` boundaries.
   Two memory shapes, chosen by `WindowPlan::Memory()` and handed to

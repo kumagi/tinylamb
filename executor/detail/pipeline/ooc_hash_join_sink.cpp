@@ -175,7 +175,9 @@ ExtractedJoinKey ExtractJoinKey(const Row& row, const std::vector<slot_t>& cols,
       res.hash = HashInt64Key(v.value.int_value);
       return res;
     }
-    // Cross-type fallback via byte encoding if mixed/unsigned mismatch.
+    // In kInt64 mode the build index only holds uniform `int_type` keys and
+    // compares by `int_key`; a cross-type probe key cannot match any build row.
+    return res;
   }
 
   byte_out->clear();
@@ -1270,9 +1272,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   }
 
   Status LoadNextBuildSlice() {
-    slice_build_rows.clear();
-    slice_build_positions.clear();
-    slice_build_matched.clear();
+    std::vector<Row>().swap(slice_build_rows);
+    std::vector<RowPosition>().swap(slice_build_positions);
+    std::vector<uint8_t>().swap(slice_build_matched);
     slice_index = JoinHashIndex();
     if (grant_cache != nullptr) {
       grant_cache->ReleaseAll();
@@ -1308,10 +1310,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     }
     while (true) {
       if (work_row >= work_chunk.Size()) {
-        ASSIGN_OR_RETURN(
-            bool, has,
-            ReadDataChunk(build_slice_reader.get(), &work_chunk,
-                          &codec_scratch));
+        ASSIGN_OR_RETURN(bool, has,
+                         ReadDataChunk(build_slice_reader.get(), &work_chunk,
+                                       &codec_scratch));
         work_row = 0;
         if (!has) {
           work_chunk.Reset();
@@ -1344,9 +1345,23 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         break;
       }
     }
-    if (grant_cache != nullptr && !slice_build_rows.empty()) {
-      if (!grant_cache->Reserve(slice_bytes + EstimateJoinHashIndexBytes(
-                                                  slice_build_rows.size()))) {
+    // Reset `work_chunk` once fully consumed; otherwise retain it as
+    // `pending_build_chunk` and account its full resident bytes under
+    // `grant_cache`.
+    size_t pending_bytes = 0;
+    if (work_row >= work_chunk.Size()) {
+      work_chunk.Reset();
+      work_row = 0;
+    } else {
+      pending_bytes = EstimateChunkMemoryBytes(work_chunk);
+    }
+    const size_t bitmap_bytes = probe_matched_bits.capacity();
+    if (grant_cache != nullptr &&
+        (!slice_build_rows.empty() || bitmap_bytes > 0)) {
+      if (!grant_cache->Reserve(
+              slice_bytes +
+              EstimateJoinHashIndexBytes(slice_build_rows.size()) +
+              pending_bytes + bitmap_bytes)) {
         return StatusError(StatusCode::kMemoryLimitExceeded,
                            "OOC hash join: slice index grant exhausted");
       }
@@ -1425,7 +1440,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     pending_build_chunk = std::move(work_chunk);
     pending_build_row = work_row;
     next_build_offset = build_slice_reader->Offset();
-    build_eof = reached_eof && (pending_build_row >= pending_build_chunk.Size());
+    build_eof =
+        reached_eof && (pending_build_row >= pending_build_chunk.Size());
     loading_build_slice = false;
     return Status::kSuccess;
   }
@@ -1974,6 +1990,12 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     }
   }
 
+  try {
+    pending_pairs_.reserve(pending_pairs_.size() + fanout);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "Grace hash join pending_pairs_ out of memory");
+  }
   for (size_t b = 0; b < fanout; ++b) {
     RETURN_IF_FAIL(FlushGraceBucket(b, p_writers, p_chunks, p_chunk_bytes,
                                     &total_chunk_bytes, cache_ptr, &scratch));
@@ -2112,6 +2134,11 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
         return StatusError(StatusCode::kTooBigData,
                            "spill join match bitmap is too large");
       }
+      if (cache_ptr != nullptr && match_bytes > 0 &&
+          !cache_ptr->Reserve(static_cast<size_t>(match_bytes))) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "OOC hash join: probe match bitmap grant exhausted");
+      }
       cur->probe_matched_bits.assign(static_cast<size_t>(match_bytes), 0);
     }
     RETURN_IF_FAIL(cur->LoadNextBuildSlice());
@@ -2205,7 +2232,11 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
 
   std::vector<SpillSegmentId> b_segs, p_segs;
   std::vector<uint64_t> b_cnts, p_cnts, b_bytes, p_bytes;
-  pending_pairs_.reserve(pending_pairs_.size() - 1 + fanout);
+  try {
+    pending_pairs_.reserve(pending_pairs_.size() - 1 + fanout);
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
   Status st = partition_side(pair.build_seg, bcols, &b_segs, &b_cnts, &b_bytes);
   if (st == Status::kSuccess) {
     st = partition_side(pair.probe_seg, pcols, &p_segs, &p_cnts, &p_bytes);
@@ -2447,6 +2478,11 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
         ++join_ctx_->dynamic_filter_probe_rows;
         // Read only the single key cell; a full Row copy here would be
         // immediately discarded (the retained copy is made below).
+        if (probe_cols[0] >= active_probe_chunk_.ColumnCount()) {
+          ++join_ctx_->dynamic_filter_null_rejected;
+          ++active_probe_row_;
+          continue;
+        }
         const Value& key = active_probe_chunk_.ColumnAt(probe_cols[0])
                                .ValueAt(active_probe_row_);
         if (key.IsNull()) {

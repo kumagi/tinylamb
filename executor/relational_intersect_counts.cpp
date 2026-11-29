@@ -581,10 +581,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     return std::optional<Relation>(std::move(z));
   }
   std::vector<uint32_t> dimA_arr;
-  if (static_cast<uint64_t>(dA_max - dA_min) + 1 <= 200000) {
-    dimA_arr.assign(static_cast<size_t>(dA_max - dA_min) + 1, 0);
+  const uint64_t dA_span =
+      static_cast<uint64_t>(dA_max) - static_cast<uint64_t>(dA_min);
+  if (dA_span < 200000ULL) {
+    dimA_arr.assign(static_cast<size_t>(dA_span) + 1, 0);
     dimA_map.ForEach([&](int64_t k, uint32_t id) {
-      dimA_arr[static_cast<size_t>(k - dA_min)] = id;
+      dimA_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                   static_cast<uint64_t>(dA_min))] = id;
     });
   }
   auto lookup_dimA = [&](int64_t k) noexcept -> uint32_t {
@@ -592,7 +595,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       return 0;
     }
     if (!dimA_arr.empty()) {
-      return dimA_arr[static_cast<size_t>(k - dA_min)];
+      return dimA_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                          static_cast<uint64_t>(dA_min))];
     }
     const uint32_t* p = dimA_map.Find(k);
     return p ? *p : 0;
@@ -763,10 +767,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     return std::optional<Relation>(std::move(z));
   }
   std::vector<uint32_t> dimB_arr;
-  if (static_cast<uint64_t>(dB_max - dB_min) + 1 <= 20000000) {
-    dimB_arr.assign(static_cast<size_t>(dB_max - dB_min) + 1, 0);
+  const uint64_t dB_span =
+      static_cast<uint64_t>(dB_max) - static_cast<uint64_t>(dB_min);
+  if (dB_span < 20000000ULL) {
+    dimB_arr.assign(static_cast<size_t>(dB_span) + 1, 0);
     dimB_map.ForEach([&](int64_t k, uint32_t id) {
-      dimB_arr[static_cast<size_t>(k - dB_min)] = id;
+      dimB_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                   static_cast<uint64_t>(dB_min))] = id;
     });
   }
   auto lookup_dimB = [&](int64_t k) noexcept -> uint32_t {
@@ -774,7 +781,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       return 0;
     }
     if (!dimB_arr.empty()) {
-      return dimB_arr[static_cast<size_t>(k - dB_min)];
+      return dimB_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                          static_cast<uint64_t>(dB_min))];
     }
     const uint32_t* p = dimB_map.Find(k);
     return p ? *p : 0;

@@ -113,18 +113,20 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
     actual.resize(exp.size());
     file.read(actual.data(), static_cast<std::streamsize>(actual.size()));
     if (!file) {
-      return;
+      LOG(FATAL) << lsn << ": short read from WAL file (expected " << exp.size()
+                 << " bytes, got " << file.gcount() << ")";
     }
     if (exp != actual) {
       LOG(FATAL) << lsn << ": expected(hex): " << digest::ToHex(exp)
                  << " actual(hex): " << digest::ToHex(actual);
     }
-    assert(actual == exp);
     lsn += exp.size();
   }
   std::string a(1, ' ');
   file.read(a.data(), 1);
-  assert(file.eof());
+  if (!file.eof()) {
+    LOG(FATAL) << lsn << ": trailing unexpected bytes in WAL file";
+  }
 }
 
 }  // namespace tinylamb

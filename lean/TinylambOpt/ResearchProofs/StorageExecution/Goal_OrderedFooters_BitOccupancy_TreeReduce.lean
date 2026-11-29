@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4609812e01
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d131ca4efe
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BitOccupancy_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d131ca4efe.V1 (treeReduce_of_stitch)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4609812e01.V1 (foldl_or stitch_agg)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -24,13 +26,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BitOccupancy
 -- arbitrary starting mask is simply OR-ed with the mask obtained from 0.
 
 
-private theorem treeReduce_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) : treeReduce f := by
-  intro t
-  induction t with
-  | leaf xs => rfl
-  | node a b iha ihb =>
-      change f.join (rootState f a) (rootState f b) = f.reference (plain a ++ plain b)
-      rw [iha, ihb, h]
 
 -- Sanity checks on small inputs before relying on the proof.
 #eval (agg.join (agg.reference [1, 2, 65]) (agg.reference [2, 130, 3]) ==

@@ -194,7 +194,10 @@ class TransactionManager {
   // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Concurrency_CycleInstant.lean
   // (sound): a non-empty set of closed wait-edge observation intervals
   // [start, end] forces a simultaneous cycle instant iff max(start) <=
-  // min(end).
+  // min(end). Note: when called on a mutex-consistent snapshot taken under
+  // wait_for_mu_ (where every edge ends at the same snap_gen >= since_gen),
+  // simultaneity is already guaranteed by the mutex snapshot; this helper also
+  // remains sound for independently-sampled edge windows.
   [[nodiscard]] static bool IsSimultaneousWaitCycle(
       const std::vector<WaitEdgeWindow>& windows) noexcept {
     if (windows.empty()) {
@@ -220,10 +223,14 @@ class TransactionManager {
   //                     takes the lock. Starves younger long transactions
   //                     when many older transactions pile on, which fits
   //                     short TPC-C critical sections.
-  //   kDeadlockDetect -- permit unrestricted waiting; a background thread
-  //                     walks a global wait-for graph and aborts the youngest
-  //                     participant in any cycle. Best when cycles are rare
-  //                     and lock-hold time is hard to bound.
+  //   kDeadlockDetect -- bounded, detector-assisted waiting (bounded by
+  //                     GetWriteIntentWaitLimit(), extended toward
+  //                     kDurabilityIntentWaitFloor while a WAL durability
+  //                     barrier is active or the group-commit backlog is
+  //                     large); a background thread walks a global wait-for
+  //                     graph and aborts the youngest participant in any
+  //                     cycle. Best when cycles are rare and lock-hold time
+  //                     is hard to bound.
   //   kLegacy        -- the pre-policy behavior: wait up to a short timeout,
   //                     then abort self. No deadlock prevention, no detection.
   //   kNoWait        -- never wait: a conflicting writer fails at once (the
@@ -241,13 +248,15 @@ class TransactionManager {
     kNoWait = 4,
   };
   void SetDeadlockPolicy(DeadlockPolicy policy) {
+    // Serialize policy updates and detector thread lifecycle under
+    // deadlock_detector_mutex_ so concurrent callers cannot leave
+    // kDeadlockDetect active with a stopped detector thread.
+    std::scoped_lock lock(deadlock_detector_mutex_);
     deadlock_policy_.store(static_cast<uint8_t>(policy),
                            std::memory_order_release);
-    // Two concurrent callers could both observe a non-joinable detector and
-    // move-assign the thread twice, which terminates the process.
     if (policy == DeadlockPolicy::kDeadlockDetect) {
-      std::scoped_lock lock(deadlock_detector_mutex_);
       if (!deadlock_detector_.joinable()) {
+        deadlock_detector_stop_.store(false, std::memory_order_release);
         try {
           deadlock_detector_ = std::thread([this] { DeadlockDetectorLoop(); });
         } catch (...) {
@@ -258,6 +267,13 @@ class TransactionManager {
               std::memory_order_release);
         }
       }
+    } else if (deadlock_detector_.joinable()) {
+      {
+        std::scoped_lock lk(deadlock_detector_mu_);
+        deadlock_detector_stop_.store(true, std::memory_order_release);
+      }
+      deadlock_detector_cv_.notify_all();
+      deadlock_detector_.join();
     }
   }
   [[nodiscard]] DeadlockPolicy GetDeadlockPolicy() const {
@@ -664,7 +680,7 @@ class TransactionManager {
   // durability dependency on it.
   [[nodiscard]] Status CommitVersions(Transaction& txn, lsn_t commit_lsn);
   void AbortVersions(Transaction& txn);
-  void ForgetTransaction(Transaction& txn);
+  void ForgetTransaction(Transaction& txn) noexcept;
   void GarbageCollectVersions(mvcc::GcSweepWakeupFence* out_fence = nullptr,
                               bool* out_fence_valid = nullptr);
 
@@ -755,9 +771,14 @@ class TransactionManager {
   // Total live (shard, page, owner) reservation entries across all shards.
   // Incremented under the owning shard mutex on insert, decremented on erase.
   // Lets HasForeignIndexReservations fast-path the drained (empty) case with
-  // a single relaxed load instead of locking all 64 shard mutexes -- the hot
+  // a single acquire load instead of locking all 64 shard mutexes -- the hot
   // path for drain waiters re-evaluating every 25 ms slice.
   mutable std::atomic<size_t> index_reservation_owner_entries_{0};
+  // Monotonic counter bumped whenever ReleaseIndexUndoReservations removes an
+  // owner entry from any shard. Lets WaitForAllIndexReservationsDrain skip
+  // re-locking all 64 shards on 25 ms timer wakeups when no release occurred
+  // since the last scan.
+  std::atomic<uint64_t> reservation_release_epoch_{0};
   // Signaled after any reservation release for the coarse drain wait. The
   // notify takes this mutex alone (never nested with a shard mutex), so the
   // wait path's drain_mu_ -> shard-mutex order has no inverse.
@@ -787,7 +808,22 @@ class TransactionManager {
   void PageChainCreated(page_id_t pid);
   void PageChainForgotten(page_id_t pid);
 
+  void NotePublishedCommitLsn(lsn_t lsn) noexcept {
+    if (lsn == 0) {
+      return;
+    }
+    lsn_t cur = last_published_commit_lsn_.load(std::memory_order_relaxed);
+    while (cur < lsn && !last_published_commit_lsn_.compare_exchange_weak(
+                            cur, lsn, std::memory_order_release,
+                            std::memory_order_relaxed)) {
+    }
+  }
+  [[nodiscard]] lsn_t LastPublishedCommitLsn() const noexcept {
+    return last_published_commit_lsn_.load(std::memory_order_acquire);
+  }
+
   // Byte-sized state flags share one aligned block.
+  std::atomic<lsn_t> last_published_commit_lsn_{0};
   std::atomic<bool> index_key_tracking_complete_{true};
   std::atomic<bool> synchronous_commit_{true};
   // mutable: const observers (e.g. ForEachPendingLsmWriteViaWal) may detect
@@ -997,12 +1033,10 @@ class TransactionManager {
   // ---- deadlock policy & wait-for graph ----
   // Default is kDeadlockDetect: the wait-for graph detector resolves a
   // genuine deadlock in ~one detector backstop interval by wounding the
-  // youngest participant, while kLegacy leaves a cycle to the 5 s write-intent
-  // escape hatch -- measured on TPC-C (W=2, 32 clients) that turns every
-  // cycle into a 5-second stall plus a full undo walk, 12x more engine
-  // aborts and ~30% less throughput than detection. The explicit kLegacy
-  // value remains available for benchmarks that want the pre-policy
-  // behavior.
+  // youngest participant, while kLegacy uses the pre-policy 5 ms timed wait
+  // (`wait_for(lock, 5ms)`) and aborts on timeout without deadlock detection.
+  // The explicit kLegacy value remains available for benchmarks that want the
+  // pre-policy behavior.
   // Write-intent wait escalation limit; see SetWriteIntentWaitLimit.
   std::atomic<int64_t> write_intent_wait_limit_ms_{5'000};
   // Startup read of TINYLAMB_WRITE_INTENT_WAIT_MS (fallback: the 5 s
@@ -1019,6 +1053,11 @@ class TransactionManager {
   std::atomic<int64_t> durability_barrier_waits_{0};
   // Holder-abort fast give-ups; see TransactionRuntimeStats for the meaning.
   std::atomic<uint64_t> write_intent_holder_abort_giveups_{0};
+  // Serializes CREATE INDEX layout-generation verification + commit publication
+  // (unique_lock) against concurrent DML commit publication + generation bumps
+  // (shared_lock) so no DML can commit in the window between the DDL freshness
+  // check and COMMIT publication. Never held across WAL fsync or Abort().
+  mutable std::shared_mutex layout_commit_mu_;
   // Active deadlock detector thread (kDeadlockDetect only).
   std::thread deadlock_detector_;
   // Serializes detector spawn so concurrent SetDeadlockPolicy callers cannot
@@ -1057,9 +1096,10 @@ class TransactionManager {
   // waiters quickly).
   std::mutex deadlock_detector_mu_;
   std::condition_variable deadlock_detector_cv_;
-  // Records (waiting_txn, holder_txn, row) into the wait-for graph. Called
-  // under the version shard's mutex by AcquireWriteIntent. No-op for
-  // policies that handle ordering without a graph.
+  // Unconditionally records (waiting_txn, holder_txn, row) into the wait-for
+  // graph and wakes deadlock_detector_cv_. Called under the version shard's
+  // mutex by AcquireWriteIntent (which gates calls on kDeadlockDetect) and
+  // WaitForRowWriteIntent (which uses the graph for immediate cycle checks).
   void AddWaitForEdge(txn_id_t waiter, txn_id_t holder, RowPosition row);
   // Pushes an expired escape-hatch deadline out instead of giving up, when
   // the holder's lack of progress is explained by an in-flight WAL
@@ -1082,8 +1122,9 @@ class TransactionManager {
   // Removes a waiter's edge when the lock is granted, the waiter times out,
   // or the waiter is aborted.
   void RemoveWaitForEdge(txn_id_t waiter);
-  // Removes every edge whose holder matches (used on commit/abort so the
-  // graph cannot keep dead references to terminated transactions).
+  // Removes every edge where txn is either the holder or the waiter (used on
+  // commit/abort so the graph cannot keep dead references to terminated
+  // transactions).
   void RemoveWaitForEdgesOf(txn_id_t holder);
 };
 

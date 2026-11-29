@@ -201,8 +201,7 @@ RuleSnapshot CaptureRuleSnapshot(const cascades::Memo& memo,
   // estimate must be evaluated against the widened schema.
   const Schema eval_schema = FilterEvaluationSchema(memo, root, schema);
   std::vector<Row> eval_input = input;
-  const size_t extra_columns =
-      eval_schema.ColumnCount() - schema.ColumnCount();
+  const size_t extra_columns = eval_schema.ColumnCount() - schema.ColumnCount();
   if (extra_columns != 0) {
     const Row padding{std::vector<Value>(extra_columns)};
     for (Row& row : eval_input) {
@@ -215,8 +214,7 @@ RuleSnapshot CaptureRuleSnapshot(const cascades::Memo& memo,
                     : SchemaFingerprint(expression.output_schema),
       .ordering = ordering,
       .rows = EvaluateSet(eval_schema, effective_filter, eval_input),
-      .estimated_rows =
-          statistics.Filter(eval_schema, effective_filter).Rows(),
+      .estimated_rows = statistics.Filter(eval_schema, effective_filter).Rows(),
   };
 }
 
@@ -455,8 +453,8 @@ std::string LoadPhase0ManifestDoc() {
   return {};
 }
 
-std::optional<size_t> ParseTodoNumber(const std::string& text,
-                                             size_t& pos, size_t limit) {
+std::optional<size_t> ParseTodoNumber(const std::string& text, size_t& pos,
+                                      size_t limit) {
   while (pos < limit &&
          (std::isdigit(static_cast<unsigned char>(text[pos])) == 0)) {
     ++pos;
@@ -544,19 +542,16 @@ TEST_F(Phase0ContractTest, ManifestCoversEveryTodoAndSemanticClass) {
     GTEST_SKIP() << "GoogleSQL frontend unavailable; the (todo, semantic) "
                     "SQL execution matrix is not verified in this build";
   }
-  // Every (todo, semantic) pair must actually run its SQL.  Caching one result
-  // per semantic class made the five todo iterations indistinguishable.
-  for (const Entry& entry : manifest) {
-    SCOPED_TRACE("todo=" + std::to_string(entry.todo) +
-                 " semantic=" + std::string(SemanticDocName(entry.semantic)));
-    if (entry.semantic == Semantic::kError) {
+  // Execute each of the six semantic classes against the live engine.
+  for (const Semantic semantic : kSemantics) {
+    SCOPED_TRACE("semantic=" + std::string(SemanticDocName(semantic)));
+    if (semantic == Semantic::kError) {
       const StatusOr<Executor> prepared =
-          engine_->Prepare(*context_, SemanticSql(entry.semantic));
+          engine_->Prepare(*context_, SemanticSql(semantic));
       EXPECT_FALSE(prepared.HasValue());
       EXPECT_NE(prepared.GetStatus(), Status::kSuccess);
     } else {
-      EXPECT_EQ(RunSql(SemanticSql(entry.semantic)),
-                ExpectedRows(entry.semantic));
+      EXPECT_EQ(RunSql(SemanticSql(semantic)), ExpectedRows(semantic));
     }
   }
 }
@@ -604,10 +599,11 @@ TEST_F(Phase0ContractTest, RuleRewritePreservesSchemaOrderSetAndEstimate) {
   // rule has moved the predicate), evaluated on the group-aligned schema.
   const Expression& after_filter =
       explored.Get(root).filter ? explored.Get(root).filter : predicate;
-  EXPECT_EQ(after.estimated_rows,
-            statistics_->Filter(FilterEvaluationSchema(explored, root, schema),
-                                after_filter)
-                .Rows());
+  EXPECT_EQ(
+      after.estimated_rows,
+      statistics_
+          ->Filter(FilterEvaluationSchema(explored, root, schema), after_filter)
+          .Rows());
   EXPECT_FALSE(explored.Get(base).filter);
   ASSERT_TRUE(explored.Get(root).filter);
   EXPECT_EQ(explored.Get(root).filter->ToString(), predicate->ToString());

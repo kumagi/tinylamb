@@ -299,7 +299,7 @@ TEST(DataChunkTest, Append_NullThenNonNull_InfersAndPromotesType) {
   EXPECT_EQ(chunk.ColumnAt(0).Type(), ValueType::kInt64);
 }
 
-TEST(DataChunkTest, Append_TypeMismatch_ThrowsInvalidArgument) {
+TEST(DataChunkTest, Append_TypeMismatch_Aborts) {
   DataChunk chunk(std::vector<ValueType>{ValueType::kInt64});
   // Appending a double into an int64 column aborts (CHECK; migration
   // Phase 6).  Only the aborting append is exercised: the process cannot
@@ -348,7 +348,7 @@ TEST(DataChunkTest, HasLayout_WithNullColumn_MatchesSchema) {
   EXPECT_TRUE(chunk.HasLayout(schema));
 }
 
-TEST(DataChunkTest, Append_ChunkWidthMismatch_Throws) {
+TEST(DataChunkTest, Append_ChunkWidthMismatch_Aborts) {
   DataChunk source(
       std::vector<ValueType>{ValueType::kInt64, ValueType::kVarChar});
   source.Append(Row({Value(1), Value("x")}));
@@ -457,7 +457,7 @@ TEST(DataChunkTest, AppendRowFromColumns_WithNullValues_InfersNullOnlyColumns) {
   EXPECT_EQ(projected.ZoneMapAt(0).ValueCount(), 1U);
 }
 
-TEST(DataChunkTest, AppendRowFromColumns_WidthMismatch_Throws) {
+TEST(DataChunkTest, AppendRowFromColumns_WidthMismatch_Aborts) {
   DataChunk input(
       std::vector<ValueType>{ValueType::kInt64, ValueType::kVarChar});
   input.Append(Row({Value(1), Value("x")}));
@@ -518,8 +518,7 @@ TEST(DataChunkTest, AppendGather_IdentityPreservesColumnsAndZoneMaps) {
   EXPECT_EQ(output.ZoneMapAt(2).Maximum(), Value(2.5));
 }
 
-TEST(DataChunkTest,
-     Append_TypeMismatchFromSourceChunk_ThrowsWithoutPartialAppend) {
+TEST(DataChunkTest, Append_TypeMismatchFromSourceChunk_Aborts) {
   DataChunk source(std::vector<ValueType>{ValueType::kDouble});
   source.Append(Row({Value(1.5)}));
   DataChunk target(std::vector<ValueType>{ValueType::kInt64});

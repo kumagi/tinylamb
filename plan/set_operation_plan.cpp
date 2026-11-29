@@ -14,6 +14,7 @@
 #include "common/set_operation.hpp"
 #include "expression/collation.hpp"
 #include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "plan/plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -23,6 +24,33 @@
 namespace tinylamb {
 
 const TableStatistics& SetOperationPlan::GetStats() const { return stats_; }
+
+bool SetOperationPlan::ContainsParameterSlots() const {
+  if (std::ranges::any_of(children_, [](const Plan& child) {
+        return child->ContainsParameterSlots();
+      })) {
+    return true;
+  }
+  return std::ranges::any_of(order_keys_, [](const SortKey& key) {
+    return ContainsParameterSlot(key.expression);
+  });
+}
+
+bool SetOperationPlan::InstallParameterSlots(
+    const std::vector<Value>& parameters, size_t* cursor,
+    std::vector<Expression>* slots) {
+  for (const Plan& child : children_) {
+    if (!child->InstallParameterSlots(parameters, cursor, slots)) {
+      return false;
+    }
+  }
+  for (SortKey& key : order_keys_) {
+    if (!CollectParameterSlots(&key.expression, slots)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 namespace {
 

@@ -94,17 +94,22 @@ TEST_F(SqlWindowAggCoverageTest, SlidingSumIgnoresTransientFrameOverflow) {
          "(1, 9223372036854775807), (2, -1), (3, 9223372036854775807);");
 
   auto& budget = ProcessMemoryBudget::Global();
-  // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type is
+  // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) RAII knob guard
   struct ResetGuard {
-    ResetGuard() = default;
+    ResetGuard()
+        : always_spill(ProcessMemoryBudget::Global().AlwaysSpillEnabled()),
+          op_bytes(ProcessMemoryBudget::Global().OpMemoryOverrideBytes()) {}
     ResetGuard(const ResetGuard&) = delete;
     ResetGuard& operator=(const ResetGuard&) = delete;
     ResetGuard(ResetGuard&&) = delete;
     ResetGuard& operator=(ResetGuard&&) = delete;
     ~ResetGuard() {
-      ProcessMemoryBudget::Global().ResetTestKnobs();
-      ProcessMemoryBudget::Global().SetTestOpMemoryBytes(0);
+      auto& b = ProcessMemoryBudget::Global();
+      b.SetTestAlwaysSpill(always_spill);
+      b.SetTestOpMemoryBytes(op_bytes);
     }
+    bool always_spill;
+    size_t op_bytes;
   } guard;
   budget.SetTestOpMemoryBytes(64ULL << 10);
   budget.SetTestAlwaysSpill(true);

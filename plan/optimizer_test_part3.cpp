@@ -497,11 +497,9 @@ TEST_F(OptimizerTest, EqualityPrefixAndInListDriveCompositePointUnion) {
   ASSERT_SUCCESS(context.PreCommit());
 }
 
-TEST_F(OptimizerTest,
-       AccessMethodHintAndMemoDumpDiagnosticsSmoke) {  // Arrange: a plain
-                                                       // equality query planned
-                                                       // with the Access-method
-  // hint and Phase 9 memo dumping enabled.
+// Arrange: a plain equality query planned with the Access-method hint and
+// Phase 9 memo dumping enabled.
+TEST_F(OptimizerTest, AccessMethodHintAndMemoDumpDiagnosticsSmoke) {
   QueryData query{
       {"Sc1"},
       BinaryExpressionExp(ColumnValueExp("c1"), BinaryOperation::kEquals,
@@ -881,6 +879,8 @@ TEST_F(OptimizerTest, NotExistsBecomesAntiJoin) {
   logical << *plan;
   EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
       << logical.str();
+  EXPECT_EQ(logical.str().find("Null-aware Anti Join"), std::string::npos)
+      << logical.str();
 
   Executor executor = plan->EmitExecutor(context);
   EXPECT_EQ(CountRows(executor), 80);
@@ -1003,6 +1003,8 @@ TEST_F(OptimizerTest, NotInWithNotNullKeysBecomesAntiJoin) {
   std::ostringstream logical;
   logical << *plan;
   EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+      << logical.str();
+  EXPECT_EQ(logical.str().find("Null-aware Anti Join"), std::string::npos)
       << logical.str();
 
   Executor executor = plan->EmitExecutor(context);

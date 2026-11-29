@@ -52,8 +52,14 @@ class Schema {
 
   Schema(std::string_view schema_name, std::vector<Column> columns,
          uint16_t key_column_index = 0, uint64_t schema_version = 0);
+  // Clamped to kMaxColumns (never exceeds columns_.size()); check
+  // HasSupportedColumnCount() or RawColumnCount() when validating untrusted
+  // schemas before serialization.
   [[nodiscard]] slot_t ColumnCount() const {
     return static_cast<slot_t>(std::min<size_t>(columns_.size(), kMaxColumns));
+  }
+  [[nodiscard]] size_t RawColumnCount() const noexcept {
+    return columns_.size();
   }
   [[nodiscard]] bool HasSupportedColumnCount() const noexcept {
     return columns_.size() <= kMaxColumns;

@@ -120,12 +120,12 @@ class ScalarFunctionSqlTest : public ::testing::Test {
       return true;
     }
     Row row;
-    bool has_row = prepared.Value()->Next(&row, nullptr);
+    (void)prepared.Value()->Next(&row, nullptr);
     // An error raised while producing the first row is a failure; a clean
     // zero-row result is not (the caller asserts the query must error).
     const bool failed = prepared.Value()->GetStatus() != Status::kSuccess;
     EXPECT_SUCCESS(ctx.txn_.Abort());
-    return failed || !has_row;
+    return failed;
   }
 
   std::string db_name_;
@@ -635,6 +635,7 @@ TEST(FunctionCallAstTest, IfResultTypeMatchesRuntimePromotion) {
   const Expression yes = ConstantValueExp(Value(true));
   const Expression no = ConstantValueExp(Value(false));
 
+  // The untaken double ELSE branch still forces promotion to DOUBLE.
   Expression if_promote = FunctionCallExp("if", {yes, bigint, dbl});
   EXPECT_EQ(if_promote->ResultType(dummy_schema).GetType(), TypeTag::kDouble);
   EXPECT_EQ(if_promote->ResultType(dummy_schema, dummy_schema).GetType(),
@@ -642,8 +643,8 @@ TEST(FunctionCallAstTest, IfResultTypeMatchesRuntimePromotion) {
   EXPECT_EQ(if_promote->Evaluate(dummy_row, dummy_schema).type,
             ValueType::kDouble);
 
-  // The untaken double branch still forces the promotion: this is the
-  // original mismatched case (cond false, int64 taken, double other branch).
+  // With a false condition, the double ELSE branch is taken and the untaken
+  // int64 THEN branch keeps the unified DOUBLE type.
   Expression if_false = FunctionCallExp("if", {no, bigint, dbl});
   EXPECT_EQ(if_false->ResultType(dummy_schema).GetType(), TypeTag::kDouble);
   EXPECT_EQ(if_false->ResultType(dummy_schema, dummy_schema).GetType(),
@@ -915,8 +916,8 @@ TEST(FunctionCallTest, CurrentUserIsStableWhenEnvironmentChanges) {
   });
   for (const char* key : {"USER", "LOGNAME"}) {
     const char* old = ::tinylamb::platform::GetEnv(key);
-    saved.emplace_back(key,
-                       (old != nullptr) ? std::optional<std::string>(old) : std::nullopt);
+    saved.emplace_back(
+        key, (old != nullptr) ? std::optional<std::string>(old) : std::nullopt);
     ASSERT_EQ(platform::SetEnv(key, "", 1), 0);
   }
   const auto user = ExecuteFunction("current_user", {});
@@ -1341,7 +1342,7 @@ TEST_F(ScalarFunctionSqlTest, GenerateSeriesSemanticsMatchesRuntime) {
   // evaluator's behavior, preserved by the delegation).
   EXPECT_EQ(RunSql("SELECT x FROM UNNEST(GENERATE_SERIES(5, 1)) x;"),
             (std::vector<Row>{}));
-  // Reverse direction with the default step is an empty series.
+  // Ascending range with the default step produces every value.
   EXPECT_EQ(RunSql("SELECT x FROM UNNEST(GENERATE_SERIES(1, 5)) x;"),
             (std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(3)}),
                               Row({Value(4)}), Row({Value(5)})}));

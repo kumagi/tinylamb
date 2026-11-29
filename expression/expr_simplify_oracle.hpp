@@ -56,10 +56,11 @@ GeneratedExpr GenerateSimplifyExpr(std::mt19937& rng,
 std::string ToSimplifySql(const Expression& expr);
 std::string ToSimplifySExpr(const Expression& expr);
 
-// Evaluates `expr` before and after the default rewrite set
-// (ExpressionRuleSet::Default() plus the typed arithmetic pass) on an empty
-// row and returns "" when both sides agree (same value under
-// SimplifyValuesEqual, or both throw). Otherwise returns a diagnostic.
+// Evaluates `expr` before and after the value-context default rewrite set
+// (ExpressionRuleSet::Default() minus `inner_join_not_null_inference`, plus
+// the typed arithmetic pass) on an empty row and returns "" when both sides
+// agree (same value under SimplifyValuesEqual, or both throw). Otherwise
+// returns a diagnostic.
 std::string CheckSimplifyEquivalence(const Expression& expr);
 
 // Value equality for oracle purposes: NULL == NULL, NaN == NaN (payload and

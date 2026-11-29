@@ -116,7 +116,7 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   Its `EmitExecutor` takes `IndexOnlyScanPlan`'s stale-key gate around a read
   guard for EVERY participant, acquired in one index-root order.
 - Rule families: `ExpressionRuleSet::Default` (folds, De Morgan, comparison
-  canonicalization…) → `cascades::RuleSet::Default` (95 logical equivalences:
+  canonicalization…) → `cascades::RuleSet::Default` (97 logical equivalences:
   join commutativity/associativity/enumeration, selection merge/pushdown,
   set-op transparency…) → `implementation_rules.{hpp,cpp}`
   (`DefaultImplementationRules`: range-sliced Index/Bitmap/MinMax, Hash/Merge/
@@ -181,8 +181,8 @@ with each other (`merge_projections`), while identity projections disappear in
 the scan's `fallback_select`.  Splitting is the transpose
 `push_selection_through_projection`.  The "selection" implementation rule also
 collapses a selection whose child plan (through `RelationRenamePlan`) already
-applies the same predicate, comparing with `DropQualifiers` because the pushed
-group filter speaks physical table names and the logical node speaks the query
+applies the same predicate, comparing with `CanonicalizeFilterColumns` /
+`QualifyDown` because the pushed group filter speaks physical table names and the logical node speaks the query
 alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.

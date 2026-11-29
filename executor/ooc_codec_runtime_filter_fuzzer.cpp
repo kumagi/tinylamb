@@ -183,18 +183,25 @@ void FuzzSortedDistinctRuns(FuzzedDataProvider& fdp) {
     target.SetFailNextMergeForTest(false);
   }
 
+  auto verify_runs = [](SortedDistinctRuns& runs,
+                        const std::set<uint64_t>& model) {
+    std::vector<uint64_t> got;
+    assert(runs.ForEach([&](uint64_t v) { got.push_back(v); }) ==
+           Status::kSuccess);
+    std::vector<uint64_t> want(model.begin(), model.end());
+    assert(got == want);
+  };
+
   if (fdp.ConsumeBool()) {
     Status st = runs_a.Absorb(std::move(runs_b));
     assert(st == Status::kSuccess);
     model_a.insert(model_b.begin(), model_b.end());
     model_b.clear();
+    verify_runs(runs_a, model_a);
+  } else {
+    verify_runs(runs_a, model_a);
+    verify_runs(runs_b, model_b);
   }
-
-  std::vector<uint64_t> got;
-  assert(runs_a.ForEach([&](uint64_t v) { got.push_back(v); }) ==
-         Status::kSuccess);
-  std::vector<uint64_t> want(model_a.begin(), model_a.end());
-  assert(got == want);
 }
 
 void FuzzChunkCodecCorrupt(const uint8_t* data, size_t size) {
@@ -274,13 +281,14 @@ void FuzzChunkCodecRoundTrip(FuzzedDataProvider& fdp) {
     assert(got.values_.size() == rows[r].values_.size());
     for (size_t c = 0; c < rows[r].values_.size(); ++c) {
       if (!SameValue(got[c], rows[r][c])) {
-        std::fprintf(stderr,
-                     "CHUNK_CODEC MISMATCH r=%zu c=%zu got(type=%d,null=%d,int=%lld) want(type=%d,null=%d,int=%lld)\n",
-                     r, c, static_cast<int>(got[c].type), got[c].IsNull() ? 1 : 0,
-                     static_cast<long long>(got[c].value.int_value),
-                     static_cast<int>(rows[r][c].type),
-                     rows[r][c].IsNull() ? 1 : 0,
-                     static_cast<long long>(rows[r][c].value.int_value));
+        std::fprintf(
+            stderr,
+            "CHUNK_CODEC MISMATCH r=%zu c=%zu got(type=%d,null=%d,int=%lld) "
+            "want(type=%d,null=%d,int=%lld)\n",
+            r, c, static_cast<int>(got[c].type), got[c].IsNull() ? 1 : 0,
+            static_cast<long long>(got[c].value.int_value),
+            static_cast<int>(rows[r][c].type), rows[r][c].IsNull() ? 1 : 0,
+            static_cast<long long>(rows[r][c].value.int_value));
         assert(false);
       }
     }
@@ -288,9 +296,8 @@ void FuzzChunkCodecRoundTrip(FuzzedDataProvider& fdp) {
 
   // 2. SpillStore WriteDataChunk / ReadDataChunk round-trip with small
   // max_frame_bytes to force frame splitting!
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("chunk_codec_fuzz_" + RandomString(10));
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                    ("chunk_codec_fuzz_" + RandomString(10));
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   {

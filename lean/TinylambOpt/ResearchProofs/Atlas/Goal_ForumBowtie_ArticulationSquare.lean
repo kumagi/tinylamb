@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_303ec886a4
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ForumBowtie_ArticulationSquare
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_303ec886a4.V1 (rsum_congr rsum_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42.V1 (rsum)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
@@ -23,16 +25,7 @@ open TinylambOpt.ResearchGoals.Frontiers.Contractions (total dot)
 
 /-! Finite sums over `List.range n` used by `reference` and `total`. -/
 
-private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
-  simp [rsum, List.range_succ, List.sum_append]
 
-private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    rsum n f = rsum n g := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih (fun i hi => h i (Nat.lt_succ_of_lt hi)),
-        h n (Nat.lt_succ_self n)]
 
 private theorem rsum_zero (n : Nat) : rsum n (fun _ => (0 : Int)) = 0 := by
   induction n with

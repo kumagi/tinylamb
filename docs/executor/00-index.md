@@ -67,7 +67,7 @@ SQL の問い合わせは、求める結果を宣言する。実行エンジン�
 |---|---|---|
 | `CrossJoin` | 直積を作る | [直積](50-join.md#2-crossjoin) |
 | `BatchNestedLoopJoin` | 左入力をブロック化した入れ子ループを行う（このリポジトリに `NestedLoopJoin` クラスは存在せず、EXPLAIN 文字列 `NestedLoopJoin` と本クラスが実体） | [バッチ入れ子ループ](50-join.md#4-batchnestedloopjoin) |
-| `LookupJoin` | 左行ごとに、索引キー順の probe 列で右索引を探索する（等値 prefix ＋ 範囲 bound 1 個） | [索引結合](50-join.md#5-lookupjoin) |
+| `LookupJoin` | 左行ごとに、索引キー順の probe 列で右索引を探索する（等値 prefix ＋ 範囲 bound 最大 2 個 = 下限/上限の区間 probe） | [索引結合](50-join.md#5-lookupjoin) |
 | `LateMaterializationJoin` | equi/unique winner または rowid の候補だけを先にjoinし、payloadを上位段で読む | [遅延実体化結合](50-join.md#14-latematerializationjoin) |
 | `HashJoin` | ハッシュ表と必要時の分割スピルで結合する | [ハッシュ結合](50-join.md#6-hashjoin) |
 | `SharedBuildParallelHashJoin` | 共有ハッシュ表を並列構築・探索する | [並列ハッシュ結合](50-join.md#7-sharedbuildparallelhashjoin) |

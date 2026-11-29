@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Frontiers.SpillScheduling
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b498b77fb6
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -25,6 +26,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Frontiers.SpillScheduling
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b498b77fb6.V1 (boolLe_total)
 
 open TinylambOpt.ResearchGoals.Frontiers.SpillScheduling
 
@@ -206,19 +208,14 @@ private theorem le_bool_trans (a b c : Nat) (h1 : decide (a ≤ b) = true) (h2 :
   apply decide_eq_true
   exact Nat.le_trans (of_decide_eq_true h1) (of_decide_eq_true h2)
 
-private theorem le_bool_total (a b : Nat) : (decide (a ≤ b) || decide (b ≤ a)) = true := by
-  by_cases h : a ≤ b
-  · simp [h]
-  · have hba : b ≤ a := by omega
-    simp [h, hba]
 
 private theorem mergeSort_perm_eq {l1 l2 : List Nat} (h : List.Perm l1 l2) :
     l1.mergeSort = l2.mergeSort := by
   apply List.Perm.eq_of_pairwise (le := fun a b : Nat => decide (a ≤ b) = true)
   · intro a b ha hb hab hba
     exact Nat.le_antisymm (of_decide_eq_true hab) (of_decide_eq_true hba)
-  · exact List.pairwise_mergeSort le_bool_trans le_bool_total l1
-  · exact List.pairwise_mergeSort le_bool_trans le_bool_total l2
+  · exact List.pairwise_mergeSort le_bool_trans boolLe_total l1
+  · exact List.pairwise_mergeSort le_bool_trans boolLe_total l2
   · exact (List.mergeSort_perm l1 _).trans (h.trans (List.mergeSort_perm l2 _).symm)
 
 private theorem huffman_perm (k : Nat) {l1 l2 : List Nat} (h : List.Perm l1 l2) :
@@ -308,7 +305,7 @@ theorem AdjacentPenalty_sound : TinylambOpt.ResearchGoals.Frontiers.SpillSchedul
 /-! ### TileImbalance -/
 
 private theorem pairwise_sort_prop (l : List Nat) : l.mergeSort.Pairwise (fun a b : Nat => a ≤ b) := by
-  apply (List.pairwise_mergeSort le_bool_trans le_bool_total l).imp
+  apply (List.pairwise_mergeSort le_bool_trans boolLe_total l).imp
   intro a b h
   exact of_decide_eq_true h
 

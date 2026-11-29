@@ -36,34 +36,35 @@
     `SinglePageRecovery`
     (CRC 不良ページのログ再構築)。page_lsn ガードで REDO 冪等
     (2026-08 当時は recovery_manager.cpp:74、現行は
-    recovery/recovery_manager.cpp:763 の `RecoverFrom` と
-    page/page_manager.cpp:5747 の `ReplayCommittedRecord`)。
+    recovery/recovery_manager.cpp:766 の `RecoverFrom` と
+    page/page_manager.cpp:6162 の `ReplayCommittedRecord`)。
   - `recovery/checkpoint_manager.hpp` — fuzzy checkpoint。
     `RecoveryManager::RecoverFrom` は `PageManager::LoadFuzzyCheckpoint` 経由で
     checkpoint の replay LSN を読み込み、WAL 再生の起点として使う。
     checkpoint 起点の WAL セグメント回収は既存機能(§8)。任意バイト位置での
     切り詰めや分散 epoch 境界での回収は未実装。
-  - `transaction/transaction_manager.cpp:481` — `PreCommit` は
-    ①kCommit 記録(`logger_->AddLog`、:542)→ ②`CommitVersions`(MVCC 可視化、:607)
-    → ③同期 WAL 待ち(`WaitForWalDurable`、:654) の順(D4、docs/commit_durability.md 参照)。
+  - `transaction/transaction_manager.cpp:540` — `PreCommit` は
+    ①kCommit 記録(`logger_->AddLog`、:645)→ ②`CommitVersions`(MVCC 可視化、:722)
+    → ③同期 WAL 待ち(`WaitForWalDurable`、:772) の順(D4、docs/commit_durability.md 参照)。
     **可視化はログ追記の後**である点は §5.4 でも維持する。
-    また `Abort`(transaction/transaction_manager.cpp:753) は、recovery/logger があり、txn にログレコードがある場合に終端 `kAbort` **型**のレコードを追記する(:825-831、wal_format.md:66)。
+    また `Abort`(transaction/transaction_manager.cpp:889) は、recovery/logger があり、txn にログレコードがある場合に終端 `kAbort` **型**のレコードを追記する(:975、wal_format.md:66)。
     undo は online CLR 完了済みのため物理的には無害だが、
     複製・回復の意味論で明示的に扱う(§5.4)。
-  - `transaction/transaction_manager.cpp:443` の `TransactionManager::Begin` —
-    snapshot 取得(Begin)と commit_timestamp 出版(CommitVersions)は同一
-    `transaction_table_lock`(:461) で
-    原子化。この規律は §5.6 で保持する。
+  - `transaction/transaction_manager.cpp:502` の `TransactionManager::Begin` —
+    snapshot 取得(`Begin`)は `stable_timestamp_.load(acquire)`(:526) を読み取り、
+    `commit_timestamp` の割当・公開(`CommitVersions`、:2794)は
+    `pending_commits_mutex_` と `stable_timestamp_`(:2754-2792) で順序付ける。
+    この規律は §5.6 で保持する。
   - `database/page_storage.hpp:80-86` — PageStorage が Logger/Recovery/Transaction/
     Checkpoint 各 manager を所有。障害注入の `EmulateCrash()` は PageStorage ではなく
-    `database/database.hpp:205` の `Database` のメソッド。
+    `database/database.hpp:218` の `Database` のメソッド。
   - `server/postgres_server.cpp` — 単一 epoll スレッド + 共有 worker pool。SELECT だけでなく
     INSERT/UPDATE/DELETE/MERGE と BEGIN/COMMIT/ROLLBACK/SET も `ScheduleSessionQuery` で
     worker へ渡り、ワーカ側の `ExecuteReadTask` が `SqlEngine::Execute` とコミットを実行する。
     コミットの durability 待ちも epoll スレッドではなくワーカ上で起きる。
     seal 待ち化には callback 完了への改修が要る(§9)。
 - コンパイル規約・スタイルはリポジトリ従来通り(Apache 2.0 ヘッダ、clang-format、
-  コメント最小限)。CMake は `add_simple_test`(CMakeLists.txt:903)と
+  コメント最小限)。CMake は `add_simple_test`(CMakeLists.txt:1051)と
   `tinylamb::*` エイリアスの慣例に従う。fuzzer ターゲットは
   `TINYLAMB_ENABLE_FUZZ=ON`(CMakeLists.txt:20)でビルドできる(§12)。
 
@@ -275,8 +276,8 @@ class EpochManager {
 
 ### 5.4 コミットプロトコル(最重要)
 
-現行 `PreCommit`(transaction/transaction_manager.cpp:481)は ①kCommit 記録(`logger_->AddLog`、:542)
-→ ②CommitVersions(MVCC 可視化、:607)→ ③同期 WAL 待ち(`WaitForWalDurable`、:654) の順である
+現行 `PreCommit`(transaction/transaction_manager.cpp:540)は ①kCommit 記録(`logger_->AddLog`、:645)
+→ ②CommitVersions(MVCC 可視化、:722)→ ③同期 WAL 待ち(`WaitForWalDurable`、:772) の順である
 (D4、docs/commit_durability.md 参照)。**分散版はこの順序を変えず、
 ログ追記と可視化を 3 段階に分割する**:
 
@@ -297,10 +298,10 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
   ack 前なのでクライアントには不定(rollback 相当)と見なせる。
 - 読み取り専用 txn は seal 待ち不要。
 - **Abort の扱い**: Abort は online CLR で物理 undo した後、終端として
-  `kAbort` **型**のレコードを書く(transaction/transaction_manager.cpp:825-831、recovery/logger があり txn に既存ログがある場合)。
+  `kAbort` **型**のレコードを書く(transaction/transaction_manager.cpp:975、recovery/logger があり txn に既存ログがある場合)。
   分散版でもこの形式を維持する(フォーマット変更を避ける)。abort のレコード群は
   seal を待たず複製される(best effort)。あるエポック境界で未 seal 末尾が破棄
-  されても、「その位置でクラッシュした」状態と等しいため、既存の ARIES 回復が
+  されても、「その位置でクラッシュした」状態と等しいため、現行の commit-filtered 回復が
   そのまま正しさを担う(§7)。回復側は「kCommit 型終端 = 確定コミット」、
   「kAbort 型終端 = 物理 undo 済みの abort」として区別して扱う(現行と同一)。
 - レイテンシ見積: 平均 epoch 間隔/2 + seal RTT。既定 5ms 間隔なら p50 ~3ms。
@@ -330,10 +331,10 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
 - ロック解放は LogCommit 直後(現行の Strict 2PL から変えない)。
 - MVCC 可視化(`CommitVersions`)のみ FinalizeCommit、すなわち seal 後とする。
   未 seal txn の更新は `VersionChain::pending` のまま残り、他 txn からは見えない。
-- snapshot 値の取得と active snapshot 登録は `Begin` が
-  `transaction_table_lock` の下で行う(transaction_manager.cpp:461-466)。一方、
+- snapshot 値の取得は `Begin` が `stable_timestamp_.load(acquire)` で行う
+  (transaction_manager.cpp:524-526)。一方、
   commit timestamp の割当・公開は `pending_commits_mutex_` と
-  `stable_timestamp_` で順序付ける(:2516-2538)。分散版でもこの二つの規律を混同せず、
+  `stable_timestamp_` で順序付ける(:2754-2792)。分散版でもこの二つの規律を混同せず、
   seal 完了順=エポック順に公開して commit_ts の単調性を保つ。
 - I-6/I-8 により、未 seal でもロック早期解放による矛盾は生じない
   (crash すればページ状態は REDO で巻き戻る)。
@@ -394,30 +395,33 @@ I-10 txn のコミット判定はホームストリームの kCommit + その ep
 同一コマンドで行うため、コミットロスが常にゼロになる
 (`distributed_membership.md` §6.4)。
 
-## 7. リカバリアルゴリズム(ARIES 拡張)
+## 7. リカバリアルゴリズム(commit-filtered replay 拡張)
 
 起動時・昇格時に実行。既存 `RecoveryManager::RecoverFrom` をストリーム対応に拡張。
+なお、現行リカバリは `.db` のファジーチェックポイント (`PageManager::LoadFuzzyCheckpoint`) を
+読み込んだうえで**コミット済みトランザクションのレコードのみ**を再生する
+(`PageManager::ReplayCommittedRecord`) 設計であり、WAL 上の DPT/ATT 復元や再起動時 UNDO パス・CLR 再生は存在しない。
 
 ```
-Analysis:
+Checkpoint Load:
+  .db のファジースナップショットから最新チェックポイントと replay anchor を復元
+  (WAL の kBeginCheckpoint/kEndCheckpoint による DPT/ATT 復元は行わない)
+Scan / Commit Filter:
   各 stream ファイルを走査し、kShardHeader/kEpochBegin を追跡しながら
   (a) 最終 sealed_epoch 以下の各ストリーム末端 LSN(watermark)を確認
-  (b) checkpoint レコード(kBeginCheckpoint/kEndCheckpoint)から DPT/ATT 復元
-  (c) watermark 超過のレコード(unsealed tail)は無視リストに入れる
-  (d) ホームストリームの kCommit 型終端から committed 集合を構成
-      (abort の終端は kAbort 型で、committed 集合には入らない、§5.4)
-REDO:
-  epoch 昇順に、各ストリームの watermark までのレコードを適用。
+  (b) watermark 超過のレコード(unsealed tail)は無視する
+  (c) ホームストリームの kCommit 型終端から committed 集合を構成
+      (abort の終端は kAbort 型、未コミット txn は終端無しのため committed 集合に入らない、§5.4)
+REDO (committed-only):
+  epoch 昇順に、各ストリームの watermark までにある committed txn のレコードのみを適用。
   同一 epoch 内でのストリーム間順序は不要(ページ所有権分割により同一ページを
-  複数ストリームが触らないため、I-9)。page_lsn ガードの冪等再適用はそのまま有効
-UNDO:
-  ATT に残る loser txn を既存ロジックで undo。prev_lsn は (stream, lsn) 組を
-  辿る。CLR 連鎖も従来通り
+  複数ストリームが触らないため、I-9)。page_lsn ガードの冪等再適用はそのまま有効。
+  未コミット / 未 seal の loser txn は再生対象外として自然に無視されるため、UNDO パスは不要
 ```
 
 - 追加不変条件 **I-9** の検証アサートを REDO に置く。
 - 「エポック粒度の末尾破棄」は「そのバイト位置でのクラッシュ」と等価である。
-  既存 ARIES は任意ログ位置のクラッシュを扱うため、新たな回復論理は不要である。
+  現行の commit-filtered replay は未コミット末尾を無視して任意ログ位置のクラッシュを扱えるため、新たな UNDO 論理は不要である。
 - Phase 0 では、現行の replay anchor (`recovery_manager.cpp` の
   `scan_start = max(anchor_lsn, log_start)`) を分散版の checkpoint にも
   接続する。旧 `.last_checkpoint` master record は退役済みで新規実装ではない。
@@ -486,8 +490,8 @@ CMake: add_library(tinylamb_distributed ...) + tinylamb::distributed ALIAS、
 - WP-0d PreCommit 3 分割 + (stream,lsn) prev_lsn + ホームストリーム
   (最大の改修。単一ストリームでは挙動同一)
 - WP-0e postgres_server の commit callback 完了化
-- fuzzer harness の復活(CMakeLists.txt:1322 の `add_fuzzer_test` と
-  :1344 以降のターゲット登録を参照)
+- fuzzer harness の復活(CMakeLists.txt:1491 の `add_fuzzer_test` と
+  以降のターゲット登録を参照)
 - **受け入れ**: 既存全テスト green。compat で TPC-C 単一ノード比 ±10%。
   epoch モードで kill -9 リカバリ成功(§7 拡張)。
 

@@ -186,8 +186,10 @@ class AggregationPlan : public PlanBase {
   void Dump(std::ostream& o, int indent) const override;
   // "k, name" — the GROUP BY key list, shared by every shape.
   [[nodiscard]] std::string GroupKeysToString() const;
-  // " (hash table, budget=…B, groups=…)" / " (streaming, budget=0B)"; empty
-  // for the base type so its rendering is unchanged.
+  // " (hash table, budget=…B, groups=…)" /
+  // " (sort runs, budget=…B, run_rows=…, window=…)" /
+  // " (streaming, groups=1)"; empty for the base type so its rendering is
+  // unchanged.
   [[nodiscard]] virtual std::string MemorySuffix() const;
 
  protected:

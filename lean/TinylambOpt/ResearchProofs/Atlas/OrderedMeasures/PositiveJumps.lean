@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_12e9034fa7
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a145f1ce17
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -21,6 +23,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.PositiveJumps
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a145f1ce17.V1 (max_zero_twice)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_12e9034fa7.V1 (delta_sum)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PositiveJumps
@@ -107,15 +111,6 @@ private theorem measure_snoc (xs : Series) (a : Int) :
       rw [hseam] at h
       simpa [PositiveJumps.measure, delta, adj, hx, up] using h
 
-private theorem delta_sum (x : Series) : (delta x).sum = x.getLast?.getD 0 - x.head?.getD 0 := by
-  induction x with
-  | nil => simp [delta, adj]
-  | cons a xs ih =>
-      cases xs with
-      | nil => simp [delta, adj]
-      | cons b bs =>
-          simp [delta, adj] at ih ⊢
-          omega
 
 private theorem pos_neg_diff (d : Int) : max 0 d - max 0 (-d) = d := by
   by_cases h : 0 ≤ d
@@ -128,16 +123,6 @@ private theorem pos_neg_diff (d : Int) : max 0 d - max 0 (-d) = d := by
     rw [h1, h2]
     omega
 
-private theorem twice_pos (d : Int) : 2 * max 0 d = (d.natAbs : Int) + d := by
-  by_cases h : 0 ≤ d
-  · rw [Int.max_eq_right h, Int.natAbs_of_nonneg h]
-    omega
-  · have hd : d ≤ 0 := by omega
-    have hn : 0 ≤ -d := by omega
-    have hnegabs : (-d).natAbs = d.natAbs := Int.natAbs_neg d
-    have hnabs : ((-d).natAbs : Int) = -d := Int.natAbs_of_nonneg hn
-    rw [Int.max_eq_left hd, ← hnegabs, hnabs]
-    omega
 
 private theorem twice_pos_sum (ds : List Int) :
     2 * (ds.map (max 0)).sum = (ds.map (fun d => (d.natAbs : Int))).sum + ds.sum := by
@@ -145,7 +130,7 @@ private theorem twice_pos_sum (ds : List Int) :
   | nil => simp
   | cons d ds ih =>
       simp only [List.map_cons, List.sum_cons]
-      rw [Int.mul_add, ih, twice_pos]
+      rw [Int.mul_add, ih, max_zero_twice]
       omega
 
 private theorem delta_nonpos : ∀ x : Series, x.Pairwise (· ≥ ·) →

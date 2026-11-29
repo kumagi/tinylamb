@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_29aabcf959
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_f197c93076
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a17babb84a
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RepeatedSlices_FilteredMoment
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a17babb84a.V1 (sum_eq_of_nodup_mem)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_f197c93076.V1 (B)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (range_succ_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_29aabcf959.V1 (sum_map_eq_count_head)
@@ -197,11 +199,6 @@ termination_by l => l.length
 decreasing_by
   exact Nat.lt_succ_of_le (List.length_filter_le _ _)
 
-private theorem sum_eq_of_nodup_mem (l₁ l₂ : List Nat) (f : Nat → Nat)
-    (hnd₁ : l₁.Nodup) (hnd₂ : l₂.Nodup) (hmem : ∀ d, d ∈ l₁ ↔ d ∈ l₂) :
-    (l₁.map f).sum = (l₂.map f).sum := by
-  have hperm : l₁.Perm l₂ := (List.perm_ext_iff_of_nodup hnd₁ hnd₂).mpr hmem
-  exact List.Perm.sum_nat (hperm.map f)
 
 private theorem sum_filter_eq_sum_ite {α : Type} (L : List α) (p : α → Bool) (g : α → Nat) :
     ((L.filter p).map g).sum = (L.map fun x => if p x then g x else 0).sum := by

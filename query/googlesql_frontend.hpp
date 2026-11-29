@@ -27,15 +27,16 @@ bool InjectDistinctOnKeys(std::string& ast, const std::string& keys_ast,
 struct GoogleSqlParseResult {
   bool ok{false};
   std::string ast;
+  std::string source_sql;
   std::string error;
   bool retryable{false};
 };
 
 // Runs the pinned GoogleSQL parser and returns its parser AST dump. Tinylamb
 // consumes this tree directly and never parses the SQL text a second time.
-// Parses are memoised in a sharded cache whose total capacity is configured at
-// runtime by TINYLAMB_PARSE_CACHE_SIZE; the implementation currently uses a
-// fixed 16-shard cache.
+// Parses are memoised in a sharded cache whose total capacity is read once on
+// first parse from TINYLAMB_PARSE_CACHE_SIZE (process-startup configuration);
+// the implementation currently uses a fixed 16-shard cache.
 class GoogleSqlFrontend {
  public:
   [[nodiscard]] static GoogleSqlParseResult Parse(std::string_view sql);

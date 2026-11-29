@@ -204,6 +204,9 @@ inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
             s = saved;
           }
         }
+        if (code >= 0xD800 && code <= 0xDFFF) {
+          code = 0xFFFD;
+        }
         if (code < 0x80) {
           res.push_back(static_cast<char>(code));
         } else if (code < 0x800) {
@@ -774,8 +777,41 @@ inline std::optional<bool> ParseBoolText(std::string_view text) {
 // LAX_INT64: numbers truncate toward zero, numeric strings parse, booleans
 // become 1/0, everything else (including unparsable input) yields NULL.
 inline Value LaxToInt64(const JVal& v) {
+  auto try_parse_exact_int64 =
+      [](std::string_view sv) -> std::optional<int64_t> {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\n' || sv.front() == '\r')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\n' || sv.back() == '\r')) {
+      sv.remove_suffix(1);
+    }
+    if (sv.empty()) {
+      return std::nullopt;
+    }
+    if (sv.front() == '+') {
+      sv.remove_prefix(1);
+      if (sv.empty()) {
+        return std::nullopt;
+      }
+    }
+    int64_t exact = 0;
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), sv.data() + sv.size(), exact);
+    if (ec == std::errc() && ptr == sv.data() + sv.size()) {
+      return exact;
+    }
+    return std::nullopt;
+  };
   switch (v.type) {
     case JVal::kNum: {
+      if (!v.raw.empty()) {
+        if (const auto exact = try_parse_exact_int64(v.raw);
+            exact.has_value()) {
+          return Value(*exact);
+        }
+      }
       const double d = v.num;
       if (std::isnan(d)) {
         return {};
@@ -789,6 +825,9 @@ inline Value LaxToInt64(const JVal& v) {
       return Value(static_cast<int64_t>(d));
     }
     case JVal::kStr: {
+      if (const auto exact = try_parse_exact_int64(v.str); exact.has_value()) {
+        return Value(*exact);
+      }
       const std::optional<double> parsed = lax::ParseNumberText(v.str);
       if (!parsed) {
         return {};

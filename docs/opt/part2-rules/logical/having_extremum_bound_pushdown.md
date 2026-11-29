@@ -1,7 +1,7 @@
 # having_extremum_bound_pushdown
 
 - 状態: draft   /   執筆基準リビジョン: `9ce7837` + Lean拡張 (2026-11-18)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"having_extremum_bound_pushdown"`）、および `query/select_rewrites.cpp` の `PushHavingExtremumBounds`
+- 定義位置: `plan/cascades_aggregate_rules.cpp` の `RegisterAggregateAndDistinctRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"having_extremum_bound_pushdown"`）、および `query/select_rewrites.cpp` の `PushHavingExtremumBounds`
 - Lean 形式証明: `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean`（定理 `having_max_gt_pushdown_to_where_sound`, `having_min_lt_pushdown_to_where_sound`）
 
 ## 概要

@@ -1192,9 +1192,9 @@ TEST_F(CatalogTest, CreateIndexOnRecoveredTableSucceeds) {
   }
 }
 
-TEST_F(CatalogTest, FailedCreateIndexCommitDoesNotPoisonCatalog) {
-  // Regression pin: committing the context whose CreateIndex failed must not
-  // wipe the previously committed table at the NEXT recovery.
+TEST_F(CatalogTest, CreateIndexCommitOnRecoveredTableDoesNotPoisonCatalog) {
+  // Regression pin: committing a CreateIndex on a recovered table succeeds and
+  // must not wipe the previously committed table at the NEXT recovery.
   Schema schema("poison_probe", {Column("id", ValueType::kInt64),
                                  Column("name", ValueType::kVarChar)});
   {
@@ -1213,7 +1213,8 @@ TEST_F(CatalogTest, FailedCreateIndexCommitDoesNotPoisonCatalog) {
   Recover();
 
   TransactionContext ctx = rs_->BeginContext();
-  // Must still resolve: a failed CreateIndex commit must not poison the log.
+  // Must still resolve: committing CreateIndex after recovery must not poison
+  // the log.
   ASSERT_TRUE(ctx.GetTable("poison_probe").HasValue());
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }

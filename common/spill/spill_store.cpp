@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "common/exception_status.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
@@ -19,7 +20,12 @@ namespace tinylamb {
 namespace {
 
 Status ErrnoToSpillStatus(int err, const char* context) {
-  if (err == ENOSPC || err == EDQUOT) {
+#ifdef EDQUOT
+  const bool no_space = (err == ENOSPC || err == EDQUOT);
+#else
+  const bool no_space = (err == ENOSPC);
+#endif
+  if (no_space) {
     return StatusError(StatusCode::kNoSpace,
                        std::string(context) + ": no temporary space available");
   }
@@ -92,19 +98,20 @@ SpillStore::SpillStore(SpillStoreOptions options)
 SpillStore::~SpillStore() {
   alive_token_.reset();
   std::unique_lock lk(mu_);
-  // A Read() that dropped mu_ for PreadAll still needs mu_, segments_ and fd_
-  // to finish. Wait for those readers before destroying any of them; the
-  // lifetime token above stops new helper-driven drops but not Read() itself.
-  reads_done_cv_.wait(lk, [this] { return active_reads_total_ == 0; });
+  // A Read() or Append() that dropped mu_ for PreadAll/PwriteAll still needs
+  // mu_, segments_ and fd_ to finish. Wait for those in-flight operations
+  // before destroying any of them; the lifetime token above stops new
+  // helper-driven drops but not operations already inside Read()/Append().
+  reads_done_cv_.wait(lk, [this] {
+    return active_reads_total_ == 0 && active_writes_total_ == 0;
+  });
   segments_.clear();
   free_blocks_.clear();
   active_blocks_ = 0;
   current_active_bytes_ = 0;
   if (fd_ >= 0) {
-    // A failed close on an unlinked temp file can leak the descriptor (notably
-    // Windows' _close() may leave the underlying OS handle open on failure).
-    // Use the platform's best-effort release helper so the handle is freed even
-    // on a non-EINTR failure; a destructor has no caller to report an error to.
+    // Best-effort close on an unlinked temp file; a destructor has no caller
+    // to report a close error to.
     platform::ReleaseFile(fd_);
     fd_ = -1;
   }
@@ -319,6 +326,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     current_active_bytes_ = active_blocks_ * kBlockSize;
     peak_active_bytes_ = std::max(peak_active_bytes_, current_active_bytes_);
     seg.write_in_progress = true;
+    ++active_writes_total_;
 
     size_t src_off = 0;
     if (tail_free > 0 && !seg.blocks.empty()) {
@@ -350,40 +358,66 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
   Status io_status = Status::kSuccess;
   uint64_t written_extent = 0;
   const auto* bytes = static_cast<const uint8_t*>(data);
-  for (const auto& s : plan) {  // NOLINT(modernize-loop-convert)
-    // T37: consume once per physical Pwrite so "fail the N-th spill I/O
-    // call" (docs/ooc_fuzzing.md) counts the same events the loop emits;
-    // previously only the SECOND+ block of one Append consulted the
-    // counter while a single up-front consume covered (or wasted) the lot.
-    if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
-      io_status = StatusError(StatusCode::kIOError,
-                              "injected spill I/O failure during write");
-      break;
+  try {
+    for (const auto& s : plan) {  // NOLINT(modernize-loop-convert)
+      // T37: consume once per physical Pwrite so "fail the N-th spill I/O
+      // call" (docs/ooc_fuzzing.md) counts the same events the loop emits;
+      // previously only the SECOND+ block of one Append consulted the
+      // counter while a single up-front consume covered (or wasted) the lot.
+      if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+        io_status = StatusError(StatusCode::kIOError,
+                                "injected spill I/O failure during write");
+        break;
+      }
+      const auto file_off = static_cast<int64_t>(
+          (static_cast<uint64_t>(s.block_idx) * kBlockSize) +
+          s.offset_in_block);
+      size_t written = 0;
+      io_status =
+          PwriteAll(fd, bytes + s.src_offset, s.chunk_len, file_off, written);
+      if (written != 0) {
+        written_extent =
+            std::max(written_extent, static_cast<uint64_t>(file_off) + written);
+      }
+      if (io_status != Status::kSuccess) {
+        break;
+      }
+      if (s.completes_block && platform::kSupportsAdviseDontNeed) {
+        platform::AdviseDontNeed(
+            fd,
+            static_cast<int64_t>(static_cast<uint64_t>(s.block_idx) *
+                                 kBlockSize),
+            static_cast<int64_t>(kBlockSize));
+        // T2978: the header promises "Total blocks handed to
+        // platform::AdviseDontNeed since construction", but only the read
+        // path (ReleaseSegmentPageCache) counted; write-path advisories were
+        // invisible, so the #1094 regression guard under-counted exactly the
+        // write-dominated run-generation workloads.
+        advise_calls_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
-    const auto file_off = static_cast<int64_t>(
-        (static_cast<uint64_t>(s.block_idx) * kBlockSize) + s.offset_in_block);
-    size_t written = 0;
-    io_status =
-        PwriteAll(fd, bytes + s.src_offset, s.chunk_len, file_off, written);
-    if (written != 0) {
-      written_extent =
-          std::max(written_extent, static_cast<uint64_t>(file_off) + written);
+  } catch (...) {
+    // An exception escaping the unlocked section (e.g. a StatusError
+    // allocation failure) must still roll back the reservation and release the
+    // active-write pin, or ~SpillStore would wait forever on reads_done_cv_.
+    std::scoped_lock lk(mu_);
+    physical_file_bytes_ = std::max(physical_file_bytes_, written_extent);
+    peak_physical_file_bytes_ =
+        std::max(peak_physical_file_bytes_, physical_file_bytes_);
+    ReturnBlocksLocked(newly_reserved);
+    auto it = segments_.find(id);
+    if (it != segments_.end()) {
+      it->second.write_in_progress = false;
+      if (it->second.pending_drop && it->second.active_reads == 0) {
+        ReturnBlocksLocked(it->second.blocks);
+        segments_.erase(it);
+      }
     }
-    if (io_status != Status::kSuccess) {
-      break;
+    MaybeTruncateWhenEmptyLocked();
+    if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
+      reads_done_cv_.notify_all();
     }
-    if (s.completes_block && platform::kSupportsAdviseDontNeed) {
-      platform::AdviseDontNeed(
-          fd,
-          static_cast<int64_t>(static_cast<uint64_t>(s.block_idx) * kBlockSize),
-          static_cast<int64_t>(kBlockSize));
-      // T2978: the header promises "Total blocks handed to
-      // platform::AdviseDontNeed since construction", but only the read
-      // path (ReleaseSegmentPageCache) counted; write-path advisories were
-      // invisible, so the #1094 regression guard under-counted exactly the
-      // write-dominated run-generation workloads.
-      advise_calls_.fetch_add(1, std::memory_order_relaxed);
-    }
+    return StatusFromCurrentException("exception during spill write");
   }
 
   {
@@ -403,6 +437,9 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
         }
       }
       MaybeTruncateWhenEmptyLocked();
+      if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
+        reads_done_cv_.notify_all();
+      }
       return io_status == Status::kSuccess
                  ? StatusError(StatusCode::kNotExists,
                                "spill segment dropped concurrently")
@@ -418,11 +455,17 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       // clear the in-progress flag so the segment does not wedge forever.
       ReturnBlocksLocked(newly_reserved);
       seg.write_in_progress = false;
+      if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
+        reads_done_cv_.notify_all();
+      }
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "out of memory recording spill blocks");
     }
     seg.logical_bytes += len;
     seg.write_in_progress = false;
+    if (--active_writes_total_ == 0 && active_reads_total_ == 0) {
+      reads_done_cv_.notify_all();
+    }
   }
 
   bytes_written_.fetch_add(len, std::memory_order_relaxed);
@@ -479,26 +522,34 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
       return StatusError(StatusCode::kCorrupt,
                          "non-empty spill segment has no backing fd");
     }
-    uint64_t pos = offset;
-    size_t dst_off = 0;
-    size_t rem = len;
-    while (rem > 0) {
-      const auto seg_blk_idx = static_cast<size_t>(pos / kBlockSize);
-      const auto intra = static_cast<size_t>(pos % kBlockSize);
-      if (seg_blk_idx >= seg.blocks.size()) {
-        return StatusError(StatusCode::kCorrupt,
-                           "spill segment block index out of range");
+    try {
+      uint64_t pos = offset;
+      size_t dst_off = 0;
+      size_t rem = len;
+      while (rem > 0) {
+        const auto seg_blk_idx = static_cast<size_t>(pos / kBlockSize);
+        const auto intra = static_cast<size_t>(pos % kBlockSize);
+        if (seg_blk_idx >= seg.blocks.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "spill segment block index out of range");
+        }
+        const size_t take = std::min(rem, kBlockSize - intra);
+        plan.push_back(ReadSlice{
+            .block_idx = seg.blocks[seg_blk_idx],
+            .offset_in_block = intra,
+            .chunk_len = take,
+            .dst_offset = dst_off,
+        });
+        pos += take;
+        dst_off += take;
+        rem -= take;
       }
-      const size_t take = std::min(rem, kBlockSize - intra);
-      plan.push_back(ReadSlice{
-          .block_idx = seg.blocks[seg_blk_idx],
-          .offset_in_block = intra,
-          .chunk_len = take,
-          .dst_offset = dst_off,
-      });
-      pos += take;
-      dst_off += take;
-      rem -= take;
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory building spill read plan");
+    } catch (const std::length_error&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "spill read plan exceeds capacity");
     }
     // Pin the segment's blocks against DropSegment/Clear block reuse and
     // file truncation while PreadAll runs outside mu_. The store-wide count
@@ -547,7 +598,7 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
     if (--self.active_reads_total_ == 0) {
       self.reads_done_cv_.notify_all();
     }
-    throw;
+    return StatusFromCurrentException("exception during spill read");
   }
 
   {

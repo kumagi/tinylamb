@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 import TinylambOpt.ResearchProofs.StorageExecution.SE_DerivedZones_BitwiseXor
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_BitwiseXor_CrossPageJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V1 (coversB)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.BitwiseXor
@@ -28,13 +30,6 @@ private def smallBounds : List Bounds :=
 private def smallPages : List (List (Option Row)) :=
   [[]] ++ [[some (0, 0)], [some (1, 2)], [some (2, 1)], [some (2, 2)]]
 
-private def coversB (p : List (Option Row)) (a b : Bounds) : Bool :=
-  p.all fun r =>
-    match r with
-    | none => true
-    | some (x, y) =>
-        decide (a.lo ≤ x) && decide (x ≤ a.hi) &&
-          decide (b.lo ≤ y) && decide (y ≤ b.hi)
 
 private def hasBadCase : Bool :=
   (List.range 2).any fun t =>

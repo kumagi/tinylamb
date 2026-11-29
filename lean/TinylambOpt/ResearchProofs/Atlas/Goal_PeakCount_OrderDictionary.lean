@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7e05e1d353
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c4b033e79a
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,24 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PeakCount_OrderDictionary
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c4b033e79a.V1 (countP_map_comp)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7e05e1d353.V1 (countP_congr_bool)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PeakCount
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
-private theorem countP_congr_bool {α : Type} (P Q : α → Bool) (l : List α)
-    (h : ∀ a ∈ l, P a = Q a) : l.countP P = l.countP Q := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      rw [List.countP_cons, List.countP_cons, h a (by simp),
-        ih (fun b hb => h b (by simp [hb]))]
 
 private theorem zipIdx_map_eq (f : Int → Int) (x : Series) :
     (x.map f).zipIdx = x.zipIdx.map (fun p => (f p.1, p.2)) := by

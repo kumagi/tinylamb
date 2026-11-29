@@ -139,7 +139,9 @@ struct XorSignificantWindow {
 }
 
 // Predictors (PreviousPolynomialAndSeasonal / TrendMedianClampAndMirror):
-// reversible 2nd-order linear predictor `pred[i] = 2*x[i-1] - x[i-2]`.
+// reversible 2nd-order linear predictor `pred[i] = 2*x[i-1] - x[i-2]` using
+// two's-complement modular uint64_t arithmetic so encoding and decoding are
+// UB-free and strictly invertible across the full int64_t domain.
 [[nodiscard]] inline std::vector<int64_t> EncodeLinearPredictorResiduals(
     std::span<const int64_t> xs) {
   std::vector<int64_t> res;
@@ -148,10 +150,12 @@ struct XorSignificantWindow {
     if (i == 0) {
       res.push_back(xs[0]);
     } else if (i == 1) {
-      res.push_back(xs[1] - xs[0]);
+      res.push_back(static_cast<int64_t>(static_cast<uint64_t>(xs[1]) -
+                                         static_cast<uint64_t>(xs[0])));
     } else {
-      const int64_t pred = (2 * xs[i - 1]) - xs[i - 2];
-      res.push_back(xs[i] - pred);
+      const uint64_t pred = (uint64_t{2} * static_cast<uint64_t>(xs[i - 1])) -
+                            static_cast<uint64_t>(xs[i - 2]);
+      res.push_back(static_cast<int64_t>(static_cast<uint64_t>(xs[i]) - pred));
     }
   }
   return res;
@@ -165,10 +169,12 @@ struct XorSignificantWindow {
     if (i == 0) {
       xs.push_back(res[0]);
     } else if (i == 1) {
-      xs.push_back(xs[0] + res[1]);
+      xs.push_back(static_cast<int64_t>(static_cast<uint64_t>(xs[0]) +
+                                        static_cast<uint64_t>(res[1])));
     } else {
-      const int64_t pred = (2 * xs[i - 1]) - xs[i - 2];
-      xs.push_back(pred + res[i]);
+      const uint64_t pred = (uint64_t{2} * static_cast<uint64_t>(xs[i - 1])) -
+                            static_cast<uint64_t>(xs[i - 2]);
+      xs.push_back(static_cast<int64_t>(pred + static_cast<uint64_t>(res[i])));
     }
   }
   return xs;
@@ -229,8 +235,11 @@ struct FrontCodedEntry {
   std::string prev;
   for (const auto& e : entries) {
     std::string cur;
-    cur.reserve(e.shared_prefix + e.suffix.size());
-    cur.append(prev.data(), std::min(prev.size(), e.shared_prefix));
+    const size_t prefix_len = std::min(prev.size(), e.shared_prefix);
+    cur.reserve(prefix_len + e.suffix.size());
+    if (prefix_len > 0) {
+      cur.append(prev.data(), prefix_len);
+    }
     cur.append(e.suffix);
     prev = cur;
     out.push_back(std::move(cur));

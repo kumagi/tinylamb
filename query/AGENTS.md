@@ -159,7 +159,8 @@ leaf) → `FlattenDerivedSources`. The pushdown is gated on plain FROM sites
 joined by CROSS/INNER, a self-only predicate at every site, a single-table
 unnamed projection body with no GROUP BY/DISTINCT/LIMIT/QUALIFY/window/
 set-op/subquery, and an `EstimateSelectivity < 1` estimate from the base
-table's statistics (no statistics ⇒ no pushdown). `LastCteRestrictionPushdowns()`
+table's statistics (for single-target CTEs, no statistics ⇒ no pushdown;
+multi-target UNION-over-GROUP BY CTEs still push when statistics are absent). `LastCteRestrictionPushdowns()`
 reports it; `SqlEnginePushesSharedCteRestrictionsDisjunctively` pins the
 disjunction, the gates, and the shrunken cell (leaf `rows_evaluated`).
 

@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a7baa5a09b
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a145f1ce17
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,14 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PositiveJumps_SharedMagnitude
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a145f1ce17.V1 (max_zero_twice)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a7baa5a09b.V1 (rowsOf)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-! ### Exhaustive sanity check on small inputs -/
 
-private def rowsOf : Nat → List Int → List (List Int)
-  | 0, _ => [[]]
-  | n + 1, pool => pool.flatMap (fun v => (rowsOf n pool).map (v :: ·))
 
 #eval
   let pool := [-3, -2, -1, 0, 1, 2, 3]
@@ -32,8 +33,6 @@ private def rowsOf : Nat → List Int → List (List Int)
 
 /-! ### Elementary lemmas -/
 
-private theorem max_zero_twice (d : Int) : 2 * max 0 d = (d.natAbs : Int) + d := by
-  omega
 
 private theorem delta_cons_cons (a b : Int) (xs : Series) :
     delta (a :: b :: xs) = (b - a) :: delta (b :: xs) := by

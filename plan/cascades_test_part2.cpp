@@ -846,9 +846,11 @@ TEST(CascadesTest, FullOuterJoinDecomposition) {
 }
 
 TEST(CascadesTest, PushDownLimitThroughJoin) {
-  // D5 gate: push_down_limit_through_join is DISABLED because the Memo
-  // does not carry uniqueness constraints. Without proving the join key is
-  // unique on the pushed side, this rule can return fewer rows.
+  // D5 gate: push_down_limit_through_join is DISABLED because even when the
+  // join key is unique on the right side (bounding matches at one), the
+  // optimizer has no referential-integrity proof that every left row finds
+  // >= 1 match; pushing LIMIT into the left side can therefore return fewer
+  // rows.
   Memo memo;
   (void)memo.Build({"t1", "t2"});
   const GroupId left = memo.EnsureGroup({"t1"});
@@ -1216,8 +1218,8 @@ TEST(CascadesTest, AuditFrameIgnoringWindowsKeepLimitAbove) {
     SearchEngine search(std::move(memo), RuleSet::Default());
     search.Explore(limit_group);
 
-    // CUME_DIST divides by the partition size, so truncating the input
-    // changes the surviving values even though the sort delivers the spec.
+    // Each of these window functions depends on rows beyond a truncated prefix
+    // or on the full partition size, so the limit must remain above the window.
     EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
   }
 }
@@ -1726,7 +1728,7 @@ TEST(CascadesTest, SemiReductionProbeKeysFingerprintIsUnambiguous) {
     }
     std::vector<std::string> keys;
     keys.reserve(group.semi_reduction_probe_keys.size());
-for (const ColumnName& key : group.semi_reduction_probe_keys) {
+    for (const ColumnName& key : group.semi_reduction_probe_keys) {
       keys.push_back(key.ToString());
     }
     if (!keys.empty()) {

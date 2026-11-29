@@ -21,12 +21,6 @@ namespace {
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
 
-// Returns the aggregate when `aggregates` is exactly one plain DISTINCT
-// aggregate whose DISTINCT semantics the sorted skew fallback can reproduce
-// by feeding each distinct value once to a DISTINCT-stripped accumulator.
-// Every modifier the sorted path cannot replay disqualifies it: WHERE
-// filters, HAVING modifiers, inner ORDER BY/LIMIT, secondary/trailing args
-// and inner GROUP BY (NeedsGroupContext/HasInnerGroupBy cover them all).
 // Saturating add for per-group byte accounting: an extreme cardinality must
 // not wrap accounted_bytes below the budget so that kTooBigData still fires.
 constexpr size_t SaturatingAddBytes(size_t a, size_t b) noexcept {
@@ -35,12 +29,19 @@ constexpr size_t SaturatingAddBytes(size_t a, size_t b) noexcept {
              : a + b;
 }
 
+// Returns the indices of plain DISTINCT aggregates when `aggregates` contains
+// one or more plain DISTINCT aggregates sharing the same child expression
+// whose DISTINCT semantics the sorted skew fallback can reproduce by feeding
+// each distinct value once to DISTINCT-stripped accumulators.
+// Every modifier the sorted path cannot replay disqualifies it: WHERE
+// filters, HAVING modifiers, inner ORDER BY/LIMIT, secondary/trailing args
+// and inner GROUP BY (NeedsGroupContext/HasInnerGroupBy cover them all).
 // Only COUNT/SUM/AVG qualify: they are the non-idempotent-insensitive
 // aggregates whose distinct set is the only growing state, and a plain
 // non-distinct clone over deduplicated input yields the DISTINCT result.
 // Any number of non-DISTINCT, non-collection siblings (e.g. MIN/MAX/SUM/COUNT)
-// may accompany the single DISTINCT aggregate: the sorted skew path feeds
-// siblings on every row and deduplicates the single DISTINCT aggregate.
+// may accompany the shared DISTINCT aggregates: the sorted skew path feeds
+// siblings on every row and deduplicates the shared DISTINCT aggregates.
 [[nodiscard]] std::vector<size_t> SharedStrippableDistinctAggregates(
     const std::vector<const AggregateExpression*>& aggregates,
     bool has_collection_agg) {
@@ -1014,10 +1015,11 @@ Status OocGroupAggSink::ExtractCanonicalGroupKeys(const Row& input_row,
 
 Status OocGroupAggSink::FlushPartialTableToPartitioner() {
   if (agg_table_ == nullptr || agg_table_->empty()) {
+    flushed_groups_ = 0;
     return Status::kSuccess;
   }
   const size_t gcnt = group_keys_.size();
-  for (size_t g = 0; g < agg_table_->size(); ++g) {
+  for (size_t g = flushed_groups_; g < agg_table_->size(); ++g) {
     const Row& key = agg_table_->Key(g);
     std::vector<Value> packed;
     packed.reserve(gcnt + aggregates_.size());
@@ -1037,9 +1039,11 @@ Status OocGroupAggSink::FlushPartialTableToPartitioner() {
       packed.emplace_back(std::move(blob));
     }
     RETURN_IF_FAIL(partitioner_->AddRow(Row(std::move(packed))));
+    flushed_groups_ = g + 1;
   }
   agg_table_ =
       std::make_unique<AggregateGroupTable>(&input_schema_, &aggregates_);
+  flushed_groups_ = 0;
   mem_bytes_ = 0;
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
@@ -1254,12 +1258,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     finalized_ = true;
     agg_table_.reset();
     mem_bytes_ = 0;
-    if (grant_cache_.has_value()) {
-      grant_cache_->ReleaseAll();
-    }
+    auto out_guard = std::move(consumer_guard_);
     consumer_guard_.reset();
-    return std::make_shared<RowVectorSource>(std::move(out_rows),
-                                             label_ + "Output");
+    auto out_cache = std::move(grant_cache_);
+    grant_cache_.reset();
+    return std::make_shared<RowVectorSource>(
+        std::move(out_rows), label_ + "Output", std::move(out_guard),
+        std::move(out_cache));
   }
 
   if (all_combinable_) {

@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <filesystem>
 
+#include "common/platform/os.hpp"
+
 namespace tinylamb::platform {
 
 enum class OpenMode : uint8_t {
@@ -47,13 +49,16 @@ int OpenFile(const std::filesystem::path& path, OpenFlags flags,
              int mode = 0666);
 
 // Closes a descriptor returned by OpenFile / OpenUnlinkedTempFile.
+// Direct wrapper around ::close / ::_close: on Linux ::close releases the
+// descriptor even when returning EINTR, so callers must not retry CloseFile
+// on EINTR (doing so could close a descriptor reused by another thread).
+// Use ReleaseFile for best-effort cleanup paths.
 int CloseFile(int fd);
 
 // Best-effort close for cleanup paths (e.g. destructors) that cannot report an
-// error to a caller. On POSIX this retries on EINTR; on Windows it additionally
-// closes the underlying OS handle when _close() fails, since the CRT may leave
-// the handle open in that case. The descriptor/handle is released on return
-// regardless; the return value is informational only.
+// error to a caller. Calls CloseFile(fd) once without retrying EINTR (on Linux
+// ::close already releases the fd on EINTR, so retrying could close a reused
+// descriptor) and without a secondary CloseHandle() on Windows.
 void ReleaseFile(int fd);
 
 // Opens a writable, unlinked temporary file whose backing blocks are reclaimed

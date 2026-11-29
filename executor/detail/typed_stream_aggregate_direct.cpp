@@ -3274,11 +3274,13 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
           // lean/TinylambOpt/ResearchProofs/AnalyticalOperators/DictionarySlicesAndExtrema.lean
           //   (sound_DominatedColumn).
           if (!coalesce && st.counts[a] > 0 && (st.flags[a] & 1) == 0 &&
-              !std::isnan(st.double_totals[a])) {
+              !std::isnan(st.double_totals[a]) && st.double_totals[a] != 0.0) {
             const LSTableColumnBlock& raw_col = blk.columns[*b.full_col];
             if (raw_col.has_double_min_max && !raw_col.has_nan) {
-              if (is_min ? (raw_col.min_double >= st.double_totals[a])
-                         : (raw_col.max_double <= st.double_totals[a])) {
+              const double bound =
+                  is_min ? raw_col.min_double : raw_col.max_double;
+              if (bound != 0.0 && (is_min ? (bound >= st.double_totals[a])
+                                          : (bound <= st.double_totals[a]))) {
                 continue;
               }
             }
@@ -4552,22 +4554,23 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
                                   : 1;
   // Lean-backed (SemijoinFiltersAndGroupThresholds.lean:
   // FrequencyUpperBoundHavingPrune_sound): when HAVING enforces `COUNT(...) >
-  // T` or `COUNT(...) >= T` and no sibling aggregate can raise a SUM(INT64)
-  // overflow error, check the group's exact count first before
+  // T` or `COUNT(...) >= T` and no sibling aggregate can raise a SUM(INT64) or
+  // SUM(DOUBLE) overflow error, check the group's exact count first before
   // merging/finishing remaining aggregates or decoding keys.
   std::optional<size_t> having_freq_agg;
   int64_t having_min_freq = 0;
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_HAVING_FREQ_PRUNE") ==
           nullptr &&
       !positional_having.empty() && naggs > 1) {
-    bool has_int_sum = false;
+    bool has_overflow_sum = false;
     for (size_t a = 0; a < naggs; ++a) {
-      if (bindings[a].kind == SlimAggKind::kSumInt64) {
-        has_int_sum = true;
+      if (bindings[a].kind == SlimAggKind::kSumInt64 ||
+          bindings[a].kind == SlimAggKind::kSumDouble) {
+        has_overflow_sum = true;
         break;
       }
     }
-    if (!has_int_sum) {
+    if (!has_overflow_sum) {
       for (const PositionalHaving& clause : positional_having) {
         if (clause.rhs_is_agg || !clause.has_constant ||
             clause.constant.IsNull() ||

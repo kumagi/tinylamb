@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6558fd8c5c
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6a72ad9e75
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_CappedPair_SemijoinFilter
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6a72ad9e75.V1 (soundInterval_capped)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6558fd8c5c.V1 (nat_min_le_min)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
@@ -47,13 +49,8 @@ private theorem semijoinFilter_of_sound {f : Kernel} (hs : soundInterval f) : se
     simp [List.contains_eq_mem, hmem, hnot]
 
 
-private theorem cappedPair_sound : soundInterval kernel := by
-  intro t a b x y hax hby
-  simp only [kernel, inside]
-  exact ⟨nat_min_le_min (Nat.le_refl t) (nat_min_le_min hax.1 hby.1),
-    nat_min_le_min (Nat.le_refl t) (nat_min_le_min hax.2 hby.2)⟩
 
 theorem sound_SemijoinFilter : SemijoinFilter.Goal :=
-  semijoinFilter_of_sound cappedPair_sound
+  semijoinFilter_of_sound soundInterval_capped
 
 end TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_CappedPair_SemijoinFilter

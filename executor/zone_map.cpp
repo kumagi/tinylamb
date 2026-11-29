@@ -48,8 +48,12 @@ void ZoneMap::Add(const Value& value) {
     has_nan_ = true;
     return;
   }
+  if (envelope_untrusted_) {
+    return;
+  }
   if (minimum_ && minimum_->type != value.type) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -65,6 +69,16 @@ void ZoneMap::Add(const Value& value) {
 void ZoneMap::AddInt(int64_t value) {
   initialized_ = true;
   ++value_count_;
+  if (envelope_untrusted_) {
+    return;
+  }
+  if (minimum_ && minimum_->type != ValueType::kInt64) {
+    has_nan_ = true;
+    envelope_untrusted_ = true;
+    minimum_.reset();
+    maximum_.reset();
+    return;
+  }
   if (!minimum_ || value < minimum_->value.int_value) {
     minimum_ = Value(value);
   }
@@ -76,6 +90,16 @@ void ZoneMap::AddInt(int64_t value) {
 void ZoneMap::AddDate(int64_t days) {
   initialized_ = true;
   ++value_count_;
+  if (envelope_untrusted_) {
+    return;
+  }
+  if (minimum_ && minimum_->type != ValueType::kDate) {
+    has_nan_ = true;
+    envelope_untrusted_ = true;
+    minimum_.reset();
+    maximum_.reset();
+    return;
+  }
   if (!minimum_ || days < minimum_->value.int_value) {
     minimum_ = Value::DateFromDays(days);
   }
@@ -92,6 +116,16 @@ void ZoneMap::AddDouble(double value) {
     has_nan_ = true;
     return;
   }
+  if (envelope_untrusted_) {
+    return;
+  }
+  if (minimum_ && minimum_->type != ValueType::kDouble) {
+    has_nan_ = true;
+    envelope_untrusted_ = true;
+    minimum_.reset();
+    maximum_.reset();
+    return;
+  }
   if (!minimum_ || value < minimum_->value.double_value) {
     minimum_ = Value(value);
   }
@@ -103,6 +137,16 @@ void ZoneMap::AddDouble(double value) {
 void ZoneMap::AddString(std::string_view value) {
   initialized_ = true;
   ++value_count_;
+  if (envelope_untrusted_) {
+    return;
+  }
+  if (minimum_ && minimum_->type != ValueType::kVarChar) {
+    has_nan_ = true;
+    envelope_untrusted_ = true;
+    minimum_.reset();
+    maximum_.reset();
+    return;
+  }
   // T4171: an improving extremum reuses the stored Value's string buffer
   // (CopyFromStringView assigns in place) instead of allocating a fresh owned
   // string and dropping the old one on every new min/max.
@@ -141,8 +185,12 @@ void ZoneMap::AddIntRange(int64_t mn, int64_t mx, size_t count) {
   }
   initialized_ = true;
   value_count_ += count;
+  if (envelope_untrusted_) {
+    return;
+  }
   if (minimum_ && minimum_->type != ValueType::kInt64) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -151,6 +199,7 @@ void ZoneMap::AddIntRange(int64_t mn, int64_t mx, size_t count) {
   // contract AddDoubleRange already enforces).
   if (mn > mx) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -169,8 +218,12 @@ void ZoneMap::AddDateRange(int64_t mn, int64_t mx, size_t count) {
   }
   initialized_ = true;
   value_count_ += count;
+  if (envelope_untrusted_) {
+    return;
+  }
   if (minimum_ && minimum_->type != ValueType::kDate) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -178,6 +231,7 @@ void ZoneMap::AddDateRange(int64_t mn, int64_t mx, size_t count) {
   // T1935: reversed interval -> unbounded envelope (see AddIntRange).
   if (mn > mx) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -200,11 +254,12 @@ void ZoneMap::AddDoubleRange(double mn, double mx, bool has_bounds,
   if (saw_nan) {
     has_nan_ = true;
   }
-  if (!has_bounds) {
+  if (!has_bounds || envelope_untrusted_) {
     return;
   }
   if (minimum_ && minimum_->type != ValueType::kDouble) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -212,6 +267,7 @@ void ZoneMap::AddDoubleRange(double mn, double mx, bool has_bounds,
   // A reversed interval would make MayMatch reject every row.
   if (mn > mx) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -231,8 +287,12 @@ void ZoneMap::AddStringRange(std::string_view mn, std::string_view mx,
   }
   initialized_ = true;
   value_count_ += count;
+  if (envelope_untrusted_) {
+    return;
+  }
   if (minimum_ && minimum_->type != ValueType::kVarChar) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -240,6 +300,7 @@ void ZoneMap::AddStringRange(std::string_view mn, std::string_view mx,
   // T1935: reversed interval -> unbounded envelope, never a false prune.
   if (mx < mn) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -266,8 +327,15 @@ void ZoneMap::Merge(const ZoneMap& other) {
   value_count_ += other.value_count_;
   has_nan_ = has_nan_ || other.has_nan_;
   has_collated_values_ = has_collated_values_ || other.has_collated_values_;
+  if (envelope_untrusted_ || other.envelope_untrusted_) {
+    envelope_untrusted_ = true;
+    minimum_.reset();
+    maximum_.reset();
+    return;
+  }
   if (minimum_ && other.minimum_ && minimum_->type != other.minimum_->type) {
     has_nan_ = true;
+    envelope_untrusted_ = true;
     minimum_.reset();
     maximum_.reset();
     return;
@@ -289,6 +357,7 @@ void ZoneMap::Reset() {
   value_count_ = 0;
   initialized_ = false;
   has_nan_ = false;
+  envelope_untrusted_ = false;
   has_collated_values_ = false;
 }
 
@@ -306,7 +375,7 @@ bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
   if (constant.IsNull()) {
     return false;
   }
-  if (!minimum_ || !maximum_) {
+  if (envelope_untrusted_ || !minimum_ || !maximum_) {
     // Non-NULL values were observed but excluded from the envelope (arrays,
     // NaN-only zones) or the envelope was dropped as unreliable (mixed
     // types, reversed ranges): nothing can be proven, so keep every row.

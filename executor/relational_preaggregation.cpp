@@ -182,8 +182,9 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
       const auto& dict = cached_dim->dictionaries[resolved->second];
       const uint64_t flat_n =
           dict.flat_str_offsets.empty() ? 0 : dict.flat_str_offsets.size() - 1;
-      const uint64_t n = std::max({dict.entries.size(), dict.int_entries.size(),
-                                   dict.double_entries.size(), flat_n});
+      const auto n =
+          std::max<uint64_t>({dict.entries.size(), dict.int_entries.size(),
+                              dict.double_entries.size(), flat_n});
       if (n >= cached_dim->total_rows ||
           max_distinct_prod >
               cached_dim->total_rows / std::max<uint64_t>(n, 1)) {
@@ -448,8 +449,9 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
   const auto fk_resolved =
       find_source_for_col(fk_expr->AsColumnValue().GetColumnName());
   if (fk_resolved && max_pk >= min_pk &&
-      std::cmp_less_equal(static_cast<uint64_t>(max_pk - min_pk),
-                          kMaxDimRows)) {
+      std::cmp_less_equal(
+          static_cast<uint64_t>(max_pk) - static_cast<uint64_t>(min_pk),
+          kMaxDimRows)) {
     const size_t fact_idx = fk_resolved->first;
     const slot_t fact_fk_slot = fk_resolved->second;
     struct DenseAggSpec {
@@ -690,13 +692,16 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
           any_empty_filter_dim = true;
           break;
         }
-        const uint64_t span = static_cast<uint64_t>(fd.max_d - fd.min_d) + 1;
-        if (span == fd.key_set.Size()) {
+        const uint64_t diff =
+            static_cast<uint64_t>(fd.max_d) - static_cast<uint64_t>(fd.min_d);
+        if (diff < std::numeric_limits<uint64_t>::max() &&
+            diff + 1 == fd.key_set.Size()) {
           fd.is_contiguous = true;
-        } else if (span <= 1048576) {
-          fd.bitmap.assign(static_cast<size_t>(span), 0);
+        } else if (diff < 1048576) {
+          fd.bitmap.assign(static_cast<size_t>(diff) + 1, 0);
           fd.key_set.ForEach([&](int64_t k, uint8_t) {
-            fd.bitmap[static_cast<size_t>(k - fd.min_d)] = 1;
+            fd.bitmap[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                          static_cast<uint64_t>(fd.min_d))] = 1;
           });
         }
       }
@@ -741,10 +746,14 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
             std::ranges::all_of(fact_needed, [&](slot_t c) {
               return fact_store->HasColumn(c);
             })) {
-          const size_t pk_range = static_cast<size_t>(max_pk - min_pk) + 1;
+          const size_t pk_range =
+              static_cast<size_t>(static_cast<uint64_t>(max_pk) -
+                                  static_cast<uint64_t>(min_pk)) +
+              1;
           std::vector<int32_t> dense_pk_to_row(pk_range, -1);
           dim_pk_to_row.ForEach([&](int64_t pk, size_t r) {
-            dense_pk_to_row[static_cast<size_t>(pk - min_pk)] =
+            dense_pk_to_row[static_cast<size_t>(
+                static_cast<uint64_t>(pk) - static_cast<uint64_t>(min_pk))] =
                 static_cast<int32_t>(r);
           });
 
@@ -1070,14 +1079,12 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
   return std::optional<Relation>(std::move(out));
 }
 
-// Lean proof:
-// lean/TinylambOpt/ResearchProofs/QueryRewrites/PivotedAggregatesAndSemijoinFilters.lean
-//   (SingleScanConditionalCountDistinct_sound)
 // Collapse a cross join of K scalar-aggregate derived tables over the same base
 // table T (e.g. TPC-DS Q28's 6 buckets B1..B6 over store_sales computing
 // AVG/COUNT/COUNT(DISTINCT) under disjoint ss_quantity ranges and OR-ed numeric
 // range predicates) into a single parallel columnar scan of T with per-worker
 // accumulators and distinct sets.
+// (No dedicated Lean theorem in PivotedAggregatesAndSemijoinFilters.lean yet.)
 StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
@@ -1416,8 +1423,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       node.rhs = *cval;
       if (col_info->second == ValueType::kInt64 &&
           *cval >= static_cast<double>(std::numeric_limits<int64_t>::min()) &&
-          *cval <= static_cast<double>(std::numeric_limits<int64_t>::max()) &&
-          std::trunc(*cval) == *cval) {
+          *cval < 9223372036854775808.0 && std::trunc(*cval) == *cval) {
         node.rhs_int = static_cast<int64_t>(*cval);
         node.rhs_is_exact_int = true;
       }
@@ -1621,7 +1627,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
 
   struct MetricState {
     double sum{0.0};
-    int64_t int_sum{0};
+    __int128 int_sum{0};
     int64_t count{0};
     FlatIntKeyMap<uint8_t> distinct_keys;
   };
@@ -1781,7 +1787,9 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
                 ++st.count;
               }
               if (ms.need_distinct) {
-                const double norm = (dv == 0.0) ? 0.0 : dv;
+                const double norm =
+                    std::isnan(dv) ? std::numeric_limits<double>::quiet_NaN()
+                                   : ((dv == 0.0) ? 0.0 : dv);
                 int64_t key = 0;
                 std::memcpy(&key, &norm, sizeof(key));
                 bool emplaced = false;
@@ -1793,7 +1801,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
             } else {
               const int64_t iv = mcol.IntAt(r);
               if (ms.need_sum) {
-                st.int_sum += iv;
+                st.int_sum += static_cast<__int128>(iv);
                 st.sum += static_cast<double>(iv);
               }
               if (ms.need_count) {
@@ -1863,7 +1871,17 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
             out_vals.push_back(st.count == 0 ? Value() : Value(st.sum));
           } else {
             out_cols.emplace_back(os.out_name, ValueType::kInt64);
-            out_vals.push_back(st.count == 0 ? Value() : Value(st.int_sum));
+            if (st.count == 0) {
+              out_vals.emplace_back();
+            } else {
+              if (st.int_sum < static_cast<__int128>(
+                                   std::numeric_limits<int64_t>::min()) ||
+                  st.int_sum > static_cast<__int128>(
+                                   std::numeric_limits<int64_t>::max())) {
+                return Status::kIsInfinity;
+              }
+              out_vals.emplace_back(static_cast<int64_t>(st.int_sum));
+            }
           }
           break;
         case AggOutSpec::Kind::kCount:

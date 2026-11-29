@@ -110,6 +110,10 @@
 
 namespace tinylamb {
 
+thread_local std::unordered_map<std::string, CompiledPlanPtr>
+    thread_compiled_plans;
+thread_local std::unordered_set<std::string> thread_volatile_specialized_plans;
+
 namespace {
 thread_local uint64_t tls_sql_execution_count = 0;
 thread_local bool tls_sql_runtime_profiling = false;
@@ -213,21 +217,24 @@ void QueryResult::Dump(std::ostream& output, int indent) const {
 
 Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   const uint64_t epoch = database_->SchemaEpoch();
-  // ViewRegistry() is thread_local, so "already registered at this epoch"
-  // must be tracked per thread too: a DROP VIEW on another connection
-  // thread only bumps the epoch, and this thread has to notice it and drop
-  // its own stale entry. Registration state deliberately does NOT key on
-  // the SqlEngine instance -- see the T485 note below.
+  // ViewRegistry() is thread_local and keyed by UdfSessionScope(), so
+  // "already registered at this epoch" must also key on session_scope:
+  // otherwise switching sessions on the same event-loop thread hits the fast
+  // path and leaves the new session's ViewRegistry() empty. Registration state
+  // deliberately does NOT key on the SqlEngine instance -- see T485 below.
   struct RegisteredState {
     const Database* database{nullptr};
     uint64_t epoch{0};
+    uint64_t session_scope{0};
   };
   static thread_local RegisteredState registered;
-  // T485: registration identity is (database, epoch). The old key also
-  // required `engine == this` plus a per-instance epoch, so callers that
-  // construct a fresh SqlEngine wrapper per statement missed the fast path
-  // and re-discovered (catalog scan + parse) every view, every statement.
-  if (registered.database == database_ && registered.epoch == epoch) {
+  const uint64_t session_scope = UdfSessionScope();
+  // T485: registration identity is (database, epoch, session_scope). The old
+  // key also required `engine == this` plus a per-instance epoch, so callers
+  // that construct a fresh SqlEngine wrapper per statement missed the fast
+  // path and re-discovered (catalog scan + parse) every view, every statement.
+  if (registered.database == database_ && registered.epoch == epoch &&
+      registered.session_scope == session_scope) {
     return Status::kSuccess;
   }
   ASSIGN_OR_RETURN(std::vector<std::string>, names,
@@ -246,7 +253,9 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
       live.insert(std::move(lowered));
     }
     for (auto it = registry.begin(); it != registry.end();) {
-      it = live.contains(it->first) ? std::next(it) : registry.erase(it);
+      it = (it->second.is_temp || live.contains(it->first))
+               ? std::next(it)
+               : registry.erase(it);
     }
   }
   bool complete = true;
@@ -255,6 +264,11 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
     // Keep the failed lookup explicit so the visitor cannot bind a table in
     // its place or reuse a stale view body from an earlier catalog epoch.
     const std::string lowered = AsciiToLower(name);
+    if (auto existing = registry.find(lowered);
+        existing != registry.end() && existing->second.is_temp) {
+      // Session-local TEMP view shadows any persistent view of the same name.
+      continue;
+    }
     registry.insert_or_assign(lowered, StoredViewDefinition{});
     StatusOr<std::string> text = database_->GetViewDefinition(ctx, name);
     if (!text.HasValue()) {
@@ -298,7 +312,8 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   // temporary state (shared per-thread stamp, T485) -- re-discover next
   // time instead.
   if (complete && !ctx.txn_.IsCatalogDirty()) {
-    registered = RegisteredState{.database = database_, .epoch = epoch};
+    registered = RegisteredState{
+        .database = database_, .epoch = epoch, .session_scope = session_scope};
   }
   return Status::kSuccess;
 }
@@ -1020,7 +1035,9 @@ bool ProjectionContainsUniqueKey(const Plan& plan,
 class RetainedExecutor final : public ExecutorBase {
  public:
   RetainedExecutor(Executor inner, CompiledPlanPtr retained)
-      : retained_(std::move(retained)), inner_(std::move(inner)) {}
+      : retained_(std::move(retained)),
+        active_lease_(retained_.get()),
+        inner_(std::move(inner)) {}
 
   size_t NextBatch(DataChunk* destination, size_t max_rows) override {
     return inner_->NextBatch(destination, max_rows);
@@ -1034,15 +1051,28 @@ class RetainedExecutor final : public ExecutorBase {
   Status GetStatus() const override { return inner_->GetStatus(); }
 
  private:
+  struct ActiveExecutorLease {
+    const CompiledPlan* plan;
+    explicit ActiveExecutorLease(const CompiledPlan* p) : plan(p) {
+      if (plan != nullptr) {
+        plan->active_executors.fetch_add(1, std::memory_order_acq_rel);
+      }
+    }
+    ~ActiveExecutorLease() {
+      if (plan != nullptr) {
+        plan->active_executors.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    }
+    ActiveExecutorLease(const ActiveExecutorLease&) = delete;
+    ActiveExecutorLease& operator=(const ActiveExecutorLease&) = delete;
+  };
   // Members are destroyed in reverse declaration order: tear down the
-  // borrowing executor before releasing the artifact it borrows from.
+  // borrowing executor before releasing the active-executor lease and the
+  // artifact it borrows from.
   CompiledPlanPtr retained_;
+  ActiveExecutorLease active_lease_;
   Executor inner_;
 };
-
-Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan) {
-  return std::make_shared<RetainedExecutor>(std::move(executor), plan);
-}
 
 // Times one SELECT replay. The first *successful* completion becomes the
 // baseline. A later successful completion that is both slower than 50ms and
@@ -1103,7 +1133,8 @@ class TimedSelectReuse final : public ExecutorBase {
               1 >=
           kErrorStreakToRetire) {
         plan_->retired.store(true, std::memory_order_relaxed);
-        ForgetThreadCompiledPlan(fingerprint_, plan_->opt_bits);
+        ForgetThreadCompiledPlan(fingerprint_, plan_->opt_bits,
+                                 plan_->memory_settings);
       }
       return;
     }
@@ -1125,7 +1156,8 @@ class TimedSelectReuse final : public ExecutorBase {
     }
     if (SelectReuseExceededThreshold(elapsed, baseline)) {
       plan_->retired.store(true, std::memory_order_relaxed);
-      ForgetThreadCompiledPlan(fingerprint_, plan_->opt_bits);
+      ForgetThreadCompiledPlan(fingerprint_, plan_->opt_bits,
+                               plan_->memory_settings);
     }
   }
 
@@ -1411,8 +1443,22 @@ StatusOr<Executor> LowerSelectPlanExecutor(
         std::move(executor), plan->GetSchema(), std::move(legacy_keys));
   }
   if (need_limit) {
-    executor =
-        std::make_shared<LimitExecutor>(std::move(executor), limit, offset);
+    if (with_ties && !sort_keys.empty()) {
+      std::vector<TopNExecutor::Key> topn_keys;
+      topn_keys.reserve(sort_keys.size());
+      for (const OocSortSink::KeySpec& k : sort_keys) {
+        topn_keys.push_back(TopNExecutor::Key{.expression = k.expression,
+                                              .ascending = k.ascending,
+                                              .nulls_first = k.nulls_first,
+                                              .collation = k.collation});
+      }
+      executor = std::make_shared<TopNExecutor>(
+          std::move(executor), plan->GetSchema(), std::move(topn_keys), limit,
+          offset, /*with_ties=*/true);
+    } else {
+      executor =
+          std::make_shared<LimitExecutor>(std::move(executor), limit, offset);
+    }
   }
   if (need_proj) {
     std::vector<NamedExpression> visible;
@@ -1442,6 +1488,7 @@ std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
         .nulls_first = i < shape.order_nulls_first.size()
                            ? shape.order_nulls_first[i]
                            : std::nullopt,
+        .collation = CollationOfExpression(key.first),
     });
   }
   StatusOr<Executor> exec_or = LowerSelectPlanExecutor(
@@ -1457,6 +1504,10 @@ std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
 }
 
 }  // namespace
+
+Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan) {
+  return std::make_shared<RetainedExecutor>(std::move(executor), plan);
+}
 
 namespace {
 
@@ -1751,6 +1802,10 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   result_column_names_.clear();
   result_column_types_.clear();
   shared_grouping_cores_.clear();
+  fused_sibling_aggregates_ = 0;
+  cte_restriction_pushdowns_ = 0;
+  inner_prefix_pullups_ = 0;
+  cte_materialization_attempts_ = 0;
   ctx.txn_.BeginStatementTimer();
   const uint64_t write_epoch = ctx.txn_.WriteEpoch();
   const lsn_t log_end = ctx.txn_.PrevRecordEndLSN();
@@ -1775,7 +1830,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   const std::string_view query_sql = explain ? explain->query : sql;
   if (explain && query_sql.empty()) {
     last_error_ = "EXPLAIN requires a query";
-    return Status::kUnknown;
+    return finish(StatusError(StatusCode::kInvalidArgument, last_error_));
   }
   if (!explain) {
     if (const std::optional<AnalyzeRequest> analyze = ParseAnalyze(sql)) {
@@ -1811,7 +1866,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     templated = ExtractSqlTemplate(query_sql);
   } catch (const std::exception& error) {
     last_error_ = error.what();
-    return Status::kUnknown;
+    return finish(Status::kUnknown);
   }
   // T3834: ORDER BY ordinals change plan semantics; mix them into the
   // fingerprint before the compiled-plan serve, the template lookup and the
@@ -1854,7 +1909,9 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   // A transaction with staged catalog changes can see an index that other
   // transactions cannot use and that may disappear on rollback.
   const bool catalog_clean = !ctx.txn_.IsCatalogDirty();
-  const bool use_compiled_cache = !force_relational_fallback_ && catalog_clean;
+  const bool use_compiled_cache = !force_relational_fallback_ &&
+                                  !force_cascades_grouped_route_ &&
+                                  catalog_clean;
   if (!explain && use_compiled_cache &&
       (templated.templatable || templated.parameters.empty())) {
     if (std::optional<Executor> served =
@@ -1870,7 +1927,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   // the compiled-plan cache: a tree bound to an uncommitted table/column can
   // survive rollback and later resolve against a schema that no longer has
   // it. Neither read nor fill a template while the txn's catalog is dirty.
-  if (templated.templatable && catalog_clean) {
+  if (templated.templatable && catalog_clean && !bypass_template_cache_) {
     if (const std::shared_ptr<Statement> cached =
             FindTemplate(templated.fingerprint, template_epoch)) {
       if (auto rebound = BindStatementLiterals(*cached, templated.parameters);
@@ -1902,62 +1959,79 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
           explain ? static_cast<size_t>(query_sql.data() - sql.data()) : 0;
       // Syntax rejections are client errors; kUnknown hid that from wire
       // status mapping (pgwire reported them like internal faults).
-      return Status::kInvalidArgument;
+      return finish(Status::kInvalidArgument);
     }
     try {
-      ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
-                       GoogleSqlAstParser::Parse(parsed.ast));
-      // Pass the source SQL: per-pair set-operator kinds are recovered by
-      // slicing the recorded byte ranges (the dump carries no text).
-      auto visited = GoogleSqlAstVisitor::Visit(*ast, query_sql);
+      auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+      if (!ast.HasValue()) {
+        last_error_ = ast.GetStatus().GetMessage();
+        return finish(ast.GetStatus());
+      }
+      // Pass the exact SQL string parsed by the subprocess: per-pair
+      // set-operator kinds and VIEW query bodies are recovered by slicing the
+      // recorded byte ranges, which are relative to parsed.source_sql when
+      // pre-rewrites (ILIKE, GROUP BY DISTINCT, DISTINCT ON, FETCH) ran.
+      const std::string_view visit_sql =
+          parsed.source_sql.empty() ? query_sql
+                                    : std::string_view(parsed.source_sql);
+      auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
       if (!visited.HasValue()) {
         last_error_ = visited.GetStatus().GetMessage();
-        return Status::kUnknown;
+        return finish(Status::kUnknown);
       }
       statement = visited.MoveValue();
     } catch (const std::exception& error) {
       last_error_ = error.what();
-      return Status::kUnknown;
+      return finish(Status::kUnknown);
     }
   }
   if (!explain && statement->Type() == StatementType::kSelect) {
-    const auto& select = dynamic_cast<const SelectStatement&>(
-        *statement);  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-    const auto literal = [&](const auto& self,
-                             const Expression& expression) -> bool {
-      if (!expression) {
-        return false;
-      }
-      if (expression->Type() == TypeTag::kConstantValue) {
-        return true;
-      }
-      if (expression->Type() != TypeTag::kBinaryExp &&
-          expression->Type() != TypeTag::kUnaryExp) {
-        return false;
-      }
-      return std::ranges::all_of(
-          ExpressionChildren(expression),
-          [&](const Expression& child) { return self(self, child); });
-    };
-    last_query_is_literal_constant_ =
-        select.Sources().empty() && select.WithQueries().empty() &&
-        select.UnionAll().empty() && !select.GetSetOperationTree() &&
-        !select.WhereClause() && select.GroupBy().empty() && !select.Having() &&
-        !select.Qualify() && select.OrderBy().empty() && !select.Distinct() &&
-        !select.HasDistinctOn() && !select.HasLimit() && select.Offset() == 0 &&
-        !select.WithTies() && !select.ForUpdate() && !select.AsStruct() &&
-        !select.SelectList().empty() &&
-        std::ranges::all_of(select.SelectList(),
-                            [&](const NamedExpression& item) {
-                              return literal(literal, item.expression);
-                            });
+    const auto* select_ptr =
+        dynamic_cast<const SelectStatement*>(statement.get());
+    if (select_ptr != nullptr) {
+      const auto& select = *select_ptr;
+      const auto literal = [&](const auto& self,
+                               const Expression& expression) -> bool {
+        if (!expression) {
+          return false;
+        }
+        if (expression->Type() == TypeTag::kConstantValue) {
+          return true;
+        }
+        if (expression->Type() != TypeTag::kBinaryExp &&
+            expression->Type() != TypeTag::kUnaryExp) {
+          return false;
+        }
+        return std::ranges::all_of(
+            ExpressionChildren(expression),
+            [&](const Expression& child) { return self(self, child); });
+      };
+      last_query_is_literal_constant_ =
+          select.Sources().empty() && select.WithQueries().empty() &&
+          select.UnionAll().empty() && !select.GetSetOperationTree() &&
+          !select.WhereClause() && select.GroupBy().empty() &&
+          !select.Having() && !select.Qualify() && select.OrderBy().empty() &&
+          !select.Distinct() && !select.HasDistinctOn() && !select.HasLimit() &&
+          select.Offset() == 0 && !select.WithTies() && !select.ForUpdate() &&
+          !select.AsStruct() && !select.SelectList().empty() &&
+          std::ranges::all_of(select.SelectList(),
+                              [&](const NamedExpression& item) {
+                                return literal(literal, item.expression);
+                              });
+    }
   }
   if (explain) {
     // ExecuteExplain already checks the statement timeout around planning and
-    // between ANALYZE drain batches. Wrapping its result would run a *third*
-    // check after the drain completed, turning a successful EXPLAIN ANALYZE
-    // into a timeout error when the planning time alone crossed the deadline.
-    return ExecuteExplain(ctx, query_sql, *explain, std::move(statement));
+    // between ANALYZE drain batches. Wrapping its result in finish() would run
+    // a *third* check after the drain completed, turning a successful EXPLAIN
+    // ANALYZE into a timeout error when the planning time alone crossed the
+    // deadline. Still uphold Prepare's StatusOr exception boundary.
+    try {
+      return ExecuteExplain(ctx, query_sql, *explain, std::move(statement));
+    } catch (const std::exception& error) {
+      last_error_ = error.what();
+      return finish(Status::kUnknown);
+    }
   }
 
   if (statement->Type() == StatementType::kUpdate &&
@@ -1970,7 +2044,8 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     templated.templatable = false;
   }
   if (templated.templatable && !cache_hit && catalog_clean &&
-      !force_relational_fallback_ && !IsExplicitZeroLimit(*statement)) {
+      !force_relational_fallback_ && !bypass_template_cache_ &&
+      !IsExplicitZeroLimit(*statement)) {
     // Template caching is best-effort; a bind failure just means the
     // statement is parsed verbatim next time.
     if (auto rebound = BindStatementLiterals(*statement, templated.parameters);
@@ -2127,6 +2202,17 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     term_rows.push_back(std::move(rows));
     if (can_short_circuit_disjoint_limit &&  // NOLINT(readability-container-size-empty)
         accumulated_rows >= short_circuit_target) {
+      // Validate remaining operands so binding/schema errors in skipped
+      // branches are still surfaced, without draining their rows.
+      for (size_t rest = term_rows.size(); rest < terms.size(); ++rest) {
+        result_column_names_.clear();
+        result_column_types_.clear();
+        StatusOr<Executor> skipped = PrepareStatement(
+            ctx, std::make_unique<SelectStatement>(*terms[rest]));
+        if (!skipped.HasValue()) {
+          return skipped.GetStatus();
+        }
+      }
       // NOLINTNEXTLINE(readability-container-size-empty) size comparison is
       // intentional
       pair_kinds.resize(!term_rows.empty() ? term_rows.size() - 1 : 0);
@@ -2249,7 +2335,11 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
         key = ReapplyCollation(
             ColumnValueExp(ColumnName(output_names[ordinal - 1])), key);
       }
-      keys.push_back({std::move(key), term.ascending, term.nulls_first});
+      auto collation = CollationOfExpression(key);
+      keys.push_back(SortExecutor::Key{.expression = std::move(key),
+                                       .ascending = term.ascending,
+                                       .nulls_first = term.nulls_first,
+                                       .collation = std::move(collation)});
     }
     if (select.WithTies()) {
       const size_t ties_limit = select.HasLimit()
@@ -2259,7 +2349,10 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
       topn_keys.reserve(keys.size());
       for (SortExecutor::Key& key : keys) {
         topn_keys.push_back(
-            {std::move(key.expression), key.ascending, key.nulls_first});
+            TopNExecutor::Key{.expression = std::move(key.expression),
+                              .ascending = key.ascending,
+                              .nulls_first = key.nulls_first,
+                              .collation = std::move(key.collation)});
       }
       executor = std::make_shared<TopNExecutor>(
           std::move(executor), combined_schema, std::move(topn_keys),
@@ -2271,7 +2364,10 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
       topn_keys.reserve(keys.size());
       for (SortExecutor::Key& key : keys) {
         topn_keys.push_back(
-            {std::move(key.expression), key.ascending, key.nulls_first});
+            TopNExecutor::Key{.expression = std::move(key.expression),
+                              .ascending = key.ascending,
+                              .nulls_first = key.nulls_first,
+                              .collation = std::move(key.collation)});
       }
       return std::make_shared<TopNExecutor>(
           std::move(executor), combined_schema, std::move(topn_keys),
@@ -2507,6 +2603,31 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         flat_core_select.emplace_back("", ColumnValueExp(col));
       }
     };
+    // Preserve whole-row `__struct_json__` column order (table definition
+    // order) before collecting bare/other expressions: otherwise a query like
+    // `SELECT c, rs, SUM(n) FROM rs GROUP BY ROLLUP (c, rs)` puts `c` ahead of
+    // `r`, causing Cascades's projection schema to reorder `rs`'s JSON fields.
+    const std::function<void(const Expression&)> collect_in_order =
+        [&](const Expression& expr) {
+          if (!expr) {
+            return;
+          }
+          if (expr->Type() == TypeTag::kColumnValue) {
+            push_unique_col(expr->AsColumnValue().GetColumnName());
+            return;
+          }
+          for (const Expression& child : ExpressionChildren(expr)) {
+            collect_in_order(child);
+          }
+        };
+    for (const NamedExpression& item : core.select_) {
+      if (item.expression &&
+          item.expression->Type() == TypeTag::kFunctionCallExp &&
+          item.expression->AsFunctionCallExpression().FuncName() ==
+              "__struct_json__") {
+        collect_in_order(item.expression);
+      }
+    }
     for (const NamedExpression& item : core.select_) {
       if (!item.expression) {
         continue;
@@ -2516,19 +2637,6 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       } else if (item.expression->Type() == TypeTag::kConstantValue) {
         flat_core_select.push_back(item);
       } else {
-        const std::function<void(const Expression&)> collect_in_order =
-            [&](const Expression& expr) {
-              if (!expr) {
-                return;
-              }
-              if (expr->Type() == TypeTag::kColumnValue) {
-                push_unique_col(expr->AsColumnValue().GetColumnName());
-                return;
-              }
-              for (const Expression& child : ExpressionChildren(expr)) {
-                collect_in_order(child);
-              }
-            };
         collect_in_order(item.expression);
       }
     }
@@ -2569,7 +2677,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   // LEFT-join row loss with residual-rejected pairs, was root-fixed in
   // TryFusedGroupedJoin).  TINYLAMB_GROUPED_ROUTE=cascades restores the
   // old Cascades-first order.
-  const bool grouped_route_relational = [] {
+  const bool grouped_route_relational = [&] {
+    if (force_cascades_grouped_route_) {
+      return false;
+    }
     const char* route = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
     if (route != nullptr && std::string_view(route) != "cascades") {
       LOG(LogLevel::kWarn) << "unknown TINYLAMB_GROUPED_ROUTE=" << route
@@ -3309,16 +3420,17 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
       // A bare integer in ORDER BY is a SELECT-list ordinal. Resolve it
       // before matching output expressions so duplicate output aliases do
       // not make a positional reference ambiguous or leave a constant key.
-      if (const std::optional<int64_t> ordinal =
-              ConstantIntegerOrdinal(order_expression);
-          ordinal.has_value()) {
-        if (*ordinal < 1 ||
-            std::cmp_greater(*ordinal, projection_items.size())) {
-          last_error_ = "ORDER BY ordinal out of range";
-          return Status::kInvalidArgument;
+      if (!term.ordinal_resolved) {
+        if (const std::optional<int64_t> ordinal =
+                ConstantIntegerOrdinal(order_expression);
+            ordinal.has_value()) {
+          if (*ordinal < 1 || std::cmp_greater(*ordinal, visible_columns)) {
+            last_error_ = "ORDER BY ordinal out of range";
+            return Status::kInvalidArgument;
+          }
+          order_expression =
+              projection_items[static_cast<size_t>(*ordinal - 1)].expression;
         }
-        order_expression =
-            projection_items[static_cast<size_t>(*ordinal - 1)].expression;
       }
       sort_ascending.push_back(term.ascending);
       sort_nulls_first.push_back(term.nulls_first);
@@ -3404,6 +3516,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
                              .sort_nulls_first = std::move(sort_nulls_first),
                              .limit_count = select.Limit(),
                              .limit_offset = select.Offset(),
+                             .with_ties = select.WithTies(),
                          });
       current_group = topn_group;
     } else {
@@ -3570,10 +3683,6 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
 StatusOr<Executor> SqlEngine::ExecuteSelect(
     TransactionContext& ctx,
     std::unique_ptr<SelectStatement> select_statement) {
-  fused_sibling_aggregates_ = 0;
-  cte_restriction_pushdowns_ = 0;
-  inner_prefix_pullups_ = 0;
-  cte_materialization_attempts_ = 0;
   if (std::ranges::any_of(select_statement->OrderBy(), [](const auto& order) {
         return !order.expression;
       })) {
@@ -3955,10 +4064,28 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     // RowDescription report `*` / `?column?` for the real N columns.
     if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
         item.expression->AsColumnValue().GetColumnName().name == "*") {
-      result_column_names_.clear();
+      const std::string& qualifier =
+          item.expression->AsColumnValue().GetColumnName().schema;
+      const size_t before = result_column_names_.size();
+      const auto eq_ci = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower(static_cast<unsigned char>(a[i])) !=
+              std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+          }
+        }
+        return true;
+      };
       for (const SelectSource& source : select->Sources()) {
         const std::string name = source.table;
         if (name.empty()) {
+          continue;
+        }
+        if (!qualifier.empty() && !eq_ci(qualifier, source.alias) &&
+            !eq_ci(qualifier, name)) {
           continue;
         }
         StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(name);
@@ -3972,10 +4099,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           // clear
         }
       }
-      if (!result_column_names_.empty()) {
-        break;
+      if (result_column_names_.size() == before) {
+        result_column_names_.push_back("*");  // NOLINT(modernize-use-emplace)
       }
-      result_column_names_.push_back("*");  // NOLINT(modernize-use-emplace)
     } else {
       result_column_names_.push_back(
           !item.name.empty()
@@ -4349,6 +4475,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
        (has_recursive_cte && !has_plain_cte && !touches_query)) &&
       !unnest_join_needs_relational && !lateral_join_needs_relational &&
       !select_list_touches_query && !select->Qualify() &&
+      !select->HasDistinctOn() && !select->WithTies() &&
       !relational_detail::HasWindowFunctions(*select)) {
     StatusOr<Executor> unnest_exec = ExecuteUnnestSelect(*select, ctx);
     if (unnest_exec.HasValue()) {
@@ -4863,10 +4990,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // (required ordering, post-plan sort, safety-net sort) sees the
   // resolved output column instead of a constant that sorts identically
   // on every row.
+  std::vector<bool> resolved_ordinal_here(select->OrderBy().size(), false);
   if (!select->OrderBy().empty()) {
     auto resolved_orders = select->OrderBy();
     bool orders_changed = false;
-    for (SelectStatement::OrderByTerm& order : resolved_orders) {
+    for (size_t i = 0; i < resolved_orders.size(); ++i) {
+      SelectStatement::OrderByTerm& order = resolved_orders[i];
+      if (order.ordinal_resolved) {
+        continue;
+      }
       const Expression& expression = order.expression;
       if (dynamic_cast<const ParameterSlot*>(expression.get()) != nullptr) {
         continue;
@@ -4897,6 +5029,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         continue;
       }
       order.expression = target;
+      order.ordinal_resolved = true;
+      resolved_ordinal_here[i] = true;
       orders_changed = true;
     }
     if (orders_changed) {
@@ -4910,7 +5044,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   sort_expressions.reserve(select->OrderBy().size());
   for (size_t i = 0; i < select->OrderBy().size(); ++i) {
     auto order = select->OrderBy()[i];
-    if (use_sql_slots) {
+    if (use_sql_slots && !resolved_ordinal_here[i]) {
       order.expression = slotted_order[i];
     }
     if (!order.expression) {
@@ -4922,41 +5056,47 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     // unexpanded star; the list is expanded here, so swap the constant
     // for the ordinal's source expression and let the normal binding
     // below handle aliases and output naming.
-    if (const std::optional<int64_t> ordinal_value =
-            ConstantIntegerOrdinal(order.expression);
-        ordinal_value.has_value() && *ordinal_value >= 1) {
-      const auto ordinal = static_cast<size_t>(*ordinal_value);
-      if (ordinal > query.select_.size() ||
-          !query.select_[ordinal - 1].expression) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ORDER BY ordinal out of range");
+    if (!order.ordinal_resolved) {
+      if (const std::optional<int64_t> ordinal_value =
+              ConstantIntegerOrdinal(order.expression);
+          ordinal_value.has_value() && *ordinal_value >= 1) {
+        const auto ordinal = static_cast<size_t>(*ordinal_value);
+        if (ordinal > query.select_.size() ||
+            !query.select_[ordinal - 1].expression) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "ORDER BY ordinal out of range");
+        }
+        // A COLLATE clause on the ordinal applies to the SELECT-list item
+        // it names, so it must survive the substitution.
+        order.expression = ReapplyCollation(
+            query.select_[ordinal - 1].expression, order.expression);
+        order.ordinal_resolved = true;
+      } else if (const std::optional<CollatedOrdinal> collated =
+                     AsCollatedOrdinal(order.expression);
+                 collated.has_value()) {
+        // `ORDER BY 1 COLLATE 'und:ci'`: the ordinal is a constant wrapped in
+        // the collator, so it never looks like an ordinal above. Resolving
+        // it here keeps the clause on the SELECT-list item it names —
+        // leaving the constant in place would sort on a value every row
+        // shares and silently order nothing. An out-of-range collated
+        // ordinal gets the same error as the bare-integer form; without
+        // this check it degrades to a constant sort key on routes that
+        // never reach ApplyOrderBy's own ordinal validation.
+        const bool in_range =
+            collated->ordinal >= 1 &&
+            static_cast<size_t>(collated->ordinal) <= query.select_.size() &&
+            query.select_[static_cast<size_t>(collated->ordinal - 1)]
+                .expression;
+        if (!in_range) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "ORDER BY ordinal out of range");
+        }
+        order.expression = ApplyCollationSpec(
+            query.select_[static_cast<size_t>(collated->ordinal - 1)]
+                .expression,
+            collated->spec);
+        order.ordinal_resolved = true;
       }
-      // A COLLATE clause on the ordinal applies to the SELECT-list item
-      // it names, so it must survive the substitution.
-      order.expression = ReapplyCollation(query.select_[ordinal - 1].expression,
-                                          order.expression);
-    } else if (const std::optional<CollatedOrdinal> collated =
-                   AsCollatedOrdinal(order.expression);
-               collated.has_value()) {
-      // `ORDER BY 1 COLLATE 'und:ci'`: the ordinal is a constant wrapped in
-      // the collator, so it never looks like an ordinal above. Resolving
-      // it here keeps the clause on the SELECT-list item it names —
-      // leaving the constant in place would sort on a value every row
-      // shares and silently order nothing. An out-of-range collated
-      // ordinal gets the same error as the bare-integer form; without
-      // this check it degrades to a constant sort key on routes that
-      // never reach ApplyOrderBy's own ordinal validation.
-      const bool in_range =
-          collated->ordinal >= 1 &&
-          static_cast<size_t>(collated->ordinal) <= query.select_.size() &&
-          query.select_[static_cast<size_t>(collated->ordinal) - 1].expression;
-      if (!in_range) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ORDER BY ordinal out of range");
-      }
-      order.expression = ApplyCollationSpec(
-          query.select_[static_cast<size_t>(collated->ordinal) - 1].expression,
-          collated->spec);
     }
     order_needs_projection_binding =
         order_needs_projection_binding ||
@@ -5397,6 +5537,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       compiled->immutable_exact_read = true;
       StoreCompiledPlan(plan_cache_fingerprint_, compiled);
     }
+    if (!compiled->parameter_slots.empty()) {
+      executor = RetainCompiledPlan(std::move(executor), compiled);
+    }
     StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
   }
   return WithPlanExplain(std::move(executor), std::move(plan));
@@ -5409,11 +5552,13 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
     return std::nullopt;
   }
   const uint64_t opt_bits = CurrentPlanOptToggleBits();
+  bool from_global_cache = false;
   CompiledPlanPtr compiled = FindThreadCompiledPlan(
       fingerprint, database_, database_->SchemaEpoch(), opt_bits);
   if (!compiled) {
     compiled = PreparedPlanCache::Instance().Find(
         fingerprint, database_, database_->SchemaEpoch(), opt_bits);
+    from_global_cache = (compiled != nullptr);
   }
   if (!compiled) {
     return std::nullopt;
@@ -5459,16 +5604,26 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
     ForgetThreadCompiledPlan(fingerprint, opt_bits);
     return std::nullopt;
   }
-  RememberThreadCompiledPlan(fingerprint, compiled);
-  if (!compiled->parameter_slots.empty()) {
+  if (compiled->kind != CompiledPlan::Kind::kInsert &&
+      !compiled->parameter_slots.empty()) {
+    // ParameterSlot::Bind() mutates the slots embedded in `compiled->plan`
+    // in place. Never mutate a plan retrieved from the process-global cache
+    // or one still borrowed by another live executor.
+    if (from_global_cache ||
+        compiled->active_executors.load(std::memory_order_acquire) > 0) {
+      return std::nullopt;
+    }
     for (const Expression& expression : compiled->parameter_slots) {
-      auto* slot = dynamic_cast<ParameterSlot*>(expression.get());
+      const auto* slot = dynamic_cast<const ParameterSlot*>(expression.get());
       if (slot == nullptr || slot->Index() >= parameters.size() ||
           slot->ExpectedType() != parameters[slot->Index()].type) {
         PlanCacheStats().parameter_mismatches.fetch_add(
             1, std::memory_order_relaxed);
         return std::nullopt;
       }
+    }
+    for (const Expression& expression : compiled->parameter_slots) {
+      auto* slot = dynamic_cast<ParameterSlot*>(expression.get());
       slot->Bind(parameters[slot->Index()]);
     }
   } else if (compiled->kind != CompiledPlan::Kind::kInsert &&
@@ -5478,6 +5633,9 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
     PlanCacheStats().parameter_mismatches.fetch_add(1,
                                                     std::memory_order_relaxed);
     return std::nullopt;
+  }
+  if (from_global_cache) {
+    RememberThreadCompiledPlan(fingerprint, compiled);
   }
   try {
     switch (compiled->kind) {

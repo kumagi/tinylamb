@@ -303,7 +303,7 @@ class Table {
       Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
       int64_t minimum, size_t span, bool cached_pages_only) const;
   [[nodiscard]] Status CheckRowConstraints(const Row& row) const;
-  Status LinkReservedTableTail(Transaction& txn, PageRef& predecessor,
+  Status LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
                                PageRef& successor) const;
   [[nodiscard]] StatusOr<Row> ReadLatest(Transaction& txn,
                                          RowPosition pos) const;
@@ -344,37 +344,27 @@ class Table {
   // (a failed or aborted mutation may still have moved rows, and a writer that
   // is in flight while ANALYZE scans must not leave a usable proof behind).
   // `rewrites_in_place` additionally latches the UPDATE/DELETE marker.
-  void NoteRowMutationStart(bool rewrites_in_place) const {
-    if (incarnation_state_ == nullptr) {
-      return;
-    }
-    incarnation_state_->BumpLayoutGeneration();
-    if (rewrites_in_place) {
-      incarnation_state_->LatchRowRewrite();
-    }
-  }
-  void NoteRowMutationEnd() const {
-    if (incarnation_state_ != nullptr) {
-      incarnation_state_->BumpLayoutGeneration();
-    }
-  }
+  void NoteRowMutationStart(Transaction& txn, bool rewrites_in_place) const;
+  void NoteRowMutationEnd(Transaction& txn) const;
 
   // RAII bracket for one row mutation, so every early return (including the
   // failure paths) still closes the generation window.
   class RowMutationScope {
    public:
-    RowMutationScope(const Table& table, bool rewrites_in_place)
-        : table_(&table) {
-      table_->NoteRowMutationStart(rewrites_in_place);
+    RowMutationScope(const Table& table, Transaction& txn,
+                     bool rewrites_in_place)
+        : table_(&table), txn_(&txn) {
+      table_->NoteRowMutationStart(txn, rewrites_in_place);
     }
     RowMutationScope(const RowMutationScope&) = delete;
     RowMutationScope& operator=(const RowMutationScope&) = delete;
     RowMutationScope(RowMutationScope&&) = delete;
     RowMutationScope& operator=(RowMutationScope&&) = delete;
-    ~RowMutationScope() { table_->NoteRowMutationEnd(); }
+    ~RowMutationScope() { table_->NoteRowMutationEnd(*txn_); }
 
    private:
     const Table* table_;
+    Transaction* txn_;
   };
 
   Schema schema_;

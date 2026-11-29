@@ -18,7 +18,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_AUTO_TLCS` | Automatic TLCS enablement (`database/database.cpp`, `AutoTlcsEnabled`): on by default when unset/empty; values `0`, `false`, `FALSE`, `off`, `OFF`, `no`, `NO` turn it off. |
 | `TINYLAMB_ANALYZE_AUTO_TLCS` | Allow `ANALYZE` to auto-compact a table to TLCS when nonempty and not starting with `0`; `TINYLAMB_AUTO_TLCS` must also be enabled. |
 | `TINYLAMB_LOG_SEGMENT_BYTES` | WAL segment size override in bytes; values below the 32 KiB page size or invalid values use the 16 MiB default. |
-| `TINYLAMB_CHECKPOINT_SECONDS` | Legacy interval parameter passed from `PageStorage` to `CheckpointManager` (default `10`, parsed integer); checkpoints are actually driven by LSM compaction / committed-mutation thresholds, not a periodic timer. |
+| `TINYLAMB_CHECKPOINT_SECONDS` | Periodic checkpoint timer interval in seconds passed from `PageStorage` to `CheckpointManager` (default `10`, parsed integer; `0` disables the periodic timer, leaving checkpoints driven by LSM compaction / committed-mutation thresholds). |
 | `TINYLAMB_WAL_RETENTION_WARN_BYTES` | Warn threshold (bytes; default `64 MiB`, `0` disables) for WAL segments pinned by long-running active transactions (`recovery/checkpoint_manager.cpp`). |
 | `TINYLAMB_DISABLE_EOR_CHECKPOINT` | Skip the end-of-recovery checkpoint. |
 | `TINYLAMB_DISABLE_CRC_LANES` | Disable the 8-lane CRC32C kernel. |
@@ -70,9 +70,9 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH` | Index-scan look-ahead heap-page prefetcher (a second cursor warms the pages the serial `IndexScan` is about to fetch). |
 | `TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN` | ParallelIndexScan for large ascending single-range index scans (falls back to the serial `IndexScan`). |
 | `TINYLAMB_DISABLE_INT_KEY_JOIN` | Fixed-width int-key fast path in the parallel hash join. |
-| `TINYLAMB_DISABLE_PACKED2X32_HJ` | Disable the `kPacked2x32` two-INT64 hash-join key mode in `executor/detail/planning_heuristics.cpp`; two-int joins then use the multi-INT64 composite key path. |
+| `TINYLAMB_DISABLE_PACKED2X32_HJ` | Disable the `kPacked2x32` two-INT64 hash-join key mode in `executor/detail/columnar_join.cpp`; two-int joins then use the multi-INT64 composite key path. |
 | `TINYLAMB_DISABLE_JOIN_FLIP` | Hash-join build/probe flip. |
-| `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Presence-based A/B hatch: disable smaller-build inner join flip in `planning_heuristics.cpp`. |
+| `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Presence-based A/B hatch: disable smaller-build inner join flip in `executor/detail/row_join.cpp`. |
 | `TINYLAMB_DISABLE_DISTINCT_ON_TOP1` | Disable the ordered-winner fast path for `DISTINCT ON`; enabled when the value starts with `1`. |
 | `TINYLAMB_DISABLE_BLOCK_KLEENE` | Presence-based A/B hatch: disable block Kleene predicate evaluation in parallel scans. |
 | `TINYLAMB_DISABLE_FAST_LIKE` | Disable the literal-pattern LIKE fast path when the value starts with `1`; re-read by the explicit runtime reload helper. |
@@ -110,7 +110,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_GROUP_HASH_JIT` | Use scalar hashing and the shared bitmap for near-unique TLCS numeric-key groups. |
 | `TINYLAMB_DISABLE_JIT_DENSE_SPLIT` | Disable the JIT dense-split path for fused grouped joins (`executor/detail/fused_grouped_join.cpp`); falls back to the non-dense grouped-join execution. |
 | `TINYLAMB_DISABLE_JIT_PACKED_DEDUP` | Disable the JIT packed 2x32 radix dedup kernels for streaming grouped joins (`executor/detail/fused_grouped_join_stream.cpp`). |
-| `TINYLAMB_DISABLE_JIT_RADIX_AGG` | Disable the JIT radix-key aggregate kernel in `fused_grouped_join.cpp`. Distinct from `TINYLAMB_DISABLE_RADIX_AGG`, which gates the non-JIT radix aggregation path. |
+| `TINYLAMB_DISABLE_JIT_RADIX_AGG` | Disable the JIT radix-key aggregate kernel in `executor/detail/fused_compact_radix.cpp`. Distinct from `TINYLAMB_DISABLE_RADIX_AGG`, which gates the non-JIT radix aggregation path. |
 | `TINYLAMB_DISABLE_SHARDED_DUPLICATE_SIEVE` | Keep the shared duplicate bitmap and full-key replay when the ordinal-based sharded path is eligible. |
 | `TINYLAMB_DISABLE_DATE_PART_HASH_JIT` | Use ordinary timestamp extraction and mixed-key hashing for eligible UTC group keys. |
 | `TINYLAMB_DISABLE_STRING_FINGERPRINT_JIT` | Use full-string hashes for eligible TLCS single-string Top-N count sweeps. |
@@ -203,7 +203,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | Variable | Effect |
 | --- | --- |
 | `TINYLAMB_DISABLE_COLUMNAR_TLCS_AGG` | If present, disables columnar TLCS aggregation for A/B comparisons. |
-| `TINYLAMB_EXPR_FUZZ_REGRESSION_DIR` | Directory of expression fuzzer regression cases to replay. |
+| `TINYLAMB_EXPR_FUZZ_REGRESSION_DIR` | Directory of expression fuzzer regression cases to replay (`expression/expression_fuzzer_test.cpp`). |
+| `TINYLAMB_EXPR_REGRESSION_DIR` | Directory of expression-oracle fuzzer regression `.test` cases replayed by `ExprOracleFuzzer.ReplayRegressionDir` (`query/expr_oracle_fuzzer_test.cpp`). |
 | `TINYLAMB_FORCE_COLOR` | If present, enables colored log output even when stderr is redirected. |
 | `TINYLAMB_LOG_LEVEL` | Minimum log level at process startup (default: TRACE). Accepts TRACE, DEBUG, USER, INFO, NOTICE, WARN, ERROR, ALERT, and FATAL, case-insensitively. |
 | `TINYLAMB_PIPELINE_METRICS` | If present, enables optional pipeline timing metrics. |
@@ -211,7 +212,9 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 
 | Variable | Meaning |
 | --- | --- |
-| `TINYLAMB_AUDIT_SPAWN_ENV` | Test fixture for `SpawnOverridesEnvironmentOnlyInChild` (`platform_test`): set in the parent, verified overridden only inside the spawned child. |
+| `TINYLAMB_AUDIT_SPAWN_ENV` | Test fixture for `SpawnOverridesEnvironmentOnlyInChild` (`common/platform/platform_test.cpp`): set in the parent, verified overridden only inside the spawned child. |
+| `TINYLAMB_AUDIT_INVALID_OVERRIDE` | Test fixture for `ProcessAuditTest.InvalidOverrideLeavesEnvironmentUnchanged` (`common/platform/platform_test.cpp`): verifies an invalid environment override leaves the parent environment intact. |
+| `TINYLAMB_AUDIT_CHILD_ENV` | Test fixture for `ProcessAuditTest.ConcurrentChildrenReceiveIndependentEnvironmentBlocks` (`common/platform/platform_test.cpp`, Windows): verifies concurrent spawned children receive independent environment blocks. |
 | `TINYLAMB_DEBUG_ORDERED` | Presence-based diagnostic: dumps the ordered join visit order and match-domain row counts to stderr (`executor/detail/build_input{,_joins}.cpp`). |
 | `TINYLAMB_DISABLE_ARENA_MEMBERSHIP` | Disable membership construction from a cached base-relation arena. |
 | `TINYLAMB_DISABLE_BUILD_RESIDUAL_HOIST` | Disable build-side residual hoisting in fused grouped joins. |
@@ -228,16 +231,57 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_FUSED_PARTITION_MERGE` | Disable the fused grouped-join partition merge. |
 | `TINYLAMB_DISABLE_GROUPING_SET_EMIT_SPLIT` | Disable splitting grouped-set emission across contiguous group ranges in the typed stream aggregate. |
 | `TINYLAMB_DISABLE_HAVING_FOLD` | Disable HAVING folding in relational aggregation. |
-| `TINYLAMB_DISABLE_JOIN_REORDER` | Presence-based A/B hatch: restore strict syntactic FROM visit order instead of cost-based join reordering (`executor/detail/build_input.cpp`); results must be identical either way. |
-| `TINYLAMB_DISABLE_ORDERED_COLUMN_PRUNE` | Presence-based A/B hatch: disable pruning of already-consumed columns between ordered join steps (`executor/detail/build_input.cpp`). |
+| `TINYLAMB_DISABLE_JOIN_REORDER` | Presence-based A/B hatch: restore strict syntactic FROM visit order instead of cost-based join reordering (`executor/detail/ordered_join_input.cpp`); results must be identical either way. |
+| `TINYLAMB_DISABLE_ORDERED_COLUMN_PRUNE` | Presence-based A/B hatch: disable pruning of already-consumed columns between ordered join steps (`executor/detail/ordered_join_input.cpp`). |
 | `TINYLAMB_DISABLE_PARALLEL_FUSED_EMIT` | Disable parallel fused-join emit for raw count/sum fusion. |
 | `TINYLAMB_DISABLE_GROUP_OUTPUT_PUSH` | Any set value disables direct grouped-output batches into numeric hash-build/probe consumers. A/B switch for the bounded grouped-result transfer path; ordinary relational execution and spilling remain available. |
 | `TINYLAMB_DISABLE_PACKED_GROUPING_DICT` | Presence-based A/B hatch: disable packed grouping dictionary optimization in `typed_stream_aggregate_compact`. |
 | `TINYLAMB_DISABLE_PARALLEL_ANTI_PROBE` | Presence-based A/B hatch: force the anti-join probe to a single worker (`executor/detail/build_input_joins.cpp`). |
 | `TINYLAMB_DISABLE_PARALLEL_BRANCHES` | Presence-based A/B hatch: disable parallel UNION/branch execution in `executor/relational.cpp`. |
-| `TINYLAMB_DISABLE_PUSHED_SCALAR_AGG` | Presence-based A/B hatch: disable pushed scalar aggregation in `executor/relational.cpp`. |
+| `TINYLAMB_DISABLE_PUSHED_SCALAR_AGG` | Presence-based A/B hatch: disable pushed scalar aggregation in `executor/relational_grouped_cte_joins.cpp`. |
+| `TINYLAMB_DISABLE_CHUNKED_PGWIRE` | Presence-based A/B hatch: disable chunked columnar-to-pgwire `DataRow` encoding in `server/postgres_server.cpp` (`PullSelectWireChunk`) and fall back to row-by-row `DataRow(const Row&)`. |
+| `TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN` | Presence-based A/B hatch: disable collapsed right-join grouped fast path in `executor/detail/analytics_factorized_join.cpp`. |
+| `TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN` | Presence-based A/B hatch: disable composite-key semi-join fast path in `executor/detail/build_input.cpp`. |
+| `TINYLAMB_DISABLE_DEMAND_SCALAR` | Presence-based A/B hatch: disable demand-driven scalar subquery evaluation in `executor/detail/subquery_runtime.cpp` (and tracked in `query/plan_cache.hpp`). |
+| `TINYLAMB_DISABLE_DIRECTION_BUCKETS` | Presence-based A/B hatch: disable direction-bucket optimization in relational execution. |
+| `TINYLAMB_DISABLE_EPOCH_TWO_KEY_AGG` | Presence-based A/B hatch: disable epoch-reused two-key aggregate table fast path. |
+| `TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE` | Presence-based A/B hatch: disable factorized join-tree execution in `executor/detail/analytics_factorized_join.cpp`. |
+| `TINYLAMB_DISABLE_FANOUT_WORK_SPLIT` | Presence-based A/B hatch: disable cumulative-weight fanout work splitting in `executor/detail/fused_grouped_join.cpp`. |
+| `TINYLAMB_DISABLE_HAVING_FREQ_PRUNE` | Presence-based A/B hatch: disable HAVING frequency pruning optimization. |
+| `TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP` | Presence-based A/B hatch: disable interval-count sweep optimization in `executor/detail/subquery_runtime.cpp` (and tracked in `query/plan_cache.hpp`). |
+| `TINYLAMB_DISABLE_LEX_DIM_PREFIX_TOPK` | Presence-based A/B hatch: disable lexicographic dimension-prefix Top-K fast path in `executor/relational_ordered_limits.cpp`. |
+| `TINYLAMB_DISABLE_LOCAL_DICT_TWO_STAGE_AGG` | Presence-based A/B hatch: disable local-dictionary two-stage aggregation fast path. |
+| `TINYLAMB_DISABLE_MARKET_SHARE_ROUTES` | Presence-based A/B hatch: disable market-share specialized routes in `executor/relational_market_share.cpp`. |
+| `TINYLAMB_DISABLE_NTH_NON_NULL_FRAME` | Presence-based A/B hatch: disable rank-indexed `NTH_VALUE ... IGNORE NULLS` frame evaluation. |
+| `TINYLAMB_DISABLE_ORDERED_FETCH` | Presence-based A/B hatch: disable ordered-fetch fast path. |
+| `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Presence-based A/B hatch: disable packed order-key encoding. |
+| `TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE` | Presence-based A/B hatch: disable post-join dead-column pruning in `executor/detail/build_input.cpp`. |
+| `TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD` | Presence-based A/B hatch: disable promo-return threshold fast path. |
+| `TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY` | Presence-based A/B hatch: disable correlated `ANY`/`ALL` range-summary rewrite. |
+| `TINYLAMB_DISABLE_RADIX_SORT` | Presence-based A/B hatch: disable radix sort fast path. |
+| `TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX` | Presence-based A/B hatch: disable persistent range-distinct index fast path. |
+| `TINYLAMB_DISABLE_REBUCKET_ORDERS` | Presence-based A/B hatch: disable rebucket-orders optimization. |
+| `TINYLAMB_DISABLE_RECIPROCAL_DIVMOD` | Presence-based A/B hatch: disable reciprocal-multiply division/modulo optimization in `expression/bytecode.cpp`. |
+| `TINYLAMB_DISABLE_RETIRE_WITNESS` | Presence-based A/B hatch: disable witness-count retirement optimization. |
+| `TINYLAMB_DISABLE_REVENUE_RUNS` | Presence-based A/B hatch: disable revenue-runs fast path. |
+| `TINYLAMB_DISABLE_ROW_IN_MASK` | Presence-based A/B hatch: disable row-IN bitmask fast path in `expression/bytecode.cpp`. |
+| `TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN` | Presence-based A/B hatch: disable shared base-table scans for self-joins in `executor/detail/build_input.cpp`. |
+| `TINYLAMB_DISABLE_SIMD_IN_RANGE` | Presence-based A/B hatch: disable SIMD `IN`/`BETWEEN` range evaluation in `expression/bytecode.cpp`. |
+| `TINYLAMB_DISABLE_SINGLE_SCAN_BUCKETS` | Presence-based A/B hatch: disable single-scan bucket optimization. |
+| `TINYLAMB_DISABLE_SKYLINE_ANTIJOIN` | Presence-based A/B hatch: disable skyline sweep anti-join optimization. |
+| `TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP` | Presence-based A/B hatch: disable small-dimension dense lookup fast path. |
+| `TINYLAMB_DISABLE_SURROGATE_INTERSECT` | Presence-based A/B hatch: disable surrogate-key intersect fast path. |
+| `TINYLAMB_DISABLE_SURROGATE_ROLLUP` | Presence-based A/B hatch: disable surrogate-key rollup fast path. |
+| `TINYLAMB_DISABLE_TLCS_COMPRESSION` | Presence-based A/B hatch: disable TLCS column compression when writing TLCS files (`table/tlcs_file.cpp`). |
+| `TINYLAMB_DISABLE_TWO_KEY_DIRECT_AGG` | Presence-based A/B hatch: disable two-key direct-array aggregation fast path. |
+| `TINYLAMB_DISABLE_TWO_PASS_GROUP_AVG` | Presence-based A/B hatch: disable two-pass grouped `AVG` fast path. |
+| `TINYLAMB_DISABLE_VARCHAR_KEY_ELISION` | Presence-based A/B hatch: disable binary-collation VARCHAR key residual elision. |
+| `TINYLAMB_FORCE_LEX_DIM_PREFIX_TOPK` | Presence-based A/B hatch: force lexicographic dimension-prefix Top-K fast path in `executor/relational_ordered_limits.cpp`. |
+| `TINYLAMB_FORCE_TLCS_RECOMPACT` | Presence-based A/B hatch: force TLCS recompaction even when an existing TLCS file is present (`database/database.cpp`). |
+| `TINYLAMB_TLCS_ZSTD_LEVEL` | Integer `1..19` (default `3`): Zstandard compression level for TLCS columns (`table/tlcs_file.cpp`). |
 | `TINYLAMB_DISABLE_RADIX_AGG` | Presence-based A/B hatch: disable radix aggregation in `fused_grouped_join.cpp`. |
 | `TINYLAMB_BENCH_DUCKDB_EXTENSIONS` / `TINYLAMB_BENCH_DUCKDB_TOKEN` / `TINYLAMB_BENCH_ORACLE_PASSWORD` | Benchmark comparison suite (`benchmark/comparison/`) credentials and DuckDB extension path overrides. |
+| `TINYLAMB_BENCH_DUCKDB_STARTUP_TIMEOUT` | Float seconds (default `60`): DuckDB startup wait timeout override in `benchmark/comparison/duckdb_support_test.py`. |
 | `TINYLAMB_DISABLE_PREDICATE_TRANSFER` | Any set value disables both directions of grouped-key Bloom transfer across safe aggregate boundaries into base scans. Ordinary joins and grouped-output push remain active. |
 | `TINYLAMB_DISABLE_REVERSE_TRANSFER` | Any set value disables the raw preserved-key seed pass into grouped build inputs; forward transfer from completed builds to the probe scan remains enabled. A/B switch for the second direction. |
 | `TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL` | Disable bytecode-compiled probe residuals in the parallel hash join. |
@@ -247,7 +291,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_PK_ABSORPTION` | Presence-based A/B hatch: disable absorbing small PK-joined dimension sources into the ordered join build (`executor/detail/build_input.cpp`). |
 | `TINYLAMB_DISABLE_RANK_BOUND` | Disable the window rank-bound early-exit optimization. |
 | `TINYLAMB_DISABLE_RAW_PARTITION_MERGE` | Disable raw partition merge for fused grouped joins. |
-| `TINYLAMB_DISABLE_RELATIVE_ORDERED_FILTERS` | Presence-based A/B hatch: disable materializing selective preserved dimensions before the fact scan in ordered joins (`executor/detail/build_input.cpp`). |
+| `TINYLAMB_DISABLE_RELATIVE_ORDERED_FILTERS` | Presence-based A/B hatch: disable materializing selective preserved dimensions before the fact scan in ordered joins (`executor/detail/ordered_join_input.cpp`). |
 | `TINYLAMB_DISABLE_FUSED_STREAM_GROUPED_JOIN` | Disable streaming grouped joins. |
 | `TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER` | Presence-based A/B hatch: disable transitive equality-key filter propagation across join inputs (`executor/detail/build_input.cpp`). |
 | `TINYLAMB_EXPR_ROW_ORACLE` | Row-expression oracle selection: `0` disables, another present value enables; unset samples one quarter of seeds. |
@@ -256,6 +300,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_FUZZ_CONTINUE` | Continue after saving a finding when nonempty and not `0`; default aborts. |
 | `TINYLAMB_FUZZ_DB_DIR` | Directory for temporary scoped fuzzer databases. |
 | `TINYLAMB_FUZZ_FINDINGS_DIR` | Additional directory receiving reproducer and report copies. |
+| `TINYLAMB_FUZZ_TRACE` | Print per-step diagnostics (`step=N op=N model=N`) in `recovery/recovery_checkpoint_fuzzer.cpp`. |
 | `TINYLAMB_FUZZ_TRACE_SQL` | Trace fuzzer SQL and SQL-engine execution diagnostics. |
 | `TINYLAMB_FUZZ_VERBOSE` | Verbose oracle-fuzzer diagnostics. |
 | `TINYLAMB_GOOGLESQL_BIN` | Parser executable fallback override (see frontend executable resolution). |
@@ -275,8 +320,36 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_SMALL_HASH_IDX` | Use two hash slots per PAX row instead of four, rounded up to a power of two. |
 | `TINYLAMB_VALDBG` | PAX validation diagnostics. |
 
+## Remote fuzzing and cross-build
+
+| Variable | Effect & source |
+| --- | --- |
+| `TINYLAMB_FUZZ_BUILD_DIR` | Build directory for fuzz binaries (`scripts/remote_fuzz_supervisor.sh`). |
+| `TINYLAMB_FUZZ_CAMPAIGN_DIR` | Output directory for remote fuzzing campaign logs/findings (`scripts/remote_fuzz_supervisor.sh`). |
+| `TINYLAMB_FUZZ_MAX_CRASHES_PER_SLICE` | Max crashes recorded per supervisor slice (`scripts/remote_fuzz_supervisor.sh`). |
+| `TINYLAMB_FUZZ_SLICE_SECONDS` | Per-slice wall time in seconds (`scripts/remote_fuzz_supervisor.sh`). |
+| `TINYLAMB_FUZZ_TMP_ROOT` | Temporary scratch root for remote fuzzing (`scripts/remote_fuzz_supervisor.sh`). |
+| `TINYLAMB_FUZZ_WORK_ROOT` | Working root directory for remote fuzzing (`scripts/remote_fuzz_supervisor.sh`). |
+| `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED` | Allow building unpinned GoogleSQL source revision (`scripts/build_googlesql_parse.sh`). |
+| `TINYLAMB_GOOGLESQL_SRC_DIR` | Override GoogleSQL checkout path (`scripts/build_googlesql_parse.sh`). |
+| `TINYLAMB_GOOGLESQL_VERSION` | Override GoogleSQL git tag/commit (`scripts/build_googlesql_parse.sh`). |
+| `TINYLAMB_OCI_DIR` | Remote working directory on OCI fuzz host (`scripts/oci_fuzz.sh`). |
+| `TINYLAMB_OCI_HOST` | SSH target host for OCI fuzzing (`scripts/oci_fuzz.sh`). |
+| `TINYLAMB_OCI_SMALL_DIR` | Remote working directory on small-VM OCI fuzz hosts (`scripts/oci_small_fuzz.sh`). |
+| `TINYLAMB_OCI_SMALL_HOST` | Primary SSH target host for small-VM OCI fuzzing (`scripts/oci_small_fuzz.sh`). |
+| `TINYLAMB_OCI_SMALL_HOSTS` | Space-separated list of small-VM OCI fuzz hosts (`scripts/oci_small_fuzz.sh`). |
+| `TINYLAMB_ROTATION_OFFSET` | Target-rotation starting offset for small-VM supervisor (`scripts/remote_small_fuzz_supervisor.sh`). |
+| `TINYLAMB_RPI_SYSROOT` | ARMv7 Raspberry Pi cross-compilation sysroot (`cmake/rpi-armv7.toolchain.cmake`). |
+| `TINYLAMB_SMALL_FUZZ_BIN_DIR` | Binary directory for small-VM fuzz supervisor (`scripts/remote_small_fuzz_supervisor.sh`). |
+| `TINYLAMB_SMALL_FUZZ_BUILD_DIR` | Build directory for small-VM OCI fuzzing (`scripts/oci_small_fuzz.sh`). |
+| `TINYLAMB_SMALL_FUZZ_CAMPAIGN_DIR` | Campaign directory for small-VM fuzz supervisor (`scripts/remote_small_fuzz_supervisor.sh`). |
+| `TINYLAMB_SMALL_FUZZ_RSS_MB` | RSS memory cap in MiB for small-VM fuzz workers (`scripts/remote_small_fuzz_supervisor.sh`). |
+| `TINYLAMB_SMALL_FUZZ_TMP_ROOT` | Temporary scratch root for small-VM fuzz supervisor (`scripts/remote_small_fuzz_supervisor.sh`). |
+| `TINYLAMB_SMALL_FUZZ_WORKERS` | Worker count for small-VM fuzz supervisor (`scripts/remote_small_fuzz_supervisor.sh`). |
+| `TINYLAMB_WIN_SYSROOT` | Windows UCRT64 cross-compilation sysroot (`cmake/win-ucrt64.toolchain.cmake`). |
+
 `TINYLAMB_DBG_CNT` was a retired no-op probe (formerly an empty conditional in
 `plan/optimizer.cpp`); the reader was removed in #1701, so it now has no C++
 reader at all and should be treated as a fully removed name.
 
-Retired names removed from the active inventory: `TINYLAMB_BPT_CONC_FUZZ_SEED`, `TINYLAMB_CHECKPOINT_FLUSH_MS`, `TINYLAMB_CORRUPT_TAIL_PROBE`, `TINYLAMB_CRC_BITFLIP_PROBE`, `TINYLAMB_DISABLE_ANCHOR_VOID`, `TINYLAMB_DISABLE_READBUF_NOINIT`, `TINYLAMB_DISABLE_REDO_REINSERT_FLOOR`, `TINYLAMB_DISABLE_SEPARATOR_SWEEP`, `TINYLAMB_RECOVERY_TRACE`, `TINYLAMB_RECOVERY_WORKERS`, `TINYLAMB_TEST_UNDO_STOP_AFTER`, `TINYLAMB_WAL_FREE_WARN_BYTES`. They have no current C++ readers. `TINYLAMB_PAGE_POOL_BYTES` is listed above as retired-but-tolerated: no C++ code reads it.
+Retired names removed from the active inventory: `TINYLAMB_ALLOW_TMP_PARSER_SHIM`, `TINYLAMB_BPT_CONC_FUZZ_SEED`, `TINYLAMB_CHECKPOINT_FLUSH_MS`, `TINYLAMB_CORRUPT_TAIL_PROBE`, `TINYLAMB_CRC_BITFLIP_PROBE`, `TINYLAMB_DISABLE_ANCHOR_VOID`, `TINYLAMB_DISABLE_EXACT_GID_PARTIALS`, `TINYLAMB_DISABLE_EXACT_MOMENT_FUSION`, `TINYLAMB_DISABLE_FUSED_WORKER_POOL`, `TINYLAMB_DISABLE_ORDERED_STAT_PARTITIONS`, `TINYLAMB_DISABLE_PARALLEL_JOIN_RELEASE`, `TINYLAMB_DISABLE_PARALLEL_WINDOW_EMIT`, `TINYLAMB_DISABLE_READBUF_NOINIT`, `TINYLAMB_DISABLE_REDO_REINSERT_FLOOR`, `TINYLAMB_DISABLE_SEPARATOR_SWEEP`, `TINYLAMB_DISABLE_SPARSE_JOIN_RESIDUAL`, `TINYLAMB_DISABLE_STREAM_GROUPED_JOIN`, `TINYLAMB_RECOVERY_TRACE`, `TINYLAMB_RECOVERY_WORKERS`, `TINYLAMB_TEST_UNDO_STOP_AFTER`, `TINYLAMB_TRY_EXACT_ROLLUP`, `TINYLAMB_TRY_SHARED_GROUPING_SETS`, `TINYLAMB_WAL_FREE_WARN_BYTES`. They have no current C++ readers. `TINYLAMB_PAGE_POOL_BYTES` is listed above as retired-but-tolerated: no C++ code reads it.

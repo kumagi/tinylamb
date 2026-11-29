@@ -109,7 +109,7 @@ class RecordingFinishHook final : public TransactionFinishHook {
 }  // namespace
 
 // Round 9 regression: the index-undo reservation drain is the wait every
-// the LSM index insert parks when a split's bytes are still reserved. A wounded
+// LSM index insert parks when a split's bytes are still reserved. A wounded
 // waiter (deadlock-detector victim) must bail at the first slice -- its
 // abort releases the very reservations everyone is waiting for -- instead
 // of riding the full write-intent limit while holding its own row intents.
@@ -1152,8 +1152,8 @@ TEST_F(TransactionP6aTest,
   }
   EXPECT_GE(tm_->RuntimeStats().wal_reread_activations, 2U);
 
-  // 3) Third >5 MiB transaction crashes before commit (simulate process death
-  // after WAL flush without PreCommit or Abort).
+  // 3) Third >5 MiB transaction flushes WAL, drops in-memory pages, and aborts
+  // via move-assignment before reopen & recovery.
   {
     Transaction loser = tm_->Begin();
     {
@@ -1698,6 +1698,44 @@ TEST(TransactionMvccDecisionsTest, EngineDecisionsMvccPrimitives) {
   auto batches2 = batches;
   batches2.push_back({.wal_end = 12, .edits = {{2, false}}});
   EXPECT_EQ(mvcc::ExistsDurabilityFence({}, batches2), 12U);
+}
+
+TEST_F(TransactionTest, ReadVersionCacheBoundedByBytesForWideRows) {
+  constexpr size_t kRowCount = 256;
+  constexpr size_t kPayloadBytes = 32ULL << 10;  // 32 KiB per row (8 MiB total)
+
+  // Stage wide rows inside a single read-write transaction and read them back
+  // repeatedly: the retired view pool must stay bounded by bytes, not just
+  // entry count, while keeping the most recent views valid.
+  Transaction writer = tm_->Begin();
+  for (size_t i = 0; i < kRowCount; ++i) {
+    const RowPosition rp(900, static_cast<slot_t>(i));
+    std::string payload(kPayloadBytes, static_cast<char>('a' + (i % 26)));
+    ASSERT_TRUE(writer.AddWriteSet(rp));
+    writer.RegisterVersionWrite(rp, std::nullopt, payload);
+  }
+  for (size_t i = 0; i < kRowCount; ++i) {
+    const RowPosition rp(900, static_cast<slot_t>(i));
+    auto res = writer.ReadVersion(rp, std::nullopt);
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+    ASSERT_EQ(res.Value().size(), kPayloadBytes);
+    EXPECT_EQ(res.Value()[0], static_cast<char>('a' + (i % 26)));
+  }
+  EXPECT_LE(writer.VersionReadCacheBytesForTest(), 2ULL << 20);
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  // Also verify read-only snapshot reads across the same wide rows stay
+  // bounded across both the live cache and the retired keep-alive pool.
+  Transaction reader = tm_->Begin(/*read_only=*/true);
+  for (size_t i = 0; i < kRowCount; ++i) {
+    const RowPosition rp(900, static_cast<slot_t>(i));
+    auto res = reader.ReadVersion(rp, std::nullopt);
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+    ASSERT_EQ(res.Value().size(), kPayloadBytes);
+    EXPECT_EQ(res.Value()[0], static_cast<char>('a' + (i % 26)));
+  }
+  EXPECT_LE(reader.VersionReadCacheBytesForTest(), 3ULL << 20);
+  ASSERT_SUCCESS(reader.PreCommit());
 }
 
 }  // namespace

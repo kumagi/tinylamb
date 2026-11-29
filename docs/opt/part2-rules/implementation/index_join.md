@@ -20,7 +20,7 @@ graph TD
     J --> R2["Group R (kScan t2)"]
   end
   subgraph after["変換後: 物理プラン"]
-    IJ["ProductPlan (IndexJoin)<br/>probe = (a 等値 prefix) + (範囲 bound 最大 2 個 = 下限/上限)<br/>left_keys = (a)<br/>right = テーブル t2 + 索引 (x)<br/>local_cost = (l_rows * probe_factor) + l_rows + candidate_rows<br/>estimated_rows = equi_estimate"] --> L1["L の最良プラン"]
+    IJ["ProductPlan (IndexJoin)<br/>probe = (a 等値 prefix) + (範囲 bound 最大 2 個 = 下限/上限)<br/>left_keys = (a)<br/>right = テーブル t2 + 索引 (x)<br/>local_cost = (l_rows * probe_factor) + l_rows + candidate_rows<br/>estimated_rows = lookup_plan->EmitRowCount()"] --> L1["L の最良プラン"]
   end
 ```
 

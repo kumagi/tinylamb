@@ -540,7 +540,7 @@ ARRAY<STRUCT<Value STRING, BOOL, BOOL, BOOL, BOOL, BOOL>>[known order:
 ==
 
 [required_features=LIKE_ANY_SOME_ALL,LIKE_ANY_SOME_ALL_SUBQUERY]
-[name=like_any_string_constant_patterns_in_non_parenthesized_scalar_subquery]
+[name=like_any_string_constant_patterns_in_non_paranthesized_scalar_subquery]
 SELECT
   Value,
   Value LIKE ANY (SELECT 'Value1'),
@@ -555,7 +555,7 @@ ARRAY<STRUCT<Value STRING, BOOL, BOOL>>[known order:
 ==
 
 [required_features=LIKE_ANY_SOME_ALL,LIKE_ANY_SOME_ALL_SUBQUERY]
-[name=not_like_any_string_constant_patterns_in_non_parenthesized_scalar_subquery]
+[name=not_like_any_string_constant_patterns_in_non_paranthesized_scalar_subquery]
 SELECT
   Value,
   Value NOT LIKE ANY (SELECT 'Value1'),
@@ -788,7 +788,7 @@ ARRAY<STRUCT<BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL>>[
 ==
 
 [required_features=LIKE_ANY_SOME_ALL,LIKE_ANY_SOME_ALL_ARRAY]
-[name=like_any_array_with_array_concat_function]
+[name=like_any_array_with_arrayconact_function]
 # Test "LIKE ANY ARRAY" with ARRAY_CONCAT function.
 SELECT
   NULL LIKE ANY UNNEST(ARRAY_CONCAT(['abc'], ['xyz', NULL])),
@@ -805,7 +805,7 @@ ARRAY<STRUCT<BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL>>[
 ==
 
 [required_features=LIKE_ANY_SOME_ALL,LIKE_ANY_SOME_ALL_ARRAY]
-[name=not_like_any_array_with_array_concat_function]
+[name=not_like_any_array_with_arrayconact_function]
 # Test "NOT LIKE ANY ARRAY" with ARRAY_CONCAT function.
 SELECT
   NULL NOT LIKE ANY UNNEST(ARRAY_CONCAT(['abc'], ['xyz', NULL])),
@@ -822,7 +822,7 @@ ARRAY<STRUCT<BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL>>[
 ==
 
 [required_features=ANNOTATION_FRAMEWORK,COLLATION_SUPPORT,LIKE_ANY_SOME_ALL,LIKE_ANY_SOME_ALL_ARRAY]
-[name=like_any_array_with_array_concat_function_with_collation]
+[name=like_any_array_with_arrayconact_function_with_collation]
 # Test "LIKE ANY ARRAY" with ARRAY_CONCAT function with collation enabled.
 SELECT
   NULL LIKE ANY UNNEST(ARRAY_CONCAT([collate('abc', 'und:ci')], ['xyz', NULL])),
@@ -839,7 +839,7 @@ ARRAY<STRUCT<BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL>>[
 ==
 
 [required_features=ANNOTATION_FRAMEWORK,COLLATION_SUPPORT,LIKE_ANY_SOME_ALL,LIKE_ANY_SOME_ALL_ARRAY]
-[name=not_like_any_array_with_array_concat_function_with_collation]
+[name=not_like_any_array_with_arrayconact_function_with_collation]
 # Test "NOT LIKE ANY ARRAY" with ARRAY_CONCAT function with collation enabled.
 SELECT
   NULL NOT LIKE ANY UNNEST(ARRAY_CONCAT([collate('abc', 'und:ci')], ['xyz', NULL])),

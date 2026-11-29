@@ -1033,6 +1033,23 @@ TEST(ValueTest, Date_MemcomparableEncoding_PreservesDateAndDays) {
   EXPECT_EQ(Value::DateFromDays(date.DateDays()), date);
 }
 
+TEST(ValueTest, Array_MemcomparableDecode_CanonicalizesLegacyElementType) {
+  std::string raw(1, static_cast<char>(ValueType::kArray));
+  const uint32_t zero_count = 0;
+  raw.append(reinterpret_cast<const char*>(&zero_count), sizeof(zero_count));
+  raw.append("INT");
+  raw.push_back('\0');
+
+  Value decoded;
+  const StatusOr<size_t> st = decoded.TryDecodeMemcomparableFormat(raw);
+
+  ASSERT_TRUE(st.HasValue());
+  EXPECT_EQ(st.Value(), raw.size());
+  EXPECT_EQ(decoded.type, ValueType::kArray);
+  EXPECT_EQ(decoded.ArrayElementSqlType(), "INT64");
+  EXPECT_TRUE(decoded.ArrayElements().empty());
+}
+
 TEST(ValueTest, Hash_DiverseValues_ProducesConsistentAndDistinctHashes) {
   std::hash<Value> hasher;
   Value v1(1);

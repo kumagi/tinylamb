@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8c2ed63b0f
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_CoGroup_AntiRevenue
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8c2ed63b0f.V1 (count_filter_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0.V1 (count_eq_one_of_mem_nodup count_eraseDups_le_one count_flatMap dedup_weight_sum eraseDups_nodup sum_eq_of_mem_or_zero sum_eq_of_nodup_mem sum_filter_eq_sum_ite sum_map_eq_count_head sum_map_filter_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -34,20 +36,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.CoGroup
 /-! ## CoGroup bag facts -/
 
 
-private theorem count_filter_eq (b : List Nat) (x k : Nat) :
-    (b.filter (fun y => y == x)).count k = if x == k then b.count k else 0 := by
-  by_cases h : x == k
-  · have hxk : x = k := beq_iff_eq.mp h
-    subst x
-    simp
-  · have hz : (b.filter (fun y => y == x)).count k = 0 := by
-      rw [List.count_eq_zero]
-      intro hm
-      have hmem := (List.mem_filter.mp hm).2
-      have hxk : x = k := (beq_iff_eq.mp hmem).symm
-      exact h (beq_iff_eq.mpr hxk)
-    rw [hz]
-    simp [h]
 
 private theorem sum_count_constant (a : List Nat) (b : List Nat) (k : Nat) :
     (a.map fun x => if x == k then b.count k else 0).sum = a.count k * b.count k := by

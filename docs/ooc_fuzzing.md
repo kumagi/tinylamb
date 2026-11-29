@@ -81,17 +81,19 @@ bucketed by its `SUMMARY:` line.
 `<out>/findings/<bucket>/` holds `SIGNATURE`, `seed-N.test` (as generated),
 `seed-N.report.txt`, and after `--minimize` / `triage` a `minimized.test`.
 
-`<out>/summary.json` is rewritten after every session and at most every
-2 seconds during a campaign, so a campaign stopped by SIGINT/SIGTERM can lose
-up to the last 2 seconds of sessions; `--resume` adds to it and the buckets.
+`<out>/summary.json` is rewritten periodically (at most every 2 seconds while
+running, even if in-flight sessions take longer, and once on normal or
+SIGINT/SIGTERM shutdown), so a running or interrupted campaign always reports
+recent progress; `--resume` adds to it and the buckets.
 `--max-traces N` caps the `seed-N.test` files kept per bucket (the sessions
 are still counted).  When the trace `--minimize` picked does not fail again
 on replay, the bucket gets an `UNREPRODUCED` marker (`replay holds` in
 `report`) instead of a `minimized.test`: the finding depends on timing, so
 work from `seed-N.report.txt`.
 
-`run` exits 1 only when a bucket that is not `known` appeared (0 otherwise,
-130 when interrupted); `replay` exits 1 when any trace fails.
+`run` exits 1 when a bucket that is not `known` appeared or a worker session
+raises an exception (0 otherwise, 130 when interrupted); `replay` exits 1 when
+any trace fails.
 
 ### Reading the summary
 
@@ -167,7 +169,7 @@ the libFuzzer targets and restarts the supervisor
 query/testdata/ooc_open_findings` in slices, forever, into
 `~/tinylamb/.fuzz_campaign/findings/ooc/` (session databases stay on tmpfs
 under `/tmp/tinylamb-fuzz/work/worker-5/`).  Seeds start at epoch
-milliseconds, so slices never repeat one.
+microseconds, plus the worker pid, so slices never repeat one.
 
 ```bash
 scripts/oci_fuzz.sh status                   # worker 5 = sql_ooc; bucket table
@@ -203,6 +205,7 @@ are at the top of the script):
 | `TINYLAMB_FUZZ_OOC_MAX_TRACES` | 5 | `--max-traces` |
 | `TINYLAMB_FUZZ_OOC_MINIMIZE_SECONDS` | 300 | minimization budget per new bucket |
 | `TINYLAMB_FUZZ_OOC_KNOWN_DIR` | `query/testdata/ooc_open_findings` | `--known` |
+| `OOC_RSS_LIMIT_MB` | 384 | `--rss-limit-mb` per-worker RSS limit in MiB |
 
 ## Trace format
 

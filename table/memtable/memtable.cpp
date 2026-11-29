@@ -120,8 +120,8 @@ void PushPriorVersions(SkipList& list, std::string_view key, RowEntry& fresh) {
   std::vector<RowEntry> chain;
   // Reserve before taking ownership of the live entry. Upsert the same key
   // without allocating once the old entry has been moved into the chain.
-  chain.reserve(1 + std::min(prev->older_versions.size(),
-                             kMaxKeptVersionsPerKey - 1));
+  chain.reserve(
+      1 + std::min(prev->older_versions.size(), kMaxKeptVersionsPerKey - 1));
   std::vector<RowEntry> history = std::move(prev->older_versions);
   RowEntry stolen = std::move(*prev);
   stolen.older_versions.clear();
@@ -337,7 +337,8 @@ Status MemTable::Put(const Row& r, bool sync) try {
     // valid run PREFIX in the caller's vectors with no Status to stop them
     // persisting a corrupt run.
     if (v.type != ValueType::kNull && v.type != ValueType::kInt64 &&
-        v.type != ValueType::kVarChar && v.type != ValueType::kDouble) {
+        v.type != ValueType::kVarChar && v.type != ValueType::kDouble &&
+        v.type != ValueType::kDate && v.type != ValueType::kArray) {
       return Status::kUnknownType;
     }
   }

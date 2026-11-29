@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6b69e55b2c
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Distance_SumCeiling
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V1 (coversB)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6b69e55b2c.V1 (gap_bounds sum_bounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
@@ -26,13 +28,6 @@ private def smallBounds : List Bounds :=
   (List.range 5).flatMap fun lo =>
     ((List.range 5).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
-private def coversB (p : List (Option Row)) (a b : Bounds) : Bool :=
-  p.all fun r =>
-    match r with
-    | none => true
-    | some (x, y) =>
-        decide (a.lo ≤ x) && decide (x ≤ a.hi) &&
-          decide (b.lo ≤ y) && decide (y ≤ b.hi)
 
 private def smallPages : List (List (Option Row)) :=
   [[]] ++

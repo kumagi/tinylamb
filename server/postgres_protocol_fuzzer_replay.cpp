@@ -39,8 +39,10 @@ int main(int argc, char** argv) {
   for (const auto& file : dir) {
     std::ifstream case_data(file.path(), std::ios::in | std::ios::binary);
     if (!case_data) {
+      // Skipping an unreadable regression file would let main() return 0 and
+      // report a false green.
       LOG(ERROR) << "cannot open: " << file.path();
-      continue;
+      return 1;
     }
     // Formatted extraction stops at the first whitespace; fuzz inputs are
     // binary and must be replayed verbatim.

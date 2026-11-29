@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_35507135b9
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_71706266f7
 import TinylambOpt.ResearchGoals.Compression.TemporalText
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0446192a4b
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_adf72b8f74
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -20,6 +22,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.TemporalText.PackedSeekAndAlignedAppend
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (bits_le_byteCount word_digit word_shift)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_adf72b8f74.V1 (fromLittle_drop_div fromLittle_take_mod)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0446192a4b.V1 (mapM_append word_append word_lt_pow)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_188a52c310.V1 (digits_spec)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_35507135b9.V1 (digits_inj digits_paint lval lval_append_singleton lval_digit lval_digits_lt mapM_get mapM_length map_range_getD valueAux_eq value_cons value_decDigits value_digits value_lt_pow value_rev)
@@ -40,11 +44,6 @@ proof files are private and cannot be imported. -/
 
 /-! ## bit-level helpers (from ResearchProofs.Compression.Wire) -/
 
-private theorem bits_le_byteCount (bits : Nat) : bits ≤ 8 * byteCount bits := by
-  unfold byteCount
-  have hm := Nat.mod_lt (bits + 7) (by decide : 0 < 8)
-  have hd := Nat.mod_add_div (bits + 7) 8
-  omega
 private theorem fromLittle_append_singleton (l : Bytes) (b : Nat) :
     fromLittle (l ++ [b]) = fromLittle l + 256 ^ l.length * b := by
   induction l with
@@ -78,90 +77,6 @@ private theorem fromLittle_pack (w : Nat) (xs : List Nat) :
   apply Nat.mod_eq_of_lt
   rw [hpow]
   exact Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by decide : 0 < 2) hb)
-private theorem word_shift (w : Nat) (xs : List Nat) (h : ∀ x ∈ xs, x < 2 ^ w) :
-    word w xs / 2 ^ w = word w (List.drop 1 xs) := by
-  cases xs with
-  | nil => simp [word]
-  | cons x xs =>
-      have hx : x < 2 ^ w := h x (by simp)
-      have hxmod : x % 2 ^ w = x := Nat.mod_eq_of_lt hx
-      have hxdiv : x / 2 ^ w = 0 := Nat.div_eq_of_lt hx
-      rw [word, hxmod]
-      rw [Nat.add_comm, Nat.mul_add_div (Nat.two_pow_pos w) (word w xs) x, hxdiv, Nat.add_zero]
-      simp
-private theorem word_digit (w i : Nat) (xs : List Nat) (h : ∀ x ∈ xs, x < 2 ^ w)
-    (hi : i < xs.length) : (word w xs / 2 ^ (i * w)) % 2 ^ w = xs[i] := by
-  induction i generalizing xs with
-  | zero =>
-      simp only [Nat.zero_mul, Nat.pow_zero, Nat.div_one]
-      cases xs with
-      | nil => simp at hi
-      | cons x xs =>
-          have hx : x < 2 ^ w := h x (by simp)
-          simp [word, Nat.mod_eq_of_lt hx]
-  | succ i ih =>
-      cases xs with
-      | nil => simp at hi
-      | cons x xs =>
-          have ht : ∀ y ∈ xs, y < 2 ^ w := by
-            intro y hy
-            exact h y (by simp [hy])
-          have hp_exp : (i + 1) * w = w + i * w := by
-            rw [Nat.add_mul, Nat.one_mul]
-            omega
-          have hp : 2 ^ ((i + 1) * w) = 2 ^ w * 2 ^ (i * w) := by
-            rw [hp_exp, Nat.pow_add]
-          rw [hp, ← Nat.div_div_eq_div_mul, word_shift w (x :: xs) h]
-          exact ih xs ht (Nat.lt_of_succ_lt_succ (by simpa using hi))
-private theorem fromLittle_take_mod (bs : Bytes) (m : Nat) (hbs : ∀ b ∈ bs, b < 256) :
-    fromLittle (bs.take m) = fromLittle bs % 256 ^ m := by
-  induction bs generalizing m with
-  | nil => simp [fromLittle, Nat.zero_mod]
-  | cons b bs ih =>
-      cases m with
-      | zero => simp [fromLittle, Nat.mod_one]
-      | succ m =>
-          have hb : b < 256 := hbs b (by simp)
-          have hbs' : ∀ x ∈ bs, x < 256 := by
-            intro x hx
-            exact hbs x (by simp [hx])
-          simp only [List.take_succ_cons, fromLittle]
-          rw [ih m hbs']
-          have hMpos : 0 < 256 ^ m := Nat.pow_pos (by decide : 0 < 256)
-          have hpowsucc : 256 ^ (m + 1) = 256 ^ m * 256 := by rw [Nat.pow_succ]
-          rw [hpowsucc]
-          have hlt : b + 256 * (fromLittle bs % 256 ^ m) < 256 ^ m * 256 := by
-            have hmodlt := Nat.mod_lt (fromLittle bs) hMpos
-            omega
-          have hdecomp : b + 256 * fromLittle bs =
-              (b + 256 * (fromLittle bs % 256 ^ m)) + (256 ^ m * 256) * (fromLittle bs / 256 ^ m) := by
-            have hmad := Nat.mod_add_div (fromLittle bs) (256 ^ m)
-            calc
-              b + 256 * fromLittle bs
-                  = b + 256 * (fromLittle bs % 256 ^ m + 256 ^ m * (fromLittle bs / 256 ^ m)) := by rw [hmad]
-              _ = b + (256 * (fromLittle bs % 256 ^ m) + 256 * (256 ^ m * (fromLittle bs / 256 ^ m))) := by rw [Nat.mul_add]
-              _ = (b + 256 * (fromLittle bs % 256 ^ m)) + 256 * (256 ^ m * (fromLittle bs / 256 ^ m)) := by rw [Nat.add_assoc]
-              _ = (b + 256 * (fromLittle bs % 256 ^ m)) + (256 ^ m * 256) * (fromLittle bs / 256 ^ m) := by ac_rfl
-          rw [hdecomp, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
-private theorem fromLittle_drop_div (bs : Bytes) (s : Nat) (hbs : ∀ b ∈ bs, b < 256) :
-    fromLittle (bs.drop s) = fromLittle bs / 256 ^ s := by
-  induction s generalizing bs with
-  | zero => simp
-  | succ s ih =>
-      cases bs with
-      | nil => simp [fromLittle, Nat.zero_div]
-      | cons b bs =>
-          have hb : b < 256 := hbs b (by simp)
-          have hbs' : ∀ x ∈ bs, x < 256 := by
-            intro x hx
-            exact hbs x (by simp [hx])
-          simp only [List.drop_succ_cons, fromLittle]
-          rw [ih bs hbs']
-          rw [Nat.add_comm b (256 * fromLittle bs)]
-          rw [Nat.pow_succ, Nat.mul_comm (256 ^ s) 256, ← Nat.div_div_eq_div_mul]
-          rw [Nat.add_comm (256 * fromLittle bs) b]
-          rw [Nat.add_mul_div_left b (fromLittle bs) (by decide : 0 < 256)]
-          rw [Nat.div_eq_of_lt hb, Nat.zero_add]
 
 private theorem takeAt_eq_get : ∀ (bs : Bytes) (w i : Nat), (∀ b ∈ bs, b < 256) →
     takeAt bs w i = TinylambOpt.ResearchGoals.Compression.Wire.get bs w i := by

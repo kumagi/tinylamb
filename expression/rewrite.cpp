@@ -296,7 +296,18 @@ bool ExtractRegexPrefix(std::string_view pattern, std::string& prefix,
 }
 
 bool Same(const Expression& left, const Expression& right) {
-  return SamePrintedExpression(left, right);
+  if (!SamePrintedExpression(left, right)) {
+    return false;
+  }
+  if (left && right && left->Type() == TypeTag::kConstantValue &&
+      right->Type() == TypeTag::kConstantValue) {
+    const Value& lv = left->AsConstantValue().GetValue();
+    const Value& rv = right->AsConstantValue().GetValue();
+    if (lv.type != rv.type || lv.Collation() != rv.Collation()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool IsConstant(const Expression& expression) {
@@ -658,16 +669,29 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
       }
       if ((name == "substr" || name == "substring") &&
           (arg_types.size() == 2 || arg_types.size() == 3)) {
+        // 3-arg SUBSTR raises "SUBSTR length cannot be negative" at runtime
+        // when the length is < 0, so only prove non-throwing when the length
+        // is statically NULL or a non-negative signed INT64 constant.
+        bool len_safe = (arg_types.size() == 2);
+        if (!len_safe) {
+          if (arg_types[2].type == ValueType::kNull) {
+            len_safe = true;
+          } else if (!arg_types[2].is_unsigned &&
+                     arg_types[2].type == ValueType::kInt64 &&
+                     fn.Args()[2]->Type() == TypeTag::kConstantValue) {
+            const Value& v = fn.Args()[2]->AsConstantValue().GetValue();
+            len_safe =
+                v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                               v.value.int_value >= 0);
+          }
+        }
         if (!arg_types[0].is_interval &&
             (arg_types[0].type == ValueType::kVarChar ||
              arg_types[0].type == ValueType::kNull) &&
             !arg_types[1].is_unsigned &&
             (arg_types[1].type == ValueType::kInt64 ||
              arg_types[1].type == ValueType::kNull) &&
-            (arg_types.size() == 2 ||
-             (!arg_types[2].is_unsigned &&
-              (arg_types[2].type == ValueType::kInt64 ||
-               arg_types[2].type == ValueType::kNull)))) {
+            len_safe) {
           return SchemaBoundExprType{.type = ValueType::kVarChar,
                                      .collation = arg_types[0].collation};
         }
@@ -1720,25 +1744,55 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           const Schema& type_schema = ActiveRewriteSchema() != nullptr
                                           ? *ActiveRewriteSchema()
                                           : empty_schema;
-          auto safe_is_double = [&](const Expression& e) -> bool {
+          auto safe_type = [&](const Expression& e) -> TypeTag {
             if (!e) {
-              return false;
+              return TypeTag::kInvalid;
             }
             try {
-              return e->ResultType(type_schema).GetType() == TypeTag::kDouble;
+              return e->ResultType(type_schema).GetType();
             } catch (...) {
-              return false;
+              return TypeTag::kInvalid;
             }
           };
-          const bool orig_is_double = safe_is_double(expression);
+          const TypeTag orig_type = safe_type(expression);
+          const bool orig_is_double = (orig_type == TypeTag::kDouble);
           Expression simplified =
               clauses.empty()
                   ? (otherwise ? otherwise : ConstantValueExp(Value()))
                   : CaseExpressionExp(std::move(clauses), std::move(otherwise));
-          if (orig_is_double && !safe_is_double(simplified)) {
+          const TypeTag simp_type = safe_type(simplified);
+          const bool simp_is_double = (simp_type == TypeTag::kDouble);
+          const bool simp_is_null_const =
+              IsConstant(simplified) &&
+              simplified->AsConstantValue().GetValue().IsNull();
+          const bool simp_is_int =
+              simp_type == TypeTag::kBigInt || simp_type == TypeTag::kInteger;
+          if (orig_is_double && !simp_is_double) {
+            if (!simp_is_int && !simp_is_null_const) {
+              return Expression{};
+            }
             simplified = CastExpressionExp(std::move(simplified), "FLOAT64");
-          } else if (!orig_is_double && safe_is_double(simplified)) {
+          } else if (!orig_is_double && simp_is_double) {
             return Expression{};
+          } else if (simp_is_null_const && orig_type != TypeTag::kInvalid) {
+            // Folding a typed CASE (e.g. CASE WHEN FALSE THEN x ELSE NULL END)
+            // to an untyped NULL loses its static type, which can cause an
+            // enclosing CASE/NULLIF with a FLOAT64 sibling to widen to FLOAT64.
+            switch (orig_type) {
+              case TypeTag::kBigInt:
+              case TypeTag::kInteger:
+                simplified = CastExpressionExp(std::move(simplified), "INT64");
+                break;
+              case TypeTag::kVarChar:
+                simplified =
+                    CastExpressionExp(std::move(simplified), "VARCHAR");
+                break;
+              case TypeTag::kDate:
+                simplified = CastExpressionExp(std::move(simplified), "DATE");
+                break;
+              default:
+                return Expression{};
+            }
           }
           return simplified;
         }));
@@ -1757,11 +1811,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           // Ordered comparisons on doubles are IEEE-unordered against NaN:
           // the AST reference evaluates every ordered NaN comparison to
           // FALSE, so NOT(x < y) is TRUE where x >= y would be FALSE.
-          // Negation is rewritten only when neither side is statically
-          // double-typed (constants/expressions computable without a
-          // schema); untyped column operands still rewrite exactly as
-          // before, and type-blind rewrites of typed double comparisons are
-          // a documented residual gap.
+          // Negation of ordered comparisons is therefore skipped unless a
+          // rewrite schema is in scope (`ActiveRewriteSchema() != nullptr`)
+          // and neither operand can evaluate to DOUBLE or ARRAY.
           switch (operation) {
             case BinaryOperation::kEquals:
             case BinaryOperation::kNotEquals:
@@ -1778,13 +1830,25 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               const Expression& bin = bindings.at("binary");
               const Expression& left = bin->AsBinaryExpression().Left();
               const Expression& right = bin->AsBinaryExpression().Right();
+              const auto side_is_array = [&](const Expression& side) {
+                if (!side) {
+                  return false;
+                }
+                try {
+                  return side->ResultType(*ActiveRewriteSchema()).GetType() ==
+                         TypeTag::kArray;
+                } catch (const std::exception&) {
+                  return false;
+                }
+              };
               if (StaticallyDouble(bindings.at("left")) ||
                   StaticallyDouble(bindings.at("right")) ||
                   SubtreeHasDoubleLiteral(left) ||
                   SubtreeHasDoubleLiteral(right) ||
                   (ActiveRewriteSchema() != nullptr &&
                    (SideCanBeDouble(left, *ActiveRewriteSchema()) ||
-                    SideCanBeDouble(right, *ActiveRewriteSchema())))) {
+                    SideCanBeDouble(right, *ActiveRewriteSchema()) ||
+                    side_is_array(left) || side_is_array(right)))) {
                 return Expression{};
               }
               break;
@@ -2294,15 +2358,21 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             if (!Same(result, source.else_clause_)) {
               return Expression{};
             }
-            // ToString equality alone would fold `THEN 1.0 ELSE 1` and
-            // hand back the ELSE's ValueType; the taken branch's runtime
-            // type drives numeric promotion upstream, so constants must
-            // agree in type as well as text.
+            // ToString equality alone would fold `THEN 1.0 ELSE 1` or
+            // `THEN 0 ELSE CAST(0 AS UINT64)` and hand back the ELSE's
+            // ValueType/tag; the taken branch's runtime type and signedness/
+            // collation tag drive numeric promotion and operator semantics
+            // upstream, so constants must agree in type and tag as well as
+            // text.
             if (result->Type() == TypeTag::kConstantValue &&
-                source.else_clause_->Type() == TypeTag::kConstantValue &&
-                result->AsConstantValue().GetValue().type !=
-                    source.else_clause_->AsConstantValue().GetValue().type) {
-              return Expression{};
+                source.else_clause_->Type() == TypeTag::kConstantValue) {
+              const Value& lhs_val = result->AsConstantValue().GetValue();
+              const Value& rhs_val =
+                  source.else_clause_->AsConstantValue().GetValue();
+              if (lhs_val.type != rhs_val.type ||
+                  lhs_val.Collation() != rhs_val.Collation()) {
+                return Expression{};
+              }
             }
             // Collapsing drops every condition evaluation; a throwing
             // condition (oracle-found: CAST(NaN AS INT64) = 0) or volatile
@@ -2654,7 +2724,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           for (const Expression& arg : fn.Args()) {
             if (arg && arg->Type() == TypeTag::kFunctionCallExp) {
               const auto& inner = arg->AsFunctionCallExpression();
-              if (inner.FuncName() == fn.FuncName()) {
+              if (inner.FuncName() == fn.FuncName() && !inner.Args().empty()) {
                 for (const Expression& inner_arg : inner.Args()) {
                   new_args.push_back(inner_arg);
                 }
@@ -2755,7 +2825,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           for (const Expression& arg : fn.Args()) {
             if (arg && arg->Type() == TypeTag::kFunctionCallExp) {
               const auto& inner = arg->AsFunctionCallExpression();
-              if (inner.FuncName() == "concat") {
+              if (inner.FuncName() == "concat" && !inner.Args().empty()) {
                 for (const Expression& inner_arg : inner.Args()) {
                   new_args.push_back(inner_arg);
                 }
@@ -3064,9 +3134,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           }
           if (name == "coalesce") {
             if (fn.Args().empty()) {
-              // Zero-argument COALESCE is an arity error in the AST
-              // evaluator; leave the call intact so the error survives
-              // instead of fabricating a NULL constant.
+              // Degenerate zero-argument COALESCE evaluates to NULL in the AST
+              // reference; leave the call intact rather than rewriting it.
               return Expression{};
             }
             // A later argument can determine the common type even when an
@@ -3136,8 +3205,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         }));
 
     // datetime_and_string_fold_extent: Solidify constant folding rules for
-    // DATE_ADD, DATE_SUB, SUBSTRING, INSTR, LPAD, RPAD, CONCAT, LENGTH and
-    // other datetime/string builtins.
+    // SUBSTRING, INSTR, LPAD, RPAD, CONCAT, LENGTH and related string builtins
+    // (DATE_ADD/DATE_SUB are folded by the generic fold_function rule).
     built.Add(ExpressionRule(
         "datetime_and_string_fold_extent",
         Is(TypeTag::kFunctionCallExp, "expr"),
@@ -3173,7 +3242,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         }));
 
     // empty IN list -> FALSE
-    // Lean proof: lean/TinylambOpt/NullRejectionAndGroupRewrites.lean (cpp_empty_in_isFalse_bug)
+    // Lean proof: lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
+    // (cpp_empty_in_isFalse_bug)
     built.Add(ExpressionRule(
         "empty_in_list", Is(TypeTag::kInExp),
         [](const Expression& expression, const ExpressionBindings&) {
@@ -3837,8 +3907,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                 new_whens.reserve(c.when_clauses_.size());
                 for (const auto& w : c.when_clauses_) {
                   new_whens.emplace_back(
-                      w.first, CastExpressionExp(w.second, cast.TargetTypeName(),
-                                                 cast.ReturnNullOnError()));
+                      w.first,
+                      CastExpressionExp(w.second, cast.TargetTypeName(),
+                                        cast.ReturnNullOnError()));
                 }
                 Expression new_else =
                     c.else_clause_
@@ -3968,8 +4039,18 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               // Refuse inputs whose static form proves either hazard: an
               // explicit COLLATE() argument or a constant that is
               // CI-tagged or a non-null non-varchar.
+              bool non_varchar_schema_input = false;
+              if (const Schema* active_schema = ActiveRewriteSchema();
+                  active_schema != nullptr && !IsConstant(input)) {
+                const auto resolved =
+                    TryResolveSchemaBoundNonThrowingType(input, *active_schema);
+                if (!resolved.has_value() ||
+                    resolved->type != ValueType::kVarChar) {
+                  non_varchar_schema_input = true;
+                }
+              }
               const bool unsafe_input =
-                  pat_val.IsCaseInsensitive() ||
+                  non_varchar_schema_input || pat_val.IsCaseInsensitive() ||
                   CollationOfExpression(input) == Collation::kCaseInsensitive ||
                   (IsConstant(input) &&
                    (input->AsConstantValue().GetValue().IsCaseInsensitive() ||
@@ -3990,11 +4071,12 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                         input, BinaryOperation::kEquals,
                         ConstantValueExp(Value(std::string(prefix))));
                   }
-                  // '%' and '_' are literal in the regex but wildcards in
-                  // the emitted LIKE — refuse prefixes containing them.
+                  // '%', '_', and '\' are literal in the regex prefix but
+                  // wildcards/escape in the emitted LIKE — refuse prefixes
+                  // containing them.
                   if ((remainder == ".*" || remainder == ".*$" ||
                        (!full_match && remainder.empty())) &&
-                      !HasLikeWildcard(prefix)) {
+                      !HasLikeWildcard(prefix) && !HasLikeEscape(prefix)) {
                     return BinaryExpressionExp(
                         input, BinaryOperation::kLike,
                         ConstantValueExp(Value(std::string(prefix + "%"))));
@@ -4331,7 +4413,7 @@ StatusOr<Expression> ExpressionRewriter::TryRewrite(
   Expression current = expression;
   // D6 (docs/design.md): the pass cap is a safety net, not a rejection
   // mechanism.  When a rule set oscillates past the cap, returning the last
-  // stable form keeps a valid query runnable: the result still preserves
+  // produced form keeps a valid query runnable: the result still preserves
   // the input's semantics (every accepted rewrite is meaning-preserving),
   // while throwing here turned "optimizer did not reach a fixed point" into
   // a runtime failure for the whole statement.
@@ -4343,12 +4425,15 @@ StatusOr<Expression> ExpressionRewriter::TryRewrite(
     }
     current = std::move(next);
   }
+  // Intentionally process-wide diagnostic rate-limiter (logs the 1st and
+  // every 1000th non-converging rewrite); does not affect rewrite results.
   static std::atomic<uint64_t> occurrences{0};
   const uint64_t nth = occurrences.fetch_add(1, std::memory_order_relaxed) + 1;
   if (nth == 1 || nth % 1000 == 0) {
     LOG(ERROR) << "expression rewrite did not converge within " << pass_limit
                << " passes (occurrence " << nth
-               << "); returning the last stable form (D6)";
+               << "); returning the last produced form after the pass limit "
+                  "(D6)";
   }
   return current;
 }

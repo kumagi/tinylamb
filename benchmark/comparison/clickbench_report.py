@@ -31,12 +31,22 @@ def report(duck, click, output):
     dm, dr = read_run(duck, 'duckdb')
     cm, cr = read_run(click, 'clickhouse')
     for field in ('binary_sha256', 'threads', 'cpus', 'warmups', 'repeats',
-                  'reverse', 'reference_session'):
+                  'reverse'):
         # Both runs must have followed the same query order: --reverse swaps
         # which engine runs first on odd/even queries, which is exactly the
         # cache/warm-up bias this report is supposed to control for.
         if dm.get(field) != cm.get(field):
             raise ValueError('comparison conditions differ: ' + field)
+    # Compare semantic session condition (timezone) rather than raw engine-
+    # specific probe metadata (ClickHouse includes extra 'rows' probe output
+    # while DuckDB only records {'timezone': ...}).
+    def _session_tz(m):
+        sess = m.get('reference_session')
+        if isinstance(sess, dict) and 'timezone' in sess:
+            return sess['timezone']
+        return m.get('reference_session_timezone')
+    if _session_tz(dm) != _session_tz(cm):
+        raise ValueError('comparison conditions differ: reference_session')
     if dm.get('reference_session_timezone') != cm.get('reference_session_timezone'):
         raise ValueError('comparison conditions differ: reference_session_timezone')
     for field in ('rows', 'sources', 'query_sha256', 'timezone', 'upstream_commit'):

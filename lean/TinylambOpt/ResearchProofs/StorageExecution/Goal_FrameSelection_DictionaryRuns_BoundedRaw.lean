@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_12a722b256
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_DictionaryRuns_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_12a722b256.V1 (little_len)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946.V1 (uleb_len)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -31,8 +33,6 @@ private theorem ubytes_mono {n m : Nat} (h : n ≤ m) : ubytes n ≤ ubytes m :=
     (Nat.lt_of_le_of_lt h
       ((TinylambOpt.ResearchProofs.Compression.Wire.sound_WidthCliff m (ubytes m) hk).mp (Nat.le_refl _)))
 
-private theorem little_len (n k : Nat) : (little n k).length = k := by
-  simp [little]
 
 private theorem fixed_len (xs : List Nat) : (fixed xs).length = 4 * xs.length := by
   induction xs with

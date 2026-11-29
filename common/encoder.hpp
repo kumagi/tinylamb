@@ -51,6 +51,11 @@ class Encoder {
 
   // A format error stops further writes. The record must be discarded on
   // failure. Stream I/O errors are reported separately by the ostream.
+  void SetFormatError(const char* msg) noexcept {
+    if (format_error_ == nullptr) {
+      format_error_ = msg;
+    }
+  }
   [[nodiscard]] Status GetStatus() const {
     if (format_error_ != nullptr) {
       return StatusError(StatusCode::kTooBigData, format_error_);

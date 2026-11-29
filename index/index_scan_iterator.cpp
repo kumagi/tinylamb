@@ -63,10 +63,6 @@ std::string EncodeEndParts(const Index& index,
   return encoded;
 }
 
-Value FirstOrNull(const std::vector<Value>& parts) {
-  return parts.empty() ? Value() : parts.front();
-}
-
 // The decoded key image holds exactly the index key columns in key order;
 // any NULL part means the entry was stored through the multi-value list
 // encoding (see Table::IndexInsert), even on a kUnique index.
@@ -90,7 +86,8 @@ TableLease AcquireTableLease(const Table& table, Transaction& txn,
 TransactionManager::IndexReadGuard AcquireIteratorIndexReadGuard(
     Transaction& txn, const Index& index, bool resolve_head,
     TransactionManager::IndexReadGuard* external_guard) {
-  if (external_guard != nullptr || resolve_head) {
+  if (resolve_head ||
+      (external_guard != nullptr && external_guard->HoldsLock())) {
     return {};
   }
   return txn.AcquireIndexReadGuard(index.Root());
@@ -174,8 +171,8 @@ IndexScanIterator::IndexScanIterator(
     : table_(table),
       index_(index),
       txn_(txn),
-      begin_(FirstOrNull(begin_key)),
-      end_(FirstOrNull(end_key)),
+      begin_key_(begin_key),
+      end_key_(end_key),
       ascending_(ascending),
       resolve_head_(resolve_head),
       is_unique_(index.StoresSingleValue()),
@@ -190,10 +187,20 @@ IndexScanIterator::IndexScanIterator(
     }
     return;
   }
+  const bool has_index_read_guard =
+      index_read_lock_.HoldsLock() ||
+      (index_read_guard != nullptr && index_read_guard->HoldsLock());
+  if (!resolve_head_ && txn_.HasTransactionManager() && !has_index_read_guard) {
+    status_ = Status::kConflicts;
+    return;
+  }
   iter_ = BPlusTreeIterator(&bpt_, &txn, EncodeParts(begin_key),
                             EncodeEndParts(index, end_key), ascending);
   if (!iter_.IsValid()) {
     status_ = iter_.GetStatus();
+    if (status_ == Status::kSuccess) {
+      txn_.RecordPublishedCommitDurabilityDependence();
+    }
     return;
   }
   // LSM construction already took a transaction-filtered snapshot. Ordinary
@@ -210,6 +217,9 @@ IndexScanIterator::IndexScanIterator(
     cache_heap_images_ = txn_.IsReadOnly();
   }
   UpdateIteratorState();
+  if (!IsValid() && status_ == Status::kSuccess) {
+    txn_.RecordPublishedCommitDurabilityDependence();
+  }
 }
 
 bool IndexScanIterator::IsValid() const {
@@ -291,8 +301,11 @@ Status IndexScanIterator::SetProjection(const std::vector<slot_t>& columns) {
   if (resolve_head_ || index_.RetainsDeletedEntries()) {
     return Status::kInvalidArgument;
   }
-  for (slot_t column : columns) {
-    if (column >= table_.GetSchema().ColumnCount()) {
+  for (size_t i = 0; i < columns.size(); ++i) {
+    if (columns[i] >= table_.GetSchema().ColumnCount()) {
+      return Status::kInvalidArgument;
+    }
+    if (i > 0 && columns[i] <= columns[i - 1]) {
       return Status::kInvalidArgument;
     }
   }
@@ -324,7 +337,7 @@ void IndexScanIterator::Clear() {
   heap_image_slots_.clear();
 }
 
-void IndexScanIterator::UpdateIteratorState() {
+void IndexScanIterator::UpdateIteratorState(bool step_backward) {
   if (!iter_.IsValid()) {
     if (iter_.GetStatus() != Status::kSuccess) {
       status_ = iter_.GetStatus();
@@ -340,8 +353,8 @@ void IndexScanIterator::UpdateIteratorState() {
       std::string key_copy;
       const std::string_view encoded_key =
           iter_.stable_leaf_cache_
-              ? (iter_.EnsureLeafCache() ? iter_.CachedKey(iter_.idx_)
-                                         : std::string_view{})
+              ? (iter_.HasCachedEntry() ? iter_.CachedKey(iter_.idx_)
+                                        : std::string_view{})
               : std::string_view(key_copy = iter_.Key());
       if (iter_.GetStatus() != Status::kSuccess) {
         status_ = iter_.GetStatus();
@@ -362,47 +375,52 @@ void IndexScanIterator::UpdateIteratorState() {
     std::string value_copy;
     std::string_view encoded_value =
         iter_.stable_leaf_cache_
-            ? (iter_.EnsureLeafCache() ? iter_.CachedValue(iter_.idx_)
-                                       : std::string_view{})
+            ? (iter_.HasCachedEntry() ? iter_.CachedValue(iter_.idx_)
+                                      : std::string_view{})
             : std::string_view(value_copy = iter_.Value());
     if (iter_.GetStatus() != Status::kSuccess) {
       status_ = iter_.GetStatus();
       Clear();
       return;
     }
-    if (StoredAsSingleValue()) {
-      // LsmIndexIterator::Value() yields an 8-byte all-zero "empty value
-      // list" when the key vanished between cursor creation and this probe.
-      // A single-value index has no list to empty, so skipping the stale
-      // entry is the only sound interpretation -- decoding it as a
-      // RowPosition would fail the whole scan with kCorrupt.
-      static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
-      while (encoded_value.size() == sizeof(uint64_t) &&
-             encoded_value ==
-                 std::string_view(kEmptyList.data(), kEmptyList.size())) {
+    // LsmIndexIterator::Value() yields an 8-byte all-zero "empty value
+    // list" when the key vanished between cursor creation and this probe.
+    // Skip the stale entry for both single-value and multi-value scans:
+    // decoding it as a RowPosition fails with kCorrupt, and falling through
+    // on a multi-value scan would Clear() and end the scan prematurely.
+    static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
+    while (encoded_value.size() == sizeof(uint64_t) &&
+           encoded_value ==
+               std::string_view(kEmptyList.data(), kEmptyList.size())) {
+      if (ascending_ && !step_backward) {
         ++iter_;
-        if (!iter_.IsValid()) {
-          // A lazy cursor can become invalid because of an I/O error, not
-          // only at end-of-range: never turn that into a clean empty scan.
-          if (iter_.GetStatus() != Status::kSuccess) {
-            status_ = iter_.GetStatus();
-          }
-          Clear();
-          return;
-        }
-        value_copy = iter_.Value();
-        encoded_value = value_copy;
+      } else {
+        --iter_;
+      }
+      if (!iter_.IsValid()) {
+        // A lazy cursor can become invalid because of an I/O error, not
+        // only at end-of-range: never turn that into a clean empty scan.
         if (iter_.GetStatus() != Status::kSuccess) {
           status_ = iter_.GetStatus();
-          Clear();
-          return;
         }
-        // The skipped entry's key is still in keys_; refresh it before
-        // deciding whether the replacement is also a vanished entry.
-        if (!reload_current_key()) {
-          return;
-        }
+        Clear();
+        return;
       }
+      value_copy = iter_.Value();
+      encoded_value = value_copy;
+      if (iter_.GetStatus() != Status::kSuccess) {
+        status_ = iter_.GetStatus();
+        Clear();
+        return;
+      }
+      // The skipped entry's key is still in keys_; refresh it before
+      // deciding whether the replacement is also a vanished entry or has a
+      // different single-vs-multi value encoding.
+      if (!reload_current_key()) {
+        return;
+      }
+    }
+    if (StoredAsSingleValue()) {
       // DecodeIndexValue returns StatusOr: the failure is propagated below.
       auto value = DecodeIndexValue(encoded_value);
       if (!value.HasValue()) {
@@ -425,8 +443,7 @@ void IndexScanIterator::UpdateIteratorState() {
                 .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
             &count);
         const std::string_view entries = encoded_value.substr(sizeof(uint64_t));
-        if (count > 0 && count <= (1 << 20) &&
-            count == entries.size() / kSize && entries.size() % kSize == 0) {
+        if (count == 1 && entries.size() == kSize) {
           IndexValueType first_val;
           if (DecodePositionOnly(entries.substr(0, kSize), &first_val) &&
               !txn_.HasPageVersionChains(first_val.pos.page_id)) {
@@ -463,8 +480,9 @@ void IndexScanIterator::UpdateIteratorState() {
     return;
   }
   if (value_offset_ < 0) {
-    value_offset_ =
-        ascending_ ? 0 : static_cast<int64_t>(value_list_.size()) - 1;
+    value_offset_ = (ascending_ && !step_backward)
+                        ? 0
+                        : static_cast<int64_t>(value_list_.size()) - 1;
   }
   if (value_list_.empty() || value_offset_ < 0 ||
       static_cast<size_t>(value_offset_) >= value_list_.size()) {
@@ -651,9 +669,15 @@ void IndexScanIterator::DecodeVisibleRow(std::string_view image) const {
   }
   // Length-prefixed page images: decoded by offsets, never as C strings.
   if (projection_) {
-    current_row_.DeserializeProjected(
+    const auto st = current_row_.TryDeserializeProjected(
         image.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
         table_.schema_, *projection_);
+    if (!st.HasValue()) {
+      status_ = st.GetStatus();
+      const_cast<IndexScanIterator*>(this)->Clear();
+      current_row_.Clear();
+      return;
+    }
   } else {
     current_row_.Deserialize(
         image.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
@@ -671,13 +695,38 @@ void IndexScanIterator::DecodeVisibleRow(std::string_view image) const {
   current_row_resolved_ = true;
 }
 
+bool IndexScanIterator::ReloadResolveHeadValueList() {
+  // A streaming DML consumer may have removed the current entry. Read its
+  // new length before stepping, without rejecting the old offset: an emptied
+  // list must advance to the next key rather than end the scan. Check
+  // iter_.GetStatus() before decoding so a failed live re-read propagates its
+  // original I/O or corruption status.
+  const std::string raw = iter_.Value();
+  if (iter_.GetStatus() != Status::kSuccess) {
+    status_ = iter_.GetStatus();
+    Clear();
+    return false;
+  }
+  auto values = DecodeIndexValues(raw);
+  if (!values.HasValue()) {
+    status_ = values.GetStatus();
+    Clear();
+    return false;
+  }
+  value_list_ = values.MoveValue();
+  ++value_lists_decoded_;
+  value_entries_decoded_ += value_list_.size();
+  return true;
+}
+
 IteratorBase& IndexScanIterator::operator++() {
-  current_row_resolved_ = false;
   if (!IsValid()) {
     // Guard against advancing past the end (IndexScanIterator::operator++ is
-    // called unconditionally by some loops).
+    // called unconditionally by some loops). Keep current_row_resolved_ intact
+    // so an out-of-contract dereference cannot re-enter ResolveRow() on {0, 0}.
     return *this;
   }
+  current_row_resolved_ = false;
   if (!ascending_) {
     return operator--();
   }
@@ -688,20 +737,8 @@ IteratorBase& IndexScanIterator::operator++() {
     ++iter_;
     entry_loaded_ = false;
   } else {
-    if (resolve_head_) {
-      // A streaming DML consumer may have removed the current entry. Read
-      // its new length before stepping, without rejecting the old offset:
-      // an emptied list must advance to the next key rather than end the scan.
-      // DecodeIndexValues returns StatusOr; failure is propagated below.
-      auto values = DecodeIndexValues(iter_.Value());
-      if (!values.HasValue()) {
-        status_ = values.GetStatus();
-        Clear();
-        return *this;
-      }
-      value_list_ = values.MoveValue();
-      ++value_lists_decoded_;
-      value_entries_decoded_ += value_list_.size();
+    if (resolve_head_ && !ReloadResolveHeadValueList()) {
+      return *this;
     }
     ++value_offset_;
     if (std::cmp_less_equal(value_list_.size(), value_offset_)) {
@@ -733,10 +770,10 @@ void IndexScanIterator::AdvanceToNextKey() {
 }
 
 IteratorBase& IndexScanIterator::operator--() {
-  current_row_resolved_ = false;
   if (!IsValid()) {
     return *this;
   }
+  current_row_resolved_ = false;
   if (CheckTimeoutOnStep()) {
     return *this;
   }
@@ -752,15 +789,27 @@ IteratorBase& IndexScanIterator::operator--() {
     --iter_;
     entry_loaded_ = false;
   } else {
+    if (resolve_head_ && !ReloadResolveHeadValueList()) {
+      return *this;
+    }
     if (0 < value_offset_) {
       --value_offset_;
+      if (std::cmp_less_equal(value_list_.size(), value_offset_)) {
+        if (value_list_.empty()) {
+          --iter_;
+          entry_loaded_ = false;
+          value_offset_ = -1;
+        } else {
+          value_offset_ = static_cast<int>(value_list_.size()) - 1;
+        }
+      }
     } else {
       --iter_;
       entry_loaded_ = false;
       value_offset_ = -1;
     }
   }
-  UpdateIteratorState();
+  UpdateIteratorState(/*step_backward=*/true);
   return *this;
 }
 
@@ -826,6 +875,7 @@ bool IndexScanIterator::TryReadIndexOnly(Row* dst) const {
   std::copy(keys_.values_.begin(), keys_.values_.end(), dst->values_.begin());
   std::copy(include_.values_.begin(), include_.values_.end(),
             dst->values_.begin() + static_cast<ptrdiff_t>(keys_.Count()));
+  txn_.RecordPublishedCommitDurabilityDependence();
   txn_.RecordIndexOnlyVisibleServe();
   return true;
 }
@@ -865,13 +915,33 @@ void IndexScanIterator::Dump(std::ostream& o, int /*indent*/) const {
     }
     o << "},";
   }
+  const auto print_bound = [&o](const std::vector<Value>& parts) {
+    if (parts.empty()) {
+      o << Value();
+    } else if (parts.size() == 1) {
+      o << parts.front();
+    } else {
+      o << "(";
+      for (size_t i = 0; i < parts.size(); ++i) {
+        if (0 < i) {
+          o << ", ";
+        }
+        o << parts[i];
+      }
+      o << ")";
+    }
+  };
   o << " [";
-  if (begin_ == end_) {
-    o << begin_;
+  if (begin_key_ == end_key_) {
+    print_bound(begin_key_);
   } else if (ascending_) {
-    o << begin_ << " -> " << end_;
+    print_bound(begin_key_);
+    o << " -> ";
+    print_bound(end_key_);
   } else {
-    o << end_ << " -> " << begin_;
+    print_bound(end_key_);
+    o << " -> ";
+    print_bound(begin_key_);
   }
   o << "]";
 }

@@ -1,0 +1,7 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795716071960537
+-- profile: pool=0 columnar=0 opmem=0 spill=0 temp=0 route=0
+-- failure: oom / rss_limit_exceeded / session :: child RSS 465.9 MiB exceeded --rss-limit-mb=384 MiB | last op:  | 
+create t1 1 5966 2 3 2 1
+ins_bulk t1 19 326 670
+q ord=0 heavy=0 take=-1 nv=1 vs=199118049 ex=1 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.v AS c3, b.g AS c4, LENGTH(a.pad) AS c5 FROM (SELECT * FROM t1 WHERE k BETWEEN 74 AND 317) a JOIN (SELECT * FROM t1 WHERE k BETWEEN 183 AND 426) b ON a.g = b.g

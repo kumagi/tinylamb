@@ -299,9 +299,9 @@ Value GenerateDateValue(FuzzStream& stream) {
   if (stream.NextU8() % 8 == 0) {
     return {};  // NULL
   }
-  // Cover a wide date span (roughly years 0..4700) instead of only the first
-  // eleven years after the epoch, so date arithmetic and formatting paths see
-  // leap-century and large-year boundaries.
+  // Cover a wide signed date span (roughly -1.7M..+1.7M days around the epoch,
+  // clamped to kDateMinDays..kDateMaxDays) so date arithmetic and formatting
+  // paths see leap-century, pre-epoch, and large-year boundaries.
   return Value::DateFromDays(stream.NextI64() % 1700000);
 }
 
@@ -384,8 +384,9 @@ Expression GenerateExpression(FuzzStream& stream, int depth) {
       std::vector<std::pair<Expression, Expression>> whens;
       whens.reserve(when_count);
       for (size_t i = 0; i < when_count; ++i) {
-        whens.emplace_back(GenerateExpression(stream, depth - 1),
-                           GenerateExpression(stream, depth - 1));
+        Expression cond = GenerateExpression(stream, depth - 1);
+        Expression then_expr = GenerateExpression(stream, depth - 1);
+        whens.emplace_back(std::move(cond), std::move(then_expr));
       }
       Expression else_clause =
           stream.NextBool() ? GenerateExpression(stream, depth - 1) : nullptr;
@@ -807,7 +808,8 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
           static_cast<int>(ContainsNeutralArithmetic(exp)),
           exp->ToString().c_str(), fold_dump.c_str());
     }
-    // NOLINTBEGIN(readability-simplify-boolean-expr): retain macro's positive condition.
+    // NOLINTBEGIN(readability-simplify-boolean-expr): retain macro's positive
+    // condition.
     FUZZ_REQUIRE(ast_threw == bc_threw || fold_tolerated);
     // NOLINTEND(readability-simplify-boolean-expr)
     if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result) &&
@@ -904,7 +906,7 @@ namespace {
 constexpr std::string_view kHexDigits = "0123456789abcdef";
 
 std::string Fnv1aHex(const uint8_t* data, size_t size) {
-  uint64_t hash = 1469598103934665603ULL;
+  uint64_t hash = 14695981039346656037ULL;
   for (size_t i = 0; i < size; ++i) {
     hash ^= data[i];
     hash *= 1099511628211ULL;

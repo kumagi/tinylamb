@@ -456,10 +456,6 @@ RecoveryManager::ReadAtResult RecoveryManager::ReadAtDetailed(
           Logger::SegmentIndex(absolute, segment_size_);
       const size_t next_index = Logger::SegmentIndex(next_lsn, segment_size_);
       if (next && next_index != current_index) {
-        if (offset + bytes_read == segment_size_ &&
-            offset + want == segment_size_) {
-          continue;
-        }
         return {.bytes = done, .status = ReadAtStatus::kUnavailable};
       }
       return {.bytes = done, .status = ReadAtStatus::kTruncated};
@@ -769,266 +765,330 @@ RecoveryManager::TailDamage RecoveryManager::ClassifyTailDamage(
 
 Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
                                     TransactionManager* tm) {
-  if (format_status_ != Status::kSuccess) {
-    return format_status_;
-  }
-  recovery_anchor_lsn_ = 0;
-  recovery_torn_tail_truncated_ = false;
-  lsn_t ckpt_replay_lsn = 0;
-  bool ckpt_loaded = false;
-  if (pm_ != nullptr) {
-    RETURN_IF_FAIL(pm_->LoadFuzzyCheckpoint(&ckpt_replay_lsn, &ckpt_loaded));
-  }
-  ASSIGN_OR_RETURN(lsn_t, on_disk, LogEndStatus());
-  if (on_disk == 0) {
-    if (checkpoint_lsn != 0 || ckpt_loaded) {
+  try {
+    if (format_status_ != Status::kSuccess) {
+      return format_status_;
+    }
+    recovery_anchor_lsn_ = 0;
+    recovery_torn_tail_truncated_ = false;
+    lsn_t ckpt_replay_lsn = 0;
+    bool ckpt_loaded = false;
+    if (pm_ != nullptr) {
+      RETURN_IF_FAIL(pm_->LoadFuzzyCheckpoint(&ckpt_replay_lsn, &ckpt_loaded));
+    }
+    ASSIGN_OR_RETURN(lsn_t, on_disk, LogEndStatus());
+    if (on_disk == 0) {
+      if (checkpoint_lsn != 0 || ckpt_loaded) {
+        return StatusError(StatusCode::kCorrupt,
+                           "checkpoint exists but WAL is empty: " + log_name_);
+      }
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(lsn_t, log_start, LogStartStatus());
+
+    lsn_t anchor_lsn = checkpoint_lsn;
+    if (ckpt_loaded) {
+      anchor_lsn = anchor_lsn == 0 ? ckpt_replay_lsn
+                                   : std::min(anchor_lsn, ckpt_replay_lsn);
+    }
+    if (anchor_lsn == 0 && log_start > 0) {
       return StatusError(StatusCode::kCorrupt,
-                         "checkpoint exists but WAL is empty: " + log_name_);
+                         "WAL prefix was recycled without a checkpoint anchor");
     }
-    return Status::kSuccess;
-  }
-  ASSIGN_OR_RETURN(lsn_t, log_start, LogStartStatus());
-
-  lsn_t anchor_lsn = checkpoint_lsn;
-  if (ckpt_loaded) {
-    anchor_lsn = anchor_lsn == 0 ? ckpt_replay_lsn
-                                 : std::min(anchor_lsn, ckpt_replay_lsn);
-  }
-  if (anchor_lsn == 0 && log_start > 0) {
-    return StatusError(StatusCode::kCorrupt,
-                       "WAL prefix was recycled without a checkpoint anchor");
-  }
-  if (anchor_lsn < log_start) {
-    return StatusError(StatusCode::kCorrupt,
-                       "checkpoint LSN points into recycled WAL");
-  }
-
-  const lsn_t scan_start = std::max(anchor_lsn, log_start);
-  ASSIGN_OR_RETURN(lsn_t, valid_end, ValidLogEndStatus(scan_start));
-  recovery_anchor_lsn_ = scan_start;
-  // T4585: the flag feeds page_storage's EOR gate ("repaired a torn tail ->
-  // the snapshot must be rewritten"). It used to latch whenever
-  // valid_end < on_disk, even when no truncation actually followed; set it
-  // only on the branches that really truncate.
-  recovery_torn_tail_truncated_ = false;
-  if (valid_end < on_disk) {
-    const TailDamage damage = ClassifyTailDamage(valid_end, on_disk);
-    if (!TornTailTruncationAllowedForInstance() &&
-        damage == TailDamage::kSuspect) {
-      return StatusError(StatusCode::kCorrupt, "WAL corruption at offset " +
-                                                   std::to_string(valid_end) +
-                                                   " of " + log_name_);
+    if (anchor_lsn < log_start) {
+      return StatusError(StatusCode::kCorrupt,
+                         "checkpoint LSN points into recycled WAL");
     }
-    Logger* truncation_logger =
-        tm != nullptr && tm->logger_ != nullptr ? tm->logger_ : logger_;
-    if (truncation_logger != nullptr) {
-      LOG(WARN) << "Truncating torn WAL tail: " << on_disk << " -> "
-                << valid_end;
-      RETURN_IF_FAIL(truncation_logger->TruncateTo(valid_end));
-      recovery_torn_tail_truncated_ = true;
-    } else {
-      // --force permits truncation of a *suspect* tail, but it cannot repair
-      // the WAL without a writer: no logger means no TruncateTo(). This is
-      // deliberate (recovery_manager_test's forced/no-logger case asserts
-      // kCorrupt); "force" relaxes the damage classification, not the need
-      // for someone to actually rewrite the segment.
-      return StatusError(
-          StatusCode::kCorrupt,
-          "WAL tail requires truncation but no logger is available: " +
-              log_name_);
-    }
-  }
-  const lsn_t filesize = std::min(on_disk, valid_end);
 
-  // Pass 1: discover all committed transactions, maximum transaction ID, and
-  // per-(owner, page) maximum destroy LSNs from scan_start (compacted prefix
-  // below scan_start is already persisted).
-  // Lean proof:
-  // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Recovery_DestroySummary.lean
-  // (sound): independent per-segment Pass-1 summaries (max owner, commits, and
-  // per-(owner, page) max destroy LSN even when the owner's commit is in
-  // another segment) compose to the exact global max owner and committed
-  // destroy floor.
-  CompactTxnBitmap committed_txns;
-  struct DestroyOwnerPageKey {
-    txn_id_t owner{0};
-    page_id_t pid{0};
-    bool operator==(const DestroyOwnerPageKey& other) const noexcept = default;
-  };
-  struct DestroyOwnerPageHash {
-    size_t operator()(const DestroyOwnerPageKey& key) const noexcept {
-      const uint64_t h1 = std::hash<txn_id_t>{}(key.owner);
-      const uint64_t h2 = std::hash<page_id_t>{}(key.pid);
-      return static_cast<size_t>(
-          h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U)));
-    }
-  };
-  struct Pass1SegmentSummary {
-    txn_id_t max_seen_txn{0};
-    std::vector<txn_id_t> committed_owners;
-    std::unordered_map<DestroyOwnerPageKey, lsn_t, DestroyOwnerPageHash>
-        destroy_max;
-    Status error{Status::kSuccess};
-  };
-  RecoveryMetaCharge destroy_meta{"destroy-floor"};
-  txn_id_t max_seen_txn = pm_ != nullptr ? pm_->MaxCommittedTxnId() : 0;
-  std::vector<Pass1SegmentSummary> summaries;
-  if (scan_start < filesize) {
-    const size_t first_seg = Logger::SegmentIndex(scan_start, segment_size_);
-    const size_t last_seg = Logger::SegmentIndex(filesize - 1, segment_size_);
-    const size_t num_segs = last_seg - first_seg + 1;
-    summaries.resize(num_segs);
-
-    auto scan_segment = [&](size_t idx) {
-      Pass1SegmentSummary& out = summaries[idx];
-      const size_t seg = first_seg + idx;
-      const lsn_t seg_begin =
-          (idx == 0) ? scan_start : (static_cast<lsn_t>(seg) * segment_size_);
-      const lsn_t seg_end =
-          std::min(filesize, static_cast<lsn_t>(seg + 1) * segment_size_);
-      lsn_t offset = seg_begin;
-      LogRecord log;
-      try {
-        while (offset < seg_end) {
-          const LogReadResult read = ReadLogDetailed(offset, &log);
-          if (read.status != LogReadStatus::kComplete) {
-            if (const auto next = PreRollPaddingEnd(offset); next.has_value()) {
-              offset = *next;
-              continue;
-            }
-            break;
-          }
-          // owner==0 is the default of a LogRecord whose decode failed; it is
-          // not a real transaction id (TransactionManager starts at 1).
-          // Ignoring it prevents a corrupt record from seeding id 1, which
-          // could alias an old committed transaction after a crash.
-          if (log.type != LogType::kBeginCheckpoint &&
-              log.type != LogType::kEndCheckpoint && log.owner != 0) {
-            out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
-          }
-          if (log.type == LogType::kCommit) {
-            out.committed_owners.push_back(log.owner);
-          } else if (log.type == LogType::kSystemDestroyPage &&
-                     pm_ != nullptr) {
-            const DestroyOwnerPageKey key{.owner = log.owner, .pid = log.pid};
-            auto [it, inserted] = out.destroy_max.emplace(key, offset);
-            if (!inserted && offset > it->second) {
-              it->second = offset;
-            }
-          }
-          offset += log.Size();
+    const lsn_t scan_start = std::max(anchor_lsn, log_start);
+    ASSIGN_OR_RETURN(lsn_t, valid_end, ValidLogEndStatus(scan_start));
+    recovery_anchor_lsn_ = scan_start;
+    // T4585: the flag feeds page_storage's EOR gate ("repaired a torn tail ->
+    // the snapshot must be rewritten"). It used to latch whenever
+    // valid_end < on_disk, even when no truncation actually followed; set it
+    // only on the branches that really truncate.
+    recovery_torn_tail_truncated_ = false;
+    if (valid_end < on_disk) {
+      const TailDamage damage = ClassifyTailDamage(valid_end, on_disk);
+      if (!TornTailTruncationAllowedForInstance() &&
+          damage == TailDamage::kSuspect) {
+        return StatusError(StatusCode::kCorrupt, "WAL corruption at offset " +
+                                                     std::to_string(valid_end) +
+                                                     " of " + log_name_);
+      }
+      Logger* truncation_logger =
+          tm != nullptr && tm->logger_ != nullptr ? tm->logger_ : logger_;
+      if (truncation_logger != nullptr) {
+        LOG(WARN) << "Truncating torn WAL tail: " << on_disk << " -> "
+                  << valid_end;
+        RETURN_IF_FAIL(truncation_logger->TruncateTo(valid_end));
+        {
+          std::scoped_lock lock(read_fd_mutex_);
+          segment_fds_.clear();
         }
-      } catch (...) {
-        out.error = StatusFromCurrentException("recovery pass-1 segment scan");
+        ASSIGN_OR_RETURN(lsn_t, truncated_end, LogEndStatus());
+        if (truncated_end != valid_end) {
+          return StatusError(StatusCode::kIOError,
+                             "WAL truncation end mismatch: expected " +
+                                 std::to_string(valid_end) + ", got " +
+                                 std::to_string(truncated_end));
+        }
+        on_disk = truncated_end;
+        recovery_torn_tail_truncated_ = true;
+      } else {
+        // --force permits truncation of a *suspect* tail, but it cannot repair
+        // the WAL without a writer: no logger means no TruncateTo(). This is
+        // deliberate (recovery_manager_test's forced/no-logger case asserts
+        // kCorrupt); "force" relaxes the damage classification, not the need
+        // for someone to actually rewrite the segment.
+        return StatusError(
+            StatusCode::kCorrupt,
+            "WAL tail requires truncation but no logger is available: " +
+                log_name_);
+      }
+    }
+    const lsn_t filesize = std::min(on_disk, valid_end);
+
+    // Pass 1: discover all committed transactions, maximum transaction ID, and
+    // per-(owner, page) maximum destroy LSNs from scan_start (compacted prefix
+    // below scan_start is already persisted).
+    // Lean proof:
+    // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Recovery_DestroySummary.lean
+    // (sound): independent per-segment Pass-1 summaries (max owner, commits,
+    // and per-(owner, page) max destroy LSN even when the owner's commit is in
+    // another segment) compose to the exact global max owner and committed
+    // destroy floor.
+    CompactTxnBitmap committed_txns;
+    struct DestroyOwnerPageKey {
+      txn_id_t owner{0};
+      page_id_t pid{0};
+      bool operator==(const DestroyOwnerPageKey& other) const noexcept =
+          default;
+    };
+    struct DestroyOwnerPageHash {
+      size_t operator()(const DestroyOwnerPageKey& key) const noexcept {
+        const uint64_t h1 = std::hash<txn_id_t>{}(key.owner);
+        const uint64_t h2 = std::hash<page_id_t>{}(key.pid);
+        return static_cast<size_t>(
+            h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U)));
       }
     };
+    struct Pass1SegmentSummary {
+      txn_id_t max_seen_txn{0};
+      std::vector<txn_id_t> committed_owners;
+      std::unordered_map<DestroyOwnerPageKey, lsn_t, DestroyOwnerPageHash>
+          destroy_max;
+      lsn_t end_offset{0};
+      Status error{Status::kSuccess};
+    };
+    RecoveryMetaCharge destroy_meta{"destroy-floor"};
+    txn_id_t max_seen_txn = pm_ != nullptr ? pm_->MaxCommittedTxnId() : 0;
+    std::vector<Pass1SegmentSummary> summaries;
+    if (scan_start < filesize) {
+      const size_t first_seg = Logger::SegmentIndex(scan_start, segment_size_);
+      const size_t last_seg = Logger::SegmentIndex(filesize - 1, segment_size_);
+      const size_t num_segs = last_seg - first_seg + 1;
+      summaries.resize(num_segs);
 
-    if (num_segs > 1) {
-      const size_t workers = std::min(
-          num_segs,
-          QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
-      if (workers > 1) {
-        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-          for (size_t i = w; i < num_segs; i += workers) {
+      auto scan_segment_from = [&](size_t idx, lsn_t seg_begin) {
+        Pass1SegmentSummary& out = summaries[idx];
+        out = Pass1SegmentSummary{};
+        const size_t seg = first_seg + idx;
+        const lsn_t seg_end =
+            std::min(filesize, static_cast<lsn_t>(seg + 1) * segment_size_);
+        lsn_t offset = seg_begin;
+        LogRecord log;
+        try {
+          while (offset < seg_end) {
+            const LogReadResult read = ReadLogDetailed(offset, &log);
+            if (read.status != LogReadStatus::kComplete) {
+              if (const auto next = PreRollPaddingEnd(offset);
+                  next.has_value()) {
+                offset = *next;
+                continue;
+              }
+              break;
+            }
+            // owner==0 is the default of a LogRecord whose decode failed; it is
+            // not a real transaction id (TransactionManager starts at 1).
+            // Ignoring it prevents a corrupt record from seeding id 1, which
+            // could alias an old committed transaction after a crash.
+            if (log.type != LogType::kBeginCheckpoint &&
+                log.type != LogType::kEndCheckpoint && log.owner != 0) {
+              out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
+            }
+            if (log.type == LogType::kCommit) {
+              out.committed_owners.push_back(log.owner);
+            } else if (log.type == LogType::kSystemDestroyPage &&
+                       pm_ != nullptr) {
+              const DestroyOwnerPageKey key{.owner = log.owner, .pid = log.pid};
+              auto [it, inserted] = out.destroy_max.emplace(key, offset);
+              if (!inserted && offset > it->second) {
+                it->second = offset;
+              }
+            }
+            offset += log.Size();
+          }
+          out.end_offset = offset;
+        } catch (...) {
+          out.error =
+              StatusFromCurrentException("recovery pass-1 segment scan");
+        }
+      };
+
+      auto scan_segment = [&](size_t idx) {
+        const size_t seg = first_seg + idx;
+        const lsn_t seg_begin =
+            (idx == 0) ? scan_start : (static_cast<lsn_t>(seg) * segment_size_);
+        scan_segment_from(idx, seg_begin);
+      };
+
+      if (num_segs > 1) {
+        const size_t workers = std::min(
+            num_segs,
+            QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
+        if (workers > 1) {
+          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+            for (size_t i = w; i < num_segs; i += workers) {
+              scan_segment(i);
+            }
+          }));
+        } else {
+          for (size_t i = 0; i < num_segs; ++i) {
             scan_segment(i);
           }
-        }));
+        }
+        // Migrated legacy WALs may contain a record that straddles one or more
+        // segment boundaries. When segment `i` finishes past the start of
+        // segment `i+1`, every segment completely spanned by that record
+        // started mid-record and must be cleared, and the segment containing
+        // `end_offset` (if still within `filesize`) is re-scanned from the true
+        // continuation offset so trailing commits are never lost.
+        for (size_t i = 0; i + 1 < num_segs; ++i) {
+          if (summaries[i].error != Status::kSuccess) {
+            break;
+          }
+          const lsn_t end_offset = summaries[i].end_offset;
+          const lsn_t next_seg_start =
+              static_cast<lsn_t>(first_seg + i + 1) * segment_size_;
+          if (end_offset <= next_seg_start) {
+            continue;
+          }
+          const size_t target_idx =
+              end_offset < filesize
+                  ? (Logger::SegmentIndex(end_offset, segment_size_) -
+                     first_seg)
+                  : num_segs;
+          for (size_t skip = i + 1; skip < std::min(target_idx, num_segs);
+               ++skip) {
+            summaries[skip] = Pass1SegmentSummary{};
+            summaries[skip].end_offset = end_offset;
+          }
+          if (target_idx < num_segs) {
+            const lsn_t target_seg_start =
+                static_cast<lsn_t>(first_seg + target_idx) * segment_size_;
+            if (end_offset > target_seg_start) {
+              scan_segment_from(target_idx, end_offset);
+            }
+            i = target_idx - 1;
+          } else {
+            break;
+          }
+        }
       } else {
-        for (size_t i = 0; i < num_segs; ++i) {
-          scan_segment(i);
+        scan_segment(0);
+      }
+
+      constexpr size_t kDestroySummaryEntryBytes =
+          sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
+          (2 * sizeof(void*));
+      for (const Pass1SegmentSummary& s : summaries) {
+        RETURN_IF_FAIL(s.error);
+        max_seen_txn = std::max(max_seen_txn, s.max_seen_txn);
+        for (const txn_id_t owner : s.committed_owners) {
+          RETURN_IF_FAIL(committed_txns.Insert(owner));
+        }
+        if (!s.destroy_max.empty()) {
+          destroy_meta.Add(s.destroy_max.size() * kDestroySummaryEntryBytes);
         }
       }
-    } else {
-      scan_segment(0);
     }
 
-    constexpr size_t kDestroySummaryEntryBytes =
-        sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
-        (2 * sizeof(void*));
-    for (const Pass1SegmentSummary& s : summaries) {
-      RETURN_IF_FAIL(s.error);
-      max_seen_txn = std::max(max_seen_txn, s.max_seen_txn);
-      for (const txn_id_t owner : s.committed_owners) {
-        RETURN_IF_FAIL(committed_txns.Insert(owner));
-      }
-      if (!s.destroy_max.empty()) {
-        destroy_meta.Add(s.destroy_max.size() * kDestroySummaryEntryBytes);
-      }
+    // max_seen_txn + 1 would wrap to 0 at UINT64_MAX, so the exhaustion check
+    // must run unconditionally -- not only when a TransactionManager was passed
+    // in. A caller that creates the manager after recovery must never inherit
+    // a seed of 0 (id 0 would alias an old commit).
+    if (max_seen_txn == std::numeric_limits<txn_id_t>::max()) {
+      return StatusError(StatusCode::kCorrupt, "WAL transaction id exhausted");
     }
-  }
+    if (tm != nullptr) {
+      tm->SeedNextTransactionId(max_seen_txn + 1);
+    }
 
-  // max_seen_txn + 1 would wrap to 0 at UINT64_MAX, so the exhaustion check
-  // must run unconditionally -- not only when a TransactionManager was passed
-  // in. A caller that creates the manager after recovery must never inherit
-  // a seed of 0 (id 0 would alias an old commit).
-  if (max_seen_txn == std::numeric_limits<txn_id_t>::max()) {
-    return StatusError(StatusCode::kCorrupt, "WAL transaction id exhausted");
-  }
-  if (tm != nullptr) {
-    tm->SeedNextTransactionId(max_seen_txn + 1);
-  }
-
-  // Pass 2: replay only committed transactions from scan_start.
-  if (pm_ != nullptr) {
-    const bool has_destroy_events = std::ranges::any_of(
-        summaries,
-        [](const Pass1SegmentSummary& s) { return !s.destroy_max.empty(); });
-    if (has_destroy_events) {
-      std::unordered_map<page_id_t, lsn_t> destroy_floors;
-      // ~unordered_map node footprint per distinct destroyed page.
-      constexpr size_t kFloorEntryBytes =
-          sizeof(std::pair<const page_id_t, lsn_t>) + (2 * sizeof(void*));
-      try {
-        for (const Pass1SegmentSummary& s : summaries) {
-          for (const auto& [key, lsn] : s.destroy_max) {
-            if (committed_txns.Contains(key.owner)) {
-              auto [it, inserted] = destroy_floors.emplace(key.pid, lsn);
-              if (inserted) {
-                destroy_meta.Add(kFloorEntryBytes);
-              } else if (lsn > it->second) {
-                it->second = lsn;
+    // Pass 2: replay only committed transactions from scan_start.
+    if (pm_ != nullptr) {
+      const bool has_destroy_events = std::ranges::any_of(
+          summaries,
+          [](const Pass1SegmentSummary& s) { return !s.destroy_max.empty(); });
+      if (has_destroy_events) {
+        std::unordered_map<page_id_t, lsn_t> destroy_floors;
+        // ~unordered_map node footprint per distinct destroyed page.
+        constexpr size_t kFloorEntryBytes =
+            sizeof(std::pair<const page_id_t, lsn_t>) + (2 * sizeof(void*));
+        try {
+          for (const Pass1SegmentSummary& s : summaries) {
+            for (const auto& [key, lsn] : s.destroy_max) {
+              if (committed_txns.Contains(key.owner)) {
+                auto [it, inserted] = destroy_floors.emplace(key.pid, lsn);
+                if (inserted) {
+                  destroy_meta.Add(kFloorEntryBytes);
+                } else if (lsn > it->second) {
+                  it->second = lsn;
+                }
               }
             }
           }
+        } catch (...) {
+          return StatusFromCurrentException("recovery destroy floor build");
         }
-      } catch (...) {
-        return StatusFromCurrentException("recovery destroy floor build");
+        pm_->SetRecoveryDestroyFloorLsns(std::move(destroy_floors));
       }
-      pm_->SetRecoveryDestroyFloorLsns(std::move(destroy_floors));
+      // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
+      // is non-copyable by design
+      struct
+          FloorResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
+                             // scope-owned cleanup.
+        PageManager* pm;
+        ~FloorResetGuard() {
+          if (pm != nullptr) {
+            pm->ClearRecoveryDestroyFloorLsns();
+          }
+        }
+      } floor_guard{pm_};
+      lsn_t offset = scan_start;
+      LogRecord log;
+      while (offset < filesize) {
+        const LogReadResult read = ReadLogDetailed(offset, &log);
+        if (read.status != LogReadStatus::kComplete) {
+          if (const auto next = PreRollPaddingEnd(offset); next.has_value()) {
+            offset = *next;
+            continue;
+          }
+          return StatusError(
+              StatusCode::kCorrupt,
+              "failed to read WAL record at LSN " + std::to_string(offset));
+        }
+        if (committed_txns.Contains(log.owner)) {
+          RETURN_IF_FAIL(pm_->ReplayCommittedRecord(offset, log));
+        }
+        offset += log.Size();
+      }
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type is
-    // non-copyable by design
-    struct
-        FloorResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
-                           // scope-owned cleanup.
-      PageManager* pm;
-      ~FloorResetGuard() {
-        if (pm != nullptr) {
-          pm->ClearRecoveryDestroyFloorLsns();
-        }
-      }
-    } floor_guard{pm_};
-    lsn_t offset = scan_start;
-    LogRecord log;
-    while (offset < filesize) {
-      const LogReadResult read = ReadLogDetailed(offset, &log);
-      if (read.status != LogReadStatus::kComplete) {
-        if (const auto next = PreRollPaddingEnd(offset); next.has_value()) {
-          offset = *next;
-          continue;
-        }
-        return StatusError(
-            StatusCode::kCorrupt,
-            "failed to read WAL record at LSN " + std::to_string(offset));
-      }
-      if (committed_txns.Contains(log.owner)) {
-        RETURN_IF_FAIL(pm_->ReplayCommittedRecord(offset, log));
-      }
-      offset += log.Size();
-    }
-  }
 
-  return Status::kSuccess;
+    return Status::kSuccess;
+  } catch (...) {
+    return StatusFromCurrentException("recovery");
+  }
 }
 
 }  // namespace tinylamb

@@ -3,6 +3,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_9df1c6c8c6
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_f8f3a837fb
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1e62cb4655
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3501680117
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -18,6 +19,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_IntervalCover_DistinctOutput
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3501680117.V1 (exists_cover_of_mass_pos)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1e62cb4655.V1 (nodup_eraseDups)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_cdab1c73ea.V1 (le_peak max?_some_of_ne_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9df1c6c8c6.V1 (count_eq_one_of_mem_nodup)
@@ -31,19 +33,6 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 
 
 
-private theorem exists_cover_of_mass_pos (rs : List (Nat × Nat)) (k : Nat) :
-    0 < bag.mass rs k ↔ ∃ r ∈ rs, r.1 ≤ k ∧ k < r.1 + r.2 := by
-  induction rs with
-  | nil => simp [bag]
-  | cons r rs ih =>
-      obtain ⟨s, n⟩ := r
-      have ih' : 0 < List.countP (fun x : Nat × Nat => x.1 ≤ k && k < x.1 + x.2) rs ↔
-          ∃ r ∈ rs, r.1 ≤ k ∧ k < r.1 + r.2 := by
-        simpa only [bag] using ih
-      simp only [bag, List.countP_cons, List.mem_cons]
-      by_cases hcov : s ≤ k ∧ k < s + n
-      · simp [hcov]
-      · simp [hcov, ih']
 
 
 private theorem mem_expand_iff_mass_pos (rs : List (Nat × Nat)) (k : Nat) :

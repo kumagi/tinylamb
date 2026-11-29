@@ -73,7 +73,9 @@ class SaturatedRowsPlan final : public PlanBase {
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return Stats();
   }
-  [[nodiscard]] const Schema& GetSchema() const override { return LeafSchema(); }
+  [[nodiscard]] const Schema& GetSchema() const override {
+    return LeafSchema();
+  }
   [[nodiscard]] size_t AccessRowCount() const override {
     return std::numeric_limits<size_t>::max();
   }
@@ -205,7 +207,6 @@ TEST(SetOperationPlanExtraTest, SchemaCoercionAndErrors) {
   SetOperationPlan same({int_child, int_child}, SetOperationKind::kUnionAll);
   EXPECT_EQ(same.GetSchema().GetColumn(0).Type(), ValueType::kInt64);
 
-  // Column-count mismatch and missing children are rejected at construction.
   const Schema wide(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   Plan wide_child = std::make_shared<ValuesPlan>(
@@ -438,8 +439,8 @@ TEST_F(SkipScanDistinctPlanExtraTest, StatsDrivenRowCountsAndOrdering) {
   const size_t max_rows = std::numeric_limits<size_t>::max();
   stats.Assign(max_rows, {ColumnStats(ValueType::kInt64)});
   SkipScanDistinctPlan max_count(*table_, *index_, stats, true,
-                                {NamedExpression("a", ColumnValueExp("a"))},
-                                out);
+                                 {NamedExpression("a", ColumnValueExp("a"))},
+                                 out);
   EXPECT_EQ(max_count.EmitRowCount(), max_rows);
 }
 
@@ -478,9 +479,8 @@ TEST(PlanExtraTest, SamplePlanSaturatedChildRowCountStaysInRange) {
   percent_spec.method = TableSampleMethod::kBernoulli;
   percent_spec.unit = TableSampleUnit::kPercent;
   percent_spec.size = ConstantValueExp(Value(100));
-  EXPECT_EQ(
-      std::make_shared<SamplePlan>(child, percent_spec)->EmitRowCount(),
-      saturated);
+  EXPECT_EQ(std::make_shared<SamplePlan>(child, percent_spec)->EmitRowCount(),
+            saturated);
 
   // 50% of the saturated estimate lands on 2^63 -- the double input already
   // rounded SIZE_MAX up to 2^64, so the estimate stays approximate.
@@ -495,9 +495,8 @@ TEST(PlanExtraTest, SamplePlanSaturatedChildRowCountStaysInRange) {
   reservoir_spec.unit = TableSampleUnit::kRows;
   reservoir_spec.size =
       ConstantValueExp(Value(static_cast<int64_t>(-1)).WithUnsigned());
-  EXPECT_EQ(
-      std::make_shared<SamplePlan>(child, reservoir_spec)->EmitRowCount(),
-      saturated);
+  EXPECT_EQ(std::make_shared<SamplePlan>(child, reservoir_spec)->EmitRowCount(),
+            saturated);
 }
 
 }  // namespace tinylamb

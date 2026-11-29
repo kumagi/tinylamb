@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_66b9190a51
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_QuotedField_DoublePhrase
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_66b9190a51.V1 (power_id)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -68,17 +70,6 @@ private theorem step_fold_inj (s : Bytes) (q r : Nat) (hq : q < 2) (hr : r < 2)
         (step_step_ne b q r hq hr hqr)
 
 /-! The only compiled tables are the identity [0,1] and the swap [1,0]. -/
-private theorem power_id : ∀ n : Nat, power n [0, 1] = [0, 1] := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      unfold power
-      split
-      · decide
-      · rename_i hn
-        have hlt : n / 2 < n := Nat.div_lt_self (by omega) (by decide)
-        have hh := ih (n / 2) hlt
-        simp [hh, chain, applyT]
 
 private theorem power_swap : ∀ n : Nat,
     power n [1, 0] = if n % 2 == 0 then [0, 1] else [1, 0] := by

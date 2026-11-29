@@ -906,9 +906,10 @@ bool ParseDiffOracleTest(std::string_view text, uint64_t* seed,
   }
   // An empty query/expect pair would make replay compare zero rows and call
   // a corrupted regression file "fixed". Require a real test body, matching
-  // sql_plan_cache_fuzzer's ParseTrace.
+  // sql_plan_cache_fuzzer's ParseTrace; only TQS populates `expect`.
+  const bool need_expect = (trace->kind == "tqs");
   return saw && !trace->setup.empty() && !trace->queries.empty() &&
-         !trace->expect.empty();
+         (!need_expect || !trace->expect.empty());
 }
 
 void DiffOracleFuzzTry(const uint8_t* data, size_t size, bool verbose) {

@@ -389,7 +389,7 @@ std::string EncodeDirectionalSortKey(
 }
 
 void CheckSingleValueEncodeTo(const Value& v) {
-  if (v.IsNull() || v.type == ValueType::kArray) {
+  if (v.IsNull()) {
     return;
   }
   const StatusOr<std::string> expected = v.TryEncodeMemcomparableFormat();
@@ -485,11 +485,22 @@ void CheckAdversarialBytes(const uint8_t* data, size_t size) {
          "disagreed on validity");
   }
   if (st.ok()) {
-    // Any accepted byte stream without non-canonical NaN/negative-zero floats
-    // must re-encode to the same length.
+    // Any accepted byte stream must re-encode cleanly and canonically (legacy
+    // array element type synonyms such as "DOUBLE" -> "FLOAT64" may change
+    // length on the first re-encode, so verify idempotence on the second).
     const StatusOr<std::string> re_enc = decoded.TryEncodeMemcomparableFormat();
-    if (!re_enc.HasValue() || re_enc.Value().size() != raw.size()) {
+    if (!re_enc.HasValue()) {
       Fail("AdversarialCanonical", "Accepted key failed to re-encode cleanly");
+    }
+    Row re_decoded;
+    const Status re_st =
+        re_decoded.TryDecodeMemcomparableFormat(re_enc.Value());
+    const StatusOr<std::string> re_enc2 =
+        re_decoded.TryEncodeMemcomparableFormat();
+    if (!re_st.ok() || !re_enc2.HasValue() ||
+        re_enc2.Value() != re_enc.Value()) {
+      Fail("AdversarialCanonical",
+           "Re-encoded key failed canonical round-trip");
     }
   }
 }

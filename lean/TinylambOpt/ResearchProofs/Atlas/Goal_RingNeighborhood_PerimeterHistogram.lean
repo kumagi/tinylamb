@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac9a00cd2
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ea283b34c7
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RingNeighborhood_PerimeterHistogram
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ea283b34c7.V1 (sum_map_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac9a00cd2.V1 (sum_filter_eq_sum_if)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
@@ -28,10 +30,6 @@ private theorem sum_map_add {β : Type} (bs : List β) (f g : β → Int) :
   | nil => simp
   | cons b bs ih => simp [ih]; omega
 
-private theorem sum_map_zero {β : Type} (bs : List β) : (bs.map (fun _ => (0 : Int))).sum = 0 := by
-  induction bs with
-  | nil => rfl
-  | cons b bs ih => simp [ih]
 
 private theorem sum_swap {α β : Type} (as : List α) (bs : List β) (f : α → β → Int) :
     (as.map (fun a => (bs.map (fun b => f a b)).sum)).sum =

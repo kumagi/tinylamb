@@ -1,5 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_8f22e79db4
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac92455f2
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,14 +17,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_AmendLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac92455f2.V1 (max_sub')
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825.V1 (gen)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f22e79db4.V1 (amend_general fold_with_acc)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.Drawdown
 
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs, 3 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -44,7 +45,6 @@ private theorem join_eq : agg.join = optionalJoin mix := by
 
 private theorem sub_min' (a b c : Nat) : a - min b c = max (a - b) (a - c) := by omega
 
-private theorem max_sub' (a b c : Nat) : max a b - c = max (a - c) (b - c) := by omega
 
 private theorem mix_assoc (a b c : Nat × Nat × Nat) : mix (mix a b) c = mix a (mix b c) := by
   rcases a with ⟨lo, hi, d⟩

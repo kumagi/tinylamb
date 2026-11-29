@@ -1,0 +1,26 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795869667511639
+-- profile: pool=131072 columnar=0 opmem=16384 spill=1 temp=0 route=0
+-- failure: hang / q :: op ran longer than 30 s (hang or livelock): q ord=0 heavy=0 take=-1 nv=1 vs=397317599 ex=1 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.g AS c3 FROM (SELECT * FROM t1 WHERE k BETWEEN 916 AND 8660) a RIGHT JOIN t2 b ON a.v = b.v AND a.g <> b.g | still running after 180 s
+create t0 52 293 609
+create t1 58 1 23
+create t2 3 6 5 1000 3 0
+index t2 ix0 uk
+ins_bulk t0 1 141 101
+commit
+ins_bulk t1 193 610 392
+commit
+ins_bulk t1 611 4480 967
+ins_bulk t1 4481 6430 784
+ins_bulk t1 6431 8546 34
+commit
+ins_bulk t2 1 635 804
+ins_bulk t2 636 4444 180
+commit
+commit
+q ord=0 heavy=0 take=-1 nv=1 vs=89648699 ex=1 snap=0 :: SELECT a.k AS c1, a.v AS c2, a.t AS c3 FROM t2 a WHERE a.k NOT IN (SELECT b.k FROM t0 b)
+q ord=0 heavy=0 take=-1 nv=2 vs=934844132 ex=0 snap=0 :: SELECT g AS c1, MOD(v, 3) AS c2, MIN(k) AS c3 FROM t0 GROUP BY 1, 2
+check fullk t2 t2
+knob pool 16384
+compact t1
+q ord=0 heavy=0 take=-1 nv=1 vs=397317599 ex=1 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.g AS c3 FROM (SELECT * FROM t1 WHERE k BETWEEN 916 AND 8660) a RIGHT JOIN t2 b ON a.v = b.v AND a.g <> b.g

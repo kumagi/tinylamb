@@ -307,19 +307,23 @@ Schema AggregationPlan::GenerateSchema() const {
       // sum(l_extendedprice*(1-l_discount))) do not silently claim Int64.
       // When the argument type cannot be resolved, keep the legacy Int64
       // default.
-      const Type result = expression.Child()->ResultType(child_->GetSchema());
-      switch (result.GetType()) {
-        case TypeTag::kDouble:
-          type = ValueType::kDouble;
-          break;
-        case TypeTag::kVarChar:
-          type = ValueType::kVarChar;
-          break;
-        case TypeTag::kDate:
-          type = ValueType::kDate;
-          break;
-        default:
-          break;
+      try {
+        const Type result = expression.Child()->ResultType(child_->GetSchema());
+        switch (result.GetType()) {
+          case TypeTag::kDouble:
+            type = ValueType::kDouble;
+            break;
+          case TypeTag::kVarChar:
+            type = ValueType::kVarChar;
+            break;
+          case TypeTag::kDate:
+            type = ValueType::kDate;
+            break;
+          default:
+            break;
+        }
+      } catch (const std::exception&) {
+        // Keep the legacy Int64 default when argument type resolution throws.
       }
     }
     columns.emplace_back(agg.name, type);

@@ -268,15 +268,15 @@ bool ProjectionPlan::IsOrderedBy(
 }
 
 void ProjectionPlan::Dump(std::ostream& o, int indent) const {
-  o << "Project: {";
+  o << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
+    << "Project: {";
   for (size_t i = 0; i < columns_.size(); ++i) {
     if (0 < i) {
       o << ", ";
     }
     o << columns_[i];
   }
-  o << "} (estimated rows: " << EmitRowCount() << ")\n"
-    << Indent(static_cast<size_t>(indent) + 2);
+  o << "} (estimated rows: " << EmitRowCount() << ")\n";
   DumpChild(o, *src_, indent + 2);
 }
 

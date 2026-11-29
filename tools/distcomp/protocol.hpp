@@ -1,16 +1,17 @@
 #pragma once
 
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <string>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <vector>
 
 namespace distcomp {
@@ -119,7 +120,8 @@ inline bool SecretEquals(const std::string& a, const std::string& b) {
   return diff == 0;
 }
 
-inline bool SendFrame(int fd, const std::string& payload, bool is_socket = true) {
+inline bool SendFrame(int fd, const std::string& payload,
+                      bool is_socket = true) {
   uint32_t len = htonl(static_cast<uint32_t>(payload.size()));
   if (is_socket) {
     return WriteAll(fd, &len, sizeof(len)) &&
@@ -147,8 +149,7 @@ inline bool RecvFrame(int fd, std::string& payload) {
   char chunk[64 * 1024];
   uint32_t remaining = len;
   while (remaining > 0) {
-    const size_t want =
-        remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+    const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
     if (!ReadExact(fd, chunk, want)) return false;
     payload.append(chunk, want);
     remaining -= static_cast<uint32_t>(want);
@@ -160,6 +161,21 @@ inline void TuneTcpSocket(int fd) {
   int one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+  int idle = 30;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+  int intvl = 10;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+  int cnt = 3;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+  // Rely on TCP keepalive (30s idle + 3x10s probes) rather than SO_RCVTIMEO /
+  // SO_SNDTIMEO so idle persistent worker connections and slow TUs (>300s) are
+  // not torn down spuriously while dead peers still fail within ~60s.
 }
 
 }  // namespace distcomp

@@ -45,7 +45,8 @@ std::optional<std::vector<Row>> RunRowsMode(Database& db,
                                             TransactionContext& ctx,
                                             const std::string& sql,
                                             bool force_relational,
-                                            std::string* error);
+                                            std::string* error,
+                                            bool bypass_template_cache = false);
 
 std::optional<std::vector<Row>> RunRows(Database& db, TransactionContext& ctx,
                                         const std::string& sql,

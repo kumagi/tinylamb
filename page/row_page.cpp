@@ -137,7 +137,7 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
     const Status append =
         txn.InsertLog(page_id, inserted.Value(), record).GetStatus();
     if (append != Status::kSuccess) {
-      DeleteRow(inserted.Value());
+      RestoreLiveSlot(inserted.Value(), {});
       (void)txn.CancelStagedVersion(RowPosition(page_id, inserted.Value()));
       txn.MarkFailed();
       return append;
@@ -161,7 +161,7 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
   const Status append =
       txn.InsertLog(page_id, inserted.Value(), record).GetStatus();
   if (append != Status::kSuccess) {
-    DeleteRow(inserted.Value());
+    RestoreLiveSlot(inserted.Value(), {});
     (void)txn.CancelStagedVersion(pos);
     txn.MarkFailed();
     return append;

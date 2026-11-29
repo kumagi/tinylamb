@@ -1,7 +1,7 @@
 # inner_join_to_semijoin_idempotent_aggs
 
 - 状態: draft   /   執筆基準リビジョン: `9ce7837` + Lean拡張 (2026-11-18)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"inner_join_to_semijoin_idempotent_aggs"`）
+- 定義位置: `plan/cascades_aggregate_rules.cpp` の `RegisterAggregateAndDistinctRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"inner_join_to_semijoin_idempotent_aggs"`）
 - Lean 形式証明: `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean`（定理 `inner_join_to_semijoin_idempotent_aggs_sound`）
 
 ## 概要

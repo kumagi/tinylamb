@@ -152,9 +152,6 @@ TEST_F(ExecutorTest, RelationalGroupBySpillKeepsNullKeys) {
   EXPECT_EQ(rows[0][1], Value(int64_t{200}));
 }
 
-// The stale comment above ("Segfaults ... before enabling") described a
-// former crash that the HAVING/aggregate-preparation fixes resolved; the
-// test below has been running enabled since then.
 TEST_F(ExecutorTest, RelationalCorrelatedExistsCrossJoinSpillsUnderBudget) {
   // A correlated EXISTS under a finite budget where the inner source still
   // fits in memory; the correlated index stays populated and the result cache
@@ -230,14 +227,17 @@ TEST_F(ExecutorTest, RelationalExplainNestedLoopUnknownRows) {
 
 // T1794: pins that the QueryMemory annotation tracks the ACTIVE lane.
 struct ScopedExecEnv {  // NOLINT(cppcoreguidelines-special-member-functions)
-  ScopedExecEnv() : saved_(::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE") != nullptr) {
+  ScopedExecEnv()
+      : saved_(::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE") !=
+               nullptr) {
     if (saved_) {
       original_ = ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
     }
   }
   ~ScopedExecEnv() {
     if (saved_) {
-      (void)::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", original_.c_str(), 1);
+      (void)::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE",
+                                         original_.c_str(), 1);
     } else {
       (void)::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
     }
@@ -1349,10 +1349,4 @@ TEST_F(ExecutorTest, ProjectionCseHandlesSingleOccurrenceExpression) {
   EXPECT_EQ(count, 10U);
 }
 
-// D5 (docs/design.md) acceptance 1: run the SAME inputs through the direct
-// Optimizer route and the relational route (the semantically neutral EXISTS
-// marker forces the relational engine) and require identical row sets, NULL
-// handling and schema for the shapes that previously exposed rule bugs:
-// COUNT(*), outer join + IS NULL anti-selection, and a three-table join
-// under WHERE.
 }  // namespace tinylamb

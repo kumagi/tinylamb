@@ -219,6 +219,13 @@ class FullScanIterator : public IteratorBase {
     rhs.EnsureStubRowMaterialized();
     return table_ == rhs.table_ && txn_ == rhs.txn_ && pos_ == rhs.pos_ &&
            current_row_ == rhs.current_row_ && projection_ == rhs.projection_ &&
+           pages_ == rhs.pages_ && page_index_ == rhs.page_index_ &&
+           key_filter_ == rhs.key_filter_ && key_column_ == rhs.key_column_ &&
+           peek_compares_ == rhs.peek_compares_ &&
+           runtime_filter_ == rhs.runtime_filter_ &&
+           runtime_filter_column_ == rhs.runtime_filter_column_ &&
+           runtime_filter_type_ == rhs.runtime_filter_type_ &&
+           extra_runtime_filters_ == rhs.extra_runtime_filters_ &&
            status_ == rhs.status_ && lock_rows_ == rhs.lock_rows_ &&
            wait_for_write_intent_ == rhs.wait_for_write_intent_;
   }
@@ -307,7 +314,7 @@ class FullScanIterator : public IteratorBase {
     Status status{Status::kSuccess};
   };
   [[nodiscard]] static PeekOutcome PeekIntegerPlanned(const PlannedPeek& peek,
-                                                      const char* row);
+                                                      std::string_view row);
   [[nodiscard]] int64_t PeekCompareValue(const PlannedPeek& peek,
                                          const char* row) const;
   [[nodiscard]] StatusOr<bool> PassesPeekFilters(std::string_view row);
@@ -378,6 +385,7 @@ class FullScanIterator : public IteratorBase {
   struct ExtraRuntimeFilter {
     const RuntimeFilterGroup* group{nullptr};
     slot_t column{0};
+    bool operator==(const ExtraRuntimeFilter&) const = default;
   };
   std::vector<ExtraRuntimeFilter> extra_runtime_filters_;
   bool lock_rows_{false};

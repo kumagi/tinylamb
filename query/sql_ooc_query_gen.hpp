@@ -104,7 +104,8 @@ OocGenQuery GenerateOocQuery(OocRng& rng,
                              const std::vector<OocGenTable>& tables,
                              int64_t max_join_rows);
 
-// Every template (shape name) the generator can emit.
+// High-level template families emitted by the generator (individual generated
+// queries may report more specific `OocGenQuery::shape` variant tags).
 std::vector<std::string> OocQueryShapes();
 
 }  // namespace tinylamb

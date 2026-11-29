@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_85b6bd523a
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b4d844b2d6
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dac858c25c
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -18,6 +19,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.AlternatingSignResidueJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dac858c25c.V1 (altTerm)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_85b6bd523a.V1 (contains_bounds contains_dvd intersection_contains)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b4d844b2d6.V1 (common_gap_dvd)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V2 (lanePoints)
@@ -188,8 +190,6 @@ private theorem lane_join_count (a b : Lane) :
 
 /-! ## The alternating-sign page as two lanes -/
 
-private def altTerm (c : Config) (i : Nat) : Int :=
-  (if i % 2 == 0 then (1 : Int) else -1) * (c.base + c.step * (i : Int))
 
 private theorem rows_alt (c : Config) :
     rows layout c = (List.range c.n).map (fun i => (i, altTerm c i)) := by

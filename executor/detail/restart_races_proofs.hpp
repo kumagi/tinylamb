@@ -177,10 +177,10 @@ SinglePassOwnerBufferedRedo(std::span<const WalOwnerRecord> records,
 [[nodiscard]] inline std::vector<uint64_t> SelectRetirableGenerations(
     std::span<const uint64_t> generations,
     std::span<const uint64_t> active_cuts) {
-  std::vector<uint64_t> out;
   if (active_cuts.empty()) {
-    return out;
+    return std::vector<uint64_t>(generations.begin(), generations.end());
   }
+  std::vector<uint64_t> out;
   const uint64_t min_cut =
       *std::min_element(active_cuts.begin(), active_cuts.end());
   for (const uint64_t g : generations) {

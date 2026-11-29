@@ -67,11 +67,11 @@ class SpillStore {
   static constexpr size_t kBlockSize = 64ULL * 1024ULL;
 
   explicit SpillStore(SpillStoreOptions options = {});
-  // Waits for in-flight Read() calls to finish before tearing down the mutex,
-  // segment map and backing fd, so a read released from mu_ for PreadAll can
-  // always complete its bookkeeping. Starting a *new* read on a store whose
-  // destruction has begun is still the caller's bug; guard that with
-  // LifetimeToken()/DropSegmentIfAlive.
+  // Waits for in-flight Read() and Append() calls to finish before tearing down
+  // the mutex, segment map and backing fd, so operations released from mu_ for
+  // PreadAll/PwriteAll can always complete their bookkeeping. Starting a *new*
+  // operation on a store whose destruction has begun is still the caller's bug;
+  // guard that with LifetimeToken()/DropSegmentIfAlive.
   ~SpillStore();
 
   SpillStore(const SpillStore&) = delete;
@@ -130,8 +130,9 @@ class SpillStore {
       // A live token from a *different* store must not authorize dropping a
       // segment in this one with a coincidentally equal id.
       const auto live = token.lock();
-      if (!live) { return;
-}
+      if (!live) {
+        return;
+      }
       const auto& own = store->alive_token_;
       if (own && live == own) {
         store->DropSegment(id);
@@ -168,9 +169,11 @@ class SpillStore {
   SpillStoreOptions options_;
 
   mutable std::mutex mu_;
-  // Read() calls that have released mu_ for PreadAll but have not yet finished
-  // their under-mu_ bookkeeping. The destructor waits for this to reach zero.
+  // Read() and Append() calls that have released mu_ for PreadAll/PwriteAll
+  // but have not yet finished their under-mu_ bookkeeping. The destructor waits
+  // for both counts to reach zero.
   mutable size_t active_reads_total_{0};
+  size_t active_writes_total_{0};
   mutable std::condition_variable reads_done_cv_;
   int fd_{-1};
   SpillSegmentId next_segment_id_{1};

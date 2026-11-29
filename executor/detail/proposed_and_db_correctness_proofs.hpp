@@ -152,12 +152,16 @@ namespace tinylamb::benchmark_rematch {
   if (n == 0 || den == 0) {
     return std::nullopt;
   }
-  const uint64_t rank = (static_cast<uint64_t>(n) * num + den - 1U) / den;
+  const unsigned __int128 rank =
+      (static_cast<unsigned __int128>(n) * static_cast<unsigned __int128>(num) +
+       static_cast<unsigned __int128>(den) - 1U) /
+      static_cast<unsigned __int128>(den);
   if (rank == 0) {
     return size_t{0};
   }
-  const auto idx = static_cast<size_t>(rank - 1U);
-  return idx < n ? idx : (n - 1U);
+  const unsigned __int128 idx = rank - 1U;
+  return idx < static_cast<unsigned __int128>(n) ? static_cast<size_t>(idx)
+                                                 : (n - 1U);
 }
 
 }  // namespace tinylamb::benchmark_rematch

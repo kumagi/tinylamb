@@ -3,12 +3,16 @@
 #include "executor/detail/columnar_table.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "common/query_parallelism.hpp"
+#include "common/status_or.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
@@ -233,6 +237,78 @@ TEST(ColumnarTableTest, GatheredSliceFallsBackWhenChunksShorterThanRows) {
             Status::kSuccess);
   ASSERT_EQ(out.size(), 1U);
   EXPECT_TRUE(out[0][0].IsNull());
+}
+
+TEST(ColumnarTableTest, ParallelCoalescePreservesNullsAndGatheredValues) {
+  constexpr size_t kRows = 20'000;
+  const auto columns = [](ValueType type) {
+    return Schema("t", {Column("a", type), Column("b", type)});
+  };
+  struct Domain {
+    Value left;
+    Value right;
+  };
+  const std::array domains{
+      Domain{Value(-3), Value(4)},
+      Domain{Value::Date("2000-01-01"), Value::Date("2000-01-02")},
+      Domain{Value(1.5), Value(2.5)}, Domain{Value("left"), Value("right")}};
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 4);
+  const auto coalesce =
+      FunctionCallExp("coalesce", {ColumnValueExp("a"), ColumnValueExp("b")});
+
+  for (const auto& [a, b] : domains) {
+    SCOPED_TRACE(a);
+    const Schema schema = columns(a.type);
+    const Schema output(
+        "out", {Column("coalesced", a.type), Column("original", a.type)});
+    const auto plan = CompiledColumnarProjection::Compile(
+        {coalesce, ColumnValueExp("b")}, schema, output);
+    ASSERT_EQ(plan.items.size(), 2U);
+    ASSERT_EQ(plan.items[0].kind,
+              CompiledColumnarProjection::Kind::kNullCoalesce);
+    auto flat = std::make_shared<ColumnarTable>();
+    ColumnarChunk chunk;
+    chunk.InitFromSchema(schema, kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      chunk.AppendRow(Row({i % 4 < 2 ? a : Value(), i % 2 == 0 ? b : Value()}));
+    }
+    flat->AppendChunk(std::move(chunk));
+    auto indices = std::make_shared<ChunkGatherIndex>();
+    indices->source_table = flat;
+    indices->src_chunks.assign(kRows, 0);
+    indices->src_rows.resize(kRows);
+    std::iota(indices->src_rows.begin(), indices->src_rows.end(), uint32_t{0});
+    ColumnarChunk gathered_chunk;
+    gathered_chunk.rows = kRows;
+    gathered_chunk.columns.resize(2);
+    for (size_t col = 0; col < 2; ++col) {
+      gathered_chunk.columns[col].SetGathered(indices, col, a.type, false,
+                                              false, true, true);
+    }
+    ColumnarTable gathered;
+    gathered.AppendChunk(std::move(gathered_chunk));
+
+    for (const ColumnarTable* input :
+         {static_cast<const ColumnarTable*>(flat.get()),
+          static_cast<const ColumnarTable*>(&gathered)}) {
+      ASSIGN_OR_ASSERT_FAIL(
+          std::optional<std::shared_ptr<ColumnarTable>>, result,
+          relational_detail::TryProjectColumnarTable(plan, *input));
+      ASSERT_TRUE(result);
+      std::vector<Row> actual;
+      ASSERT_EQ(relational_detail::MaterializeColumnarTableToRows(
+                    **result, output, &actual, nullptr),
+                Status::kSuccess);
+
+      ASSERT_EQ(actual.size(), kRows);
+      const std::array expected{Row({a, b}), Row({a, Value()}), Row({b, b}),
+                                Row({Value(), Value()})};
+      for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_EQ(actual[i], expected[i % expected.size()]) << i;
+      }
+    }
+  }
 }
 
 TEST(ColumnarTableTest, EstimatedBytesDeduplicatesMoreThanFourGatherIndices) {

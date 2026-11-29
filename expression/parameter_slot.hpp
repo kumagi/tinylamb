@@ -420,21 +420,23 @@ inline bool ContainsParameterSlot(  // NOLINT(misc-no-recursion)
           ContainsParameterSlot(window.frame_end.offset)) {
         return true;
       }
-      return std::ranges::any_of(window.args, [](const Expression& arg) {
-               return ContainsParameterSlot(arg);
-             }) ||
+      return std::ranges::any_of(window.args,
+                                 [](const Expression& arg) {
+                                   return ContainsParameterSlot(arg);
+                                 }) ||
              std::ranges::any_of(window.partition_by,
                                  [](const Expression& key) {
                                    return ContainsParameterSlot(key);
                                  }) ||
-             std::ranges::any_of(window.inner_order_by,
-                                 [](const WindowOrderTerm& term) {
-                                   return ContainsParameterSlot(term.expression);
-                                 }) ||
-             std::ranges::any_of(window.order_by,
-                                 [](const WindowOrderTerm& term) {
-                                   return ContainsParameterSlot(term.expression);
-                                 });
+             std::ranges::any_of(
+                 window.inner_order_by,
+                 [](const WindowOrderTerm& term) {
+                   return ContainsParameterSlot(term.expression);
+                 }) ||
+             std::ranges::any_of(
+                 window.order_by, [](const WindowOrderTerm& term) {
+                   return ContainsParameterSlot(term.expression);
+                 });
     }
     default:
       return false;
@@ -547,7 +549,18 @@ inline Expression SlotizeLiterals(  // NOLINT(misc-no-recursion)
   }
   switch (expression->Type()) {
     case TypeTag::kConstantValue: {
-      if (dynamic_cast<const ParameterSlot*>(expression.get()) != nullptr) {
+      if (const auto* existing =
+              dynamic_cast<const ParameterSlot*>(expression.get());
+          existing != nullptr) {
+        if (expected != nullptr) {
+          if (*slot_cursor >= expected->size() ||
+              (*expected)[*slot_cursor] != existing->GetValue()) {
+            if (ok != nullptr) {
+              *ok = false;
+            }
+            return expression;
+          }
+        }
         if (slots != nullptr) {
           slots->push_back(expression);
         }

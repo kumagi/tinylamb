@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b41d90c06e
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LexSuccessor_PageVerdict
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b41d90c06e.V1 (sum_map_left_mul)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (sum_map_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (sum_map_add)
 
@@ -38,11 +40,6 @@ private theorem inBox_iff (q : Box) (r : Point) :
 
 
 
-private theorem sum_map_left_mul (rs : Rows) (c : Int) :
-    (rs.map (fun r => c * r.2)).sum = c * (rs.map Prod.snd).sum := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih => simp [ih, Int.mul_add]
 
 private theorem uniform_weight (g : Page) (q : Box) (hg : valid g) :
     match uniform g q with

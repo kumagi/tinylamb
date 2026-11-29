@@ -115,8 +115,8 @@ theorem Q57_DeviationBandFilterBeforeNeighborJoinGoal : Q57_DeviationBandFilterB
             (fun p : Int × Int => (m, p))) = (fun _ => keep m) := rfl
         rw [hpred]
         have hfilterTrue : (neighbors m.1).filter (fun _ => true) = neighbors m.1 :=
-      List.filter_eq_self.mpr (fun _ _ => rfl)
-    by_cases hm : keep m = true <;> simp [hm, hfilterTrue]
+          List.filter_eq_self.mpr (fun _ _ => rfl)
+        by_cases hm : keep m = true <;> simp [hm, hfilterTrue]
       by_cases hm : keep m = true <;>
         simp [List.flatMap_cons, List.filter_append, List.filter_cons, hm, hhead, ih]
   exact hfilter months

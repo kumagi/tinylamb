@@ -28,10 +28,16 @@ struct PostgresServerOptions {
   // One message per session is in flight. TEMP/UDF sessions and DDL retain
   // the frontend's thread-local affinity on the event loop.
   // Unset selects std::thread::hardware_concurrency() (capped at 16); an
-  // explicit 0 starts a degraded pool where every task runs inline.
+  // explicit 0 starts no worker threads (reads, DML/transactions, and cleanup
+  // tasks all run inline on the event loop; SQLSTATE 53000 is only returned if
+  // a worker-dispatched task races with server shutdown).
   std::optional<size_t> read_worker_threads{};
-  // Connections beyond this limit are shed immediately (client sees EOF).
+  // Connections beyond this limit are rejected with FATAL SQLSTATE 53300
+  // ("too many connections") before closing the socket.
   size_t max_connections{1024};
+  // Per-session caps on extended-query prepared statements and portals.
+  size_t max_prepared_statements{1024};
+  size_t max_portals{1024};
   // Truncate a torn/unparsable WAL tail to its intact prefix at boot instead
   // of treating the corruption as fatal (see RecoveryManager).
   bool force_recovery{false};
@@ -63,7 +69,10 @@ class PostgresServer {
 
   bool Listen(std::string* error);
   int Run(std::string* error);
+  // Thread-safe stop serialized with direct reply publishing.
   void RequestStop();
+  // Async-signal-safe stop for SIGINT/SIGTERM handlers (no mutex locks).
+  void RequestStopFromSignal() noexcept;
   [[nodiscard]] uint16_t BoundPort() const;
   [[nodiscard]] size_t ReadWorkerCount() const;
   [[nodiscard]] size_t PeakConcurrentReadQueries() const;

@@ -680,7 +680,8 @@ TEST_F(SqlFunctionEdgeTest, ErrorTable) {
       "SELECT CODE_POINTS_TO_BYTES([256])",
       "SELECT TRANSLATE('aba', 'aa', 'xy')",
       // T2245: reciprocal trig singularities raise the division-by-zero
-      // error (SAFE. wrapping is a separate unimplemented feature).
+      // error (SAFE.<fn> suppresses them to NULL; see
+      // sql_function_coverage_test).
       "SELECT CSC(0)",
       "SELECT COT(0)",
       "SELECT CSCH(0)",

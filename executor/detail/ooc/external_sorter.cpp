@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 
 #include <algorithm>
@@ -13,6 +12,7 @@
 #include <utility>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value_type.hpp"
@@ -171,7 +171,8 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
 // Lean proof: lean/TinylambOpt/ResearchProofs/PackedOrderKey.lean (sound)
 // Lean proof: lean/TinylambOpt/ResearchProofs/StableRadix.lean (sound)
 bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
-  const char* disable_env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
+  const char* disable_env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
   if (disable_env != nullptr && std::strcmp(disable_env, "1") == 0) {
     return false;
   }
@@ -265,6 +266,9 @@ bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
         .idx = static_cast<uint32_t>(i)};
   }
 
+  if (entries.empty()) {
+    return true;
+  }
   for (unsigned shift = 0; shift < 64; shift += 8) {
     std::array<uint32_t, 256> counts{};
     const auto first_byte =
@@ -391,8 +395,9 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
     const size_t col = options_.keys[i].column_index;
     if (col < chunk.ColumnCount() &&
         (chunk.ColumnAt(col).Type() == ValueType::kVarChar ||
-         chunk.ColumnAt(col).IsHeterogeneous())) { return false;
-}
+         chunk.ColumnAt(col).IsHeterogeneous())) {
+      return false;
+    }
   }
   const Row& heap_root = run_rows_.front();
   for (size_t i = 0; i < sql_key_count; ++i) {
@@ -626,6 +631,12 @@ Status ExternalSorter::FlushCurrentRun() {
   if (in_limit_heap_) {
     in_limit_heap_ = false;
   }
+  try {
+    run_segments_.reserve(run_segments_.size() + 1);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "ExternalSorter run directory out of memory");
+  }
   SpillSegmentId seg = kInvalidSpillSegmentId;
   RETURN_IF_FAIL(WriteSortedRun(&run_rows_, &seg));
   run_segments_.push_back(seg);
@@ -779,13 +790,15 @@ Status ExternalSorter::AddRow(Row&& row) {
   try {
     run_rows_.push_back(std::move(row));
   } catch (const std::bad_alloc&) {
-    if (row_grant_reserved) { grant_cache_->Release(row_bytes);
-}
+    if (row_grant_reserved) {
+      grant_cache_->Release(row_bytes);
+    }
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "ExternalSorter row buffer out of memory");
   } catch (const std::length_error&) {
-    if (row_grant_reserved) { grant_cache_->Release(row_bytes);
-}
+    if (row_grant_reserved) {
+      grant_cache_->Release(row_bytes);
+    }
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "ExternalSorter row buffer too large");
   }
@@ -805,7 +818,7 @@ Status ExternalSorter::AddChunk(const DataChunk& chunk) {
   return Status::kSuccess;
 }
 
-Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) {
+Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) try {
   if (stream->eof) {
     return Status::kSuccess;
   }
@@ -829,6 +842,12 @@ Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) {
     }
   }
   return Status::kSuccess;
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "ExternalSorter merge stream read out of memory");
+} catch (const std::length_error&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "ExternalSorter merge stream read too large");
 }
 
 void ExternalSorter::ComputeMergeGeometry(
@@ -984,16 +1003,21 @@ Status ExternalSorter::Finish() {
                        "spill store is no longer alive");
   }
   if (!spilled_) {
-    if (in_limit_heap_) {
-      auto less_fn = [this](const Row& a, const Row& b) {
-        return RowPrecedes(a, b);
-      };
-      std::sort_heap(run_rows_.begin(), run_rows_.end(), less_fn);
-      in_limit_heap_ = false;
-    } else if (!TrySortRowsPackedTwoKey(&run_rows_)) {
-      std::stable_sort(
-          run_rows_.begin(), run_rows_.end(),
-          [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
+    try {
+      if (in_limit_heap_) {
+        auto less_fn = [this](const Row& a, const Row& b) {
+          return RowPrecedes(a, b);
+        };
+        std::sort_heap(run_rows_.begin(), run_rows_.end(), less_fn);
+        in_limit_heap_ = false;
+      } else if (!TrySortRowsPackedTwoKey(&run_rows_)) {
+        std::stable_sort(
+            run_rows_.begin(), run_rows_.end(),
+            [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
+      }
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "ExternalSorter::Finish out of memory");
     }
     if (options_.limit.has_value() && run_rows_.size() > *options_.limit) {
       run_rows_.resize(*options_.limit);
@@ -1119,7 +1143,8 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
     try {
       stream.block_rows.insert(stream.block_rows.begin(), std::move(emitted));
       stream.row_idx = 0;
-    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the primary failure.
+    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the
+                                       // primary failure.
       // Best effort: even if the row cannot be restored, report the real
       // failure instead of leaking an exception across this Status path.
     }
@@ -1133,7 +1158,8 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
     try {
       stream.block_rows.insert(stream.block_rows.begin(), std::move(emitted));
       stream.row_idx = 0;
-    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the primary failure.
+    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the
+                                       // primary failure.
       // Best effort, as above: report the real failure either way.
     }
     return key_status;

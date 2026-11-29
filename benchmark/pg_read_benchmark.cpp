@@ -22,8 +22,8 @@
 namespace {
 
 using tinylamb::platform::IsValidSocketFd;
-using tinylamb::platform::SocketFd;
 using tinylamb::platform::kInvalidSocketFd;
+using tinylamb::platform::SocketFd;
 
 // One thread plus one barrier slot per client; an unbounded value turns
 // clients.reserve() and the barrier into a multi-GiB allocation (or a
@@ -75,8 +75,10 @@ bool SendAll(SocketFd fd, const std::string& bytes) {
   return true;
 }
 
-bool ReadUntilReady(SocketFd fd, bool* server_error,
-                    const std::atomic<bool>* stopping = nullptr) {
+enum class ReadStatus { kReady, kStopped, kError };
+
+ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
+                          const std::atomic<bool>* stopping = nullptr) {
   std::string input;
   while (true) {
     pollfd descriptor{.fd = static_cast<decltype(pollfd::fd)>(fd),
@@ -86,24 +88,28 @@ bool ReadUntilReady(SocketFd fd, bool* server_error,
         tinylamb::platform::PollSockets(&descriptor, 1, 100);
     if (poll_result == 0) {
       if (stopping != nullptr && stopping->load()) {
-        return false;
+        return ReadStatus::kStopped;
       }
       continue;
     }
     if (poll_result < 0) {
-      return false;
+      return ReadStatus::kError;
     }
     std::array<char, 8192> buffer{};
     const ssize_t received =
         tinylamb::platform::RecvSocket(fd, buffer.data(), buffer.size(), 0);
     if (received <= 0) {
-      return false;
+      return ReadStatus::kError;
     }
     input.append(buffer.data(), static_cast<size_t>(received));
+    constexpr uint32_t kMaxFrameBytes = 64U * 1024U * 1024U;
     size_t cursor = 0;
     while (cursor + 5 <= input.size()) {
       const uint32_t length = ReadUint32(input, cursor + 1);
-      if (length < 4 || cursor + 1 + length > input.size()) {
+      if (length < 4 || length > kMaxFrameBytes) {
+        return ReadStatus::kError;
+      }
+      if (cursor + 1 + length > input.size()) {
         break;
       }
       const char type = input[cursor];
@@ -112,7 +118,7 @@ bool ReadUntilReady(SocketFd fd, bool* server_error,
       }
       cursor += 1 + length;
       if (type == 'Z') {
-        return true;
+        return ReadStatus::kReady;
       }
     }
     if (cursor != 0) {
@@ -151,7 +157,8 @@ std::string QueryMessage(std::string_view query) {
 }
 
 SocketFd Connect(const Options& options) {
-  const SocketFd fd = tinylamb::platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+  const SocketFd fd =
+      tinylamb::platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
   if (!IsValidSocketFd(fd)) {
     return kInvalidSocketFd;
   }
@@ -166,7 +173,7 @@ SocketFd Connect(const Options& options) {
     return kInvalidSocketFd;
   }
   bool server_error = false;
-  if (!ReadUntilReady(fd, &server_error) || server_error) {
+  if (ReadUntilReady(fd, &server_error) != ReadStatus::kReady || server_error) {
     tinylamb::platform::CloseSocket(fd);
     return kInvalidSocketFd;
   }
@@ -275,38 +282,46 @@ int main(int argc, char** argv) {
   try {
     for (size_t i = 0; i < options.clients; ++i) {
       clients.emplace_back([&] {
-      const SocketFd fd = Connect(options);
-      if (!IsValidSocketFd(fd)) {
-        errors.fetch_add(1);
-        ready.arrive_and_drop();
-        return;
-      }
-      ready.arrive_and_wait();
-      if (stopping.load()) {
-        tinylamb::platform::CloseSocket(fd);
-        return;
-      }
-      while (!stopping.load()) {
-        bool server_error = false;
-        if (!SendAll(fd, query_message) ||
-            !ReadUntilReady(fd, &server_error, &stopping) ||
-            server_error) {
+        const SocketFd fd = Connect(options);
+        if (!IsValidSocketFd(fd)) {
           errors.fetch_add(1);
-          break;
+          ready.arrive_and_drop();
+          return;
         }
-        if (measuring.load()) {
-          completed.fetch_add(1);
+        ready.arrive_and_wait();
+        if (stopping.load()) {
+          tinylamb::platform::CloseSocket(fd);
+          return;
         }
-      }
-      if (!SendAll(fd, std::string("X\0\0\0\4", 5))) {
-        std::cerr << "warning: failed to send Terminate message\n";
-      }
-      tinylamb::platform::CloseSocket(fd);
+        while (!stopping.load()) {
+          bool server_error = false;
+          if (!SendAll(fd, query_message)) {
+            errors.fetch_add(1);
+            break;
+          }
+          const ReadStatus status =
+              ReadUntilReady(fd, &server_error, &stopping);
+          if (status == ReadStatus::kStopped) {
+            break;
+          }
+          if (status != ReadStatus::kReady || server_error) {
+            errors.fetch_add(1);
+            break;
+          }
+          if (measuring.load()) {
+            completed.fetch_add(1);
+          }
+        }
+        if (!SendAll(fd, std::string("X\0\0\0\4", 5))) {
+          std::cerr << "warning: failed to send Terminate message\n";
+        }
+        tinylamb::platform::CloseSocket(fd);
       });
     }
   } catch (const std::system_error& error) {
     stopping.store(true);
-    for (size_t missing = clients.size(); missing < options.clients; ++missing) {
+    for (size_t missing = clients.size(); missing < options.clients;
+         ++missing) {
       ready.arrive_and_drop();
     }
     ready.arrive_and_wait();

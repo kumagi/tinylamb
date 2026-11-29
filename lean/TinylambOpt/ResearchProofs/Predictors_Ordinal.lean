@@ -4,6 +4,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_3f5373dad1
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_a6baa11d7b
 import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_406ca3f8f4
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -24,6 +25,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.Ordinal
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (unzig_zig)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_406ca3f8f4.V1 (encode_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_bcd3fa9229.V1 (max?_some_of_ne_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5502c0a99b.V1 (uleb_len_le_iff uleb_len_le_one uleb_len_le_succ)
@@ -38,13 +40,6 @@ set_option maxHeartbeats 0
 
 /-! ## Shared helpers -/
 
-private theorem unzig_zig (x : Int) : unzig (zig x) = x := by
-  cases x with
-  | ofNat n =>
-      simp [zig, unzig]
-  | negSucc n =>
-      simp [zig, unzig]
-      omega
 
 private theorem roundtrip_general (p : Predict) (side : Nat → Int) (i : Nat) (h xs : List Int) :
     restore p side i h (encode p side i h xs) = xs := by

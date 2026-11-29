@@ -43,10 +43,10 @@ Status Rewind(std::FILE* file) {
   return Status::kSuccess;
 }
 
-// Spill placement follows the engine-wide knobs -- TINYLAMB_TEMP via
-// ProcessMemoryBudget::ResolveTempDirectory(), the same directory SpillStore
-// and the rest of the OOC machinery honor -- instead of std::tmpfile()'s
-// fixed P_tmpdir.  The unlinked fd keeps tmpfile()'s auto-delete contract.
+// Spill placement follows TINYLAMB_TEMP via
+// ProcessMemoryBudget::ResolveTempDirectory() instead of std::tmpfile()'s
+// fixed P_tmpdir (note: SpillStore honors TINYLAMB_TEMP_DIR independently).
+// The unlinked fd keeps tmpfile()'s auto-delete contract.
 std::FILE* OpenRunFile() {
   const int fd = platform::OpenUnlinkedTempFile(
       ProcessMemoryBudget::ResolveTempDirectory());
@@ -153,7 +153,9 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
     Run* borrowed{nullptr};
     std::optional<Run> owned;
     [[nodiscard]] const Run& Get() const { return owned ? *owned : *borrowed; }
-    [[nodiscard]] bool HasValue() const { return borrowed != nullptr || owned.has_value(); }
+    [[nodiscard]] bool HasValue() const {
+      return borrowed != nullptr || owned.has_value();
+    }
   };
   // Each level holds either an original run or a newly merged temporary.
   // Original files are untouched until every merge has succeeded.

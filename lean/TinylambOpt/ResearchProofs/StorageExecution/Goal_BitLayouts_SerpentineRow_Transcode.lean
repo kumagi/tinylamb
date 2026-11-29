@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_c3ef9a35f0
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_324c7d8bf5
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c102a1e698
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -17,6 +18,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_SerpentineRow_Transcode
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c102a1e698.V1 (atByte_little)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_c3ef9a35f0.V1 (word_congr_mod)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_324c7d8bf5.V1 (bit_sum_mod byte_testBit image_eq_imgAcc imgAcc imgAcc_bit pos pos_inj pos_lt pos_ne_of_row_ne rowStep rowStep_bit rowStep_testBit zipIdx_foldl_eq)
 
@@ -40,12 +42,6 @@ private def check (N W : Nat) : Bool :=
 #eval check 5 5
 
 
-private theorem atByte_little (n k j : Nat) :
-    atByte (little n k) j = if j < k then (n / 256 ^ j) % 256 else 0 := by
-  simp [atByte, little]
-  split
-  · simp [*]
-  · simp [*]
 
 private theorem file_bit (n k p : Nat) (hp : p < 8*k) :
     (atByte (little n k) (p/8)).testBit (p%8) = n.testBit p := by

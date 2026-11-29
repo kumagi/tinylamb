@@ -798,7 +798,6 @@ ColumnarStageSchedule BuildColumnarStageSchedule(
       }
     }
   }
-  sched.col_in_payload = std::move(payload_needed);
   return sched;
 }
 
@@ -1001,8 +1000,9 @@ StatusOr<std::optional<Relation>> TryFoldTlcsBoundaryAggregate(
   const bool frequency =
       keys.size() <= 1 && aggregates.size() == 1 &&
       aggregates[0].kind == ColAggKind::kCountStar &&
-      (grouped_count || (preds.compares.size() == 1 && preds.nulls.empty() &&
-                         preds.inlists.empty()));
+      (grouped_count ||
+       (preds.compares.size() == 1 && preds.nulls.empty() &&
+        preds.inlists.empty() && preds.derived_compares.empty()));
   if (!extrema && !frequency) {
     return std::nullopt;
   }
@@ -1200,7 +1200,11 @@ StatusOr<std::optional<Relation>> TryFoldTlcsBoundaryAggregate(
     return false;
   });
   const size_t cap =
-      stmt.HasLimit() ? stmt.Offset() + stmt.Limit() : rows.size();
+      !stmt.HasLimit()
+          ? rows.size()
+          : (stmt.Offset() > std::numeric_limits<size_t>::max() - stmt.Limit()
+                 ? std::numeric_limits<size_t>::max()
+                 : stmt.Offset() + stmt.Limit());
   Relation result(runtime);
   std::vector<Column> out_cols;
   out_cols.reserve(emit.size());

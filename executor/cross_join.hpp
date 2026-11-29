@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "executor/executor_base.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -55,6 +56,7 @@ class CrossJoin : public ExecutorBase {
   bool table_constructed_{false};
   std::vector<Row> right_table_;
   std::vector<Row>::iterator right_iter_;
+  QueryMemoryCharge right_charge_;
 };
 
 }  // namespace tinylamb

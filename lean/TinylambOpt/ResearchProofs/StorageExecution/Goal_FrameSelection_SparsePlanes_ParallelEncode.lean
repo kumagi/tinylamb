@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_7a28641168
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_93b2cd7eda
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -15,58 +16,14 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SparsePlanes_ParallelEncode
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_93b2cd7eda.V1 (charge_append parts_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_7a28641168.V1 (mergeSort_head_min objective parts_ne_nil plan_mem_parts plan_min)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SparsePlanes
 
 -- Joining two partitions of adjacent chunks gives a partition of the concatenation.
-private theorem parts_append (a b : List Nat) (pa pb : List (List Nat))
-    (ha : pa ∈ parts a) (hb : pb ∈ parts b) : pa ++ pb ∈ parts (a ++ b) := by
-  induction a generalizing pa with
-  | nil =>
-      simp [parts] at ha
-      subst pa
-      simpa using hb
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at ha
-      rcases ha with ⟨ps', hps', hmem⟩
-      have hrec : ps' ++ pb ∈ parts (xs ++ b) := ih ps' hps'
-      rw [List.cons_append, parts]
-      cases ps' with
-      | nil =>
-          dsimp only at hmem
-          have hsing : pa = [[x]] := by simpa using hmem
-          subst pa
-          simp only [List.nil_append, List.cons_append]
-          cases pb with
-          | nil =>
-              exact List.mem_flatMap.mpr ⟨[], by simpa using hrec, by simp⟩
-          | cons b1 brest =>
-              exact List.mem_flatMap.mpr ⟨b1 :: brest, by simpa using hrec, by simp⟩
-      | cons a1 rest =>
-          have hmem' : pa = [x] :: a1 :: rest ∨ pa = (x :: a1) :: rest := by
-            simpa only [List.mem_cons, List.not_mem_nil, or_false] using hmem
-          rcases hmem' with rfl | rfl
-          · cases pb with
-            | nil =>
-                simp only [List.append_nil]
-                exact List.mem_flatMap.mpr ⟨a1 :: rest, by simpa using hrec, by simp⟩
-            | cons b1 brest =>
-                simp only [List.cons_append]
-                exact List.mem_flatMap.mpr ⟨a1 :: (rest ++ b1 :: brest), hrec, by simp⟩
-          · cases pb with
-            | nil =>
-                simp only [List.append_nil]
-                exact List.mem_flatMap.mpr ⟨a1 :: rest, by simpa using hrec, by simp⟩
-            | cons b1 brest =>
-                simp only [List.cons_append]
-                exact List.mem_flatMap.mpr ⟨a1 :: (rest ++ b1 :: brest), hrec, by simp⟩
 
-private theorem charge_append (f : Writer) (fee : Nat) (ps qs : List (List Nat)) :
-    charge f fee (ps ++ qs) = charge f fee ps + charge f fee qs := by
-  unfold charge
-  simp [List.map_append, List.sum_append]
 
 
 

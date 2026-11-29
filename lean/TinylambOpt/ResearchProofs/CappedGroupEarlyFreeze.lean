@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.CappedGroupEarlyFreeze
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fa331e4c0f
 
 /-!
 Proved
@@ -13,6 +14,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.CappedGroupEarlyFre
 -/
 
 namespace TinylambOpt.ResearchProofs.CappedGroupEarlyFreeze
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fa331e4c0f.V1 (take_eq_self_of_le)
 
 open TinylambOpt.ResearchGoals.CappedGroupEarlyFreeze
 
@@ -111,18 +113,6 @@ private theorem filter_predKeys_self (m : List (Int × Nat)) :
   intro p hp
   simp [predKeys, fst_mem_keys hp]
 
-private theorem take_eq_self_of_le {α : Type} (l : List α) {n : Nat} (h : l.length ≤ n) :
-    l.take n = l := by
-  induction l generalizing n with
-  | nil => simp
-  | cons a t ih =>
-      cases n with
-      | zero => simp at h
-      | succ n =>
-          simp only [List.length_cons] at h
-          have h' : t.length ≤ n := by omega
-          rw [List.take_cons (Nat.succ_pos n)]
-          simp [ih h']
 
 private theorem stepFrozen_of_mem (lim : Nat) (m : List (Int × Nat)) (k : Int)
     (h : k ∈ keys m) : stepFrozen lim m k = addGroupCount m k := by

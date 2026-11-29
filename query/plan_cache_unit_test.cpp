@@ -423,4 +423,72 @@ TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
   ForgetThreadCompiledPlan(fp, bits_off);
 }
 
+TEST(PlanCacheToggleInvalidationTest,
+     MemorySettingsIsolateCachedPlansWithoutErasing) {
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession session_scope(&session);
+
+  const auto* dummy_db = reinterpret_cast<const Database*>(0x234567);
+  const uint64_t epoch = 7;
+  const uint64_t opt_bits = CurrentPlanOptToggleBits();
+  const std::string fp = "SELECT * FROM mem_cache_test";
+
+  const PlanMemorySettings settings_a{
+      .process_limit = 64U * 1024U * 1024U,
+      .operator_limit = 8U * 1024U * 1024U,
+      .always_spill = false,
+  };
+  const PlanMemorySettings settings_b{
+      .process_limit = 16U * 1024U * 1024U,
+      .operator_limit = 2U * 1024U * 1024U,
+      .always_spill = true,
+  };
+
+  auto plan_a = std::make_shared<CompiledPlan>();
+  plan_a->database = dummy_db;
+  plan_a->epoch = epoch;
+  plan_a->opt_bits = opt_bits;
+  plan_a->memory_settings = settings_a;
+  StoreThreadCompiledPlan(fp, plan_a);
+  PreparedPlanCache::Instance().Store(fp, plan_a);
+
+  // Looking up under different memory settings misses without evicting plan_a.
+  EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_b),
+            nullptr);
+  EXPECT_EQ(PreparedPlanCache::Instance().Find(fp, dummy_db, epoch, opt_bits,
+                                               settings_b),
+            nullptr);
+  EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_a),
+            plan_a);
+  EXPECT_EQ(PreparedPlanCache::Instance().Find(fp, dummy_db, epoch, opt_bits,
+                                               settings_a),
+            plan_a);
+
+  auto plan_b = std::make_shared<CompiledPlan>();
+  plan_b->database = dummy_db;
+  plan_b->epoch = epoch;
+  plan_b->opt_bits = opt_bits;
+  plan_b->memory_settings = settings_b;
+  StoreThreadCompiledPlan(fp, plan_b);
+  PreparedPlanCache::Instance().Store(fp, plan_b);
+
+  EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_a),
+            plan_a);
+  EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_b),
+            plan_b);
+  EXPECT_EQ(PreparedPlanCache::Instance().Find(fp, dummy_db, epoch, opt_bits,
+                                               settings_a),
+            plan_a);
+  EXPECT_EQ(PreparedPlanCache::Instance().Find(fp, dummy_db, epoch, opt_bits,
+                                               settings_b),
+            plan_b);
+
+  ForgetThreadCompiledPlan(fp, opt_bits, settings_a);
+  EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_a),
+            nullptr);
+  EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, opt_bits, settings_b),
+            plan_b);
+  ForgetThreadCompiledPlan(fp, opt_bits, settings_b);
+}
+
 }  // namespace tinylamb

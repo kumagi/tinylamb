@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.ExecutorResources
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6af88742f5
 
 /-!
 SQL operators may batch or defer work under the modeled memory and resource ownership
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Pipeline_CriticalCut
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6af88742f5.V1 (max?_getD_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Pipeline Pipeline
@@ -43,12 +45,6 @@ private theorem cutTerm_cons (p s : Nat) (rest : List Job) (i : Nat) :
     cutTerm ((p,s)::rest) (i+1) = p + cutTerm rest i := by
   simp [cutTerm, Nat.add_assoc]
 
-private theorem max?_cons_getD (x : Nat) (xs : List Nat) :
-    (x :: xs).max?.getD 0 = max x (xs.max?.getD 0) := by
-  rw [List.max?_cons]
-  cases xs.max? with
-  | none => simp
-  | some m => simp
 
 /-- Adding a constant to every element of a list adds it to the maximum,
     provided the head already dominates that constant. -/
@@ -59,9 +55,9 @@ private theorem max?_map_add_aux (p : Nat) : ∀ (a : Nat) (l : List Nat), p ≤
   | nil =>
       simp [Nat.max_eq_left hle]
   | cons v vs ih =>
-      rw [List.map_cons, max?_cons_getD]
+      rw [List.map_cons, max?_getD_cons]
       rw [ih (p+v) (by omega)]
-      rw [max?_cons_getD]
+      rw [max?_getD_cons]
       omega
 
 /-- The cut maximum satisfies the same one-job recurrence as the pipeline:
@@ -83,10 +79,10 @@ private theorem cutMax_cons (p s : Nat) (rest : List Job) :
   have hzero : cutTerm ((p,s)::rest) 0 = p + s + sumS rest := by
     simp [cutTerm, sumS]
     omega
-  rw [hzero, max?_cons_getD]
+  rw [hzero, max?_getD_cons]
   have hm := max?_map_add_aux p (p+s+sumS rest)
       ((rest.zipIdx 0).map (fun x => cutTerm rest x.2)) (by omega)
-  rw [max?_cons_getD] at hm
+  rw [max?_getD_cons] at hm
   simpa [cutMax, Function.comp_def] using hm
 
 /-- Closed form for running the pipeline from an already synchronized state. -/

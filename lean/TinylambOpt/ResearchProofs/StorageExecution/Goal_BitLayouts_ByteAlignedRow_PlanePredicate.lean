@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_996e483069
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8e6c1a7fcb
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_ByteAlignedRow_PlanePredicate
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8e6c1a7fcb.V2 (align8_ge)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_996e483069.V1 (little_byte_bit)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -22,12 +24,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
 open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.ByteAlignedRow
 
 /-- `align 8 w` rounds `w` up to a multiple of eight, hence is at least `w`. -/
-private theorem align8_ge (w : Nat) : w ≤ align 8 w := by
-  unfold align
-  have hdiv := Nat.div_add_mod (w + 7) 8
-  rw [Nat.mul_comm 8 ((w + 7) / 8)] at hdiv
-  have hmod := Nat.mod_lt (w + 7) (by omega : 0 < 8)
-  omega
 
 -- Physical bit position of lane `c` in row `i`: `i * align 8 w + c`.
 private def pos (i c w : Nat) : Nat := i * align 8 w + c

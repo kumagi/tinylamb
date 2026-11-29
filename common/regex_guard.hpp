@@ -39,8 +39,8 @@
 #include <string_view>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 
 namespace tinylamb {
@@ -165,10 +165,11 @@ inline CharSet PosixClassSet(std::string_view name) {
 // tiling a non-matching subject (a REGEXP_REPLACE fuzz probe hung for
 // >20 minutes on a 75-byte string). Two ambiguity shapes are caught here:
 //
-//   * a variable-length operand — "(a+)+", ".++", "(a?)+", "a+{2,}*",
-//     "(a|bc)*"; and
+//   * a variable-length operand — "(a+)+", ".++", "(a?)+", "a+{2,}*"; and
 //   * an alternation whose branches share a first character — "(a|a)+",
 //     "(x|xy)*", "(\d|\w)+".
+//     (Alternations of distinct fixed-length branches with disjoint first
+//     characters, such as "(a|bc)*", stay allowed.)
 //
 // The check is conservative: an unbounded quantifier (`*`, `+`, `{m,}`)
 // over such an operand is rejected, while lazy modifiers ("a+?"), bounded
@@ -607,8 +608,9 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
   } catch (const std::regex_error& error) {
     if (error.code() == std::regex_constants::error_complexity ||
         error.code() == std::regex_constants::error_stack) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "regular expression compilation exceeded engine limits");
+      return StatusError(
+          StatusCode::kRuntimeError,
+          "regular expression compilation exceeded engine limits");
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid regular expression: " + pattern);
@@ -634,7 +636,8 @@ inline StatusOr<std::regex> CompileCheckedRegex(const std::string& pattern) {
 //     lean/TinylambOpt/ThompsonSearch.lean (compiled_search_iff)
 inline std::atomic<bool>& FastRegexDisabledFlag() noexcept {
   static std::atomic<bool> flag = [] {
-    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_REGEX");
+    const char* env =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_REGEX");
     return env != nullptr && env[0] == '1';
   }();
   return flag;

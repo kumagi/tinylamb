@@ -34,8 +34,8 @@ StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
     }
     return true;
   }
-  const size_t end = row_in_chunk_ +
-                     std::min(cur.Size() - row_in_chunk_, max_rows);
+  const size_t end =
+      row_in_chunk_ + std::min(cur.Size() - row_in_chunk_, max_rows);
   // Append column-wise from the source so ColumnVector metadata (collation,
   // unsigned flag, heterogeneous layout) is carried over through
   // ObserveSourceCollation; RowAt()+Append() would infer it from the row's
@@ -81,11 +81,14 @@ StatusOr<bool> SpillableStoreSource::NextBatch(PipelineContext* /*ctx*/,
     active_chunk_.Reset();
     return true;
   }
-  const size_t end = active_row_ +
-                     std::min(active_chunk_.Size() - active_row_, max_rows);
-  out->Reserve(end - active_row_);
+  const size_t end =
+      active_row_ + std::min(active_chunk_.Size() - active_row_, max_rows);
+  // Append column-wise from the source so ColumnVector metadata (collation,
+  // unsigned flag, heterogeneous layout) is carried over through
+  // ObserveSourceCollation; RowAt()+Append() would infer it from the row's
+  // per-value tags only and lose a column-level collation.
   for (size_t r = active_row_; r < end; ++r) {
-    out->Append(active_chunk_.RowAt(r), active_chunk_.PositionAt(r));
+    out->AppendFrom(active_chunk_, r);
   }
   active_row_ = end;
   if (active_row_ >= active_chunk_.Size()) {
@@ -102,7 +105,13 @@ StatusOr<bool> RowVectorSource::NextBatch(PipelineContext* /*ctx*/,
     return false;
   }
   if (idx_ >= rows_.size()) {
-    rows_.clear();
+    std::vector<Row>().swap(rows_);
+    idx_ = 0;
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+      grant_cache_.reset();
+    }
+    guard_.reset();
     return false;
   }
   const size_t end = idx_ + std::min(rows_.size() - idx_, max_rows);
@@ -112,7 +121,13 @@ StatusOr<bool> RowVectorSource::NextBatch(PipelineContext* /*ctx*/,
   }
   idx_ = end;
   if (idx_ >= rows_.size()) {
-    rows_.clear();
+    std::vector<Row>().swap(rows_);
+    idx_ = 0;
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+      grant_cache_.reset();
+    }
+    guard_.reset();
   }
   return true;
 }

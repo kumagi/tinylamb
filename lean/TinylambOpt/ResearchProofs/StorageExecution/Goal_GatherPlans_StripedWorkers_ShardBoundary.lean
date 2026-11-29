@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_105f89a2b9
 import TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ebbd268a7a
 
 /-!
 Late materialization can gather payloads at selected row positions while preserving the
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GatherPlans_StripedWorkers_ShardBoundary
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ebbd268a7a.V1 (Parts parts_covers parts_covers_aux parts_first_split)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_105f89a2b9.V1 (choose_le choose_mem covers_nonempty eq_of_perm_of_pairwise_lt pairwise_lt_of_le_nodup points_mem removeAll_eq_self_of_disjoint)
 
 open TinylambOpt.ResearchGoals.StorageExecution
@@ -83,21 +85,7 @@ private theorem points_append (xs ys : List Nat)
     exact hxy a ha' b hb'
 
 
-private inductive Parts : List Nat → List Extent → Prop
-  | nil : Parts [] []
-  | singleton : (x : Nat) → (xs : List Nat) → (rest : List Extent) →
-      Parts xs rest → Parts (x :: xs) ((x, x) :: rest)
-  | bridge : (x : Nat) → (xs : List Nat) → (d : Nat) → (b : Nat) →
-      (rest : List Extent) → xs[d]? = some b →
-      Parts (xs.drop (d + 1)) rest → Parts (x :: xs) ((x, b) :: rest)
 
-private theorem parts_first_split {xs : List Nat} {a b : Nat} {rest : List Extent}
-    (h : Parts xs ((a, b) :: rest)) :
-    ∃ d, xs[d]? = some b ∧ Parts (xs.drop (d + 1)) rest := by
-  cases h with
-  | singleton x xs rest hrest => exact ⟨0, by simp, hrest⟩
-  | bridge x xs d b rest hget hrest =>
-    exact ⟨d + 1, by simpa using hget, by simpa using hrest⟩
 
 private theorem covers_parts {xs : List Nat} {ps : List Extent}
     (h : ps ∈ covers xs) : Parts xs ps := by
@@ -136,42 +124,7 @@ private theorem covers_parts {xs : List Nat} {ps : List Extent}
         obtain ⟨d, hd, hrest⟩ := parts_first_split (ih hq)
         exact .bridge x xs d e.2 rest hd hrest
 
-private theorem parts_covers_aux (n : Nat) (xs : List Nat) (ps : List Extent)
-    (hlen : xs.length = n) (h : Parts xs ps) : ps ∈ covers xs := by
-  induction n generalizing xs ps with
-  | zero =>
-    cases xs with
-    | nil =>
-      cases h
-      simp [covers]
-    | cons x xs => simp at hlen
-  | succ n ih =>
-    cases h with
-    | nil => simp [covers]
-    | singleton x xs rest hrest =>
-      have hr : rest ∈ covers xs := ih xs rest (by simp at hlen; omega) hrest
-      rw [covers]
-      exact List.mem_flatMap.mpr ⟨rest, hr, by cases rest <;> simp⟩
-    | bridge x xs d b rest hget hrest =>
-      cases xs with
-      | nil => simp at hget
-      | cons a tail =>
-        have hp : Parts (a :: tail) ((a, b) :: rest) := by
-          cases d with
-          | zero =>
-            simp only [List.getElem?_cons_zero, Option.some.injEq] at hget
-            subst b
-            exact .singleton a tail rest hrest
-          | succ d =>
-            exact .bridge a tail d b rest (by simpa using hget) hrest
-        have hq : (a, b) :: rest ∈ covers (a :: tail) :=
-          ih (a :: tail) ((a, b) :: rest) (by simp at hlen; omega) hp
-        rw [covers]
-        exact List.mem_flatMap.mpr ⟨(a, b) :: rest, hq, by simp⟩
 
-private theorem parts_covers {xs : List Nat} {ps : List Extent}
-    (h : Parts xs ps) : ps ∈ covers xs :=
-  parts_covers_aux xs.length xs ps rfl h
 
 private theorem covers_iff_parts {xs : List Nat} {ps : List Extent} :
     ps ∈ covers xs ↔ Parts xs ps :=

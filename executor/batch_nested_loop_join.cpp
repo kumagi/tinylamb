@@ -107,7 +107,16 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
   }
 
   const Row null_right(std::vector<Value>(right_schema_.ColumnCount()));
-  size_t total_bytes = 0;
+  const auto append_output = [&](Row row, RowPosition pos) -> Status {
+    const size_t bytes = EstimateRowBytesFast(row) + sizeof(RowPosition);
+    if (!charge_.TryAdd(bytes)) {
+      return StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "BatchNestedLoopJoin output exceeds query memory budget");
+    }
+    output_.emplace_back(std::move(row), pos);
+    return Status::kSuccess;
+  };
   DataChunk left_batch;
 
   while (left_ != nullptr && left_->NextBatch(&left_batch, block_size_) != 0) {
@@ -157,9 +166,7 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
           return Status::kSuccess;
         }
         matched_any = true;
-        output_.emplace_back(Row(predicate_scratch_), l_pos);
-        total_bytes += EstimateRowBytes(output_.back().first);
-        return Status::kSuccess;
+        return append_output(Row(predicate_scratch_), l_pos);
       };
 
       for (size_t b = 0; b < branch_count; ++b) {
@@ -169,6 +176,7 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
             const Status st = eval_candidate(b, r_idx);
             if (!st.ok()) {
               output_.clear();
+              charge_.ReleaseAll();
               FailWith(st);
               return true;
             }
@@ -178,6 +186,7 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
             const Status st = eval_candidate(b, static_cast<uint32_t>(r_idx));
             if (!st.ok()) {
               output_.clear();
+              charge_.ReleaseAll();
               FailWith(st);
               return true;
             }
@@ -185,21 +194,27 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
         }
       }
       if (!matched_any && kind_ == JoinKind::kLeftOuter) {
-        output_.emplace_back(l_row + null_right, l_pos);
-        total_bytes += EstimateRowBytes(output_.back().first);
+        const Status st = append_output(l_row + null_right, l_pos);
+        if (!st.ok()) {
+          output_.clear();
+          charge_.ReleaseAll();
+          FailWith(st);
+          return true;
+        }
       }
     }
   }
   if (left_ != nullptr && FailWithChildOf(*left_)) {
     output_.clear();
+    charge_.ReleaseAll();
     return true;
   }
-  charge_.Add(total_bytes);
   return true;
 }
 
 void BatchNestedLoopJoin::ExecuteBlockJoin() {
   output_.clear();
+  charge_.ReleaseAll();
   output_offset_ = 0;
 
   // Materialize right side rows
@@ -225,7 +240,19 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
   std::vector<bool> right_matched(right_rows.size(), false);
 
   bool left_exhausted = false;
-  size_t total_bytes = 0;
+  const auto append_output = [&](Row row, RowPosition pos) -> bool {
+    const size_t bytes = EstimateRowBytesFast(row) + sizeof(RowPosition);
+    if (!charge_.TryAdd(bytes)) {
+      output_.clear();
+      charge_.ReleaseAll();
+      FailWith(StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "BatchNestedLoopJoin output exceeds query memory budget"));
+      return false;
+    }
+    output_.emplace_back(std::move(row), pos);
+    return true;
+  };
   DataChunk left_batch;
   size_t left_batch_idx = 0;
 
@@ -245,6 +272,7 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     }
     if (left_ != nullptr && FailWithChildOf(*left_)) {
       output_.clear();
+      charge_.ReleaseAll();
       return;
     }
     if (left_block.empty()) {
@@ -263,6 +291,7 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
             EvaluatePredicate(left_block[i].first, r_item.first);
         if (!matches.HasValue()) {
           output_.clear();
+          charge_.ReleaseAll();
           FailWith(matches.GetStatus());
           return;
         }
@@ -271,9 +300,10 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
           right_matched[r] = true;
           if (kind_ == JoinKind::kInner || kind_ == JoinKind::kLeftOuter ||
               kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
-            output_.emplace_back(left_block[i].first + r_item.first,
-                                 left_block[i].second);
-            total_bytes += EstimateRowBytes(output_.back().first);
+            if (!append_output(left_block[i].first + r_item.first,
+                               left_block[i].second)) {
+              return;
+            }
           }
         }
       }
@@ -282,25 +312,28 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     if (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kFullOuter) {
       for (size_t i = 0; i < left_block.size(); ++i) {
         if (left_match_counts[i] == 0) {
-          output_.emplace_back(
-              left_block[i].first +
-                  Row(std::vector<Value>(right_schema_.ColumnCount())),
-              left_block[i].second);
-          total_bytes += EstimateRowBytes(output_.back().first);
+          if (!append_output(
+                  left_block[i].first +
+                      Row(std::vector<Value>(right_schema_.ColumnCount())),
+                  left_block[i].second)) {
+            return;
+          }
         }
       }
     } else if (kind_ == JoinKind::kSemi) {
       for (size_t i = 0; i < left_block.size(); ++i) {
         if (left_match_counts[i] > 0) {
-          output_.emplace_back(left_block[i].first, left_block[i].second);
-          total_bytes += EstimateRowBytes(output_.back().first);
+          if (!append_output(left_block[i].first, left_block[i].second)) {
+            return;
+          }
         }
       }
     } else if (kind_ == JoinKind::kAnti) {
       for (size_t i = 0; i < left_block.size(); ++i) {
         if (left_match_counts[i] == 0) {
-          output_.emplace_back(left_block[i].first, left_block[i].second);
-          total_bytes += EstimateRowBytes(output_.back().first);
+          if (!append_output(left_block[i].first, left_block[i].second)) {
+            return;
+          }
         }
       }
     } else if (kind_ != JoinKind::kInner && kind_ != JoinKind::kRightOuter) {
@@ -313,14 +346,13 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     const Row null_left(std::vector<Value>(left_schema_.ColumnCount()));
     for (size_t r = 0; r < right_rows.size(); ++r) {
       if (!right_matched[r]) {
-        output_.emplace_back(null_left + right_rows[r].first,
-                             right_rows[r].second);
-        total_bytes += EstimateRowBytes(output_.back().first);
+        if (!append_output(null_left + right_rows[r].first,
+                           right_rows[r].second)) {
+          return;
+        }
       }
     }
   }
-
-  charge_.Add(total_bytes);
 }
 
 void BatchNestedLoopJoin::EnsureMaterialized() {

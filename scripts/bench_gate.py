@@ -198,7 +198,6 @@ def main() -> int:
     print(f"gate threshold: {args.threshold_pct:g}% "
           f"(history: {args.history}, results: {args.results})")
     for key in sorted(set(baseline) & set(results)):
-        comparable += 1
         base_value = baseline[key]
         new_value = results[key]
         if base_value == 0:
@@ -208,6 +207,7 @@ def main() -> int:
             print(f"warning: {key}: zero baseline, skipping gate",
                   file=sys.stderr)
             continue
+        comparable += 1
         higher_better = is_higher_better(key)
         limit = (base_value * (1 + args.threshold_pct / 100.0)
                  if not higher_better

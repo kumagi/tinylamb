@@ -58,7 +58,7 @@ std::optional<uint64_t> ConstantRows(const Expression& expression) {
 }
 
 TableStatistics SampleStatistics(const TableStatistics& input,
-                                const Schema& output_schema, size_t rows) {
+                                 const Schema& output_schema, size_t rows) {
   const TableStatistics scaled = input.ScaleCardinality(rows);
   std::vector<ColumnStats> columns;
   columns.reserve(output_schema.ColumnCount());
@@ -108,7 +108,7 @@ size_t SamplePlan::EmitRowCount() const {
   // outside the size_t range; a sample never emits more rows than its input,
   // so clamp at the child's own count before the narrowing cast.
   return !(scaled < input) ? child_->EmitRowCount()
-                            : static_cast<size_t>(scaled);
+                           : static_cast<size_t>(scaled);
 }
 
 bool SamplePlan::ContainsParameterSlots() const {
@@ -133,10 +133,9 @@ bool SamplePlan::InstallParameterSlots(const std::vector<Value>& parameters,
 }
 
 void SamplePlan::Dump(std::ostream& o, int indent) const {
-  o << "Sample: ";
+  o << Indent(static_cast<size_t>(std::max(indent, 0))) << "Sample: ";
   spec_.Dump(o);
-  o << " (estimated rows: " << EmitRowCount() << ")\n"
-    << Indent(static_cast<size_t>(indent) + 2);
+  o << " (estimated rows: " << EmitRowCount() << ")\n";
   DumpChild(o, *child_, indent + 2);
 }
 

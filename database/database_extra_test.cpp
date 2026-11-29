@@ -18,6 +18,10 @@
 // concurrent commits and interleaved checkpoints, verified across a
 // simulated crash.
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -408,8 +412,7 @@ TEST_F(DatabaseExtraTest, CompactTableToTlcsWithoutCheckpointSurvivesCrash) {
   {
     TransactionContext ctx = db_->BeginContext();
     ASSERT_TRUE(RunStatement(
-        &engine, &ctx,
-        "CREATE TABLE tlcs_crash (id INT64, pad VARCHAR);"))
+        &engine, &ctx, "CREATE TABLE tlcs_crash (id INT64, pad VARCHAR);"))
         << engine.LastError();
     const std::string big(400, 'x');
     for (int i = 0; i < 60; ++i) {
@@ -433,8 +436,8 @@ TEST_F(DatabaseExtraTest, CompactTableToTlcsWithoutCheckpointSurvivesCrash) {
   SqlEngine reopened(*db_);
   TransactionContext ctx = db_->BeginReadOnlyContext();
   std::vector<Row> rows;
-  ASSERT_TRUE(RunStatement(&reopened, &ctx,
-                           "SELECT COUNT(*) FROM tlcs_crash;", &rows))
+  ASSERT_TRUE(
+      RunStatement(&reopened, &ctx, "SELECT COUNT(*) FROM tlcs_crash;", &rows))
       << reopened.LastError();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0], Value(int64_t{60}));
@@ -442,7 +445,8 @@ TEST_F(DatabaseExtraTest, CompactTableToTlcsWithoutCheckpointSurvivesCrash) {
 }
 
 TEST_F(DatabaseExtraTest, RecompactTlcsWithoutCheckpointDoesNotDuplicateRows) {
-  // Compact -> insert tail row -> checkpoint -> re-compact(write_checkpoint=false)
+  // Compact -> insert tail row -> checkpoint ->
+  // re-compact(write_checkpoint=false)
   // -> crash -> reopen must not duplicate the tail row by reading it from both
   // the overwritten .tlcs file and the checkpointed tail RowPage.
   db_->SetSynchronousCommit(true);
@@ -452,7 +456,8 @@ TEST_F(DatabaseExtraTest, RecompactTlcsWithoutCheckpointDoesNotDuplicateRows) {
     ASSERT_TRUE(
         RunStatement(&engine, &ctx, "CREATE TABLE t_recompact (id INT64);"))
         << engine.LastError();
-    ASSERT_TRUE(RunStatement(&engine, &ctx, "INSERT INTO t_recompact VALUES (5);"))
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx, "INSERT INTO t_recompact VALUES (5);"))
         << engine.LastError();
     ASSERT_SUCCESS(ctx.PreCommit());
   }
@@ -504,15 +509,31 @@ TEST_F(DatabaseExtraTest, CleanReopenSkipsNoOpEndOfRecoveryCheckpoint) {
   db_ = Database::Create(prefix_).MoveValue();
   const auto db_path = prefix_ + ".db";
   ASSERT_TRUE(std::filesystem::exists(db_path));
-  const auto before = std::filesystem::last_write_time(db_path);
+  // Backdate mtime so even a fast in-place overwrite within coarse timestamp
+  // granularity is observable, and record the POSIX inode so a temp-file
+  // rename that preserves mtime is also caught.
+  const auto backdated =
+      std::filesystem::last_write_time(db_path) - std::chrono::seconds(10);
+  std::filesystem::last_write_time(db_path, backdated);
+  const auto before_mtime = std::filesystem::last_write_time(db_path);
+#if !defined(_WIN32)
+  struct stat before_stat{};
+  ASSERT_EQ(::stat(db_path.c_str(), &before_stat), 0);
+#endif
 
   // Second reopen has nothing new to replay: the snapshot must not be
   // serialized/fsynced/renamed again.
   db_->EmulateCrash();
   db_.reset();
   db_ = Database::Create(prefix_).MoveValue();
-  const auto after = std::filesystem::last_write_time(db_path);
-  EXPECT_EQ(after, before);
+  const auto after_mtime = std::filesystem::last_write_time(db_path);
+  EXPECT_EQ(after_mtime, before_mtime);
+#if !defined(_WIN32)
+  struct stat after_stat{};
+  ASSERT_EQ(::stat(db_path.c_str(), &after_stat), 0);
+  EXPECT_EQ(after_stat.st_dev, before_stat.st_dev);
+  EXPECT_EQ(after_stat.st_ino, before_stat.st_ino);
+#endif
 
   SqlEngine reopened(*db_);
   TransactionContext verify = db_->BeginContext();

@@ -336,7 +336,8 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   if (HasPostAggItem(plan)) {
     return std::optional<Relation>{};
   }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARTITIONED_NUMERIC_AGG") != nullptr ||
+  if (::tinylamb::platform::GetEnv(
+          "TINYLAMB_DISABLE_PARTITIONED_NUMERIC_AGG") != nullptr ||
       plan.key_offsets.empty() || !plan.dependent_key_programs.empty() ||
       !plan.filter_programs.empty() || !plan.filter_disjunctions.empty() ||
       statement.Having() || statement.Distinct() || !statement.HasLimit() ||
@@ -417,7 +418,8 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   QueryMemoryCharge charge(bytes);
   const auto started = std::chrono::steady_clock::now();
   auto phase_start = started;
-  const bool trace = ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr;
+  const bool trace =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr;
   const auto phase = [&](const char* name) {
     if (trace) {
       std::cerr << "[partitioned-numeric] " << name
@@ -618,8 +620,29 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
   std::vector<Column> columns;
   columns.reserve(statement.SelectList().size());
   for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+    ValueType col_type = ValueType::kNull;
+    bool col_unsigned = false;
+    if (i < plan.emit_items.size()) {
+      const auto& item = plan.emit_items[i];
+      if (item.constant) {
+        col_type = ValueTypeOf(*item.constant);
+        col_unsigned = item.constant->IsUnsigned();
+      } else if (item.is_key) {
+        const Column& src = schema.GetColumn(plan.key_offsets[item.index]);
+        col_type = src.Type() == ValueType::kDate ? ValueType::kDate
+                                                  : ValueType::kInt64;
+      } else if (slots[item.index] == SIZE_MAX) {
+        col_type = ValueType::kInt64;
+      } else {
+        col_type = plan.aggregates[item.index].aggregate->GetType() ==
+                           AggregationType::kAvg
+                       ? ValueType::kDouble
+                       : ValueType::kInt64;
+      }
+    }
     columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                         ValueType::kNull);
+                         col_type);
+    columns.back().SetUnsigned(col_unsigned);
   }
   for (const auto& candidate : retained) {
     std::vector<Value> values;
@@ -645,8 +668,8 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
                              : Value(sum));
       }
     }
-    if (output.TotalRows() == 0) {
-      for (size_t i = 0; i < columns.size(); ++i) {
+    for (size_t i = 0; i < columns.size(); ++i) {
+      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
         columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
         columns[i].SetUnsigned(values[i].IsUnsigned());
       }
@@ -740,7 +763,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     return std::optional<Relation>{};
   }
   if ((!statement.HasLimit() &&
-       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG") != nullptr) ||
+       ::tinylamb::platform::GetEnv(
+           "TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG") != nullptr) ||
       plan.key_offsets.size() != 1 || !plan.filter_programs.empty() ||
       !plan.null_filters.empty() || !plan.filter_disjunctions.empty() ||
       statement.Distinct() || statement.WithTies() ||
@@ -1607,7 +1631,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
                       groups.begin() + static_cast<std::ptrdiff_t>(retained),
                       groups.end(), precedes);
     sorted_with_radix = true;
-  } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") == nullptr &&
+  } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
+                 nullptr &&
              groups.size() >= 1024 && plan.order_items.size() == 1) {
     const auto& item = plan.order_items[0];
     if (!item.constant && !item.is_key && !item.dependent_key &&
@@ -1664,8 +1689,30 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
   std::vector<Column> columns;
   columns.reserve(statement.SelectList().size());
   for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+    ValueType col_type = ValueType::kNull;
+    bool col_unsigned = false;
+    if (i < plan.emit_items.size()) {
+      const auto& item = plan.emit_items[i];
+      if (item.constant) {
+        col_type = ValueTypeOf(*item.constant);
+        col_unsigned = item.constant->IsUnsigned();
+      } else if (item.is_key && !item.dependent_key) {
+        if (transform_key != nullptr) {
+          if (temporal_unit != nullptr) {
+            col_type = ValueType::kVarChar;
+          }
+        } else if (numeric_dictionary) {
+          col_type = dictionary.value_type == ValueType::kDate
+                         ? ValueType::kDate
+                         : ValueType::kInt64;
+        } else {
+          col_type = ValueType::kVarChar;
+        }
+      }
+    }
     columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                         ValueType::kNull);
+                         col_type);
+    columns.back().SetUnsigned(col_unsigned);
   }
   for (const size_t code : groups) {
     std::vector<Value> values;
@@ -1701,8 +1748,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         values.push_back(aggregate_value(item.index, code));
       }
     }
-    if (output.TotalRows() == 0) {
-      for (size_t i = 0; i < columns.size(); ++i) {
+    for (size_t i = 0; i < columns.size(); ++i) {
+      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
         columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
         columns[i].SetUnsigned(values[i].IsUnsigned());
       }
@@ -1734,7 +1781,8 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
     return std::optional<Relation>{};
   }
   if ((!statement.HasLimit() &&
-       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG") != nullptr) ||
+       ::tinylamb::platform::GetEnv(
+           "TINYLAMB_DISABLE_UNBOUNDED_DICTIONARY_AGG") != nullptr) ||
       plan.key_offsets.empty() ||
       (plan.key_offsets.size() < 2 && !require_selective) ||
       plan.key_offsets.size() > 8 || !plan.dependent_key_programs.empty() ||
@@ -2402,7 +2450,8 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
                         order.begin() + static_cast<std::ptrdiff_t>(retained),
                         order.end(), precedes);
       sorted_with_radix = true;
-    } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") == nullptr &&
+    } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
+                   nullptr &&
                order.size() >= 1024 && plan.order_items.size() == 1) {
       const auto& item = plan.order_items[0];
       if (!item.constant && !item.is_key && !item.dependent_key) {
@@ -2462,8 +2511,24 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
     std::vector<Column> columns;
     columns.reserve(statement.SelectList().size());
     for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+      ValueType col_type = ValueType::kNull;
+      bool col_unsigned = false;
+      if (i < plan.emit_items.size()) {
+        const auto& item = plan.emit_items[i];
+        if (item.constant) {
+          col_type = ValueTypeOf(*item.constant);
+          col_unsigned = item.constant->IsUnsigned();
+        } else if (item.is_key &&
+                   (transforms == nullptr || item.index >= transforms->size() ||
+                    !(*transforms)[item.index])) {
+          const Column& src = schema.GetColumn(plan.key_offsets[item.index]);
+          col_type = src.Type();
+          col_unsigned = src.IsUnsigned();
+        }
+      }
       columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
-                           ValueType::kNull);
+                           col_type);
+      columns.back().SetUnsigned(col_unsigned);
     }
     for (const size_t index : order) {
       const auto& group = merged.values[index];
@@ -2478,8 +2543,8 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
           values.push_back(aggregate_value(item.index, index));
         }
       }
-      if (output.TotalRows() == 0) {
-        for (size_t i = 0; i < columns.size(); ++i) {
+      for (size_t i = 0; i < columns.size(); ++i) {
+        if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
           columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
           columns[i].SetUnsigned(values[i].IsUnsigned());
         }
@@ -2973,7 +3038,8 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
   // every small preparation wave. No expression results survive this call.
   const auto partitioned_fold = [&]() -> StatusOr<bool> {
     if (!encoded || !pure_key || !prepared_consume || input_count < 8192 ||
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARTITIONED_DICTIONARY_FOLD")) {
+        ::tinylamb::platform::GetEnv(
+            "TINYLAMB_DISABLE_PARTITIONED_DICTIONARY_FOLD")) {
       return false;
     }
     const auto* call = key->Type() == TypeTag::kFunctionCallExp

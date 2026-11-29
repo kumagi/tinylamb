@@ -646,7 +646,16 @@ std::string InferRepeatedElementType(std::string_view field) {
   }
   const std::string format_type =
       InferElementFormatType(ClassifyFieldFormat(name));
-  return format_type;
+  if (!format_type.empty()) {
+    return format_type;
+  }
+  if (name.find("int64") != std::string::npos ||
+      name.find("int32") != std::string::npos ||
+      name.find("fixed64") != std::string::npos ||
+      name.find("fixed32") != std::string::npos) {
+    return "INT64";
+  }
+  return {};
 }
 
 }  // namespace
@@ -673,7 +682,12 @@ bool ParseProtoTextEntries(std::string_view body,
       if (close == std::string_view::npos) {
         return false;
       }
-      entry.name = "[" + std::string(body.substr(i + 1, close - i - 1)) + "]";
+      const std::string_view ext_inner = body.substr(i + 1, close - i - 1);
+      if (ext_inner.empty() ||
+          ext_inner.find_first_of("\"'{}<>#[\r\n") != std::string_view::npos) {
+        return false;
+      }
+      entry.name = "[" + std::string(ext_inner) + "]";
       i = close + 1;
     } else if (IsIdentStart(body[i]) ||
                (std::isdigit(static_cast<unsigned char>(body[i])) != 0)) {
@@ -728,7 +742,8 @@ bool ParseProtoTextEntries(std::string_view body,
         const size_t start = i;
         while (i < body.size() && !IsSpaceChar(body[i]) && body[i] != ',' &&
                body[i] != ';' && body[i] != '#' && body[i] != '{' &&
-               body[i] != '}' && body[i] != '<' && body[i] != '>') {
+               body[i] != '}' && body[i] != '<' && body[i] != '>' &&
+               body[i] != '"' && body[i] != '\'') {
           ++i;
         }
         if (i == start) {
@@ -969,27 +984,26 @@ Value DecodeScalarToken(std::string_view raw_token) {
 // NULL rather than a scalar default.  Keyed by bare field name; the names
 // are unique across the modelled schema set.
 bool IsKnownMessageField(std::string_view lower_name) {
-  static const std::unordered_set<std::string>* const kFields =
-      new auto(std::unordered_set<std::string>{
-          "nested_value",
-          "nested_repeated_value",
-          "empty_message",
-          "repeated_holder",
-          "repeated_field",
-          "optional_group",
-          "optionalgroupnested",
-          "message_with_nulls",
-          "key_value",
-          "nullable_int",
-          "nullable_int_array",
-          "annotated_struct",
-          "annotated_struct_array",
-          "rewrapped_nullable_int",
-          "array_of_nullable_date",
-          "nullable_array_of_nullable_date",
-          "string_int32_map",
-      });
-  return kFields->contains(std::string(lower_name));
+  static const std::unordered_set<std::string> kFields{
+      "nested_value",
+      "nested_repeated_value",
+      "empty_message",
+      "repeated_holder",
+      "repeated_field",
+      "optional_group",
+      "optionalgroupnested",
+      "message_with_nulls",
+      "key_value",
+      "nullable_int",
+      "nullable_int_array",
+      "annotated_struct",
+      "annotated_struct_array",
+      "rewrapped_nullable_int",
+      "array_of_nullable_date",
+      "nullable_array_of_nullable_date",
+      "string_int32_map",
+  };
+  return kFields.contains(std::string(lower_name));
 }
 
 // Absent enum-typed fields read as their type's first member.  The member
@@ -1049,25 +1063,25 @@ std::optional<std::string> AbsentEnumDefault(
 // pairs map to the exact member tokens the SQL type declares.
 const std::unordered_map<std::string, std::vector<std::string>>&
 KnownEnumFields() {
-  static const std::unordered_map<std::string, std::vector<std::string>>* const
-      kMap = new auto(std::unordered_map<std::string, std::vector<std::string>>{
-          {"googlesql_test.kitchensinkpb/test_enum",
-           {"TESTENUM0", "TESTENUM1", "TESTENUM2"}},
-          {"googlesql_test.kitchensinkenumpb/required_test_enum",
-           {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
-            "TESTENUMNEGATIVE"}},
-          {"googlesql_test.kitchensinkenumpb/test_enum",
-           {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
-            "TESTENUMNEGATIVE"}},
-          {"googlesql_test.kitchensinkenumpb/repeated_test_enum",
-           {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
-            "TESTENUMNEGATIVE"}},
-          {"googlesql_test.proto3kitchensink/test_enum",
-           {"ENUM0", "ENUM1", "ENUM2"}},
-          {"googlesql_test.proto3kitchensink/repeated_test_enum",
-           {"ENUM0", "ENUM1", "ENUM2"}},
-      });
-  return *kMap;
+  static const std::unordered_map<std::string, std::vector<std::string>> kMap{
+      {"googlesql_test.kitchensinkpb/test_enum",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
+      {"googlesql_test.kitchensinkenumpb/required_test_enum",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
+      {"googlesql_test.kitchensinkenumpb/test_enum",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
+      {"googlesql_test.kitchensinkenumpb/repeated_test_enum",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
+      {"googlesql_test.proto3kitchensink/test_enum",
+       {"ENUM0", "ENUM1", "ENUM2", "ENUM2147483647"}},
+      {"googlesql_test.proto3kitchensink/repeated_test_enum",
+       {"ENUM0", "ENUM1", "ENUM2", "ENUM2147483647"}},
+  };
+  return kMap;
 }
 
 // Member list of the enum family a field belongs to, used to normalize
@@ -1111,18 +1125,22 @@ const std::vector<std::string>* EnumMembersForField(
   return nullptr;
 }
 
-// Normalizes an enum scalar token: integers within the member range become
-// their member names; unknown numbers and member tokens stay as-is.
+// Normalizes an enum scalar token: integers matching a member's proto enum
+// value become their member names; unknown numbers and member tokens stay
+// as-is.
 Value NormalizeEnumToken(const std::vector<std::string>& members,
                          const Value& parsed) {
   if (parsed.type != ValueType::kInt64) {
     return parsed;
   }
   const int64_t ord = parsed.value.int_value;
-  if (ord < 0 || static_cast<size_t>(ord) >= members.size()) {
-    return parsed;
+  for (const std::string& member : members) {
+    if (const auto member_ord = OrdinalForEnumMemberName(member);
+        member_ord && *member_ord == ord) {
+      return Value(std::string(member));
+    }
   }
-  return Value(std::string(members[static_cast<size_t>(ord)]));
+  return parsed;
 }
 
 // Formats one scalar Value as a proto TEXT token with the SOURCE type taken
@@ -1574,15 +1592,26 @@ StatusOr<std::optional<std::string>> SetFieldInBody(
   }
 
   // Intermediate segment: descend into matching message entries.
+  std::string child_type_name = type_name;
+  if (const auto* fields = FindProtoMessageFields(type_name);
+      fields != nullptr) {
+    for (const ProtoFieldSchema& field : *fields) {
+      if (NameEquals(field.name, target) && field.is_message &&
+          !field.type_name.empty()) {
+        child_type_name = type_name + "." + field.type_name;
+        break;
+      }
+    }
+  }
   std::vector<ProtoTextEntry> rewritten = entries;
   bool changed = false;
   for (ProtoTextEntry& entry : rewritten) {
     if (!NameEquals(entry.name, target) || !entry.is_message) {
       continue;
     }
-    ASSIGN_OR_RETURN(
-        std::optional<std::string>, nested,
-        SetFieldInBody(entry.text, path, depth + 1, new_value, type_name));
+    ASSIGN_OR_RETURN(std::optional<std::string>, nested,
+                     SetFieldInBody(entry.text, path, depth + 1, new_value,
+                                    child_type_name));
     if (nested.has_value()) {
       entry.text = *nested;
       changed = true;
@@ -1644,6 +1673,14 @@ StatusOr<std::optional<std::string>> TryProtoTextSetField(
 
 bool RequiredProtoField(const std::string& type_name,
                         const std::string& field) {
+  if (const auto* fields = FindProtoMessageFields(type_name);
+      fields != nullptr) {
+    for (const ProtoFieldSchema& f : *fields) {
+      if (NameEquals(f.name, field)) {
+        return f.required;
+      }
+    }
+  }
   static const std::unordered_map<std::string, std::vector<std::string>>
       kRequired = {
           {"googlesql_test.kitchensinkpb", {"int64_key_1", "int64_key_2"}},
@@ -1815,8 +1852,9 @@ struct WireFieldSpec {
 
 const std::unordered_map<std::string, std::unordered_map<int, WireFieldSpec>>&
 WireFieldMaps() {
-  static const auto* const kMap = new auto(
-      std::unordered_map<std::string, std::unordered_map<int, WireFieldSpec>>{
+  static const std::unordered_map<std::string,
+                                  std::unordered_map<int, WireFieldSpec>>
+      kMap{
           // KitchenSinkEnumPB carries three TestEnum fields; unknown members
           // are dropped from their field and preserved as "<number>: <value>"
           // raw entries (proto2 semantics).
@@ -1848,8 +1886,8 @@ WireFieldMaps() {
            {{1, {.name = "int64_val", .repeated = false}}}},
           {"googlesql_test.packedrepeatablepb",
            {{7, {.name = "repeated_bool_packed", .repeated = true}}}},
-      });
-  return *kMap;
+      };
+  return kMap;
 }
 
 bool ReadBase128(std::string_view bytes, size_t* i, uint64_t* out) {
@@ -1858,6 +1896,9 @@ bool ReadBase128(std::string_view bytes, size_t* i, uint64_t* out) {
   while (*i < bytes.size()) {
     const auto byte = static_cast<uint8_t>(bytes[*i]);
     ++*i;
+    if (shift == 63 && (byte & 0xfe) != 0) {
+      return false;
+    }
     result |= static_cast<uint64_t>(byte & 0x7f) << shift;
     if ((byte & 0x80) == 0) {
       *out = result;
@@ -2118,7 +2159,7 @@ StatusOr<bool> GetFieldPathInBody(std::string_view body,
       continue;
     }
     if (sub.IsArray()) {
-      if (!saw_array) {
+      if (element_type.empty() && !sub.ArrayElementSqlType().empty()) {
         element_type = sub.ArrayElementSqlType();
       }
       saw_array = true;
@@ -2148,6 +2189,14 @@ StatusOr<bool> TryProtoTextGetFieldPath(std::string_view text,
                                         Value* out) {
   if (path.empty()) {
     return false;
+  }
+  // Match TryProtoTextSetField's depth cap (T2399): GetFieldPathInBody recurses
+  // once per path segment, so bound path length to prevent stack exhaustion.
+  constexpr size_t kMaxFieldPathDepth = 64;
+  if (path.size() > kMaxFieldPathDepth) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "proto field path exceeds " +
+                           std::to_string(kMaxFieldPathDepth) + " segments");
   }
   if (!text.empty() && !LooksLikeProtoText(text)) {
     return false;
@@ -2183,7 +2232,7 @@ struct KnownProtoType {
 };
 
 const std::vector<KnownProtoType>& KnownProtoTypes() {
-  static const auto* const kTypes = new auto(std::vector<KnownProtoType>{
+  static const std::vector<KnownProtoType> kTypes{
       {"googlesql_test.KitchenSinkPB",
        {"int64_key_1", "int64_key_2", "nullable_int", "key_value",
         "optional_group", "repeated_holder", "date_default",
@@ -2213,8 +2262,8 @@ const std::vector<KnownProtoType>& KnownProtoTypes() {
       {"googlesql_test.TestExtraPB", {"int32_val1", "int32_val2", "str_value"}},
       {"googlesql_test.KitchenSinkEnumPB", {"required_test_enum"}},
       {"googlesql_test.EmptyMessage", {}},
-  });
-  return *kTypes;
+  };
+  return kTypes;
 }
 
 }  // namespace
@@ -2229,15 +2278,15 @@ bool IsKnownEnumTypeName(const std::string& type_name) {
   // set from the registry so the two cannot disagree again;
   // enumannotations.nestedenum stays explicit because it is a nested
   // annotation enum that BuildEnums does not list.
-  static const std::unordered_set<std::string>* const kEnums = [] {
-    auto* set = new std::unordered_set<std::string>{
+  static const std::unordered_set<std::string> kEnums = [] {
+    std::unordered_set<std::string> set{
         "googlesql_test.enumannotations.nestedenum"};
     for (const EnumSchema& e : Enums()) {
-      set->insert("googlesql_test." + ToLowerCopy(e.short_name));
+      set.insert("googlesql_test." + ToLowerCopy(e.short_name));
     }
     return set;
   }();
-  return kEnums->contains(ToLowerCopy(type_name));
+  return kEnums.contains(ToLowerCopy(type_name));
 }
 
 std::string AppendProtoTypeMarker(const std::string& payload,

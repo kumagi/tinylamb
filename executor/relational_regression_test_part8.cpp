@@ -17,7 +17,11 @@
 #include "common/test_util.hpp"
 #include "executor/detail/build_input_internal.hpp"
 #include "executor/detail/columnar_table.hpp"
+#include "executor/detail/relational_fast_paths.hpp"
 #include "executor/relational_regression_test.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
+#include "query/googlesql_frontend.hpp"
 
 namespace tinylamb {
 namespace {
@@ -1476,6 +1480,23 @@ TEST_F(RelationalRegressionTest, RebucketLeftJoinHistMatchesCanonical) {
   EXPECT_EQ(fast_rows[0], Row({Value(0), Value(3)}));
   EXPECT_EQ(fast_rows[1], Row({Value(2), Value(1)}));
   EXPECT_EQ(fast_rows[2], Row({Value(1), Value(1)}));
+
+  auto reader = rs_->BeginReadOnlyContext();
+  const auto parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<GoogleSqlAstNode>, ast,
+                        GoogleSqlAstParser::Parse(parsed.ast));
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, statement,
+                        GoogleSqlAstVisitor::Visit(*ast, sql));
+  const auto* select = dynamic_cast<const SelectStatement*>(statement.get());
+  ASSERT_NE(select, nullptr);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<relational_detail::Relation>, rebucketed,
+      relational_detail::TryExecuteRebucketLeftJoinHist(reader, *select, {}));
+
+  ASSERT_TRUE(rebucketed);
+  EXPECT_EQ(rebucketed->rows, canonical_rows);
 }
 
 TEST_F(RelationalRegressionTest, ContiguousRevenueRunsMatchesCanonical) {

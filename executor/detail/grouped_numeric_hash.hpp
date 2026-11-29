@@ -75,8 +75,8 @@ class GroupedNumericHash {
   [[nodiscard]] size_t Size() const { return next_.size(); }
   [[nodiscard]] bool TrackMatches() const { return track_matches_; }
   [[nodiscard]] bool IsMatched(size_t row_index) const {
-    return !matched_.empty() &&
-           std::atomic_ref<const uint8_t>(matched_[row_index])
+    return row_index < matched_.size() &&
+           std::atomic_ref<uint8_t>(matched_[row_index])
                    .load(std::memory_order_acquire) != 0;
   }
   [[nodiscard]] std::span<const Cell> RowCells(size_t row_index) const {
@@ -117,8 +117,8 @@ class GroupedNumericHash {
       }
     }
     size_t hash = Hash(probe, keys);
-    uint32_t at = std::atomic_ref<const uint32_t>(heads_[hash & mask_])
-                      .load(std::memory_order_relaxed);
+    uint32_t at = std::atomic_ref<uint32_t>(heads_[hash & mask_])
+                      .load(std::memory_order_acquire);
     while (at != kEnd) {
       const Cell* row = cells_.data() + (static_cast<size_t>(at) * width_);
       bool equal = true;
@@ -137,7 +137,7 @@ class GroupedNumericHash {
         }
         consume(std::span<const Cell>(row, width_));
       }
-      at = next_[at];
+      at = std::atomic_ref<uint32_t>(next_[at]).load(std::memory_order_acquire);
     }
   }
 
@@ -236,9 +236,11 @@ class GroupedNumericHash {
       std::atomic_ref<uint32_t> head(heads_[Hash(input, keys_) & mask_]);
       uint32_t previous = head.load(std::memory_order_relaxed);
       do {
-        next_[index] = previous;
+        std::atomic_ref<uint32_t>(next_[index])
+            .store(previous, std::memory_order_relaxed);
       } while (!head.compare_exchange_weak(
-          previous, static_cast<uint32_t>(index), std::memory_order_relaxed));
+          previous, static_cast<uint32_t>(index), std::memory_order_release,
+          std::memory_order_relaxed));
     }
     return Status::kSuccess;
   }
@@ -250,8 +252,8 @@ class GroupedNumericHash {
   size_t width_{0};
   size_t mask_{0};
   std::vector<Cell> cells_;
-  std::vector<uint32_t> next_;
-  std::vector<uint32_t> heads_;
+  mutable std::vector<uint32_t> next_;
+  mutable std::vector<uint32_t> heads_;
   bool track_matches_{false};
   mutable std::vector<uint8_t> matched_;
   std::atomic<bool> supported_{true};

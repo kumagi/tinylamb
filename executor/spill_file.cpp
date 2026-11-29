@@ -128,7 +128,12 @@ Status SpillWriteStatus(const char* context,
   std::string msg(context);
   msg += ": ";
   msg += path.string();
-  if (err == ENOSPC || err == EDQUOT) {
+#ifdef EDQUOT
+  const bool no_space = (err == ENOSPC || err == EDQUOT);
+#else
+  const bool no_space = (err == ENOSPC);
+#endif
+  if (no_space) {
     msg +=
         " (no space left on the spill filesystem; free space or point "
         "TINYLAMB_TEMP at a filesystem with headroom)";
@@ -187,9 +192,16 @@ Status SpillFile::Append(const Row& row) {
   RETURN_IF_FAIL(OpenForWrite());
   Encoder enc(stream_);
   enc << row;
-  RETURN_IF_FAIL(enc.GetStatus());
+  const Status encode_status = enc.GetStatus();
+  if (encode_status != Status::kSuccess) {
+    finished_ = true;
+    finish_error_ = encode_status;
+    return encode_status;
+  }
   if (!stream_) {
-    return SpillWriteStatus("spill write failed", path_);
+    finished_ = true;
+    finish_error_ = SpillWriteStatus("spill write failed", path_);
+    return finish_error_;
   }
   // Commit the layout only after the row actually reached the file. A failed
   // OpenForWrite/encode must leave has_positions_ alone, otherwise a later
@@ -216,11 +228,13 @@ Status SpillFile::Append(const Row& row, const RowPosition& position) {
   Status encode_status = enc.GetStatus();
   if (encode_status != Status::kSuccess) {
     finished_ = true;
+    finish_error_ = encode_status;
     return encode_status;
   }
   if (!stream_) {
     finished_ = true;
-    return SpillWriteStatus("spill write failed", path_);
+    finish_error_ = SpillWriteStatus("spill write failed", path_);
+    return finish_error_;
   }
   // Same as the row-only Append: publish the layout only on a successful
   // write so an earlier failed attempt cannot pin a format that was never

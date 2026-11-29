@@ -18,16 +18,20 @@
 
 namespace {
 
-// Atomic so the signal handler reads it without a data race; RequestStop()
-// itself only performs an atomic store and a write(), which are
-// async-signal-safe.
+// Atomic so the signal handler reads it without a data race;
+// RequestStopFromSignal() only performs an atomic store and a write(), which
+// are async-signal-safe.
 std::atomic<tinylamb::PostgresServer*> server{nullptr};
+volatile std::sig_atomic_t stop_requested{0};
 
 void StopServer(int /*signal*/) {
-  tinylamb::PostgresServer* instance = server.load(std::memory_order_relaxed);
+  const int saved_errno = errno;
+  stop_requested = 1;
+  tinylamb::PostgresServer* instance = server.load(std::memory_order_acquire);
   if (instance != nullptr) {
-    instance->RequestStop();
+    instance->RequestStopFromSignal();
   }
+  errno = saved_errno;
 }
 
 void Usage(std::ostream& output) {
@@ -37,7 +41,8 @@ void Usage(std::ostream& output) {
          << "  --host ADDRESS          listen address (default 127.0.0.1)\n"
          << "  --port PORT             TCP port (0..65535; 0 = OS-assigned "
             "ephemeral)\n"
-         << "  --read-workers COUNT    reader threads (1..1024; capped at 16)\n"
+         << "  --read-workers COUNT    reader threads (0..1024; 0 = inline on "
+            "event loop, capped at 16)\n"
          << "  --max-connections COUNT max clients (1..65536; env "
             "TINYLAMB_MAX_CONNECTIONS)\n"
          << "  --force                 truncate a torn WAL tail before opening "
@@ -77,7 +82,8 @@ int main(int argc, char** argv) {
   tinylamb::PostgresServerOptions options;
   // Connection cap can be preset through the environment; the command line
   // flag overrides it. Connections beyond the limit are shed on accept.
-  if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_MAX_CONNECTIONS");
+  if (const char* env =
+          ::tinylamb::platform::GetEnv("TINYLAMB_MAX_CONNECTIONS");
       env != nullptr && env[0] != '\0') {
     unsigned long connections = 0;
     // P382: the flag path validates 1..65536; the env preset must apply the
@@ -106,8 +112,7 @@ int main(int argc, char** argv) {
       options.port = static_cast<uint16_t>(port);
     } else if (argument == "--read-workers" && i + 1 < argc) {
       unsigned long workers = 0;
-      if (!ParseUnsigned(argv[++i], &workers) || workers == 0 ||
-          workers > 1024) {
+      if (!ParseUnsigned(argv[++i], &workers) || workers > 1024) {
         std::cerr << "invalid read worker count\n";
         return 2;
       }
@@ -141,9 +146,9 @@ int main(int argc, char** argv) {
   // take seconds -- and with the default disposition an interrupt in that
   // window killed the process outright, skipping the clean shutdown that
   // joins the WAL logger and checkpoint workers. StopServer tolerates the
-  // still-null pointer. (RequestStop()'s waker write is async-signal-safe
-  // on POSIX; on Windows the loopback send is best-effort -- recorded here
-  // so the comment above does not overstate the guarantee.)
+  // still-null pointer. (RequestStopFromSignal()'s waker write is
+  // async-signal-safe on POSIX; on Windows the loopback send is best-effort --
+  // recorded here so the comment above does not overstate the guarantee.)
   if (std::signal(SIGINT, StopServer) == SIG_ERR ||
       std::signal(SIGTERM, StopServer) == SIG_ERR) {
     std::cerr << "failed to install signal handlers; Ctrl-C will not stop "
@@ -158,12 +163,15 @@ int main(int argc, char** argv) {
     std::cerr << "server startup failed: " << error << '\n';
     return 1;
   }
-  server.store(instance.get(), std::memory_order_relaxed);
+  server.store(instance.get(), std::memory_order_release);
+  if (stop_requested != 0) {
+    instance->RequestStopFromSignal();
+  }
   std::cout << "tinylamb PostgreSQL server listening on "
             << options.listen_address << ':' << instance->BoundPort()
             << " with " << instance->ReadWorkerCount() << " read workers\n";
   const int result = instance->Run(&error);
-  server.store(nullptr, std::memory_order_relaxed);
+  server.store(nullptr, std::memory_order_release);
   if (result != 0) {
     std::cerr << "server failed: " << error << '\n';
   }

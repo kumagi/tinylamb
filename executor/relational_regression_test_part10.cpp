@@ -96,7 +96,9 @@ TEST_F(RelationalRegressionTest, PartitionedGroupMergeKeepsKeysAndStates) {
   constexpr int64_t kRepeats = 16;
   for (const bool composite : {false, true}) {
     std::vector<Row> previous;
-    for (const size_t workers : {size_t{1}, size_t{4}, size_t{4}}) {
+    // Run workers=4 twice to verify deterministic output order across
+    // independent builds, plus workers=8 to exercise higher parallelism.
+    for (const size_t workers : {size_t{1}, size_t{4}, size_t{4}, size_t{8}}) {
       std::atomic<size_t> active{1};
       ScopedQueryParallelismBudget budget(&active, workers);
       auto context = rs_->BeginContext();
@@ -1068,6 +1070,103 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(rows[3][2], Value(int64_t{2001}));
   EXPECT_DOUBLE_EQ(rows[3][4].value.double_value, 2.0);
   EXPECT_EQ(rows[3][5], Value(int64_t{2}));
+}
+
+TEST_F(RelationalRegressionTest,
+       MultiKeyColumnarWindowsMatchRowFramesAndOffsets) {
+  using relational_detail::Relation;
+  const Schema schema(
+      "w", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), Column("ord", ValueType::kDouble),
+            Column("tie", ValueType::kInt64), Column("n", ValueType::kInt64),
+            Column("v", ValueType::kDouble), Column("day", ValueType::kDate)});
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 28; ++i) {
+    rows.push_back(
+        Row({Value(i), i % 2 == 0 ? Value(1) : Value(),
+             Value(i % 3 == 0 ? "a" : "b"),
+             i % 4 == 0 ? Value() : Value(static_cast<double>(i % 5)),
+             Value(i % 3), i % 3 == 0 ? Value() : Value(i % 7),
+             i % 3 == 0 ? Value() : Value(static_cast<double>(i % 7) * 0.5),
+             i % 5 == 0 ? Value() : Value::DateFromDays(i % 11 - 6)}));
+  }
+  auto reader = rs_->BeginReadOnlyContext();
+  std::vector<std::unique_ptr<WindowFunctionCallExpression>> calls;
+  std::vector<std::string> names;
+  const auto add = [&](const char* function, std::vector<Expression> args,
+                       bool ordered, bool rows_frame = false) {
+    auto call = std::make_unique<WindowFunctionCallExpression>();
+    call->function = function;
+    call->args = std::move(args);
+    call->partition_by = {ColumnValueExp("p"), ColumnValueExp("s")};
+    if (ordered) {
+      call->order_by = {{.expression = ColumnValueExp("ord"),
+                         .ascending = false,
+                         .nulls_first = true},
+                        {.expression = ColumnValueExp("tie"),
+                         .ascending = true,
+                         .nulls_first = false}};
+    }
+    if (rows_frame) {
+      call->has_frame = true;
+      call->frame_unit = WindowFrameUnit::kRows;
+      call->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+      call->frame_end.type = WindowFrameBoundType::kCurrentRow;
+    }
+    names.push_back("w" + std::to_string(names.size()));
+    calls.push_back(std::move(call));
+  };
+  const auto n = ColumnValueExp("n");
+  const auto v = ColumnValueExp("v");
+  const auto day = ColumnValueExp("day");
+  for (const bool ordered : {false, true}) {
+    add("RANK", {}, ordered);
+    add("DENSE_RANK", {}, ordered);
+    add("COUNT", {}, ordered);
+    add("COUNT", {n}, ordered);
+    add("SUM", {v}, ordered);
+    add("MIN", {day}, ordered);
+    add("MAX", {n}, ordered);
+  }
+  add("ROW_NUMBER", {}, true);
+  add("LAG", {ConstantValueExp(Value(-7)), ConstantValueExp(Value(2))}, true);
+  add("LEAD", {day}, true);
+  add("LAG", {v}, true);
+  add("AVG", {v}, true, true);
+  add("SUM", {n}, true, true);
+  add("MIN", {v}, true, true);
+  std::vector<const WindowFunctionCallExpression*> nodes;
+  for (const auto& call : calls) {
+    nodes.push_back(call.get());
+  }
+  std::vector<std::vector<Value>> expected;
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      reader, nodes, rows, schema, nullptr, {}, &expected));
+  Relation input;
+  input.schema = schema;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, columns,
+      relational_detail::BuildColumnarTableFromRows(schema, rows));
+  input.SetColumnarTable(std::move(columns), true);
+  const std::array<size_t, 1> kept_slots{0};
+
+  ASSIGN_OR_ASSERT_FAIL(Relation, result,
+                        relational_detail::ExtendColumnarRelationWithWindows(
+                            reader, std::move(input), nodes, names, nullptr, {},
+                            std::span<const size_t>(kept_slots)));
+
+  ASSERT_TRUE(result.HasColumnarOnly());
+  ASSERT_SUCCESS(result.EnsureRowsMaterialized());
+  ASSERT_EQ(result.rows.size(), rows.size());
+  ASSERT_EQ(expected.size(), nodes.size());
+  for (size_t row = 0; row < rows.size(); ++row) {
+    ASSERT_EQ(result.rows[row].Count(), nodes.size() + 1);
+    EXPECT_EQ(result.rows[row][0], rows[row][0]);
+    for (size_t col = 0; col < nodes.size(); ++col) {
+      EXPECT_EQ(result.rows[row][col + 1], expected[col][row])
+          << row << ' ' << col;
+    }
+  }
 }
 
 TEST_F(RelationalRegressionTest,

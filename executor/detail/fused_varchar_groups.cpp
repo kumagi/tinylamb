@@ -84,7 +84,7 @@ StatusOr<bool> DenseVarcharGroups::TryAggregate() const {
   std::vector<V2AggSpec> v2_specs(v2_aggs);
   if (v2_ok) {
     for (size_t a = 0; a < v2_aggs; ++a) {
-      if (raw_aggregates.slot_agg_kinds[a] != RawAggKind::kSumInt64) {
+      if (raw_aggregates.raw_agg_kinds[a] != RawAggKind::kSumInt64) {
         v2_ok = false;
         break;
       }
@@ -313,7 +313,9 @@ StatusOr<bool> DenseVarcharGroups::TryAggregate() const {
           if (c.encoding != ColumnarColumn::Encoding::kGathered ||
               c.gather_index == nullptr ||
               c.gather_index->source_table == nullptr ||
-              c.gather_index->has_null) {
+              c.gather_index->has_null ||
+              c.gather_index->src_chunks.size() < ch.rows ||
+              c.gather_index->src_rows.size() < ch.rows) {
             all_gathered = false;
             break;
           }

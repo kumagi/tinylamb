@@ -179,7 +179,7 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
         break;
       }
     }
-    if (bi < req.candidate_blocks.size() && fiber_count < target_fiber_keys) {
+    if (bi < req.candidate_blocks.size()) {
       exhausted_all_blocks = false;
     }
   }
@@ -253,6 +253,12 @@ StatusOr<std::optional<Relation>> TryRunKeyFiberUnorderedLimitAggregate(
   }
   for (const ColAggSpec& as : req.agg_specs) {
     if (as.kind == ColAggKind::kCountStar) {
+      continue;
+    }
+    if (as.double_arith != nullptr) {
+      for (const slot_t fc : as.double_arith->referenced_cols) {
+        extra_need[fc] = 1;
+      }
       continue;
     }
     extra_need[as.full_col] = 1;
@@ -945,8 +951,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
               }
               status = visit(std::span<const uint32_t>(candidates));
             } else if (km.phys_specs.size() == 1 && string_fingerprint_jit &&
-                       !a->dict_encoded &&
-                       a->varchar_ends.size() == count) {
+                       !a->dict_encoded && a->varchar_ends.size() == count) {
               constexpr uint32_t first = 0;
               for (size_t base = 0; base < count && status.ok();) {
                 const size_t n =

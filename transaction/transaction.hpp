@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -35,6 +36,7 @@
 #include <variant>
 #include <vector>
 
+#include "common/incarnation.hpp"
 #include "common/memory_budget.hpp"
 #include "page/page.hpp"
 #include "page/row_position.hpp"
@@ -131,6 +133,9 @@ class TransactionWriteSet final {
   }
 
  public:
+  // Checks membership in resident (in-memory) storage only. When
+  // IsDiskSpilled() is true, flushed entries on disk are not consulted here;
+  // callers must check TransactionManager write-intent ownership instead.
   [[nodiscard]] bool contains(const value_type& value) const {
     if (disk_spilled_) {
       return std::ranges::any_of(
@@ -151,46 +156,6 @@ class TransactionWriteSet final {
                  size_t max_in_memory_entries, uint64_t* spilled_bytes_out,
                  bool* initial_spill_out, Status* error_out = nullptr);
 
-  std::pair<iterator, bool> insert(const value_type& value) {
-    if (disk_spilled_) {
-      spill_tail_.push_back(value);
-      ++total_count_;
-      return {iterator(spill_.end()), true};
-    }
-    if (spilled_) {
-      auto [position, inserted] = spill_.insert(value);
-      if (inserted) {
-        ++total_count_;
-      }
-      return {iterator(position), inserted};
-    }
-
-    const auto position =
-        std::lower_bound(small_.begin(), small_.end(), value, Less{});
-    if (position != small_.end() && *position == value) {
-      return {iterator(position), false};
-    }
-
-    if (small_.size() < kSmallCapacity) {
-      const auto offset = position - small_.begin();
-      small_.insert(position, value);
-      ++total_count_;
-      return {iterator(small_.begin() + offset), true};
-    }
-
-    std::unordered_set<RowPosition> replacement;
-    replacement.reserve(small_.size() + 1);
-    for (const RowPosition& entry : small_) {
-      replacement.insert(entry);
-    }
-    replacement.insert(value);
-    spill_.swap(replacement);
-    std::vector<RowPosition>().swap(small_);
-    spilled_ = true;
-    ++total_count_;
-    return {iterator(spill_.find(value)), true};
-  }
-
   size_type erase(const value_type& value);
 
   iterator erase(iterator position) {
@@ -200,6 +165,7 @@ class TransactionWriteSet final {
         if (total_count_ > 0) {
           --total_count_;
         }
+        mem_charge_.Release(kEntryChargeBytes);
         return {
             spill_.erase(std::get<std::unordered_set<RowPosition>::iterator>(
                 position.value_))};
@@ -315,6 +281,8 @@ class Transaction final {
     write_set_spill_store_ = std::move(o.write_set_spill_store_);
     recycled_page_allocations_ = std::move(o.recycled_page_allocations_);
     mutated_index_roots_ = std::move(o.mutated_index_roots_);
+    mutated_incarnations_ = std::move(o.mutated_incarnations_);
+    layout_generation_checks_ = std::move(o.layout_generation_checks_);
     index_undo_reservations_ = std::move(o.index_undo_reservations_);
     staged_records_ = std::move(o.staged_records_);
     wal_reread_mode_ = o.wal_reread_mode_;
@@ -324,7 +292,8 @@ class Transaction final {
     o.wal_reread_mode_ = false;
     o.staged_bytes_ = 0;
     o.read_set_count_ = 0;
-    shard_epoch_ = o.shard_epoch_;
+    shard_epoch_ = NextShardEpoch();
+    o.shard_epoch_ = 0;
     write_epoch_.store(o.write_epoch_.load(std::memory_order_acquire),
                        std::memory_order_release);
     version_read_caches_ = std::move(o.version_read_caches_);
@@ -347,8 +316,6 @@ class Transaction final {
                      std::memory_order_relaxed);
     has_log_.store(o.has_log_.load(std::memory_order_relaxed),
                    std::memory_order_relaxed);
-    has_table_drop_.store(o.has_table_drop_.load(std::memory_order_acquire),
-                          std::memory_order_release);
     prev_end_lsn_.store(o.prev_end_lsn_.load(std::memory_order_relaxed),
                         std::memory_order_relaxed);
     status_.store(o.status_.load(std::memory_order_relaxed),
@@ -381,6 +348,11 @@ class Transaction final {
                        std::memory_order_relaxed);
     debug_tid_.store(o.debug_tid_.load(std::memory_order_relaxed),
                      std::memory_order_relaxed);
+    // Copy catalog_dirty_ BEFORE repointing active_transactions_ so a
+    // concurrent HasOtherCatalogDirtyTransactions() reader cannot observe the
+    // new object with a stale `false`.
+    catalog_dirty_.store(o.catalog_dirty_.load(std::memory_order_acquire),
+                         std::memory_order_release);
     if (o.transaction_manager_ != nullptr) {
       o.transaction_manager_->MoveActiveTransaction(&o, this);
     }
@@ -393,8 +365,6 @@ class Transaction final {
     // now points at the new object, so keep the flags observable there.
     o.wounded_.store(false, std::memory_order_release);
     o.abort_started_.store(false, std::memory_order_release);
-    catalog_dirty_.store(o.catalog_dirty_.load(std::memory_order_acquire),
-                         std::memory_order_release);
     o.catalog_dirty_.store(false, std::memory_order_release);
     return *this;
   }
@@ -406,9 +376,6 @@ class Transaction final {
     // Consumers only need a self-consistent per-field value, not cross-field
     // ordering.
     status_.store(status, std::memory_order_relaxed);
-  }
-  void MarkTableDrop() {
-    has_table_drop_.store(true, std::memory_order_release);
   }
   // Registers a completion callback. After finalization, invoke it
   // immediately with the terminal status, outside the registration lock.
@@ -568,9 +535,16 @@ class Transaction final {
 
   [[nodiscard]] txn_id_t ID() const { return txn_id_; }
   [[nodiscard]] uint64_t SnapshotTimestamp() const { return snapshot_ts_; }
+  [[nodiscard]] bool HasCommitsAfterSnapshot() const {
+    return transaction_manager_ != nullptr &&
+           transaction_manager_->CurrentCommitTimestamp() != snapshot_ts_;
+  }
   [[nodiscard]] bool RequiresHistoricalRead() const;
   [[nodiscard]] bool IndexKeysMayBeStale() const;
   [[nodiscard]] bool IndexKeysMayBeStale(page_id_t index_root) const;
+  [[nodiscard]] bool HasTransactionManager() const {
+    return transaction_manager_ != nullptr;
+  }
   [[nodiscard]] TransactionManager::IndexReadGuard AcquireIndexReadGuard(
       page_id_t index_root) const {
     if (transaction_manager_ == nullptr) {
@@ -614,6 +588,60 @@ class Transaction final {
     if (transaction_manager_ != nullptr) {
       transaction_manager_->RecordIndexOnlyVisibleServe();
     }
+  }
+  void RecordPublishedCommitDurabilityDependence() const {
+    if (transaction_manager_ != nullptr) {
+      const lsn_t published = transaction_manager_->LastPublishedCommitLsn();
+      if (published != 0) {
+        RecordDurabilityDependence(published);
+      }
+    }
+  }
+  void NoteMutatedTableIncarnation(
+      const std::shared_ptr<TableIncarnation>& inc) {
+    if (inc == nullptr) {
+      return;
+    }
+    const TableIncarnation* raw = inc.get();
+    for (const auto& existing : mutated_incarnations_) {
+      if (auto locked = existing.lock();
+          locked != nullptr && locked.get() == raw) {
+        return;
+      }
+    }
+    mutated_incarnations_.emplace_back(inc);
+  }
+  // Registers a pre-commit layout-generation assertion (used by CREATE INDEX
+  // so a concurrent DML committing between the build scan and DDL PreCommit
+  // cannot leave rows missing from the new index).
+  void AddLayoutGenerationCheck(std::shared_ptr<TableIncarnation> inc,
+                                uint64_t expected_generation) {
+    if (inc != nullptr) {
+      layout_generation_checks_.push_back(
+          LayoutGenerationCheck{std::move(inc), expected_generation});
+    }
+  }
+  // Accounts for layout-generation bumps performed by THIS transaction itself
+  // after registering a check (e.g. an explicit-block DML after CREATE INDEX
+  // using the refreshed Table image that already maintains the new index).
+  void AdvanceOwnLayoutGenerationCheck(
+      const std::shared_ptr<TableIncarnation>& inc, uint64_t delta) {
+    if (inc == nullptr || layout_generation_checks_.empty()) {
+      return;
+    }
+    for (auto& check : layout_generation_checks_) {
+      if (check.incarnation == inc) {
+        check.expected_generation += delta;
+      }
+    }
+  }
+  void BumpMutatedTableLayoutGenerations() noexcept {
+    for (const auto& weak_inc : mutated_incarnations_) {
+      if (auto inc = weak_inc.lock()) {
+        inc->BumpLayoutGeneration();
+      }
+    }
+    mutated_incarnations_.clear();
   }
   // Counts one row page warmed by the index-scan prefetcher (see
   // IndexScan::StepIterators).
@@ -933,24 +961,29 @@ class Transaction final {
   // reading a pre-write value out of its shard's cache.
   struct VersionCacheEntry {
     uint64_t epoch{0};
-    std::string value;
+    // Heap-boxed so moving an entry into `retired` on epoch refresh or
+    // eviction preserves string_view stability even for SSO strings.
+    std::unique_ptr<std::string> value;
   };
   struct VersionCacheShard {
     std::mutex mutex;
     std::unordered_map<RowPosition, VersionCacheEntry> entries;
-    // Strings evicted from `entries` while a caller may still hold a
-    // string_view into them.  ReadVersion hands out views into this shard's
-    // strings; recycling a node's storage immediately would leave those
-    // views dangling after kMaxVersionReadCache subsequent reads of other
-    // rows.  Retired strings are freed in batches once the pool itself is
-    // refilled, which bounds memory at ~2x the live cache while making the
-    // safe-consumption window thousands of times wider than the eviction
-    // boundary.
-    std::vector<std::string> retired;
+    size_t entries_bytes{0};
+    // Strings evicted from `entries` (or served directly for read-write
+    // transactions) while a caller may still hold a string_view into them.
+    // Each string is heap-boxed in a unique_ptr and held in a deque so
+    // push_back/pop_front and retirement from `entries` preserve the
+    // underlying character buffer address (even for SSO strings) and trim in
+    // O(1). Bounded by both entry count and byte size (while always keeping at
+    // least kMinRetiredViews recent strings) so wide rows scanned across
+    // parallel workers cannot accumulate hundreds of MiB over a long-lived
+    // transaction.
+    std::deque<std::unique_ptr<std::string>> retired;
+    size_t retired_bytes{0};
   };
   // Returns this calling thread's version cache shard in this transaction.
   VersionCacheShard& ThreadShard();
-  [[nodiscard]] static uint64_t NextShardEpoch();
+  [[nodiscard]] static uint64_t NextShardEpoch() noexcept;
   [[nodiscard]] bool CacheEntryCurrent(uint64_t entry_epoch) const {
     return entry_epoch == write_epoch_.load(std::memory_order_acquire);
   }
@@ -960,6 +993,13 @@ class Transaction final {
   // entries tagged with any older generation are logically invalidated.
   [[nodiscard]] uint64_t WriteEpoch() const {
     return write_epoch_.load(std::memory_order_acquire);
+  }
+  // Total payload bytes currently retained in the calling thread's version
+  // read cache shard (both live entries and retired keep-alive strings).
+  [[nodiscard]] size_t VersionReadCacheBytesForTest() {
+    VersionCacheShard& shard = ThreadShard();
+    std::scoped_lock shard_lock(shard.mutex);
+    return shard.entries_bytes + shard.retired_bytes;
   }
 
  private:
@@ -1029,6 +1069,12 @@ class Transaction final {
   // mutex must stay valid and lockable on the moved-from object too.
   mutable std::mutex chain_mu_{};
   std::unordered_set<RowPosition> read_set_{};
+  struct LayoutGenerationCheck {
+    std::shared_ptr<TableIncarnation> incarnation;
+    uint64_t expected_generation{0};
+  };
+  std::vector<std::weak_ptr<TableIncarnation>> mutated_incarnations_{};
+  std::vector<LayoutGenerationCheck> layout_generation_checks_{};
   std::unordered_map<std::thread::id, std::unique_ptr<VersionCacheShard>>
       version_read_caches_{};
   // Owner-thread confined: writes are issued from the transaction's owning
@@ -1046,7 +1092,6 @@ class Transaction final {
   mutable std::atomic<uint32_t> index_drain_exhausted_{0};
   bool wal_reread_mode_{false};
   std::atomic<bool> has_log_{false};
-  std::atomic<bool> has_table_drop_{false};
   std::atomic<bool> finish_hooks_finalized_{false};
   std::atomic<TransactionStatus> status_{TransactionStatus::kUnknown};
   std::atomic<bool> failed_{false};
@@ -1059,8 +1104,9 @@ class Transaction final {
   // Set by TransactionManager::Abort when the undo walk begins; see
   // MarkAbortStarted for why waiters consult it.
   std::atomic<bool> abort_started_{false};
-  // Thread-confined (catalog writes hold Database::catalog_mu_); see
-  // MarkCatalogDirty.
+  // Set on the owner thread via MarkCatalogDirty (release) and read across
+  // threads by TransactionManager::HasOtherCatalogDirtyTransactions (acquire,
+  // under transaction_table_lock, without Database::catalog_mu_).
   std::atomic<bool> catalog_dirty_{false};
   // Last write-intent acquisition failure reason (owner-thread confined).
   IntentWaitFailure intent_wait_failure_{IntentWaitFailure::kNone};

@@ -243,19 +243,19 @@ bool ConsumeOptionLine(std::string_view line, GoogleSqlComplianceCase* out,
     return true;
   }
   if (key == "default required_features" || key == "default required_feature") {
+    // Replace only the file-level default list; ParseSegment merges the active
+    // file defaults with `out->required_features` (explicit case-level
+    // features) when finalizing the segment, so replacing defaults can never
+    // erase an explicit case-level feature sharing the old default's name.
     file_default_features->clear();
     const size_t feature_count = std::ranges::count(value, ',') + 1;
     file_default_features->reserve(feature_count);
-    out->required_features.reserve(out->required_features.size() +
-                                   feature_count);
     std::string feature;
     std::istringstream features(value);
     while (std::getline(features, feature, ',')) {
       feature = Trim(feature);
       if (!feature.empty()) {
         file_default_features->push_back(feature);
-        // The declaration inside a segment also gates that segment itself.
-        out->required_features.push_back(feature);
       }
     }
     return true;
@@ -675,7 +675,13 @@ GoogleSqlComplianceCase ParseSegment(
   test_case.file = std::string(file);
   test_case.default_time_zone = *current_default_tz;
   test_case.unknown_order = *default_unknown_order;
-  test_case.required_features = *default_features;
+  auto apply_default_features = [&]() {
+    if (!default_features->empty()) {
+      test_case.required_features.insert(test_case.required_features.begin(),
+                                         default_features->begin(),
+                                         default_features->end());
+    }
+  };
   std::istringstream stream{std::string(segment)};
   std::string line;
   bool in_options = true;
@@ -716,6 +722,7 @@ GoogleSqlComplianceCase ParseSegment(
         test_case.name =
             test_case.prepare_database ? "prepare_database" : "unnamed";
       }
+      apply_default_features();
       return test_case;
     }
     if (sql.empty()) {
@@ -743,6 +750,7 @@ GoogleSqlComplianceCase ParseSegment(
     test_case.name =
         test_case.prepare_database ? "prepare_database" : "unnamed";
   }
+  apply_default_features();
   return test_case;
 }
 

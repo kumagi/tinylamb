@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_01df07917a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c4b033e79a
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -15,18 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TripleRise_MiddlePivot
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c4b033e79a.V1 (countP_map_comp)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_01df07917a.V1 (pairs_cons sum_map_add_nat zipIdx_add)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.TripleRise
 
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      by_cases h : P (g x) = true <;> simp [h, ih]
 
 
 

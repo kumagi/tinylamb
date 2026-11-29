@@ -66,7 +66,8 @@ class LsmIndexIterator {
   [[nodiscard]] bool StableLeafCacheEnabled() const {
     return stable_leaf_cache_;
   }
-  [[nodiscard]] bool EnsureLeafCache() const {
+  // Pure predicate: reports whether the current entry is materialized in cache.
+  [[nodiscard]] bool HasCachedEntry() const {
     return valid_ && EntryAt(idx_) != nullptr;
   }
   [[nodiscard]] std::string_view CachedKey(size_t i) const {
@@ -152,7 +153,6 @@ class LsmIndex {
   Status Destroy(Transaction& txn) const;
 
   void Dump(std::ostream& o, int indent = 0) const;
-  [[nodiscard]] static bool CheckSanity(Transaction& /*txn*/) { return true; }
 
  private:
   page_id_t root_{0};

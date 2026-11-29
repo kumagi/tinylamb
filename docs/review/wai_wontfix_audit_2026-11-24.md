@@ -27,9 +27,9 @@
 - 現行位置: `common/json_string.hpp:81-84 EncodeJsonString fast path`
 - 理由: fast path 無検証パススルー現存。BYTES 別経路は不成立: FROM_HEX/b'\xff' が直行
 
-### #15392 TinylambOpt.lean imports 8 ProposedGoals but zero ProposedProofs
-- 現行位置: `lean/CheckProofs.lean:1 / lean/TinylambOpt.lean:117-125`
-- 理由: CheckProofs.lean は全14行で TinylambOpt のみ import。lean/ 全体で ProposedProofs の import 箇所はゼロ。証明は今も guarded 環境外のまま。
+### #15392 TinylambOpt.lean imports 8 ProposedGoals but zero ProposedProofs (2026-11-25 解消済み / obsoleted)
+- 現行位置: `lean/TinylambOpt.lean:954-961`, `lean/CheckProofs.lean`, `lean/CheckAllGoals.lean:2`, `lean/DumpLemmaIndex.lean:8`
+- 理由: 2026-11-24 監査時点では `ProposedProofs` の import が 0 件だったが、2026-11-25 に `lean/TinylambOpt.lean:954-961` へ 8 件の `TinylambOpt.ProposedProofs.*` import（sorry なし確認済み）が追加され、`CheckProofs.lean` の guarded 環境に含まれた。また `CheckAllGoals.lean` / `DumpLemmaIndex.lean` および検証スクリプトも `ProposedProofs.BenchmarkRematch.AllGoalProofs` を import / ビルドしている。
 
 ### #9238 [normal] type/row_block_codec.cpp:265 の col_count 無上限 reserve が Status 境界を越えて bad_alloc
 - 現行位置: `type/row_block_codec.cpp:309-314`
@@ -39,8 +39,8 @@
 
 クローズ時点の判断は正しいが、その後のコミットでコード側が変更され、WAI 前提そのものが消えている。次の大規模リネーム/削除時に obsoleted への整理を推奨:
 
-- #10595 [normal] TryConsume の無制限グラント経路が使用量のオーバーフローを検査しない — 無制限経路は fetch_add から CAS 飽和加算に書換え済み（8e91eef0）。rationale の lock-free 前提・
-- #11804 [normal] expression/jit.cpp:352 ライブラリコードで abort/LOG(FATAL) — jit.cppからstd::abort/LOG(FATAL)全廃。Comparison既定節はnullptr返すfail-closed化、論
+- #10595 [normal] TryConsume の無制限グラント経路が使用量のオーバーフローを検査しない — 無制限経路は fetch_add から CAS 飽和加算に書換え済み（8e91eef0）。rationale の lock-free 前提が消滅。
+- #11804 [normal] expression/jit.cpp:352 ライブラリコードで abort/LOG(FATAL) — jit.cppからstd::abort/LOG(FATAL)全廃。Comparison既定節はnullptr返すfail-closed化、論点消滅。
 - #11997 [normal] executor/parallel_hash_join.cpp:443 同一関数内の複数 mutex 取得（ロック順序要確 — 指摘されたerror_mutex例外ハンドラは現行ファイルから消滅。RunParallelTasksへ一元化済み。
 - #12023 [normal] executor/parallel_hash_join.cpp:660 同一関数内の複数 mutex 取得（ロック順序要確 — 現行ファイルにerror_mutexもcatchブロックも残存せず。報告箇所自体がリファクタで消滅し論点不存.
 - #12027 [normal] executor/parallel_hash_join.cpp:674 同一関数内の複数 mutex 取得（ロック順序要確 — #12023と同一。現行にerror_mutex/catchなし。対象コード消滅で論点不存.
@@ -50,7 +50,7 @@
 - #15384 [normal] expression/bytecode.cpp:3611 の列指向ショートカットが spec 添字を境界チェックせず配列外 — 列指向ショートカットは現行で operand<size() を検査(:4183/:4213)。無検査前提の WAI が不成立。
 - #15822 [normal] common/incarnation.hpp:463 キャッシュ更新時に dynamic_bytes が nullptr  — 更新臂はdynamic_bytes非null時のみ上書きしコメント追加。報告のnullptr無条件上書きは修正済みで論点不存在
 - #15828 [normal] expression/aggregate_expression.cpp:17 HAVING 修飾子が条件 null でも文 — 現行 ToString は having_cond_ を必須化し dangling HAVING を出さない。報告の論点が現存せず
-- #15838 [normal] ooc_setop_incsort_sink.cpp:1298 prefix_equal が値タグの照合を落とし上流ソート — 現行prefix_equalはSortKeyOrderで静的collation+値タグを両方解決(collation.cpp:243-252
+- #15838 [normal] ooc_setop_incsort_sink.cpp:1298 prefix_equal が値タグの照合を落とし上流ソート — 現行prefix_equalはSortKeyOrderで静的collation+値タグを両方解決(collation.cpp:243-252)。
 - #15907 [normal] coord の両 cap が 0 のとき AcquireSlot が無応答 — 両cap=0は起動時に拒否されるGuardが現存(exit 2)。無応答シナリオは発生せず論点消滅
 - #16764 [high] ZigZagJoin が右側全行を予算チェックなしでメモリに抱える — LoadRightはTryAdd採用済みのため『予算チェックなしで抱える』は現行で不成立。wai判断は後続修正で上書き。
 

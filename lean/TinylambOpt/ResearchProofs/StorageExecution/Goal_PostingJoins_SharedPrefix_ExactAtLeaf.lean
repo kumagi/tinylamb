@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9c39aaffb3
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -13,6 +14,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_SharedPrefix_ExactAtLeaf
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9c39aaffb3.V1 (optional_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins.SharedPrefix
@@ -27,7 +29,6 @@ bucket intersected with `[0,u)` is the singleton `[x, x+1)` whenever
 #eval (search.spans 10 0 9)
 #eval (search.spans 1 0 0)
 
-private theorem optional_eq (a b : Nat) : optional a b = if a < b then [(a, b)] else [] := rfl
 
 example : ∀ u x, x < u → search.spans u 0 x = [(x, x + 1)] := by
   intro u x hux

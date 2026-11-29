@@ -255,8 +255,10 @@ bool ParallelIndexScan::Deposit(size_t morsel_index, DataChunk chunk) {
 }
 
 size_t ParallelIndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
-  max_rows = std::max<size_t>(1, max_rows);
   destination->Reset();
+  if (max_rows == 0) {
+    return 0;
+  }
 
   // Workers use a fixed chunk size; per-consumer max_rows is absorbed by the
   // pending_ split below so the first caller cannot dictate global capacity.

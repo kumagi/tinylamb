@@ -527,7 +527,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) try {
 
 Status RecursivePartitioner::ReadLeafRows(
     SpillStore* store, const PartitionLeaf& leaf,
-    const std::function<Status(Row&&)>& on_row, size_t reader_buf_bytes) {
+    const std::function<Status(Row&&)>& on_row, size_t reader_buf_bytes) try {
   if (leaf.in_memory) {
     for (const Row& r : leaf.memory_rows) {
       Row copy = r;
@@ -552,6 +552,12 @@ Status RecursivePartitioner::ReadLeafRows(
     }
   }
   return Status::kSuccess;
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "RecursivePartitioner::ReadLeafRows out of memory");
+} catch (const std::length_error&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "RecursivePartitioner::ReadLeafRows allocation too large");
 }
 
 }  // namespace tinylamb

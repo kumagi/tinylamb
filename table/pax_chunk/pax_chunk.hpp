@@ -18,6 +18,7 @@
 #define TINYLAMB_PAX_CHUNK_HPP
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -1388,9 +1389,6 @@ class PaxChunk final {
     uint32_t row_group_count{0};
     uint16_t column_count{0};
     uint16_t key_column_index{0};
-    // ValueType of the key column (serialized as 1 byte). Lets a reader
-    // (native or WASM) interpret zone-map bounds without external schema.
-    // Whether group_min_keys/group_max_keys are present in the footer.
     // LSM generation of the newest input that produced this chunk. Higher
     // generation wins when the same key exists in several artifacts during
     // a read-time merge across memtable + runs + chunks.
@@ -1478,7 +1476,10 @@ class PaxChunk final {
     uint32_t footer_size{0};
 
     // Keep byte-sized flags together; the footer codec uses named fields.
+    // ValueType of the key column (serialized as 1 byte). Lets a reader
+    // (native or WASM) interpret zone-map bounds without external schema.
     uint8_t key_column_type{0};
+    // Whether group_min_keys/group_max_keys are present in the footer.
     bool zone_map_present{false};
     bool col_stats_present{false};
     bool all_zm_present{false};
@@ -1515,7 +1516,7 @@ class PaxChunk final {
         null_count = 0;
         mode_value = 0;
         mode_count = 0;
-        for (unsigned long& hist_count : hist_counts) {
+        for (uint64_t& hist_count : hist_counts) {
           hist_count = 0;
         }
       }
@@ -1911,7 +1912,8 @@ class PaxChunk final {
   // single-cell accessor (IsCellNull) re-derives the bitmap's offset by
   // walking every preceding row group, so calling it per row is
   // O(row_groups) per row -- quadratic over a chunk.
-  [[nodiscard]] const uint8_t* CellNullBits(uint32_t g, slot_t c) const;
+  [[nodiscard]] const uint8_t* CellNullBits(uint32_t g, slot_t c,
+                                            bool* truncated = nullptr) const;
 
   // Build a PAX chunk from a sorted run of rows (ascending by key). The rows
   // are read via the iterator and re-encoded into column-contiguous row
@@ -1967,6 +1969,12 @@ class PaxChunk final {
   Status ResolveSeqCursors(uint32_t g, const Schema& sc,
                            VarcharGroupCache* cache) const;
 
+  static uint64_t NextInstanceId() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t instance_id_{NextInstanceId()};
   std::vector<char> data_;
   // Compressed wire form of the column-data region (empty unless the chunk was
   // built with compression enabled). Kept alongside the plaintext `data_` so
@@ -2001,7 +2009,8 @@ class PaxChunk final {
   // hand-built footer) fall back to the stateless SelectBit.
   void BuildEfSelectDirs();
   void BuildFsstDirs();
-  [[nodiscard]] std::span<const int64_t> DecodedIntCell(slot_t col, uint32_t group) const;
+  [[nodiscard]] std::span<const int64_t> DecodedIntCell(slot_t col,
+                                                        uint32_t group) const;
   // Resolves a global row index to (row group, local index).
   // Returns 0 on success, 1 when the prefix is unavailable (hostile footer),
   // 2 when the row index is past the end of the chunk.
@@ -2379,8 +2388,9 @@ uint64_t VarcharFilterCount(const PaxChunk& chunk, slot_t col, StrScanOp op,
                             WorkloadTracker* workload = nullptr);
 
 // Rows whose value lies in [lo, hi) — either side may be nullopt (unbounded).
-// Half-open on purpose: prefix queries are [pre, pre\0) ... practically
-// [pre, pre + 0xFF...] — half-open composes without adjacent-boundary traps.
+// Half-open composes cleanly across adjacent range partitions without
+// boundary-overlap traps. (Use VarcharFilterCount with StrScanOp::kPrefix for
+// prefix queries rather than encoding them as a half-open range.)
 uint64_t VarcharRangeCount(const PaxChunk& chunk, slot_t col,
                            std::optional<std::string_view> lo,
                            std::optional<std::string_view> hi,

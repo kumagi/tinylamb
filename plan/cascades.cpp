@@ -1,7 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
-#include "plan/cascades_rules_internal.hpp"
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -34,6 +31,7 @@
 
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -52,6 +50,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/cascades_rules_internal.hpp"
 #include "query/query_data.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -89,7 +88,7 @@ bool SameColumnReference(const ColumnName& left, const ColumnName& right) {
 // ColumnName has ToString() == name; the second insert would be a
 // duplicate lookup, so only the bare name goes in.
 void InsertColumnMatcherNames(std::unordered_set<std::string>& out,
-                                     const ColumnName& col) {
+                              const ColumnName& col) {
   if (col.schema.empty()) {
     out.insert(col.name);
     return;
@@ -882,8 +881,8 @@ void InferJoinConstants(Memo& memo, const Expression& join_predicate) {
       continue;
     }
     const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() != BinaryOperation::kEquals ||
-        binary.Left()->Type() != TypeTag::kColumnValue ||
+    if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+        !binary.Right() || binary.Left()->Type() != TypeTag::kColumnValue ||
         binary.Right()->Type() != TypeTag::kColumnValue) {
       continue;
     }
@@ -1252,8 +1251,8 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
       continue;
     }
     const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() != BinaryOperation::kEquals ||
-        binary.Left()->Type() != TypeTag::kColumnValue ||
+    if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+        !binary.Right() || binary.Left()->Type() != TypeTag::kColumnValue ||
         binary.Right()->Type() != TypeTag::kColumnValue) {
       continue;
     }
@@ -1290,6 +1289,9 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
             op != BinaryOperation::kLessThanEquals &&
             op != BinaryOperation::kGreaterThan &&
             op != BinaryOperation::kGreaterThanEquals) {
+          continue;
+        }
+        if (!f_bin.Left() || !f_bin.Right()) {
           continue;
         }
         if (f_bin.Left()->Type() == TypeTag::kColumnValue &&
@@ -1528,8 +1530,13 @@ void AppendIdentityExpression(IdentityBuffer& out,
     }
     case TypeTag::kQueryExp: {
       const auto& query = expression->AsQueryExpression();
-      out << static_cast<const void*>(query.Query().get()) << ':'
-          << query.Exists() << ':' << query.Negated() << ':'
+      if (query.Query()) {
+        const std::string fp = query.Query()->Fingerprint();
+        out << fp.size() << ':' << fp << ':';
+      } else {
+        out << "<null>:";
+      }
+      out << query.Exists() << ':' << query.Negated() << ':'
           << static_cast<int>(query.Op()) << ':'
           << static_cast<int>(query.Mode()) << ':' << query.ArrayResult()
           << ':';
@@ -1586,10 +1593,6 @@ std::string ExpressionIdentity(const Expression& expression) {
   return std::move(out).Take();
 }
 
-// Stable, value-independent name for a logical operator. Embedding the raw
-// enum integer would rewrite every fingerprint (and every derived-group tag
-// that embeds one) as soon as a new LogicalOperator value is inserted, so the
-// identity stays textual like the JoinKind ledger in common/join_kind.hpp.
 // Stable spelling of the legacy outer-join type (0=left, 1=right, 2=full),
 // used by kOuterJoin fingerprints. Keeping it textual means re-ordering
 // JoinKind or any other enum cannot rewrite an existing alternative's
@@ -1609,6 +1612,10 @@ std::string OuterJoinTypeName(uint8_t join_type) {
 }
 }  // namespace
 
+// Stable, value-independent name for a logical operator. Embedding the raw
+// enum integer would rewrite every fingerprint (and every derived-group tag
+// that embeds one) as soon as a new LogicalOperator value is inserted, so the
+// identity stays textual.
 namespace {
 std::string LogicalOperatorName(LogicalOperator op) {
   switch (op) {
@@ -1899,21 +1906,57 @@ StatusOr<GroupId> Memo::TryBuild(const std::vector<std::string>& relations,
     conjunct_root_only_.push_back(outside ? 1 : 0);
     conjuncts_.push_back(info.conjunct);
   }
-  // Only the singleton scans in this build have a new set of predicates.
-  // A subset build leaves scans outside its relation mask intact.
-  const uint64_t build_mask = RelationMask(normalized);
+  // Refresh every untagged group within this build's relation subset so
+  // neither singleton scan filters nor existing join conditions inside the
+  // rebuilt graph retain stale predicates from a prior TryBuild, while
+  // preserving groups outside this subset.
+  uint64_t build_mask = 0;
+  for (const std::string& relation : normalized) {
+    if (const auto found = relation_index_.find(relation);
+        found != relation_index_.end()) {
+      build_mask |= uint64_t{1} << found->second;
+    }
+  }
   for (Group& group : groups_) {
-    if (!group.tag.empty() || group.relations.size() != 1 ||
-        (group.relation_mask & build_mask) == 0) {
+    if (!group.tag.empty() || (group.relation_mask & ~build_mask) != 0) {
       continue;
     }
-    const Expression refreshed = ScanFilterFor(group);
-    if ((!group.filter && !refreshed) ||
-        (group.filter && refreshed &&
-         group.filter->ToString() == refreshed->ToString())) {
+    bool changed = false;
+    if (group.relations.size() == 1) {
+      const Expression refreshed = ScanFilterFor(group);
+      const bool same = (!group.filter && !refreshed) ||
+                        (group.filter && refreshed &&
+                         group.filter->ToString() == refreshed->ToString());
+      if (!same) {
+        group.filter = refreshed;
+        changed = true;
+      }
+    } else if (group.relations.size() > 1) {
+      for (LogicalExpression& expr : group.expressions.expressions_) {
+        if (expr.operation != LogicalOperator::kJoin ||
+            expr.children.size() != 2) {
+          continue;
+        }
+        const Expression refreshed =
+            JoinConditionFor(Get(expr.children[0]), Get(expr.children[1]));
+        const Expression existing =
+            expr.predicate ? *expr.predicate : Expression{};
+        const bool same = (!existing && !refreshed) ||
+                          (existing && refreshed &&
+                           existing->ToString() == refreshed->ToString());
+        if (!same) {
+          if (refreshed) {
+            expr.predicate = refreshed;
+          } else {
+            expr.predicate.reset();
+          }
+          changed = true;
+        }
+      }
+    }
+    if (!changed) {
       continue;
     }
-    group.filter = refreshed;
     group.logical_properties_expression_count.reset();
     group.logical_properties_stale = true;
     ++revision_;
@@ -2053,19 +2096,19 @@ LogicalExpression Memo::NewOuterJoin(GroupId left, GroupId right,
   return join;
 }
 
-void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
+bool Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
   Group& target = Get(group);
   if (target.sample_barrier) {
-    return;
+    return false;
   }
   if (target.relations.size() != 1) {
     // A filter transfer is an opportunistic rewrite, not a query-level
     // operation: aborting here would turn an unexpected group shape into a
-    // process crash across a Status boundary. Skip the transfer and leave the
-    // predicate on the source expression, which still enforces it.
+    // process crash across a Status boundary. Skip the transfer and return
+    // false so callers do not copy unfiltered scan alternatives into `group`.
     LOG(WARN) << "MergeScanFilter: expected a single-relation group, got "
               << target.relations.size() << " (tag=" << target.tag << ")";
-    return;
+    return false;
   }
   const Expression next = CanonicalizeConjuncts(
       target.filter
@@ -2074,7 +2117,7 @@ void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
   if ((!target.filter && !next) ||
       (target.filter && next &&
        target.filter->ToString() == next->ToString())) {
-    return;
+    return true;
   }
   target.filter = next;
   // Adding a predicate to the scan filter changes what this group proves
@@ -2086,6 +2129,7 @@ void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
   ++revision_;
   touched_groups_.push_back(group);
   DeriveLogicalProperties(group);
+  return true;
 }
 
 bool Memo::CutConnected(uint64_t left_mask, uint64_t within_mask) const {
@@ -2105,9 +2149,7 @@ bool Memo::CutConnected(uint64_t left_mask, uint64_t within_mask) const {
   return false;
 }
 
-bool Memo::JoinGraphDisconnected() const {
-  return !JoinGraphConnected();
-}
+bool Memo::JoinGraphDisconnected() const { return !JoinGraphConnected(); }
 
 bool Memo::JoinGraphConnected() const {
   uint64_t all_relations = 0;
@@ -3371,10 +3413,13 @@ const RuleSet& RuleSet::Default() {
           // The filtered result owns a scan alternative. Never strengthen the
           // shared input: another UNION/outer-join branch may need all its
           // rows.
-          if (memo.Get(input).filter) {
-            memo.MergeScanFilter(group, memo.Get(input).filter);
+          if (memo.Get(input).filter &&
+              !memo.MergeScanFilter(group, memo.Get(input).filter)) {
+            return;
           }
-          memo.MergeScanFilter(group, *expression.predicate);
+          if (!memo.MergeScanFilter(group, *expression.predicate)) {
+            return;
+          }
           for (const auto& scan : memo.Get(input).expressions) {
             if (scan.operation == LogicalOperator::kScan) {
               memo.AddExpression(group, scan);
@@ -3534,11 +3579,11 @@ const RuleSet& RuleSet::Default() {
                   memo.Get(child).relations,
                   "setop-filter:" + std::to_string(child) + ":" +
                       (*expression.predicate)->ToString());
-              memo.Get(filtered).branch_local = true;
               if (filtered == child || filtered == group) {
                 cycle = true;
                 break;
               }
+              memo.Get(filtered).branch_local = true;
               memo.AddExpression(
                   filtered,
                   LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -3575,10 +3620,10 @@ const RuleSet& RuleSet::Default() {
                 "filter-before-distinct:" +
                     GroupIdsTag({distinct.children[0]}) +
                     (*expression.predicate)->ToString());
-            InheritBranchLocal(memo, filtered, group);
             if (filtered == group || filtered == distinct.children[0]) {
               continue;
             }
+            InheritBranchLocal(memo, filtered, group);
             memo.AddExpression(
                 filtered,
                 LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -3831,19 +3876,19 @@ const RuleSet& RuleSet::Default() {
             }
             std::optional<Expression> rewritten = RewriteThroughOutputs(
                 *expression.predicate, projection.target_list);
-            if (!rewritten) {
+            if (!rewritten || !*rewritten) {
               continue;
             }
-            const auto rewritten_predicate = rewritten.value_or(nullptr);
+            const auto rewritten_predicate = *rewritten;
             const GroupId input = projection.children[0];
             const GroupId filtered = memo.EnsureDerivedGroup(
                 memo.Get(input).relations,
                 "sel-below-proj:" + GroupIdsTag({input}) +
                     rewritten_predicate->ToString());
-            InheritBranchLocal(memo, filtered, group);
             if (filtered == group || filtered == input) {
               continue;
             }
+            InheritBranchLocal(memo, filtered, group);
             memo.AddExpression(
                 filtered,
                 LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -3880,8 +3925,7 @@ const RuleSet& RuleSet::Default() {
                 memo.Get(input).relations,
                 "lim-below-proj:" + GroupIdsTag({input}) +
                     std::to_string(expression.limit_count) + ":" +
-                    std::to_string(expression.limit_offset) +
-                    ":no-ties");
+                    std::to_string(expression.limit_offset) + ":no-ties");
             if (limited == group || limited == input) {
               continue;
             }
@@ -3922,7 +3966,7 @@ const RuleSet& RuleSet::Default() {
             for (const NamedExpression& key : expression.target_list) {
               const std::optional<Expression> translated =
                   RewriteThroughOutputs(key.expression, projection.target_list);
-              if (!translated) {
+              if (!translated || !*translated) {
                 translatable = false;
                 break;
               }
@@ -4152,10 +4196,10 @@ const RuleSet& RuleSet::Default() {
                 memo.Get(input).relations,
                 "sel-below-agg:" + GroupIdsTag({input}) +
                     CombineConjuncts(pushed)->ToString());
-            InheritBranchLocal(memo, filtered, group);
             if (filtered == group || filtered == input) {
               continue;
             }
+            InheritBranchLocal(memo, filtered, group);
             memo.AddExpression(
                 filtered,
                 LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -4178,10 +4222,10 @@ const RuleSet& RuleSet::Default() {
                 "agg-after-sel-push:" + GroupIdsTag({filtered}) +
                     TargetListFingerprint(aggregation.target_list) + "#" +
                     CombineConjuncts(residual)->ToString());
-            InheritBranchLocal(memo, new_agg, group);
             if (new_agg == group || new_agg == filtered) {
               continue;
             }
+            InheritBranchLocal(memo, new_agg, group);
             memo.AddExpression(
                 new_agg,
                 LogicalExpression{.operation = LogicalOperator::kAggregation,
@@ -4296,6 +4340,10 @@ const RuleSet& RuleSet::Default() {
               const std::optional<bool> b_null = bi < b.sort_nulls_first.size()
                                                      ? b.sort_nulls_first[bi]
                                                      : std::nullopt;
+              if (!a.target_list[ai].expression ||
+                  !b.target_list[bi].expression) {
+                return false;
+              }
               return a.target_list[ai].expression->ToString() ==
                          b.target_list[bi].expression->ToString() &&
                      a.sort_ascending[ai] == b.sort_ascending[bi] &&
@@ -4352,6 +4400,7 @@ const RuleSet& RuleSet::Default() {
           // pk_unique_distinct_elimination follow. A non-null filter implies
           // a single-relation input, and this unary Selection preserves the
           // relation set, so the destination is single-relation as well.
+          bool filter_merged = !input_group.filter;
           if (input != group && input_group.filter &&
               memo.Get(group).relations.size() == 1) {
             // The predicate may be branch-local (a set-op branch / OR arm).
@@ -4359,9 +4408,12 @@ const RuleSet& RuleSet::Default() {
             // would treat this group's filter as global and merge it into a
             // scan shared with the other branches.
             InheritBranchLocal(memo, group, input);
-            memo.MergeScanFilter(group, input_group.filter);
+            filter_merged = memo.MergeScanFilter(group, input_group.filter);
           }
           for (const LogicalExpression& child : input_group.expressions) {
+            if (child.operation == LogicalOperator::kScan && !filter_merged) {
+              continue;
+            }
             bool refs_group = false;
             for (GroupId c : child.children) {
               if (c == group) {
@@ -4756,10 +4808,10 @@ const RuleSet& RuleSet::Default() {
               memo.Get(bindings.at("left")).relations,
               "left-join-filter:" + GroupIdsTag({bindings.at("left")}) +
                   pred->ToString());
-          InheritBranchLocal(memo, filtered_left, group);
           if (filtered_left == bindings.at("left") || filtered_left == group) {
             return;
           }
+          InheritBranchLocal(memo, filtered_left, group);
           memo.AddExpression(
               filtered_left,
               LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -4776,10 +4828,10 @@ const RuleSet& RuleSet::Default() {
               "left-join-filtered-join:" +
                   GroupIdsTag({bindings.at("join"), filtered_left}) +
                   pred->ToString());
-          InheritBranchLocal(memo, filtered_join, group);
           if (filtered_join == bindings.at("join") || filtered_join == group) {
             return;
           }
+          InheritBranchLocal(memo, filtered_join, group);
           for (const LogicalExpression& join : guarded_joins) {
             // Rebuild the outer join with the filtered left input.  The join
             // condition stays the original one: the Selection predicate is a
@@ -4862,8 +4914,10 @@ const RuleSet& RuleSet::Default() {
             }
             bool keys_match = true;
             for (size_t i = 0; i < outer_keys; ++i) {
-              if (expression.target_list[i].expression->ToString() !=
-                  inner.target_list[i].expression->ToString()) {
+              if (!expression.target_list[i].expression ||
+                  !inner.target_list[i].expression ||
+                  expression.target_list[i].expression->ToString() !=
+                      inner.target_list[i].expression->ToString()) {
                 keys_match = false;
                 break;
               }
@@ -5459,10 +5513,10 @@ const RuleSet& RuleSet::Default() {
                 memo.Get(input_id).relations,
                 "filter-before-sort:" + GroupIdsTag({input_id}) +
                     (*expression.predicate)->ToString());
-            InheritBranchLocal(memo, filtered, group);
             if (filtered == group || filtered == input_id) {
               continue;
             }
+            InheritBranchLocal(memo, filtered, group);
             memo.AddExpression(
                 filtered,
                 LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -5545,7 +5599,9 @@ const RuleSet& RuleSet::Default() {
                   return false;
               }
             }
-            for (const Expression& child : ExpressionChildren(expr)) {  // NOLINT(readability-use-anyofallof): recursive short-circuit walk.
+            for (const Expression& child : ExpressionChildren(
+                     expr)) {  // NOLINT(readability-use-anyofallof):
+                               // recursive short-circuit walk.
 
               if (!self(self, child)) {
                 return false;
@@ -6196,10 +6252,10 @@ const RuleSet& RuleSet::Default() {
                   input_relations,
                   "outer_to_anti_base:" + GroupIdsTag({left_id, right_id}) +
                       PredicateTag(join_expr.predicate));
-              InheritBranchLocal(memo, anti_group, group);
               if (anti_group == group || anti_group == input_id) {
                 continue;
               }
+              InheritBranchLocal(memo, anti_group, group);
               memo.AddExpression(
                   anti_group,
                   LogicalExpression{.operation = LogicalOperator::kAntiJoin,
@@ -6491,10 +6547,10 @@ const RuleSet& RuleSet::Default() {
                 UnionRelations(b_rels, c_rels),
                 "oj_assoc_bc:" + GroupIdsTag({b_id, c_id}) +
                     PredicateTag(expression.predicate));
-            InheritBranchLocal(memo, bc_group, group);
             if (bc_group == group || bc_group == b_id || bc_group == c_id) {
               continue;
             }
+            InheritBranchLocal(memo, bc_group, group);
             memo.AddExpression(
                 bc_group,
                 LogicalExpression{.operation = LogicalOperator::kOuterJoin,
@@ -6560,10 +6616,10 @@ const RuleSet& RuleSet::Default() {
                 UnionRelations(r_rels, t_rels),
                 "semi_inner_reorder_rt:" + GroupIdsTag({r_id, t_id}) +
                     PredicateTag(expression.predicate));
-            InheritBranchLocal(memo, rt_group, group);
             if (rt_group == group || rt_group == r_id || rt_group == t_id) {
               continue;
             }
+            InheritBranchLocal(memo, rt_group, group);
             memo.AddExpression(
                 rt_group, LogicalExpression{.operation = LogicalOperator::kJoin,
                                             .children = {r_id, t_id},
@@ -6624,10 +6680,10 @@ const RuleSet& RuleSet::Default() {
                 UnionRelations(r_rels, t_rels),
                 "semi_comm_rt:" + GroupIdsTag({r_id, t_id}) +
                     PredicateTag(expression.predicate));
-            InheritBranchLocal(memo, rt_group, group);
             if (rt_group == group || rt_group == r_id || rt_group == t_id) {
               continue;
             }
+            InheritBranchLocal(memo, rt_group, group);
             memo.AddExpression(
                 rt_group,
                 LogicalExpression{.operation = LogicalOperator::kSemiJoin,
@@ -6759,11 +6815,11 @@ const RuleSet& RuleSet::Default() {
                 memo.Get(win_child).relations,
                 "win_part_push:" + GroupIdsTag({win_child}) +
                     combined->ToString());
-            InheritBranchLocal(memo, win_child_filtered, group);
             if (win_child_filtered == win_child ||
                 win_child_filtered == group) {
               continue;
             }
+            InheritBranchLocal(memo, win_child_filtered, group);
             memo.AddExpression(
                 win_child_filtered,
                 LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -7003,10 +7059,10 @@ const RuleSet& RuleSet::Default() {
                   UnionRelations(a_rels, c_rels),
                   "semi_inner_push_ac:" + GroupIdsTag({a_id, c_id}) +
                       PredicateTag(expression.predicate));
-              InheritBranchLocal(memo, ac_group, group);
               if (ac_group == group || ac_group == a_id || ac_group == c_id) {
                 continue;
               }
+              InheritBranchLocal(memo, ac_group, group);
               memo.AddExpression(
                   ac_group,
                   LogicalExpression{.operation = LogicalOperator::kSemiJoin,
@@ -7024,10 +7080,10 @@ const RuleSet& RuleSet::Default() {
                   UnionRelations(b_rels, c_rels),
                   "semi_inner_push_bc:" + GroupIdsTag({b_id, c_id}) +
                       PredicateTag(expression.predicate));
-              InheritBranchLocal(memo, bc_group, group);
               if (bc_group == group || bc_group == b_id || bc_group == c_id) {
                 continue;
               }
+              InheritBranchLocal(memo, bc_group, group);
               memo.AddExpression(
                   bc_group,
                   LogicalExpression{.operation = LogicalOperator::kSemiJoin,
@@ -7723,8 +7779,15 @@ const RuleSet& RuleSet::Default() {
             }
             bool part_match = true;
             for (size_t i = 0; i < expression.partition_by.size(); ++i) {
-              if (expression.partition_by[i]->ToString() !=
-                  inner_win.partition_by[i]->ToString()) {
+              const std::string lhs =
+                  expression.partition_by[i]
+                      ? expression.partition_by[i]->ToString()
+                      : std::string("<null>");
+              const std::string rhs =
+                  inner_win.partition_by[i]
+                      ? inner_win.partition_by[i]->ToString()
+                      : std::string("<null>");
+              if (lhs != rhs) {
                 part_match = false;
                 break;
               }

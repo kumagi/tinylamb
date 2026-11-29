@@ -130,7 +130,7 @@ TEST_F(LoggerTest, Construct) {
 }
 
 TEST_F(LoggerTest, AppendOne) {
-  // Arrange -- one LogRecord (kBegin) and a fresh Logger with 32 KiB buffer
+  // Arrange -- one LogRecord (kBegin) and a fresh Logger with 32-byte buffer
   LogRecord l(0xcafebabe, 0xdeadbeef, LogType::kBegin);
 
   // Act -- append the serialized log; wait for commit; read back via ifstream
@@ -603,6 +603,16 @@ TEST_F(LoggerTest, RingPrerollZeroingNeverServesZeroedBytes) {
       platform::CloseFile(fd);
     }
   });
+  struct ThreadJoinGuard {
+    std::atomic<bool>& stop_flag;
+    std::thread& worker;
+    ~ThreadJoinGuard() {
+      stop_flag.store(true, std::memory_order_relaxed);
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  } tail_guard{stop, tail_scanner};
   // 1500 rolls keep the race window dense (each record forces a pre-roll
   // with a 2288-byte gap) while holding the unit well under the 60 s
   // budget even when the box is saturated.

@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_22ff0c20ce
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_14960c88cb
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_037377e818
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SharedDivisor_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_037377e818.V1 (pageLimit_succ sum_four)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_22ff0c20ce.V1 (min?_getD_le_mem_nat parts_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_14960c88cb.V1 (chosen_le_raw)
 
@@ -92,17 +94,10 @@ private theorem ubytes_mono (a b : Nat) (h : a ≤ b) : ubytes a ≤ ubytes b :=
   have hw := width_mono a b h
   omega
 
-private theorem sum_const_four (xs : List Nat) : (xs.map (fun _ => 4)).sum = 4 * xs.length := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons, List.length_cons]
-      rw [ih]
-      omega
 
 private theorem raw_len (xs : List Nat) :
     (raw xs).length = 1 + ubytes xs.length + 4 * xs.length := by
-  simp [raw, fixed, little, uleb_len_eq_ubytes, List.length_flatMap, sum_const_four]
+  simp [raw, fixed, little, uleb_len_eq_ubytes, List.length_flatMap, sum_four]
   omega
 
 
@@ -118,23 +113,6 @@ private theorem parts_singleton : ∀ xs : List Nat, xs ≠ [] → [xs] ∈ part
           simp
 
 
-private theorem pageLimit_succ (n cap : Nat) (hcap : 0 < cap) (hn : 0 < n) :
-    pageLimit n cap = 1 + pageLimit (n - cap) cap := by
-  unfold pageLimit
-  by_cases hle : cap ≤ n
-  · have hnum : n + cap - 1 = (n - cap + cap - 1) + cap * 1 := by omega
-    rw [hnum]
-    rw [Nat.add_mul_div_left (n - cap + cap - 1) 1 hcap]
-    omega
-  · have hlt : n < cap := Nat.lt_of_not_ge hle
-    have hnsub : n - cap = 0 := Nat.sub_eq_zero_of_le (Nat.le_of_lt hlt)
-    rw [hnsub]
-    have h0 : (0 + cap - 1) / cap = 0 := by
-      apply Nat.div_eq_of_lt_le <;> omega
-    rw [h0]
-    have hq : (n + cap - 1) / cap = 1 := by
-      apply Nat.div_eq_of_lt_le <;> omega
-    rw [hq]
 
 private def chunks (cap : Nat) (hcap : 0 < cap) : List Nat → List (List Nat)
   | [] => []

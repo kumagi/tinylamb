@@ -530,33 +530,37 @@ static StatusOr<ResolvedOrderByKeys> ResolveOrderByKeys(
   for (const auto& key : order_by) {
     Expression expression = key.expression;
     std::optional<slot_t> ordinal_column;
-    if (const std::optional<CollatedOrdinal> collated =
-            AsCollatedOrdinal(expression);
-        collated.has_value()) {
-      // A COLLATE-qualified ordinal is still an ordinal: reject out-of-range
-      // values here instead of falling through to the constant-key path,
-      // which would silently sort by a constant instead of erroring.
-      if (collated->ordinal < 1 ||
-          std::cmp_greater(collated->ordinal, schema.ColumnCount())) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ORDER BY ordinal out of range");
-      }
-      ordinal_column = static_cast<slot_t>(collated->ordinal - 1);
-    } else if (expression && expression->Type() == TypeTag::kConstantValue &&
-               dynamic_cast<const ParameterSlot*>(expression.get()) ==
-                   nullptr) {
-      const Value& ordinal_value = expression->AsConstantValue().GetValue();
-      if (ordinal_value.type == ValueType::kInt64 && !ordinal_value.IsNull()) {
-        // Any bare integer ORDER BY item is a SELECT-list ordinal; values
-        // below 1 are out of range just like oversized ones (the Project
-        // path rejects both with the same error).
-        if (ordinal_value.value.int_value < 1 ||
-            std::cmp_greater(ordinal_value.value.int_value,
-                             schema.ColumnCount())) {
+    if (!key.ordinal_resolved) {
+      if (const std::optional<CollatedOrdinal> collated =
+              AsCollatedOrdinal(expression);
+          collated.has_value()) {
+        // A COLLATE-qualified ordinal is still an ordinal: reject out-of-range
+        // values here instead of falling through to the constant-key path,
+        // which would silently sort by a constant instead of erroring.
+        if (collated->ordinal < 1 ||
+            std::cmp_greater(collated->ordinal, schema.ColumnCount())) {
           return StatusError(StatusCode::kInvalidArgument,
                              "ORDER BY ordinal out of range");
         }
-        ordinal_column = static_cast<slot_t>(ordinal_value.value.int_value - 1);
+        ordinal_column = static_cast<slot_t>(collated->ordinal - 1);
+      } else if (expression && expression->Type() == TypeTag::kConstantValue &&
+                 dynamic_cast<const ParameterSlot*>(expression.get()) ==
+                     nullptr) {
+        const Value& ordinal_value = expression->AsConstantValue().GetValue();
+        if (ordinal_value.type == ValueType::kInt64 &&
+            !ordinal_value.IsNull()) {
+          // Any bare integer ORDER BY item is a SELECT-list ordinal; values
+          // below 1 are out of range just like oversized ones (the Project
+          // path rejects both with the same error).
+          if (ordinal_value.value.int_value < 1 ||
+              std::cmp_greater(ordinal_value.value.int_value,
+                               schema.ColumnCount())) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "ORDER BY ordinal out of range");
+          }
+          ordinal_column =
+              static_cast<slot_t>(ordinal_value.value.int_value - 1);
+        }
       }
     }
     resolved.ordinal_columns.push_back(ordinal_column);

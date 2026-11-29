@@ -87,8 +87,8 @@ LIMIT の押し込みは ON 述語の評価回数を減らします。揮発性�
             }
 ```
 
-(5) 派生グループ(`ojoin_limit_left:<total>` と `ojoin_limited_left`)が
-循環を作る形(自分自身・入力・左側そのもの)ならスキップします。
+(5) 派生グループ（`ojoin_limit_left:<total>:<left_id>:<right_id>:<predicate>` と `ojoin_limited_left:<total>:<left_id>:<right_id>:<predicate>`）が
+循環を作る形（自分自身・入力・左側そのもの）ならスキップします。
 
 発火しないケースには、左右いずれかが単一リレーションでない、右側キーの一意性や参照包含を証明できない、ON に等式以外の連言が混在する、等式が無い、LEFT JOIN 以外、順序付きまたは WITH TIES、左側が既に切られている、派生 Group が循環する場合があります。
 
@@ -165,8 +165,7 @@ LEFT OUTER JOIN は「左側の行を 1 行も落とさず、各行につきマ�
 
 集まった列に対して `IsUniqueOn` で一意性を確認したあと、左側 Limit と
 書き換えた LEFT JOIN を構築し、外側グループには元と同じ count/offset の
-Limit を被せます。枝側のタグ `ojoin_limit_left:<total>` は Limit 値を
-指紋に含みます(違う total_limit の押し込みが同じグループに混線しないため)。
+Limit を被せます。両派生グループのタグ `ojoin_limit_left:<total>:<left_id>:<right_id>:<predicate>` と `ojoin_limited_left:<total>:<left_id>:<right_id>:<predicate>` は、`total_limit` に加えて左右の子 Group ID（`left_id`, `right_id`）と ON 述語文字列（`(*ojoin.predicate)->ToString()`）を指紋に含みます（異なる `total_limit`・左右ペア・ON 述語の押し込みが同じ派生グループに混線しないため）。
 ON 条件と join_type は元の式からそのまま写されるため、NULL 補完の意味は
 変わりません(`Memo::NewOuterJoin` の「WHERE の連言を ON に折り込まない」
 規律はこの Rule には関係しません。条件を移動しないためです）。

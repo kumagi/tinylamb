@@ -78,22 +78,12 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
     const size_t close = type.rfind('>');
     if (close != std::string::npos && close > 6) {
       const std::string inner = type.substr(6, close - 6);
-      if (inner.starts_with("ARRAY<")) {
-        const size_t inner_close = inner.rfind('>');
-        if (inner_close == std::string::npos || inner_close <= 6) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "invalid nested array element type");
-        }
-        const std::string nested_element_type =
-            inner.substr(6, inner_close - 6);
-        const std::string actual_element_type =
-            Upper(value.ArrayElementSqlType());
-        if (!actual_element_type.empty() &&
-            actual_element_type != Upper(nested_element_type)) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "array element type does not match the declared element type");
-        }
+      const std::string actual_element_type =
+          Upper(value.ArrayElementSqlType());
+      if (!actual_element_type.empty() && actual_element_type != Upper(inner)) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "array element type does not match the declared element type");
       }
       std::vector<Value> coerced_elements;
       coerced_elements.reserve(value.ArrayElements().size());
@@ -149,6 +139,10 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
   values.reserve(elements.size());
   std::string inferred_type = declared_type;
   for (const Expression& element : elements) {
+    if (element == nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "ARRAY element expression is null");
+    }
     ASSIGN_OR_RETURN(Value, v, element->TryEvaluate(args...));
     if (inferred_type.empty() && !v.IsNull()) {
       if (v.type == ValueType::kVarChar) {

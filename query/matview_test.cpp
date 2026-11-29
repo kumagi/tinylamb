@@ -95,7 +95,8 @@ TEST_F(MaterializedViewTest, DropTableClearsMaterializedViewDefinition) {
   Run("CREATE TABLE mat_src (k INT64);");
   Run("INSERT INTO mat_src VALUES (1), (2);");
   Run("CREATE MATERIALIZED VIEW m AS SELECT k FROM mat_src;");
-  // DROP TABLE on the backing table must remove the definition too.
+  // DROP TABLE on the materialized view's backing physical table (m) must
+  // remove the view's definition too.
   Run("DROP TABLE m;");
   EXPECT_FALSE(Fails("CREATE MATERIALIZED VIEW m AS SELECT k FROM mat_src;"))
       << last_error_;

@@ -352,14 +352,17 @@ int BenchmarkHashProbe() {
         const double direct_ms = Measure(fused, 1, checksum);
         const double compact_ms = Measure(compact, 1, checksum);
         const double adaptive_ms = Measure(adaptive, 1, checksum);
+        const size_t adaptive_direct_batches = direct_batches;
+        const size_t adaptive_compact_batches =
+            (kRows / kBatch) - direct_batches;
         const size_t slots = index.ViewInt64Slots().mask + 1;
         std::cout << build_size << ','
                   << static_cast<double>(slots * 16) / (1 << 20) << ','
                   << (clustered ? "clustered" : "shuffled") << ',' << pct << ','
                   << expected_matches << ',' << scalar_ms << ',' << direct_ms
                   << ',' << compact_ms << ',' << adaptive_ms << ','
-                  << direct_batches << ','
-                  << ((kRows / kBatch) - direct_batches) << '\n';
+                  << adaptive_direct_batches << ',' << adaptive_compact_batches
+                  << '\n';
       }
     }
   }

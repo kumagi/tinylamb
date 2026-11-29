@@ -2080,7 +2080,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           Value v;
           for (size_t r = 0; r < chunk.rows; ++r) {
             c.WriteValueInto(r, &v);
-            if (!v.IsNull()) {
+            if (!v.IsNull() &&
+                (v.type == ValueType::kInt64 || v.type == ValueType::kDate)) {
               out->push_back(v.value.int_value);
             }
           }
@@ -2148,7 +2149,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           Value v;
           for (size_t r = 0; r < chunk.rows; ++r) {
             c.WriteValueInto(r, &v);
-            if (!v.IsNull()) {
+            if (!v.IsNull() &&
+                (v.type == ValueType::kInt64 || v.type == ValueType::kDate)) {
               update(v.value.int_value);
             }
           }
@@ -2160,7 +2162,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
     for (const Row& r : rel.rows) {
       const Value& kv = r[col];
-      if (!kv.IsNull()) {
+      if (!kv.IsNull() &&
+          (kv.type == ValueType::kInt64 || kv.type == ValueType::kDate)) {
         update(kv.value.int_value);
       }
     }
@@ -2201,7 +2204,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             c.WriteValueInto(0, &v);
             if (v.IsNull()) {
               builder.ObserveNull();
-            } else {
+            } else if (v.type == ValueType::kInt64 ||
+                       v.type == ValueType::kDate) {
               observe_val(v.value.int_value);
             }
           }
@@ -2245,7 +2249,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             c.WriteValueInto(r, &v);
             if (v.IsNull()) {
               builder.ObserveNull();
-            } else {
+            } else if (v.type == ValueType::kInt64 ||
+                       v.type == ValueType::kDate) {
               observe_val(v.value.int_value);
             }
           }
@@ -2256,7 +2261,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         const Value& value = row[dcol];
         if (value.IsNull()) {
           builder.ObserveNull();
-        } else {
+        } else if (value.type == ValueType::kInt64 ||
+                   value.type == ValueType::kDate) {
           observe_val(value.value.int_value);
         }
       });
@@ -6973,6 +6979,9 @@ run_zero_payload_first:
           }
           RETURN_IF_FAIL(relations[small_i].EnsureRowsMaterialized());
           RETURN_IF_FAIL(relations[large_i].EnsureRowsMaterialized());
+          if (relations[small_i].HasSpill() || relations[large_i].HasSpill()) {
+            continue;
+          }
           std::unordered_set<std::vector<int64_t>, VecIntHash> keys;
           keys.reserve(n_small);
           std::vector<int64_t> kbuf(e.cols.size());
@@ -7507,8 +7516,10 @@ run_zero_payload_first:
       const auto eqs =
           EqualityKeys(result.schema, relations[next].schema, applicable);
       for (const EqualityKey& eq : eqs) {
-        if (eq.null_safe || eq.left_offset != 0 || eq.right_offset != 0 ||
-            eq.right >= deferred_probe->projection.size()) {
+        if (eq.null_safe || eq.left_offset != 0 || eq.right_offset != 0) {
+          continue;
+        }
+        if (eq.right >= deferred_probe->projection.size()) {
           continue;
         }
         const Column& lc = result.schema.GetColumn(eq.left);

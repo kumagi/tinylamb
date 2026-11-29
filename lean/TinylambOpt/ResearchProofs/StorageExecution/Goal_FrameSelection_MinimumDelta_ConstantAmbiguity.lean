@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_75026706e1
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_MinimumDelta_ConstantAmbiguity
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_75026706e1.V1 (uleb_len_pos)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta
@@ -23,9 +25,6 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 #eval (List.range 8).map (fun n => (n, (write (List.replicate n 0)).length,
   (write (List.replicate n 1)).length, (write (List.replicate n 200)).length))
 
-private theorem uleb_len_pos (n : Nat) : 0 < (uleb n).length := by
-  unfold uleb
-  split <;> simp
 
 private theorem uleb_zero : uleb 0 = [0] := by
   unfold uleb

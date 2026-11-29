@@ -231,7 +231,8 @@ TEST(ProcessAuditTest, SpawnOverridesEnvironmentOnlyInChild) {
                        {{"TINYLAMB_AUDIT_SPAWN_ENV", "child value"}}, &error),
             0)
       << error;
-  EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_AUDIT_SPAWN_ENV"), "parent");
+  EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_AUDIT_SPAWN_ENV"),
+               "parent");
   EXPECT_EQ(RunProcess("/bin/sh", {"-c", "exit 23"}, {}, &error), 23);
   EXPECT_EQ(RunProcess("/path/that/does/not/exist", {}, {}, &error), -1);
   EXPECT_FALSE(error.empty());
@@ -309,7 +310,8 @@ std::optional<std::array<SocketFd, 2>> TcpPair() {
     CloseSocket(listener);
     return std::nullopt;
   }
-  if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+  if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
+      0) {
     ADD_FAILURE() << "could not connect loopback client";
     CloseSocket(client);
     CloseSocket(listener);
@@ -454,7 +456,13 @@ TEST(PlatformFileIoTest, DataSyncAndPreallocate) {
   MemoryMap mapped;
   ASSERT_EQ(mapped.Open(path), 0);
   EXPECT_TRUE(mapped.IsValid());
+#ifdef __linux__
   ASSERT_EQ(mapped.Size(), 8192U);
+#else
+  // Preallocate() is a no-op outside Linux, so the file length is the 3 bytes
+  // written above.
+  ASSERT_EQ(mapped.Size(), 3U);
+#endif
   ASSERT_NE(mapped.Data(), nullptr);
   EXPECT_EQ(mapped.Data()[0], 'a');
   EXPECT_EQ(mapped.Data()[1], 'b');
@@ -846,8 +854,12 @@ TEST(PlatformUnlinkedTempFileTest, ReadsWritesAndLeavesNoDirectoryEntries) {
 
   const int fd = OpenUnlinkedTempFile(dir);
   ASSERT_GE(fd, 0) << "errno=" << errno;
-  // Directory must remain empty even while `fd` is open.
+#ifndef TINYLAMB_OS_WINDOWS
+  // On POSIX, the file is unlinked immediately so the directory stays empty
+  // even while `fd` is open. On Windows, FILE_FLAG_DELETE_ON_CLOSE removes the
+  // directory entry when the handle closes (verified below).
   EXPECT_TRUE(std::filesystem::is_empty(dir, ec)) << ec.message();
+#endif
 
   const std::string payload = "hello_unlinked_spill_block";
   ASSERT_EQ(Pwrite(fd, payload.data(), payload.size(), 64),

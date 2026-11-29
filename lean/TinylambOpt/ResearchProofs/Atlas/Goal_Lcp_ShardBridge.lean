@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b552bc9c55
 
 /-!
 SQL string predicates can use encoded or summarized text when the modeled match,
@@ -14,23 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_Lcp_ShardBridge
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b552bc9c55.V1 (common_le_right)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
 open TinylambOpt.ResearchGoals.Atlas.TextExecution.Lcp
 
 /-- `common a b` never exceeds the length of `b`. -/
-private theorem common_le_right (a b : Word) : common a b ≤ b.length := by
-  cases a with
-  | nil => simp [common]
-  | cons x xs =>
-      cases b with
-      | nil => simp [common]
-      | cons y ys =>
-          by_cases h : x == y
-          · simp [common, h]
-            have ih := common_le_right xs ys
-            omega
-          · simp [common, h]
 
 private theorem drop_common (prev w : Word) :
     w.length - common prev w + common prev w = w.length := by

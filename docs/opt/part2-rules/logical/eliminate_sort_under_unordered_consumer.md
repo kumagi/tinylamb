@@ -45,7 +45,7 @@ graph TD
               return true;
             }
             if (expr->Type() == TypeTag::kAggregateExp) {
-              const auto& aggregate = static_cast<const AggregateExpression&>(
+              const auto& aggregate = dynamic_cast<const AggregateExpression&>(
                   *expr);  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
               if (!aggregate.InnerOrderBy().empty()) {
                 return false;  // WITHIN GROUP orders its own input.

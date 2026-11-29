@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_3ecc10d1a4
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_3425cdc151
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_14a1914627
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f3cc82c54e
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -21,6 +22,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.MovieCreditsCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f3cc82c54e.V1 (list_sum_congr_nat nat_cast_sum)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_14a1914627.V1 (cs_list)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_3ecc10d1a4.V1 (bin)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_3425cdc151.V1 (cs_aux cs_sum_sq_nonneg list_sum_congr)
@@ -33,11 +35,6 @@ open TinylambOpt.ResearchGoals.Atlas.JoinPlans.MovieCredits
 def rsum (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 def nsum (n : Nat) (f : Nat → Nat) : Nat := ((List.range n).map f).sum
 
-private theorem nat_list_sum_congr {α} (l : List α) (f g : α → Nat) (h : ∀ x ∈ l, f x = g x) :
-    (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp only [List.map_cons, List.sum_cons, h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 private theorem rsum_zero (f : Nat → Int) : rsum 0 f = 0 := by simp [rsum]
 private theorem nsum_zero (f : Nat → Nat) : nsum 0 f = 0 := by simp [nsum]
 private theorem rsum_succ (n : Nat) (f : Nat → Int) : rsum (n+1) f = rsum n f + f n := by
@@ -49,7 +46,7 @@ private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f
   intro i hi
   exact h i (List.mem_range.mp hi)
 private theorem nsum_congr (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → f i = g i) : nsum n f = nsum n g := by
-  apply nat_list_sum_congr
+  apply list_sum_congr_nat
   intro i hi
   exact h i (List.mem_range.mp hi)
 private theorem rsum_add (n : Nat) (f g : Nat → Int) : rsum n (fun i => f i + g i) = rsum n f + rsum n g := by
@@ -379,11 +376,6 @@ private theorem bin_le_one (db : DB) (r x y : Nat) : bin db r x y ≤ 1 := by
 private theorem bin_sq (db : DB) (r x y : Nat) : bin db r x y * bin db r x y = bin db r x y := by
   by_cases h : db r x y == 0 <;> simp [bin, h]
 
-private theorem list_sum_int {α} (l : List α) (f : α → Nat) :
-    ((l.map f).sum : Int) = (l.map (fun x => (f x : Int))).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
 private theorem countP_int (n : Nat) (p : Nat → Bool) :
     ((List.range n).countP p : Int) = ((List.range n).map (fun x => if p x then (1 : Int) else 0)).sum := by
@@ -407,7 +399,7 @@ private theorem support_cast (n : Nat) (db : DB) (b : Bind) (r src dst : Nat)
       nsum n (fun x => (List.range n).countP (fun y => db r x y != 0)) by
     simp [support, pattern, nsum, hsrc', hdst']]
   dsimp only [nsum, rsum]
-  rw [list_sum_int]
+  rw [nat_cast_sum]
   apply list_sum_congr
   intro x hx
   rw [countP_int]

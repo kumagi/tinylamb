@@ -84,8 +84,10 @@ def main():
     version = oracle['version'][0][0].replace('\n', ' / ')
     run_args = dict(env.get('args', {}))
     sizes = list(run_args.get('sizes', []))
+    largest = max(sizes) if sizes else 0
+    micro_png = 'micro_1m.png' if largest == 1000000 else f'micro_{largest}.png'
     sizes_text = '／'.join(f'{size:,}' for size in sizes) if sizes else '取得なし'
-    account_size = f'{max(sizes):,}' if sizes else '取得なし'
+    account_size = f'{min(max(sizes), 10000):,}' if sizes else '取得なし'
     secondary_indexes = bool(run_args.get('secondary_indexes', False))
     tpch_scale = float(run_args.get('tpch_scale', 0))
     tpch_text = f'SF={tpch_scale:g}・共通DBGEN入力・binary64' if tpch_scale else 'TPC-H測定なし'
@@ -123,7 +125,7 @@ OLAPは全行・値・順序がPGと一致し、全OLTP試行で残高・行数�
 {max(sizes) if sizes else 0:,} 行から代表種目を抜粋。全 OLAP 規模は[全OLAP表]({relative}/analysis/)に保存。
 
 {micro_table}
-![100万行OLAP、4製品の中央値]({relative}/analysis/micro_1m.png)
+![{largest:,}行OLAP、4製品の中央値]({relative}/analysis/{micro_png})
 
 Oracleにも得意・不得意があり、件数集計と上位件数取得で挙動が異なる。索引・計画・通信固定費を含むこの条件の比較であり、製品の一般的な序列とは扱わない。
 TinyのHTAP readerは不変データの前計算・キャッシュ再利用を含む。更新と組み合わせた結果も別表で確認する。

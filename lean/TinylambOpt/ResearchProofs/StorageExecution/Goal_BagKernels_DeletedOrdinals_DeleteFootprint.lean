@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_f6fd5d4af1
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9c41f9e07d
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DeletedOrdinals_DeleteFootprint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9c41f9e07d.V1 (sum_map_add sum_map_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_f6fd5d4af1.V1 (countP_compl countP_eraseDups_eq countP_map_snd count_eq_zipIdx_filter_length filter_pred_congr idxs_nodup mass_eq_filter mem_idxs_iff_getElem? nodup_eraseDups nodup_eraseDups_aux nodup_filter zipIdx_snd_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -50,11 +52,6 @@ example : weighted bag (([3, 1, 2, 1] : List Nat), [0, 0, 3, 8]) (fun _ => 1) =
 
 /-! ## Summing multiplicities over the key support -/
 
-private theorem sum_map_add (l : List Nat) (f g : Nat → Nat) :
-    (l.map (fun x => f x + g x)).sum = (l.map f).sum + (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Nat.add_assoc, Nat.add_left_comm]
 
 private theorem sum_map_bool_eq_countP (l : List Nat) (p : Nat → Bool) :
     (l.map (fun k => if p k then 1 else 0)).sum = l.countP p := by
@@ -92,10 +89,6 @@ private theorem length_filter_cons_fst (e : Nat × Nat) (z : List (Nat × Nat)) 
       (z.filter (fun x : Nat × Nat => x.1 == k)).length + if e.1 == k then 1 else 0 := by
   by_cases h : (e.1 == k) = true <;> simp [h]
 
-private theorem sum_map_zero (l : List Nat) : (l.map (fun _ => 0)).sum = 0 := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
 private theorem sum_filter_fst_eq_length (z : List (Nat × Nat)) (l : List Nat)
     (hl : l.Nodup) (hcover : ∀ e ∈ z, e.1 ∈ l) :

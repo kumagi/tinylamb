@@ -27,8 +27,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -56,26 +56,35 @@
 
 namespace tinylamb::cascades {
 
+namespace {
+
+bool MatchPropertyColumnNames(std::string_view a, std::string_view b,
+                              bool single_relation) {
+  if (a == b) {
+    return true;
+  }
+  if (!single_relation) {
+    return false;
+  }
+  const auto dot_a = a.find('.');
+  const auto dot_b = b.find('.');
+  if (dot_a == std::string_view::npos && dot_b != std::string_view::npos) {
+    return a == b.substr(dot_b + 1);
+  }
+  if (dot_b == std::string_view::npos && dot_a != std::string_view::npos) {
+    return b == a.substr(dot_a + 1);
+  }
+  return false;
+}
+
+}  // namespace
+
 bool LogicalProperties::AreEqual(const std::string& col_a,
                                  const std::string& col_b) const {
   if (col_a == col_b) {
     return true;
   }
-  auto match_names = [](std::string_view a, std::string_view b) {
-    if (a == b) {
-      return true;
-    }
-    auto dot_a = a.find('.');
-    auto dot_b = b.find('.');
-    if (dot_a == std::string_view::npos && dot_b != std::string_view::npos) {
-      return a == b.substr(dot_b + 1);
-    }
-    if (dot_b == std::string_view::npos && dot_a != std::string_view::npos) {
-      return b == a.substr(dot_a + 1);
-    }
-    return false;
-  };
-  if (match_names(col_a, col_b)) {
+  if (MatchPropertyColumnNames(col_a, col_b, single_relation)) {
     return true;
   }
   // Both-qualified spellings of one column (t.x vs u.x in a self-join) do not
@@ -85,10 +94,10 @@ bool LogicalProperties::AreEqual(const std::string& col_a,
     bool has_a = false;
     bool has_b = false;
     for (const auto& c : ec) {
-      if (match_names(c, col_a)) {
+      if (MatchPropertyColumnNames(c, col_a, single_relation)) {
         has_a = true;
       }
-      if (match_names(c, col_b)) {
+      if (MatchPropertyColumnNames(c, col_b, single_relation)) {
         has_b = true;
       }
     }
@@ -100,22 +109,8 @@ bool LogicalProperties::AreEqual(const std::string& col_a,
 }
 
 bool LogicalProperties::IsNotNull(const std::string& column) const {
-  auto match_names = [](std::string_view a, std::string_view b) {
-    if (a == b) {
-      return true;
-    }
-    auto dot_a = a.find('.');
-    auto dot_b = b.find('.');
-    if (dot_a == std::string_view::npos && dot_b != std::string_view::npos) {
-      return a == b.substr(dot_b + 1);
-    }
-    if (dot_b == std::string_view::npos && dot_a != std::string_view::npos) {
-      return b == a.substr(dot_a + 1);
-    }
-    return false;
-  };
   for (const auto& nn : not_null_columns) {
-    if (match_names(nn, column)) {
+    if (MatchPropertyColumnNames(nn, column, single_relation)) {
       return true;
     }
   }
@@ -123,11 +118,11 @@ bool LogicalProperties::IsNotNull(const std::string& column) const {
     bool has_col = false;
     bool has_nn = false;
     for (const auto& c : ec) {
-      if (match_names(c, column)) {
+      if (MatchPropertyColumnNames(c, column, single_relation)) {
         has_col = true;
       }
       for (const auto& nn : not_null_columns) {
-        if (match_names(c, nn)) {
+        if (MatchPropertyColumnNames(c, nn, single_relation)) {
           has_nn = true;
         }
       }
@@ -293,6 +288,7 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
   if (rebuild) {
     props = LogicalProperties{};
   }
+  props.single_relation = (group.relations.size() == 1);
   std::unordered_set<std::string> seen_ec_keys;
   if (!rebuild) {
     for (const auto& ec : props.equivalence_classes) {
@@ -1175,12 +1171,8 @@ std::string PhysicalOperatorName(const Plan& plan) {
   if (begin == std::string::npos) {
     return "unknown";
   }
-  const size_t colon = text.find(':', begin);
-  if (colon == std::string::npos) {
-    const size_t end = text.find_first_of(" \t\r\n", begin);
-    return text.substr(begin, end == std::string::npos ? end : end - begin);
-  }
-  return text.substr(begin, colon - begin);
+  const size_t end = text.find_first_of(": \t\r\n", begin);
+  return text.substr(begin, end == std::string::npos ? end : end - begin);
 }
 
 }  // namespace
@@ -1252,6 +1244,10 @@ PhysicalProperties InferProvidedProperties(
       provided.sort_nulls_first.clear();
       provided.collation.clear();
     }
+  } else {
+    provided.sort_ascending.clear();
+    provided.sort_nulls_first.clear();
+    provided.collation.clear();
   }
   // `distinct` (and any partition/filter keys) is independent of ordering: a
   // plan that enforces one row per group still does so when its ORDER BY is
@@ -1304,18 +1300,32 @@ void SearchEngine::Explore(GroupId root) {
   // Explore descendants first, then reconsider parents when descendants gain
   // alternatives. A cursor alone misses patterns enabled after the parent ran.
   std::unordered_set<GroupId> visited;
-  const std::function<void(GroupId)> seed = [&](GroupId group) {
-    if (!visited.insert(group).second) {
-      return;
+  // Explicit iterative post-order DFS: CTE inlining can build memos deeper
+  // than stack-safe recursion depth (same hazard as RefreshLogicalProperties).
+  std::vector<std::pair<GroupId, bool>> seed_stack;
+  seed_stack.emplace_back(root, false);
+  while (!seed_stack.empty()) {
+    const auto [group, expanded] = seed_stack.back();
+    seed_stack.pop_back();
+    if (expanded) {
+      enqueue(group);
+      continue;
     }
+    if (!visited.insert(group).second) {
+      continue;
+    }
+    seed_stack.emplace_back(group, true);
+    const size_t base = seed_stack.size();
     for (const auto& expression : memo_.Get(group).expressions) {
       for (GroupId child : expression.children) {
-        seed(child);
+        if (!visited.contains(child)) {
+          seed_stack.emplace_back(child, false);
+        }
       }
     }
-    enqueue(group);
-  };
-  seed(root);
+    std::reverse(seed_stack.begin() + static_cast<std::ptrdiff_t>(base),
+                 seed_stack.end());
+  }
   (void)memo_.DrainTouchedGroups();
   size_t steps = 0;
   rule_stats_ = ::tinylamb::platform::GetEnv("TINYLAMB_RULE_STATS") != nullptr;
@@ -1437,7 +1447,8 @@ void SearchEngine::ExploreGroup(GroupId group,
 std::optional<BestPlan> SearchEngine::Optimize(
     GroupId root, const PhysicalProperties& properties,
     const Implement& implement, const RuleContext& context) {
-  const bool profile = ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
+  const bool profile =
+      ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
   const auto explore_begin = std::chrono::steady_clock::now();
   Explore(root);
   // The memo is append-only, so a truncated exploration still yields a valid
@@ -1468,6 +1479,13 @@ std::optional<BestPlan> SearchEngine::Optimize(
     GroupId root, const PhysicalProperties& properties,
     const ImplementationRuleSet& implementation_rules,
     const RuleContext& context) {
+  std::optional<RuleContext> bound_context;
+  const RuleContext* effective_context = &context;
+  if (context.implementation_rules != &implementation_rules) {
+    bound_context = context;
+    bound_context->implementation_rules = &implementation_rules;
+    effective_context = &*bound_context;
+  }
   return Optimize(
       root, properties,
       [&](GroupId group, const Memo&, const LogicalExpression& expression,
@@ -1493,7 +1511,7 @@ std::optional<BestPlan> SearchEngine::Optimize(
         }
         return alternatives;
       },
-      context);
+      *effective_context);
 }
 
 std::optional<BestPlan> SearchEngine::Optimize(
@@ -1630,6 +1648,9 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
       // Top-K hint below the sort is not semantically required.
       PhysicalProperties child = required;
       child.ordering.clear();
+      child.sort_ascending.clear();
+      child.sort_nulls_first.clear();
+      child.collation.clear();
       child.limit_hint = std::numeric_limits<size_t>::max();
       return {child};
     }
@@ -1764,7 +1785,7 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
             expression.operation == LogicalOperator::kSort
                 ? expression.sort_nulls_first
                 : std::vector<std::optional<bool>>(keys.size(), true);
-        if (ordered != child_properties) {
+        if (std::ranges::find(property_sets, ordered) == property_sets.end()) {
           property_sets.push_back(std::move(ordered));
         }
       }
@@ -1800,9 +1821,8 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
       }
 
       try {
-        for (PlanAlternative alternative :
-             implement(group, memo_, expression, children, properties,
-                       context)) {
+        for (PlanAlternative alternative : implement(
+                 group, memo_, expression, children, properties, context)) {
           if (!alternative.plan) {
             continue;
           }
@@ -1813,9 +1833,9 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
           // deliver the required ordering carry the sort the engine would have
           // to insert; the engine-side SortExecutor remains the safety net.
           if (needs_ordering &&
-              (!alternative.plan->IsOrderedBy(
-                   required_order, required_ascending,
-                   properties.sort_nulls_first) ||
+              (!alternative.plan->IsOrderedBy(required_order,
+                                              required_ascending,
+                                              properties.sort_nulls_first) ||
                !SatisfiesOrderingCollation(alternative.plan, properties))) {
             // The enforcer sorts this alternative's output.
             const double rows = std::max(0.0, alternative.estimated_rows);
@@ -1837,7 +1857,8 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
       } catch (const std::exception& e) {
         ++rule_failure_count_;
         LOG(WARN) << "Cascades implementation for '"
-                  << static_cast<unsigned>(expression.operation) << "' threw: " << e.what();
+                  << static_cast<unsigned>(expression.operation)
+                  << "' threw: " << e.what();
       } catch (...) {
         ++rule_failure_count_;
         LOG(WARN) << "Cascades implementation for '"

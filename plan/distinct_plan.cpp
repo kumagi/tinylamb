@@ -13,6 +13,7 @@
 #include "common/constants.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "plan/plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "table/table.hpp"
@@ -23,7 +24,7 @@ namespace tinylamb {
 namespace {
 
 size_t EstimateDistinctRowCount(const TableStatistics& stats,
-                                 size_t column_count) {
+                                size_t column_count) {
   std::vector<size_t> columns;
   columns.reserve(column_count);
   for (size_t i = 0; i < column_count; ++i) {
@@ -75,6 +76,29 @@ void DistinctPlan::Dump(std::ostream& output, int indent) const {
 
 std::string DistinctPlan::ToString() const { return "HashDistinct"; }
 
+bool DistinctPlan::ContainsParameterSlots() const {
+  if (child_->ContainsParameterSlots()) {
+    return true;
+  }
+  return std::ranges::any_of(distinct_on_, [](const Expression& expr) {
+    return ContainsParameterSlot(expr);
+  });
+}
+
+bool DistinctPlan::InstallParameterSlots(const std::vector<Value>& parameters,
+                                         size_t* cursor,
+                                         std::vector<Expression>* slots) {
+  if (!child_->InstallParameterSlots(parameters, cursor, slots)) {
+    return false;
+  }
+  for (Expression& expr : distinct_on_) {
+    if (!CollectParameterSlots(&expr, slots)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // ===== SkipScanDistinctPlan =====
 
 SkipScanDistinctPlan::SkipScanDistinctPlan(
@@ -109,18 +133,45 @@ bool SkipScanDistinctPlan::IsOrderedBy(
       ascending.size() != expressions.size()) {
     return false;
   }
+  // ARRAY memcomparable keys are count-first whereas ORDER BY is lexicographic.
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    if (i < index_.sc_.key_.size() &&
+        static_cast<size_t>(index_.sc_.key_[i]) <
+            table_.GetSchema().ColumnCount() &&
+        table_.GetSchema().GetColumn(index_.sc_.key_[i]).Type() ==
+            ValueType::kArray) {
+      return false;
+    }
+    if (i < stats_.Columns() && stats_.Column(i).Type() == ValueType::kArray) {
+      return false;
+    }
+  }
   // memcomparable NaN sorts above every DOUBLE, while ORDER BY sorts it
   // first. If the key column contains NaN, the skip-scan byte order cannot
   // prove the requested ascending order (mirrors DoubleKeyOrderIsSound).
-  if (!index_.sc_.key_.empty()) {
+  const bool base_is_double =
+      !index_.sc_.key_.empty() &&
+      static_cast<size_t>(index_.sc_.key_[0]) <
+          table_.GetSchema().ColumnCount() &&
+      table_.GetSchema().GetColumn(index_.sc_.key_[0]).Type() ==
+          ValueType::kDouble;
+  const bool stats_is_double =
+      stats_.Columns() > 0 && stats_.Column(0).Type() == ValueType::kDouble;
+  if (base_is_double || stats_is_double) {
     // Statistics are projected into index output order; the key is slot 0,
     // regardless of its original position in the base table.
-    if (stats_.Columns() > 0) {
-      for (const ValueFrequency& freq : stats_.Column(0).LowestValues()) {
-        const Value& v = freq.value;
-        if (v.type == ValueType::kDouble && std::isnan(v.value.double_value)) {
-          return false;
-        }
+    if (stats_.Columns() == 0) {
+      return false;
+    }
+    const ColumnStats& col = stats_.Column(0);
+    if (col.Unmeasured()) {
+      return false;
+    }
+    if (col.NonNullCount() > 0) {
+      const auto& lowest = col.LowestValues();
+      if (lowest.empty() || lowest.front().value.type != ValueType::kDouble ||
+          std::isnan(lowest.front().value.value.double_value)) {
+        return false;
       }
     }
   }

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_63ea0573d5
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_LagProduct_RunStretch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_63ea0573d5.V1 (int_sq)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
@@ -56,7 +58,6 @@ private theorem edgeSum_append (x y : Series) :
           rw [ih]
           ac_rfl
 
-private theorem sq_eq_mul (a : Int) : a ^ 2 = a * a := by grind
 
 private theorem cast_nat_sub_one (n : Nat) (hn : 0 < n) :
     ((n - 1 : Nat) : Int) = (n : Int) - 1 := by
@@ -77,10 +78,10 @@ private theorem edgeSum_replicate (a : Int) (n : Nat) :
             simp [repeated, List.replicate_succ], edgeSum_cons, ih,
         edgeHead_replicate]
       cases n with
-      | zero => simp [sq_eq_mul]
+      | zero => simp [int_sq]
       | succ m =>
           simp only [ite_eq_right (Nat.succ_ne_zero m), Nat.add_sub_cancel,
-            Int.natCast_add, Int.natCast_one, sq_eq_mul]
+            Int.natCast_add, Int.natCast_one, int_sq]
           rw [Int.add_mul, Int.one_mul]
           ac_rfl
 
@@ -117,7 +118,7 @@ private theorem edgeSum_expand_runs (x : Series) (n : Nat) (hn : 0 < n) :
           simp only [List.map_cons, List.sum_cons]
           have hn' := cast_nat_sub_one n hn
           rw [hn']
-          simp only [sq_eq_mul, Int.sub_mul, Int.mul_add, Int.one_mul]
+          simp only [int_sq, Int.sub_mul, Int.mul_add, Int.one_mul]
           ac_rfl
 
 theorem sound_LagProduct_RunStretch : LagProduct.RunStretch.Goal := by

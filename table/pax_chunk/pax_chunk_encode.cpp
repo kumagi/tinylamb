@@ -25,9 +25,12 @@
 namespace tinylamb {
 namespace pax_detail {
 
-// Benchmark A/B hook: TINYLAMB_FORCE_PLAIN=1 bypasses the chooser entirely so
-// the same dataset can be measured with and without lightweight encodings.
-bool ForcePlain() { return ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_PLAIN") != nullptr; }
+// Benchmark A/B hook: presence of TINYLAMB_FORCE_PLAIN bypasses the chooser
+// entirely so the same dataset can be measured with and without lightweight
+// encodings.
+bool ForcePlain() {
+  return ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_PLAIN") != nullptr;
+}
 
 EncodedCol EncConstI64(int64_t v) {
   EncodedCol e;
@@ -1373,7 +1376,7 @@ EncodedCol EncPBitSI64(const std::vector<int64_t>& vals, size_t budget,
     // cannot win. Wider widths have a larger cap, so this skips only this
     // width. Duplicate-bearing columns must not assume it (a frame can hold
     // more rows than 2^width) and run the walk instead.
-    if (all_distinct && (size_t{1} << width) < n) {
+    if (width < 64 && all_distinct && (size_t{1} << width) < n) {
       const size_t lb = 11 + (static_cast<size_t>(width) * stride) + stride +
                         ((n - (size_t{1} << width)) * 10);
       if (lb >= best_bytes) {
@@ -7889,7 +7892,11 @@ void ProfileRowGroup(std::span<const Row> group_rows, const Schema& sc,
     RgColumnProfile& P = prof[c];
     // int64 columns carry their distinct set in `xorset` (identical key set,
     // see the fused loop above); only double columns populate `distinct`.
-    if (!P.is_i64 || P.xorset.size() < 2 || P.xorset.size() > kMaxIdxDistinct) {
+    if (!P.is_i64 || P.xorset.size() < 2) {
+      continue;
+    }
+    if (P.xorset.size() > kMaxIdxDistinct) {
+      P.postings_big = true;
       continue;
     }
     // CSR build: offsets come straight from the exact per-key counts the

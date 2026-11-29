@@ -1690,6 +1690,7 @@ std::optional<EncodedDictionaryPredicate> CompileDictionaryMask(
     accepted_by_worker[worker] = accepted;
   });
   if (status != Status::kSuccess) {
+    charge.Release(domain + 1);
     return std::nullopt;
   }
   const size_t accepted = std::accumulate(accepted_by_worker.begin(),

@@ -95,16 +95,20 @@ bool MergeJoinPlan::IsOrderedBy(
 }
 
 void MergeJoinPlan::Dump(std::ostream& o, int indent) const {
-  o << ToString() << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  o << Indent(static_cast<size_t>(std::max(indent, 0))) << ToString() << "\n";
   DumpChild(o, *left_, indent + 2);
-  o << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  o << "\n";
   DumpChild(o, *right_, indent + 2);
 }
 
 std::string MergeJoinPlan::ToString() const {
-  std::string name = IsSemiJoinKind(kind_)   ? "MergeSemiJoin"
-                     : IsAntiJoinKind(kind_) ? "MergeAntiJoin"
-                                             : "MergeJoin";
+  std::string name = IsSemiJoinKind(kind_)            ? "MergeSemiJoin"
+                     : IsNullAwareAntiJoinKind(kind_) ? "MergeNullAwareAntiJoin"
+                     : IsAntiJoinKind(kind_)          ? "MergeAntiJoin"
+                     : IsLeftOuterJoinKind(kind_)     ? "MergeLeftOuterJoin"
+                     : IsRightOuterJoinKind(kind_)    ? "MergeRightOuterJoin"
+                     : IsFullOuterJoinKind(kind_)     ? "MergeFullOuterJoin"
+                                                      : "MergeJoin";
   std::string s = name + " (keys=" + std::to_string(left_keys_.size());
   if (residual_) {
     s += ", residual=" + residual_->ToString();

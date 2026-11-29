@@ -226,7 +226,7 @@ TPC-Hのデータ生成器はCMakeで固定したコミットを利用する。�
 
 tinylambは既定の同期commit、PostgreSQLは`fsync=on`・`synchronous_commit=on`、MySQLは`innodb_flush_log_at_trx_commit=1`。MySQLのbinlogは無効で、レプリケーション性能は測らない。PostgreSQL／MySQLはREAD COMMITTED、tinylambは既定のMVCC。完全な分離レベル同値性や停電時の耐久性をこのテストで証明するものではない。
 
-PostgreSQL／tinylambはpsycopg2のSimple Query、MySQLはmysql-connector-pythonのC拡張、非prepared COM_QUERYを使用する。SSLを無効化し、接続を再利用し、SQL文を1文ずつ送る。異なる製品間にはプロトコルとドライバの費用差があるため、SELECT 1を通信・ドライバ・サーバ固定費の参考として併記する。製品ごとのprepared statementの最高性能を比較する試験ではない。
+PostgreSQLはpsycopg2のSimple Query、tinylambは単一のSELECT／WITH／EXPLAIN文をExtended Query（Binary Format）クライアント経由で実行（それ以外はpsycopg2のSimple Query）、MySQLはmysql-connector-pythonのC拡張、非prepared COM_QUERYを使用する。SSLを無効化し、接続を再利用し、SQL文を1文ずつ送る。異なる製品間にはプロトコルとドライバの費用差があるため、SELECT 1を通信・ドライバ・サーバ固定費の参考として併記する。製品ごとのprepared statementの最高性能を比較する試験ではない。
 
 各サイズのロード後にANALYZEする。OLAPはクエリごとに最初の実行を`first_ms`として分離し、`--repeats`で指定した回数（既定値5）の中央値を使う。全行を取得してから時計を止める。最初の実行もロード直後のOSキャッシュを使用し得るため、コールドI/O性能を表さない。各クエリのEXPLAINは計時後に保存する。統計の乱数やプラン選択の揺らぎは固定していない。
 

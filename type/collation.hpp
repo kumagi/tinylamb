@@ -33,7 +33,7 @@ enum class Collation : uint8_t {
 
 // The collation a single value carries, or kNone when it carries none (or
 // carries a non-collation tag such as the unsigned marker). Value is not a
-// literal type (owned_data / array_), so this cannot be constexpr.
+// literal type (owned_data), so this cannot be constexpr.
 [[nodiscard]] inline Collation CollationOf(const Value& value) {
   return value.Collation() <= static_cast<uint8_t>(Collation::kCaseInsensitive)
              ? static_cast<Collation>(value.Collation())
@@ -153,6 +153,8 @@ enum class Collation : uint8_t {
 // The same comparison under a collation the caller already resolved. A sort
 // key carries a static collation (COLLATE(...)) that the operands' own tags
 // cannot show, so SortKeyOrder merges the two and compares under the result.
+// Collation applies only to non-interval VARCHAR pairs; all other types
+// delegate directly to CompareForOrderBy.
 [[nodiscard]] int CompareUnderCollation(const Value& left, const Value& right,
                                         Collation collation);
 

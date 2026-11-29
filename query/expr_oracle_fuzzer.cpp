@@ -312,8 +312,8 @@ std::string ReplayExprOracleTrace(const ExprOracleTrace& trace, bool verbose) {
 // Quote an S-expression for the documented shell cross-check command. A bare
 // `'...'` wrapper breaks when the sexpr contains a string literal with an
 // apostrophe; close the quote, emit an escaped apostrophe, reopen it.
-// NOLINTNEXTLINE(misc-use-anonymous-namespace): shell quoting helper is
-// file-local.
+// Shell quoting helper is file-local.
+// NOLINTNEXTLINE(misc-use-anonymous-namespace)
 static std::string ShellSingleQuote(std::string_view value) {
   std::string out = "'";
   for (char c : value) {
@@ -946,8 +946,7 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
   // Oracle 2: Rewrite 3-Valued Logic Equivalence Oracle
   ExpressionRuleSet value_rules = ExpressionRuleSet::Default();
   value_rules.Remove("inner_join_not_null_inference");
-  Expression rewritten =
-      ExpressionRewriter(std::move(value_rules)).Rewrite(pred.expr);
+  Expression rewritten = ExpressionRewriter(value_rules).Rewrite(pred.expr);
   rewritten = RewriteTypedArithmetic(rewritten, schema);
   for (const auto& r_idx : rows) {
     StatusOr<Value> orig_v = pred.expr->TryEvaluate(r_idx, schema);
@@ -1341,6 +1340,10 @@ std::string ReplayRowExprOracleTrace(const RowExprOracleTrace& trace,
   const RowGenPred pred = GenRowPred(rng, 0, config);
   if (pred.sql != trace.predicate_sql || rows.size() != trace.total_rows) {
     return "tampered trace: predicate_sql does not match seed " +
+           std::to_string(trace.seed);
+  }
+  if (pred.expr->ToString() != trace.predicate_ast) {
+    return "tampered trace: predicate_ast does not match seed " +
            std::to_string(trace.seed);
   }
   RowExprOracleTrace fresh;

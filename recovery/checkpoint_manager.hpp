@@ -34,10 +34,6 @@
 
 namespace tinylamb {
 
-inline constexpr uint32_t kCheckpointMasterMagic = 0x54494e4cU;
-inline constexpr uint32_t kCheckpointMasterVersion = 1U;
-inline constexpr size_t kCheckpointMasterRecordSize = 20U;
-
 class TransactionManager;
 class PageManager;
 
@@ -100,8 +96,8 @@ class CheckpointManager {
   friend std::ostream& operator<<(std::ostream& o,
                                   const CheckpointManager& cm) {
     o << "CheckpointManager(start=" << cm.start_.load()
-      << ", interval=" << cm.interval_seconds_
-      << ", path=" << cm.database_path_ << ")";
+      << ", interval=" << cm.interval_seconds_ << ", path=" << cm.database_path_
+      << ")";
     return o;
   }
 

@@ -4,6 +4,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_ce9ceee3cd
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_aa647c4694
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5467fb35c8
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -25,6 +26,7 @@ set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.BucketRunsDeleteProgressionAndResidueJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5467fb35c8.V1 (contains_const_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_aa647c4694.V1 (countP_eq_zero_of_all_false)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_ce9ceee3cd.V1 (common_gap_dvd contains_bounds)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6c0b37dc37.V1 (contains_dvd)
@@ -87,15 +89,6 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 
 
-private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
-  constructor
-  · intro h
-    have h' : (0 < n ∧ lo ≤ v) ∧ v ≤ lo := by
-      simpa [contains, lastVal] using h
-    exact ⟨h'.1.1, by omega⟩
-  · rintro ⟨hn, rfl⟩
-    simp [contains, lastVal, hn]
 
 
 

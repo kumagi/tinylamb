@@ -1,7 +1,7 @@
 # or_to_union
 
 - 状態: draft / 更新: 2026-11-17
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"or_to_union"`、パターン: `Selection(Any("input"))`、target: `LogicalOperator::kSelection`）
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"or_to_union"`、パターン: `Selection(Any("input"))`、target: `LogicalOperator::kSelection`）
 
 ## 概要
 

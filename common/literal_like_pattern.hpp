@@ -338,7 +338,8 @@ struct CompiledLikePattern {
         return false;
       }
       if (seg.use_shift_and) {
-        // Lean proof: lean/TinylambOpt/LikeShiftAnd.lean (shiftAnd_iff)
+        // Lean proof: lean/TinylambOpt/LikeShiftAnd.lean
+        //   (like_shift_and_sound, shift_and_contains)
         // Fresh state = 0 per segment per row (never carried across rows).
         uint64_t state = 0;
         const uint64_t accept = seg.accept_bit;

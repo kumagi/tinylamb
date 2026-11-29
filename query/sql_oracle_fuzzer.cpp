@@ -3196,7 +3196,9 @@ void OracleFuzzTry(const uint8_t* data, size_t size, bool verbose) {
   for (size_t i = 0; i < size; ++i) {
     seed = (seed * 257) + data[i] + 1;
   }
-  std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
+  std::seed_seq seq{static_cast<uint32_t>(seed),
+                    static_cast<uint32_t>(seed >> 32)};
+  std::mt19937 rng(seq);
   OracleTrace trace;
   std::string report = RunOracleIteration(rng, verbose, nullptr, &trace);
   if (report.empty()) {

@@ -258,7 +258,7 @@ Relation UnnestValueToRelation(const SelectSource& source,
       if (align_mode < 0) {
         align_mode = row_named ? 1 : 0;
       }
-      const bool aligned = align_mode == 1 && row_named;
+      const bool aligned = (align_mode == 1) && row_named;
       for (const auto& [key, member_text] : members) {
         Value parsed;
         if (!JsonTextToValue(member_text, &parsed)) {
@@ -971,9 +971,11 @@ bool TryFilterArenaCache(
               // worker order then reproduces the serial scan's row order.
               const size_t begin = w * chunk_rows;
               const size_t end = std::min(arena.rows, begin + chunk_rows);
-              // Reuse one scratch row: MaterializeSingleArenaRow resizes its
-              // values vector, and keeping the allocation avoids one vector
-              // (plus VARCHAR payload) free+alloc per accepted row.
+              // Reuse one scratch row across rejected rows: when
+              // MatchScanFilterWorker returns 0, `row` is not moved out so
+              // MaterializeSingleArenaRow reuses its values vector allocation.
+              // Accepted/deferred rows move `row` into the destination and
+              // reset it.
               Row row;
               for (size_t r = begin; r < end; ++r) {
                 bool all_simple_decided = true;
@@ -1551,8 +1553,9 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
         }
       }
       std::string keyed_cache_key;
-      if (context.execution_runtime() != nullptr && reusable_table &&
-          !columnar_output && !context.txn_.HasAnyPageVersionChains() &&
+      if (tuple_filter == nullptr && context.execution_runtime() != nullptr &&
+          reusable_table && !columnar_output &&
+          !context.txn_.HasAnyPageVersionChains() &&
           (scan_predicates == nullptr || scan_predicates->empty()) &&
           full_key_column.has_value() && int_runtime_filter != nullptr &&
           int_runtime_filter->extra.empty() &&

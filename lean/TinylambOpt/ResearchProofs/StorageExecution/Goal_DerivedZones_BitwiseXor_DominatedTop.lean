@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 import TinylambOpt.ResearchProofs.StorageExecution.SE_DerivedZones_BitwiseXor
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -15,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_BitwiseXor_DominatedTop
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V1 (coversB)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V2 (smallBounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.BitwiseXor
@@ -22,9 +25,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.BitwiseXor
 /-! 真偽確認: 小さい矩形・小さいページ・小さい `seen`/`k` を全探索し、
     前提を満たすのに top-k が変わる反例が無いことを確かめる。 -/
 
-private def smallBounds : List Bounds :=
-  (List.range 4).flatMap fun lo =>
-    ((List.range 4).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
 private def smallPage (a b : Bounds) : List (Option Row) :=
   (List.range 4).flatMap fun x =>
@@ -32,13 +32,6 @@ private def smallPage (a b : Bounds) : List (Option Row) :=
       if decide (a.lo ≤ x ∧ x ≤ a.hi) && decide (b.lo ≤ y ∧ y ≤ b.hi)
       then some (x, y) else none
 
-private def coversB (p : List (Option Row)) (a b : Bounds) : Bool :=
-  p.all fun r =>
-    match r with
-    | none => true
-    | some (x, y) =>
-        decide (a.lo ≤ x) && decide (x ≤ a.hi) &&
-          decide (b.lo ≤ y) && decide (y ≤ b.hi)
 
 private def smallSeen : List (List Nat) :=
   [[], [0], [7], [8, 7], [9, 8, 7], [6, 6, 6]]

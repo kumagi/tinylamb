@@ -20,6 +20,7 @@
 // encode_agree). Generates the structured seed corpus in-memory and drives
 // each harness entry point directly under ctest.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -45,17 +46,21 @@ class ScopedForceScheme {
  public:
   explicit ScopedForceScheme(const char* value) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    if (const char* old = ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME")) {
+    if (const char* old =
+            ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME")) {
       previous_ = old;
     }
-    ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", value, 1);  // NOLINT(concurrency-mt-unsafe)
+    ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", value,
+                                 1);  // NOLINT(concurrency-mt-unsafe)
   }
   ~ScopedForceScheme() {
     if (previous_) {
       // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", previous_->c_str(), 1);
+      ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", previous_->c_str(),
+                                   1);
     } else {
-      ::tinylamb::platform::UnsetEnv("TINYLAMB_FORCE_SCHEME");  // NOLINT(concurrency-mt-unsafe)
+      ::tinylamb::platform::UnsetEnv(
+          "TINYLAMB_FORCE_SCHEME");  // NOLINT(concurrency-mt-unsafe)
     }
   }
   ScopedForceScheme(const ScopedForceScheme&) = delete;
@@ -346,9 +351,11 @@ TEST(PaxStorageFuzzerTest, ForceSchemeRestoresPreviousValue) {
   ScopedForceScheme outer("ORIGINAL");
   {
     ScopedForceScheme inner("TEMPORARY");
-    EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME"), "TEMPORARY");
+    EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME"),
+                 "TEMPORARY");
   }
-  EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME"), "ORIGINAL");
+  EXPECT_STREQ(::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SCHEME"),
+               "ORIGINAL");
 }
 
 TEST(PaxStorageFuzzerTest, ForcedDoubleCasesReachTheRequestedEncoding) {
@@ -490,6 +497,18 @@ TEST(PaxStorageFuzzerTest, EncodeAgreeSeeds) {
       }
     }
   }
+}
+
+TEST(PaxStorageFuzzerTest, ChunkFooterCorruptVarcharSchemeDoesNotThrow) {
+  // Regression for chunk_footer_fuzzer crash where DecodeVarcharColumnRgInto
+  // called MoveString() on a null Value returned by VarcharRegionAt for an
+  // unknown/corrupt encoding scheme.
+  static constexpr std::array<uint8_t, 25> kCrashInput = {
+      0x0a, 0x25, 0x21, 0x32, 0x32, 0x34, 0x34, 0x10, 0x00,
+      0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x34,
+      0x37, 0x35, 0x38, 0x00, 0x09, 0x14, 0x32};
+
+  EXPECT_EQ(0, FuzzChunkFooterOneInput(kCrashInput.data(), kCrashInput.size()));
 }
 
 }  // namespace

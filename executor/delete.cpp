@@ -17,7 +17,7 @@
 
 namespace tinylamb {
 bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
-  if (finished_) {
+  if (finished_ || GetStatus() != Status::kSuccess) {
     return false;
   }
   uint64_t pull_steps = 0;
@@ -79,10 +79,25 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
       };
       const auto emit_ignore_positions =
           [&](const std::function<Status(const RowPosition&)>& emit) -> Status {
-        // Self-referencing edge only: the ignore positions are
-        // target-row positions, meaningless against another child
-        // table's row space.
-        if (check.child != target_) {
+        // Self-referencing edge only: compare normalized schema names rather
+        // than Table* pointer identity, since cached-plan replay can hold an
+        // earlier Table handle for the same table.
+        const auto same_table_name = [](std::string_view a,
+                                        std::string_view b) {
+          if (a.size() != b.size()) {
+            return false;
+          }
+          for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (check.child != target_ &&
+            !same_table_name(check.child->GetSchema().Name(),
+                             target_->GetSchema().Name())) {
           return Status::kSuccess;
         }
         return pending.ForEach([&](const RowPosition& pos) -> Status {
@@ -123,10 +138,10 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
       // The FK metadata may be stale (e.g. after a schema change); GetColumn
       // has no bounds check, so validate the offset before indexing it.
       if (check.parent_offset >= target_schema.ColumnCount()) {
-        return FailWith(StatusError(
-            StatusCode::kCorrupt,
-            "foreign key parent_offset out of range for table " +
-                std::string(target_schema.Name())));
+        return FailWith(
+            StatusError(StatusCode::kCorrupt,
+                        "foreign key parent_offset out of range for table " +
+                            std::string(target_schema.Name())));
       }
       if (target_schema.GetColumn(check.parent_offset)
               .GetConstraint()

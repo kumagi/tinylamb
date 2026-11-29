@@ -14,10 +14,10 @@ and not the real IMDb / StackExchange / LDBC / TPCx-BB data sets.
   LDBC-SNB     multi-hop self joins + aggregations (social network schema)
   BIGBENCH     scan / text / star join pipelines (AMPLab + TPCx-BB like)
 
-Three engines are compared: tinylamb (PostgreSQL simple-query server),
-DuckDB (embedded) and ClickHouse (HTTP interface).  Drivers are imported
-lazily; an engine that cannot be reached is reported as unavailable and the
-plot is still produced from the remaining engines.
+Three engines are compared: tinylamb (PostgreSQL v3 server via psycopg2 Simple
+Query), DuckDB (embedded) and ClickHouse (HTTP interface).  Drivers are
+imported lazily; an engine that cannot be reached is reported as unavailable
+and the plot is still produced from the remaining engines.
 
 Typical use::
 
@@ -278,12 +278,12 @@ def gen_job(rng, scale, directory, emit):
          ((i, f"company-{i}", rng.choice(countries)) for i in range(1, cn + 1)))
     keywords = ["drama", "comedy", "action", "documentary", "romance",
                 "thriller", "family", "music"]
+    kn = next(x for x in JOB_TABLES if x.name == "keyword").rows(scale)
+    nn = next(x for x in JOB_TABLES if x.name == "name").rows(scale)
     emit(directory, next(x for x in JOB_TABLES if x.name == "keyword"),
-         ((i + 1, keywords[i % 8]) for i in range(
-             next(x for x in JOB_TABLES if x.name == "keyword").rows(scale))))
+         ((i + 1, keywords[i % 8]) for i in range(kn)))
     emit(directory, next(x for x in JOB_TABLES if x.name == "name"),
-         ((i, f"person-{i}", "F" if i % 3 == 0 else "M") for i in range(
-             1, next(x for x in JOB_TABLES if x.name == "name").rows(scale) + 1)))
+         ((i, f"person-{i}", "F" if i % 3 == 0 else "M") for i in range(1, nn + 1)))
 
     def fact(name, extra):
         table = next(x for x in JOB_TABLES if x.name == name)
@@ -292,8 +292,10 @@ def gen_job(rng, scale, directory, emit):
     fact("movie_companies", lambda i: (skew(rng, tn) + 1,
                                        skew(rng, cn) + 1,
                                        rng.choice((1, 1, 1, 2, 3))))
+    kw_bucket = max(1, kn // 4)
     fact("movie_keyword", lambda i: (
-        skew(rng, tn) + 1, (kind_of[skew(rng, tn) + 1] - 1) * 250 + rng.randrange(250) + 1))
+        skew(rng, tn) + 1,
+        ((kind_of[skew(rng, tn) + 1] - 1) * kw_bucket + rng.randrange(kw_bucket)) % kn + 1))
     fact("movie_info", lambda i: (
         skew(rng, tn) + 1, rng.randrange(4) + 1,
         f"year-{1950 + rng.randrange(7) * 10}"))
@@ -301,7 +303,7 @@ def gen_job(rng, scale, directory, emit):
         skew(rng, tn) + 1, 2,
         None if i % 11 == 0 else f"{rng.randrange(40, 96) / 10:.1f}"))
     fact("cast_info", lambda i: (
-        skew(rng, 20000) + 1, skew(rng, tn) + 1, rng.choice((1, 1, 2, 3, 4, 5))))
+        skew(rng, nn) + 1, skew(rng, tn) + 1, rng.choice((1, 1, 2, 3, 4, 5))))
     emit(directory, next(x for x in JOB_TABLES if x.name == "aka_title"),
          ((i, skew(rng, tn) + 1, None if i % 7 == 0 else f"aka-{i}")
           for i in range(1, next(x for x in JOB_TABLES if x.name == "aka_title").rows(scale) + 1)))
@@ -509,9 +511,10 @@ LDBC_QUERIES = (
 def gen_ldbc(rng, scale, directory, emit):
     countries = ["US", "GB", "DE", "FR", "IT", "JP", "CA", "BR", "IN", "AU"]
     pn = next(x for x in LDBC_TABLES if x.name == "person").rows(scale)
+    pln = next(x for x in LDBC_TABLES if x.name == "place").rows(scale)
     emit(directory, LDBC_TABLES[0],
          ((i, f"place-{i}", countries[i % len(countries)])
-          for i in range(1, next(x for x in LDBC_TABLES if x.name == "place").rows(scale) + 1)))
+          for i in range(1, pln + 1)))
     # Friends/messages follow degree skew; message year correlates with author.
     yr_of = [0] * (pn + 1)
     with (directory / "person.csv").open("w", newline="") as handle:
@@ -519,7 +522,7 @@ def gen_ldbc(rng, scale, directory, emit):
         for i in range(1, pn + 1):
             yr = 2008 + rng.randrange(16)
             yr_of[i] = yr
-            handle.write(f"{i},{rng.randrange(1, 201)},{yr},{18 + rng.randrange(55)}\n")
+            handle.write(f"{i},{rng.randrange(1, pln + 1)},{yr},{18 + rng.randrange(55)}\n")
     emit(directory, LDBC_TABLES[2],
          ((i, skew(rng, pn) + 1, skew(rng, pn) + 1)
           for i in range(1, LDBC_TABLES[2].rows(scale) + 1)))
@@ -651,6 +654,8 @@ def cell_equal(a, b):
     if a is None or b is None:
         return a is b
     if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    if isinstance(a, int) and isinstance(b, int):
         return a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return math.isclose(a, b, rel_tol=1e-7, abs_tol=0.01)
@@ -914,9 +919,6 @@ def _click_value(field, kind):
         return field
 
 
-from pg_binary_client import PgExtendedBinaryClient as _PgExtendedBinaryClient
-
-
 class TinylambEngine:
     name = "tinylamb"
 
@@ -924,7 +926,6 @@ class TinylambEngine:
         self.args = args
         self.work = work
         self.conn = None
-        self.binary_client = None
         self.process = None
         self.log = None
 
@@ -970,13 +971,6 @@ class TinylambEngine:
                 self.endpoint = dsn
             except psycopg2.Error as exc:
                 raise EngineUnavailable(f"tinylamb connection failed: {exc}")
-        dsn_params = self.conn.get_dsn_parameters()
-        self.binary_client = _PgExtendedBinaryClient(
-            host=dsn_params.get("host", "127.0.0.1") or "127.0.0.1",
-            port=int(dsn_params.get("port", 55433)),
-            user=dsn_params.get("user", "bench"),
-            dbname=dsn_params.get("dbname", "bench"),
-        )
 
     def setup(self):
         pass
@@ -1010,16 +1004,16 @@ class TinylambEngine:
             flush()
 
     def query(self, sql):
-        return self.binary_client.query(sql)
+        with self.conn.cursor() as cur:
+            cur.execute(sql)
+            return cur.fetchall()
 
     def version(self):
-        self.binary_client.query("SELECT 1")
-        return "postgres-protocol/extended-binary"
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            return "postgres-protocol/simple-query"
 
     def close(self):
-        if self.binary_client is not None:
-            self.binary_client.close()
-            self.binary_client = None
         if self.conn is not None:
             self.conn.close()
             self.conn = None
@@ -1029,6 +1023,7 @@ class TinylambEngine:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.process.kill()
+                self.process.wait()
             self.process = None
         if self.log is not None:
             self.log.close()
@@ -1280,6 +1275,16 @@ def plot(out):
         fig.savefig(out / f"per_query.{suffix}", dpi=170)
     plt.close(fig)
 
+    answer_match = {}
+    for engine in engines:
+        vals = [r.get("answer_match") for r in records if r["engine"] == engine]
+        if any(v is False for v in vals):
+            answer_match[engine] = False
+        elif any(v is True for v in vals):
+            answer_match[engine] = True
+        else:
+            answer_match[engine] = None
+
     summary = {
         "family_totals_ms": table,
         "engines": engines,
@@ -1288,7 +1293,11 @@ def plot(out):
         "fastest_family": {f: min(((table[f][e], e) for e in engines
                                    if table[f][e] is not None), default=(None, None))[1]
                            for f in families},
-        "answer_match": {r["engine"]: r.get("answer_match") for r in records},
+        "answer_match": answer_match,
+        "answer_match_by_query": {
+            f"{r['family']}:{r['query']}:{r['engine']}": r.get("answer_match")
+            for r in records
+        },
     }
     _dump(out / "summary.json", summary)
     print(json.dumps(summary, indent=2))
@@ -1376,6 +1385,15 @@ def main(argv=None):
         return 0
     env, records = run_benchmark(args, out)
     plot(out)
+    if not records:
+        print("analytics_bench: no benchmark records produced", file=sys.stderr)
+        return 1
+    bad = [r for r in records if r.get("status") != "ok"]
+    if bad:
+        print(f"analytics_bench: {len(bad)}/{len(records)} query records failed "
+              f"(statuses: {sorted({str(r.get('status')) for r in bad})})",
+              file=sys.stderr)
+        return 1
     return 0
 
 

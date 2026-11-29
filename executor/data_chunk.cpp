@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -350,8 +351,9 @@ void ColumnVector::AppendRange(const ColumnVector& source) {
   if (source.type_ == ValueType::kVarChar) {
     if (source.observed_collation_ && observed_collation_ &&
         collation_ != source.ColumnCollation()) {
-      for (size_t i = 0; i < source.Size(); ++i) { AppendFrom(source, i);
-}
+      for (size_t i = 0; i < source.Size(); ++i) {
+        AppendFrom(source, i);
+      }
       return;
     }
     ObserveSourceCollation(source);
@@ -897,6 +899,10 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
       for (ZoneMap& zone_map : zone_maps_) {
         zone_map.Reset();
       }
+      column_names_.resize(schema.ColumnCount());
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        column_names_[i] = schema.GetColumn(i).Name().name;
+      }
       positions_.clear();
       positions_.reserve(capacity);
       size_ = 0;
@@ -905,12 +911,15 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
   }
   columns_.clear();
   columns_.reserve(schema.ColumnCount());
+  column_names_.clear();
+  column_names_.reserve(schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     columns_.emplace_back(schema.GetColumn(i).Type(), capacity);
     columns_.back().SetAllowHeterogeneous(true);
     if (schema.GetColumn(i).IsUnsigned()) {
       columns_.back().SetUnsigned(true);
     }
+    column_names_.push_back(schema.GetColumn(i).Name().name);
   }
   zone_maps_.clear();
   zone_maps_.resize(schema.ColumnCount());
@@ -923,6 +932,7 @@ void DataChunk::Initialize(const std::vector<ValueType>& types,
                            size_t capacity) {
   schema_fixed_ = true;
   rebind_on_first_row_ = false;
+  column_names_.clear();
   if (columns_.size() == types.size() && zone_maps_.size() == columns_.size()) {
     bool match = true;
     for (size_t i = 0; i < columns_.size(); ++i) {
@@ -961,6 +971,7 @@ void DataChunk::Initialize(const std::vector<ValueType>& types,
 void DataChunk::Reset() {
   schema_fixed_ = false;
   rebind_on_first_row_ = true;
+  column_names_.clear();
   for (ColumnVector& column : columns_) {
     column.Reset();
     column.SetAllowHeterogeneous(true);
@@ -987,6 +998,25 @@ bool DataChunk::HasLayout(const Schema& schema) const {
     }
     if (have != schema.GetColumn(i).Type()) {
       return false;
+    }
+  }
+  return true;
+}
+
+bool DataChunk::HasNamedLayout(const Schema& schema) const {
+  if (!HasLayout(schema) || column_names_.size() != schema.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < column_names_.size(); ++i) {
+    const std::string& expected = schema.GetColumn(i).Name().name;
+    if (column_names_[i].size() != expected.size()) {
+      return false;
+    }
+    for (size_t j = 0; j < expected.size(); ++j) {
+      if (std::tolower(static_cast<unsigned char>(column_names_[i][j])) !=
+          std::tolower(static_cast<unsigned char>(expected[j]))) {
+        return false;
+      }
     }
   }
   return true;

@@ -4,6 +4,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Sig_89108d11b3
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a6593ed023
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_25616c9890
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_69eaa54a79
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7e05e1d353
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -22,6 +24,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.RisePairAndDrawdownProperties
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7e05e1d353.V1 (countP_congr_bool)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_69eaa54a79.V1 (mem_of_mem_pairs pairs_filter_sublist pairs_map)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_25616c9890.V1 (rp_countP_map_comp)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_864a059eee.V1 (rp_beq_comm)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a6593ed023.V1 (countP_replicate_flatten map_sum_mul_left nodup_eraseDups trichotomy_count)
@@ -37,13 +41,6 @@ open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 
 
 
-private theorem rp_countP_congr_bool {α : Type} (P Q : α → Bool) (l : List α)
-    (h : ∀ a ∈ l, P a = Q a) : l.countP P = l.countP Q := by
-  induction l with
-  | nil => rfl
-  | cons a as ih =>
-      rw [List.countP_cons, List.countP_cons, h a (by simp),
-        ih (fun b hb => h b (by simp [hb]))]
 
 private theorem rp_cart_cons (a : Int) (xs y : Series) :
     cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
@@ -84,14 +81,6 @@ private theorem rp_mem_pairs {x : Series} {p : Int × Int} (h : p ∈ pairs x) :
       · obtain ⟨h1, h2⟩ := ih h
         exact ⟨List.mem_cons_of_mem a h1, List.mem_cons_of_mem a h2⟩
 
-private theorem rp_pairs_map (f : Int → Int) (x : Series) :
-    pairs (x.map f) = (pairs x).map (fun p => (f p.1, f p.2)) := by
-  induction x with
-  | nil => rfl
-  | cons a xs ih =>
-      rw [List.map_cons, rp_pairs_cons, rp_pairs_cons, ih, List.map_append, List.map_map,
-        List.map_map]
-      rfl
 
 
 
@@ -367,7 +356,7 @@ theorem sound_RisePairs_RankCoding :
     TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.RisePairs.RankCoding.Goal := by
   intro x f hf
   unfold TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.RisePairs.measure
-  rw [rp_pairs_map]
+  rw [pairs_map]
   rw [rp_countP_map_comp]
   apply congrArg Int.ofNat
   apply List.countP_congr
@@ -421,13 +410,6 @@ private theorem dd_cart_cons (a : Int) (xs y : Series) :
     cart (a :: xs) y = y.map (fun b => (a, b)) ++ cart xs y := by
   simp [cart]
 
-private theorem dd_pairs_map (f : Int → Int) (x : Series) :
-    pairs (x.map f) = (pairs x).map (fun p => (f p.1, f p.2)) := by
-  induction x with
-  | nil => rfl
-  | cons a xs ih =>
-      simp only [List.map_cons, rp_pairs_cons, ih, List.map_append, List.map_map,
-        Function.comp_def]
 
 private theorem dd_cart_singleton (xs : Series) (a : Int) :
     cart xs [a] = xs.map (fun b : Int => (b, a)) := by
@@ -441,18 +423,6 @@ private theorem dd_cart_singleton_map_diff (xs : Series) (a : Int) :
   rw [dd_cart_singleton]
   simp
 
-private theorem dd_mem_of_mem_pairs {x : Series} {a b : Int} (h : (a, b) ∈ pairs x) :
-    a ∈ x ∧ b ∈ x := by
-  induction x with
-  | nil => simp [pairs] at h
-  | cons c cs ih =>
-      rw [rp_pairs_cons] at h
-      rcases List.mem_append.mp h with h | h
-      · rcases List.mem_map.mp h with ⟨d, hd, heq⟩
-        cases heq
-        simp [hd]
-      · have hh := ih h
-        exact ⟨by simp [hh.1], by simp [hh.2]⟩
 
 private theorem dd_pairs_append_perm (x y : Series) :
     (pairs (x ++ y)).Perm (pairs x ++ pairs y ++ cart x y) := by
@@ -615,7 +585,7 @@ private theorem dd_measure_le_spread (x : Series) : Drawdown.measure x ≤ sprea
   · apply dd_max0_le (dd_spread_nonneg x)
     intro v hv
     rcases List.mem_map.mp hv with ⟨⟨a, b⟩, hp, rfl⟩
-    have hmem := dd_mem_of_mem_pairs hp
+    have hmem := mem_of_mem_pairs hp
     have haM := dd_le_max_of_mem hmem.1
     have hmb := dd_min_le_of_mem hmem.2
     unfold spread
@@ -638,7 +608,7 @@ private theorem dd_measure_le_of_mem (l x : Series) (hall : ∀ a ∈ l, a ∈ x
   apply dd_max0_le (dd_spread_nonneg x)
   intro v hv
   rcases List.mem_map.mp hv with ⟨⟨a, b⟩, hp, rfl⟩
-  have hmem := dd_mem_of_mem_pairs hp
+  have hmem := mem_of_mem_pairs hp
   have ha := hall a hmem.1
   have hb := hall b hmem.2
   have haM := dd_le_max_of_mem ha
@@ -827,7 +797,7 @@ theorem sound_Drawdown_QuoteFlip :
     TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.Drawdown.QuoteFlip.Goal := by
   intro x
   unfold Drawdown.measure scaled
-  rw [dd_pairs_map]
+  rw [pairs_map]
   have hneg : ((pairs x).map (fun p : Int × Int => ((-1 : Int) * p.1, (-1 : Int) * p.2))).map
         (fun p : Int × Int => p.1 - p.2) = (pairs x).map (fun p : Int × Int => p.2 - p.1) := by
     rw [List.map_map]
@@ -849,25 +819,12 @@ theorem sound_Drawdown_QuoteFlip :
         rcases p with ⟨u, v⟩
         simp]
 
-private theorem dd_pairs_filter_sublist (x : Series) (keep : Int → Bool) :
-    (pairs (x.filter keep)).Sublist (pairs x) := by
-  induction x with
-  | nil => simp [pairs]
-  | cons a xs ih =>
-      by_cases h : keep a
-      · simp [h, rp_pairs_cons]
-        exact List.Sublist.append
-          ((List.Sublist.map (fun b : Int => (a, b)) (List.filter_sublist : (xs.filter keep).Sublist xs))) ih
-      · simp [h]
-        refine ih.trans ?_
-        rw [rp_pairs_cons]
-        simp
 
 theorem sound_Drawdown_DeleteMonotone :
     TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.Drawdown.DeleteMonotone.Goal := by
   intro x keep
   unfold Drawdown.measure
-  exact dd_max0_map_sublist (fun p : Int × Int => p.1 - p.2) (dd_pairs_filter_sublist x keep)
+  exact dd_max0_map_sublist (fun p : Int × Int => p.1 - p.2) (pairs_filter_sublist x keep)
 
 private theorem dd_measure_self_concat (x : Series) : Drawdown.measure (x ++ x) = spread x := by
   by_cases hx : x = []

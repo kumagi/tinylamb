@@ -18,6 +18,10 @@ Strict-2PL + MVCC version chains + write intents. Normative doc:
   commit (`COMMIT` record → publish versions/release intents → durability
   barrier → reply) / abort (reverse staged in-memory records, discard pending
   versions, append `kAbort`; no restart undo chain). All locks held to commit/abort (Strict 2PL).
+  `layout_commit_mu_` serializes DDL layout-generation verification + commit
+  publication (`unique_lock`) against concurrent DML commit publication +
+  generation bumps (`shared_lock`) at the top of `PreCommit` (released before
+  `Abort()` and `WaitForWalDurable()`; see `docs/lock_order.md` rule 2a).
   `PrepareCommitForDurableReply` can return the explicit own+dependency
   barrier after publication; its caller MUST wait and surface failures before
   external results/acknowledgements. GC retains undurable committed versions.
@@ -25,10 +29,11 @@ Strict-2PL + MVCC version chains + write intents. Normative doc:
   dependency-only finish path; empty read work must not manufacture an own
   COMMIT record. Staged version writes still require normal publication.
   `synchronous_commit_` switch; deadlock policy selectable
-  (`kLegacy/kWaitDie/kWoundWait/kDeadlockDetect`; **default
+  (`kLegacy/kWaitDie/kWoundWait/kDeadlockDetect/kNoWait`; **default
   `kDeadlockDetect`** — event-driven wait-for detector, spawns with the
-  manager, wounds the youngest cycle participant; `kLegacy` is the old
-  5ms-timeout behavior kept for benchmark comparability). The write-intent
+  manager, wounds the youngest cycle participant; `kNoWait` fails immediately
+  on write-intent/drain conflict for single-threaded server paths; `kLegacy`
+  is the old 5ms-timeout behavior kept for benchmark comparability). The write-intent
   wait's latch-cycle escape hatch (a waiter that holds a page latch its
   blocked holder needs) gives up after
   `TINYLAMB_WRITE_INTENT_WAIT_MS` (default 5000); every give-up bumps

@@ -176,9 +176,12 @@ class ZoneMap {
   size_t null_count_{0};
   size_t value_count_{0};
   bool initialized_{false};
-  // Set when a DOUBLE NaN was added: NaN is excluded from the envelope but
-  // must conservatively keep the zone eligible for every predicate.
+  // Set when a DOUBLE NaN was observed (`kNotEquals` must retain the zone).
   bool has_nan_{false};
+  // Sticky once the [minimum_, maximum_] envelope has been invalidated (mixed
+  // types added/merged or reversed range bounds observed), preventing later
+  // typed adds from rebuilding a partial single-type envelope.
+  bool envelope_untrusted_{false};
   // A byte-order envelope is not a proof under a folding comparison.
   bool has_collated_values_{false};
 };

@@ -1,5 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_76655aeb61
 import TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8ea0c84f86
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_542b5c39fc
 
 /-!
 Late materialization can gather payloads at selected row positions while preserving the
@@ -16,6 +18,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GatherPlans_Contiguous_PositiveGapRule
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_542b5c39fc.V1 (pairwise_le_to_lt)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8ea0c84f86.V1 (choose_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_76655aeb61.V1 (choose_mem_covers covers_ne_nil covers_nonempty pairwise_head?_le)
 
 open TinylambOpt.ResearchGoals.StorageExecution.GatherPlans
@@ -61,20 +65,6 @@ termination_by xs.length
 decreasing_by
   exact Nat.lt_succ_of_le (List.length_filter_le (fun b => !b == x) xs)
 
-private theorem pairwise_le_to_lt {l : List Nat}
-    (hle : l.Pairwise (fun a b => a ≤ b)) (hnd : l.Nodup) :
-    l.Pairwise (fun a b => a < b) := by
-  induction l with
-  | nil => exact .nil
-  | cons a l ih =>
-    rw [List.pairwise_cons] at hle
-    rw [List.nodup_cons] at hnd
-    exact .cons (by
-      intro b hb
-      exact Nat.lt_of_le_of_ne (hle.1 b hb) (by
-        intro hab
-        apply hnd.1
-        simpa [hab] using hb)) (ih hle.2 hnd.2)
 
 private theorem points_strict (xs : List Nat) :
     (points xs).Pairwise (fun a b => a < b) := by
@@ -101,28 +91,6 @@ private theorem points_strict (xs : List Nat) :
 
 
 
-private theorem choose_le (f : Price) (xs : List Nat) (ps : List Extent)
-    (hmem : ps ∈ covers (points xs)) :
-    cost f (choose f xs) ≤ cost f ps := by
-  unfold choose
-  let le := fun a b => decide (cost f a ≤ cost f b)
-  have hpair : List.Pairwise (fun a b => le a b = true)
-      ((covers (points xs)).mergeSort le) := by
-    apply List.pairwise_mergeSort
-    · intro a b c hab hbc
-      simp only [le, decide_eq_true_eq] at hab hbc ⊢
-      exact Nat.le_trans hab hbc
-    · intro a b
-      simp only [le, Bool.or_eq_true, decide_eq_true_eq]
-      exact Nat.le_total (cost f a) (cost f b)
-  have hmem' : ps ∈ (covers (points xs)).mergeSort le := List.mem_mergeSort.mpr hmem
-  cases h : (covers (points xs)).mergeSort le with
-  | nil => simp [h] at hmem'
-  | cons hd tl =>
-    simp only [List.head?_cons, Option.getD_some]
-    have hle := pairwise_head?_le (fun x => by simp [le]) hpair
-      (show ((covers (points xs)).mergeSort le).head? = some hd by simp [h]) hmem'
-    simpa [le] using hle
 
 -- ── structural decomposition of covers ──
 

@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_0b525cf8d6
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_190e64e9a2
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd6498b75
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_GiniDistance_DictionaryPairs
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd6498b75.V1 (smallPool)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (rowsOf)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_190e64e9a2.V1 (sum_map_add_int)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0b525cf8d6.V1 (distance_symm)
@@ -27,7 +29,6 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.GiniDistance
 /-! ### Exhaustive sanity check on small inputs -/
 
 
-private def smallPool : List Int := [-2, -1, 0, 1, 2]
 
 #eval (rowsOf 5 smallPool).all (fun x =>
   decide (2 * measure x =

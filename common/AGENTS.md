@@ -24,8 +24,9 @@ enum header `type/value_type.hpp`, allowlisted).
   (query admission control and operator budget division). See ADR 0004.
 - `spill/spill_store.{hpp,cpp}` — block-multiplexed `SpillStore` over at most
   one lazily opened unlinked temp file descriptor (`OpenUnlinkedTempFile`,
-  opened on first Append and closed when empty), 64 KiB blocks, free-block
-  reuse, `TINYLAMB_TEMP_LIMIT_BYTES` cap (`kNoSpace`). See ADR 0005.
+  opened on first Append, truncated to 0 when empty, and kept until store
+  destruction), 64 KiB blocks, free-block reuse, `TINYLAMB_TEMP_LIMIT_BYTES`
+  cap (`kNoSpace`). See ADR 0005.
 - `incarnation.hpp`, `late_materialization.hpp`, `query_parallelism.hpp`,
   `parallel_work.{hpp,cpp}`, `sorted_distinct_runs.{hpp,cpp}` — per-table
   incarnation state, parallel task execution, and external sorted distinct helpers.

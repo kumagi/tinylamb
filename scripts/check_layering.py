@@ -257,8 +257,8 @@ DEFAULT_ALLOWLIST = (
 )
 
 
-def layer_of(rel_path):
-    if rel_path not in PRODUCTION_FUZZERS and (
+def layer_of(rel_path, *, allow_test_exemption=True):
+    if allow_test_exemption and rel_path not in PRODUCTION_FUZZERS and (
             TEST_PATTERN.search(rel_path) or rel_path == "main.cpp"):
         return "top"
     if rel_path.startswith(TOP_PREFIXES):
@@ -314,7 +314,13 @@ def resolve_include(src, include, root, index):
     cannot be resolved unambiguously (caller skips it, as before).
     """
     if "/" in include:
-        return include
+        import posixpath
+        norm = posixpath.normpath(include)
+        if norm.startswith("../") or norm == "..":
+            src_dir = src.rpartition("/")[0]
+            if src_dir:
+                norm = posixpath.normpath(f"{src_dir}/{include}")
+        return norm.lstrip("/")
     src_dir = src.rpartition("/")[0]
     if src_dir:
         sibling = f"{src_dir}/{include}"
@@ -401,7 +407,7 @@ def main():
             resolved = resolve_include(src, include, root, index)
             if resolved is None:
                 continue
-            dst_layer = layer_of(resolved)
+            dst_layer = layer_of(resolved, allow_test_exemption=False)
             if dst_layer is None or dst_layer == "top":
                 continue
             if not is_violation(src, src_layer, resolved, dst_layer):

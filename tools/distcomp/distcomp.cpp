@@ -15,6 +15,7 @@
 namespace {
 
 [[noreturn]] void ExecLocal(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_DFL);
   std::vector<char*> args;
   args.reserve(static_cast<size_t>(argc));
   for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
@@ -53,7 +54,11 @@ int main(int argc, char** argv) {
   }
 
   char cwd_buf[4096];
-  std::string cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? cwd_buf : "";
+  if (::getcwd(cwd_buf, sizeof(cwd_buf)) == nullptr) {
+    ::close(fd);
+    ExecLocal(argc, argv);
+  }
+  std::string cwd(cwd_buf);
 
   std::string req;
   distcomp::AppendStr(req, cwd);

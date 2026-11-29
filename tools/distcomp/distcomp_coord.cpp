@@ -1,5 +1,7 @@
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 
 #include <atomic>
@@ -15,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/platform/process.hpp"
@@ -179,15 +182,33 @@ class Coordinator {
         ++remote_active_;
         return {false, idx};
       }
-      cv_.wait(lk);
+      cv_any_.wait(lk);
+    }
+  }
+
+  int AcquireLocalSlot() {
+    if (local_cap_ <= 0) {
+      return -1;
+    }
+    std::unique_lock lk(mu_);
+    for (;;) {
+      int lidx = FindFreeLocalLocked();
+      if (lidx >= 0) {
+        local_busy_[static_cast<size_t>(lidx)] = true;
+        ++local_active_;
+        return lidx;
+      }
+      cv_local_.wait(lk);
     }
   }
 
   void ReleaseLocal(int idx) {
+    if (idx < 0) return;
     std::lock_guard lk(mu_);
     local_busy_[static_cast<size_t>(idx)] = false;
     --local_active_;
-    cv_.notify_one();
+    cv_local_.notify_one();
+    cv_any_.notify_one();
   }
 
   void ReleaseRemote(int idx, int new_fd) {
@@ -195,7 +216,7 @@ class Coordinator {
     remote_slots_[static_cast<size_t>(idx)].fd = new_fd;
     remote_slots_[static_cast<size_t>(idx)].busy = false;
     --remote_active_;
-    cv_.notify_one();
+    cv_any_.notify_one();
   }
 
   int GetRemoteFd(int idx) {
@@ -204,9 +225,8 @@ class Coordinator {
   }
 
   int ConnectRemote() const {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
-    distcomp::TuneTcpSocket(fd);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(remote_port_);
@@ -214,10 +234,36 @@ class Coordinator {
       ::close(fd);
       return -1;
     }
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-      ::close(fd);
-      return -1;
+    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc != 0) {
+      if (errno != EINPROGRESS) {
+        ::close(fd);
+        return -1;
+      }
+      pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      int prc = 0;
+      do {
+        prc = ::poll(&pfd, 1, 3000);
+      } while (prc < 0 && errno == EINTR);
+      if (prc <= 0) {
+        ::close(fd);
+        return -1;
+      }
+      int so_err = 0;
+      socklen_t so_len = sizeof(so_err);
+      if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 ||
+          so_err != 0) {
+        ::close(fd);
+        return -1;
+      }
     }
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+      ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+    distcomp::TuneTcpSocket(fd);
     return fd;
   }
 
@@ -242,12 +288,29 @@ class Coordinator {
   int local_cap_;
   int remote_cap_;
   std::mutex mu_;
-  std::condition_variable cv_;
+  std::condition_variable cv_any_;
+  std::condition_variable cv_local_;
   int local_active_ = 0;
   int remote_active_ = 0;
   std::vector<RemoteSlot> remote_slots_;
   std::vector<bool> local_busy_;
 };
+
+bool IsClientAlive(int ufd) {
+  pollfd pfd{};
+  pfd.fd = ufd;
+  pfd.events = POLLIN | POLLHUP | POLLERR;
+  const int rc = ::poll(&pfd, 1, 0);
+  if (rc < 0) return false;
+  if (rc == 0) return true;
+  if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) return false;
+  if ((pfd.revents & POLLIN) != 0) {
+    char peek = 0;
+    const ssize_t n = ::recv(ufd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) return false;
+  }
+  return true;
+}
 
 bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
   // mkstemp gives each output a unique temporary name, so concurrent writers
@@ -260,7 +323,12 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
   const std::string tmp(name.data());
   bool ok =
       bytes.empty() || distcomp::WriteAllFd(fd, bytes.data(), bytes.size());
-  ::close(fd);
+  if (ok && ::fdatasync(fd) != 0) {
+    ok = false;
+  }
+  if (::close(fd) != 0) {
+    ok = false;
+  }
   if (!ok) {
     ::unlink(tmp.c_str());
     return false;
@@ -269,12 +337,40 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
     ::unlink(tmp.c_str());
     return false;
   }
+  // Output is already published at `path`; parent directory fsync is
+  // best-effort durability and must not report failure (e.g. on NFS/FUSE)
+  // after a successful rename.
+  const fs::path parent = fs::path(path).parent_path();
+  const std::string dir_str = parent.empty() ? "." : parent.string();
+  int dir_fd = ::open(dir_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    (void)::fsync(dir_fd);
+    ::close(dir_fd);
+  }
   return true;
+}
+
+bool HasSuffix(const std::string& s, const char* suffix) {
+  const size_t n = std::strlen(suffix);
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool IsJoinedOutputArg(const std::string& a) {
+  if (a.size() <= 2 || a.rfind("-o", 0) != 0 || a.rfind("-opt-", 0) == 0 ||
+      a.find('=') != std::string::npos) {
+    return false;
+  }
+  const std::string path = a.substr(2);
+  return path.find('/') != std::string::npos || HasSuffix(path, ".o") ||
+         HasSuffix(path, ".obj") || HasSuffix(path, ".lo") ||
+         HasSuffix(path, ".os") || HasSuffix(path, ".pch") ||
+         HasSuffix(path, ".gch");
 }
 
 bool IsDistributableCompile(const std::vector<std::string>& argv,
                             std::string& o_path, std::string& d_path) {
   bool has_c = false;
+  bool has_md = false;
   for (size_t i = 1; i < argv.size(); ++i) {
     const auto& a = argv[i];
     if (a == "-c") {
@@ -284,13 +380,20 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
       return false;
     } else if (a == "-o" && i + 1 < argv.size()) {
       o_path = argv[++i];
-    } else if (a.rfind("-o", 0) == 0 && a.size() > 2) {
+    } else if (IsJoinedOutputArg(a)) {
       o_path = a.substr(2);
     } else if (a == "-MF" && i + 1 < argv.size()) {
       d_path = argv[++i];
     } else if (a.rfind("-MF", 0) == 0 && a.size() > 3) {
       d_path = a.substr(3);
+    } else if (a == "-MD" || a == "-MMD") {
+      has_md = true;
     }
+  }
+  if (has_c && !o_path.empty() && has_md && d_path.empty()) {
+    fs::path dep = fs::path(o_path);
+    dep.replace_extension(".d");
+    d_path = dep.string();
   }
   return has_c && !o_path.empty();
 }
@@ -393,6 +496,37 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     return;
   }
 
+  // Per-output-path generation tracking so a canceled older remote compile
+  // cannot overwrite a newer build's .o/.d even if the client disconnect races
+  // with completion. Entries are removed once no compile is active for a path.
+  struct OutGenEntry {
+    uint64_t gen = 0;
+    uint32_t active = 0;
+  };
+  static std::mutex out_gen_mu;
+  static std::unordered_map<std::string, OutGenEntry> out_gen_map;
+  fs::path abs_o_key = fs::path(o_path).is_absolute()
+                           ? fs::path(o_path)
+                           : (fs::path(cwd) / o_path);
+  const std::string out_key = abs_o_key.lexically_normal().string();
+  uint64_t my_out_gen = 0;
+  {
+    std::scoped_lock lk(out_gen_mu);
+    auto& entry = out_gen_map[out_key];
+    my_out_gen = ++entry.gen;
+    ++entry.active;
+  }
+  struct OutGenGuard {
+    std::string key;
+    ~OutGenGuard() {
+      std::scoped_lock lk(out_gen_mu);
+      auto it = out_gen_map.find(key);
+      if (it != out_gen_map.end() && --it->second.active == 0) {
+        out_gen_map.erase(it);
+      }
+    }
+  } out_gen_guard{out_key};
+
   // Remote execution on EVO-X2.
   int rfd = coord.GetRemoteFd(slot.idx);
   if (rfd < 0) {
@@ -418,16 +552,42 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     }
   }
 
-  if (!remote_ok) {
-    coord.ReleaseRemote(slot.idx, rfd);
-    // Fallback to local cleanly without error.
+  auto send_remote_error = [&](const char* msg) {
+    std::string resp;
+    resp.push_back(1);
+    distcomp::AppendI32(resp, 1);
+    distcomp::AppendStr(resp, "");
+    distcomp::AppendStr(resp, msg);
+    distcomp::SendFrame(ufd, resp);
+    ::close(ufd);
+  };
+
+  auto fallback_local = [&](const char* note, int exit_code_trace,
+                            int64_t o_bytes_trace, const std::string& out_tr) {
+    int lidx = coord.AcquireLocalSlot();
+    if (lidx < 0) {
+      const int64_t t_now = NowUs();
+      trace("compile", "remote", slot.idx, t_acq_us, t_now, 1, o_bytes_trace,
+            out_tr, note);
+      send_remote_error(
+          "distcomp: remote compile failed and --local-jobs is 0\n");
+      return;
+    }
+    const int64_t t_local_acq = NowUs();
     std::string resp;
     resp.push_back(0);
     distcomp::SendFrame(ufd, resp);
     wait_client_close();
-    trace("compile", "local", -1, t_recv_us, NowUs(), 0, 0, o_path,
-          "remote-fallback");
+    const int64_t t_local_end = NowUs();
+    coord.ReleaseLocal(lidx);
+    trace("compile", "local", lidx, t_local_acq, t_local_end, exit_code_trace,
+          o_bytes_trace, out_tr, note);
     ::close(ufd);
+  };
+
+  if (!remote_ok) {
+    coord.ReleaseRemote(slot.idx, rfd);
+    fallback_local("remote-fallback", 0, 0, o_path);
     return;
   }
   coord.ReleaseRemote(slot.idx, rfd);
@@ -442,30 +602,38 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
       !distcomp::ReadStr(rp, rend, err_str) ||
       !distcomp::ReadStr(rp, rend, o_bytes) ||
       !distcomp::ReadStr(rp, rend, d_bytes)) {
-    std::string resp;
-    resp.push_back(0);
-    distcomp::SendFrame(ufd, resp);
-    wait_client_close();
-    trace("compile", "local", -1, t_recv_us, t_remote_end_us, 0, 0, o_path,
-          "bad-response-fallback");
-    ::close(ufd);
+    fallback_local("bad-response-fallback", 0, 0, o_path);
     return;
   }
   trace("compile", "remote", slot.idx, t_acq_us, t_remote_end_us, exit_code,
         static_cast<int64_t>(o_bytes.size()), o_path, nullptr);
 
+  // Do not commit remote artifacts if the requester already disconnected
+  // (canceled build) or a newer compile has superseded this output path,
+  // otherwise a stale compile could overwrite a newer build's .o/.d.
+  bool superseded = false;
+  {
+    std::scoped_lock lk(out_gen_mu);
+    const auto git = out_gen_map.find(out_key);
+    superseded = (git != out_gen_map.end() && git->second.gen != my_out_gen);
+  }
+  if (!IsClientAlive(ufd)) {
+    ::close(ufd);
+    return;
+  }
+  if (superseded) {
+    send_remote_error(
+        "distcomp: compile superseded by a newer build for the same output "
+        "path\n");
+    return;
+  }
+
   if (exit_code == 0) {
     fs::path abs_o = fs::path(o_path).is_absolute() ? fs::path(o_path)
                                                     : (fs::path(cwd) / o_path);
     if (!WriteFileAtomic(abs_o.string(), o_bytes)) {
-      std::string resp;
-      resp.push_back(0);
-      distcomp::SendFrame(ufd, resp);
-      wait_client_close();
-      trace("compile", "local", -1, t_recv_us, NowUs(), 1,
-            static_cast<int64_t>(o_bytes.size()), o_path,
-            "write-object-failed");
-      ::close(ufd);
+      fallback_local("write-object-failed", 1,
+                     static_cast<int64_t>(o_bytes.size()), o_path);
       return;
     }
     if (!d_path.empty()) {
@@ -473,15 +641,7 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
                            ? fs::path(d_path)
                            : (fs::path(cwd) / d_path);
       if (!WriteFileAtomic(abs_d.string(), d_bytes)) {
-        trace("write_depfile_failed", "local", -1, t_recv_us, NowUs(), 0, 0,
-              abs_d.string(), "depfile-write-failed");
-        // Fall back to a local compile so the client isn't left blocked in
-        // RecvFrame (and the client fd is always closed).
-        std::string resp;
-        resp.push_back(0);
-        distcomp::SendFrame(ufd, resp);
-        wait_client_close();
-        ::close(ufd);
+        fallback_local("depfile-write-failed", 0, 0, abs_d.string());
         return;
       }
     }
@@ -501,10 +661,10 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
   std::string sock_path = "/tmp/distcomp_coord.sock";
-  std::string remote_ip = "192.168.3.56";
+  std::string remote_ip = "100.64.206.43";
   uint16_t remote_port = 19876;
   int local_cap = 32;
-  int remote_cap = 28;
+  int remote_cap = 24;
   std::string trace_path;
   const char* token_env = ::tinylamb::platform::GetEnv("DISTCOMP_TOKEN");
   std::string token = (token_env && *token_env) ? token_env : "";
@@ -570,16 +730,18 @@ int main(int argc, char** argv) {
                "\",\"remote_port\":" + std::to_string(remote_port) + "}");
   }
 
-  if (token.empty()) {
-    std::cerr << "distcomp_coord: DISTCOMP_TOKEN is not set; remote jobs will "
-                 "be rejected by the worker\n";
+  if (remote_cap > 0 && token.empty()) {
+    std::cerr << "distcomp_coord: DISTCOMP_TOKEN is required when "
+                 "--remote-jobs > 0 (refusing silent local-only fallback)\n";
+    CloseTrace();
+    return 1;
   }
   Coordinator coord(remote_ip, remote_port, local_cap, remote_cap, token);
   coord.WarmupConnections();
 
   // Never unlink a caller-selected socket path: it may belong to a live
   // coordinator or be a regular file. Let bind report EADDRINUSE instead.
-  int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  int srv = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (srv < 0) {
     std::perror("socket");
     CloseTrace();
@@ -591,6 +753,7 @@ int main(int argc, char** argv) {
     CloseTrace();
     return 1;
   }
+  (void)::chmod(sock_path.c_str(), 0600);
   if (::listen(srv, 256) != 0) {
     std::perror("listen");
     ::close(srv);
@@ -602,21 +765,65 @@ int main(int argc, char** argv) {
             << " (local=" << local_cap << ", remote=" << remote_cap << "@"
             << remote_ip << ":" << remote_port << ")" << std::endl;
 
-  std::vector<std::thread> client_threads;
+  struct ClientThread {
+    std::shared_ptr<std::atomic<bool>> done;
+    std::thread thread;
+  };
+  std::vector<ClientThread> client_threads;
+  auto reap_finished = [&]() {
+    size_t out = 0;
+    for (size_t i = 0; i < client_threads.size(); ++i) {
+      if (client_threads[i].done->load(std::memory_order_acquire)) {
+        if (client_threads[i].thread.joinable()) {
+          client_threads[i].thread.join();
+        }
+      } else {
+        if (out != i) {
+          client_threads[out] = std::move(client_threads[i]);
+        }
+        ++out;
+      }
+    }
+    client_threads.resize(out);
+  };
+
   for (;;) {
-    int cfd = ::accept(srv, nullptr, nullptr);
+    int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
       if (errno == EINTR) continue;
       std::perror("accept");
       break;
     }
-    client_threads.emplace_back(HandleLocalClient, std::ref(coord), cfd);
+    struct ucred cred{};
+    socklen_t cred_len = sizeof(cred);
+    if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred.uid != ::geteuid()) {
+      std::cerr << "distcomp_coord: rejecting unauthorized UNIX peer uid="
+                << cred.uid << "\n";
+      ::close(cfd);
+      continue;
+    }
+    reap_finished();
+    try {
+      client_threads.reserve(client_threads.size() + 1);
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      std::thread worker([&coord, cfd, done] {
+        HandleLocalClient(coord, cfd);
+        done->store(true, std::memory_order_release);
+      });
+      client_threads.push_back(
+          ClientThread{std::move(done), std::move(worker)});
+    } catch (const std::exception& error) {
+      std::cerr << "distcomp_coord: failed to spawn client thread: "
+                << error.what() << "\n";
+      ::close(cfd);
+    }
   }
   ::close(srv);
   // HandleLocalClient keeps a reference to coord and may still emit trace
   // events. Join every accepted request before either object leaves scope.
-  for (std::thread& thread : client_threads) {
-    if (thread.joinable()) thread.join();
+  for (ClientThread& entry : client_threads) {
+    if (entry.thread.joinable()) entry.thread.join();
   }
   CloseTrace();
   return 0;

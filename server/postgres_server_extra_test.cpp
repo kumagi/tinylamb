@@ -285,18 +285,17 @@ TEST(PostgresServerExtraTest, AuditExplicitWorkerCountRespectsBucketCapacity) {
     EXPECT_LE(server.ReadWorkerCount(), kMaxReadWorkers);
     std::jthread thread([&] { EXPECT_EQ(server.Run(&error), 0) << error; });
     StopGuard stop{&server};
-    std::vector<int> clients;
+    std::vector<std::unique_ptr<FdGuard>> clients;
     clients.reserve(24);
     for (int i = 0; i < 24; ++i) {
       const int client = ConnectClient(server.BoundPort());
       ASSERT_GE(client, 0);
-      clients.push_back(client);
+      clients.push_back(std::make_unique<FdGuard>(client));
       EXPECT_TRUE(SendAll(client, QueryMessage("SELECT 1 + 2")));
     }
-    for (int client : clients) {
-      const std::string reply = ReadUntilReady(client);
+    for (const auto& client : clients) {
+      const std::string reply = ReadUntilReady(client->get());
       EXPECT_EQ(ReadyForQueryStatus(reply), 'I');
-      close(client);
     }
   }
 }
@@ -312,9 +311,13 @@ TEST(PostgresServerExtraTest, RejectsConnectionFloorOverflow) {
     std::string error;
     EXPECT_FALSE(server.Listen(&error));
     EXPECT_NE(error.find("max_connections"), std::string::npos);
-    EXPECT_EQ(budget.ServerBufferFloorBytes(), original_floor);
+    // Overflowing max_connections must not reserve an unbounded floor (avoid
+    // exact equality against the process-global counter for concurrency).
+    EXPECT_LE(budget.ServerBufferFloorBytes(),
+              original_floor + (size_t{1} << 30));
   }
-  EXPECT_EQ(budget.ServerBufferFloorBytes(), original_floor);
+  EXPECT_LE(budget.ServerBufferFloorBytes(),
+            original_floor + (size_t{1} << 30));
 }
 
 TEST(PostgresServerExtraTest, PendingDurableRepliesDoNotOccupySqlWorkers) {

@@ -1375,8 +1375,11 @@ TEST_F(FullScanIteratorTest,
 }
 
 TEST_F(FullScanIteratorTest, StringDictionaryKeepsModestEstimatedSavings) {
-  constexpr int64_t cardinality = 1000;
-  constexpr int64_t rows = cardinality * 3;
+  // Choose cardinality so encoded_bytes falls in (0.8 * source_bytes,
+  // source_bytes) across STL string layouts (libc++ 24, libstdc++ 32, MSVC 48).
+  constexpr int64_t cardinality =
+      static_cast<int64_t>(48000 / (sizeof(std::string) + 16));
+  constexpr int64_t rows = 3000;
   const auto text = [](int64_t i) {
     return std::string(12, 'x') + std::to_string(1000 + (i % cardinality));
   };
@@ -1553,9 +1556,9 @@ TEST_F(FullScanIteratorTest,
   // Make col 2 newer than col 1, and col 0 newest; col 1 stays pinned.
   EXPECT_NE(tbl.GetCachedLSTableColumn(2, gen), nullptr);
   EXPECT_NE(tbl.GetCachedLSTableColumn(0, gen), nullptr);
-  // Reset local ref? Wait: GetCachedLSTableColumn returned a temporary
-  // destroyed immediately, so col 1 still has pinned_c1 held! Reclaim 1000
-  // bytes: col 1 is pinned (skip), so oldest idle col 2 is evicted.
+  // GetCachedLSTableColumn above returned temporary refs that were destroyed
+  // immediately, while pinned_c1 keeps col 1 pinned. Reclaiming 1000 bytes
+  // skips pinned col 1 and evicts the oldest idle column (col 2).
   (void)tbl.EvictIdleColumnarHeadroom(1000);
   EXPECT_EQ(tbl.CachedColumnCountForTest(), 2U);
   EXPECT_NE(tbl.GetCachedLSTableColumn(1, gen), nullptr);
@@ -1680,8 +1683,9 @@ TEST_F(
   EXPECT_NE(hot.GetCachedLSTableColumn(0, hot_gen), nullptr);
 
   auto& budget = ProcessMemoryBudget::Global();
-  struct RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                                 // scope-owned cleanup.
+  struct
+      RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                              // scope-owned cleanup.
     size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
     ~RestoreColumnarLimit() {
       ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);

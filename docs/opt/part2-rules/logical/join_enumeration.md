@@ -30,22 +30,29 @@ graph TD
 パターンは `Join()`（子ノード制約なしの任意結合）です。DSLの既定引数により `Join(Any(), Any())` と等価に扱われます。ガード条件は変換ラムダの冒頭で評価されます（`plan/cascades.cpp`）。
 
 ```cpp
-          const std::vector<std::string> relations = memo.Get(group).relations;
-          if (relations.size() < 3) {
-            return;
-          }
-          // Fallback for very large joins: keep the initial connected-split
-          // join order instead of walking 2^n bipartitions.
-          if (relations.size() > kMaxJoinEnumerationRelations) {
-            return;
-          }
+  const std::vector<std::string> relations = memo.Get(group).relations;
+  if (relations.size() < 3 || relations.size() > kMaxJoinEnumerationRelations ||
+      relations.size() >= std::numeric_limits<uint64_t>::digits) {
+    // Keep the shift below well-defined even if the enumeration ceiling is
+    // raised past the width of the bit mask in a future change.
+    return;
+  }
+  if (!HasCanonicalStoredJoinPredicate(memo, expression.children[0],
+                                       expression.children[1], expression)) {
+    return;
+  }
+  if (!memo.ClaimJoinEnumeration(group)) {
+    return;
+  }
 ```
 
-適用条件は以下の3点です。
+適用条件は以下の5点です。
 
 1. **関係数が3以上**: 関係集合のサイズが2以下の場合は適用されません。2 表の左右入替は `join_commutativity` が担当します。
-2. **関係数が上限以下**: 関係数が `kMaxJoinEnumerationRelations`（定数値 16）以下である必要があります。これは、$2^{16}$ 通りを超えるマスク走査と、再帰的な Group 生成を避けるためです。
-3. **有効な二分割マスク**: 分割ループ内で、最下位ビットが立っていないマスク、片側が空集合となるマスク、および非連結なマスクはスキップされます。
+2. **関係数が上限以下かつ 64 ビットシフト安全範囲内**: 関係数が `kMaxJoinEnumerationRelations`（定数値 16）以下、かつ `std::numeric_limits<uint64_t>::digits` 未満である必要があります。これは、$2^{16}$ 通りを超えるマスク走査と再帰的な Group 生成、および将来の定数引き上げ時のビットシフト未定義動作を避けるためです。
+3. **正規の格納結合述語を持つこと**: `HasCanonicalStoredJoinPredicate` が真である必要があります。手動構築や列リネーム等で Memo 上の正規結合述語と一致しない結合ノードに対する誤発火を抑止します。
+4. **結合列挙の排他権を獲得できること**: `memo.ClaimJoinEnumeration(group)` が真を返す必要があります。同一 Group に対する他経路からの結合列挙と相互排他にするためのゲートです。
+5. **有効な二分割マスク**: 分割ループ内で、最下位ビットが立っていないマスク、片側が空集合となるマスク、および非連結なマスクはスキップされます。
 
 ## 意味論的根拠と刈り込み方針
 

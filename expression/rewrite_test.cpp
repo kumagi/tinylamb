@@ -41,11 +41,6 @@
 
 namespace tinylamb {
 
-// P186: the rewriter's per-child "changed" gate is pointer identity — cheap,
-// but only sound while a rule that does not fire returns its input pointer
-// and an unchanged node is returned as-is.  Pin that contract so a future
-// rule that structurally copies on every pass (which would silently rebuild
-// whole trees per iteration) fails here instead.
 TEST(RewriteTest, IfMixedNumericBranchesKeepDoublePromotion) {
   const Schema schema(
       "s", {Column("flag", ValueType::kInt64), Column("i", ValueType::kInt64),
@@ -65,6 +60,11 @@ TEST(RewriteTest, IfMixedNumericBranchesKeepDoublePromotion) {
   }
 }
 
+// P186: the rewriter's per-child "changed" gate is pointer identity — cheap,
+// but only sound while a rule that does not fire returns its input pointer
+// and an unchanged node is returned as-is.  Pin that contract so a future
+// rule that structurally copies on every pass (which would silently rebuild
+// whole trees per iteration) fails here instead.
 TEST(ExpressionRewriteTest, NoOpRewritePreservesPointerIdentity) {
   const ExpressionRuleSet& rules = ExpressionRuleSet::Default();
   Expression column = ColumnValueExp("a");
@@ -922,7 +922,7 @@ TEST(ExpressionRewriteTest, ArithmeticIdentitiesAndDoubleNegation) {
             TypeTag::kBinaryExp);
 
   // A dynamic INT64 child may hold INT64_MIN, where `-(-x)` throws while the
-  // folded `x` would not: the collapse must stay.
+  // folded `x` would not: the double negation must remain unfolded.
   Expression double_minus = UnaryExpressionExp(
       UnaryExpressionExp(x, UnaryOperation::kMinus), UnaryOperation::kMinus);
   EXPECT_EQ(rewrite(double_minus)->Type(), TypeTag::kUnaryExp);
@@ -2379,6 +2379,26 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
                                    {str, ConstantValueExp(Value("^a_b"))}));
   assert_untouched(FunctionCallExp("regexp_match",
                                    {str, ConstantValueExp(Value("^a_b.*"))}));
+  // '\' is literal in the regex (written as \\) but an escape char in LIKE.
+  assert_untouched(FunctionCallExp(
+      "regexp_contains", {str, ConstantValueExp(Value("^a\\\\b.*"))}));
+
+  // With a schema, non-VARCHAR columns must not be rewritten to LIKE (LIKE
+  // rejects non-VARCHAR operands while REGEXP_CONTAINS stringifies them).
+  Schema typed_schema(
+      "t", {Column("id", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  ExpressionRewriter typed_rewriter(ExpressionRuleSet::Default());
+  typed_rewriter.set_schema(&typed_schema);
+  Expression int_regexp = FunctionCallExp(
+      "regexp_contains", {ColumnValueExp("id"), ConstantValueExp(Value("^1"))});
+  EXPECT_EQ(typed_rewriter.Rewrite(int_regexp)->ToString(),
+            int_regexp->ToString());
+  Expression str_regexp =
+      FunctionCallExp("regexp_contains",
+                      {ColumnValueExp("s"), ConstantValueExp(Value("^abc.*"))});
+  Expression str_rewritten = typed_rewriter.Rewrite(str_regexp);
+  ASSERT_EQ(str_rewritten->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(str_rewritten->AsBinaryExpression().Op(), BinaryOperation::kLike);
 
   // '=' compares literally, so a literal '%' in the prefix is safe there.
   Expression eq = FunctionCallExp("regexp_contains",
@@ -2475,9 +2495,10 @@ TEST(ExpressionRewriteTest, CastPushdownComparison) {
   EXPECT_NE(swapped->ToString().find("CAST("), std::string::npos) << *swapped;
 }
 
-TEST(ExpressionRewriteTest, CastPushdownCaseDoesNotBypassInt64ToDoubleCoercion) {
-  // CAST(CASE WHEN NULL THEN (col_i + col_d) WHEN col_i THEN col_i END AS INT64)
-  // promotes col_i = INT64_MAX to DOUBLE 9223372036854775808.0 via
+TEST(ExpressionRewriteTest,
+     CastPushdownCaseDoesNotBypassInt64ToDoubleCoercion) {
+  // CAST(CASE WHEN NULL THEN (col_i + col_d) WHEN col_i THEN col_i END AS
+  // INT64) promotes col_i = INT64_MAX to DOUBLE 9223372036854775808.0 via
   // CoerceCaseBranch, which overflows CAST(... AS INT64). Pushing CAST AS INT64
   // inside CASE would bypass that promotion and silently return INT64_MAX.
   const Schema schema("t", {Column("col_i", ValueType::kInt64),
@@ -2513,10 +2534,11 @@ TEST(ExpressionRewriteTest, SimplifyCaseRefusesIntroducingDoublePromotion) {
       {{ConstantValueExp(Value()), ConstantValueExp(Value(int64_t{0}))},
        {ConstantValueExp(Value("")), ColumnValueExp("col_d")}},
       ColumnValueExp("col_s"));
-  Expression outer = CaseExpressionExp(
-      {{ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(int64_t{1}))},
-       {ConstantValueExp(Value(int64_t{0})), inner}},
-      Expression{});
+  Expression outer =
+      CaseExpressionExp({{ConstantValueExp(Value(int64_t{1})),
+                          ConstantValueExp(Value(int64_t{1}))},
+                         {ConstantValueExp(Value(int64_t{0})), inner}},
+                        Expression{});
 
   ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   rewriter.set_schema(&schema);
@@ -3607,6 +3629,97 @@ TEST(JsonLenientDepthTest, ParserStopsAtValidatorBudget) {
   std::string_view in_ok(within_budget);
   (void)json_doc::ParseJsonSimple(in_ok);
   EXPECT_TRUE(in_ok.empty()) << "200 < 256: still fully parsed";
+}
+
+TEST(ExpressionRewriteTest, NotComparisonDoesNotRewriteArrayOrderedComparison) {
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  const Row row({Value(int64_t{1})});
+  const Expression lhs =
+      ArrayExpressionExp({ConstantValueExp(Value("l"))}, "STRING");
+  const Expression rhs =
+      ArrayExpressionExp({ConstantValueExp(Value())}, "STRING");
+  const Expression expr = UnaryExpressionExp(
+      BinaryExpressionExp(lhs, BinaryOperation::kLessThan, rhs),
+      UnaryOperation::kNot);
+
+  const ScopedActiveRewriteSchema schema_scope(&schema);
+  const Expression rewritten =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expr);
+
+  EXPECT_EQ(rewritten->Type(), TypeTag::kUnaryExp);
+  EXPECT_FALSE(expr->TryEvaluate(row, schema).HasValue());
+  EXPECT_FALSE(rewritten->TryEvaluate(row, schema).HasValue());
+}
+
+TEST(ExpressionRewriteTest, CaseConstantWhenDoesNotCastMixedBranchToInt64) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64),
+                            Column("col_d", ValueType::kDouble),
+                            Column("col_s", ValueType::kVarChar)});
+  const Row row({Value(), Value(1.0), Value("")});
+  const Expression inner =
+      CaseExpressionExp({{ColumnValueExp("col_d"), ColumnValueExp("col_s")},
+                         {ColumnValueExp("col_i"), ColumnValueExp("col_i")}},
+                        nullptr);
+  const Expression outer =
+      CaseExpressionExp({{ConstantValueExp(Value(int64_t{1})), inner},
+                         {ColumnValueExp("col_i"), ColumnValueExp("col_i")}},
+                        nullptr);
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression rewritten = rewriter.Rewrite(outer);
+
+  EXPECT_NE(rewritten->Type(), TypeTag::kCastExp);
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, outer->TryEvaluate(row, schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(ExpressionRewriteTest,
+     UniformCaseResultDoesNotFoldSignedAndUnsignedConstants) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64)});
+  const Row row({Value(std::numeric_limits<int64_t>::min())});
+  const Expression signed_zero = ConstantValueExp(Value(int64_t{0}));
+  const Expression unsigned_zero =
+      ConstantValueExp(Value(int64_t{0}).WithUnsigned());
+  const Expression case_expr = CaseExpressionExp(
+      {{ColumnValueExp("col_i"), signed_zero}}, unsigned_zero);
+  const Expression mod_expr = BinaryExpressionExp(
+      case_expr, BinaryOperation::kModulo, ColumnValueExp("col_i"));
+
+  const ScopedActiveRewriteSchema schema_scope(&schema);
+  const Expression rewritten =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(mod_expr);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, mod_expr->TryEvaluate(row, schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(ExpressionRewriteTest, SimplifyCasePreservesDateAndVarcharNullType) {
+  const Schema schema("s", {Column("col_s", ValueType::kVarChar),
+                            Column("col_t", ValueType::kDate)});
+  const Row row({Value(), Value::DateFromDays(10)});
+  const Expression inner_date =
+      CaseExpressionExp({{ConstantValueExp(Value()), ColumnValueExp("col_t")}},
+                        ConstantValueExp(Value()));
+  const Expression inner_else = CaseExpressionExp(
+      {{ConstantValueExp(Value()),
+        ConstantValueExp(Value(std::numeric_limits<double>::infinity()))}},
+      inner_date);
+  const Expression outer =
+      CaseExpressionExp({{ConstantValueExp(Value(int64_t{1})),
+                          ConstantValueExp(Value(int64_t{1}))}},
+                        inner_else);
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression rewritten = rewriter.Rewrite(outer);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, outer->TryEvaluate(row, schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
+  EXPECT_EQ(actual.type, expected.type);
+  EXPECT_EQ(actual, expected);
 }
 
 }  // namespace tinylamb

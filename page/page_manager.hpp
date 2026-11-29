@@ -58,6 +58,22 @@ enum class TableTailResolution : uint8_t {
   kPoison,
 };
 
+// Ref-counted owner of an open `<db>.lsm.<gen>` file descriptor. Each
+// LsmSortedRun holds a shared_ptr to the exact file its block offsets point
+// into, so checkpoint fd rotation never pairs old run metadata with a newly
+// compacted file or closes a file while a reader is still accessing it.
+struct ManagedLsmFile {
+  ManagedLsmFile() = default;
+  ManagedLsmFile(int fd_in, uint64_t gen_in) : fd(fd_in), generation(gen_in) {}
+  ManagedLsmFile(const ManagedLsmFile&) = delete;
+  ManagedLsmFile& operator=(const ManagedLsmFile&) = delete;
+  ManagedLsmFile(ManagedLsmFile&&) = delete;
+  ManagedLsmFile& operator=(ManagedLsmFile&&) = delete;
+  ~ManagedLsmFile();
+  int fd{-1};
+  uint64_t generation{0};
+};
+
 // Immutable disk-backed sorted run in an LSM-Tree index (payload lives in
 // `<db>.lsm.<gen>`; RAM retains only sparse block fence metadata).
 struct LsmSortedRun {
@@ -70,6 +86,7 @@ struct LsmSortedRun {
   // until a reader is wired up and verified.
   bool has_tombstones{false};
   std::vector<LsmRunBlockMeta> blocks;
+  std::shared_ptr<const ManagedLsmFile> file;
 };
 
 // Per-tree state for an LSM-Tree index or catalog.
@@ -224,7 +241,8 @@ struct LsmTreeState {
 
   void ReplaceRunPrefixLocked(size_t prefix_count,
                               std::optional<LsmSortedRun> replacement) {
-    CHECK_MSG(prefix_count <= runs.size(), "LSM replacement exceeds run prefix");
+    CHECK_MSG(prefix_count <= runs.size(),
+              "LSM replacement exceeds run prefix");
     for (size_t i = 0; i < prefix_count; ++i) {
       runs_bytes -= RunBytes(runs[i]);
     }
@@ -280,9 +298,11 @@ class PageManager {
   StatusOr<std::vector<page_id_t>> InstallColumnarStubChain(
       page_id_t first_pid, const std::vector<uint32_t>& block_row_counts,
       lsn_t commit_lsn);
+  std::vector<page_id_t> ReserveFreshPageIds(size_t count);
   StatusOr<std::vector<page_id_t>> ReplaceTableChainWithColumnarStubs(
       page_id_t first_pid, const std::vector<page_id_t>& old_pids,
-      const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn);
+      const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn,
+      const std::vector<page_id_t>& extra_stub_pids = {});
   Status HydrateColumnarStubPage(page_id_t page_id,
                                  std::vector<std::string>&& encoded_rows);
 
@@ -315,7 +335,7 @@ class PageManager {
                             page_id_t page_id);
   Status WaitForTableTailQuiescence(page_id_t first_page, txn_id_t requester);
   void ResolveTableTailReservations(txn_id_t owner,
-                                    TableTailResolution resolution);
+                                    TableTailResolution resolution) noexcept;
   void CancelTableTailReservation(txn_id_t owner, page_id_t first_page);
   void AdvanceTableTail(page_id_t first_page, page_id_t expected,
                         page_id_t next);
@@ -372,6 +392,9 @@ class PageManager {
 
   // Fuzzy checkpoint & fuzzy crash recovery.
   Status WriteFuzzyCheckpoint(lsn_t replay_start_lsn);
+  // Startup/recovery only: callers must ensure quiescence (no active PageRef
+  // or LSM scan/tree handles) before calling LoadFuzzyCheckpoint. Returns
+  // StatusCode::kConflicts if any resident page still has an external PageRef.
   Status LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
                              bool* loaded_out = nullptr);
   Status ReplayCommittedRecord(lsn_t lsn, const LogRecord& record);
@@ -604,6 +627,10 @@ class PageManager {
   std::atomic<size_t> resident_emergency_bytes_{0};
   std::atomic<size_t> test_buffer_pool_limit_bytes_{0};
   std::atomic<size_t> evicted_page_count_{0};
+  // Last row page touched by ReplayCommittedRecord: skip redundant per-record
+  // evictions while consecutive WAL records mutate the same page (avoids
+  // fdatasync + full-page decode thrashing under tiny buffer pools).
+  page_id_t last_replay_pid_{0};
   std::unique_ptr<SpillStore> uncommitted_spill_store_;
   mutable std::mutex uncommitted_spill_store_mu_;
   std::unordered_map<page_id_t, uint64_t> uncommitted_spills_;
@@ -645,9 +672,10 @@ class PageManager {
   // Readers (LsmLookup*Locked, MergeLsmSourcesToFd argument capture) may load
   // this while holding only a tree latch; checkpoint swaps it under
   // lsm_file_mu_. Keep it atomic so those loads are not a data race. The
-  // rotation barrier still delays closing the old fd until readers that hold
-  // a tree latch have finished.
+  // LsmRotationGuard barrier (lsm_rotating_ / lsm_stream_users_) delays
+  // rotating/closing the old fd until active append/stream users have finished.
   mutable std::atomic<int> lsm_fd_{-1};
+  mutable std::shared_ptr<const ManagedLsmFile> active_lsm_file_;
   mutable uint64_t lsm_generation_{0};
   mutable uint64_t lsm_append_offset_{0};
   // Serializes complete SSTable append streams so a failed stream can reclaim

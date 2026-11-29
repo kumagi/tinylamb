@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -543,7 +544,13 @@ namespace tinylamb::benchmark_rematch {
 
 [[nodiscard]] constexpr bool AbsLagWithinBand(int64_t a, int64_t b,
                                               int64_t band) noexcept {
-  return band >= 0 && a >= b - band && a <= b + band;
+  if (band < 0) {
+    return false;
+  }
+  const __int128 a128 = static_cast<__int128>(a);
+  const __int128 b128 = static_cast<__int128>(b);
+  const __int128 band128 = static_cast<__int128>(band);
+  return a128 >= b128 - band128 && a128 <= b128 + band128;
 }
 
 struct PinnedSpecCache {
@@ -582,7 +589,12 @@ struct PinnedSpecCache {
   out.reserve(xs.size());
   int64_t prev = prev_chunk_tail;
   for (const int64_t x : xs) {
-    out.push_back(x - prev);
+    const __int128 diff =
+        static_cast<__int128>(x) - static_cast<__int128>(prev);
+    const int64_t clamped = static_cast<int64_t>(
+        std::clamp<__int128>(diff, std::numeric_limits<int64_t>::min(),
+                             std::numeric_limits<int64_t>::max()));
+    out.push_back(clamped);
     prev = x;
   }
   return out;

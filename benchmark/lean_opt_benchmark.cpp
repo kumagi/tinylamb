@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-// Comparative OFF-vs-ON benchmark spanning all 17 integrated Lean optimization
-// proofs under lean/TinylambOpt/.
+// Comparative OFF-vs-ON benchmark spanning all 24 integrated Lean optimization
+// workloads (25 proofs) under lean/TinylambOpt/.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,9 +33,12 @@ using namespace tinylamb;
 
 struct ScopedDbCleanup {  // NOLINT(cppcoreguidelines-special-member-functions):
                           // scope-owned cleanup.
+  static inline ScopedDbCleanup* active = nullptr;
   std::string prefix;
-  explicit ScopedDbCleanup(std::string p) : prefix(std::move(p)) {}
-  ~ScopedDbCleanup() {
+  explicit ScopedDbCleanup(std::string p) : prefix(std::move(p)) {
+    active = this;
+  }
+  void Cleanup() {
     std::error_code ec;
     const std::filesystem::path dir =
         std::filesystem::path(prefix).parent_path();
@@ -56,7 +59,20 @@ struct ScopedDbCleanup {  // NOLINT(cppcoreguidelines-special-member-functions):
       }
     }
   }
+  ~ScopedDbCleanup() {
+    Cleanup();
+    if (active == this) {
+      active = nullptr;
+    }
+  }
 };
+
+[[noreturn]] void AbortWithCleanup() {
+  if (ScopedDbCleanup::active != nullptr) {
+    ScopedDbCleanup::active->Cleanup();
+  }
+  std::abort();
+}
 
 void ExecOrDie(SqlEngine& engine, TransactionContext& ctx,
                const std::string& sql) {
@@ -64,13 +80,13 @@ void ExecOrDie(SqlEngine& engine, TransactionContext& ctx,
   if (!res.HasValue()) {
     std::cerr << "SQL failed: " << sql << "\nErr: " << engine.LastError()
               << "\nStatus: " << res.GetStatus() << "\n";
-    std::abort();
+    AbortWithCleanup();
   }
   res.Value().Drain();
   if (res.Value().GetStatus() != Status::kSuccess) {
     std::cerr << "Cursor failed: " << sql
               << "\nStatus: " << res.Value().GetStatus() << "\n";
-    std::abort();
+    AbortWithCleanup();
   }
 }
 
@@ -81,7 +97,7 @@ std::vector<std::string> CollectRowsUnsorted(SqlEngine& engine,
   if (!res.HasValue()) {
     std::cerr << "Query failed: " << sql << "\nErr: " << engine.LastError()
               << "\nStatus: " << res.GetStatus() << "\n";
-    std::abort();
+    AbortWithCleanup();
   }
   std::vector<std::string> out;
   Row row;
@@ -92,7 +108,7 @@ std::vector<std::string> CollectRowsUnsorted(SqlEngine& engine,
   if (res.Value().GetStatus() != Status::kSuccess) {
     std::cerr << "Query cursor failed: " << sql
               << "\nStatus: " << res.Value().GetStatus() << "\n";
-    std::abort();
+    AbortWithCleanup();
   }
   return out;
 }
@@ -111,7 +127,7 @@ size_t CountRows(SqlEngine& engine, TransactionContext& ctx,
   if (!res.HasValue()) {
     std::cerr << "Query failed: " << sql << "\nErr: " << engine.LastError()
               << "\nStatus: " << res.GetStatus() << "\n";
-    std::abort();
+    AbortWithCleanup();
   }
   size_t count = 0;
   Row row;
@@ -122,7 +138,7 @@ size_t CountRows(SqlEngine& engine, TransactionContext& ctx,
   if (res.Value().GetStatus() != Status::kSuccess) {
     std::cerr << "Query cursor failed: " << sql
               << "\nStatus: " << res.Value().GetStatus() << "\n";
-    std::abort();
+    AbortWithCleanup();
   }
   return count;
 }
@@ -154,11 +170,11 @@ void CompactAndAnalyze(Database& db, SqlEngine& engine,
     const Status st = db.CompactTableToTlcs(ctx, table);
     if (st != Status::kSuccess) {
       std::cerr << "CompactTableToTlcs(" << table << ") failed: " << st << "\n";
-      std::abort();
+      AbortWithCleanup();
     }
     if (ctx.txn_.PreCommit() != Status::kSuccess) {
       std::cerr << "PreCommit after compact failed for " << table << "\n";
-      std::abort();
+      AbortWithCleanup();
     }
   }
   {
@@ -166,7 +182,7 @@ void CompactAndAnalyze(Database& db, SqlEngine& engine,
     ExecOrDie(engine, ctx, "ANALYZE " + table + ";");
     if (ctx.txn_.PreCommit() != Status::kSuccess) {
       std::cerr << "PreCommit after ANALYZE failed for " << table << "\n";
-      std::abort();
+      AbortWithCleanup();
     }
   }
 }
@@ -791,42 +807,42 @@ int main() {
        "OUTER JOIN ojc_r r ON l.k = r.k GROUP BY COALESCE(l.k, r.k) ORDER BY k "
        "NULLS LAST;",
        true},
-      {"RowInMask", "ProposedProofs/RowInMask.lean",
+      {"RowInMask", "ResearchProofs/RowInMask.lean",
        "TINYLAMB_DISABLE_ROW_IN_MASK",
        "SELECT COUNT(*) FROM rowin_tbl WHERE (a, b) IN (" + rowin_list + ");",
        false},
-      {"NthNonNullFrame", "ProposedProofs/NthNonNullFrame.lean",
+      {"NthNonNullFrame", "ResearchProofs/NthNonNullFrame.lean",
        "TINYLAMB_DISABLE_NTH_NON_NULL_FRAME",
        "SELECT SUM(fv) FROM (SELECT FIRST_VALUE(v IGNORE NULLS) OVER "
        "(PARTITION BY p ORDER BY id ROWS BETWEEN 2000 PRECEDING AND 2000 "
        "FOLLOWING) AS fv FROM wnth_tbl) sub;",
        false},
-      {"RangeDistinctIndex", "ProposedProofs/RangeDistinctIndex.lean",
+      {"RangeDistinctIndex", "ResearchProofs/RangeDistinctIndex.lean",
        "TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX",
        "SELECT SUM(c) FROM (SELECT COUNT(DISTINCT v) OVER (ORDER BY id RANGE "
        "BETWEEN 500 PRECEDING AND 500 FOLLOWING) AS c FROM wrd_tbl) sub;",
        false},
-      {"QuantifiedRangeSummary", "ProposedProofs/QuantifiedRangeSummary.lean",
+      {"QuantifiedRangeSummary", "ResearchProofs/QuantifiedRangeSummary.lean",
        "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY",
        "SELECT COUNT(*) FROM qrs_outer o WHERE o.x < ANY (SELECT i.y FROM "
        "qrs_inner i WHERE i.k = o.k);",
        false},
-      {"DemandScalar", "ProposedProofs/DemandScalar.lean",
+      {"DemandScalar", "ResearchProofs/DemandScalar.lean",
        "TINYLAMB_DISABLE_DEMAND_SCALAR",
        "SELECT SUM((SELECT i.val FROM ds_bench_i i WHERE i.k = o.k)) FROM "
        "ds_bench_o o;",
        false},
-      {"SkylineAntiJoin", "ProposedProofs/SkylineAntiJoin.lean",
+      {"SkylineAntiJoin", "ResearchProofs/SkylineAntiJoin.lean",
        "TINYLAMB_DISABLE_SKYLINE_ANTIJOIN",
        "SELECT b.id FROM sky_bench b WHERE NOT EXISTS (SELECT 1 FROM "
        "sky_bench a WHERE a.x < b.x AND a.y < b.y);",
        false},
-      {"IntervalCountSweep", "ProposedProofs/IntervalCountSweep.lean",
+      {"IntervalCountSweep", "ResearchProofs/IntervalCountSweep.lean",
        "TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP",
        "SELECT SUM((SELECT COUNT(*) FROM iv_bench_segs s WHERE s.lo <= p.t AND "
        "p.t < s.hi)) FROM iv_bench_pts p;",
        false},
-      {"PackedOrderKey", "ProposedProofs/PackedOrderKey.lean",
+      {"PackedOrderKey", "ResearchProofs/PackedOrderKey.lean",
        "TINYLAMB_DISABLE_PACKED_ORDER_KEY",
        "SELECT a, b, c FROM sort2_bench ORDER BY a ASC, b DESC LIMIT 10 OFFSET "
        "149990;",
@@ -868,7 +884,7 @@ int main() {
         if (cur_rows != out_rows->size()) {
           std::cerr << "Self-inconsistency within mode for " << spec.name
                     << "\n";
-          std::abort();
+          AbortWithCleanup();
         }
         const double ms =
             std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -942,6 +958,11 @@ int main() {
         std::to_string(static_cast<long>(platform::GetPid())) + ".json"))
           .string();
   std::ofstream jf(json_path);
+  if (!jf) {
+    std::cerr << "Failed to open results file for writing: " << json_path
+              << "\n";
+    return 1;
+  }
   jf << "{\n  \"workloads\": [\n";
   for (size_t i = 0; i < results.size(); ++i) {
     const auto& r = results[i];
@@ -959,6 +980,10 @@ int main() {
      << ",\n  \"total_speedup\": " << total_speedup
      << ",\n  \"geomean_speedup\": " << geomean << "\n}\n";
   jf.close();
+  if (!jf) {
+    std::cerr << "Failed to write results file: " << json_path << "\n";
+    return 1;
+  }
   std::cout << "Results written to " << json_path << "\n";
   return 0;
 }

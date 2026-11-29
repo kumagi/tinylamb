@@ -730,10 +730,12 @@ struct RunOutcome {
 };
 
 RunOutcome RunStatement(Database& db, TransactionContext& ctx,
-                        const std::string& sql, bool force_relational = false) {
+                        const std::string& sql, bool force_relational = false,
+                        bool force_cascades_grouped = false) {
   RunOutcome outcome;
   SqlEngine engine(db);
   engine.SetForceRelationalFallback(force_relational);
+  engine.SetForceCascadesGroupedRoute(force_cascades_grouped);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     return outcome;  // rejected: skip, not a finding
@@ -819,31 +821,6 @@ struct ScopedQueryMemory {
   ScopedQueryMemory(ScopedQueryMemory&&) = delete;
   ScopedQueryMemory& operator=(ScopedQueryMemory&&) = delete;
   size_t previous_limit_{0};
-};
-
-struct ScopedEnvVar {
-  ScopedEnvVar(const char* name, const char* value) : name_(name) {
-    if (const char* prev = ::tinylamb::platform::GetEnv(name)) {
-      had_prev_ = true;
-      prev_ = prev;
-    }
-    platform::SetEnv(name, value);
-  }
-  ~ScopedEnvVar() {
-    if (had_prev_) {
-      platform::SetEnv(name_, prev_.c_str());
-    } else {
-      platform::UnsetEnv(name_);
-    }
-  }
-  ScopedEnvVar(const ScopedEnvVar&) = delete;
-  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-  ScopedEnvVar(ScopedEnvVar&&) = delete;
-  ScopedEnvVar& operator=(ScopedEnvVar&&) = delete;
-
-  const char* name_;
-  bool had_prev_{false};
-  std::string prev_;
 };
 
 bool IsPlanOrderIndependentSelect(std::string_view sql) {
@@ -947,8 +924,9 @@ std::string CheckEvaluationPaths(Database& db, TransactionContext& ctx,
       return report;
     }
 
-    ScopedEnvVar gr("TINYLAMB_GROUPED_ROUTE", "cascades");
-    const RunOutcome cas = RunStatement(db, ctx, sql);
+    const RunOutcome cas =
+        RunStatement(db, ctx, sql, /*force_relational=*/false,
+                     /*force_cascades_grouped=*/true);
     if (cas.threw) {
       return "[GRIFFIN-THROW-CASCADES] " + sql + "\n  what: " + cas.error +
              "\n";
@@ -1206,8 +1184,7 @@ std::string ReplayGriffinTrace(const GriffinTrace& trace, bool verbose,
   TransactionContext ctx = db.BeginContext();
   GriffinTrace fresh;
   fresh.seed = trace.seed;
-  std::string report =
-      RunSession(db, ctx, trace.statements, &fresh, nullptr);
+  std::string report = RunSession(db, ctx, trace.statements, &fresh, nullptr);
   db.DeleteAll();
   if (trace.ran_select && !fresh.ran_select) {
     // The recorded regression ran a SELECT; this replay did not (missing

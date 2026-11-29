@@ -249,7 +249,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                 uint64_t ch_hash = 0;
                 if (!sc.const_is_null && sc.type != ValueType::kNull) {
                   if (sc.type == ValueType::kVarChar && !sc.is_interval) {
-                    ch_hash = std::hash<std::string_view>{}(sc.const_string);
+                    ch_hash = HashFoldedForCollation(sc.const_string);
                   } else if ((sc.type == ValueType::kInt64 ||
                               sc.type == ValueType::kDate) &&
                              !sc.is_unsigned) {
@@ -283,13 +283,13 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                         if (dict_valid[code] != 0) [[likely]] {
                           hv = dict_hash[code];
                         } else {
-                          hv = std::hash<std::string_view>{}(
+                          hv = HashFoldedForCollation(
                               sc.dict->StringEntryAt(code));
                           dict_hash[code] = hv;
                           dict_valid[code] = 1;
                         }
                       } else {
-                        hv = std::hash<std::string_view>{}(
+                        hv = HashFoldedForCollation(
                             sc.dict->StringEntryAt(code));
                       }
                     }
@@ -306,13 +306,13 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                         if (dict_valid[code] != 0) [[likely]] {
                           hv = dict_hash[code];
                         } else {
-                          hv = std::hash<std::string_view>{}(
+                          hv = HashFoldedForCollation(
                               sc.dict->StringEntryAt(code));
                           dict_hash[code] = hv;
                           dict_valid[code] = 1;
                         }
                       } else {
-                        hv = std::hash<std::string_view>{}(
+                        hv = HashFoldedForCollation(
                             sc.dict->StringEntryAt(code));
                       }
                     }
@@ -357,14 +357,13 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                 const std::string_view* strs = sc.strings.data() + slice.rb;
                 if (!sc.has_null || sc.nulls.empty()) {
                   for (size_t i = 0; i < n; ++i) {
-                    mix_step(dst[i], std::hash<std::string_view>{}(strs[i]));
+                    mix_step(dst[i], HashFoldedForCollation(strs[i]));
                   }
                 } else {
                   const uint8_t* nul = sc.nulls.data() + slice.rb;
                   for (size_t i = 0; i < n; ++i) {
                     const uint64_t hv =
-                        nul[i] != 0 ? 0ULL
-                                    : std::hash<std::string_view>{}(strs[i]);
+                        nul[i] != 0 ? 0ULL : HashFoldedForCollation(strs[i]);
                     mix_step(dst[i], hv);
                   }
                 }
@@ -406,15 +405,11 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
           const size_t hw = std::min(
               slices.size(), ParallelWorkerCount(right_row_count / 4096));
           if (hw > 1) {
-            std::atomic<size_t> next_slice{0};
-            return RunParallelTasks(hw, [&](size_t) {
-              while (true) {
-                const size_t si =
-                    next_slice.fetch_add(1, std::memory_order_relaxed);
-                if (si >= slices.size()) {
-                  break;
-                }
-                run_slice_worker(si, si + 1);
+            return RunParallelTasks(hw, [&](size_t tid) {
+              const size_t s_begin = (slices.size() * tid) / hw;
+              const size_t s_end = (slices.size() * (tid + 1)) / hw;
+              if (s_begin < s_end) {
+                run_slice_worker(s_begin, s_end);
               }
             });
           }

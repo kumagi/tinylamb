@@ -1079,8 +1079,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     int timestamp_offset_sec = 0;
     if (is_timestamp) {
       {
-        ASSIGN_OR_RETURN(int, parsed_offset,
-                         (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
+        ASSIGN_OR_RETURN(
+            int, parsed_offset,
+            (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct, /*at_utc=*/true)));
         timestamp_offset_sec = parsed_offset;
       }
       platform::Int128 ns =
@@ -1088,8 +1089,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           (static_cast<platform::Int128>(timestamp_offset_sec) * 1000000000);
       ct = NanosToCivilTime(ns);
     }
-    const bool is_date = (name_view == "date_add" || name_view == "date_sub" ||
-                          base.type == ValueType::kDate);
+    const bool is_date = (name_view == "date_add" || name_view == "date_sub");
 
     if (unit == "year" || unit == "years" || unit == "quarter" ||
         unit == "quarters" || unit == "month" || unit == "months") {
@@ -1299,16 +1299,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "IFNULL requires 2 arguments");
     }
-    TypeTag common = TypeTag::kInvalid;
-    if (name_view == "coalesce") {
-      static const Schema empty_schema;
-      const Schema& schema =
-          (scope.schema != nullptr) ? *scope.schema : empty_schema;
-      const Schema* outer =
-          (scope.outer != nullptr) ? scope.outer->schema : nullptr;
-      ASSIGN_OR_RETURN(TypeTag, resolved, (call.CoalesceType(schema, outer)));
-      common = resolved;
-    }
+    static const Schema empty_schema;
+    const Schema& schema =
+        (scope.schema != nullptr) ? *scope.schema : empty_schema;
+    const Schema* outer =
+        (scope.outer != nullptr) ? scope.outer->schema : nullptr;
+    ASSIGN_OR_RETURN(TypeTag, common, (call.CoalesceType(schema, outer)));
     for (const Expression& argument : call.Args()) {
       ASSIGN_OR_RETURN(
           Value, value,
@@ -1371,6 +1367,32 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     return attempt;
+  }
+  if (name_view == "__between") {
+    if (call.Args().size() != 3) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__between requires 3 arguments");
+    }
+    ASSIGN_OR_RETURN(
+        Value, lhs,
+        (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+    ASSIGN_OR_RETURN(
+        Value, lo,
+        (TryEvaluate(call.Args()[1], scope, aggregates, context, ctes)));
+    ASSIGN_OR_RETURN(
+        Value, lower,
+        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
+    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
+        lower.value.int_value == 0) {
+      return Value(int64_t{0});
+    }
+    ASSIGN_OR_RETURN(
+        Value, hi,
+        (TryEvaluate(call.Args()[2], scope, aggregates, context, ctes)));
+    ASSIGN_OR_RETURN(
+        Value, upper,
+        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
+    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
   }
   std::vector<Value> arguments;
   arguments.reserve(call.Args().size());
@@ -1616,10 +1638,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                              std::chrono::day{1}};
       const int jan1_iso = static_cast<int>(std::chrono::weekday{
           std::chrono::sys_days{year_start}}.iso_encoding());
-      const int offset = (jan1_iso - iso->second + 7) % 7;
+      const int first_start = (iso->second - jan1_iso + 7) % 7;
       const int yday =
           static_cast<int>((sd - std::chrono::sys_days{year_start}).count());
-      return Value(static_cast<int64_t>((yday + offset) / 7));
+      const int week_num =
+          yday < first_start ? 0 : (((yday - first_start) / 7) + 1);
+      return Value(static_cast<int64_t>(week_num));
     }
     if (name_view == "extract_dayofweek") {
       std::chrono::year_month_day ymd{
@@ -2108,6 +2132,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       ASSIGN_OR_RETURN(int64_t, hour_val, int_arg(arguments[3]));
       ASSIGN_OR_RETURN(int64_t, minute_val, int_arg(arguments[4]));
       ASSIGN_OR_RETURN(int64_t, second_val, int_arg(arguments[5]));
+      if (year_val < 1 || year_val > 9999 || month_val < 1 || month_val > 12 ||
+          day_val < 1 || day_val > 31 || hour_val < 0 || hour_val > 23 ||
+          minute_val < 0 || minute_val > 59 || second_val < 0 ||
+          second_val > 59) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATETIME field out of range");
+      }
       CivilTime ct;
       ct.year = static_cast<int>(year_val);
       ct.month = static_cast<int>(month_val);
@@ -2122,9 +2153,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           ASSIGN_OR_RETURN(int64_t, sub, ParseI64Strict(raw_str(arguments[6])));
           ct.subsecond_nanos = sub;
         }
+        if (ct.subsecond_nanos < 0 || ct.subsecond_nanos >= 1000000000LL) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "DATETIME subsecond field out of range");
+        }
       }
-      return Value(FormatCivilTime(ct));
+      std::string formatted = FormatCivilTime(ct);
+      CivilTime validated;
+      if (!ParseCivilTime(formatted, &validated)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid DATETIME: " + formatted);
+      }
+      return Value(std::move(formatted));
     }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "DATETIME takes 1, 2, 3, 6, or 7 arguments");
   }
   if (name_view == "timestamp") {
     if (arguments.empty() || arguments.size() > 2) {
@@ -2249,19 +2292,29 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       ASSIGN_OR_RETURN(int64_t, hour_val, int_arg(arguments[0]));
       ASSIGN_OR_RETURN(int64_t, minute_val, int_arg(arguments[1]));
       ASSIGN_OR_RETURN(int64_t, second_val, int_arg(arguments[2]));
+      if (hour_val < 0 || hour_val > 23 || minute_val < 0 || minute_val > 59 ||
+          second_val < 0 || second_val > 59) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIME field out of range");
+      }
       const int h = static_cast<int>(hour_val);
       const int m = static_cast<int>(minute_val);
       const int s = static_cast<int>(second_val);
       std::array<char, 64> buf{};
       if (arguments.size() == 4) {
-        int sub = 0;
+        int64_t sub_val = 0;
         if (arguments[3].type == ValueType::kInt64) {
-          sub = static_cast<int>(arguments[3].value.int_value);
+          sub_val = arguments[3].value.int_value;
         } else {
-          ASSIGN_OR_RETURN(int64_t, sub_val,
+          ASSIGN_OR_RETURN(int64_t, parsed_sub,
                            ParseI64Strict(raw_str(arguments[3])));
-          sub = static_cast<int>(sub_val);
+          sub_val = parsed_sub;
         }
+        if (sub_val < 0 || sub_val >= 1000000000LL) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TIME subsecond field out of range");
+        }
+        const int sub = static_cast<int>(sub_val);
         // The 4th TIME() argument is nanoseconds, not microseconds.
         (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09d", h, m, s,
                        sub);
@@ -2655,8 +2708,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     key_storage.push_back(']');
     Value out;
     if (!TryProtoTextGetField(base, key_storage, &out)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "extension " + std::string(name) + " not found");
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "extension " + std::string(extension_name) + " not found");
     }
     return out;
   }
@@ -2750,9 +2804,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           return parsed;
         }
       }
-      // Anonymous struct members (`STRUCT(2)` stores {"f1":2}) are still
-      // addressable by any field reference when unambiguous: a single-member
-      // object exposes its only value positionally.
+      // Truly anonymous single-member objects (empty key) expose their only
+      // value positionally; named single-member structs must not match typos
+      // or missing field names.
       if (members.size() == 1 && members.front().first.empty()) {
         Value parsed;
         if (!JsonTextToValue(members.front().second, &parsed)) {
@@ -2783,6 +2837,34 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].IsNull()) {
       return Value();
+    }
+    if (arguments[0].type == ValueType::kArray) {
+      std::vector<Value> flattened;
+      std::string elem_type;
+      for (const Value& elem : arguments[0].ArrayElements()) {
+        if (elem.IsNull()) {
+          continue;
+        }
+        ASSIGN_OR_RETURN(
+            Value, sub,
+            FunctionCallExp("get_field", {ConstantValueExp(elem),
+                                          ConstantValueExp(arguments[1])})
+                ->TryEvaluate(Row(), Schema()));
+        if (sub.IsNull()) {
+          continue;
+        }
+        if (sub.type == ValueType::kArray) {
+          if (elem_type.empty()) {
+            elem_type = sub.ArrayElementSqlType();
+          }
+          for (const Value& inner : sub.ArrayElements()) {
+            flattened.push_back(inner);
+          }
+        } else {
+          flattened.push_back(std::move(sub));
+        }
+      }
+      return Value::Array(std::move(flattened), std::move(elem_type));
     }
     std::string s0 = raw_str(arguments[0]);
     if (s0.find("\x18\x00") != std::string::npos ||
@@ -3088,21 +3170,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
 
     ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(d)));
     if (is_timestamp) {
-      int parse_tz_sec = 0;
+      CivilTime utc_ct = ct;
       if (!has_explicit_tz) {
-        {
-          ASSIGN_OR_RETURN(int, parsed_offset,
-                           (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
-          parse_tz_sec = parsed_offset;
+        ASSIGN_OR_RETURN(int, parse_tz_sec,
+                         (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
+        if (parse_tz_sec != 0) {
+          utc_ct = NanosToCivilTime(
+              CivilTimeToNanos(ct) -
+              (static_cast<platform::Int128>(parse_tz_sec) * 1000000000));
         }
       }
-      ASSIGN_OR_RETURN(int, trunc_tz_sec, (ParseTimeZoneOffset(trunc_tz, &ct)));
-      CivilTime trunc_local_ct = ct;
-      if (parse_tz_sec != trunc_tz_sec) {
-        const platform::Int128 shift =
-            (static_cast<platform::Int128>(trunc_tz_sec) - parse_tz_sec) *
-            1000000000;
-        trunc_local_ct = NanosToCivilTime(CivilTimeToNanos(ct) + shift);
+      ASSIGN_OR_RETURN(
+          int, trunc_tz_sec,
+          (ParseTimeZoneOffset(trunc_tz, &utc_ct, /*at_utc=*/true)));
+      CivilTime trunc_local_ct = utc_ct;
+      if (trunc_tz_sec != 0) {
+        trunc_local_ct = NanosToCivilTime(
+            CivilTimeToNanos(utc_ct) +
+            (static_cast<platform::Int128>(trunc_tz_sec) * 1000000000));
       }
       if (unit == "year" || unit == "years") {
         trunc_local_ct.month = 1;
@@ -3390,7 +3475,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     ct = ShiftCivilTimeHours(ct, -tz_offset_sec / 3600);
     int rem_mins = (tz_offset_sec % 3600) / 60;
-    if (rem_mins != 0) {
+    const int rem_secs = tz_offset_sec % 60;
+    if (rem_secs != 0) {
+      int total_s = ct.second - rem_secs;
+      if (total_s < 0) {
+        ct.second = total_s + 60;
+        --ct.minute;
+      } else if (total_s >= 60) {
+        ct.second = total_s - 60;
+        ++ct.minute;
+      } else {
+        ct.second = total_s;
+      }
+    }
+    if (rem_mins != 0 || ct.minute < 0 || ct.minute >= 60) {
       int total_m = ct.minute - rem_mins;
       if (total_m >= 60) {
         ct.minute = total_m - 60;
@@ -3637,10 +3735,34 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "unexpected whitespace in PARSE_DATE: " + val);
     }
-    if (fmt.find("%C") != std::string::npos ||
-        fmt.find("%g") != std::string::npos) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "incomplete date format in PARSE_DATE");
+    for (size_t i = 0; i + 1 < fmt.size(); ++i) {
+      if (fmt[i] != '%') {
+        continue;
+      }
+      char spec = fmt[++i];
+      if (spec == '%') {
+        continue;
+      }
+      if ((spec == 'E' || spec == 'O') && i + 1 < fmt.size()) {
+        ++i;
+        while (i + 1 < fmt.size() &&
+               (fmt[i] == '*' || (fmt[i] >= '0' && fmt[i] <= '9'))) {
+          ++i;
+        }
+        spec = fmt[i];
+      }
+      if (spec == 'C' || spec == 'g') {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "incomplete date format in PARSE_DATE");
+      }
+      if (spec == 'H' || spec == 'I' || spec == 'k' || spec == 'l' ||
+          spec == 'M' || spec == 'S' || spec == 'p' || spec == 'P' ||
+          spec == 'R' || spec == 'T' || spec == 'r' || spec == 'X' ||
+          spec == 's' || spec == 'z' || spec == 'Z' || spec == 'c' ||
+          spec == 'f') {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "time format element not allowed in PARSE_DATE");
+      }
     }
     if (fmt == "%W%y") {
       if (val.size() < 3 || val.size() > 4 ||
@@ -3725,8 +3847,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value::DateFromDays(sys_days{last_ymd}.time_since_epoch().count());
     }
     if (part == "week" || part == "weeks" || part.starts_with("week(")) {
-      int last_day_iso = 6;
-      if (part == "week(monday)") {
+      int last_day_iso = -1;
+      if (part == "week" || part == "weeks" || part == "week(sunday)") {
+        last_day_iso = 6;
+      } else if (part == "week(monday)") {
         last_day_iso = 7;
       } else if (part == "week(tuesday)") {
         last_day_iso = 1;
@@ -3738,15 +3862,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         last_day_iso = 4;
       } else if (part == "week(saturday)") {
         last_day_iso = 5;
-      } else if (part == "week(sunday)") {
-        last_day_iso = 6;
       }
-      std::chrono::sys_days cur_days{std::chrono::days{days}};
-      int cur_iso =
-          static_cast<int>(std::chrono::weekday{cur_days}.iso_encoding());
-      int add_days = (last_day_iso >= cur_iso) ? (last_day_iso - cur_iso)
-                                               : (7 + last_day_iso - cur_iso);
-      return Value::DateFromDays(days + add_days);
+      if (last_day_iso >= 0) {
+        std::chrono::sys_days cur_days{std::chrono::days{days}};
+        int cur_iso =
+            static_cast<int>(std::chrono::weekday{cur_days}.iso_encoding());
+        int add_days = (last_day_iso >= cur_iso) ? (last_day_iso - cur_iso)
+                                                 : (7 + last_day_iso - cur_iso);
+        return Value::DateFromDays(days + add_days);
+      }
     }
     if (part == "isoyear") {
       year_month_day dec31{year{y}, month{12}, day{31}};
@@ -3933,29 +4057,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   auto utf8_offsets = [](std::string_view s) -> std::vector<size_t> {
     std::vector<size_t> offsets;
     offsets.reserve(s.size() + 1);
-    for (size_t i = 0; i < s.size();) {
+    for (size_t i = 0; i < s.size(); ++i) {
       const auto c = static_cast<unsigned char>(s[i]);
-      if ((c & 0xC0) == 0x80) {
-        // Orphan continuation byte: LENGTH/CHAR_LENGTH skip these, so they
-        // must not count as a character here either.  Keep utf8_len and the
-        // SUBSTR/LPAD/RIGHT offsets consistent with LENGTH.
-        i += 1;
-        continue;
-      }
-      offsets.push_back(i);
-      if ((c & 0xE0) == 0xC0) {
-        i += static_cast<size_t>((i + 1 < s.size()) ? 2 : 1);
-      } else if ((c & 0xF0) == 0xE0) {
-        i += static_cast<size_t>(
-            (i + 2 < s.size()) ? 3 : (i + 1 < s.size() ? 2 : 1));
-      } else if ((c & 0xF8) == 0xF0) {
-        i += static_cast<size_t>(
-            (i + 3 < s.size())
-                ? 4
-                : (i + 2 < s.size() ? 3 : (i + 1 < s.size() ? 2 : 1)));
-      } else {
-        // ASCII byte or invalid lead byte: advance by one.
-        i += 1;
+      if ((c & 0xC0) != 0x80) {
+        // Every non-continuation byte starts a character, matching
+        // LENGTH/CHAR_LENGTH even for truncated/malformed UTF-8 sequences.
+        offsets.push_back(i);
       }
     }
     offsets.push_back(s.size());
@@ -3963,32 +4070,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   };
 
   auto utf8_len = [](std::string_view s) -> size_t {
-    // P497: allocation-free character count -- the same walk utf8_offsets
-    // performs (orphan continuation bytes skipped, lead lengths clamped at
-    // the end so a truncated lead consumes the tail) minus the per-row
-    // offset vector.  A plain "count non-continuation bytes" loop would
-    // disagree on malformed input like "\xC3\x41": the lead swallows 0x41.
     size_t chars = 0;
-    for (size_t i = 0; i < s.size();) {
-      const auto c = static_cast<unsigned char>(s[i]);
-      if ((c & 0xC0) == 0x80) {
-        i += 1;
-        continue;
-      }
-      ++chars;
-      if ((c & 0xE0) == 0xC0) {
-        i += static_cast<size_t>((i + 1 < s.size()) ? 2 : 1);
-      } else if ((c & 0xF0) == 0xE0) {
-        i += static_cast<size_t>(
-            (i + 2 < s.size()) ? 3 : (i + 1 < s.size() ? 2 : 1));
-      } else if ((c & 0xF8) == 0xF0) {
-        i += static_cast<size_t>(
-            (i + 3 < s.size())
-                ? 4
-                : (i + 2 < s.size() ? 3 : (i + 1 < s.size() ? 2 : 1)));
-      } else {
-        // ASCII byte or invalid lead byte: advance by one.
-        i += 1;
+    for (const char ch : s) {
+      if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
+        ++chars;
       }
     }
     return chars;
@@ -4009,6 +4094,52 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
 
   // String functions
   if (name_view == "concat") {
+    bool any_array = false;
+    bool any_non_array = false;
+    bool any_null = false;
+    for (const Value& value : arguments) {
+      if (value.IsNull()) {
+        any_null = true;
+      } else if (value.type == ValueType::kArray) {
+        any_array = true;
+      } else {
+        any_non_array = true;
+      }
+    }
+    if (any_array) {
+      if (any_non_array) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "No matching signature for CONCAT/|| with ARRAY "
+                           "and non-ARRAY arguments");
+      }
+      if (any_null) {
+        return Value();
+      }
+      std::vector<Value> combined;
+      std::string element_type;
+      auto normalize_elem_type = [](std::string t) {
+        for (char& ch : t) {
+          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        return t;
+      };
+      for (const Value& value : arguments) {
+        const std::string cur_type =
+            normalize_elem_type(value.ArrayElementSqlType());
+        if (!cur_type.empty()) {
+          if (element_type.empty()) {
+            element_type = cur_type;
+          } else if (element_type != cur_type) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "No matching signature for CONCAT/|| with "
+                               "mismatched ARRAY element types");
+          }
+        }
+        const auto& elems = value.ArrayElements();
+        combined.insert(combined.end(), elems.begin(), elems.end());
+      }
+      return Value::Array(std::move(combined), std::move(element_type));
+    }
     std::string result;
     result.reserve(arguments.size());
     for (const Value& value : arguments) {
@@ -4252,7 +4383,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (needle.view.empty()) {
       return Value(int64_t{1});
     }
-    const size_t pos = text.view.find(needle.view);
+    size_t pos = text.view.find(needle.view);
+    // STRPOS counts code points, so only a match starting at a code-point
+    // boundary is meaningful; skip matches at UTF-8 continuation bytes.
+    while (pos != std::string_view::npos && pos > 0 &&
+           (static_cast<unsigned char>(text.view[pos]) & 0xC0) == 0x80) {
+      pos = text.view.find(needle.view, pos + 1);
+    }
     if (pos == std::string_view::npos) {
       return Value(int64_t{0});
     }
@@ -4278,35 +4415,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     const std::string source = raw_str(arguments[0]);
     const std::string target = raw_str(arguments[1]);
-    auto to_i64 = [](const Value& v) -> StatusOr<int64_t> {
-      if (v.type != ValueType::kInt64) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "INSTR position and occurrence require INT64 arguments");
-      }
-      return ToInt64Exact(v, 1);
-    };
-    int64_t position = 1;
-    if (arguments.size() >= 3) {
-      ASSIGN_OR_RETURN(int64_t, parsed_position, to_i64(arguments[2]));
-      position = parsed_position;
-    }
-    int64_t occurrence = 1;
-    if (arguments.size() == 4) {
-      ASSIGN_OR_RETURN(int64_t, parsed_occurrence, to_i64(arguments[3]));
-      occurrence = parsed_occurrence;
-    }
+    const int64_t position =
+        arguments.size() >= 3 ? ToInt64WithText(arguments[2], 1) : 1;
+    const int64_t occurrence =
+        arguments.size() == 4 ? ToInt64WithText(arguments[3], 1) : 1;
 
     if (position == 0 || occurrence <= 0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "position and occurrence must be positive");
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "position must be non-zero and occurrence must be positive");
     }
 
     // P497: a single monotonic walk with a (target_cps + 1)-wide sliding
     // window of code-point boundary offsets replaces the per-row
-    // utf8_offsets(source) vector; boundary derivation follows exactly the
-    // same rules (orphan continuation bytes skipped, lead lengths clamped
-    // at the end).
+    // utf8_offsets(source) vector; boundary derivation follows the same
+    // non-continuation-byte rule (`(c & 0xC0) != 0x80` starts each character).
     const size_t t_cps = utf8_len(target);
     if (t_cps == 0) {
       return Value(
@@ -4343,21 +4466,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         break;
       }
       ++b_count;
-      const auto c = static_cast<unsigned char>(source[i]);
-      if ((c & 0xE0) == 0xC0) {
-        i += static_cast<size_t>((i + 1 < source.size()) ? 2 : 1);
-      } else if ((c & 0xF0) == 0xE0) {
-        i += static_cast<size_t>(
-            (i + 2 < source.size()) ? 3 : (i + 1 < source.size() ? 2 : 1));
-      } else if ((c & 0xF8) == 0xF0) {
-        i += static_cast<size_t>((i + 3 < source.size())
-                                     ? 4
-                                     : (i + 2 < source.size()
-                                            ? 3
-                                            : (i + 1 < source.size() ? 2 : 1)));
-      } else {
-        i += 1;
-      }
+      i += 1;
     }
     const size_t s_cps = b_count;
 
@@ -4462,6 +4571,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
+    if (arguments[0].type != ValueType::kVarChar) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REVERSE requires a STRING argument");
+    }
     const std::string s = raw_str(arguments[0]);
     const auto offsets = utf8_offsets(s);
     const size_t total_cps = offsets.size() - 1;
@@ -4533,7 +4646,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   if (name_view == "byte_substr") {
     if (arguments.size() < 2 || arguments.size() > 3) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "SUBSTR requires two or three arguments");
+                         "BYTE_SUBSTR requires two or three arguments");
     }
     if (arguments[0].IsNull() || arguments[1].IsNull() ||
         (arguments.size() == 3 && arguments[2].IsNull())) {
@@ -4554,7 +4667,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       const int64_t len = to_i64(arguments[2], 0);
       if (len < 0) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "SUBSTR length cannot be negative");
+                           "BYTE_SUBSTR length cannot be negative");
       }
       if (len == 0) {
         return Value(std::string());
@@ -4585,7 +4698,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   if (name_view == "byte_reverse") {
     if (arguments.size() != 1) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "REVERSE requires 1 argument");
+                         "BYTE_REVERSE requires 1 argument");
     }
     if (arguments[0].IsNull()) {
       return Value();
@@ -4699,21 +4812,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                          "Pattern in LPAD/RPAD contains no characters");
     }
     const size_t needed = static_cast<size_t>(target_len) - total_cps;
-    std::string pad_str;
-    pad_str.reserve((needed / pad_cps + 1) * pad.size());
-    for (size_t i = 0; i < needed / pad_cps; ++i) {
-      pad_str += pad;
-    }
-    if (needed % pad_cps != 0) {
-      pad_str += utf8_substr(pad, 0, needed % pad_cps);
-    }
-    // The 1MB cap is in bytes (REPEAT parity): pad code points can expand
-    // to ~4x that in UTF-8, so check the real output size.
-    if (s.size() + pad_str.size() > 1000000) {
+    const size_t full_repeats = needed / pad_cps;
+    const std::string tail =
+        (needed % pad_cps != 0) ? utf8_substr(pad, 0, needed % pad_cps) : "";
+    // Check the 1MB byte cap before reserving so a malformed-UTF8 pad with
+    // large byte size and small pad_cps cannot throw bad_alloc/length_error.
+    if (s.size() > 1000000 || tail.size() > 1000000 - s.size() ||
+        (full_repeats > 0 &&
+         pad.size() > (1000000 - s.size() - tail.size()) / full_repeats)) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
     }
+    std::string pad_str;
+    pad_str.reserve(full_repeats * pad.size() + tail.size());
+    for (size_t i = 0; i < full_repeats; ++i) {
+      pad_str += pad;
+    }
+    pad_str += tail;
     return Value(name_view == "lpad" ? pad_str + s : s + pad_str);
   }
 
@@ -4780,8 +4896,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value(int64_t{0});
     }
     const auto offsets = utf8_offsets(s);
-    // utf8_offsets skips orphan continuation bytes, so the first character
-    // can start past byte 0 and an all-orphan string has no characters.
+    // utf8_offsets records every non-continuation byte (`(c & 0xC0) != 0x80`),
+    // so an input containing only continuation bytes yields < 2 offsets.
     if (offsets.size() < 2) {
       return Value(int64_t{0});
     }
@@ -4892,22 +5008,26 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "EDIT_DISTANCE requires STRING arguments");
     }
-    int64_t max_distance = -1;
+    uint64_t max_distance = std::numeric_limits<uint64_t>::max();
     if (arguments.size() == 3) {
       if (arguments[2].type != ValueType::kInt64) {
         return StatusError(StatusCode::kInvalidArgument,
                            "EDIT_DISTANCE max_distance must be an integer");
       }
-      max_distance = arguments[2].value.int_value;
-      if (max_distance < 0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "EDIT_DISTANCE max_distance cannot be negative");
+      if (arguments[2].IsUnsigned()) {
+        max_distance = static_cast<uint64_t>(arguments[2].value.int_value);
+      } else {
+        if (arguments[2].value.int_value < 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "EDIT_DISTANCE max_distance cannot be negative");
+        }
+        max_distance = static_cast<uint64_t>(arguments[2].value.int_value);
       }
     }
     const int64_t distance = LevenshteinCodePointsBatch(
         arguments[0].value.varchar_value, arguments[1].value.varchar_value);
-    if (max_distance >= 0 && distance > max_distance) {
-      return Value(max_distance + 1);
+    if (std::cmp_greater(distance, max_distance)) {
+      return Value(static_cast<int64_t>(max_distance + 1));
     }
     return Value(distance);
   }
@@ -5503,20 +5623,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       char_begin = p;
       have_char = true;
-      if ((c & 0xE0U) == 0xC0U) {
-        p += (p + 1 < text.view.size()) ? 2 : 1;
-      } else if ((c & 0xF0U) == 0xE0U) {
-        p +=
-            (p + 2 < text.view.size()) ? 3 : (p + 1 < text.view.size() ? 2 : 1);
-      } else if ((c & 0xF8U) == 0xF0U) {
-        p += (p + 3 < text.view.size())
-                 ? 4
-                 : (p + 2 < text.view.size()
-                        ? 3
-                        : (p + 1 < text.view.size() ? 2 : 1));
-      } else {
-        p += 1;
-      }
+      p += 1;
     }
     return Value(std::move(res));
   }
@@ -6332,6 +6439,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].type == ValueType::kInt64 &&
         arguments[1].type == ValueType::kInt64) {
+      if (arguments[0].IsUnsigned() != arguments[1].IsUnsigned() &&
+          ((!arguments[0].IsUnsigned() && arguments[0].value.int_value < 0) ||
+           (!arguments[1].IsUnsigned() && arguments[1].value.int_value < 0) ||
+           (name_view == "safe_subtract" && arguments[1].IsUnsigned()))) {
+        const BinaryOperation arith_op =
+            name_view == "safe_add"
+                ? BinaryOperation::kAdd
+                : (name_view == "safe_subtract" ? BinaryOperation::kSubtract
+                                                : BinaryOperation::kMultiply);
+        auto res = arguments[0].TryArithmetic(arguments[1], arith_op);
+        if (!res.HasValue()) {
+          return Value();
+        }
+        return res.Value();
+      }
       if (arguments[0].IsUnsigned() || arguments[1].IsUnsigned()) {
         const auto l = static_cast<uint64_t>(arguments[0].value.int_value);
         const auto r = static_cast<uint64_t>(arguments[1].value.int_value);
@@ -6560,7 +6682,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "ARRAY_TO_STRING requires 2 or 3 arguments");
     }
-    if (arguments[0].IsNull() || arguments[1].IsNull()) {
+    if (arguments[0].IsNull() || arguments[1].IsNull() ||
+        (arguments.size() == 3 && arguments[2].IsNull())) {
       return Value();
     }
     if (!arguments[0].IsArray()) {
@@ -6568,7 +6691,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                          "ARRAY_TO_STRING requires an array");
     }
     const std::string delimiter = raw_str(arguments[1]);
-    const bool has_null_text = arguments.size() == 3 && !arguments[2].IsNull();
+    const bool has_null_text = arguments.size() == 3;
     const std::string null_text =
         has_null_text ? raw_str(arguments[2]) : std::string();
     // Element text mirrors the AST evaluator: CAST-to-STRING rendering,
@@ -6663,8 +6786,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arg.IsNull()) {
       return Value();
     }
-    if (arg.type != ValueType::kDouble) {
+    if (arg.type == ValueType::kInt64) {
       return Value(int64_t{0});
+    }
+    if (arg.type != ValueType::kDouble) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(name_view) + " requires a FLOAT64 argument");
     }
     const double v = arg.value.double_value;
     if (name_view == "is_inf") {
@@ -7282,24 +7410,40 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     out.reserve(input.size() / 4 * 3);
     uint32_t buffer = 0;
     int bits = 0;
+    size_t data_chars = 0;
+    size_t pad_chars = 0;
     for (const char c : input) {
       if (std::isspace(static_cast<unsigned char>(c)) != 0) {
         continue;
       }
       if (c == '=') {
-        break;
+        ++pad_chars;
+        if (pad_chars > 2) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "FROM_BASE64: invalid padding");
+        }
+        continue;
+      }
+      if (pad_chars > 0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FROM_BASE64: invalid character after padding");
       }
       const int decoded = value_of(c);
       if (decoded < 0) {
         return StatusError(StatusCode::kInvalidArgument,
                            "FROM_BASE64: invalid character in input");
       }
+      ++data_chars;
       buffer = (buffer << 6) | static_cast<uint32_t>(decoded);
       bits += 6;
       if (bits >= 8) {
         bits -= 8;
         out.push_back(static_cast<char>((buffer >> bits) & 0xFF));
       }
+    }
+    if (pad_chars > 0 && ((data_chars + pad_chars) % 4 != 0)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FROM_BASE64: invalid padding");
     }
     return Value(std::move(out));
   }

@@ -1260,9 +1260,10 @@ TEST(TlcsFileTest, FindBlockIndexWithOverlappingPidRanges) {
   for (int pass = 0; pass < 2; ++pass) {
     TlcsBudgetResetGuard guard;
     if (pass == 1) {
-      // Force the pid index over the size cap: max_pid ~= 50k -> ~200 KiB,
-      // while columnar cap / 32 = 8 MiB / 32 = 256 KiB ... use 2 MiB so the
-      // index does not fit and the per-group pid-scan path is exercised.
+      // Force the flat pid index over the size cap: max_pid == 50000 needs
+      // (50000 + 1) * 4 bytes ~= 200 KiB, while a 2 MiB columnar pool caps it
+      // at 2 MiB / 32 = 64 KiB, so the index does not fit and the per-group
+      // pid-scan fallback is exercised.
       ProcessMemoryBudget::Global().ResetForTest(
           ProcessMemoryBudget::kDefaultLimitBytes, size_t{4} << 30,
           size_t{2} << 20, /*check_rss_pressure=*/false);

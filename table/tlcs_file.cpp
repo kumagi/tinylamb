@@ -393,7 +393,7 @@ class OnlineColumnDict {
   // overflowed_, and returns false so the caller encodes this block natively.
   bool TryEncodeBlockInts(const int64_t* vals, const uint8_t* nulls, size_t n,
                           bool has_null, std::vector<uint8_t>* codes_out) {
-    if (overflowed_) {
+    if (overflowed_ || n == 0) {
       return false;
     }
     codes_out->resize(n);
@@ -440,6 +440,9 @@ class OnlineColumnDict {
       has_prev = true;
       (*codes_out)[r] = code;
     }
+    if (int_entries_.empty()) {
+      return false;
+    }
     used_in_any_block_ = true;
     return true;
   }
@@ -447,7 +450,7 @@ class OnlineColumnDict {
   bool TryEncodeBlockDoubles(const int64_t* raw_bits, const uint8_t* nulls,
                              size_t n, bool has_null,
                              std::vector<uint8_t>* codes_out) {
-    if (overflowed_) {
+    if (overflowed_ || n == 0) {
       return false;
     }
     codes_out->resize(n);
@@ -503,6 +506,9 @@ class OnlineColumnDict {
       has_prev = true;
       (*codes_out)[r] = code;
     }
+    if (double_entries_.empty()) {
+      return false;
+    }
     used_in_any_block_ = true;
     return true;
   }
@@ -510,7 +516,7 @@ class OnlineColumnDict {
   bool TryEncodeBlockVarChar(const uint8_t* bytes, const uint32_t* ends,
                              const uint8_t* nulls, size_t n, bool has_null,
                              std::vector<uint8_t>* codes_out) {
-    if (overflowed_) {
+    if (overflowed_ || n == 0) {
       return false;
     }
     codes_out->resize(n);
@@ -561,6 +567,9 @@ class OnlineColumnDict {
       prev_code = code;
       has_prev = true;
       (*codes_out)[r] = code;
+    }
+    if (str_entries_.empty()) {
+      return false;
     }
     used_in_any_block_ = true;
     return true;
@@ -1423,7 +1432,12 @@ Status FlushStagedBlock(const BlockStaging& stage,
         RETURN_IF_FAIL(writer.AlignTo8());
         meta.aux_offset = writer.Offset();
         meta.aux_size = sc.varchar_ends.size() * sizeof(uint32_t);
-        RETURN_IF_FAIL(writer.Append(sc.varchar_ends.data(), meta.aux_size));
+        std::vector<uint32_t> le_ends;
+        le_ends.reserve(sc.varchar_ends.size());
+        for (const uint32_t end : sc.varchar_ends) {
+          le_ends.push_back(htole32(end));
+        }
+        RETURN_IF_FAIL(writer.Append(le_ends.data(), meta.aux_size));
       }
     }
   }
@@ -3206,10 +3220,15 @@ bool TlcsFile::BlockMatchesZoneMaps(
       }
       const ColumnMeta& col = blk.columns[cmp.column];
       if (col.type != ValueType::kInt64 && col.type != ValueType::kDate) {
-        return false;
+        continue;
       }
       if (!col.has_min_max) {
-        return false;
+        // Unsigned INT64 (UINT64) columns do not record signed min/max bounds;
+        // only an all-NULL block can be pruned without min/max metadata.
+        if (col.encoding == TlcsColumnEncoding::kConstNull) {
+          return false;
+        }
+        continue;
       }
       switch (cmp.op) {
         case BinaryOperation::kEquals:
@@ -3270,9 +3289,10 @@ bool TlcsFile::BlockMatchesZoneMaps(
     const ColumnMeta& col = blk.columns[*runtime_filter_column];
     if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
       if (!col.has_min_max) {
-        return false;
-      }
-      if (runtime_filter->RejectRange(col.min_int, col.max_int)) {
+        if (col.encoding == TlcsColumnEncoding::kConstNull) {
+          return false;
+        }
+      } else if (runtime_filter->RejectRange(col.min_int, col.max_int)) {
         return false;
       }
     }
@@ -3696,7 +3716,7 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col_idx,
 StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
     uint32_t block_idx, slot_t col_id, std::string_view needle,
     uint32_t* row_count_out, std::vector<uint32_t>* matching_rows_out) const {
-  if (block_idx >= block_count_) {
+  if (block_idx >= block_count_ || dir_group_size_ == 0) {
     return StatusError(StatusCode::kInvalidArgument,
                        "tlcs block index out of range");
   }
@@ -3743,6 +3763,7 @@ StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
   const uint8_t* const mmap_data = have_mmap ? mmap_copy->Data() : nullptr;
 
   thread_local std::vector<uint8_t> raw_buf;
+  thread_local std::vector<uint8_t> raw_nulls_buf;
   thread_local std::vector<uint8_t> nulls_buf;
   const uint8_t* nulls_ptr = nullptr;
   if (meta.has_null) {
@@ -3756,11 +3777,11 @@ StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
       enc_nulls = std::span<const uint8_t>(
           mmap_data + meta.nulls_offset, static_cast<size_t>(meta.nulls_size));
     } else {
-      raw_buf.resize(static_cast<size_t>(meta.nulls_size));
-      RETURN_IF_FAIL(PreadAllFd(fd_, raw_buf.data(),
+      raw_nulls_buf.resize(static_cast<size_t>(meta.nulls_size));
+      RETURN_IF_FAIL(PreadAllFd(fd_, raw_nulls_buf.data(),
                                 static_cast<size_t>(meta.nulls_size),
                                 meta.nulls_offset));
-      enc_nulls = raw_buf;
+      enc_nulls = raw_nulls_buf;
     }
     if (enc_nulls.size() == n) {
       nulls_ptr = enc_nulls.data();
@@ -3997,7 +4018,7 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
         //   lean/TinylambOpt/ResearchProofs/StorageExecution/BitLayoutsA.lean
         //     (RowMajor.Lossless, RowMajor.SparseGather, RowMajor.PointSpan)
         if (!tlcs_compression::GatherBitPackedFor(
-                std::span<const uint8_t>(dp, meta.data_size), n, meta.min_int,
+                std::span<const uint8_t>(dp, meta.data_size), n, meta.for_base,
                 rows, dst)) {
           return false;
         }
@@ -4338,6 +4359,11 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         }
         RETURN_IF_FAIL(read_slice(meta.aux_offset, meta.aux_size,
                                   chunk.varchar_ends.data()));
+        if constexpr (std::endian::native != std::endian::little) {
+          for (uint32_t& end_off : chunk.varchar_ends) {
+            end_off = le32toh(end_off);
+          }
+        }
         const bool lengths_only =
             i < varchar_lengths_only.size() && varchar_lengths_only[i] != 0;
         if (lengths_only) {
@@ -4517,32 +4543,62 @@ TlcsFile::GetOrLoadCachedFullBlock(uint32_t block_idx,
   const size_t cache_cap = PointReadCacheLimitBytes();
   std::shared_ptr<const DecodedBlock> cblk = std::move(blk);
 
-  std::scoped_lock lk(cache_mu_);
-  if (auto it = cache_map_.find(block_idx); it != cache_map_.end()) {
-    cache_lru_.splice(cache_lru_.end(), cache_lru_, it->second.lru_it);
-    return it->second.block;
-  }
-  if (entry_bytes <= cache_cap) {
-    while (cache_bytes_ + entry_bytes > cache_cap && !cache_lru_.empty()) {
-      const uint32_t victim = cache_lru_.front();
-      cache_lru_.pop_front();
-      auto vit = cache_map_.find(victim);
-      if (vit != cache_map_.end()) {
-        const size_t vb = vit->second.bytes;
-        cache_map_.erase(vit);
-        cache_bytes_ = cache_bytes_ > vb ? cache_bytes_ - vb : 0;
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, vb);
+  // Reserve outside cache_mu_: a reclaim may invoke
+  // EvictDecodedCacheForReclaim which acquires cache_mu_.
+  bool reserved = ProcessMemoryBudget::Global().TryReserveWithReclaim(
+      MemoryPoolKind::kColumnar, entry_bytes);
+
+  {
+    std::scoped_lock lk(cache_mu_);
+    if (auto it = cache_map_.find(block_idx); it != cache_map_.end()) {
+      if (reserved) {
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              entry_bytes);
+      }
+      cache_lru_.splice(cache_lru_.end(), cache_lru_, it->second.lru_it);
+      return it->second.block;
+    }
+    if (entry_bytes <= cache_cap) {
+      while (cache_bytes_ + entry_bytes > cache_cap && !cache_lru_.empty()) {
+        const uint32_t victim = cache_lru_.front();
+        cache_lru_.pop_front();
+        auto vit = cache_map_.find(victim);
+        if (vit != cache_map_.end()) {
+          const size_t vb = vit->second.bytes;
+          cache_map_.erase(vit);
+          cache_bytes_ = cache_bytes_ > vb ? cache_bytes_ - vb : 0;
+          ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, vb);
+        }
+      }
+      if (!reserved) {
+        reserved = ProcessMemoryBudget::Global().TryReserve(
+            MemoryPoolKind::kColumnar, entry_bytes);
+      }
+      if (reserved) {
+        cache_lru_.push_back(block_idx);
+        auto lru_it = std::prev(cache_lru_.end());
+        cache_map_.emplace(
+            block_idx,
+            CachedBlock{.block = cblk, .bytes = entry_bytes, .lru_it = lru_it});
+        cache_bytes_ += entry_bytes;
+        return cblk;
       }
     }
-    if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
-                                                 entry_bytes)) {
-      cache_lru_.push_back(block_idx);
-      auto lru_it = std::prev(cache_lru_.end());
-      cache_map_.emplace(
-          block_idx,
-          CachedBlock{.block = cblk, .bytes = entry_bytes, .lru_it = lru_it});
-      cache_bytes_ += entry_bytes;
-    }
+  }
+  if (reserved) {
+    // Not inserted into the cache (e.g., entry_bytes > cache_cap), so tie the
+    // kColumnar budget reservation to the returned handle's lifetime.
+    struct BudgetedDecodedBlock {
+      std::shared_ptr<const DecodedBlock> block;
+      size_t bytes;
+      ~BudgetedDecodedBlock() {
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
+      }
+    };
+    const DecodedBlock* raw = cblk.get();
+    auto owner = std::make_shared<BudgetedDecodedBlock>(
+        BudgetedDecodedBlock{.block = std::move(cblk), .bytes = entry_bytes});
+    return std::shared_ptr<const DecodedBlock>(std::move(owner), raw);
   }
   return cblk;
 }
@@ -4577,38 +4633,68 @@ TlcsFile::GetOrLoadCachedEncodedRows(uint32_t block_idx,
       payload_bytes + (rows->size() * sizeof(std::string)) + 64;
   const size_t cache_cap = PointReadCacheLimitBytes();
   std::shared_ptr<const std::vector<std::string>> crows = std::move(rows);
-  if (entry_bytes <= cache_cap) {
+
+  // Reserve outside cache_mu_: a reclaim may invoke
+  // EvictDecodedCacheForReclaim which acquires cache_mu_.
+  bool reserved = ProcessMemoryBudget::Global().TryReserveWithReclaim(
+      MemoryPoolKind::kColumnar, entry_bytes);
+
+  {
     std::scoped_lock lk(cache_mu_);
     if (auto it = encoded_cache_map_.find(block_idx);
         it != encoded_cache_map_.end()) {
+      if (reserved) {
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              entry_bytes);
+      }
       encoded_cache_lru_.splice(encoded_cache_lru_.end(), encoded_cache_lru_,
                                 it->second.lru_it);
       return it->second.rows;
     }
-    while (encoded_cache_bytes_ + entry_bytes > cache_cap &&
-           !encoded_cache_lru_.empty()) {
-      const uint32_t victim = encoded_cache_lru_.front();
-      encoded_cache_lru_.pop_front();
-      auto vit = encoded_cache_map_.find(victim);
-      if (vit != encoded_cache_map_.end()) {
-        const size_t vb = vit->second.bytes;
-        encoded_cache_map_.erase(vit);
-        encoded_cache_bytes_ =
-            encoded_cache_bytes_ > vb ? encoded_cache_bytes_ - vb : 0;
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, vb);
+    if (entry_bytes <= cache_cap) {
+      while (encoded_cache_bytes_ + entry_bytes > cache_cap &&
+             !encoded_cache_lru_.empty()) {
+        const uint32_t victim = encoded_cache_lru_.front();
+        encoded_cache_lru_.pop_front();
+        auto vit = encoded_cache_map_.find(victim);
+        if (vit != encoded_cache_map_.end()) {
+          const size_t vb = vit->second.bytes;
+          encoded_cache_map_.erase(vit);
+          encoded_cache_bytes_ =
+              encoded_cache_bytes_ > vb ? encoded_cache_bytes_ - vb : 0;
+          ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, vb);
+        }
+      }
+      if (!reserved) {
+        reserved = ProcessMemoryBudget::Global().TryReserve(
+            MemoryPoolKind::kColumnar, entry_bytes);
+      }
+      if (reserved) {
+        encoded_cache_lru_.push_back(block_idx);
+        auto lru_it = std::prev(encoded_cache_lru_.end());
+        encoded_cache_map_.emplace(block_idx, CachedEncodedBlock{
+                                                  .rows = crows,
+                                                  .bytes = entry_bytes,
+                                                  .lru_it = lru_it,
+                                              });
+        encoded_cache_bytes_ += entry_bytes;
+        return crows;
       }
     }
-    if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
-                                                 entry_bytes)) {
-      encoded_cache_lru_.push_back(block_idx);
-      auto lru_it = std::prev(encoded_cache_lru_.end());
-      encoded_cache_map_.emplace(block_idx, CachedEncodedBlock{
-                                                .rows = crows,
-                                                .bytes = entry_bytes,
-                                                .lru_it = lru_it,
-                                            });
-      encoded_cache_bytes_ += entry_bytes;
-    }
+  }
+  if (reserved) {
+    struct BudgetedEncodedRows {
+      std::shared_ptr<const std::vector<std::string>> rows;
+      size_t bytes;
+      ~BudgetedEncodedRows() {
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
+      }
+    };
+    const std::vector<std::string>* raw = crows.get();
+    auto owner = std::make_shared<BudgetedEncodedRows>(
+        BudgetedEncodedRows{.rows = std::move(crows), .bytes = entry_bytes});
+    return std::shared_ptr<const std::vector<std::string>>(std::move(owner),
+                                                           raw);
   }
   return crows;
 }
@@ -6150,7 +6236,9 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
 
   auto store = std::make_shared<LSTableStore>();
   store->memory_charge = std::move(mem_charge);
-  store->layout_generation = layout_generation_;
+  store->layout_generation.store(
+      layout_generation_.load(std::memory_order_acquire),
+      std::memory_order_release);
   store->first_pid = first_pid_;
   store->total_rows = total_rows_;
   store->loaded_columns = std::move(loaded);
@@ -6474,13 +6562,14 @@ std::shared_ptr<const LSTableStore> TlcsFile::BuildProjectedResidentStore(
   std::ranges::sort(cols);
   const auto dup = std::ranges::unique(cols);
   cols.erase(dup.begin(), dup.end());
-  auto layout = BuildBlockLayout(schema, layout_generation_, capacity_rejected);
+  const uint64_t gen = layout_generation_.load(std::memory_order_acquire);
+  auto layout = BuildBlockLayout(schema, gen, capacity_rejected);
   if (!layout) {
     return nullptr;
   }
   std::vector<slot_t> rejected_cols;
-  auto entries = BuildColumnCacheEntries(schema, layout_generation_, cols,
-                                         effective_max_bytes, &rejected_cols);
+  auto entries = BuildColumnCacheEntries(schema, gen, cols, effective_max_bytes,
+                                         &rejected_cols);
   if (!rejected_cols.empty()) {
     if (capacity_rejected != nullptr) {
       *capacity_rejected = true;
@@ -6495,8 +6584,8 @@ std::shared_ptr<const LSTableStore> TlcsFile::BuildProjectedResidentStore(
     }
     assembled[cols[i]] = std::move(entries[i]);
   }
-  return AssembleLSTableStoreView(layout_generation_, column_count_, layout,
-                                  assembled, projection);
+  return AssembleLSTableStoreView(gen, column_count_, layout, assembled,
+                                  projection);
 }
 
 StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::Open(const std::string& path,
@@ -6544,8 +6633,9 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   uint64_t dir_length = 0;
   uint32_t dir_crc = 0;
   uint32_t hdr_crc = 0;
+  uint64_t layout_generation = 0;
   if (!ReadU32(hdr, &pos, &version) || !ReadU32(hdr, &pos, &flags) ||
-      !ReadU64(hdr, &pos, &file->layout_generation_) ||
+      !ReadU64(hdr, &pos, &layout_generation) ||
       !ReadU64(hdr, &pos, &file->first_pid_) ||
       !ReadU64(hdr, &pos, &file->total_rows_) ||
       !ReadU32(hdr, &pos, &block_count) || !ReadU32(hdr, &pos, &column_count) ||
@@ -6553,6 +6643,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       !ReadU32(hdr, &pos, &dir_crc) || !ReadU32(hdr, &pos, &hdr_crc)) {
     return StatusError(StatusCode::kCorrupt, "truncated tlcs header");
   }
+  file->layout_generation_.store(layout_generation, std::memory_order_relaxed);
   const uint32_t computed_hdr_crc = Crc32C(hdr.data(), kTlcsHeaderBytes - 4);
   if (computed_hdr_crc != hdr_crc || version != kFormatVersion ||
       (expected_schema != nullptr &&
@@ -6572,8 +6663,26 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
                        "tlcs directory too short for column count");
   }
 
+  // Cap directory buffer size before allocating so a corrupt/sparse header
+  // cannot trigger an unbounded allocation or leak std::bad_alloc across the
+  // StatusOr boundary.
+  constexpr uint64_t kMaxTlcsDirectoryBytes = 256ULL * 1024 * 1024;
+  if (dir_length > kMaxTlcsDirectoryBytes) {
+    return StatusError(StatusCode::kCorrupt,
+                       "tlcs directory length exceeds maximum allowed size");
+  }
+
   file->column_count_ = static_cast<slot_t>(column_count);
-  std::vector<uint8_t> dir_buf(dir_length);
+  std::vector<uint8_t> dir_buf;
+  try {
+    dir_buf.resize(dir_length);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory allocating tlcs directory buffer");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kCorrupt,
+                       "tlcs directory length exceeds vector capacity");
+  }
   if (dir_length > 0) {
     RETURN_IF_FAIL(PreadAllFd(fd, dir_buf.data(), dir_length, dir_offset));
   }
@@ -6692,6 +6801,16 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   if (!ReadU32(dir_buf, &dpos, &dir_group_size) || dir_group_size == 0 ||
       !ReadU32(dir_buf, &dpos, &group_count)) {
     return StatusError(StatusCode::kCorrupt, "tlcs group header truncated");
+  }
+  // Encoded size of one DirGroupMeta in EncodeMetaDirectoryBytes:
+  // group_offset(8) + block_count(4) + pid_crc32c(4) + body_size(8) +
+  // body_crc32c(4) + first/last/min/max_pid(4*8) + pids_monotonic(1) = 61.
+  constexpr size_t kMinDirGroupMetaBytes =
+      8 + 4 + 4 + 8 + 4 + 8 + 8 + 8 + 8 + 1;
+  if (static_cast<size_t>(group_count) >
+      (dir_buf.size() - dpos) / kMinDirGroupMetaBytes) {
+    return StatusError(StatusCode::kCorrupt,
+                       "tlcs group count exceeds directory payload");
   }
   file->dir_groups_.resize(group_count);
   uint64_t sum_blocks = 0;
@@ -7312,11 +7431,14 @@ Status WriteTableToTlcsReadOnly(Transaction& txn, const Table& table,
   // The block ids recorded in the directory must be unique and must not alias
   // a live page of an unrelated table: a duplicated id makes the pid -> block
   // index collapse two blocks onto one of them. This helper never touches
-  // `PageManager`, so the only page ids it may reference are the table's own
-  // chain pages. `WriteTlcsTempFile` emits at most one block per chain page,
-  // hence `block_count <= old_pids.size()` holds; refuse to write a file
-  // instead of minting `old_pids.back() + i` ids, whose space above
-  // `old_pids.back()` is not guaranteed to be free.
+  // `PageManager` (nor stub-replaces the table's pages), so it borrows a
+  // unique prefix of the table's own chain page ids as synthetic block ids
+  // (not a 1:1 page-to-block content mapping, since blocks pack up to
+  // `RowPage::kMaxColumnarRows` across chain pages). Because each chain page
+  // holds far fewer than `kMaxColumnarRows` rows, `block_count <=
+  // old_pids.size()` holds; refuse to write a file instead of minting
+  // `old_pids.back() + i` ids, whose space above `old_pids.back()` is not
+  // guaranteed to be free.
   if (pending.block_count > pending.old_pids.size()) {
     return StatusError(StatusCode::kCorrupt,
                        "tlcs read-only write produced more blocks than chain "

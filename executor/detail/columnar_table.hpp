@@ -1358,8 +1358,8 @@ struct CompiledColumnarProjection {
 };
 
 // Evaluates a context-free CompiledColumnarProjection over `input`, returning
-// std::nullopt if any chunk requires contextual AST fallback (`kUnsupported`)
-// or setting `*error` on SQL evaluation error.
+// std::nullopt if any chunk requires contextual AST fallback
+// (`Kind::kFallback`) or an error Status on SQL evaluation error.
 [[nodiscard]] StatusOr<std::optional<std::shared_ptr<ColumnarTable>>>
 TryProjectColumnarTable(
     const CompiledColumnarProjection& plan, const ColumnarTable& input,

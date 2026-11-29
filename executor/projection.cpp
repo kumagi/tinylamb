@@ -48,7 +48,7 @@
 namespace {
 
 bool IntConstant(const tinylamb::Expression& expression, int64_t* value) {
-  if (expression->Type() != tinylamb::TypeTag::kConstantValue) {
+  if (!expression || expression->Type() != tinylamb::TypeTag::kConstantValue) {
     return false;
   }
   const tinylamb::Value constant = expression->AsConstantValue().GetValue();
@@ -66,6 +66,9 @@ bool IntConstant(const tinylamb::Expression& expression, int64_t* value) {
 bool Affine(  // NOLINT(misc-no-recursion)
     const tinylamb::Expression& expression, const tinylamb::Schema& schema,
     uint16_t* column, int64_t* multiplier, int64_t* addend) {
+  if (!expression) {
+    return false;
+  }
   if (expression->Type() == tinylamb::TypeTag::kColumnValue) {
     const int offset =
         schema.Offset(expression->AsColumnValue().GetColumnName());
@@ -273,7 +276,8 @@ Projection::Projection(std::vector<NamedExpression> expressions,
                             &state.column, &state.multiplier, &state.addend);
     state.branchless_eligible =
         BytecodeEnabled() && bytecodes_[index].has_value() &&
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) harness assumes success
+        // Harness assumes success.
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         bytecodes_[index]->ResultType() == ValueType::kInt64;
   }
 }
@@ -290,7 +294,8 @@ size_t Projection::NextBatch(DataChunk* destination, size_t max_rows) {
   return ProjectChunk(input_batch_, destination);
 }
 
-size_t Projection::ProjectChunk(const DataChunk& input, DataChunk* destination) {
+size_t Projection::ProjectChunk(const DataChunk& input,
+                                DataChunk* destination) {
   const DataChunk* expression_input = &input;
   if (!cse_bytecodes_.empty()) {
     std::vector<ColumnVector> cse_values;
@@ -435,14 +440,15 @@ size_t Projection::ProjectChunk(const DataChunk& input, DataChunk* destination) 
       try {
         jit.kernel->ProjectChecked(
             expression_input->ColumnAt(jit.column).IntegerData().data(),
-            jit_out_values_.data(), jit_out_values_.size(), jit.multiplier, jit.addend,
-            &mul_overflow, &add_overflow);
+            jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
+            jit.addend, &mul_overflow, &add_overflow);
       } catch (const std::logic_error&) {
         // Unchecked kernel fallback (checked unavailable): verify with
         // scalar overflow checks to preserve AST throw semantics.
         jit.kernel->Project(
             expression_input->ColumnAt(jit.column).IntegerData().data(),
-            jit_out_values_.data(), jit_out_values_.size(), jit.multiplier, jit.addend);
+            jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
+            jit.addend);
         const auto& inputs =
             expression_input->ColumnAt(jit.column).IntegerData();
         for (size_t r = 0; r < inputs.size(); ++r) {
@@ -477,8 +483,9 @@ size_t Projection::ProjectChunk(const DataChunk& input, DataChunk* destination) 
       }
       ColumnVector& evaluated_column =
           evaluated[index].emplace(ValueType::kInt64, jit_out_values_.size());
-      evaluated_column.AppendIntBatch(ValueType::kInt64, false, jit_out_values_.data(),
-                                      nullptr, jit_out_values_.size());
+      evaluated_column.AppendIntBatch(ValueType::kInt64, false,
+                                      jit_out_values_.data(), nullptr,
+                                      jit_out_values_.size());
       ++jit_batches_;
     } else if (const std::optional<BytecodeProgram>& program =
                    bytecodes_[index]) {
@@ -523,6 +530,12 @@ size_t Projection::ProjectChunk(const DataChunk& input, DataChunk* destination) 
         result.push_back(evaluated_column->ValueAt(row_index));
         continue;
       }
+      if (!named.expression) {
+        destination->Reset();
+        FailWith(StatusError(StatusCode::kInvalidArgument,
+                             "projection expression is null"));
+        return 0;
+      }
       if (named.expression->Type() == TypeTag::kColumnValue) {
         const int offset = augmented_schema_.Offset(
             named.expression->AsColumnValue().GetColumnName());
@@ -539,13 +552,13 @@ size_t Projection::ProjectChunk(const DataChunk& input, DataChunk* destination) 
       StatusOr<Value> value =
           named.expression->TryEvaluate(*row, augmented_schema_);
       if (!value.HasValue()) {
+        destination->Reset();
         FailWith(value.GetStatus());
         return 0;
       }
       result.push_back(value.MoveValue());
     }
-    destination->Append(Row(std::move(result)),
-                        input.PositionAt(row_index));
+    destination->Append(Row(std::move(result)), input.PositionAt(row_index));
   }
   return destination->Size();
 }
@@ -576,7 +589,7 @@ void Projection::DumpHeader(std::ostream& o, int indent,
   if (case_count >= 2) {
     write_pad(first_line);
     first_line = false;
-    o << "ComputeScalar CASE uses=2\n";
+    o << "ComputeScalar CASE uses=" << case_count << "\n";
   } else if (!repeated_key.empty()) {
     write_pad(first_line);
     first_line = false;

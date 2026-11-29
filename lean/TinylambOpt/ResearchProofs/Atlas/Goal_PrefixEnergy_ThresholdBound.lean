@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_23f6ef971c
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixEnergy_ThresholdBound
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_23f6ef971c.V1 (prefs_length)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures.PrefixEnergy
@@ -72,8 +74,6 @@ private theorem sum_sq_cauchy (xs : List Int) :
         rw [show (k + 1) * (a ^ 2 + Q) = a ^ 2 + Q + k * a ^ 2 + k * Q by grind]
         omega
 
-private theorem prefs_length (x : Series) : (prefs x).length = x.length := by
-  simp [prefs]
 
 theorem sound_PrefixEnergy_ThresholdBound : PrefixEnergy.ThresholdBound.Goal := by
   intro x

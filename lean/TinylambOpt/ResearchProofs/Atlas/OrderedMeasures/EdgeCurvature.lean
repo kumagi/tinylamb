@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_b8ac133eda
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_ec822822d8
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d3a3ba7dcd
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_63ea0573d5
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -21,6 +22,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.EdgeCurvature
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_63ea0573d5.V1 (int_sq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b8ac133eda.V1 (d2 shiftAffine shiftAffine_cons zipIdx_add)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d3a3ba7dcd.V1 (int_mul_self_nonneg)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_ec822822d8.V1 (delta_length sum_sq_eq_of_all_eq)
@@ -242,16 +244,14 @@ private theorem d2_append4 (x y : Series) :
   rw [d2_append_suffix2 x (y.take 2) (by simpa using (Nat.min_le_left 2 y.length))]
 
 
-private theorem pow_two_int (a : Int) : a ^ 2 = a * a := by
-  rw [Int.pow_succ, Int.pow_one]
 
 
 private theorem sq_nonneg_int (a : Int) : 0 ≤ a ^ 2 := by
-  rw [pow_two_int]
+  rw [int_sq]
   exact int_mul_self_nonneg a
 
 private theorem sq_eq_zero_int (a : Int) (h : a ^ 2 = 0) : a = 0 := by
-  have hmul : a * a = 0 := by simpa [pow_two_int] using h
+  have hmul : a * a = 0 := by simpa [int_sq] using h
   rcases (Int.mul_eq_zero.mp hmul) with hz | hz <;> exact hz
 
 private theorem sum_sq_nonneg (l : Series) : 0 ≤ (l.map (fun v => v ^ 2)).sum := by

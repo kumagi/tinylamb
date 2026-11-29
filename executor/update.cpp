@@ -32,7 +32,11 @@ std::string UpdateKeyString(const Value& value) {
   if (value.IsNull()) {
     return "\x01NULL";
   }
-  return value.AsString();
+  std::string out = value.AsString();
+  if (!out.empty() && out[0] == '\x01') {
+    out.insert(out.begin(), '\x01');
+  }
+  return out;
 }
 
 // P652/689: budget-bounded cache of before-images keyed by RowPosition.  A
@@ -56,9 +60,10 @@ class UpdatePreimageCache {
 
   // Returns a pointer to the before-image at `pos`.  A cache hit points into
   // entries_ and stays valid until Take() erases it.  On an over-budget miss
-  // the pointee is the caller-owned `scratch`, so its lifetime is the caller's
-  // scope (a callback-local Row must not be passed here); the apply loop never
-  // relies on that case because Take() misses make Table::Update re-read the
+  // the pointee is the caller-owned `scratch`, so `scratch` must outlive the
+  // returned pointer's use (a callback-local Row is fine as long as the
+  // pointer does not escape the callback); the apply loop never relies on
+  // that case because Take() misses make Table::Update re-read the
   // before-image itself.
   StatusOr<const Row*> Get(const Table& target, Transaction& txn,
                            const RowPosition& pos, Row* scratch) {
@@ -120,9 +125,9 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
       // through Status so a malformed batch cannot feed a bogus row id into
       // the pending update list.
       if (!position.IsValid()) {
-        return FailWith(StatusError(
-            StatusCode::kInvalidArgument,
-            "UPDATE source produced an invalid row position"));
+        return FailWith(
+            StatusError(StatusCode::kInvalidArgument,
+                        "UPDATE source produced an invalid row position"));
       }
       const Status push_st = pending.PushBack(batch.RowAt(i), position);
       if (push_st != Status::kSuccess) {
@@ -223,9 +228,23 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
     }
     // For self-references, validate children against the statement's final
     // parent multiset, including keys supplied by other updated rows.
+    const auto same_table_name = [](std::string_view a, std::string_view b) {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+          return false;
+        }
+      }
+      return true;
+    };
     for (size_t c = 0; c < fk_checks_.size(); ++c) {
       const ForeignKeyCheck& check = fk_checks_[c];
-      if (check.parent != target_) {
+      if (check.parent != target_ &&
+          !same_table_name(check.parent->GetSchema().Name(),
+                           target_->GetSchema().Name())) {
         continue;
       }
       size_t adjust_steps = 0;
@@ -346,9 +365,9 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         // proves the key still exists after the update.
         if (!vacated_keys.empty() &&
             check.parent_offset >= target_->GetSchema().ColumnCount()) {
-          return FailWith(StatusError(
-              StatusCode::kCorrupt,
-              "referenced key offset exceeds target schema width"));
+          return FailWith(
+              StatusError(StatusCode::kCorrupt,
+                          "referenced key offset exceeds target schema width"));
         }
         if (!vacated_keys.empty() && !target_->GetSchema()
                                           .GetColumn(check.parent_offset)
@@ -417,12 +436,25 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                 },
                 [&](const std::function<Status(const RowPosition&)>& emit)
                     -> Status {
-                  // Self-referencing edge only: the ignore positions are
-                  // target-row positions, meaningless against another child
-                  // table's row space. The probe must not count this
-                  // statement's own pre-images; the post-image references
-                  // are checked explicitly below.
-                  if (check.child != target_) {
+                  // Self-referencing edge only: compare normalized schema names
+                  // rather than Table* pointer identity so cached-plan replay
+                  // recognizes self-referencing FK edges.
+                  const auto same_table_name = [](std::string_view a,
+                                                  std::string_view b) {
+                    if (a.size() != b.size()) {
+                      return false;
+                    }
+                    for (size_t i = 0; i < a.size(); ++i) {
+                      if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                          std::tolower(static_cast<unsigned char>(b[i]))) {
+                        return false;
+                      }
+                    }
+                    return true;
+                  };
+                  if (check.child != target_ &&
+                      !same_table_name(check.child->GetSchema().Name(),
+                                       target_->GetSchema().Name())) {
                     return Status::kSuccess;
                   }
                   return pending.ForEach(
@@ -440,7 +472,22 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                   " violates foreign key constraint (referenced by " +
                   std::string(check.child->GetSchema().Name()) + ")"));
         }
-        if (check.child == target_) {
+        const auto same_table_name = [](std::string_view a,
+                                        std::string_view b) {
+          if (a.size() != b.size()) {
+            return false;
+          }
+          for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (check.child == target_ ||
+            same_table_name(check.child->GetSchema().Name(),
+                            target_->GetSchema().Name())) {
           // The probe skipped this statement's own rows (pre-images); a
           // rewritten row whose post-image still references a vacated key
           // is a violation the scan cannot see.

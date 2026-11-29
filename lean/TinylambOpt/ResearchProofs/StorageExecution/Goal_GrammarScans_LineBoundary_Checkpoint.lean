@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_1635127ea2
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_66d3737085
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b36109911c
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9284712b9c
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -18,6 +19,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_Checkpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9284712b9c.V1 (gc_line_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1635127ea2.V2 (Sample)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_66d3737085.V1 (gc_compile_apply gc_flatten_replicate_add gc_foldl_closed gc_power_apply gc_power_apply_of)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b36109911c.V1 (GcClosed gc_applyT_chain gc_checkpoint_of_prefixSeek gc_compile_length gc_length_expand gc_power_length gc_sum_replicate_nat gc_take_flatten_replicate_part)
@@ -149,18 +151,11 @@ private theorem gc_prefixSeek_of_closed (r : Reader) (h : GcClosed r) :
 
 /-! ## `LineBoundary.reader` is closed on its three states. -/
 
-private theorem gc_lb_closed : GcClosed reader := by
-  intro q b hq
-  by_cases h13 : b = 13
-  · simp [reader, h13]
-  · by_cases h10 : q = 1 ∧ b = 10
-    · simp [reader, h13, h10]
-    · simp [reader, h13, h10]
 
 /-! ## The goal. -/
 
 theorem sound_Checkpoint : LineBoundary.Checkpoint.Goal := by
   exact gc_checkpoint_of_prefixSeek reader
-    (gc_prefixSeek_of_closed reader gc_lb_closed)
+    (gc_prefixSeek_of_closed reader gc_line_closed)
 
 end TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_Checkpoint

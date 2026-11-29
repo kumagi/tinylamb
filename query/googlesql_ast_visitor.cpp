@@ -87,9 +87,9 @@ thread_local const std::string* t_visit_source = nullptr;
 
 class VisitSourceScope {
  public:
-  explicit VisitSourceScope(const std::string& source)
-      : previous_(t_visit_source) {
-    t_visit_source = &source;
+  explicit VisitSourceScope(std::string source)
+      : previous_(t_visit_source), owned_source_(std::move(source)) {
+    t_visit_source = &owned_source_;
   }
   ~VisitSourceScope() { t_visit_source = previous_; }
 
@@ -100,6 +100,7 @@ class VisitSourceScope {
 
  private:
   const std::string* previous_;
+  std::string owned_source_;
 };
 
 std::string SliceSource(const GoogleSqlAstNode* node) {
@@ -270,12 +271,11 @@ bool IsUnexpandedStar(const Expression& expression) {
 //
 // The visitor keeps a thread-local, session-scoped registry of user-defined
 // SQL functions, mirroring the session-scoped TEMP semantics of the
-// single-connection compliance harness (the same pattern as SetSessionConstant).
-// Definitions
-// store the raw body AST; scalar bodies are compiled lazily on first call and
-// served from the expression-layer runtime registry, while aggregate bodies
-// are spliced into every call site so the enclosing statement's aggregation
-// machinery computes their inner aggregates.
+// single-connection compliance harness (the same pattern as
+// SetSessionConstant). Definitions store the raw body AST; scalar bodies are
+// compiled lazily on first call and served from the expression-layer runtime
+// registry, while aggregate bodies are spliced into every call site so the
+// enclosing statement's aggregation machinery computes their inner aggregates.
 
 struct UdfParameter {
   std::string name;
@@ -542,6 +542,9 @@ std::shared_ptr<SelectStatement> SubstituteInSelect(
     if (source.query) {
       copied.query = SubstituteInSelect(*source.query, bindings);
     }
+    if (source.unnest) {
+      copied.unnest = SubstituteParameters(source.unnest, bindings);
+    }
     if (source.sample) {
       TableSampleSpec sample = *source.sample;
       sample.size = SubstituteParameters(sample.size, bindings);
@@ -585,7 +588,8 @@ std::shared_ptr<SelectStatement> SubstituteInSelect(
     order.reserve(select.OrderBy().size());
     for (const SelectStatement::OrderByTerm& term : select.OrderBy()) {
       order.push_back({SubstituteParameters(term.expression, bindings),
-                       term.ascending, term.nulls_first});
+                       term.ascending, term.nulls_first,
+                       term.ordinal_resolved});
     }
     result->SetOrderBy(std::move(order));
   }
@@ -845,8 +849,8 @@ StatusOr<TableSampleSpec> VisitTableSample(
     }
     size_t partition_keys = 0;
     for (const auto& child : partition->children) {
-      partition_keys += child->kind == "ExpressionList" ? child->children.size()
-                                                        : 1;
+      partition_keys +=
+          child->kind == "ExpressionList" ? child->children.size() : 1;
     }
     sample.partition_by.reserve(partition_keys);
     for (const auto& child : partition->children) {
@@ -1828,8 +1832,8 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
       // a literal OFFSET is never silently ignored. Invalid operands must
       // fail like the non-pipe LIMIT/OFFSET path instead of leaving the
       // offset at 0 and quietly changing the result window.
-      const auto parse_pipe_offset = [](const GoogleSqlAstNode& operand)
-          -> StatusOr<uint64_t> {
+      const auto parse_pipe_offset =
+          [](const GoogleSqlAstNode& operand) -> StatusOr<uint64_t> {
         if (operand.kind == "NullLiteral") {
           return StatusError(StatusCode::kInvalidArgument,
                              "OFFSET must not be NULL");
@@ -1892,7 +1896,8 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
               "pipe OFFSET requires an operand");
         }
         ASSIGN_OR_RETURN(uint64_t, parsed_offset, parse_pipe_offset(*operand));
-        if (std::cmp_greater(parsed_offset, std::numeric_limits<size_t>::max())) {
+        if (std::cmp_greater(parsed_offset,
+                             std::numeric_limits<size_t>::max())) {
           return StatusError(StatusCode::kInvalidArgument,
                              "OFFSET exceeds the supported range");
         }
@@ -1948,8 +1953,9 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
       }
       Expression condition;
       std::vector<std::string> using_columns;
-      using_columns.reserve(
-          (using_clause != nullptr) ? using_clause->Children("Identifier").size() : 0);
+      using_columns.reserve((using_clause != nullptr)
+                                ? using_clause->Children("Identifier").size()
+                                : 0);
       if (on != nullptr && !on->children.empty()) {
         // Inside the wrapper the pipe input is only visible under its derived
         // alias: rebind ON qualifiers that name the input's earlier identity
@@ -2436,6 +2442,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
               if (child->kind == "IntLiteral") {
                 ASSIGN_OR_RETURN(uint64_t, hv180703_0,
                                  (ParseUnsignedLiteral(*child)));
+                if (!std::in_range<size_t>(hv180703_0)) {
+                  return AstError<std::shared_ptr<SelectStatement>>(
+                      "LIMIT is outside the supported range");
+                }
                 first_stmt->SetLimit(static_cast<size_t>(hv180703_0));
                 break;
               }
@@ -2448,6 +2458,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                                    folded->TryEvaluate(Row(), Schema()));
                   if (constant.type == ValueType::kInt64 &&
                       !constant.IsNull() && constant.value.int_value >= 0) {
+                    if (!std::in_range<size_t>(constant.value.int_value)) {
+                      return AstError<std::shared_ptr<SelectStatement>>(
+                          "LIMIT is outside the supported range");
+                    }
                     first_stmt->SetLimit(
                         static_cast<size_t>(constant.value.int_value));
                     break;
@@ -2467,7 +2481,11 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                   if (sub->kind == "IntLiteral") {
                     ASSIGN_OR_RETURN(uint64_t, hv182030_0,
                                      (ParseUnsignedLiteral(*sub)));
-                    first_stmt->SetOffset(hv182030_0);
+                    if (!std::in_range<size_t>(hv182030_0)) {
+                      return AstError<std::shared_ptr<SelectStatement>>(
+                          "OFFSET is outside the supported range");
+                    }
+                    first_stmt->SetOffset(static_cast<size_t>(hv182030_0));
                   } else if (!IsAstTrivia(sub->kind)) {
                     ASSIGN_OR_RETURN(Expression, folded, VisitExpression(*sub));
                     if (!folded || !folded->TouchedColumns().empty() ||
@@ -2482,6 +2500,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                       return AstError<std::shared_ptr<SelectStatement>>(
                           "OFFSET requires a non-negative integer");
                     }
+                    if (!std::in_range<size_t>(constant.value.int_value)) {
+                      return AstError<std::shared_ptr<SelectStatement>>(
+                          "OFFSET is outside the supported range");
+                    }
                     first_stmt->SetOffset(
                         static_cast<size_t>(constant.value.int_value));
                   }
@@ -2492,7 +2514,11 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
             if (child->kind == "IntLiteral") {
               ASSIGN_OR_RETURN(uint64_t, hv182240_0,
                                (ParseUnsignedLiteral(*child)));
-              first_stmt->SetOffset(hv182240_0);
+              if (!std::in_range<size_t>(hv182240_0)) {
+                return AstError<std::shared_ptr<SelectStatement>>(
+                    "OFFSET is outside the supported range");
+              }
+              first_stmt->SetOffset(static_cast<size_t>(hv182240_0));
             } else {
               if (auto folded_or = VisitExpression(*child);
                   folded_or.HasValue()) {
@@ -2503,6 +2529,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                                    folded->TryEvaluate(Row(), Schema()));
                   if (constant.type == ValueType::kInt64 &&
                       !constant.IsNull() && constant.value.int_value >= 0) {
+                    if (!std::in_range<size_t>(constant.value.int_value)) {
+                      return AstError<std::shared_ptr<SelectStatement>>(
+                          "OFFSET is outside the supported range");
+                    }
                     first_stmt->SetOffset(
                         static_cast<size_t>(constant.value.int_value));
                     continue;
@@ -3083,7 +3113,8 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
               order_by.push_back(
                   {ReapplyCollation(projections[ordinal - 1].expression,
                                     parsed.expression),
-                   parsed.ascending, parsed.nulls_first});
+                   parsed.ascending, parsed.nulls_first,
+                   /*ordinal_resolved=*/true});
             }
             continue;
           }
@@ -3250,10 +3281,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
   if (const GoogleSqlAstNode* distinct_on = select->Child("DistinctOn")) {
     size_t distinct_keys = 0;
     for (const auto& child : distinct_on->children) {
-      distinct_keys += child->kind == "ExpressionList" ||
-                               child->kind == "GroupingItem"
-                           ? child->children.size()
-                           : 1;
+      distinct_keys +=
+          child->kind == "ExpressionList" || child->kind == "GroupingItem"
+              ? child->children.size()
+              : 1;
     }
     distinct_on_expressions.reserve(distinct_keys);
     for (const auto& child : distinct_on->children) {
@@ -3347,7 +3378,8 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                 "GoogleSQL AST: GROUP BY ordinal out of range");
           }
           const auto index = static_cast<size_t>(ordinal_value - 1);
-          const Expression& expression = statement->SelectList()[index].expression;
+          const Expression& expression =
+              statement->SelectList()[index].expression;
           if (!expression) {
             return AstError<Expression>(
                 "GoogleSQL AST: GROUP BY ordinal out of range");
@@ -4214,11 +4246,12 @@ ViewRegistryMap& ViewRegistry() {
 
 void RegisterViewDefinition(std::string_view name,
                             const GoogleSqlAstNode& query,
-                            std::string_view source) {
+                            std::string_view source, bool is_temp) {
   ViewRegistry()[ast_visitor_detail::Lower(std::string(name))] = {
       .query = ast_visitor_detail::CloneAstNode(query),
       .source = std::string(source),
-      .load_error = {}};
+      .load_error = {},
+      .is_temp = is_temp};
 }
 StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
     const GoogleSqlAstNode& root, std::string_view source) {
@@ -4241,7 +4274,7 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
   // pass an empty view and keep the outer scope alive.
   std::optional<VisitSourceScope> scope;
   if (!source_storage.empty()) {
-    scope.emplace(source_storage);
+    scope.emplace(std::move(source_storage));
   }
   // Hints for other engines (qualified "engine.name") are ignored; an
   // unqualified hint is only meaningful when the engine knows it, and this

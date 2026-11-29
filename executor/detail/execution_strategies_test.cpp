@@ -59,7 +59,7 @@ TEST(ExecutionStrategiesTest, FrameIndexesMatchBruteForce) {
             (std::vector<std::pair<size_t, size_t>>{{1, 1}, {3, 2}, {6, 3}}));
   EXPECT_EQ(ExcludePeerSelect(xs, 2, 5, 2), 3);
   EXPECT_EQ(DisjointRangeFold({"a", "bc", "d", "ef"}, 1, 3), "bcd");
-  EXPECT_EQ(WaveletQuantile({5, 2, 8, 1, 9, 3}, 1, 5, 2), 8);
+  EXPECT_EQ(WaveletQuantile({5, 2, 8, 1, 9, 3}, 1, 5, 2), 8U);
 }
 
 // 2. CorrelatedProbes
@@ -360,8 +360,12 @@ TEST(ExecutionStrategiesTest, VersionedIndexesPreserveSnapshotVisibility) {
   EXPECT_EQ(RangeTombstoneLookup(entries, rts, 2, 8), 200);
 
   const auto gc = BottomTombstoneGC(entries, 6);
-  EXPECT_EQ(gc.size(), 4U);
+  // Both the tombstone (key=1, seq=5) and the shadowed older version
+  // (key=1, seq=2) are dropped so snapshots t >= 6 do not resurrect key 1.
+  EXPECT_EQ(gc.size(), 3U);
   EXPECT_EQ(SnapshotAnchorLookup(gc, 1, 10), 100);
+  EXPECT_EQ(SnapshotAnchorLookup(gc, 1, 6), std::nullopt);
+  EXPECT_EQ(SnapshotAnchorLookup(gc, 1, 7), std::nullopt);
 
   const auto compacted = DominatedRunCompact(entries, 6);
   // Key 1 seq=2 is dominated by seq=5 <= 6; all t >= 6 snapshots preserved.

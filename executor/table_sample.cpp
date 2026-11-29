@@ -209,12 +209,20 @@ StatusOr<size_t> TableSampleExecutor::PartitionFor(const Row& row) {
                                                      context_, {})));
     key.values_.push_back(relational_detail::CanonicalDistinctValue(value));
   }
-  const size_t next_id = partition_states_.size();
-  auto [iterator, inserted] = partitions_.try_emplace(std::move(key), next_id);
-  if (inserted) {
-    partition_states_.emplace_back();
+  const auto existing = partitions_.find(key);
+  if (existing != partitions_.end()) {
+    return existing->second;
   }
-  return iterator->second;
+  const size_t part_bytes =
+      EstimateRowBytesFast(key) + sizeof(PartitionState) + 64;
+  if (!charge_.TryAdd(part_bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "RESERVOIR TABLESAMPLE exceeds query memory budget");
+  }
+  const size_t next_id = partition_states_.size();
+  partitions_.emplace(std::move(key), next_id);
+  partition_states_.emplace_back();
+  return next_id;
 }
 
 Status TableSampleExecutor::MaterializeReservoir() {
@@ -250,10 +258,31 @@ Status TableSampleExecutor::MaterializeReservoir() {
         PartitionState& state = partition_states_[partition];
         ++state.seen;
         if (state.candidates.size() < rows_) {
+          const size_t cand_bytes =
+              EstimateRowBytesFast(candidate.row) + sizeof(Candidate);
+          if (!charge_.TryAdd(cand_bytes)) {
+            return StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "RESERVOIR TABLESAMPLE exceeds query memory budget");
+          }
+          candidate.charged_bytes = cand_bytes;
           state.candidates.push(std::move(candidate));
         } else if (!state.candidates.empty() &&
                    candidate.priority < state.candidates.top().priority) {
+          const size_t evicted_bytes = state.candidates.top().charged_bytes;
+          const size_t cand_bytes =
+              EstimateRowBytesFast(candidate.row) + sizeof(Candidate);
+          if (cand_bytes > evicted_bytes &&
+              !charge_.TryAdd(cand_bytes - evicted_bytes)) {
+            return StatusError(
+                StatusCode::kMemoryLimitExceeded,
+                "RESERVOIR TABLESAMPLE exceeds query memory budget");
+          }
+          if (evicted_bytes > cand_bytes) {
+            charge_.Release(evicted_bytes - cand_bytes);
+          }
           state.candidates.pop();
+          candidate.charged_bytes = cand_bytes;
           state.candidates.push(std::move(candidate));
         }
       }
@@ -344,6 +373,8 @@ size_t TableSampleExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     if (count == 0) {
       if (child_->GetStatus() != Status::kSuccess) {
         FailWith(child_->GetStatus());
+        destination->Reset(output_schema_, max_rows);
+        return 0;
       }
       break;
     }
@@ -357,15 +388,25 @@ size_t TableSampleExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           // dropped.  The decision is a hash of the page id (mixed with the
           // REPEATABLE seed when present), so repeated scans of the same
           // page are cached for the duration of the scan.
-          const auto [iterator, inserted] = page_decisions_.try_emplace(
-              static_cast<uint64_t>(position.page_id), false);
-          if (inserted) {
+          const uint64_t page_key = static_cast<uint64_t>(position.page_id);
+          auto iterator = page_decisions_.find(page_key);
+          if (iterator == page_decisions_.end()) {
+            constexpr size_t kPageDecisionEntryBytes = 64;
+            if (!charge_.TryAdd(kPageDecisionEntryBytes)) {
+              FailWith(StatusError(
+                  StatusCode::kMemoryLimitExceeded,
+                  "SYSTEM TABLESAMPLE exceeds query memory budget"));
+              destination->Reset(output_schema_, max_rows);
+              return 0;
+            }
             const uint64_t priority =
-                seed_.has_value()
-                    ? Mix(*seed_ ^ Mix(static_cast<uint64_t>(position.page_id)))
-                    : random_();
-            iterator->second =
-                static_cast<double>(priority >> 11) * 0x1.0p-53 < probability_;
+                seed_.has_value() ? Mix(*seed_ ^ Mix(page_key)) : random_();
+            iterator =
+                page_decisions_
+                    .emplace(page_key,
+                             static_cast<double>(priority >> 11) * 0x1.0p-53 <
+                                 probability_)
+                    .first;
           }
           if (!iterator->second) {
             ++ordinal_;

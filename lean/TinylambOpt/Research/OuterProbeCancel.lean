@@ -1,4 +1,5 @@
 import Std.Tactic
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd1baa32a
 
 /-!
 # Exactly-once NULL padding for a parallel outer probe (`outer-probe-cancel`)
@@ -20,6 +21,7 @@ C++ counterpart: `executor/detail/pipeline/ooc_hash_join_sink.cpp`.
 -/
 
 namespace TinylambOpt.Research.OuterProbeCancel
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd1baa32a.V1 (rr_isEmpty_map)
 
 /-- SQL three-valued logic. -/
 inductive Tri where
@@ -149,11 +151,6 @@ private theorem filterMap_flatten_eq_hits (on : Nat → Nat → Tri) (l : LRow)
         (hits on l m ++ ms.flatMap (hits on l)).map (fun rid => (l.id, some rid))
       rw [filterMap_append, per_morsel, ih, List.map_append]
 
-private theorem isEmpty_map {α β : Type} (f : α → β) (l : List α) :
-    (l.map f).isEmpty = l.isEmpty := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp
 
 private theorem refLeft_eq_flat (on : Nat → Nat → Tri) (l : LRow)
     (ms : List (List RRow)) :
@@ -163,7 +160,7 @@ private theorem refLeft_eq_flat (on : Nat → Nat → Tri) (l : LRow)
   unfold refLeft
   rw [filterMap_flatten_eq_hits]
   dsimp
-  rw [isEmpty_map]
+  rw [rr_isEmpty_map]
 
 private theorem finalize_eq_refLeft (on : Nat → Nat → Tri) (l : LRow)
     (ms : List (List RRow)) :

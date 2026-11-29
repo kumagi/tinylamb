@@ -174,6 +174,7 @@ class Session final : public TpccSqlSession {
   Status Receive(std::vector<Row>* rows) {
     std::vector<uint32_t> types;
     bool failed = false;
+    bool retryable_conflict = false;
     while (true) {
       std::array<char, 5> header{};
       if (!Read(header.data(), header.size())) {
@@ -271,6 +272,25 @@ class Session final : public TpccSqlSession {
         }
       } else if (header[0] == 'E') {
         failed = true;
+        // Parse PostgreSQL ErrorResponse fields to extract SQLSTATE ('C').
+        // Only transactional lock/serialization failures are retryable
+        // conflicts; syntax, permission, and other server errors must not be
+        // misclassified as conflicts (matching tpcc_mysql_session.hpp).
+        size_t pos = 0;
+        while (pos < body.size() && body[pos] != '\0') {
+          const char field_type = body[pos++];
+          const size_t end = body.find('\0', pos);
+          if (end == std::string::npos) {
+            break;
+          }
+          if (field_type == 'C') {
+            const std::string_view code(body.data() + pos, end - pos);
+            if (code == "40001" || code == "40P01" || code == "55P03") {
+              retryable_conflict = true;
+            }
+          }
+          pos = end + 1;
+        }
         error_ = body;
         std::replace(error_.begin(), error_.end(), '\0', ' ');
       } else if (header[0] == 'R') {
@@ -278,7 +298,12 @@ class Session final : public TpccSqlSession {
           return Status::kInvalidArgument;
         }
       } else if (header[0] == 'Z') {
-        return failed ? Status::kConflicts : Status::kSuccess;
+        if (!failed) {
+          return Status::kSuccess;
+        }
+        return retryable_conflict
+                   ? Status::kConflicts
+                   : StatusError(StatusCode::kRuntimeError, error_);
       }
     }
   }
@@ -489,9 +514,7 @@ int main(int argc, char** argv) {
         // One worker only, diagnostics only. Never use traced latency/TPS in
         // comparisons: trace formatting and output alter the generator's pace.
         if (trace_sql && i == 0) {
-          dynamic_cast<Session*>(
-              session
-                  .get())  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+          dynamic_cast<Session*>(session.get())
               ->TraceTransaction(++trace_sequence, t);
         }
         const auto before = Clock::now();

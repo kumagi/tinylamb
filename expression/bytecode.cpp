@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "expression/bytecode.hpp"
 
 #include <algorithm>
@@ -29,6 +28,7 @@
 #include "common/encoder.hpp"
 #include "common/exc_shim.hpp"
 #include "common/math_utils.hpp"
+#include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
 #include "executor/data_chunk.hpp"
 #include "expression/binary_expression.hpp"
@@ -57,26 +57,10 @@ namespace {
 // bytes (0x80..0xBF) are skipped, so every well-formed sequence counts once.
 int64_t Utf8CodePointCount(std::string_view s) {
   int64_t count = 0;
-  for (size_t i = 0; i < s.size();) {
-    const unsigned char c =                // NOLINT(modernize-use-auto)
-        static_cast<unsigned char>(s[i]);  // NOLINT(modernize-use-auto)
-    size_t width = 1;
-    if ((c & 0xE0) == 0xC0)  // NOLINT(readability-braces-around-statements)
-      width = 2;             // NOLINT(readability-braces-around-statements)
-    else if ((c & 0xF0) ==
-             0xE0)  // NOLINT(readability-braces-around-statements)
-      width = 3;    // NOLINT(readability-braces-around-statements)
-    else if ((c & 0xF8) ==
-             0xF0)  // NOLINT(readability-braces-around-statements)
-      width = 4;    // NOLINT(readability-braces-around-statements)
-    bool valid = (i + width <= s.size());
-    for (size_t k = 1; valid && k < width; ++k) {
-      if ((static_cast<unsigned char>(s[i + k]) & 0xC0) !=
-          0x80)         // NOLINT(readability-braces-around-statements)
-        valid = false;  // NOLINT(readability-braces-around-statements)
+  for (const char ch : s) {
+    if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
+      ++count;
     }
-    i += valid ? width : 1;
-    ++count;
   }
   return count;
 }
@@ -287,6 +271,19 @@ Collation StaticCollationOf(const Expression& expr) {
   return CollationOf(expr->AsConstantValue().GetValue().Collation());
 }
 
+bool StaticMayBeInterval(const Expression& expr) {
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kIntervalExp) {
+    return true;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    return expr->AsConstantValue().GetValue().IsInterval();
+  }
+  return false;
+}
+
 }  // namespace
 
 namespace {
@@ -295,7 +292,7 @@ namespace {
 // Conservative error-free check: returns true only when evaluating `expr` on
 // any row conforming to `schema` cannot raise an error.
 bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const Schema& schema) {
+    const Expression& expr, const Schema& schema, bool allow_volatile = true) {
   if (!expr) {
     return false;
   }
@@ -311,7 +308,8 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           unary.Op() != UnaryOperation::kIsNotNull) {
         return false;
       }
-      return IsErrorFreePredicateForOrdering(unary.Child(), schema);
+      return IsErrorFreePredicateForOrdering(unary.Child(), schema,
+                                             allow_volatile);
     }
     case TypeTag::kBinaryExp: {
       const BinaryExpression& bin = expr->AsBinaryExpression();
@@ -324,8 +322,10 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kGreaterThanEquals:
         case BinaryOperation::kIsDistinctFrom:
         case BinaryOperation::kIsNotDistinctFrom: {
-          if (!IsErrorFreePredicateForOrdering(bin.Left(), schema) ||
-              !IsErrorFreePredicateForOrdering(bin.Right(), schema)) {
+          if (!IsErrorFreePredicateForOrdering(bin.Left(), schema,
+                                               allow_volatile) ||
+              !IsErrorFreePredicateForOrdering(bin.Right(), schema,
+                                               allow_volatile)) {
             return false;
           }
           const ValueType lt = ValueTypeFor(bin.Left()->ResultType(schema));
@@ -335,6 +335,12 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           // It is NOT error-free: reordering it ahead of a FALSE conjunct
           // would surface the error the AST's left-to-right AND suppresses.
           if (lt == ValueType::kVarChar && rt == ValueType::kVarChar) {
+            // Interval values share kVarChar storage, and comparing an
+            // interval against a non-interval string raises an error.
+            if (StaticMayBeInterval(bin.Left()) ||
+                StaticMayBeInterval(bin.Right())) {
+              return false;
+            }
             // Row values may carry runtime collation tags that are not
             // represented in Schema. Keep such comparisons in source order.
             if (!bin.Left()->TouchedColumns().empty() ||
@@ -359,8 +365,10 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
         case BinaryOperation::kXor:
-          return IsErrorFreePredicateForOrdering(bin.Left(), schema) &&
-                 IsErrorFreePredicateForOrdering(bin.Right(), schema);
+          return IsErrorFreePredicateForOrdering(bin.Left(), schema,
+                                                 allow_volatile) &&
+                 IsErrorFreePredicateForOrdering(bin.Right(), schema,
+                                                 allow_volatile);
         case BinaryOperation::kLike:
         case BinaryOperation::kNotLike: {
           if (ContainsCollateCall(bin.Left()) ||
@@ -372,8 +380,10 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           if (lt != ValueType::kVarChar || rt != ValueType::kVarChar) {
             return false;
           }
-          return IsErrorFreePredicateForOrdering(bin.Left(), schema) &&
-                 IsErrorFreePredicateForOrdering(bin.Right(), schema);
+          return IsErrorFreePredicateForOrdering(bin.Left(), schema,
+                                                 allow_volatile) &&
+                 IsErrorFreePredicateForOrdering(bin.Right(), schema,
+                                                 allow_volatile);
         }
         default:
           return false;
@@ -381,7 +391,7 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kInExp: {
       const InExpression& in = expr->AsInExpression();
-      if (!IsErrorFreePredicateForOrdering(in.child_, schema)) {
+      if (!IsErrorFreePredicateForOrdering(in.child_, schema, allow_volatile)) {
         return false;
       }
       const ValueType ct = ValueTypeFor(in.child_->ResultType(schema));
@@ -399,6 +409,12 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
       // mismatched pair is NOT error-free: reordering it ahead of a FALSE
       // conjunct would surface an error the AST's short circuit suppresses.
       if (ct == ValueType::kVarChar) {
+        // Interval values share kVarChar storage, and comparing an interval
+        // against a non-interval string raises an error.
+        if (StaticMayBeInterval(in.child_) ||
+            std::ranges::any_of(in.list_, StaticMayBeInterval)) {
+          return false;
+        }
         // Column values can carry collation tags that are absent from Schema.
         if (!in.child_->TouchedColumns().empty()) {
           return false;
@@ -417,10 +433,14 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kFunctionCallExp: {
       const FunctionCallExpression& call = expr->AsFunctionCallExpression();
+      if (call.FuncName() == "rand" && call.Args().empty()) {
+        return allow_volatile;
+      }
       if (call.FuncName() != "regexp_contains" || call.Args().size() != 2) {
         return false;
       }
-      if (!IsErrorFreePredicateForOrdering(call.Args()[0], schema) ||
+      if (!IsErrorFreePredicateForOrdering(call.Args()[0], schema,
+                                           allow_volatile) ||
           !call.Args()[1] ||
           call.Args()[1]->Type() != TypeTag::kConstantValue) {
         return false;
@@ -923,10 +943,14 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       if (binary.Op() == BinaryOperation::kAnd) {
         std::vector<Expression> conjuncts;
         FlattenAndConjuncts(expression, &conjuncts);
+        // Volatile calls such as rand() are error-free (they never throw),
+        // but must NOT be reordered across short-circuiting AND chains because
+        // moving a FALSE conjunct ahead of rand() suppresses RNG draws.
         if (!EnvDisabled("TINYLAMB_DISABLE_FILTER_ORDER") &&
             conjuncts.size() >= 2 &&
             std::ranges::all_of(conjuncts, [&](const Expression& c) {
-              return IsErrorFreePredicateForOrdering(c, schema);
+              return IsErrorFreePredicateForOrdering(c, schema,
+                                                     /*allow_volatile=*/false);
             })) {
           struct RankedConjunct {
             int cost{0};
@@ -1190,10 +1214,14 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       }
       // String IN with uncollated, non-interval string constants lowers to an
       // O(1) flat string hash-set lookup (Lean proof:
-      // lean/TinylambOpt/PredicateAndRelationalLowering.lean: in_const_set_3vl_sound).
+      // lean/TinylambOpt/PredicateAndRelationalLowering.lean:
+      // in_const_set_3vl_sound).
       const Type child_decl_type = in.child_->ResultType(schema);
-      // Each constant below is checked for collation/interval explicitly.
-      if (ValueTypeFor(child_decl_type) == ValueType::kVarChar) {
+      // Each constant below is checked for collation/interval explicitly; also
+      // reject a statically collated child so case-insensitive comparisons
+      // stay on the general IN path.
+      if (ValueTypeFor(child_decl_type) == ValueType::kVarChar &&
+          StaticCollationOf(in.child_) == Collation::kNone) {
         auto safe_plain_const_string = [](std::string_view text) noexcept {
           if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {
             return false;
@@ -1404,6 +1432,27 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                                    static_cast<int32_t>(branch_end));
       }
       if (case_expression.ResultType(schema).GetType() == TypeTag::kDouble) {
+        auto is_safe_double_branch = [&](const Expression& branch) -> bool {
+          if (!branch) {
+            return true;
+          }
+          const TypeTag tag = branch->ResultType(schema).GetType();
+          if (tag == TypeTag::kInteger || tag == TypeTag::kBigInt ||
+              tag == TypeTag::kDouble) {
+            return true;
+          }
+          return tag == TypeTag::kInvalid &&
+                 branch->Type() == TypeTag::kConstantValue &&
+                 branch->AsConstantValue().GetValue().IsNull();
+        };
+        for (const auto& when : case_expression.when_clauses_) {
+          if (!is_safe_double_branch(when.second)) {
+            return false;
+          }
+        }
+        if (!is_safe_double_branch(case_expression.else_clause_)) {
+          return false;
+        }
         uint16_t offset = 0;
         if (!program->AddCast({.target_type_name = "FLOAT64",
                                .target_value_type = ValueType::kDouble,
@@ -1571,6 +1620,17 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
             return false;
           }
           if (common.Value() == TypeTag::kDouble) {
+            for (const auto& arg : call.Args()) {
+              const TypeTag tag = arg->ResultType(schema).GetType();
+              const bool is_null_literal =
+                  tag == TypeTag::kInvalid &&
+                  arg->Type() == TypeTag::kConstantValue &&
+                  arg->AsConstantValue().GetValue().IsNull();
+              if (tag != TypeTag::kInteger && tag != TypeTag::kBigInt &&
+                  tag != TypeTag::kDouble && !is_null_literal) {
+                return false;
+              }
+            }
             uint16_t offset = 0;
             if (!program->AddCast({.target_type_name = "FLOAT64",
                                    .target_value_type = ValueType::kDouble,
@@ -1722,9 +1782,9 @@ bool IsAllAsciiFast(std::string_view s) noexcept {
 // Lean proofs: lean/TinylambOpt/PredicateAndRelationalLowering.lean
 //   (ascii_substr_1based_slice_sound),
 //   lean/TinylambOpt/ResearchProofs/SubstrAsciiByteSliceEquiv.lean (sound)
-StatusOr<std::string_view> TryEvalSubstrView(
-    std::string_view input, int64_t start,
-    std::optional<int64_t> opt_len) {
+StatusOr<std::string_view> TryEvalSubstrView(std::string_view input,
+                                             int64_t start,
+                                             std::optional<int64_t> opt_len) {
   if (opt_len.has_value()) {
     if (*opt_len < 0) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -1740,7 +1800,9 @@ StatusOr<std::string_view> TryEvalSubstrView(
     if (start > 0) {
       actual_start = start - 1;
     } else if (start < 0) {
-      actual_start = static_cast<int64_t>(total_cps) + start;
+      const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
+      actual_start =
+          neg_mag >= total_cps ? 0 : static_cast<int64_t>(total_cps - neg_mag);
     }
     actual_start = std::max<int64_t>(actual_start, 0);
     if (std::cmp_greater_equal(actual_start, total_cps)) {
@@ -1753,10 +1815,12 @@ StatusOr<std::string_view> TryEvalSubstrView(
                             : rem;
     return input.substr(ustart, take);
   }
-  // General UTF-8 code point slice: still a contiguous byte view of `input`.
+  // General UTF-8 code point slice: every non-continuation byte starts a
+  // character, matching AST utf8_offsets and LENGTH/CHAR_LENGTH even for
+  // malformed sequences.
   size_t total_cps = 0;
-  for (const char c : input) {
-    if ((static_cast<unsigned char>(c) & 0xC0U) != 0x80U) {
+  for (const char ch : input) {
+    if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
       ++total_cps;
     }
   }
@@ -1764,7 +1828,9 @@ StatusOr<std::string_view> TryEvalSubstrView(
   if (start > 0) {
     actual_start = start - 1;
   } else if (start < 0) {
-    actual_start = static_cast<int64_t>(total_cps) + start;
+    const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
+    actual_start =
+        neg_mag >= total_cps ? 0 : static_cast<int64_t>(total_cps - neg_mag);
   }
   actual_start = std::max<int64_t>(actual_start, 0);
   if (std::cmp_greater_equal(actual_start, total_cps)) {
@@ -1779,16 +1845,17 @@ StatusOr<std::string_view> TryEvalSubstrView(
   size_t byte_begin = input.size();
   size_t byte_end = input.size();
   for (size_t i = 0; i < input.size(); ++i) {
-    if ((static_cast<unsigned char>(input[i]) & 0xC0U) != 0x80U) {
-      if (cur_cp == cp_begin) {
-        byte_begin = i;
-      }
-      if (cur_cp == cp_end) {
-        byte_end = i;
-        break;
-      }
-      ++cur_cp;
+    if ((static_cast<unsigned char>(input[i]) & 0xC0U) == 0x80U) {
+      continue;
     }
+    if (cur_cp == cp_begin) {
+      byte_begin = i;
+    }
+    if (cur_cp == cp_end) {
+      byte_end = i;
+      break;
+    }
+    ++cur_cp;
   }
   if (byte_begin > byte_end) {
     return std::string_view{};
@@ -1826,7 +1893,8 @@ StatusOr<Value> TryEvalSubstrCanonical(const Value& str_v, const Value& start_v,
   return Value(std::string(sliced));
 }
 
-// Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean (in_const_set_3vl_sound)
+// Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
+// (in_const_set_3vl_sound)
 StatusOr<Value> TryEvalInStringSetCanonical(const Value& child,
                                             const StringSetSpec& spec) {
   if (!spec.non_empty) {
@@ -1876,7 +1944,7 @@ StatusOr<Value> TryEvalInt64InRangeCanonical(const Value& child,
 }
 
 // Lean proof: lean/TinylambOpt/ResearchProofs/ReciprocalDivMod.lean
-//   (est_bounds, divModConst_sound)
+//   (est_bounds, sound)
 StatusOr<Value> TryEvalReciprocalDivModCanonical(
     const Value& child, const ReciprocalDivModSpec& spec, bool is_div) {
   if (child.IsNull()) {
@@ -2301,10 +2369,16 @@ std::optional<BytecodeProgram> BytecodeCompiler::CompileRowCached(
     // needs row-at-a-time interpretation: keep each branch's Value intact
     // and mark the program as having no single batch output type.
     BytecodeProgram dynamic;
-    if (CompileNode(expression, schema, &dynamic)) {
-      dynamic.SetResultType(ValueType::kNull);
-      dynamic.SetFastInterpretable(ProgramIsFastInterpretable(dynamic));
-      program = std::move(dynamic);
+    try {
+      if (CompileNode(expression, schema, &dynamic)) {
+        dynamic.SetResultType(ValueType::kNull);
+        dynamic.SetFastInterpretable(ProgramIsFastInterpretable(dynamic));
+        program = std::move(dynamic);
+      }
+    } catch (...) {
+      // Match Compile(): fall back to the expression tree on deferred/unknown
+      // schemas instead of letting an exception escape this optional path.
+      program = std::nullopt;
     }
   }
   const auto entry_bytes = [](const std::string& entry_key,
@@ -2338,7 +2412,8 @@ std::optional<BytecodeProgram> BytecodeCompiler::CompileRowCached(
     cache.bytes -= victim->second.bytes;
     cache.entries.erase(victim);
   }
-  cache.entries.emplace(std::move(key), CacheEntry{.program=program, .bytes=bytes});
+  cache.entries.emplace(std::move(key),
+                        CacheEntry{.program = program, .bytes = bytes});
   cache.bytes += bytes;
   return program;
 }
@@ -2437,9 +2512,17 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
       const BytecodeInstruction& instruction = instructions_[pc];
       switch (instruction.opcode) {
         case BytecodeOp::kLoadColumn:
+          if (instruction.operand >= input.ColumnCount()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "bytecode column operand out of range");
+          }
           stack.push_back(input.ColumnAt(instruction.operand).ValueAt(row));
           break;
         case BytecodeOp::kLoadConstant:
+          if (instruction.operand >= constants_.size()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "bytecode constant operand out of range");
+          }
           stack.push_back(constants_[instruction.operand]);
           break;
         case BytecodeOp::kJumpIfFalse:
@@ -2585,6 +2668,10 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
             return StatusError(StatusCode::kCorrupt,
                                "bytecode stack underflow");
           }
+          if (instruction.operand >= casts_.size()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "bytecode cast operand out of range");
+          }
           Value child = std::move(stack.back());
           stack.pop_back();
           const CastSpec& spec = casts_[instruction.operand];
@@ -2599,6 +2686,10 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
           if (stack.empty()) {
             return StatusError(StatusCode::kCorrupt,
                                "bytecode stack underflow");
+          }
+          if (instruction.operand >= string_sets_.size()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "bytecode string set operand out of range");
           }
           Value child = std::move(stack.back());
           stack.pop_back();
@@ -2672,6 +2763,10 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
           break;
         }
         case BytecodeOp::kRowInMask: {
+          if (instruction.operand >= row_in_masks_.size()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "bytecode row-in-mask operand out of bounds");
+          }
           const RowInMaskSpec& spec = row_in_masks_[instruction.operand];
           const uint32_t k = spec.num_fields;
           if (k == 0 || stack.size() < k) {
@@ -2725,6 +2820,10 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         stack.push_back(row[instruction.operand]);
         break;
       case BytecodeOp::kLoadConstant:
+        if (instruction.operand >= constants_.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "bytecode constant operand out of range");
+        }
         stack.push_back(constants_[instruction.operand]);
         break;
       case BytecodeOp::kJumpIfFalse:
@@ -2856,6 +2955,10 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         if (stack.empty()) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
+        if (instruction.operand >= casts_.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "bytecode cast operand out of range");
+        }
         Value child = std::move(stack.back());
         stack.pop_back();
         const CastSpec& spec = casts_[instruction.operand];
@@ -2869,6 +2972,10 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
       case BytecodeOp::kInStringSet: {
         if (stack.empty()) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
+        }
+        if (instruction.operand >= string_sets_.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "bytecode string set operand out of range");
         }
         Value child = std::move(stack.back());
         stack.pop_back();
@@ -2936,6 +3043,10 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         break;
       }
       case BytecodeOp::kRowInMask: {
+        if (instruction.operand >= row_in_masks_.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "bytecode row-in-mask operand out of bounds");
+        }
         const RowInMaskSpec& spec = row_in_masks_[instruction.operand];
         const uint32_t k = spec.num_fields;
         if (k == 0 || stack.size() < k) {
@@ -3098,11 +3209,15 @@ FastEvalStatus ExecuteFastProgram(
     return FastEvalStatus::kError;
   };
   const auto jump = [&](int32_t offset, size_t* pc) {
-    if (offset <= 0 ||
-        static_cast<size_t>(offset) > instructions.size() - *pc) {
+    if (offset == 0) {
       return false;
     }
-    *pc += static_cast<size_t>(offset) - 1;
+    const int64_t target =
+        static_cast<int64_t>(*pc) + static_cast<int64_t>(offset);
+    if (target < 0 || static_cast<size_t>(target) > instructions.size()) {
+      return false;
+    }
+    *pc = static_cast<size_t>(target) - 1;
     return true;
   };
   for (size_t pc = 0; pc < instructions.size(); ++pc) {
@@ -3167,6 +3282,10 @@ FastEvalStatus ExecuteFastProgram(
         break;
       }
       case BytecodeOp::kLoadConstant: {
+        if (instruction.operand >= constants.size()) {
+          return push_error(StatusCode::kCorrupt,
+                            "bytecode constant operand out of range");
+        }
         bool unsupported = false;
         stack.push_back(
             FastSlotFromValue(constants[instruction.operand], &unsupported));
@@ -3538,10 +3657,14 @@ FastEvalStatus ExecuteFastProgram(
         continue;
       }
       case BytecodeOp::kCast: {
-        const CastSpec& spec = casts[instruction.operand];
         if (stack.empty()) {
           return push_error(StatusCode::kCorrupt, "bytecode stack underflow");
         }
+        if (instruction.operand >= casts.size()) {
+          return push_error(StatusCode::kCorrupt,
+                            "bytecode cast operand out of range");
+        }
+        const CastSpec& spec = casts[instruction.operand];
         FastSlot& top = stack.back();
         if (top.is_null) {
           continue;
@@ -3598,6 +3721,10 @@ FastEvalStatus ExecuteFastProgram(
         //   (in_const_set_3vl_sound)
         if (stack.empty()) {
           return push_error(StatusCode::kCorrupt, "bytecode stack underflow");
+        }
+        if (instruction.operand >= string_sets.size()) {
+          return push_error(StatusCode::kCorrupt,
+                            "bytecode string set operand out of range");
         }
         const FastSlot child = stack.back();
         stack.pop_back();
@@ -3689,7 +3816,7 @@ FastEvalStatus ExecuteFastProgram(
       case BytecodeOp::kDivInt64Const:
       case BytecodeOp::kModInt64Const: {
         // Lean proof: lean/TinylambOpt/ResearchProofs/ReciprocalDivMod.lean
-        //   (est_bounds, divModConst_sound)
+        //   (est_bounds, sound)
         if (stack.empty()) {
           return push_error(StatusCode::kCorrupt, "bytecode stack underflow");
         }
@@ -3712,6 +3839,10 @@ FastEvalStatus ExecuteFastProgram(
       }
       case BytecodeOp::kRowInMask: {
         // Lean proof: lean/TinylambOpt/ResearchProofs/RowInMask.lean (sound)
+        if (instruction.operand >= row_in_masks.size()) {
+          return push_error(StatusCode::kCorrupt,
+                            "bytecode row-in-mask operand out of bounds");
+        }
         const RowInMaskSpec& spec = row_in_masks[instruction.operand];
         const uint32_t k = spec.num_fields;
         if (k == 0 || stack.size() < k) {
@@ -4230,9 +4361,9 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       }
     } else if ((instructions_[1].opcode == BytecodeOp::kDivInt64Const ||
                 instructions_[1].opcode == BytecodeOp::kModInt64Const) &&
-               instructions_[1].operand < reciprocals_.size() &&
-               v.is_uniform && !v.is_unsigned && !v.has_null &&
-               v.type == ValueType::kInt64 && v.ints != nullptr) {
+               instructions_[1].operand < reciprocals_.size() && v.is_uniform &&
+               !v.is_unsigned && !v.has_null && v.type == ValueType::kInt64 &&
+               v.ints != nullptr) {
       const ReciprocalDivModSpec& spec = reciprocals_[instructions_[1].operand];
       const bool is_div = instructions_[1].opcode == BytecodeOp::kDivInt64Const;
       sink->type = ValueType::kInt64;
@@ -4580,14 +4711,18 @@ std::atomic<bool> g_bytecode_disabled_override{false};
 //   (sound)
 uint8_t BytecodeOptToggleBits() noexcept {
   uint8_t bits = 0;
-  if (EnvDisabled("TINYLAMB_DISABLE_SIMD_IN_RANGE")) { bits |= 1U << 0U;
-}
-  if (EnvDisabled("TINYLAMB_DISABLE_RECIPROCAL_DIVMOD")) { bits |= 1U << 1U;
-}
-  if (EnvDisabled("TINYLAMB_DISABLE_FILTER_ORDER")) { bits |= 1U << 2U;
-}
-  if (EnvDisabled("TINYLAMB_DISABLE_ROW_IN_MASK")) { bits |= 1U << 3U;
-}
+  if (EnvDisabled("TINYLAMB_DISABLE_SIMD_IN_RANGE")) {
+    bits |= 1U << 0U;
+  }
+  if (EnvDisabled("TINYLAMB_DISABLE_RECIPROCAL_DIVMOD")) {
+    bits |= 1U << 1U;
+  }
+  if (EnvDisabled("TINYLAMB_DISABLE_FILTER_ORDER")) {
+    bits |= 1U << 2U;
+  }
+  if (EnvDisabled("TINYLAMB_DISABLE_ROW_IN_MASK")) {
+    bits |= 1U << 3U;
+  }
   return bits;
 }
 

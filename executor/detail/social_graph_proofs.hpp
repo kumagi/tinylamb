@@ -191,7 +191,7 @@ ApplyLateForumMembership(
 
 [[nodiscard]] inline size_t CsrOutDegree(std::span<const size_t> offsets,
                                          size_t person) noexcept {
-  if (person + 1 >= offsets.size()) {
+  if (person >= offsets.size() || person + 1 >= offsets.size()) {
     return 0;
   }
   return offsets[person + 1] - offsets[person];

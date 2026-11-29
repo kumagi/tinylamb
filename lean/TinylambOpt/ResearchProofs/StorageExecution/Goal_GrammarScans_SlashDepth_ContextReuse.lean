@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1c7d34f3e4
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_SlashDepth_ContextReuse
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1c7d34f3e4.V1 (power_length replicate_succ_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (StepBounded applyT_chain applyT_power_zero chain_length getD_range)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -73,18 +75,6 @@ private theorem compile_length (r : Reader) (x : Rope) : (compile r x).length = 
             · simp [he, chain_length, hp]
             · simp [he, chain_length, hp]
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      unfold power
-      by_cases hn : n = 0
-      · simp [hn]
-      · simp only [hn, dite_false]
-        have hdiv : n / 2 < n := Nat.div_lt_self (Nat.pos_of_ne_zero hn) (by decide)
-        have hp := ih (n / 2) hdiv
-        by_cases he : n % 2 == 0
-        · simp [he, chain_length, hp]
-        · simp [he, chain_length, hp]
 
 
 
@@ -94,16 +84,6 @@ private theorem foldl_append_step (r : Reader) (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_succ_append (n : Nat) (xs : Bytes) :
-    List.replicate (n + 1) xs = List.replicate n xs ++ [xs] := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      calc
-        List.replicate ((n + 1) + 1) xs = xs :: List.replicate (n + 1) xs := by rw [List.replicate_succ]
-        _ = xs :: (List.replicate n xs ++ [xs]) := by rw [ih]
-        _ = (xs :: List.replicate n xs) ++ [xs] := by simp
-        _ = List.replicate (n + 1) xs ++ [xs] := by rw [List.replicate_succ]
 
 private theorem foldl_flatten_replicate_succ (r : Reader) (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl r.step q =

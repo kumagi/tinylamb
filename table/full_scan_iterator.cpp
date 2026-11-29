@@ -295,10 +295,17 @@ FullScanIterator::PlannedPeek FullScanIterator::BuildPeek(slot_t column) const {
 }
 
 FullScanIterator::PeekOutcome FullScanIterator::PeekIntegerPlanned(
-    const PlannedPeek& peek, const char* row) {
+    const PlannedPeek& peek, std::string_view row) {
   constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
+  if (row.size() < sizeof(slot_t)) {
+    return {.kind = PeekOutcome::Kind::kError,
+            .value = 0,
+            .status = StatusError(StatusCode::kCorrupt, "truncated row image")};
+  }
+  const char* const row_data = row.data();
+  const char* const row_end = row_data + row.size();
   slot_t encoded_count = 0;
-  DeserializeSlot(row, &encoded_count);
+  DeserializeSlot(row_data, &encoded_count);
   const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
   const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
   if (count != peek.stored_count) {
@@ -316,17 +323,59 @@ FullScanIterator::PeekOutcome FullScanIterator::PeekIntegerPlanned(
     // every constant offset — take the walked path for those rows.
     return {.kind = PeekOutcome::Kind::kFallback, .value = 0};
   }
-  const char* payload = row + sizeof(slot_t) + peek.offset;
+  if (sizeof(slot_t) + peek.offset > row.size()) {
+    return {.kind = PeekOutcome::Kind::kError,
+            .value = 0,
+            .status = StatusError(StatusCode::kCorrupt, "truncated row image")};
+  }
+  const char* payload = row_data + sizeof(slot_t) + peek.offset;
   for (const auto& skip : peek.variable_skips) {
-    Status status = Status::kSuccess;
-    const size_t consumed =
-        Value::SkipSerializedInto(payload, skip.type, &status);
-    if (status != Status::kSuccess) [[unlikely]] {
-      // Same corrupt-image failure channel as Row::TryPeekInteger: a Status,
-      // not a C++ exception across the caller's StatusOr boundary.
-      return {.kind = PeekOutcome::Kind::kError, .value = 0, .status = status};
+    size_t consumed = 0;
+    if (skip.type == ValueType::kVarChar) {
+      if (static_cast<size_t>(row_end - payload) < sizeof(bin_size_t)) {
+        return {.kind = PeekOutcome::Kind::kError,
+                .value = 0,
+                .status = StatusError(StatusCode::kCorrupt,
+                                      "truncated row varchar header")};
+      }
+      bin_size_t len = 0;
+      DeserializeU16(payload, &len);
+      if (static_cast<size_t>(row_end - payload) < sizeof(bin_size_t) + len) {
+        return {.kind = PeekOutcome::Kind::kError,
+                .value = 0,
+                .status = StatusError(StatusCode::kCorrupt,
+                                      "truncated row varchar payload")};
+      }
+      consumed = sizeof(bin_size_t) + len;
+    } else {
+      Status status = Status::kSuccess;
+      consumed = Value::SkipSerializedInto(payload, skip.type, &status);
+      if (status != Status::kSuccess) [[unlikely]] {
+        // Same corrupt-image failure channel as Row::TryPeekInteger: a Status,
+        // not a C++ exception across the caller's StatusOr boundary.
+        return {
+            .kind = PeekOutcome::Kind::kError, .value = 0, .status = status};
+      }
+      if (consumed > static_cast<size_t>(row_end - payload)) {
+        return {
+            .kind = PeekOutcome::Kind::kError,
+            .value = 0,
+            .status = StatusError(StatusCode::kCorrupt, "truncated row image")};
+      }
     }
-    payload += consumed + skip.fixed_after;
+    payload += consumed;
+    if (skip.fixed_after > static_cast<size_t>(row_end - payload)) {
+      return {
+          .kind = PeekOutcome::Kind::kError,
+          .value = 0,
+          .status = StatusError(StatusCode::kCorrupt, "truncated row image")};
+    }
+    payload += skip.fixed_after;
+  }
+  if (static_cast<size_t>(row_end - payload) < sizeof(int64_t)) {
+    return {.kind = PeekOutcome::Kind::kError,
+            .value = 0,
+            .status = StatusError(StatusCode::kCorrupt, "truncated row image")};
   }
   int64_t key = 0;
   DeserializeInteger(payload, &key);
@@ -355,9 +404,7 @@ StatusOr<bool> FullScanIterator::PassesPeekFilters(std::string_view row) {
       cached_column = pred.column;
       const PlannedPeek& peek = peek_plan_[k];
       if (peek.valid) {
-        const PeekOutcome outcome = PeekIntegerPlanned(
-            peek,
-            row.data());  // NOLINT(bugprone-suspicious-stringview-data-usage)
+        const PeekOutcome outcome = PeekIntegerPlanned(peek, row);
         switch (outcome.kind) {
           case PeekOutcome::Kind::kValue:
             has_cached_value = true;
@@ -394,7 +441,7 @@ StatusOr<bool> FullScanIterator::PassesPeekFilters(std::string_view row) {
         pred.column < table_->GetSchema().ColumnCount() &&
         table_->GetSchema().GetColumn(pred.column).IsUnsigned();
     if (!has_cached_value || !MatchIntegerCompare(cached_value, pred.op,
-                                                 pred.constant, is_unsigned)) {
+                                                  pred.constant, is_unsigned)) {
       return false;
     }
   }
@@ -441,6 +488,7 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
         return std::nullopt;
       }
       if (!PinPage(pid)) {
+        pos_.page_id = ~0ULL;
         return std::nullopt;
       }
       is_stub = (*page_)->body.row_page.IsColumnarStub();
@@ -574,9 +622,8 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
           }
           StatusOr<std::optional<int64_t>> peeked = std::nullopt;
           if (key_peek_plan_.valid) {
-            const PeekOutcome outcome = PeekIntegerPlanned(
-                key_peek_plan_,
-                row->data());  // NOLINT(bugprone-suspicious-stringview-data-usage)
+            const PeekOutcome outcome =
+                PeekIntegerPlanned(key_peek_plan_, *row);
             switch (outcome.kind) {
               case PeekOutcome::Kind::kValue:
                 peeked = std::optional<int64_t>{outcome.value};
@@ -1161,8 +1208,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                   (sizeof(uint64_t) * static_cast<size_t>(erf.column));
               uint64_t ebits = 0;
               std::memcpy(&ebits, row_base + e_off, sizeof(uint64_t));
-              const auto ekey =
-                  static_cast<int64_t>(TINYLAMB_BSWAP64(ebits));
+              const auto ekey = static_cast<int64_t>(TINYLAMB_BSWAP64(ebits));
               if (erf.group->has_dense_bits()) {
                 const auto lo_u = static_cast<uint64_t>(erf.group->Lo());
                 const uint64_t span_u =
@@ -1227,8 +1273,15 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     }
     const char* const row_base =
         row->data();  // NOLINT(bugprone-suspicious-stringview-data-usage)
+    const char* const row_end = row_base + row->size();
     const char* cursor = row_base;
     constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
+    if (static_cast<size_t>(row_end - cursor) < sizeof(slot_t)) {
+      status_ = StatusError(StatusCode::kCorrupt, "truncated row image");
+      pos_.page_id = ~0ULL;
+      batch->rows = count;
+      return count;
+    }
     slot_t encoded_count = 0;
     cursor += DeserializeSlot(cursor, &encoded_count);
     const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
@@ -1243,8 +1296,15 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     }
     const char* bitmap = nullptr;
     if (has_null) {
+      const size_t bitmap_bytes = (stored_count + 7) / 8;
+      if (static_cast<size_t>(row_end - cursor) < bitmap_bytes) {
+        status_ = StatusError(StatusCode::kCorrupt, "truncated row nullmap");
+        pos_.page_id = ~0ULL;
+        batch->rows = count;
+        return count;
+      }
       bitmap = cursor;
-      cursor += (stored_count + 7) / 8;
+      cursor += bitmap_bytes;
     }
     // Leading fixed-width prefix: for rows WITHOUT a null bitmap, kept slots
     // load at payload-relative constant offsets (independent loads instead of
@@ -1256,6 +1316,12 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     size_t kept_cursor = 0;
     slot_t i = 0;
     if (const_prefix) {
+      if (static_cast<size_t>(row_end - payload) < typed_const_prefix_end_) {
+        status_ = StatusError(StatusCode::kCorrupt, "truncated row prefix");
+        pos_.page_id = ~0ULL;
+        batch->rows = count;
+        return count;
+      }
       // Tight prefix decode: the kept slots inside the prefix are a leading
       // run of the plan with schema-constant offsets, so they decode without
       // the column loop's per-column keep/skip branch work.
@@ -1307,11 +1373,36 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           continue;  // fixed-width skip = no cursor movement to account for
         }
         const ValueType type = schema.GetColumn(i).Type();
+        if (type == ValueType::kVarChar) {
+          if (static_cast<size_t>(row_end - cursor) < sizeof(bin_size_t)) {
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "truncated row varchar header");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+          }
+          bin_size_t length = 0;
+          DeserializeU16(cursor, &length);
+          if (static_cast<size_t>(row_end - cursor) <
+              sizeof(bin_size_t) + length) {
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "truncated row varchar payload");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+          }
+          cursor += sizeof(bin_size_t) + length;
+          continue;
+        }
         Status skip_error = Status::kSuccess;
         const size_t skipped =
             Value::SkipSerializedInto(cursor, type, &skip_error);
-        if (skip_error != Status::kSuccess) [[unlikely]] {
-          status_ = skip_error;
+        if (skip_error != Status::kSuccess ||
+            skipped > static_cast<size_t>(row_end - cursor)) [[unlikely]] {
+          status_ =
+              skip_error != Status::kSuccess
+                  ? skip_error
+                  : StatusError(StatusCode::kCorrupt, "truncated row payload");
           pos_.page_id = ~0ULL;
           batch->rows = count;
           return count;
@@ -1335,6 +1426,13 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
         case ValueType::kInt64:
         case ValueType::kDate:
         case ValueType::kDouble: {
+          if (static_cast<size_t>(row_end - cursor) < sizeof(uint64_t)) {
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "truncated row fixed-width payload");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+          }
           uint64_t bits = 0;
           std::memcpy(&bits, cursor, sizeof(bits));
           batch->cells[base + kept_cursor] =
@@ -1343,9 +1441,23 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           break;
         }
         case ValueType::kVarChar: {
+          if (static_cast<size_t>(row_end - cursor) < sizeof(bin_size_t)) {
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "truncated row varchar header");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+          }
           bin_size_t length = 0;
           DeserializeU16(cursor, &length);
           cursor += sizeof(length);
+          if (static_cast<size_t>(row_end - cursor) < length) {
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "truncated row varchar payload");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+          }
           const size_t varchar_slot = typed_varchar_slot_[kept_cursor];
           auto& bytes = batch->varchar_bytes[varchar_slot];
           bytes.insert(bytes.end(), cursor, cursor + length);
@@ -1812,6 +1924,13 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
                    col.VarcharBytes().size() >= blk->row_count) {
           auto& dst_bytes = batch->varchar_bytes[vslot];
           auto& dst_ends = batch->varchar_ends[vslot];
+          if (take > std::numeric_limits<uint32_t>::max() ||
+              dst_bytes.size() > std::numeric_limits<uint32_t>::max() - take) {
+            status_ = StatusError(StatusCode::kTooBigData,
+                                  "batch varchar bytes exceed uint32 offset");
+            lstable_page_cursor_ = total_pages;
+            return 0;
+          }
           const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
           const size_t old_ends = dst_ends.size();
           const std::span<const uint8_t> src_bytes = col.VarcharBytes();
@@ -1829,6 +1948,13 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
           auto& dst_ends = batch->varchar_ends[vslot];
           for (size_t r = 0; r < take; ++r) {
             const std::string_view sv = col.VarcharAt(r0 + r);
+            if (sv.size() >
+                std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+              status_ = StatusError(StatusCode::kTooBigData,
+                                    "batch varchar bytes exceed uint32 offset");
+              lstable_page_cursor_ = total_pages;
+              return 0;
+            }
             if (!sv.empty()) {
               dst_bytes.insert(dst_bytes.end(), sv.begin(), sv.end());
             }
@@ -1842,6 +1968,7 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
           if (src_ends_all.size() < r0 + take) {
             status_ = StatusError(StatusCode::kCorrupt,
                                   "LSTable VARCHAR ends are incomplete");
+            lstable_page_cursor_ = total_pages;
             return 0;
           }
           const uint32_t src_byte_begin = r0 == 0 ? 0U : src_ends_all[r0 - 1];
@@ -1850,20 +1977,40 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
               src_byte_end > src_bytes.size()) {
             status_ = StatusError(StatusCode::kCorrupt,
                                   "LSTable VARCHAR offsets are out of range");
+            lstable_page_cursor_ = total_pages;
+            return 0;
+          }
+          uint32_t prev_end = src_byte_begin;
+          for (size_t r = 0; r < take; ++r) {
+            const uint32_t end_r = src_ends_all[r0 + r];
+            if (end_r < prev_end || end_r > src_byte_end) {
+              status_ =
+                  StatusError(StatusCode::kCorrupt,
+                              "LSTable VARCHAR offsets are non-monotonic");
+              lstable_page_cursor_ = total_pages;
+              return 0;
+            }
+            prev_end = end_r;
+          }
+          const uint32_t copy_len = src_byte_end - src_byte_begin;
+          if (dst_bytes.size() >
+              std::numeric_limits<uint32_t>::max() - copy_len) {
+            status_ = StatusError(StatusCode::kTooBigData,
+                                  "batch varchar bytes exceed uint32 offset");
+            lstable_page_cursor_ = total_pages;
             return 0;
           }
           const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
-          if (src_byte_end > src_byte_begin) {
+          if (copy_len > 0) {
             dst_bytes.insert(dst_bytes.end(), src_bytes.data() + src_byte_begin,
                              src_bytes.data() + src_byte_end);
           }
-          const uint32_t offset_delta = dst_base - src_byte_begin;
           const uint32_t* __restrict src_ends = src_ends_all.data() + r0;
           const size_t old_ends = dst_ends.size();
           dst_ends.resize(old_ends + take);
           uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
           for (size_t r = 0; r < take; ++r) {
-            out_ends[r] = src_ends[r] + offset_delta;
+            out_ends[r] = dst_base + (src_ends[r] - src_byte_begin);
           }
         }
       }
@@ -1910,6 +2057,14 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
                      col.VarcharBytes().size() >= blk->row_count) {
             auto& dst_bytes = batch->varchar_bytes[vslot];
             auto& dst_ends = batch->varchar_ends[vslot];
+            if (n_match > std::numeric_limits<uint32_t>::max() ||
+                dst_bytes.size() >
+                    std::numeric_limits<uint32_t>::max() - n_match) {
+              status_ = StatusError(StatusCode::kTooBigData,
+                                    "batch varchar bytes exceed uint32 offset");
+              lstable_page_cursor_ = total_pages;
+              return 0;
+            }
             const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
             const size_t old_ends = dst_ends.size();
             dst_bytes.resize(dst_base + n_match);
@@ -1926,6 +2081,14 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
             auto& dst_ends = batch->varchar_ends[vslot];
             for (size_t i = 0; i < n_match; ++i) {
               const std::string_view sv = col.VarcharAt(match_rows[i]);
+              if (sv.size() >
+                  std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+                status_ =
+                    StatusError(StatusCode::kTooBigData,
+                                "batch varchar bytes exceed uint32 offset");
+                lstable_page_cursor_ = total_pages;
+                return 0;
+              }
               if (!sv.empty()) {
                 dst_bytes.insert(dst_bytes.end(), sv.begin(), sv.end());
               }
@@ -1969,6 +2132,13 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
         } else {
           const std::string_view sv = col.VarcharAt(r);
           auto& dst_bytes = batch->varchar_bytes[vslot];
+          if (sv.size() >
+              std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+            status_ = StatusError(StatusCode::kTooBigData,
+                                  "batch varchar bytes exceed uint32 offset");
+            lstable_page_cursor_ = total_pages;
+            return 0;
+          }
           dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
           batch->varchar_ends[vslot].push_back(
               static_cast<uint32_t>(dst_bytes.size()));
@@ -2383,10 +2553,10 @@ void FullScanIterator::ComputeStubBlockMatches() {
           });
         }
       };
-      run_op([op = pred.op, c, is_unsigned = col.is_unsigned](
-                 int64_t v) noexcept {
-        return MatchIntegerCompare(v, op, c, is_unsigned);
-      });
+      run_op(
+          [op = pred.op, c, is_unsigned = col.is_unsigned](int64_t v) noexcept {
+            return MatchIntegerCompare(v, op, c, is_unsigned);
+          });
       if (stub_match_rows_.empty()) {
         return false;
       }
@@ -2650,25 +2820,61 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
         auto& dst_ends = batch->varchar_ends[vslot];
         const uint32_t src_byte_begin = r0 == 0 ? 0U : col.varchar_ends[r0 - 1];
         const uint32_t src_byte_end = col.varchar_ends[r0 + take - 1];
+        if (src_byte_end < src_byte_begin ||
+            src_byte_end > col.varchar_bytes.size()) {
+          status_ = StatusError(StatusCode::kCorrupt,
+                                "columnar VARCHAR offsets are out of range");
+          pos_.page_id = ~0ULL;
+          ClearStubBlockState();
+          return 0;
+        }
+        uint32_t prev_end = src_byte_begin;
+        for (size_t r = 0; r < take; ++r) {
+          const uint32_t end_r = col.varchar_ends[r0 + r];
+          if (end_r < prev_end || end_r > src_byte_end) {
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "columnar VARCHAR offsets are non-monotonic");
+            pos_.page_id = ~0ULL;
+            ClearStubBlockState();
+            return 0;
+          }
+          prev_end = end_r;
+        }
+        const uint32_t copy_len = src_byte_end - src_byte_begin;
+        if (dst_bytes.size() >
+            std::numeric_limits<uint32_t>::max() - copy_len) {
+          status_ = StatusError(StatusCode::kTooBigData,
+                                "batch varchar bytes exceed uint32 offset");
+          pos_.page_id = ~0ULL;
+          ClearStubBlockState();
+          return 0;
+        }
         const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
-        if (src_byte_end > src_byte_begin) {
+        if (copy_len > 0) {
           dst_bytes.insert(dst_bytes.end(),
                            col.varchar_bytes.data() + src_byte_begin,
                            col.varchar_bytes.data() + src_byte_end);
         }
-        const uint32_t offset_delta = dst_base - src_byte_begin;
         const uint32_t* __restrict src_ends = col.varchar_ends.data() + r0;
         const size_t old_ends = dst_ends.size();
         dst_ends.resize(old_ends + take);
         uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
         for (size_t r = 0; r < take; ++r) {
-          out_ends[r] = src_ends[r] + offset_delta;
+          out_ends[r] = dst_base + (src_ends[r] - src_byte_begin);
         }
       } else {
         auto& dst_bytes = batch->varchar_bytes[vslot];
         auto& dst_ends = batch->varchar_ends[vslot];
         for (size_t r = 0; r < take; ++r) {
           const std::string_view sv = col.VarcharAt(r0 + r);
+          if (sv.size() >
+              std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+            status_ = StatusError(StatusCode::kTooBigData,
+                                  "batch varchar bytes exceed uint32 offset");
+            pos_.page_id = ~0ULL;
+            ClearStubBlockState();
+            return 0;
+          }
           dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
           dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
         }
@@ -2704,6 +2910,14 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
           auto& dst_ends = batch->varchar_ends[vslot];
           for (size_t i = 0; i < n_match; ++i) {
             const std::string_view sv = col.VarcharAt(match_rows[i]);
+            if (sv.size() >
+                std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+              status_ = StatusError(StatusCode::kTooBigData,
+                                    "batch varchar bytes exceed uint32 offset");
+              pos_.page_id = ~0ULL;
+              ClearStubBlockState();
+              return 0;
+            }
             dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
             dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
           }
@@ -2739,6 +2953,14 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
         } else {
           const std::string_view sv = col.VarcharAt(r);
           auto& dst_bytes = batch->varchar_bytes[vslot];
+          if (sv.size() >
+              std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+            status_ = StatusError(StatusCode::kTooBigData,
+                                  "batch varchar bytes exceed uint32 offset");
+            pos_.page_id = ~0ULL;
+            ClearStubBlockState();
+            return 0;
+          }
           dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
           batch->varchar_ends[vslot].push_back(
               static_cast<uint32_t>(dst_bytes.size()));

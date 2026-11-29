@@ -348,13 +348,8 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
       }
       EXPECT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
     }
-    if (disable_compression) {
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      setenv("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1", 1);
-    } else {
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      unsetenv("TINYLAMB_DISABLE_TLCS_COMPRESSION");
-    }
+    const ScopedEnvVar disable_comp_guard("TINYLAMB_DISABLE_TLCS_COMPRESSION",
+                                          disable_compression ? "1" : nullptr);
     {
       TransactionContext ctx = db->BeginContext();
       EXPECT_EQ(db->CompactTableToTlcs(ctx, "events"), Status::kSuccess);
@@ -369,8 +364,6 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
         }
       }
     }
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    unsetenv("TINYLAMB_DISABLE_TLCS_COMPRESSION");
     const std::string tlcs_path =
         prefix + ".db.tlcs." + std::to_string(first_pid);
     return std::filesystem::file_size(tlcs_path);

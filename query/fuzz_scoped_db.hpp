@@ -18,14 +18,14 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/os.hpp"
-#include "query/fuzz_flaky_marker.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "index/index_schema.hpp"
+#include "query/fuzz_flaky_marker.hpp"
 #include "table/table.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -79,8 +79,8 @@ class ScopedDb {
  public:
   explicit ScopedDb(std::string_view prefix) : name_(ResolveDbName(prefix)) {
     InstallFuzzSigtrapBridge();
-    if (::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE") ==
-        nullptr) {
+    if (::tinylamb::platform::GetEnv(
+            "TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE") == nullptr) {
       StatusOr<std::unique_ptr<Database>> created = Database::Create(name_);
       if (created.HasValue()) {
         db_ = created.MoveValue();
@@ -119,7 +119,8 @@ class ScopedDb {
     }
 
     // WAL segment series `<name>.log.<index>` (RemoveWalSegmentFiles in
-    // database_files.cpp): contiguous digits from 0, recycled by trimming a prefix.
+    // database_files.cpp): contiguous digits from 0, recycled by trimming a
+    // prefix.
     const std::filesystem::path wal_base(name_ + ".log");
     const std::filesystem::path wal_dir = wal_base.has_parent_path()
                                               ? wal_base.parent_path()
@@ -152,8 +153,9 @@ class ScopedDb {
                 << iter_ec.message();
     }
 
-    // LSM/block/TLCS companions (RemoveCompanionStorageFiles in database_files.cpp)
-    // for both the page file (<name>.db) and the bare base name.
+    // LSM/block/TLCS companions (RemoveCompanionStorageFiles in
+    // database_files.cpp) for both the page file (<name>.db) and the bare base
+    // name.
     const auto remove_companions = [](const std::string& file) {
       const std::filesystem::path p(file);
       const std::filesystem::path parent = p.parent_path().empty()
@@ -427,8 +429,7 @@ inline std::string FormatFuzzFailureSummary(std::string_view prefix,
       // character boundary: resize(597) can otherwise split a multi-byte
       // sequence and leave invalid bytes in the `-- failure:` header.
       size_t cut = 597;
-      while (cut > 0 &&
-             (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) {
+      while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) {
         --cut;
       }
       out.resize(cut);
@@ -465,8 +466,7 @@ inline std::string MakeFlakyVerify(std::string_view detail) {
 // trace and lets the worker continue. Verified findings use .test and stop
 // the worker unless `TINYLAMB_FUZZ_CONTINUE` is enabled.
 inline void EmitFuzzFinding(std::string_view tag, uint64_t seed,
-                            std::string filename,
-                            const std::string& test_text,
+                            std::string filename, const std::string& test_text,
                             std::string_view report, std::string_view verify,
                             bool replay_skipped = false) {
   // A finding whose serialized trace replays clean is most likely flaky;
@@ -501,8 +501,9 @@ inline void EmitFuzzFinding(std::string_view tag, uint64_t seed,
     }
     report_path += ".report.txt";
     std::ofstream rfile(report_path);
+    const bool need_nl = !report.empty() && report.back() != '\n';
     rfile << "[" << tag << "] seed=" << seed << "\n"
-          << report << saved_message << base_path
+          << report << (need_nl ? "\n" : "") << saved_message << base_path
           << (verify.empty() ? "" : "\n" + std::string(verify)) << "\n";
     rfile.flush();
     return ok && rfile.good();
@@ -513,7 +514,8 @@ inline void EmitFuzzFinding(std::string_view tag, uint64_t seed,
               << filename << "\n"
               << std::flush;
   }
-  if (const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_FINDINGS_DIR");
+  if (const char* dir =
+          ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_FINDINGS_DIR");
       dir != nullptr && dir[0] != '\0') {
     std::string target = dir;
     if (!target.ends_with('/')) {

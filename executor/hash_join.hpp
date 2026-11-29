@@ -374,7 +374,8 @@ class HashJoin : public ExecutorBase, public PipelineBreaker {
   std::string semi_reduction_description_{"disabled"};
   size_t memory_peak_bytes_{0};
   size_t spill_partition_count_{0};
-  // The hybrid path keeps its fully materialized output (frozen spill spec).
+  // Materialized output used by non-pipelined paths; kHybrid streams through
+  // `state_->hybrid` instead of populating `output_`.
   std::vector<std::pair<Row, RowPosition>> output_;
   size_t output_offset_{0};
   QueryMemoryCharge output_charge_;

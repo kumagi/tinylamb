@@ -225,16 +225,7 @@ Status FoldRowIntoAggState(
         const size_t nd = chunk.dict->StringEntryCount();
         if (code < nd) {
           if (!st.has_value) {
-            bool byte_sorted = chunk.dict->codes_follow_string_order;
-            if (byte_sorted) {
-              for (size_t k = 1; k < nd; ++k) {
-                if (!(chunk.dict->StringEntryAt(k - 1) <
-                      chunk.dict->StringEntryAt(k))) {
-                  byte_sorted = false;
-                  break;
-                }
-              }
-            }
+            const bool byte_sorted = arena.IsDictByteSorted(chunk.dict);
             const std::string_view sv = chunk.dict->StringEntryAt(code);
             st.dict_ptr = chunk.dict;
             st.dict_code = code;
@@ -284,16 +275,7 @@ Status FoldRowIntoAggState(
         const size_t nd = chunk.dict->StringEntryCount();
         if (code < nd) {
           if (!st.has_value) {
-            bool byte_sorted = chunk.dict->codes_follow_string_order;
-            if (byte_sorted) {
-              for (size_t k = 1; k < nd; ++k) {
-                if (!(chunk.dict->StringEntryAt(k - 1) <
-                      chunk.dict->StringEntryAt(k))) {
-                  byte_sorted = false;
-                  break;
-                }
-              }
-            }
+            const bool byte_sorted = arena.IsDictByteSorted(chunk.dict);
             const std::string_view sv = chunk.dict->StringEntryAt(code);
             st.dict_ptr = chunk.dict;
             st.dict_code = code;

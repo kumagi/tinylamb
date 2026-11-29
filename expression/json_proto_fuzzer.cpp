@@ -50,9 +50,10 @@ struct Cursor {
   uint8_t NextU8() noexcept { return pos < size ? data[pos++] : 0U; }
 
   std::string NextSlice(size_t max_len) {
+    const uint8_t raw = NextU8();
     const size_t avail = Remaining();
     const size_t len =
-        std::min(avail, static_cast<size_t>(NextU8()) % (max_len + 1));
+        std::min(avail, static_cast<size_t>(raw) % (max_len + 1));
     std::string s(reinterpret_cast<const char*>(data + pos), len);
     pos += len;
     return s;
@@ -87,7 +88,11 @@ void FuzzJson(const uint8_t* data, size_t size) {
   const bool valid = json_text::IsValid(raw);
   const std::optional<json_doc::JVal> parsed = json_doc::ParseDocument(raw);
 
-  if (valid && parsed.has_value()) {
+  if (valid) {
+    if (!parsed.has_value()) {
+      Fail("JsonCanonical",
+           "json_text::IsValid returned true but ParseDocument failed");
+    }
     const std::string canon1 = parsed->canonical();
     if (!json_text::IsValid(canon1)) {
       Fail("JsonCanonical",

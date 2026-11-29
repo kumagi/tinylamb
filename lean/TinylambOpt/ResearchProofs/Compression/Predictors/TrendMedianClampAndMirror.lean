@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_394aec10c2
 import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_27533cf33d
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d0edc7ecb1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e6df910322
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -23,6 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.TrendMedianClampAndMirror
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e6df910322.V1 (ubytes_mono width_mono)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d0edc7ecb1.V1 (pack_length uleb_len_le uleb_len_le_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_27533cf33d.V1 (unzig_zig)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_394aec10c2.V1 (lt_two_pow_width ubytes_le_iff uleb_len_le_one uleb_len_pos uleb_len_succ width_eq width_le_iff)
@@ -119,16 +121,6 @@ private theorem peak_le_of_mem_le (ns : List Nat) (k : Nat)
 private theorem width_le_of_lt_pow (n w : Nat) (hn : n ≠ 0) (h : n < 2 ^ w) : width n ≤ w :=
   (width_le_iff n w hn).mpr h
 
-private theorem width_mono {a b : Nat} (h : a ≤ b) : width a ≤ width b := by
-  by_cases ha : a = 0
-  · subst a
-    simp [width]
-  · have hb : b ≠ 0 := by omega
-    rw [width_eq a ha, width_eq b hb]
-    have hle : 2 ^ a.log2 ≤ a := (Nat.le_log2 ha).mp (Nat.le_refl _)
-    have hle' : 2 ^ a.log2 ≤ b := Nat.le_trans hle h
-    have hlog : a.log2 ≤ b.log2 := (Nat.le_log2 hb).mpr hle'
-    omega
 
 
 
@@ -148,13 +140,6 @@ private theorem varint_charge (n : Nat) : (uleb n).length = ubytes n := by
       ((uleb_len_le n (uleb n).length hlenpos).mp (Nat.le_refl _))
 
 
-private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
-  unfold ubytes
-  apply Nat.max_le.mpr
-  constructor
-  · exact Nat.le_max_left 1 ((width b + 6) / 7)
-  · exact Nat.le_trans (Nat.div_le_div_right (Nat.add_le_add_right (width_mono h) 6))
-      (Nat.le_max_right 1 ((width b + 6) / 7))
 
 private theorem frame_length (es : List Nat) : (frame es).length =
     1 + (uleb es.length).length + (uleb (width (peak es))).length +

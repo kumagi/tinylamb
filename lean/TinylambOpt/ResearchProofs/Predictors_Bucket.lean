@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_5502c0a99b
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4969bde7a7
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f10789c845
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -22,6 +23,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.Bucket
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f10789c845.V1 (encode_len)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5502c0a99b.V1 (uleb_len_le_iff uleb_len_le_one uleb_len_le_succ unzig_zig)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4969bde7a7.V1 (uleb_len_pos)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c.V1 (byteCount_mono lt_two_pow_width ubytes_le_iff ubytes_pos uleb_len_succ width_eq width_le_iff)
@@ -47,12 +49,6 @@ private theorem restore_encode (p : Predict) (side : Nat → Int) :
       rw [hx]
       rw [ih]
 
-private theorem encode_len (p : Predict) (side : Nat → Int) :
-    ∀ (i : Nat) (h xs : List Int), (encode p side i h xs).length = xs.length := by
-  intro i h xs
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih => simp [encode, ih]
 
 /-- The `Bucket` predictor ignores its history argument. -/
 private theorem encode_hist_irrelevant (base step : Int) (period : Nat) (side : Nat → Int) :

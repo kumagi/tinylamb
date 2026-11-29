@@ -186,4 +186,15 @@ TEST(ProtoTextHelpersTest,
   EXPECT_EQ(*norm2, *norm1);
 }
 
+TEST(ProtoTextHelpersTest,
+     NormalizeProtoTextRejectsQuotesInBareScalarAndExtensionNames) {
+  // Fuzz-found (json_proto_fuzzer): bare scalar tokens previously absorbed
+  // quotes, so a comment containing a second quote could balance the outer
+  // message scan on pass 1, then get stripped and leave an unmatched quote
+  // that broke pass 2.
+  EXPECT_FALSE(NormalizeProtoText("G { r: u:'abc # '\n }").has_value());
+  EXPECT_FALSE(NormalizeProtoText("G { r: u:\"abc # \"\n }").has_value());
+  EXPECT_FALSE(NormalizeProtoText("G { [a']: 1 # '\n }").has_value());
+}
+
 }  // namespace tinylamb

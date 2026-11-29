@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_29aabcf959
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_JoinFanout
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb.V1 (count_expand_eq_mass)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_29aabcf959.V1 (dedup_weight_sum)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0.V2 (eraseDups_nodup)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0.V1 (count_eq_one_of_mem_nodup pairs_length_eq_sum sum_eq_of_nodup_mem sum_ite_bool_eq_filter_length sum_map_eq_count_head)
@@ -52,32 +54,6 @@ private theorem sum_indicator_eq_filter_length (l : List Nat) (x slack : Nat) :
 
 /-! ## EdgeDegrees bag facts -/
 
-private theorem count_expand_eq_mass (es : List (Nat × Nat)) (k : Nat) :
-    (bag.expand es).count k = bag.mass es k := by
-  induction es with
-  | nil => simp [bag]
-  | cons e es ih =>
-      obtain ⟨a, b⟩ := e
-      have ih' : (bag.expand es).count k =
-          (es.map Prod.fst).count k + (es.map Prod.snd).count k := by
-        simpa [bag] using ih
-      by_cases hka : k = a
-      · subst k
-        by_cases hkb : a = b
-        · subst b
-          simp [bag] at ih' ⊢
-          omega
-        · have hbne : b ≠ a := fun h => hkb h.symm
-          simp [bag, hbne] at ih' ⊢
-          omega
-      · by_cases hkb : k = b
-        · subst k
-          have hane : a ≠ b := fun h => hka h.symm
-          simp [bag, hane, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] at ih' ⊢
-          omega
-        · have hane : a ≠ k := fun h => hka h.symm
-          have hbne : b ≠ k := fun h => hkb h.symm
-          simpa [bag, hane, hbne] using ih'
 
 private theorem mem_keys_iff_mem_expand (es : List (Nat × Nat)) (k : Nat) :
     k ∈ bag.keys es ↔ k ∈ bag.expand es := by

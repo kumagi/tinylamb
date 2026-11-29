@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f8d31c3343
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_58a57df3c5
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -14,6 +16,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_FinalPair
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_58a57df3c5.V1 (fp_flatten_replicate_add fp_length_expand)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f8d31c3343.V1 (fp_sum_replicate_nat)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
@@ -148,19 +152,7 @@ private theorem fp_fold_spec (s : List Nat) :
 
 /-! ## Self-contained transition-table / compilation facts -/
 
-private theorem fp_sum_replicate_nat (n m : Nat) :
-    (List.replicate n m).sum = n * m := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [List.replicate_succ, ih, Nat.succ_mul, Nat.add_comm]
 
-private theorem fp_length_expand (x : Rope) : extent x = (expand x).length := by
-  induction x with
-  | lit s => rfl
-  | cat a b iha ihb => simp [extent, expand, iha, ihb]
-  | rep k a iha =>
-      simp only [extent, expand, List.length_flatten, List.map_replicate,
-        fp_sum_replicate_nat, iha]
 
 private theorem fp_power_length (n : Nat) (t : Table) :
     (power n t).length = t.length := by
@@ -196,15 +188,6 @@ private theorem fp_foldl_closed (r : Reader) (h : fp_Closed r) (s : Bytes) (q : 
   | nil => exact hq
   | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem fp_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem fp_power_apply_of (r : Reader) (h : fp_Closed r) (x : Rope)
     (ha : ∀ q, q < r.states →

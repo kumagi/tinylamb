@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6185328acd
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_56d1431c9c
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EscapedTail_ResetAtDelimiter
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_56d1431c9c.V1 (foldl_append_step)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6185328acd.V1 (applyT_power_zero power_length replicate_succ_eq_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (applyT_chain chain_length power_zero)
 
@@ -54,11 +56,6 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
 
 /-! ## foldl composition -/
 
-private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
-    (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
-  induction xs generalizing q with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :

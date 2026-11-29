@@ -1064,10 +1064,49 @@ StatusOr<WindowOrderTerm> ParseOrderingTerm(const GoogleSqlAstNode* term) {
     }
   }
   std::string direction = UpperCopy(term->detail);
-  if (direction.empty()) {
-    direction = UpperCopy(SliceSource(term));
+  if (!direction.empty()) {
+    parsed.ascending = direction.find("DESC") == std::string::npos;
+  } else {
+    // When the AST node omits detail, inspect only the trailing keyword tokens
+    // of the source slice (stripping optional trailing NULLS FIRST/LAST) so an
+    // identifier containing "DESC" (e.g. `description`) is not misclassified.
+    const std::string upper_source = UpperCopy(SliceSource(term));
+    auto is_ident = [](unsigned char c) {
+      return std::isalnum(c) != 0 || c == '_';
+    };
+    auto trim_right = [](std::string_view& sv) {
+      while (!sv.empty() &&
+             std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+        sv.remove_suffix(1);
+      }
+    };
+    auto pop_trailing_word = [&](std::string_view& sv) -> std::string_view {
+      trim_right(sv);
+      size_t end = sv.size();
+      while (end > 0 && is_ident(static_cast<unsigned char>(sv[end - 1]))) {
+        --end;
+      }
+      if (end == sv.size()) {
+        return {};
+      }
+      if (end > 0 && (sv[end - 1] == '.' || sv[end - 1] == '`' ||
+                      sv[end - 1] == '\'' || sv[end - 1] == '"')) {
+        return {};
+      }
+      std::string_view word = sv.substr(end);
+      sv.remove_suffix(word.size());
+      return word;
+    };
+    std::string_view sv(upper_source);
+    std::string_view last = pop_trailing_word(sv);
+    if (last == "FIRST" || last == "LAST") {
+      std::string_view prev = pop_trailing_word(sv);
+      if (prev == "NULLS") {
+        last = pop_trailing_word(sv);
+      }
+    }
+    parsed.ascending = last != "DESC";
   }
-  parsed.ascending = direction.find("DESC") == std::string::npos;
   if (collate != nullptr && parsed.expression) {
     ASSIGN_OR_RETURN(Expression, collated,
                      (MakeCollateCall(std::move(parsed.expression), *collate)));
@@ -1144,13 +1183,17 @@ StatusOr<LambdaBindingResult> BindLambdaBody(const GoogleSqlAstNode& lambda) {
                                 .arguments = &bound,
                                 .mask_depth = t_udf_bound_masks.size()};
   t_udf_frames.push_back(frame);
+  struct LambdaFramePopGuard {
+    ~LambdaFramePopGuard() {
+      t_udf_frames.pop_back();
+      t_lambda_frame_storage().pop_back();
+    }
+  } frame_guard;
   Status st_body = [&]() -> Status {
     ASSIGN_OR_RETURN(Expression, h_tmp_1581, (VisitExpression(*body)));
     result.body = std::move(h_tmp_1581);
     return Status::kSuccess;
   }();
-  t_udf_frames.pop_back();
-  t_lambda_frame_storage().pop_back();
   if (st_body != Status::kSuccess) {
     return st_body;
   }
@@ -1529,7 +1572,8 @@ StatusOr<Expression> VisitFunction(
                child->kind != "HavingModifier" && child->kind != "OrderBy" &&
                child->kind != "LimitOffset";
       });
-  arguments.reserve(static_cast<size_t>(argument_count) + static_cast<size_t>(median_alias));
+  arguments.reserve(static_cast<size_t>(argument_count) +
+                    static_cast<size_t>(median_alias));
   AggregateHavingModifier having = AggregateHavingModifier::kNone;
   Expression having_condition;
   Expression where_filter;
@@ -1616,11 +1660,15 @@ StatusOr<Expression> VisitFunction(
           }
         }
       }
-      if (child.Child("Offset") != nullptr) {
-        // There is no inner-offset slot: silently dropping OFFSET would
-        // return rows from the start instead of the requested offset, so
-        // fail loudly like the non-literal LIMIT case above.
-        return AstError<Expression>("aggregate OFFSET is not supported");
+      for (const auto& lo_child : child.children) {
+        if (lo_child != nullptr && lo_child->kind != "Limit") {
+          // There is no inner-offset slot: silently dropping OFFSET would
+          // return rows from the start instead of the requested offset, so
+          // fail loudly like the non-literal LIMIT case above. The pinned
+          // parser emits OFFSET as a direct sibling of `Limit` (e.g.
+          // `IntLiteral`), while older dumps wrap it in `"Offset"`.
+          return AstError<Expression>("aggregate OFFSET is not supported");
+        }
       }
       continue;
     }
@@ -2284,7 +2332,29 @@ StatusOr<std::string> InferSubqueryArrayElementType(
   if (select_list == nullptr) {
     return std::string{};
   }
-  for (const GoogleSqlAstNode* column : select_list->Children("SelectColumn")) {
+  const std::string upper_select_detail = UpperCopy(select->detail);
+  const GoogleSqlAstNode* select_as = select->Child("SelectAs");
+  const GoogleSqlAstNode* as_struct = select->Child("AsStruct");
+  const bool as_value =
+      select_as != nullptr &&
+      UpperCopy(select_as->detail).find("VALUE") != std::string::npos;
+  const bool folds_columns_to_single_value =
+      as_struct != nullptr || (select_as != nullptr && !as_value) ||
+      (upper_select_detail.find("AS_MODE=") != std::string::npos &&
+       upper_select_detail.find("AS_MODE=VALUE") == std::string::npos);
+  if (folds_columns_to_single_value) {
+    // SELECT AS STRUCT / SELECT AS <ProtoType> folds multiple SelectColumn
+    // items into a single struct or proto value; defer element type inference
+    // to runtime rather than rejecting multi-column lists or mis-typing the
+    // element as the first field's scalar type.
+    return std::string{};
+  }
+  const auto select_columns = select_list->Children("SelectColumn");
+  if (select_columns.size() > 1) {
+    return AstError<std::string>(
+        "ARRAY subquery must produce exactly one column");
+  }
+  for (const GoogleSqlAstNode* column : select_columns) {
     const GoogleSqlAstNode* expression_node = nullptr;
     for (const auto& child : column->children) {
       if (child->kind != "Alias") {
@@ -2775,6 +2845,14 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
             return AstError<Expression>(
                 "aggregate LIMIT must be a constant integer");
           }
+        }
+      }
+      for (const auto& lo_child : child.children) {
+        if (lo_child != nullptr && lo_child->kind != "Limit") {
+          // There is no inner-offset slot on analytic aggregates either:
+          // reject any OFFSET sibling (bare literal or Offset wrapper)
+          // instead of silently returning rows from offset 0.
+          return AstError<Expression>("aggregate OFFSET is not supported");
         }
       }
       continue;
@@ -3753,9 +3831,9 @@ StatusOr<Expression> VisitExpression(
     if (node.detail == "-") {
       if (node.children[0]->kind == "IntLiteral" &&
           (node.children[0]->detail.size() <= 2 ||
-            node.children[0]->detail[0] != '0' ||
-            (node.children[0]->detail[1] != 'x' &&
-             node.children[0]->detail[1] != 'X'))) {
+           node.children[0]->detail[0] != '0' ||
+           (node.children[0]->detail[1] != 'x' &&
+            node.children[0]->detail[1] != 'X'))) {
         ASSIGN_OR_RETURN(uint64_t, magnitude,
                          ParseUnsignedLiteral(*node.children[0]));
         constexpr uint64_t kInt64MinMagnitude = uint64_t{1} << 63;
@@ -3934,18 +4012,6 @@ StatusOr<Expression> VisitExpression(
     }
     ASSIGN_OR_RETURN(Expression, h_idx, (VisitExpression(*index_node)));
     return FunctionCallExp(fn, {std::move(base), std::move(h_idx)});
-  }
-
-  if (node.kind == "BitwiseShiftExpression") {
-    // `expr << n` / `expr >> n`: children are [expr, Location, n].
-    if (node.children.size() < 3) {
-      return AstError<Expression>("GoogleSQL AST: malformed shift expression");
-    }
-    const bool left_shift = node.detail == "<<";
-    ASSIGN_OR_RETURN(Expression, h_sa, (VisitExpression(*node.children[0])));
-    ASSIGN_OR_RETURN(Expression, h_sb, (VisitExpression(*node.children[2])));
-    return FunctionCallExp(left_shift ? "__shift_left" : "__shift_right",
-                           {std::move(h_sa), std::move(h_sb)});
   }
 
   if (node.kind == "DotStar") {
@@ -5027,7 +5093,8 @@ bool NeedsRelationalEvaluation(
         }
       }
       static const bool scalar_functions_cascades = [] {
-        const char* hatch = ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
+        const char* hatch =
+            ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
         return hatch != nullptr && std::string_view(hatch) == "1";
       }();
       return !scalar_functions_cascades;

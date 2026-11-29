@@ -203,6 +203,14 @@ LsmIndexIterator& LsmIndexIterator::operator--() {
   if (!IsValid()) {
     return *this;
   }
+  if (scan_cursor_ != nullptr && status_ == Status::kSuccess) {
+    const Status cursor_status = scan_cursor_->status();
+    if (cursor_status != Status::kSuccess) {
+      status_ = cursor_status;
+      valid_ = false;
+      return *this;
+    }
+  }
   if (idx_ == 0) {
     valid_ = false;
   } else {
@@ -215,11 +223,11 @@ bool LsmIndexIterator::SeekBefore(std::string_view key) {
   if (scan_cursor_ != nullptr || status_ != Status::kSuccess) {
     return false;
   }
-  const auto it = std::lower_bound(
-      entries_.begin(), entries_.end(), key,
-      [](const auto& entry, std::string_view bound) {
-        return entry.first < bound;
-      });
+  const auto it =
+      std::lower_bound(entries_.begin(), entries_.end(), key,
+                       [](const auto& entry, std::string_view bound) {
+                         return entry.first < bound;
+                       });
   if (it == entries_.begin()) {
     valid_ = false;
     idx_ = 0;

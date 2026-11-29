@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f3cc82c54e
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -17,17 +18,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CountryReturn_FractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f3cc82c54e.V1 (list_sum_congr_nat nat_cast_sum)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa.V1 (rsumN_add rsumN_const_mul rsumN_mul_const)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828.V1 (rsumN rsumN_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.CountryReturn
 
-private theorem nat_cast_sum {α} (l : List α) (f : α → Nat) :
-    ((l.map f).sum : Int) = (l.map (fun x => (f x : Int))).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
 private theorem countP_eq_sum {α} (l : List α) (p : α → Bool) :
     l.countP p = (l.map (fun x => if p x then (1 : Nat) else 0)).sum := by
@@ -72,11 +69,6 @@ private theorem support4_eq (n : Nat) (db : DB) (b : Bind) :
     support n db (⟨2, 0, 4⟩ : Atom) pattern b = s4 n db b := by
   simp [support, pattern, s4, rsumN, countP_eq_sum, binN_eq_ind]
 
-private theorem list_sum_congr_nat {α} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x = g x) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih (fun x hx => h x (by simp [hx])), h a (by simp)]
 
 private theorem rsumN_congr (n : Nat) {f g : Nat → Nat} (h : ∀ i, i < n → f i = g i) :
     rsumN n f = rsumN n g := by

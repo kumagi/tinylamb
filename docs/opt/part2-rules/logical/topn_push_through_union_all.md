@@ -1,7 +1,7 @@
 # topn_push_through_union_all
 
 - 状態: draft / 更新: 2026-11-17
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"topn_push_through_union_all"`、パターン: `TopN(Any("input"))`、target: `LogicalOperator::kTopN`）
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"topn_push_through_union_all"`、パターン: `TopN(Any("input"))`、target: `LogicalOperator::kTopN`）
 
 ## 概要
 

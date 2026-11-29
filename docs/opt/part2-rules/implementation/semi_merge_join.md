@@ -72,10 +72,16 @@ graph TD
   const auto estimated_rows = static_cast<double>(merge->EmitRowCount());
 ```
 
-局所コスト（`local_cost`）は、左右の走査コスト $|L| + |R|$ に加え、入力ノードがキー順序を満たしていない場合に挿入される `SortPlan` のソート費用（$N \log_2 N$）を加算した値となります。
+局所コスト（`local_cost`）は、左右の走査コスト $|L| + |R|$ を基準とし、両入力がすでに結合キー順に整列済みかつ $\max(|L|, |R|) \ge 1024$（`kOrderedMergeJoinRowsThreshold`）の場合は 20% 割引（`local_cost *= 0.8`）を適用します。入力ノードがキー順序を満たしていない場合は、挿入される `SortPlan` のソート費用（$N \log_2 N$）を加算します。
 
 ```cpp
   double local_cost = left.estimated_rows + right.estimated_rows;
+  constexpr double kOrderedMergeJoinRowsThreshold = 1024.0;
+  if (left_ordered && right_ordered &&
+      std::max(left.estimated_rows, right.estimated_rows) >=
+          kOrderedMergeJoinRowsThreshold) {
+    local_cost *= 0.8;
+  }
   if (!left_ordered) {
     local_cost += left.estimated_rows *
                   std::log2(std::max(2.0, left.estimated_rows));

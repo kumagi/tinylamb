@@ -113,6 +113,18 @@ TEST_F(PageManagerTest, GetPageAccountingConcurrentWithPageWrites) {
   std::atomic<bool> done{false};
   std::vector<std::thread> readers;
   readers.reserve(4);
+  struct ReadersJoinGuard {
+    std::atomic<bool>& stop;
+    std::vector<std::thread>& threads;
+    ~ReadersJoinGuard() {
+      stop.store(true, std::memory_order_relaxed);
+      for (auto& t : threads) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+    }
+  } readers_guard{done, readers};
   for (int i = 0; i < 4; ++i) {
     readers.emplace_back([&] {
       while (!done.load(std::memory_order_relaxed)) {
@@ -454,6 +466,16 @@ TEST_F(PageManagerTest, CheckpointLsmRotationSerializesWithConcurrentFlushes) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
   });
+  struct ThreadJoinGuard {
+    std::atomic<bool>& stop_flag;
+    std::thread& worker;
+    ~ThreadJoinGuard() {
+      stop_flag.store(true, std::memory_order_relaxed);
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  } ckpter_guard{stop_ckpt, ckpter};
 
   for (int chunk = 0; chunk < kChunks; ++chunk) {
     auto txn = tm_->Begin();
@@ -557,23 +579,30 @@ TEST_F(PageManagerTest, AuditCheckpointCountsAreBoundedBeforeAllocation) {
     const auto append = [&]<typename T>(T value) {
       bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
     };
-    append(uint32_t{2});
-    append(uint64_t{0});   // replay start
-    append(uint64_t{0});   // transaction high-water
-    append(uint64_t{11});  // page high-water
-    append(uint32_t{0});   // free pages
-    append(uint32_t{rows ? 1U : 0U});
+    append(uint32_t{4});   // kFuzzyCheckpointVersion
+    append(uint64_t{0});   // replay_lsn
+    append(uint64_t{0});   // persisted_max_txn
+    append(uint32_t{0});   // has_blocks_file
+    append(uint64_t{0});   // ckpt_blocks_gen
+    append(uint32_t{0});   // has_lsm_file
+    append(uint64_t{0});   // ckpt_lsm_gen
+    append(uint64_t{11});  // max_pid
+    append(uint32_t{0});   // free_range_count
     if (rows) {
-      append(uint64_t{11});
-      append(uint64_t{0});
-      append(uint64_t{0});
-      append(uint64_t{0});
-      append(std::numeric_limits<uint32_t>::max());
-      append(uint32_t{0});
+      append(uint32_t{1});   // chunk_count
+      append(uint64_t{11});  // pid
+      // Clear the top two tag bits (columnar stub / disk-backed) so the
+      // resident-row nslots bounds check is exercised directly.
+      append(uint32_t{0x3FFFFFFFU});  // nslots (> kMaxColumnarRows)
+      append(uint64_t{0});            // prev_pid
+      append(uint64_t{0});            // next_pid
+      append(uint64_t{0});            // link_lsn
     } else {
-      append(uint32_t{1});
-      append(uint64_t{12});
-      append(std::numeric_limits<uint32_t>::max());
+      append(uint32_t{0});   // chunk_count == 0 (end of block chunks)
+      append(uint32_t{1});   // num_trees
+      append(uint64_t{12});  // tid
+      append(uint8_t{0});    // kLsmTreeStorageInline
+      append(std::numeric_limits<uint32_t>::max());  // nentries
     }
     append(Crc32C(bytes.data(), bytes.size()));
     // Give each shape its own file: writing both to the fixture's prefix_.db
@@ -971,6 +1000,143 @@ TEST_F(PageManagerTest,
   ASSIGN_OR_ASSERT_FAIL(std::string, recovered, pm_->LsmRead(tree, "dup_key"));
   EXPECT_EQ(decode_positions(recovered),
             (std::vector<RowPosition>{pos0, pos2}));
+}
+
+TEST_F(PageManagerTest,
+       MultiTxnNonUniqueIndexListOutOfOrderCommitAndFuzzyCheckpointRecovery) {
+  constexpr page_id_t tree = 77778;
+  const RowPosition pos0(12, 0);
+  const RowPosition pos1(12, 1);
+  const RowPosition pos2(12, 2);
+  const auto encode_positions = [](std::initializer_list<RowPosition> rps) {
+    std::vector<TestIndexEntry> entries;
+    for (const RowPosition& rp : rps) {
+      entries.push_back(TestIndexEntry{.pos = rp, .include = Row()});
+    }
+    return Encode(entries);
+  };
+  const auto decode_sorted_positions = [](std::string_view bytes) {
+    StatusOr<std::vector<TestIndexEntry>> decoded =
+        Decode<std::vector<TestIndexEntry>>(bytes);
+    EXPECT_EQ(decoded.GetStatus(), Status::kSuccess);
+    std::vector<RowPosition> out;
+    if (decoded.HasValue()) {
+      out.reserve(decoded.Value().size());
+      for (const TestIndexEntry& e : decoded.Value()) {
+        out.push_back(e.pos);
+      }
+      std::sort(out.begin(), out.end(),
+                [](const RowPosition& a, const RowPosition& b) {
+                  return std::tie(a.page_id, a.slot) <
+                         std::tie(b.page_id, b.slot);
+                });
+    }
+    return out;
+  };
+
+  {
+    Transaction setup = tm_->Begin();
+    ASSERT_SUCCESS(
+        pm_->LsmInsert(setup, tree, "dup_key", encode_positions({pos0})));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const lsn_t recovery_anchor_lsn = logger_->BufferedLSN();
+  Transaction t1 = tm_->Begin();
+  Transaction t2 = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmDelete(t1, tree, "dup_key"));
+  ASSERT_SUCCESS(pm_->LsmInsert(t1, tree, "dup_key", encode_positions({pos1})));
+  ASSERT_SUCCESS(
+      pm_->LsmUpdate(t2, tree, "dup_key", encode_positions({pos1, pos2})));
+
+  ASSERT_SUCCESS(t2.PreCommit());
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(recovery_anchor_lsn));
+  ASSERT_SUCCESS(t1.PreCommit());
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, after_commits,
+                        pm_->LsmRead(tree, "dup_key"));
+  EXPECT_EQ(decode_sorted_positions(after_commits),
+            (std::vector<RowPosition>{pos1, pos2}));
+
+  pm_->DropAllState();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
+  ASSERT_SUCCESS(rm_->RecoverFrom(0, tm_.get()));
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, recovered, pm_->LsmRead(tree, "dup_key"));
+  EXPECT_EQ(decode_sorted_positions(recovered),
+            (std::vector<RowPosition>{pos1, pos2}));
+}
+
+TEST_F(PageManagerTest, ConcurrentLsmReadsSurviveCheckpointFileRotation) {
+  constexpr int kTrees = 4;
+  constexpr int kKeysPerTree = 64;
+  const std::string payload(1024, 'v');
+
+  {
+    Transaction setup = tm_->Begin();
+    for (int t = 0; t < kTrees; ++t) {
+      const page_id_t tree = 91000 + t;
+      for (int k = 0; k < kKeysPerTree; ++k) {
+        ASSERT_SUCCESS(pm_->LsmInsert(
+            setup, tree, "k" + std::to_string(k),
+            payload + ":" + std::to_string(t) + ":" + std::to_string(k)));
+      }
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> failures{0};
+  std::vector<std::jthread> readers;
+  readers.reserve(4);
+  for (int r = 0; r < 4; ++r) {
+    readers.emplace_back([&, r] {
+      int iter = 0;
+      while (!stop.load(std::memory_order_relaxed)) {
+        const int t = (r + iter) % kTrees;
+        const int k = (r * 7 + iter) % kKeysPerTree;
+        const page_id_t tree = 91000 + t;
+        const std::string key = "k" + std::to_string(k);
+        const std::string expected =
+            payload + ":" + std::to_string(t) + ":" + std::to_string(k);
+        const StatusOr<std::string> got = pm_->LsmRead(tree, key);
+        if (!got.HasValue() || got.Value() != expected) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+        Status scan_st = Status::kSuccess;
+        const auto rows =
+            pm_->LsmScanRange(tree, key, key, true, nullptr, &scan_st);
+        if (scan_st != Status::kSuccess || rows.size() != 1U ||
+            rows[0].second != expected) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+        ++iter;
+      }
+    });
+  }
+
+  for (int round = 0; round < 12; ++round) {
+    Transaction writer = tm_->Begin();
+    for (int t = 0; t < kTrees; ++t) {
+      const page_id_t tree = 91000 + t;
+      ASSERT_SUCCESS(pm_->LsmInsert(writer, tree,
+                                    "extra_" + std::to_string(round), payload));
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  readers.clear();
+  EXPECT_EQ(failures.load(), 0);
+
+  pm_->DropAllState();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
+  ASSIGN_OR_ASSERT_FAIL(std::string, reloaded, pm_->LsmRead(91000, "k0"));
+  EXPECT_EQ(reloaded, payload + ":0:0");
 }
 
 TEST_F(PageManagerTest, EvictsColdCommittedPagesToDiskAndReloadsOnAccess) {

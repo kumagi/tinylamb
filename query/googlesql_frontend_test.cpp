@@ -863,9 +863,10 @@ TEST(GoogleSqlFrontendTest, SilentExitZeroBinaryIsNotAcceptedAsParse) {
   const char* previous = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
   const std::optional<std::string> restore =
       previous == nullptr ? std::nullopt : std::optional<std::string>(previous);
-  ASSERT_EQ(
-      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", "/bin/true", 1),
-      0);
+  const char* const true_bin =
+      std::filesystem::exists("/bin/true") ? "/bin/true" : "/usr/bin/true";
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", true_bin, 1),
+            0);
   const UnwindGuard restore_bin([&] {
     if (restore) {
       ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", restore->c_str(),

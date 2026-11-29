@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_3eab59a5d5
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3a69c05eb4
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,14 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_MonotoneBreaks_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3a69c05eb4.V1 (decideToNat_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_3eab59a5d5.V1 (edges_append_cons)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.MonotoneBreaks
 
 
-private theorem decideToNat_eq (p : Prop) [Decidable p] : (decide p).toNat = if p then 1 else 0 := by
-  by_cases h : p <;> simp [h]
 
 private theorem stitchMonotone : stitch agg := by
   intro a b

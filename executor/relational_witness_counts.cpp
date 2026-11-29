@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -132,8 +134,9 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     return std::optional<Relation>{};
   }
 
-  // Check ORDER BY: empty or ORDER BY prio_slot [ASC|DESC].
+  // Check ORDER BY: empty or ORDER BY prio_slot [ASC|DESC] [NULLS FIRST|LAST].
   bool ord_desc = false;
+  bool ord_nulls_first = true;
   if (!statement.OrderBy().empty()) {
     if (statement.OrderBy().size() != 1) {
       return std::optional<Relation>{};
@@ -149,6 +152,7 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
       return std::optional<Relation>{};
     }
     ord_desc = !ob.ascending;
+    ord_nulls_first = ob.nulls_first.value_or(ob.ascending);
   }
 
   // Parse WHERE conjuncts: date bounds on one outer DATE column + 1 EXISTS
@@ -264,7 +268,10 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
   if (!exists_sub->WithQueries().empty() || !exists_sub->UnionAll().empty() ||
       exists_sub->GetSetOperationTree() != nullptr ||
       !exists_sub->GroupBy().empty() || exists_sub->Having() ||
-      !exists_sub->WhereClause() || exists_sub->Sources().size() != 1) {
+      !exists_sub->WhereClause() || exists_sub->Sources().size() != 1 ||
+      exists_sub->HasLimit() || exists_sub->Offset() != 0 ||
+      exists_sub->Qualify() || exists_sub->AsStruct() ||
+      exists_sub->ForUpdate() || HasWindowFunctions(*exists_sub)) {
     return std::optional<Relation>{};
   }
   const SelectSource& lsrc = exists_sub->Sources()[0];
@@ -429,11 +436,59 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     return std::optional<Relation>(make_empty());
   }
 
-  // Build compact bit-packed demand set `pending_bits` + `retired_bits`
-  // (750 KB for 6M key span) instead of 1 byte/key, avoiding page-fault
-  // overhead while retiring each key at most once (RetireWitness_sound).
-  const uint64_t ok_span = static_cast<uint64_t>(ok_max - ok_min) + 1;
-  const bool use_bitset = (ok_span <= 64000000);
+  // Build compact strided bit-packed demand set `pending_bits` + `retired_bits`
+  // instead of falling back to FlatIntKeyMap on wide strided key domains such
+  // as SF=30 TPC-H `o_orderkey` (180M raw span, stride 4 -> 45M slots = 5.6 MB)
+  // (Lean proofs: RetireWitness_sound,
+  // SF30ScalingAndJoinCliffs::StridedDenseBitsetSound).
+  const uint64_t ok_diff =
+      static_cast<uint64_t>(ok_max) - static_cast<uint64_t>(ok_min);
+  uint64_t ok_stride = 0;
+  for (const auto& v : w_orders) {
+    for (const QualOrder& q : v) {
+      const uint64_t d =
+          static_cast<uint64_t>(q.key) - static_cast<uint64_t>(ok_min);
+      if (d != 0) {
+        ok_stride = ok_stride == 0 ? d : std::gcd(ok_stride, d);
+        if (ok_stride == 1) {
+          break;
+        }
+      }
+    }
+    if (ok_stride == 1) {
+      break;
+    }
+  }
+  if (ok_stride == 0) {
+    ok_stride = 1;
+  }
+  const bool stride_pow2 = (ok_stride & (ok_stride - 1)) == 0;
+  const unsigned stride_shift =
+      stride_pow2 ? static_cast<unsigned>(std::countr_zero(ok_stride)) : 0U;
+  const uint64_t stride_mask = ok_stride - 1ULL;
+  const uint64_t ok_scaled_diff = ok_diff / ok_stride;
+  const bool use_bitset = (ok_scaled_diff < 256000000ULL);
+  const uint64_t ok_span = use_bitset ? (ok_scaled_diff + 1ULL) : 0ULL;
+  auto key_to_slot = [&](int64_t key, size_t* out_slot) noexcept -> bool {
+    const uint64_t d =
+        static_cast<uint64_t>(key) - static_cast<uint64_t>(ok_min);
+    if (ok_stride == 1) {
+      *out_slot = static_cast<size_t>(d);
+      return true;
+    }
+    if (stride_pow2) {
+      if ((d & stride_mask) != 0) {
+        return false;
+      }
+      *out_slot = static_cast<size_t>(d >> stride_shift);
+      return true;
+    }
+    if ((d % ok_stride) != 0) {
+      return false;
+    }
+    *out_slot = static_cast<size_t>(d / ok_stride);
+    return true;
+  };
   std::vector<uint64_t> pending_bits;
   std::vector<std::atomic<uint64_t>> retired_bits;
   FlatIntKeyMap<uint8_t> pending_map;
@@ -446,7 +501,8 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     }
     for (const auto& v : w_orders) {
       for (const QualOrder& q : v) {
-        const auto off = static_cast<size_t>(q.key - ok_min);
+        size_t off = 0;
+        key_to_slot(q.key, &off);
         pending_bits[off >> 6] |= (uint64_t{1} << (off & 63));
       }
     }
@@ -502,7 +558,10 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
           continue;
         }
         if (use_bitset) {
-          const auto off = static_cast<size_t>(k - ok_min);
+          size_t off = 0;
+          if (!key_to_slot(k, &off)) {
+            continue;
+          }
           const size_t wi = off >> 6;
           const uint64_t mask = uint64_t{1} << (off & 63);
           if ((pending_bits[wi] & mask) == 0 ||
@@ -549,7 +608,8 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     for (const QualOrder& q : w_orders[w]) {
       bool is_retired = false;
       if (use_bitset) {
-        const auto off = static_cast<size_t>(q.key - ok_min);
+        size_t off = 0;
+        key_to_slot(q.key, &off);
         is_retired = (retired_bits[off >> 6].load(std::memory_order_relaxed) &
                       (uint64_t{1} << (off & 63))) != 0;
       } else {
@@ -596,7 +656,7 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
   }
   std::ranges::sort(out_pairs, [&](const auto& a, const auto& b) {
     if (a.first.IsNull() != b.first.IsNull()) {
-      return ord_desc ? !a.first.IsNull() : a.first.IsNull();
+      return ord_nulls_first ? a.first.IsNull() : !a.first.IsNull();
     }
     if (a.first.IsNull()) {
       return false;
@@ -908,11 +968,12 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
     c_min = std::min(c_min, c_pk.min_int);
     c_max = std::max(c_max, c_pk.max_int);
   }
-  if (has_null_cust || c_min > c_max ||
-      static_cast<uint64_t>(c_max - c_min) + 1 > 20000000) {
+  const uint64_t c_diff =
+      static_cast<uint64_t>(c_max) - static_cast<uint64_t>(c_min);
+  if (has_null_cust || c_min > c_max || c_diff >= 20000000ULL) {
     return std::optional<Relation>{};
   }
-  const size_t span = static_cast<size_t>(c_max - c_min) + 1;
+  const size_t span = static_cast<size_t>(c_diff) + 1;
   std::vector<uint8_t> cust_present(span, 0);
   // Note: GROUP BY c_custkey collapses duplicate c_custkey rows into 1 group
   // (with COUNT(o_orderkey) multiplied by customer multiplicity if duplicated).
@@ -933,7 +994,9 @@ StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
       const LSTablePageBlock& blk = c_store->blocks[b];
       const auto& c_pk = blk.columns[c_pk_slot];
       for (uint32_t r = 0; r < blk.row_count; ++r) {
-        const auto off = static_cast<size_t>(c_pk.IntAt(r) - c_min);
+        const auto off =
+            static_cast<size_t>(static_cast<uint64_t>(c_pk.IntAt(r)) -
+                                static_cast<uint64_t>(c_min));
         if (seen_c[off].exchange(1, std::memory_order_relaxed) != 0) {
           dup_c.store(true, std::memory_order_relaxed);
           return;

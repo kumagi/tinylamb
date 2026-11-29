@@ -533,14 +533,15 @@ TEST(PipelineP3bTest, OocGroupAggMixedDistinctSkewReturnsTooBigData) {
   }
   auto cnt_distinct = std::make_shared<AggregateExpression>(
       AggregationType::kCount, ColumnValueExp("v"), true);
-  auto sum_k = std::make_shared<AggregateExpression>(
-      AggregationType::kSum, ColumnValueExp("k"), false);
+  auto cnt_distinct_k = std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("k"), true);
   Schema out_schema("gdm_out", {Column("grp", ValueType::kInt64),
                                 Column("cd", ValueType::kInt64),
-                                Column("s", ValueType::kInt64)});
+                                Column("cdk", ValueType::kInt64)});
   auto sink = std::make_shared<OocGroupAggSink>(
       schema, std::vector<Expression>{ColumnValueExp("grp")},
-      std::vector<const AggregateExpression*>{cnt_distinct.get(), sum_k.get()},
+      std::vector<const AggregateExpression*>{cnt_distinct.get(),
+                                              cnt_distinct_k.get()},
       out_schema);
   Status st;
   std::vector<Row> out = ExecuteSink(out_schema, std::move(input), sink, &st);

@@ -97,12 +97,12 @@ bool BatchMayMatch(  // NOLINT(misc-no-recursion)
   }
   // Zone maps are indexed by the input chunk's physical slot, but `schema`
   // is only the Selection's declared input schema. If a projection below us
-  // renamed or reordered columns, `schema.Offset(name)` would name a slot
-  // that holds a different column in `chunk`, and pruning on that zone map
-  // could discard rows that actually match. Stay conservative unless this
-  // chunk really carries the declared layout -- the same guard the SIMD
-  // fast path in AppendSelected applies before using a schema-derived slot.
-  if (!chunk.HasLayout(schema)) {
+  // renamed or reordered columns (including swapping two same-typed columns),
+  // `schema.Offset(name)` would name a slot that holds a different column in
+  // `chunk`, and pruning on that zone map could discard rows that actually
+  // match. Stay conservative unless this chunk explicitly carries the declared
+  // column names and types in order.
+  if (!chunk.HasNamedLayout(schema)) {
     return true;
   }
   const int offset = schema.Offset((*column)->AsColumnValue().GetColumnName());
@@ -198,6 +198,7 @@ size_t Selection::NextBatch(DataChunk* destination, size_t max_rows) {
     const size_t requested = max_rows - destination->Size();
     if (src_->NextBatch(&input_batch_, requested) == 0) {
       if (src_->GetStatus() != Status::kSuccess) {
+        destination->Reset();
         FailWith(src_->GetStatus());
         return 0;
       }
@@ -205,6 +206,7 @@ size_t Selection::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     AppendSelected(input_batch_, destination);
     if (GetStatus() != Status::kSuccess) {
+      destination->Reset();
       return 0;
     }
   }
@@ -218,7 +220,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
   }
   std::optional<ColumnVector> predicates;
   rows_seen_ += input.Size();
-  if (simd_filter_.enabled && input.HasLayout(schema_)) {
+  if (simd_filter_.enabled && input.HasNamedLayout(schema_)) {
     const ColumnVector& simd_column = input.ColumnAt(simd_filter_.column);
     const ZoneMap& simd_zone = input.ZoneMapAt(simd_filter_.column);
     if (simd_column.Type() == schema_.GetColumn(simd_filter_.column).Type() &&
@@ -303,7 +305,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
   // storage.  Only fire when the runtime batch really carries a signed
   // INT64 layout: an unsigned column under a signed schema would compare
   // UINT64 > INT64_MAX keys wrong with ICmpSLT/SGT.
-  if (jit_filter_ && input.HasLayout(schema_) &&
+  if (jit_filter_ && input.HasNamedLayout(schema_) &&
       input.ColumnAt(jit_column_).Type() == ValueType::kInt64 &&
       !input.ColumnAt(jit_column_).IsUnsigned() &&
       input.ZoneMapAt(jit_column_).Initialized() &&
@@ -326,7 +328,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
     }
     return;
   }
-  if (jit_branchless_ && input.HasLayout(schema_)) {
+  if (jit_branchless_ && input.HasNamedLayout(schema_)) {
     const auto& ref_cols = jit_branchless_->ReferencedColumns();
     bool layout_ok = true;
     for (uint16_t col_idx : ref_cols) {

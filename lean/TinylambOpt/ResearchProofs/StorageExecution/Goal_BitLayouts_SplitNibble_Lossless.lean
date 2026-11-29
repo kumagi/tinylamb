@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_23d647531d
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_SplitNibble_Lossless
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_23d647531d.V1 (atByte_little file_testBit testBit_foldl_row)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (mem_lanes sum_testBit_eq_mod testBit_or_iff testBit_two_pow)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -29,52 +31,10 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.SplitNibble
 #eval (fetch layout 9 9 8 (atByte (file layout 9 [31, 0, 7, 255, 16, 3, 9, 2, 77]))) == 77 % 512
 
 
-private theorem atByte_little (n k j : Nat) (hj : j < k) :
-    atByte (little n k) j = (n / 256 ^ j) % 256 := by
-  unfold atByte little
-  have hj' : j < (List.range k).length := by simpa [List.length_range] using hj
-  simp [List.getElem?_eq_getElem (by simp [List.length_map, List.length_range, hj] :
-    j < ((List.range k).map (fun i => (n / 256 ^ i) % 256)).length)]
-
-private theorem file_testBit (l : Layout) (w : Nat) (xs : List Nat) (j r : Nat)
-    (hj : j < byteCount (l.capacity xs.length w)) (hr : r < 8) :
-    (atByte (file l w xs) j).testBit r = (image l w xs).testBit (j * 8 + r) := by
-  unfold file
-  rw [atByte_little _ _ j hj]
-  have h256 : (256 : Nat) = 2 ^ 8 := by decide
-  have hp : (2 ^ 8) ^ j = 2 ^ (8 * j) := by rw [← Nat.pow_mul]
-  rw [h256, hp, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
-  simp only [hr, decide_true, Bool.true_and]
-  congr 1
-  omega
 
 
 
-private theorem testBit_foldl_row (f : Nat → Nat) (cond : Nat → Bool) (bs : List Nat) (acc : Nat) (p : Nat)
-    (hinj : ∀ a ∈ bs, ∀ b ∈ bs, f a = f b → a = b) :
-    ((bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc).testBit p) =
-    (acc.testBit p || (bs.any (fun b => cond b && decide (f b = p)))) := by
-  induction bs generalizing acc with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      have hinj_bs : ∀ a ∈ bs, ∀ c ∈ bs, f a = f c → a = c :=
-        fun a ha c hc => hinj a (List.mem_cons_of_mem _ ha) c (List.mem_cons_of_mem _ hc)
-      by_cases hc : cond b = true
-      · rw [ite_eq_left hc]
-        rw [ih (acc ||| 2 ^ f b) hinj_bs]
-        rw [testBit_or_iff, testBit_two_pow]
-        simp only [hc, Bool.true_and]
-        by_cases hfb : f b = p
-        · subst hfb
-          simp
-        · have hd : decide (f b = p) = false := decide_eq_false hfb
-          rw [hd]
-          cases acc.testBit p <;> cases bs.any (fun a => cond a && decide (f a = p)) <;> simp
-      · have hc' : cond b = false := Bool.eq_false_iff.mpr hc
-        rw [ite_eq_right (by simp [hc'])]
-        rw [ih acc hinj_bs]
-        simp [hc']
+
 
 private theorem testBit_image (l : Layout) (w : Nat) (xs : List Nat) (p : Nat)
     (hno : ∀ i j a b, i < xs.length → j < xs.length → a < w → b < w →

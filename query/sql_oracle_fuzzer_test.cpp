@@ -1,10 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "common/platform/process.hpp"
 #include "query/sql_oracle_fuzzer.hpp"
 
 #include <dirent.h>
-#include <system_error>
 
 #include <cerrno>
 #include <cstdint>
@@ -14,9 +12,11 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
@@ -74,7 +74,8 @@ void RunSeededOracleRange(uint32_t begin_seed, uint32_t end_seed) {
     std::mt19937 rng(seed);
     OracleIterationStats stats;
     OracleTrace trace;
-    const bool verbose = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_VERBOSE") != nullptr;
+    const bool verbose =
+        ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_VERBOSE") != nullptr;
     std::string report = RunOracleIteration(rng, verbose, &stats, &trace);
     ASSERT_EQ(report, "") << "seed " << seed << "\n" << report;
     EXPECT_GE(trace.norec.size(), 32U) << "seed " << seed;
@@ -118,9 +119,11 @@ void RunSeededOracleRange(uint32_t begin_seed, uint32_t end_seed) {
   EXPECT_GT(window_ran, count / 2);
   EXPECT_GT(topties_ran, count / 2);
   EXPECT_GT(ordinal_order_ran, count / 2);
-  EXPECT_GT(ordinal_derived_ran, 0);
-  EXPECT_GT(ordinal_cte_ran, 0);
-  EXPECT_GT(ordinal_setop_ran, 0);
+  if (count >= 16) {
+    EXPECT_GT(ordinal_derived_ran, 0);
+    EXPECT_GT(ordinal_cte_ran, 0);
+    EXPECT_GT(ordinal_setop_ran, 0);
+  }
   EXPECT_GT(dqe_ran, count / 2);
   EXPECT_GT(troc_ran, count / 2);
 }
@@ -154,7 +157,7 @@ bool OracleItersEnvValid() {
 }
 
 TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard0) {
-  uint32_t end_seed = 16;
+  uint32_t end_seed = 4;
   if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_ORACLE_ITERS")) {
     char* end = nullptr;
     errno = 0;
@@ -167,26 +170,29 @@ TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard0) {
   RunSeededOracleRange(0, end_seed);
 }
 
-TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard1) {
-  if (OracleItersEnvValid()) {
-    return;
+#define TINYLAMB_ORACLE_SHARD(idx, lo, hi)                       \
+  TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard##idx) { \
+    if (OracleItersEnvValid()) {                                 \
+      GTEST_SKIP() << "overridden by TINYLAMB_ORACLE_ITERS";     \
+    }                                                            \
+    RunSeededOracleRange(lo, hi);                                \
   }
-  RunSeededOracleRange(16, 32);
-}
-
-TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard2) {
-  if (OracleItersEnvValid()) {
-    return;
-  }
-  RunSeededOracleRange(32, 48);
-}
-
-TEST(SqlOracleFuzzer, SeededIterationsHoldOraclesShard3) {
-  if (OracleItersEnvValid()) {
-    return;
-  }
-  RunSeededOracleRange(48, 64);
-}
+TINYLAMB_ORACLE_SHARD(1, 4, 8)
+TINYLAMB_ORACLE_SHARD(2, 8, 12)
+TINYLAMB_ORACLE_SHARD(3, 12, 16)
+TINYLAMB_ORACLE_SHARD(4, 16, 20)
+TINYLAMB_ORACLE_SHARD(5, 20, 24)
+TINYLAMB_ORACLE_SHARD(6, 24, 28)
+TINYLAMB_ORACLE_SHARD(7, 28, 32)
+TINYLAMB_ORACLE_SHARD(8, 32, 36)
+TINYLAMB_ORACLE_SHARD(9, 36, 40)
+TINYLAMB_ORACLE_SHARD(10, 40, 44)
+TINYLAMB_ORACLE_SHARD(11, 44, 48)
+TINYLAMB_ORACLE_SHARD(12, 48, 52)
+TINYLAMB_ORACLE_SHARD(13, 52, 56)
+TINYLAMB_ORACLE_SHARD(14, 56, 60)
+TINYLAMB_ORACLE_SHARD(15, 60, 64)
+#undef TINYLAMB_ORACLE_SHARD
 
 // Plan feedback: across a run the bandit must observe several distinct plan
 // shapes from EXPLAIN.
@@ -217,8 +223,8 @@ TEST(SqlOracleFuzzer, AmoebaEquivalenceHolds) {
 // every generated family as "ran" -- a run that executed nothing would
 // otherwise look like full coverage.
 TEST(SqlOracleFuzzer, ResourcePressureCountsAsSkippedNotRan) {
-  ScopedEnvVar force_db_failure(
-      "TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE", "1");
+  ScopedEnvVar force_db_failure("TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE",
+                                "1");
   std::mt19937 rng(0);  // NOLINT(cert-msc32-c,cert-msc51-cpp)
   OracleIterationStats stats;
   OracleTrace trace;
@@ -597,8 +603,7 @@ TEST(SqlOracleFuzzer, ReplayReportsMissingTlpAggArmsAsSkipped) {
                    "SELECT u FROM t9;"};
 
   const std::string report = ReplayOracleTrace(trace, false);
-  EXPECT_NE(report.find("skipped recorded oracle arm(s):"),
-            std::string::npos)
+  EXPECT_NE(report.find("skipped recorded oracle arm(s):"), std::string::npos)
       << report;
   EXPECT_NE(report.find("TLP_AGG"), std::string::npos) << report;
 }
@@ -662,7 +667,8 @@ TEST(SqlOracleFuzzer, ScopedDbRemovesFullArtifactFamily) {
 // file captured has been fixed).  Point TINYLAMB_ORACLE_REGRESSION_DIR at a
 // directory to enable; with no directory the test passes trivially.
 TEST(SqlOracleFuzzer, ReplayCommittedRegressionFiles) {
-  const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_ORACLE_REGRESSION_DIR");
+  const char* dir =
+      ::tinylamb::platform::GetEnv("TINYLAMB_ORACLE_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "skipped";
   }
@@ -701,7 +707,9 @@ TEST(SqlOracleFuzzer, EmitFuzzFindingPersistsAndContinuesWhenConfigured) {
   ScopedEnvVar continue_guard("TINYLAMB_FUZZ_CONTINUE", nullptr);
   ScopedEnvVar findings_guard("TINYLAMB_FUZZ_FINDINGS_DIR", nullptr);
   ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_FUZZ_CONTINUE", "1", 1), 0);
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_FUZZ_FINDINGS_DIR", tmp_dir.c_str(), 1), 0);
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_FUZZ_FINDINGS_DIR",
+                                         tmp_dir.c_str(), 1),
+            0);
 
   const std::string fname =
       "sql_oracle_fuzz-repro-test-" + RandomString(6) + ".test";

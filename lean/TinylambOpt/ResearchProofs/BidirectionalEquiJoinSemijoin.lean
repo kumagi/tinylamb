@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.BidirectionalEquiJoinSemijoin
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_05ea403057
 
 /-!
 Proved
@@ -13,6 +14,7 @@ The reference model is defined in
 -/
 
 namespace TinylambOpt.ResearchProofs.BidirectionalEquiJoinSemijoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_05ea403057.V1 (filterMap_filter_eq_self)
 
 open TinylambOpt.ResearchGoals.BidirectionalEquiJoinSemijoin
 
@@ -98,20 +100,6 @@ private theorem memKeyC_of_join {bs' : List RowB} {a b c} (hb : b ∈ bs')
   have hwmem : w ∈ bs'.filterMap RowB.kb2 := by simpa [hzw] using hzmem
   simpa [hkc] using (contains_of_mem hwmem)
 
-private theorem filterMap_filter_eq_self {α β : Type} (p : α → Bool) (f : α → Option β)
-    (xs : List α) (h : ∀ x ∈ xs, (f x).isSome = true → p x = true) :
-    (xs.filter p).filterMap f = xs.filterMap f := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      cases hf : f x with
-      | none =>
-          have ih' := ih (fun y hy hys => h y (by simp [hy]) hys)
-          by_cases hp : p x = true <;> simp [hf, hp, ih']
-      | some y =>
-          have hp : p x = true := h x (by simp) (by simp [hf])
-          have ih' := ih (fun y' hy hys => h y' (by simp [hy]) hys)
-          simp [hf, hp, ih']
 
 private theorem flatMap_congr {α β : Type} (f g : α → List β) (xs : List α)
     (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by

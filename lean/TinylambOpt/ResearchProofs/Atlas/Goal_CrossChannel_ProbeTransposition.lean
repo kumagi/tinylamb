@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_67f25ce7c0
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b2e76f052e
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CrossChannel_ProbeTransposition
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b.V1 (inBox stencilWeight)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_67f25ce7c0.V1 (scan_eq_sum_indicators sum_filter_eq_sum_if sum_map_add sum_map_zero sum_swap)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b2e76f052e.V1 (atPoint_append compile_cons prefixMass_append prefixMass_cons sum_map_mul_left)
 
@@ -25,8 +27,6 @@ open TinylambOpt.ResearchGoals.Atlas.RangePlans.CrossChannel
 
 /-! Finite-list and rectangle algebra shared by the scan side and the event side. -/
 
-private def inBox (q : Box) (v : Point) : Bool :=
-  decide (q.x0 ≤ v.x ∧ v.x < q.x1 ∧ q.y0 ≤ v.y ∧ v.y < q.y1)
 
 
 
@@ -71,8 +71,6 @@ private theorem atPoint_flatMap_events (ss : List Box) (w : Int) (r : Point) :
       simp
 
 
-private def stencilWeight (s : Shape) (b : Int) (p v : Point) : Int :=
-  ((s.stencil b p).map (fun q => if inBox q v then q.coeff else 0)).sum
 
 private theorem stencilWeight_scale_list (ss : List Box) (v : Point) (w : Int) :
     (ss.map (fun q => if inBox q v then w * q.coeff else 0)).sum =

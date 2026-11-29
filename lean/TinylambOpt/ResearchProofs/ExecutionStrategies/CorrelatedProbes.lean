@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.ExecutionStrategies.CorrelatedProbes
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fa331e4c0f
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -18,6 +19,7 @@ Proved (8 claims, including the following)
 
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.CorrelatedProbes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fa331e4c0f.V1 (take_eq_self_of_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc.V1 (nodup_filter_local)
 
 
@@ -228,19 +230,6 @@ private def O_capStep (bound : Nat) (m : Std.HashMap Nat (Array Cell)) (r : Nat 
   let a := m.getD r.1 #[]
   if a.size < bound then m.insert r.1 (a.push r.2) else m
 
-private theorem O_take_eq_self_of_le {α : Type} (l : List α) {n : Nat} (h : l.length ≤ n) :
-    l.take n = l := by
-  induction l generalizing n with
-  | nil => cases n <;> rfl
-  | cons a t ih =>
-      cases n with
-      | zero =>
-          simp only [List.length_cons] at h
-          omega
-      | succ n =>
-          simp only [List.length_cons] at h
-          change a :: t.take n = a :: t
-          rw [ih (by omega)]
 
 private theorem O_capStep_cap {bound : Nat} {m : Std.HashMap Nat (Array Cell)}
     (hcap : ∀ j, (m.getD j #[]).size ≤ bound) (r : Nat × Cell) :
@@ -267,7 +256,7 @@ private theorem O_fold_getD_toList (rows : List (Nat × Cell))
   induction rows generalizing m with
   | nil =>
       rw [List.foldl_nil, List.filter_nil, List.map_nil, List.append_nil]
-      exact (O_take_eq_self_of_le ((m.getD k #[]).toList) (by simpa using hcap k)).symm
+      exact (take_eq_self_of_le ((m.getD k #[]).toList) (by simpa using hcap k)).symm
   | cons r rows ih =>
       change ((rows.foldl (O_capStep bound) (O_capStep bound m r)).getD k #[]).toList =
         ((m.getD k #[]).toList ++ ((r :: rows).filter fun q => q.1 == k).map Prod.snd).take bound
@@ -297,10 +286,10 @@ private theorem O_fold_getD_toList (rows : List (Nat × Cell))
             ((m.getD r.1 #[]).toList ++ List.map Prod.snd (List.filter (fun q => q.1 == r.1) rows)).take bound
                 = ((m.getD r.1 #[]).toList).take bound := by
                     rw [List.take_append_of_le_length (by omega : bound ≤ ((m.getD r.1 #[]).toList).length)]
-            _ = (m.getD r.1 #[]).toList := O_take_eq_self_of_le ((m.getD r.1 #[]).toList) (by omega : ((m.getD r.1 #[]).toList).length ≤ bound)
+            _ = (m.getD r.1 #[]).toList := take_eq_self_of_le ((m.getD r.1 #[]).toList) (by omega : ((m.getD r.1 #[]).toList).length ≤ bound)
             _ = ((m.getD r.1 #[]).toList ++ r.2 :: List.map Prod.snd (List.filter (fun q => q.1 == r.1) rows)).take bound := by
                     rw [List.take_append_of_le_length (by omega : bound ≤ ((m.getD r.1 #[]).toList).length)]
-                    exact (O_take_eq_self_of_le ((m.getD r.1 #[]).toList) (by omega : ((m.getD r.1 #[]).toList).length ≤ bound)).symm
+                    exact (take_eq_self_of_le ((m.getD r.1 #[]).toList) (by omega : ((m.getD r.1 #[]).toList).length ≤ bound)).symm
       · have hget : ((O_capStep bound m r).getD k #[]) = (m.getD k #[]) := by
           unfold O_capStep
           by_cases hh : (m.getD r.1 #[]).size < bound
@@ -333,7 +322,7 @@ theorem OffsetScalar_sound : TinylambOpt.ResearchGoals.CorrelatedProbes.OffsetSc
     rw [O_fold_getD_toList rows (d+2) k m (O_hcap_empty (d+2))]
     simp [m, L]
   by_cases hsmall : L.length ≤ d + 1
-  · have htake : L.take (d+2) = L := O_take_eq_self_of_le L (by omega)
+  · have htake : L.take (d+2) = L := take_eq_self_of_le L (by omega)
     simp [scalar, hT, htake, L]
   · have hbig : d + 2 ≤ L.length := by omega
     have hlenT : ((L.take (d+2)).drop d).length = 2 := by

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.SkylineAntiJoin
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8
 
 /-!
 # Soundness of the one-sort anti-join sweep
@@ -14,6 +15,7 @@ they are always kept and leave the two minima unchanged.
 -/
 
 namespace TinylambOpt.ResearchProofs.SkylineAntiJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8.V1 (bool_eq_false_of_not)
 
 open TinylambOpt.ResearchGoals.SkylineAntiJoin
 
@@ -34,8 +36,6 @@ private def minWith : Option Int → Option Int → Option Int
 private theorem bool_eq_of_iff {p q : Bool} (h : (p = true) ↔ (q = true)) : p = q := by
   cases p <;> cases q <;> simp_all
 
-private theorem bool_eq_false_of_not {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b <;> simp_all
 
 /-! ### `min` / `minWith` -/
 

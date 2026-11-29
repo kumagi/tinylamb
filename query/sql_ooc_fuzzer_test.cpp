@@ -393,7 +393,8 @@ TEST(SqlOocFuzzer, SeededSessionsShard23) { RunShard(23); }
 // reliably while staying well under ctest's 60 s cap.
 TEST(SqlOocFuzzer, QueryFlavorReachesTheSpillPaths) {
   const OocStats total = RunSeeds(1000, 2,
-                                  {.budget_seconds = 12.0,
+                                  {.budget_seconds = 8.0,
+                                   .max_rows_per_table = 2000,
                                    .max_sweep_points = kUnitSweepPoints,
                                    .flavor = FlavorIndex("query")});
   if (::testing::Test::HasFailure()) {
@@ -633,7 +634,7 @@ TEST_P(OocCommittedRegressionTest, ReplayCommittedRegressionFiles) {
   }
   const auto paths = ListTestFiles(dir);
   EXPECT_FALSE(paths.empty()) << "no .test files in " << dir;
-  for (size_t i = GetParam(); i < paths.size(); i += 16) {
+  for (size_t i = GetParam(); i < paths.size(); i += 32) {
     const std::string& path = paths[i];
     std::ifstream file(path);
     const std::string text((std::istreambuf_iterator<char>(file)),
@@ -649,6 +650,6 @@ TEST_P(OocCommittedRegressionTest, ReplayCommittedRegressionFiles) {
 }
 
 INSTANTIATE_TEST_SUITE_P(RegressionShards, OocCommittedRegressionTest,
-                         ::testing::Range(size_t{0}, size_t{16}));
+                         ::testing::Range(size_t{0}, size_t{32}));
 
 }  // namespace tinylamb

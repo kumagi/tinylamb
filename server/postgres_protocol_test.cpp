@@ -605,6 +605,60 @@ TEST(PostgresProtocolTest, ExtendedQueryParsersAndBinaryDataRows) {
   ASSERT_TRUE(sql.HasValue());
   EXPECT_EQ(sql.Value(), "SELECT 41 + 1");
 
+  // SQL-standard doubled quotes inside string literals must not close the
+  // quote and cause $N inside the literal to be substituted.
+  {
+    const std::vector<uint32_t> types = {20};
+    const std::vector<uint16_t> fmts = {0};
+    const std::vector<std::optional<std::string>> params = {std::string("99")};
+
+    auto single_doubled =
+        BindSqlParameters("SELECT 'it''s $1', $1", types, fmts, params);
+    ASSERT_TRUE(single_doubled.HasValue());
+    EXPECT_EQ(single_doubled.Value(), "SELECT 'it''s $1', 99");
+
+    auto double_doubled =
+        BindSqlParameters(R"(SELECT "a""b $1", $1)", types, fmts, params);
+    ASSERT_TRUE(double_doubled.HasValue());
+    EXPECT_EQ(double_doubled.Value(), R"(SELECT "a""b $1", 99)");
+
+    auto backslash_double =
+        BindSqlParameters(R"(SELECT "a\"b $1", $1)", types, fmts, params);
+    ASSERT_TRUE(backslash_double.HasValue());
+    EXPECT_EQ(backslash_double.Value(), R"(SELECT "a\"b $1", 99)");
+
+    auto empty_then_param =
+        BindSqlParameters("SELECT '', $1", types, fmts, params);
+    ASSERT_TRUE(empty_then_param.HasValue());
+    EXPECT_EQ(empty_then_param.Value(), "SELECT '', 99");
+
+    // Dollar-quoted strings, GoogleSQL '#' line comments, nested block
+    // comments, and uint64 overflow parameter indices.
+    auto dollar_plain =
+        BindSqlParameters("SELECT $$ $1 $$, $1", types, fmts, params);
+    ASSERT_TRUE(dollar_plain.HasValue());
+    EXPECT_EQ(dollar_plain.Value(), "SELECT $$ $1 $$, 99");
+
+    auto dollar_tagged =
+        BindSqlParameters("SELECT $tag$ $1 $tag$, $1", types, fmts, params);
+    ASSERT_TRUE(dollar_tagged.HasValue());
+    EXPECT_EQ(dollar_tagged.Value(), "SELECT $tag$ $1 $tag$, 99");
+
+    auto hash_comment =
+        BindSqlParameters("SELECT 1 # $1\n+ $1", types, fmts, params);
+    ASSERT_TRUE(hash_comment.HasValue());
+    EXPECT_EQ(hash_comment.Value(), "SELECT 1 # $1\n+ 99");
+
+    auto nested_block = BindSqlParameters(
+        "SELECT 1 /* outer /* inner */ $1 */ + $1", types, fmts, params);
+    ASSERT_TRUE(nested_block.HasValue());
+    EXPECT_EQ(nested_block.Value(), "SELECT 1 /* outer /* inner */ $1 */ + 99");
+
+    auto overflow_idx =
+        BindSqlParameters("SELECT $18446744073709551617", types, fmts, params);
+    EXPECT_FALSE(overflow_idx.HasValue());
+  }
+
   // Fixed-width binary fast path: (INT64, FLOAT64, DATE) with no NULLs.
   DataChunk fixed_chunk;
   fixed_chunk.Initialize(
@@ -646,6 +700,41 @@ TEST(PostgresProtocolTest, ExtendedQueryParsersAndBinaryDataRows) {
     }
     EXPECT_EQ(got, ref);
   }
+}
+
+TEST(PostgresProtocolTest, BindSqlParametersExitsLineCommentOnCarriageReturn) {
+  const std::vector<uint32_t> types = {20};
+  const std::vector<uint16_t> fmts = {0};
+  const std::vector<std::optional<std::string>> params = {"42"};
+  const auto bound =
+      BindSqlParameters("-- comment with $1\rSELECT $1", types, fmts, params);
+  ASSERT_TRUE(bound.HasValue());
+  EXPECT_EQ(bound.Value(), "-- comment with $1\rSELECT 42");
+}
+
+TEST(PostgresProtocolTest, BindSqlParametersTextTypedLiteralsMatchBinary) {
+  const std::vector<uint32_t> types = {20, 21, 23, 701, 701, 16, 16, 1082};
+  const std::vector<uint16_t> fmts(types.size(), 0);
+  const std::vector<std::optional<std::string>> params = {
+      "+5", "+7", "+9", "+1.5", "NaN", "t", "false", "2024-01-01"};
+
+  const auto bound = BindSqlParameters("SELECT $1, $2, $3, $4, $5, $6, $7, $8",
+                                       types, fmts, params);
+
+  ASSERT_TRUE(bound.HasValue());
+  EXPECT_EQ(bound.Value(),
+            "SELECT 5, 7, 9, 1.5, CAST('NaN' AS FLOAT64), TRUE, FALSE, "
+            "DATE '2024-01-01'");
+}
+
+TEST(PostgresProtocolTest, BindSqlParametersRejectsInvalidTextBoolDateFloat) {
+  const auto bad_bool = BindSqlParameters("SELECT $1", {16}, {0}, {"maybe"});
+  const auto bad_date = BindSqlParameters("SELECT $1", {1082}, {0}, {"nope"});
+  const auto bad_float = BindSqlParameters("SELECT $1", {701}, {0}, {"1e999"});
+
+  EXPECT_FALSE(bad_bool.HasValue());
+  EXPECT_FALSE(bad_date.HasValue());
+  EXPECT_FALSE(bad_float.HasValue());
 }
 
 }  // namespace tinylamb::pgwire

@@ -189,11 +189,9 @@ struct Options {
   std::string input;
   std::vector<int> cpus;
 };
-void Pin(const Options& o, size_t lane) {
-  if (!o.cpus.empty() && !tinylamb::platform::CpuSet::Single(o.cpus[lane])
-                              .ApplyToCurrentThread()) {
-    throw std::runtime_error("CPU affinity failed");
-  }
+bool TryPin(const Options& o, size_t lane) {
+  return o.cpus.empty() || tinylamb::platform::CpuSet::Single(o.cpus[lane])
+                               .ApplyToCurrentThread();
 }
 void Backoff(uint64_t& polls) {
   if ((++polls & 63U) == 0) {
@@ -274,6 +272,7 @@ Result Run(const std::string& mode, const Options& o,
   std::barrier ready(static_cast<std::ptrdiff_t>(o.threads));
   std::barrier phase(static_cast<std::ptrdiff_t>(o.threads));
   std::atomic<bool> start{false};
+  std::atomic<bool> pin_failed{false};
   std::vector<std::jthread> team;
   team.reserve(producers);
   const auto produce = [&](size_t w) {
@@ -318,9 +317,14 @@ Result Run(const std::string& mode, const Options& o,
     }
   };
   const auto lane = [&](size_t w) {
-    Pin(o, pipeline ? w + 1 : w);
+    if (!TryPin(o, pipeline ? w + 1 : w)) {
+      pin_failed.store(true, std::memory_order_release);
+    }
     ready.arrive_and_wait();
     start.wait(false, std::memory_order_acquire);
+    if (pin_failed.load(std::memory_order_acquire)) {
+      return;
+    }
     produce(w);
     if (!pipeline) {
       phase.arrive_and_wait();
@@ -332,8 +336,16 @@ Result Run(const std::string& mode, const Options& o,
   for (size_t w = pipeline ? 0 : 1; w < producers; ++w) {
     team.emplace_back(lane, w);
   }
-  Pin(o, 0);
+  if (!TryPin(o, 0)) {
+    pin_failed.store(true, std::memory_order_release);
+  }
   ready.arrive_and_wait();
+  if (pin_failed.load(std::memory_order_acquire)) {
+    start.store(true, std::memory_order_release);
+    start.notify_all();
+    team.clear();
+    throw std::runtime_error("CPU affinity failed");
+  }
   const std::clock_t cpu_begin = std::clock();
   const auto begin = Clock::now();
   start.store(true, std::memory_order_release);

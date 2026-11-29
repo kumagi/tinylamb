@@ -15,6 +15,14 @@ def _pg_frame(tag: bytes, body: bytes) -> bytes:
     return tag + struct.pack("!I", 4 + len(body)) + body
 
 
+_UNPACK_U32 = struct.Struct("!I").unpack_from
+_UNPACK_U16 = struct.Struct("!H").unpack_from
+_UNPACK_I32 = struct.Struct("!i").unpack_from
+_UNPACK_I64 = struct.Struct("!q").unpack_from
+_UNPACK_F64 = struct.Struct("!d").unpack_from
+_UNPACK_U32_I32 = struct.Struct("!I2xi").unpack_from
+_UNPACK_I32_F64 = struct.Struct("!id").unpack_from
+_UNPACK_I32_I64 = struct.Struct("!iq").unpack_from
 _PG_DATE_EPOCH = datetime.date(2000, 1, 1)
 
 
@@ -55,9 +63,13 @@ class PgExtendedBinaryClient:
 
     def _fill(self, need: int):
         while len(self._buf) - self._pos < need:
-            if self._pos > 0 and self._pos == len(self._buf):
-                self._buf.clear()
-                self._pos = 0
+            if self._pos > 0:
+                if self._pos == len(self._buf):
+                    self._buf.clear()
+                    self._pos = 0
+                elif self._pos >= 131072:
+                    del self._buf[:self._pos]
+                    self._pos = 0
             chunk = self.sock.recv(524288)
             if not chunk:
                 raise EOFError("PostgreSQL server closed connection")
@@ -66,7 +78,7 @@ class PgExtendedBinaryClient:
     def _next_msg(self):
         self._fill(5)
         tag = self._buf[self._pos]
-        length = struct.unpack_from("!I", self._buf, self._pos + 1)[0]
+        length = _UNPACK_U32(self._buf, self._pos + 1)[0]
         total = 1 + length
         self._fill(total)
         start = self._pos + 5
@@ -87,10 +99,18 @@ class PgExtendedBinaryClient:
         )
         col_oids = []
         rows = []
+        rows_append = rows.append
         fixed_unpacker = None
         fixed_stride = 0
         fixed_body_len = 0
+        # Fast-path mode for 2-column (text/varchar, float8/int8) binary rows
+        # (e.g. BigBench B1 with ~200K rows).
+        str_num_mode = 0  # 1 = (str, float8), 2 = (str, int8)
         error_msg = None
+        unpack_u32 = _UNPACK_U32
+        unpack_u32_i32 = _UNPACK_U32_I32
+        unpack_i32_f64 = _UNPACK_I32_F64
+        unpack_i32_i64 = _UNPACK_I32_I64
 
         while True:
             # Fast-path batch unpack when consecutive fixed-width binary DataRows
@@ -103,23 +123,47 @@ class PgExtendedBinaryClient:
                     cur = pos
                     exp_len = fixed_body_len + 4
                     while cur + fixed_stride <= avail and buf[cur] == 68:
-                        if struct.unpack_from("!I", buf, cur + 1)[0] != exp_len:
+                        if unpack_u32(buf, cur + 1)[0] != exp_len:
                             break
                         cur += fixed_stride
                     if cur > pos:
                         rows.extend(fixed_unpacker(memoryview(buf)[pos:cur]))
                         self._pos = cur
                         continue
+            elif str_num_mode != 0:
+                buf = self._buf
+                pos = self._pos
+                avail = len(buf)
+                if avail - pos >= 23 and buf[pos] == 68:
+                    cur = pos
+                    unpack_val = unpack_i32_f64 if str_num_mode == 1 else unpack_i32_i64
+                    while cur + 11 <= avail and buf[cur] == 68:
+                        mlen, slen = unpack_u32_i32(buf, cur + 1)
+                        nxt = cur + 1 + mlen
+                        if nxt > avail or slen < 0:
+                            break
+                        s_start = cur + 11
+                        s_end = s_start + slen
+                        if s_end + 12 != nxt:
+                            break
+                        vlen, val = unpack_val(buf, s_end)
+                        if vlen != 8:
+                            break
+                        rows_append((buf[s_start:s_end].decode("utf-8"), val))
+                        cur = nxt
+                    if cur > pos:
+                        self._pos = cur
+                        continue
 
             tag, start, end = self._next_msg()
             if tag == 84:  # 'T' RowDescription
                 buf = self._buf
-                ncols = struct.unpack_from("!H", buf, start)[0]
+                ncols = _UNPACK_U16(buf, start)[0]
                 off = start + 2
                 col_oids = []
                 for _ in range(ncols):
                     off = buf.index(0, off, end) + 1
-                    oid = struct.unpack_from("!I", buf, off + 6)[0]
+                    oid = unpack_u32(buf, off + 6)[0]
                     off += 18
                     col_oids.append(oid)
                 if col_oids and all(o in (20, 701) for o in col_oids):
@@ -127,31 +171,36 @@ class PgExtendedBinaryClient:
                     fixed_unpacker = struct.Struct(fmt).iter_unpack
                     fixed_body_len = 2 + 12 * len(col_oids)
                     fixed_stride = 5 + fixed_body_len
+                    str_num_mode = 0
+                elif len(col_oids) == 2 and col_oids[0] in (25, 1043) and col_oids[1] in (20, 701):
+                    fixed_unpacker = None
+                    str_num_mode = 1 if col_oids[1] == 701 else 2
                 else:
                     fixed_unpacker = None
+                    str_num_mode = 0
             elif tag == 68:  # 'D' DataRow (generic binary / NULL / text)
                 buf = self._buf
-                ncols = struct.unpack_from("!H", buf, start)[0]
+                ncols = _UNPACK_U16(buf, start)[0]
                 off = start + 2
                 vals = []
                 for c in range(ncols):
-                    clen = struct.unpack_from("!i", buf, off)[0]
+                    clen = _UNPACK_I32(buf, off)[0]
                     off += 4
                     if clen == -1:
                         vals.append(None)
                     else:
                         oid = col_oids[c]
                         if oid == 20 and clen == 8:
-                            vals.append(struct.unpack_from("!q", buf, off)[0])
+                            vals.append(_UNPACK_I64(buf, off)[0])
                         elif oid == 701 and clen == 8:
-                            vals.append(struct.unpack_from("!d", buf, off)[0])
+                            vals.append(_UNPACK_F64(buf, off)[0])
                         elif oid == 1082 and clen == 4:
-                            days = struct.unpack_from("!i", buf, off)[0]
+                            days = _UNPACK_I32(buf, off)[0]
                             vals.append(_PG_DATE_EPOCH + datetime.timedelta(days=days))
                         else:
-                            vals.append(bytes(buf[off:off + clen]).decode("utf-8"))
+                            vals.append(buf[off:off + clen].decode("utf-8"))
                         off += clen
-                rows.append(tuple(vals))
+                rows_append(tuple(vals))
             elif tag == 69:  # 'E' ErrorResponse
                 error_msg = bytes(self._buf[start:end]).decode("utf-8", errors="replace")
             elif tag == 90:  # 'Z' ReadyForQuery

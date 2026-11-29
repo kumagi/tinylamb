@@ -36,18 +36,20 @@ graph TD
 
 1. 演算子が `kOuterJoin` であり、子がちょうど 2 個であること。
 2. `join_type == 2`（FULL OUTER JOIN）であること。
-3. 左右のスキーマを確定でき、生成される 3 つの派生 Group（`full_to_left_outer`、`full_to_anti_join`、`full_to_padded_anti`）のいずれも、現在の親 Group 自身と一致しないこと（循環参照防止）。
+3. 左右のスキーマを確定でき、生成される 3 つの派生 Group（`full_to_left_outer`、`full_to_anti_join`、`full_to_padded_anti`）のいずれも、現在の親 Group 自身と一致しないこと（循環参照防止）。各派生 Group のタグには、左右の子 ID（`child_key`）に加えて、ON 述語（`predicate_key`）と射影リストの指紋（`TargetListFingerprint(expression.target_list)`）を組み合わせた `schema_key` を含め、同一の子・ON 述語でも射影が異なる FULL OUTER JOIN 同士が派生 Group を共有してスキーマを混線させないようにします。
 
 ```cpp
+            const std::string schema_key =
+                ":" + predicate_key + ":" +
+                TargetListFingerprint(expression.target_list);
+            const std::vector<std::string> cur_relations =
+                memo.Get(group).relations;
             const GroupId left_outer_group = memo.EnsureDerivedGroup(
-                cur_relations,
-                "full_to_left_outer:" + child_key + ":" + predicate_key);
+                cur_relations, "full_to_left_outer:" + child_key + schema_key);
             const GroupId anti_join_group = memo.EnsureDerivedGroup(
-                cur_relations,
-                "full_to_anti_join:" + child_key + ":" + predicate_key);
+                cur_relations, "full_to_anti_join:" + child_key + schema_key);
             const GroupId padded_group = memo.EnsureDerivedGroup(
-                cur_relations,
-                "full_to_padded_anti:" + child_key + ":" + predicate_key);
+                cur_relations, "full_to_padded_anti:" + child_key + schema_key);
             if (left_outer_group == group || anti_join_group == group ||
                 padded_group == group) {
               return;

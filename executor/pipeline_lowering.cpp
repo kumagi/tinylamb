@@ -199,7 +199,7 @@ class PipelineStreamExecutor final : public ExecutorBase {
 
   size_t NextBatch(DataChunk* destination, size_t max_rows) override {
     destination->Reset();
-    if (GetStatus() != Status::kSuccess || eof_) {
+    if (GetStatus() != Status::kSuccess || eof_ || max_rows == 0) {
       return 0;
     }
     if (!opened_) {

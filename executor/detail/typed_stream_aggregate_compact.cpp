@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "common/platform/process.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb::relational_detail {
 
@@ -185,21 +186,10 @@ StatusOr<Value> CompactArgument(const TypedAggregateInput& item, const Row& row,
 }
 
 inline uint64_t FastStringHash64(std::string_view sv) {
-  const size_t n = sv.size();
-  const char* p = sv.data();
-  uint64_t h = 0x9e3779b97f4a7c15ULL ^
-               (static_cast<uint64_t>(n) * 0xbf58476d1ce4e5b9ULL);
-  size_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    uint64_t w = 0;
-    std::memcpy(&w, p + i, 8);
-    h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
-  }
-  if (i < n) {
-    uint64_t tail = 0;
-    std::memcpy(&tail, p + i, n - i);
-    h = (h ^ tail) * 0xbf58476d1ce4e5b9ULL;
-  }
+  // Fold ASCII case through HashFoldedForCollation so equal CI-tagged and
+  // untagged VARCHAR peers always land in the same bucket; equality still
+  // decides exact vs folded comparison.
+  auto h = static_cast<uint64_t>(HashFoldedForCollation(sv));
   h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
   h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
   return h ^ (h >> 31);
@@ -215,7 +205,7 @@ inline size_t FastCompactCellHash(const Value& value) {
       x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
       return static_cast<size_t>(x ^ (x >> 31));
     }
-    if (value.type == ValueType::kVarChar && !value.IsCaseInsensitive()) {
+    if (value.type == ValueType::kVarChar && !value.IsInterval()) {
       return static_cast<size_t>(FastStringHash64(value.value.varchar_value));
     }
   }
@@ -233,8 +223,12 @@ inline bool FastCompactCellEqual(const Value& left, const Value& right) {
         !left.IsUnsigned() && !right.IsUnsigned()) {
       return left.value.int_value == right.value.int_value;
     }
-    if (left.type == ValueType::kVarChar && !left.IsCaseInsensitive() &&
-        !right.IsCaseInsensitive()) {
+    if (left.type == ValueType::kVarChar && !left.IsInterval() &&
+        !right.IsInterval()) {
+      if (left.IsCaseInsensitive() || right.IsCaseInsensitive()) {
+        return CompareVarCharForOrderBy(left.value.varchar_value,
+                                        right.value.varchar_value, true) == 0;
+      }
       return left.value.varchar_value == right.value.varchar_value;
     }
   }
@@ -312,12 +306,16 @@ struct CompactColDict {
              !cell.IsInterval() && cell.value.int_value == s.payload.int_val;
     }
     if (s.kind == 2) {
-      return !cell.IsNull() && cell.type == ValueType::kVarChar &&
-             !cell.IsCaseInsensitive() &&
-             cell.value.varchar_value.size() == s.str_len &&
-             (s.str_len == 0 ||
-              std::memcmp(s.payload.str_ptr, cell.value.varchar_value.data(),
-                          s.str_len) == 0);
+      if (cell.IsNull() || cell.type != ValueType::kVarChar ||
+          cell.IsInterval()) {
+        return false;
+      }
+      const std::string_view slot_sv(s.payload.str_ptr, s.str_len);
+      if (cell.IsCaseInsensitive()) {
+        return CompareVarCharForOrderBy(slot_sv, cell.value.varchar_value,
+                                        true) == 0;
+      }
+      return slot_sv == cell.value.varchar_value;
     }
     return FastCompactCellEqual(cell, *s.payload.val_ptr);
   }
@@ -487,6 +485,13 @@ struct CompactColDict {
         if (reps.size() <= 64) {
           mru_slot = cur;
         }
+        return cur.code;
+      }
+      if (cur.kind == 3 && cur.vtype == ValueType::kVarChar &&
+          cur.payload.val_ptr->IsCaseInsensitive() &&
+          !cur.payload.val_ptr->IsInterval() &&
+          CompareVarCharForOrderBy(sv, cur.payload.val_ptr->value.varchar_value,
+                                   true) == 0) {
         return cur.code;
       }
       pos = (pos + 1) & mask;
@@ -3130,36 +3135,27 @@ Status AccumulateScalarChunkSlice(
           target->SlimCount(0, a) +=
               (spec.then_is_null ? 0 : m) + (spec.else_is_null ? 0 : rem_false);
         } else {
-          int64_t add_total = 0;
+          platform::Int128 add_total = 0;
           int64_t add_cnt = 0;
           if (!spec.then_is_null && m > 0) {
-            int64_t prod = 0;
-            if (__builtin_mul_overflow(m, spec.then_int, &prod) ||
-                __builtin_add_overflow(add_total, prod, &add_total)) {
-              *error = StatusError(StatusCode::kIsInfinity,
-                                   "integer overflow in SUM");
-              return *error;
-            }
+            add_total += static_cast<platform::Int128>(m) * spec.then_int;
             add_cnt += m;
           }
           if (!spec.else_is_null && rem_false > 0) {
-            int64_t prod = 0;
-            if (__builtin_mul_overflow(rem_false, spec.else_int, &prod) ||
-                __builtin_add_overflow(add_total, prod, &add_total)) {
-              *error = StatusError(StatusCode::kIsInfinity,
-                                   "integer overflow in SUM");
-              return *error;
-            }
+            add_total +=
+                static_cast<platform::Int128>(rem_false) * spec.else_int;
             add_cnt += rem_false;
           }
-          int64_t next_total = 0;
-          if (__builtin_add_overflow(target->SlimIntTotal(0, a), add_total,
-                                     &next_total)) {
+          const platform::Int128 next_total =
+              static_cast<platform::Int128>(target->SlimIntTotal(0, a)) +
+              add_total;
+          if (next_total < std::numeric_limits<int64_t>::min() ||
+              next_total > std::numeric_limits<int64_t>::max()) {
             *error =
                 StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
             return *error;
           }
-          target->SlimIntTotal(0, a) = next_total;
+          target->SlimIntTotal(0, a) = static_cast<int64_t>(next_total);
           target->SlimCount(0, a) += add_cnt;
         }
         continue;
@@ -3501,8 +3497,25 @@ StatusOr<std::optional<Relation>> TryCompactColumnarScalarAggregate(
   if (plan.slim && groups.mixed_numeric_sums.empty()) {
     null_indicator_specs.resize(agg_count);
     for (size_t a = 0; a < agg_count; ++a) {
-      null_indicator_specs[a] = TryBuildNullIndicatorCaseSpec(
+      NullIndicatorCaseSpec spec = TryBuildNullIndicatorCaseSpec(
           aggregates[a], plan.slim_kinds[a], input.schema);
+      if (spec.valid && plan.slim_kinds[a] == SlimAggKind::kSumInt64 &&
+          !spec.then_is_null && !spec.else_is_null &&
+          ((spec.then_int < 0 && spec.else_int > 0) ||
+           (spec.then_int > 0 && spec.else_int < 0))) {
+        const auto abs128 = [](int64_t v) -> platform::Int128 {
+          const auto wide = static_cast<platform::Int128>(v);
+          return wide < 0 ? -wide : wide;
+        };
+        const platform::Int128 max_mag =
+            std::max(abs128(spec.then_int), abs128(spec.else_int));
+        if (max_mag * static_cast<platform::Int128>(total_rows) >
+            static_cast<platform::Int128>(
+                std::numeric_limits<int64_t>::max())) {
+          spec.valid = false;
+        }
+      }
+      null_indicator_specs[a] = std::move(spec);
     }
   }
 
@@ -3854,7 +3867,6 @@ using CheckedSumCarry = std::vector<CheckedSumRangeStats>;
 struct CheckedSumProbeCtx {
   TypedWorkerGroups* storage{nullptr};
   const std::vector<CheckedSumCarry>* stats{nullptr};
-  __int128 carry{0};
 };
 
 // Seeds a freshly allocated merge accumulator so its SUM(INT64) cells equal
@@ -3874,8 +3886,7 @@ inline void SeedCheckedSumGroup(void* ctx, size_t group, uint32_t /*unused*/,
     if (stats[i].count == 0 && stats[i].sum == 0) {
       continue;
     }
-    probe.storage->SlimIntTotal(group, i) =
-        static_cast<int64_t>(probe.carry + stats[i].sum);
+    probe.storage->SlimIntTotal(group, i) = static_cast<int64_t>(stats[i].sum);
     probe.storage->SlimCount(group, i) = stats[i].count;
   }
 }
@@ -4471,12 +4482,9 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
                 // the group's state after range w, so the last range that
                 // contains the group writes the final value (both sum and
                 // count stay inside int64 for every surviving state).
-                const CheckedSumRangeStats& seed = skew_carry[w][local][a];
                 groups.SlimIntTotal(global, a) =
-                    static_cast<int64_t>(seed.sum) +
                     partials[w].SlimIntTotal(local, a);
-                groups.SlimCount(global, a) =
-                    seed.count + partials[w].SlimCount(local, a);
+                groups.SlimCount(global, a) = partials[w].SlimCount(local, a);
                 continue;
               }
               if (!MergeSlimCell(&groups, global, partials[w], local, a,
@@ -5022,8 +5030,8 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
   // ColumnarTable (e.g. merged multi-bucket scalar counts such as TPC-DS Q88
   // and Q90). Bypasses PlanTypedAggregation's CASE rejection and runs across
   // all query workers with zero Row materialization.
-  // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-  //   (scalar_count_case_int_cmps_sound)
+  // (No dedicated Lean theorem in VectorizedJoinAndPruning.lean yet for this
+  // scalar COUNT(CASE WHEN ...) fast path.)
   if ((!columnar_only || input.columnar != nullptr) &&
       statement.GroupBy().empty() && !statement.Having() &&
       !statement.Distinct() && !statement.HasDistinctOn() &&
@@ -7688,7 +7696,11 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       std::vector<Category> cats;
       std::optional<size_t> null_id;
       std::unordered_map<int64_t, size_t> int_ids;
+      std::unordered_map<int64_t, size_t> uint_ids;
+      bool int_ids_built{false};
+      bool uint_ids_built{false};
       std::unordered_map<std::string_view, size_t> str_ids;
+      bool str_ids_built{false};
       std::deque<std::string> owned_strings;
 
       size_t FindOrAddNull() {
@@ -7704,7 +7716,9 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       }
 
       size_t FindOrAddInt(int64_t key, bool is_unsigned = false) {
-        if (cats.size() <= 8 && int_ids.empty()) {
+        auto& map = is_unsigned ? uint_ids : int_ids;
+        bool& built = is_unsigned ? uint_ids_built : int_ids_built;
+        if (cats.size() <= 8 && !built) {
           for (size_t i = 0; i < cats.size(); ++i) {
             if (cats[i].is_int && cats[i].is_unsigned == is_unsigned &&
                 cats[i].int_key == key) {
@@ -7712,14 +7726,15 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
             }
           }
         } else {
-          if (int_ids.empty()) {
+          if (!built) {
             for (size_t i = 0; i < cats.size(); ++i) {
-              if (cats[i].is_int && !cats[i].is_unsigned) {
-                int_ids.emplace(cats[i].int_key, i);
+              if (cats[i].is_int && cats[i].is_unsigned == is_unsigned) {
+                map.emplace(cats[i].int_key, i);
               }
             }
+            built = true;
           }
-          if (auto it = int_ids.find(key); it != int_ids.end()) {
+          if (auto it = map.find(key); it != map.end()) {
             return it->second;
           }
         }
@@ -7728,27 +7743,28 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         cat.is_unsigned = is_unsigned;
         cat.int_key = key;
         const size_t id = cats.size();
-        if (!int_ids.empty() || cats.size() >= 8) {
-          int_ids.emplace(cat.int_key, id);
+        if (built) {
+          map.emplace(cat.int_key, id);
         }
         cats.push_back(std::move(cat));
         return id;
       }
 
       size_t FindOrAddString(std::string_view name) {
-        if (cats.size() <= 8 && str_ids.empty()) {
+        if (cats.size() <= 8 && !str_ids_built) {
           for (size_t i = 0; i < cats.size(); ++i) {
             if (!cats[i].is_null && !cats[i].is_int && cats[i].name == name) {
               return i;
             }
           }
         } else {
-          if (str_ids.empty()) {
+          if (!str_ids_built) {
             for (size_t i = 0; i < cats.size(); ++i) {
               if (!cats[i].is_null && !cats[i].is_int) {
                 str_ids.emplace(cats[i].name, i);
               }
             }
+            str_ids_built = true;
           }
           if (auto it = str_ids.find(name); it != str_ids.end()) {
             return it->second;
@@ -7757,7 +7773,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         Category cat;
         cat.name = name;
         const size_t id = cats.size();
-        if (!str_ids.empty() || cats.size() >= 8) {
+        if (str_ids_built) {
           str_ids.emplace(cat.name, id);
         }
         cats.push_back(std::move(cat));
@@ -7765,7 +7781,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       }
 
       size_t FindOrAddOwnedString(std::string name) {
-        if (!str_ids.empty()) {
+        if (str_ids_built) {
           if (auto it = str_ids.find(name); it != str_ids.end()) {
             return it->second;
           }

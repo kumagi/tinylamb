@@ -284,10 +284,12 @@ bool ProductPlan::SetLookupRange(size_t range_key_offset,
   }
   // The executor re-checks the comparison on every candidate row. Mismatched
   // operand types make that re-check fail for rows the join predicate matches
-  // (a cross-typed comparison is an error, not FALSE), so the range may only
-  // be adopted when both sides carry the same whitelisted ordering.
+  // (a cross-typed comparison is an error, not FALSE), and unsigned INT64 keys
+  // use a distinct memcomparable prefix from signed INT64, so the range may
+  // only be adopted when both sides carry the same whitelisted signed ordering.
   if (left->Type() != right->Type() ||
-      !SupportsLookupRangeType(right->Type())) {
+      !SupportsLookupRangeType(right->Type()) || left->IsUnsigned() ||
+      right->IsUnsigned()) {
     return false;
   }
   if (extending_interval) {
@@ -655,7 +657,7 @@ bool ProductPlan::IsOrderedBy(
 }
 
 void ProductPlan::Dump(std::ostream& o, int indent) const {
-  o << "Product: ";
+  o << Indent(static_cast<size_t>(std::max(indent, 0))) << "Product: ";
   if (batch_nested_loop_) {
     o << "Batch ";
   }
@@ -701,15 +703,15 @@ void ProductPlan::Dump(std::ostream& o, int indent) const {
   if (semi_reduction_) {
     o << "semi_reduction ";
   }
-  o << " (estimated rows: " << EmitRowCount() << ")";
-  o << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  o << " (estimated rows: " << EmitRowCount() << ")\n";
   DumpChild(o, *left_src_, indent + 2);
-  o << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  o << "\n";
   if (right_tbl_ == nullptr) {
     // CrossJoin or HashJoin.
     DumpChild(o, *right_src_, indent + 2);
   } else {
     // IndexJoin.
+    o << Indent(static_cast<size_t>(std::max(indent, 0)) + 2);
     right_idx_->Dump(o);
   }
 }

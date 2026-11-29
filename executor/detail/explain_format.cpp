@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/detail/explain_format.hpp"
 
 #include <algorithm>
@@ -25,6 +24,7 @@
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -455,7 +455,8 @@ bool AffineOnIndexColumn(const Expression& expression, std::string_view name,
     if (!AffineOnIndexColumn(binary.Left(), name, multiplier)) {
       return false;
     }
-    if (__builtin_mul_overflow(*multiplier, value.value.int_value, multiplier)) {
+    if (__builtin_mul_overflow(*multiplier, value.value.int_value,
+                               multiplier)) {
       return false;  // cannot prove an affine index order after overflow
     }
     return true;
@@ -1069,19 +1070,27 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
   // Set operation detection (UNION ALL, UNION DISTINCT, INTERSECT, EXCEPT).
   if (!statement.UnionAll().empty()) {
     const auto& kinds = statement.SetOperationKinds();
-    const bool has_intersect =
+    const bool has_intersect_distinct = std::ranges::any_of(
+        kinds,
+        [](SetOperationKind k) { return k == SetOperationKind::kIntersect; });
+    const bool has_intersect_all =
         std::ranges::any_of(kinds, [](SetOperationKind k) {
-          return k == SetOperationKind::kIntersect ||
-                 k == SetOperationKind::kIntersectAll;
+          return k == SetOperationKind::kIntersectAll;
         });
-    const bool has_except = std::ranges::any_of(kinds, [](SetOperationKind k) {
-      return k == SetOperationKind::kExcept ||
-             k == SetOperationKind::kExceptAll;
-    });
-    if (has_intersect) {
+    const bool has_except_distinct = std::ranges::any_of(
+        kinds,
+        [](SetOperationKind k) { return k == SetOperationKind::kExcept; });
+    const bool has_except_all = std::ranges::any_of(
+        kinds,
+        [](SetOperationKind k) { return k == SetOperationKind::kExceptAll; });
+    if (has_intersect_distinct) {
       output << pad << "SemiHashJoin" << '\n';
-    } else if (has_except) {
+    } else if (has_intersect_all) {
+      output << pad << "IntersectAllHash" << '\n';
+    } else if (has_except_distinct) {
       output << pad << "AntiHashJoin" << '\n';
+    } else if (has_except_all) {
+      output << pad << "ExceptAllHash" << '\n';
     } else if (statement.UnionDistinct()) {
       output << pad << "HashDistinct" << '\n';
       output << pad << "Append" << '\n';
@@ -1433,49 +1442,87 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
   for (const NamedExpression& item : statement.SelectList()) {
     if (item.expression &&
         item.expression->Type() == TypeTag::kWindowFunctionExp) {
-      window_fns.push_back(static_cast<const WindowFunctionCallExpression*>(  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-          item.expression.get()));
+      if (const auto* wf = dynamic_cast<const WindowFunctionCallExpression*>(
+              item.expression.get())) {
+        window_fns.push_back(wf);
+      }
     }
   }
-  // Also extract window function from QUALIFY clause.
-  const WindowFunctionCallExpression* qualify_window_fn = nullptr;
+  // Also extract window function(s) from QUALIFY clause (LHS or RHS).
+  auto extract_qualify_partition_topn =
+      [](const Expression& q, Expression* limit_expr, bool* strict_lt) -> bool {
+    if (!q || q->Type() != TypeTag::kBinaryExp) {
+      return false;
+    }
+    const auto& bin = q->AsBinaryExpression();
+    if (bin.Left() && bin.Left()->Type() == TypeTag::kWindowFunctionExp &&
+        (bin.Op() == BinaryOperation::kLessThanEquals ||
+         bin.Op() == BinaryOperation::kLessThan)) {
+      const auto* wf =
+          dynamic_cast<const WindowFunctionCallExpression*>(bin.Left().get());
+      if (wf != nullptr && wf->function == "ROW_NUMBER") {
+        if (limit_expr != nullptr) {
+          *limit_expr = bin.Right();
+        }
+        if (strict_lt != nullptr) {
+          *strict_lt = (bin.Op() == BinaryOperation::kLessThan);
+        }
+        return true;
+      }
+    }
+    if (bin.Right() && bin.Right()->Type() == TypeTag::kWindowFunctionExp &&
+        (bin.Op() == BinaryOperation::kGreaterThanEquals ||
+         bin.Op() == BinaryOperation::kGreaterThan)) {
+      const auto* wf =
+          dynamic_cast<const WindowFunctionCallExpression*>(bin.Right().get());
+      if (wf != nullptr && wf->function == "ROW_NUMBER") {
+        if (limit_expr != nullptr) {
+          *limit_expr = bin.Left();
+        }
+        if (strict_lt != nullptr) {
+          *strict_lt = (bin.Op() == BinaryOperation::kGreaterThan);
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<const WindowFunctionCallExpression*> qualify_window_fns;
   if (statement.Qualify()) {
     const Expression& q = statement.Qualify();
     if (q && q->Type() == TypeTag::kBinaryExp) {
       const auto& bin = q->AsBinaryExpression();
       if (bin.Left() && bin.Left()->Type() == TypeTag::kWindowFunctionExp) {
-        qualify_window_fn =
-            static_cast<const WindowFunctionCallExpression*>(bin.Left().get());  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+        if (const auto* wf = dynamic_cast<const WindowFunctionCallExpression*>(
+                bin.Left().get())) {
+          qualify_window_fns.push_back(wf);
+        }
+      }
+      if (bin.Right() && bin.Right()->Type() == TypeTag::kWindowFunctionExp) {
+        if (const auto* wf = dynamic_cast<const WindowFunctionCallExpression*>(
+                bin.Right().get())) {
+          qualify_window_fns.push_back(wf);
+        }
       }
     }
   }
 
   // QUALIFY filter: emit "Filter X above Window" before window block.
-  // For PartitionTopN patterns (ROW_NUMBER() <= N), don't emit the filter
-  // since PartitionTopN replaces the window+filter.
+  // For PartitionTopN patterns (ROW_NUMBER() <= N, < N, N >= ROW_NUMBER(),
+  // N > ROW_NUMBER()), don't emit the filter since PartitionTopN replaces
+  // the window+filter.
   bool qualify_is_partition_topn = false;
   if (statement.Qualify()) {
-    const Expression& q = statement.Qualify();
-    if (q && q->Type() == TypeTag::kBinaryExp) {
-      const auto& bin = q->AsBinaryExpression();
-      if (bin.Left() && bin.Left()->Type() == TypeTag::kWindowFunctionExp) {
-        const auto* wf =
-            static_cast<const WindowFunctionCallExpression*>(bin.Left().get());  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-        if (wf->function == "ROW_NUMBER" &&
-            (bin.Op() == BinaryOperation::kLessThanEquals ||
-             bin.Op() == BinaryOperation::kLessThan)) {
-          qualify_is_partition_topn = true;
-        }
-      }
-    }
+    qualify_is_partition_topn =
+        extract_qualify_partition_topn(statement.Qualify(), nullptr, nullptr);
     if (!qualify_is_partition_topn) {
       output << pad << "Filter " << *statement.Qualify() << " above Window"
              << '\n';
     }
   }
-  // Include QUALIFY window function in the list for detection.
-  if (qualify_window_fn != nullptr) {
-    window_fns.push_back(qualify_window_fn);
+  // Include QUALIFY window function(s) in the list for detection.
+  for (const WindowFunctionCallExpression* wf : qualify_window_fns) {
+    window_fns.push_back(wf);
   }
   if (!window_fns.empty()) {
     // Count distinct sort orders among window functions.
@@ -1559,35 +1606,30 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
       output << pad << "WindowPeerGroups shared=true" << '\n';
     }
 
-    // Detect PartitionTopN: QUALIFY with ROW_NUMBER() <= N
-    bool partition_topn = false;
-    if (statement.Qualify()) {
-      const Expression& q = statement.Qualify();
-      if (q && q->Type() == TypeTag::kBinaryExp) {
-        const auto& bin = q->AsBinaryExpression();
-        if ((bin.Op() == BinaryOperation::kLessThanEquals ||
-             bin.Op() == BinaryOperation::kLessThan) &&
-            bin.Left() && bin.Left()->Type() == TypeTag::kWindowFunctionExp) {
-          const auto* wf = static_cast<const WindowFunctionCallExpression*>(  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-              bin.Left().get());
-          if (wf->function == "ROW_NUMBER") {
-            partition_topn = true;
-          }
-        }
-      }
-    }
+    // Detect PartitionTopN: QUALIFY with ROW_NUMBER() <= N / < N / N >= / N >
+    Expression topn_limit_expr;
+    bool topn_strict = false;
+    const bool partition_topn =
+        statement.Qualify() &&
+        extract_qualify_partition_topn(statement.Qualify(), &topn_limit_expr,
+                                       &topn_strict);
     if (partition_topn) {
       // Determine the limit from the QUALIFY comparison
       size_t topn_limit = 0;
-      if (statement.Qualify()) {
-        const auto& q = statement.Qualify()->AsBinaryExpression();
-        // Only a non-negative INT64 constant is a row limit; reading
-        // value.int_value of a DOUBLE constant reinterprets its bit pattern
-        // (e.g. `<= 1.5` printed 4609434218613702656).
-        if (q.Right() && q.Right()->Type() == TypeTag::kConstantValue) {
-          const Value limit_value = q.Right()->AsConstantValue().GetValue();
-          if (limit_value.type == ValueType::kInt64 &&
-              0 <= limit_value.value.int_value) {
+      // Only a non-negative INT64 constant is a row limit; reading
+      // value.int_value of a DOUBLE constant reinterprets its bit pattern
+      // (e.g. `<= 1.5` printed 4609434218613702656).
+      if (topn_limit_expr &&
+          topn_limit_expr->Type() == TypeTag::kConstantValue) {
+        const Value limit_value = topn_limit_expr->AsConstantValue().GetValue();
+        if (limit_value.type == ValueType::kInt64 &&
+            0 <= limit_value.value.int_value) {
+          if (topn_strict) {
+            topn_limit =
+                limit_value.value.int_value > 0
+                    ? static_cast<size_t>(limit_value.value.int_value - 1)
+                    : 0;
+          } else {
             topn_limit = static_cast<size_t>(limit_value.value.int_value);
           }
         }
@@ -1835,30 +1877,35 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
           auto table_or = context.GetTable(src.table);
           if (table_or.HasValue() && table_or.Value()) {
             const Schema& table_schema = table_or.Value()->GetSchema();
-            // A GROUP BY over a table's UNIQUE/PK column(s) has at most one
-            // row per group, so the aggregate node can be elided. Consider
-            // every unique column (composite keys included), not just col 0.
+            // A GROUP BY over a table's PRIMARY KEY (NOT NULL + UNIQUE)
+            // column(s) has at most one row per group, so the aggregate node
+            // can be elided. Nullable UNIQUE columns allow multiple NULL rows
+            // in one group and must not be elided.
             std::unordered_set<std::string> unique_columns;
             unique_columns.reserve(table_schema.ColumnCount());
             for (size_t ci = 0; ci < table_schema.ColumnCount(); ++ci) {
-              if (table_schema.GetColumn(ci).GetConstraint().IsUnique()) {
+              if (table_schema.GetColumn(ci).GetConstraint().ctype ==
+                  Constraint::kPrimaryKey) {
                 unique_columns.insert(table_schema.GetColumn(ci).Name().name);
               }
             }
             if (!unique_columns.empty()) {
-              pk_group_aggregate_eliminated = std::ranges::all_of(
-                  statement.GroupBy(), [&](const Expression& key) {
-                    if (!key || key->Type() != TypeTag::kColumnValue) {
-                      return false;
-                    }
-                    const ColumnName& cname =
-                        key->AsColumnValue().GetColumnName();
-                    if (!cname.schema.empty() && cname.schema != src.table &&
-                        cname.schema != src.alias) {
-                      return false;
-                    }
-                    return unique_columns.contains(cname.name);
-                  }) &&
+              pk_group_aggregate_eliminated =
+                  std::ranges::all_of(
+                      statement.GroupBy(),
+                      [&](const Expression& key) {
+                        if (!key || key->Type() != TypeTag::kColumnValue) {
+                          return false;
+                        }
+                        const ColumnName& cname =
+                            key->AsColumnValue().GetColumnName();
+                        if (!cname.schema.empty() &&
+                            cname.schema != src.table &&
+                            cname.schema != src.alias) {
+                          return false;
+                        }
+                        return unique_columns.contains(cname.name);
+                      }) &&
                   !statement.GroupBy().empty();
             }
           }
@@ -2018,24 +2065,17 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
         // Check if ORDER BY matches GROUP BY keys (stream aggregate)
         // StreamAggregate needs the input ordered by the COMPLETE group key
         // in group-key order, not merely an ORDER BY that is a subset of it.
-        const bool order_matches_group =
+        bool order_matches_group =
             !statement.OrderBy().empty() &&
-            statement.OrderBy().size() == statement.GroupBy().size() &&
-            std::ranges::all_of(statement.OrderBy(),
-                                [&group_by = statement.GroupBy()](
-                                    const SelectStatement::OrderByTerm& term) {
-                                  // Check if ORDER BY term matches a GROUP BY
-                                  // key
-                                  return std::ranges::any_of(
-                                      group_by.begin(), group_by.end(),
-                                      [&term](const Expression& key) {
-                                        if (!term.expression || !key) {
-                                          return false;
-                                        }
-                                        return term.expression->ToString() ==
-                                               key->ToString();
-                                      });
-                                });
+            statement.OrderBy().size() == statement.GroupBy().size();
+        for (size_t i = 0;
+             order_matches_group && i < statement.OrderBy().size(); ++i) {
+          const Expression& ord = statement.OrderBy()[i].expression;
+          const Expression& grp = statement.GroupBy()[i];
+          if (!ord || !grp || ord->ToString() != grp->ToString()) {
+            order_matches_group = false;
+          }
+        }
 
         if (order_matches_group) {
           // Stream aggregate: ORDER BY matches GROUP BY
@@ -2189,20 +2229,17 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
 
   // Sort (if not stream aggregate or sort distinct)
   if (!statement.OrderBy().empty()) {
-    const bool is_stream_agg =
-        needs_aggregation && has_group_by && !statement.OrderBy().empty() &&
-        std::ranges::all_of(
-            statement.OrderBy(), [&group_by = statement.GroupBy()](
-                                     const SelectStatement::OrderByTerm& term) {
-              return std::ranges::any_of(group_by.begin(), group_by.end(),
-                                         [&term](const Expression& key) {
-                                           if (!term.expression || !key) {
-                                             return false;
-                                           }
-                                           return term.expression->ToString() ==
-                                                  key->ToString();
-                                         });
-            });
+    bool is_stream_agg =
+        needs_aggregation && has_group_by && !pk_group_aggregate_eliminated &&
+        !statement.OrderBy().empty() &&
+        statement.OrderBy().size() == statement.GroupBy().size();
+    for (size_t i = 0; is_stream_agg && i < statement.OrderBy().size(); ++i) {
+      const Expression& ord = statement.OrderBy()[i].expression;
+      const Expression& grp = statement.GroupBy()[i];
+      if (!ord || !grp || ord->ToString() != grp->ToString()) {
+        is_stream_agg = false;
+      }
+    }
     const bool is_sort_distinct =
         statement.Distinct() && !statement.OrderBy().empty();
 

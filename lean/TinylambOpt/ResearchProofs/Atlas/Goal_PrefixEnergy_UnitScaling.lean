@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8bf4770ec9
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -13,13 +14,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixEnergy_UnitScaling
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8bf4770ec9.V1 (prefs_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
-private theorem prefs_cons (a : Int) (xs : Series) :
-    prefs (a :: xs) = a :: (prefs xs).map (fun v => a + v) := by
-  simp [prefs, List.range_succ_eq_map, List.take_succ_cons, List.map_map,
-    Function.comp_def]
 
 private theorem prefs_scaled (a : Int) (xs : Series) :
     prefs (scaled a xs) = (prefs xs).map (fun v => a * v) := by

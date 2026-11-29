@@ -34,19 +34,62 @@ std::string Json(std::string_view text) {
 }
 
 bool DatabaseFilesExist(const std::filesystem::path& base) {
-  return std::filesystem::exists(base.string() + ".db") ||
-         std::filesystem::exists(base.string() + ".log") ||
-         std::filesystem::exists(base.string() + ".log.meta") ||
-         std::filesystem::exists(base.string() + ".last_checkpoint");
+  const std::string prefix = base.string();
+  if (std::filesystem::exists(prefix + ".db") ||
+      std::filesystem::exists(prefix + ".db.tlcs") ||
+      std::filesystem::exists(prefix + ".log") ||
+      std::filesystem::exists(prefix + ".log.meta") ||
+      std::filesystem::exists(prefix + ".last_checkpoint")) {
+    return true;
+  }
+  const std::filesystem::path dir =
+      base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
+  const std::string fname = base.filename().string();
+  const std::string log_prefix = fname + ".log.";
+  const std::string db_tlcs_prefix = fname + ".db.tlcs.";
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with(log_prefix) || name.starts_with(db_tlcs_prefix)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void RemoveDatabaseFiles(const std::filesystem::path& base) {
+  const std::string prefix = base.string();
   std::error_code ignored;
-  std::filesystem::remove(base.string() + ".db", ignored);
-  std::filesystem::remove(base.string() + ".log", ignored);
-  std::filesystem::remove(base.string() + ".log.meta", ignored);
-  std::filesystem::remove(base.string() + ".log.meta.tmp", ignored);
-  std::filesystem::remove(base.string() + ".last_checkpoint", ignored);
+  std::filesystem::remove(prefix + ".db", ignored);
+  std::filesystem::remove(prefix + ".db.tmp", ignored);
+  std::filesystem::remove(prefix + ".db.tlcs", ignored);
+  std::filesystem::remove(prefix + ".log", ignored);
+  std::filesystem::remove(prefix + ".log.meta", ignored);
+  std::filesystem::remove(prefix + ".log.meta.tmp", ignored);
+  std::filesystem::remove(prefix + ".last_checkpoint", ignored);
+  const std::filesystem::path dir =
+      base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
+  const std::string fname = base.filename().string();
+  const std::string log_prefix = fname + ".log.";
+  const std::string lsm_prefix = fname + ".lsm.";
+  const std::string blk_prefix = fname + ".blocks.";
+  const std::string tlcs_prefix = fname + ".tlcs.";
+  const std::string db_tlcs_prefix = fname + ".db.tlcs.";
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with(log_prefix) || name.starts_with(lsm_prefix) ||
+        name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix) ||
+        name.starts_with(db_tlcs_prefix)) {
+      std::filesystem::remove(entry.path(), ignored);
+    }
+  }
 }
 
 void SplitInto(std::string_view line, std::vector<std::string_view>& fields) {
@@ -299,7 +342,9 @@ int main(int argc, char** argv) {
       // Only --serve takes the optional threads / --profile arguments;
       // --load/--load-compact/--compact take exactly one operand.
       ((mode == "--load" || mode == "--load-compact" || mode == "--compact") &&
-       argc != 4)) {
+       argc != 4) ||
+      (mode == "--serve" && argc == 6 &&
+       std::string_view(argv[5]) != "--profile")) {
     std::cerr << "usage: tinylamb_tpcds_compare DB --load DATASET | DB "
                  "--load-compact DATASET | DB --compact TABLE | DB "
                  "--compact-all | DB --serve QUERY_DIR [THREADS] [--profile]\n";

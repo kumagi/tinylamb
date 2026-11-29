@@ -33,7 +33,8 @@ namespace {
 // reuse Value::Size(), which measures the row-block (serdes) layout -- the
 // two agree on scalar payloads but differ for kNull (serdes writes a payload
 // byte the encoder omits) and kArray (U32 element count plus per-element
-// presence/type bytes vs. a U64 count plus tag-only elements).
+// presence/type bytes vs. element SQL type string, U64 count, and recursively
+// encoded full Values).
 size_t EncoderValueSize(const Value& v) {
   switch (v.type) {
     case ValueType::kNull:

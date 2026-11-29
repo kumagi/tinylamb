@@ -1,8 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/parallel_hash_join.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +18,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/query_memory.hpp"
@@ -340,43 +341,50 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
                        "outer join requires the empty input width");
   }
 
-  // Decide the key mode once, before any insert: fixed-width int keys when
-  // every key column of every build row carries the same int-backed type
-  // (signed INT64 or DATE; NULL-keyed rows never enter the table and are
-  // skipped here).  Cross-type byte keys embed different type tags and can
-  // never match under the byte encoding, so raw-part equality is only
-  // equivalent to the byte encoding when the type is pinned on both sides —
-  // a probe row of any other type takes the no-match path below.
+  // Decide the key mode once, before any insert: fixed-width int keys only
+  // when every non-NULL key column on BOTH sides carries the same signed
+  // INT64 or DATE domain (matching serial HashJoin::JoinIntModeType). Any
+  // unsigned key on either side forces the byte encoding so parallel and
+  // serial joins agree regardless of build/probe orientation.
+  const std::vector<slot_t>& probe_cols =
+      build_left_ ? right_cols_ : left_cols_;
   int build_type = 0;
   bool all_int = total_build > 0;
-  for (const auto& t : build_tuples) {
-    for (const slot_t col : build_cols) {
-      if (col >= t.first.values_.size()) {
-        all_int = false;
-        break;
-      }
-      const Value& v = t.first[col];
-      if (v.IsNull()) {
-        continue;
-      }
-      const int value_type = (v.type == ValueType::kInt64 && !v.IsUnsigned())
-                                 ? 1
-                             : (v.type == ValueType::kDate) ? 2
-                                                            : 0;
-      if (value_type == 0) {
-        all_int = false;
-        break;
-      }
-      if (build_type == 0) {
-        build_type = value_type;
-      } else if (build_type != value_type) {
-        all_int = false;
-        break;
-      }
-    }
-    if (!all_int) {
-      break;
-    }
+  auto check_int_side =
+      [&](const std::vector<std::pair<Row, RowPosition>>& side,
+          const std::vector<slot_t>& cols) {
+        for (const auto& t : side) {
+          for (const slot_t col : cols) {
+            if (col >= t.first.values_.size()) {
+              all_int = false;
+              return;
+            }
+            const Value& v = t.first[col];
+            if (v.IsNull()) {
+              continue;
+            }
+            const int value_type =
+                (v.type == ValueType::kInt64 && !v.IsUnsigned()) ? 1
+                : (v.type == ValueType::kDate)                   ? 2
+                                                                 : 0;
+            if (value_type == 0) {
+              all_int = false;
+              return;
+            }
+            if (build_type == 0) {
+              build_type = value_type;
+            } else if (build_type != value_type) {
+              all_int = false;
+              return;
+            }
+          }
+        }
+      };
+  if (all_int) {
+    check_int_side(build_tuples, build_cols);
+  }
+  if (all_int) {
+    check_int_side(probe_tuples_, probe_cols);
   }
   static const bool int_keys_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INT_KEY_JOIN") != nullptr;
@@ -448,10 +456,8 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
   std::vector<std::vector<std::pair<Row, RowPosition>>> thread_outputs(
       num_threads);
 
-  // Fixed-width int fast path: the build side decided the uniform key type.
-  // UINT64 probes in the nonnegative INT64 domain compare numerically with
-  // signed build keys. A high UINT64 cannot match a signed key, even when its
-  // raw bits look like a negative integer. DATE remains a separate domain.
+  // Fixed-width int fast path: both sides were verified to share the same
+  // signed INT64 or DATE domain in BuildSharedHashTable.
   const bool int_mode = shared_hash_table_.IntKeyMode();
   const size_t key_parts = std::min(probe_cols.size(), size_t{4});
   auto probe_qualifies = [&](const Row& candidate) {
@@ -460,21 +466,49 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
         return false;
       }
       const Value& v = candidate[col];
-      return int_key_type_ == 1 ? (v.type == ValueType::kInt64 &&
-                                   (!v.IsUnsigned() || v.value.int_value >= 0))
-                                : v.type == ValueType::kDate;
+      return int_key_type_ == 1
+                 ? (v.type == ValueType::kInt64 && !v.IsUnsigned())
+                 : v.type == ValueType::kDate;
     });
+  };
+
+  // Monitor materialized output bytes during parallel probe (mirroring
+  // HashJoin::RunStripedProbe) so a build*probe blow-up trips the global
+  // memory budget before all worker outputs are materialized in RAM.
+  QueryMemoryBudget& query_budget = QueryMemoryBudget::Global();
+  std::atomic<size_t> probe_bytes{0};
+  std::atomic<bool> budget_exceeded{false};
+  auto account_output_bytes = [&](size_t bytes) -> bool {
+    if (budget_exceeded.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    const size_t prev = probe_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    const size_t next = bytes > std::numeric_limits<size_t>::max() - prev
+                            ? std::numeric_limits<size_t>::max()
+                            : prev + bytes;
+    if (!query_budget.CanReserve(next)) {
+      probe_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+      budget_exceeded.store(true, std::memory_order_relaxed);
+      return false;
+    }
+    return true;
   };
 
   // Output rows are always left-then-right; when the build side is the left
   // input the lookup result is a left row and the probe tuple is the right
   // one, so the concatenation order flips with it.
-  auto emit_combined = [](std::vector<std::pair<Row, RowPosition>>& out,
-                          const Row& probe_row, const RowPosition& probe_rp,
-                          const Row& build_row, const RowPosition& build_rp,
-                          bool build_is_left) {
+  auto emit_combined = [&](std::vector<std::pair<Row, RowPosition>>& out,
+                           const Row& probe_row, const RowPosition& probe_rp,
+                           const Row& build_row, const RowPosition& build_rp,
+                           bool build_is_left) {
     const Row& left_row = build_is_left ? build_row : probe_row;
     const Row& right_row = build_is_left ? probe_row : build_row;
+    const size_t row_bytes = EstimateRowBytesFast(left_row) +
+                             EstimateRowBytesFast(right_row) +
+                             sizeof(RowPosition);
+    if (!account_output_bytes(row_bytes)) {
+      return;
+    }
     std::vector<Value> joined_values;
     joined_values.reserve(left_row.values_.size() + right_row.values_.size());
     for (size_t c = 0; c < left_row.values_.size(); ++c) {
@@ -494,6 +528,9 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
     auto& out = thread_outputs[thread_id];
 
     for (size_t i = start; i < end; ++i) {
+      if (budget_exceeded.load(std::memory_order_relaxed)) {
+        break;
+      }
       const auto& probe_tuple = probe_tuples[i];
       // SQL equality never matches on NULL: a NULL-keyed probe row takes the
       // no-match path for every kind (anti/outer emit it padded or raw).
@@ -561,14 +598,20 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           break;
         case JoinKind::kSemi:
           if (lookup([](const Row&, const RowPosition&) {})) {
-            out.emplace_back(probe_tuple.first, probe_tuple.second);
+            if (account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
+                                     sizeof(RowPosition))) {
+              out.emplace_back(probe_tuple.first, probe_tuple.second);
+            }
           }
           break;
         case JoinKind::kAnti:
           // NOT EXISTS decorrelation: a NULL probe key can never match, so
           // it takes the no-match path like the nested-loop/merge joins.
           if (!lookup([](const Row&, const RowPosition&) {})) {
-            out.emplace_back(probe_tuple.first, probe_tuple.second);
+            if (account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
+                                     sizeof(RowPosition))) {
+              out.emplace_back(probe_tuple.first, probe_tuple.second);
+            }
           }
           break;
         case JoinKind::kNullAwareAnti:
@@ -577,11 +620,19 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           if (build_empty_ ||
               (!probe_has_null &&
                !lookup([](const Row&, const RowPosition&) {}))) {
-            out.emplace_back(probe_tuple.first, probe_tuple.second);
+            if (account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
+                                     sizeof(RowPosition))) {
+              out.emplace_back(probe_tuple.first, probe_tuple.second);
+            }
           }
           break;
         case JoinKind::kLeftOuter:
           if (!lookup(emit_for)) {
+            if (!account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
+                                      right_width_ * 32 +
+                                      sizeof(RowPosition))) {
+              break;
+            }
             // Null-pad the right side with its full column count so the
             // output never mixes row widths downstream.
             std::vector<Value> joined_values;
@@ -603,27 +654,20 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
   };
 
   RETURN_IF_FAIL(RunParallelTasks(num_threads, probe_worker));
+  if (budget_exceeded.load(std::memory_order_relaxed)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "parallel hash join probe exceeds query memory budget");
+  }
 
   size_t total_out = 0;
   for (const auto& out : thread_outputs) {
     total_out += out.size();
   }
-  // Account for the materialized output *before* reserving it. Add() is the
-  // point that reserves against the global budget (and may trigger spill /
-  // eviction): with the charge after reserve(), a build*probe blow-up could
-  // allocate the whole contiguous buffer before the budget ever sees it.
-  // Saturate instead of wrapping: a build*probe blow-up can push total_out
-  // past SIZE_MAX / stride, and a wrapped (tiny) charge would let
-  // output_.reserve(total_out) bypass the global memory budget entirely.
-  constexpr size_t kRowStride = sizeof(RowPosition) + sizeof(Row);
   constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
-  size_t bytes = kMaxSize;
-  if (total_out <= kMaxSize / kRowStride) {
-    const size_t rows_bytes = total_out * kRowStride;
-    const size_t table_bytes = shared_hash_table_.EstimatedBytes();
-    bytes = table_bytes > kMaxSize - rows_bytes ? kMaxSize
-                                                : rows_bytes + table_bytes;
-  }
+  const size_t rows_bytes = probe_bytes.load(std::memory_order_relaxed);
+  const size_t table_bytes = shared_hash_table_.EstimatedBytes();
+  const size_t bytes =
+      table_bytes > kMaxSize - rows_bytes ? kMaxSize : rows_bytes + table_bytes;
   charge_.Add(bytes);
   output_.reserve(total_out);
   for (auto& out : thread_outputs) {

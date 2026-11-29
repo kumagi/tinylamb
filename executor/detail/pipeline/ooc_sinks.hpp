@@ -215,6 +215,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::unique_ptr<AggregateGroupTable> agg_table_;
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
+  size_t flushed_groups_{0};
   std::unique_ptr<RecursivePartitioner> partitioner_;
   // Sticky error from the partitioner's hash functor (uint64_t-only signature):
   // ExtractCanonicalGroupKeys failures must reach Finalize instead of being
@@ -661,6 +662,7 @@ class OocConcatSource final : public PipelineSource {
   Status common_type_status_{Status::kSuccess};
   size_t active_idx_{0};
   bool opened_{false};
+  bool cur_child_eof_{false};
 };
 
 // Streaming K-way ordered merge (`UNION ALL` with pre-sorted children).
@@ -909,7 +911,8 @@ class OocBitmapScanSource final : public PipelineSource {
 
 // OOC Multi-Index Covering Scan (`MultiIndexCoveringScanPlan`): sorts each
 // participant index's `(RowPosition, heap_needed, covered_cols...)` via
-// `ExternalSorter` and streams K-way intersection cleanly within `B_op`.
+// `ExternalSorter` (splitting `B_op` across participants with a 16 KiB
+// per-participant floor) and streams K-way intersection.
 class OocMultiIndexCoveringSource final : public PipelineSource {
  public:
   OocMultiIndexCoveringSource(const Table* table,
@@ -956,8 +959,10 @@ class OocMultiIndexCoveringSource final : public PipelineSource {
 // --- 7. OOC MergeJoin, BandJoin, CrossJoin/BNL, RecursiveCte, Apply (P3b) ---
 
 // Streaming two-cursor MergeJoin (`MergeJoinPlan`). Buffers at most one
-// equal-key right run inside `SpillableStore` (`<= B_op`) and tracks
-// right-outer matches via a compact packed bitset.
+// equal-key right run inside `SpillableStore` using a working budget floored
+// at 16 KiB (`max(16 KiB, B_op)`; for tiny grants this floor can exceed the
+// operator's requested budget) and tracks right-outer matches via a compact
+// packed bitset.
 class OocMergeJoinSource final : public PipelineSource {
  public:
   OocMergeJoinSource(OocSetOpInputStream left, OocSetOpInputStream right,
@@ -1226,6 +1231,8 @@ class OocRecursiveCteSource final : public PipelineSource {
   Schema output_schema_;
 
   std::unique_ptr<SpillableStore> result_store_;
+  DataChunk pending_chunk_;
+  size_t pending_offset_{0};
   bool initialized_{false};
 };
 
@@ -1282,6 +1289,8 @@ class OocApplySource final : public PipelineSource {
   // (max(kMinJoinMemBudget, B_op / 2)):
   std::vector<LruEntry> lru_cache_;
   size_t lru_bytes_{0};
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> grant_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 
   // Active outer row streaming state:
   DataChunk outer_chunk_;

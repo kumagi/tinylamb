@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -74,7 +76,8 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
           nullptr) {
     return std::optional<Relation>{};
   }
-  if (!statement.UnionAll().empty() ||
+  if (!statement.WithQueries().empty() || ctes.contains("__two_pass_avg_sc") ||
+      !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || !statement.WhereClause() ||
       statement.Sources().size() < 2) {
     return std::optional<Relation>{};
@@ -232,7 +235,9 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
         return v.value.double_value;
       }
       if (v.type == ValueType::kInt64) {
-        return static_cast<double>(v.value.int_value);
+        return v.IsUnsigned() ? static_cast<double>(
+                                    static_cast<uint64_t>(v.value.int_value))
+                              : static_cast<double>(v.value.int_value);
       }
       return std::nullopt;
     };
@@ -380,10 +385,20 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
   }
   const ValueType kt = sc_rel.schema.GetColumn(*key_o).Type();
   const ValueType vt = sc_rel.schema.GetColumn(*val_o).Type();
+  const bool val_unsigned = sc_rel.schema.GetColumn(*val_o).IsUnsigned();
   if ((kt != ValueType::kInt64 && kt != ValueType::kDate) ||
       (vt != ValueType::kDouble && vt != ValueType::kInt64)) {
     return std::optional<Relation>{};
   }
+  const auto to_double = [vt, val_unsigned](const Value& vv) -> double {
+    if (vt == ValueType::kDouble) {
+      return vv.value.double_value;
+    }
+    if (val_unsigned || vv.IsUnsigned()) {
+      return static_cast<double>(static_cast<uint64_t>(vv.value.int_value));
+    }
+    return static_cast<double>(vv.value.int_value);
+  };
 
   // Pass 1: accumulate per-key (sum, count) skipping NULL keys and NULL vals.
   struct SumCnt {
@@ -398,9 +413,7 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
     if (kv.IsNull() || vv.IsNull()) {
       continue;
     }
-    const double vd = (vt == ValueType::kDouble)
-                          ? vv.value.double_value
-                          : static_cast<double>(vv.value.int_value);
+    const double vd = to_double(vv);
     bool emp = false;
     SumCnt* sl = grp_sc.TryEmplace(kv.value.int_value, &emp);
     if (emp) {
@@ -425,9 +438,7 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
     if (sc == nullptr || sc->cnt == 0) {
       continue;
     }
-    const double vd = (vt == ValueType::kDouble)
-                          ? vv.value.double_value
-                          : static_cast<double>(vv.value.int_value);
+    const double vd = to_double(vv);
     const double rhs = thr_ratio * (sc->sum / static_cast<double>(sc->cnt));
     bool keep = false;
     switch (thr_op) {
@@ -762,6 +773,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     return std::nullopt;
   };
 
+  bool has_date_bound = false;
   for (const Expression& conj : all_conj) {
     if (!conj || conj->Type() != TypeTag::kBinaryExp) {
       return std::optional<Relation>{};
@@ -844,8 +856,9 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
         !try_date(be.Right(), be.Left(), flip(be.Op()))) {
       return std::optional<Relation>{};
     }
+    has_date_bound = true;
   }
-  if (!nation_pair || eq_edges.size() != 5) {
+  if (!nation_pair || eq_edges.size() != 5 || !has_date_bound) {
     return std::optional<Relation>{};
   }
 
@@ -1012,10 +1025,15 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   }
 
   // Helper: map a table (pk, fk) through upstream SideCnt map into a dense
-  // array or FlatIntKeyMap.
+  // array or FlatIntKeyMap with strided dense bitset pre-filter
+  // (SF30ScalingAndJoinCliffs::StridedDenseBitsetSound).
   struct SideLookup {
     int64_t min_k{std::numeric_limits<int64_t>::max()};
     int64_t max_k{std::numeric_limits<int64_t>::min()};
+    uint64_t stride{1};
+    bool stride_pow2{true};
+    unsigned stride_shift{0};
+    uint64_t stride_mask{0};
     std::vector<SideCnt> arr;
     std::vector<uint64_t> bits;
     FlatIntKeyMap<SideCnt> map;
@@ -1023,13 +1041,29 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
       if (k < min_k || k > max_k) {
         return SideCnt{.a = 0, .b = 0};
       }
-      const auto off = static_cast<size_t>(k - min_k);
+      const uint64_t d =
+          static_cast<uint64_t>(k) - static_cast<uint64_t>(min_k);
       if (!arr.empty()) {
-        return arr[off];
+        return arr[static_cast<size_t>(d)];
       }
-      if (!bits.empty() &&
-          (bits[off >> 6] & (uint64_t{1} << (off & 63))) == 0) {
-        return SideCnt{.a = 0, .b = 0};
+      if (!bits.empty()) {
+        size_t off = 0;
+        if (stride == 1) {
+          off = static_cast<size_t>(d);
+        } else if (stride_pow2) {
+          if ((d & stride_mask) != 0) {
+            return SideCnt{.a = 0, .b = 0};
+          }
+          off = static_cast<size_t>(d >> stride_shift);
+        } else {
+          if ((d % stride) != 0) {
+            return SideCnt{.a = 0, .b = 0};
+          }
+          off = static_cast<size_t>(d / stride);
+        }
+        if ((bits[off >> 6] & (uint64_t{1} << (off & 63))) == 0) {
+          return SideCnt{.a = 0, .b = 0};
+        }
       }
       const SideCnt* p = map.Find(k);
       return p != nullptr ? *p : SideCnt{.a = 0, .b = 0};
@@ -1084,25 +1118,57 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
         res.max_k = std::max(res.max_k, k);
       }
     }
-    const uint64_t span = static_cast<uint64_t>(res.max_k - res.min_k) + 1;
-    if (span <= 1000000 && span <= tot * 4) {
+    const uint64_t diff =
+        static_cast<uint64_t>(res.max_k) - static_cast<uint64_t>(res.min_k);
+    if (diff < 1000000ULL && (diff + 1ULL) <= tot * 4) {
+      const uint64_t span = diff + 1ULL;
       res.arr.assign(static_cast<size_t>(span), SideCnt{.a = 0, .b = 0});
       for (const auto& v : wout) {
         for (const auto& [k, sc] : v) {
-          SideCnt& d = res.arr[static_cast<size_t>(k - res.min_k)];
+          SideCnt& d = res.arr[static_cast<size_t>(
+              static_cast<uint64_t>(k) - static_cast<uint64_t>(res.min_k))];
           d.a += sc.a;
           d.b += sc.b;
         }
       }
     } else {
       res.map.Reserve(tot);
-      if (span <= 64000000) {
+      uint64_t g = 0;
+      for (const auto& v : wout) {
+        for (const auto& [k, sc] : v) {
+          const uint64_t d =
+              static_cast<uint64_t>(k) - static_cast<uint64_t>(res.min_k);
+          if (d != 0) {
+            g = g == 0 ? d : std::gcd(g, d);
+            if (g == 1) {
+              break;
+            }
+          }
+        }
+        if (g == 1) {
+          break;
+        }
+      }
+      res.stride = g == 0 ? 1ULL : g;
+      res.stride_pow2 = (res.stride & (res.stride - 1ULL)) == 0;
+      res.stride_shift =
+          res.stride_pow2 ? static_cast<unsigned>(std::countr_zero(res.stride))
+                          : 0U;
+      res.stride_mask = res.stride - 1ULL;
+      const uint64_t scaled_diff = diff / res.stride;
+      if (scaled_diff < 256000000ULL) {
+        const uint64_t span = scaled_diff + 1ULL;
         res.bits.assign(static_cast<size_t>((span + 63) >> 6), 0);
       }
       for (const auto& v : wout) {
         for (const auto& [k, sc] : v) {
           if (!res.bits.empty()) {
-            const auto off = static_cast<size_t>(k - res.min_k);
+            const uint64_t d =
+                static_cast<uint64_t>(k) - static_cast<uint64_t>(res.min_k);
+            const auto off = static_cast<size_t>(
+                res.stride == 1 ? d
+                                : (res.stride_pow2 ? (d >> res.stride_shift)
+                                                   : (d / res.stride)));
             res.bits[off >> 6] |= (uint64_t{1} << (off & 63));
           }
           bool emp = false;

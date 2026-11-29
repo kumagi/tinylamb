@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -18,12 +19,9 @@ evaluate to `none`, so removing them from the window cannot change
 groups without changing any probe answer. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ControlByteProbe_TombstoneErasureInRegister
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8.V1 (bool_eq_false_of_not)
 open TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
 
-private theorem not_true_eq_false {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b with
-  | false => rfl
-  | true => exact absurd rfl h
 
 private theorem findSome?_filter (k : Nat) (l : List Slot) (p : Slot → Bool)
     (h : ∀ x ∈ l, p x = false → value k x = none) :
@@ -35,7 +33,7 @@ private theorem findSome?_filter (k : Nat) (l : List Slot) (p : Slot → Bool)
     · rw [List.filter_cons, if_pos hp, List.findSome?_cons, List.findSome?_cons,
           ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
     · rw [List.filter_cons, if_neg hp, List.findSome?_cons,
-          h a (List.mem_cons_self) (not_true_eq_false hp),
+          h a (List.mem_cons_self) (bool_eq_false_of_not hp),
           ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
 
 private theorem takeWhile_pos {α : Type} {p : α → Bool} {a : α} {as : List α}
@@ -56,10 +54,10 @@ private theorem filter_takeWhile {α : Type} (p q : α → Bool) :
       · by_cases hp : p a = true
         · rw [List.filter_cons, if_pos hq, takeWhile_pos hp, filter_takeWhile p q as ha,
               takeWhile_pos hp, List.filter_cons, if_pos hq]
-        · have hpf : p a = false := not_true_eq_false hp
+        · have hpf : p a = false := bool_eq_false_of_not hp
           rw [List.filter_cons, if_pos hq, takeWhile_neg hpf, takeWhile_neg hpf,
               List.filter_nil]
-      · have hp : p a = true := h a List.mem_cons_self (not_true_eq_false hq)
+      · have hp : p a = true := h a List.mem_cons_self (bool_eq_false_of_not hq)
         rw [List.filter_cons, if_neg hq, takeWhile_pos hp, filter_takeWhile p q as ha,
           List.filter_cons, if_neg hq]
 

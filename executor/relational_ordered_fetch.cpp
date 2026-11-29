@@ -151,7 +151,12 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         return std::optional<Relation>{};
       }
       out_slots.push_back(*sl);
-      out_cols_schema.emplace_back(ProjectionName(ne, i), col.Type());
+      Column out_col(ProjectionName(ne, i), col.Type());
+      out_col.SetUnsigned(col.IsUnsigned());
+      out_col.SetIntegerBits(col.IntegerBits());
+      out_col.SetInterval(col.IsInterval());
+      out_col.SetTextDomain(col.GetTextDomain());
+      out_cols_schema.push_back(std::move(out_col));
     }
   }
 
@@ -167,13 +172,20 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
   }
   const slot_t ord_slot = *ord_slot_opt;
   const ValueType ord_type = schema.GetColumn(ord_slot).Type();
-  if (ord_type != ValueType::kInt64 && ord_type != ValueType::kDate &&
-      ord_type != ValueType::kVarChar) {
+  if ((ord_type != ValueType::kInt64 && ord_type != ValueType::kDate &&
+       ord_type != ValueType::kVarChar) ||
+      (ord_type == ValueType::kInt64 &&
+       schema.GetColumn(ord_slot).IsUnsigned()) ||
+      (ord_type == ValueType::kVarChar &&
+       schema.GetColumn(ord_slot).IsInterval())) {
     return std::optional<Relation>{};
   }
   const bool asc = ob0.ascending;
   const bool nulls_first = ob0.nulls_first.value_or(asc);
   const bool ord_is_str = (ord_type == ValueType::kVarChar);
+  auto compare_str = [](std::string_view a, std::string_view b) -> int {
+    return CompareForOrderBy(Value(std::string(a)), Value(std::string(b)));
+  };
 
   // Parse simple WHERE predicates (LIKE '%needle%', =, <>, <, <=, >, >=).
   enum class SimplePredKind : uint8_t {
@@ -284,6 +296,10 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         }
       } else if ((ct == ValueType::kInt64 && lv.type == ValueType::kInt64) ||
                  (ct == ValueType::kDate && lv.type == ValueType::kDate)) {
+        if (ct == ValueType::kInt64 &&
+            (schema.GetColumn(*sl).IsUnsigned() || lv.IsUnsigned())) {
+          return std::optional<Relation>{};
+        }
         SimplePredKind k = SimplePredKind::kIntEq;
         switch (op) {
           case BinaryOperation::kEquals:
@@ -404,7 +420,8 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       std::string_view best = c_ord.dict->StringEntryAt(0);
       for (size_t i = 1; i < ne; ++i) {
         const std::string_view sv = c_ord.dict->StringEntryAt(i);
-        if (asc ? (sv < best) : (sv > best)) {
+        const int cmp = compare_str(sv, best);
+        if (asc ? (cmp < 0) : (cmp > 0)) {
           best = sv;
         }
       }
@@ -437,9 +454,9 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
                                        : (a.int_bound > b.int_bound);
                           }
                         } else {
-                          if (a.str_bound != b.str_bound) {
-                            return asc ? (a.str_bound < b.str_bound)
-                                       : (a.str_bound > b.str_bound);
+                          const int cmp = compare_str(a.str_bound, b.str_bound);
+                          if (cmp != 0) {
+                            return asc ? (cmp < 0) : (cmp > 0);
                           }
                         }
                         return a.bi < b.bi;
@@ -465,8 +482,9 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
           return asc ? (a.int_key < b.int_key) : (a.int_key > b.int_key);
         }
       } else {
-        if (a.str_key != b.str_key) {
-          return asc ? (a.str_key < b.str_key) : (a.str_key > b.str_key);
+        const int cmp = compare_str(a.str_key, b.str_key);
+        if (cmp != 0) {
+          return asc ? (cmp < 0) : (cmp > 0);
         }
       }
     }
@@ -507,10 +525,11 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       if (!worst.is_null && first_bo.has_bound &&
           (!nulls_first || !first_bo.has_null)) {
         const bool beats_all =
-            !ord_is_str ? (asc ? (first_bo.int_bound > worst.int_key)
-                               : (first_bo.int_bound < worst.int_key))
-                        : (asc ? (first_bo.str_bound > worst.str_key)
-                               : (first_bo.str_bound < worst.str_key));
+            !ord_is_str
+                ? (asc ? (first_bo.int_bound > worst.int_key)
+                       : (first_bo.int_bound < worst.int_key))
+                : (asc ? (compare_str(first_bo.str_bound, worst.str_key) > 0)
+                       : (compare_str(first_bo.str_bound, worst.str_key) < 0));
         if (beats_all) {
           break;
         }
@@ -543,17 +562,19 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
           const bool skip =
               !ord_is_str
                   ? (asc ? (bo.int_bound > cut_int) : (bo.int_bound < cut_int))
-                  : (asc ? (bo.str_bound > cut_str) : (bo.str_bound < cut_str));
+                  : (asc ? (compare_str(bo.str_bound, cut_str) > 0)
+                         : (compare_str(bo.str_bound, cut_str) < 0));
           if (skip) {
             continue;
           }
         }
-        // Precompute per-block 256-bit dict masks for string predicates.
+        // Precompute per-block dict bitmasks for string predicates.
         struct BlockPredEval {
           const SimplePred* pred{nullptr};
           const LSTableColumnBlock* col{nullptr};
           bool use_dict_mask{false};
-          std::array<uint64_t, 4> dict_mask{};
+          size_t dict_size{0};
+          std::vector<uint64_t> dict_mask;
           bool always_false{false};
         };
         std::vector<BlockPredEval> bpreds(preds.size());
@@ -568,8 +589,9 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
               bp.col->dict != nullptr && bp.col->dict->active &&
               !bp.col->dict_codes.empty()) {
             bp.use_dict_mask = true;
-            const size_t ne =
-                std::min<size_t>(256, bp.col->dict->StringEntryCount());
+            const size_t ne = bp.col->dict->StringEntryCount();
+            bp.dict_size = ne;
+            bp.dict_mask.assign((ne + 63U) >> 6, 0ULL);
             bool any_hit = false;
             for (size_t ci = 0; ci < ne; ++ci) {
               const std::string_view sv = bp.col->dict->StringEntryAt(ci);
@@ -617,7 +639,8 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
             } else if (!cut_is_null) {
               const bool worse =
                   !ord_is_str ? (asc ? (r_int > cut_int) : (r_int < cut_int))
-                              : (asc ? (r_sv > cut_str) : (r_sv < cut_str));
+                              : (asc ? (compare_str(r_sv, cut_str) > 0)
+                                     : (compare_str(r_sv, cut_str) < 0));
               if (worse) {
                 continue;
               }
@@ -635,7 +658,8 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
               const bool worse =
                   !ord_is_str
                       ? (asc ? (r_int > lw.int_key) : (r_int < lw.int_key))
-                      : (asc ? (r_sv > lw.str_key) : (r_sv < lw.str_key));
+                      : (asc ? (compare_str(r_sv, lw.str_key) > 0)
+                             : (compare_str(r_sv, lw.str_key) < 0));
               if (worse) {
                 continue;
               }
@@ -652,9 +676,9 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
               break;
             }
             if (bp.use_dict_mask) {
-              const uint8_t code = bp.col->dict_codes[r];
-              if ((bp.dict_mask[code >> 6] & (uint64_t{1} << (code & 63))) ==
-                  0) {
+              const uint32_t code = bp.col->dict_codes[r];
+              if (code >= bp.dict_size || (bp.dict_mask[code >> 6] &
+                                           (uint64_t{1} << (code & 63))) == 0) {
                 match = false;
                 break;
               }
@@ -754,9 +778,12 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         vals.emplace_back();
         continue;
       }
-      switch (schema.GetColumn(c).Type()) {
+      const Column& out_col = schema.GetColumn(c);
+      switch (out_col.Type()) {
         case ValueType::kInt64:
-          vals.emplace_back(cb.IntAt(w.ri));
+          vals.emplace_back(out_col.IsUnsigned()
+                                ? Value(cb.IntAt(w.ri)).WithUnsigned()
+                                : Value(cb.IntAt(w.ri)));
           break;
         case ValueType::kDate:
           vals.emplace_back(Value::DateFromDays(cb.IntAt(w.ri)));
@@ -769,7 +796,10 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
           break;
         }
         case ValueType::kVarChar:
-          vals.emplace_back(std::string(cb.VarcharAt(w.ri)));
+          vals.emplace_back(
+              out_col.IsInterval()
+                  ? Value(std::string(cb.VarcharAt(w.ri))).WithInterval()
+                  : Value(std::string(cb.VarcharAt(w.ri))));
           break;
         default:
           return std::optional<Relation>{};

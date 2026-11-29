@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1a47c8085c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6e06f1ee69
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_ConstantExceptions_ByteFrontier
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6e06f1ee69.V1 (min?_eq_some_getD_of_mem_nat)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1a47c8085c.V1 (bcBody bcRun bcStep bc_loop blockCost blockCost_segCost_of_flatten mergeSort_head_min min?_attained min?_getD_le_mem_nat minObj_le nil_mem_parts_nil obj parts_append parts_exists parts_flatten parts_ne_nil plan_mem_parts plan_min segCost)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -23,14 +25,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.ConstantExceptions
 
 
-private theorem min?_eq_some_getD_of_mem_nat (l : List Nat) (x : Nat) (hx : x ∈ l) :
-    l.min? = some (l.min?.getD 0) := by
-  cases h : l.min? with
-  | none =>
-      have : l = [] := List.min?_eq_none_iff.mp h
-      subst this
-      simp at hx
-  | some v => simp
 
 
 

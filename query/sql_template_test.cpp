@@ -127,17 +127,103 @@ TEST(SqlTemplateTest, BindSelectPreservesLimitAndAttributes) {
   // C1: BindSelect must re-apply has_limit_ (the constructor sets limit_ but
   // not has_limit_) and the QUALIFY/DISTINCT ON/WITH TIES/AS STRUCT clauses,
   // otherwise a template-cache hit silently drops them.
-  auto original = ParseSql("SELECT DISTINCT a FROM t WHERE a > 1 LIMIT 3;");
-  ASSERT_TRUE(original);
-  const SqlTemplate templated =
-      ExtractSqlTemplate("SELECT DISTINCT a FROM t WHERE a > 5 LIMIT 3;");
-  auto bound_or = BindStatementLiterals(*original, templated.parameters);
+  {
+    auto original = ParseSql("SELECT DISTINCT a FROM t WHERE a > 1 LIMIT 3;");
+    ASSERT_TRUE(original);
+    const SqlTemplate templated =
+        ExtractSqlTemplate("SELECT DISTINCT a FROM t WHERE a > 5 LIMIT 3;");
+
+    auto bound_or = BindStatementLiterals(*original, templated.parameters);
+
+    ASSERT_TRUE(bound_or.HasValue());
+    auto bound = bound_or.MoveValue();
+    const auto& select = dynamic_cast<const SelectStatement&>(*bound);
+    EXPECT_TRUE(select.HasLimit());
+    EXPECT_EQ(select.Limit(), 3U);
+    EXPECT_TRUE(select.Distinct());
+  }
+
+  {
+    auto original = ParseSql(
+        "SELECT a FROM t WHERE a > 1 QUALIFY ROW_NUMBER() OVER (ORDER BY a) "
+        "<= 2;");
+    ASSERT_TRUE(original);
+    const SqlTemplate templated = ExtractSqlTemplate(
+        "SELECT a FROM t WHERE a > 5 QUALIFY ROW_NUMBER() OVER (ORDER BY a) "
+        "<= 4;");
+
+    auto bound_or = BindStatementLiterals(*original, templated.parameters);
+
+    ASSERT_TRUE(bound_or.HasValue());
+    auto bound = bound_or.MoveValue();
+    const auto& select = dynamic_cast<const SelectStatement&>(*bound);
+    ASSERT_TRUE(select.Qualify());
+    EXPECT_NE(select.Qualify()->ToString().find('4'), std::string::npos);
+  }
+
+  {
+    auto original =
+        ParseSql("SELECT DISTINCT ON (a) a, b FROM t WHERE b > 1 ORDER BY a;");
+    ASSERT_TRUE(original);
+    const SqlTemplate templated = ExtractSqlTemplate(
+        "SELECT DISTINCT ON (a) a, b FROM t WHERE b > 5 ORDER BY a;");
+
+    auto bound_or = BindStatementLiterals(*original, templated.parameters);
+
+    ASSERT_TRUE(bound_or.HasValue());
+    auto bound = bound_or.MoveValue();
+    const auto& select = dynamic_cast<const SelectStatement&>(*bound);
+    EXPECT_FALSE(select.DistinctOn().empty());
+  }
+
+  {
+    auto original = ParseSql(
+        "SELECT a FROM t WHERE a > 1 ORDER BY a FETCH FIRST 2 ROWS WITH TIES;");
+    ASSERT_TRUE(original);
+    ASSERT_TRUE(dynamic_cast<const SelectStatement&>(*original).WithTies());
+
+    auto bound_or = BindStatementLiterals(*original, {Value(int64_t{5})});
+
+    ASSERT_TRUE(bound_or.HasValue());
+    auto bound = bound_or.MoveValue();
+    const auto& select = dynamic_cast<const SelectStatement&>(*bound);
+    EXPECT_TRUE(select.WithTies());
+    EXPECT_TRUE(select.HasLimit());
+    EXPECT_EQ(select.Limit(), 2U);
+  }
+
+  {
+    auto original = ParseSql("SELECT AS STRUCT a, b FROM t WHERE a > 1;");
+    ASSERT_TRUE(original);
+    const SqlTemplate templated =
+        ExtractSqlTemplate("SELECT AS STRUCT a, b FROM t WHERE a > 5;");
+
+    auto bound_or = BindStatementLiterals(*original, templated.parameters);
+
+    ASSERT_TRUE(bound_or.HasValue());
+    auto bound = bound_or.MoveValue();
+    const auto& select = dynamic_cast<const SelectStatement&>(*bound);
+    EXPECT_TRUE(select.AsStruct());
+  }
+}
+
+TEST(SqlTemplateTest, BindSelectPreservesOrderByOrdinalResolved) {
+  std::vector<NamedExpression> items;
+  items.emplace_back("c", ConstantValueExp(Value(int64_t{1})));
+  std::vector<SelectStatement::OrderByTerm> order_by;
+  order_by.push_back({ConstantValueExp(Value(int64_t{1})), /*ascending=*/true,
+                      std::nullopt, /*ordinal_resolved=*/true});
+  const SelectStatement original(std::move(items), {"t"}, Expression(),
+                                 std::move(order_by));
+
+  auto bound_or =
+      BindStatementLiterals(original, {Value(int64_t{7}), Value(int64_t{7})});
+
   ASSERT_TRUE(bound_or.HasValue());
   auto bound = bound_or.MoveValue();
   const auto& select = dynamic_cast<const SelectStatement&>(*bound);
-  EXPECT_TRUE(select.HasLimit());
-  EXPECT_EQ(select.Limit(), 3U);
-  EXPECT_TRUE(select.Distinct());
+  ASSERT_EQ(select.OrderBy().size(), 1U);
+  EXPECT_TRUE(select.OrderBy()[0].ordinal_resolved);
 }
 
 TEST(SqlTemplateTest, BindSelectPreservesForUpdate) {
@@ -1065,10 +1151,12 @@ TEST(SqlTemplateRawLiteralTest, TrailingBackslashClosesRawLiteral) {
   EXPECT_FALSE(plain.templatable);
   const SqlTemplate raw = ExtractSqlTemplate(R"(SELECT r'ab\' AS x)");
   EXPECT_FALSE(raw.parameters.empty());
-  ASSERT_EQ(raw.parameters.size(), 1u);  // NOLINT(readability-uppercase-literal-suffix)
+  ASSERT_EQ(raw.parameters.size(),
+            1u);  // NOLINT(readability-uppercase-literal-suffix)
   EXPECT_EQ(raw.parameters[0].value.varchar_value, "ab\\");
   const SqlTemplate raw_b = ExtractSqlTemplate(R"(SELECT br'ab\' AS x)");
-  ASSERT_EQ(raw_b.parameters.size(), 1u);  // NOLINT(readability-uppercase-literal-suffix)
+  ASSERT_EQ(raw_b.parameters.size(),
+            1u);  // NOLINT(readability-uppercase-literal-suffix)
   EXPECT_EQ(raw_b.parameters[0].value.varchar_value, "ab\\");
 }
 

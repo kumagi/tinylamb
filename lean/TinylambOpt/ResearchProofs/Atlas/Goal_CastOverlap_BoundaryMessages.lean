@@ -1,5 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_cee4ddcf26
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_809e98a4c5
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_74abb938e0
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -22,6 +24,8 @@ argument below is generic: it works for every `Pattern`, hence in particular
 for the `CastOverlap` quadrilateral. -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_CastOverlap_BoundaryMessages
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_74abb938e0.V1 (put_same)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_809e98a4c5.V1 (mem_partition_fst mem_partition_snd partition_filters)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_cee4ddcf26.V1 (Respects rsum rsum_add rsum_congr rsum_const_mul rsum_mul_const rsum_succ sum_add sum_map_congr sum_mul_left sum_mul_right sum_swap sum_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
@@ -41,11 +45,6 @@ open TinylambOpt.ResearchGoals.Atlas.JoinPlans.CastOverlap
 
 
 
-private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
-  funext i
-  by_cases h : i = v
-  · subst i; simp [put]
-  · simp [put, show (i == v) = false by simpa using h]
 
 private theorem put_comm_ne (b : Bind) (v w x y : Nat) (h : v ≠ w) :
     put (put b v x) w y = put (put b w y) v x := by
@@ -133,19 +132,6 @@ private theorem product_put_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
   · subst w; rw [hnot f hf] at hw; simp at hw
   · simp [put, show (w == v) = false by simpa using hvw]
 
-private theorem partition_filters (p : α → Bool) (l : List α) :
-    (List.partition p l).fst = l.filter p ∧
-      (List.partition p l).snd = l.filter (fun x => !p x) := by
-  have h : ∀ (l a b : List α),
-      (List.partition.loop p l (a,b)).fst = a.reverse ++ l.filter p ∧
-        (List.partition.loop p l (a,b)).snd = b.reverse ++ l.filter (fun x => !p x) := by
-    intro l
-    induction l with
-    | nil => intro a b; simp [List.partition.loop]
-    | cons x xs ih =>
-        intro a b
-        by_cases hx : p x = true <;> simp [List.partition.loop, hx, ih]
-  simpa [List.partition] using h l [] []
 
 private theorem mem_partition_notp (p : Factor → Bool) {l : List Factor} {f : Factor}
     (hf : f ∈ (List.partition p l).snd) : p f = false := by
@@ -153,15 +139,7 @@ private theorem mem_partition_notp (p : Factor → Bool) {l : List Factor} {f : 
   have hn := (List.mem_filter.mp hf).2
   simpa using hn
 
-private theorem mem_partition_fst {l : List Factor} {v : Nat} {f : Factor}
-    (hf : f ∈ (List.partition (fun g : Factor => g.scope.contains v) l).fst) : f ∈ l := by
-  rw [(partition_filters _ l).1] at hf
-  exact (List.mem_filter.mp hf).1
 
-private theorem mem_partition_snd {l : List Factor} {v : Nat} {f : Factor}
-    (hf : f ∈ (List.partition (fun g : Factor => g.scope.contains v) l).snd) : f ∈ l := by
-  rw [(partition_filters _ l).2] at hf
-  exact (List.mem_filter.mp hf).1
 
 private theorem product_partition_get (p : Factor → Bool) (l : List Factor) (b : Bind) :
     product (List.partition p l).fst b * product (List.partition p l).snd b = product l b := by

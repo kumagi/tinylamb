@@ -393,7 +393,12 @@ char ExpectedStatus(char current, std::string_view sql, bool error_seen) {
       continue;
     }
     if (head.starts_with("BEGIN") || head.starts_with("START TRANSACTION")) {
-      status = 'T';
+      // P1697: BEGIN inside an aborted transaction block ('E') emits a 25001
+      // WARNING notice + CommandComplete("BEGIN") and stays in 'E'; only
+      // COMMIT/END/ROLLBACK/ABORT clear the aborted state.
+      if (status != 'E') {
+        status = 'T';
+      }
     } else if (head.starts_with("COMMIT") || head.starts_with("END") ||
                head.starts_with("ROLLBACK") || head.starts_with("ABORT")) {
       status = 'I';

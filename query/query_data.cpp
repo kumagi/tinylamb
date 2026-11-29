@@ -118,7 +118,7 @@ Expression BindColumnQualifiedFieldReads(
     const std::unordered_set<std::string>& ambiguous_column_name,
     const std::unordered_map<std::string, ValueType>& col_types,
     const std::unordered_set<std::string>& relations,
-    const std::unordered_map<std::string, size_t>& relation_column_counts) {
+    const std::unordered_set<std::string>& proto_value_relations) {
   if (!expr) {
     return expr;
   }
@@ -130,15 +130,16 @@ Expression BindColumnQualifiedFieldReads(
     if (FindRelation(relations, name.schema) != relations.end()) {
       // A proto value table has one physical TEXT column, while SQL exposes
       // its message fields through the relation alias (`p.int32_val1`).
-      // Bind such qualified field references to that sole column when the
-      // physical schema has no column with the requested field name.
-      const auto count = relation_column_counts.find(name.schema);
-      if (count == relation_column_counts.end() || count->second != 1) {
+      // Bind such qualified field references to that sole column only for
+      // recognized proto value tables so typos on ordinary single-VARCHAR
+      // tables still fail with kNotExists.
+      const auto proto_rel = FindRelation(proto_value_relations, name.schema);
+      if (proto_rel == proto_value_relations.end()) {
         return expr;
       }
       std::string only_column;
       for (const auto& [column, relation] : col_table_map) {
-        if (relation == name.schema) {
+        if (CaseInsensitiveEquals(relation, name.schema)) {
           if (!only_column.empty()) {
             only_column.clear();
             break;
@@ -149,7 +150,7 @@ Expression BindColumnQualifiedFieldReads(
       if (!only_column.empty() &&
           ToLowerCopy(only_column) != ToLowerCopy(name.name)) {
         Expression current =
-            ColumnValueExp(ColumnName(name.schema, only_column));
+            ColumnValueExp(ColumnName(*proto_rel, only_column));
         std::string remaining = name.name;
         while (!remaining.empty()) {
           const size_t dot = remaining.find('.');
@@ -206,7 +207,7 @@ Expression BindColumnQualifiedFieldReads(
     }
     Expression mapped = BindColumnQualifiedFieldReads(
         child, col_table_map, ambiguous_column_name, col_types, relations,
-        relation_column_counts);
+        proto_value_relations);
     changed |= child->ToString() != mapped->ToString();
     child = std::move(mapped);
   }
@@ -778,42 +779,50 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
     }
   }
 
+  // Proto value tables (compliance harness) expose a single message column
+  // whose fields are addressed by name; only those relations may absorb an
+  // unknown bare or relation-qualified column through __get_field_safe.
+  std::unordered_set<std::string> proto_value_relations;
+  for (const std::string& relation : from_) {
+    const auto cnt_it = relation_column_counts.find(relation);
+    if (cnt_it == relation_column_counts.end() || cnt_it->second != 1) {
+      continue;
+    }
+    const auto found = aliases_.find(relation);
+    const std::string& physical =
+        found == aliases_.end() ? relation : found->second;
+    if (physical.find("TestExtraPBValueTable") != std::string::npos ||
+        physical.find("WithProtoValueTable") != std::string::npos) {
+      proto_value_relations.insert(relation);
+    }
+  }
+
   // Rewrite SELECT clause.
   for (auto& named : select_) {
     if (named.expression) {
       named.expression = BindColumnQualifiedFieldReads(
           named.expression, col_table_map, ambiguous_column_name, col_types,
-          relations, relation_column_counts);
+          relations, proto_value_relations);
     }
   }
   where_ = where_ ? BindColumnQualifiedFieldReads(
                         where_, col_table_map, ambiguous_column_name, col_types,
-                        relations, relation_column_counts)
+                        relations, proto_value_relations)
                   : where_;
   qualify_ = qualify_ ? BindColumnQualifiedFieldReads(
                             qualify_, col_table_map, ambiguous_column_name,
-                            col_types, relations, relation_column_counts)
+                            col_types, relations, proto_value_relations)
                       : qualify_;
   for (OuterJoinEdge& edge : outer_joins_) {
     edge.on_condition =
         edge.on_condition
             ? BindColumnQualifiedFieldReads(edge.on_condition, col_table_map,
                                             ambiguous_column_name, col_types,
-                                            relations, relation_column_counts)
+                                            relations, proto_value_relations)
             : edge.on_condition;
   }
 
-  // Proto value tables (compliance harness) expose a single message column
-  // whose fields are addressed by name; only those relations may absorb an
-  // unknown bare column through __get_field_safe.
-  const bool expand_proto_value_table =
-      std::ranges::any_of(from_, [&](const std::string& relation) {
-        const auto found = aliases_.find(relation);
-        const std::string& physical =
-            found == aliases_.end() ? relation : found->second;
-        return physical.find("TestExtraPBValueTable") != std::string::npos ||
-               physical.find("WithProtoValueTable") != std::string::npos;
-      });
+  const bool expand_proto_value_table = !proto_value_relations.empty();
 
   // ORDER BY is evaluated after projection, so a bare identifier may refer
   // to a SELECT-list alias (for example `SELECT id + 10 AS shifted ...

@@ -423,19 +423,25 @@ TEST(TpcdsFixtureDeterminismTest, ValueStreamsArePinned) {
     return total;
   };
   EXPECT_EQ(fixture.store_sales.size(), 30000U);
-  EXPECT_EQ(column_sum(fixture.store_sales, 0), 73551604820LL);
+  EXPECT_EQ(column_sum(fixture.store_sales, 0), 73551574820LL);
   EXPECT_EQ(column_sum(fixture.store_sales, 1), 18060801LL);
   EXPECT_EQ(column_sum(fixture.store_sales, 2), 29929481LL);
   EXPECT_EQ(fixture.store_sales[0].values_[1].value.int_value, 341);
   EXPECT_EQ(fixture.catalog_sales.size(), 25000U);
-  EXPECT_EQ(column_sum(fixture.catalog_sales, 0), 61293160884LL);
+  EXPECT_EQ(column_sum(fixture.catalog_sales, 0), 61293135884LL);
   EXPECT_EQ(fixture.web_sales.size(), 25000U);
   EXPECT_EQ(fixture.catalog_returns.size(), 2500U);
   EXPECT_EQ(fixture.web_returns.size(), 2500U);
   EXPECT_EQ(fixture.customer.size(), 2000U);
   EXPECT_EQ(column_sum(fixture.customer, 0), 2001000LL);
   EXPECT_EQ(fixture.date_dim.size(), 2191U);
-  EXPECT_EQ(column_sum(fixture.date_dim, 0), 5372137001LL);
+  EXPECT_EQ(column_sum(fixture.date_dim, 0), 5372134810LL);
+  // 1998-01-01 = official TPC-DS Julian surrogate key 2450815 (Thursday, dow 4).
+  EXPECT_EQ(tpcds::DateSkFromCivil(1998, 1, 1), 2450815);
+  EXPECT_EQ(tpcds::DateSkFromCivil(2000, 1, 1), 2451545);
+  EXPECT_EQ(fixture.date_dim[0].values_[0].value.int_value, 2450815);
+  EXPECT_EQ(fixture.date_dim[0].values_[5].value.int_value, 4);
+  EXPECT_EQ(fixture.date_dim[0].values_[11], Value("Thursday"));
 }
 
 }  // namespace tinylamb

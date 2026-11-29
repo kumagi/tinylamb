@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_a782d9595b
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_a6e05bd89b
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_febe587064
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_OrdinalResidual_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_febe587064.V1 (sum_map_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_a782d9595b.V1 (uleb_len_eq_ubytes)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_a6e05bd89b.V1 (minSpec)
 
@@ -246,15 +248,6 @@ private theorem raw_len (xs : List Nat) : (raw xs).length = 1 + ubytes xs.length
   simp [raw, fixed, uleb_len_eq_ubytes, List.length_flatMap, little, sum_const_map]
   omega
 
-private theorem sum_map_le {α : Type} (f g : α → Nat) (l : List α)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      have hx := h x (by simp)
-      have hxs := ih (fun y hy => h y (by simp [hy]))
-      omega
 
 private theorem const_sum (ps : List (List Nat)) (b : Nat) :
     (ps.map (fun p => b + p.length * 4)).sum = ps.length * b + ps.flatten.length * 4 := by

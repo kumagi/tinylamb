@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5a12092579
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,47 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_ExceptionOverlay_DistinctOutput
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5a12092579.V1 (count_eq_one_of_mem_nodup nodup_eraseDups)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.ExceptionOverlay
 
-private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} {a : α} (hn : l.Nodup) (ha : a ∈ l) : l.count a = 1 := by
-  induction l with
-  | nil => cases ha
-  | cons b bs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.mem_cons] at ha
-      rw [List.count_cons]
-      by_cases hba : b = a
-      · subst a
-        simp [List.count_eq_zero_of_not_mem hn.1]
-      · have ha' : a ∈ bs := by
-          cases ha with
-          | inl h => exact (hba h.symm).elim
-          | inr h => exact h
-        have hbeq : (b == a) = false := by simp [hba]
-        simp [hbeq, ih hn.2 ha']
 
-private theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup
-  have h : motive l.length := Nat.strongRecOn l.length (fun n ih l hl => by
-    cases l with
-    | nil => simp [List.eraseDups_nil]
-    | cons b bs =>
-        rw [List.eraseDups_cons, List.nodup_cons]
-        constructor
-        · intro hb
-          rw [List.mem_eraseDups] at hb
-          have hb' := (List.mem_filter.mp hb).2
-          simp at hb'
-        · apply ih (bs.filter (fun x => !x == b)).length
-          · have hle := List.length_filter_le (fun x => !x == b) bs
-            simp only [List.length_cons] at hl
-            omega
-          · rfl)
-  exact h l rfl
 
 private theorem beq_toNat_comm (a b : Nat) : (a == b).toNat = (b == a).toNat := by
   by_cases h : a = b

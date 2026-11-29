@@ -30,8 +30,11 @@ jobs:
           # budget concurrency.
           ctest --test-dir build \
             -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|IndexReservation|QueueTable|FullScanMvccFastPath|PageManager|ParallelWork|SpillStore|Logger|TableTest|MemoryBudget|QueryGrant|QueryParallelismBudget)' \
-            -j"$(nproc)" --output-on-failure
-          python3 scripts/clean_root_artifacts.py
+            -j"$(nproc)" --output-on-failure --no-tests=error
+
+      - name: clean root artifacts
+        if: always()
+        run: python3 scripts/clean_root_artifacts.py
 
   # Lock-order (ABBA) detection needs TSan's deadlock detector, which the job
   # above disables.  Advisory until the baseline reports are triaged.
@@ -53,12 +56,12 @@ jobs:
             -DTINYLAMB_ENABLE_GOOGLESQL=OFF
           cmake --build build -j"$(nproc)"
           # Keep this subset in sync with the concurrency job above: the
-          # missing QueueTable/FullScanMvccFastPath/MemoryBudget/QueryGrant/
+          # QueueTable/FullScanMvccFastPath/MemoryBudget/QueryGrant/
           # QueryParallelismBudget suites take the same latch/budget paths
-          # and must also run under the deadlock detector.
+          # and run here under the deadlock detector as well.
           ctest --test-dir build \
             -R '^(Transaction|WriteIntentWait|CommitPublication|DurabilityBarrier|IndexReservation|QueueTable|FullScanMvccFastPath|PageManager|ParallelWork|SpillStore|Logger|TableTest|MemoryBudget|QueryGrant|QueryParallelismBudget)' \
-            -j"$(nproc)" --output-on-failure
+            -j"$(nproc)" --output-on-failure --no-tests=error
 
       - name: Clean test database artifacts
         if: always()

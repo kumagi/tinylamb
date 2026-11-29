@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dec41f4222
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_ExceptionOverlay_JoinFanout
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dec41f4222.V1 (filter_false_eq_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (sum_map_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -37,10 +39,6 @@ decreasing_by
   have hle : (as.filter (fun b => !b == a)).length ≤ as.length := List.length_filter_le _ _
   omega
 
-private theorem filter_false_eq_nil (l : List Nat) : l.filter (fun _ => false) = [] := by
-  induction l with
-  | nil => simp
-  | cons a as ih => simp [ih]
 
 
 private theorem succ_minus_arith (n len cnt : Nat) (bd bv : Bool) :

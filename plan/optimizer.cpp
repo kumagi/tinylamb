@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include "common/platform/process.hpp"
 #include "plan/optimizer.hpp"
 
 #include <algorithm>
@@ -39,6 +38,7 @@
 
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
@@ -183,8 +183,7 @@ bool ContainsAggregate(const Expression& expression) {
   if (expression->Type() == TypeTag::kAggregateExp) {
     return true;
   }
-  return std::ranges::any_of(ExpressionChildren(expression),
-                             ContainsAggregate);
+  return std::ranges::any_of(ExpressionChildren(expression), ContainsAggregate);
 }
 
 bool IsAggregate(const NamedExpression& expression) {
@@ -266,7 +265,8 @@ std::vector<NamedExpression> RewriteNotNullCounts(
     if (expression && expression->Type() == TypeTag::kAggregateExp) {
       const auto& aggregate = expression->AsAggregateExpression();
       if (aggregate.GetType() == AggregationType::kCount &&
-          !aggregate.Distinct() && aggregate.Child() &&
+          !aggregate.Distinct() && !aggregate.HasInnerGroupBy() &&
+          !aggregate.NeedsGroupContext() && aggregate.Child() &&
           aggregate.Child()->Type() == TypeTag::kColumnValue) {
         const ColumnName column =
             aggregate.Child()->AsColumnValue().GetColumnName();
@@ -289,8 +289,8 @@ std::vector<NamedExpression> RewriteNotNullCounts(
                 // COUNT(col) -> COUNT(*) is only value-preserving when every
                 // qualifier travels with it: dropping FILTER / HAVING / inner
                 // ORDER BY / LIMIT / secondary/trailing args silently widens
-                // the counted rows. cascades.cpp guards all of these before
-                // applying the same rewrite.
+                // the counted rows. plan/cascades_predicate_rules.cpp guards
+                // all of these before applying the same rewrite.
                 auto& rewritten_agg =
                     dynamic_cast<AggregateExpression&>(*expression);
                 rewritten_agg.SetHaving(aggregate.Having(),
@@ -336,8 +336,8 @@ std::optional<CrossColumnEquality> DirectCrossColumnEquality(
     return std::nullopt;
   }
   const auto& binary = expression->AsBinaryExpression();
-  if (binary.Op() != BinaryOperation::kEquals ||
-      binary.Left()->Type() != TypeTag::kColumnValue ||
+  if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+      !binary.Right() || binary.Left()->Type() != TypeTag::kColumnValue ||
       binary.Right()->Type() != TypeTag::kColumnValue) {
     return std::nullopt;
   }
@@ -436,6 +436,9 @@ bool BoundPredicateCannotThrow(  // NOLINT(misc-no-recursion)
   }
   const auto domain =
       [&](const Expression& operand) -> std::optional<ValueType> {
+    if (!operand) {
+      return std::nullopt;
+    }
     if (operand->Type() == TypeTag::kConstantValue) {
       return operand->AsConstantValue().GetValue().type;
     }
@@ -765,9 +768,10 @@ std::optional<QueryData> TryEliminateUnusedJoins(
       }
       return stats.Value()->Rows();
     };
-    if (rows_of(dim_table->second->GetSchema().Name()) +
-            rows_of(kept_table->second->GetSchema().Name()) >
-        kMaxJoinEliminationProofRows) {
+    const size_t dim_rows = rows_of(dim_table->second->GetSchema().Name());
+    const size_t kept_rows = rows_of(kept_table->second->GetSchema().Name());
+    if (dim_rows > kMaxJoinEliminationProofRows ||
+        kept_rows > kMaxJoinEliminationProofRows - dim_rows) {
       continue;
     }
     // (4) containment proof in the current transaction snapshot: every
@@ -839,8 +843,9 @@ std::optional<QueryData> TryEliminateUnusedJoins(
 // ---------------------------------------------------------------------------
 // Snapshot referential-integrity proofs for TopN pushdown.
 //
-// `topn_push_through_proven_one_to_one_join` (plan/cascades.cpp) pushes a
-// TopN below an inner join only with a 1:1 proof the memo cannot derive
+// `topn_push_through_proven_one_to_one_join`
+// (plan/cascades_predicate_rules.cpp) pushes a TopN below an inner join only
+// with a 1:1 proof the memo cannot derive
 // itself: every outer join key must match exactly one inner row. This helper
 // records directed (outer, inner) pairs on the memo when either a declared
 // FOREIGN KEY says so (no I/O) or the current snapshot proves it:
@@ -1071,8 +1076,10 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
       }
       return stats.Value()->Rows();
     };
-    if (rows_of(physical_of[outer_rel]) + rows_of(physical_of[inner_rel]) >
-        kMaxJoinEliminationProofRows) {
+    const size_t outer_rows = rows_of(physical_of[outer_rel]);
+    const size_t inner_rows = rows_of(physical_of[inner_rel]);
+    if (outer_rows > kMaxJoinEliminationProofRows ||
+        inner_rows > kMaxJoinEliminationProofRows - outer_rows) {
       continue;
     }
     if (SnapshotContainsKeys(outer_table, outer_offset, inner_table,
@@ -1349,9 +1356,18 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
   }
 
   // Nothing above the join may name the dropped side.
-  const auto touches_dropped = [&](const Expression& expression) -> bool {
+  const std::function<bool(const Expression&)> touches_dropped =
+      [&](const Expression& expression) -> bool {
     if (!expression) {
       return false;
+    }
+    if (expression->Type() == TypeTag::kAggregateExp) {
+      const auto& agg = expression->AsAggregateExpression();
+      if (agg.HasWhereFilter() || agg.NeedsGroupContext() ||
+          agg.HasInnerGroupBy()) {
+        return true;
+      }
+      return touches_dropped(agg.Child());
     }
     const RelationRef ref = TouchedRelations(expression, tables);
     if (!ref.ok) {
@@ -2618,12 +2634,12 @@ std::optional<DecorrelationSpec> TryDecorrelate(const Expression& conjunct,
                                                 TransactionContext& ctx) {
   Expression current = conjunct;
   bool negated = false;
-  while (current->Type() == TypeTag::kUnaryExp &&
+  while (current && current->Type() == TypeTag::kUnaryExp &&
          current->AsUnaryExpression().Op() == UnaryOperation::kNot) {
     negated = !negated;
     current = current->AsUnaryExpression().Child();
   }
-  if (current->Type() != TypeTag::kQueryExp) {
+  if (!current || current->Type() != TypeTag::kQueryExp) {
     return std::nullopt;
   }
   const QueryExpression& query_expression = current->AsQueryExpression();
@@ -3762,7 +3778,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   cascades::Memo memo;
   std::unordered_map<std::string, double> relation_rows;
   relation_rows.reserve(rule_context.statistics.size());
-  const bool plan_profile = ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
+  const bool plan_profile =
+      ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
   const auto memo_phase_begin = std::chrono::steady_clock::now();
   for (const auto& [relation, statistics] : rule_context.statistics) {
     const Schema& source = rule_context.tables.at(relation)->GetSchema();
@@ -3938,18 +3955,24 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
         for (size_t i = 1; i < query.from_.size(); ++i) {
           covered.push_back(query.from_[i]);
           const cascades::GroupId right = leaf_groups.at(query.from_[i]);
-          const cascades::GroupId target =
-              i + 1 == query.from_.size()
-                  ? search_root
-                  // Key by the child group ids, not the loop position: the
-                  // same position can be reached from different subtrees.
-                  : memo.EnsureDerivedGroup(
-                        covered, "sample_join|" + std::to_string(accumulated) +
-                                     "|" + std::to_string(right));
           cascades::LogicalExpression join = memo.NewJoin(accumulated, right);
           if (!join.predicate || !*join.predicate) {
             join.operation = cascades::LogicalOperator::kCrossJoin;
           }
+          const std::string pred_text = join.predicate && *join.predicate
+                                            ? (*join.predicate)->ToString()
+                                            : std::string("<null>");
+          const cascades::GroupId target =
+              i + 1 == query.from_.size()
+                  ? search_root
+                  // Key by the child group ids and predicate identity, not the
+                  // loop position: the same position can be reached from
+                  // different subtrees or predicates.
+                  : memo.EnsureDerivedGroup(
+                        covered, "sample_join|" + std::to_string(accumulated) +
+                                     "|" + std::to_string(right) + "|" +
+                                     std::to_string(pred_text.size()) + "/" +
+                                     pred_text);
           memo.AddExpression(target, std::move(join));
           accumulated = target;
         }
@@ -4235,6 +4258,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
       query.samples_.empty() ? options.relational_rules : sample_rules;
   cascades::SearchEngine search(std::move(memo), active_logical_rules);
   search.SetStepBudget(options.search_step_budget);
+  rule_context.implementation_rules = implementation_rules;
   std::optional<cascades::BestPlan> best = search.Optimize(
       search_root, properties, *implementation_rules, rule_context);
   if (plan_profile) {

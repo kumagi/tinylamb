@@ -77,8 +77,10 @@ for new writes, not a reason to discard an undo image.
    any damaged tail according to [WAL format](wal_format.md).
 3. Scan once to collect committed transaction IDs and the transaction-ID high
    water mark. Seed the next transaction ID from that mark.
-4. Scan again in LSN order and apply only records whose owner committed. Both
-   passes are single-threaded and skip recognized segment padding.
+4. Scan again in LSN order and apply only records whose owner committed. Pass 1
+   runs in parallel across WAL segments when multiple segments exist, while
+   Pass 2 replays committed records single-threaded in LSN order; both passes
+   skip recognized segment padding.
 5. `PageStorage::Create` attempts an end-of-recovery checkpoint only when the WAL end is known and nonzero, the recovery snapshot does not already cover it, and `TINYLAMB_DISABLE_EOR_CHECKPOINT` is absent. Failure logs a warning and retains the WAL; periodic retry depends on the checkpoint worker being enabled.
 
 The current implementation has no restart UNDO phase, full-page-image repair,

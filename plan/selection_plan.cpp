@@ -40,11 +40,11 @@ size_t SelectionPlan::AccessRowCount() const { return src_->AccessRowCount(); }
 size_t SelectionPlan::EmitRowCount() const { return stats_.Rows(); }
 
 void SelectionPlan::Dump(std::ostream& o, int indent) const {
-  o << "Select: [";
+  o << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
+    << "Select: [";
   // NOLINTNEXTLINE(readability-braces-around-statements) single statement
   if (exp_) exp_->Dump(o);
-  o << "] (estimated rows: " << EmitRowCount() << ")\n"
-    << Indent(static_cast<size_t>(indent) + 2);
+  o << "] (estimated rows: " << EmitRowCount() << ")\n";
   DumpChild(o, *src_, indent + 2);
 }
 

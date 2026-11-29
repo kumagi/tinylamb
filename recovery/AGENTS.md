@@ -33,9 +33,11 @@ commit-filtered fuzzy crash recovery.
   (`PageManager::ReplayCommittedRecord`). Uncommitted loser transactions are
   naturally ignored without undo passes or CLRs. Also provides `ReadLog` for
   large-transaction WAL re-read abort/commit scans (P6a, ADR 0008).
-- `checkpoint_manager.{hpp,cpp}` — compaction-driven persistence: triggered by
-  LSM-Tree flush/compaction or committed mutation threshold (no idle periodic
-  WAL writes or `.last_checkpoint` sidecar), captures `oldest_active_first_lsn`,
+- `checkpoint_manager.{hpp,cpp}` — compaction- and WAL-lag-driven persistence:
+  triggered by LSM-Tree flush/compaction, committed mutation threshold, or the
+  periodic WAL-lag watchdog when retained WAL bytes reach
+  `WalLagCheckpointBytes()` (no idle periodic WAL writes when below threshold,
+  and no `.last_checkpoint` sidecar), captures `oldest_active_first_lsn`,
   persists compacted committed block/LSM state and `replay_start_lsn` to
   `<db>.db` via `PageManager::WriteFuzzyCheckpoint`, and recycles WAL segments
   below `replay_start_lsn`.

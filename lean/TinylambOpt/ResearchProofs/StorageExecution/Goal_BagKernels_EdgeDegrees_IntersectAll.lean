@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_fdf8a64e2a
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_IntersectAll
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb.V1 (count_expand_eq_mass)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_fdf8a64e2a.V1 (count_flatMap_replicate eraseDups_nodup sum_eq_single_of_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -27,16 +29,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.EdgeDegrees
 
 /-! ## EdgeDegrees bag facts -/
 
-private theorem count_expand_eq_mass (es : List (Nat × Nat)) (k : Nat) :
-    (bag.expand es).count k = bag.mass es k := by
-  induction es with
-  | nil => simp [bag]
-  | cons e es ih =>
-      rcases e with ⟨a, b⟩
-      change List.count k (a :: b :: bag.expand es) =
-        (List.count k (a :: es.map Prod.fst)) + (List.count k (b :: es.map Prod.snd))
-      simp [List.count_cons, ih, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
-      simp [bag]
 
 private theorem mem_keys_of_mass_pos (es : List (Nat × Nat)) (k : Nat)
     (h : 0 < bag.mass es k) : k ∈ bag.keys es := by

@@ -76,7 +76,7 @@ TLA+ による設計モデル。
 
 `bug_*` は、モデルが既知のバグを実際に捕まえることの確認用。
 
-TLC 1.8.0 で `current` の 42,659,198 状態と `current_harm` の 114,868 状態を全探索し、
+TLC2 Version 2026.11.26.020825 (rev: 1138302) で `current` の 42,659,198 状態と `current_harm` の 114,868 状態を全探索し、
 各設定の不変条件が成立した。`bug_record` と `bug_record_harm` では表に示した違反をそれぞれ再現した。
 
 ## 修正前の反例
@@ -123,12 +123,18 @@ snap より後に追記されたコミットがこの穴を通る。
 
 | モデル | 対象 |
 |---|---|
-| `S3Wal.tla` | WAL のパイプライン送信（条件付き PUT、遅れた到着、応答の喪失、再送）、連続した接頭部での応答、エポックの封印と作成、追い越し、ゾンビ writer、再起動時のローカル状態（正式な履歴の末尾で切り詰める）、S3 チェックポイント、封印の削除（外した版だけ） |
+| `S3Wal.tla` | WAL のパイプライン送信（条件付き PUT、遅れた到着、応答の喪失、再送）、連続した接頭部での応答、エポックの封印と作成、追い越し、ゾンビ writer、再起動時のローカル状態（設計モデルではローカル WAL を破棄して正式な履歴 H で置き換える）、S3 チェックポイント、封印の削除（外した版だけ） |
 | `ReplyBarrier.tla` | 応答のバリア。現行の D4（版の依存）と、木ごとの公開済み変更 LSN・公開済みコミット LSN・`BufferedLSN` の各規則 |
 | `ObjectGc.tla` | データオブジェクトのアップロード・参照と、マーク・スイープの GC。消せるのは、マークの時点で確定済み（作成エポックが封印済みか、writer が確定を宣言した）のものだけ |
 | `GcRegistry.tla` | 読者の登録と GC の削除の競合。削除する集合の記録、GC の停止と引き継ぎ、遅れて届く DELETE |
+| `BranchGc.tla` | ブランチがオブジェクトを共有するときのプロジェクトの GC（[docs/s3-branching.md](../docs/s3-branching.md)）。ブランチの作成と登録、親と子の参照、ブランチの削除 |
+| `GcHandover.tla` | 子が分岐区間の pin から自分の先頭へ保護を移す途中と、GC が根の改訂番号・親の先頭・子の先頭・pin を別々に読む順序（s3-branching.md §9.2）。読者の登録と取りやめも含む |
+| `RestoreCutover.tla` | 接続名を時点に戻す操作 2 件の予約・準備・閉鎖・公開と、取り消し・失敗（s3-branching.md §6.3） |
+| `PageEvict.tla` | 追い出しで S3 に書かずにログから作り直すこと、変わったページだけを書くチェックポイント、必要時の再生、ローカルを使わない再起動（primary-s3.md §10.1 の L1・L5・L9・L10、§9.2、§11.5） |
+| `BranchTxn.tla` | 分岐をまたぐ取引。子のトランザクション ID の取り方と、T ちょうどのスナップショットの用途（s3-branching.md §7.1、§7.3） |
+| `ManifestGc.tla` | 同じ親から作ったマニフェストの公開と、GC が別々のキーから封印・先頭を読む順序。候補 2 件の被覆上限と封印の終了 LSN は同じ |
 
-設定名の接頭辞でモデルを選ぶ（`s3wal_*`、`barrier_*`、`objgc_*`、`gcreg_*`）。`*_design*` と通過を期待する設定は全不変条件が成り立つこと、`*_bug_*` は設計の規則を 1 つ外すと狙った不変条件が落ちることを確かめる。
+設定名の接頭辞でモデルを選ぶ（`s3wal_*`、`barrier_*`、`objgc_*`、`gcreg_*`、`manifestgc_*`、`branchgc_*`、`handover_*`、`cutover_*`、`evict_*`、`brtxn_*`）。`*_design*` と通過を期待する設定は全不変条件が成り立つこと、`*_bug_*` は設計の規則を 1 つ外すと狙った不変条件が落ちることを確かめる。
 
 | 設定 | 期待 | 落ちる不変条件 |
 |---|---|---|
@@ -147,6 +153,22 @@ snap より後に追記されたコミットがこの穴を通る。
 | `objgc_bug_timebased`、`objgc_bug_tail`、`objgc_bug_late_seal`、`objgc_bug_dedupe`、`objgc_bug_settle_early` | 違反 | `RefsResolve` |
 | `gcreg_design` | 通過 | — |
 | `gcreg_bug_norecord`、`gcreg_bug_stalemark` | 違反 | `HeldExists` |
+| `branchgc_design` | 通過 | — |
+| `branchgc_bug_ownerroots`、`branchgc_bug_stalemark`、`branchgc_bug_noverify` | 違反 | `OpenResolves` |
+| `handover_design` | 通過 | — |
+| `handover_bug_norootrev`、`handover_bug_laterev`、`handover_bug_breakbeforemake` | 違反 | `ChildSafe` |
+| `cutover_design` | 通過 | — |
+| `cutover_bug_noreservation` | 違反 | `ClosesExpected` |
+| `cutover_bug_cancelafterclose` | 違反 | `QuiescentOpen` |
+| `evict_design`、`evict_design_evictearly` | 通過 | — |
+| `evict_bug_resetearly`、`evict_bug_trustlocal`、`evict_bug_nogate` | 違反 | `MemCorrect` |
+| `evict_bug_omitevicted`、`evict_bug_ckptpending` | 違反 | `CkptCorrect` |
+| `brtxn_design` | 通過 | — |
+| `brtxn_bug_txnfrombase` | 違反 | `ChildCorrect` |
+| `brtxn_bug_exactforparent` | 違反 | `ParentCorrect` |
+| `manifestgc_design` | 通過 | — |
+| `manifestgc_bug_headfirst` | 違反 | `HeadResolves` |
+| `manifestgc_bug_sibling` | 違反 | `PublishedChain` |
 
 `s3wal_design` は 32 コアで約 1.5 分（約 300 万状態）、`s3wal_design_nofsync` は約 3 分（約 380 万状態）かかる。`run.sh` は `-noGenerateSpecTE` を付けて実行するので、反例は `out/<設定名>.log` にだけ出て、`<Module>_TTrace_*` のファイルは残らない。
 

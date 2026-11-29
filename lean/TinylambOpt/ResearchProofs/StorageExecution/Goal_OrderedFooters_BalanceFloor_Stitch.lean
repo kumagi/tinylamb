@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_Stitch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825.V1 (scanl_min_some)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_09aa5663cc.V1 (gen minFrom)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -28,11 +30,6 @@ private def probe (n : Nat) : Bool :=
 
 #eval probe 4
 
-private theorem scanl_min?_some (start : Int) (l : List Int) :
-    ∃ m, (l.scanl (· + ·) start).min? = some m := by
-  cases l with
-  | nil => exact ⟨start, by simp⟩
-  | cons x xs => simp [List.scanl_cons]
 
 
 private theorem minFrom_eq (start : Int) (l : List Int) :
@@ -40,7 +37,7 @@ private theorem minFrom_eq (start : Int) (l : List Int) :
   induction l generalizing start with
   | nil => simp [minFrom]
   | cons x xs ih =>
-      obtain ⟨m, hm⟩ := scanl_min?_some (start + x) xs
+      obtain ⟨m, hm⟩ := scanl_min_some (start + x) xs
       have him : minFrom (start + x) xs = m := by
         rw [ih (start + x), hm]
         simp

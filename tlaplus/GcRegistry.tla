@@ -124,5 +124,5 @@ Spec == Init /\ [][Next]_vars
 \* An object a reader verified and still holds exists.
 HeldExists == \A k \in holds : exists[k]
 \* The sweep does delete something (the rules are not vacuous).
-SomeDeleted == \A k \in Keys : exists[k]
+SomeDeleted == \E k \in Keys : ~exists[k]
 =============================================================================

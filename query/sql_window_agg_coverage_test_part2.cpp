@@ -935,17 +935,15 @@ TEST_F(ScanFilterDirectTest, DisjunctiveBranchesOrOfAnds) {
                               BinaryOperation::kGreaterThan,
                               ConstantValueExp(Value(int64_t{1}))),
           BinaryOperation::kAnd,
-          BinaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
-                                  ColumnValueExp("w")),
-              BinaryOperation::kGreaterThan,
-              ConstantValueExp(Value(int64_t{3})))),
+          BinaryExpressionExp(ColumnValueExp("v"),
+                              BinaryOperation::kLessThan,
+                              ColumnValueExp("w"))),
       BinaryOperation::kOr,
       BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kLessThan,
                           ConstantValueExp(Value(int64_t{0}))));
   CompiledScanFilter f = Compile({pred}, schema);
   ASSERT_EQ(f.disjunctive_branches.size(), 2U);
-  EXPECT_FALSE(f.disjunctive_branches[0].residual.empty());
+  EXPECT_FALSE(f.disjunctive_branches[0].simple.empty());
   EXPECT_TRUE(Match(f, Row({Value(int64_t{2}), Value(int64_t{3})}), schema));
   EXPECT_TRUE(Match(f, Row({Value(int64_t{-1}), Value(int64_t{0})}), schema));
   EXPECT_FALSE(Match(f, Row({Value(int64_t{1}), Value(int64_t{9})}), schema));
@@ -1008,7 +1006,9 @@ TEST_F(ScanFilterDirectTest, BranchResidualErrorIsReportedToCaller) {
       BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kEquals,
                           ConstantValueExp(Value(int64_t{2}))));
   CompiledScanFilter f = Compile({pred}, schema);
-  ASSERT_EQ(f.disjunctive_branches.size(), 2U);
+  // Potentially-throwing residuals stay in `f.residual` rather than
+  // `disjunctive_branches` so SQL 3VL `NULL AND <throws>` is never swallowed.
+  EXPECT_FALSE(f.residual.empty());
   Status error{Status::kSuccess};
   EXPECT_FALSE(Match(f, Row({Value(int64_t{1})}), schema, &error));
   EXPECT_FALSE(error.ok());

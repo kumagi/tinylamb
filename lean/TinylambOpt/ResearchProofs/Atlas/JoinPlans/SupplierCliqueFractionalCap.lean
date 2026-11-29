@@ -4,6 +4,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_7519b6713f
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a413debf4d
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_8cd0c634dd
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b341fa9a4e
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_74abb938e0
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f6d824e18.V1 (list_sum_zero)
 
@@ -26,6 +28,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.SupplierCliqueFractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_74abb938e0.V1 (put_same)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b341fa9a4e.V1 (rsum_neg rsum_product rsum_sub)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_8cd0c634dd.V1 (integrate_add list_sum_add)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a413debf4d.V1 (nat_sum_cast)
 
@@ -47,16 +51,7 @@ private theorem rsum_congr_all {f g : Nat → Int} (h : ∀ i, f i = g i) (n : N
   exact h i
 
 
-private theorem rsum_neg (n : Nat) (f : Nat → Int) : rsum n (fun i => - f i) = - rsum n f := by
-  induction n with
-  | zero => simp [rsum]
-  | succ n ih =>
-      rw [rsum_succ, rsum_succ, ih, Int.neg_add]
 
-private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i - g i) = rsum n f - rsum n g := by
-  rw [show (fun i => f i - g i) = (fun i => f i + - g i) by funext i; rw [Int.sub_eq_add_neg]]
-  rw [rsum_add, rsum_neg, Int.sub_eq_add_neg]
 
 
 
@@ -82,14 +77,6 @@ private theorem rsum_comm (n m : Nat) (f : Nat → Nat → Int) :
         rw [rsum_succ]]
       rw [rsum_add]
 
-private theorem rsum_product (n m : Nat) (f : Nat → Int) (g : Nat → Int) :
-    rsum n (fun i => rsum m (fun j => f i * g j)) = rsum n f * rsum m g := by
-  calc
-    rsum n (fun i => rsum m (fun j => f i * g j)) = rsum n (fun i => f i * rsum m g) := by
-      apply rsum_congr
-      intro i hi
-      rw [rsum_const_mul]
-    _ = rsum n f * rsum m g := by rw [rsum_mul_const]
 
 /-- Generic list-sum helpers. -/
 
@@ -221,13 +208,6 @@ private theorem integrate_list_sum {α} (n : Nat) (vs : List Nat) (b : Bind)
       simp only [List.map_cons, List.sum_cons]
       rw [integrate_add, ih]
 
-private theorem put_same (b : Bind) (v : Nat) : put b v (b v) = b := by
-  funext i
-  by_cases hi : i == v
-  · have hiv : i = v := Nat.eq_of_beq_eq_true hi
-    subst i
-    simp [put]
-  · simp [put, hi]
 
 
 

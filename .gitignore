@@ -32,6 +32,7 @@ googlesql_compliance-*
 .fuzzscratch/
 .fuzz_campaign/
 .fuzz_findings/
+.fuzz_findings_small/
 __pycache__/
 .freebuff/
 benchmark/comparison/results/

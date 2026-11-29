@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_394aec10c2
 import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_27533cf33d
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e6df910322
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -24,6 +26,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.TrendSeason
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (max?_some_of_ne_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e6df910322.V1 (ubytes_mono width_mono)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_27533cf33d.V1 (unzig_zig)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_394aec10c2.V1 (lt_two_pow_width ubytes_le_iff uleb_len_le_one uleb_len_pos uleb_len_succ width_eq width_le_iff)
 
@@ -37,13 +41,6 @@ open TinylambOpt.ResearchGoals.Compression.Predictors.TrendSeason
 
 
 
-private theorem width_mono {a b : Nat} (h : a ≤ b) : width a ≤ width b := by
-  by_cases ha : a = 0
-  · subst a
-    simp [width]
-  · have hb : b ≠ 0 := by omega
-    exact (width_le_iff a (width b) ha).mpr
-      (Nat.lt_of_le_of_lt h (lt_two_pow_width b))
 
 
 
@@ -94,21 +91,7 @@ private theorem uleb_len_le_ubytes (n : Nat) : (uleb n).length ≤ ubytes n := b
   exact (uleb_len_le_iff n (ubytes n) hubpos).mpr
     ((ubytes_le_iff n (ubytes n) hubpos).mp (Nat.le_refl _))
 
-private theorem ubytes_mono {a b : Nat} (h : a ≤ b) : ubytes a ≤ ubytes b := by
-  unfold ubytes
-  have hw : width a ≤ width b := width_mono h
-  exact Nat.max_le.mpr
-    ⟨Nat.le_max_left _ _,
-      Nat.le_trans (Nat.div_le_div_right (Nat.add_le_add_right hw 6)) (Nat.le_max_right _ _)⟩
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
 private theorem peak_lt_of_all_lt {es : List Nat} {b : Nat} (hb : 0 < b)
     (h : ∀ e ∈ es, e < b) : peak es < b := by

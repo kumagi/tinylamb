@@ -3,7 +3,7 @@
 `tinylamb` is a C++20 RDBMS: GoogleSQL frontend, Cascades optimizer,
 three-tier expression engine (AST / Bytecode / LLVM JIT), hybrid
 row+PAX storage, logical WAL, MVCC, LSM-Tree indexes,
-morsel-driven execution, PostgreSQL Simple-Query server.
+morsel-driven execution, PostgreSQL v3 (Simple + Extended Query) server.
 
 Each layer directory has its own `AGENTS.md`. **Before touching code in
 a layer, read that directory's `AGENTS.md` first.** This file covers only
@@ -74,18 +74,18 @@ plain `add_library` targets.
    `kExplain` statement type.
 8. **Legacy parser is retired**: the hand-written `parser/` frontend and its `parser/` directory are retired and removed (`legacy/` was also deleted). Nothing may include it or add it to CMake. The only SQL frontend
    is `query/` + external `execute_query --mode=parse` child process.
-9. **Server speaks Simple Query only**: extended protocol messages
-   (Parse/Bind/Describe/Execute) are rejected with an ErrorResponse; Flush is
-   a silent no-op and Sync replies with ReadyForQuery (transaction status
-   'I'/'T'/'E'). Text format,
-   int8/float8/date-centric.
+9. **Server protocol**: speaks PostgreSQL v3 Simple Query (`Q`) and Extended
+   Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`) with
+   Text (`format=0`) and Binary (`format=1`, big-endian int8/float8/date + raw
+   UTF-8 text) result formats; unsupported frontend message types are rejected
+   with SQLSTATE `0A000`.
 
 ## 3. Development Workflow
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
-ctest --test-dir build --output-on-failure -j$(nproc)
+ctest --test-dir build --output-on-failure -LE scale -j$(nproc)
 python3 scripts/check_layering.py       # must exit 0
 python3 scripts/check_ooc_invariants.py # must exit 0
 ```
@@ -108,9 +108,11 @@ python3 scripts/check_ooc_invariants.py # must exit 0
   iteration — the disk-quota guard that keeps long sweeps from turning
   `Database::Create` failures into bogus crashes.
 
-- Filtered test run: `ctest --test-dir build --output-on-failure -j$(nproc) -R 'Suite\.Case'` (always keep `-j`; avoid running full unsharded binaries serially). Most tests link `tinylamb::sql` + `tinylamb::test_util`; fuzz replay tests added via `add_replay_test` link `tinylamb::core` plus any explicit per-target libraries and do not use `tinylamb::test_util`.
+- Filtered test run: `ctest --test-dir build --output-on-failure -LE scale -j$(nproc) -R 'Suite\.Case'` (always keep `-j`; avoid running full unsharded binaries serially). Most tests link `tinylamb::sql` + `tinylamb::test_util`; fuzz replay tests added via `add_replay_test` link `tinylamb::core` plus any explicit per-target libraries and do not use `tinylamb::test_util`.
 - Format: `clang-format -i` on touched `*.hpp`/`*.cpp`.
 - Unit test per bugfix/feature in the same layer dir (`*_test.cpp`).
+- In new tests, separate Arrange, Act, and Assert with blank lines. Omit
+  section comments that only repeat those names.
 - Benchmarks: TPC-H (`tinylamb_tpch_benchmark`) and
   `tinylamb_expression_jit_benchmark` are `EXCLUDE_FROM_ALL` — build by
   explicit target, e.g. `cmake --build build -j --target
@@ -136,11 +138,11 @@ python3 scripts/check_ooc_invariants.py # must exit 0
   `TINYLAMB_ORACLE_REGRESSION_DIR` (expr/griffin traces replay through
   `ReplayExprOracleTrace` / `ReplayGriffinTrace` in their `*_fuzzer_test`;
   session traces through the parameterized
-  `RegressionShards/SqlSessionRegressionTest.ReplayCommittedRegressionFiles/ReplayCommittedRegressionFilesShard0..15`
+  `RegressionShards/SqlSessionRegressionTest.ReplayCommittedRegressionFiles/ReplayCommittedRegressionFilesShard0..63`
   (grep for `ReplayCommittedRegressionFilesShard`) over
   `TINYLAMB_SESSION_REGRESSION_DIR`, wired in CMake to
   `query/testdata/session_regressions/`; OOC traces through the parameterized
-  `RegressionShards/OocCommittedRegressionTest.ReplayCommittedRegressionFiles/0..15`
+  `RegressionShards/OocCommittedRegressionTest.ReplayCommittedRegressionFiles/0..31`
   (grep for `ReplayCommittedRegressionFiles`) over
   `TINYLAMB_OOC_REGRESSION_DIR`, wired in CMake to
   `query/testdata/ooc_regressions/`).

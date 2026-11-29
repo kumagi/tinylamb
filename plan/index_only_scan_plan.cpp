@@ -69,15 +69,18 @@ bool DoubleKeyOrderIsSound(const Table& table, const Index& index,
   }
   // ANALYZE ranks NaN first; a finite lowest boundary proves absence.
   // (An open-ended seek key must not short-circuit this proof.)
-  // Statistics may be older than a newly added index key column: never prove
-  // an order from a column the snapshot does not describe.
-  const size_t key_column = index.sc_.key_[key_pos];
-  if (key_column >= stats.Columns()) {
+  // `stats` is projected by IndexOnlyStats into index-output order
+  // (index.sc_.key_[0..k-1] followed by deduplicated include_ columns), so
+  // key_pos indexes the key column directly rather than its table slot.
+  if (key_pos >= stats.Columns()) {
     return false;
   }
-  const ColumnStats& col = stats.Column(key_column);
-  if (col.Unmeasured() || col.NonNullCount() == 0) {
-    return col.NonNullCount() == 0;
+  const ColumnStats& col = stats.Column(key_pos);
+  if (col.Unmeasured()) {
+    return false;
+  }
+  if (col.NonNullCount() == 0) {
+    return true;
   }
   const auto& lowest = col.LowestValues();
   return !lowest.empty() && lowest.front().value.type == ValueType::kDouble &&
@@ -179,20 +182,36 @@ TableStatistics IndexOnlyStats(const TableStatistics& source,
   for (const slot_t slot : index.sc_.key_) {
     if (slot < table_schema.ColumnCount() && slot < source.Columns()) {
       columns.push_back(source.Column(slot));
-    } else {
+    } else if (slot < table_schema.ColumnCount()) {
       columns.emplace_back(table_schema.GetColumn(slot).Type());
+    } else {
+      columns.emplace_back(ValueType::kNull);
     }
   }
   for (const slot_t slot : index.sc_.include_) {
+    // Match OutputSchema(): a slot present in both key_ and include_ appears
+    // only once so stats_ stays 1:1 with output_schema_.
+    if (std::ranges::find(index.sc_.key_, slot) != index.sc_.key_.end()) {
+      continue;
+    }
     if (slot < table_schema.ColumnCount() && slot < source.Columns()) {
       columns.push_back(source.Column(slot));
-    } else {
+    } else if (slot < table_schema.ColumnCount()) {
       columns.emplace_back(table_schema.GetColumn(slot).Type());
+    } else {
+      columns.emplace_back(ValueType::kNull);
     }
   }
   TableStatistics result(Schema("", {}));
   result.Assign(source.Rows(), std::move(columns));
   return result;
+}
+
+bool IsUniquePointLookup(const Index& index,
+                         const std::vector<Value>& begin_key,
+                         const std::vector<Value>& end_key) {
+  return index.IsUnique() && !begin_key.empty() && begin_key == end_key &&
+         begin_key.size() == index.sc_.key_.size();
 }
 
 }  // namespace
@@ -216,19 +235,24 @@ IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
       where_(std::move(where)),
       output_schema_(OutputSchema()),
       provided_order_(std::move(provided_order)) {
-  if (index_.IsUnique() && !begin_key_.empty() && begin_key_ == end_key_ &&
-      begin_key_.size() == index_.sc_.key_.size()) {
+  if (IsUniquePointLookup(index_, begin_key_, end_key_)) {
     stats_ = stats_.ScaleCardinality(1);
   }
 }
 
 Schema IndexOnlyScanPlan::OutputSchema() const {
+  const Schema& table_schema = table_.GetSchema();
   std::vector<Column> cols;
   cols.reserve(index_.sc_.key_.size() + index_.sc_.include_.size());
   for (const auto& key : index_.sc_.key_) {
-    cols.push_back(table_.GetSchema().GetColumn(key));
+    if (key < table_schema.ColumnCount()) {
+      cols.push_back(table_schema.GetColumn(key));
+    }
   }
   for (const auto& included : index_.sc_.include_) {
+    if (included >= table_schema.ColumnCount()) {
+      continue;
+    }
     // A slot present in both key_ and include_ must appear only once.
     bool duplicate = false;
     for (const auto& key : index_.sc_.key_) {
@@ -238,7 +262,7 @@ Schema IndexOnlyScanPlan::OutputSchema() const {
       }
     }
     if (!duplicate) {
-      cols.push_back(table_.GetSchema().GetColumn(included));
+      cols.push_back(table_schema.GetColumn(included));
     }
   }
   return {"", std::move(cols)};
@@ -250,8 +274,7 @@ Schema IndexOnlyScanPlan::OutputSchema() const {
 size_t IndexOnlyScanPlan::AccessRowCount() const { return EmitRowCount(); }
 
 size_t IndexOnlyScanPlan::EmitRowCount() const {
-  if (index_.IsUnique() && begin_key_ == end_key_ &&
-      begin_key_.size() == index_.sc_.key_.size()) {
+  if (IsUniquePointLookup(index_, begin_key_, end_key_)) {
     return 1;
   }
   return stats_.Rows();
@@ -259,22 +282,42 @@ size_t IndexOnlyScanPlan::EmitRowCount() const {
 
 bool IndexOnlyScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                     const std::vector<bool>& ascending) const {
-  return OrderMatches(provided_order_, ascending_, expressions, ascending, {},
-                      table_.GetSchema().Name()) &&
-         DoubleKeyOrderIsSound(
-             table_, index_, stats_, end_key_,
-             std::span{provided_order_}.first(expressions.size()));
+  if (!OrderMatches(provided_order_, ascending_, expressions, ascending, {},
+                    table_.GetSchema().Name()) ||
+      !DoubleKeyOrderIsSound(
+          table_, index_, stats_, end_key_,
+          std::span{provided_order_}.first(expressions.size()))) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    const int off = table_.GetSchema().Offset(provided_order_[i]);
+    if (off >= 0 &&
+        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool IndexOnlyScanPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  return OrderMatches(provided_order_, ascending_, expressions, ascending,
-                      nulls_first, table_.GetSchema().Name()) &&
-         DoubleKeyOrderIsSound(
-             table_, index_, stats_, end_key_,
-             std::span{provided_order_}.first(expressions.size()));
+  if (!OrderMatches(provided_order_, ascending_, expressions, ascending,
+                    nulls_first, table_.GetSchema().Name()) ||
+      !DoubleKeyOrderIsSound(
+          table_, index_, stats_, end_key_,
+          std::span{provided_order_}.first(expressions.size()))) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    const int off = table_.GetSchema().Offset(provided_order_[i]);
+    if (off >= 0 &&
+        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {

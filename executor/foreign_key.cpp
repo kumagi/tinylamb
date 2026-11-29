@@ -20,6 +20,7 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
@@ -109,12 +110,36 @@ Status ReserveOrFail(ProcessMemoryCharge* charge, size_t bytes) {
 }  // namespace
 
 std::string ForeignKeyString(const Value& value) {
-  // Canonicalize ±0.0 / NaN / CI collation before encoding so the hash key
-  // agrees with Value::operator== and EqualUnderCollation: 0.0 and -0.0 land
-  // in the same bucket, CI-tagged VARCHARs fold to lowercase, NaNs canonicalize
-  // to one pattern. This prevents false FK violations on INSERT/UPDATE and
-  // dangling children on DELETE.
+  // Canonicalize ±0.0 / NaN / CI collation / interval-shaped text before
+  // encoding so the hash key agrees with Value::operator== and
+  // EqualUnderCollation: 0.0 and -0.0 land in the same bucket, CI-tagged
+  // VARCHARs fold to lowercase, NaNs canonicalize to one pattern, and
+  // interval-shaped text encodes its parsed (months, days, nanos) components.
+  // This prevents false FK violations on INSERT/UPDATE and dangling children
+  // on DELETE.
   Value canonical = relational_detail::CanonicalDistinctValue(value);
+  if (canonical.type == ValueType::kVarChar) {
+    if (canonical.IsInterval()) {
+      if (auto parsed = IntervalValue::TryParse(canonical.value.varchar_value);
+          parsed.HasValue()) {
+        const IntervalValue& iv = parsed.Value();
+        std::string encoded(1, static_cast<char>(canonical.type));
+        encoded.push_back('\x01');  // Parsed interval sub-tag.
+        encoded += std::to_string(iv.months);
+        encoded.push_back('/');
+        encoded += std::to_string(iv.days);
+        encoded.push_back('/');
+        encoded += std::to_string(iv.nanos);
+        return encoded;
+      }
+    }
+    // Prefix plain VARCHAR with a '\x00' sub-tag so raw text beginning with
+    // '\x01' can never collide with an interval-tagged VARCHAR key.
+    std::string encoded(1, static_cast<char>(canonical.type));
+    encoded.push_back('\x00');
+    encoded += canonical.AsString();
+    return encoded;
+  }
   // The leading type tag keeps INT64 1, DOUBLE 1.0 and VARCHAR "1" apart;
   // AsString is injective within one ValueType and DDL validates the child
   // and parent column types equal.
@@ -293,7 +318,12 @@ Status ForeignKeyCounts::BuildSortedSegment(
 
   Row sorted_row;
   while (true) {
-    ASSIGN_OR_RETURN(bool, has_row, sorter.NextRow(&sorted_row));
+    StatusOr<bool> has_row_or = sorter.NextRow(&sorted_row);
+    if (!has_row_or.HasValue()) {
+      store_->DropSegment(new_seg);
+      return has_row_or.GetStatus();
+    }
+    const bool has_row = has_row_or.Value();
     if (!has_row) {
       break;
     }
@@ -449,9 +479,11 @@ Status ForeignKeyCounts::RebuildWithDeltas() {
               RETURN_IF_FAIL(decode_leaf_block(top.offset, top.length, emit));
             } else {
               // T4637: Read fills every byte; skip the memset.
-              std::unique_ptr<char[]>  // NOLINT(modernize-avoid-c-arrays): runtime-sized read owner.
-              dir_raw(  // NOLINT(modernize-avoid-c-arrays):
-                        // runtime-sized read buffer.
+              std::unique_ptr<
+                  char[]>  // NOLINT(modernize-avoid-c-arrays): runtime-sized
+                           // read owner.
+              dir_raw(     // NOLINT(modernize-avoid-c-arrays):
+                           // runtime-sized read buffer.
                   new char[top.length]);
               RETURN_IF_FAIL(
                   store_->Read(old_seg, top.offset, dir_raw.get(), top.length));
@@ -1097,8 +1129,8 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
     // T4638: only the encoded comparison key goes into the sorter now;
     // the old second column materialized val.AsString() for EVERY candidate
     // even though the message is consumed on the rare violation path.
-    // ForeignKeyString is tag + canonical AsString, so the display form is
-    // recovered by stripping the tag when (and only when) a key hits.
+    // ForeignKeyString is tag (+ VARCHAR sub-tag) + canonical value text, so
+    // the display form is recovered by stripping the prefix on a match.
     return candidate_sorter.AddRow(Row({Value(ForeignKeyString(val))}));
   }));
   RETURN_IF_FAIL(candidate_sorter.Finish());
@@ -1235,8 +1267,16 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
     const std::string_view dk = child_row[0].AsStringView();
     if (ck == dk) {
       // T4638: display value is the encoded key minus its leading type tag
-      // (canonicalized form of the compared value).
-      return std::optional<std::string>(std::string(ck.substr(1)));
+      // (and the 1-byte VARCHAR sub-tag distinguishing raw text '\x00' from
+      // parsed interval '\x01').
+      if (!ck.empty() &&
+          static_cast<ValueType>(static_cast<unsigned char>(ck[0])) ==
+              ValueType::kVarChar &&
+          ck.size() >= 2) {
+        return std::optional<std::string>(std::string(ck.substr(2)));
+      }
+      return std::optional<std::string>(ck.empty() ? std::string()
+                                                   : std::string(ck.substr(1)));
     }
     if (ck < dk) {
       ASSIGN_OR_RETURN(bool, next_cand, candidate_sorter.NextRow(&cand_row));

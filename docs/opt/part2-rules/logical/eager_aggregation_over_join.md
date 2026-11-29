@@ -1,8 +1,8 @@
 # eager_aggregation_over_join
 
 - 状態: draft   /   執筆基準リビジョン: `9ce7837` + Lean拡張 (2026-11-18)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"eager_aggregation_over_join"`）
-- Lean 形式証明: `lean/TinylambOpt/JoinPreaggregation.lean`（定理 `eager_scalar_agg_over_mn_join_sound`, `eager_group_agg_over_mn_join_sound`, `star_cascade_two_hop_agg_sound`）および `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean`（定理 `eager_min_over_mn_innerJoin`, `eager_max_over_mn_innerJoin`）
+- 定義位置: `plan/cascades_aggregate_rules.cpp` の `RegisterAggregateAndDistinctRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"eager_aggregation_over_join"`）
+- Lean 形式証明: `lean/TinylambOpt/JoinPreaggregation.lean`（定理 `eager_scalar_agg_over_mn_join_sound`, `eager_group_agg_over_mn_join_sound`, `star_cascade_two_hop_agg_sound`）および `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean`（定理 `eager_avg_min_max_over_mn_join_sound`）
 
 ## 概要
 

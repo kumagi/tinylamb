@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_430be05e84
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1fa028138a
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_CoGroup_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1fa028138a.V1 (perm_sum sorted_mergeSort)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (countP_eq_sum_toNat)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_430be05e84.V1 (count_eraseDups eraseDups_perm_of_same_mem nodup_eraseDups)
 
@@ -221,18 +223,7 @@ private theorem below_eq_countP (xs ys : List Nat) (z : Nat) :
 
 
 
-private theorem perm_sum {l₁ l₂ : List Nat} (h : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction h with
-  | nil => rfl
-  | cons x h ih => simpa using ih
-  | swap x y l => simp [Nat.add_left_comm]
-  | trans h₁ h₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
-private theorem sorted_mergeSort (l : List Nat) : l.mergeSort.Pairwise (fun a b => a ≤ b) := by
-  simpa using (List.pairwise_mergeSort
-    (le := fun a b : Nat => decide (a ≤ b))
-    (by intro a b c hab hbc; simp at hab hbc ⊢; omega)
-    (by intro a b; simp [Nat.le_total]) l)
 
 private theorem mem_expand_mem_keys (xs ys : List Nat) (k : Nat)
     (h : k ∈ B.expand (xs, ys)) : k ∈ B.keys (xs, ys) := by

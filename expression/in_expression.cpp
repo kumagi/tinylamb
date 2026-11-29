@@ -49,6 +49,10 @@ StatusOr<Value> TryMembership(const ExpressionBase& child,
   // bytecode/rewrite paths the differential audits pin. Without a match,
   // every candidate is evaluated and its errors propagate normally.
   for (const auto& item : list) {
+    if (!item) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "IN expression has null candidate");
+    }
     ASSIGN_OR_RETURN(Value, candidate, item->TryEvaluate(args...));
     if (!child_value.IsNull() && !candidate.IsNull() &&
         HaveConflictingCollations(child_value, candidate)) {
@@ -87,6 +91,10 @@ std::unordered_set<ColumnName> InExpression::TouchedColumns() const {
 
 StatusOr<Value> InExpression::TryEvaluate(const Row& row,
                                           const Schema& schema) const {
+  if (!child_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "IN expression has null child");
+  }
   return TryMembership(*child_, list_, row, schema);
 }
 
@@ -94,6 +102,10 @@ StatusOr<Value> InExpression::TryEvaluate(const Row* left,
                                           const Schema& left_schema,
                                           const Row* right,
                                           const Schema& right_schema) const {
+  if (!child_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "IN expression has null child");
+  }
   return TryMembership(*child_, list_, left, left_schema, right, right_schema);
 }
 
@@ -101,6 +113,10 @@ StatusOr<Value> InExpression::TryEvaluate(const Row* left,
 // with the context threaded into every child (A1 stage 2).
 StatusOr<Value> InExpression::TryEvaluate(const Row& row, const Schema& schema,
                                           EvaluationContext& context) const {
+  if (!child_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "IN expression has null child");
+  }
   return TryMembership(*child_, list_, row, schema, context);
 }
 

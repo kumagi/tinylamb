@@ -45,8 +45,10 @@ class ExecutorBase {
   bool Next(Row* dst, RowPosition* rp = nullptr);
   // Batch consumption that first drains rows buffered by Next(); callers
   // that may mix row-at-a-time and batch fetching on the same executor
-  // must go through this so buffered rows are never skipped. The sticky
-  // status remains available via GetStatus(), as on NextBatch().
+  // must go through this so buffered rows are never skipped. When max_rows is
+  // 0, resets destination and returns 0 without consuming buffered rows or
+  // calling NextBatch(). The sticky status remains available via GetStatus(),
+  // as on NextBatch().
   size_t NextBatchDraining(DataChunk* destination,
                            size_t max_rows = kDefaultVectorSize);
   virtual void Dump(std::ostream& o, int indent) const = 0;

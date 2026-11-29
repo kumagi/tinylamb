@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#include "common/test_util.hpp"
 #include "common/platform/process.hpp"
+#include "common/test_util.hpp"
 #include "executor/executor_test.hpp"
 
 namespace tinylamb {
@@ -377,15 +377,16 @@ TEST_F(ExecutorTest, IndexOnlyResidualFailureDiscardsPartialBatch) {
                                     {Column("k", ValueType::kInt64)})));
   ASSERT_SUCCESS(table.Insert(seed.txn_, Row({Value(1)})).GetStatus());
   ASSERT_SUCCESS(table.Insert(seed.txn_, Row({Value(2)})).GetStatus());
-  ASSERT_SUCCESS(rs_->CreateIndex(seed, "IndexResidualError",
-                                  IndexSchema("i", {0}, {})));
+  ASSERT_SUCCESS(
+      rs_->CreateIndex(seed, "IndexResidualError", IndexSchema("i", {0}, {})));
   ASSERT_SUCCESS(seed.PreCommit());
 
   auto reader = rs_->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(Table, current,
                         rs_->GetTable(reader, "IndexResidualError"));
-  const Expression divisor = BinaryExpressionExp(
-      ConstantValueExp(Value(2)), BinaryOperation::kSubtract, ColumnValueExp("k"));
+  const Expression divisor =
+      BinaryExpressionExp(ConstantValueExp(Value(2)),
+                          BinaryOperation::kSubtract, ColumnValueExp("k"));
   const Expression predicate = BinaryExpressionExp(
       ConstantValueExp(Value(1)), BinaryOperation::kDivide, divisor);
   IndexOnlyScan scan(reader.txn_, current, current.GetIndex(0), Value(),
@@ -600,7 +601,8 @@ TEST_F(ExecutorTest, IndexScanPrefetchesHeapPagesAhead) {
                             Value(static_cast<int64_t>(i) * 2)}));
   }
   static const bool prefetch_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH") != nullptr;
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH") !=
+      nullptr;
   if (prefetch_disabled) {
     EXPECT_EQ(warmed, 0U);
   } else {
@@ -1392,7 +1394,7 @@ TEST_F(ExecutorTest, LookupJoinDateRangeProbe) {
   ASSERT_EQ(reloaded_status.GetStatus(), Status::kSuccess);
   const std::shared_ptr<Table>& reloaded = reloaded_status.Value();
 
-  // a = 1 AND d < 20184 (2024-06-23) -> the two DATE rows before the bound.
+  // a = 1 AND d < 20184 (2025-04-06) -> the two DATE rows before the bound.
   LookupJoin join(
       ctx.txn_, RangeProbeInput({Row({Value(1), Value::DateFromDays(20184)})}),
       {0, 1}, *reloaded, reloaded->GetIndex(0), {0, 1}, 1,

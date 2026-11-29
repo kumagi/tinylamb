@@ -379,10 +379,14 @@ struct MemoryGrantTracker {
   }
 };
 
+// For a unique build side (at most one build match per probe row), an inner
+// join emits at most `probe_rows` rows and a LEFT OUTER join emits
+// `matched + unmatched == probe_rows` rows (each unmatched probe row produces
+// one NULL-padded output row instead of zero), so the output reservation upper
+// bound is `probe_rows` in both modes.
 [[nodiscard]] constexpr size_t ReserveUniqueJoinOutputRows(
     size_t probe_rows, bool is_left_outer) noexcept {
-  (void)is_left_outer;
-  return probe_rows;
+  return is_left_outer ? probe_rows : probe_rows;
 }
 
 [[nodiscard]] constexpr size_t BoundedMergeFanIn(size_t budget_bytes,

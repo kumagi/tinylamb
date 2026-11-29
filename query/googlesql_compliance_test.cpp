@@ -298,6 +298,17 @@ std::vector<std::string> SplitStatements(std::string_view sql) {
       }
       continue;
     }
+    if (c == '#') {
+      mode = Mode::kComment;
+      current.push_back(c);
+      continue;
+    }
+    if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+      mode = Mode::kComment;
+      current.push_back(c);
+      current.push_back(sql[++i]);
+      continue;
+    }
     if (c == '"' || c == '\'') {
       mode = Mode::kString;
       quote = c;
