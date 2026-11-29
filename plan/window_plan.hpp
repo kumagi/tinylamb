@@ -133,10 +133,13 @@ class WindowPlan final : public PlanBase {
       const std::vector<std::optional<bool>>& nulls_first) const override;
   [[nodiscard]] const Plan& GetSource() const { return child_; }
   [[nodiscard]] Collation OrderCollation() const override {
-    return child_ != nullptr ? child_->OrderCollation() : Collation::kNone;
+    if (SpillCapable() || child_ == nullptr) {
+      return Collation::kNone;
+    }
+    return child_->OrderCollation();
   }
   [[nodiscard]] bool OrderIsMeasured() const override {
-    return child_ != nullptr && child_->OrderIsMeasured();
+    return !SpillCapable() && child_ != nullptr && child_->OrderIsMeasured();
   }
   [[nodiscard]] const std::vector<NamedExpression>& WindowOutputs() const {
     return window_outputs_;

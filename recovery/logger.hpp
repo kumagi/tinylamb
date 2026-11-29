@@ -55,10 +55,14 @@ class Logger final {
       if ((before & 1U) != 0) {
         continue;
       }
-      const SyncStats snapshot{  // NOLINT(modernize-use-designated-initializers)
-          sync_count_.load(std::memory_order_relaxed),
-          sync_ns_.load(std::memory_order_relaxed)};
-      if (sync_seq_.load(std::memory_order_acquire) == before) {
+      const SyncStats snapshot{// NOLINT(modernize-use-designated-initializers)
+                               sync_count_.load(std::memory_order_relaxed),
+                               sync_ns_.load(std::memory_order_relaxed)};
+      // Acquire fence pairs with the writer's release fence after the odd
+      // sequence bump, preventing the relaxed data loads from reordering past
+      // the closing sequence check on weakly ordered CPUs.
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (sync_seq_.load(std::memory_order_relaxed) == before) {
         return snapshot;
       }
     }
@@ -69,9 +73,12 @@ class Logger final {
   static constexpr size_t kMaxRecordSize =
       (size_t{16} << 20) - (size_t{64} << 10);
 
-  // The WAL is cut into fixed-size segment files named
-  // `<logfile>.<20-digit index>`; a record's absolute LSN maps to
-  // `index = lsn / the segment size constant`, `offset = lsn % the segment size constant`.
+  // The WAL is cut into fixed-size segment files: index 0 uses the unsuffixed
+  // `<logfile>` base path and subsequent segments use
+  // `<logfile>.<20-digit index>`. A record's absolute LSN maps to
+  // `index = lsn / segment_size`, `offset = lsn % segment_size`, where the
+  // authoritative `segment_size` comes from `<logfile>.meta` once a numbered
+  // series exists (defaulting to `kDefaultLogSegmentSize`).
   // Segmenting is what makes recycling possible: after a durable checkpoint,
   // CheckpointManager deletes whole segments whose records can no longer be
   // needed (see docs/wal_format.md), so a long-running database stops
@@ -215,9 +222,9 @@ class Logger final {
   // floor is durable (WaitForDurable on the WAL) AND the fuzzy checkpoint
   // snapshot covering those records was durably written to <db>.db (there is
   // no .last_checkpoint master record; see CheckpointManager::WriteCheckpoint,
-  // which waits for durability first and then recycles). Returns the new lowest retained
-  // byte (the end of the highest removed segment), or 0 when nothing was
-  // removed. A segment that cannot be unlinked is logged and left in place.
+  // which waits for durability first and then recycles). Returns the new lowest
+  // retained byte (the end of the highest removed segment), or 0 when nothing
+  // was removed. A segment that cannot be unlinked is logged and left in place.
   lsn_t RecycleUpTo(lsn_t floor);
 
   // Installs the boundary validator used by RecycleUpTo: validator(lsn)
@@ -246,8 +253,8 @@ class Logger final {
     o << "Logger(committed_lsn=" << l.flushed_lsn_.load()
       << ", durable_lsn=" << l.durable_lsn_.load()
       << ", buffered_lsn=" << l.buffered_lsn_.load()
-      << ", finish=" << l.finish_.load()
-      << ", failed=" << l.Failed() << ", errno=" << l.ErrorNumber() << ")";
+      << ", finish=" << l.finish_.load() << ", failed=" << l.Failed()
+      << ", errno=" << l.ErrorNumber() << ")";
     return o;
   }
 
@@ -315,8 +322,9 @@ class Logger final {
   // after waking. A producer that observes false skips its NotifyWorker: the
   // worker is awake and re-reads buffered_lsn_ before it can block again, so
   // the freshly enqueued bytes are picked up on that pass. A stale false can
-  // delay an ASYNC record by at most one sync_interval_ (the idle wait is a
-  // timed wait); synchronous commits always wake the worker through
+  // delay an ASYNC record by at most one idle wait interval (which backs off
+  // from sync_interval_ up to kIdleWaitCap); synchronous commits always wake
+  // the worker through
   // WaitForDurable, so durability latency is unaffected. This removes one
   // futex wake per appended record from the hot path.
   alignas(64) std::atomic<bool> worker_sleeping_{false};
@@ -347,6 +355,11 @@ class Logger final {
   std::condition_variable work_cv_;
   std::mutex durable_mu_;
   std::condition_variable durable_cv_;
+  // Set when Create() repaired a torn fixed-segment footer under
+  // allow_torn_footer (--force). While set, durable_lsn_ stays at the start of
+  // the damaged segment until TruncateTo() validates and truncates to the
+  // CRC-valid prefix, so unverified bytes are never advertised as durable.
+  std::atomic<bool> pending_truncation_{false};
   alignas(64) std::atomic<lsn_t> buffered_lsn_{0};
   // Lowest LSN whose bytes ever passed through the ring buffer in this
   // process lifetime: seeded to the open-time WAL end (a reopened database's

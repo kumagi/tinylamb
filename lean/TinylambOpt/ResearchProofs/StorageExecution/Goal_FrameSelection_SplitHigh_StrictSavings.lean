@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_10b38472aa
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_62bd42e107
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -14,6 +16,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SplitHigh_StrictSavings
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_62bd42e107.V1 (charge_add_saved)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_10b38472aa.V1 (chosen_add_saved min_add_sub_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh
@@ -26,22 +30,8 @@ open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SplitHigh
           ([[],[0],[1,1,1],[65536,0,255]].map (saved write)).sum =
         ([[],[0],[1,1,1],[65536,0,255]].map (fun p => (raw p).length)).sum)
 
-private theorem min_add_sub_eq (a b : Nat) : min a b + (b - a) = b := by
-  omega
 
-private theorem chosen_add_saved (f : Writer) (xs : List Nat) :
-    chosen f xs + saved f xs = (raw xs).length := by
-  unfold chosen saved
-  simpa using min_add_sub_eq (frame f xs).length (raw xs).length
 
-private theorem charge_add_saved (f : Writer) (fee : Nat) (ps : List (List Nat)) :
-    charge f fee ps + (ps.map (saved f)).sum =
-      (ps.map (fun p => fee + chosen f p + saved f p)).sum := by
-  induction ps with
-  | nil => simp [charge]
-  | cons p ps ih =>
-      simp only [charge, List.map_cons, List.sum_cons] at ih ⊢
-      omega
 
 theorem sound_StrictSavings : SplitHigh.StrictSavings.Goal := by
   intro ps fee

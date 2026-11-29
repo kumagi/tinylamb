@@ -179,7 +179,12 @@ bool SameValue(const Value& a, const Value& b) {
       int64_t rx = 0, ry = 0;
       std::memcpy(&rx, &x, sizeof(rx));
       std::memcpy(&ry, &y, sizeof(ry));
-      // Normalize only the NaN payload, keep +0/-0 distinct.
+      // Fold all NaN payloads to one canonical bit pattern (matching both
+      // Value::operator== and EncodeMemcomparableFormatDoubleTo's quiet-NaN
+      // canonicalization) so different NaN payloads compare equal in the
+      // round-trip oracle. Non-NaN doubles fall through to Value::operator==
+      // below, which treats -0.0 == +0.0 (matching memcomparable
+      // canonicalization).
       if (std::isnan(x)) {
         rx = std::numeric_limits<int64_t>::min();
       }

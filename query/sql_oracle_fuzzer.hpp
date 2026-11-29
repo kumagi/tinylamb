@@ -17,10 +17,9 @@ namespace tinylamb {
 // optimizer and executor logic bugs), following arXiv:2311.06728 taxonomy:
 //
 // - TLP (Query Partitioning): Q == Q[p AND c] U Q[p AND NOT c] U Q[p AND
-//   c IS NULL].  Q ranges over single-table, DISTINCT, and join FROM
-//   clauses (inner/left/right/full/cross); c may be a mirrored predicate or
-//   a SQL-only fragment (IN list, BETWEEN, LIKE, arithmetic, CASE, or a
-//   subquery).
+//   c IS NULL].  Q is a single-table projection over the generated base table
+//   (columns, *, COALESCE, arithmetic, or CASE) and c is a generated
+//   predicate (DISTINCT and join shapes are covered by other oracles below).
 // - Aggregate TLP: grouped COUNT(*)/SUM over Q[p] must equal the three
 //   partitions merged group-wise.
 // - UNION ALL partitioning: the same split, but recombined by the engine's
@@ -61,9 +60,10 @@ namespace tinylamb {
 //   rows affected by DELETE WHERE p, and the remainder must add up.
 // - Transaction-splitting oracle: a transaction executed atomically must
 //   leave the same state as its statements executed autocommit.
-// - AMOEBA-flavoured equivalence smoke test (RunAmoebaIteration, opt-in):
-//   equivalent predicates are executed for coverage only; wall-clock timing
-//   is not reported because host scheduling makes such findings flaky.
+// - AMOEBA-flavoured equivalence oracle (RunAmoebaIteration, opt-in):
+//   equivalent predicates are executed and their result rows are compared
+//   for semantic equivalence; wall-clock timing is not reported because host
+//   scheduling makes timing findings flaky.
 // - QPG-flavoured plan feedback: OracleSession rewards generator flavours
 //   that surface unseen EXPLAIN plan shapes.
 //
@@ -273,9 +273,9 @@ std::string SerializeOracleTest(uint64_t seed, const OracleTrace& trace,
 bool ParseOracleTest(std::string_view text, uint64_t* seed, OracleTrace* trace,
                      std::string* failure_summary);
 
-// AMOEBA-flavoured performance oracle (opt-in; timing is environment
-// sensitive).  Builds equivalent predicate pairs, measures both sides, and
-// returns a diagnostic when the ratio exceeds conservative thresholds.
+// AMOEBA-flavoured equivalence oracle (opt-in).  Builds equivalent predicate
+// pairs, executes both sides, and compares their result rows for semantic
+// equivalence (wall-clock timing is not reported).
 std::string RunAmoebaIteration(std::mt19937& rng, bool verbose);
 
 // libFuzzer harness: interprets `data` as a seed for the generator.  On a

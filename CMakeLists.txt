@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.21)
 project(tinylamb LANGUAGES C CXX)
 
 if(POLICY CMP0135)
@@ -31,12 +31,24 @@ set(TINYLAMB_GOOGLETEST_VERSION "1.17.0" CACHE STRING "GoogleTest version")
 set(TINYLAMB_GOOGLETEST_SHA256
     "40d4ec942217dcc84a9ebe2a68584ada7d4a33a8ee958755763278ea1c5e18ff"
     CACHE STRING "GoogleTest archive SHA-256")
+if(NOT TINYLAMB_GOOGLETEST_VERSION STREQUAL "1.17.0" AND
+   TINYLAMB_GOOGLETEST_SHA256 STREQUAL
+       "40d4ec942217dcc84a9ebe2a68584ada7d4a33a8ee958755763278ea1c5e18ff")
+    message(FATAL_ERROR
+        "TINYLAMB_GOOGLETEST_VERSION=${TINYLAMB_GOOGLETEST_VERSION} does not "
+        "match the pinned 1.17.0 SHA256. Update TINYLAMB_GOOGLETEST_SHA256 "
+        "together with TINYLAMB_GOOGLETEST_VERSION.")
+endif()
 
-if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER OR NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
     find_program(CCACHE_PROGRAM ccache)
     if(CCACHE_PROGRAM)
-        set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-        set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+        if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+        endif()
+        if(NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
+            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+        endif()
     endif()
 endif()
 
@@ -166,6 +178,15 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
     if(DEFINED TINYLAMB_GOOGLESQL_EXECUTABLE_PATH AND
        NOT TINYLAMB_GOOGLESQL_EXECUTABLE_PATH STREQUAL "")
         set(_googlesql_executable "${TINYLAMB_GOOGLESQL_EXECUTABLE_PATH}")
+    elseif(WIN32 OR CMAKE_CROSSCOMPILING)
+        # Never pick a host-installed parser binary during cross-compilation or
+        # Windows builds. Callers can still supply a target-native parser via
+        # TINYLAMB_GOOGLESQL_EXECUTABLE_PATH (handled above).
+        message(WARNING
+                "No prebuilt GoogleSQL parser is available for Windows or "
+                "cross builds; set TINYLAMB_GOOGLESQL_EXECUTABLE_PATH to a "
+                "native parser or the SQL frontend will be unavailable")
+        set(TINYLAMB_ENABLE_GOOGLESQL OFF)
     elseif(EXISTS "$ENV{HOME}/.local/share/googlesql-zygote/execute_query_parse")
         file(MAKE_DIRECTORY "${_googlesql_download_dir}")
         file(COPY_FILE "$ENV{HOME}/.local/share/googlesql-zygote/execute_query_parse"
@@ -189,17 +210,6 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
         file(CHMOD "${_googlesql_executable}"
              PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
                          GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-    elseif(WIN32 OR CMAKE_CROSSCOMPILING)
-        # The pinned GoogleSQL release publishes only the Linux and macOS
-        # parser binaries. A caller can still supply a native parser via
-        # TINYLAMB_GOOGLESQL_EXECUTABLE_PATH (handled above); otherwise make
-        # the missing frontend explicit instead of embedding a bare relative
-        # name that can never be resolved at runtime.
-        message(WARNING
-                "No prebuilt GoogleSQL parser is available for Windows or "
-                "cross builds; set TINYLAMB_GOOGLESQL_EXECUTABLE_PATH to a "
-                "native parser or the SQL frontend will be unavailable")
-        set(TINYLAMB_ENABLE_GOOGLESQL OFF)
     else()
         message(WARNING
                 "No prebuilt GoogleSQL parser is available for this platform; "
@@ -207,13 +217,36 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
         set(TINYLAMB_ENABLE_GOOGLESQL OFF)
     endif()
 
-    if(TINYLAMB_ENABLE_GOOGLESQL AND DEFINED _googlesql_asset AND NOT EXISTS "${_googlesql_executable}")
+    set(_googlesql_stamp_file "${_googlesql_download_dir}/.pin_stamp")
+    set(_googlesql_expected_stamp "${TINYLAMB_GOOGLESQL_VERSION}:${_googlesql_sha256}")
+    set(_googlesql_need_fetch FALSE)
+    if(TINYLAMB_ENABLE_GOOGLESQL AND DEFINED _googlesql_asset)
+        if(NOT EXISTS "${_googlesql_executable}")
+            set(_googlesql_need_fetch TRUE)
+        elseif(NOT EXISTS "${_googlesql_stamp_file}")
+            file(SHA256 "${_googlesql_executable}" _googlesql_actual_sha256)
+            if(NOT _googlesql_actual_sha256 STREQUAL "${_googlesql_sha256}" AND
+               NOT EXISTS "/google/bin/releases/googlesql-devtools/execute_query/execute_query")
+                set(_googlesql_need_fetch TRUE)
+            else()
+                file(WRITE "${_googlesql_stamp_file}" "${_googlesql_expected_stamp}\n")
+            endif()
+        else()
+            file(READ "${_googlesql_stamp_file}" _googlesql_saved_stamp)
+            string(STRIP "${_googlesql_saved_stamp}" _googlesql_saved_stamp)
+            if(NOT _googlesql_saved_stamp STREQUAL "${_googlesql_expected_stamp}")
+                set(_googlesql_need_fetch TRUE)
+            endif()
+        endif()
+    endif()
+    if(_googlesql_need_fetch)
         if(EXISTS "/google/bin/releases/googlesql-devtools/execute_query/execute_query")
             file(MAKE_DIRECTORY "${_googlesql_download_dir}")
             file(COPY "/google/bin/releases/googlesql-devtools/execute_query/execute_query"
                  DESTINATION "${_googlesql_download_dir}"
                  FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
                                   GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+            file(WRITE "${_googlesql_stamp_file}" "${_googlesql_expected_stamp}\n")
         else()
             file(MAKE_DIRECTORY "${_googlesql_download_dir}")
             file(DOWNLOAD
@@ -232,6 +265,7 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
             file(CHMOD "${_googlesql_executable}"
                  PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
                              GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+            file(WRITE "${_googlesql_stamp_file}" "${_googlesql_expected_stamp}\n")
         endif()
     endif()
 endif()
@@ -873,18 +907,26 @@ if(NOT TINYLAMB_TPCH_DBGEN_WARNINGS)
     string(APPEND _tpch_dbgen_cc " -w")
 endif()
 set(_tpch_dbgen_source_dir "${CMAKE_BINARY_DIR}/_deps/tpch-dbgen-src")
-ExternalProject_Add(tinylamb_tpch_dbgen
-    PREFIX "${CMAKE_BINARY_DIR}/_deps/tpch-dbgen"
-    GIT_REPOSITORY https://github.com/electrum/tpch-dbgen.git
-    GIT_TAG "${TINYLAMB_TPCH_DBGEN_COMMIT}"
-    GIT_SHALLOW FALSE
-    UPDATE_DISCONNECTED TRUE
-    SOURCE_DIR "${_tpch_dbgen_source_dir}"
-    CONFIGURE_COMMAND ""
-    BUILD_IN_SOURCE TRUE
-    BUILD_COMMAND make "CC=${_tpch_dbgen_cc}" dbgen
-    INSTALL_COMMAND ""
-    EXCLUDE_FROM_ALL TRUE)
+if(NOT WIN32)
+    # On CMake < 3.27, UPDATE_DISCONNECTED TRUE skips GIT_TAG changes in
+    # existing build trees; only enable UPDATE_DISCONNECTED on CMake >= 3.27.
+    set(_tpch_dbgen_update_disconnected FALSE)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.27")
+        set(_tpch_dbgen_update_disconnected TRUE)
+    endif()
+    ExternalProject_Add(tinylamb_tpch_dbgen
+        PREFIX "${CMAKE_BINARY_DIR}/_deps/tpch-dbgen"
+        GIT_REPOSITORY https://github.com/electrum/tpch-dbgen.git
+        GIT_TAG "${TINYLAMB_TPCH_DBGEN_COMMIT}"
+        GIT_SHALLOW FALSE
+        UPDATE_DISCONNECTED ${_tpch_dbgen_update_disconnected}
+        SOURCE_DIR "${_tpch_dbgen_source_dir}"
+        CONFIGURE_COMMAND ""
+        BUILD_IN_SOURCE TRUE
+        BUILD_COMMAND make "CC=${_tpch_dbgen_cc}" dbgen
+        INSTALL_COMMAND ""
+        EXCLUDE_FROM_ALL TRUE)
+endif()
 
 add_executable(tinylamb_tpch_benchmark EXCLUDE_FROM_ALL
         benchmark/tpch_benchmark.cpp)
@@ -1051,8 +1093,7 @@ if(BUILD_TESTING)
             set(_test_env "")
         endif()
 # Always replay the committed oracle regression files; without the
-# directory the guard test silently skips (no-exception-rule-migration
-# .md / AGENTS.md fuzzing workflow).
+# directory the guard test silently skips (see AGENTS.md fuzzing workflow).
         list(APPEND _test_env
              "TINYLAMB_ORACLE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/oracle_regressions")
         list(APPEND _test_env
@@ -1517,7 +1558,7 @@ endif()
 ########################################
 ## Fuzzing Replay
 ########################################
-if(TINYLAMB_ENABLE_FUZZ)
+if(TINYLAMB_ENABLE_FUZZ AND BUILD_TESTING)
 function(add_replay_test file_path input_mode)
 # Link the UBSan runtime: tinylamb::core objects are compiled with
 # -fsanitize=undefined (see the TINYLAMB_ENABLE_FUZZ block above), which
@@ -1564,17 +1605,17 @@ add_executable(postgres_session_fuzzer_replay_test
 tinylamb_apply_options(postgres_session_fuzzer_replay_test)
 target_link_libraries(postgres_session_fuzzer_replay_test PRIVATE
         ${tinylamb_gtest_main} tinylamb::postgres_server tinylamb::test_util)
-add_test(NAME postgres_session_fuzzer_replay_test
-         COMMAND postgres_session_fuzzer_replay_test)
+gtest_discover_tests(postgres_session_fuzzer_replay_test
+        PROPERTIES TIMEOUT 60)
 endif()
 
 ########################################
-## Benchmark comparison Python tests
+## Benchmark comparison & script Python tests
 ########################################
-# The comparison harness ships pure-unittest regression files (backend tests
-# skip themselves when optional requirements are absent). Register them with
-# CTest so `ctest`, CI and scripts/verify_all.sh actually run them instead of
-# relying on someone invoking each file by hand.
+# The comparison harness and repo lint scripts ship pure-unittest regression
+# files (backend tests skip themselves when optional requirements are absent).
+# Register them with CTest so `ctest`, CI and scripts/verify_all.sh actually
+# run them instead of relying on someone invoking each file by hand.
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
@@ -1589,6 +1630,18 @@ if(BUILD_TESTING)
                WORKING_DIRECTORY "${_comparison_py_work}")
       set_tests_properties("python_${_test_name}" PROPERTIES
                            ENVIRONMENT "PYTHONPATH=${_comparison_py_dir}"
+                           TIMEOUT 60)
+    endforeach()
+
+    foreach(_script_test
+            bench_gate_test
+            check_layering_test
+            check_ooc_invariants_test
+            ooc_fuzz_test)
+      add_test(NAME "python_scripts_${_script_test}"
+               COMMAND "${Python3_EXECUTABLE}" -m unittest -q "scripts.${_script_test}"
+               WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+      set_tests_properties("python_scripts_${_script_test}" PROPERTIES
                            TIMEOUT 60)
     endforeach()
   endif()

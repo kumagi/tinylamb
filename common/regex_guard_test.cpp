@@ -73,6 +73,23 @@ TEST(RegexGuardCompileTest, Utf8DotSkipsBothLineTerminators) {
     EXPECT_EQ(CheckedRegexPosition("\r\nX", ".", 1, 1, 0, bytes).Value(), 3);
   }
   EXPECT_EQ(CheckedRegexPosition("猫", "^.$", 1, 1, 0, false).Value(), 1);
+  // U+2028 (LINE SEPARATOR, E2 80 A8) and U+2029 (PARAGRAPH SEPARATOR,
+  // E2 80 A9) are ECMAScript line terminators excluded from `.`.
+  EXPECT_EQ(CheckedRegexPosition("a\xE2\x80\xA8"
+                                 "b",
+                                 "a.b", 1, 1, 0, false)
+                .Value(),
+            0);
+  EXPECT_EQ(CheckedRegexPosition("a\xE2\x80\xA9"
+                                 "b",
+                                 "a.b", 1, 1, 0, false)
+                .Value(),
+            0);
+  EXPECT_EQ(CheckedRegexPosition("a\xE2\x80\xA7"
+                                 "b",
+                                 "a.b", 1, 1, 0, false)
+                .Value(),
+            1);
 }
 
 TEST(RegexGuardCompileTest, CompilesHealthyPatterns) {
@@ -320,8 +337,9 @@ TEST(RegexGuardTest, LargeReplacementTemplateCachedUnderBudget) {
 }
 
 TEST(RegexGuardTest, CheckedRegexContainsMatchesReferenceAcrossPatterns) {
-  struct FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
-                           // scope-owned cleanup.
+  struct
+      FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
+                        // scope-owned cleanup.
     ~FastRegexGuard() { SetFastRegexDisabledForTest(false); }
   } guard;
 

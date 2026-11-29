@@ -59,8 +59,8 @@ struct PrefixNullableSum {
                                             size_t l, size_t r);
 
 // WaveletQuantile: k-th smallest (0-based) element in xs[l..r).
-[[nodiscard]] int64_t WaveletQuantile(const std::vector<uint64_t>& xs, size_t l,
-                                      size_t r, size_t k);
+[[nodiscard]] uint64_t WaveletQuantile(const std::vector<uint64_t>& xs,
+                                       size_t l, size_t r, size_t k);
 
 // ============================================================================
 // 2. CorrelatedProbes

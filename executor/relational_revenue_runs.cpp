@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -228,9 +230,11 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   const slot_t l_pr_slot = pr->second;
   const slot_t l_ds_slot = dr->second;
 
-  // Check ORDER BY: (revenue DESC, o_orderdate ASC).
+  // Check ORDER BY: (revenue DESC [NULLS LAST], o_orderdate ASC [NULLS FIRST]).
   if (statement.OrderBy().size() != 2 || statement.OrderBy()[0].ascending ||
-      !statement.OrderBy()[1].ascending) {
+      statement.OrderBy()[0].nulls_first.value_or(false) ||
+      !statement.OrderBy()[1].ascending ||
+      !statement.OrderBy()[1].nulls_first.value_or(true)) {
     return std::optional<Relation>{};
   }
   const std::string rev_name = ProjectionName(statement.SelectList()[1], 1);
@@ -409,10 +413,13 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     c_min = std::min(c_min, c_pk.min_int);
     c_max = std::max(c_max, c_pk.max_int);
   }
-  if (c_min > c_max || static_cast<uint64_t>(c_max - c_min) + 1 > 20000000) {
+  if (c_min > c_max || (static_cast<uint64_t>(c_max) -
+                        static_cast<uint64_t>(c_min)) >= 20000000ULL) {
     return std::optional<Relation>{};
   }
-  const size_t c_span = static_cast<size_t>(c_max - c_min) + 1;
+  const size_t c_span = static_cast<size_t>(static_cast<uint64_t>(c_max) -
+                                            static_cast<uint64_t>(c_min)) +
+                        1;
   std::vector<std::atomic<uint32_t>> c_cnt(c_span);
   for (auto& a : c_cnt) {
     a.store(0, std::memory_order_relaxed);
@@ -556,13 +563,62 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   if (tot_o == 0) {
     return std::optional<Relation>(make_empty());
   }
-  const uint64_t o_span = static_cast<uint64_t>(o_max - o_min) + 1;
-  const bool dense_ord = (o_span <= 500000 && o_span <= tot_o * 4);
-  if (!dense_ord && tot_o > 50000) {
-    // Large sparse order set: serial FlatIntKeyMap build would exceed the
-    // parallel canonical join; defer cleanly.
+  const uint64_t o_diff =
+      static_cast<uint64_t>(o_max) - static_cast<uint64_t>(o_min);
+  const bool o_span_overflow = (o_diff == std::numeric_limits<uint64_t>::max());
+  const uint64_t o_span = o_span_overflow ? 0 : (o_diff + 1);
+  const bool dense_ord =
+      (o_span != 0 && o_span <= 500000 && o_span <= tot_o * 4);
+  if (!dense_ord && tot_o > 8000000) {
+    // Extremely large sparse order set: defer cleanly to canonical join.
     return std::optional<Relation>{};
   }
+  uint64_t o_stride = 0;
+  if (!dense_ord) {
+    for (const auto& v : w_ords) {
+      for (const QualOrd& q : v) {
+        const uint64_t d =
+            static_cast<uint64_t>(q.ok) - static_cast<uint64_t>(o_min);
+        if (d != 0) {
+          o_stride = o_stride == 0 ? d : std::gcd(o_stride, d);
+          if (o_stride == 1) {
+            break;
+          }
+        }
+      }
+      if (o_stride == 1) {
+        break;
+      }
+    }
+  }
+  if (o_stride == 0) {
+    o_stride = 1;
+  }
+  const bool o_stride_pow2 = (o_stride & (o_stride - 1)) == 0;
+  const unsigned o_stride_shift =
+      o_stride_pow2 ? static_cast<unsigned>(std::countr_zero(o_stride)) : 0U;
+  const uint64_t o_stride_mask = o_stride - 1ULL;
+  const uint64_t o_scaled_span =
+      o_span_overflow ? 0 : ((o_diff / o_stride) + 1ULL);
+  auto ord_key_to_slot = [&](int64_t ok, size_t* out_slot) noexcept -> bool {
+    const uint64_t d = static_cast<uint64_t>(ok) - static_cast<uint64_t>(o_min);
+    if (o_stride == 1) {
+      *out_slot = static_cast<size_t>(d);
+      return true;
+    }
+    if (o_stride_pow2) {
+      if ((d & o_stride_mask) != 0) {
+        return false;
+      }
+      *out_slot = static_cast<size_t>(d >> o_stride_shift);
+      return true;
+    }
+    if ((d % o_stride) != 0) {
+      return false;
+    }
+    *out_slot = static_cast<size_t>(d / o_stride);
+    return true;
+  };
   std::vector<OrdInfo> ord_arr;
   std::vector<uint64_t> ord_bits;
   FlatIntKeyMap<OrdInfo> ord_map;
@@ -570,7 +626,9 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     ord_arr.assign(static_cast<size_t>(o_span), OrdInfo{});
     for (const auto& v : w_ords) {
       for (const QualOrd& q : v) {
-        OrdInfo& dst = ord_arr[static_cast<size_t>(q.ok - o_min)];
+        const auto off = static_cast<size_t>(static_cast<uint64_t>(q.ok) -
+                                             static_cast<uint64_t>(o_min));
+        OrdInfo& dst = ord_arr[off];
         if (dst.mult != 0) {
           // Duplicate o_orderkey with possibly different date/priority -> fall
           // back cleanly.
@@ -581,13 +639,16 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     }
   } else {
     ord_map.Reserve(tot_o);
-    if (o_span <= 64000000) {
-      ord_bits.assign(static_cast<size_t>((o_span + 63) >> 6), 0);
+    // Strided dense bitset pre-filter
+    // (SF30ScalingAndJoinCliffs::StridedDenseBitsetSound).
+    if (o_scaled_span != 0 && o_scaled_span <= 256000000ULL) {
+      ord_bits.assign(static_cast<size_t>((o_scaled_span + 63) >> 6), 0);
     }
     for (const auto& v : w_ords) {
       for (const QualOrd& q : v) {
         if (!ord_bits.empty()) {
-          const auto off = static_cast<size_t>(q.ok - o_min);
+          size_t off = 0;
+          ord_key_to_slot(q.ok, &off);
           ord_bits[off >> 6] |= (uint64_t{1} << (off & 63));
         }
         bool emp = false;
@@ -603,14 +664,18 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     if (ok < o_min || ok > o_max) {
       return nullptr;
     }
-    const auto off = static_cast<size_t>(ok - o_min);
     if (dense_ord) {
+      const auto off = static_cast<size_t>(static_cast<uint64_t>(ok) -
+                                           static_cast<uint64_t>(o_min));
       const OrdInfo& oi = ord_arr[off];
       return oi.mult != 0 ? &oi : nullptr;
     }
-    if (!ord_bits.empty() &&
-        (ord_bits[off >> 6] & (uint64_t{1} << (off & 63))) == 0) {
-      return nullptr;
+    if (!ord_bits.empty()) {
+      size_t off = 0;
+      if (!ord_key_to_slot(ok, &off) ||
+          (ord_bits[off >> 6] & (uint64_t{1} << (off & 63))) == 0) {
+        return nullptr;
+      }
     }
     return ord_map.Find(ok);
   };

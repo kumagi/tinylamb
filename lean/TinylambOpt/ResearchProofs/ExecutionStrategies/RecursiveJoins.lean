@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.ExecutionStrategies.RecursiveJoins
 import TinylambOpt.ResearchProofs.RecursiveDelta
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b52d6053e9
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -21,6 +22,7 @@ Proved (10 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.RecursiveJoins
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b52d6053e9.V1 (nodup_eraseDups_nat perm_map_sum)
 
 open TinylambOpt.ResearchGoals.RecursiveJoins
 open TinylambOpt.ResearchGoals.RecursiveDelta (Edge Reach)
@@ -654,38 +656,7 @@ theorem TargetCone_sound : TinylambOpt.ResearchGoals.RecursiveJoins.TargetCone.G
 
 /-! ### ButterflyCount -/
 
-private theorem nodup_eraseDups : ∀ (l : List Nat), l.eraseDups.Nodup := by
-  intro l
-  have key : ∀ (n : Nat) (xs : List Nat), xs.length = n → xs.eraseDups.Nodup := by
-    intro n
-    induction n using Nat.strongRecOn with
-    | ind n ih =>
-        intro xs hxn
-        cases xs with
-        | nil => exact List.Pairwise.nil
-        | cons a as =>
-            rw [List.eraseDups_cons]
-            have hlen : (as.filter fun b => !b == a).length < n := by
-              rw [List.length_cons] at hxn
-              have hle := List.length_filter_le (fun b => !b == a) as
-              omega
-            refine List.Pairwise.cons (fun b hb => ?_)
-              (ih (as.filter fun b => !b == a).length hlen _ rfl)
-            have hb' : (!b == a) = true := (List.mem_filter.mp (List.mem_eraseDups.mp hb)).2
-            have hbne : b ≠ a := by
-              intro heq
-              subst b
-              simp at hb'
-            exact fun heq => hbne heq.symm
-  exact key l.length l rfl
 
-private theorem perm_sum {α : Type} (f : α → Nat) {l₁ l₂ : List α} (p : l₁.Perm l₂) :
-    (l₁.map f).sum = (l₂.map f).sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simpa using ih
-  | swap a b l => simp only [List.map_cons, List.sum_cons]; omega
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 private theorem fold_max_spec : ∀ (l : List Nat) (b : Nat),
     b ≤ l.foldl max b ∧ ∀ x ∈ l, x ≤ l.foldl max b := by
@@ -779,7 +750,7 @@ private theorem incPairs_length_of_max (l : List Nat) (mx : Nat)
     rw [hnil]
     simp
   have hsum1 : (l.map fun u => (l.filter fun z => u < z).length).sum =
-      ((mx :: rest).map fun u => (l.filter fun z => u < z).length).sum := perm_sum _ hp
+      ((mx :: rest).map fun u => (l.filter fun z => u < z).length).sum := perm_map_sum _ hp
   have hsum2 : ((mx :: rest).map fun u => (l.filter fun z => u < z).length).sum =
       (rest.map fun u => (rest.filter fun z => u < z).length).sum + rest.length := by
     simp only [List.map_cons, List.sum_cons]
@@ -912,7 +883,7 @@ theorem ButterflyCount_sound : TinylambOpt.ResearchGoals.RecursiveJoins.Butterfl
     (increasingPairs rights).countP fun (w, z) => covers u v w && covers u v z).sum
   have hrights : rights.Nodup := by
     dsimp [rights]
-    exact nodup_eraseDups _
+    exact nodup_eraseDups_nat _
   have hpair : ∀ p ∈ increasingPairs lefts,
       (let n := rights.countP (covers p.1 p.2); n * (n - 1) / 2) =
         (increasingPairs rights).countP (fun (w, z) => covers p.1 p.2 w && covers p.1 p.2 z) := by
@@ -1002,7 +973,7 @@ private theorem pairSum_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂) (Q : Na
           apply sum_map_eq_of_mem
           intro a ha
           exact (p.filter (fun b => Q (a, b))).length_eq
-    _ = (l₂.map fun a => (l₂.filter fun b => Q (a, b)).length).sum := perm_sum _ p
+    _ = (l₂.map fun a => (l₂.filter fun b => Q (a, b)).length).sum := perm_map_sum _ p
 
 private theorem tripleSum_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
     (tri : Nat → Nat → Nat → Bool) : tripleSum l₁ tri = tripleSum l₂ tri := by
@@ -1013,7 +984,7 @@ private theorem tripleSum_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
           apply sum_map_eq_of_mem
           intro a ha
           exact pairSum_perm p _
-    _ = (l₂.map fun a => pairSum l₂ (fun q => tri a q.1 q.2)).sum := perm_sum _ p
+    _ = (l₂.map fun a => pairSum l₂ (fun q => tri a q.1 q.2)).sum := perm_map_sum _ p
 
 private theorem incTripleSum_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
     (tri : Nat → Nat → Nat → Bool) : incTripleSum l₁ tri = incTripleSum l₂ tri := by
@@ -1025,7 +996,7 @@ private theorem incTripleSum_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
         (l₁.filter fun c => b < c && tri a b c).length).sum).sum := by
           apply sum_map_eq_of_mem
           intro a ha
-          exact perm_sum (fun b => (l₁.filter fun c => b < c && tri a b c).length)
+          exact perm_map_sum (fun b => (l₁.filter fun c => b < c && tri a b c).length)
             (p.filter (fun b => a < b))
     _ = (l₁.map fun a => ((l₂.filter fun b => a < b).map fun b =>
         (l₂.filter fun c => b < c && tri a b c).length).sum).sum := by
@@ -1035,7 +1006,7 @@ private theorem incTripleSum_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
           intro b hb
           exact (p.filter (fun c => b < c && tri a b c)).length_eq
     _ = (l₂.map fun a => ((l₂.filter fun b => a < b).map fun b =>
-        (l₂.filter fun c => b < c && tri a b c).length).sum).sum := perm_sum _ p
+        (l₂.filter fun c => b < c && tri a b c).length).sum).sum := perm_map_sum _ p
 
 private theorem incPairs_countP_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
     (Q : Nat × Nat → Bool) : (increasingPairs l₁).countP Q = (increasingPairs l₂).countP Q := by
@@ -1046,7 +1017,7 @@ private theorem incPairs_countP_perm {l₁ l₂ : List Nat} (p : l₁.Perm l₂)
           apply sum_map_eq_of_mem
           intro u hu
           exact (p.filter (fun z => Q (u, z) && u < z)).length_eq
-    _ = (l₂.map fun u => (l₂.filter (fun z => Q (u, z) && u < z)).length).sum := perm_sum _ p
+    _ = (l₂.map fun u => (l₂.filter (fun z => Q (u, z) && u < z)).length).sum := perm_map_sum _ p
 
 private theorem pairSum_eq_two_incPairs (l : List Nat) (hn : l.Nodup) (Q : Nat × Nat → Bool)
     (hdiag : ∀ a, Q (a, a) = false) (hsym : ∀ a b, Q (a, b) = Q (b, a)) :
@@ -1450,7 +1421,7 @@ theorem TriangleOrientation_sound : TinylambOpt.ResearchGoals.RecursiveJoins.Tri
   change (vs.map (fun a => (vs.map (fun b => vs.countP (tri a b))).sum)).sum =
     6 * (vs.map (fun a => ((vs.filter (a < ·)).map fun b =>
       (vs.filter (b < ·)).countP (tri a b)).sum)).sum
-  have hvn : vs.Nodup := by dsimp [vs]; exact nodup_eraseDups _
+  have hvn : vs.Nodup := by dsimp [vs]; exact nodup_eraseDups_nat _
   have hadj_sym : ∀ a b, adj a b = adj b a := by
     intro a b
     dsimp [adj]

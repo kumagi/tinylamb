@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fbd45fc0c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_63ea0573d5
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -22,6 +23,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.PlateauFrames
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_63ea0573d5.V1 (int_sq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fbd45fc0c.V1 (tieCount_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V2 (beq_comm_int countP_map_comp)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f34b9202d.V1 (count_range_takeWhile flatMap_map leadCount leadCount_le_count measure_nil pairs_cons tieCount windows_cons_prefix zipIdx_add)
@@ -595,7 +597,6 @@ private theorem matchesFirst_flatMap_repeated (xs : Series) (n : Nat) :
           · rw [if_neg hcb, matchesFirst_cons_head, if_neg hcb]
             simp
 
-private theorem int_sq (a : Int) : a ^ 2 = a * a := by grind
 
 private theorem algebra_expand_true (T N M L c : Int) :
     T + ((N+1)*T + c*(1+L+M-(N+1))) + c*(L+1) =

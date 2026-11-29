@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_dd74836f2c
 import TinylambOpt.ResearchGoals.Compression.Directories
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8fde9bdb11
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -25,6 +27,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Directories.SelectAndSpaceBounds
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8fde9bdb11.V1 (mod_mul_256)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (le_peak max?_some_of_ne_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_dd74836f2c.V1 (bits_le_byteCount fromLittle_append_singleton word_lt_pow)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -40,35 +44,6 @@ private theorem ends_length (sizes : List Nat) : (ends sizes).length = sizes.len
 /-! ## base-256 decoding (copied from the Wire proof module) -/
 
 
-private theorem mod_mul_256 (v m : Nat) (hm : 0 < m) :
-    v % (m * 256) = v % m + m * ((v / m) % 256) := by
-  let r := v % m
-  let q := v / m
-  let s := q % 256
-  let t := q / 256
-  have hr : r < m := by simpa [r] using Nat.mod_lt v hm
-  have hs : s < 256 := by simpa [s] using Nat.mod_lt q (by decide : 0 < 256)
-  have hq : q = s + 256 * t := by
-    dsimp [s, t]
-    exact (Nat.mod_add_div q 256).symm
-  have hv : v = r + m * q := by
-    dsimp [r, q]
-    exact (Nat.mod_add_div v m).symm
-  have hs_le : s ≤ 255 := Nat.lt_succ_iff.mp (by simpa using hs)
-  have hsum_lt : r + m * s < m * 256 := by
-    have hm_le : m * s ≤ m * 255 := Nat.mul_le_mul_left m hs_le
-    omega
-  have hrewrite : v = (r + m * s) + (m * 256) * t := by
-    rw [hv, hq]
-    rw [Nat.mul_add, Nat.mul_assoc]
-    omega
-  have hleft : v % (m * 256) = r + m * s := by
-    calc
-      v % (m * 256) = ((r + m * s) + (m * 256) * t) % (m * 256) := by rw [hrewrite]
-      _ = (r + m * s) % (m * 256) := by rw [Nat.add_mul_mod_self_left]
-      _ = r + m * s := Nat.mod_eq_of_lt hsum_lt
-  have hright : v % m + m * ((v / m) % 256) = r + m * s := by rfl
-  exact hleft.trans hright.symm
 
 private theorem fromLittle_little (v k : Nat) :
     fromLittle ((List.range k).map (fun j => (v / 256 ^ j) % 256)) = v % 256 ^ k := by
@@ -312,26 +287,7 @@ private theorem positions_pairwise_lt (w : Nat) {xs : List Nat}
   rw [hpi, hpj]
   omega
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
-private theorem le_peak {xs : List Nat} {x : Nat} (hx : x ∈ xs) : x ≤ peak xs := by
-  have hxsne : xs ≠ [] := by
-    intro hnil
-    subst xs
-    simp at hx
-  obtain ⟨m, hm⟩ := max?_some_of_ne_nil (xs := xs) hxsne
-  have hmprops := List.max?_eq_some_iff.mp hm
-  have hxm : x ≤ m := hmprops.2 x hx
-  have hp : peak xs = m := by simp [peak, hm]
-  rw [hp]
-  exact hxm
 
 private theorem positions_lt_highBits (w : Nat) (sizes : List Nat) :
     ∀ q ∈ positions w (ends sizes), q < highBits w (ends sizes) := by

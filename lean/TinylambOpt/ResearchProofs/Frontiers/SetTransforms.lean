@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Frontiers.SetTransforms
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b7d9b06c46
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -23,6 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Frontiers.SetTransforms
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b7d9b06c46.V1 (natbeq_true)
 
 open TinylambOpt.ResearchGoals.Frontiers.Contractions (total)
 open TinylambOpt.ResearchGoals.Frontiers.SetTransforms
@@ -152,9 +154,6 @@ private theorem total_eq_single (n x : Nat) (v : Int) (hx : x < n) :
         rw [total_eq_zero hz]
         simp
 
-private theorem beq_true_eq {a b : Nat} (h : (a == b) = true) : a = b := by
-  rw [Nat.beq_eq_true_eq] at h
-  exact h
 
 private theorem land_pow_zero {d i : Nat} (hi : i < 2^d) : i &&& 2^d = 0 := by
   apply Nat.eq_of_testBit_eq
@@ -233,7 +232,7 @@ private theorem sub_high_false {d i k : Nat} (_hi : i < 2^d) (hk : k < 2^d) :
     ¬ sub (2^d + i) k := by
   intro h
   unfold sub at h
-  have h' := beq_true_eq h
+  have h' := natbeq_true h
   have hle : (2^d + i) &&& k ≤ k := Nat.and_le_right
   omega
 

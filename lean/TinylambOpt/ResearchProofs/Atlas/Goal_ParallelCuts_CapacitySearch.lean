@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d9a231dc96
 
 /-!
 The SQL optimizer can prune or reorganize its plan search only under the relevant
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_ParallelCuts_CapacitySearch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d9a231dc96.V1 (step)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch.ParallelCuts
@@ -29,8 +31,6 @@ def vecs : Nat → List (List Nat)
       decide (a ≤ b → (∀ w ∈ xs, w ≤ a) → required b xs ≤ required a xs))))
 
 /-! `pack` 一段の遷移。 -/
-private def step (cap : Nat) (s : Nat × Nat) (w : Nat) : Nat × Nat :=
-  if s.2 + w ≤ cap then (s.1, s.2 + w) else (s.1 + 1, w)
 
 private theorem pack_eq_foldl (cap : Nat) (xs : List Nat) :
     pack cap xs = xs.foldl (step cap) (0, 0) := by

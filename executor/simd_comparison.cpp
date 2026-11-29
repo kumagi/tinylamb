@@ -692,8 +692,9 @@ void SimdComparisonKernel::CompareDoubleVectors(const double* lhs,
       EvaluateVectorComparison(lhs, rhs, count, std::equal_to<>(), out_mask);
       break;
     case BinaryOperation::kNotEquals:
-      EvaluateVectorComparison(lhs, rhs, count, std::not_equal_to<>(),
-                               out_mask);
+      EvaluateVectorComparison(
+          lhs, rhs, count,
+          [](double a, double b) { return DoubleNotEquals(a, b); }, out_mask);
       break;
     case BinaryOperation::kLessThan:
       EvaluateVectorComparison(lhs, rhs, count, std::less<>(), out_mask);

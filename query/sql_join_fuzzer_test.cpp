@@ -1,21 +1,23 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "common/platform/process.hpp"
 #include "query/sql_join_fuzzer.hpp"
 
-#include <filesystem>
-#include <system_error>
 #include <dirent.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -38,21 +40,10 @@ std::vector<std::string> ListTestFiles(const std::string& dir) {
 
 }  // namespace
 
-TEST(SqlJoinFuzzer, SeededJoinsMatchMirror) {
+void RunSeededJoinRange(uint32_t first_seed, uint32_t end_seed) {
   int queries = 0;
   int left_joins = 0;
-  const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
-  int kIterations = 48;
-  if (scale != nullptr) {
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(scale, &end, 10);
-    if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
-        parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
-    }
-  }
-  for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
+  for (uint32_t seed = first_seed; seed < end_seed; ++seed) {
     std::mt19937 rng(seed);
     JoinStats stats;
     std::string report = RunJoinIteration(rng, false, &stats);
@@ -60,9 +51,52 @@ TEST(SqlJoinFuzzer, SeededJoinsMatchMirror) {
     queries += stats.queries;
     left_joins += stats.left_joins;
   }
-  EXPECT_GT(queries, kIterations) << "join oracle almost never ran";
+  const int count = static_cast<int>(end_seed - first_seed);
+  EXPECT_GT(queries, count) << "join oracle almost never ran";
   EXPECT_GT(left_joins, 0) << "LEFT JOIN never exercised";
 }
+
+// Keep unit-test overrides within the 60s add_simple_test budget; longer
+// campaigns belong in the standalone sql_join_fuzzer_libfuzzer binary.
+constexpr uint32_t kMaxUnitJoinFuzzIters = 64;
+
+bool JoinItersEnvValid(uint32_t* out = nullptr) {
+  const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
+  if (scale == nullptr) {
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(scale, &end, 10);
+  if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
+      parsed <= std::numeric_limits<int>::max()) {
+    if (out != nullptr) {
+      *out = std::min(static_cast<uint32_t>(parsed), kMaxUnitJoinFuzzIters);
+    }
+    return true;
+  }
+  return false;
+}
+
+TEST(SqlJoinFuzzer, SeededJoinsMatchMirror) {
+  uint32_t end_seed = 8;
+  JoinItersEnvValid(&end_seed);
+  RunSeededJoinRange(0, end_seed);
+}
+
+#define TINYLAMB_JOIN_SHARD(idx, lo, hi)                   \
+  TEST(SqlJoinFuzzer, SeededJoinsMatchMirrorShard##idx) {  \
+    if (JoinItersEnvValid()) {                             \
+      GTEST_SKIP() << "overridden by TINYLAMB_FUZZ_ITERS"; \
+    }                                                      \
+    RunSeededJoinRange(lo, hi);                            \
+  }
+TINYLAMB_JOIN_SHARD(1, 8, 16)
+TINYLAMB_JOIN_SHARD(2, 16, 24)
+TINYLAMB_JOIN_SHARD(3, 24, 32)
+TINYLAMB_JOIN_SHARD(4, 32, 40)
+TINYLAMB_JOIN_SHARD(5, 40, 48)
+#undef TINYLAMB_JOIN_SHARD
 
 TEST(SqlJoinFuzzer, ReplayReportsSetupErrors) {
   JoinTrace trace;
@@ -200,14 +234,19 @@ TEST(SqlJoinFuzzer, SpillNullAwareAntiAndNonEquiRightFullJoinRegression) {
   EXPECT_EQ(ReplayJoinTrace(trace), "");
 }
 
-TEST(SqlJoinFuzzer, ReplayCommittedRegressionFiles) {
-  const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_JOIN_REGRESSION_DIR");
+class SqlJoinRegressionTest : public ::testing::TestWithParam<size_t> {};
+constexpr size_t kJoinRegressionShards = 4;
+
+TEST_P(SqlJoinRegressionTest, ReplayCommittedRegressionFiles) {
+  const char* dir =
+      ::tinylamb::platform::GetEnv("TINYLAMB_JOIN_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "skipped";
   }
   const std::vector<std::string> files = ListTestFiles(dir);
   EXPECT_FALSE(files.empty()) << "no .test files in " << dir;
-  for (const std::string& path : files) {
+  for (size_t i = GetParam(); i < files.size(); i += kJoinRegressionShards) {
+    const std::string& path = files[i];
     std::ifstream file(path);
     std::string text((std::istreambuf_iterator<char>(file)),
                      std::istreambuf_iterator<char>());
@@ -222,5 +261,8 @@ TEST(SqlJoinFuzzer, ReplayCommittedRegressionFiles) {
         << summary;
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(RegressionShards, SqlJoinRegressionTest,
+                         ::testing::Range(size_t{0}, kJoinRegressionShards));
 
 }  // namespace tinylamb

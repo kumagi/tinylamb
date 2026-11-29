@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchGoals.ResourcePolicies.SpillExtents
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6cf6feaf62
 
 namespace TinylambOpt.ResearchProofs.ResourcePolicies.SpillExtents.Goal_ExtentGenerationReadEquivalence
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6cf6feaf62.V1 (flatMap_relocate_eq)
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.SpillExtents
 
@@ -15,18 +17,6 @@ set_option maxRecDepth 10000
 
 open TinylambOpt.ResearchGoals.ResourcePolicies.SpillExtents
 
-private theorem flatMap_relocate_eq (directory : List Nat) (old new : Nat → List Nat)
-    (relocate : Nat → Nat)
-    (h : ∀ id ∈ directory, new (relocate id) = old id) :
-    (directory.map relocate).flatMap new = directory.flatMap old := by
-  induction directory with
-  | nil => simp
-  | cons id ids ih =>
-      have hid : new (relocate id) = old id := h id (by simp)
-      have htail : ∀ j ∈ ids, new (relocate j) = old j := by
-        intro j hj
-        exact h j (by simp [hj])
-      simp [ih htail, hid]
 
 theorem sound : TinylambOpt.ResearchGoals.ResourcePolicies.SpillExtents.ExtentGenerationReadEquivalence.Goal := by
   intro directory old new relocate start len h

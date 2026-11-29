@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Frontiers.SpillScheduling
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b498b77fb6
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -14,25 +15,17 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Frontiers.SpillSchedulingWrites
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b498b77fb6.V1 (boolLe_total leBool_trans)
 
 open TinylambOpt.ResearchGoals.Frontiers.SpillScheduling
 
 abbrev Arc := Nat × Nat
 
-private theorem boolLe_trans (a b c : Nat) (hab : decide (a ≤ b) = true) (hbc : decide (b ≤ c) = true) :
-    decide (a ≤ c) = true := by
-  apply decide_eq_true
-  exact Nat.le_trans (of_decide_eq_true hab) (of_decide_eq_true hbc)
 
-private theorem boolLe_total (a b : Nat) : (decide (a ≤ b) || decide (b ≤ a)) = true := by
-  by_cases h : a ≤ b
-  · simp [h]
-  · have hba : b ≤ a := by omega
-    simp [h, hba]
 
 private theorem arcLe_trans (a b c : Arc) (hab : decide (a.2 ≤ b.2) = true)
     (hbc : decide (b.2 ≤ c.2) = true) : decide (a.2 ≤ c.2) = true :=
-  boolLe_trans a.2 b.2 c.2 hab hbc
+  leBool_trans a.2 b.2 c.2 hab hbc
 
 private theorem arcLe_total (a b : Arc) : (decide (a.2 ≤ b.2) || decide (b.2 ≤ a.2)) = true :=
   boolLe_total a.2 b.2

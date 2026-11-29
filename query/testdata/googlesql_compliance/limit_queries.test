@@ -433,7 +433,7 @@ ARRAY<STRUCT<
     int64_key_2: 8
   }}]
 ==
-[name=limit_in_parethesis]
+[name=limit_in_parenthesized]
 SELECT a FROM (SELECT 1 a) LIMIT (1)
 --
 ARRAY<STRUCT<a INT64>>[{1}]
@@ -444,7 +444,7 @@ SELECT a FROM (SELECT 1 a) LIMIT NULL
 --
 ERROR: generic::out_of_range: Limit requires non-null count and offset
 ==
-[name=offset_in_parethesis]
+[name=offset_in_parenthesized]
 SELECT a FROM (SELECT 1 a) LIMIT 1 OFFSET (1)
 --
 ARRAY<STRUCT<a INT64>>[]

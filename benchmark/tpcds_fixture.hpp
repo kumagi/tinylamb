@@ -62,8 +62,9 @@ struct ScaleConfig {
   [[nodiscard]] int64_t WebSalesRows() const { return 25000 * factor; }
   [[nodiscard]] int64_t WebReturnsRows() const { return 2500 * factor; }
   [[nodiscard]] int64_t InventoryRows() const { return 20000 * factor; }
-  // time_dim carries one row per minute of the day (sk 1..1440); the
-  // TPC-DS surface only exercises t_hour/t_minute buckets through it.
+  // time_dim carries one row per minute of the day (t_time_sk 1..1440); the
+  // ported TPC-DS queries join on t_time_sk and filter by t_hour, t_minute,
+  // and t_meal_time (sub-minute granularity is not needed).
   [[nodiscard]] static int64_t TimeDimRows() { return 1440; }
 };
 
@@ -196,10 +197,10 @@ inline std::vector<std::string_view> Ddl() {
   };
 }
 
-// days_since_1900 -> the TPC-DS d_date_sk convention (1900-01-01 = 2415022).
+// days_since_1900 -> the TPC-DS d_date_sk convention (1900-01-01 = 2415021).
 inline int64_t DateSkFromCivil(int64_t year, int64_t month, int64_t day) {
   // Count days from 1900-01-01 with the civil-calendar algorithm (Howard
-  // Hattan's era-based day count, same shape as std::chrono).
+  // Hinnant's era-based day count, same shape as std::chrono).
   auto days_from_civil = [](int64_t y, int64_t m, int64_t d) -> int64_t {
     y -= m <= 2 ? 1 : 0;
     const int64_t era = (y >= 0 ? y : y - 399) / 400;
@@ -208,9 +209,10 @@ inline int64_t DateSkFromCivil(int64_t year, int64_t month, int64_t day) {
     const int64_t doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
     return (era * 146097) + doe - 719468;
   };
-  // 25567 anchors the civil count at 1900-01-01, 2415022 is the TPC-DS
-  // surrogate-key base for that date.
-  return 2415022 + days_from_civil(year, month, day) + 25567;
+  // 25567 anchors the civil count at 1900-01-01, 2415021 is the official
+  // TPC-DS Julian surrogate-key base for 1900-01-01 (so 1998-01-01 = 2450815,
+  // (2450815 + 1) % 7 = 4 = Thursday, and 2000-01-01 = 2451545).
+  return 2415021 + days_from_civil(year, month, day) + 25567;
 }
 
 // Renders a YYYY-MM-DD civil date; used by index-derived DATE columns so
@@ -332,7 +334,8 @@ inline GeneratedData Generate(int64_t scale) {
                                  : kDaysInMonth[static_cast<size_t>(month - 1)];
         for (int64_t day = 1; day <= days; ++day) {
           const int64_t sk = DateSkFromCivil(year, month, day);
-          const int64_t dow = sk % 7;  // 1998-01-01 is a Thursday(4)
+          const int64_t dow =
+              (sk + 1) % 7;  // 1998-01-01 (2450815) -> Thursday(4)
           std::array<char, 32> id{};
           [[maybe_unused]] const int printed1 =
               std::snprintf(id.data(), id.size(), "AAAAAA%08ld",
@@ -429,7 +432,8 @@ inline GeneratedData Generate(int64_t scale) {
   }
 
   // customer_demographics: every 2x5x5 gender x marital x education combo
-  // in two estimate variants, keyed 1..100 (fact rows reference 1..200; half have no match).
+  // in two estimate variants, keyed 1..100 (fact rows reference 1..200; half
+  // have no match).
   {
     int64_t sk = 1;
     for (int64_t variant = 0; variant < 2 && sk <= 200; ++variant) {

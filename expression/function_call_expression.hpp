@@ -60,10 +60,12 @@ bool JsonTextToValue(std::string_view text, Value* parsed);
 // EXC-SHIM: deprecated throwing wrapper (common/exc_shim.hpp).
 std::string EncodeStructMemberJson(const Value& value);
 
-// Single-implementation builtin dispatch over already-evaluated arguments.
-// AST evaluation is the semantic reference; the executor's detail evaluator
-// and plan-layer constant folds delegate here so three engines cannot
-// diverge on the same builtin (see generate_series).
+// Builtin dispatch over already-evaluated arguments. AST evaluation is the
+// semantic reference; plan-layer constant folds and delegated builtins in the
+// executor's detail evaluator call here, though executor/detail still keeps
+// separate copies of several builtins (e.g. FormatTimeZoneOffset,
+// __struct_set, safe_add/safe_subtract/safe_multiply, timezone shifts) that
+// must be kept in sync manually.
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
 
@@ -108,8 +110,8 @@ class FunctionCallExpression : public ExpressionBase {
   [[nodiscard]] tinylamb::Type ResultType(const Schema& schema) const override;
   [[nodiscard]] tinylamb::Type ResultType(const Schema& left,
                                           const Schema& right) const override;
-  [[nodiscard]] StatusOr<TypeTag> CoalesceType(const Schema& schema,
-                                               const Schema* right = nullptr) const;
+  [[nodiscard]] StatusOr<TypeTag> CoalesceType(
+      const Schema& schema, const Schema* right = nullptr) const;
   Status Validate(EvaluationContext& context,
                   const Schema& schema) const override;
   [[nodiscard]] const std::string& FuncName() const { return func_name_; }

@@ -512,7 +512,8 @@ std::ostream& operator<<(std::ostream& o, const LogRecord& r) {
   // T2115: the type renders symbolically (was a bare uint8), and pid/slot
   // only appear when they carry meaning: BEGIN/COMMIT/ABORT/checkpoint
   // records never touch them, so printing the numeric_limits::max()
-  // sentinel made traces claim every record targeted page 4294967295.
+  // sentinel made traces claim every record targeted the max page-id sentinel
+  // (18446744073709551615).
   o << "{prev:" << r.prev_lsn << " txn:" << r.owner
     << " type:" << LogTypeName(r.type);
   if (r.pid != std::numeric_limits<page_id_t>::max()) {

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -14,12 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_RingNeighborhood_PrefixIndex
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b.V1 (inBox scan_cons stencilWeight)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
 open TinylambOpt.ResearchGoals.Atlas.RangePlans.RingNeighborhood
 
-private def inBox (q : Box) (v : Point) : Bool :=
-  decide (q.x0 ≤ v.x ∧ v.x < q.x1 ∧ q.y0 ≤ v.y ∧ v.y < q.y1)
 
 private def cornerMass (r : Point × Int) (x y : Int) : Int :=
   if r.1.x < x && r.1.y < y then r.2 else 0
@@ -79,8 +79,6 @@ private theorem corners_cons (q : Box) (r : Point × Int) (rs : Rows) :
       exact hnot ⟨by omega, by omega⟩
     simp [hn]
 
-private def stencilWeight (s : Shape) (b : Int) (p v : Point) : Int :=
-  ((s.stencil b p).map (fun q => if inBox q v then q.coeff else 0)).sum
 
 private theorem indexed_cons (s : Shape) (b : Int) (p : Point)
     (r : Point × Int) (rs : Rows) :
@@ -94,9 +92,6 @@ private theorem indexed_cons (s : Shape) (b : Int) (p : Point)
       rw [corners_cons, ih]
       by_cases hi : inBox q r.1 <;> simp [hi, Int.add_mul] <;> omega
 
-private theorem scan_cons (s : Shape) (p : Point) (r : Point × Int) (rs : Rows) :
-    scan s p (r :: rs) = (if s.qualifies p r.1 then r.2 else 0) + scan s p rs := by
-  by_cases h : s.qualifies p r.1 = true <;> simp [scan, h]
 
 private theorem prefixIndex_of_weight (s : Shape) (b : Int) (p : Point) (rs : Rows)
     (h : ∀ r ∈ rs, stencilWeight s b p r.1 = if s.qualifies p r.1 then (1 : Int) else 0) :

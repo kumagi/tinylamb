@@ -98,11 +98,10 @@ cmake --build build -j --target tinylamb_tpch_benchmark
 
 `--reuse-database` skips schema creation and loading for a previously loaded
 database, and `--query N` runs one query while investigating a plan. `--force`
-only removes the tinylamb database artifacts at the exact path supplied
-(`<db>.db`, the base WAL `<db>.log`, and `<db>.log.meta` / `<db>.log.meta.tmp`;
-an obsolete `.last_checkpoint` sidecar is removed if present). Numbered WAL
-segments `<db>.log.<20-digit index>` are **not** removed — use a fresh path
-when a numbered series exists.
+removes the tinylamb database artifacts at the supplied path prefix (`<db>.db`,
+`<db>.db.tmp`, `<db>.log`, `<db>.log.meta`, `<db>.log.meta.tmp`,
+`.last_checkpoint`, plus numbered WAL segments `<db>.log.<index>`, LSM/blocks
+companion generations `<db>.lsm.*` / `<db>.blocks.*`, and `.tlcs` files).
 Scale factors outside the official TPC-H set are accepted for quick engineering
 smoke tests but are reported as non-official.
 
@@ -124,21 +123,22 @@ psql -X "host=127.0.0.1 port=54321 user=tinylamb dbname=warehouse sslmode=prefer
 ```
 
 The server supports PostgreSQL startup negotiation, trust authentication,
-simple queries, text result rows and NULLs, command tags, error responses,
-and `BEGIN`/`COMMIT`/`ROLLBACK`. Read-only `SELECT` messages and ordinary
+simple queries and extended-query messages (`Parse`/`Bind`/`Describe`/`Execute`/
+`Close`/`Sync`/`Flush`), text and binary result rows and NULLs, command tags,
+error responses, and `BEGIN`/`COMMIT`/`ROLLBACK`. Read-only `SELECT` messages and ordinary
 session statements (`INSERT`/`UPDATE`/`DELETE`/`MERGE`, transaction control,
 and `SET`) run on a shared worker pool, with one in-flight task per session,
 so independent clients do not block the epoll I/O loop. `WITH`/`EXPLAIN`
 that can wrap writes, DDL/catalog changes, and sessions that created TEMP
 objects stay on the event-loop path. The pool is configured with the
 historical `--read-workers` flag (also called `read_worker_threads`): the
-default is the detected hardware concurrency capped at 16. The flag accepts 1..1024;
-values above the server cap of 16 are clamped to 16
-with a warning at startup. TLS/GSS encryption
+default is the detected hardware concurrency capped at 16. The flag accepts
+0..1024 (0 runs inline on the event loop); values above the server cap of 16
+are clamped to 16 with a warning at startup. TLS/GSS encryption
 requests are declined and
 clients continue over plain TCP. The default bind address is
 `127.0.0.1`; binding to a non-loopback address should only be done on a trusted
-network. PostgreSQL extended-query messages, `COPY`, catalog compatibility for
+network. `COPY`, catalog compatibility for
 psql backslash commands such as `\dt`, and PostgreSQL user/password management
 are not implemented yet.
 

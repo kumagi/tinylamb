@@ -3,6 +3,10 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fedd3ab13
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_fb81d4a42e
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_16eadc0034
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f10789c845
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -23,6 +27,10 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.PreviousPolynomialAndSeasonal
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f10789c845.V1 (encode_len)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_16eadc0034.V1 (restore_encode)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (byteCount_mono)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd.V1 (certificate_tail)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_bcd3fa9229.V1 (max?_some_of_ne_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c.V1 (lt_two_pow_width ubytes_le_iff uleb_len_succ width_eq width_le_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fedd3ab13.V1 (uleb_len_pos unzig_zig)
@@ -37,36 +45,8 @@ open TinylambOpt.ResearchGoals.Compression.Predictors
 /-! ## Shared helpers -/
 
 
-private theorem restore_encode (p : Predict) (side : Nat → Int) :
-    ∀ (i : Nat) (h xs : List Int),
-      restore p side i h (encode p side i h xs) = xs := by
-  intro i h xs
-  induction xs generalizing i h with
-  | nil => simp [encode, restore]
-  | cons x xs ih =>
-      simp only [encode, restore]
-      rw [unzig_zig]
-      have hx : p i h side + (x - p i h side) = x := by omega
-      rw [hx]
-      congr 1
-      exact ih (i + 1) (x :: h)
 
-private theorem encode_length (p : Predict) (side : Nat → Int) :
-    ∀ (i : Nat) (h xs : List Int), (encode p side i h xs).length = xs.length := by
-  intro i h xs
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih => simp [encode, ih]
 
-private theorem certificate_tail (p : Predict) (side : Nat → Int)
-    (i : Nat) (h : List Int) (x : Int) (xs : List Int) (w : Nat)
-    (hc : certificate p side i h (x :: xs) w) :
-    certificate p side (i + 1) (x :: h) xs w := by
-  intro j hj
-  have hj' : j + 1 < (x :: xs).length := by simp; omega
-  have hc' := hc (j + 1) hj'
-  simpa [List.take_succ_cons, List.reverse_cons, List.append_assoc,
-    Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using hc'
 
 private theorem encode_residuals_lt (p : Predict) (side : Nat → Int)
     (i : Nat) (h xs : List Int) (w : Nat)
@@ -177,9 +157,6 @@ private theorem uleb_len_le_ubytes (n : Nat) : (uleb n).length ≤ ubytes n := b
   exact (uleb_len_le_iff n (ubytes n) hpos).mpr
     ((ubytes_le_iff n (ubytes n) hpos).mp (Nat.le_refl _))
 
-private theorem byteCount_mono' {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (by omega)
 
 private theorem byteBudget_of_certificate (p : Predict) (side : Nat → Int) :
     ∀ (i : Nat) (h xs : List Int) (w extra oldBytes : Nat),
@@ -198,7 +175,7 @@ private theorem byteBudget_of_certificate (p : Predict) (side : Nat → Int) :
     simp [pack, little]
   have hes_len : es.length = xs.length := by
     dsimp [es]
-    exact encode_length p side i h xs
+    exact encode_len p side i h xs
   have hub : ubytes (width (peak es)) ≤ ubytes w := ubytes_mono hwp
   have huleb_n : (uleb es.length).length ≤ ubytes xs.length := by
     rw [hes_len]
@@ -206,7 +183,7 @@ private theorem byteBudget_of_certificate (p : Predict) (side : Nat → Int) :
   have huleb_w : (uleb (width (peak es))).length ≤ ubytes w :=
     Nat.le_trans (uleb_len_le_ubytes (width (peak es))) hub
   have hbc : byteCount (es.length * width (peak es)) ≤ byteCount (xs.length * w) := by
-    apply byteCount_mono'
+    apply byteCount_mono
     rw [hes_len]
     exact Nat.mul_le_mul_left xs.length hwp
   change extra + (frame es).length < oldBytes

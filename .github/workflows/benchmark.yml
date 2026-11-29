@@ -29,32 +29,43 @@ jobs:
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
           cmake --build build-rel --target tinylamb_tpch_benchmark -j"$(nproc)"
 
-      - name: Run TPC-H SF=1 (load + Q1-Q22)
+      - name: Run TPC-H SF=1 (3 trials, load + Q1-Q22)
         working-directory: build-rel
         run: |
           set -o pipefail
-          ./tinylamb_tpch_benchmark ./tpch-run/sf1 \
-            --scale-factor 1 --force | tee tpch-sf1.log
+          for trial in 1 2 3; do
+            rm -rf "./tpch-run/sf1-${trial}"
+            ./tinylamb_tpch_benchmark "./tpch-run/sf1-${trial}" \
+              --scale-factor 1 --force | tee "tpch-sf1-trial${trial}.log"
+            rm -rf "./tpch-run/sf1-${trial}"
+          done
 
-      - name: Convert TPCH_PROFILE output to TSV
+      - name: Convert median-of-3 TPCH_PROFILE output to TSV
         working-directory: build-rel
         run: |
           python3 - <<'EOF'
           import re, sys
-          total_ms = 0.0
-          rows = []
-          for line in open("tpch-sf1.log", encoding="utf-8"):
-              m = re.match(r"TPCH_PROFILE Q(\d+) ([0-9.]+) ms", line)
-              if m:
-                  q, ms = int(m.group(1)), float(m.group(2))
-                  total_ms += ms
-                  rows.append((q, ms))
-          if not rows:
-              sys.exit("no TPCH_PROFILE lines found; benchmark did not run")
+          trials = []
+          for t in (1, 2, 3):
+              total_ms = 0.0
+              rows = []
+              for line in open(f"tpch-sf1-trial{t}.log", encoding="utf-8"):
+                  m = re.match(r"TPCH_PROFILE Q(\d+) ([0-9.]+) ms", line)
+                  if m:
+                      q, ms = int(m.group(1)), float(m.group(2))
+                      total_ms += ms
+                      rows.append((q, ms))
+              if not rows:
+                  sys.exit(f"no TPCH_PROFILE lines found in trial {t}; benchmark did not run")
+              trials.append((total_ms, t, rows))
+          # Match BenchmarkHistory.md: median of the three suite totals (not sum of per-query medians).
+          trials.sort(key=lambda x: x[0])
+          med_total_ms, med_trial, med_rows = trials[1]
+          print(f"Selected median trial {med_trial}: totals={[round(x[0]/1000.0, 5) for x in trials]} s")
           with open("results.tsv", "w", encoding="utf-8") as out:
-              for q, ms in sorted(rows):
+              for q, ms in sorted(med_rows):
                   out.write(f"q{q}_ms\t{ms}\n")
-              out.write(f"query_sum_q1_q22\t{total_ms / 1000.0}\n")
+              out.write(f"query_sum_q1_q22\t{med_total_ms / 1000.0}\n")
           print(open("results.tsv").read())
           EOF
 
@@ -71,5 +82,5 @@ jobs:
         with:
           name: tpch-sf1-results
           path: |
-            build-rel/tpch-sf1.log
+            build-rel/tpch-sf1-trial*.log
             build-rel/results.tsv

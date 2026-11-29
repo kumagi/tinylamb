@@ -20,10 +20,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
+#include "common/platform/process.hpp"
 #include "common/platform/range_selection.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/runtime_filter.hpp"
@@ -118,7 +118,8 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
   if ((fusion == nullptr) || !fusion->eligible || fusion->having ||
       statement.Sources().size() != 2 || (outer != nullptr) || !ctes.empty() ||
       fusion->group_keys.size() > 1 || fusion->aggregates.empty() ||
-      (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_STREAM_GROUPED_JOIN") != nullptr)) {
+      (::tinylamb::platform::GetEnv(
+           "TINYLAMB_DISABLE_FUSED_STREAM_GROUPED_JOIN") != nullptr)) {
     return decline();
   }
   for (size_t i = 0; i < 2; ++i) {
@@ -1532,10 +1533,8 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
               }
             }
             const int64_t key = batch.cells[base + keys[0].left];
-            const auto accumulate = [&](const Row& build_row) {
+            const auto accumulate = [&](size_t row_idx) {
               ++comparisons[m];
-              const auto row_idx =
-                  static_cast<size_t>(&build_row - dimension.rows.data());
               const size_t g =
                   identity_pk_groups ? row_idx : row_groups[row_idx];
               ++partials[(m * per_morsel) + (g * width)].pairs;
@@ -1553,11 +1552,12 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
                   }
                   value = batch.cells[base + column];
                 } else {
-                  const Value& cell = build_row[column - batch.stride];
-                  if (cell.IsNull()) {
+                  const IntegerCell cell =
+                      dimension_cell(row_idx, column - batch.stride);
+                  if (cell.null) {
                     continue;
                   }
-                  value = cell.value.int_value;
+                  value = cell.value;
                 }
                 ++partial.count;
                 if (fusion->aggregates[a]->GetType() == AggregationType::kSum) {
@@ -1567,25 +1567,34 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
                 }
               }
             };
-            if (!dense_rows.empty()) {
+            if (identity_dense_rows || !dense_rows.empty()) {
               const uint64_t offset =
                   static_cast<uint64_t>(key) - static_cast<uint64_t>(dense_min);
-              if (offset >= dense_rows.size() ||
-                  dense_rows[offset] == kNoDenseRow) {
-                continue;
+              size_t index = 0;
+              if (identity_dense_rows) {
+                if (offset >= dimension_rows) {
+                  continue;
+                }
+                index = static_cast<size_t>(offset);
+              } else {
+                if (offset >= dense_rows.size() ||
+                    dense_rows[offset] == kNoDenseRow) {
+                  continue;
+                }
+                index = dense_rows[offset];
               }
-              const size_t index = dense_rows[offset];
               if (frequency_fold) {
                 std::atomic_ref<uint64_t>(shared_frequencies[index])
                     .fetch_add(1, std::memory_order_relaxed);
                 ++comparisons[m];
               } else {
-                accumulate(dimension.rows[index]);
+                accumulate(index);
               }
             } else {
               const auto [first, last] = buckets.equal_range(key);
               for (auto found = first; found != last; ++found) {
-                accumulate(*found->second);
+                accumulate(static_cast<size_t>(found->second -
+                                               dimension.rows.data()));
               }
             }
           }
@@ -1831,8 +1840,28 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     }
   } else if (!result.rows.empty()) {
     for (size_t i = 0; i < output_columns.size(); ++i) {
-      output_columns[i] =
-          Column(output_columns[i].Name(), ValueTypeOf(result.rows[0][i]));
+      ValueType col_type = ValueType::kNull;
+      for (const Row& row : result.rows) {
+        const ValueType vt = ValueTypeOf(row[i]);
+        if (vt != ValueType::kNull) {
+          col_type = vt;
+          break;
+        }
+      }
+      if (col_type == ValueType::kNull &&
+          !fusion->rollup_distribution_applied &&
+          i < fusion->select_items.size() && fusion->select_items[i]) {
+        const Expression& item = fusion->select_items[i];
+        const std::string name = fusion->select_names[i];
+        Column declared = ProjectionExpressionColumn(name, item, joined);
+        if (declared.Type() == ValueType::kNull) {
+          declared = Column(
+              name, ValueTypeFromTypeTag(item->ResultType(joined).GetType()));
+        }
+        output_columns[i] = std::move(declared);
+      } else {
+        output_columns[i] = Column(output_columns[i].Name(), col_type);
+      }
     }
   }
   result.schema = Schema("", std::move(output_columns));
@@ -3353,7 +3382,8 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
     const size_t part_mask = kParts - 1;
     bool use_jit_packed_dedup =
         deferred_left_probe != nullptr && n_keys == 2 &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JIT_PACKED_DEDUP") == nullptr;
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_JIT_PACKED_DEDUP") ==
+            nullptr;
     std::array<std::optional<JitPacked2x32RadixDedup::PackKernel>, 8>
         jit_pack_kernels;
     std::optional<JitPacked2x32RadixDedup::ScatterKernel> jit_scatter_kernel;
@@ -4347,8 +4377,9 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
         } else {
           RETURN_IF_FAIL(RunParallelTasks(emit_workers, run_sink_emit));
         }
-        for (const Status& st : emit_errors) { RETURN_IF_FAIL(st);
-}
+        for (const Status& st : emit_errors) {
+          RETURN_IF_FAIL(st);
+        }
         if (auto* runtime = context.execution_runtime()) {
           runtime->pushed_group_rows += total_unique;
         }

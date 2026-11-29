@@ -4,7 +4,6 @@
  */
 
 #include "query/select_rewrites.hpp"
-#include "query/select_rewrites_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,6 +55,7 @@
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/query_data.hpp"
+#include "query/select_rewrites_internal.hpp"
 #include "query/sql_engine.hpp"
 #include "query/statement.hpp"
 #include "table/lstable_bridge.hpp"
@@ -138,6 +138,9 @@ void CountCteReferencesInStatement(  // NOLINT(misc-no-recursion)
   CountCteReferencesInExpression(statement.WhereClause(), names, counts);
   for (const NamedExpression& item : statement.SelectList()) {
     CountCteReferencesInExpression(item.expression, names, counts);
+  }
+  for (const Expression& expression : statement.DistinctOn()) {
+    CountCteReferencesInExpression(expression, names, counts);
   }
   for (const Expression& expression : statement.GroupBy()) {
     CountCteReferencesInExpression(expression, names, counts);
@@ -252,6 +255,9 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
         for (const NamedExpression& item : current->SelectList()) {
           visit_expression(item.expression);
         }
+        for (const Expression& expression : current->DistinctOn()) {
+          visit_expression(expression);
+        }
         for (const Expression& expression : current->GroupBy()) {
           visit_expression(expression);
         }
@@ -358,6 +364,9 @@ bool StatementQualifiesName(  // NOLINT(misc-no-recursion)
         scan_expression(current.WhereClause());
         for (const NamedExpression& item : current.SelectList()) {
           scan_expression(item.expression);
+        }
+        for (const Expression& expression : current.DistinctOn()) {
+          scan_expression(expression);
         }
         for (const Expression& expression : current.GroupBy()) {
           scan_expression(expression);
@@ -778,6 +787,9 @@ size_t CountNestedCteReferences(  // NOLINT(misc-no-recursion)
   for (const NamedExpression& item : statement.SelectList()) {
     CountNestedCteReferencesInExpression(item.expression, name, &count);
   }
+  for (const Expression& expression : statement.DistinctOn()) {
+    CountNestedCteReferencesInExpression(expression, name, &count);
+  }
   for (const Expression& expression : statement.GroupBy()) {
     CountNestedCteReferencesInExpression(expression, name, &count);
   }
@@ -811,7 +823,6 @@ size_t CountNestedCteReferences(  // NOLINT(misc-no-recursion)
   }
   return count;
 }
-
 
 // Collects every reference site of `name`, or returns false when a reference
 // exists that the pushdown cannot reason about.  `name`'s own body is not a
@@ -1279,10 +1290,10 @@ size_t PushSharedCteRestrictions(SelectStatement* outer,
       disjunction = BinaryExpressionExp(disjunction, BinaryOperation::kOr,
                                         restrictions[i]);
     }
-    // Cost gate: only materialize a narrower cell when the estimate says the
-    // disjunction drops rows.  No statistics (no ANALYZE yet) means the
-    // reduction is unknown, and a shape the estimator cannot model answers
-    // 1.0; both keep the cell unfiltered.
+    // Cost gate: when statistics are present, only materialize a narrower cell
+    // when the estimate says the disjunction drops rows (selectivity < 1.0).
+    // Without statistics (no ANALYZE yet), single-target cells stay unfiltered,
+    // while multi-target UNION-over-GROUP BY cells still push the disjunction.
     std::string chosen_table;
     if (target_tables.size() == 1) {
       chosen_table = target_tables.front();
@@ -1633,7 +1644,7 @@ namespace select_rewrite_detail {
 
 namespace {
 bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
-                                    TransactionContext& ctx);
+                             TransactionContext& ctx);
 }  // namespace
 // True when the expression carries a `*` column reference at any depth,
 // including the lone-star value-table wrapper (`__value_table_value(*)`,
@@ -1681,8 +1692,7 @@ bool ContainsStarReference(const Expression& expression) {
 //   ORDER BY, QUALIFY, join condition, or USING clause. Head-level ORDER
 //   BY/LIMIT/OFFSET are result-level modifiers and stay put; plain window
 //   calls do NOT ride along: window-bearing branches stay on the set-op
-//   path because merging would recompute frames over all branches
-//   lowering or relational fallback);
+//   path because merging would recompute frames over all branches;
 // - equal-width select lists with pairwise identical expressions (the head
 //   part's output names win, matching set-operation semantics); `*`
 //   expands over the shared table first;
@@ -1758,9 +1768,11 @@ bool UnionBranchShapeOk(const SelectStatement& part, bool is_head) {
 // Expands `*` select items of a single-table part over the catalog. False
 // when unexpandable (unknown table stays relational).
 namespace {
-bool ExpandUnionBranchStars(SelectStatement* part, TransactionContext& ctx) {
+std::optional<std::vector<NamedExpression>>
+ComputeExpandedUnionBranchSelectList(const SelectStatement* part,
+                                     TransactionContext& ctx) {
   if (part == nullptr || part->Sources().size() != 1) {
-    return false;
+    return std::nullopt;
   }
   bool has_star = false;
   for (const NamedExpression& item : part->SelectList()) {
@@ -1771,12 +1783,12 @@ bool ExpandUnionBranchStars(SelectStatement* part, TransactionContext& ctx) {
     }
   }
   if (!has_star) {
-    return true;
+    return part->SelectList();
   }
   const SelectSource& source = part->Sources().front();
   StatusOr<std::shared_ptr<Table>> found = ctx.GetTable(source.table);
   if (!found.HasValue()) {
-    return false;
+    return std::nullopt;
   }
   const std::string relation =
       source.alias.empty() ? source.table : source.alias;
@@ -1787,7 +1799,7 @@ bool ExpandUnionBranchStars(SelectStatement* part, TransactionContext& ctx) {
       const ColumnName& star = item.expression->AsColumnValue().GetColumnName();
       if (!star.schema.empty() && !IdentifierEquals(star.schema, relation) &&
           !IdentifierEquals(star.schema, source.table)) {
-        return false;
+        return std::nullopt;
       }
       if (item.star_modifiers) {
         std::unordered_set<std::string> resolved_except;
@@ -1798,7 +1810,7 @@ bool ExpandUnionBranchStars(SelectStatement* part, TransactionContext& ctx) {
                 item.star_modifiers->except_columns.size() ||
             resolved_replace.size() !=
                 item.star_modifiers->replace_items.size()) {
-          return false;
+          return std::nullopt;
         }
         continue;
       }
@@ -1811,8 +1823,7 @@ bool ExpandUnionBranchStars(SelectStatement* part, TransactionContext& ctx) {
     }
     expanded.push_back(item);
   }
-  part->SetSelectList(std::move(expanded));
-  return true;
+  return expanded;
 }
 }  // namespace
 
@@ -2049,36 +2060,48 @@ bool MergeCompatibleUnionBranches(SelectStatement* outer,
     }
     is_ordinal[i] = true;
   }
-  // Expand branch stars only after every bail-out, so a rejected merge
-  // leaves the statement untouched.
-  for (SelectStatement* part : parts) {
-    if (!ExpandUnionBranchStars(part, ctx)) {
+  // Compute expanded branch select lists and validate ordinals before mutating
+  // any branch, so a rejected merge leaves the statement completely untouched.
+  std::vector<std::vector<NamedExpression>> expanded_lists;
+  expanded_lists.reserve(parts.size());
+  for (const SelectStatement* part : parts) {
+    std::optional<std::vector<NamedExpression>> expanded =
+        ComputeExpandedUnionBranchSelectList(part, ctx);
+    if (!expanded.has_value()) {
       return false;
     }
+    expanded_lists.push_back(std::move(*expanded));
   }
+  std::optional<std::vector<SelectStatement::OrderByTerm>> rebound_order;
   if (std::ranges::any_of(is_ordinal, [](bool flag) { return flag; })) {
-    const std::vector<NamedExpression>& expanded_head = outer->SelectList();
-    std::vector<SelectStatement::OrderByTerm> rebound_order;
-    rebound_order.reserve(outer->OrderBy().size());
+    const std::vector<NamedExpression>& expanded_head = expanded_lists[0];
+    std::vector<SelectStatement::OrderByTerm> order_terms;
+    order_terms.reserve(outer->OrderBy().size());
     for (size_t i = 0; i < outer->OrderBy().size(); ++i) {
       const SelectStatement::OrderByTerm& term = outer->OrderBy()[i];
       if (!is_ordinal[i]) {
-        rebound_order.push_back(term);
+        order_terms.push_back(term);
         continue;
       }
       const Value& value = term.expression->AsConstantValue().GetValue();
       const auto ordinal = static_cast<size_t>(value.value.int_value);
-      // Re-read the live head list: a star (with optional EXCEPT/REPLACE
+      // Re-read the expanded head list: a star (with optional EXCEPT/REPLACE
       // modifiers) may have changed both the width and the item expressions.
       if (ordinal > expanded_head.size() ||
           !expanded_head[ordinal - 1].expression ||
           ContainsStarReference(expanded_head[ordinal - 1].expression)) {
         return false;
       }
-      rebound_order.push_back({expanded_head[ordinal - 1].expression,
-                               term.ascending, term.nulls_first});
+      order_terms.push_back({expanded_head[ordinal - 1].expression,
+                             term.ascending, term.nulls_first});
     }
-    outer->SetOrderBy(std::move(rebound_order));
+    rebound_order = std::move(order_terms);
+  }
+  for (size_t i = 0; i < parts.size(); ++i) {
+    parts[i]->SetSelectList(std::move(expanded_lists[i]));
+  }
+  if (rebound_order.has_value()) {
+    outer->SetOrderBy(std::move(*rebound_order));
   }
   outer->SetWhereClause(std::move(merged));
   outer->ClearUnionAll();
@@ -4323,7 +4346,6 @@ bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
 
 namespace select_rewrite_detail {
 
-
 bool ResolveGroupingColumn(const std::vector<GroupingRelation>& relations,
                            const ColumnName& column,
                            GroupingRelation* relation) {
@@ -4370,9 +4392,11 @@ bool ColumnIsPrimaryKey(const GroupingRelation& relation,
                                 .ctype == Constraint::kPrimaryKey;
 }
 
-
 struct RuntimeUniqueColCacheKey {
-  const Table* table_ptr{nullptr};
+  // Key by the shared TableIncarnation rather than a per-lookup Table* wrapper;
+  // combined with layout_gen (seeded with a 2^32 per-incarnation stride), a
+  // dropped/recreated table can never collide with a stale entry.
+  const TableIncarnation* incarnation_ptr{nullptr};
   page_id_t first_pid{0};
   uint64_t layout_gen{0};
   slot_t col_slot{0};
@@ -4381,8 +4405,8 @@ struct RuntimeUniqueColCacheKey {
 
 struct RuntimeUniqueColCacheKeyHash {
   size_t operator()(const RuntimeUniqueColCacheKey& k) const noexcept {
-    auto h =
-        reinterpret_cast<uintptr_t>(k.table_ptr);  // NOLINT(modernize-use-auto)
+    auto h = reinterpret_cast<uintptr_t>(
+        k.incarnation_ptr);  // NOLINT(modernize-use-auto)
     h ^= k.layout_gen * 0x9e3779b97f4a7c15ULL;
     h ^= (static_cast<uint64_t>(k.first_pid) << 16U) |
          static_cast<uint64_t>(k.col_slot);
@@ -4439,10 +4463,11 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
       tbl->LayoutGeneration() != 0 && !tbl->RowsRewrittenInPlace() &&
       !ctx.txn_.HasAnyPageVersionChains() &&
       (ctx.txn_.IsReadOnly() || ctx.txn_.WriteSetEmpty());
-  const RuntimeUniqueColCacheKey ckey{.table_ptr = tbl.get(),
-                                      .first_pid = tbl->FirstPageId(),
-                                      .layout_gen = tbl->LayoutGeneration(),
-                                      .col_slot = slot};
+  const RuntimeUniqueColCacheKey ckey{
+      .incarnation_ptr = tbl->IncarnationState().get(),
+      .first_pid = tbl->FirstPageId(),
+      .layout_gen = tbl->LayoutGeneration(),
+      .col_slot = slot};
   if (clean_snapshot) {
     std::scoped_lock lk(cache_mu);
     if (auto it = cache.find(ckey); it != cache.end()) {
@@ -5233,11 +5258,11 @@ bool PushHavingExtremumBounds(SelectStatement* select,
     }
   }
 
-  // If target_col belongs to the preserved side of an outer join (e.g. `l` in
-  // `l LEFT JOIN r` or `r` in `l RIGHT JOIN r`), pushing into WHERE is still
-  // kRight/kFull joins are refused outright: a padded-side target column can
-  // change the group's extremum when unmatched rows are filtered, so the
-  // rewrite is not applied to those join types.
+  // If target_col belongs to the preserved side of a LEFT JOIN, pushing into
+  // WHERE preserves the group's extremum. kRight/kFull joins are refused
+  // outright: a padded-side target column can change the group's extremum when
+  // unmatched rows are filtered, so the rewrite is not applied to those join
+  // types.
   for (size_t i = 1; i < select->Sources().size(); ++i) {
     const JoinType jt = select->Sources()[i].join_type;
     if (jt == JoinType::kRight || jt == JoinType::kFull) {
@@ -5879,12 +5904,11 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
   }
   // All gates passed: plan + execute each body through a fresh engine (same
   // transaction snapshot as the outer query; isolated facade state so the
-  // outer preparation is undisturbed). Bodies are loaned out of the map and
-  // (the map entry is never disturbed). A deep copy is prepared instead, so
-  // the map is complete on every return
-  // path and the abort path is identical to never having tried (bodies may
-  // come back statement-rewritten by the inner preparation, which preserves
-  // their row multisets).
+  // outer preparation is undisturbed). A deep copy of each CTE body is
+  // prepared instead of mutating the map in place, so the map entry is never
+  // disturbed on any return path and the abort path is identical to never
+  // having tried (inner preparation may rewrite the copy while preserving
+  // its row multiset).
   SqlEngine body_engine(*database_);
   struct LiftedRows {
     std::string name;
@@ -6153,6 +6177,5 @@ void SqlEngine::LiftRecursiveCtes(SelectStatement* outer, LiftedCtes* lifted) {
   }
   seal_coverage();
 }
-
 
 }  // namespace tinylamb

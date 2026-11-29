@@ -4,11 +4,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -20,9 +27,12 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/columnar_tlcs_scan_executor.hpp"
 #include "executor/detail/benchmark_rematch.hpp"
 #include "executor/detail/columnar_tlcs_internal.hpp"
 #include "executor/detail/engine_decisions.hpp"
+#include "executor/detail/partitioned_aggregate_internal.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/typed_stream_aggregate_partitioned.hpp"
 #include "executor/executor_base.hpp"
@@ -34,7 +44,14 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "page/row_page.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/optimizer_decisions.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "table/rematch_storage_codecs.hpp"
@@ -60,6 +77,880 @@ using relational_detail::OutputSlotBinding;
 using relational_detail::PartitionedColumnarAggRequest;
 using relational_detail::Relation;
 using relational_detail::TryRunPartitionedColumnarTlcsAggregate;
+
+StatusOr<std::optional<Relation>> RunTlcsFold(
+    TransactionContext& context, const SelectStatement& statement, Table& table,
+    const Schema& schema,
+    const std::vector<const AggregateExpression*>& aggregates,
+    const std::vector<Expression>& predicates = {},
+    const Expression& having = {},
+    relational_detail::ExecutionRuntime* runtime = nullptr,
+    const std::string& cache_key = {}) {
+  std::vector<slot_t> projection(schema.ColumnCount());
+  std::iota(projection.begin(), projection.end(), slot_t{0});
+  return relational_detail::TryRunColumnarTlcsAggregate(
+      context, statement, having, table, projection, schema, schema, nullptr,
+      aggregates, predicates, nullptr, runtime, !cache_key.empty(), cache_key,
+      std::chrono::steady_clock::now());
+}
+
+class TlcsRowsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto database = Database::Create("tlcs-fold-" + RandomString());
+    ASSERT_TRUE(database.HasValue()) << database.GetStatus();
+    database_ = database.MoveValue();
+  }
+
+  void TearDown() override {
+    if (database_) database_->DeleteAll();
+  }
+
+  void Load(const Schema& schema, std::span<const Row> rows) {
+    {
+      auto writer = database_->BeginContext();
+      auto table = database_->CreateTable(writer, schema);
+      ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+      for (const auto& row : rows) {
+        ASSERT_SUCCESS(table.Value().Insert(writer.txn_, row).GetStatus());
+      }
+      ASSERT_SUCCESS(writer.PreCommit());
+    }
+    auto compactor = database_->BeginContext();
+    ASSERT_SUCCESS(database_->CompactTableToTlcs(compactor, schema.Name()));
+    ASSERT_SUCCESS(compactor.PreCommit());
+  }
+
+  std::unique_ptr<Database> database_;
+};
+
+class TlcsBlockAggregateTest : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    auto database = Database::Create("tlcs-block-aggregate-" + RandomString());
+    ASSERT_TRUE(database.HasValue()) << database.GetStatus();
+    database_ = database.MoveValue();
+    auto writer = database_->BeginContext();
+    auto table = database_->CreateTable(writer, schema_);
+    ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+    for (int64_t i = 0; i < 1024; ++i) {
+      const int64_t code = i % 4;
+      const Row row({Value(i), Value(code >= 2 ? "west" : "east"),
+                     Value(code % 2 == 0 ? "retail" : "wholesale"),
+                     Value(code % 2), Value(8.0 + static_cast<double>(code)),
+                     Value(0.5), Value(0.25)});
+      ASSERT_SUCCESS(table.Value().Insert(writer.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    auto compactor = database_->BeginContext();
+    ASSERT_SUCCESS(database_->CompactTableToTlcs(compactor, "sales"));
+    ASSERT_SUCCESS(compactor.PreCommit());
+  }
+
+  void TearDown() override {
+    if (database_) database_->DeleteAll();
+  }
+
+  const Schema schema_{
+      "sales",
+      {Column("id", ValueType::kInt64), Column("region", ValueType::kVarChar),
+       Column("channel", ValueType::kVarChar),
+       Column("keep", ValueType::kInt64), Column("price", ValueType::kDouble),
+       Column("discount", ValueType::kDouble),
+       Column("tax", ValueType::kDouble)}};
+  std::unique_ptr<Database> database_;
+};
+
+TEST_P(TlcsBlockAggregateTest, TwoDictionaryKeysShareArithmeticMeasures) {
+  const auto region = ColumnValueExp("region");
+  const auto channel = ColumnValueExp("channel");
+  const auto discount = BinaryExpressionExp(ConstantValueExp(Value(1.0)),
+                                            BinaryOperation::kSubtract,
+                                            ColumnValueExp("discount"));
+  const auto net = BinaryExpressionExp(ColumnValueExp("price"),
+                                       BinaryOperation::kMultiply, discount);
+  const auto tax =
+      BinaryExpressionExp(ConstantValueExp(Value(1.0)), BinaryOperation::kAdd,
+                          ColumnValueExp("tax"));
+  const auto gross = BinaryExpressionExp(net, BinaryOperation::kMultiply, tax);
+  const auto sum_net = AggregateExpressionExp(AggregationType::kSum, net);
+  const auto sum_gross = AggregateExpressionExp(AggregationType::kSum, gross);
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  SelectStatement statement({{"region", region},
+                             {"channel", channel},
+                             {"net", sum_net},
+                             {"gross", sum_gross},
+                             {"n", count}},
+                            {"sales"}, nullptr);
+  statement.SetGroupBy({region, channel});
+  statement.SetOrderBy(
+      {{region, true, std::nullopt}, {channel, true, std::nullopt}});
+  const std::vector<const AggregateExpression*> aggregates{
+      &sum_net->AsAggregateExpression(), &sum_gross->AsAggregateExpression(),
+      &count->AsAggregateExpression()};
+  std::vector<Expression> predicates;
+  if (GetParam()) {
+    predicates.push_back(BinaryExpressionExp(ColumnValueExp("keep"),
+                                             BinaryOperation::kEquals,
+                                             ConstantValueExp(Value(1))));
+  }
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable("sales");
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const std::vector<Row> all_groups{
+      Row({Value("east"), Value("retail"), Value(1024.0), Value(1280.0),
+           Value(256)}),
+      Row({Value("east"), Value("wholesale"), Value(1152.0), Value(1440.0),
+           Value(256)}),
+      Row({Value("west"), Value("retail"), Value(1280.0), Value(1600.0),
+           Value(256)}),
+      Row({Value("west"), Value("wholesale"), Value(1408.0), Value(1760.0),
+           Value(256)})};
+  const auto expected =
+      GetParam() ? std::vector<Row>{all_groups[1], all_groups[3]} : all_groups;
+
+  auto result = relational_detail::TryRunColumnarTlcsAggregate(
+      context, statement, nullptr, *table.Value(), {0, 1, 2, 3, 4, 5, 6},
+      schema_, schema_, nullptr, aggregates, predicates, nullptr, nullptr,
+      false, "", std::chrono::steady_clock::now());
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  EXPECT_EQ(result.Value()->rows, expected);
+}
+
+TEST_P(TlcsBlockAggregateTest, DenseIntegerGroupsFoldSingleArithmeticMeasure) {
+  const auto key = ColumnValueExp("keep");
+  const auto price = ColumnValueExp("price");
+  const auto discount = ColumnValueExp("discount");
+  const auto tax = ColumnValueExp("tax");
+  const auto mul = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kMultiply,
+                               std::move(b));
+  };
+  const auto one = ConstantValueExp(Value(1.0));
+  const auto net = mul(
+      price, BinaryExpressionExp(one, BinaryOperation::kSubtract, discount));
+  const auto gross =
+      mul(net, BinaryExpressionExp(one, BinaryOperation::kAdd, tax));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable("sales");
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto selected =
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(512)));
+  const std::vector<Expression> predicates =
+      GetParam() ? std::vector<Expression>{selected}
+                 : std::vector<Expression>{};
+  struct Case {
+    Expression aggregate;
+    Value even;
+    Value odd;
+  };
+  const int64_t scale = GetParam() ? 128 : 256;
+  const auto sum_case = [scale](Expression argument, double even, double odd) {
+    return Case{
+        AggregateExpressionExp(AggregationType::kSum, std::move(argument)),
+        Value(even * static_cast<double>(scale)),
+        Value(odd * static_cast<double>(scale))};
+  };
+  const std::vector<Case> cases{
+      sum_case(price, 18, 20),
+      sum_case(mul(price, tax), 4.5, 5),
+      sum_case(net, 9, 10),
+      sum_case(gross, 11.25, 12.5),
+      {AggregateExpressionExp(AggregationType::kCount, nullptr),
+       Value(2 * scale), Value(2 * scale)},
+      {AggregateExpressionExp(AggregationType::kCount, price), Value(2 * scale),
+       Value(2 * scale)}};
+  std::vector<StatusOr<std::optional<Relation>>> results;
+
+  for (const auto& test : cases) {
+    SelectStatement statement({{"k", key}, {"value", test.aggregate}},
+                              {"sales"}, nullptr);
+    statement.SetGroupBy({key});
+    results.push_back(relational_detail::TryRunColumnarTlcsAggregate(
+        context, statement, nullptr, *table.Value(), {0, 1, 2, 3, 4, 5, 6},
+        schema_, schema_, nullptr, {&test.aggregate->AsAggregateExpression()},
+        predicates, nullptr, nullptr, false, "",
+        std::chrono::steady_clock::now()));
+  }
+
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto& result = results[i];
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    const std::vector<Row> expected{Row({Value(0), cases[i].even}),
+                                    Row({Value(1), cases[i].odd})};
+    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  }
+}
+
+TEST_P(TlcsBlockAggregateTest, PackedIntegerKeysKeepLimitPlusOffsetCandidates) {
+  const auto id = ColumnValueExp("id");
+  const auto keep = ColumnValueExp("keep");
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("price"));
+  SelectStatement statement(
+      {{"id", id}, {"keep", keep}, {"n", count}, {"total", sum}}, {"sales"},
+      nullptr);
+  statement.SetGroupBy({id, keep});
+  statement.SetOrderBy({{id, false, std::nullopt}});
+  statement.SetLimit(3);
+  statement.SetOffset(1);
+  const auto last = BinaryExpressionExp(id, BinaryOperation::kLessThan,
+                                        ConstantValueExp(Value(20)));
+  std::vector<Expression> predicates;
+  if (GetParam()) {
+    predicates.push_back(last);
+  }
+  const int64_t max_id = GetParam() ? 19 : 1023;
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable("sales");
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const std::vector<const AggregateExpression*> aggregates{
+      &count->AsAggregateExpression(), &sum->AsAggregateExpression()};
+  auto count_only = statement;
+  count_only.SetSelectList({{"id", id}, {"keep", keep}, {"n", count}});
+  std::vector<Row> expected;
+  std::vector<Row> expected_counts;
+  for (int64_t i = max_id; i >= max_id - 3; --i) {
+    expected.emplace_back(
+        std::vector<Value>{Value(i), Value(i % 2), Value(1),
+                           Value(8.0 + static_cast<double>(i % 4))});
+    expected_counts.emplace_back(
+        std::vector<Value>{Value(i), Value(i % 2), Value(1)});
+  }
+
+  auto result = relational_detail::TryRunColumnarTlcsAggregate(
+      context, statement, nullptr, *table.Value(), {0, 1, 2, 3, 4, 5, 6},
+      schema_, schema_, nullptr, aggregates, predicates, nullptr, nullptr,
+      false, "", std::chrono::steady_clock::now());
+  auto counts = relational_detail::TryRunColumnarTlcsAggregate(
+      context, count_only, nullptr, *table.Value(), {0, 1, 2, 3, 4, 5, 6},
+      schema_, schema_, nullptr, {&count->AsAggregateExpression()}, predicates,
+      nullptr, nullptr, false, "", std::chrono::steady_clock::now());
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  EXPECT_EQ(result.Value()->rows, expected);
+  ASSERT_TRUE(counts.HasValue()) << counts.GetStatus();
+  ASSERT_TRUE(counts.Value().has_value());
+  ASSERT_SUCCESS(counts.Value()->EnsureRowsMaterialized());
+  EXPECT_EQ(counts.Value()->rows, expected_counts);
+}
+
+TEST_P(TlcsBlockAggregateTest, ScalarAndDictionaryMeasuresShareNonNullInputs) {
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable("sales");
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  using Op = BinaryOperation;
+  using Agg = AggregationType;
+  const auto region = ColumnValueExp("region");
+  const auto price = ColumnValueExp("price");
+  const auto discount = ColumnValueExp("discount");
+  const auto tax = ColumnValueExp("tax");
+  const auto one = ConstantValueExp(Value(1.0));
+  const auto mul = [](const Expression& a, const Expression& b) {
+    return BinaryExpressionExp(a, Op::kMultiply, b);
+  };
+  const auto net =
+      mul(price, BinaryExpressionExp(one, Op::kSubtract, discount));
+  const auto other_net =
+      mul(price, BinaryExpressionExp(ConstantValueExp(Value(2.0)),
+                                     Op::kSubtract, discount));
+  const auto gross = mul(other_net, BinaryExpressionExp(one, Op::kAdd, tax));
+  const std::vector<NamedExpression> metrics{
+      {"rows", AggregateExpressionExp(Agg::kCount, nullptr)},
+      {"prices", AggregateExpressionExp(Agg::kCount, price)},
+      {"price_sum", AggregateExpressionExp(Agg::kSum, price)},
+      {"price_avg", AggregateExpressionExp(Agg::kAvg, price)},
+      {"product", AggregateExpressionExp(Agg::kSum, mul(price, tax))},
+      {"net", AggregateExpressionExp(Agg::kSum, net)},
+      {"gross_avg", AggregateExpressionExp(Agg::kAvg, gross)}};
+  std::vector<const AggregateExpression*> aggregates;
+  for (const auto& item : metrics) {
+    aggregates.push_back(&item.expression->AsAggregateExpression());
+  }
+  const auto keep = BinaryExpressionExp(ColumnValueExp("keep"), Op::kEquals,
+                                        ConstantValueExp(Value(1)));
+  const std::vector<Expression> predicates =
+      GetParam() ? std::vector<Expression>{keep} : std::vector<Expression>{};
+  const int64_t per_region = GetParam() ? 256 : 512;
+  const auto metric_values = [](int64_t n, double mean) {
+    const double total = mean * static_cast<double>(n);
+    return std::vector<Value>{Value(n),
+                              Value(n),
+                              Value(total),
+                              Value(mean),
+                              Value(total * 0.25),
+                              Value(total * 0.5),
+                              Value(mean * 1.875)};
+  };
+  for (const bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    auto select = metrics;
+    if (grouped) {
+      select.insert(select.begin(), {"region", region});
+    }
+    SelectStatement statement(std::move(select), {"sales"}, nullptr);
+    std::vector<Row> expected;
+    if (grouped) {
+      statement.SetGroupBy({region});
+      statement.SetOrderBy({{region, true, std::nullopt}});
+      const std::array labels{"east", "west"};
+      for (size_t i = 0; i < labels.size(); ++i) {
+        const double mean =
+            (GetParam() ? 9.0 : 8.5) + static_cast<double>(i * 2);
+        auto values = metric_values(per_region, mean);
+        values.insert(values.begin(), Value(labels[i]));
+        expected.emplace_back(std::move(values));
+      }
+    } else {
+      expected.emplace_back(
+          metric_values(per_region * 2, GetParam() ? 10.0 : 9.5));
+    }
+
+    auto result = RunTlcsFold(context, statement, *table.Value(), schema_,
+                              aggregates, predicates);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows, expected);
+  }
+}
+
+TEST_F(TlcsRowsTest, ScalarMetadataFoldsConstantsDatesAndWideIntegers) {
+  const Schema schema(
+      "scalar_metadata",
+      {Column("fixed", ValueType::kInt64), Column("n", ValueType::kInt64),
+       Column("wide", ValueType::kInt64), Column("missing", ValueType::kInt64),
+       Column("day", ValueType::kDate)});
+  constexpr int64_t kRows = 64;
+  constexpr int64_t wide = int64_t{1} << 54;
+  std::vector<Row> rows;
+  double wide_sum = 0.0;
+  for (int64_t i = 0; i < kRows; ++i) {
+    const int64_t value = wide + (i % 3) * 4;
+    rows.emplace_back(
+        std::vector<Value>{Value(-7), Value(i - 31), Value(value), Value(),
+                           Value::DateFromDays(static_cast<int32_t>(i - 10))});
+    wide_sum += static_cast<double>(value);
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  using Agg = AggregationType;
+  const auto agg = [](Agg type, const char* column) {
+    return AggregateExpressionExp(type, ColumnValueExp(column));
+  };
+  const std::vector<NamedExpression> select{
+      {"n", AggregateExpressionExp(Agg::kCount, nullptr)},
+      {"fixed_count", agg(Agg::kCount, "fixed")},
+      {"fixed_sum", agg(Agg::kSum, "fixed")},
+      {"fixed_avg", agg(Agg::kAvg, "fixed")},
+      {"fixed_min", agg(Agg::kMin, "fixed")},
+      {"fixed_max", agg(Agg::kMax, "fixed")},
+      {"varying_count", agg(Agg::kCount, "n")},
+      {"varying_sum", agg(Agg::kSum, "n")},
+      {"varying_avg", agg(Agg::kAvg, "n")},
+      {"wide_avg", agg(Agg::kAvg, "wide")},
+      {"missing_count", agg(Agg::kCount, "missing")},
+      {"missing_sum", agg(Agg::kSum, "missing")},
+      {"first", agg(Agg::kMin, "day")},
+      {"last", agg(Agg::kMax, "day")}};
+  std::vector<const AggregateExpression*> aggregates;
+  for (const auto& item : select) {
+    aggregates.push_back(&item.expression->AsAggregateExpression());
+  }
+  for (const int64_t threshold : {int64_t{0}, kRows}) {
+    SCOPED_TRACE(threshold);
+    SelectStatement statement(select, {"scalar_metadata"}, nullptr);
+    const auto having = BinaryExpressionExp(select.front().expression,
+                                            BinaryOperation::kGreaterThan,
+                                            ConstantValueExp(Value(threshold)));
+    statement.SetHaving(having);
+    std::vector<Row> expected;
+    if (threshold == 0) {
+      expected.emplace_back(std::vector<Value>{
+          Value(kRows), Value(kRows), Value(-7 * kRows), Value(-7.0), Value(-7),
+          Value(-7), Value(kRows), Value(32), Value(0.5),
+          Value(wide_sum / static_cast<double>(kRows)), Value(0), Value(),
+          Value::DateFromDays(-10), Value::DateFromDays(53)});
+    }
+    relational_detail::ExecutionRuntime runtime;
+
+    auto result = RunTlcsFold(context, statement, *table.Value(), schema,
+                              aggregates, {}, having, &runtime, "scalar");
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows, expected);
+    ASSERT_TRUE(runtime.base_relations.contains("scalar"));
+    EXPECT_EQ(runtime.base_relations.at("scalar")->schema, schema);
+  }
+}
+
+class SparseTlcsGroupsTest : public TlcsRowsTest {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(TlcsRowsTest::SetUp());
+    const std::array names{"", "alpha", "東京", "omega"};
+    for (int64_t i = 0; i < 960; ++i) {
+      const int64_t slot = i % 10;
+      const int64_t cycle = i / 10;
+      const Value key =
+          slot < 4
+              ? Value(-500000)
+              : (slot < 7 ? Value(17) : (slot < 9 ? Value(9000000) : Value()));
+      rows_.emplace_back(std::vector<Value>{
+          key, Value(i),
+          cycle % 7 == 0 ? Value() : Value(names[cycle % names.size()]),
+          Value(static_cast<double>(slot + cycle % 3) * 0.5)});
+    }
+    ASSERT_NO_FATAL_FAILURE(Load(schema_, rows_));
+  }
+
+  const Schema schema_{
+      "sparse_groups",
+      {Column("k", ValueType::kInt64), Column("id", ValueType::kInt64),
+       Column("tag", ValueType::kVarChar),
+       Column("amount", ValueType::kDouble)}};
+  std::vector<Row> rows_;
+};
+
+TEST_F(SparseTlcsGroupsTest, CountTopNOrdersNullsKeysAndCounts) {
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema_.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto key = ColumnValueExp("k");
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto literal = ConstantValueExp(Value("fixed"));
+  const std::vector<const AggregateExpression*> aggregates{
+      &count->AsAggregateExpression()};
+  const std::array rows{Row({Value(-500000), Value(384), Value("fixed")}),
+                        Row({Value(17), Value(288), Value("fixed")}),
+                        Row({Value(9000000), Value(192), Value("fixed")}),
+                        Row({Value(), Value(96), Value("fixed")})};
+  struct OrderCase {
+    Expression order;
+    bool ascending;
+    bool nulls_first;
+    std::array<size_t, 3> indices;
+  };
+  const std::array cases{OrderCase{key, true, true, {3, 0, 1}},
+                         OrderCase{key, false, false, {2, 1, 0}},
+                         OrderCase{count, false, false, {0, 1, 2}},
+                         OrderCase{count, true, true, {3, 2, 1}}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.order->ToString());
+    SCOPED_TRACE(test.ascending);
+    SelectStatement statement({{"k", key}, {"n", count}, {"label", literal}},
+                              {"sparse_groups"}, nullptr);
+    statement.SetGroupBy({key});
+    statement.SetOrderBy({{test.order, test.ascending, test.nulls_first}});
+    statement.SetLimit(2);
+    statement.SetOffset(1);
+    const std::vector<Row> expected{
+        rows[test.indices[0]], rows[test.indices[1]], rows[test.indices[2]]};
+
+    auto result =
+        RunTlcsFold(context, statement, *table.Value(), schema_, aggregates);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows, expected);
+  }
+}
+
+TEST_F(SparseTlcsGroupsTest, AverageByteLengthExcludesNullsInEachGroup) {
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema_.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto key = ColumnValueExp("k");
+  const auto avg = AggregateExpressionExp(
+      AggregationType::kAvg,
+      FunctionCallExp("byte_length", {ColumnValueExp("tag")}));
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const std::vector<const AggregateExpression*> aggregates{
+      &avg->AsAggregateExpression(), &count->AsAggregateExpression()};
+  SelectStatement statement({{"k", key}, {"bytes", avg}, {"n", count}},
+                            {"sparse_groups"}, nullptr);
+  statement.SetGroupBy({key});
+  statement.SetOrderBy({{key, true, false}});
+  std::vector<Row> expected;
+  for (const Value& group :
+       {Value(-500000), Value(17), Value(9000000), Value()}) {
+    int64_t total = 0;
+    int64_t present = 0;
+    size_t bytes = 0;
+    for (const auto& row : rows_) {
+      if (row[0] == group) {
+        ++total;
+        if (!row[2].IsNull()) {
+          ++present;
+          bytes += row[2].AsStringView().size();
+        }
+      }
+    }
+    expected.emplace_back(std::vector<Value>{
+        group, Value(static_cast<double>(bytes) / static_cast<double>(present)),
+        Value(total)});
+  }
+
+  auto result =
+      RunTlcsFold(context, statement, *table.Value(), schema_, aggregates);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  ASSERT_TRUE(result.Value().has_value());
+  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+  EXPECT_EQ(result.Value()->rows, expected);
+}
+
+TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
+  constexpr int64_t block_rows = RowPage::kMaxColumnarRows;
+  const Schema schema("date_keys", {Column("day", ValueType::kDate),
+                                    Column("k", ValueType::kInt64),
+                                    Column("weight", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(2 * block_rows);
+  const std::array days{Value::DateFromDays(-100), Value::DateFromDays(41),
+                        Value::DateFromDays(-100), Value::DateFromDays(10000)};
+  const std::array keys{Value(-17), Value(-17), Value(9), Value(9000000)};
+  const std::array<int64_t, 4> weights{4, 3, 2, 1};
+  std::array<int64_t, 4> counts{};
+  for (int64_t i = 0; i < 2 * block_rows; ++i) {
+    const int64_t slot = i % 10;
+    const size_t group = slot < 4 ? 0 : (slot < 7 ? 1 : (slot < 9 ? 2 : 3));
+    const bool keep = i % 7 != 0;
+    rows.emplace_back(std::vector<Value>{days[group], keys[group],
+                                         Value(keep ? weights[group] : -1)});
+    counts[group] += keep ? 1 : 0;
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget workers(&active, 2);
+  const auto date = ColumnValueExp("day");
+  const auto key = ColumnValueExp("k");
+  const auto weight = ColumnValueExp("weight");
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto sum = AggregateExpressionExp(AggregationType::kSum, weight);
+  const auto keep = BinaryExpressionExp(weight, BinaryOperation::kGreaterThan,
+                                        ConstantValueExp(Value(0)));
+  struct OrderCase {
+    Expression order;
+    bool ascending;
+    bool with_sum;
+    std::vector<size_t> groups;
+  };
+  const std::array cases{
+      OrderCase{date, false, false, {3}}, OrderCase{key, false, false, {3, 2}},
+      OrderCase{count, false, false, {0, 1, 2, 3}},
+      OrderCase{sum, true, true, {3, 2}}, OrderCase{key, false, true, {3, 2}}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.order->ToString());
+    SCOPED_TRACE(test.with_sum);
+    std::vector<NamedExpression> select{
+        {"day", date}, {"k", key}, {"n", count}};
+    std::vector<const AggregateExpression*> aggregates{
+        &count->AsAggregateExpression()};
+    if (test.with_sum) {
+      select.push_back({"sum", sum});
+      aggregates.push_back(&sum->AsAggregateExpression());
+    }
+    SelectStatement statement(std::move(select), {"date_keys"}, nullptr);
+    statement.SetGroupBy({date, key});
+    statement.SetOrderBy({{test.order, test.ascending, false}});
+    statement.SetLimit(test.groups.size());
+    std::vector<Row> expected;
+    for (const size_t g : test.groups) {
+      std::vector<Value> cells{days[g], keys[g], Value(counts[g])};
+      if (test.with_sum) {
+        cells.push_back(Value(counts[g] * weights[g]));
+      }
+      expected.emplace_back(std::move(cells));
+    }
+    relational_detail::ExecutionRuntime runtime;
+
+    auto result = RunTlcsFold(context, statement, *table.Value(), schema,
+                              aggregates, {keep}, {}, &runtime, "pairs");
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows, expected);
+    EXPECT_GT(runtime.scan_rows, 0U);
+    ASSERT_TRUE(runtime.base_relations.contains("pairs"));
+    EXPECT_EQ(runtime.base_relations.at("pairs")->schema, schema);
+  }
+}
+
+TEST_F(TlcsRowsTest, TimestampGroupsKeepNullsAndFoldSecondsIntoMinutes) {
+  constexpr int64_t row_count = 768;
+  const auto timestamp = ColumnValueExp("ts");
+  const auto trunc = FunctionCallExp(
+      "timestamp_trunc", {timestamp, ConstantValueExp(Value("minute"))});
+  const auto extract = FunctionCallExp("extract_minute", {timestamp});
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("weight"));
+  for (const int64_t seconds : {2, 60}) {
+    SCOPED_TRACE(seconds);
+    const std::string table_name = seconds == 2 ? "narrow_ts" : "wide_ts";
+    const Schema schema(table_name, {Column("ts", ValueType::kVarChar),
+                                     Column("weight", ValueType::kInt64)});
+    std::array<int64_t, 7> counts{};
+    std::array<int64_t, 7> sums{};
+    std::vector<Row> rows;
+    rows.reserve(row_count);
+    for (int64_t i = 0; i < row_count; ++i) {
+      const bool is_null = i % 13 == 0;
+      const int64_t group = is_null ? 6 : i % 6;
+      const int64_t weight = i % 7 - 3;
+      const Value value = is_null
+                              ? Value()
+                              : Value(std::format("2024-01-02 12:{}:{:02}+00",
+                                                  30 + group, i / 6 % seconds));
+      rows.emplace_back(std::vector<Value>{value, Value(weight)});
+      ++counts[group];
+      sums[group] += weight;
+    }
+    ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+    auto context = database_->BeginReadOnlyContext();
+    const auto table = context.GetTable(schema.Name());
+    ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+    const auto tlcs = table.Value()->GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    EXPECT_EQ(tlcs->DictionaryKind(0) == TlcsDictKind::kCompleteNarrow,
+              seconds == 2);
+    for (const auto& key : {trunc, extract}) {
+      SCOPED_TRACE(key->ToString());
+      for (const bool with_sum : {false, true}) {
+        SCOPED_TRACE(with_sum);
+        std::vector<NamedExpression> select{{"minute", key}, {"n", count}};
+        std::vector<const AggregateExpression*> aggregates{
+            &count->AsAggregateExpression()};
+        if (with_sum) {
+          select.push_back({"total", sum});
+          aggregates.push_back(&sum->AsAggregateExpression());
+        }
+        SelectStatement statement(std::move(select), {table_name}, nullptr);
+        statement.SetGroupBy({key});
+        statement.SetOrderBy({{key, false, true}});
+        statement.SetLimit(4);
+        statement.SetOffset(1);
+        std::vector<Row> expected;
+        for (const int64_t g : {6, 5, 4, 3, 2}) {
+          Value key_value;
+          if (g != 6) {
+            key_value =
+                key == trunc
+                    ? Value(std::format("2024-01-02 12:{}:00+00", 30 + g))
+                    : Value(30 + g);
+          }
+          std::vector<Value> values{std::move(key_value), Value(counts[g])};
+          if (with_sum) {
+            values.push_back(Value(sums[g]));
+          }
+          expected.emplace_back(std::move(values));
+        }
+
+        auto result =
+            RunTlcsFold(context, statement, *table.Value(), schema, aggregates);
+
+        ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+        ASSERT_TRUE(result.Value().has_value());
+        ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+        EXPECT_EQ(result.Value()->rows, expected);
+      }
+    }
+  }
+}
+
+TEST_F(SparseTlcsGroupsTest,
+       DeferredVarcharMetricsRespectHavingAndSelectedRows) {
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema_.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  using Agg = AggregationType;
+  using Op = BinaryOperation;
+  const auto key = ColumnValueExp("k");
+  const auto tag = ColumnValueExp("tag");
+  const auto count = AggregateExpressionExp(Agg::kCount, nullptr);
+  const auto sum_amount =
+      AggregateExpressionExp(Agg::kSum, ColumnValueExp("amount"));
+  const auto length = FunctionCallExp("byte_length", {tag});
+  const std::vector<NamedExpression> select{
+      {"k", key},
+      {"n", count},
+      {"amount", sum_amount},
+      {"lo", AggregateExpressionExp(Agg::kMin, tag)},
+      {"hi", AggregateExpressionExp(Agg::kMax, tag)},
+      {"length_total", AggregateExpressionExp(Agg::kSum, length)},
+      {"length_avg", AggregateExpressionExp(Agg::kAvg, length)},
+      {"names", AggregateExpressionExp(Agg::kCount, tag, true)}};
+  std::vector<const AggregateExpression*> aggregates;
+  for (size_t i = 1; i < select.size(); ++i) {
+    aggregates.push_back(&select[i].expression->AsAggregateExpression());
+  }
+  const auto upper = BinaryExpressionExp(ColumnValueExp("id"), Op::kLessThan,
+                                         ConstantValueExp(Value(812)));
+  struct ExpectedGroup {
+    Value key;
+    int64_t count{0};
+    double amount{0};
+    int64_t bytes{0};
+    int64_t non_null_names{0};
+  };
+  std::array groups{ExpectedGroup{Value(-500000)}, ExpectedGroup{Value(17)},
+                    ExpectedGroup{Value(9000000)}, ExpectedGroup{Value()}};
+  for (size_t i = 0; i < 812; ++i) {
+    const auto& row = rows_[i];
+    auto& group = *std::ranges::find(groups, row[0], &ExpectedGroup::key);
+    ++group.count;
+    group.amount += row[3].AsDouble();
+    if (!row[2].IsNull()) {
+      group.bytes += static_cast<int64_t>(row[2].AsStringView().size());
+      ++group.non_null_names;
+    }
+  }
+  const std::array orderings{count, sum_amount};
+  for (size_t test = 0; test < orderings.size(); ++test) {
+    SCOPED_TRACE(test);
+    const auto& order = orderings[test];
+    const auto having = BinaryExpressionExp(count, Op::kGreaterThanEquals,
+                                            ConstantValueExp(Value(80)));
+    SelectStatement statement(select, {"sparse_groups"}, nullptr);
+    statement.SetGroupBy({key});
+    statement.SetHaving(having);
+    statement.SetOrderBy({{order, false, std::nullopt}});
+    statement.SetLimit(2);
+    auto winners = groups;
+    std::ranges::sort(
+        winners, [&](const ExpectedGroup& a, const ExpectedGroup& b) {
+          return test == 0 ? a.count > b.count : a.amount > b.amount;
+        });
+    std::vector<Row> expected;
+    for (size_t i = 0; i < 2; ++i) {
+      const auto& g = winners[i];
+      expected.emplace_back(
+          std::vector<Value>{g.key, Value(g.count), Value(g.amount), Value(""),
+                             Value("東京"), Value(g.bytes),
+                             Value(static_cast<double>(g.bytes) /
+                                   static_cast<double>(g.non_null_names)),
+                             Value(4)});
+    }
+
+    auto result = RunTlcsFold(context, statement, *table.Value(), schema_,
+                              aggregates, {upper}, having);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows, expected);
+  }
+}
+
+TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
+  constexpr int64_t block_rows = RowPage::kMaxColumnarRows;
+  constexpr int64_t total_rows = 4 * block_rows;
+  const Schema schema("ordered_runs", {Column("k", ValueType::kInt64),
+                                       Column("weight", ValueType::kInt64)});
+  constexpr int64_t group_count = (total_rows + 16) / 41 + 1;
+  struct Group {
+    int64_t count{0};
+    int64_t total{0};
+  };
+  std::vector<Group> groups(group_count);
+  std::vector<Row> rows;
+  rows.reserve(total_rows);
+  for (int64_t i = 0; i < total_rows; ++i) {
+    const int64_t block = i / block_rows;
+    const int64_t offset = i % block_rows;
+    const int64_t id = block * block_rows +
+                       (block % 2 == 0 ? offset : block_rows - 1 - offset);
+    const int64_t key = (id + 17) / 41;
+    const int64_t weight = id % 7 + key % 11 - 2;
+    rows.emplace_back(std::vector<Value>{Value(key), Value(weight)});
+    ++groups[key].count;
+    groups[key].total += weight;
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto context = database_->BeginReadOnlyContext();
+  const auto table = context.GetTable(schema.Name());
+  ASSERT_TRUE(table.HasValue()) << table.GetStatus();
+  const auto tlcs = table.Value()->GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_GE(tlcs->BlockCount(), 4U);
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget workers(&active, 2);
+  using Agg = AggregationType;
+  using Op = BinaryOperation;
+  const auto key = ColumnValueExp("k");
+  const auto count = AggregateExpressionExp(Agg::kCount, nullptr);
+  const auto sum = AggregateExpressionExp(Agg::kSum, ColumnValueExp("weight"));
+  const std::vector<const AggregateExpression*> aggregates{
+      &count->AsAggregateExpression(), &sum->AsAggregateExpression()};
+  for (const bool bounded : {false, true}) {
+    SCOPED_TRACE(bounded);
+    const auto having = BinaryExpressionExp(count, Op::kGreaterThanEquals,
+                                            ConstantValueExp(Value(40)));
+    SelectStatement statement({{"k", key}, {"n", count}, {"total", sum}},
+                              {"ordered_runs"}, nullptr);
+    statement.SetGroupBy({key});
+    statement.SetHaving(having);
+    statement.SetOrderBy(
+        {{sum, false, std::nullopt}, {key, true, std::nullopt}});
+    if (bounded) {
+      statement.SetLimit(7);
+      statement.SetOffset(2);
+    }
+    std::vector<int64_t> ordered;
+    for (int64_t k = 0; k < group_count; ++k) {
+      if (groups[k].count >= 40) {
+        ordered.push_back(k);
+      }
+    }
+    std::ranges::sort(ordered, [&](int64_t a, int64_t b) {
+      return groups[a].total == groups[b].total
+                 ? a < b
+                 : groups[a].total > groups[b].total;
+    });
+    if (bounded) {
+      ordered.resize(9);
+    }
+    std::vector<Row> expected;
+    for (const int64_t k : ordered) {
+      expected.emplace_back(std::vector<Value>{Value(k), Value(groups[k].count),
+                                               Value(groups[k].total)});
+    }
+
+    auto result = RunTlcsFold(context, statement, *table.Value(), schema,
+                              aggregates, {}, having);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows, expected);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Selection, TlcsBlockAggregateTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Sparse" : "All";
+                         });
 
 struct BudgetResetGuard {
   size_t prev_limit{ProcessMemoryBudget::kDefaultLimitBytes};
@@ -226,6 +1117,108 @@ OutputSlotBinding MakeSlotBinding(OutputSlotBinding::Kind kind, size_t index) {
   return b;
 }
 
+TEST_F(TlcsRowsTest, KeyFiberLimitCountsMatchesAcrossAllCandidateBlocks) {
+  constexpr int64_t kBlockRows = RowPage::kMaxColumnarRows;
+  constexpr int64_t kBlocks = 10;
+  const Schema schema("fibers", {Column("k", ValueType::kInt64),
+                                 Column("tag", ValueType::kVarChar),
+                                 Column("weight", ValueType::kDouble)});
+  const auto key = ColumnValueExp("k");
+  const auto tag = ColumnValueExp("tag");
+  const auto count = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("weight"));
+  SelectStatement stmt;
+  stmt.SetSelectList({{"k", key}, {"tag", tag}, {"n", count}, {"total", sum}});
+  stmt.SetGroupBy({key, tag});
+  stmt.SetOffset(2);
+  stmt.SetLimit(5);
+  const std::vector<ColGroupKeySpec> keys{
+      MakeKeySpec(ColKeyKind::kColInt64, 0, "k"),
+      MakeKeySpec(ColKeyKind::kColVarChar, 1, "tag")};
+  const std::vector<ColAggSpec> aggs{
+      MakeAggSpec(&count->AsAggregateExpression(), ColAggKind::kCountStar, 0),
+      MakeAggSpec(&sum->AsAggregateExpression(), ColAggKind::kSumDouble, 2)};
+  const std::vector<OutputSlotBinding> emits{
+      MakeSlotBinding(OutputSlotBinding::Kind::kKey, 0),
+      MakeSlotBinding(OutputSlotBinding::Kind::kKey, 1),
+      MakeSlotBinding(OutputSlotBinding::Kind::kAgg, 0),
+      MakeSlotBinding(OutputSlotBinding::Kind::kAgg, 1)};
+  const auto keep = BinaryExpressionExp(ColumnValueExp("weight"),
+                                        BinaryOperation::kGreaterThan,
+                                        ConstantValueExp(Value(0.0)));
+  const std::array<slot_t, 3> slots{0, 1, 2};
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 3);
+  for (const bool nullable : {false, true}) {
+    SCOPED_TRACE(nullable);
+    const Schema input(
+        nullable ? "fibers_null" : "fibers_not_null",
+        {schema.GetColumn(0), schema.GetColumn(1), schema.GetColumn(2)});
+    std::vector<Row> rows;
+    for (int64_t b = 0; b < kBlocks; ++b) {
+      for (int64_t r = 0; r < kBlockRows; ++r) {
+        const int64_t k = b == 8 ? 100 + r % 16 : r % 32;
+        rows.push_back(Row({nullable && k == 0 ? Value() : Value(k),
+                            r % 3 == 0 ? Value() : Value("x"),
+                            r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(Load(input, rows));
+    auto reader = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                          reader.GetTable(input.Name()));
+    const auto tlcs = table->GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    ASSERT_GE(tlcs->BlockCount(), 9U);
+    ColumnarPredicateSet preds;
+    ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
+        {keep}, {}, *tlcs, schema, slots, schema, &preds));
+    std::vector<uint32_t> blocks(tlcs->BlockCount());
+    std::iota(blocks.begin(), blocks.end(), uint32_t{0});
+    const PartitionedColumnarAggRequest req{
+        .stmt = stmt,
+        .tlcs = tlcs,
+        .qualified_schema = schema,
+        .table_schema = schema,
+        .preds = preds,
+        .candidate_blocks = blocks,
+        .key_specs = keys,
+        .agg_specs = aggs,
+        .positional_having = {},
+        .emit_bindings = emits,
+        .order_bindings = {},
+        .fold_cache_key = "",
+        .scan_begin = std::chrono::steady_clock::now()};
+    ASSIGN_OR_ASSERT_FAIL(
+        relational_detail::KeyProjectionMap, projection,
+        relational_detail::BuildKeyProjectionMap(*tlcs, blocks, keys));
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::optional<Relation>, result,
+        relational_detail::partitioned_detail::
+            TryRunKeyFiberUnorderedLimitAggregate(req, projection));
+
+    ASSERT_TRUE(result);
+    ASSERT_SUCCESS(result->EnsureRowsMaterialized());
+    ASSERT_EQ(result->rows.size(), stmt.Offset() + stmt.Limit());
+    for (size_t i = 0; i < result->rows.size(); ++i) {
+      const auto& row = result->rows[i];
+      EXPECT_TRUE(row[0].IsNull() ? nullable : row[0].AsInt64() < 32);
+      const auto matching = std::ranges::count_if(rows, [&](const Row& source) {
+        return row[0] == source[0] && row[1] == source[1] &&
+               source[2].AsDouble() > 0.0;
+      });
+      EXPECT_EQ(row[2], Value(static_cast<int64_t>(matching)));
+      EXPECT_EQ(row[3], Value(static_cast<double>(matching) * 1.5));
+      for (size_t j = 0; j < i; ++j) {
+        EXPECT_TRUE(row[0] != result->rows[j][0] ||
+                    row[1] != result->rows[j][1]);
+      }
+    }
+  }
+}
+
 TEST(ColumnarTlcsFastPathTest, UnboundedFilteredScanStreams) {
   if (!GoogleSqlFrontend::Available()) {
     GTEST_SKIP() << "execute_query unavailable";
@@ -270,6 +1263,7 @@ TEST(ColumnarTlcsFastPathTest, ScalarSumInt64OverflowRaisesCanonicalError) {
   if (!GoogleSqlFrontend::Available()) {
     GTEST_SKIP() << "execute_query unavailable";
   }
+  const ScopedEnvVar legacy_guard("TINYLAMB_EXEC_ENGINE", "legacy");
   BudgetResetGuard budget_guard;
   auto& budget = ProcessMemoryBudget::Global();
   budget.ResetForTest(size_t{256} << 20, size_t{64} << 20, size_t{64} << 20,
@@ -584,6 +1578,413 @@ TEST(ColumnarTlcsFastPathTest, ParameterSlotInsideArrayStillFolds) {
   EXPECT_EQ(set.compares[0].string_constant, "a,b");
 }
 
+TEST_F(TlcsRowsTest, NumericColumnComparisonPrunesOnlyImpossibleBlocks) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "pairs", {Column("id", ValueType::kInt64), Column("i", ValueType::kInt64),
+                Column("j", ValueType::kInt64), Column("x", ValueType::kDouble),
+                Column("y", ValueType::kDouble)});
+  const std::vector<Row> data{
+      Row({Value(1), Value(2), Value(3), Value(2.5), Value(3.5)}),
+      Row({Value(2), Value(2), Value(3), Value(2.5), Value(3.5)}),
+      Row({Value(3), Value(2), Value(3), Value(2.5), Value(3.5)})};
+  ASSERT_NO_FATAL_FAILURE(Load(schema, data));
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(reader, "pairs"));
+  auto tlcs = relational_detail::ResolveCleanBackingTlcs(table, reader);
+  ASSERT_NE(tlcs, nullptr);
+  const std::array<slot_t, 5> slots{0, 1, 2, 3, 4};
+  TlcsFile::DecodedBlock decoded;
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, slots, schema, &decoded));
+  ASSERT_EQ(decoded.row_count, data.size());
+  std::vector<const TlcsFile::DecodedColumnChunk*> columns;
+  for (const auto& column : decoded.columns) {
+    columns.push_back(&column);
+  }
+  const std::array comparisons{Op::kEquals,      Op::kNotEquals,
+                               Op::kLessThan,    Op::kLessThanEquals,
+                               Op::kGreaterThan, Op::kGreaterThanEquals};
+  const std::array expected_by_order{
+      std::array{false, true, true, true, false, false},
+      std::array{true, false, false, true, false, true},
+      std::array{false, true, false, false, true, true},
+  };
+
+  for (const auto& [a, b] : {std::pair{"i", "j"}, std::pair{"x", "y"}}) {
+    const std::array operands{std::pair{a, b}, std::pair{a, a},
+                              std::pair{b, a}};
+    for (size_t order = 0; order < operands.size(); ++order) {
+      const auto& [lhs, rhs] = operands[order];
+      for (size_t cmp = 0; cmp < comparisons.size(); ++cmp) {
+        SCOPED_TRACE(testing::Message() << lhs << ' ' << cmp << ' ' << rhs);
+        const auto predicate = BinaryExpressionExp(
+            ColumnValueExp(lhs), comparisons[cmp], ColumnValueExp(rhs));
+        ColumnarPredicateSet predicates;
+        ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
+            {predicate}, {}, *tlcs, schema, {}, schema, &predicates));
+        ASSERT_EQ(predicates.compares.size(), 1U);
+        ASSERT_FALSE(predicates.compares.front().constant_payload);
+
+        auto blocks =
+            relational_detail::SelectCandidateBlocks(*tlcs, predicates);
+        const bool takes_all =
+            relational_detail::BlockSatisfiesAllColumnarPredicates(predicates,
+                                                                   columns);
+        std::vector<bool> row_matches;
+        for (uint32_t row = 0; row < decoded.row_count; ++row) {
+          row_matches.push_back(
+              relational_detail::RowMatchesColPtrs(predicates, columns, row));
+        }
+
+        const bool expected = expected_by_order[order][cmp];
+        ASSERT_TRUE(blocks.HasValue()) << blocks.GetStatus();
+        EXPECT_EQ(blocks.Value(), expected ? std::vector<uint32_t>{0}
+                                           : std::vector<uint32_t>{});
+        EXPECT_EQ(takes_all, expected);
+        EXPECT_EQ(row_matches, std::vector<bool>(data.size(), expected));
+      }
+    }
+  }
+}
+
+TEST(ColumnarTlcsFastPathTest, InListsApplyExactMembershipAndRejectNullRows) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("x", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  const TlcsFile tlcs;
+  const TlcsFile::DecodedColumnChunk ints{.type = ValueType::kInt64,
+                                          .has_null = true,
+                                          .row_count = 3,
+                                          .nulls = {0, 0, 1},
+                                          .int_cells = {3, 4, 3}};
+  const TlcsFile::DecodedColumnChunk doubles{
+      .type = ValueType::kDouble,
+      .has_null = true,
+      .row_count = 3,
+      .nulls = {0, 0, 1},
+      .int_cells = {std::bit_cast<int64_t>(1.5), std::bit_cast<int64_t>(2.5),
+                    std::bit_cast<int64_t>(1.5)}};
+  const TlcsFile::DecodedColumnChunk strings{.type = ValueType::kVarChar,
+                                             .has_null = true,
+                                             .row_count = 3,
+                                             .nulls = {0, 0, 1},
+                                             .varchar_bytes = {'a', 'b', 'a'},
+                                             .varchar_ends = {1, 2, 3}};
+  const std::vector<const TlcsFile::DecodedColumnChunk*> columns{
+      &ints, &doubles, &strings};
+  const std::array memberships{
+      InExpressionExp(ColumnValueExp("i"), {ConstantValueExp(Value(3)),
+                                            ConstantValueExp(Value(-7))}),
+      InExpressionExp(ColumnValueExp("x"), {ConstantValueExp(Value(1.5)),
+                                            ConstantValueExp(Value(7.5))}),
+      InExpressionExp(ColumnValueExp("s"), {ConstantValueExp(Value("a")),
+                                            ConstantValueExp(Value("z"))}),
+  };
+
+  for (const auto& membership : memberships) {
+    SCOPED_TRACE(membership->ToString());
+    ColumnarPredicateSet predicates;
+    ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
+        {membership}, {}, tlcs, schema, {}, schema, &predicates));
+    ASSERT_EQ(predicates.inlists.size(), 1U);
+
+    const bool present =
+        relational_detail::RowMatchesColPtrs(predicates, columns, 0);
+    const bool absent =
+        relational_detail::RowMatchesColPtrs(predicates, columns, 1);
+    const bool null =
+        relational_detail::RowMatchesColPtrs(predicates, columns, 2);
+    const bool takes_all =
+        relational_detail::BlockSatisfiesAllColumnarPredicates(predicates,
+                                                               columns);
+
+    EXPECT_TRUE(present);
+    EXPECT_FALSE(absent);
+    EXPECT_FALSE(null);
+    EXPECT_FALSE(takes_all);
+  }
+
+  const auto with_null =
+      InExpressionExp(ColumnValueExp("i"),
+                      {ConstantValueExp(Value(3)), ConstantValueExp(Value())});
+  ColumnarPredicateSet predicates;
+
+  const bool compiled = relational_detail::CompilePredicatesFromExpressions(
+      {with_null}, {}, tlcs, schema, {}, schema, &predicates);
+
+  EXPECT_FALSE(compiled);
+}
+
+TEST_F(TlcsRowsTest, ArithmeticPredicatesKeepExactBoundsAndNullRejection) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "numbers",
+      {Column("n", ValueType::kInt64), Column("m", ValueType::kInt64),
+       Column("x", ValueType::kDouble), Column("y", ValueType::kDouble)});
+  const std::vector<Row> rows{Row({Value(3), Value(1), Value(3.0), Value(1.0)}),
+                              Row({Value(5), Value(2), Value(5.0), Value(2.0)}),
+                              Row({Value(8), Value(3), Value(8.0), Value(3.0)}),
+                              Row({Value(), Value(2), Value(), Value(2.0)})};
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(reader, "numbers"));
+  auto tlcs = relational_detail::ResolveCleanBackingTlcs(table, reader);
+  ASSERT_NE(tlcs, nullptr);
+  TlcsFile::DecodedBlock decoded;
+  const std::array<slot_t, 4> slots{0, 1, 2, 3};
+  ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, slots, schema, &decoded));
+  ASSERT_EQ(decoded.row_count, rows.size());
+  std::vector<const TlcsFile::DecodedColumnChunk*> columns;
+  for (const auto& column : decoded.columns) {
+    columns.push_back(&column);
+  }
+  const auto n = ColumnValueExp("n");
+  const auto m = ColumnValueExp("m");
+  const auto x = ColumnValueExp("x");
+  const auto y = ColumnValueExp("y");
+  const auto literal = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto quotient = FunctionCallExp("div", {n, literal(3)});
+  const auto distance = FunctionCallExp(
+      "abs", {BinaryExpressionExp(literal(5), Op::kSubtract, n)});
+  std::vector<Expression> predicates{
+      BinaryExpressionExp(distance, Op::kLessThan, literal(3)),
+      BinaryExpressionExp(literal(3), Op::kGreaterThanEquals, distance),
+      BinaryExpressionExp(quotient, Op::kEquals, literal(-1)),
+      BinaryExpressionExp(quotient, Op::kGreaterThanEquals, literal(0)),
+      BinaryExpressionExp(quotient, Op::kLessThan, literal(0)),
+      BinaryExpressionExp(quotient, Op::kGreaterThan,
+                          literal(std::numeric_limits<int64_t>::max())),
+      BinaryExpressionExp(FunctionCallExp("div", {n, m}),
+                          Op::kGreaterThanEquals, literal(2))};
+  const std::array compares{Op::kEquals, Op::kLessThan, Op::kLessThanEquals,
+                            Op::kGreaterThan, Op::kGreaterThanEquals};
+  for (const auto op : compares) {
+    predicates.push_back(BinaryExpressionExp(quotient, op, literal(1)));
+    predicates.push_back(BinaryExpressionExp(
+        quotient, op, literal(std::numeric_limits<int64_t>::max())));
+  }
+  for (const auto op : {Op::kAdd, Op::kSubtract, Op::kMultiply}) {
+    predicates.push_back(BinaryExpressionExp(BinaryExpressionExp(n, op, m),
+                                             Op::kGreaterThan, literal(6)));
+    const auto expression = BinaryExpressionExp(x, op, y);
+    predicates.push_back(BinaryExpressionExp(ConstantValueExp(Value(6.0)),
+                                             Op::kLessThan, expression));
+    predicates.push_back(BinaryExpressionExp(expression, Op::kLessThanEquals,
+                                             ConstantValueExp(Value(100.0))));
+  }
+  for (const char* name : {"least", "greatest"}) {
+    predicates.push_back(BinaryExpressionExp(FunctionCallExp(name, {x, y}),
+                                             Op::kNotEquals,
+                                             ConstantValueExp(Value(3.0))));
+    predicates.push_back(BinaryExpressionExp(FunctionCallExp(name, {n, m}),
+                                             Op::kLessThanEquals, literal(3)));
+  }
+
+  for (const auto& predicate : predicates) {
+    SCOPED_TRACE(predicate->ToString());
+    ColumnarPredicateSet compiled;
+    ASSERT_TRUE(relational_detail::CompilePredicatesFromExpressions(
+        {predicate}, {}, *tlcs, schema, {}, schema, &compiled));
+    std::vector<bool> expected;
+    for (const auto& row : rows) {
+      ASSIGN_OR_ASSERT_FAIL(Value, match, predicate->TryEvaluate(row, schema));
+      expected.push_back(match.Truthy());
+    }
+
+    const auto candidates =
+        relational_detail::SelectCandidateBlocks(*tlcs, compiled);
+    const bool takes_all =
+        relational_detail::BlockSatisfiesAllColumnarPredicates(compiled,
+                                                               columns);
+    std::vector<bool> actual;
+    for (uint32_t i = 0; i < decoded.row_count; ++i) {
+      actual.push_back(
+          relational_detail::RowMatchesColPtrs(compiled, columns, i));
+    }
+
+    ASSERT_TRUE(candidates.HasValue()) << candidates.GetStatus();
+    if (std::ranges::any_of(expected, [](bool matched) { return matched; })) {
+      EXPECT_EQ(candidates.Value(), (std::vector<uint32_t>{0}));
+    }
+    EXPECT_FALSE(takes_all);
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST_F(TlcsRowsTest, DirectScanAppliesOffsetAndLimitedBatchesAfterFiltering) {
+  const Schema schema("records", {Column("id", ValueType::kInt64),
+                                  Column("k", ValueType::kInt64),
+                                  Column("label", ValueType::kVarChar),
+                                  Column("score", ValueType::kDouble)});
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 48; ++i) {
+    rows.push_back(Row({Value(i), Value(i % 4), Value("r" + std::to_string(i)),
+                        i % 2 == 0 ? Value(static_cast<double>(i)) : Value()}));
+  }
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(reader, "records"));
+  const auto scan =
+      std::make_shared<FullScanPlan>(table, TableStatistics(schema));
+  const auto k = ColumnValueExp("k");
+  const std::array predicates{
+      BinaryExpressionExp(k, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(2))),
+      InExpressionExp(
+          k, {ConstantValueExp(Value(2)), ConstantValueExp(Value(99))}),
+  };
+  const std::vector<Row> expected{rows[10], rows[14], rows[18], rows[22]};
+  for (const auto& predicate : predicates) {
+    SCOPED_TRACE(predicate->ToString());
+    const auto filtered =
+        std::make_shared<SelectionPlan>(scan, predicate, scan->GetStats());
+    const auto limited = std::make_shared<LimitPlan>(filtered, 4, 2);
+    ASSIGN_OR_ASSERT_FAIL(Executor, direct,
+                          TryCreateDirectColumnarScanOrTopNExecutor(
+                              limited, reader, false, {}, {}, {}, {}, true, 4,
+                              2, false, 4, 4, false));
+    ASSERT_NE(direct, nullptr);
+    std::vector<Row> actual;
+    DataChunk batch;
+
+    while (direct->NextBatch(&batch, 1) != 0) {
+      ASSERT_EQ(batch.Size(), 1U);
+      actual.push_back(batch.RowAt(0));
+    }
+
+    EXPECT_EQ(direct->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST_F(TlcsRowsTest, DirectTopNUsesRenamedSortKeysAndNullOrdering) {
+  const Schema schema("ranked", {Column("id", ValueType::kInt64),
+                                 Column("score", ValueType::kDouble)});
+  const std::vector<Row> rows{
+      Row({Value(1), Value(4.0)}), Row({Value(2), Value(3.0)}),
+      Row({Value(3), Value()}), Row({Value(4), Value(4.0)}),
+      Row({Value(5), Value(2.0)})};
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(reader, "ranked"));
+  const auto scan =
+      std::make_shared<FullScanPlan>(table, TableStatistics(schema));
+  const auto alias = std::make_shared<RelationRenamePlan>(scan, "a", "ranked");
+  const auto score = ColumnValueExp(ColumnName("a", "score"));
+  const auto id = ColumnValueExp(ColumnName("a", "id"));
+  const auto sorted = std::make_shared<SortPlan>(
+      alias, std::vector<SortKey>{{score, false, true}, {id, false, false}});
+  const auto limited = std::make_shared<LimitPlan>(sorted, 3, 1);
+  const std::vector<Row> expected{rows[3], rows[0], rows[1]};
+  std::vector<Row> actual;
+  DataChunk batch;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, direct,
+                        TryCreateDirectColumnarScanOrTopNExecutor(
+                            limited, reader, false, {score, id}, {false, false},
+                            {true, false}, {}, true, 3, 1, false, 2, 2, false));
+  ASSERT_NE(direct, nullptr);
+  while (direct->NextBatch(&batch, 2) != 0) {
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      actual.push_back(batch.RowAt(i));
+    }
+  }
+
+  EXPECT_EQ(direct->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(actual, expected);
+}
+
+TEST_F(TlcsRowsTest, DirectScanRetainsDerivedComparisonFromSelection) {
+  const Schema schema("pairs", {Column("id", ValueType::kInt64),
+                                Column("x", ValueType::kDouble),
+                                Column("y", ValueType::kDouble)});
+  const std::vector<Row> rows{Row({Value(1), Value(1.0), Value(2.0)}),
+                              Row({Value(1), Value(2.0), Value(3.0)}),
+                              Row({Value(1), Value(), Value(10.0)}),
+                              Row({Value(1), Value(5.0), Value(6.0)})};
+  ASSERT_NO_FATAL_FAILURE(Load(schema, rows));
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(reader, "pairs"));
+  const auto scan =
+      std::make_shared<FullScanPlan>(table, TableStatistics(schema));
+  const auto sum = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kAdd, ColumnValueExp("y"));
+  const auto derived = BinaryExpressionExp(sum, BinaryOperation::kGreaterThan,
+                                           ConstantValueExp(Value(4.0)));
+  const auto equals =
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  const auto both = BinaryExpressionExp(equals, BinaryOperation::kAnd, derived);
+  const std::vector<Row> expected{rows[1], rows[3]};
+  for (const auto& predicate : {derived, both}) {
+    SCOPED_TRACE(predicate->ToString());
+    const auto filtered =
+        std::make_shared<SelectionPlan>(scan, predicate, scan->GetStats());
+    const auto limited = std::make_shared<LimitPlan>(filtered, 2, 0);
+    ASSIGN_OR_ASSERT_FAIL(Executor, direct,
+                          TryCreateDirectColumnarScanOrTopNExecutor(
+                              limited, reader, false, {}, {}, {}, {}, true, 2,
+                              0, false, 3, 3, false));
+    ASSERT_NE(direct, nullptr);
+    std::vector<Row> actual;
+    Row row;
+
+    while (direct->Next(&row)) {
+      actual.push_back(row);
+    }
+
+    EXPECT_EQ(direct->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST_F(TlcsRowsTest, PreparedDirectScanFallsBackAndSeesTransactionWrites) {
+  const Schema schema("items", {Column("k", ValueType::kInt64)});
+  const std::vector<Row> committed{Row({Value(2)}), Row({Value(6)})};
+  ASSERT_NO_FATAL_FAILURE(Load(schema, committed));
+  auto writer = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, database_->GetTable(writer, "items"));
+  const auto source =
+      std::make_shared<FullScanPlan>(table, TableStatistics(schema));
+  const auto k = ColumnValueExp("k");
+  const auto top = std::make_shared<TopNPlan>(
+      source,
+      std::vector<TopNKey>{
+          {.expression = k, .ascending = true, .nulls_first = false}},
+      2, 0);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, scan,
+      TryCreateDirectColumnarScanOrTopNExecutor(
+          std::make_shared<LimitPlan>(source, 3, 0), writer, false, {}, {}, {},
+          {}, true, 3, 0, false, 1, 1, false));
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, sorted,
+      TryCreateDirectColumnarScanOrTopNExecutor(
+          top, writer, false, {k}, {true}, {false},
+          {{.expression = k, .ascending = true, .nulls_first = false}}, true, 2,
+          0, false, 1, 1, false));
+  ASSERT_NE(scan, nullptr);
+  ASSERT_NE(sorted, nullptr);
+  const Row inserted({Value(1)});
+  ASSERT_SUCCESS(table.Insert(writer.txn_, inserted).GetStatus());
+  std::vector<Row> scan_rows;
+  std::vector<Row> sorted_rows;
+  DataChunk batch;
+
+  while (scan->NextBatch(&batch, 1) != 0) {
+    scan_rows.push_back(batch.RowAt(0));
+  }
+  while (sorted->NextBatch(&batch, 1) != 0) {
+    sorted_rows.push_back(batch.RowAt(0));
+  }
+
+  EXPECT_EQ(scan->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(sorted->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(scan_rows,
+            (std::vector<Row>{committed[0], committed[1], inserted}));
+  EXPECT_EQ(sorted_rows, (std::vector<Row>{inserted, committed[0]}));
+}
+
 TEST(ColumnarTlcsFastPathTest, MixedGroupTableRespectsQueryMemoryBudget) {
   using namespace relational_detail;
   BudgetResetGuard budget_guard;
@@ -824,9 +2225,6 @@ TEST(ColumnarTlcsFastPathTest, PartitionedAggStrategiesAndTightBudgetFallback) {
       ADD_FAILURE() << "expected optional value";
       return;
     }
-    if (!res.has_value()) {
-      return;
-    }
     ASSERT_EQ(res->rows.size(), 16U);
     EXPECT_EQ(res->rows[0][0].AsStringView(), "m_999");
     EXPECT_EQ(res->rows[0][1].AsInt64(), 0);
@@ -882,9 +2280,6 @@ TEST(ColumnarTlcsFastPathTest, PartitionedAggStrategiesAndTightBudgetFallback) {
                           TryRunPartitionedColumnarTlcsAggregate(req));
     if (!res.has_value()) {
       ADD_FAILURE() << "expected optional value";
-      return;
-    }
-    if (!res.has_value()) {
       return;
     }
     ASSERT_EQ(res->rows.size(), 2U);
@@ -1007,22 +2402,20 @@ TEST(ColumnarTlcsFastPathTest, PartitionedAggStrategiesAndTightBudgetFallback) {
       ADD_FAILURE() << "expected optional value";
       return;
     }
-    if (res.has_value()) {
-      ASSERT_EQ(res->rows.size(), 16U);
-      int64_t total = 0;
-      int64_t total_uid = 0;
-      int64_t m999 = -1;
-      for (const Row& row : res->rows) {
-        total += row[2].AsInt64();
-        total_uid += row[3].AsInt64();
-        if (row[0].AsStringView() == "m_999") {
-          m999 = row[2].AsInt64();
-        }
+    ASSERT_EQ(res->rows.size(), 16U);
+    int64_t total = 0;
+    int64_t total_uid = 0;
+    int64_t m999 = -1;
+    for (const Row& row : res->rows) {
+      total += row[2].AsInt64();
+      total_uid += row[3].AsInt64();
+      if (row[0].AsStringView() == "m_999") {
+        m999 = row[2].AsInt64();
       }
-      EXPECT_EQ(total, kRows);
-      EXPECT_EQ(total_uid, kRows - 30);
-      EXPECT_EQ(m999, 30);
     }
+    EXPECT_EQ(total, kRows);
+    EXPECT_EQ(total_uid, kRows - 30);
+    EXPECT_EQ(m999, 30);
   }
 
   db->DeleteAll();
@@ -1168,9 +2561,6 @@ TEST(ColumnarTlcsFastPathTest, DistinctAggregateSkipsAbsentDictionaryKeys) {
                         TryRunPartitionedColumnarTlcsAggregate(req));
   if (!res.has_value()) {
     ADD_FAILURE() << "expected optional value";
-    return;
-  }
-  if (!res.has_value()) {
     return;
   }
   ASSERT_EQ(res->rows.size(), 4U) << "ghost dictionary groups leaked";

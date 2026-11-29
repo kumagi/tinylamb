@@ -298,20 +298,13 @@ def session(engine):
             yield lambda sql: conn.execute(sql).fetchall(), conn.execute
     else:
         import psycopg2
-        from pg_binary_client import PgExtendedBinaryClient
         with contextlib.closing(psycopg2.connect(**engine.endpoint)) as conn:
             conn.autocommit = True
-            dsn_params = conn.get_dsn_parameters()
-            with contextlib.closing(
-                PgExtendedBinaryClient(
-                    host=dsn_params.get("host", "127.0.0.1") or "127.0.0.1",
-                    port=int(dsn_params.get("port", 55433)),
-                    user=dsn_params.get("user", "bench"),
-                    dbname=dsn_params.get("dbname", "bench"),
-                )
-            ) as bin_client:
-                with conn.cursor() as cur:
-                    yield bin_client.query, cur.execute
+            with conn.cursor() as cur:
+                def query(sql):
+                    cur.execute(sql)
+                    return cur.fetchall()
+                yield query, cur.execute
 
 
 def quotes(batch):
@@ -451,14 +444,17 @@ def run(args):
     cfg = ab.build_parser().parse_args([])
     cfg.server, cfg.clickhouse_binary = args.server, args.clickhouse_binary
     cfg.threads, cfg.read_workers = args.threads, args.threads
-    with contextlib.ExitStack() as stack:
-        ports = []
-        for _ in range(3):
-            sock = stack.enter_context(socket.socket())
-            sock.bind(("127.0.0.1", 0))
-            ports.append(sock.getsockname()[1])
-    cfg.tinylamb_port, cfg.clickhouse_http_port, cfg.clickhouse_native_port = ports
-    cfg.clickhouse_url = f"http://127.0.0.1:{cfg.clickhouse_http_port}"
+    def allocate_ephemeral_ports(count):
+        with contextlib.ExitStack() as stack:
+            sockets = []
+            ports = []
+            for _ in range(count):
+                sock = stack.enter_context(socket.socket())
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", 0))
+                sockets.append(sock)
+                ports.append(sock.getsockname()[1])
+            return ports
     fixtures = {"Public BI": mlb_fixture(source(args.cache, MLB)),
                 "PBench": pbench_fixture(source(args.cache, TRACE)), "Iceberg SQL": iceberg_fixture()}
     native = native_fixture(args.cache) if {"duckdb", "clickhouse"}.intersection(args.engines) else None
@@ -470,6 +466,13 @@ def run(args):
             for schema, rows in tables:
                 ab.write_csv(work / (schema.name + ".csv"), schema, rows)
         for name in args.engines:
+            # Allocate fresh ephemeral ports immediately before launching each
+            # engine rather than once upfront before fixture generation.
+            if name == "tinylamb":
+                (cfg.tinylamb_port,) = allocate_ephemeral_ports(1)
+            elif name == "clickhouse":
+                cfg.clickhouse_http_port, cfg.clickhouse_native_port = allocate_ephemeral_ports(2)
+                cfg.clickhouse_url = f"http://127.0.0.1:{cfg.clickhouse_http_port}"
             engine = ab.make_engine(name, cfg, work)
             try:
                 engine.available()

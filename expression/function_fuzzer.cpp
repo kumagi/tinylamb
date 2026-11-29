@@ -305,8 +305,9 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
     Value v = MakeArg(c);
     has_null |= v.IsNull();
     args.push_back(ConstantValueExp(v));
-    args.push_back(IntervalExpressionExp(static_cast<int64_t>(c.Next()) - 127,
-                                         kUnits[c.Next() % kUnits.size()]));
+    const int64_t amount = static_cast<int64_t>(c.Next()) - 127;
+    const char* unit = kUnits[c.Next() % kUnits.size()];
+    args.push_back(IntervalExpressionExp(amount, unit));
   } else {
     const bool bounded_seq =
         (name == "generate_array" || name == "generate_series" ||

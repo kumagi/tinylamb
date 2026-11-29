@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6c08257859
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -14,19 +15,11 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SharedDivisor_SeekCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6c08257859.V1 (min?_some_le_of_mem)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SharedDivisor
 
-private theorem min?_some_le_of_mem {l : List Nat} {s : Nat} (hs : s ∈ l) :
-    ∃ t, l.min? = some t ∧ t ≤ s := by
-  cases l with
-  | nil => simp at hs
-  | cons x xs =>
-      let t := xs.min?.elim x (min x)
-      have hmin : (x :: xs).min? = some t := by
-        simp [t]
-      exact ⟨t, hmin, (List.min?_eq_some_iff.mp hmin).2 s hs⟩
 
 theorem sound_SeekCap : SeekCap.Goal := by
   unfold SeekCap.Goal seekCap

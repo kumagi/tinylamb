@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "expression/bytecode.hpp"
 
 #include <algorithm>
@@ -13,6 +12,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "executor/data_chunk.hpp"
 #include "expression/expression.hpp"
@@ -61,9 +61,9 @@ TEST(BytecodeTest, AuditBatchProjectionPreservesUnsignedValuesAfterNull) {
   const auto expression = ColumnValueExp("u");
   const auto program = BytecodeCompiler::Compile(expression, schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   if (!program) {
     return;
   }
@@ -391,9 +391,9 @@ TEST(BytecodeTest, OversizedSchemaNameFallsBackToUncachedCompilation) {
   EXPECT_FALSE(ScalarExpressionCacheKey({expression}, schema));
   const auto program = BytecodeCompiler::CompileRowCached(expression, schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   ASSERT_SUCCESS_AND_EQ(TryEvaluateRowAuto(*program, Row({Value(7)})),
                         Value(7));
 }
@@ -788,9 +788,9 @@ TEST(BytecodeTest, StringSetRespectsRuntimeCollation) {
       {ConstantValueExp(Value("ABC")), ConstantValueExp(Value())});
   const auto program = BytecodeCompiler::Compile(expression, schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   ASSERT_TRUE(std::ranges::any_of(program->Instructions(), [](const auto& op) {
     return op.opcode == BytecodeOp::kInStringSet;
   }));
@@ -818,9 +818,9 @@ TEST(BytecodeTest, InList_EvaluatesChildOnceAndMatchesAst) {
        ConstantValueExp(Value(int64_t{9}))});
   const auto program = BytecodeCompiler::Compile(membership, schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   const auto child_loads = static_cast<long>(std::ranges::count_if(
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)  // test/fuzzer
       // assumes success
@@ -885,9 +885,9 @@ TEST(BytecodeTest, InList_ShortCircuitsLaterCandidates) {
                            BinaryOperation::kDivide, ColumnValueExp("j"))});
   const auto program = BytecodeCompiler::Compile(membership, schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
 
   {
     DataChunk hit(schema);
@@ -954,9 +954,9 @@ TEST(BytecodeTest, ExtractDatePart_LowersToDedicatedOpcodeAndMatchesAst) {
       FunctionCallExp("extract_year", {ColumnValueExp("s")});
   auto varchar_program = BytecodeCompiler::Compile(varchar_year, schema);
   if (!varchar_program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   const ColumnVector varchar_output = varchar_program->EvaluateBatch(clean);
   EXPECT_EQ(varchar_output.ValueAt(0), Value(1997));
@@ -969,9 +969,9 @@ TEST(BytecodeTest, ExtractDatePart_LowersToDedicatedOpcodeAndMatchesAst) {
       FunctionCallExp("extract_year", {ColumnValueExp("n")});
   auto int_program = BytecodeCompiler::Compile(int_year, schema);
   if (!int_program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   auto int_result = int_program->TryEvaluateRow(input.RowAt(0));
   EXPECT_FALSE(int_result.HasValue());
@@ -983,18 +983,23 @@ TEST(BytecodeTest, SearchedCase_LowersToConditionalJumpsAndMatchesAst) {
   const Schema schema(
       "cases", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
                 Column("s", ValueType::kVarChar)});
-  // Rows cover every condition verdict: TRUE, FALSE, NULL, and no-match
-  // (NULL ELSE result).  Conditions mix column compares and IS NULL so
-  // both the TRUE and the fall-through legs get exercised, including the
-  // multi-WHEN fall-through that must pop every skipped condition.
+  // Rows cover TRUE, FALSE, and NULL condition verdicts, including multi-WHEN
+  // fall-through to a later WHEN and to ELSE (the no-ELSE NULL result is
+  // exercised by case_no_else below).  Conditions mix column compares and IS
+  // NOT NULL so both the TRUE and the fall-through legs get exercised,
+  // including the multi-WHEN fall-through that must pop every skipped
+  // condition.
   struct RowCase {
     Row row;
     std::string label;
   };
   const std::vector<RowCase> rows{
       {Row({Value(int64_t{5}), Value(1.5), Value(std::string("x"))}),
-       "all-true"},
-      {Row({Value(), Value(), Value()}), "all-null"},
+       "when1-true"},
+      {Row({Value(int64_t{0}), Value(1.5), Value(std::string("x"))}),
+       "when1-false-when2-true"},
+      {Row({Value(int64_t{0}), Value(1.5), Value()}), "all-false-else"},
+      {Row({Value(), Value(), Value()}), "all-null-else"},
   };
   // when_clauses: i > 1 -> d * 2; s IS NOT NULL -> 0.5; ELSE 99.0.  Branch
   // types must unify (ResultType contract), so every branch is DOUBLE.
@@ -1026,9 +1031,9 @@ TEST(BytecodeTest, SearchedCase_LowersToConditionalJumpsAndMatchesAst) {
   // shape above still matches the AST row for row.
   auto program = BytecodeCompiler::Compile(case_expr, schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   EXPECT_TRUE(program->FastInterpretable());
 }
@@ -1042,9 +1047,9 @@ TEST(BytecodeTest, CanonicalRowEvaluatorRejectsOutOfRangeLoadColumn) {
   const Schema schema("input", {column, Column("b", ValueType::kInt64)});
   const auto program = BytecodeCompiler::Compile(ColumnValueExp("b"), schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   if (!program) {
     return;
   }
@@ -1153,9 +1158,9 @@ TEST(BytecodeTest, ColumnarInt64BinaryLoopMatchesRowInterpreter) {
     for (const Expression& expression : shapes) {
       const auto program = BytecodeCompiler::Compile(expression, schema);
       if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+        ADD_FAILURE() << "expected optional value";
+        return;
+      }
       std::vector<int64_t> div_ints;
       std::vector<double> div_doubles;
       BytecodeColumnSink div_sink;
@@ -1229,9 +1234,9 @@ TEST(BytecodeTest, DemotedFallbackStringsOwnTheirPayload) {
   const Schema schema("input", {Column("v", ValueType::kInt64)});
   const auto program = BytecodeCompiler::Compile(ColumnValueExp("v"), schema);
   if (!program.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   if (!program) {
     return;
   }
@@ -1330,7 +1335,8 @@ TEST(BytecodeTest, SimdInRangeMatchesAstAndJitAcrossExtremes) {
       ASSERT_EQ(prog->TryEvaluateRowFast(row, &fast_val, &fast_err),
                 BytecodeProgram::FastEval::kDone);
       if (c.lo > c.hi && !v.IsNull()) {
-        EXPECT_EQ(ast_or.Value(), Value(false));
+        EXPECT_EQ(vm_or.Value(), Value(false));
+        EXPECT_EQ(fast_val, Value(false));
       }
       EXPECT_EQ(vm_or.Value(), ast_or.Value());
       EXPECT_EQ(fast_val, ast_or.Value());
@@ -1486,9 +1492,9 @@ TEST(BytecodeTest, FilterEvalOrderReordersErrorFreeAndPreservesThrowingOrder) {
   auto safe_prog = BytecodeCompiler::Compile(
       safe_pred, schema, BytecodeCompiler::Context::kFilter);
   if (!safe_prog.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   ASSERT_FALSE(safe_prog->Instructions().empty());
   EXPECT_EQ(safe_prog->Instructions()[0].opcode, BytecodeOp::kLoadColumn);
   EXPECT_EQ(safe_prog->Instructions()[0].operand, 0U);
@@ -1516,9 +1522,9 @@ TEST(BytecodeTest, FilterEvalOrderReordersErrorFreeAndPreservesThrowingOrder) {
   auto throw_prog = BytecodeCompiler::Compile(
       throwing_pred, schema, BytecodeCompiler::Context::kFilter);
   if (!throw_prog.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   const Row zero_row({Value(int64_t{0}), Value("x")});
   auto ast_zero = throwing_pred->TryEvaluate(zero_row, schema);
   auto vm_zero = throw_prog->TryEvaluateRow(zero_row);
@@ -1561,6 +1567,18 @@ TEST(BytecodeTest, FilterOrderKeepsCollationConflictingInPredicate) {
   auto ast = conflicting_in->TryEvaluate(row, schema);
   ASSERT_FALSE(ast.HasValue());
   EXPECT_EQ(ast.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  // Interval values share kVarChar storage, and comparing an interval against
+  // a non-interval string raises an error, so ordering must not hoist it ahead
+  // of a short-circuiting FALSE conjunct.
+  Expression interval_in =
+      InExpressionExp(ConstantValueExp(Value("0-1 1 0:0:1").WithInterval()),
+                      {ConstantValueExp(Value("nnnnn"))});
+  EXPECT_FALSE(AuditIsErrorFreePredicateForOrdering(interval_in, schema));
+  Expression interval_eq = BinaryExpressionExp(
+      ConstantValueExp(Value("0-1 1 0:0:1").WithInterval()),
+      BinaryOperation::kEquals, ConstantValueExp(Value("nnnnn")));
+  EXPECT_FALSE(AuditIsErrorFreePredicateForOrdering(interval_eq, schema));
 }
 
 // The fast row interpreter guards every stack-consuming opcode: a program
@@ -1660,7 +1678,8 @@ TEST(BytecodeTest, SubstrAcceptsUnsignedArgumentsLikeAst) {
 
 // Lean proof: lean/TinylambOpt/ResearchProofs/RowInMask.lean (sound)
 TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
-  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions): scoped environment restore.
+  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
+                      // scoped environment restore.
     const char* name;
     std::string prev;
     bool had_prev{false};
@@ -1726,9 +1745,9 @@ TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
     prog_on = BytecodeCompiler::Compile(expr, schema);
   }
   if (!prog_on.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_TRUE(has_row_in_mask_op(*prog_on));
 
   std::optional<BytecodeProgram> prog_off;
@@ -1740,9 +1759,10 @@ TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
 
   const std::vector<Row> probes{
       Row({Value(kMin), Value(kMax)}),  // hit in word 0 (extreme values)
-      Row({Value(3), Value(6)}),        // hit in word 0 (duplicate entry)
-      Row({Value(210), Value(351)}),    // hit in word 1 (index 71)
-      Row({Value(999), Value(888)}),    // clean miss (no ambiguous NULL)
+      Row({Value(3),
+           Value(6)}),  // hit in word 0 (index 2) and word 1 (duplicate at 73)
+      Row({Value(210), Value(351)}),  // hit in word 1 (index 71)
+      Row({Value(999), Value(888)}),  // clean miss (no ambiguous NULL)
       Row({Value(500),
            Value(123)}),  // partial match w/ ("f1":500,"f2":null) -> NULL
       Row({Value(500),
@@ -1773,6 +1793,27 @@ TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
     ASSERT_TRUE(expected.HasValue());
     EXPECT_EQ(batch_out.Value().ValueAt(i), expected.Value()) << "row " << i;
   }
+}
+
+TEST(BytecodeTest, CaseDoublePromotionFallsBackOnMixedTypeBranch) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64),
+                            Column("col_d", ValueType::kDouble),
+                            Column("col_s", ValueType::kVarChar)});
+  const Row row({Value(int64_t{1}), Value(0.0), Value("qqqq")});
+  const Expression mixed_branch =
+      CaseExpressionExp({{ColumnValueExp("col_i"), ColumnValueExp("col_s")},
+                         {ColumnValueExp("col_i"), ColumnValueExp("col_i")}},
+                        nullptr);
+  const Expression outer =
+      CaseExpressionExp({{ColumnValueExp("col_i"), mixed_branch},
+                         {ColumnValueExp("col_i"), ColumnValueExp("col_d")}},
+                        ColumnValueExp("col_i"));
+
+  const auto compiled = BytecodeCompiler::Compile(outer, schema);
+
+  EXPECT_FALSE(compiled.has_value());
+  ASSIGN_OR_ASSERT_FAIL(Value, ast_val, outer->TryEvaluate(row, schema));
+  EXPECT_EQ(ast_val, Value("qqqq"));
 }
 
 }  // namespace tinylamb

@@ -153,15 +153,20 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
               // with them (kWindow is unary and preserves the relation
               // set, so a non-null child filter implies single-relation).
               const Group& child_group = memo.Get(child);
+              bool filter_merged = !child_group.filter;
               if (child_group.filter && memo.Get(group).relations.size() == 1) {
                 // The child's filter can be branch-local; the copied
                 // alternatives must keep that mark or a later rule will
                 // push it into a scan shared by another set-op branch.
                 InheritBranchLocal(memo, group, child);
-                memo.MergeScanFilter(group, child_group.filter);
+                filter_merged = memo.MergeScanFilter(group, child_group.filter);
               }
               for (const LogicalExpression& child_expr :
                    child_group.expressions) {
+                if (child_expr.operation == LogicalOperator::kScan &&
+                    !filter_merged) {
+                  continue;
+                }
                 bool refs_group = false;
                 for (GroupId c : child_expr.children) {
                   if (c == group) {
@@ -305,7 +310,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             continue;
           }
           const auto& binary = conjunct->AsBinaryExpression();
-          if (binary.Op() != BinaryOperation::kEquals ||
+          if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+              !binary.Right() ||
               binary.Left()->Type() != TypeTag::kColumnValue ||
               binary.Right()->Type() != TypeTag::kColumnValue) {
             continue;
@@ -353,7 +359,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           // A branch-local probe must stay branch-local: other derived rules
           // inherit the mark, otherwise this shared group could leak the
           // probe filter into another UNION branch.
-          InheritBranchLocal(memo, filtered_probe, group);
+          InheritBranchLocal(memo, filtered_probe, probe_id);
           // The logical half of the dynamic filter contract: these columns
           // hold the join key a build side publishes a sound membership /
           // range filter over. The executor picks the shape (exact set,
@@ -429,8 +435,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
         continue;
       }
       const auto& binary = conjunct->AsBinaryExpression();
-      if (binary.Op() != BinaryOperation::kEquals ||
-          binary.Left()->Type() != TypeTag::kColumnValue ||
+      if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+          !binary.Right() || binary.Left()->Type() != TypeTag::kColumnValue ||
           binary.Right()->Type() != TypeTag::kColumnValue) {
         continue;
       }
@@ -467,7 +473,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
       memo.Get(keyed_probe).filter = probe_filter;
       // Keep the probe's branch locality: without this the derived
       // group may be shared by another UNION branch as well.
-      InheritBranchLocal(memo, keyed_probe, group);
+      InheritBranchLocal(memo, keyed_probe, probe_id);
       // The logical half of the semi-reduction contract: the executor
       // may build a distinct key domain over these columns and drop
       // build rows the probe side can never match.
@@ -513,8 +519,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
         for (const auto& conj : conjuncts) {
           if (conj && conj->Type() == TypeTag::kBinaryExp) {
             const auto& bin = conj->AsBinaryExpression();
-            if (bin.Op() == BinaryOperation::kEquals &&
-                bin.Left()->Type() == TypeTag::kColumnValue &&
+            if (bin.Op() == BinaryOperation::kEquals && bin.Left() &&
+                bin.Right() && bin.Left()->Type() == TypeTag::kColumnValue &&
                 bin.Right()->Type() == TypeTag::kColumnValue) {
               const ColumnName lhs =
                   bin.Left()->AsColumnValue().GetColumnName();
@@ -1367,7 +1373,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           // clauses: with GROUP BY, groups whose every row fails the
           // predicate vanish from the original plan but would survive the
           // rewrite as COUNT=0 phantom groups.
-          if (!expression.grouping_sets.empty()) {
+          if (!expression.grouping_sets.empty() ||
+              !expression.partition_by.empty()) {
             continue;
           }
           // The predicate is replicated into every aggregate's FILTER
@@ -1678,7 +1685,10 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           if (!columns.empty() && properties->IsUniqueOn(columns)) {
             if (child.operation == LogicalOperator::kScan &&
                 input_group.filter) {
-              memo.MergeScanFilter(group, input_group.filter);
+              InheritBranchLocal(memo, group, input_id);
+              if (!memo.MergeScanFilter(group, input_group.filter)) {
+                continue;
+              }
             }
             memo.AddExpression(group, child);
           }
@@ -1786,16 +1796,21 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
         // (same contract as eliminate_true_selection). A non-null filter
         // implies a single-relation survivor and this unary reduction
         // preserves the relation set, so the destination is single too.
+        bool filter_merged = !survivor_group.filter;
         if (survivor != group && survivor_group.filter &&
             memo.Get(group).relations.size() == 1) {
           // Same contract as eliminate_true_selection: carry the survivor's
           // branch-local mark with the filter so it is never later merged
           // into a scan shared by another set-op branch.
           InheritBranchLocal(memo, group, survivor);
-          memo.MergeScanFilter(group, survivor_group.filter);
+          filter_merged = memo.MergeScanFilter(group, survivor_group.filter);
         }
         for (const LogicalExpression& alternative :
              survivor_group.expressions) {
+          if (alternative.operation == LogicalOperator::kScan &&
+              !filter_merged) {
+            continue;
+          }
           bool cycle = false;
           for (GroupId child : alternative.children) {
             if (child == group) {
@@ -1843,6 +1858,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           }
           const auto& agg = target.expression->AsAggregateExpression();
           if (agg.GetType() != AggregationType::kCount || agg.Distinct() ||
+              agg.HasInnerGroupBy() || agg.NeedsGroupContext() ||
               agg.WhereFilter() ||
               agg.Having() != AggregateHavingModifier::kNone ||
               !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
@@ -1996,7 +2012,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 continue;
               }
               const auto& binary = conjunct->AsBinaryExpression();
-              if (binary.Op() != BinaryOperation::kEquals ||
+              if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+                  !binary.Right() ||
                   binary.Left()->Type() != TypeTag::kColumnValue ||
                   binary.Right()->Type() != TypeTag::kColumnValue) {
                 continue;
@@ -2366,10 +2383,10 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           branch_tag += branch_predicate->ToString();
           const GroupId branch_group =
               memo.EnsureDerivedGroup(input_relations, branch_tag);
-          memo.Get(branch_group).branch_local = true;
           if (branch_group == input_id || branch_group == group) {
             return;
           }
+          memo.Get(branch_group).branch_local = true;
           memo.AddExpression(
               branch_group,
               LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -2446,7 +2463,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 continue;
               }
               const auto& binary = conjunct->AsBinaryExpression();
-              if (binary.Op() != BinaryOperation::kEquals ||
+              if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+                  !binary.Right() ||
                   binary.Left()->Type() != TypeTag::kColumnValue ||
                   binary.Right()->Type() != TypeTag::kColumnValue) {
                 continue;
@@ -2465,6 +2483,17 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             if (other_join_cols.empty() ||
                 !memo.Get(other_id).logical_properties.IsUniqueOn(
                     other_join_cols)) {
+              continue;
+            }
+            bool pushed_already_distinct = false;
+            for (const LogicalExpression& pushed_expr :
+                 memo.Get(pushed_id).expressions) {
+              if (pushed_expr.operation == LogicalOperator::kDistinct) {
+                pushed_already_distinct = true;
+                break;
+              }
+            }
+            if (pushed_already_distinct) {
               continue;
             }
             // Tags omit the predicate for the pushed Distinct (its meaning
@@ -2746,13 +2775,9 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             outer.partition_by = std::move(level_partition);
             memo.AddExpression(group, std::move(outer));
           } else {
-            std::string signature = "window-split:" + GroupIdsTag({current});
-            for (const NamedExpression& target : level_targets) {
-              signature.append(target.name);
-              signature.push_back('=');
-              signature.append(target.expression->ToString());
-              signature.push_back('|');
-            }
+            const std::string signature =
+                "window-split:" + GroupIdsTag({current}) + ":" +
+                TargetListFingerprint(level_targets);
             const GroupId level = memo.EnsureDerivedGroup(relations, signature);
             if (level == group || level == current) {
               return;
@@ -2912,9 +2937,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                   cast.Child()->Type() == TypeTag::kColumnValue) {
                 const ColumnName& column =
                     cast.Child()->AsColumnValue().GetColumnName();
-                if (!column.schema.empty() &&
-                    (column.schema == relation ||
-                     IsSameTable(column.schema, relation))) {
+                if (!column.schema.empty() && column.schema == relation) {
                   const int offset = schema.Offset(ColumnName("", column.name));
                   if (offset >= 0) {
                     const ValueType source =

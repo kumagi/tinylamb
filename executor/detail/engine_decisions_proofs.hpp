@@ -116,13 +116,17 @@ ComputeSortedRangeFingerSpans(std::span<const int64_t> sorted_left,
   size_t lo_idx = 0;
   size_t hi_idx = 0;
   for (const int64_t x : sorted_left) {
-    const int64_t lo_key = x + lo_delta;
-    const int64_t hi_key = x + hi_delta;
-    while (lo_idx < sorted_right.size() && sorted_right[lo_idx] < lo_key) {
+    const __int128 lo_key =
+        static_cast<__int128>(x) + static_cast<__int128>(lo_delta);
+    const __int128 hi_key =
+        static_cast<__int128>(x) + static_cast<__int128>(hi_delta);
+    while (lo_idx < sorted_right.size() &&
+           static_cast<__int128>(sorted_right[lo_idx]) < lo_key) {
       ++lo_idx;
     }
     hi_idx = std::max(hi_idx, lo_idx);
-    while (hi_idx < sorted_right.size() && sorted_right[hi_idx] <= hi_key) {
+    while (hi_idx < sorted_right.size() &&
+           static_cast<__int128>(sorted_right[hi_idx]) <= hi_key) {
       ++hi_idx;
     }
     spans.emplace_back(lo_idx, hi_idx);

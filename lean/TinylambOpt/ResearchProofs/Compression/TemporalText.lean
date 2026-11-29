@@ -4,6 +4,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_d666eedea1
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_35507135b9
 import TinylambOpt.ResearchGoals.Compression.TemporalText
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0446192a4b
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_903982c05b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -29,6 +30,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.TemporalText
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_903982c05b.V1 (getElem?_mem)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0446192a4b.V1 (mapM_append word_append word_lt_pow)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_188a52c310.V1 (digits_spec)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1c8f5c251c.V1 (bits_le_byteCount byteCount_le_of_le fromLittle_append_singleton fromLittle_little little_cons little_drop little_succ_append little_take_le takeAt_pack word_digit word_shift)
@@ -805,16 +807,6 @@ private theorem zipIdx_mem {α : Type} (ws : List α) (i : Nat) (hi : i < ws.len
     (ws[i], i) ∈ ws.zipIdx := by
   simpa using zipIdx_mem_from ws 0 i hi
 
-private theorem getElem?_mem {α : Type} : ∀ (l : List α) (i : Nat) (a : α),
-    l[i]? = some a → a ∈ l := by
-  intro l
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      intro i a h
-      cases i with
-      | zero => simp at h; subst a; simp
-      | succ i => simp at h; exact List.mem_cons_of_mem x (ih i a h)
 
 private theorem codeMaskBound (w : Bytes) : (code w).getD 0 < 2 ^ 47 := by
   cases hc : code w with

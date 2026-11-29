@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,6 +42,9 @@ inline void AppendUleb128(uint64_t v, std::vector<uint8_t>* out) {
   unsigned shift = 0;
   while (*pos < buf.size() && shift < 64U) {
     const uint8_t byte = buf[(*pos)++];
+    if (shift == 63U && byte > 1U) {
+      return false;
+    }
     result |= static_cast<uint64_t>(byte & 0x7FU) << shift;
     if ((byte & 0x80U) == 0U) {
       *out = result;
@@ -61,8 +65,12 @@ inline void AppendUleb128(uint64_t v, std::vector<uint8_t>* out) {
 inline void EncodeShipAnchoredDates(int64_t ship, int64_t commit,
                                     int64_t receipt,
                                     std::vector<uint8_t>* out) {
-  AppendUleb128(ZigZagEncode(commit - ship), out);
-  AppendUleb128(ZigZagEncode(receipt - ship), out);
+  const auto commit_delta = static_cast<int64_t>(static_cast<uint64_t>(commit) -
+                                                 static_cast<uint64_t>(ship));
+  const auto receipt_delta = static_cast<int64_t>(
+      static_cast<uint64_t>(receipt) - static_cast<uint64_t>(ship));
+  AppendUleb128(ZigZagEncode(commit_delta), out);
+  AppendUleb128(ZigZagEncode(receipt_delta), out);
 }
 
 [[nodiscard]] inline bool DecodeShipAnchoredDates(
@@ -73,8 +81,10 @@ inline void EncodeShipAnchoredDates(int64_t ship, int64_t commit,
   if (!ReadUleb128(buf, pos, &a) || !ReadUleb128(buf, pos, &b)) {
     return false;
   }
-  *commit_out = ship + ZigZagDecode(a);
-  *receipt_out = ship + ZigZagDecode(b);
+  *commit_out = static_cast<int64_t>(static_cast<uint64_t>(ship) +
+                                     static_cast<uint64_t>(ZigZagDecode(a)));
+  *receipt_out = static_cast<int64_t>(static_cast<uint64_t>(ship) +
+                                      static_cast<uint64_t>(ZigZagDecode(b)));
   return true;
 }
 
@@ -128,6 +138,9 @@ struct GridWithExceptions {
         return val;
       }
     }
+    if (warehouses == 0) {
+      return {0, 0};
+    }
     const uint64_t pos = start + i;
     return {pos / warehouses, pos % warehouses};
   }
@@ -165,6 +178,9 @@ struct RankIndexedNullableColumn {
     for (size_t j = 0; j < i; ++j) {
       rank += valid_mask[j];
     }
+    if (rank >= residuals.size()) {
+      return std::nullopt;
+    }
     return base + residuals[rank];
   }
 };
@@ -179,7 +195,7 @@ struct RankIndexedNullableColumn {
 struct StridedStringColumn {
   size_t stride{64};
   std::vector<size_t> anchors;
-  std::vector<uint32_t> lengths;
+  std::vector<size_t> lengths;
   std::string payload;
 
   void Build(std::span<const std::string_view> rows, size_t anchor_stride) {
@@ -192,16 +208,28 @@ struct StridedStringColumn {
       if (i % stride == 0) {
         anchors.push_back(payload.size());
       }
-      lengths.push_back(static_cast<uint32_t>(rows[i].size()));
+      lengths.push_back(rows[i].size());
       payload.append(rows[i]);
     }
   }
 
   [[nodiscard]] std::string_view At(size_t i) const noexcept {
+    if (i >= lengths.size() || stride == 0) {
+      return {};
+    }
     const size_t block = i / stride;
+    if (block >= anchors.size()) {
+      return {};
+    }
     size_t off = anchors[block];
     for (size_t j = block * stride; j < i; ++j) {
+      if (lengths[j] > payload.size() - std::min(off, payload.size())) {
+        return {};
+      }
       off += lengths[j];
+    }
+    if (off > payload.size() || lengths[i] > payload.size() - off) {
+      return {};
     }
     return {payload.data() + off, lengths[i]};
   }
@@ -245,12 +273,19 @@ struct StridedStringColumn {
 [[nodiscard]] inline uint8_t ReadTransposedByte(
     std::span<const uint8_t> transposed, size_t page_len, size_t width,
     size_t i) noexcept {
+  if (width == 0 || i >= page_len) {
+    return 0;
+  }
   const size_t lane = i % width;
   size_t lane_begin = 0;
   for (size_t l = 0; l < lane; ++l) {
     lane_begin += (page_len > l) ? (((page_len - 1 - l) / width) + 1) : 0;
   }
-  return transposed[lane_begin + (i / width)];
+  const size_t idx = lane_begin + (i / width);
+  if (idx >= transposed.size()) {
+    return 0;
+  }
+  return transposed[idx];
 }
 
 // ============================================================================
@@ -270,15 +305,22 @@ template <typename DecodeFn>
     std::span<const CompressedFrameEntry> frames, size_t start, size_t len,
     DecodeFn&& decode) {
   std::vector<uint8_t> out;
-  out.reserve(len);
-  const size_t end = start + len;
+  out.reserve(std::min<size_t>(len, size_t{1} << 20));
+  const size_t end = (start > std::numeric_limits<size_t>::max() - len)
+                         ? std::numeric_limits<size_t>::max()
+                         : (start + len);
   for (const CompressedFrameEntry& f : frames) {
-    if (f.logical_start + f.logical_len <= start || end <= f.logical_start) {
+    const size_t f_end =
+        (f.logical_start > std::numeric_limits<size_t>::max() - f.logical_len)
+            ? std::numeric_limits<size_t>::max()
+            : (f.logical_start + f.logical_len);
+    if (f_end <= start || end <= f.logical_start) {
       continue;
     }
     const std::vector<uint8_t> raw = decode(f.encoded);
     const size_t lo = (start > f.logical_start) ? (start - f.logical_start) : 0;
-    const size_t hi = std::min(f.logical_len, end - f.logical_start);
+    const size_t hi =
+        std::min({f.logical_len, raw.size(), end - f.logical_start});
     for (size_t i = lo; i < hi; ++i) {
       out.push_back(raw[i]);
     }
@@ -315,7 +357,8 @@ inline void EncodeCommonPrefixResidual(std::string_view url,
   uint64_t prefix = 0;
   uint64_t suffix_len = 0;
   if (!ReadUleb128(buf, pos, &prefix) || !ReadUleb128(buf, pos, &suffix_len) ||
-      prefix > url.size() || *pos + suffix_len > buf.size()) {
+      prefix > url.size() || *pos > buf.size() ||
+      suffix_len > buf.size() - *pos) {
     return false;
   }
   original_out->assign(url.substr(0, static_cast<size_t>(prefix)));

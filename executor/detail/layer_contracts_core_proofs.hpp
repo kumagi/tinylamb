@@ -544,7 +544,7 @@ namespace tinylamb::benchmark_rematch {
 // ArrayOffsets: slice `[offsets[i], offsets[i + 1])` cardinality & bounds.
 [[nodiscard]] constexpr size_t ArraySliceLength(
     std::span<const uint32_t> offsets, size_t idx) noexcept {
-  if (idx + 1 >= offsets.size()) {
+  if (offsets.size() < 2 || idx >= offsets.size() - 1) {
     return 0;
   }
   return offsets[idx + 1] >= offsets[idx] ? (offsets[idx + 1] - offsets[idx])
@@ -564,7 +564,9 @@ namespace tinylamb::benchmark_rematch {
   return acc ^ leaving ^ entering;
 }
 
-// LexicalCuts: depth-1 comma split positions ignoring nested brackets.
+// LexicalCuts: comma split positions at bracket/paren depth 1 (i.e. inside a
+// single surrounding `[...]` or `(...)` wrapper, ignoring deeper nested
+// brackets).
 [[nodiscard]] inline std::vector<size_t> FindDepthOneCommaPositions(
     std::string_view text) {
   std::vector<size_t> pos;

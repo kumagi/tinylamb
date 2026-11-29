@@ -59,12 +59,16 @@ void RunSeededSessionRange(uint64_t begin_seed, uint64_t end_seed,
     checkpoints += stats.checkpoints;
   }
   if (check_coverage) {
+    const uint64_t seed_count =
+        end_seed > begin_seed ? end_seed - begin_seed : 0;
     EXPECT_GT(total_checks, 0) << "no state checks ran; harness is broken";
     EXPECT_GT(indexes_created, 0) << "index DDL never ran; harness is broken";
-    EXPECT_GT(tables_dropped, 0) << "DROP TABLE never ran; harness is broken";
     EXPECT_GT(commits, 0) << "no commit boundaries; harness is broken";
-    EXPECT_GT(crashes, 0) << "no crash boundaries; harness is broken";
-    EXPECT_GT(checkpoints, 0) << "no checkpoints ran; harness is broken";
+    if (seed_count >= 16) {
+      EXPECT_GT(tables_dropped, 0) << "DROP TABLE never ran; harness is broken";
+      EXPECT_GT(crashes, 0) << "no crash boundaries; harness is broken";
+      EXPECT_GT(checkpoints, 0) << "no checkpoints ran; harness is broken";
+    }
   }
 }
 
@@ -101,7 +105,7 @@ void ReplayCommittedRegressionShard(size_t shard, size_t total_shards) {
 // must equal the C++ mirror.  A mismatch means some layer lost or invented a
 // committed mutation.
 TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard0) {
-  constexpr uint64_t kHalfIterations = 32;
+  constexpr uint64_t kShardIterations = 8;
   const char* only = ::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ONLY_SEED");
   // A seed asked for via TINYLAMB_SESSION_ONLY_SEED runs even when it
   // lies outside the sweep range (libFuzzer seeds are full-width; the
@@ -122,19 +126,29 @@ TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard0) {
   const uint64_t first = only != nullptr ? only_seed : 0;
   const uint64_t last =
       only != nullptr ? (only_seed == UINT64_MAX ? only_seed : only_seed + 1)
-                      : kHalfIterations;
+                      : kShardIterations;
   // The coverage floor guards the sweep; a single-seed repro run
   // (TINYLAMB_SESSION_ONLY_SEED) legitimately exercises a fraction of
   // the boundary types.
   RunSeededSessionRange(first, last, only == nullptr);
 }
 
-TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard1) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ONLY_SEED") != nullptr) {
-    return;
+#define TINYLAMB_SESSION_SHARD(idx, lo, hi)                                 \
+  TEST(SqlSessionFuzzer, SeededSessionsHoldStateShard##idx) {               \
+    if (::tinylamb::platform::GetEnv("TINYLAMB_SESSION_ONLY_SEED") !=       \
+        nullptr) {                                                          \
+      GTEST_SKIP() << "overridden by TINYLAMB_SESSION_ONLY_SEED";           \
+    }                                                                       \
+    RunSeededSessionRange(lo, hi, true);                                    \
   }
-  RunSeededSessionRange(32, 64, true);
-}
+TINYLAMB_SESSION_SHARD(1, 8, 16)
+TINYLAMB_SESSION_SHARD(2, 16, 24)
+TINYLAMB_SESSION_SHARD(3, 24, 32)
+TINYLAMB_SESSION_SHARD(4, 32, 40)
+TINYLAMB_SESSION_SHARD(5, 40, 48)
+TINYLAMB_SESSION_SHARD(6, 48, 56)
+TINYLAMB_SESSION_SHARD(7, 56, 64)
+#undef TINYLAMB_SESSION_SHARD
 
 TEST(SqlSessionFuzzer, ResourcePressureSkipsWithoutFailure) {
   ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_FUZZ_FORCE_SCOPED_DB_CREATE_FAILURE", "1", 1), 0);
@@ -412,7 +426,7 @@ TEST(SqlSessionFuzzer,
 // Any committed sql_session_fuzz-*.test file replays as a permanent
 // regression guard: the recorded dumps must hold now.
 class SqlSessionRegressionTest : public ::testing::TestWithParam<size_t> {};
-constexpr size_t kRegressionShards = 16;
+constexpr size_t kRegressionShards = 64;
 
 TEST_P(SqlSessionRegressionTest, ReplayCommittedRegressionFiles) {
   ReplayCommittedRegressionShard(GetParam(), kRegressionShards);

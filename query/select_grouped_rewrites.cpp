@@ -739,9 +739,13 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
            a.Child()->AsColumnValue().GetColumnName().name == "*")
               ? a.Child()
               : qualify_core_expr(a.Child());
-      pre_select.emplace_back(
-          "__agg" + std::to_string(ai),
-          AggregateExpressionExp(a.GetType(), std::move(qual_child), false));
+      auto fresh = std::make_shared<AggregateExpression>(
+          a.GetType(), std::move(qual_child), false);
+      fresh->SetIgnoreNulls(a.IgnoreNulls());
+      if (!a.ArrayElementSqlType().empty()) {
+        fresh->SetArrayElementSqlType(a.ArrayElementSqlType());
+      }
+      pre_select.emplace_back("__agg" + std::to_string(ai), std::move(fresh));
     }
 
     auto pre_stmt = std::make_shared<SelectStatement>();
@@ -1302,6 +1306,30 @@ bool EliminateUnreferencedPkInOneSelect(
           }
           if (r->first == dim_si) {
             return r->second == pk_slot;
+          }
+          return true;
+        }
+        if (e->Type() == TypeTag::kAggregateExp) {
+          const auto& agg = e->AsAggregateExpression();
+          if (!self(self, agg.Child()) || !self(self, agg.WhereFilter()) ||
+              !self(self, agg.HavingCondition()) ||
+              !self(self, agg.SecondaryArg())) {
+            return false;
+          }
+          for (const Expression& arg : agg.TrailingArgs()) {
+            if (!self(self, arg)) {
+              return false;
+            }
+          }
+          for (const auto& term : agg.InnerOrderBy()) {
+            if (!self(self, term.expression)) {
+              return false;
+            }
+          }
+          for (const Expression& g : agg.InnerGroupBy()) {
+            if (!self(self, g)) {
+              return false;
+            }
           }
           return true;
         }
@@ -2001,6 +2029,7 @@ bool EliminateSingletonScalarCrossJoinInOneSelect(
         std::string sc_col;
         if (!s.join_condition &&
             IsGuaranteedSingletonScalarAggQuery(*s.query, &sc_col) &&
+            !relational_detail::StatementContainsVolatileFunction(*s.query) &&
             relational_detail::StatementUsesOnlyScopes(ctx, *s.query, {}, {})) {
           srcs[si].scalar_subquery = s.query;
         }
@@ -2014,6 +2043,8 @@ bool EliminateSingletonScalarCrossJoinInOneSelect(
         }
         if (!s.join_condition &&
             top_level_singleton_ctes.contains(LoweredStarName(s.table)) &&
+            !relational_detail::StatementContainsVolatileFunction(
+                *cte_it->second) &&
             srcs[si].schema.ColumnCount() == 1) {
           const std::string col_nm = srcs[si].schema.GetColumn(0).Name().name;
           auto sq = std::make_shared<SelectStatement>();
@@ -2118,7 +2149,7 @@ bool EliminateSingletonScalarCrossJoinInOneSelect(
         }
       }
       // DISTINCT ON is evaluated in the same scope as the select list; an
-      // sc.quality reference there would dangle once the sc source is dropped.
+      // sc.qualify reference there would dangle once the sc source is dropped.
       for (const Expression& key : stmt->DistinctOn()) {
         if (used_in_where_or_grp || expr_touches_sc(key)) {
           used_in_where_or_grp = true;
@@ -2312,7 +2343,8 @@ bool EliminateSingletonScalarCrossJoinsImpl(  // NOLINT(misc-no-recursion)
       visible_ctes[low] = body_ptr;
       std::string sc_col;
       if (is_top_level &&
-          IsGuaranteedSingletonScalarAggQuery(*body_ptr, &sc_col)) {
+          IsGuaranteedSingletonScalarAggQuery(*body_ptr, &sc_col) &&
+          !relational_detail::StatementContainsVolatileFunction(*body_ptr)) {
         top_level_singleton_ctes.insert(low);
       } else {
         top_level_singleton_ctes.erase(low);
@@ -2910,6 +2942,9 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
         return {};
       }
       const ColumnName& cn = e->AsColumnValue().GetColumnName();
+      if (!cn.schema.empty()) {
+        return LoweredStarName(cn.schema) + "." + LoweredStarName(cn.name);
+      }
       return LoweredStarName(cn.name);
     };
     std::vector<std::string> gb_names;
@@ -2988,11 +3023,17 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
         }
         const std::string tlow = LoweredStarName(src.table);
         tbl_multiset.push_back(tlow);
-        alias_to_tbl.emplace(
-            LoweredStarName(src.alias.empty() ? src.table : src.alias), tlow);
+        if (!alias_to_tbl
+                 .emplace(
+                     LoweredStarName(src.alias.empty() ? src.table : src.alias),
+                     tlow)
+                 .second) {
+          return false;
+        }
       }
       std::ranges::sort(tbl_multiset);
-      // Reject self-joins of the same base table so alias stripping is exact.
+      // Reject self-joins of the same base table so alias-to-table
+      // normalization is exact.
       for (size_t i = 1; i < tbl_multiset.size(); ++i) {
         if (tbl_multiset[i] == tbl_multiset[i - 1]) {
           return false;
@@ -3007,14 +3048,29 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
             !DerivedExpressionIsImmutable(c)) {
           return false;
         }
+        bool unresolved_qualifier = false;
         Expression stripped = ReplaceSubExpressions(
             c, [&](const Expression& node) -> std::optional<Expression> {
               if (!node || node->Type() != TypeTag::kColumnValue) {
                 return std::nullopt;
               }
               const ColumnName& cn = node->AsColumnValue().GetColumnName();
-              return ColumnValueExp(ColumnName("", LoweredStarName(cn.name)));
+              std::string tbl;
+              if (!cn.schema.empty()) {
+                const auto it = alias_to_tbl.find(LoweredStarName(cn.schema));
+                if (it == alias_to_tbl.end()) {
+                  unresolved_qualifier = true;
+                  return std::nullopt;
+                }
+                tbl = it->second;
+              } else if (tbl_multiset.size() == 1) {
+                tbl = tbl_multiset[0];
+              }
+              return ColumnValueExp(ColumnName(tbl, LoweredStarName(cn.name)));
             });
+        if (unresolved_qualifier) {
+          return false;
+        }
         // Canonicalize commutative `a = b` order.
         if (stripped->Type() == TypeTag::kBinaryExp &&
             stripped->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
@@ -3061,8 +3117,8 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
       // `ranking` in `<inner>` is ConstantValue(1) and `1 <= 5` folds to true!
       if (cur_sq->Sources().size() == 1 &&
           cur_sq->Sources()[0].query != nullptr && cur_sq->GroupBy().empty() &&
-          !cur_sq->Having() && !cur_sq->HasLimit() && cur_sq->Offset() == 0 &&
-          cur_sq->UnionAll().empty() &&
+          !cur_sq->Having() && !cur_sq->Qualify() && !cur_sq->HasLimit() &&
+          cur_sq->Offset() == 0 && cur_sq->UnionAll().empty() &&
           cur_sq->GetSetOperationTree() == nullptr &&
           cur_sq->SelectList().size() == 1 &&
           cur_sq->SelectList()[0].expression &&
@@ -3108,8 +3164,8 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
         }
         if (wrapper_true && inner_key_col == outer_col_low &&
             inner_sq.GroupBy().size() == 1 && !inner_sq.Having() &&
-            !inner_sq.HasLimit() && inner_sq.Offset() == 0 &&
-            inner_sq.UnionAll().empty() &&
+            !inner_sq.Qualify() && !inner_sq.HasLimit() &&
+            inner_sq.Offset() == 0 && inner_sq.UnionAll().empty() &&
             inner_sq.GetSetOperationTree() == nullptr &&
             inner_sq.GroupBy()[0] &&
             inner_sq.GroupBy()[0]->Type() == TypeTag::kColumnValue &&
@@ -3153,8 +3209,9 @@ bool CollapseSharedUniqueDimAcrossJoinedSubqueries(SelectStatement* outer,
                                                    TransactionContext& ctx) {
   if (outer == nullptr || !outer->UnionAll().empty() ||
       outer->GetSetOperationTree() != nullptr || outer->ForUpdate() ||
-      outer->AsStruct() || SelectListHasStarOrModifiers(*outer) ||
-      TpcdsStmtHasParam(*outer) || outer->Sources().size() < 2) {
+      outer->AsStruct() || outer->HasDistinctOn() ||
+      SelectListHasStarOrModifiers(*outer) || TpcdsStmtHasParam(*outer) ||
+      outer->Sources().size() < 2) {
     return false;
   }
   for (const SelectSource& s : outer->Sources()) {
@@ -4111,7 +4168,7 @@ bool PushDisjunctiveNullRejectingLeftJoinSemiFilter(SelectStatement* outer,
     }
 
     // Wrap `s0_body->Sources()[0]` (`fact_src`) as a filtered single-table
-    // derived source so `ScanBaseTable` evaluates `semi_or` directly on
+    // derived source so `CompileScanFilter` evaluates `semi_or` directly on
     // `LSTableStore` via packed `(int32, int32)` `PrebuiltMembershipPredicate`
     // before `LEFT JOIN` and `GROUP BY`!
     auto fact_sub = std::make_shared<SelectStatement>();
@@ -5296,6 +5353,51 @@ bool CollapseConstantGroupBy(SelectStatement* select, TransactionContext& ctx) {
     return false;
   }
   if (agg_count == 0) {
+    return false;
+  }
+
+  // Validate ORDER BY terms before dropping them: a collapsed single-row
+  // output makes sorting a no-op only if the ORDER BY would actually bind.
+  for (const auto& term : select->OrderBy()) {
+    if (!term.expression || ContainsQueryExpression(term.expression)) {
+      return false;
+    }
+    if (term.expression->Type() == TypeTag::kConstantValue) {
+      const Value& val = term.expression->AsConstantValue().GetValue();
+      if (val.type != ValueType::kInt64 || val.IsNull() ||
+          val.value.int_value < 1 ||
+          static_cast<size_t>(val.value.int_value) >
+              select->SelectList().size()) {
+        return false;
+      }
+      continue;
+    }
+    if (term.expression->Type() == TypeTag::kColumnValue) {
+      const ColumnName& cn = term.expression->AsColumnValue().GetColumnName();
+      if (cn.schema.empty()) {
+        size_t alias_hits = 0;
+        for (const NamedExpression& item : select->SelectList()) {
+          const std::string label =
+              item.name.empty() ? ExplicitOrColumnOutputName(item) : item.name;
+          if (!label.empty() && IdentifierEquals(label, cn.name)) {
+            ++alias_hits;
+          }
+        }
+        if (alias_hits > 1) {
+          return false;
+        }
+        if (alias_hits == 1 ||
+            const_by_col.contains(LoweredStarName(cn.name))) {
+          continue;
+        }
+        return false;
+      }
+      if (matches_src(cn.schema) &&
+          const_by_col.contains(LoweredStarName(cn.name))) {
+        continue;
+      }
+      return false;
+    }
     return false;
   }
 

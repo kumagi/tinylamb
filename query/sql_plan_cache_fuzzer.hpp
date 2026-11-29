@@ -12,11 +12,10 @@
 
 namespace tinylamb {
 
-// Plan-cache hit/miss differential.  The compiled-plan cache replays
-// specialized SELECT plans when the SQL fingerprint, database and schema
-// epoch match and the literal parameters are identical; everything else
-// recompiles.  This harness runs the same query set four ways and demands
-// identical, mirror-correct results:
+// Plan-cache hit/miss differential.  The compiled-plan cache matches on the
+// SQL fingerprint, database, and schema epoch and rebinds literal parameters
+// on replay; non-templatable statements recompile.  This harness runs the same
+// query set four ways and demands identical, mirror-correct results:
 //
 //   1. fresh database, first run        (miss -> fill)
 //   2. same database, same text         (hit -> replay)

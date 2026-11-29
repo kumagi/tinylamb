@@ -383,6 +383,7 @@ struct SurvivingRow {
   int64_t key = 0;
   bool has_key = false;
   bool deleted = false;
+  bool passed_filter = true;
   uint64_t generation = 0;
   // Where the row lives: the artifact index and the row index inside that
   // artifact. The selection bitmask is built over the concatenated row space
@@ -488,6 +489,10 @@ struct ScanState {
   // False when the key is not an int64: the LSM resolution cannot fold the
   // artifacts together, so duplicate_elimination stays NotAccounted.
   bool key_dedup_possible = true;
+  // When scanning multiple artifacts with key dedup enabled, keep rows that
+  // fail the filter until ResolveDuplicates so a newer-generation non-matching
+  // row still shadows an older-generation matching row for the same key.
+  bool defer_filter_for_dedup = false;
 
   // Appends one row's values to the flat buffer and returns its offset.
   uint32_t AppendValues(const int64_t* row_values, const uint8_t* row_nulls,
@@ -624,18 +629,22 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
     state->rows_in += rc;
 
     // Zone-map pruning: a group that provably fails one conjunct is
-    // discarded whole.
+    // discarded whole, unless defer_filter_for_dedup is active (where a
+    // newer-generation non-matching row must still reach ResolveDuplicates
+    // to shadow older-generation matching rows with the same key).
     bool group_empty = false;
-    for (const Conjunct& c : eval) {
-      if (c.kind == ConjunctKind::kIsNull) {
-        continue;
-      }
-      if (!IsInt64Column(sc, c.col)) {
-        continue;
-      }
-      if (ChunkConjunctProvesEmpty(chunk, g, c.col, c)) {
-        group_empty = true;
-        break;
+    if (!state->defer_filter_for_dedup) {
+      for (const Conjunct& c : eval) {
+        if (c.kind == ConjunctKind::kIsNull) {
+          continue;
+        }
+        if (!IsInt64Column(sc, c.col)) {
+          continue;
+        }
+        if (ChunkConjunctProvesEmpty(chunk, g, c.col, c)) {
+          group_empty = true;
+          break;
+        }
       }
     }
     if (group_empty) {
@@ -670,8 +679,13 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
       // per-cell accessor re-derives the bitmap's offset by walking every
       // preceding row group, so calling it per row is quadratic over a
       // chunk.
-      const uint8_t* null_bits = chunk.CellNullBits(g, col);
-      if (null_bits != nullptr) {
+      bool null_truncated = false;
+      const uint8_t* null_bits = chunk.CellNullBits(g, col, &null_truncated);
+      if (null_truncated) {
+        // Match CellIsNull's defensive contract: a truncated null bitmap is
+        // treated as NULL rather than silently exposing raw 0.
+        column_nulls[ci].assign(rc, 1);
+      } else if (null_bits != nullptr) {
         for (uint16_t r = 0; r < rc; ++r) {
           if (((null_bits[r >> 3] >> (7 - (r & 7))) & 1) != 0) {
             column_nulls[ci][r] = 1;
@@ -679,7 +693,6 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
         }
       }
       state->bytes_touched += ChunkCellBytes(chunk, g, col);
-      state->rows_decoded += rc;
     }
     if (!decodable) {
       // A non-int64 needed column (a string projection) is outside the
@@ -687,14 +700,19 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
       state->rows_unknown += rc;
       continue;
     }
+    state->rows_decoded += rc;
 
     const uint64_t base = rg_base[g];
     // NULL string cells decode as "" inside the selection kernels; a SQL
     // comparison against NULL is UNKNOWN (row rejected), so consult the
     // varchar columns' null bitmaps alongside the masks.
     std::vector<const uint8_t*> varchar_null_bits(varchar_eval.size());
+    std::vector<uint8_t> varchar_null_truncated(varchar_eval.size(), 0);
     for (size_t vi = 0; vi < varchar_eval.size(); ++vi) {
-      varchar_null_bits[vi] = chunk.CellNullBits(g, varchar_eval[vi].col);
+      bool truncated = false;
+      varchar_null_bits[vi] =
+          chunk.CellNullBits(g, varchar_eval[vi].col, &truncated);
+      varchar_null_truncated[vi] = truncated ? 1 : 0;
     }
     for (uint16_t r = 0; r < rc; ++r) {
       const auto global_row = static_cast<uint32_t>(base + r);
@@ -742,8 +760,9 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
           passes = false;
           break;
         }
-        if (varchar_null_bits[vi] != nullptr &&
-            ((varchar_null_bits[vi][r >> 3] >> (7 - (r & 7))) & 1) != 0) {
+        if (varchar_null_truncated[vi] != 0 ||
+            (varchar_null_bits[vi] != nullptr &&
+             ((varchar_null_bits[vi][r >> 3] >> (7 - (r & 7))) & 1) != 0)) {
           passes = false;
           break;
         }
@@ -754,45 +773,47 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
           break;
         }
       }
-      if (!passes) {
+      if (!passes && !state->defer_filter_for_dedup) {
         state->rows_proved_fail += 1;
         continue;
       }
-      for (const Conjunct& c : eval) {
-        if (c.kind == ConjunctKind::kIsNull) {
+      if (passes) {
+        for (const Conjunct& c : eval) {
+          if (c.kind == ConjunctKind::kIsNull) {
+            const int ci = NeededIndex(needed, c.col);
+            if (ci < 0) {
+              continue;
+            }
+            const bool is_null = column_nulls[static_cast<size_t>(ci)][r] != 0;
+            if (is_null ==
+                c.negated) {  // IS NULL wants null, IS NOT NULL wants not
+              passes = false;
+              break;
+            }
+            continue;
+          }
           const int ci = NeededIndex(needed, c.col);
           if (ci < 0) {
             continue;
           }
-          const bool is_null = column_nulls[static_cast<size_t>(ci)][r] != 0;
-          if (is_null ==
-              c.negated) {  // IS NULL wants null, IS NOT NULL wants not
+          if (column_nulls[static_cast<size_t>(ci)][r] != 0) {
             passes = false;
             break;
           }
-          continue;
-        }
-        const int ci = NeededIndex(needed, c.col);
-        if (ci < 0) {
-          continue;
-        }
-        if (column_nulls[static_cast<size_t>(ci)][r] != 0) {
-          passes = false;
-          break;
-        }
-        const int64_t value = column_values[static_cast<size_t>(ci)][r];
-        bool holds = false;
-        if (c.kind == ConjunctKind::kCompare) {
-          holds = CompareOpHolds(c.op, value, c.int64_literal);
-        } else {
-          holds = InListHolds(c.in_literals, value);
-        }
-        if (!holds) {
-          passes = false;
-          break;
+          const int64_t value = column_values[static_cast<size_t>(ci)][r];
+          bool holds = false;
+          if (c.kind == ConjunctKind::kCompare) {
+            holds = CompareOpHolds(c.op, value, c.int64_literal);
+          } else {
+            holds = InListHolds(c.in_literals, value);
+          }
+          if (!holds) {
+            passes = false;
+            break;
+          }
         }
       }
-      if (!passes) {
+      if (!passes && !state->defer_filter_for_dedup) {
         state->rows_proved_fail += 1;
         continue;
       }
@@ -807,10 +828,11 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
       row.generation = footer.generation;
       row.artifact_index = artifact_index;
       row.row_index = global_row;
+      row.passed_filter = passes;
       row.value_offset = state->AppendValues(row_values.data(),
                                              row_nulls.data(), needed.size());
       row.value_count = static_cast<uint32_t>(needed.size());
-      if (key_idx >= 0) {
+      if (key_idx >= 0 && row_nulls[static_cast<size_t>(key_idx)] == 0) {
         row.key = row_values[static_cast<size_t>(key_idx)];
         row.has_key = true;
       }
@@ -897,11 +919,14 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
         break;
       }
     }
-    if (!passes) {
+    if (!passes && !state->defer_filter_for_dedup) {
       state->rows_proved_fail += 1;
       continue;
     }
     for (const Conjunct& c : eval) {
+      if (!passes) {
+        break;
+      }
       if (c.col >= decoded.Count()) {
         passes = false;
         break;
@@ -929,7 +954,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
       passes = false;
       break;
     }
-    if (!passes) {
+    if (!passes && !state->defer_filter_for_dedup) {
       state->rows_proved_fail += 1;
       continue;
     }
@@ -949,10 +974,12 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
     row.generation = run.Generation();
     row.artifact_index = artifact_index;
     row.row_index = i;
+    row.passed_filter = passes;
     row.value_offset =
         state->AppendValues(row_values.data(), row_nulls.data(), needed.size());
     row.value_count = static_cast<uint32_t>(needed.size());
-    if (key_idx >= 0 && std::cmp_less(key_idx, needed.size())) {
+    if (key_idx >= 0 && std::cmp_less(key_idx, needed.size()) &&
+        row_nulls[static_cast<size_t>(key_idx)] == 0) {
       row.key = row_values[static_cast<size_t>(key_idx)];
       row.has_key = true;
     }
@@ -1030,11 +1057,14 @@ void ScanMemSnapshot(const std::vector<std::pair<std::string, RowEntry>>& rows,
         break;
       }
     }
-    if (!passes) {
+    if (!passes && !state->defer_filter_for_dedup) {
       state->rows_proved_fail += 1;
       continue;
     }
     for (const Conjunct& c : eval) {
+      if (!passes) {
+        break;
+      }
       if (c.col >= decoded.Count()) {
         passes = false;
         break;
@@ -1060,7 +1090,7 @@ void ScanMemSnapshot(const std::vector<std::pair<std::string, RowEntry>>& rows,
         break;
       }
     }
-    if (!passes) {
+    if (!passes && !state->defer_filter_for_dedup) {
       state->rows_proved_fail += 1;
       continue;
     }
@@ -1080,10 +1110,12 @@ void ScanMemSnapshot(const std::vector<std::pair<std::string, RowEntry>>& rows,
     row.artifact_index = artifact_index;
     row.row_index = static_cast<uint64_t>(ri);
     row.generation = generation;
+    row.passed_filter = passes;
     row.value_offset =
         state->AppendValues(row_values.data(), row_nulls.data(), needed.size());
     row.value_count = static_cast<uint32_t>(needed.size());
-    if (key_idx >= 0 && std::cmp_less(key_idx, needed.size())) {
+    if (key_idx >= 0 && std::cmp_less(key_idx, needed.size()) &&
+        row_nulls[static_cast<size_t>(key_idx)] == 0) {
       row.key = row_values[static_cast<size_t>(key_idx)];
       row.has_key = true;
     }
@@ -1099,7 +1131,9 @@ std::vector<SurvivingRow> ResolveDuplicates(std::vector<SurvivingRow> rows,
     // Without an int64 key we cannot tell which older live rows a tombstone
     // hides (callers reject the fragment in that case), but the tombstone is
     // never a surviving row in its own right.
-    std::erase_if(rows, [](const SurvivingRow& r) { return r.deleted; });
+    std::erase_if(rows, [](const SurvivingRow& r) {
+      return r.deleted || !r.passed_filter;
+    });
     return rows;
   }
   // The rows arrive artifact by artifact; the artifacts are not ordered by
@@ -1132,8 +1166,8 @@ std::vector<SurvivingRow> ResolveDuplicates(std::vector<SurvivingRow> rows,
     if (dropped[i] != 0) {
       continue;
     }
-    if (rows[i].deleted) {
-      continue;  // the tombstone hides the key group
+    if (rows[i].deleted || !rows[i].passed_filter) {
+      continue;  // the tombstone or non-matching newest version hides the key
     }
     out.push_back(rows[i]);
   }
@@ -1228,11 +1262,22 @@ Status AccumulateRow(const Aggregate& agg, const SurvivingRow& row,
         acc->count += 1;
         break;
       }
-      bool any_term = false;
+      // Under SQL 3-valued logic, a decomposed expression (e.g.
+      // SUM(ext * (1 - disc)) -> {+1, ext} + {-1, ext, disc}) evaluates to
+      // NULL as a whole whenever ANY referenced column in ANY term is NULL,
+      // contributing nothing and not incrementing count.
+      bool any_null = false;
       for (const AggTerm& term : agg.terms) {
         if (std::ranges::any_of(term.cols, null_of)) {
-          continue;
+          any_null = true;
+          break;
         }
+      }
+      if (any_null) {
+        break;
+      }
+      int64_t row_sum = 0;
+      for (const AggTerm& term : agg.terms) {
         int64_t product = term.coeff;
         for (slot_t col : term.cols) {
           if (__builtin_mul_overflow(product, value_of(col), &product)) {
@@ -1240,18 +1285,15 @@ Status AccumulateRow(const Aggregate& agg, const SurvivingRow& row,
                                "integer overflow in SUM");
           }
         }
-        if (__builtin_add_overflow(acc->sum, product, &acc->sum)) {
+        if (__builtin_add_overflow(row_sum, product, &row_sum)) {
           return StatusError(StatusCode::kIsInfinity,
                              "integer overflow in SUM");
         }
-        any_term = true;
       }
-      // count==0 is how callers detect "SUM is NULL" (same contract as the
-      // single-term path above): a row whose every term was NULL contributes
-      // nothing and must not be counted.
-      if (any_term) {
-        acc->count += 1;
+      if (__builtin_add_overflow(acc->sum, row_sum, &acc->sum)) {
+        return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
       }
+      acc->count += 1;
       break;
     }
     case AggregateKind::kMin:
@@ -1447,15 +1489,16 @@ void ScanArtifacts(const ArtifactSet& artifacts, const Fragment& frag,
       continue;  // MVCC bound
     }
     const auto artifact_index = static_cast<uint32_t>(ai);
+    const Schema& art_sc = (a.schema != nullptr) ? *a.schema : sc;
     if (a.kind == ArtifactRef::Kind::kChunk && a.chunk != nullptr) {
-      ScanChunk(*a.chunk, sc, frag, eval, varchar_eval, needed, artifact_index,
-                state);
+      ScanChunk(*a.chunk, art_sc, frag, eval, varchar_eval, needed,
+                artifact_index, state);
     } else if (a.kind == ArtifactRef::Kind::kRun && a.run != nullptr) {
-      ScanRun(*a.run, sc, frag, eval, varchar_eval, needed, artifact_index,
+      ScanRun(*a.run, art_sc, frag, eval, varchar_eval, needed, artifact_index,
               state);
     } else if (a.kind == ArtifactRef::Kind::kMemSnapshot &&
                a.mem_rows != nullptr) {
-      ScanMemSnapshot(*a.mem_rows, sc, frag, eval, varchar_eval, needed,
+      ScanMemSnapshot(*a.mem_rows, art_sc, frag, eval, varchar_eval, needed,
                       artifact_index, a.generation, state);
     }
   }
@@ -1704,6 +1747,8 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
     return out;
   }();
 
+  const bool defer_filter_for_dedup =
+      IsInt64Column(sc, sc.KeyColumnIndex()) && artifacts.size() > 1;
   bool any_artifact = false;
   for (const ArtifactRef& a : artifacts) {
     // The same MVCC bound and presence gates ScanArtifacts applies: an
@@ -1754,16 +1799,18 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
         }
         report.rows_in += rc;
         bool group_empty = false;
-        for (const Conjunct& c : eval) {
-          if (c.kind == ConjunctKind::kIsNull) {
-            continue;
-          }
-          if (!IsInt64Column(sc, c.col)) {
-            continue;
-          }
-          if (ChunkConjunctProvesEmpty(chunk, g, c.col, c)) {
-            group_empty = true;
-            break;
+        if (!defer_filter_for_dedup) {
+          for (const Conjunct& c : eval) {
+            if (c.kind == ConjunctKind::kIsNull) {
+              continue;
+            }
+            if (!IsInt64Column(sc, c.col)) {
+              continue;
+            }
+            if (ChunkConjunctProvesEmpty(chunk, g, c.col, c)) {
+              group_empty = true;
+              break;
+            }
           }
         }
         if (group_empty) {
@@ -1848,15 +1895,32 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
     report.coverage = Coverage::kPartial;
     report.duplicate_elimination = DuplicateElimination::kNotAccounted;
   }
-  // Rows reaching the output are exactly the ones not proved fail.
-  report.output_rows = report.rows_proved_pass + report.rows_unknown;
-  // Execute applies limit_rows to the OUTPUT rows (surviving rows for a
-  // selection/projection, output groups for GROUP BY). Mirror the cap here:
-  // Estimate and Execute receive the same fragment description and must not
-  // disagree about its output width.
-  if (fragment.limit_rows.has_value() &&
-      report.output_rows > *fragment.limit_rows) {
-    report.output_rows = *fragment.limit_rows;
+  // Rows reaching the output are bounded by surviving input rows, then shaped
+  // by the fragment's OutputKind to match Execute's output width:
+  // - kScalar always emits 1 aggregate row (regardless of input count or
+  //   limit_rows).
+  // - kTopK caps surviving rows at top_k->k.
+  // - kGroups emits at most one group per surviving row, capped by limit_rows
+  //   (an upper bound since exact group cardinality is not estimated here).
+  // - kSelection / kProjectedBatch emit surviving rows, capped by limit_rows.
+  const uint64_t surviving_rows = report.rows_proved_pass + report.rows_unknown;
+  switch (report.output_kind) {
+    case OutputKind::kScalar:
+      report.output_rows = 1;
+      break;
+    case OutputKind::kTopK:
+      report.output_rows =
+          std::min(surviving_rows, static_cast<uint64_t>(fragment.top_k->k));
+      break;
+    case OutputKind::kGroups:
+    case OutputKind::kProjectedBatch:
+    case OutputKind::kSelection:
+      report.output_rows = surviving_rows;
+      if (fragment.limit_rows.has_value() &&
+          report.output_rows > *fragment.limit_rows) {
+        report.output_rows = *fragment.limit_rows;
+      }
+      break;
   }
   report.cardinality = Cardinality::kNotAccounted;
   report.output_bytes = report.output_rows * 8;
@@ -1936,6 +2000,8 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   const std::vector<slot_t> needed = NeededColumns(schema, fragment);
   ScanState state;
   state.key_dedup_possible = IsInt64Column(schema, schema.KeyColumnIndex());
+  state.defer_filter_for_dedup =
+      state.key_dedup_possible && artifacts.size() > 1;
   ScanArtifacts(artifacts, fragment, schema, eval, varchar_eval, needed,
                 &state);
   // A tombstone hides its whole key group. Without an int64 key the scan
@@ -2189,6 +2255,8 @@ StatusOr<KeyValueRows> MaterializeKeyValue(Runtime runtime,
   }
   ScanState state;
   state.key_dedup_possible = IsInt64Column(schema, key_col);
+  state.defer_filter_for_dedup =
+      state.key_dedup_possible && artifacts.size() > 1;
   ScanArtifacts(artifacts, fragment, schema, eval, varchar_eval, needed,
                 &state);
   if (!state.key_dedup_possible &&

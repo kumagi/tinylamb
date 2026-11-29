@@ -56,9 +56,8 @@ struct PackedSlots {
     if (end > blob.size() || start > blob.size() || end <= start) {
       return {};
     }
-    return {
-        blob.data() + start,
-        end - start};  // NOLINT(modernize-return-braced-init-list)
+    return {blob.data() + start,
+            end - start};  // NOLINT(modernize-return-braced-init-list)
   }
 
   [[nodiscard]] bool EmptySlot(size_t slot) const noexcept {
@@ -146,8 +145,9 @@ class RowPage {
   static constexpr slot_t kMaxSlotsPerBlock = 4096;
   static constexpr uint32_t kMaxColumnarRows = 32768;
   static constexpr size_t kSlotEntryBytes = 4;
-  // Reserve 24 bytes at the end of the page body for the packed-slot
-  // directory header (slot count + end offsets) used by PackedSlots.
+  // Reserve 24 bytes at the end of the page body for the fixed packed-slot
+  // serialization header overhead (per-slot end offsets are accounted in
+  // UsedBytes()).
   static constexpr size_t kBlockBudgetBytes = kPageBodySize - 24;
   static constexpr uint64_t kInvalidDiskOffset =
       std::numeric_limits<uint64_t>::max();
@@ -212,21 +212,23 @@ class RowPage {
   }
 
   bool ApplyCommittedSlot(slot_t slot, std::string_view image, lsn_t lsn) {
+    if (slot < committed_lsns_.size() && lsn < committed_lsns_[slot]) {
+      return false;
+    }
     committed_allocated_ = true;
     EnsureCommittedMutable();
     if (slot >= committed_packed_.size()) {
       committed_packed_.ResizeSlots(static_cast<size_t>(slot) + 1);
+    }
+    if (slot >= committed_lsns_.size()) {
       committed_lsns_.resize(static_cast<size_t>(slot) + 1, 0);
     }
-    if (lsn >= committed_lsns_[slot]) {
-      committed_packed_.Set(slot, image);
-      committed_lsns_[slot] = lsn;
-      committed_max_lsn_ = std::max(committed_max_lsn_, lsn);
-      disk_dirty_ = true;
-      ++committed_seq_;
-      return true;
-    }
-    return false;
+    committed_packed_.Set(slot, image);
+    committed_lsns_[slot] = lsn;
+    committed_max_lsn_ = std::max(committed_max_lsn_, lsn);
+    disk_dirty_ = true;
+    ++committed_seq_;
+    return true;
   }
 
   void ClearCommittedState(lsn_t rec_lsn) {

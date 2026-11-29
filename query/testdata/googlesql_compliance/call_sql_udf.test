@@ -171,7 +171,7 @@ SELECT 10 * Thousand()
 ARRAY<STRUCT<INT64>>[unknown order:{2000}, {10000}]
 ==
 
-[name=call_unary_function_with_literal]
+[name=call_unary_function_wit_literal]
 SELECT StringIdentity('a')
 UNION ALL
 SELECT StringIdentity('b');
@@ -234,7 +234,7 @@ SELECT FloatReflexiveEquals(rand());
 ARRAY<STRUCT<BOOL>>[{true}]
 ==
 
-[name=call_function_with_correlated_argument_ref]
+[name=call_function_with_coorelated_argument_ref]
 SELECT StringIdentityCorrelated('a')
 UNION ALL
 SELECT StringIdentityCorrelated('b');

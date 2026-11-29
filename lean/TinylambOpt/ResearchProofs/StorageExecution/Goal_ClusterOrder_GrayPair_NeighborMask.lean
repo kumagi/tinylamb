@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_aad7d2ef68
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a
 
 /-!
 Ordered SQL scans and limits depend on preserving key order and ties across physical
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_GrayPair_NeighborMask
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a.V1 (gray)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_aad7d2ef68.V1 (range'_eq_range)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
@@ -27,7 +29,6 @@ private theorem range_getD (rs : List Row) :
   intro k
   by_cases hk : k < rs.length <;> simp [hk]
 
-private def gray (r : Nat) : Nat := r ^^^ (r / 2)
 
 private theorem xor_div2 (a b : Nat) : (a ^^^ b) / 2 = a / 2 ^^^ b / 2 := by
   apply Nat.eq_of_testBit_eq

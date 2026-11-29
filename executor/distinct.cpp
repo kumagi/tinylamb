@@ -19,11 +19,12 @@
 namespace tinylamb {
 namespace {
 
-// DISTINCT collapses rows that are equal under SQL ordering semantics: all
-// NaNs compare equal (GoogleSQL groups every NaN into a single result row),
-// -0.0 equals +0.0, and comparison of floating point values is exact rather
-// than within an epsilon.  Other types keep their ordinary equality so
-// interval-string and NULL handling are unchanged.
+// DISTINCT collapses rows that are equal under SQL ordering semantics via
+// EqualUnderCollation (type/collation.hpp): all NaNs compare equal (GoogleSQL
+// groups every NaN into a single result row), -0.0 equals +0.0, floating point
+// comparison is exact rather than within an epsilon, interval-shaped VARCHAR
+// text compares by parsed interval value, and case-insensitive VARCHARs fold
+// before comparing.
 bool DistinctEquals(const Row& a, const Row& b) {
   if (a.values_.size() != b.values_.size()) {
     return false;

@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_aba13dc4c9
 import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e81f145ae6
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_144e72d2ef
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -20,6 +21,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.SideQuotient
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_144e72d2ef.V1 (byteCount_mono encode_lt_of_certificate)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e81f145ae6.V1 (lt_two_pow_width ubytes_le_iff uleb_len_le uleb_len_le_one uleb_len_le_succ uleb_len_pos uleb_len_succ unzig_zig width_le_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_aba13dc4c9.V1 (encode_length max?_some_of_ne_nil pack_length ubytes_pos width_eq)
 
@@ -57,27 +59,6 @@ private theorem peak_mem {xs : List Nat} (hne : xs ≠ []) : peak xs ∈ xs := b
   rw [hp]
   exact hmprops.1
 
-private theorem encode_lt_of_certificate (p : Predict) (side : Nat → Int) (i : Nat)
-    (h : List Int) (xs : List Int) (w : Nat) (hc : certificate p side i h xs w) :
-    ∀ e ∈ encode p side i h xs, e < 2 ^ w := by
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih =>
-      dsimp [certificate] at hc
-      have hhead : zig (x - p i h side) < 2 ^ w := by
-        have hh := hc 0 (by simp)
-        simpa using hh
-      have hctail : certificate p side (i + 1) (x :: h) xs w := by
-        intro j hj
-        have hc1 := hc (j + 1) (by simpa using Nat.succ_lt_succ hj)
-        rw [show i + (j + 1) = i + (1 + j) by omega] at hc1
-        simpa [Nat.add_assoc, List.take_succ_cons, List.reverse_cons, List.append_assoc] using hc1
-      have htail := ih (i + 1) (x :: h) hctail
-      simp only [encode, List.mem_cons]
-      intro e he
-      rcases he with rfl | he
-      · exact hhead
-      · exact htail e he
 
 private theorem history_irrelevant (p : Predict) (side : Nat → Int)
     (hind : ∀ i h, p i h side = p i [] side) :
@@ -119,9 +100,6 @@ private theorem width_le_of_lt_pow {n w : Nat} (h : n < 2 ^ w) : width n ≤ w :
 
 
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (Nat.add_le_add_right h 7)
 
 private theorem range_map_shift (f : Nat → Int) (i n : Nat) :
     (List.range (n + 1)).map (fun j => f (i + j)) =

@@ -135,7 +135,8 @@ void Usage(std::ostream& out, std::string_view program) {
       << "                      (new_order, payment, order_status, delivery,\n"
       << "                      stock_level)\n"
       << "  --wal-sync-ms N     group-commit interval (default: 1)\n"
-      << "  --deadlock-policy P legacy|wait_die|wound_wait|deadlock_detect\n"
+      << "  --deadlock-policy P "
+         "legacy|wait_die|wound_wait|deadlock_detect|detect|0|1|2|3\n"
       << "\n"
       << "Population follows TPC-C Clause 4.3 for scale factor W:\n"
       << "  10 districts/warehouse, 3000 customers/district, 100000 items,\n"
@@ -325,13 +326,13 @@ int main(int argc, char** argv) {
   // policy. The --deadlock-policy CLI argument overrides the env var.
   auto parse_policy =
       [](std::string_view s) -> tinylamb::Database::DeadlockPolicy {
-    if (s == "wait_die") {
+    if (s == "wait_die" || s == "1") {
       return tinylamb::Database::DeadlockPolicy::kWaitDie;
     }
-    if (s == "wound_wait") {
+    if (s == "wound_wait" || s == "2") {
       return tinylamb::Database::DeadlockPolicy::kWoundWait;
     }
-    if (s == "deadlock_detect" || s == "detect") {
+    if (s == "deadlock_detect" || s == "detect" || s == "3") {
       return tinylamb::Database::DeadlockPolicy::kDeadlockDetect;
     }
     if (!s.empty() && s != "legacy" && s != "0") {

@@ -36,10 +36,10 @@ is 0 or 1; when set, its generation identifies `<dbname>.blocks.<gen>` or
 corresponding flag is clear; the loader limits the blocks generation to u32.
 
 On startup, `RecoveryManager::RecoverFrom` loads `<dbname>.db` via
-`PageManager::LoadFuzzyCheckpoint` and replays WAL segments starting from
-`min(checkpoint_lsn, replay_start_lsn)` — the caller's checkpoint LSN and the
-snapshot header's replay anchor, whichever is smaller (a zero caller value
-takes the snapshot anchor).
+`PageManager::LoadFuzzyCheckpoint`. When a checkpoint snapshot is loaded
+(`ckpt_loaded`), WAL replay starts from `min(checkpoint_lsn, replay_start_lsn)`
+(or `replay_start_lsn` when the caller passes `checkpoint_lsn == 0`); when no
+checkpoint is loaded, replay starts directly from `checkpoint_lsn`.
 
 ## PAX chunk checksums
 
@@ -62,8 +62,10 @@ rejects older versions, including v2, per ADR 0011:
   `column_count`, `meta_dir_offset`, `meta_dir_length`, `meta_dir_crc32c`,
   and `hdr_crc32c`.
 - **Interleaved Column Data & Paged Directory Groups**: every up-to-128 block
-  batch writes column streams (`kFor`, `kRawDouble`, `kNarrowDict`,
-  `kVarChar`, `kConstNull`) followed by an aligned `DirGroup` containing
+  batch writes column streams (`kFor`, `kRawDouble`, `kNarrowDict`, `kVarChar`,
+  `kConstNull`, `kZstdNumeric`, `kZstdVarChar`, `kBitPackedFor`, `kXorDouble`,
+  `kTemporalText`, `kVarCharFrontDict`, `kVarCharPhraseTable`) followed by an
+  aligned `DirGroup` containing
   `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
   `has_any_null`, per-column `ColumnMeta`).

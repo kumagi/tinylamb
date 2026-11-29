@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.Compression.PhraseTables
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b52d6053e9
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_75026706e1
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -21,6 +23,8 @@ Refuted by counterexample
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.PhraseTables
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_75026706e1.V1 (uleb_len_pos)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b52d6053e9.V1 (perm_map_sum)
 
 open TinylambOpt.ResearchGoals.Compression.PhraseTables
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -593,12 +597,6 @@ private theorem uleb_bound : ∀ n : Nat, n < 128 ^ (uleb n).length := by
         have hmod : n % 128 < 128 := Nat.mod_lt _ (by decide)
         omega
 
-private theorem uleb_len_pos (n : Nat) : 0 < (uleb n).length := by
-  by_cases hlt : n < 128
-  · rw [uleb]
-    simp [hlt]
-  · rw [uleb]
-    simp [hlt]
 
 private theorem uleb_len_le_of_bound : ∀ (n k : Nat), 0 < k → n < 128 ^ k → (uleb n).length ≤ k := by
   intro n k
@@ -703,13 +701,6 @@ private theorem tableBytes_eraseDups_le (d : W) : tableBytes d.eraseDups ≤ tab
   have hl := wlengths_eraseDups_le d
   omega
 
-private theorem perm_map_sum {α : Type} (f : α → Nat) {l₁ l₂ : List α} (p : l₁.Perm l₂) :
-    (l₁.map f).sum = (l₂.map f).sum := by
-  induction p with
-  | nil => rfl
-  | cons a p ih => simp [ih]
-  | swap a b l => simp [Nat.add_left_comm]
-  | trans p₁ p₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 private theorem wlengths_length_eq_of_perm {d e : W} (p : d.Perm e) :
     (wlengths d).length = (wlengths e).length := by

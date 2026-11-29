@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_1635127ea2
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_66d3737085
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b36109911c
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9284712b9c
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_PrefixSeek
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9284712b9c.V1 (gc_line_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1635127ea2.V1 (Sample)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_66d3737085.V1 (gc_compile_apply gc_flatten_replicate_add gc_foldl_closed gc_power_apply gc_power_apply_of gc_prefixSeek_of_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b36109911c.V1 (GcClosed gc_applyT_chain gc_compile_length gc_length_expand gc_power_length gc_sum_replicate_nat gc_take_flatten_replicate_part)
@@ -69,14 +71,6 @@ example : check := by native_decide
 
 /-! ## The step function of `LineBoundary.reader` stays inside the three states. -/
 
-private theorem gc_line_closed : GcClosed reader := by
-  intro q b hq
-  change (if b == 13 then 1 else if q == 1 && b == 10 then 2 else 0) < 3
-  split
-  · omega
-  · split
-    · omega
-    · omega
 
 /-! ## The goal. -/
 

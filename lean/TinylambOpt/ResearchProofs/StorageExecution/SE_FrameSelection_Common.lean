@@ -2,6 +2,11 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_6bd62cb858
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f96da4828a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_93b2cd7eda
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6e06f1ee69
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_10b38472aa
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f011b2c868
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -20,6 +25,11 @@ properties (ByteFrontier, StrictSavings, HotPointReads, SeekCap,
 ParallelEncode, MandatoryCuts, BoundedRaw). -/
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.SECommon
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f011b2c868.V1 (seg_shift)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_10b38472aa.V1 (chosen_add_saved min_add_sub_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6e06f1ee69.V1 (min?_eq_some_getD_of_mem_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_93b2cd7eda.V1 (charge_append parts_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f96da4828a.V1 (chosen_ge_two frame_len_ge_two raw_len_ge_two)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a.V1 (charge_ge_mul pageLimit_le_of_cover)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6bd62cb858.V1 (dpStep foldl_range_suffixAt forIn_yield_eq_foldl intervalEdge intervalEdge_shift mergeSort_head_min min?_getD_le_mem_nat objective objective_cons parts_flatten seg seg_succ suffixAt suffixAt_size)
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -184,89 +194,18 @@ theorem parts_prepend (xs : List Nat) (k : Nat) (tail : List (List Nat))
               exact List.mem_flatMap.mpr ⟨xs.take (k' + 1) :: tail,
                 ih xs (by omega) (by omega) htail, by simp⟩
 
-private theorem parts_append (a b : List Nat) (pa pb : List (List Nat))
-    (ha : pa ∈ parts a) (hb : pb ∈ parts b) : pa ++ pb ∈ parts (a ++ b) := by
-  induction a generalizing pa with
-  | nil =>
-      simp [parts] at ha
-      subst pa
-      simpa using hb
-  | cons x xs ih =>
-      simp only [parts, List.mem_flatMap] at ha
-      rcases ha with ⟨ps', hps', hmem⟩
-      have hrec : ps' ++ pb ∈ parts (xs ++ b) := ih ps' hps'
-      rw [List.cons_append, parts]
-      cases ps' with
-      | nil =>
-          dsimp only at hmem
-          have hsing : pa = [[x]] := by simpa using hmem
-          subst pa
-          simp only [List.nil_append, List.cons_append]
-          cases pb with
-          | nil =>
-              exact List.mem_flatMap.mpr ⟨[], by simpa using hrec, by simp⟩
-          | cons b1 brest =>
-              exact List.mem_flatMap.mpr ⟨b1 :: brest, by simpa using hrec, by simp⟩
-      | cons a1 rest =>
-          have hmem' : pa = [x] :: a1 :: rest ∨ pa = (x :: a1) :: rest := by
-            simpa only [List.mem_cons, List.not_mem_nil, or_false] using hmem
-          rcases hmem' with rfl | rfl
-          · cases pb with
-            | nil =>
-                simp only [List.append_nil, List.cons_append]
-                exact List.mem_flatMap.mpr ⟨a1 :: rest, by simpa using hrec, by simp⟩
-            | cons b1 brest =>
-                simp only [List.cons_append]
-                exact List.mem_flatMap.mpr ⟨a1 :: (rest ++ b1 :: brest), hrec, by simp⟩
-          · cases pb with
-            | nil =>
-                simp only [List.append_nil, List.cons_append]
-                exact List.mem_flatMap.mpr ⟨a1 :: rest, by simpa using hrec, by simp⟩
-            | cons b1 brest =>
-                simp only [List.cons_append]
-                exact List.mem_flatMap.mpr ⟨a1 :: (rest ++ b1 :: brest), hrec, by simp⟩
 
 /-! ## charge / chosen arithmetic -/
 
-private theorem min_add_sub_eq (a b : Nat) : min a b + (b - a) = b := by
-  omega
 
-private theorem chosen_add_saved (f : Writer) (xs : List Nat) :
-    chosen f xs + saved f xs = (raw xs).length := by
-  unfold chosen saved
-  simpa [Nat.add_comm, Nat.add_left_comm, Nat.add_assoc] using
-    min_add_sub_eq (frame f xs).length (raw xs).length
 
-private theorem raw_len_ge_two (xs : List Nat) : 2 ≤ (raw xs).length := by
-  rw [raw_len]
-  have : 1 ≤ ubytes xs.length := ubytes_pos _
-  omega
 
-private theorem frame_len_ge_two (f : Writer) (xs : List Nat) :
-    2 ≤ (frame f xs).length := by
-  rw [frame_len]
-  have : 1 ≤ ubytes xs.length := ubytes_pos _
-  omega
 
-private theorem chosen_ge_two (f : Writer) (xs : List Nat) : 2 ≤ chosen f xs :=
-  Nat.le_min.mpr ⟨frame_len_ge_two f xs, raw_len_ge_two xs⟩
 
-private theorem charge_append (f : Writer) (fee : Nat) (ps qs : List (List Nat)) :
-    charge f fee (ps ++ qs) = charge f fee ps + charge f fee qs := by
-  unfold charge
-  simp [List.map_append, List.sum_append]
 
 /-! ## min? helpers -/
 
 
-private theorem min?_eq_some_getD_of_mem_nat (l : List Nat) (x : Nat) (hx : x ∈ l) :
-    l.min? = some (l.min?.getD 0) := by
-  cases h : l.min? with
-  | none =>
-      have : l = [] := List.min?_eq_none_iff.mp h
-      subst this
-      simp at hx
-  | some v => simp [h]
 
 private theorem parts_filter_mono (xs : List Nat) (a b : Nat) (hab : a ≤ b)
     (ps : List (List Nat))
@@ -397,31 +336,6 @@ private theorem intervalEdge_rfl (f : Writer) (fee price : Nat) (xs : List Nat) 
     (fun a b => fee + chosen f ((xs.drop a).take (b - a)) + price * (b - a) ^ 2) =
       intervalEdge f fee price xs := rfl
 
-private theorem seg_shift (edge : Nat → Nat → Nat) (n off : Nat) :
-    seg n off edge = seg n 0 (fun a b => edge (off + a) (off + b)) := by
-  revert edge off
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    intro edge off
-    cases n with
-    | zero => simp [seg]
-    | succ m =>
-      simp only [seg]
-      apply congrArg (fun l : List Nat => l.min?.getD 0)
-      apply List.map_congr_left
-      intro d hd
-      have hd' : d ≤ m := by
-        have hmem := hd
-        simp [List.mem_range] at hmem
-        omega
-      rw [ih (m - d) (by omega) edge (off + d + 1)]
-      simp only [Nat.zero_add]
-      rw [ih (m - d) (by omega) (fun a b => edge (off + a) (off + b)) (d + 1)]
-      rw [show off + d + 1 = off + (d + 1) by omega]
-      congr 1
-      apply congrArg (fun e => seg (m - d) 0 e)
-      funext a b
-      exact congrArg₂' edge (by omega) (by omega)
 
 
 private theorem seg_interval_drop (f : Writer) (fee price : Nat) (xs : List Nat)

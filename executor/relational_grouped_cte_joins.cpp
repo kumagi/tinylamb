@@ -587,15 +587,37 @@ BuildReverseGroupedTransfers(
   for (size_t output : selected) {
     columns.push_back(left->output_columns.at(output));
   }
+  std::atomic<bool> incomplete{false};
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
     for (size_t b = nblocks * worker / workers;
          b < nblocks * (worker + 1) / workers; ++b) {
+      if (incomplete.load(std::memory_order_relaxed)) {
+        break;
+      }
       const auto& block = left->store->blocks[b];
+      std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+      std::array<const LSTableColumnBlock*, 4> resolved_cols{};
+      bool block_ready = true;
+      for (size_t k = 0; k < columns.size(); ++k) {
+        const slot_t col_idx = columns[k];
+        resolved_cols[k] =
+            left->store->ColumnIsLazy(col_idx)
+                ? left->store->ResolveBlockColumn(b, col_idx, &transient)
+                : &block.columns[col_idx];
+        if (resolved_cols[k] == nullptr) {
+          incomplete.store(true, std::memory_order_relaxed);
+          block_ready = false;
+          break;
+        }
+      }
+      if (!block_ready) {
+        break;
+      }
       for (size_t r = 0; r < block.row_count; ++r) {
         std::array<int64_t, 4> key{};
         bool valid = true;
         for (size_t k = 0; k < columns.size(); ++k) {
-          const auto& column = block.columns[columns[k]];
+          const LSTableColumnBlock& column = *resolved_cols[k];
           if (column.IsNull(r)) {
             valid = false;
             break;
@@ -613,6 +635,12 @@ BuildReverseGroupedTransfers(
       }
     }
   }));
+  if (incomplete.load(std::memory_order_relaxed)) {
+    // An unresolved lazy block would leave its keys absent from the Bloom
+    // filter, causing false-negative pruning on the right side. Abandon the
+    // optional reverse-transfer filter so all rows are scanned safely.
+    return filters;
+  }
   if (workers > 1) {
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
       const size_t count = bits / 64;
@@ -1547,26 +1575,64 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
       if (scalar_terms[ti].op == AggregationType::kCount) {
         int64_t total_count = 0;
         for (const auto& ws : worker_scalars) {
-          total_count += ws[ti].int_sum;
+          if (__builtin_add_overflow(total_count, ws[ti].int_sum,
+                                     &total_count)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow on '+'");
+          }
         }
         final_values.emplace_back(total_count);
       } else {
         bool any_int = false;
+        bool any_uint = false;
         bool any_double = false;
         int64_t int_sum = 0;
+        uint64_t uint_sum = 0;
         double double_sum = 0.0;
         for (const auto& ws : worker_scalars) {
           const DirectScalarSlot& slot = ws[ti];
           if (slot.has_double) {
             if (!any_double) {
-              double_sum = any_int ? static_cast<double>(int_sum) : 0.0;
+              double_sum = any_uint  ? static_cast<double>(uint_sum)
+                           : any_int ? static_cast<double>(int_sum)
+                                     : 0.0;
               any_double = true;
               any_int = false;
+              any_uint = false;
             }
             double_sum += slot.double_sum;
+          } else if (slot.has_uint) {
+            if (any_double) {
+              double_sum += static_cast<double>(slot.uint_sum);
+            } else {
+              const platform::Int128 prior =
+                  any_uint  ? static_cast<platform::Int128>(uint_sum)
+                  : any_int ? static_cast<platform::Int128>(int_sum)
+                            : platform::Int128{0};
+              const platform::Int128 next =
+                  prior + static_cast<platform::Int128>(slot.uint_sum);
+              if (next < 0 || std::cmp_greater(
+                                  next, std::numeric_limits<uint64_t>::max())) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   "uint64 overflow in SUM");
+              }
+              uint_sum = static_cast<uint64_t>(next);
+              any_uint = true;
+              any_int = false;
+            }
           } else if (slot.has_int) {
             if (any_double) {
               double_sum += static_cast<double>(slot.int_sum);
+            } else if (any_uint) {
+              const platform::Int128 next =
+                  static_cast<platform::Int128>(uint_sum) +
+                  static_cast<platform::Int128>(slot.int_sum);
+              if (next < 0 || std::cmp_greater(
+                                  next, std::numeric_limits<uint64_t>::max())) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   "uint64 overflow in SUM");
+              }
+              uint_sum = static_cast<uint64_t>(next);
             } else {
               if (__builtin_add_overflow(int_sum, slot.int_sum, &int_sum)) {
                 return StatusError(StatusCode::kIsInfinity,
@@ -1578,6 +1644,9 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
         }
         if (any_double) {
           final_values.emplace_back(double_sum);
+        } else if (any_uint) {
+          final_values.push_back(
+              Value(static_cast<int64_t>(uint_sum)).WithUnsigned());
         } else if (any_int) {
           final_values.emplace_back(int_sum);
         } else {

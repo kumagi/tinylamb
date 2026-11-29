@@ -577,8 +577,7 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
       }
     }
     if (input->size() != keyword.size()) {
-      const auto next =
-          static_cast<unsigned char>((*input)[keyword.size()]);
+      const auto next = static_cast<unsigned char>((*input)[keyword.size()]);
       // A comment begins a new token just like whitespace or ';', so
       // EXPLAIN/*c*/ANALYZE and EXPLAIN/**/SELECT stay recognisable.
       const bool comment_boundary =
@@ -755,10 +754,9 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
       }
     }
     if (input->size() != keyword.size()) {
-      const auto next =
-          static_cast<unsigned char>((*input)[keyword.size()]);
+      const auto next = static_cast<unsigned char>((*input)[keyword.size()]);
       // A comment begins a new token just like whitespace or ';', so
-      // EXPLAIN/*c*/ANALYZE and EXPLAIN/**/SELECT stay recognisable.
+      // ANALYZE/*c*/TABLE and ANALYZE/**/t stay recognisable.
       const bool comment_boundary =
           keyword.size() + 1 < input->size() &&
           ((next == '/' && (*input)[keyword.size() + 1] == '*') ||
@@ -964,15 +962,13 @@ std::vector<Expression> InstallPlanSlots(const Plan& plan,
   return slots;
 }
 
-void RememberSpecializedPlan(const std::string& fingerprint, uint64_t epoch,
-                             std::vector<Value> parameters,
-                             CompiledPlan::Kind kind, Plan plan,
-                             std::shared_ptr<Table> table,
-                             const Database* database,
-                             const TransactionContext& ctx,
-                             std::vector<Expression> slots) {
+CompiledPlanPtr RememberSpecializedPlan(
+    const std::string& fingerprint, uint64_t epoch,
+    std::vector<Value> parameters, CompiledPlan::Kind kind, Plan plan,
+    std::shared_ptr<Table> table, const Database* database,
+    const TransactionContext& ctx, std::vector<Expression> slots) {
   if (fingerprint.empty()) {
-    return;
+    return nullptr;
   }
   if (!slots.empty() && (plan == nullptr || !plan->ContainsParameterSlots())) {
     slots.clear();
@@ -1001,7 +997,8 @@ void RememberSpecializedPlan(const std::string& fingerprint, uint64_t epoch,
   for (const auto& entry : ctx.stats_) {
     compiled->retained_stats.push_back(entry.second);
   }
-  StoreThreadCompiledPlan(fingerprint, std::move(compiled));
+  StoreThreadCompiledPlan(fingerprint, compiled);
+  return compiled;
 }
 
 namespace {
@@ -1310,9 +1307,13 @@ StatusOr<Executor> ExecuteNestedArrayUpdate(TransactionContext& ctx,
             std::optional<std::string>, rewritten,
             TryProtoTextSetField(std::string(cell.value.varchar_value),
                                  entry.proto_path, edit_cell, proto_type));
-        if (rewritten.has_value()) {
-          cell = Value(std::string(*rewritten));
+        if (!rewritten.has_value()) {
+          return Status(
+              Status::kInvalidArgument,
+              "failed to write nested DML update to protocol field: " +
+                  item.target_path);
         }
+        cell = Value(std::string(*rewritten));
       }
     }
     StatusOr<RowPosition> updated = table->Update(ctx.txn_, position, new_row);
@@ -1702,8 +1703,9 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
               ? std::string_view(cell.value.varchar_value)
               : std::string_view();
       const std::string proto_type =
-          json_cell ? std::string()
-                    : InferProtoTypeName(payload, target.segments);
+          (json_cell || (!cell.IsNull() && cell.type != ValueType::kVarChar))
+              ? std::string()
+              : InferProtoTypeName(payload, target.segments);
       const bool proto_cell = !json_cell && !proto_type.empty();
       if (proto_cell) {
         if (cell.IsNull()) {
@@ -1739,6 +1741,10 @@ StatusOr<Executor> ExecuteStructFieldUpdate(TransactionContext& ctx,
       if (cell.IsNull()) {
         return Status(Status::kInvalidArgument,
                       "Cannot set field of NULL STRUCT");
+      }
+      if (cell.type != ValueType::kVarChar) {
+        return Status(Status::kInvalidArgument,
+                      "Cannot set field of non-STRUCT column");
       }
       const std::string text(cell.value.varchar_value);
       relational_detail::Scope row_scope{
@@ -1823,8 +1829,8 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
       relational_detail::Relation, source_rel,
       (relational_detail::ExecuteQuery(ctx, *merge.Source(), nullptr, {})));
   std::vector<Row> source_rows;
-  RETURN_IF_FAIL(
-      source_rel.ForEachRow([&](const Row& row) { source_rows.push_back(row); }));
+  RETURN_IF_FAIL(source_rel.ForEachRow(
+      [&](const Row& row) { source_rows.push_back(row); }));
   const std::string source_alias =
       merge.SourceAlias().empty() ? merge.TargetTable() : merge.SourceAlias();
   const Schema source_schema =
@@ -2089,6 +2095,10 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
                         "MERGE INSERT target column not found: " + columns[i]);
         }
         offset = static_cast<size_t>(target_index);
+        if (specified[offset]) {
+          return Status(Status::kInvalidArgument,
+                        "duplicate MERGE INSERT column: " + columns[i]);
+        }
       }
       ASSIGN_OR_RETURN(Value, value,
                        (relational_detail::TryEvaluate(
@@ -2488,7 +2498,7 @@ StatusOr<Expression> SqlEngine::FoldQuantifiedComparison(
   bool failed = false;
   Row row;
   while (exec.Value()->Next(&row, nullptr)) {
-    if (row.values_.empty()) {
+    if (row.values_.size() != 1) {
       failed = true;
       break;
     }
@@ -2535,7 +2545,8 @@ StatusOr<Expression> SqlEngine::FoldQuantifiedComparison(
     }
   }
   dml_fold_applied_ = true;
-  if (::tinylamb::platform::GetEnv("TINYLAMB_FOLD_TRACE") != nullptr) {  // NOLINT(cert-err33-c)
+  if (::tinylamb::platform::GetEnv("TINYLAMB_FOLD_TRACE") !=
+      nullptr) {  // NOLINT(cert-err33-c)
     (void)fprintf(stderr, "[fold] quant cands=%zu neg=%d\n", candidates.size(),
                   (int)query.Negated());
   }
@@ -2611,7 +2622,7 @@ StatusOr<Expression> SqlEngine::DecorateDmlWhere(TransactionContext& ctx,
         bool failed = false;
         Row row;
         while (exec.Value()->Next(&row, nullptr)) {
-          if (row.values_.empty() || picked.size() >= 2) {
+          if (row.values_.size() != 1 || picked.size() >= 2) {
             failed = true;
             break;
           }
@@ -2735,6 +2746,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       // "already exists" error instead of silently deleting the view.
       if (table_exists) {
         RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
+        RETURN_IF_FAIL(database_->DeleteMaterializedViewDefinition(
+            ctx, create.TableName()));
         ctx.EraseCachedRelation(create.TableName());
       }
     }
@@ -2804,7 +2817,10 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
           continue;
         }
         if (target == ValueType::kDouble && cell.type == ValueType::kInt64) {
-          cell = Value(static_cast<double>(cell.value.int_value));
+          cell = Value(cell.IsUnsigned()
+                           ? static_cast<double>(
+                                 static_cast<uint64_t>(cell.value.int_value))
+                           : static_cast<double>(cell.value.int_value));
         }
       }
       RETURN_IF_FAIL(table.Insert(ctx.txn_, row).GetStatus());
@@ -2818,6 +2834,22 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
   ASSIGN_OR_RETURN(Table, table,
                    database_->CreateTable(
                        ctx, Schema(create.TableName(), create.Columns())));
+  if (create.PrimaryKeyColumns().size() > 1) {
+    std::vector<slot_t> pk_slots;
+    pk_slots.reserve(create.PrimaryKeyColumns().size());
+    for (const std::string& col_name : create.PrimaryKeyColumns()) {
+      const int offset = table.GetSchema().Offset(ColumnName(col_name));
+      if (offset < 0) {
+        last_error_ = "PRIMARY KEY column not found: " + col_name;
+        return Status::kInvalidArgument;
+      }
+      pk_slots.push_back(static_cast<slot_t>(offset));
+    }
+    RETURN_IF_FAIL(database_->CreateIndex(
+        ctx, create.TableName(),
+        IndexSchema("__pk_" + create.TableName(), std::move(pk_slots), {},
+                    IndexMode::kUnique)));
+  }
   return Executor(std::make_shared<ConstantExecutor>(
       Row({Value("CREATE TABLE"), Value(0)})));
 }
@@ -3555,15 +3587,16 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
       !update.HasAssert() && !CompliancePrimaryKeyMode()) {
     parameter_slots = InstallPlanSlots(plan, plan_cache_parameters_);
   }
+  CompiledPlanPtr cached_plan;
   if (!update.HasAssert() && !dml_fold_applied_ &&
       !CompliancePrimaryKeyMode()) {
     // Bug 57: a prepare-time subquery fold bakes the inner rows' values
     // into the plan; re-preparing the same text after those rows change
     // must not reuse the specialized plan.
-    RememberSpecializedPlan(plan_cache_fingerprint_, database_->SchemaEpoch(),
-                            plan_cache_parameters_, CompiledPlan::Kind::kUpdate,
-                            plan, table, database_, ctx,
-                            std::move(parameter_slots));
+    cached_plan = RememberSpecializedPlan(
+        plan_cache_fingerprint_, database_->SchemaEpoch(),
+        plan_cache_parameters_, CompiledPlan::Kind::kUpdate, plan, table,
+        database_, ctx, std::move(parameter_slots));
   }
   // Compliance primary-key mode: UPDATEs assigning the first column must
   // keep the emulated key unique and duplicate-free.
@@ -3580,10 +3613,14 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
                    (ResolveForeignKeyChecks(ctx, *table)));
   ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
                    (ResolveReferencedByChecks(database_, ctx, *table)));
-  return Executor(std::make_shared<Update>(
+  Executor executor(std::make_shared<Update>(
       ctx.txn_, table.get(), plan->EmitExecutor(ctx),
       update.AssertRowsModified(), update_touches_primary_key,
       std::move(fk_checks), std::move(ref_checks)));
+  if (cached_plan != nullptr) {
+    executor = RetainCompiledPlan(std::move(executor), cached_plan);
+  }
+  return executor;
 }
 
 StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
@@ -3630,6 +3667,39 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
       return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
     };
     where_clause = bind_alias(where_clause);
+  } else if (where_clause && !delete_alias.empty() &&
+             schema.ColumnCount() > 1) {
+    // Multi-column tables bind alias-qualified predicate references
+    // ("DELETE FROM t AS v WHERE v.c2 = 3") by dropping the alias, mirroring
+    // ExecuteUpdate's bind_update_alias pass.
+    std::function<Expression(const Expression&)> bind_delete_alias =
+        [&](const Expression& expr) -> Expression {
+      if (!expr) {
+        return expr;
+      }
+      if (expr->Type() == TypeTag::kColumnValue) {
+        const ColumnName& name = expr->AsColumnValue().GetColumnName();
+        if (!name.schema.empty() &&
+            IdentifierEquals(name.schema, delete_alias)) {
+          const size_t dot = name.name.find('.');
+          if (dot == std::string::npos) {
+            return ColumnValueExp(ColumnName(std::string(), name.name));
+          }
+          return ColumnValueExp(
+              ColumnName(name.name.substr(0, dot), name.name.substr(dot + 1)));
+        }
+        return expr;
+      }
+      std::vector<Expression> children = ExpressionChildren(expr);
+      bool changed = false;
+      for (Expression& child : children) {
+        Expression mapped = bind_delete_alias(child);
+        changed |= child->ToString() != mapped->ToString();
+        child = std::move(mapped);
+      }
+      return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+    };
+    where_clause = bind_delete_alias(where_clause);
   }
   // Single-column (proto) value tables: unresolved bare names in the
   // predicate address fields of the only column's TEXT payload.
@@ -3708,17 +3778,22 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
       !remove.HasAssert()) {
     parameter_slots = InstallPlanSlots(plan, plan_cache_parameters_);
   }
+  CompiledPlanPtr cached_plan;
   if (!remove.HasAssert() && !dml_fold_applied_) {
-    RememberSpecializedPlan(plan_cache_fingerprint_, database_->SchemaEpoch(),
-                            plan_cache_parameters_, CompiledPlan::Kind::kDelete,
-                            plan, table, database_, ctx,
-                            std::move(parameter_slots));
+    cached_plan = RememberSpecializedPlan(
+        plan_cache_fingerprint_, database_->SchemaEpoch(),
+        plan_cache_parameters_, CompiledPlan::Kind::kDelete, plan, table,
+        database_, ctx, std::move(parameter_slots));
   }
   ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
                    (ResolveReferencedByChecks(database_, ctx, *table)));
-  return Executor(std::make_shared<DeleteExecutor>(
+  Executor executor(std::make_shared<DeleteExecutor>(
       ctx.txn_, *table, plan->EmitExecutor(ctx), remove.AssertRowsModified(),
       std::move(ref_checks)));
+  if (cached_plan != nullptr) {
+    executor = RetainCompiledPlan(std::move(executor), cached_plan);
+  }
+  return executor;
 }
 
 StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
@@ -3766,8 +3841,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
   }
   relational_detail::Relation materialized = materialized_query.MoveValue();
   std::vector<Row> rows;
-  RETURN_IF_FAIL(
-      materialized.ForEachRow([&rows](const Row& row) { rows.push_back(row); }));
+  RETURN_IF_FAIL(materialized.ForEachRow(
+      [&rows](const Row& row) { rows.push_back(row); }));
   std::vector<Column> columns;
   columns.reserve(materialized.schema.ColumnCount());
   for (size_t i = 0; i < materialized.schema.ColumnCount(); ++i) {
@@ -3834,6 +3909,71 @@ StatusOr<Executor> SqlEngine::ExecuteDropMaterializedView(
       Row({Value("DROP MATERIALIZED VIEW"), Value(0)})));
 }
 
+namespace {
+
+using TempViewSnapshotMap = std::unordered_map<
+    txn_id_t,
+    std::unordered_map<std::string, std::optional<StoredViewDefinition>>>;
+
+TempViewSnapshotMap& TxnTempViewSnapshots() {
+  static thread_local TempViewSnapshotMap snaps;
+  return snaps;
+}
+
+void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
+                             const std::string& lowered_name,
+                             std::optional<StoredViewDefinition> prev_entry) {
+  auto& snaps = TxnTempViewSnapshots();
+  auto& txn_snaps = snaps[txn.ID()];
+  if (!txn_snaps.emplace(lowered_name, std::move(prev_entry)).second) {
+    return;
+  }
+  class TempViewTxnUndoHook final : public TransactionFinishHook {
+   public:
+    TempViewTxnUndoHook(Database* db_in, txn_id_t tid, std::string key,
+                        TempViewSnapshotMap* snaps_in)
+        : db_(db_in), tid_(tid), key_(std::move(key)), snaps_(snaps_in) {}
+    void OnTransactionFinished(TransactionStatus status) noexcept override {
+      try {
+        std::optional<StoredViewDefinition> orig;
+        bool had_snap = false;
+        if (auto tit = snaps_->find(tid_); tit != snaps_->end()) {
+          if (auto kit = tit->second.find(key_); kit != tit->second.end()) {
+            orig = std::move(kit->second);
+            had_snap = true;
+            tit->second.erase(kit);
+          }
+          if (tit->second.empty()) {
+            snaps_->erase(tit);
+          }
+        }
+        if (status == TransactionStatus::kAborted && had_snap) {
+          auto& reg = ViewRegistry();
+          if (orig.has_value()) {
+            reg[key_] = *orig;
+          } else {
+            reg.erase(key_);
+          }
+          if (db_ != nullptr) {
+            db_->BumpSchemaEpoch();
+          }
+        }
+      } catch (...) {
+      }
+    }
+
+   private:
+    Database* db_;
+    txn_id_t tid_;
+    std::string key_;
+    TempViewSnapshotMap* snaps_;
+  };
+  txn.AddFinishHook(std::make_shared<TempViewTxnUndoHook>(
+      db, txn.ID(), lowered_name, &snaps));
+}
+
+}  // namespace
+
 StatusOr<Executor> SqlEngine::ExecuteCreateView(
     TransactionContext& ctx, const CreateViewStatement& create) {
   last_dml_table_ = create.ViewName();
@@ -3889,16 +4029,48 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
               "reference it");
     }
   }
-  // Check and persist under the catalog lock before publishing the session
-  // definition; a conflicting CREATE must not shadow the existing object.
-  const Status stored = database_->PutViewDefinition(
-      ctx, create.ViewName(), create.QueryText(), create.OrReplace());
-  if (stored == Status::kConflicts) {
-    last_error_ = "view " + create.ViewName() + " already exists";
+  if (!create.IsTemp()) {
+    // Check and persist under the catalog lock before publishing the session
+    // definition; a conflicting CREATE must not shadow the existing object.
+    const Status stored = database_->PutViewDefinition(
+        ctx, create.ViewName(), create.QueryText(), create.OrReplace());
+    if (stored == Status::kConflicts) {
+      last_error_ = "view " + create.ViewName() + " already exists";
+    }
+    RETURN_IF_FAIL(stored);
+    RegisterViewDefinition(create.ViewName(), *query_node, create.QueryText());
+    database_->BumpSchemaEpoch();
+  } else {
+    // CREATE TEMP VIEW is session-scoped only; never persist it into the
+    // durable catalog so other sessions and restarts do not see it.
+    std::string lowered_name = create.ViewName();
+    for (char& c : lowered_name) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    auto& registry = ViewRegistry();
+    std::optional<StoredViewDefinition> prev_entry;
+    if (auto it = registry.find(lowered_name); it != registry.end()) {
+      if (it->second.is_temp) {
+        if (create.IfNotExists()) {
+          return Executor(std::make_shared<ConstantExecutor>(
+              Row({Value("CREATE VIEW"), Value(0)})));
+        }
+        if (!create.OrReplace()) {
+          last_error_ = "view " + create.ViewName() + " already exists";
+          return Status::kConflicts;
+        }
+      }
+      prev_entry = it->second;
+    }
+    RegisterViewDefinition(create.ViewName(), *query_node, create.QueryText(),
+                           /*is_temp=*/true);
+    RegisterTempViewTxnUndo(database_, ctx.txn_, lowered_name,
+                            std::move(prev_entry));
+    // Conservatively bump the shared schema epoch so cached plans/templates
+    // that previously bound a shadowed table name re-plan against this TEMP
+    // view (trade-off: also invalidates other sessions' plan cache entries).
+    database_->BumpSchemaEpoch();
   }
-  RETURN_IF_FAIL(stored);
-  RegisterViewDefinition(create.ViewName(), *query_node, create.QueryText());
-  database_->BumpSchemaEpoch();
   return Executor(std::make_shared<ConstantExecutor>(
       Row({Value("CREATE VIEW"), Value(0)})));
 }
@@ -3931,6 +4103,21 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
   last_dml_table_ = drop.ViewName();
   plan_cache_fingerprint_.clear();
   plan_cache_parameters_.clear();
+  std::string dropped_name = drop.ViewName();
+  for (char& c : dropped_name) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  auto& registry = ViewRegistry();
+  if (auto it = registry.find(dropped_name);
+      it != registry.end() && it->second.is_temp) {
+    StoredViewDefinition prev_entry = it->second;
+    registry.erase(it);
+    RegisterTempViewTxnUndo(database_, ctx.txn_, dropped_name,
+                            std::move(prev_entry));
+    database_->BumpSchemaEpoch();
+    return Executor(std::make_shared<ConstantExecutor>(
+        Row({Value("DROP VIEW"), Value(0)})));
+  }
   StatusOr<std::string> definition =
       database_->GetViewDefinition(ctx, drop.ViewName());
   if (!definition.HasValue()) {
@@ -3942,11 +4129,7 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
     return Status::kNotExists;
   }
   RETURN_IF_FAIL(database_->DeleteViewDefinition(ctx, drop.ViewName()));
-  std::string dropped_name = drop.ViewName();
-  for (char& c : dropped_name) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  ViewRegistry().erase(dropped_name);
+  registry.erase(dropped_name);
   database_->BumpSchemaEpoch();
   return Executor(
       std::make_shared<ConstantExecutor>(Row({Value("DROP VIEW"), Value(0)})));
@@ -4060,8 +4243,13 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
     }
     // Resolve through the transaction context: it sees tables created (but
     // not yet committed) in this transaction and needs no catalog handle.
-    ASSIGN_OR_RETURN(bool, exists, ctx.TableExists(source.table));
-    if (!exists) {
+    StatusOr<bool> exists_or = ctx.TableExists(source.table);
+    if (!exists_or.HasValue()) {
+      last_error_ = "failed to check table " + source.table + ": " +
+                    exists_or.GetStatus().GetMessage();
+      return exists_or.GetStatus();
+    }
+    if (!exists_or.Value()) {
       continue;
     }
     if (source.join_type == JoinType::kInner) {
@@ -4238,6 +4426,7 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
            << " reclaim_calls=" << ooc.reclaim_calls;
   }
   result_column_names_ = {"QUERY PLAN"};
+  result_column_types_ = {ValueType::kVarChar};
   return Executor(
       std::make_shared<ConstantExecutor>(ExplainRows(output.str())));
 }

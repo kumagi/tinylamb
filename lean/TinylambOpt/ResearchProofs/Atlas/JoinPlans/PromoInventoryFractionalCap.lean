@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_f05c50277a
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d3b6da1347
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.PromoInventoryFractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d3b6da1347.V1 (e0 e1)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_f05c50277a.V1 (bin binding_domain_mem bindings bindings_fixed bindings_nodup bindings_range bindings_sum carts carts_length carts_mem_cons domain domain_nodup encode encode_injective encode_mem_carts list6_of_length6 map_eq_on_mem nat_sum_congr nat_sum_const nodup_filter nodup_flatMap nodup_map ordinary_cover_bound pow_mono_of_pos prod_indicator put_get_other put_self reference_bin_count rsum rsum_add rsum_comm rsum_congr rsum_const_mul rsum_sub rsum_succ rsum_zero satBindings satisfies sum_congr sum_filter_indicator sum_flatMap supportList supportList_length supportList_mem supportList_nodup)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
@@ -211,8 +213,6 @@ private theorem carts_nodup {α} (ls : List (List α)) (h : ∀ l ∈ ls, l.Nodu
 /-! ## FractionalCap: seven integral covers decompose every fractional cover -/
 
 
-private def e0 : Atom := ⟨0, 0, 1⟩
-private def e1 : Atom := ⟨0, 1, 2⟩
 private def e2 : Atom := ⟨0, 2, 3⟩
 private def e3 : Atom := ⟨0, 3, 0⟩
 private def e4 : Atom := ⟨2, 0, 2⟩

@@ -1,7 +1,7 @@
 # count_star_rewrite_on_not_null
 
 - 状態: draft / 執筆基準リビジョン: `3880673` (2026-09-12)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名: `"count_star_rewrite_on_not_null"`）
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名: `"count_star_rewrite_on_not_null"`）
 
 ## 概要
 

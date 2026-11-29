@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/detail/expression_eval.hpp"
+
+#include "common/platform/process.hpp"
 
 // The regexp_* branches below drive libstdc++'s <regex>, and under
 // sanitizer-enabled -O2 inlining GCC 15 reports -Wmaybe-uninitialized for
@@ -242,7 +243,8 @@ StatusOr<int> FindColumn(const Schema& schema, const ColumnName& name,
       for (size_t i = 0; i < schema.ColumnCount(); ++i) {
         if (IdentifierEquals(schema.GetColumn(i).Name().name, name.name)) {
           if (match >= 0) {
-            return -1;
+            return StatusError(StatusCode::kInvalidArgument,
+                               "ambiguous column " + name.name);
           }
           match = static_cast<int>(i);
         }
@@ -692,7 +694,9 @@ Value RowAsStructValue(const Row& row, const Schema& schema) {
       case ValueType::kNull:
         return "null";
       case ValueType::kInt64:
-        return std::to_string(v.value.int_value);
+        return v.IsUnsigned()
+                   ? std::to_string(static_cast<uint64_t>(v.value.int_value))
+                   : std::to_string(v.value.int_value);
       case ValueType::kDouble:
         return FormatDoubleShortest(v.value.double_value);
       case ValueType::kDate:
@@ -725,7 +729,10 @@ Value RowAsStructValue(const Row& row, const Schema& schema) {
               inner += "null";
               break;
             case ValueType::kInt64:
-              inner += std::to_string(element.value.int_value);
+              inner += element.IsUnsigned()
+                           ? std::to_string(
+                                 static_cast<uint64_t>(element.value.int_value))
+                           : std::to_string(element.value.int_value);
               break;
             case ValueType::kDouble:
               inner += FormatDoubleShortest(element.value.double_value);
@@ -754,7 +761,7 @@ Value RowAsStructValue(const Row& row, const Schema& schema) {
   // One append chain per field instead of several temporary concatenations,
   // and a capacity hint to avoid repeated full-string reallocations.
   json.reserve(2 + (row.values_.size() *
-                       32));  // NOLINT(readability-math-missing-parentheses)
+                    32));  // NOLINT(readability-math-missing-parentheses)
   for (size_t i = 0; i < row.values_.size(); ++i) {
     if (i > 0) {
       json += ",";
@@ -917,12 +924,9 @@ int CompareEncodedField(std::string_view raw_left, std::string_view raw_right) {
   if (l.empty() || r.empty()) {
     return l == r ? 1 : 0;
   }
-  // Deferred STRUCT construction represents a literal NULL as the quoted
-  // text token `"null"` in its VARCHAR argument.
-  if (l == "null" || r == "null" || l == "\"null\"") {
-    if (l == "\"null\"" && r == "\"null\"") {
-      return 1;
-    }
+  // Match AST StructJsonCompare: only the unquoted JSON null token is SQL NULL;
+  // quoted "\"null\"" is a regular string literal and compares normally below.
+  if (l == "null" || r == "null") {
     return -1;
   }
   if (l.front() == '{' && l.back() == '}' && r.front() == '{' &&
@@ -1680,10 +1684,9 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
               scope.schema != nullptr ? *scope.schema : kEmptySchema;
           if (value.ResultType(type_schema).GetType() == TypeTag::kDouble) {
             const double converted =
-                out.IsUnsigned()
-                    ? static_cast<double>(
-                          static_cast<uint64_t>(out.value.int_value))
-                    : static_cast<double>(out.value.int_value);
+                out.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
+                                       out.value.int_value))
+                                 : static_cast<double>(out.value.int_value);
             return Value(converted);
           }
         } catch (const std::exception& e) {
@@ -1853,8 +1856,8 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
                op == BinaryOperation::kGreaterThan ||
                op == BinaryOperation::kGreaterThanEquals;
       };
-      const char* qrs_disable =
-          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY");
+      const char* qrs_disable = ::tinylamb::platform::GetEnv(
+          "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY");
       const bool want_quantified_range =
           !has_own_ctes && !value.Exists() && value.Test() &&
           !value.ArrayResult() && !value.Negated() &&
@@ -2037,12 +2040,192 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
                  probe.IsUnsigned() == stored.IsUnsigned() &&
                  probe.Collation() == stored.Collation();
         };
+        auto try_extract_struct_key = [](const Value& v, std::string* key_out,
+                                         bool* has_null_field) -> bool {
+          if (v.IsNull() || !LooksLikeStructJson(v) || v.IsCaseInsensitive() ||
+              v.Collation() != 0) {
+            return false;
+          }
+          std::vector<std::string_view> fields;
+          if (!JsonObjectFieldTexts(v.value.varchar_value, &fields) ||
+              fields.empty()) {
+            return false;
+          }
+          *has_null_field = false;
+          if (key_out != nullptr) {
+            key_out->clear();
+            key_out->append(std::to_string(fields.size()));
+            key_out->push_back(':');
+          }
+          for (std::string_view raw : fields) {
+            size_t b = 0;
+            size_t e = raw.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) {
+              ++b;
+            }
+            while (e > b &&
+                   std::isspace(static_cast<unsigned char>(raw[e - 1]))) {
+              --e;
+            }
+            const std::string_view f = raw.substr(b, e - b);
+            if (f.empty()) {
+              return false;
+            }
+            if (f == "null") {
+              *has_null_field = true;
+            } else if (f.size() >= 2 && f.front() == '"' && f.back() == '"') {
+              const std::string_view inner = f.substr(1, f.size() - 2);
+              if (f == "\"null\"" || (!inner.empty() && inner.front() == '{' &&
+                                      inner.back() == '}')) {
+                return false;
+              }
+            } else {
+              // Accept only canonical decimal integers within exact double
+              // precision (<= 15 digits, i.e. < 10^15 < 2^53) so raw text
+              // equality is guaranteed identical to CompareEncodedField's
+              // std::stod comparison.
+              size_t pos = 0;
+              if (f[pos] == '-') {
+                ++pos;
+              }
+              if (pos >= f.size() || (f.size() - pos) > 15) {
+                return false;
+              }
+              if (f[pos] == '0' && (pos + 1 < f.size() || f[0] == '-')) {
+                return false;
+              }
+              for (size_t i = pos; i < f.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(f[i]))) {
+                  return false;
+                }
+              }
+            }
+            if (key_out != nullptr) {
+              key_out->append(std::to_string(f.size()));
+              key_out->push_back('#');
+              key_out->append(f);
+            }
+          }
+          return true;
+        };
         if (relation->TotalRows() == 0) {
           // An empty candidate set is decisive: `x IN ()` is FALSE and
           // `x NOT IN ()` is TRUE even when x itself is NULL (no comparison
           // exists that could turn UNKNOWN).
           saw_null = false;
           found = false;
+        } else if (ctes.empty() && uncorrelated &&
+                   context.execution_runtime() != nullptr &&
+                   structural_members && LooksLikeStructJson(test)) {
+          const void* membership_node = expression.get();
+          auto [cached, inserted] =
+              context.execution_runtime()
+                  ->uncorrelated_membership_by_node.try_emplace(
+                      membership_node);
+          if (inserted || !cached->second.struct_built) {
+            cached->second.struct_built = true;
+            cached->second.struct_hash_eligible = true;
+            cached->second.struct_exact_keys.clear();
+            cached->second.struct_exact_rows.clear();
+            cached->second.struct_null_rows.clear();
+            cached->second.struct_null_probe_cache.clear();
+            std::unordered_set<std::string> seen_null_keys;
+            std::string row_key;
+            const Status iterated = row_source.ForEachRow([&](const Row& row) {
+              if (!cached->second.struct_hash_eligible || row.values_.empty()) {
+                return;
+              }
+              const Value projected =
+                  ProjectSubqueryRow(row, as_struct, &subquery_schema);
+              bool row_has_null = false;
+              if (!try_extract_struct_key(projected, &row_key, &row_has_null)) {
+                cached->second.struct_hash_eligible = false;
+                return;
+              }
+              if (row_has_null) {
+                if (seen_null_keys.insert(row_key).second) {
+                  cached->second.struct_null_rows.push_back(projected);
+                }
+              } else {
+                if (cached->second.struct_exact_keys.insert(row_key).second) {
+                  cached->second.struct_exact_rows.push_back(projected);
+                }
+              }
+            });
+            if (iterated != Status::kSuccess) {
+              context.execution_runtime()
+                  ->uncorrelated_membership_by_node.erase(cached);
+              return iterated;
+            }
+            if (!cached->second.struct_hash_eligible) {
+              cached->second.struct_exact_keys.clear();
+              cached->second.struct_exact_rows.clear();
+              cached->second.struct_null_rows.clear();
+            } else {
+              ++context.execution_runtime()->uncorrelated_hash_builds;
+            }
+          }
+          std::string probe_key;
+          bool probe_has_null = false;
+          if (cached->second.struct_hash_eligible &&
+              try_extract_struct_key(test, &probe_key, &probe_has_null)) {
+            ++context.execution_runtime()->uncorrelated_hash_probes;
+            if (!probe_has_null) {
+              if (cached->second.struct_exact_keys.contains(probe_key)) {
+                found = true;
+                hash_decided = true;
+              } else {
+                for (const Value& null_row : cached->second.struct_null_rows) {
+                  const auto compared = ThreeValuedEqualsImpl(test, null_row);
+                  if (!compared.HasValue()) {
+                    return compared.GetStatus();
+                  }
+                  if (compared.Value() < 0) {
+                    saw_null = true;
+                    break;
+                  }
+                }
+                hash_decided = true;
+              }
+            } else {
+              // A probe tuple carrying at least one NULL field can never match
+              // TRUE, only UNKNOWN or FALSE. Resolve once per distinct probe
+              // key against the deduplicated build tuples and memoize.
+              const auto cache_it =
+                  cached->second.struct_null_probe_cache.find(probe_key);
+              if (cache_it != cached->second.struct_null_probe_cache.end()) {
+                saw_null = cache_it->second;
+                hash_decided = true;
+              } else {
+                bool unknown_hit = false;
+                auto check_rows =
+                    [&](const std::vector<Value>& candidates) -> Status {
+                  for (const Value& candidate : candidates) {
+                    const auto compared =
+                        ThreeValuedEqualsImpl(test, candidate);
+                    if (!compared.HasValue()) {
+                      return compared.GetStatus();
+                    }
+                    if (compared.Value() < 0) {
+                      unknown_hit = true;
+                      break;
+                    }
+                  }
+                  return Status::kSuccess;
+                };
+                RETURN_IF_FAIL(check_rows(cached->second.struct_null_rows));
+                if (!unknown_hit) {
+                  RETURN_IF_FAIL(check_rows(cached->second.struct_exact_rows));
+                }
+                if (cached->second.struct_null_probe_cache.size() < 4096) {
+                  cached->second.struct_null_probe_cache.emplace(probe_key,
+                                                                 unknown_hit);
+                }
+                saw_null = unknown_hit;
+                hash_decided = true;
+              }
+            }
+          }
         } else if (ctes.empty() && uncorrelated &&
                    context.execution_runtime() != nullptr &&
                    !structural_members) {

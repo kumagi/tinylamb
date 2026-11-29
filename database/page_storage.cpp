@@ -122,9 +122,18 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
               1ULL << (sizeof(size_t) * 8 - 5)}));
     }
   }
-  auto cm = std::make_unique<CheckpointManager>(dbname_str,
-                                                tm.get(), pm->GetPool(),
-                                                checkpoint_interval);
+  std::unique_ptr<CheckpointManager> cm;
+  try {
+    cm = std::make_unique<CheckpointManager>(dbname_str, tm.get(),
+                                             pm->GetPool(),
+                                             checkpoint_interval);
+  } catch (const std::exception& ex) {
+    return StatusError(StatusCode::kIOError,
+                       std::string("CheckpointManager init failed: ") +
+                           ex.what());
+  } catch (...) {
+    return StatusError(StatusCode::kIOError, "CheckpointManager init failed");
+  }
   auto storage = std::unique_ptr<PageStorage>(
       new PageStorage(dbname, std::move(logger), std::move(pm), std::move(rm),
                       std::move(tm), std::move(cm)));

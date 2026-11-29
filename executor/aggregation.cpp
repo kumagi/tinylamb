@@ -583,7 +583,10 @@ StatusOr<bool> AggregationExecutor::TryFoldDistinctColumn(Row* dst) {
               continue;
             }
             if (!seen_codes.empty()) {
-              seen_codes[data.DictionaryCodeAt(row)] = 1;
+              const uint32_t code = data.DictionaryCodeAt(row);
+              if (code < seen_codes.size()) {
+                seen_codes[code] = 1;
+              }
             } else if (type == ValueType::kVarChar) {
               strings.insert(data.VarcharAt(row));
             } else {
@@ -982,7 +985,7 @@ StatusOr<bool> AggregationExecutor::TryFoldScan(Row* dst) {
         const auto type =
             aggregates_[i].expression->AsAggregateExpression().GetType();
         if (!col.has_null && type == AggregationType::kSum && col.has_min_max &&
-            col.min_int >= 0 &&
+            count <= (size_t{1} << 16) && col.min_int >= 0 &&
             col.max_int <= (std::numeric_limits<int64_t>::max() >> 16)) {
           partial.count += count;
           const int64_t* __restrict cells = col.int_cells.data();

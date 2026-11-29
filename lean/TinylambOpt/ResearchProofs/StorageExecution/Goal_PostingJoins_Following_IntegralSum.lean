@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e5645eefe9
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Following_IntegralSum
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e5645eefe9.V1 (filter_lt_prefix_filter_lt width_pow_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut drop_take_eq_take_drop getD_eq_getElem getD_toArray sum_flatMap_nat take_filter_prefix take_sum_split valid_lt valid_pairwise)
 
 open TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
@@ -121,20 +123,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
         obtain ⟨hc, hlb, hub⟩ := hres
         exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]; omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by
@@ -210,42 +198,6 @@ private theorem lower_eq_filter_lt_length {ys : List Nat} (hs : ys.Pairwise (· 
     _ = (ys.filter (fun x => decide (x < v))).length := by rw [← hsplit]
 
 
-private theorem filter_lt_prefix_filter_lt {ys : List Nat} (hs : ys.Pairwise (· ≤ ·))
-    {a b : Nat} (hab : a ≤ b) :
-    ys.filter (fun x => decide (x < b)) =
-      ys.filter (fun x => decide (x < a)) ++
-        ys.filter (fun x => decide (a ≤ x && x < b)) := by
-  induction ys with
-  | nil => simp
-  | cons x xs ih =>
-    have hs' := hs.tail
-    by_cases hxa : x < a
-    · have hxb : x < b := by omega
-      simp [hxa, hxb, ih hs']
-    · by_cases hxb : x < b
-      · have hax : a ≤ x := by omega
-        have hnil : xs.filter (fun y => decide (y < a)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hxa, hxb, hax, hnil, ih hs']
-      · have hnil_a : xs.filter (fun y => decide (y < a)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq]
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        have hnil_ab : xs.filter (fun y => decide (a ≤ y && y < b)) = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro y hy
-          simp only [decide_eq_true_eq, Bool.and_eq_true]
-          intro hboth
-          rcases hboth with ⟨hay, hby⟩
-          have hxy : x ≤ y := List.rel_of_pairwise_cons hs hy
-          omega
-        simp [hxa, hxb, hnil_a, hnil_ab, ih hs']
 
 
 private theorem slice_eq_filter {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (a b : Nat) :

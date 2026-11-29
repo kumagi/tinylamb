@@ -4,6 +4,8 @@ import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_23942b1d24
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e81f145ae6
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_59f6bbf559
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_58f12a973c
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -24,6 +26,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.OrdinalBucketModuloAndAffine
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_58f12a973c.V1 (lag_take_one)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd.V1 (max?_some_of_ne_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_59f6bbf559.V1 (unzig_zig)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e81f145ae6.V1 (lt_two_pow_width ubytes_le_iff uleb_len_le uleb_len_le_one uleb_len_le_succ uleb_len_pos uleb_len_succ width_eq width_le_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_23942b1d24.V1 (byteCount_mono)
@@ -58,14 +62,6 @@ private theorem uleb_len_le_ubytes (n : Nat) : (uleb n).length ≤ ubytes n := b
   exact (uleb_len_le n (ubytes n) hpos).mpr
     ((ubytes_le_iff n (ubytes n) hpos).mp (Nat.le_refl _))
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
 private theorem width_peak_le (xs : List Nat) (w : Nat) (hb : ∀ e ∈ xs, e < 2 ^ w) :
     width (peak xs) ≤ w := by
@@ -198,10 +194,6 @@ private theorem encode_lag_eq (p : Predict)
       congr 1
       exact ih (i + 1) (x :: h₁) (x :: h₂) (by simp [lag])
 
-private theorem lag_take_one (h : List Int) : lag (h.take 1) 0 = lag h 0 := by
-  cases h with
-  | nil => simp [lag]
-  | cons x xs => simp [lag]
 
 private theorem map_range_succ {α : Type} (f : Nat → α) : ∀ n : Nat,
     (List.range (n + 1)).map f = f 0 :: (List.range n).map (fun j => f (j + 1)) := by

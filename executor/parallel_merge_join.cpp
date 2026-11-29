@@ -525,8 +525,8 @@ void ParallelMergeJoin::EnsureMaterialized() {
   // (mirrors SharedBuildParallelHashJoin).
   // Evaluate both children: short-circuiting on a failed left child would
   // skip latching the right child's distinct failure.
-  const bool left_failed = FailWithChildOf(*left_);
-  const bool right_failed = FailWithChildOf(*right_);
+  const bool left_failed = left_ != nullptr && FailWithChildOf(*left_);
+  const bool right_failed = right_ != nullptr && FailWithChildOf(*right_);
   if (left_failed || right_failed) {
     return;
   }

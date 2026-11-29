@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_dc459a1cb0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8139b7f0ce
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_RotationCycle_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8139b7f0ce.V1 (beq_comm)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_dc459a1cb0.V1 (countP_le_of_imp eraseDups_range find?_sorted leNat leNat_total leNat_trans quantile_aux rank_bounds sort_pairwise sort_perm_eq sum_map_add_nat sum_map_zero sum_range_count sum_range_eq_single)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -98,8 +100,6 @@ private theorem residue_shift (q r k t : Nat) (_hq : 0 < q) (hr : r < q) (hk : k
       have hb2 : ((k + q - r) == t) = false := by simp [hne2]
       rw [hb1, hb2]
 
-private theorem beq_comm (a b : Nat) : (a == b) = (b == a) := by
-  cases hab : (a == b) <;> cases hba : (b == a) <;> simp_all
 
 private theorem mod_shift_eq (q s k i : Nat) (hq : 0 < q) (hk : k < q) :
     ((s + i) % q == k) = (i % q == (k + q - s % q) % q) := by

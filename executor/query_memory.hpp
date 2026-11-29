@@ -24,8 +24,10 @@ class QueryMemoryBudget {
  public:
   static QueryMemoryBudget& Global();
 
-  [[nodiscard]] size_t Limit() const { return limit_; }
-  [[nodiscard]] bool Unlimited() const { return limit_ == 0; }
+  [[nodiscard]] size_t Limit() const {
+    return limit_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool Unlimited() const { return Limit() == 0; }
   [[nodiscard]] size_t Used() const {
     return used_.load(std::memory_order_acquire);
   }
@@ -42,17 +44,19 @@ class QueryMemoryBudget {
   // Test helper: replace the limit (0 = unlimited). By default keeps linkage
   // to ProcessMemoryBudget::Global(); pass `isolate_from_process = true`
   // only in standalone unit tests of QueryMemoryBudget itself.
+  // Must only be called during single-threaded test setup/teardown when no
+  // concurrent reservations or releases are in flight.
   void ResetForTest(size_t limit_bytes, bool isolate_from_process = false);
 
  private:
   explicit QueryMemoryBudget(size_t limit_bytes);
   static size_t LimitFromEnv();
 
-  size_t limit_;
+  std::atomic<size_t> limit_;
   // 80% of limit_, precomputed: CanReserve runs once per buffered row.
-  size_t soft_{0};
+  std::atomic<size_t> soft_{0};
   std::atomic<size_t> used_{0};
-  bool test_isolated_{false};
+  std::atomic<bool> test_isolated_{false};
   static constexpr size_t kSoftFractionNum = 4;
   static constexpr size_t kSoftFractionDen = 5;  // spill at 80%
 };

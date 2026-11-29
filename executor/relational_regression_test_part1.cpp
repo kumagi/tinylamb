@@ -15,10 +15,14 @@
  */
 
 #include <cstddef>
+#include <limits>
 
+#include "common/memory_budget.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/relational_regression_test.hpp"
+#include "table/lstable_bridge.hpp"
+#include "table/table_statistics.hpp"
 
 namespace tinylamb {
 namespace {
@@ -925,6 +929,177 @@ TEST_F(RelationalRegressionTest, OrderedJoinDropsOnlyConsumedColumns) {
   }
   EXPECT_EQ(fact->schema.ColumnCount(), 4U);
   EXPECT_EQ(fact->rows.front().Count(), 4U);
+}
+
+TEST_F(RelationalRegressionTest,
+       OrderedJoinPreservesCompositeKeyMatchesWithStaleRowEstimates) {
+  using relational_detail::Relation;
+  const Schema fact_schema(
+      "ordered_fact",
+      {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+       Column("score", ValueType::kInt64),
+       Column("payload", ValueType::kInt64)});
+  TableStatistics estimated(fact_schema);
+  estimated.Assign(1'000'000, std::vector<ColumnStats>(4));
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, fact, rs_->CreateTable(writer, fact_schema));
+    for (int64_t i = 0; i < 2048; ++i) {
+      ASSERT_SUCCESS(
+          fact.Insert(writer.txn_,
+                      Row({Value(i % 8), Value((i / 8) % 8),
+                           i % 32 < 8 ? Value() : Value(i % 32), Value(i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        rs_->UpdateStatistics(writer, fact_schema.Name(), estimated));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  auto keys = std::make_shared<Relation>();
+  keys->schema = Schema(
+      "", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+           Column("score", ValueType::kInt64)});
+  keys->rows = {Row({Value(2), Value(3), Value(16)}),
+                Row({Value(2), Value(3), Value(25)}),
+                Row({Value(4), Value(1), Value(10)}),
+                Row({Value(2), Value(), Value(0)}),
+                Row({Value(4), Value(1), Value()})};
+  auto optional = std::make_shared<Relation>();
+  optional->schema = Schema(
+      "", {Column("k", ValueType::kInt64), Column("tag", ValueType::kVarChar)});
+  optional->rows = {Row({Value(2), Value("matched")})};
+  const relational_detail::CteMap ctes{{"keys", keys}, {"optional", optional}};
+  const auto col = [](const char* name, const char* column) {
+    return ColumnValueExp(ColumnName(name, column));
+  };
+  const auto eq = [&](const char* lhs, const char* rhs, const char* name) {
+    return BinaryExpressionExp(col("keys", lhs), BinaryOperation::kEquals,
+                               col(name, rhs));
+  };
+  SelectSource key_source;
+  key_source.table = "keys";
+  SelectSource fact_source;
+  fact_source.table = "ordered_fact";
+  fact_source.join_type = JoinType::kInner;
+  fact_source.join_condition = BinaryExpressionExp(
+      BinaryExpressionExp(eq("k1", "k1", "ordered_fact"), BinaryOperation::kAnd,
+                          eq("k2", "k2", "ordered_fact")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col("ordered_fact", "score"),
+                          BinaryOperation::kGreaterThan, col("keys", "score")));
+  SelectSource optional_source;
+  optional_source.table = "optional";
+  optional_source.join_type = JoinType::kLeft;
+  optional_source.join_condition = eq("k1", "k", "optional");
+  SelectStatement statement(
+      {NamedExpression("payload", col("ordered_fact", "payload")),
+       NamedExpression("score", col("keys", "score")),
+       NamedExpression("tag", col("optional", "tag"))},
+      {}, nullptr);
+  statement.SetSources({key_source, fact_source, optional_source});
+  using Match = std::tuple<std::optional<int64_t>, std::optional<int64_t>,
+                           std::optional<std::string>>;
+  std::vector<Match> expected;
+  for (int64_t i = 0; i < 2048; ++i) {
+    if (i % 64 == 26) {
+      expected.emplace_back(i, 16, "matched");
+      expected.emplace_back(i, 25, "matched");
+    } else if (i % 64 == 12) {
+      expected.emplace_back(i, 10, std::nullopt);
+    }
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, key_columns,
+      relational_detail::BuildColumnarTableFromRows(keys->schema, keys->rows));
+  auto columnar_keys = std::make_shared<Relation>();
+  columnar_keys->schema = keys->schema;
+  columnar_keys->SetColumnarTable(std::move(key_columns), true);
+  const relational_detail::CteMap columnar_ctes{{"keys", columnar_keys},
+                                                {"optional", optional}};
+  auto left_statement = statement;
+  auto left_fact_source = fact_source;
+  left_fact_source.join_type = JoinType::kLeft;
+  left_statement.SetSources({key_source, left_fact_source, optional_source});
+  auto expected_left = expected;
+  expected_left.emplace_back(std::nullopt, 0, "matched");
+  expected_left.emplace_back(std::nullopt, std::nullopt, std::nullopt);
+  std::ranges::sort(expected_left);
+
+  enum class Storage { kColumnCache, kPages, kTlcs };
+  for (const auto storage :
+       {Storage::kColumnCache, Storage::kPages, Storage::kTlcs}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    auto& memory = ProcessMemoryBudget::Global();
+    struct RestoreColumnarLimit {
+      ProcessMemoryBudget& memory;
+      size_t saved;
+      ~RestoreColumnarLimit() { memory.SetColumnarPoolLimitForTest(saved); }
+    } restore{memory, memory.ColumnarPoolLimit()};
+    if (storage == Storage::kColumnCache) {
+      auto reader = rs_->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                            reader.GetTable(fact_schema.Name()));
+      const auto cached = GetOrBuildLSTableStore(reader.txn_, *table, true);
+      ASSERT_NE(cached, nullptr);
+      ASSERT_FALSE(cached->blocks.empty());
+    } else {
+      memory.SetColumnarPoolLimitForTest(1);
+    }
+    if (storage == Storage::kPages) {
+      auto reader = rs_->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                            reader.GetTable(fact_schema.Name()));
+      table->SetLSTableStore(nullptr);
+      table->SetProjectedLSTableStore(nullptr);
+      (void)table->EvictIdleColumnarHeadroom(
+          std::numeric_limits<size_t>::max());
+    }
+    if (storage == Storage::kTlcs) {
+      auto writer = rs_->BeginContext();
+      ASSERT_SUCCESS(rs_->CompactTableToTlcs(writer, fact_schema.Name(),
+                                             /*write_checkpoint=*/true,
+                                             /*refresh_statistics=*/false));
+      ASSERT_SUCCESS(writer.PreCommit());
+    }
+    for (const bool columnar : {false, true}) {
+      SCOPED_TRACE(columnar);
+      for (const bool left_join : {false, true}) {
+        SCOPED_TRACE(left_join);
+        auto reader = rs_->BeginReadOnlyContext();
+        bool where_fully_applied = false;
+
+        ASSIGN_OR_ASSERT_FAIL(
+            Relation, result,
+            relational_detail::BuildInput(
+                reader, left_join ? left_statement : statement, nullptr,
+                columnar ? columnar_ctes : ctes, &where_fully_applied, nullptr,
+                false, columnar));
+
+        const auto payload = relational_detail::LocalColumnOffset(
+            result.schema, ColumnName("ordered_fact", "payload"));
+        const auto score = relational_detail::LocalColumnOffset(
+            result.schema, ColumnName("keys", "score"));
+        const auto tag = relational_detail::LocalColumnOffset(
+            result.schema, ColumnName("optional", "tag"));
+        ASSERT_TRUE(payload && score && tag);
+        const auto nullable_int = [](const Value& value) {
+          return value.IsNull() ? std::nullopt
+                                : std::optional<int64_t>(value.AsInt64());
+        };
+        std::vector<Match> actual;
+        ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
+          const auto value =
+              row[*tag].IsNull()
+                  ? std::nullopt
+                  : std::optional<std::string>(row[*tag].AsStringView());
+          actual.emplace_back(nullable_int(row[*payload]),
+                              nullable_int(row[*score]), value);
+        }));
+        std::ranges::sort(actual);
+        EXPECT_EQ(actual, left_join ? expected_left : expected);
+      }
+    }
+  }
 }
 
 TEST_F(RelationalRegressionTest, SharedCteFiltersBeforeCopyingConsumerColumns) {

@@ -3,6 +3,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a76e47462
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4dec190d36
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_23d647531d
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_TileTranspose_Lossless
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_23d647531d.V1 (testBit_foldl_row)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_40e0a35388.V1 (sum_testBit_eq_mod tile_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a76e47462.V1 (atByte_little file_testBit)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4dec190d36.V1 (tile_nonoverlap)
@@ -29,22 +31,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BitLayouts.TileTranspose
 
 
 
-private theorem testBit_foldl_row (f : Nat → Nat) (cond : Nat → Bool) (bs : List Nat)
-    (acc : Nat) (p : Nat) (hinj : ∀ a ∈ bs, ∀ b ∈ bs, f a = f b → a = b) :
-    ((bs.foldl (fun a b => if cond b then a ||| 2 ^ f b else a) acc).testBit p) =
-      (acc.testBit p || (bs.any (fun b => cond b && decide (f b = p)))) := by
-  induction bs generalizing acc with
-  | nil => simp
-  | cons b bs ih =>
-      simp only [List.foldl_cons, List.any_cons]
-      have hinj_bs : ∀ a ∈ bs, ∀ c ∈ bs, f a = f c → a = c :=
-        fun a ha c hc => hinj a (by simp [ha]) c (by simp [hc])
-      by_cases hc : cond b = true
-      · rw [if_pos hc]
-        rw [ih (acc ||| 2 ^ f b) hinj_bs]
-        simp only [Nat.testBit_or, Nat.testBit_two_pow, hc, Bool.true_and, Bool.or_assoc]
-      · have hc' : cond b = false := Bool.eq_false_iff.mpr hc
-        simp [hc', ih acc hinj_bs]
 
 private theorem testBit_image_fold (l : Layout) (w : Nat) (xs : List Nat) (p : Nat)
     (lxs : List (Nat × Nat)) (acc : Nat)

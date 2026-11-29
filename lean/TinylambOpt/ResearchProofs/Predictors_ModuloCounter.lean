@@ -2,6 +2,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f62bad6a9
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_329276fe3a
 import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_bd7b6ceda6
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_87915e2733
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -22,6 +24,8 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.ModuloCounter
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (bits_le_byteCount)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_87915e2733.V1 (frame_length_le_quote peak_encode_lt width_encode_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_bd7b6ceda6.V1 (byteCount_le_of_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f62bad6a9.V1 (lag_take_one)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_329276fe3a.V1 (byteCount_mono encode_length encode_lt_certificate encode_restore lt_two_pow_width max?_some_of_ne_nil ubytes_le_iff ubytes_mono uleb_len_eq_ubytes uleb_len_le_iff uleb_len_le_one uleb_len_le_succ uleb_len_pos uleb_len_succ unzig_zig width_eq width_le_iff width_mono)
@@ -49,11 +53,6 @@ set_option maxRecDepth 10000
 
 
 
-private theorem bits_le_byteCount (bits : Nat) : bits ≤ 8 * byteCount bits := by
-  unfold byteCount
-  have hm := Nat.mod_lt (bits + 7) (by decide : 0 < 8)
-  have hd := Nat.mod_add_div (bits + 7) 8
-  omega
 
 
 
@@ -64,64 +63,8 @@ private theorem bits_le_byteCount (bits : Nat) : bits ≤ 8 * byteCount bits := 
 
 
 
-private theorem peak_encode_lt (p : Predict) (side : Nat → Int)
-    (i : Nat) (h xs : List Int) (w : Nat)
-    (hc : certificate p side i h xs w) :
-    peak (encode p side i h xs) < 2 ^ w := by
-  have hall : ∀ e ∈ encode p side i h xs, e < 2 ^ w :=
-    encode_lt_certificate p side i h xs w hc
-  cases henc : encode p side i h xs with
-  | nil =>
-      simpa [peak, henc] using (Nat.pow_pos (by decide : (0 : Nat) < 2) : 0 < 2 ^ w)
-  | cons a as =>
-      obtain ⟨m, hm⟩ := max?_some_of_ne_nil (by simp : (a :: as) ≠ [])
-      have hmprops := List.max?_eq_some_iff.mp hm
-      have hmlt := hall m (by simpa [henc] using hmprops.1)
-      simpa [peak, henc, hm] using hmlt
 
-private theorem width_encode_le (p : Predict) (side : Nat → Int)
-    (i : Nat) (h xs : List Int) (w : Nat)
-    (hc : certificate p side i h xs w) :
-    width (peak (encode p side i h xs)) ≤ w := by
-  have hpk := peak_encode_lt p side i h xs w hc
-  by_cases h0 : peak (encode p side i h xs) = 0
-  · simp [h0, width]
-  · exact (width_le_iff (peak (encode p side i h xs)) w h0).mpr hpk
 
-private theorem frame_length_le_quote (p : Predict) (side : Nat → Int)
-    (i : Nat) (h xs : List Int) (w : Nat)
-    (hc : certificate p side i h xs w) :
-    (frame (encode p side i h xs)).length ≤ quote xs.length w := by
-  let es := encode p side i h xs
-  let w' := width (peak es)
-  have hes_len : es.length = xs.length := by
-    dsimp [es]
-    exact encode_length p side i h xs
-  have hw_le : w' ≤ w := by
-    dsimp [w', es]
-    exact width_encode_le p side i h xs w hc
-  have huleb_len : (uleb es.length).length = ubytes es.length := uleb_len_eq_ubytes es.length
-  have hpacklen : (pack w' es).length = byteCount (es.length * w') := by
-    simp [pack, little]
-  have hubpos : 0 < ubytes w := by unfold ubytes; omega
-  have hulebw : (uleb w').length ≤ ubytes w := by
-    have hbound : w' < 128 ^ (ubytes w) :=
-      Nat.lt_of_le_of_lt hw_le ((ubytes_le_iff w (ubytes w) hubpos).mp (Nat.le_refl _))
-    exact (uleb_len_le_iff w' (ubytes w) hubpos).mpr hbound
-  have hpack_bound : byteCount (es.length * w') ≤ byteCount (xs.length * w) := by
-    apply byteCount_mono
-    rw [hes_len]
-    exact Nat.mul_le_mul_left xs.length hw_le
-  have hframe_eq : (frame es).length =
-      1 + (uleb es.length).length + (uleb w').length + (pack w' es).length := by
-    change ([0] ++ uleb es.length ++ uleb w' ++ pack w' es).length = _
-    simp only [List.length_append, List.length_cons, List.length_nil]
-  have hquote_eq : quote xs.length w =
-      1 + ubytes xs.length + ubytes w + byteCount (xs.length * w) := rfl
-  rw [hframe_eq, hquote_eq, huleb_len, hpacklen, hes_len]
-  have hpack_bound2 : byteCount (xs.length * w') ≤ byteCount (xs.length * w) := by
-    simpa [hes_len] using hpack_bound
-  exact Nat.add_le_add (Nat.add_le_add_left hulebw (1 + ubytes xs.length)) hpack_bound2
 
 /-! ## goals -/
 

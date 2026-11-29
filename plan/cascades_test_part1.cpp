@@ -454,10 +454,13 @@ TEST(CascadesTest, OptimizeWithOrderingPropertyKeysOrderingColumns) {
   const GroupId root = memo.Build({"a"});
   SearchEngine search(std::move(memo), RuleSet::Default());
   ImplementationRuleSet implementation_rules;
+  PhysicalProperties unordered{.require_row_position = false};
   PhysicalProperties properties{.require_row_position = false,
                                 .ordering = {ColumnName("a")}};
 
-  // Act + Assert: optimization completes (with no plan) and does not crash.
+  // Act + Assert: ordering columns are reflected in the per-group cache key,
+  // and optimization with no implementation rules completes without crashing.
+  EXPECT_NE(properties.Key(), unordered.Key());
   std::optional<BestPlan> plan =
       search.Optimize(root, properties, implementation_rules);
   EXPECT_FALSE(plan.has_value());

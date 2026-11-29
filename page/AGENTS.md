@@ -26,9 +26,9 @@ Unbounded row blocks + LSM-Tree engines (`tinylamb_page`, shared with
   unlocks on destroy/`PageUnlock`. `PageReleaseLatch` drops only the latch
   while keeping the owning `shared_ptr` alive, for callees that receive the
   raw `Page*` after the latch is released.
-- `row_page.{hpp,cpp}` — unbounded row block (`std::vector<std::string> slots_`
-  + `committed_slots_` + `committed_lsns_`, up to `kMaxSlotsPerBlock = 4096`
-  slots per block; dynamic strings with a byte admission budget for new writes).
+- `row_page.{hpp,cpp}` — packed row block (`PackedSlots live_packed_`
+  + `PackedSlots committed_packed_` + `committed_lsns_`, up to `kMaxSlotsPerBlock = 4096`
+  slots per block; contiguous byte buffers with a byte admission budget for new writes).
 - `row_position.hpp` — `RowPosition{page_id, slot}` row-lock and MVCC
   granularity unit.
 

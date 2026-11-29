@@ -166,7 +166,8 @@ int SetEnv(const char* name, const char* value, int overwrite) {
     errno = EINVAL;
     return -1;
   }
-  if (overwrite == 0 && std::getenv(name) != nullptr) {  // NOLINT(concurrency-mt-unsafe)
+  if (overwrite == 0 &&
+      std::getenv(name) != nullptr) {  // NOLINT(concurrency-mt-unsafe)
     return 0;
   }
   const errno_t err = ::_putenv_s(name, value);
@@ -410,9 +411,12 @@ int RunProcess(
   argv.push_back(nullptr);
 
   std::vector<std::string> environment;
-  for (char** entry = Environment(); entry != nullptr && *entry != nullptr;
-       ++entry) {
-    environment.emplace_back(*entry);
+  {
+    std::scoped_lock lk(ProcessEnvironmentMutex());
+    for (char** entry = Environment(); entry != nullptr && *entry != nullptr;
+         ++entry) {
+      environment.emplace_back(*entry);
+    }
   }
   for (const auto& [key, value] : env_overrides) {
     const std::string prefix = key + "=";
@@ -751,6 +755,13 @@ uint64_t PhysicalMemoryBytes() noexcept {
   }
 #endif
   return total;
+#elif defined(TINYLAMB_OS_WINDOWS)
+  MEMORYSTATUSEX st{};
+  st.dwLength = sizeof(st);
+  if (!::GlobalMemoryStatusEx(&st)) {
+    return 0;
+  }
+  return static_cast<uint64_t>(st.ullTotalPhys);
 #else
   return 0;
 #endif

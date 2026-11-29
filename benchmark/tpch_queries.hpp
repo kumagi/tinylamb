@@ -230,11 +230,11 @@ inline constexpr std::array<std::string_view, 22> kTpchBenchmarkQueries = {
     R"sql(SELECT cntrycode, COUNT(*) AS numcust, sum(c_acctbal) AS totacctbal
       FROM (SELECT substr(c_phone, 1, 2) AS cntrycode, c_acctbal
             FROM customer WHERE substr(c_phone, 1, 2)
-              IN ('10', '19', '14', '22', '23', '31', '13')
+              IN ('13', '31', '23', '29', '30', '18', '17')
             AND c_acctbal >
               (SELECT avg(c_acctbal) FROM customer WHERE c_acctbal > 0.00
                AND substr(c_phone, 1, 2)
-                 IN ('10', '19', '14', '22', '23', '31', '13'))
+                 IN ('13', '31', '23', '29', '30', '18', '17'))
             AND c_custkey NOT IN (SELECT o_custkey FROM orders)) custsale
       GROUP BY cntrycode ORDER BY cntrycode;)sql"};
 

@@ -1218,22 +1218,15 @@ void ColumnarColumn::AppendSliceFrom(const ColumnarColumn& src,
 namespace {
 
 inline size_t Utf8CodepointStep(std::string_view s, size_t i) noexcept {
-  const auto c = static_cast<unsigned char>(s[i]);
-  if ((c & 0x80U) == 0U) {
-    return 1;
+  // Match AST/Bytecode/Batch UTF-8 counting: every non-continuation byte
+  // (`(c & 0xC0) != 0x80`) starts a character, followed by any immediately
+  // trailing continuation bytes.
+  size_t next = i + 1;
+  while (next < s.size() &&
+         (static_cast<unsigned char>(s[next]) & 0xC0U) == 0x80U) {
+    ++next;
   }
-  if ((c & 0xE0U) == 0xC0U) {
-    return (i + 1 < s.size()) ? 2 : 1;
-  }
-  if ((c & 0xF0U) == 0xE0U) {
-    return (i + 2 < s.size()) ? 3 : (i + 1 < s.size() ? 2 : 1);
-  }
-  if ((c & 0xF8U) == 0xF0U) {
-    return (i + 3 < s.size())   ? 4
-           : (i + 2 < s.size()) ? 3
-                                : (i + 1 < s.size() ? 2 : 1);
-  }
-  return 1;
+  return next - i;
 }
 
 }  // namespace
@@ -1244,12 +1237,20 @@ std::string_view SliceUtf8SubstringView(std::string_view s, int64_t start,
   if (s.empty() || (has_length && length <= 0)) {
     return {};
   }
+  size_t first_cp = 0;
+  while (first_cp < s.size() &&
+         (static_cast<unsigned char>(s[first_cp]) & 0xC0U) == 0x80U) {
+    ++first_cp;
+  }
+  if (first_cp >= s.size()) {
+    return {};
+  }
   size_t actual_start = 0;
   if (start > 0) {
     actual_start = static_cast<size_t>(start - 1);
   } else if (start < 0) {
     size_t total_cps = 0;
-    for (size_t i = 0; i < s.size(); i += Utf8CodepointStep(s, i)) {
+    for (size_t i = first_cp; i < s.size(); i += Utf8CodepointStep(s, i)) {
       ++total_cps;
     }
     // total_cps (>= 0) + start is UB only when start == INT64_MIN; in that
@@ -1259,11 +1260,11 @@ std::string_view SliceUtf8SubstringView(std::string_view s, int64_t start,
                                      : static_cast<int64_t>(total_cps) + start;
     actual_start = signed_start > 0 ? static_cast<size_t>(signed_start) : 0;
   }
-  if (actual_start >= s.size()) {
-    // Since every code point takes >= 1 byte, total_cps <= s.size().
+  if (actual_start >= s.size() - first_cp) {
+    // Since every code point takes >= 1 byte, total_cps <= s.size() - first_cp.
     return {};
   }
-  if (actual_start == 0 && has_length) {
+  if (first_cp == 0 && actual_start == 0 && has_length) {
     const auto len_u = static_cast<size_t>(length);
     if (len_u <= s.size()) {
       unsigned char any_non_ascii = 0;
@@ -1275,7 +1276,7 @@ std::string_view SliceUtf8SubstringView(std::string_view s, int64_t start,
       }
     }
   }
-  size_t byte_start = 0;
+  size_t byte_start = first_cp;
   for (size_t cp = 0; cp < actual_start && byte_start < s.size(); ++cp) {
     byte_start += Utf8CodepointStep(s, byte_start);
   }
@@ -1317,6 +1318,9 @@ bool ColumnarColumn::AppendSubstringFrom(const ColumnarColumn& src,
     }
     if (!is_uniform || type != ValueType::kVarChar || is_interval) {
       return false;
+    }
+    if (has_null) {
+      nulls.resize(prev_rows + count, 0);
     }
     strings.resize(prev_rows + count);
     for (size_t i = 0; i < count; ++i) {
@@ -1523,8 +1527,8 @@ CompiledColumnarProjection CompiledColumnarProjection::Compile(
            c0.Type() != ValueType::kVarChar)) {
         return false;
       }
-      // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
-      // (branchless_coalesce_sound)
+      // Columnar scan pushdown for COALESCE(col0, col1) on matching column
+      // types (no dedicated Lean theorem in BranchlessJitCodegen.lean yet).
       item.kind = Kind::kNullCoalesce;
       item.src_col = static_cast<slot_t>(*off0);
       item.alt_col = static_cast<slot_t>(*off1);
@@ -2042,6 +2046,9 @@ StatusOr<std::optional<std::shared_ptr<ColumnarTable>>> TryProjectColumnarTable(
                 col.ints[i] = c1.IntAt(r);
               } else {
                 col.ints[i] = 0;
+                if (out_nulls.empty()) {
+                  out_nulls.resize(row_cnt, 0);
+                }
                 out_nulls[i] = 1;
                 any_out_null = true;
               }
@@ -2057,6 +2064,9 @@ StatusOr<std::optional<std::shared_ptr<ColumnarTable>>> TryProjectColumnarTable(
                 col.doubles[i] = c1.DoubleAt(r);
               } else {
                 col.doubles[i] = 0.0;
+                if (out_nulls.empty()) {
+                  out_nulls.resize(row_cnt, 0);
+                }
                 out_nulls[i] = 1;
                 any_out_null = true;
               }
@@ -2071,6 +2081,9 @@ StatusOr<std::optional<std::shared_ptr<ColumnarTable>>> TryProjectColumnarTable(
               } else if (!c1.IsNull(r)) {
                 col.strings[i] = c1.StringAt(r);
               } else {
+                if (out_nulls.empty()) {
+                  out_nulls.resize(row_cnt, 0);
+                }
                 out_nulls[i] = 1;
                 any_out_null = true;
               }

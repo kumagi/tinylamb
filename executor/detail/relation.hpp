@@ -85,9 +85,16 @@ struct Relation {
   void ReleaseCharge();
   [[nodiscard]] static bool HasAmpleMemoryBudget();
   void EnsureSpill();
+  // Floor cap for a single Relation's unspilled resident buffer under tight
+  // OOC budgets (<= 2 GiB). Under larger configured memory budgets, scales to
+  // 1/8 of ProcessMemoryBudget (up to 4 GiB) via MaxResidentRelationBytes().
+  static constexpr size_t kMaxResidentRelationBytes = size_t{64} << 20;
+  [[nodiscard]] static size_t MaxResidentRelationBytes() noexcept;
+
   void AddRow(Row row);
   void AddRowWithKnownBytes(Row row, size_t bytes, size_t flush_granularity) {
     if (columnar == nullptr && !spill && !spill_tail_ && extra_spills.empty() &&
+        charged_bytes_ + bytes <= MaxResidentRelationBytes() &&
         QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_) &&
         pending_charge_ + bytes < flush_granularity) [[likely]] {
       uniform_cell_types = false;
@@ -125,7 +132,8 @@ struct Relation {
   // read-only ForEachRow path there).
   template <typename Fn>
   bool ForEachMutableRow(Fn&& fn) {
-    if (HasColumnarOnly() || spill || spill_tail_ || !extra_spills.empty()) {
+    if ((columnar != nullptr && columnar->total_rows > 0) || spill ||
+        spill_tail_ || !extra_spills.empty()) {
       return false;
     }
     for (Row& row : rows) {

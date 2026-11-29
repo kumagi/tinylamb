@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,14 +16,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_BalanceFloor_ShardAdmission
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825.V1 (gen steps)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.BalanceFloor
 
 -- 真偽確認: 小さい全探索では常に成り立つ。
-private def gen : Nat → List (List Nat)
-  | 0 => [[]]
-  | n + 1 => let p := gen n; p ++ p.flatMap (fun xs => [0 :: xs, 1 :: xs, 2 :: xs, 3 :: xs])
 
 private def probe (n : Nat) : Bool :=
   let ls := gen n
@@ -37,8 +36,6 @@ private def probe (n : Nat) : Bool :=
 #eval probe 4
 
 -- The signed steps used by BalanceFloor.agg.reference.
-private def steps (xs : List Nat) : List Int :=
-  xs.map (fun x => if x % 2 == 0 then ((x / 2 : Nat) : Int) else -((x / 2 + 1 : Nat) : Int))
 
 -- A fold maintaining (running sum, minimum prefix sum) for a list of steps.
 private def smStep (p : Int × Int) (x : Int) : Int × Int :=

@@ -529,7 +529,7 @@ TEST_F(AnalyticalFeaturesTest, PipeSyntaxComposesOperators) {
       RunSql(engine_.get(), context_.get(),
              "SELECT k FROM p |> UNION ALL (SELECT c FROM q) "
              "|> AGGREGATE COUNT(*)");
-  ASSERT_EQ(set_op.size(), 3U);
+  ASSERT_EQ(set_chain.size(), 1U);
   EXPECT_EQ(set_chain[0][0].value.int_value, 6);
 
   // `|> AS name` renames the pipe input for later operators.

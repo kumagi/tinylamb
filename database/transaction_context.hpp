@@ -74,8 +74,8 @@ class TransactionContext {
     stats_.clear();
     o.tables_.clear();
     o.stats_.clear();
-    evaluation_context_ = nullptr;
-    execution_runtime_ = nullptr;
+    evaluation_context_ = o.evaluation_context_;
+    execution_runtime_ = o.execution_runtime_;
     o.evaluation_context_ = nullptr;
     o.execution_runtime_ = nullptr;
     return *this;
@@ -106,6 +106,11 @@ class TransactionContext {
   Status Abort() {
     const bool catalog_dirty = txn_.IsCatalogDirty();
     Status status = txn_.Abort();
+    {
+      std::scoped_lock lock(cache_mutex_);
+      tables_.clear();
+      stats_.clear();
+    }
     // T485: the rollback revives (or drops) uncommitted catalog entries,
     // but the epoch counter never unwinds -- without the bump, a stamp
     // taken from the transaction-local view would keep claiming that

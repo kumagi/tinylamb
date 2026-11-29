@@ -118,7 +118,8 @@ def main() -> int:
                 # Findings archive dirs (issue #33, e.g. .fuzz_findings_small)
                 # are swept recursively, but only with --fuzz-artifacts.
                 if (entry.is_dir() and args.fuzz_artifacts
-                        and is_artifact(entry.name, True)):
+                        and any(fnmatch.fnmatch(entry.name, pattern)
+                                for pattern in FUZZ_PATTERNS)):
                     # .fuzz_findings* is an add-only evidence store: retiring a
                     # finding must go through `fuzz_collector.py --retire` so
                     # retired.jsonl records the decision. A sweep must never

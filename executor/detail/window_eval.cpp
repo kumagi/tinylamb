@@ -78,26 +78,26 @@
 namespace tinylamb::relational_detail {
 
 // Hash of a PARTITION BY key tuple. It only has to agree with the partition
-// equality in the safe direction -- equal tuples must hash equally -- which is
-// exactly the canonicalization std::hash<Value> already applies: NULL is one
-// pattern, NaN folds to one pattern, and interval-shaped text hashes as the
-// interval it renders. A collision (an INT64 and a UINT64 sharing bits, say) is
-// harmless because the equality still decides.
+// equality in the safe direction -- equal tuples must hash equally. Every
+// non-interval VARCHAR component is hashed directly with
+// HashFoldedForCollation (matching WorkTableRowHash), so binary-tagged,
+// CI-tagged, and untagged equal strings always produce the same hash
+// regardless of collation tag. Other types delegate to std::hash<Value>
+// (which canonicalizes NULL, NaN, and interval values). A collision (e.g. a
+// case-sensitive VARCHAR pair, or an INT64 and a UINT64 sharing bits) is
+// harmless because PartitionKeyEq still decides.
 size_t WindowPartitionKeyHash(const std::vector<Value>& key) {
   uint64_t hash = 0x9e3779b97f4a7c15ULL;
-  // EqualUnderCollation folds BOTH sides when either operand is CI, so a key
-  // containing any CI value must fold every VARCHAR component the same way.
-  const bool any_ci = std::ranges::any_of(key, [](const Value& v) {
-    return v.type == ValueType::kVarChar &&
-           CollationOf(v) == Collation::kCaseInsensitive;
-  });
+  // EqualUnderCollation folds BOTH sides when either operand is CI, and
+  // ignores collation tags when comparing binary vs untagged strings. Hash
+  // every non-interval VARCHAR with HashFoldedForCollation directly so equal
+  // tuples always land in the same bucket.
   for (const Value& value : key) {
-    const Value canonical =
-        (any_ci && value.type == ValueType::kVarChar)
-            ? ApplyCollation(value, Collation::kCaseInsensitive)
-            : value;
-    hash ^= std::hash<Value>()(canonical) + 0x9e3779b97f4a7c15ULL +
-            (hash << 6) + (hash >> 2);
+    const uint64_t h = (value.type == ValueType::kVarChar && !value.IsNull() &&
+                        !value.IsInterval())
+                           ? HashFoldedForCollation(value.value.varchar_value)
+                           : static_cast<uint64_t>(std::hash<Value>()(value));
+    hash ^= h + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
   }
   return static_cast<size_t>(hash);
 }
@@ -344,15 +344,21 @@ double NumericOf(const Value& value) {
   return std::numeric_limits<double>::quiet_NaN();
 }
 
-// RANGE frame arithmetic widens INT64 keys to ExtendedFloat so differences
-// near 2^63 stay exact. A UINT64 cell stores raw bits in `int_value` with an
-// `IsUnsigned()` tag, so a plain signed cast would flip the magnitude (and
-// ordering) of values above 2^63; reinterpret those bits as uint64 first.
+// RANGE frame arithmetic widens INT64 and DOUBLE keys to ExtendedFloat so
+// differences near 2^63 stay exact and DOUBLE keys never reinterpret raw bits
+// as integers. A UINT64 cell stores raw bits in `int_value` with an
+// `IsUnsigned()` tag, so reinterpret those bits as uint64 first.
 platform::ExtendedFloat FrameNumericOf(const Value& value) {
-  return value.IsUnsigned()
-             ? static_cast<platform::ExtendedFloat>(
-                   static_cast<uint64_t>(value.value.int_value))
-             : static_cast<platform::ExtendedFloat>(value.value.int_value);
+  if (value.type == ValueType::kDouble) {
+    return static_cast<platform::ExtendedFloat>(NumericOf(value));
+  }
+  if (value.type == ValueType::kInt64) {
+    return value.IsUnsigned()
+               ? static_cast<platform::ExtendedFloat>(
+                     static_cast<uint64_t>(value.value.int_value))
+               : static_cast<platform::ExtendedFloat>(value.value.int_value);
+  }
+  return static_cast<platform::ExtendedFloat>(NumericOf(value));
 }
 
 std::string ElementSqlTypeOf(const Value& value) {
@@ -397,31 +403,21 @@ bool DistanceWithin(const Value& key, const Value& candidate, double off,
 
 // Exact candidate <= key + off / candidate >= key - off.  DESC orderings
 // mirror RANGE boundaries around the current key, which needs the flipped
-// comparisons DistanceWithin does not express; INT64 limits stay in long
-// double so key +/- off cannot wrap.
+// comparisons DistanceWithin does not express; INT64 limits stay in
+// ExtendedFloat so key +/- off cannot wrap.
 bool CandidateAtMostKeyPlusOffset(const Value& candidate, const Value& key,
                                   double off) {
-  const bool key_int = key.type == ValueType::kInt64;
   const platform::ExtendedFloat limit =
-      key_int ? FrameNumericOf(key) + static_cast<platform::ExtendedFloat>(off)
-              : static_cast<platform::ExtendedFloat>(NumericOf(key) + off);
-  const platform::ExtendedFloat cand =
-      candidate.type == ValueType::kInt64
-          ? FrameNumericOf(candidate)
-          : static_cast<platform::ExtendedFloat>(NumericOf(candidate));
+      FrameNumericOf(key) + static_cast<platform::ExtendedFloat>(off);
+  const platform::ExtendedFloat cand = FrameNumericOf(candidate);
   return cand <= limit;
 }
 
 bool CandidateAtLeastKeyMinusOffset(const Value& candidate, const Value& key,
                                     double off) {
-  const bool key_int = key.type == ValueType::kInt64;
   const platform::ExtendedFloat limit =
-      key_int ? FrameNumericOf(key) - static_cast<platform::ExtendedFloat>(off)
-              : static_cast<platform::ExtendedFloat>(NumericOf(key) - off);
-  const platform::ExtendedFloat cand =
-      candidate.type == ValueType::kInt64
-          ? FrameNumericOf(candidate)
-          : static_cast<platform::ExtendedFloat>(NumericOf(candidate));
+      FrameNumericOf(key) - static_cast<platform::ExtendedFloat>(off);
+  const platform::ExtendedFloat cand = FrameNumericOf(candidate);
   return cand >= limit;
 }
 
@@ -1033,17 +1029,6 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         if (!opt_bound.has_value()) {
           return std::nullopt;
         }
-        // RANGE `0 PRECEDING` is defined as CURRENT ROW, i.e. the bound is
-        // the last row of the current row's peer group. The value scan below
-        // is capped at `position`, which would truncate a peer group to its
-        // first row.
-        const bool zero_interval = opt_bound->is_interval &&
-                                   opt_bound->interval.months == 0 &&
-                                   opt_bound->interval.days == 0;
-        if ((!opt_bound->is_interval && opt_bound->numeric == 0.0) ||
-            zero_interval) {
-          return peer_end[position];
-        }
         const Value& key = order_values[position][0];
         if (key.IsNull()) {
           return peer_end[position];
@@ -1059,6 +1044,14 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
               interval_boundary_days(key, asc ? -1 : 1, opt_bound->interval);
           if (!boundary.has_value()) {
             return std::nullopt;
+          }
+          // RANGE `0 PRECEDING` is defined as CURRENT ROW, i.e. the bound is
+          // the last row of the current row's peer group. The value scan below
+          // is capped at `position`, which would truncate a peer group to its
+          // first row.
+          if (opt_bound->interval.months == 0 &&
+              opt_bound->interval.days == 0 && opt_bound->interval.nanos == 0) {
+            return peer_end[position];
           }
           for (size_t j = 0; j <= position; ++j) {
             const Value& candidate = order_values[j][0];
@@ -1081,6 +1074,9 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
               StatusError(StatusCode::kInvalidArgument,
                           "RANGE numeric offset requires a numeric order key");
           return std::nullopt;
+        }
+        if (off == 0.0) {
+          return peer_end[position];
         }
         const bool key_int = key.type == ValueType::kInt64;
         const platform::ExtendedFloat asc_limit =
@@ -1967,7 +1963,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       p = p_value.value.double_value;
     } else if (p_value.type == ValueType::kInt64) {
       p = static_cast<double>(p_value.value.int_value);
-    } else {
+    } else if (p_value.type == ValueType::kVarChar) {
       // std::stod silently ignores trailing garbage unless the consumed-byte
       // count is checked; '0.5junk' must not be accepted as a valid p.
       const std::string text(p_value.value.varchar_value);
@@ -1980,6 +1976,9 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       } catch (...) {
         return Value();
       }
+    } else {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PERCENTILE argument must be numeric");
     }
     if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -5196,12 +5195,28 @@ bool HasWindowFunctions(const SelectStatement& statement) {
 
 namespace {
 
+struct QualifyAliasMap {
+  std::unordered_map<std::string, Expression> entries;
+  std::unordered_set<std::string> ambiguous;
+
+  void Add(const std::string& name, const Expression& expr) {
+    if (name.empty()) {
+      return;
+    }
+    auto [it, inserted] = entries.emplace(name, expr);
+    if (!inserted && ((it->second == nullptr) != (expr == nullptr) ||
+                      (it->second != nullptr && expr != nullptr &&
+                       it->second->ToString() != expr->ToString()))) {
+      ambiguous.insert(name);
+    }
+  }
+};
+
 // QUALIFY may reference select-list aliases; inline them so filtering works
 // against pre-projection rows.  Real FROM columns win over aliases.
-Expression InlineAliases(
-    const Expression& expression,
-    const std::unordered_map<std::string, Expression>& aliases,
-    const Schema& schema) {
+Expression InlineAliases(const Expression& expression,
+                         const QualifyAliasMap& aliases, const Schema& schema,
+                         Status* error = nullptr) {
   if (!expression) {
     return expression;
   }
@@ -5211,32 +5226,39 @@ Expression InlineAliases(
       if (!name.schema.empty() || schema.Offset(name) >= 0) {
         return expression;
       }
-      const auto found = aliases.find(name.name);
-      return found != aliases.end() ? found->second : expression;
+      if (aliases.ambiguous.contains(name.name)) {
+        if (error != nullptr && error->ok()) {
+          *error = StatusError(StatusCode::kInvalidArgument,
+                               "ambiguous column " + name.name);
+        }
+        return expression;
+      }
+      const auto found = aliases.entries.find(name.name);
+      return found != aliases.entries.end() ? found->second : expression;
     }
     case TypeTag::kBinaryExp:
       return BinaryExpressionExp(
           InlineAliases(expression->AsBinaryExpression().Left(), aliases,
-                        schema),
+                        schema, error),
           expression->AsBinaryExpression().Op(),
           InlineAliases(expression->AsBinaryExpression().Right(), aliases,
-                        schema));
+                        schema, error));
     case TypeTag::kUnaryExp:
       return UnaryExpressionExp(
           InlineAliases(expression->AsUnaryExpression().Child(), aliases,
-                        schema),
+                        schema, error),
           expression->AsUnaryExpression().Op());
     case TypeTag::kCaseExp: {
       const auto& value = expression->AsCaseExpression();
       std::vector<std::pair<Expression, Expression>> clauses;
       clauses.reserve(value.when_clauses_.size());
       for (const auto& [condition, result] : value.when_clauses_) {
-        clauses.emplace_back(InlineAliases(condition, aliases, schema),
-                             InlineAliases(result, aliases, schema));
+        clauses.emplace_back(InlineAliases(condition, aliases, schema, error),
+                             InlineAliases(result, aliases, schema, error));
       }
       return CaseExpressionExp(
           std::move(clauses),
-          InlineAliases(value.else_clause_, aliases, schema));
+          InlineAliases(value.else_clause_, aliases, schema, error));
     }
     case TypeTag::kFunctionCallExp:
       return FunctionCallExp(
@@ -5244,7 +5266,7 @@ Expression InlineAliases(
             std::vector<Expression> out;
             for (const Expression& argument :
                  expression->AsFunctionCallExpression().Args()) {
-              out.push_back(InlineAliases(argument, aliases, schema));
+              out.push_back(InlineAliases(argument, aliases, schema, error));
             }
             return out;
           }());
@@ -5261,7 +5283,7 @@ Expression InlineAliases(
         if (!child) {
           continue;
         }
-        Expression mapped = InlineAliases(child, aliases, schema);
+        Expression mapped = InlineAliases(child, aliases, schema, error);
         if (mapped != child) {
           changed = true;
           child = std::move(mapped);
@@ -5358,14 +5380,12 @@ Status FinalizeWindowedStatement(TransactionContext& context,
                                  WindowedInput* result) {
   std::vector<NamedExpression> rewritten_select;
   rewritten_select.reserve(statement.SelectList().size());
-  std::unordered_map<std::string, Expression> aliases;
-  aliases.reserve(statement.SelectList().size());
+  QualifyAliasMap aliases;
+  aliases.entries.reserve(statement.SelectList().size());
   for (const NamedExpression& projection : statement.SelectList()) {
     Expression rebuilt = Rebuild(projection.expression, replacements);
     rewritten_select.emplace_back(projection.name, rebuilt);
-    if (!projection.name.empty()) {
-      aliases.emplace(projection.name, rebuilt);
-    }
+    aliases.Add(projection.name, rebuilt);
   }
   std::vector<SelectStatement::OrderByTerm> rewritten_order;
   rewritten_order.reserve(statement.OrderBy().size());
@@ -5377,9 +5397,11 @@ Status FinalizeWindowedStatement(TransactionContext& context,
   result->statement->SetOrderBy(std::move(rewritten_order));
 
   if (statement.Qualify()) {
+    Status alias_error{Status::kSuccess};
     Expression qualify =
         InlineAliases(Rebuild(statement.Qualify(), replacements), aliases,
-                      window_output.schema);
+                      window_output.schema, &alias_error);
+    RETURN_IF_FAIL(alias_error);
     RETURN_IF_FAIL(
         FilterRelation(context, &window_output, {qualify}, outer, ctes));
   }
@@ -5413,15 +5435,15 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   CollectWindows(statement.Qualify(), &windows);
   if (windows.empty()) {
     if (statement.Qualify()) {
-      std::unordered_map<std::string, Expression> aliases;
-      aliases.reserve(statement.SelectList().size());
+      QualifyAliasMap aliases;
+      aliases.entries.reserve(statement.SelectList().size());
       for (const NamedExpression& projection : statement.SelectList()) {
-        if (!projection.name.empty()) {
-          aliases.emplace(projection.name, projection.expression);
-        }
+        aliases.Add(projection.name, projection.expression);
       }
-      Expression qualify =
-          InlineAliases(statement.Qualify(), aliases, input.schema);
+      Status alias_error{Status::kSuccess};
+      Expression qualify = InlineAliases(statement.Qualify(), aliases,
+                                         input.schema, &alias_error);
+      RETURN_IF_FAIL(alias_error);
       RETURN_IF_FAIL(FilterRelation(context, &input, {qualify}, outer, ctes));
     }
     result.input = std::move(input);
@@ -5433,14 +5455,14 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RANK_BOUND") != nullptr;
   if (!rank_bound_disabled && windows.size() == 1 && statement.Qualify()) {
     const auto* window = windows.begin()->first;
-    std::unordered_map<std::string, Expression> aliases;
+    QualifyAliasMap aliases;
     for (const auto& projection : statement.SelectList()) {
-      if (!projection.name.empty()) {
-        aliases.emplace(projection.name, projection.expression);
-      }
+      aliases.Add(projection.name, projection.expression);
     }
+    Status alias_error{Status::kSuccess};
     const auto qualify =
-        InlineAliases(statement.Qualify(), aliases, input.schema);
+        InlineAliases(statement.Qualify(), aliases, input.schema, &alias_error);
+    RETURN_IF_FAIL(alias_error);
     if (window->function == "RANK" && window->args.empty() &&
         !window->where_filter && !window->distinct &&
         window->inner_order_by.empty() && !window->inner_limit &&
@@ -5838,15 +5860,26 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   }
 
   RETURN_IF_FAIL(input.EnsureRowsMaterializedChecked());
+  const bool input_had_spill = input.HasSpill();
+  const bool input_uniform_cell_types = input.uniform_cell_types;
   std::vector<Row> rows;
-  if (!input.HasSpill()) {
+  QueryMemoryCharge spilled_rows_charge;
+  if (!input_had_spill) {
     // Keep the input's charge alive while the windows borrow these rows.
     // Moving the resident rows avoids copying every string and Value twice.
     rows = std::move(input.rows);
   } else {
     rows.reserve(input.TotalRows());
+    size_t materialized_bytes = 0;
     RETURN_IF_FAIL(
-        input.ForEachRow([&rows](const Row& row) { rows.push_back(row); }));
+        input.ForEachRow([&rows, &materialized_bytes](const Row& row) {
+          materialized_bytes += EstimateRowBytes(row);
+          rows.push_back(row);
+        }));
+    spilled_rows_charge.Add(materialized_bytes);
+    // Drop the spilled input's resident prefix and spill files now that
+    // `rows` owns the materialized copy under `spilled_rows_charge`.
+    input.ResetContents();
   }
   if (auto* runtime_stats = context.execution_runtime()) {
     runtime_stats->window_input_rows += rows.size();
@@ -5884,7 +5917,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                               QueryParallelWorkerLimit(
                                   std::thread::hardware_concurrency())});
 
-  if (!rank_bound && !input.HasSpill() && !rows.empty() && win_count > 0) {
+  if (!rank_bound && !input_had_spill && !rows.empty() && win_count > 0) {
     const std::string first_layout_key = WindowLayoutKey(*win_nodes[0]);
     bool single_layout = true;
     std::vector<std::optional<size_t>> prefix_slots(win_count);
@@ -5912,7 +5945,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                             .outer = outer,
                             .ctes = &ctes,
                             .schema = &base_schema,
-                            .uniform_cell_types = input.uniform_cell_types};
+                            .uniform_cell_types = input_uniform_cell_types};
       ASSIGN_OR_RETURN(
           WindowOrderLayout, built_layout,
           (BuildWindowOrderLayout(*win_nodes[0], rows, runtime, std::nullopt,
@@ -5940,7 +5973,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
             WindowColTypeSummary& summary = local_types[w];
             const auto eval_result = TryComputeColumnPrefixImpl(
                 *win_nodes[w], rows, *prefix_slots[w], ordered,
-                partition.peer_end, base_schema, input.uniform_cell_types,
+                partition.peer_end, base_schema, input_uniform_cell_types,
                 [&](size_t row_idx, Value&& val) {
                   summary.Observe(val);
                   auto& vals = rows[row_idx].values_;
@@ -6015,7 +6048,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
                               .outer = outer,
                               .ctes = &ctes,
                               .schema = &base_schema,
-                              .uniform_cell_types = input.uniform_cell_types};
+                              .uniform_cell_types = input_uniform_cell_types};
         ASSIGN_OR_RETURN(
             WindowOrderLayout, built_layout,
             (BuildWindowOrderLayout(*window_node, rows, runtime, rank_bound,
@@ -6025,7 +6058,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
       computed.emplace_back();
       RETURN_IF_FAIL(ComputeOneWindowImpl(
           context, *window_node, rows, base_schema, outer, ctes,
-          &computed.back(), &layout_it->second, input.uniform_cell_types));
+          &computed.back(), &layout_it->second, input_uniform_cell_types));
     }
     if (rank_bound) {
       retained.resize(rows.size());
@@ -6059,7 +6092,7 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
       }
     }
   }
-  bool propagated_uniform = input.uniform_cell_types;
+  bool propagated_uniform = input_uniform_cell_types;
   // Fix hidden column types from the computed values.
   for (size_t w = 0; w < win_count; ++w) {
     final_types[w].ApplyToColumn(&extended_columns[base_width + w],
@@ -6069,9 +6102,16 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   // The window columns were appended to the input rows. Rebuilding the
   // relation one AddRow at a time recharges and recopies every survivor.
   // Keep the existing charge when every row survives and nothing spilled.
-  const size_t extra_charge = rows.size() * windows.size() * 48;
+  size_t extra_charge = 0;
+  if (!rank_bound && !input_had_spill) {
+    for (const Row& row : rows) {
+      for (size_t w = base_width; w < row.values_.size(); ++w) {
+        extra_charge += EstimateValueBytes(row.values_[w]);
+      }
+    }
+  }
   const bool reuse_input =
-      !rank_bound && !input.HasSpill() &&
+      !rank_bound && !input_had_spill &&
       (extra_charge == 0 ||
        QueryMemoryBudget::Global().CanReserve(extra_charge));
   Relation extended(context.execution_runtime());
@@ -6092,6 +6132,9 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
         extended.AddRow(std::move(rows[r]));
       }
     }
+    rows.clear();
+    rows.shrink_to_fit();
+    spilled_rows_charge.ReleaseAll();
   }
   Relation& window_output = reuse_input ? input : extended;
   RETURN_IF_FAIL(window_output.FinishSpill());

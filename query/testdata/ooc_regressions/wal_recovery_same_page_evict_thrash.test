@@ -1,0 +1,28 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795803509048549
+-- profile: pool=16384 columnar=262144 opmem=262144 spill=1 temp=0 route=0
+-- failure: hang / crash :: op ran longer than 30 s (hang or livelock): crash | still running after 180 s
+create t0 1 5 1 2 1 1
+create t1 60 1 18
+ins_bulk t0 1 1740 551
+ins_bulk t0 1741 2983 231
+ins_bulk t0 2984 2993 951
+ins_bulk t0 2994 2994 599
+ins_bulk t0 2995 2996 826
+ins_bulk t0 2997 3000 839
+commit
+ins_bulk t1 1 2800 113
+commit
+commit
+inject io 35
+upd t1 range 701 757 1 0 tag 1 0 pad 991 58
+checkpoint
+q ord=0 heavy=1 take=39 nv=2 vs=670190849 ex=0 snap=0 :: SELECT COUNT(*), SUM(MOD(FARM_FINGERPRINT(s), 1000003)), BIT_XOR(FARM_FINGERPRINT(s)) FROM (SELECT CONCAT(IFNULL(CAST(c1 AS STRING), '~'), '|', IFNULL(c2, '~'), '|') AS s FROM (SELECT k AS c1, pad AS c2 FROM t0 EXCEPT DISTINCT SELECT k AS c1, pad AS c2 FROM t1 WHERE v > 726 EXCEPT DISTINCT SELECT k AS c1, pad AS c2 FROM t0))
+index t1 ix0 pad
+q ord=0 heavy=1 take=-1 nv=2 vs=492885296 ex=1 snap=0 :: SELECT g AS c1, MOD(v, 3) AS c2, COUNT(DISTINCT t) AS c3, LENGTH(ARRAY_TO_STRING(ARRAY_AGG(CAST(k AS STRING) ORDER BY k), ',')) AS c4, BIT_XOR(k) AS c5 FROM t1 GROUP BY 1, 2
+index t1 ix1 tk
+abort
+upd t0 range 1212 1243 1 0 gmod 25 0 none 0 0
+sweep mem 259 :: upd t0 grp 0 0 1 0 vadd -13 0 none 0 0
+commit
+crash

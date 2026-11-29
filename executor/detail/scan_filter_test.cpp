@@ -3,20 +3,34 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "common/memory_budget.hpp"
+#include "common/query_parallelism.hpp"
+#include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "executor/detail/columnar_table.hpp"
+#include "executor/detail/relation.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/unary_expression.hpp"
+#include "query/statement.hpp"
+#include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -318,9 +332,6 @@ TEST(ScanFilterTest, TryDecideConstantConjunctFoldsCompileTimeConstants) {
     ADD_FAILURE() << "expected value";
     return;
   }
-  if (!decided_true.has_value()) {
-    return;
-  }
   EXPECT_TRUE(decided_true->Truthy());
 
   const Expression false_math =
@@ -329,9 +340,6 @@ TEST(ScanFilterTest, TryDecideConstantConjunctFoldsCompileTimeConstants) {
   auto decided_false = TryDecideConstantConjunct(false_math);
   if (!decided_false.has_value()) {
     ADD_FAILURE() << "expected value";
-    return;
-  }
-  if (!decided_false.has_value()) {
     return;
   }
   EXPECT_FALSE(decided_false->Truthy());
@@ -424,9 +432,6 @@ TEST(ScanFilterTest, TryCompileAndMatchSimpleCompare) {
     ADD_FAILURE() << "expected value";
     return;
   }
-  if (!compiled_int.has_value()) {
-    return;
-  }
   EXPECT_EQ(compiled_int->column, 0U);
   EXPECT_TRUE(compiled_int->int_payload);
   EXPECT_EQ(compiled_int->int_constant, 42);
@@ -447,9 +452,6 @@ TEST(ScanFilterTest, TryCompileAndMatchSimpleCompare) {
     ADD_FAILURE() << "expected value";
     return;
   }
-  if (!compiled_dbl.has_value()) {
-    return;
-  }
   EXPECT_EQ(compiled_dbl->column, 1U);
   EXPECT_EQ(compiled_dbl->op, BinaryOperation::kGreaterThan);
   EXPECT_TRUE(compiled_dbl->double_payload);
@@ -465,9 +467,6 @@ TEST(ScanFilterTest, TryCompileAndMatchSimpleCompare) {
   auto compiled_col = TryCompileSimpleCompare(col_vs_col, schema);
   if (!compiled_col.has_value()) {
     ADD_FAILURE() << "expected value";
-    return;
-  }
-  if (!compiled_col.has_value()) {
     return;
   }
   EXPECT_TRUE(compiled_col->column_payload);
@@ -545,9 +544,6 @@ TEST(ScanFilterTest, TryCompileAndMatchPrefixIn) {
     ADD_FAILURE() << "expected value";
     return;
   }
-  if (!prefix_in.has_value()) {
-    return;
-  }
   EXPECT_EQ(prefix_in->column, 2U);
   ASSERT_EQ(prefix_in->prefixes.size(), 3U);
 
@@ -602,6 +598,324 @@ TEST(ScanFilterTest, MatchPrebuiltMembershipThreeValuedAndExistence) {
   not_exists_pred.existence = true;
   EXPECT_TRUE(MatchPrebuiltMembership(Row({Value(30)}), not_exists_pred));
   EXPECT_TRUE(MatchPrebuiltMembership(Row({Value()}), not_exists_pred));
+}
+
+TEST(ScanFilterTest, CompoundExistsFromCtePreservesPairsAndNullSemantics) {
+  using relational_detail::CteMap;
+  using relational_detail::FilterCompileEnv;
+  using relational_detail::Relation;
+  constexpr int64_t kLow = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kHigh = std::numeric_limits<int32_t>::max();
+  const Schema input_schema(
+      "c", {Column("a", ValueType::kInt64), Column("b", ValueType::kDate),
+            Column("flag", ValueType::kInt64)});
+  const Schema probe_schema(
+      "p", {Column("a", ValueType::kInt64), Column("b", ValueType::kDate)});
+  const Value first = Value::Date("2000-01-01");
+  const Value second = Value::Date("2000-01-02");
+  const std::vector<Row> input{
+      Row({Value(kLow), first, Value(1)}), Row({Value(kLow), first, Value(1)}),
+      Row({Value(kHigh), second, Value(0)}),
+      Row({Value(kHigh), Value(), Value(1)}), Row({Value(), second, Value(1)})};
+  const std::vector<Row> probes{
+      Row({Value(kLow), first}), Row({Value(kLow), second}),
+      Row({Value(kHigh), second}), Row({Value(kHigh), Value()}),
+      Row({Value(), second})};
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, database,
+                        Database::Create("compound-exists-" + RandomString()));
+  auto reader = database->BeginReadOnlyContext();
+  relational_detail::ExecutionRuntime runtime;
+  const TransactionContext::ScopedRuntimeOverride scoped_runtime(reader,
+                                                                 &runtime);
+  const auto col = [](const char* owner, const char* name) {
+    return ColumnValueExp(ColumnName(owner, name));
+  };
+  const auto pairs = BinaryExpressionExp(
+      BinaryExpressionExp(col("c", "a"), BinaryOperation::kEquals,
+                          col("p", "a")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col("p", "b"), BinaryOperation::kEquals,
+                          col("c", "b")));
+  const auto flag = BinaryExpressionExp(
+      col("c", "flag"), BinaryOperation::kEquals, ConstantValueExp(Value(1)));
+
+  for (const bool columnar : {false, true}) {
+    auto cte = std::make_shared<Relation>();
+    cte->schema = input_schema;
+    if (columnar) {
+      ASSIGN_OR_ASSERT_FAIL(
+          std::shared_ptr<relational_detail::ColumnarTable>, columns,
+          relational_detail::BuildColumnarTableFromRows(input_schema, input));
+      cte->SetColumnarTable(std::move(columns), true);
+    } else {
+      cte->rows = input;
+    }
+    const CteMap ctes{{"c", cte}};
+    const FilterCompileEnv env{
+        .context = &reader, .ctes = &ctes, .input_rows = 64};
+    for (const bool filtered : {false, true}) {
+      auto subquery = std::make_shared<SelectStatement>(
+          std::vector<NamedExpression>{{"", ConstantValueExp(Value(1))}},
+          std::vector<std::string>{"c"},
+          filtered ? BinaryExpressionExp(pairs, BinaryOperation::kAnd, flag)
+                   : pairs);
+      const std::vector<bool> exists{true, false, !filtered, false, false};
+      for (const bool negated : {false, true}) {
+        SCOPED_TRACE(testing::Message() << columnar << filtered << negated);
+        const auto predicate =
+            std::make_shared<QueryExpression>(subquery, nullptr, true, negated);
+
+        const auto compiled =
+            CompileScanFilter({predicate}, probe_schema, &env);
+
+        ASSERT_TRUE(compiled.residual.empty());
+        ASSERT_EQ(compiled.prebuilt_membership.size(), 1U);
+        const auto& membership = compiled.prebuilt_membership.front();
+        ASSERT_TRUE(membership.packed_pair_col2);
+        for (size_t i = 0; i < probes.size(); ++i) {
+          EXPECT_EQ(MatchPrebuiltMembership(probes[i], membership),
+                    exists[i] != negated)
+              << i;
+        }
+      }
+    }
+  }
+}
+
+TEST(ScanFilterTest, MorselMembershipPreservesNullAndSparseKeysWithStaleStats) {
+  using relational_detail::CteMap;
+  using relational_detail::FilterCompileEnv;
+  const Schema member_schema(
+      "members",
+      {Column("k", ValueType::kInt64), Column("padding", ValueType::kVarChar)});
+  const Schema probe_schema("probe", {Column("key", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, database,
+      Database::Create("morsel-membership-" + RandomString()));
+  constexpr int64_t kRows = 5000;
+  {
+    auto writer = database->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table,
+                          database->CreateTable(writer, member_schema));
+    const Value padding(std::string(1200, 'p'));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          table
+              .Insert(writer.txn_,
+                      Row({i % 7 == 0 ? Value() : Value(i * 2), padding}))
+              .GetStatus());
+    }
+    TableStatistics stats(member_schema);
+    stats.Assign(65'536, std::vector<ColumnStats>(2));
+    ASSERT_SUCCESS(database->UpdateStatistics(writer, "members", stats));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  auto& memory = ProcessMemoryBudget::Global();
+  struct RestoreColumnarLimit {
+    ProcessMemoryBudget& memory;
+    size_t bytes;
+    ~RestoreColumnarLimit() { memory.SetColumnarPoolLimitForTest(bytes); }
+  } restore{memory, memory.ColumnarPoolLimit()};
+  memory.SetColumnarPoolLimitForTest(1);
+  std::atomic<size_t> active{0};
+  const ScopedQueryParallelismBudget parallelism(&active, 4);
+  auto reader = database->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        reader.GetTable("members"));
+  ASSERT_GE(table->BuildScanMorsels(reader.txn_, 8).size(), 4U);
+  relational_detail::ExecutionRuntime runtime;
+  const TransactionContext::ScopedRuntimeOverride runtime_scope(reader,
+                                                                &runtime);
+  const CteMap ctes;
+  const FilterCompileEnv env{
+      .context = &reader, .ctes = &ctes, .input_rows = 64};
+  const auto subquery = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{{"k", ColumnValueExp("k")}},
+      std::vector<std::string>{"members"}, nullptr);
+  const auto key = ColumnValueExp("key");
+  const auto in =
+      std::make_shared<QueryExpression>(subquery, key, false, false);
+  const auto not_in =
+      std::make_shared<QueryExpression>(subquery, key, false, true);
+
+  const auto positive = CompileScanFilter({in}, probe_schema, &env);
+  const auto negative = CompileScanFilter({not_in}, probe_schema, &env);
+
+  ASSERT_TRUE(positive.residual.empty());
+  ASSERT_TRUE(negative.residual.empty());
+  ASSERT_EQ(positive.prebuilt_membership.size(), 1U);
+  ASSERT_EQ(negative.prebuilt_membership.size(), 1U);
+  const auto& members = positive.prebuilt_membership.front();
+  ASSERT_NE(members.values, nullptr);
+  EXPECT_EQ(members.values->Size(),
+            static_cast<size_t>(kRows - ((kRows + 6) / 7)));
+  EXPECT_TRUE(members.contains_null);
+  EXPECT_TRUE(MatchPrebuiltMembership(Row({Value(12)}), members));
+  for (const Value& probe : {Value(13), Value(14), Value()}) {
+    EXPECT_FALSE(MatchPrebuiltMembership(Row({probe}), members));
+    EXPECT_FALSE(MatchPrebuiltMembership(Row({probe}),
+                                         negative.prebuilt_membership.front()));
+  }
+}
+
+TEST(ScanFilterTest, ColumnarScaledAndShiftedComparisonsMatchRowEvaluation) {
+  using Op = BinaryOperation;
+  using relational_detail::Relation;
+  const Schema schema(
+      "c",
+      {Column("id", ValueType::kInt64), Column("a", ValueType::kDouble),
+       Column("b", ValueType::kDouble), Column("left_date", ValueType::kDate),
+       Column("right_date", ValueType::kDate)});
+  const Value day1 = Value::Date("2024-02-28");
+  const Value day2 = Value::Date("2024-02-29");
+  const Value day3 = Value::Date("2024-03-01");
+  const std::vector<Row> base{
+      Row({Value(1), Value(0.5), Value(1.0), day1, day2}),
+      Row({Value(2), Value(2.0), Value(1.0), day3, day2}),
+      Row({Value(3), Value(4.0), Value(1.0), day3, day1}),
+      Row({Value(4), Value(0.0), Value(-0.0), day1, day1})};
+  const std::vector<Row> nullable{
+      Row({Value(5), Value(std::numeric_limits<double>::quiet_NaN()),
+           Value(1.0), day1, Value()}),
+      Row({Value(6), Value(), Value(-1.0), day1, day3}),
+      Row({Value(7), Value(-3.0), Value(), Value(), day3})};
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, database,
+      Database::Create("columnar-comparisons-" + RandomString()));
+  auto reader = database->BeginReadOnlyContext();
+  const auto scaled = BinaryExpressionExp(ColumnValueExp("b"), Op::kMultiply,
+                                          ConstantValueExp(Value(2.0)));
+  const auto shifted = BinaryExpressionExp(
+      ColumnValueExp("right_date"), Op::kAdd, ConstantValueExp(Value(1)));
+  const auto id_filter = BinaryExpressionExp(
+      ColumnValueExp("id"), Op::kGreaterThan, ConstantValueExp(Value(1)));
+
+  for (const bool include_nulls : {false, true}) {
+    Relation source;
+    source.schema = schema;
+    std::vector<Row> rows = base;
+    if (include_nulls) {
+      rows.insert(rows.end(), nullable.begin(), nullable.end());
+    }
+    ASSIGN_OR_ASSERT_FAIL(
+        std::shared_ptr<relational_detail::ColumnarTable>, columns,
+        relational_detail::BuildColumnarTableFromRows(schema, rows));
+    source.SetColumnarTable(std::move(columns), true);
+    for (const bool prefilter : {false, true}) {
+      for (const auto op : {Op::kLessThan, Op::kLessThanEquals,
+                            Op::kGreaterThan, Op::kGreaterThanEquals}) {
+        for (const bool use_date : {false, true}) {
+          const auto predicate =
+              use_date ? BinaryExpressionExp(shifted, op,
+                                             ColumnValueExp("left_date"))
+                       : BinaryExpressionExp(ColumnValueExp("a"), op, scaled);
+          SCOPED_TRACE(predicate->ToString());
+          SCOPED_TRACE(prefilter);
+          SCOPED_TRACE(include_nulls);
+          std::vector<Expression> predicates{predicate};
+          if (prefilter) {
+            predicates.push_back(id_filter);
+          }
+          const auto filter = CompileScanFilter(predicates, schema);
+          ASSERT_FALSE(filter.residual.empty());
+          Relation result;
+          result.schema = schema;
+          Status error = Status::kSuccess;
+          std::vector<int64_t> expected;
+          for (const Row& row : rows) {
+            ASSIGN_OR_ASSERT_FAIL(Value, matches,
+                                  predicate->TryEvaluate(row, schema));
+            if (matches.Truthy() && (!prefilter || row[0].AsInt64() > 1)) {
+              expected.push_back(row[0].AsInt64());
+            }
+          }
+
+          const bool filtered = relational_detail::TryParallelFilterRows(
+              reader, source, filter, schema, nullptr, {}, nullptr, &result,
+              &error);
+
+          ASSERT_TRUE(filtered);
+          ASSERT_SUCCESS(error);
+          std::vector<int64_t> actual;
+          ASSERT_SUCCESS(result.ForEachRow(
+              [&](const Row& row) { actual.push_back(row[0].AsInt64()); }));
+          EXPECT_EQ(actual, expected);
+        }
+      }
+    }
+  }
+}
+
+TEST(ScanFilterTest, ColumnarRuntimeFiltersCombineAcrossEncodings) {
+  using relational_detail::ChunkGatherIndex;
+  using relational_detail::ColumnarChunk;
+  using relational_detail::ColumnarTable;
+  using relational_detail::Relation;
+  const Schema schema(
+      "rf", {Column("k", ValueType::kInt64), Column("day", ValueType::kDate)});
+  const auto day1 = Value::DateFromDays(1);
+  const auto day2 = Value::DateFromDays(2);
+  const std::vector<Row> lookup_rows{
+      Row({Value(4), day1}), Row({Value(9), day1}), Row({Value(4), day2}),
+      Row({Value(), day1}), Row({Value(4), Value()})};
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<ColumnarTable>, lookup,
+      relational_detail::BuildColumnarTableFromRows(schema, lookup_rows));
+  auto gathered = std::make_shared<ChunkGatherIndex>();
+  gathered->source_table = lookup;
+  gathered->src_chunks = {0, 0, 0, 0, 0};
+  gathered->src_rows = {2, 1, 4, 0, 3};
+  auto columns = std::make_shared<ColumnarTable>();
+  const auto append_constant = [&](const Value& key, const Value& date) {
+    ColumnarChunk chunk;
+    chunk.rows = 2;
+    chunk.columns.resize(2);
+    if (key.IsNull()) {
+      chunk.columns[0].SetConstantNull(ValueType::kNull, false, false, 2);
+    } else {
+      chunk.columns[0].SetConstantInt(ValueType::kInt64, false, key.AsInt64(),
+                                      2);
+    }
+    chunk.columns[1].SetConstantInt(ValueType::kDate, false, date.DateDays(),
+                                    2);
+    columns->AppendChunk(std::move(chunk));
+  };
+  append_constant(Value(), day1);
+  append_constant(Value(6), day1);
+  append_constant(Value(4), day2);
+  append_constant(Value(4), day1);
+  ColumnarChunk rows;
+  rows.rows = gathered->src_rows.size();
+  rows.columns.resize(2);
+  rows.columns[0].SetGathered(gathered, 0, ValueType::kInt64, false, false,
+                              true, true);
+  rows.columns[1].SetGathered(gathered, 1, ValueType::kDate, false, false, true,
+                              true);
+  columns->AppendChunk(std::move(rows));
+  Relation input, result;
+  input.schema = schema;
+  input.SetColumnarTable(std::move(columns), true);
+  result.schema = schema;
+  const ScanRuntimeFilter filter{
+      .group = RuntimeFilterBuilder::FromKeys({4}),
+      .column = 0,
+      .type = ValueType::kInt64,
+      .extra = {{},
+                {.group = RuntimeFilterBuilder::FromKeys({1}),
+                 .column = 1,
+                 .type = ValueType::kDate}}};
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, database,
+                        Database::Create("columnar-rf-" + RandomString()));
+  auto reader = database->BeginReadOnlyContext();
+  Status error = Status::kSuccess;
+
+  const bool applied = relational_detail::TryParallelFilterRows(
+      reader, input, {}, schema, nullptr, {}, &filter, &result, &error);
+
+  ASSERT_TRUE(applied);
+  ASSERT_SUCCESS(error);
+  ASSERT_SUCCESS(result.EnsureRowsMaterialized());
+  EXPECT_EQ(result.rows, std::vector<Row>(3, Row({Value(4), day1})));
 }
 
 TEST(ScanFilterTest, StringMembershipPreservesNullEmptyAndCollationSemantics) {

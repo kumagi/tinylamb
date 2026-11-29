@@ -64,15 +64,22 @@ class OwnedValuePayload {
   }
   [[nodiscard]] bool empty() const;
   [[nodiscard]] uint64_t StringHash(std::string_view text) const;
+  // Returns an empty string_view for null or array payloads; callers that must
+  // distinguish empty strings from null/array values should inspect Value::type
+  // or Array() first.
   operator std::string_view() const;
   bool operator==(std::string_view text) const {
     return std::string_view(*this) == text;
   }
   void assign(std::string_view text);
   std::string& Mutable();
+  // Moves out the underlying string when uniquely owned (references == 1).
+  // Shared payloads (references != 1) are never moved or released; Take()
+  // returns a copy and leaves the shared payload intact.
   [[nodiscard]] std::string Take();
   void SetArray(std::unique_ptr<ArrayPayload> payload) noexcept;
   [[nodiscard]] ArrayPayload* Array() const noexcept;
+  [[nodiscard]] size_t RetainedHeapBytes() const noexcept;
 
  private:
   void Release() noexcept;
@@ -228,7 +235,7 @@ inline std::ostream& operator<<(std::ostream& o, const UnaryOperation& uo) {
 
 class Value {
  public:
-  Value()  = default;
+  Value() = default;
   explicit Value(int int_val);
   explicit Value(int64_t int_val);
   explicit Value(std::string&& str_val);
@@ -265,7 +272,8 @@ class Value {
   }
   // NOLINTNEXTLINE(performance-noexcept-move-constructor) out-of-line varchar
   // move may allocate
-  [[gnu::always_inline]] Value(Value&& o)  noexcept : value(o.value), type(o.type) {
+  [[gnu::always_inline]] Value(Value&& o) noexcept
+      : value(o.value), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
       collation_ = o.collation_;
       o.type = ValueType::kNull;
@@ -296,7 +304,7 @@ class Value {
   }
   // NOLINTNEXTLINE(performance-noexcept-move-constructor) out-of-line varchar
   // move may allocate
-  [[gnu::always_inline]] Value& operator=(Value&& o)  noexcept {
+  [[gnu::always_inline]] Value& operator=(Value&& o) noexcept {
     if (this == &o) [[unlikely]] {
       return *this;
     }
@@ -427,6 +435,12 @@ class Value {
   // resolves inline for the numerically ordered tags; mismatched types, NULLs,
   // unsigned tags, VARCHAR (its canonical order needs collation/ENUM rank),
   // interval-shaped strings and arrays tail into LessSlow.
+  // Note: homogeneous kDouble intentionally uses IEEE 754 `<` (NaN compares
+  // false against everything, pinned by OrderingOperators_AreConsistentForNaN);
+  // callers needing a strict weak ordering over doubles including NaN must use
+  // CompareForOrderBy (which orders NULL < NaN < numbers) or TryLess for
+  // non-NULL homogeneous operands (NaN < numbers; returns kInvalidArgument on
+  // NULL).
   bool operator<(const Value& rhs) const {
     if (type == rhs.type) [[likely]] {
       switch (type) {
@@ -454,12 +468,9 @@ class Value {
   }
   [[nodiscard]] bool LessSlow(const Value& rhs) const;
   // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
-  // T3269: `a > b` is by definition `b < a`, and the forward operator<
-  // (inline homogeneous fast path + LessSlow total order) mirrors
-  // TryGreater for every tag combination, so operator> reuses it verbatim
-  // instead of forcing every comparison through the StatusOr TryGreater —
-  // homogeneous VARCHAR now pays the canonical collation-aware compare either
-  // way, so keeping operator> a flip of operator< preserves that agreement.
+  // T3269: `a > b` is by definition `b < a`. Homogeneous kDouble intentionally
+  // keeps IEEE 754 NaN semantics (both `<` and `>` return false for NaN, see
+  // below), while all other tag combinations mirror TryLess/TryGreater.
   bool operator>(const Value& rhs) const { return rhs.operator<(*this); }
   // Derived from < and == (not from negating >) so that NaN, which compares
   // false against everything in both < and >, stays consistent: the old
@@ -467,15 +478,13 @@ class Value {
   // both false.
   bool operator<=(const Value& rhs) const {
     if (type == ValueType::kVarChar && rhs.type == ValueType::kVarChar &&
-        (Collation() != 0 || rhs.Collation() != 0) &&
-        !IsInterval() && !rhs.IsInterval()) {
+        (Collation() != 0 || rhs.Collation() != 0) && !IsInterval() &&
+        !rhs.IsInterval()) {
       return CompareCollatedString(rhs) <= 0;
     }
     return operator<(rhs) || operator==(rhs);
   }
-  bool operator>=(const Value& rhs) const {
-    return rhs.operator<=(*this);
-  }
+  bool operator>=(const Value& rhs) const { return rhs.operator<=(*this); }
 
   // Arithmetic and bitwise evaluation with SQL semantics: type mismatches,
   // integer overflow and division by zero surface as Status instead of
@@ -599,7 +608,9 @@ class Value {
   [[nodiscard]] std::string MoveString();
 
   // Collation attachment (COLLATE(value, spec)).  0 = none, 1 = 'binary',
-  // 2 = case-insensitive ('und:ci' style).  The tag survives serialization.
+  // 2 = case-insensitive ('und:ci' style).  The tag survives Encoder/Decoder
+  // and row-page serialization; memcomparable key images carry no collation
+  // tag and decode with collation 0.
   // The generic Value comparison paths (TryLess/TryGreater ->
   // CompareWithCollation, and LessSlow/operator<) DO fold case when either
   // side carries the case-insensitive tag; explicit call sites (join keys,
@@ -612,8 +623,9 @@ class Value {
   [[nodiscard]] uint8_t Collation() const { return collation_; }
   // Reject unknown serialized tags without changing the existing value.
   bool SetCollation(uint8_t collation) {
-    if (collation > 4) { return false;
-}
+    if (collation > 4) {
+      return false;
+    }
     collation_ = collation;
     return true;
   }
@@ -628,10 +640,12 @@ class Value {
     return type == ValueType::kInt64 && collation_ == 3;
   }
   // Hot path: tag in place (WithUnsigned copies the whole value).
-  // NULL has no signedness, so never turn it into a "UINT64 NULL" here.
+  // Only kInt64 payloads carry the UINT64 tag; ignoring other types avoids
+  // tagging NULL or clobbering VARCHAR collation / interval tags.
   void SetUnsigned() {
-    if (type == ValueType::kNull) { return;
-}
+    if (type != ValueType::kInt64) {
+      return;
+    }
     collation_ = 3;
   }
   [[nodiscard]] Value WithUnsigned() const {
@@ -650,9 +664,8 @@ class Value {
   }
   [[nodiscard]] Value WithCollation(uint8_t collation) const {
     Value copy = *this;
-    // A tagged NULL would be indistinguishable from a tagged number after a
-    // spill round-trip (IsUnsigned()/CollationOf() read only the tag), and
-    // NULL==NULL would stop agreeing with itself. Leave NULL untouched.
+    // Leave NULL untagged so collation metadata only rides on non-NULL values
+    // and NULL comparisons/hashing stay independent of tag bits.
     if (copy.type != ValueType::kNull) {
       copy.SetCollation(collation);
     }

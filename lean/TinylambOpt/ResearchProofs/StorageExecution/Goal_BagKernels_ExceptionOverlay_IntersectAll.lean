@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_2394ab97f0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dec41f4222
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_ExceptionOverlay_IntersectAll
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dec41f4222.V1 (filter_false_eq_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_2394ab97f0.V1 (count_flatMap_replicate nodup_eraseDups_self nodup_filter sum_eq_single_of_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -129,15 +131,11 @@ private theorem mass_eq_M' (n d : Nat) (es : List (Nat × Nat)) (k : Nat) :
     bag.mass (n,d,es) k = M' n d ((es.map Prod.fst).eraseDups) es k := by
   rfl
 
-private theorem filter_false_nil (l : List Nat) : l.filter (fun _ => false) = [] := by
-  apply List.eq_nil_iff_forall_not_mem.mpr
-  intro x hx
-  simp at hx
 
 private theorem psLen_le (es : List (Nat × Nat)) (n : Nat) :
     ((es.map Prod.fst).eraseDups.filter (fun i => i < n)).length ≤ n := by
   induction n with
-  | zero => simp [filter_false_nil]
+  | zero => simp [filter_false_eq_nil]
   | succ n ih =>
       let U := (es.map Prod.fst).eraseDups
       have ihU : (U.filter (fun i => i < n)).length ≤ n := by simpa [U] using ih
@@ -155,7 +153,7 @@ private theorem count_expand_eq_mass (n d : Nat) (es : List (Nat × Nat)) (k : N
     (bag.expand (n,d,es)).count k = bag.mass (n,d,es) k := by
   let U := (es.map Prod.fst).eraseDups
   induction n with
-  | zero => simp [bag, filter_false_nil]
+  | zero => simp [bag, filter_false_eq_nil]
   | succ n ih =>
       have ih' : ((List.range n).map (fun i => (es.lookup i).getD d)).count k = M' n d U es k := by
         change (bag.expand (n,d,es)).count k = M' n d U es k

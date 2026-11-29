@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_69db0f41d6
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5302bf05e6
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_897a13c1c5
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b341fa9a4e
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_69db0f41d6.V1 (Respects product_respects_eq respects_value)
 
@@ -24,6 +26,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.ReturnAndSupplierJoinMessages
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b341fa9a4e.V1 (rsum_neg rsum_product rsum_sub)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_897a13c1c5.V1 (product_put_eq)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Frontiers.Contractions (total dot)
@@ -257,17 +261,6 @@ private theorem respects_put (f : Factor) (hf : Respects f) (v x : Nat) (b : Bin
   · simp [put, h]
 
 
-private theorem product_put_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
-    (hnot : ∀ f ∈ fs, f.scope.contains v = false) (b : Bind) (x : Nat) :
-    product fs (put b v x) = product fs b := by
-  apply product_respects_eq h
-  intro f hf w hw
-  by_cases h' : w == v
-  · have hwv : w = v := Nat.eq_of_beq_eq_true h'
-    subst w
-    rw [hnot f hf] at hw
-    simp at hw
-  · simp [put, h']
 
 private theorem bm_integrate_congr (n : Nat) (vs : List Nat) (b : Bind) (f g : Bind → Int)
     (h : ∀ x, f x = g x) : integrate n vs b f = integrate n vs b g := by
@@ -498,25 +491,10 @@ end PromoInventory
 
 
 
-private theorem rsum_neg (n : Nat) (f : Nat → Int) : rsum n (fun i => - f i) = - rsum n f := by
-  simpa using (rsum_const_mul n (-1) f)
-
-private theorem rsum_sub (n : Nat) (f g : Nat → Int) :
-    rsum n (fun i => f i - g i) = rsum n f - rsum n g := by
-  simp only [Int.sub_eq_add_neg]
-  rw [rsum_add, rsum_neg]
 
 
 
-private theorem rsum_product (n m : Nat) (f : Nat → Int) (g : Nat → Int) :
-    rsum n (fun i => rsum m (fun j => f i * g j)) = rsum n f * rsum m g := by
-  calc
-    rsum n (fun i => rsum m (fun j => f i * g j))
-        = rsum n (fun i => f i * rsum m g) := by
-            apply rsum_congr
-            intro i hi
-            rw [rsum_const_mul]
-    _ = rsum n f * rsum m g := by rw [rsum_mul_const]
+
 
 private theorem rsum_mul_rsum (n m : Nat) (f g : Nat → Int) :
     rsum n f * rsum m g = rsum n (fun i => rsum m (fun j => f i * g j)) := by

@@ -140,7 +140,12 @@ namespace tinylamb::benchmark_rematch {
 // JoinStatistics: upper bound on inner-join cardinality from max key freq.
 [[nodiscard]] constexpr uint64_t JoinCardinalityUpperBound(
     uint64_t probe_rows, uint64_t max_build_key_freq) noexcept {
-  return probe_rows * max_build_key_freq;
+  const unsigned __int128 prod =
+      static_cast<unsigned __int128>(probe_rows) *
+      static_cast<unsigned __int128>(max_build_key_freq);
+  constexpr unsigned __int128 kMax = std::numeric_limits<uint64_t>::max();
+  return prod > kMax ? std::numeric_limits<uint64_t>::max()
+                     : static_cast<uint64_t>(prod);
 }
 
 // MergeTraffic: multi-pass k-way merge total bytes = runs_bytes * passes.

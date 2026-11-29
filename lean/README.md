@@ -38,7 +38,7 @@ VS Code 拡張 **`lean4` (`leanprover.lean4`)** を入れて [`./TinylambOpt/`](
 
 ## 既存の補題を探す
 
-新しい証明を書くときは、まず同じモデルを使う証明と、そのモデルの共通補題を探します。例えば `rg -n 'theorem nsum_|def nsum\b' TinylambOpt` で、NULL を含む整数の `SUM` の定義と補題を見つけられます。
+新しい証明を書くときは、まず同じモデルを使う証明と、そのモデルの共通補題を探します。**生成済み索引** `python3 scripts/lemma_search.py "(xs : List Nat) : ..."`（署名・名前どちらでも可。`.lake/lemma_index/` は gitignore 対象で、ソースが新しくなると再構築を促す警告が出ます。再構築は `bash scripts/rebuild_lemma_index.sh`）を最初に使い、候補がなければ `rg -n 'theorem nsum_|def nsum\b' TinylambOpt` のように本文検索へフォールバックします。例えば NULL を含む整数の `SUM` の定義と補題はこの検索で見つけられます。
 
 | 証明したいこと | 再利用する補題 |
 | --- | --- |
@@ -48,7 +48,7 @@ VS Code 拡張 **`lean4` (`leanprover.lean4`)** を入れて [`./TinylambOpt/`](
 | 結合の多重度で和をスケールする | `nsum_replicate`、`nsum_flatMap_replicate`、`nsum_flatMap_const` |
 | 先頭行を加えた和を `getD 0` で比較する | `nsum_cons_getD` |
 
-これらは [`NullableSum.lean`](TinylambOpt/ResearchProofs/QueryRewrites/NullableSum.lean) にあります。[既存の `nsum` モデル](TinylambOpt/ResearchGoals/QueryRewrites/Common.lean#L11) は正確な整数和を扱い、空入力と全行 NULL では `none` を返します。利用例は [結合の多重度を使う証明](TinylambOpt/ResearchProofs/QueryRewrites/AnalyticalJoins/FactorizedNullableJoinSums.lean) と [部分和を統合する証明](TinylambOpt/ResearchProofs/QueryRewrites/SalesAndReturns/NullableTotalFromChannelSubtotals.lean) にあります。
+これらは [`NullableSum.lean`](TinylambOpt/ResearchProofs/QueryRewrites/NullableSum.lean) にあります。[既存の `nsum` モデル](TinylambOpt/ResearchGoals/QueryRewrites/Common.lean#L13) は正確な整数和を扱い、空入力と全行 NULL では `none` を返します。利用例は [結合の多重度を使う証明](TinylambOpt/ResearchProofs/QueryRewrites/AnalyticalJoins/FactorizedNullableJoinSums.lean) と [部分和を統合する証明](TinylambOpt/ResearchProofs/QueryRewrites/SalesAndReturns/NullableTotalFromChannelSubtotals.lean) にあります。
 
 キーで分ける前後で値とその多重度が保たれることは、[KeyGrouping.lean の `forKey_filter_perm`](TinylambOpt/ResearchProofs/QueryRewrites/KeyGrouping.lean) で示せます。[国別の年齢集計](TinylambOpt/ResearchProofs/QueryRewrites/AnalyticalJoins/PlaceGroupedCountryAgeTotals.lean) では、同じ補題から行数と非 NULL 件数の一致も導いています。
 

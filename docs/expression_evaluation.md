@@ -13,8 +13,10 @@ subtrees into a **`BytecodeProgram`** via `BytecodeCompiler`:
 
 1. `ExpressionRewriter` constant-folds where possible.
 2. Supported nodes become a stack program (`BytecodeOp` + typed operands).
-3. `BytecodeProgram::EvaluateBatch` evaluates every row using **`EvaluateBinary`
-   and `EvaluateUnary`** — the same helpers the AST path uses.
+3. `BytecodeProgram::TryEvaluateBatch` evaluates every row using
+   **`TryEvaluateBinary` and `TryEvaluateUnary`** (plus typed fast kernels) —
+   matching the `StatusOr<Value>` AST ground-truth helpers. (`EvaluateBatch`
+   is a thin compatibility wrapper.)
 
 If bytecode compilation fails, the executor falls back to per-row
 `Expression::Evaluate`.
@@ -36,10 +38,13 @@ value. NULL never jumps (three-valued logic evaluates the right operand
 through `EvaluateBinary`). Consequently `FALSE AND rhs` and `TRUE OR rhs`
 never evaluate `rhs`, so a division-by-zero or other error in `rhs` is
 suppressed on exactly the rows the AST suppresses it on. The VM runs under a
-program counter (previously a range-for) to support these jumps. The JIT kernels (`CompileFilter`, `CompileProjection`, `CompileSum`, plus
+program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter`, `CompileProjection`, `CompileSum`, plus
 overflow-checked `CompileProjectionChecked` and `CompileSumChecked`) do not
-compile AND/OR (they are comparison/projection/sum only), so the short-circuit
-path never reaches the JIT; checked variants flag integer wraps via output
+compile AND/OR (they are comparison/projection/sum only); `JitBranchlessProgram`
+(table below) gates compilation via `ValidateForBranchlessJit`, which accepts
+AND/OR subtrees including fallible integer operations (`has_fallible_ops`) by
+emitting checked kernels that report guarded runtime errors and fall back to
+Bytecode/AST when triggered (`executor/selection.cpp`); checked variants flag integer wraps via output
 booleans so callers raise the same overflow error as AST without C++ throws.
 Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT` and `TINYLAMB_JIT_DUMP_DIR`
 control LLVM O3 middle-end optimization and IR/object dumps (see
@@ -128,7 +133,7 @@ bytecode programs:
 | INT64 filter (narrow) | `LoadColumn`, `LoadConstant`, `BinaryInt64` compare | `JitInt64Kernels::CompileFilter`; Selection derives `column`, `constant`, and `op` from bytecode (`selection.cpp`). Used only when the batch has **no NULLs** in that column (see `docs/jit_profile.md`). |
 | Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `CASE`, `COALESCE`, `IS [NOT] NULL`, arithmetic, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Selection uses it for any signed-INT64 layout. |
 | INT64 projection | linear `LoadColumn` + `BinaryInt64` multiply/add | Projection fast path |
-| SUM | aggregate over INT64 column | Parallel aggregation |
+| SUM | aggregate over INT64 column | Serial `AggregationExecutor` only (`executor/aggregation.cpp`); inputs estimated at >= 32,768 rows route to `ParallelAggregationExecutor`, which does not use JIT SUM (see `docs/jit_profile.md`). |
 
 Promotion rules (e.g. Selection waits until ~20M rows seen) live in executor
 code and `docs/jit_profile.md`. **New JIT shapes must be justified against an

@@ -9,6 +9,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Sig_5e34cf8e66
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e7e58a8771
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_57b3ff4719
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d07a72f2e3
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_809e98a4c5
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_897a13c1c5
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -32,6 +34,8 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.TwoHopAntiWitnessCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_897a13c1c5.V1 (product_put_eq)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_809e98a4c5.V1 (mem_partition_fst mem_partition_snd partition_filters)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d07a72f2e3.V1 (integrate_mul_left)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_57b3ff4719.V1 (put_pinned)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e7e58a8771.V1 (erase_erase_filter filter_and_ne_of_not_mem filter_and_ne_of_not_mem2 filter_ne_eq_erase product_filter_mul put_comm_ne put_src_dst_value)
@@ -220,41 +224,9 @@ private theorem integrate_list_sum {α} (n : Nat) (vs : List Nat) (b : Bind)
 
 
 
-private theorem product_put_eq {fs : List Factor} (h : ∀ f ∈ fs, Respects f)
-    (hnot : ∀ f ∈ fs, f.scope.contains v = false) (b : Bind) (x : Nat) :
-    product fs (put b v x) = product fs b := by
-  apply product_respects_eq h
-  intro f hf w hw
-  by_cases hvw : w == v
-  · have hwv : w = v := Nat.eq_of_beq_eq_true hvw
-    subst w
-    rw [hnot f hf] at hw
-    simp at hw
-  · simp [put, hvw]
 
-private theorem partition_filters (p : α → Bool) (l : List α) :
-    (List.partition p l).fst = l.filter p ∧
-    (List.partition p l).snd = l.filter (fun x => !p x) := by
-  have h : ∀ (l a b : List α),
-      (List.partition.loop p l (a, b)).fst = a.reverse ++ l.filter p ∧
-      (List.partition.loop p l (a, b)).snd = b.reverse ++ l.filter (fun x => !p x) := by
-    intro l
-    induction l with
-    | nil => intro a b; simp [List.partition.loop]
-    | cons x xs ih =>
-        intro a b
-        by_cases hx : p x = true <;> simp [List.partition.loop, hx, ih]
-  simpa [List.partition] using h l [] []
 
-private theorem mem_partition_fst {l : List Factor} {v : Nat} {f : Factor}
-    (hf : f ∈ (List.partition (fun g : Factor => g.scope.contains v) l).fst) : f ∈ l := by
-  rw [(partition_filters (fun g : Factor => g.scope.contains v) l).1] at hf
-  exact (List.mem_filter.mp hf).1
 
-private theorem mem_partition_snd {l : List Factor} {v : Nat} {f : Factor}
-    (hf : f ∈ (List.partition (fun g : Factor => g.scope.contains v) l).snd) : f ∈ l := by
-  rw [(partition_filters (fun g : Factor => g.scope.contains v) l).2] at hf
-  exact (List.mem_filter.mp hf).1
 
 private theorem mem_partition_notp (p : Factor → Bool) {l : List Factor} {a : Factor}
     (hf : a ∈ (List.partition p l).snd) : p a = false := by

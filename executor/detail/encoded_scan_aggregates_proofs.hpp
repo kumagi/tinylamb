@@ -49,15 +49,17 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/QueryRewrites/EncodedScanAggregates/MinuteOccupancySelectBeforeCounting.lean
 // ============================================================================
 
-// DefaultLaneSumWithPatches: sum = n * base + sum(patch_delta).
+// DefaultLaneSumWithPatches: sum = n * base + sum(patch_delta), accumulated in
+// __int128 to avoid intermediate signed overflow UB.
 [[nodiscard]] inline int64_t SumDefaultLaneWithPatches(
     size_t row_count, int64_t base,
     std::span<const int64_t> patch_deltas) noexcept {
-  int64_t acc = static_cast<int64_t>(row_count) * base;
+  __int128 acc =
+      static_cast<__int128>(row_count) * static_cast<__int128>(base);
   for (const int64_t d : patch_deltas) {
-    acc += d;
+    acc += static_cast<__int128>(d);
   }
-  return acc;
+  return static_cast<int64_t>(acc);
 }
 
 // FrameResidualOrderedAverageFold: fuse `base + delta` reconstruction directly
@@ -67,7 +69,9 @@ template <typename StepFn, typename StateT>
                                                int64_t base, StateT init,
                                                StepFn&& step) {
   for (const int64_t d : deltas) {
-    init = step(init, base + d);
+    const int64_t reconstructed = static_cast<int64_t>(
+        static_cast<uint64_t>(base) + static_cast<uint64_t>(d));
+    init = step(init, reconstructed);
   }
   return init;
 }
@@ -138,10 +142,11 @@ template <typename StepFn, typename StateT>
 // residual space as `count(d == target - base)`.
 [[nodiscard]] inline size_t CountResidualEqualsTarget(
     std::span<const int64_t> deltas, int64_t base, int64_t target) noexcept {
-  const int64_t want = target - base;
+  const __int128 want =
+      static_cast<__int128>(target) - static_cast<__int128>(base);
   size_t hits = 0;
   for (const int64_t d : deltas) {
-    if (d == want) {
+    if (static_cast<__int128>(d) == want) {
       ++hits;
     }
   }

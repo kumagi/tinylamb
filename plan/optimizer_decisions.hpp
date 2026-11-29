@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -33,9 +34,11 @@ template <typename PriceFn>
   std::unordered_set<uint64_t> avail(available.begin(), available.end());
   std::unordered_set<uint64_t> seen;
   uint64_t total = 0;
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
   for (uint64_t id : required) {
     if (!avail.contains(id) && seen.insert(id).second) {
-      total += static_cast<uint64_t>(price(id));
+      const uint64_t p = static_cast<uint64_t>(price(id));
+      total = (p > kMax - total) ? kMax : (total + p);
     }
   }
   return total;
@@ -45,9 +48,23 @@ template <typename PriceFn>
 [[nodiscard]] bool SharedBuildDominates(const SharedBuildAlt& a,
                                         const SharedBuildAlt& b,
                                         PriceFn&& price) {
-  const uint64_t worst_case_a =
-      a.private_cost + ExtraBuildCost(b.builds, a.builds, price);
-  return worst_case_a <= b.private_cost;
+  if (a.private_cost > b.private_cost) {
+    return false;
+  }
+  const uint64_t budget = b.private_cost - a.private_cost;
+  std::unordered_set<uint64_t> avail(b.builds.begin(), b.builds.end());
+  std::unordered_set<uint64_t> seen;
+  uint64_t extra = 0;
+  for (uint64_t id : a.builds) {
+    if (!avail.contains(id) && seen.insert(id).second) {
+      const uint64_t p = static_cast<uint64_t>(price(id));
+      if (p > budget - extra) {
+        return false;
+      }
+      extra += p;
+    }
+  }
+  return true;
 }
 
 // ============================================================================
@@ -123,7 +140,9 @@ struct FiberMultiplicity {
 [[nodiscard]] inline size_t ComputeJoinPrefixDemand(
     std::span<const size_t> fanout_lower_bounds, size_t offset,
     size_t limit) noexcept {
-  size_t remaining = offset + limit;
+  size_t remaining = (offset > std::numeric_limits<size_t>::max() - limit)
+                         ? std::numeric_limits<size_t>::max()
+                         : (offset + limit);
   size_t taken = 0;
   for (const size_t lb : fanout_lower_bounds) {
     if (remaining == 0) {

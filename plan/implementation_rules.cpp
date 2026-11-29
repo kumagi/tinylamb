@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "plan/implementation_rules.hpp"
 
 #include <algorithm>
@@ -27,6 +26,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "distinct_plan.hpp"
@@ -721,7 +721,8 @@ std::optional<std::vector<std::vector<Value>>> DisjunctiveIndexPrefixes(
         continue;
       }
       const auto& binary = conjunct->AsBinaryExpression();
-      if (binary.Op() != BinaryOperation::kEquals) {
+      if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+          !binary.Right()) {
         continue;
       }
       const ColumnValue* column = nullptr;
@@ -786,7 +787,7 @@ std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
       continue;
     }
     const auto& binary = conjunct->AsBinaryExpression();
-    if (!IsComparison(binary.Op())) {
+    if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
       continue;
     }
     const ColumnValue* column = nullptr;
@@ -982,7 +983,11 @@ std::vector<PlanAlternative> ScanAlternatives(
           binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue &&
           binary.Right()->Type() == TypeTag::kConstantValue) {
         const Value& pattern = binary.Right()->AsConstantValue().GetValue();
-        if (!pattern.IsNull() && pattern.type == ValueType::kVarChar) {
+        // A case-insensitive pattern (e.g. COLLATE('abc%', 'und:ci')) compares
+        // folded text; raw-byte prefix bounds would drop matching rows such as
+        // 'ABCxyz'. Leave such predicates on the residual LIKE path.
+        if (!pattern.IsNull() && pattern.type == ValueType::kVarChar &&
+            !pattern.IsCaseInsensitive()) {
           if (const auto bounds =
                   LikePrefixBounds(pattern.value.varchar_value)) {
             const int offset =
@@ -1009,7 +1014,7 @@ std::vector<PlanAlternative> ScanAlternatives(
         }
         continue;
       }
-      if (!IsComparison(binary.Op())) {
+      if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
         continue;
       }
 
@@ -1191,9 +1196,8 @@ std::vector<PlanAlternative> ScanAlternatives(
               index_predicates.push_back(conjunct);
             }
           }
-          const double index_selectivity =
-              Selectivity(statistics, schema,
-                          CombineConjuncts(index_predicates));
+          const double index_selectivity = Selectivity(
+              statistics, schema, CombineConjuncts(index_predicates));
           const double bitmap_rows = std::max(
               1.0, static_cast<double>(statistics.Rows()) * index_selectivity);
           const double index_access = std::max(
@@ -1840,8 +1844,7 @@ std::vector<PlanAlternative> ScanAlternatives(
 // when it resolves, then fall back to a name-only match (the same rule as
 // product_plan.cpp's ResolveUnqualified), so a single-side residual keeps its
 // selectivity instead of being dropped as unresolved.
-int ResolveResidualColumn(const Schema& schema,
-                                 const ColumnName& column) {
+int ResolveResidualColumn(const Schema& schema, const ColumnName& column) {
   if (!column.schema.empty()) {
     const int offset = schema.Offset(column);
     if (offset >= 0) {
@@ -2251,6 +2254,28 @@ std::vector<LookupRangeCandidate> FindLookupRanges(
   return found;
 }
 
+// Returns true iff `group_id` represents a direct base table scan (or, when
+// `allow_filter` is true, a selection directly above a base table scan).
+// Lookup joins bypass the right child plan and probe the raw table via its
+// index, so groups wrapped in Sample, Aggregation, Distinct, Limit, etc. must
+// never be treated as direct base scans even though ScanSource() forwards.
+bool IsDirectBaseScanGroup(const cascades::Memo& memo,
+                           cascades::GroupId group_id, bool allow_filter) {
+  const auto& group = memo.Get(group_id);
+  if (group.sample_barrier) {
+    return false;
+  }
+  return std::ranges::any_of(group.expressions, [&](const auto& expr) {
+    if (expr.operation == cascades::LogicalOperator::kScan) {
+      return true;
+    }
+    return allow_filter &&
+           expr.operation == cascades::LogicalOperator::kSelection &&
+           expr.children.size() == 1 &&
+           IsDirectBaseScanGroup(memo, expr.children[0], true);
+  });
+}
+
 std::vector<PlanAlternative> JoinAlternatives(
     const cascades::Memo& memo, cascades::GroupId right_group,
     const std::optional<Expression>& condition, const BestPlan& left,
@@ -2589,8 +2614,10 @@ std::vector<PlanAlternative> JoinAlternatives(
     }
   }
 
-  if (index && !std::ranges::any_of(equality_null_safe,
-                                    [](bool safe) { return safe; })) {
+  if (index &&
+      IsDirectBaseScanGroup(memo, right_group, /*allow_filter=*/true) &&
+      !std::ranges::any_of(equality_null_safe,
+                           [](bool safe) { return safe; })) {
     const Table* right_table = right.plan->ScanSource();
     if (right_table != nullptr) {
       // The index nested-loop executor bypasses the right child plan entirely
@@ -2852,7 +2879,8 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
     const BestPlan& right, const cascades::PhysicalProperties& required,
     const cascades::RuleContext& context) {
   if (!condition || !*condition || required.require_row_position ||
-      memo.Get(right_group).filter) {
+      memo.Get(right_group).filter ||
+      !IsDirectBaseScanGroup(memo, right_group, /*allow_filter=*/false)) {
     return {};
   }
   const Table* right_table = right.plan->ScanSource();
@@ -3237,8 +3265,13 @@ std::vector<PlanAlternative> BandJoinAlternative(
   const Expression left_order = ColumnValueExp(spec->left);
   const Expression right_order = ColumnValueExp(spec->right);
   const std::vector<bool> ascending{true};
-  const bool left_ordered = left.plan->IsOrderedBy({left_order}, ascending);
-  const bool right_ordered = right.plan->IsOrderedBy({right_order}, ascending);
+  const cascades::PhysicalProperties binary_order{};
+  const bool left_ordered =
+      cascades::SatisfiesOrderingCollation(left.plan, binary_order) &&
+      left.plan->IsOrderedBy({left_order}, ascending);
+  const bool right_ordered =
+      cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
+      right.plan->IsOrderedBy({right_order}, ascending);
   const auto sort_cost = [](double rows) {
     return rows * std::log2(std::max(2.0, rows));
   };
@@ -3372,8 +3405,13 @@ std::vector<PlanAlternative> MergeJoinAlternative(
     ordering_right.push_back(ColumnValueExp(column));
   }
   const std::vector<bool> ascending(left_columns.size(), true);
-  const bool left_ordered = left.plan->IsOrderedBy(ordering_left, ascending);
-  const bool right_ordered = right.plan->IsOrderedBy(ordering_right, ascending);
+  const cascades::PhysicalProperties binary_order{};
+  const bool left_ordered =
+      cascades::SatisfiesOrderingCollation(left.plan, binary_order) &&
+      left.plan->IsOrderedBy(ordering_left, ascending);
+  const bool right_ordered =
+      cascades::SatisfiesOrderingCollation(right.plan, binary_order) &&
+      right.plan->IsOrderedBy(ordering_right, ascending);
 
   const auto sort_cost = [](double rows) {
     return rows * std::log2(std::max(2.0, rows));
@@ -3766,7 +3804,8 @@ StatusOr<Plan> OptimizeMinMaxIndex(
     const bool is_max = aggregate.GetType() == AggregationType::kMax;
     const Expression& child = aggregate.Child();
     if ((is_min || is_max) && !aggregate.Distinct() &&
-        !aggregate.NeedsGroupContext() && child &&
+        !aggregate.NeedsGroupContext() && !aggregate.HasWhereFilter() &&
+        !aggregate.HasInnerGroupBy() && !aggregate.IgnoreNulls() && child &&
         child->Type() == TypeTag::kColumnValue) {
       const ColumnName target = child->AsColumnValue().GetColumnName();
       const Table& table = *context.tables.at(relation);
@@ -5064,9 +5103,25 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             for (const ColumnName& column : required.ordering) {
               order_expressions.push_back(ColumnValueExp(column));
             }
-            if (context.query != nullptr &&
-                context.query->order_ascending_.size() == ascending.size()) {
-              ascending = context.query->order_ascending_;
+            if (required.sort_ascending.size() == ascending.size()) {
+              ascending = required.sort_ascending;
+            } else if (context.query != nullptr &&
+                       context.query->order_ascending_.size() ==
+                           ascending.size() &&
+                       context.query->order_expressions_.size() ==
+                           order_expressions.size()) {
+              bool keys_match = true;
+              for (size_t i = 0; i < order_expressions.size(); ++i) {
+                if (!context.query->order_expressions_[i] ||
+                    context.query->order_expressions_[i]->ToString() !=
+                        order_expressions[i]->ToString()) {
+                  keys_match = false;
+                  break;
+                }
+              }
+              if (keys_match) {
+                ascending = context.query->order_ascending_;
+              }
             }
             order_keys.reserve(order_expressions.size());
             for (size_t i = 0; i < order_expressions.size(); ++i) {
@@ -5075,10 +5130,12 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                            .nulls_first = std::nullopt});
             }
           }
+          const cascades::PhysicalProperties binary_order{};
           for (const BestPlan& child : children) {
             Plan plan = child.plan;
             if (!order_expressions.empty() &&
-                !plan->IsOrderedBy(order_expressions, ascending)) {
+                (!cascades::SatisfiesOrderingCollation(plan, binary_order) ||
+                 !plan->IsOrderedBy(order_expressions, ascending))) {
               std::vector<SortKey> child_keys;
               child_keys.reserve(order_keys.size());
               for (const SortKey& key : order_keys) {
@@ -5161,15 +5218,22 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               }
               Plan topn = std::make_shared<TopNPlan>(
                   sort->Child(), std::move(keys), logical.limit_count,
-                  logical.limit_offset, /*with_ties=*/false,
+                  logical.limit_offset, logical.with_ties,
                   logical.prior_limit_offset);
-              return std::vector<PlanAlternative>{PlanAlternative{
-                  .plan = std::move(topn),
-                  .local_cost = children[0].estimated_rows,
-                  .estimated_rows = static_cast<double>(
-                      std::min(children[0].estimated_rows,
-                               static_cast<double>(logical.limit_count)))}};
+              const double rows =
+                  LimitReadRows(children[0].estimated_rows, logical.limit_count,
+                                logical.limit_offset);
+              const double emitted =
+                  LimitOutputRows(children[0].estimated_rows,
+                                  logical.limit_count, logical.limit_offset);
+              return std::vector<PlanAlternative>{
+                  PlanAlternative{.plan = std::move(topn),
+                                  .local_cost = rows,
+                                  .estimated_rows = emitted}};
             }
+          }
+          if (logical.with_ties && logical.limit_count != 0) {
+            return std::vector<PlanAlternative>{};
           }
           const bool explicit_sort =
               std::dynamic_pointer_cast<SortPlan>(children[0].plan) != nullptr;
@@ -5413,11 +5477,52 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         [](c::GroupId, const c::Memo&, const c::Bindings&,
            const c::LogicalExpression& logical,
            const std::vector<BestPlan>& children,
-           const PhysicalProperties& required, const c::RuleContext&) {
+           const PhysicalProperties& required, const c::RuleContext& context) {
           if (children.size() != 2 || required.require_row_position ||
               logical.operation != c::LogicalOperator::kOuterJoin ||
               logical.join_type != 0 || !logical.predicate ||
               !*logical.predicate) {
+            return std::vector<PlanAlternative>{};
+          }
+          // When outer_hash_join is enabled and can evaluate this LEFT OUTER
+          // JOIN via a type-compatible equi-join key (and no subquery
+          // residual), decline the O(N*M) nested loop so stale/small row
+          // estimates never pick it over an O(N+M) hash join.
+          const bool outer_hash_join_enabled =
+              context.implementation_rules == nullptr ||
+              context.implementation_rules->Contains("outer_hash_join");
+          if (outer_hash_join_enabled &&
+              !ResidualContainsQuery(*logical.predicate) &&
+              std::ranges::any_of(
+                  SplitConjuncts(*logical.predicate),
+                  [&](const Expression& conjunct) {
+                    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
+                      return false;
+                    }
+                    const auto& binary = conjunct->AsBinaryExpression();
+                    const bool null_safe =
+                        binary.Op() == BinaryOperation::kIsNotDistinctFrom;
+                    if ((binary.Op() != BinaryOperation::kEquals &&
+                         !null_safe) ||
+                        !binary.Left() || !binary.Right() ||
+                        binary.Left()->Type() != TypeTag::kColumnValue ||
+                        binary.Right()->Type() != TypeTag::kColumnValue) {
+                      return false;
+                    }
+                    const ColumnName& lhs =
+                        binary.Left()->AsColumnValue().GetColumnName();
+                    const ColumnName& rhs =
+                        binary.Right()->AsColumnValue().GetColumnName();
+                    const Schema& ls = children[0].plan->GetSchema();
+                    const Schema& rs = children[1].plan->GetSchema();
+                    if (ls.Offset(lhs) >= 0 && rs.Offset(rhs) >= 0) {
+                      return SamePhysicalJoinType(ls, lhs, rs, rhs);
+                    }
+                    if (ls.Offset(rhs) >= 0 && rs.Offset(lhs) >= 0) {
+                      return SamePhysicalJoinType(ls, rhs, rs, lhs);
+                    }
+                    return false;
+                  })) {
             return std::vector<PlanAlternative>{};
           }
           if ((*logical.predicate)->Type() == TypeTag::kConstantValue) {

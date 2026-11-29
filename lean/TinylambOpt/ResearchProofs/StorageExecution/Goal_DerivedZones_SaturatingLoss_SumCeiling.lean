@@ -1,4 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0a30ddea72
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -14,14 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_SaturatingLoss_SumCeiling
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V1 (smallBounds)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0a30ddea72.V1 (sum_bounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.SaturatingLoss
 
 -- Exhaustive check on a small grid: no hypothesis-satisfying counterexample.
-private def smallBounds : List Bounds :=
-  (List.range 6).flatMap fun lo =>
-    ((List.range 6).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
 private def counterexamples : List (Nat × Bounds × Bounds × List (Option Row)) :=
   (List.range 5).flatMap fun t =>
@@ -59,16 +60,6 @@ private theorem saturating_score_bounds {t : Nat} {p : List (Option Row)} {a b :
 
 /-- A list of n values, each between lo and hi, has its sum between n*lo
     and n*hi. -/
-private theorem sum_bounds {lo hi : Nat} {vs : List Nat}
-    (hv : ∀ v ∈ vs, lo ≤ v ∧ v ≤ hi) :
-    vs.length * lo ≤ vs.sum ∧ vs.sum ≤ vs.length * hi := by
-  induction vs with
-  | nil => simp
-  | cons v vs ih =>
-    have hhead := hv v (by simp)
-    have htail := ih (fun x hx => hv x (by simp [hx]))
-    simp only [List.length_cons, List.sum_cons, Nat.add_mul]
-    omega
 
 theorem sound_SumCeiling : SaturatingLoss.SumCeiling.Goal := by
   intro t p a b hc

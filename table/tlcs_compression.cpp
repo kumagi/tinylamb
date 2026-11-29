@@ -475,11 +475,17 @@ bool GatherCompactNulls(std::span<const uint8_t> encoded, uint32_t n,
     const uint8_t mark_val = (tag == 0x02U) ? 1U : 0U;
     const uint8_t* const base = encoded.data() + pos;
     auto read_at = [base](uint32_t idx) noexcept -> uint32_t {
-      uint32_t v = 0;
-      std::memcpy(&v, base + (static_cast<size_t>(idx) * sizeof(uint32_t)),
-                  sizeof(uint32_t));
-      return v;
+      const uint8_t* p = base + (static_cast<size_t>(idx) * sizeof(uint32_t));
+      return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+             (static_cast<uint32_t>(p[2]) << 16U) |
+             (static_cast<uint32_t>(p[3]) << 24U);
     };
+    for (uint32_t i = 0; i < cnt; ++i) {
+      const uint32_t v = read_at(i);
+      if (v >= n || (i > 0 && v <= read_at(i - 1))) {
+        return false;
+      }
+    }
     for (size_t j = 0; j < rows.size(); ++j) {
       const uint32_t r = rows[j];
       if (r >= n) {
@@ -1592,12 +1598,12 @@ bool TryEncodeVarCharPhraseTable(std::span<const char> bytes,
   if (cands.empty()) {
     return false;
   }
-  const size_t keep = std::min<size_t>(cands.size(), 255U);
-  std::nth_element(
-      cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep),
-      cands.end(),
-      [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
-  cands.resize(keep);
+  if (cands.size() > 255U) {
+    std::nth_element(
+        cands.begin(), cands.begin() + 255, cands.end(),
+        [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
+    cands.resize(255U);
+  }
   std::ranges::sort(cands, [](const Cand& a, const Cand& b) {
     return a.sv.size() > b.sv.size();
   });
@@ -1836,8 +1842,8 @@ bool TryCompressZstdFrame(std::span<const uint8_t> payload, uint8_t inner_tag,
                           std::vector<uint8_t>* out) {
   out->clear();
 #ifdef TINYLAMB_HAS_ZSTD
-  if (payload.size() < 32U ||
-      payload.size() > std::numeric_limits<uint32_t>::max()) {
+  constexpr size_t kMaxZstdUncompressedBytes = 256ULL * 1024ULL * 1024ULL;
+  if (payload.size() < 32U || payload.size() > kMaxZstdUncompressedBytes) {
     return false;
   }
   const size_t bound = ZSTD_compressBound(payload.size());
@@ -2025,6 +2031,13 @@ bool DecodeZstdVarCharUnpackedImpl(std::span<const uint8_t> packed,
   }
 
   if (!selected_rows.empty()) {
+    for (size_t si = 0; si < selected_rows.size(); ++si) {
+      if (selected_rows[si] >= n ||
+          (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
+        bytes_out->clear();
+        return false;
+      }
+    }
     bytes_out->clear();
     size_t sel_idx = 0;
     uint32_t written = 0;
@@ -2365,6 +2378,10 @@ uint64_t HashExceptionsTable::HashAt(uint32_t row,
   if (code < mode_hash_by_code.size()) {
     return mode_hash_by_code[code];
   }
+  const auto sit = sparse_mode_hash_by_code.find(code);
+  if (sit != sparse_mode_hash_by_code.end()) {
+    return sit->second;
+  }
   return 0;
 }
 
@@ -2378,6 +2395,36 @@ HashExceptionsTable EncodeHashExceptions(std::span<const uint32_t> codes,
   uint32_t max_code = 0;
   for (size_t i = 0; i < n; ++i) {
     max_code = std::max(max_code, codes[i]);
+  }
+  const bool use_sparse = max_code > 1024U && static_cast<uint64_t>(max_code) >=
+                                                  static_cast<uint64_t>(n) * 4U;
+  if (use_sparse) {
+    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint32_t>> freq;
+    freq.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      ++freq[codes[i]][hashes[i]];
+    }
+    tbl.sparse_mode_hash_by_code.reserve(freq.size());
+    for (const auto& [c, counts] : freq) {
+      uint64_t best_h = 0;
+      uint32_t best_cnt = 0;
+      for (const auto& [h, cnt] : counts) {
+        if (cnt > best_cnt) {
+          best_cnt = cnt;
+          best_h = h;
+        }
+      }
+      tbl.sparse_mode_hash_by_code.emplace(c, best_h);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const auto mit = tbl.sparse_mode_hash_by_code.find(codes[i]);
+      const uint64_t mode_h =
+          mit != tbl.sparse_mode_hash_by_code.end() ? mit->second : 0;
+      if (hashes[i] != mode_h) {
+        tbl.exceptions.emplace_back(static_cast<uint32_t>(i), hashes[i]);
+      }
+    }
+    return tbl;
   }
   std::vector<std::unordered_map<uint64_t, uint32_t>> freq(
       static_cast<size_t>(max_code) + 1U);

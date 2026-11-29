@@ -448,6 +448,27 @@ void PushChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
   rows->push_back(std::move(row));
 }
 
+void ReplaceBackChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
+                                QueryMemoryCharge* charge,
+                                SurvivorGroupRow row) {
+  const size_t old_bytes = EstimateSurvivorGroupRowBytes(rows->back());
+  const size_t new_bytes = EstimateSurvivorGroupRowBytes(row);
+  if (new_bytes >= old_bytes) {
+    charge->Add(new_bytes - old_bytes);
+  } else {
+    charge->Release(old_bytes - new_bytes);
+  }
+  rows->back() = std::move(row);
+}
+
+void ReplaceBackChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
+                                ChunkedCharge* charge,
+                                QueryMemoryCharge* underlying,
+                                SurvivorGroupRow row) {
+  (void)charge;
+  ReplaceBackChargedSurvivor(rows, underlying, std::move(row));
+}
+
 Status EvaluateNumericOrderValue(const OutputSlotBinding& b,
                                  const ColAggSpec* agg_spec,
                                  const ColGroupKeySpec* key_spec,
@@ -600,19 +621,22 @@ Relation FinalizePartitionedRelation(
           survivors.begin(),
           survivors.begin() + static_cast<std::ptrdiff_t>(emit_count),
           survivors.end(), cmp_rows);
-    } else if (
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
-            nullptr &&
-        fast_order_kind == PartOrderKind::kInt &&
-        req.order_bindings.size() == 1 && survivors.size() >= 1024 &&
-        // Lean proof:
-        // lean/TinylambOpt/ResearchProofs/StableRadix.lean
-        // (sound)
-        TryStableRadixSortNullableInt64(
-            survivors, req.order_bindings[0].order.Ascending(),
-            req.order_bindings[0].order.NullsFirst(),
-            [](const SurvivorGroupRow& r) noexcept { return r.num_null; },
-            [](const SurvivorGroupRow& r) noexcept { return r.num_int; })) {
+    } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") ==
+                   nullptr &&
+               fast_order_kind == PartOrderKind::kInt &&
+               req.order_bindings.size() == 1 && survivors.size() >= 1024 &&
+               // Lean proof:
+               // lean/TinylambOpt/ResearchProofs/StableRadix.lean
+               // (sound)
+               TryStableRadixSortNullableInt64(
+                   survivors, req.order_bindings[0].order.Ascending(),
+                   req.order_bindings[0].order.NullsFirst(),
+                   [](const SurvivorGroupRow& r) noexcept {
+                     return r.num_null;
+                   },
+                   [](const SurvivorGroupRow& r) noexcept {
+                     return r.num_int;
+                   })) {
     } else {
       std::sort(survivors.begin(), survivors.end(), cmp_rows);
     }
@@ -2066,9 +2090,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
               std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
             } else {
               std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-              survivor_charge.Release(
-                  EstimateSurvivorGroupRowBytes(out_vec.back()));
-              PushChargedSurvivor(&out_vec, &survivor_batch, std::move(row));
+              ReplaceBackChargedSurvivor(&out_vec, &survivor_batch,
+                                         &survivor_charge, std::move(row));
               std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
             }
           } else {
@@ -3027,8 +3050,29 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
             winners.reserve(topk_cap + 1);
             const ColAggSpec* oagg =
                 order_is_agg ? &req.agg_specs[ob0.index] : nullptr;
+            std::vector<size_t> sum_double_agg_indices;
+            if (!only_count_star) {
+              for (size_t a = 0; a < naggs; ++a) {
+                if (req.agg_specs[a].kind == ColAggKind::kSumDouble) {
+                  sum_double_agg_indices.push_back(a);
+                }
+              }
+            }
 
             for (size_t g = 0; g < ng; ++g) {
+              if (!sum_double_agg_indices.empty()) {
+                const NumericAggCell* row_aggs = &aggs_flat[g * naggs];
+                for (const size_t a : sum_double_agg_indices) {
+                  const NumericAggCell& sc = row_aggs[a];
+                  if (sc.cnt > 0 && !sc.saw_inf &&
+                      std::isinf(std::bit_cast<double>(sc.val_bits))) {
+                    p2_status[tid] =
+                        StatusError(StatusCode::kIsInfinity,
+                                    "SUM overflow: result is infinite");
+                    return;
+                  }
+                }
+              }
               FastWin w{.gid = g};
               if (only_count_star && order_is_agg) {
                 w.iv = counts_only[g];
@@ -3220,9 +3264,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
               std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
             } else {
               std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-              survivor_charge.Release(
-                  EstimateSurvivorGroupRowBytes(out_vec.back()));
-              PushChargedSurvivor(&out_vec, &survivor_charge, std::move(row));
+              ReplaceBackChargedSurvivor(&out_vec, &survivor_charge,
+                                         std::move(row));
               std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
             }
           } else {
@@ -3998,10 +4041,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
                     std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
                   } else if (local_cmp(row, out_vec.front())) {
                     std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                    survivor_charge.Release(
-                        EstimateSurvivorGroupRowBytes(out_vec.back()));
-                    PushChargedSurvivor(&out_vec, &survivor_charge,
-                                        std::move(row));
+                    ReplaceBackChargedSurvivor(&out_vec, &survivor_charge,
+                                               std::move(row));
                     std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
                   }
                 } else {
@@ -4292,10 +4333,8 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
                   std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
                 } else {
                   std::pop_heap(out_vec.begin(), out_vec.end(), local_cmp);
-                  survivor_charge.Release(
-                      EstimateSurvivorGroupRowBytes(out_vec.back()));
-                  PushChargedSurvivor(&out_vec, &survivor_charge,
-                                      std::move(row));
+                  ReplaceBackChargedSurvivor(&out_vec, &survivor_charge,
+                                             std::move(row));
                   std::push_heap(out_vec.begin(), out_vec.end(), local_cmp);
                 }
               } else {
@@ -4686,7 +4725,9 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
   //   -
   //   lean/TinylambOpt/ResearchProofs/BoundedMultiKeyDirectArrayAggregate.lean
   //     (sound)
-  //   - lean/TinylambOpt/ResearchProofs/AnalyticsWorkloads/HotKeyAndEpochAggregates.lean (EpochAverage_sound)
+  //   -
+  //   lean/TinylambOpt/ResearchProofs/AnalyticsWorkloads/HotKeyAndEpochAggregates.lean
+  //   (EpochAverage_sound)
   //   - lean/TinylambOpt/ResearchProofs/TwoLevelPartitionedAggMerge.lean
   //     (sound)
   // For single-agg COUNT(*) / AVG / SUM(double) over bounded 2-key integer
@@ -4703,6 +4744,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
 
   struct CompactEpochSlot {
     uint32_t stamp{0};
+    uint8_t saw_inf{0};
     uint64_t count{0};
     double sum{0.0};
   };
@@ -4808,17 +4850,24 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
       }
       if (use_compact_epoch) {
         if (!wst.epoch_active) {
-          if (!wst.charge.TryAdd(bytes_per_worker)) {
-            budget_fallback.store(true, std::memory_order_relaxed);
-            return;
-          }
           CompactEpochBuffer& eb = *wst.epoch_buf;
-          if (eb.slots.size() < total_slots ||
-              eb.epoch == std::numeric_limits<uint32_t>::max()) {
-            eb.slots.assign(total_slots, CompactEpochSlot{});
+          const size_t reused_bytes =
+              std::max(eb.slots.size(), total_slots) * sizeof(CompactEpochSlot);
+          if (wst.charge.TryAdd(reused_bytes)) {
+            if (eb.slots.size() < total_slots ||
+                eb.epoch == std::numeric_limits<uint32_t>::max()) {
+              eb.slots.assign(total_slots, CompactEpochSlot{});
+              eb.epoch = 1;
+            } else {
+              ++eb.epoch;
+            }
+          } else if (reused_bytes > bytes_per_worker &&
+                     wst.charge.TryAdd(bytes_per_worker)) {
+            std::vector<CompactEpochSlot>(total_slots).swap(eb.slots);
             eb.epoch = 1;
           } else {
-            ++eb.epoch;
+            budget_fallback.store(true, std::memory_order_relaxed);
+            return;
           }
           wst.epoch_active = true;
         }
@@ -4842,6 +4891,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
               CompactEpochSlot& slot = eslots[gi];
               if (slot.stamp != ep) {
                 slot.stamp = ep;
+                slot.saw_inf = 0;
                 slot.count = 1;
               } else {
                 ++slot.count;
@@ -4864,6 +4914,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
               CompactEpochSlot& slot = eslots[(idx0 * s1) + idx1];
               if (slot.stamp != ep) {
                 slot.stamp = ep;
+                slot.saw_inf = 0;
                 slot.count = 1;
               } else {
                 ++slot.count;
@@ -4894,6 +4945,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
               CompactEpochSlot& slot = eslots[gi];
               if (slot.stamp != ep) {
                 slot.stamp = ep;
+                slot.saw_inf = 0;
                 slot.count = 1;
                 slot.sum = static_cast<double>(vals[r]);
               } else {
@@ -4914,11 +4966,15 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
               CompactEpochSlot& slot = eslots[gi];
               if (slot.stamp != ep) {
                 slot.stamp = ep;
+                slot.saw_inf = std::isinf(dv) ? 1 : 0;
                 slot.count = 1;
                 slot.sum = dv;
               } else {
                 ++slot.count;
                 slot.sum += dv;
+                if (std::isinf(dv)) {
+                  slot.saw_inf = 1;
+                }
               }
             }
           }
@@ -4939,13 +4995,19 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
             CompactEpochSlot& slot = eslots[(idx0 * s1) + idx1];
             if (slot.stamp != ep) {
               slot.stamp = ep;
+              slot.saw_inf = 0;
               slot.count = 0;
               slot.sum = 0.0;
             }
             if (!vch->IsNull(r)) {
               ++slot.count;
-              slot.sum += is_int_v ? static_cast<double>(vch->int_cells[r])
-                                   : std::bit_cast<double>(vch->int_cells[r]);
+              const double dv = is_int_v
+                                    ? static_cast<double>(vch->int_cells[r])
+                                    : std::bit_cast<double>(vch->int_cells[r]);
+              slot.sum += dv;
+              if (!is_int_v && std::isinf(dv)) {
+                slot.saw_inf = 1;
+              }
             }
           }
         }
@@ -5088,6 +5150,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
     for (size_t idx = idx_begin; idx < idx_end; ++idx) {
       if (use_compact_epoch) {
         bool any = false;
+        bool saw_inf = false;
         uint64_t total_cnt = 0;
         double total_sum = 0.0;
         for (const size_t w : active_workers) {
@@ -5095,6 +5158,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
           const CompactEpochSlot& slot = eb.slots[idx];
           if (slot.stamp == eb.epoch) {
             any = true;
+            saw_inf = saw_inf || (slot.saw_inf != 0);
             total_cnt += slot.count;
             total_sum += slot.sum;
           }
@@ -5106,6 +5170,7 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
         merged_aggs[0] = RuntimeAggState{};
         merged_aggs[0].count = total_cnt;
         merged_aggs[0].double_val = total_sum;
+        merged_aggs[0].saw_inf = saw_inf;
         merged_aggs[0].has_value =
             (req.agg_specs[0].kind == ColAggKind::kCountStar) ? true
                                                               : (total_cnt > 0);
@@ -5195,7 +5260,9 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
     const PartitionedColumnarAggRequest& req,
     const KeyProjectionMap* precomputed_km) {
   // Lean proofs:
-  //   - lean/TinylambOpt/ResearchProofs/MultiBlockLocalDictTwoStageAggregate.lean (sound)
+  //   -
+  //   lean/TinylambOpt/ResearchProofs/MultiBlockLocalDictTwoStageAggregate.lean
+  //   (sound)
   //   - lean/TinylambOpt/ResearchProofs/CompressedStringPrefixHashEquiv.lean
   //   (sound)
   //   - lean/TinylambOpt/ResearchProofs/ExactIntTotalOverflowGuard.lean

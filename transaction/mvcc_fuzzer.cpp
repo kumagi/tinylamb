@@ -144,9 +144,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   // transactions never self-deadlock waiting for another slot on this thread!
   db->SetDeadlockPolicy(Database::DeadlockPolicy::kWaitDie);
 
-  Schema schema("t", {Column("id", ValueType::kInt64),
-                      Column("v", ValueType::kInt64),
-                      Column("tag", ValueType::kVarChar)});
+  Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("tag", ValueType::kVarChar)});
   {
     TransactionContext ctx = db->BeginContext();
     auto t_res = db->CreateTable(ctx, schema);
@@ -163,7 +163,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
 
   StateMap committed;
-  // Seed 2..6 initial rows so concurrent updates/deletes hit real version
+  // Seed 1..6 initial rows so concurrent updates/deletes hit real version
   // chains.
   {
     const int init_rows = fdp.ConsumeIntegralInRange<int>(1, 6);
@@ -186,12 +186,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   int64_t next_insert_id = 100;
 
   // Track which row keys currently have uncommitted write intents held by
-  // another active slot (on this single thread, attempting to write a row
-  // whose intent is held by an older txn with kWaitDie would fail cleanly,
-  // whereas an older txn waiting on a younger txn would block this single
-  // thread; so we only issue writes when no other slot holds that key, OR when
-  // the writer is strictly younger so Wait-Die aborts immediately without
-  // blocking!).
+  // another active slot. On this single thread, an older txn waiting on a
+  // younger txn would block this thread, so we only issue writes when no other
+  // active slot holds that key.
   auto key_held_by_other = [&](size_t self, int64_t id) -> bool {
     for (size_t j = 0; j < kNumSlots; ++j) {
       if (j != self && slots[j].ctx.has_value() &&
@@ -249,9 +246,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           // Avoid single-thread Wait-Die self-wait if an older slot tries to
           // lock a key held by a younger slot.
           if (!key_held_by_other(s, id)) {
-            // Also check committed still has the same RowPosition (not
-            // already updated/deleted by a later-committed txn that would
-            // trigger a first-committer-wins write-write conflict).
+            // If a later-committed txn already updated/deleted this row,
+            // Update() fails with a first-committer-wins conflict and we abort
+            // cleanly below.
             auto tbl_res = slots[s].ctx->GetTable("t");
             assert(tbl_res.HasValue());
             const int64_t new_v =
@@ -283,8 +280,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           if (!key_held_by_other(s, id)) {
             auto tbl_res = slots[s].ctx->GetTable("t");
             assert(tbl_res.HasValue());
-            Status st = tbl_res.Value()->Delete(slots[s].ctx->txn_,
-                                                it->second.pos);
+            Status st =
+                tbl_res.Value()->Delete(slots[s].ctx->txn_, it->second.pos);
             if (st == Status::kSuccess) {
               slots[s].staged[id] = std::nullopt;
             } else {

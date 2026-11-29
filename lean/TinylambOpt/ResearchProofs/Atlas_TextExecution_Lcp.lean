@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d627ff4639
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b552bc9c55
 
 /-!
 SQL string predicates can use encoded or summarized text when the modeled match,
@@ -21,6 +22,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.TextExecution.Lcp
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b552bc9c55.V1 (common_le_right)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d627ff4639.V1 (isPrefixOf_true_iff)
 
 open TinylambOpt.ResearchGoals.Atlas.TextExecution
@@ -41,18 +43,6 @@ private theorem common_le_left (a b : Word) : common a b ≤ a.length := by
             omega
           · simp [common, h]
 
-private theorem common_le_right (a b : Word) : common a b ≤ b.length := by
-  induction b generalizing a with
-  | nil => simp [common]
-  | cons y ys ih =>
-      cases a with
-      | nil => simp [common]
-      | cons x xs =>
-          by_cases h : (x == y) = true
-          · simp [common, h]
-            have htail := ih xs
-            omega
-          · simp [common, h]
 
 private theorem common_drop_add (a b : Word) : (a.drop (common a b)).length + common a b = a.length := by
   rw [List.length_drop]

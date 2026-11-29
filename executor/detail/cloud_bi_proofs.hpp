@@ -321,7 +321,9 @@ template <typename PayloadFn>
   if (served_time > base_time) {
     return false;
   }
-  return query_count * (base_time - served_time) >= maint_cost * fresh;
+  return static_cast<unsigned __int128>(query_count) *
+             (base_time - served_time) >=
+         static_cast<unsigned __int128>(maint_cost) * fresh;
 }
 
 }  // namespace tinylamb::benchmark_rematch

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/string_util.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -96,7 +97,7 @@ PgType ToPgType(ValueType type) {
       return {.oid = 701, .length = 8};  // float8
     case ValueType::kDate:
       return {.oid = 1082, .length = 4};  // date
-    case ValueType::kNull:
+    case ValueType::kNull:  // untyped NULL / unknown column type -> text
     case ValueType::kVarChar:
     case ValueType::kArray:
       return {.oid = 25, .length = -1};  // text
@@ -185,6 +186,8 @@ inline void AppendUint64(std::string* output, uint64_t value) {
   output->append(buf.data(), buf.size());
 }
 
+// Follows PostgreSQL v3 Bind result-format rules: 0 codes => all text,
+// 1 code => applied to every result column, N codes => per-column.
 inline uint16_t ResolveColumnFormat(const std::vector<uint16_t>& result_formats,
                                     size_t col_idx) noexcept {
   if (result_formats.empty()) {
@@ -197,6 +200,10 @@ inline uint16_t ResolveColumnFormat(const std::vector<uint16_t>& result_formats,
 }
 
 StatusOr<std::string> ReadCString(std::string_view payload, size_t* cursor) {
+  if (*cursor > payload.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "unterminated C-string in PostgreSQL message");
+  }
   const size_t nul = payload.find('\0', *cursor);
   if (nul == std::string_view::npos) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -260,33 +267,121 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     }
     if (param_oid == 1082 && bytes.size() == 4) {  // date
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
+      const int32_t pg_days = std::bit_cast<int32_t>(u);
+      if (pg_days == std::numeric_limits<int32_t>::max() ||
+          pg_days == std::numeric_limits<int32_t>::min()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "infinite DATE binary parameter is not supported");
+      }
       const int64_t unix_days =
-          static_cast<int64_t>(std::bit_cast<int32_t>(u)) +
-          kPgDateEpochOffsetDays;
+          static_cast<int64_t>(pg_days) + kPgDateEpochOffsetDays;
+      if (unix_days < kDateMinDays || unix_days > kDateMaxDays) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE binary parameter out of range");
+      }
       return "DATE '" + Value::DateFromDays(unix_days).AsString() + "'";
     }
     if (param_oid == 16 && bytes.size() == 1) {  // bool
       return bytes[0] != 0 ? std::string("TRUE") : std::string("FALSE");
     }
+    if (param_oid != 0 && param_oid != 25 && param_oid != 1042 &&
+        param_oid != 1043) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "unsupported binary parameter OID " + std::to_string(param_oid) +
+              " or invalid byte length " + std::to_string(bytes.size()));
+    }
   }
-  // Numeric text OIDs render unquoted when syntactically valid.
+  // Numeric text OIDs render unquoted when syntactically valid and within the
+  // declared integer width.
   if (format_code == 0 &&
       (param_oid == 20 || param_oid == 21 || param_oid == 23)) {
+    std::string_view sv(bytes);
+    if (sv.size() >= 2 && sv[0] == '+' &&
+        std::isdigit(static_cast<unsigned char>(sv[1])) != 0) {
+      sv.remove_prefix(1);
+    }
     int64_t parsed = 0;
-    const auto res =
-        std::from_chars(bytes.data(), bytes.data() + bytes.size(), parsed);
-    if (res.ec == std::errc{} && res.ptr == bytes.data() + bytes.size()) {
-      return bytes;
+    const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size()) {
+      if (param_oid == 21 && (parsed < std::numeric_limits<int16_t>::min() ||
+                              parsed > std::numeric_limits<int16_t>::max())) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "value \"" + bytes + "\" is out of range for type smallint");
+      }
+      if (param_oid == 23 && (parsed < std::numeric_limits<int32_t>::min() ||
+                              parsed > std::numeric_limits<int32_t>::max())) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "value \"" + bytes + "\" is out of range for type integer");
+      }
+      return std::string(sv);
     }
   }
   if (format_code == 0 && (param_oid == 700 || param_oid == 701)) {
-    double parsed = 0.0;
-    const auto res =
-        std::from_chars(bytes.data(), bytes.data() + bytes.size(), parsed);
-    if (res.ec == std::errc{} && res.ptr == bytes.data() + bytes.size() &&
-        std::isfinite(parsed)) {
-      return bytes;
+    std::string lower;
+    lower.reserve(bytes.size());
+    for (const char ch : bytes) {
+      lower.push_back(
+          static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
+    if (lower == "nan" || lower == "+nan" || lower == "-nan") {
+      return std::string("CAST('NaN' AS FLOAT64)");
+    }
+    if (lower == "infinity" || lower == "+infinity" || lower == "inf" ||
+        lower == "+inf") {
+      return std::string("CAST('Infinity' AS FLOAT64)");
+    }
+    if (lower == "-infinity" || lower == "-inf") {
+      return std::string("CAST('-Infinity' AS FLOAT64)");
+    }
+    std::string_view sv(bytes);
+    if (sv.size() >= 2 && sv[0] == '+' &&
+        (std::isdigit(static_cast<unsigned char>(sv[1])) != 0 ||
+         sv[1] == '.')) {
+      sv.remove_prefix(1);
+    }
+    double parsed = 0.0;
+    const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() &&
+        std::isfinite(parsed)) {
+      return std::string(sv);
+    }
+    if (res.ec == std::errc::result_out_of_range &&
+        res.ptr == sv.data() + sv.size()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "value \"" + bytes + "\" is out of range for type double precision");
+    }
+  }
+  if (format_code == 0 && param_oid == 16) {  // bool
+    std::string lower;
+    lower.reserve(bytes.size());
+    for (const char ch : bytes) {
+      lower.push_back(
+          static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (lower == "t" || lower == "true" || lower == "y" || lower == "yes" ||
+        lower == "on" || lower == "1") {
+      return std::string("TRUE");
+    }
+    if (lower == "f" || lower == "false" || lower == "n" || lower == "no" ||
+        lower == "off" || lower == "0") {
+      return std::string("FALSE");
+    }
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "invalid input syntax for type boolean: \"" + bytes + "\"");
+  }
+  if (format_code == 0 && param_oid == 1082) {  // date
+    const StatusOr<int64_t> days = TryParseDateDays(bytes);
+    if (!days.HasValue()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "invalid input syntax for type date: \"" + bytes + "\"");
+    }
+    return "DATE '" + Value::DateFromDays(days.Value()).AsString() + "'";
   }
   // Default: single-quoted SQL string literal (escaping quotes and backslashes
   // because GoogleSQL interprets backslash escapes).
@@ -326,6 +421,8 @@ void AppendBinaryValue(std::string* wire_out, const Value& value) {
     }
     case ValueType::kVarChar: {
       const std::string_view sv = value.value.varchar_value;
+      CHECK_MSG(sv.size() <= std::numeric_limits<uint32_t>::max(),
+                "PostgreSQL binary DataRow cell exceeds uint32 length");
       AppendUint32(wire_out, static_cast<uint32_t>(sv.size()));
       wire_out->append(sv);
       return;
@@ -333,6 +430,8 @@ void AppendBinaryValue(std::string* wire_out, const Value& value) {
     case ValueType::kNull:
     case ValueType::kArray: {
       const std::string text = value.AsString();
+      CHECK_MSG(text.size() <= std::numeric_limits<uint32_t>::max(),
+                "PostgreSQL binary DataRow cell exceeds uint32 length");
       AppendUint32(wire_out, static_cast<uint32_t>(text.size()));
       wire_out->append(text);
       return;
@@ -348,7 +447,8 @@ StatusOr<ParseMessage> ParseParseMessage(std::string_view payload) {
   ASSIGN_OR_RETURN(std::string, query, ReadCString(payload, &cursor));
   ASSIGN_OR_RETURN(uint16_t, param_count, ReadUint16(payload, cursor));
   cursor += 2;
-  if (payload.size() - cursor != static_cast<size_t>(param_count) * 4) {
+  if (cursor > payload.size() ||
+      payload.size() - cursor != static_cast<size_t>(param_count) * 4) {
     return StatusError(StatusCode::kInvalidArgument,
                        "malformed PostgreSQL Parse message length");
   }
@@ -499,24 +599,42 @@ StatusOr<std::string> BindSqlParameters(
   out.reserve(sql.size() + (params.size() * 8));
   bool single_quote = false;
   bool double_quote = false;
+  bool backtick_quote = false;
   bool line_comment = false;
-  bool block_comment = false;
+  int block_comment_depth = 0;
+  bool dollar_quote = false;
+  std::string dollar_tag;
   for (size_t i = 0; i < sql.size(); ++i) {
     const char ch = sql[i];
     if (line_comment) {
       out.push_back(ch);
-      if (ch == '\n') {
+      if (ch == '\n' || ch == '\r') {
         line_comment = false;
       }
       continue;
     }
-    if (block_comment) {
+    if (block_comment_depth > 0) {
       out.push_back(ch);
-      if (ch == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+      if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+        out.push_back('*');
+        ++i;
+        ++block_comment_depth;
+      } else if (ch == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
         out.push_back('/');
         ++i;
-        block_comment = false;
+        --block_comment_depth;
       }
+      continue;
+    }
+    if (dollar_quote) {
+      if (sql.substr(i, dollar_tag.size()) == dollar_tag) {
+        out.append(dollar_tag);
+        i += dollar_tag.size() - 1;
+        dollar_quote = false;
+        dollar_tag.clear();
+        continue;
+      }
+      out.push_back(ch);
       continue;
     }
     if (single_quote) {
@@ -524,14 +642,33 @@ StatusOr<std::string> BindSqlParameters(
       if (ch == '\\' && i + 1 < sql.size()) {
         out.push_back(sql[++i]);
       } else if (ch == '\'') {
-        single_quote = false;
+        if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+          out.push_back(sql[++i]);
+        } else {
+          single_quote = false;
+        }
       }
       continue;
     }
     if (double_quote) {
       out.push_back(ch);
-      if (ch == '"') {
-        double_quote = false;
+      if (ch == '\\' && i + 1 < sql.size()) {
+        out.push_back(sql[++i]);
+      } else if (ch == '"') {
+        if (i + 1 < sql.size() && sql[i + 1] == '"') {
+          out.push_back(sql[++i]);
+        } else {
+          double_quote = false;
+        }
+      }
+      continue;
+    }
+    if (backtick_quote) {
+      out.push_back(ch);
+      if (ch == '\\' && i + 1 < sql.size()) {
+        out.push_back(sql[++i]);
+      } else if (ch == '`') {
+        backtick_quote = false;
       }
       continue;
     }
@@ -541,10 +678,15 @@ StatusOr<std::string> BindSqlParameters(
       line_comment = true;
       continue;
     }
+    if (ch == '#') {
+      out.push_back(ch);
+      line_comment = true;
+      continue;
+    }
     if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
       out.append("/*");
       ++i;
-      block_comment = true;
+      block_comment_depth = 1;
       continue;
     }
     if (ch == '\'') {
@@ -557,22 +699,61 @@ StatusOr<std::string> BindSqlParameters(
       double_quote = true;
       continue;
     }
-    if (ch == '$' && i + 1 < sql.size() &&
-        std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0) {
-      size_t j = i + 1;
-      size_t idx = 0;
-      while (j < sql.size() &&
-             std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
-        idx = (idx * 10) + static_cast<size_t>(sql[j] - '0');
-        ++j;
-      }
-      if (idx == 0 || idx > rendered.size()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "bind parameter index out of range");
-      }
-      out.append(rendered[idx - 1]);
-      i = j - 1;
+    if (ch == '`') {
+      out.push_back(ch);
+      backtick_quote = true;
       continue;
+    }
+    if (ch == '$') {
+      // Check for dollar-quoted string: $$ or $tag$ (where tag starts with
+      // [A-Za-z_] and continues with [A-Za-z0-9_]*).
+      if (i + 1 < sql.size() && sql[i + 1] == '$') {
+        dollar_tag = "$$";
+        dollar_quote = true;
+        out.append("$$");
+        ++i;
+        continue;
+      }
+      if (i + 1 < sql.size() &&
+          (std::isalpha(static_cast<unsigned char>(sql[i + 1])) != 0 ||
+           sql[i + 1] == '_')) {
+        size_t j = i + 2;
+        while (j < sql.size() &&
+               (std::isalnum(static_cast<unsigned char>(sql[j])) != 0 ||
+                sql[j] == '_')) {
+          ++j;
+        }
+        if (j < sql.size() && sql[j] == '$') {
+          dollar_tag.assign(sql.substr(i, j - i + 1));
+          dollar_quote = true;
+          out.append(dollar_tag);
+          i = j;
+          continue;
+        }
+      }
+      if (i + 1 < sql.size() &&
+          std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0) {
+        size_t j = i + 1;
+        size_t idx = 0;
+        bool overflow = false;
+        while (j < sql.size() &&
+               std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
+          const auto digit = static_cast<size_t>(sql[j] - '0');
+          if (idx > (std::numeric_limits<size_t>::max() - digit) / 10) {
+            overflow = true;
+          } else {
+            idx = (idx * 10) + digit;
+          }
+          ++j;
+        }
+        if (overflow || idx == 0 || idx > rendered.size()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "bind parameter index out of range");
+        }
+        out.append(rendered[idx - 1]);
+        i = j - 1;
+        continue;
+      }
     }
     out.push_back(ch);
   }
@@ -784,6 +965,11 @@ std::string NoData() { return Message('n', {}); }
 std::string PortalSuspended() { return Message('s', {}); }
 
 std::string ParameterDescription(const std::vector<uint32_t>& param_oids) {
+  if (param_oids.size() > std::numeric_limits<uint16_t>::max()) {
+    // The wire format declares the parameter count as uint16; truncating would
+    // desynchronize the protocol stream.
+    CHECK_MSG(false, "too many parameters for PostgreSQL protocol");
+  }
   std::string payload;
   payload.reserve(2 + (param_oids.size() * 4));
   AppendUint16(&payload, static_cast<uint16_t>(param_oids.size()));
@@ -845,6 +1031,8 @@ std::string DataRow(const Row& row,
     AppendUint32(&payload, static_cast<uint32_t>(text.size()));
     payload.append(text);
   }
+  CHECK_MSG(payload.size() <= std::numeric_limits<uint32_t>::max() - 4,
+            "PostgreSQL DataRow payload exceeds uint32 length");
   return Message('D', payload);
 }
 

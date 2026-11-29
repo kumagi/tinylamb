@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4f71c16943
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3bb3f6ddef
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_IntersectingCycles_TwoSeparators
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3bb3f6ddef.V1 (rsum_const_mul)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4f71c16943.V1 (rsum sum_add sum_congr sum_mul_left sum_mul_right sum_swap sum_zero)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
@@ -42,8 +44,6 @@ private theorem rsum_congr (n : Nat) {f g : Nat → Int} (h : ∀ i, i < n → f
 
 
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := sum_mul_left (List.range n) c f
 
 private theorem rsum_mul_const (n : Nat) (f : Nat → Int) (c : Int) :
     rsum n (fun i => f i * c) = rsum n f * c := sum_mul_right (List.range n) f c

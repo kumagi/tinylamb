@@ -174,7 +174,8 @@ ProcessMemoryBudget::ProcessMemoryBudget() {
   // of column projections resident.  Any other value keeps the fixed caps.
   size_t default_limit = kDefaultLimitBytes;
   bool auto_scaled = false;
-  if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_MEMORY_LIMIT_BYTES");
+  if (const char* env =
+          ::tinylamb::platform::GetEnv("TINYLAMB_MEMORY_LIMIT_BYTES");
       env != nullptr && std::string_view(env) == "auto") {
     if (const uint64_t phys = platform::PhysicalMemoryBytes(); phys > 0) {
       default_limit =
@@ -610,10 +611,7 @@ bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
   const size_t pool_cap = PoolLimitFor(pool);
   const size_t l = limit_.load(std::memory_order_acquire);
   if (l > 0 && check_rss_pressure_.load(std::memory_order_acquire)) {
-    const size_t rss_cap =
-        respect_soft_limit
-            ? RssWarnLimit()
-            : (l - l / 16);  // NOLINT(readability-math-missing-parentheses)
+    const size_t rss_cap = respect_soft_limit ? RssWarnLimit() : RssHardLimit();
     const uint64_t rss = SampledRssBytes(bytes >= (size_t{16} << 20));
     if (rss >= rss_cap || bytes > (rss_cap - static_cast<size_t>(rss))) {
       return false;
@@ -737,7 +735,16 @@ void ProcessMemoryBudget::PublishReleaseListenerView() {
   const size_t published_count = snapshot->size();
   // Publish the view first, then open the fast-path gate, so a reader that
   // sees count > 0 always loads a view at least as new as that count.
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
   release_view_.store(std::move(snapshot), std::memory_order_release);
+#else
+  std::atomic_store_explicit(
+      &release_view_,
+      std::shared_ptr<const std::vector<ReleaseListenerEntry>>(
+          std::move(snapshot)),
+      std::memory_order_release);
+#endif
   release_listener_count_.store(published_count, std::memory_order_release);
 }
 
@@ -814,7 +821,13 @@ void ProcessMemoryBudget::NotifyReleaseListeners() {
   if (release_listener_count_.load(std::memory_order_acquire) == 0) {
     return;
   }
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
   const auto view = release_view_.load(std::memory_order_acquire);
+#else
+  const auto view =
+      std::atomic_load_explicit(&release_view_, std::memory_order_acquire);
+#endif
   for (const ReleaseListenerEntry& e : *view) {
     try {
       e.cb();

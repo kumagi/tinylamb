@@ -101,8 +101,10 @@ volatile 関数の定数畳み込み禁止とゼロ除算の扱いは実際の�
   同じ Memo で計画します。別名と SELECT 順は最終 Projection で復元します。
   aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは既存の grouped finish を使います。
   group key を SELECT しない場合も、全キーで重複除去してから出力射影します。
-- 通常の二子 join、set operation、window、scalar aggregate と、それらの派生形状は
-  引き続き Memo 上で扱います。高度な SQL 全体を無条件に Memo へ取り込む変更ではありません。
+- 通常の二子 join、window、scalar aggregate と、それらの派生形状は
+  引き続き Memo 上で扱います（SQL の set operation は `SqlEngine::ExecuteSetOperation`
+  が各 operand を個別に計画し `SetOperationExecutor` で fold します）。
+  高度な SQL 全体を無条件に Memo へ取り込む変更ではありません。
 - MergeJoin と BatchNestedLoopJoin の EXPLAIN に両入力を表示します。
   新たに選ばれた方式の下にある filter / Values / access path を確認できます。
 - Selection の batch zone-map pruning は UINT64 を signed bounds で落とさないようにしました。
@@ -243,46 +245,46 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 55. `infer_filter_from_equivalence_class`
 56. `push_semi_join_through_inner_join`
 57. `push_limit_through_left_join`
-58. `merge_adjacent_windows`
-59. `push_not_through_expression`
-60. `no_op_window_elimination`
-61. `dynamic_filter_pushdown_join`
-62. `semi_reduction_pushdown_semi_join`
-63. `semi_reduction_pushdown_anti_join`
-64. `join_predicate_transitivity`
-65. `inferred_inequality_pushdown`
-66. `redundant_join_predicate_elimination`
-67. `unnest_filter_pushdown`
-68. `constant_unnest_to_values`
-69. `recursive_termination_predicate_pushdown`
-70. `in_list_to_semi_join`
-71. `functional_dependency_filter_reduction`
-72. `filter_aggregate_pushdown`
-73. `aggregate_union_transpose`
-74. `pk_unique_distinct_elimination`
-75. `not_null_is_not_null_elimination`
-76. `join_identity_dummy`
-77. `count_star_rewrite_on_not_null`
-78. `topn_push_through_proven_one_to_one_join`
-79. `or_to_union`
-80. `distinct_eager_over_join`
-81. `topn_push_through_union_all`
-82. `split_window`
-83. `values_fold_into_union`
-84. `cast_pushdown_on_comparison`
-85. `extract_year_sargable`
-86. `comparison_self_predicates`
-87. `distinct_idempotent_aggregate_elimination`
-88. `inner_join_to_semijoin_idempotent_aggs`
-89. `having_extremum_bound_pushdown`
-90. `outer_to_inner_join_on_null_rejecting_having`
-91. `eager_aggregation_over_join`
-92. `disjoint_union_group_by_bypass`
-93. `outer_to_anti_join_through_inner_join`
-94. `self_join_agg_to_window`
-95. `eager_distinct_fact_keys_before_join`
-96. `window_halo_topn`
-97. `push_topn_with_ties_through_left_join`
+58. `window_halo_topn`
+59. `push_topn_with_ties_through_left_join`
+60. `merge_adjacent_windows`
+61. `push_not_through_expression`
+62. `no_op_window_elimination`
+63. `dynamic_filter_pushdown_join`
+64. `semi_reduction_pushdown_semi_join`
+65. `semi_reduction_pushdown_anti_join`
+66. `join_predicate_transitivity`
+67. `inferred_inequality_pushdown`
+68. `redundant_join_predicate_elimination`
+69. `unnest_filter_pushdown`
+70. `constant_unnest_to_values`
+71. `recursive_termination_predicate_pushdown`
+72. `in_list_to_semi_join`
+73. `functional_dependency_filter_reduction`
+74. `filter_aggregate_pushdown`
+75. `aggregate_union_transpose`
+76. `pk_unique_distinct_elimination`
+77. `not_null_is_not_null_elimination`
+78. `join_identity_dummy`
+79. `count_star_rewrite_on_not_null`
+80. `topn_push_through_proven_one_to_one_join`
+81. `or_to_union`
+82. `distinct_eager_over_join`
+83. `topn_push_through_union_all`
+84. `split_window`
+85. `values_fold_into_union`
+86. `cast_pushdown_on_comparison`
+87. `extract_year_sargable`
+88. `comparison_self_predicates`
+89. `distinct_idempotent_aggregate_elimination`
+90. `inner_join_to_semijoin_idempotent_aggs`
+91. `having_extremum_bound_pushdown`
+92. `outer_to_inner_join_on_null_rejecting_having`
+93. `eager_aggregation_over_join`
+94. `disjoint_union_group_by_bypass`
+95. `outer_to_anti_join_through_inner_join`
+96. `self_join_agg_to_window`
+97. `eager_distinct_fact_keys_before_join`
 
 ### 物理
 

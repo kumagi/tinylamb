@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/query_memory.hpp"
 
 #include <algorithm>
@@ -10,6 +9,7 @@
 
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -65,22 +65,25 @@ QueryMemoryBudget& QueryMemoryBudget::Global() {
 
 void QueryMemoryBudget::ResetForTest(size_t limit_bytes,
                                      bool isolate_from_process) {
+  const bool was_isolated = test_isolated_.load(std::memory_order_acquire);
   const size_t prev = used_.exchange(0, std::memory_order_acq_rel);
-  if (!test_isolated_ && prev > 0) {
+  if (!was_isolated && prev > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kQuery, prev);
   }
-  limit_ = limit_bytes;
-  soft_ = limit_bytes / kSoftFractionDen * kSoftFractionNum;
-  test_isolated_ = isolate_from_process;
+  limit_.store(limit_bytes, std::memory_order_release);
+  soft_.store(limit_bytes / kSoftFractionDen * kSoftFractionNum,
+              std::memory_order_release);
+  test_isolated_.store(isolate_from_process, std::memory_order_release);
 }
 
 size_t QueryMemoryBudget::Remaining() const {
-  if (Unlimited()) {
+  const size_t limit = limit_.load(std::memory_order_acquire);
+  if (limit == 0) {
     return static_cast<size_t>(-1);
   }
   const size_t used = Used();
-  const size_t local_rem = used >= limit_ ? 0 : limit_ - used;
-  if (test_isolated_) {
+  const size_t local_rem = used >= limit ? 0 : limit - used;
+  if (test_isolated_.load(std::memory_order_acquire)) {
     return local_rem;
   }
   return std::min(local_rem, ProcessMemoryBudget::Global().Available());
@@ -91,12 +94,13 @@ bool QueryMemoryBudget::CanReserve(size_t bytes) const {
     return true;
   }
   if (!Unlimited()) {
+    const size_t soft = soft_.load(std::memory_order_acquire);
     const size_t cur = used_.load(std::memory_order_acquire);
-    if (cur >= soft_ || soft_ - cur < bytes) {
+    if (cur >= soft || soft - cur < bytes) {
       return false;
     }
   }
-  if (!test_isolated_) {
+  if (!test_isolated_.load(std::memory_order_acquire)) {
     return ProcessMemoryBudget::Global().CanReserve(MemoryPoolKind::kQuery,
                                                     bytes);
   }
@@ -107,22 +111,24 @@ bool QueryMemoryBudget::TryReserve(size_t bytes) {
   if (bytes == 0) {
     return true;
   }
-  if (!test_isolated_) {
+  const bool isolated = test_isolated_.load(std::memory_order_acquire);
+  if (!isolated) {
     if (!ProcessMemoryBudget::Global().TryReserveWithReclaim(
             MemoryPoolKind::kQuery, bytes)) {
       return false;
     }
   }
+  const size_t soft = soft_.load(std::memory_order_acquire);
   size_t cur = used_.load(std::memory_order_acquire);
   while (true) {
-    if (!Unlimited() && (cur >= soft_ || soft_ - cur < bytes)) {
-      if (!test_isolated_) {
+    if (!Unlimited() && (cur >= soft || soft - cur < bytes)) {
+      if (!isolated) {
         ProcessMemoryBudget::Global().Release(MemoryPoolKind::kQuery, bytes);
       }
       return false;
     }
     if (bytes > std::numeric_limits<size_t>::max() - cur) {
-      if (!test_isolated_) {
+      if (!isolated) {
         ProcessMemoryBudget::Global().Release(MemoryPoolKind::kQuery, bytes);
       }
       return false;
@@ -139,7 +145,7 @@ void QueryMemoryBudget::ReserveForced(size_t bytes) {
     return;
   }
   used_.fetch_add(bytes, std::memory_order_acq_rel);
-  if (!test_isolated_) {
+  if (!test_isolated_.load(std::memory_order_acquire)) {
     ProcessMemoryBudget::Global().ReserveForced(MemoryPoolKind::kQuery, bytes);
   }
 }
@@ -158,7 +164,7 @@ void QueryMemoryBudget::Release(size_t bytes) {
       break;
     }
   }
-  if (!test_isolated_ && released > 0) {
+  if (!test_isolated_.load(std::memory_order_acquire) && released > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kQuery, released);
   }
 }

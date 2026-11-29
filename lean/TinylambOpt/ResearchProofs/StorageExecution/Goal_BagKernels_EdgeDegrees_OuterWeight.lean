@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_c6a1112933
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_OuterWeight
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb.V1 (count_expand_eq_mass)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_c6a1112933.V1 (length_filter_eq_sum max_one_eq split_count sum_count_of_sub sum_count_of_sub_aux sum_map_add)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -58,14 +60,6 @@ private def smallEdges : List (Nat × Nat) :=
 
 /-! ## EdgeDegrees bag facts -/
 
-private theorem count_expand_eq_mass (es : List (Nat × Nat)) (k : Nat) :
-    (bag.expand es).count k = bag.mass es k := by
-  induction es with
-  | nil => simp [bag]
-  | cons e es ih =>
-      rcases e with ⟨a, b⟩
-      by_cases ha : a == k <;> by_cases hb : b == k <;>
-        simp [bag, List.count_cons, ha, hb] at ih ⊢ <;> omega
 
 private theorem mem_keys_of_mem_expand (es : List (Nat × Nat)) (k : Nat) :
     k ∈ bag.expand es → k ∈ bag.keys es := by

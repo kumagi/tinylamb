@@ -360,6 +360,10 @@ struct CompiledPlan {
   // An immutable SELECT artifact can be shared across workers. Retiring the
   // artifact itself also prevents another worker from reviving a slow plan.
   mutable std::atomic<bool> retired{false};
+  // Count of live executors currently borrowing this plan (and its mutable
+  // parameter slots). ParameterSlot::Bind() refuses to mutate in place while
+  // any borrowing executor is still alive.
+  mutable std::atomic<uint32_t> active_executors{0};
   // Audited slot-free bounded column read or scalar aggregate. Replay by exact
   // SQL even when there are no expression literals for the template binder.
   bool immutable_exact_read{false};
@@ -425,9 +429,9 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
 // Bindable SELECT/UPDATE/DELETE plans are thread-local: Bind() mutates their
 // slots. INSERT clones its slots per execution. A slot-free bounded ordered
 // column read may also use the global cache; replay requires exact parameters.
-inline thread_local std::unordered_map<std::string, CompiledPlanPtr>
+extern thread_local std::unordered_map<std::string, CompiledPlanPtr>
     thread_compiled_plans;
-inline thread_local std::unordered_set<std::string>
+extern thread_local std::unordered_set<std::string>
     thread_volatile_specialized_plans;
 inline constexpr size_t kThreadCompiledPlanCapacity = 256;
 inline constexpr size_t kVolatileFingerprintCapacity = 1024;
@@ -532,8 +536,9 @@ inline void DemoteVolatileFingerprint(const std::string& fingerprint,
 
 // A compile that folds session data permanently excludes this fingerprint
 // from reuse, including when compilation exits by throwing.
-class ScopedFoldFingerprint {  // NOLINT(cppcoreguidelines-special-member-functions):
-                               // scope-owned cleanup.
+class
+    ScopedFoldFingerprint {  // NOLINT(cppcoreguidelines-special-member-functions):
+                             // scope-owned cleanup.
 
  public:
   ScopedFoldFingerprint(const std::string& fingerprint, const bool& folded)
@@ -561,12 +566,16 @@ class ScopedFoldFingerprint {  // NOLINT(cppcoreguidelines-special-member-functi
   }
   const auto env_on = [](const char* name) noexcept {
     const char* v = ::tinylamb::platform::GetEnv(name);
-    return v != nullptr && v[0] != '\0';
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  };
+  const auto env_starts_with_1 = [](const char* name) noexcept {
+    const char* v = ::tinylamb::platform::GetEnv(name);
+    return v != nullptr && v[0] == '1';
   };
   if (env_on("TINYLAMB_DISABLE_QUALIFY_PUSHDOWN")) {
     bits |= uint64_t{1} << 9U;
   }
-  if (env_on("TINYLAMB_DISABLE_DISTINCT_ON_TOP1")) {
+  if (env_starts_with_1("TINYLAMB_DISABLE_DISTINCT_ON_TOP1")) {
     bits |= uint64_t{1} << 10U;
   }
   if (env_on("TINYLAMB_DISABLE_OUTER_OR_BRANCHES")) {
@@ -604,8 +613,14 @@ class ScopedFoldFingerprint {  // NOLINT(cppcoreguidelines-special-member-functi
   }
   if (env_on("TINYLAMB_DISABLE_WINDOW_HALO")) {
     bits |= uint64_t{1} << 22U;
+    const char* v =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_HALO");
+    if (v != nullptr && v[0] == '1') {
+      bits |= uint64_t{1} << 25U;
+    }
   }
-  if (env_on("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION")) {
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_JOIN_FUSION") !=
+      nullptr) {
     bits |= uint64_t{1} << 23U;
   }
   if (env_on("TINYLAMB_DISABLE_BLOCK_KLEENE")) {
@@ -622,20 +637,36 @@ class ScopedFoldFingerprint {  // NOLINT(cppcoreguidelines-special-member-functi
   return fingerprint + "\x1fopt:" + std::to_string(opt_bits);
 }
 
+[[nodiscard]] inline std::string PlanCacheKeyWithSettings(
+    const std::string& fingerprint, uint64_t opt_bits,
+    const PlanMemorySettings& memory_settings) {
+  std::string key = PlanCacheKeyWithOptBits(fingerprint, opt_bits);
+  key += "\x1fmem:";
+  key += std::to_string(memory_settings.process_limit);
+  key.push_back(',');
+  key += std::to_string(memory_settings.operator_limit);
+  key.push_back(',');
+  key.push_back(memory_settings.always_spill ? '1' : '0');
+  return key;
+}
+
 inline CompiledPlanPtr FindThreadCompiledPlan(
     const std::string& fingerprint, const Database* database, uint64_t epoch,
-    uint64_t opt_bits = CurrentPlanOptToggleBits()) {
-  const std::string key = PlanCacheKeyWithOptBits(fingerprint, opt_bits);
+    uint64_t opt_bits = CurrentPlanOptToggleBits(),
+    PlanMemorySettings memory_settings = PlanMemorySettings::Current()) {
+  const std::string key =
+      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
   const auto found = CurrentCompiledPlans().find(key);
   if (found == CurrentCompiledPlans().end()) {
     return nullptr;
   }
   if (found->second->database != database || found->second->epoch != epoch ||
       found->second->opt_bits != opt_bits ||
-      found->second->memory_settings != PlanMemorySettings::Current()) {
+      found->second->memory_settings != memory_settings) {
     CurrentCompiledPlans().erase(found);
     PlanCacheStats().epoch_invalidations.fetch_add(1,
                                                    std::memory_order_relaxed);
+    PlanCacheStats().misses.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
   }
   PlanCacheStats().hits.fetch_add(1, std::memory_order_relaxed);
@@ -645,7 +676,10 @@ inline CompiledPlanPtr FindThreadCompiledPlan(
 inline void RememberThreadCompiledPlan(const std::string& fingerprint,
                                        CompiledPlanPtr plan) {
   const uint64_t opt_bits = plan ? plan->opt_bits : CurrentPlanOptToggleBits();
-  const std::string key = PlanCacheKeyWithOptBits(fingerprint, opt_bits);
+  const PlanMemorySettings memory_settings =
+      plan ? plan->memory_settings : PlanMemorySettings::Current();
+  const std::string key =
+      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
   if (CurrentCompiledPlans().size() >= ((active_plan_session != nullptr)
                                             ? 64
                                             : kThreadCompiledPlanCapacity) &&
@@ -663,8 +697,10 @@ inline void StoreThreadCompiledPlan(const std::string& fingerprint,
 
 inline void ForgetThreadCompiledPlan(
     const std::string& fingerprint,
-    uint64_t opt_bits = CurrentPlanOptToggleBits()) {
-  CurrentCompiledPlans().erase(PlanCacheKeyWithOptBits(fingerprint, opt_bits));
+    uint64_t opt_bits = CurrentPlanOptToggleBits(),
+    PlanMemorySettings memory_settings = PlanMemorySettings::Current()) {
+  CurrentCompiledPlans().erase(
+      PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings));
 }
 
 // ---------------------------------------------------------------------------
@@ -689,10 +725,12 @@ class PreparedPlanCache {
   // Lean proof:
   // lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
   //   (sound)
-  CompiledPlanPtr Find(const std::string& fingerprint, const Database* database,
-                       uint64_t epoch,
-                       uint64_t opt_bits = CurrentPlanOptToggleBits()) {
-    const std::string key = PlanCacheKeyWithOptBits(fingerprint, opt_bits);
+  CompiledPlanPtr Find(
+      const std::string& fingerprint, const Database* database, uint64_t epoch,
+      uint64_t opt_bits = CurrentPlanOptToggleBits(),
+      PlanMemorySettings memory_settings = PlanMemorySettings::Current()) {
+    const std::string key =
+        PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
     Shard& shard = shard_for(key);
     std::scoped_lock lock(shard.mutex);
     const auto found = shard.index.find(key);
@@ -700,10 +738,11 @@ class PreparedPlanCache {
       PlanCacheStats().misses.fetch_add(1, std::memory_order_relaxed);
       return nullptr;
     }
-    if (found->second->plan->database != database ||
+    if (found->second->plan == nullptr ||
+        found->second->plan->database != database ||
         found->second->plan->epoch != epoch ||
         found->second->plan->opt_bits != opt_bits ||
-        found->second->plan->memory_settings != PlanMemorySettings::Current()) {
+        found->second->plan->memory_settings != memory_settings) {
       shard.lru.erase(found->second);
       shard.index.erase(found);
       PlanCacheStats().epoch_invalidations.fetch_add(1,
@@ -717,9 +756,20 @@ class PreparedPlanCache {
   }
 
   void Store(const std::string& fingerprint, CompiledPlanPtr plan) {
+    if (plan == nullptr) {
+      return;
+    }
+    if (plan->kind != CompiledPlan::Kind::kInsert &&
+        !plan->parameter_slots.empty()) {
+      // Mutable ParameterSlot plans must stay thread-/session-local.
+      return;
+    }
     const uint64_t opt_bits =
         plan ? plan->opt_bits : CurrentPlanOptToggleBits();
-    const std::string key = PlanCacheKeyWithOptBits(fingerprint, opt_bits);
+    const PlanMemorySettings memory_settings =
+        plan ? plan->memory_settings : PlanMemorySettings::Current();
+    const std::string key =
+        PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
     Shard& shard = shard_for(key);
     std::scoped_lock lock(shard.mutex);
     const auto found = shard.index.find(key);

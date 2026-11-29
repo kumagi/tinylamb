@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_45e419a8db
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_63ced3ea3a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8139b7f0ce
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -18,6 +19,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Submask_MaskedJoin
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8139b7f0ce.V1 (beq_comm)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_63ced3ea3a.V1 (pairwise_range_lt)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_45e419a8db.V1 (lower_cut lower_eq_filter_lt_length lower_interval searchBound_cut width_pow_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V6 (filter_lt_prefix_filter_lt)
@@ -425,15 +427,6 @@ private theorem sum_map_add_nat (l : List Nat) (f g : Nat → Nat) :
   | nil => simp
   | cons a l ih => simp [ih]; omega
 
-private theorem beq_symm (a b : Nat) : (a == b) = (b == a) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro h
-    have heq : a = b := by simpa [Nat.beq_eq] using h
-    simp [heq]
-  · intro h
-    have heq : b = a := by simpa [Nat.beq_eq] using h
-    simp [heq]
 
 private theorem sum_indicator_eq_count (l : List Nat) (z : Nat) :
     (l.map (fun y => if z == y then 1 else 0)).sum = l.count z := by
@@ -443,7 +436,7 @@ private theorem sum_indicator_eq_count (l : List Nat) (z : Nat) :
       simp only [List.map_cons, List.sum_cons]
       rw [ih]
       rw [List.count_cons]
-      rw [beq_symm z a]
+      rw [beq_comm z a]
       omega
 
 private theorem count_eq_one_of_nodup {l : List Nat} (hnd : l.Nodup) {z : Nat} (hz : z ∈ l) :

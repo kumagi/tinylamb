@@ -28,11 +28,11 @@
 #include <tuple>
 #include <vector>
 
-#include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "index/index_schema.hpp"
+#include "query/fuzz_scoped_db.hpp"
 #include "table/iterator.hpp"
 #include "table/table.hpp"
 #include "type/column.hpp"
@@ -42,24 +42,6 @@
 
 namespace tinylamb {
 namespace {
-
-struct ScopedDbDir {
-  std::filesystem::path dir;
-  std::string base;
-
-  ScopedDbDir() {
-    dir = std::filesystem::temp_directory_path() /
-          ("recov_fuzz_" + RandomString(10));
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    base = (dir / "db").string();
-  }
-
-  ~ScopedDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-  }
-};
 
 using RowTuple = std::tuple<int64_t, int64_t, std::string>;
 
@@ -129,8 +111,8 @@ void VerifyIndexPointLookups(Database& db,
     return;
   }
   for (const auto& [id, tup] : model) {
-    Iterator it = tbl.BeginIndexScan(ctx.txn_, tbl.GetIndex(0),
-                                     {Value(id)}, {Value(id)}, true);
+    Iterator it = tbl.BeginIndexScan(ctx.txn_, tbl.GetIndex(0), {Value(id)},
+                                     {Value(id)}, true);
     int matches = 0;
     while (it.IsValid()) {
       const Row& r = *it;
@@ -156,27 +138,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     return 0;
   }
   FuzzedDataProvider fdp(data, size);
-  ScopedDbDir scoped;
-
-  auto db_res = Database::Create(scoped.base, /*wal_sync_ms=*/1);
-  if (!db_res.HasValue()) {
+  ScopedDb scoped("recov_fuzz");
+  if (!scoped) {
     return 0;
   }
-  std::unique_ptr<Database> db = db_res.MoveValue();
-  db->SetSynchronousCommit(true);
+  scoped->SetSynchronousCommit(true);
 
-  Schema schema("t", {Column("id", ValueType::kInt64),
-                      Column("v", ValueType::kInt64),
-                      Column("tag", ValueType::kVarChar)});
+  Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("tag", ValueType::kVarChar)});
   {
-    TransactionContext ctx = db->BeginContext();
-    auto t_res = db->CreateTable(ctx, schema);
+    TransactionContext ctx = scoped->BeginContext();
+    auto t_res = scoped->CreateTable(ctx, schema);
     if (!t_res.HasValue()) {
       return 0;
     }
     if (fdp.ConsumeBool()) {
       IndexSchema idx("idx_id", {0}, {}, IndexMode::kNonUnique);
-      if (db->CreateIndex(ctx, "t", idx) != Status::kSuccess) {
+      if (scoped->CreateIndex(ctx, "t", idx) != Status::kSuccess) {
         return 0;
       }
     }
@@ -188,7 +167,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   auto refresh_positions = [&]() {
     positions.clear();
-    TransactionContext ctx = db->BeginReadOnlyContext();
+    TransactionContext ctx = scoped->BeginReadOnlyContext();
     auto tbl_res = ctx.GetTable("t");
     assert(tbl_res.HasValue());
     Iterator it = tbl_res.Value()->BeginFullScan(ctx.txn_);
@@ -212,7 +191,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       const int batch = fdp.ConsumeIntegralInRange<int>(1, 4);
       auto staged_model = model;
       auto staged_pos = positions;
-      TransactionContext ctx = db->BeginContext();
+      TransactionContext ctx = scoped->BeginContext();
       auto tbl_res = ctx.GetTable("t");
       assert(tbl_res.HasValue());
       auto& tbl = *tbl_res.Value();
@@ -247,32 +226,30 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       }
     } else if (op == 1) {
       // Checkpoint
-      auto ckpt = db->WriteCheckpoint(/*allow_auto_compaction=*/fdp.ConsumeBool());
+      auto ckpt =
+          scoped->WriteCheckpoint(/*allow_auto_compaction=*/fdp.ConsumeBool());
       assert(ckpt.HasValue());
     } else if (op == 2) {
       // Compact to TLCS
-      TransactionContext ctx = db->BeginContext();
-      Status st = db->CompactTableToTlcs(ctx, "t",
-                                         /*write_checkpoint=*/fdp.ConsumeBool(),
-                                         /*refresh_statistics=*/false);
+      TransactionContext ctx = scoped->BeginContext();
+      Status st =
+          scoped->CompactTableToTlcs(ctx, "t",
+                                     /*write_checkpoint=*/fdp.ConsumeBool(),
+                                     /*refresh_statistics=*/false);
       assert(st == Status::kSuccess);
       assert(ctx.PreCommit() == Status::kSuccess);
       refresh_positions();
     } else if (op == 3) {
       // EmulateCrash + reopen + verify exact model!
-      db->EmulateCrash();
-      db.reset();
-      auto reopened = Database::Create(scoped.base, /*wal_sync_ms=*/1);
-      assert(reopened.HasValue());
-      db = reopened.MoveValue();
-      db->SetSynchronousCommit(true);
-      AssertModelMatch(*db, model, "after_crash");
-      VerifyIndexPointLookups(*db, model);
+      assert(scoped.CrashAndReopen());
+      scoped->SetSynchronousCommit(true);
+      AssertModelMatch(*scoped, model, "after_crash");
+      VerifyIndexPointLookups(*scoped, model);
       refresh_positions();
     } else if (op == 4) {
       // Uncommitted loser transaction left open across crash!
       {
-        TransactionContext loser = db->BeginContext();
+        TransactionContext loser = scoped->BeginContext();
         auto tbl_res = loser.GetTable("t");
         assert(tbl_res.HasValue());
         const int64_t id = fdp.ConsumeIntegralInRange<int64_t>(100, 120);
@@ -280,30 +257,32 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             loser.txn_, MakeRow(id, 9999, fdp.ConsumeRandomLengthString(8)));
         assert(pos.HasValue());
         // Crash without committing or aborting: loser must not survive.
-        db->EmulateCrash();
+        scoped->EmulateCrash();
       }
-      db.reset();
-      auto reopened = Database::Create(scoped.base, /*wal_sync_ms=*/1);
-      assert(reopened.HasValue());
-      db = reopened.MoveValue();
-      db->SetSynchronousCommit(true);
-      AssertModelMatch(*db, model, "after_crash");
-      VerifyIndexPointLookups(*db, model);
+      assert(scoped.CrashAndReopen());
+      scoped->SetSynchronousCommit(true);
+      AssertModelMatch(*scoped, model, "after_crash");
+      VerifyIndexPointLookups(*scoped, model);
       refresh_positions();
     } else if (op == 5) {
       // Verify live state matches model
-      AssertModelMatch(*db, model, "after_crash");
-      VerifyIndexPointLookups(*db, model);
+      AssertModelMatch(*scoped, model, "live_state");
+      VerifyIndexPointLookups(*scoped, model);
     } else if (op == 6 && fdp.remaining_bytes() >= 4) {
       // WAL tail truncation / corruption robustness test (terminal op):
       // Reopening a truncated or bit-flipped WAL must never crash or UB.
-      db->EmulateCrash();
-      db.reset();
+      scoped->EmulateCrash();
+      scoped.Reset();
+      const std::filesystem::path db_path(scoped.name());
+      const std::filesystem::path parent = db_path.has_parent_path()
+                                               ? db_path.parent_path()
+                                               : std::filesystem::path(".");
+      const std::string log_prefix = db_path.filename().string() + ".log";
       std::error_code ec;
       for (const auto& entry :
-           std::filesystem::directory_iterator(scoped.dir, ec)) {
+           std::filesystem::directory_iterator(parent, ec)) {
         const std::string fname = entry.path().filename().string();
-        if (fname.find(".log") != std::string::npos &&
+        if ((fname == log_prefix || fname.starts_with(log_prefix + ".")) &&
             fname.find(".meta") == std::string::npos) {
           const auto sz = std::filesystem::file_size(entry.path(), ec);
           if (!ec && sz > 0) {
@@ -318,7 +297,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 const auto off =
                     fdp.ConsumeIntegralInRange<uint64_t>(0, sz - 1);
                 fs.seekp(static_cast<std::streamoff>(off));
-                const char byte = static_cast<char>(fdp.ConsumeIntegral<uint8_t>());
+                const char byte =
+                    static_cast<char>(fdp.ConsumeIntegral<uint8_t>());
                 fs.write(&byte, 1);
               }
             }
@@ -326,7 +306,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           break;
         }
       }
-      auto reopened = Database::Create(scoped.base, /*wal_sync_ms=*/1);
+      auto reopened = Database::Create(scoped.name(), /*wal_sync_ms=*/1);
       if (reopened.HasValue()) {
         // If recovery succeeded (e.g. truncated tail after last complete
         // record), scanning must not crash.
@@ -345,7 +325,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
 
   // Final verification
-  assert(ScanSorted(*db) == ModelSorted(model));
-  VerifyIndexPointLookups(*db, model);
+  assert(ScanSorted(*scoped) == ModelSorted(model));
+  VerifyIndexPointLookups(*scoped, model);
   return 0;
 }

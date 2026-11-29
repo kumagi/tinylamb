@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_bfd83bda72
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_087523050d
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_MultiplicityRuns_SelfPairs
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_087523050d.V1 (mass_eq_count)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_bfd83bda72.V1 (combSum_append_singleton comb_count_identity comb_succ eraseDups_append_singleton_of_mem eraseDups_append_singleton_of_not_mem nodup_eraseDups nodup_eraseDups_filter nodup_filter not_mem_erase_of_nodup pairSum pairSum_append_singleton pairSum_eq_rhs perm_of_nodup_mem perm_sum singleton_removeAll_nil singleton_removeAll_self sum_map_congr sum_map_eq_update zipIdx_add)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -37,20 +39,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.MultiplicityRuns
 
 -- Specialization to the run-length bag.
 
-private theorem mass_eq_count (rs : List (Nat × Nat)) (k : Nat) :
-    bag.mass rs k = (bag.expand rs).count k := by
-  induction rs with
-  | nil => simp [bag]
-  | cons r t ih =>
-      rcases r with ⟨x,n⟩
-      rw [show bag.mass ((x,n)::t) k = (if x = k then n else 0) + bag.mass t k by
-            by_cases h : x = k
-            · subst k; simp [bag]
-            · simp [bag, h]]
-      rw [show (bag.expand ((x,n)::t)).count k =
-            (if x = k then n else 0) + (bag.expand t).count k by
-            simp [bag, List.count_replicate]]
-      rw [ih]
 
 private theorem mem_keys_of_mem_expand (rs : List (Nat × Nat)) (k : Nat)
     (hk : k ∈ bag.expand rs) : k ∈ rs.map Prod.fst := by

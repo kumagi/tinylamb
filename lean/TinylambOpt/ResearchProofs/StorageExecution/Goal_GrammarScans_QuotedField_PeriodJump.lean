@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_39ddafcb75
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_QuotedField_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_39ddafcb75.V1 (gs_quoted_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50.V1 (gs_flatten_replicate_add gs_foldl_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_power_length)
 
@@ -205,15 +207,8 @@ private theorem gs_periodJump_of_closed (r : Reader) (h : GsClosed r) : periodJu
 /-! QuotedField's step function flips a bit on a quote byte and otherwise
 preserves the incoming state; both successors stay below `reader.states`. -/
 
-private theorem quote_closed : GsClosed reader := by
-  intro q b hq
-  dsimp [reader] at hq ⊢
-  by_cases hb : b == 34
-  · simp [hb]
-    omega
-  · simpa [hb] using hq
 
 theorem sound_PeriodJump : QuotedField.PeriodJump.Goal :=
-  gs_periodJump_of_closed reader quote_closed
+  gs_periodJump_of_closed reader gs_quoted_closed
 
 end TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_QuotedField_PeriodJump

@@ -24,6 +24,11 @@ declare -A EXPECT=(
   [objgc_design]=pass [objgc_bug_timebased]=fail [objgc_bug_tail]=fail [objgc_bug_late_seal]=fail
   [objgc_bug_dedupe]=fail [objgc_bug_settle_early]=fail
   [gcreg_design]=pass [gcreg_bug_norecord]=fail [gcreg_bug_stalemark]=fail
+  [branchgc_design]=pass [branchgc_bug_ownerroots]=fail [branchgc_bug_stalemark]=fail [branchgc_bug_noverify]=fail
+  [handover_design]=pass [handover_bug_norootrev]=fail [handover_bug_laterev]=fail [handover_bug_breakbeforemake]=fail
+  [cutover_design]=pass [cutover_bug_noreservation]=fail [cutover_bug_cancelafterclose]=fail
+  [evict_design]=pass [evict_design_evictearly]=pass [evict_bug_resetearly]=fail [evict_bug_omitevicted]=fail [evict_bug_trustlocal]=fail [evict_bug_nogate]=fail [evict_bug_ckptpending]=fail
+  [brtxn_design]=pass [brtxn_bug_txnfrombase]=fail [brtxn_bug_exactforparent]=fail
   [manifestgc_design]=pass [manifestgc_bug_headfirst]=fail [manifestgc_bug_sibling]=fail
 )
 # config -> invariant the README promises to trip (fail configs only; configs
@@ -41,6 +46,11 @@ declare -A EXPECT_INV=(
   [objgc_bug_timebased]=RefsResolve [objgc_bug_tail]=RefsResolve [objgc_bug_late_seal]=RefsResolve
   [objgc_bug_dedupe]=RefsResolve [objgc_bug_settle_early]=RefsResolve
   [gcreg_bug_norecord]=HeldExists [gcreg_bug_stalemark]=HeldExists
+  [branchgc_bug_ownerroots]=OpenResolves [branchgc_bug_stalemark]=OpenResolves [branchgc_bug_noverify]=OpenResolves
+  [handover_bug_norootrev]=ChildSafe [handover_bug_laterev]=ChildSafe [handover_bug_breakbeforemake]=ChildSafe
+  [cutover_bug_noreservation]=ClosesExpected [cutover_bug_cancelafterclose]=QuiescentOpen
+  [evict_bug_resetearly]=MemCorrect [evict_bug_omitevicted]=CkptCorrect [evict_bug_trustlocal]=MemCorrect [evict_bug_nogate]=MemCorrect [evict_bug_ckptpending]=CkptCorrect
+  [brtxn_bug_txnfrombase]=ChildCorrect [brtxn_bug_exactforparent]=ParentCorrect
   [manifestgc_bug_headfirst]=HeadResolves [manifestgc_bug_sibling]=PublishedChain
 )
 # config name prefix -> module
@@ -50,6 +60,11 @@ module_for() {
     barrier_*) echo ReplyBarrier.tla ;;
     objgc_*) echo ObjectGc.tla ;;
     gcreg_*) echo GcRegistry.tla ;;
+    branchgc_*) echo BranchGc.tla ;;
+    handover_*) echo GcHandover.tla ;;
+    cutover_*) echo RestoreCutover.tla ;;
+    evict_*) echo PageEvict.tla ;;
+    brtxn_*) echo BranchTxn.tla ;;
     manifestgc_*) echo ManifestGc.tla ;;
     *) echo TxSpill.tla ;;
   esac
@@ -62,6 +77,11 @@ ORDER=(current current_harm bug_record bug_record_harm fixed bug_stale bug_gen b
   barrier_snapshot barrier_buffered
   objgc_design objgc_bug_timebased objgc_bug_tail objgc_bug_late_seal objgc_bug_dedupe objgc_bug_settle_early
   gcreg_design gcreg_bug_norecord gcreg_bug_stalemark
+  branchgc_design branchgc_bug_ownerroots branchgc_bug_stalemark branchgc_bug_noverify
+  handover_design handover_bug_norootrev handover_bug_laterev handover_bug_breakbeforemake
+  cutover_design cutover_bug_noreservation cutover_bug_cancelafterclose
+  evict_design evict_design_evictearly evict_bug_resetearly evict_bug_omitevicted evict_bug_trustlocal evict_bug_nogate evict_bug_ckptpending
+  brtxn_design brtxn_bug_txnfrombase brtxn_bug_exactforparent
   manifestgc_design manifestgc_bug_headfirst manifestgc_bug_sibling)
 TARGETS=("${@:-${ORDER[@]}}")
 mkdir -p out || { echo "cannot create output directory: out" >&2; exit 2; }

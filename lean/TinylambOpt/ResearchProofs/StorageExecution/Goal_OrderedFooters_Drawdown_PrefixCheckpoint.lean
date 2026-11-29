@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8c49fcc38
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0588529c35
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac92455f2
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ac92455f2.V1 (max_sub')
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0588529c35.V1 (lo_append lo_cons_ne sub_min)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8c49fcc38.V1 (lo)
 
@@ -75,7 +77,6 @@ private theorem reference_nonempty (xs : List Nat) (hxs : xs ≠ []) :
   | cons x xs => simp [agg, lo, hi, dd, peak]
 
 private theorem sub_min_self (x a : Nat) : x - min x a = x - a := by omega
-private theorem max_sub_right (a b c : Nat) : max a b - c = max (a - c) (b - c) := by omega
 
 -- The state summary is a monoid: empty lists are the identity and joining
 -- two nonempty summaries equals summarizing the concatenation.
@@ -141,7 +142,7 @@ private theorem stitch_agg : stitch agg := by
               rw [sub_min_self]
               rw [sub_min]
               rw [sub_min]
-              rw [max_sub_right]
+              rw [max_sub']
               simp [Nat.max_left_comm, Nat.max_comm]
 
 private theorem foldl_reference {σ : Type} (f : Fold σ) (h : stitch f)

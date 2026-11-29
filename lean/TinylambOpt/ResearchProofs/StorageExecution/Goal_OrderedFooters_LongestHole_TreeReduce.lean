@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2a211ae26b
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -18,6 +19,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2a211ae26b.V1 (mem_takeWhile_true)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (takeWhile_append_false takeWhile_append_true)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V2 (takeWhile_all_true)
 
@@ -44,18 +46,6 @@ private def trees : List Tree :=
 
 
 
-private theorem mem_takeWhile_prop {p : Nat → Bool} {l : List Nat} {x : Nat}
-    (h : x ∈ l.takeWhile p) : p x = true := by
-  induction l with
-  | nil => simp at h
-  | cons a as ih =>
-    by_cases ha : p a = true
-    · have hmem : x = a ∨ x ∈ as.takeWhile p := by simpa [List.takeWhile_cons, ha] using h
-      rcases hmem with rfl | hmem
-      · exact ha
-      · exact ih hmem
-    · have ha' : p a = false := by cases hp : p a <;> simp_all
-      simpa [List.takeWhile_cons, ha'] using h
 
 private theorem takeWhile_eq_take_length {p : Nat → Bool} (l : List Nat) :
     l.takeWhile p = l.take (l.takeWhile p).length := by
@@ -72,7 +62,7 @@ private theorem takeWhile_length_eq_length_iff {p : Nat → Bool} {l : List Nat}
   constructor
   · intro h x hx
     have heq : l.takeWhile p = l := (List.takeWhile_sublist (p := p) (l := l)).eq_of_length h
-    exact mem_takeWhile_prop (p := p) (heq.symm ▸ hx)
+    exact mem_takeWhile_true (p := p) (heq.symm ▸ hx)
   · intro h
     rw [takeWhile_all_true l h]
 
@@ -180,7 +170,7 @@ private theorem bridgeRun : BridgeRun.Goal := by
                 have heqlist : (a.drop i).takeWhile (fun x : Nat => x == 0) = a.drop i :=
                   (List.takeWhile_sublist (p := fun x : Nat => x == 0) (l := a.drop i)).eq_of_length heq
                 have hxmem : x ∈ (a.drop i).takeWhile (fun x : Nat => x == 0) := heqlist.symm ▸ hx
-                have hpx := mem_takeWhile_prop (p := fun x : Nat => x == 0) hxmem
+                have hpx := mem_takeWhile_true (p := fun x : Nat => x == 0) hxmem
                 simp [hfx] at hpx
               have hlt : ((a.drop i).takeWhile (fun x : Nat => x == 0)).length < (a.drop i).length :=
                 Nat.lt_of_le_of_ne hle hne
@@ -314,7 +304,7 @@ private theorem bridgeRun : BridgeRun.Goal := by
         have hsub : a.reverse.take s = a.reverse.takeWhile (fun x : Nat => x == 0) :=
           (takeWhile_eq_take_length a.reverse).symm
         rw [hsub] at hxrev
-        exact mem_takeWhile_prop (p := fun x : Nat => x == 0) hxrev
+        exact mem_takeWhile_true (p := fun x : Nat => x == 0) hxrev
       have htake : ((a ++ b).drop i).takeWhile (fun x : Nat => x == 0) =
           a.drop i ++ b.takeWhile (fun x : Nat => x == 0) := by
         rw [hdrop]

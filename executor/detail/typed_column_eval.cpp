@@ -1134,7 +1134,7 @@ TypedAggregationPlan PlanTypedAggregation(
   }
   // Operational escape hatch: TINYLAMB_DISABLE_TYPED_AGG=1 routes every
   // statement back through the generic stream-aggregation loop.
-  static const bool typed_agg_disabled =
+  const bool typed_agg_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TYPED_AGG") != nullptr;
   if (typed_agg_disabled) {
     return plan;
@@ -2406,6 +2406,9 @@ GroupedJoinFusionSpec BuildGroupedJoinFusionSpec(
       return spec;
     }
     if (term.expression->Type() == TypeTag::kConstantValue) {
+      if (term.ordinal_resolved) {
+        return spec;
+      }
       const Value& value = term.expression->AsConstantValue().GetValue();
       if (value.type == ValueType::kInt64 && !value.IsNull() &&
           value.value.int_value >= 1) {
@@ -2431,6 +2434,7 @@ GroupedJoinFusionSpec BuildGroupedJoinFusionSpec(
       }
       term.expression =
           ConstantValueExp(Value(static_cast<int64_t>(match_pos + 1)));
+      term.ordinal_resolved = false;
       continue;
     }
     const ColumnName& column = term.expression->AsColumnValue().GetColumnName();
@@ -2450,6 +2454,7 @@ GroupedJoinFusionSpec BuildGroupedJoinFusionSpec(
       }
       term.expression =
           ConstantValueExp(Value(static_cast<int64_t>(position + 1)));
+      term.ordinal_resolved = false;
       continue;
     }
     const bool matches_alias = std::ranges::any_of(
@@ -2475,6 +2480,7 @@ GroupedJoinFusionSpec BuildGroupedJoinFusionSpec(
       }
       term.expression =
           ConstantValueExp(Value(static_cast<int64_t>(match_pos + 1)));
+      term.ordinal_resolved = false;
     }
   }
   // GROUP BY () and the grand-total ROLLUP branch carry a synthetic

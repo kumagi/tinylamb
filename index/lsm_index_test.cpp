@@ -252,7 +252,12 @@ TEST_F(LsmIndexTest, AbortRevertsUncommittedMutations) {
     std::ostringstream oss;
     idx.Dump(oss, 2);
     EXPECT_NE(oss.str().find("LsmIndex"), std::string::npos);
-    EXPECT_TRUE(LsmIndex::CheckSanity(txn));
+    auto it = idx.Begin(txn);
+    ASSERT_TRUE(it.IsValid());
+    EXPECT_EQ(it.Key(), "keep");
+    EXPECT_EQ(it.Value(), "v1");
+    ++it;
+    EXPECT_FALSE(it.IsValid());
     ASSERT_SUCCESS(txn.PreCommit());
   }
 }

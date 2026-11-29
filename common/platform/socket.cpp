@@ -116,6 +116,10 @@ SocketFd ApplyWinSocketFlags(SOCKET s, FdFlags flags) {
     SetErrnoFromWsa();
     const int saved = errno;
     ::closesocket(s);
+    {
+      std::scoped_lock lock(SocketFlagsMutex());
+      SocketFlagsMap().erase(static_cast<SocketFd>(s));
+    }
     errno = saved;
     return -1;
   }
@@ -124,6 +128,10 @@ SocketFd ApplyWinSocketFlags(SOCKET s, FdFlags flags) {
     SetErrnoFromWsa();
     const int saved = errno;
     ::closesocket(s);
+    {
+      std::scoped_lock lock(SocketFlagsMutex());
+      SocketFlagsMap().erase(static_cast<SocketFd>(s));
+    }
     errno = saved;
     return -1;
   }
@@ -219,7 +227,8 @@ int OpenPipe(std::array<SocketFd, 2>& fds, FdFlags flags) {
     errno = saved;
     return -1;
   }
-  if (ApplyWinSocketFlags(static_cast<SOCKET>(write_end), flags) < 0) {
+  if (!IsValidSocketFd(
+          ApplyWinSocketFlags(static_cast<SOCKET>(write_end), flags))) {
     const int saved = errno;
     CloseSocket(read_end);
     errno = saved;

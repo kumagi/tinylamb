@@ -1,5 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f7ca54cd10
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d131ca4efe
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +17,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_DeltaBytes_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d131ca4efe.V1 (treeReduce_of_stitch)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f7ca54cd10.V1 (edges_append_nonempty)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_07c5bf8e09.V1 (edges_cons gen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -50,24 +54,6 @@ private theorem last_append (a b : List Nat) (d : Nat) (hb : b ≠ []) :
   | some z => simp
 
 
-private theorem edges_append_nonempty (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
-    edges (a ++ b) = edges a ++ ((a.getLast?.getD 0, b.head?.getD 0) :: edges b) := by
-  induction a with
-  | nil => simp at ha
-  | cons x xs ih =>
-      cases xs with
-      | nil =>
-          cases b with
-          | nil => simp at hb
-          | cons y ys => simp [edges, List.getLast?_cons]
-      | cons y ys =>
-          have hne : (y :: ys) ++ b ≠ [] := by simp
-          have hhead : (((y :: ys) ++ b).head?.getD 0) = y := by simp
-          rw [show (x :: y :: ys) ++ b = x :: ((y :: ys) ++ b) by rfl]
-          rw [edges_cons x ((y :: ys) ++ b) hne, hhead]
-          rw [edges_cons x (y :: ys) (by simp)]
-          rw [ih (by simp)]
-          simp [List.getLast?_cons]
 
 private def edgeCost (xs : List Nat) :=
   ((edges xs).map (fun (x, y) => sbytes ((y : Int) - x))).sum
@@ -112,13 +98,6 @@ private theorem stitch_agg : stitch agg := by
           · rw [edgeCost_append_cons, hA]
             omega
 
-private theorem treeReduce_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) : treeReduce f := by
-  intro t
-  induction t with
-  | leaf xs => rfl
-  | node a b iha ihb =>
-      change f.join (rootState f a) (rootState f b) = f.reference (plain a ++ plain b)
-      rw [iha, ihb, h]
 
 theorem sound_TreeReduce : DeltaBytes.TreeReduce.Goal := by
   exact treeReduce_of_stitch agg stitch_agg

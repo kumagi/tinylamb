@@ -3,6 +3,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_257ed455f9
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_4fdc28b301
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_7f66a32a81
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3a8523c762
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -25,6 +26,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.OrderedMeasures.BestFrame
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3a8523c762.V1 (flatten_replicate_sum)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_7f66a32a81.V1 (max0_nonneg)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_4fdc28b301.V1 (prefs_cons suffs_cons windows_cons_prefix)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1808fa6055.V1 (prefs_length)
@@ -494,14 +496,6 @@ theorem sound_CrossFrame : BestFrame.CrossFrame.Goal := by
 
 /-! ### Repeated periods -/
 
-private theorem sum_flatten_replicate (n : Nat) (x : Series) :
-    ((List.replicate n x).flatten).sum = (n : Int) * x.sum := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.replicate_succ, List.flatten_cons, List.sum_append, ih]
-      push_cast
-      grind
 
 private theorem flatten_replicate_succ_right (n : Nat) (x : Series) :
     (List.replicate (Nat.succ n) x).flatten = (List.replicate n x).flatten ++ x := by

@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_96486f4fed
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_1c8f5c251c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d666eedea1
 import TinylambOpt.ResearchGoals.Compression.Nullable
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0915d01987
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -26,6 +27,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Nullable
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0915d01987.V1 (uleb_bounds)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96486f4fed.V1 (pack_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1c8f5c251c.V1 (bits_le_byteCount byteCount_le_of_le fromLittle_append_singleton fromLittle_little little_cons little_drop little_succ_append little_take_le takeAt_pack word_digit word_shift)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d666eedea1.V1 (mod_mul_256)
@@ -295,23 +297,6 @@ private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 
           omega
         omega
 
-private theorem uleb_bounds (n : Nat) : n < 128 ^ (uleb n).length := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      by_cases hlt : n < 128
-      · rw [uleb]
-        simp [hlt]
-      · rw [uleb]
-        simp [hlt]
-        have hdivlt : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
-        have hd := ih (n / 128) hdivlt
-        have hmod : n % 128 < 128 := Nat.mod_lt _ (by decide)
-        have hmul : 128 * (n / 128) ≤ n := Nat.mul_div_le n 128
-        rw [Nat.pow_succ']
-        have hn : n = n % 128 + 128 * (n / 128) := (Nat.mod_add_div n 128).symm
-        have hsum : n % 128 + 128 * (n / 128) < 128 * 128 ^ List.length (uleb (n / 128)) :=
-          by omega
-        omega
 
 private theorem uleb_minimal (n k : Nat) (hk : 0 < k) (hbound : n < 128 ^ k) :
     (uleb n).length ≤ k := by

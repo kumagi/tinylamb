@@ -421,8 +421,12 @@ bool TryFilterColumnarTable(TransactionContext& context,
       }
       const auto& ca = ch.columns[fast_scaled_cmp.lhs_col];
       const auto& cb = ch.columns[fast_scaled_cmp.rhs_col];
-      if (!ca.is_uniform || ca.type != ValueType::kDouble || !cb.is_uniform ||
-          cb.type != ValueType::kDouble) {
+      if (!ca.is_uniform || ca.type != ValueType::kDouble ||
+          ca.encoding != ColumnarColumn::Encoding::kFlat ||
+          ca.doubles.size() != ch.rows || !cb.is_uniform ||
+          cb.type != ValueType::kDouble ||
+          cb.encoding != ColumnarColumn::Encoding::kFlat ||
+          cb.doubles.size() != ch.rows) {
         fast_residual_covers_all_chunks = false;
         break;
       }
@@ -443,7 +447,11 @@ bool TryFilterColumnarTable(TransactionContext& context,
       const auto& ca = ch.columns[fast_date_cmp.lhs_col];
       const auto& cb = ch.columns[fast_date_cmp.rhs_col];
       if (!ca.is_uniform || ca.is_unsigned || ca.type != want_vt ||
-          !cb.is_uniform || cb.is_unsigned || cb.type != want_vt) {
+          ca.encoding != ColumnarColumn::Encoding::kFlat ||
+          ca.ints.size() != ch.rows || !cb.is_uniform || cb.is_unsigned ||
+          cb.type != want_vt ||
+          cb.encoding != ColumnarColumn::Encoding::kFlat ||
+          cb.ints.size() != ch.rows) {
         fast_residual_covers_all_chunks = false;
         break;
       }

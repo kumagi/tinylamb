@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d7e8d7c499
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.VoteBadgeFractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d7e8d7c499.V1 (int_sum_cast)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e2dfd16efa.V1 (rsumN_add rsumN_const_mul rsumN_mul_const)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_3c2805f828.V1 (rsumN rsumN_succ)
 
@@ -124,14 +126,10 @@ private theorem support_a4 (n : Nat) (db : DB) (b : Bind) :
 
 private def rsumI (n : Nat) (f : Nat → Int) : Int := ((List.range n).map f).sum
 
-private theorem int_sum_of_nat (l : List Nat) : ((l.sum : Nat) : Int) = (l.map (fun x : Nat => (x : Int))).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih, Int.natCast_add]
 
 private theorem rsumN_cast (n : Nat) (f : Nat → Nat) :
     ((rsumN n f : Nat) : Int) = rsumI n (fun i => (f i : Int)) := by
-  simp [rsumN, rsumI, int_sum_of_nat, Function.comp_def]
+  simp [rsumN, rsumI, int_sum_cast, Function.comp_def]
 
 private def refN (n : Nat) (db : DB) (b : Bind) : Nat :=
   rsumN n (fun x2 => rsumN n (fun x3 => rsumN n (fun x5 => rsumN n (fun x4 =>

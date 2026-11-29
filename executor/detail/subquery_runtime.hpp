@@ -682,6 +682,18 @@ struct ExecutionRuntime {
     bool uniform_domain{true};
     bool has_domain{false};
     Value domain_sample;
+    // Multi-column positional `(a, b) IN (SELECT x, y ...)` hash acceleration:
+    // populated when every build row is a simple exact-equality struct JSON
+    // (integers, plain strings, and NULLs). Exact non-null tuples live in
+    // `struct_exact_keys`; distinct tuples carrying at least one NULL field
+    // live in `struct_null_rows` so misses still resolve three-valued UNKNOWN
+    // without rescanning the full build relation.
+    bool struct_built{false};
+    bool struct_hash_eligible{false};
+    std::unordered_set<std::string> struct_exact_keys;
+    std::vector<Value> struct_exact_rows;
+    std::vector<Value> struct_null_rows;
+    std::unordered_map<std::string, bool> struct_null_probe_cache;
   };
   // Membership builds keyed by the kQueryExp AST node pointer: the node's
   // owning statement is alive in the executor alongside this runtime, so the

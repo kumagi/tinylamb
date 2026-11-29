@@ -74,13 +74,13 @@ struct SqlLiteralSlots {
 std::vector<Expression> InstallPlanSlots(const Plan& plan,
                                          const std::vector<Value>& parameters);
 
-void RememberSpecializedPlan(const std::string& fingerprint, uint64_t epoch,
-                             std::vector<Value> parameters,
-                             CompiledPlan::Kind kind, Plan plan,
-                             std::shared_ptr<Table> table,
-                             const Database* database,
-                             const TransactionContext& ctx,
-                             std::vector<Expression> slots);
+CompiledPlanPtr RememberSpecializedPlan(
+    const std::string& fingerprint, uint64_t epoch,
+    std::vector<Value> parameters, CompiledPlan::Kind kind, Plan plan,
+    std::shared_ptr<Table> table, const Database* database,
+    const TransactionContext& ctx, std::vector<Expression> slots);
+
+Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan);
 
 // --- EXPLAIN Support ---
 // EXPLAIN has no StatementType: it is a Prepare-level string prefix recognised

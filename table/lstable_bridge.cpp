@@ -891,6 +891,9 @@ std::shared_ptr<const LSTableIntegerRuns> LSTableStore::IntegerRuns(
         keys.size() != total_rows) {
       return nullptr;
     }
+    if (keys.back() < keys.front()) {
+      return nullptr;
+    }
     const uint64_t span = static_cast<uint64_t>(keys.back()) -
                           static_cast<uint64_t>(keys.front()) + 1;
     constexpr size_t max_bytes = size_t{256} << 20;

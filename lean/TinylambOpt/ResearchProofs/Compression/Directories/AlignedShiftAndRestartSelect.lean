@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_dd74836f2c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_a91f892639
 import TinylambOpt.ResearchGoals.Compression.Directories
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -21,6 +22,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Directories.AlignedShiftAndRestartSelect
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (byteCount_add_ge byteCount_mono word_digit word_shift)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_dd74836f2c.V1 (bits_le_byteCount fromLittle_append_singleton word_lt_pow)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_a91f892639.V1 (mod_mul_256)
 
@@ -308,42 +310,7 @@ private theorem fromLittle_pack (w : Nat) (xs : List Nat) :
   rw [hpow]
   exact Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by decide : 0 < 2) hb)
 
-private theorem word_shift (w : Nat) (xs : List Nat) (h : ∀ x ∈ xs, x < 2 ^ w) :
-    word w xs / 2 ^ w = word w (List.drop 1 xs) := by
-  cases xs with
-  | nil => simp [word]
-  | cons x xs =>
-      have hx : x < 2 ^ w := h x (by simp)
-      have hxmod : x % 2 ^ w = x := Nat.mod_eq_of_lt hx
-      have hxdiv : x / 2 ^ w = 0 := Nat.div_eq_of_lt hx
-      rw [word, hxmod]
-      rw [Nat.add_comm, Nat.mul_add_div (Nat.two_pow_pos w) (word w xs) x, hxdiv, Nat.add_zero]
-      simp
 
-private theorem word_digit (w i : Nat) (xs : List Nat) (h : ∀ x ∈ xs, x < 2 ^ w)
-    (hi : i < xs.length) : (word w xs / 2 ^ (i * w)) % 2 ^ w = xs[i] := by
-  induction i generalizing xs with
-  | zero =>
-      simp only [Nat.zero_mul, Nat.pow_zero, Nat.div_one]
-      cases xs with
-      | nil => simp at hi
-      | cons x xs =>
-          have hx : x < 2 ^ w := h x (by simp)
-          simp [word, Nat.mod_eq_of_lt hx]
-  | succ i ih =>
-      cases xs with
-      | nil => simp at hi
-      | cons x xs =>
-          have ht : ∀ y ∈ xs, y < 2 ^ w := by
-            intro y hy
-            exact h y (by simp [hy])
-          have hp_exp : (i + 1) * w = w + i * w := by
-            rw [Nat.add_mul, Nat.one_mul]
-            omega
-          have hp : 2 ^ ((i + 1) * w) = 2 ^ w * 2 ^ (i * w) := by
-            rw [hp_exp, Nat.pow_add]
-          rw [hp, ← Nat.div_div_eq_div_mul, word_shift w (x :: xs) h]
-          exact ih xs ht (by simpa using hi)
 
 private theorem word_digit_out (w i : Nat) (xs : List Nat) (hi : xs.length ≤ i) :
     (word w xs / 2 ^ (i * w)) % 2 ^ w = 0 := by
@@ -708,20 +675,7 @@ private theorem filter_ge_drop (ps : List Nat) (hinc : ps.Pairwise (· < ·))
 
 /-! ## byteCount helpers -/
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (by omega)
 
-private theorem byteCount_add_le_add_one (a b : Nat) :
-    byteCount a + byteCount b ≤ byteCount (a + b) + 1 := by
-  unfold byteCount
-  have ha := Nat.mod_add_div (a + 7) 8
-  have hb := Nat.mod_add_div (b + 7) 8
-  have hab := Nat.mod_add_div (a + b + 7) 8
-  have hama := Nat.mod_lt (a + 7) (by decide : 0 < 8)
-  have hbmb := Nat.mod_lt (b + 7) (by decide : 0 < 8)
-  have habmb := Nat.mod_lt (a + b + 7) (by decide : 0 < 8)
-  omega
 
 private theorem directoryBytes_eq (w : Nat) (xs : List Nat) :
     directoryBytes w xs = byteCount (xs.length * w) + byteCount (xs.length + peak xs / 2^w) := by
@@ -949,9 +903,9 @@ theorem sound_ResetHighBase :
   have hlow : byteCount (a.length * w) + byteCount (b.length * w) ≤
       byteCount ((a ++ b).length * w) + 1 := by
     rw [List.length_append, Nat.add_mul]
-    exact byteCount_add_le_add_one _ _
+    exact byteCount_add_ge _ _
   have hhigh : byteCount hiA + byteCount hiB ≤ byteCount hiAB + 1 :=
-    Nat.le_trans (byteCount_add_le_add_one hiA hiB)
+    Nat.le_trans (byteCount_add_ge hiA hiB)
       (Nat.add_le_add_right (byteCount_mono hhi) 1)
   dsimp [hiA, hiB, hiAB] at hhigh
   dsimp [d] at hhigh

@@ -234,7 +234,7 @@ TEST(AnalyticsFactorizedJoinTest, CollapsedGroupedJoinInnerLeftAndEdgeCases) {
   for (const auto& sql : queries) {
     std::string baseline;
     {
-      ScopedEnvVar off("TINYLAMB_DISABLE_COLLAPSED_GROUPED_JOIN", "1");
+      ScopedEnvVar off("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN", "1");
       baseline = CanonicalizeRows(RunQuery(&engine, db.get(), sql), false);
     }
     const std::string opt =
@@ -401,7 +401,7 @@ TEST(AnalyticsFactorizedJoinTest, FactorizedJoinTreeStarAndSelfJoinParity) {
     {
       ScopedEnvVar off_tree("TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE", "1");
       ScopedEnvVar off_star("TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP", "1");
-      ScopedEnvVar off_self("TINYLAMB_DISABLE_SELF_JOIN_SPLIT", "1");
+      ScopedEnvVar off_self("TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN", "1");
       baseline = CanonicalizeRows(RunQuery(&engine, db.get(), sql), true);
     }
     EXPECT_EQ(CanonicalizeRows(RunQuery(&engine, db.get(), sql), true),

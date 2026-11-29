@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,17 +18,26 @@
 namespace tinylamb::query_rewrites {
 
 // Exact nullable SUM helper matching Lean `QueryRewrites.Common.nsum`.
+// Accumulates in `__int128` to avoid signed-overflow UB on intermediate sums
+// and returns `std::nullopt` if the final sum overflows `int64_t`.
 [[nodiscard]] inline std::optional<int64_t> NullableSum(
     std::span<const std::optional<int64_t>> xs) noexcept {
   bool has_any = false;
-  int64_t acc = 0;
+  __int128 acc = 0;
   for (const auto& x : xs) {
     if (x.has_value()) {
-      acc += *x;
+      acc += static_cast<__int128>(*x);
       has_any = true;
     }
   }
-  return has_any ? std::optional<int64_t>(acc) : std::nullopt;
+  if (!has_any) {
+    return std::nullopt;
+  }
+  if (acc > static_cast<__int128>(std::numeric_limits<int64_t>::max()) ||
+      acc < static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+    return std::nullopt;
+  }
+  return static_cast<int64_t>(acc);
 }
 
 // ============================================================================

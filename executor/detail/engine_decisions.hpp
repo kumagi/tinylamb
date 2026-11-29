@@ -215,7 +215,7 @@ class LengthRollupIndex {
   [[nodiscard]] LengthRollupSlice QuerySlice(size_t start,
                                              size_t count) const noexcept {
     const size_t lo = std::min(start, row_count_);
-    const size_t hi = std::min(lo + count, row_count_);
+    const size_t hi = lo + std::min(count, row_count_ - lo);
     return {.byte_sum = byte_prefix_[hi] - byte_prefix_[lo],
             .non_empty_count = present_prefix_[hi] - present_prefix_[lo]};
   }

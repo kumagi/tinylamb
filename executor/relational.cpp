@@ -96,8 +96,6 @@ namespace tinylamb::relational_detail {
 
 namespace {
 
-
-
 std::optional<SelectStatement> GroupDistinctSetInput(
     const SelectStatement& statement) {
   if (statement.Sources().size() < 2 || !statement.GroupBy().empty() ||
@@ -354,12 +352,15 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   RETURN_IF_FAIL(anchor_result.ForEachRow(add_anchor));
   RETURN_IF_FAIL(delta.FinishSpill());
 
+  bool converged = false;
   for (size_t iteration = 0; iteration < kMaxIterations; ++iteration) {
     if (delta.TotalRows() == 0) {
+      converged = true;
       break;
     }
     const int64_t row_depth = static_cast<int64_t>(iteration) + 1;
     if (track_depth && row_depth > depth_spec->upper) {
+      converged = true;
       break;
     }
     CteMap loop_ctes = inherited_ctes;
@@ -452,6 +453,7 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     RETURN_IF_FAIL(next.FinishSpill());
     RETURN_IF_FAIL(next.GetStatus());
     if (next.TotalRows() == 0) {
+      converged = true;
       break;
     }
     if (result.TotalRows() + next.TotalRows() > kMaxRows) {
@@ -468,6 +470,15 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     // once the accumulated rows spilled under a small budget.
     RETURN_IF_FAIL(result.GetStatus());
     delta = std::move(next);
+    if (track_depth && row_depth >= depth_spec->upper) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "recursive CTE " + name + " exceeded maximum iteration limit (1024)");
   }
   RETURN_IF_FAIL(result.FinishSpill());
   RETURN_IF_FAIL(result.GetStatus());
@@ -666,6 +677,13 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
   if (parallel_branches_disabled || branches.size() < 2) {
     return std::optional<std::vector<Relation>>{};
   }
+  // Spilled CTE Relations are not thread-safe for concurrent ForEachRow scans
+  // (const_cast FinishSpill / shared ifstream seek+read); fall back to serial.
+  for (const auto& [cte_name, cte_rel] : ctes) {
+    if (cte_rel != nullptr && cte_rel->HasSpill()) {
+      return std::optional<std::vector<Relation>>{};
+    }
+  }
   const size_t avail = ParallelWorkerCount(256);
   if (avail < 2) {
     return std::optional<std::vector<Relation>>{};
@@ -782,7 +800,6 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
 }
 
 namespace {
-
 
 template <typename ApplyPairFn>
 StatusOr<Relation> FoldLowPrecedenceSetTerms(
@@ -1045,9 +1062,28 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
           break;
         }
         const ColumnarColumn& cc = ch.columns[best_peer_slot];
-        for (size_t r = 0; r < ch.rows && ok; ++r) {
-          if (!cc.IsNull(r)) {
-            collect_str(cc.StringAt(r));
+        if (cc.is_uniform &&
+            cc.encoding != ColumnarColumn::Encoding::kGathered) {
+          if (cc.type != ValueType::kNull &&
+              (cc.type != ValueType::kVarChar || cc.is_interval)) {
+            ok = false;
+            break;
+          }
+          for (size_t r = 0; r < ch.rows && ok; ++r) {
+            if (!cc.IsNull(r)) {
+              collect_str(cc.StringAt(r));
+            }
+          }
+        } else {
+          for (size_t r = 0; r < ch.rows && ok; ++r) {
+            const Value v = cc.ValueAt(r);
+            if (!v.IsNull()) {
+              if (v.type != ValueType::kVarChar || v.Collation() != 0) {
+                ok = false;
+                break;
+              }
+              collect_str(v.AsStringView());
+            }
           }
         }
       }
@@ -1088,9 +1124,28 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
           break;
         }
         const ColumnarColumn& cc = ch.columns[best_peer_slot];
-        for (size_t r = 0; r < ch.rows && ok; ++r) {
-          if (!cc.IsNull(r)) {
-            collect_int(cc.IntAt(r));
+        if (cc.is_uniform &&
+            cc.encoding != ColumnarColumn::Encoding::kGathered) {
+          if (cc.type != ValueType::kNull &&
+              (cc.type != pvt || cc.is_unsigned)) {
+            ok = false;
+            break;
+          }
+          for (size_t r = 0; r < ch.rows && ok; ++r) {
+            if (!cc.IsNull(r)) {
+              collect_int(cc.IntAt(r));
+            }
+          }
+        } else {
+          for (size_t r = 0; r < ch.rows && ok; ++r) {
+            const Value v = cc.ValueAt(r);
+            if (!v.IsNull()) {
+              if (v.type != pvt || v.IsUnsigned() || v.Collation() != 0) {
+                ok = false;
+                break;
+              }
+              collect_int(v.value.int_value);
+            }
           }
         }
       }
@@ -1252,9 +1307,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     if (radix_cnt) {
       return std::move(*radix_cnt);
     }
-    ASSIGN_OR_RETURN(std::optional<Relation>, posting_band_agg,
-                     TryExecutePostingBandJoinScalarAgg(context, statement,
-                                                        inherited_ctes));
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, posting_band_agg,
+        TryExecutePostingBandJoinScalarAgg(context, statement, inherited_ctes));
     if (posting_band_agg) {
       return std::move(*posting_band_agg);
     }
@@ -4362,9 +4417,7 @@ class GroupedFinishExecutor final : public ExecutorBase {
              << std::string(static_cast<size_t>(indent), ' ')
              << "hash_joins=" << hash_joins
              << ", nested_loop_joins=" << nested_loop_joins
-             << ", join_comparisons="
-             << (total_joins > 0 ? total_joins * core_input_rows_
-                                 : core_input_rows_);
+             << ", join_comparisons=" << (total_joins * core_input_rows_);
     } else {
       core_plan_->Dump(output, indent + 2);
     }
@@ -4740,16 +4793,14 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
     // Join / SIP / Bloom"): `exact_set` for the information-passing shape,
     // plus `min_max` / `bloom` when the build domain outgrew the exact set.
     output << "\nRuntimeFilter type=";
-    if (key_filter_minmax_ != 0) {
-      output << "min_max+";
-    }
-    if (key_filter_bloom_ != 0) {
-      output << "bloom";
-    }
-    if (key_filter_minmax_ == 0 && key_filter_bloom_ == 0) {
-      output << "exact_set";
-    } else if (key_filter_bloom_ == 0) {
+    if (key_filter_minmax_ != 0 && key_filter_bloom_ != 0) {
+      output << "min_max+bloom";
+    } else if (key_filter_minmax_ != 0) {
       output << "min_max";
+    } else if (key_filter_bloom_ != 0) {
+      output << "bloom";
+    } else {
+      output << "exact_set";
     }
     output << " keys=" << key_filter_keys_ << " bytes=" << key_filter_bytes_
            << " scans=" << key_filter_scans_
@@ -4762,7 +4813,7 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
            << " updates=" << aggregate_updates_;
   }
   output << "\nMemoryPeak rows=" << peak_intermediate_rows_
-         << " spill_partitions=" << relation_spills_;
+         << " relation_spills=" << relation_spills_;
   if (empty_build_short_circuit_) {
     output << "\nEmptyBuildShortCircuit probe_opened=false";
   }

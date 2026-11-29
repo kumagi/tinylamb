@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b78eea7a8b
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2a211ae26b
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_LongestHole_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2a211ae26b.V1 (mem_takeWhile_true)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b78eea7a8b.V1 (sampleGen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -69,18 +71,6 @@ private theorem lz_cons_zero (x : Nat) (xs : List Nat) (hx : (x == 0) = true) :
     omega
   rw [hhead]
 
-private theorem mem_takeWhile_true {p : Nat → Bool} {l : List Nat} {x : Nat}
-    (h : x ∈ l.takeWhile p) : p x = true := by
-  induction l with
-  | nil => simp at h
-  | cons a as ih =>
-      by_cases ha : p a = true
-      · simp [ha] at h
-        rcases h with rfl | h
-        · exact ha
-        · exact ih h
-      · have ha' : p a = false := by cases hp : p a <;> simp_all
-        simp [ha'] at h
 
 private theorem takeWhile_all_true {p : Nat → Bool} (l : List Nat)
     (h : ∀ x ∈ l, p x = true) : l.takeWhile p = l := by

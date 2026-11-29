@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5533d9a871
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5a12092579
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DictionaryAliases_UnusedSuffix
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5a12092579.V1 (count_eq_one_of_mem_nodup)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5533d9a871.V1 (mem_idxs_iff_getElem? sum_count_cons_pair sum_map_zero)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -25,23 +27,6 @@ private abbrev B := bag
 /-! ## Generic list facts -/
 
 
-private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} {a : α} (hn : l.Nodup) (ha : a ∈ l) : l.count a = 1 := by
-  induction l with
-  | nil => cases ha
-  | cons b bs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.mem_cons] at ha
-      rw [List.count_cons]
-      by_cases hba : b = a
-      · subst a
-        simp [List.count_eq_zero_of_not_mem hn.1]
-      · have ha' : a ∈ bs := by
-          cases ha with
-          | inl h => exact (hba h.symm).elim
-          | inr h => exact h
-        have hbeq : (b == a) = false := by simp [hba]
-        simp [hbeq, ih hn.2 ha']
 
 private theorem zipIdx_snd_nodup {α : Type} (l : List α) (n : Nat) :
     ((l.zipIdx n).map Prod.snd).Nodup := by

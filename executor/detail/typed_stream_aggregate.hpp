@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -301,7 +302,8 @@ inline bool DecideTypedFilterCompareCells(const TypedFilterCompare& compare,
         case BinaryOperation::kEquals:
           return a == compare.double_constant;
         case BinaryOperation::kNotEquals:
-          return a != compare.double_constant;
+          return a != compare.double_constant || std::isnan(a) ||
+                 std::isnan(compare.double_constant);
         case BinaryOperation::kLessThan:
           return a < compare.double_constant;
         case BinaryOperation::kLessThanEquals:
@@ -338,7 +340,7 @@ inline bool DecideTypedFilterCompareCells(const TypedFilterCompare& compare,
       case BinaryOperation::kEquals:
         return a == b;
       case BinaryOperation::kNotEquals:
-        return a != b;
+        return a != b || std::isnan(a) || std::isnan(b);
       case BinaryOperation::kLessThan:
         return a < b;
       case BinaryOperation::kLessThanEquals:

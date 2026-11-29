@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_a91f892639
 import TinylambOpt.ResearchGoals.Compression.Wire
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e763b9c857
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_bd7b6ceda6
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_adf72b8f74
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -28,6 +30,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Wire
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (byteCount_add_ge byteCount_mono le_peak max?_some_of_ne_nil)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_adf72b8f74.V1 (fromLittle_drop_div fromLittle_take_mod)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_bd7b6ceda6.V1 (byteCount_le_of_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e763b9c857.V1 (bits_le_byteCount readU_uleb readU_uleb_fuel)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d11eed273b.V1 (fromLittle_append_singleton lt_two_pow_width uleb_len_pos uleb_len_succ width_eq width_le_iff word_digit word_lt_pow word_shift)
@@ -86,24 +90,12 @@ private theorem byteCount_add_le (a b : Nat) : byteCount (a + b) ≤ byteCount a
   have habmb := Nat.mod_lt (a + b + 7) (by decide : 0 < 8)
   omega
 
-private theorem byteCount_add_ge (a b : Nat) : byteCount a + byteCount b ≤ byteCount (a + b) + 1 := by
-  unfold byteCount
-  have ha := Nat.mod_add_div (a + 7) 8
-  have hb := Nat.mod_add_div (b + 7) 8
-  have hab := Nat.mod_add_div (a + b + 7) 8
-  have hama := Nat.mod_lt (a + 7) (by decide : 0 < 8)
-  have hbmb := Nat.mod_lt (b + 7) (by decide : 0 < 8)
-  have habmb := Nat.mod_lt (a + b + 7) (by decide : 0 < 8)
-  omega
 
 private theorem byteCount_add_mul_eight (x q : Nat) : byteCount (x + 8 * q) = byteCount x + q := by
   unfold byteCount
   have hx := Nat.mod_add_div (x + 7) 8
   omega
 
-private theorem byteCount_mono {a b : Nat} (h : a ≤ b) : byteCount a ≤ byteCount b := by
-  unfold byteCount
-  exact Nat.div_le_div_right (by omega)
 
 private theorem align_add (u x y : Nat) (hu : 0 < u) : align u (x + y) + u ≥ align u x + align u y := by
   let A := x + u - 1
@@ -358,56 +350,7 @@ theorem sound_PackedInverse : PackedInverse.Goal := by
     simp
 
 
-private theorem fromLittle_take_mod (bs : Bytes) (m : Nat) (hbs : ∀ b ∈ bs, b < 256) :
-    fromLittle (bs.take m) = fromLittle bs % 256 ^ m := by
-  induction bs generalizing m with
-  | nil => simp [fromLittle, Nat.zero_mod]
-  | cons b bs ih =>
-      cases m with
-      | zero => simp [fromLittle, Nat.mod_one]
-      | succ m =>
-          have hb : b < 256 := hbs b (by simp)
-          have hbs' : ∀ x ∈ bs, x < 256 := by
-            intro x hx
-            exact hbs x (by simp [hx])
-          simp only [List.take_succ_cons, fromLittle]
-          rw [ih m hbs']
-          have hMpos : 0 < 256 ^ m := Nat.pow_pos (by decide : 0 < 256)
-          have hpowsucc : 256 ^ (m + 1) = 256 ^ m * 256 := by rw [Nat.pow_succ]
-          rw [hpowsucc]
-          have hlt : b + 256 * (fromLittle bs % 256 ^ m) < 256 ^ m * 256 := by
-            have hmodlt := Nat.mod_lt (fromLittle bs) hMpos
-            omega
-          have hdecomp : b + 256 * fromLittle bs =
-              (b + 256 * (fromLittle bs % 256 ^ m)) + (256 ^ m * 256) * (fromLittle bs / 256 ^ m) := by
-            have hmad := Nat.mod_add_div (fromLittle bs) (256 ^ m)
-            calc
-              b + 256 * fromLittle bs
-                  = b + 256 * (fromLittle bs % 256 ^ m + 256 ^ m * (fromLittle bs / 256 ^ m)) := by rw [hmad]
-              _ = b + (256 * (fromLittle bs % 256 ^ m) + 256 * (256 ^ m * (fromLittle bs / 256 ^ m))) := by rw [Nat.mul_add]
-              _ = (b + 256 * (fromLittle bs % 256 ^ m)) + 256 * (256 ^ m * (fromLittle bs / 256 ^ m)) := by rw [Nat.add_assoc]
-              _ = (b + 256 * (fromLittle bs % 256 ^ m)) + (256 ^ m * 256) * (fromLittle bs / 256 ^ m) := by ac_rfl
-          rw [hdecomp, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
 
-private theorem fromLittle_drop_div (bs : Bytes) (s : Nat) (hbs : ∀ b ∈ bs, b < 256) :
-    fromLittle (bs.drop s) = fromLittle bs / 256 ^ s := by
-  induction s generalizing bs with
-  | zero => simp
-  | succ s ih =>
-      cases bs with
-      | nil => simp [fromLittle, Nat.zero_div]
-      | cons b bs =>
-          have hb : b < 256 := hbs b (by simp)
-          have hbs' : ∀ x ∈ bs, x < 256 := by
-            intro x hx
-            exact hbs x (by simp [hx])
-          simp only [List.drop_succ_cons, fromLittle]
-          rw [ih bs hbs']
-          rw [Nat.add_comm b (256 * fromLittle bs)]
-          rw [Nat.pow_succ, Nat.mul_comm (256 ^ s) 256, ← Nat.div_div_eq_div_mul]
-          rw [Nat.add_comm (256 * fromLittle bs) b]
-          rw [Nat.add_mul_div_left b (fromLittle bs) (by decide : 0 < 256)]
-          rw [Nat.div_eq_of_lt hb, Nat.zero_add]
 
 /-! ## LocalRead -/
 
@@ -519,26 +462,7 @@ theorem sound_PaddingDebt : PaddingDebt.Goal := by
 
 /-! ## MinimumWidth -/
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
-private theorem le_peak {xs : List Nat} {x : Nat} (hx : x ∈ xs) : x ≤ peak xs := by
-  have hxsne : xs ≠ [] := by
-    intro hnil
-    subst xs
-    simp at hx
-  obtain ⟨m, hm⟩ := max?_some_of_ne_nil (xs := xs) hxsne
-  have hmprops := List.max?_eq_some_iff.mp hm
-  have hxm : x ≤ m := hmprops.2 x hx
-  have hp : peak xs = m := by simp [peak, hm]
-  rw [hp]
-  exact hxm
 
 theorem sound_MinimumWidth : MinimumWidth.Goal := by
   intro xs w

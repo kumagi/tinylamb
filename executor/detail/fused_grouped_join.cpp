@@ -45,14 +45,14 @@
 #include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
+#include "executor/detail/fused_compact_radix.hpp"
+#include "executor/detail/fused_dense_aggregates.hpp"
+#include "executor/detail/fused_group_dictionary.hpp"
 #include "executor/detail/fused_group_emit.hpp"
 #include "executor/detail/fused_group_probe.hpp"
-#include "executor/detail/fused_dense_aggregates.hpp"
-#include "executor/detail/fused_raw_aggregates.hpp"
-#include "executor/detail/fused_compact_radix.hpp"
-#include "executor/detail/fused_group_dictionary.hpp"
-#include "executor/detail/fused_varchar_groups.hpp"
 #include "executor/detail/fused_grouped_join_internal.hpp"
+#include "executor/detail/fused_raw_aggregates.hpp"
+#include "executor/detail/fused_varchar_groups.hpp"
 #include "executor/detail/planning_columnar_keys.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -92,14 +92,6 @@ namespace tinylamb::relational_detail {
 
 namespace {
 
-
-
-
-
-
-
-
-
 // One probe row updates all aggregate cells under the same group lock.
 // Release on every Status/error path as well as normal completion.
 class FusedGroupLock {
@@ -123,14 +115,6 @@ class FusedGroupLock {
  private:
   uint8_t* state_;
 };
-
-
-
-// Bulk raw-count state: one map entry per distinct build key replaces the
-// whole bucket chain.  `r_idx` keeps the most recently inserted build row for
-// that key -- the row a bucket-head walk would have filled a new group's
-// representative from.
-
 
 }  // namespace
 
@@ -776,22 +760,22 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   };
   FusedRawAggregates raw_aggregates;
   if (const char* reason = raw_aggregates.Classify({
-      .left = left,
-      .right_arg = right_arg,
-      .join_type = join_type,
-      .fusion = fusion,
-      .deferred_left_probe = deferred_left_probe,
-      .effective_left_rows = effective_left_rows,
-      .right_col_only = right_col_only,
-      .right_ptr = right_ptr,
-      .right = right,
-      .result = result,
-      .left_width = left_width,
-      .right_width = right_width,
-      .child_programs = child_programs,
-      .right_build_count = right_build_count(),
-      .child_shapes = child_shapes,
-  })) {
+          .left = left,
+          .right_arg = right_arg,
+          .join_type = join_type,
+          .fusion = fusion,
+          .deferred_left_probe = deferred_left_probe,
+          .effective_left_rows = effective_left_rows,
+          .right_col_only = right_col_only,
+          .right_ptr = right_ptr,
+          .right = right,
+          .result = result,
+          .left_width = left_width,
+          .right_width = right_width,
+          .child_programs = child_programs,
+          .right_build_count = right_build_count(),
+          .child_shapes = child_shapes,
+      })) {
     return not_fusable(reason);
   }
   // For INNER joins over exact INT64/DATE equality keys, align join-key group
@@ -1162,10 +1146,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BULK_COUNT") != nullptr;
   const bool anti_unmatched_only =
       join_type == JoinType::kLeft && fusion->anti_unmatched_only;
-  const bool bulk_raw_count =
-      !singleton_right_relation && !left.HasSpill() && !bulk_count_disabled &&
-      !anti_unmatched_only && raw_aggregates.raw_count_fusion && residual_programs.empty() &&
-      int_group_key && int_group_slot < left_width && integer_key;
+  const bool bulk_raw_count = !singleton_right_relation && !left.HasSpill() &&
+                              !bulk_count_disabled && !anti_unmatched_only &&
+                              raw_aggregates.raw_count_fusion &&
+                              residual_programs.empty() && int_group_key &&
+                              int_group_slot < left_width && integer_key;
   static const Value kNullCell{};
   const auto right_row_ptr = [&](uint32_t r_idx) noexcept -> const Row* {
     return (!right_col_only && r_idx != kInvalidRightIdx)
@@ -1566,8 +1551,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     return EvaluateProgramValue(program, shape, scratch);
   };
   std::vector<std::vector<double>> right_profit_doubles(child_shapes.size());
-  if (!right_col_only && raw_aggregates.raw_sum_fusion && !right_ptr->HasSpill() &&
-      !right_ptr->rows.empty() && right_ptr->rows.size() <= 262144) {
+  if (!right_col_only && raw_aggregates.raw_sum_fusion &&
+      !right_ptr->HasSpill() && !right_ptr->rows.empty() &&
+      right_ptr->rows.size() <= 262144) {
     for (size_t i = 0; i < child_shapes.size(); ++i) {
       const ProgramShape& sh = child_shapes[i];
       if (sh.profit_col0 < 0 ||
@@ -2280,12 +2266,13 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   }();
   const bool compact_split_key_eligible =
       layout.use_split_key_gid && layout.split_key_unpack_only &&
-      (!layout.split_has_left_probe || compact_raw_left_key) && layout.right_row_count > 0 &&
+      (!layout.split_has_left_probe || compact_raw_left_key) &&
+      layout.right_row_count > 0 &&
       (!layout.split_uses_right_subgid ||
        layout.split_right_rep_count == layout.split_right_subgid_count);
   const bool compact_counts =
-      raw_aggregates.raw_count_fusion && raw_aggregates.count_star_only && !bulk_raw_count &&
-      all_direct_group_keys && !right_ptr->HasSpill() &&
+      raw_aggregates.raw_count_fusion && raw_aggregates.count_star_only &&
+      !bulk_raw_count && all_direct_group_keys && !right_ptr->HasSpill() &&
       join_type == JoinType::kInner &&
       ((deferred_left_probe == nullptr && !left.HasColumnarOnly()) ||
        (integer_key && compact_split_key_eligible)) &&
@@ -2378,7 +2365,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                 : (r_idx == kInvalidRightIdx
                        ? std::numeric_limits<uint32_t>::max()
                        : layout.split_right_subgid_ptr[r_idx]);
-        const bool pk_ok = !layout.split_uses_pk_subgid || local.have_cur_pk_subgids;
+        const bool pk_ok =
+            !layout.split_uses_pk_subgid || local.have_cur_pk_subgids;
         int64_t l_val = 0;
         bool l_ok = !layout.split_has_left_probe;
         if (layout.split_has_left_probe) {
@@ -2445,7 +2433,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           }
           uint64_t packed_u64 = 0;
           if (layout.split_uses_right_subgid) {
-            packed_u64 |= static_cast<uint64_t>(r_subgid) << layout.split_right_shift;
+            packed_u64 |= static_cast<uint64_t>(r_subgid)
+                          << layout.split_right_shift;
           }
           if (layout.split_uses_pk_subgid) {
             for (size_t gi = 0; gi < def_pk_groups.size(); ++gi) {
@@ -2479,7 +2468,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                     left_row->values_[static_cast<size_t>(
                                           l_shape.direct_column)]
                             .type == ValueType::kDate) {
-                  local.key_scratch[layout.split_left_k] = Value::DateFromDays(l_val);
+                  local.key_scratch[layout.split_left_k] =
+                      Value::DateFromDays(l_val);
                 } else {
                   local.key_scratch[layout.split_left_k] = Value(l_val);
                 }
@@ -2533,7 +2523,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         uint64_t packed_u64 = 0;
         if (layout.left_pack_uses_right) {
           const uint32_t r_subgid = layout.split_right_subgid_ptr[r_idx];
-          packed_u64 |= static_cast<uint64_t>(r_subgid) << layout.split_right_shift;
+          packed_u64 |= static_cast<uint64_t>(r_subgid)
+                        << layout.split_right_shift;
         }
         if (layout.left_pack_uses_dict) {
           const auto li = static_cast<size_t>(left_row - left.rows.data());
@@ -2573,8 +2564,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                  v.value.int_value <=
                      static_cast<int64_t>(std::numeric_limits<int32_t>::max());
         };
-        if (fits_i32(v0, layout.packed_2x32_type0) && fits_i32(v1, layout.packed_2x32_type1))
-            [[likely]] {
+        if (fits_i32(v0, layout.packed_2x32_type0) &&
+            fits_i32(v1, layout.packed_2x32_type1)) [[likely]] {
           const uint64_t u0 =
               static_cast<uint32_t>(static_cast<int32_t>(v0.value.int_value));
           const uint64_t u1 =
@@ -2747,9 +2738,17 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               if (!lazy_cand) {
                 return cand_grp.key.values_[k];
               }
-              return read_group_pair_cell(
+              const Value& raw = read_group_pair_cell(
                   cand_grp, static_cast<size_t>(key_shapes[k].direct_column),
                   &cand_col_tmp);
+              if (raw.IsCaseInsensitive() ||
+                  (raw.type == ValueType::kDouble &&
+                   (std::isnan(raw.value.double_value) ||
+                    raw.value.double_value == 0.0))) [[unlikely]] {
+                cand_col_tmp = CanonicalDistinctValue(raw);
+                return cand_col_tmp;
+              }
+              return raw;
             };
             auto probe_key_cell = [&](size_t k) -> const Value& {
               if (fast_direct_int_hash) {
@@ -2888,7 +2887,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         } else {
           if ((deferred_left_probe != nullptr || left.HasColumnarOnly()) &&
               left_row != nullptr &&
-              !((layout.packed_2x32_unpack_only || layout.split_key_unpack_only) &&
+              !((layout.packed_2x32_unpack_only ||
+                 layout.split_key_unpack_only) &&
                 has_computed_key_hash)) {
             local.owned_rep_left.push_back(*left_row);
             group.rep_left = &local.owned_rep_left.back();
@@ -2992,16 +2992,18 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             }
           }
         }
-        const uint32_t r_subgid =
-            !layout.split_uses_right_subgid ? 0U : layout.split_right_subgid_ptr[r_idx];
+        const uint32_t r_subgid = !layout.split_uses_right_subgid
+                                      ? 0U
+                                      : layout.split_right_subgid_ptr[r_idx];
         if (pk_ok && r_subgid != std::numeric_limits<uint32_t>::max()) {
           if (layout.split_uses_right_subgid) {
-            packed_u64 |= static_cast<uint64_t>(r_subgid) << layout.split_right_shift;
+            packed_u64 |= static_cast<uint64_t>(r_subgid)
+                          << layout.split_right_shift;
           }
           if (compact_raw_left_key) {
             Value scratch_key;
-            const auto& key =
-                read_pair_cell(left_row, r_idx, *layout.split_left_slot, &scratch_key);
+            const auto& key = read_pair_cell(
+                left_row, r_idx, *layout.split_left_slot, &scratch_key);
             if (key.IsNull() || key.type != layout.split_left_type ||
                 key.IsUnsigned() ||
                 !std::in_range<int32_t>(key.value.int_value)) {
@@ -3018,10 +3020,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       probe.left = left_row;
       probe.right_idx = r_idx;
       bool packed = false;
-      if (layout.use_split_key_gid && layout.split_has_left_probe && !layout.split_uses_pk_subgid &&
-          layout.split_uses_right_subgid &&
-          key_shapes[layout.split_left_k].direct_column >= 0 && left_row != nullptr &&
-          r_idx != kInvalidRightIdx) {
+      if (layout.use_split_key_gid && layout.split_has_left_probe &&
+          !layout.split_uses_pk_subgid && layout.split_uses_right_subgid &&
+          key_shapes[layout.split_left_k].direct_column >= 0 &&
+          left_row != nullptr && r_idx != kInvalidRightIdx) {
         const auto& value = (*left_row)[static_cast<size_t>(
             key_shapes[layout.split_left_k].direct_column)];
         if (!value.IsNull() && !value.IsUnsigned() &&
@@ -3471,7 +3473,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   bool has_int_raw_agg = false;
   bool has_stat_raw_agg = false;
   if (raw_aggregates.raw_sum_fusion) {
-    for (size_t s = 0; s < raw_aggregates.raw_slot_count && s < raw_aggregates.slot_agg_kinds.size(); ++s) {
+    for (size_t s = 0; s < raw_aggregates.raw_slot_count &&
+                       s < raw_aggregates.slot_agg_kinds.size();
+         ++s) {
       if (raw_aggregates.slot_agg_kinds[s] == RawAggKind::kSumDouble ||
           raw_aggregates.slot_agg_kinds[s] == RawAggKind::kAvgDouble) {
         has_double_raw_agg = true;
@@ -3640,7 +3644,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   std::vector<FusedWorkerLocal> locals(workers);
   for (FusedWorkerLocal& l : locals) {
     l.raw_arena.has_stat = has_stat_raw_agg;
-    l.raw_arena.has_double = !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
+    l.raw_arena.has_double =
+        !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
     l.raw_arena.has_int = !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
   }
   std::shared_ptr<QueryMemoryCharge> group_capacity_charge;
@@ -3829,7 +3834,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             continue;
           }
           const int64_t bkey = PackFusedInt32Pair(AddJoinKeyBias(v0, bias0),
-                                               AddJoinKeyBias(v1, bias1));
+                                                  AddJoinKeyBias(v1, bias1));
           if (!on_row(base_r + static_cast<uint32_t>(r), bkey)) {
             return;
           }
@@ -3860,7 +3865,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         if (right_col_only) {
           const slot_t rc0 = right_columns[0];
           const int64_t bias0 = right_key_offsets[0];
-          const std::optional<slot_t> count_rc = raw_aggregates.count_right_column;
+          const std::optional<slot_t> count_rc =
+              raw_aggregates.count_right_column;
           uint32_t base_r = 0;
           for (const ColumnarChunk& ch : right_arg.columnar->chunks) {
             const ColumnarColumn& kc = ch.columns[rc0];
@@ -3890,10 +3896,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           }
           const int64_t bkey = AddJoinKeyBias(
               IntegerJoinKey(row, right_columns[0]), right_key_offsets[0]);
-          const int64_t add = (!raw_aggregates.count_right_column.has_value() ||
-                               !row.values_[*raw_aggregates.count_right_column].IsNull())
-                                  ? 1
-                                  : 0;
+          const int64_t add =
+              (!raw_aggregates.count_right_column.has_value() ||
+               !row.values_[*raw_aggregates.count_right_column].IsNull())
+                  ? 1
+                  : 0;
           on_bulk(static_cast<uint32_t>(row_ptr - right_ptr->rows.data()), bkey,
                   add);
         }
@@ -4217,7 +4224,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               for (size_t r = 0; r < chunk.rows; ++r) {
                 CompositeIntKey key;
                 if (!ReadFusedCompositeKey(chunk, right_columns,
-                                            right_key_offsets, r, &key)) {
+                                           right_key_offsets, r, &key)) {
                   continue;
                 }
                 dense_composite_keys[base + r] = key;
@@ -4281,7 +4288,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             for (size_t r = 0; r < chunk.rows; ++r) {
               CompositeIntKey key;
               if (!ReadFusedCompositeKey(chunk, right_columns,
-                                          right_key_offsets, r, &key)) {
+                                         right_key_offsets, r, &key)) {
                 continue;
               }
               composite_buckets->emplace(key, base + static_cast<uint32_t>(r));
@@ -4317,10 +4324,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   if (!singleton_right_relation) {
     build_buckets();
   }
-  // Lean proof: lean/TinylambOpt/ResearchProofs/FanoutWeightestd::cmp_equal(
-  // (so, For high-f)anout skewed probes under workers > 1, partition probe rows
-  // by cstd::cmp_equal(h ma, count(k)) via b)inary search so every worker
-  // handles balanced pair work while keeping disjoint probe-row ownership.
+  // Lean proof:
+  // lean/TinylambOpt/ResearchProofs/FanoutWeightedBucketWorkSplit.lean (sound).
+  // For high-fanout skewed probes under workers > 1, partition probe rows
+  // by cumulative match weight via binary search so every worker handles
+  // balanced pair work while keeping disjoint probe-row ownership.
   std::vector<size_t> fanout_key_bounds;
   if (workers > 1 && estimated_avg_depth >= 4.0 && !singleton_right_relation &&
       !left.HasSpill() && !left.HasColumnarOnly() && total_left > 0 &&
@@ -4374,12 +4382,12 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       fusion->topn_limit == 0 && !fusion->rollup_count_distribution &&
       result.using_columns == nullptr && fusion->output_sink == nullptr &&
       fusion->columnar_output && def_pk_groups.empty() &&
-      key_programs.size() == 2 && raw_aggregates.raw_sum_fusion && !raw_aggregates.raw_count_fusion &&
-      !raw_aggregates.has_count_distinct && !fusion->aggregates.empty() &&
-      fusion->aggregates.size() <= 4 && layout.right_row_count > 0 &&
-      layout.right_row_count <= 262144) {
+      key_programs.size() == 2 && raw_aggregates.raw_sum_fusion &&
+      !raw_aggregates.raw_count_fusion && !raw_aggregates.has_count_distinct &&
+      !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
+      layout.right_row_count > 0 && layout.right_row_count <= 262144) {
     DenseVarcharGroups varchar_groups{
-      .raw_aggregates = raw_aggregates,
+        .raw_aggregates = raw_aggregates,
         .context = context,
         .left = left,
         .fusion = fusion,
@@ -4422,11 +4430,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           : nullptr;
   compact_log_allowed = compact_log_charge != nullptr;
 
-
   std::vector<uint32_t> right_row_gid;
   FusedRawArena pre_raw_arena;
   pre_raw_arena.has_stat = has_stat_raw_agg;
-  pre_raw_arena.has_double = !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
+  pre_raw_arena.has_double =
+      !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
   pre_raw_arena.has_int = !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
   std::vector<FusedGroup> pre_groups;
   bool identity_right_gid = false;
@@ -4434,8 +4442,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // Dense per-worker states scale with bytes, not a fixed number of groups.
   // Larger unique build domains used to construct millions of FusedGroups
   // only to discard them at the fixed 512K cutoff below.
-  const size_t direct_slots =
-      raw_aggregates.raw_sum_fusion ? raw_aggregates.raw_slot_count : fusion->aggregates.size();
+  const size_t direct_slots = raw_aggregates.raw_sum_fusion
+                                  ? raw_aggregates.raw_slot_count
+                                  : fusion->aggregates.size();
   const size_t direct_state_bytes =
       raw_aggregates.raw_count_fusion
           ? 9
@@ -4446,11 +4455,12 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   size_t direct_group_limit = 524288;
   std::shared_ptr<QueryMemoryCharge> extended_direct_charge;
   if (layout.right_row_count > direct_group_limit && workers > 0 &&
-      layout.right_row_count <= (size_t{256} << 20) / workers / direct_state_bytes &&
+      layout.right_row_count <=
+          (size_t{256} << 20) / workers / direct_state_bytes &&
       integer_key && build_int_keys_unique && right_only_group_keys &&
       all_direct_group_keys && !raw_aggregates.has_count_distinct) {
-    extended_direct_charge =
-        TryReserveQueryMemory(workers * layout.right_row_count * direct_state_bytes);
+    extended_direct_charge = TryReserveQueryMemory(
+        workers * layout.right_row_count * direct_state_bytes);
     if (extended_direct_charge) {
       direct_group_limit = layout.right_row_count;
     }
@@ -4458,8 +4468,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   bool use_preassigned_build_groups =
       join_type == JoinType::kInner && !left.HasSpill() &&
       !right_ptr->HasSpill() && right_only_group_keys &&
-      raw_aggregates.skip_accumulator_states && residual_programs.empty() && !bulk_raw_count &&
-      active_build_count > 0;
+      raw_aggregates.skip_accumulator_states && residual_programs.empty() &&
+      !bulk_raw_count && active_build_count > 0;
   const auto for_each_build_nonnull_idx = [&](auto&& on_idx) -> Status {
     if (right_col_only) {
       if (integer_key) {
@@ -4543,7 +4553,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         return Status::kSuccess;
       }));
     } else if (integer_key && build_int_keys_unique && all_direct_group_keys &&
-               !raw_aggregates.has_count_distinct && layout.right_row_count <= direct_group_limit &&
+               !raw_aggregates.has_count_distinct &&
+               layout.right_row_count <= direct_group_limit &&
                std::ranges::any_of(key_shapes, [&](const ProgramShape& ks) {
                  return std::cmp_equal(ks.direct_column,
                                        left_width + right_columns[0]);
@@ -4792,8 +4803,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         right_row_gid.assign(layout.right_row_count, kInvalidGid);
         FusedWorkerLocal pre_local;
         pre_local.raw_arena.has_stat = has_stat_raw_agg;
-        pre_local.raw_arena.has_double = !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
-        pre_local.raw_arena.has_int = !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
+        pre_local.raw_arena.has_double =
+            !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
+        pre_local.raw_arena.has_int =
+            !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
         pre_local.int_offsets.Reserve(active_build_count);
         pre_local.groups.reserve(active_build_count);
         Row& pre_scratch = scratch_storage[0];
@@ -4827,9 +4840,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   }
   const size_t pre_group_count =
       identity_right_gid ? layout.right_row_count : pre_groups.size();
-  const bool use_direct_gid_agg = use_preassigned_build_groups &&
-                                  !raw_aggregates.has_count_distinct && pre_group_count > 0 &&
-                                  pre_group_count <= direct_group_limit;
+  const bool use_direct_gid_agg =
+      use_preassigned_build_groups && !raw_aggregates.has_count_distinct &&
+      pre_group_count > 0 && pre_group_count <= direct_group_limit;
   const bool use_partitioned_count_distinct =
       use_preassigned_build_groups && raw_aggregates.has_count_distinct &&
       fusion->aggregates.size() == 1 &&
@@ -4852,10 +4865,12 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       return gid == o.gid && val == o.val;
     }
   };
-  const size_t agg_count =
-      raw_aggregates.raw_sum_fusion ? raw_aggregates.raw_slot_count : fusion->aggregates.size();
-  bool all_slot0_sum_double = raw_aggregates.raw_sum_fusion && agg_count == 1 &&
-                              raw_aggregates.slot_agg_kinds[0] == RawAggKind::kSumDouble;
+  const size_t agg_count = raw_aggregates.raw_sum_fusion
+                               ? raw_aggregates.raw_slot_count
+                               : fusion->aggregates.size();
+  bool all_slot0_sum_double =
+      raw_aggregates.raw_sum_fusion && agg_count == 1 &&
+      raw_aggregates.slot_agg_kinds[0] == RawAggKind::kSumDouble;
   if (all_slot0_sum_double) {
     for (size_t oi = 0; oi < fusion->aggregates.size(); ++oi) {
       if (raw_aggregates.raw_agg_slot[oi] == 0 &&
@@ -4968,7 +4983,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     // The group id is already the build row's. COUNT(*) never reads a cell,
     // so copying key strings into the scratch row on every fact row is wasted
     // (Q23's item-description grouping).
-    if (!raw_aggregates.count_star_only && (!mask_scratch || !scratch_cells.empty())) {
+    if (!raw_aggregates.count_star_only &&
+        (!mask_scratch || !scratch_cells.empty())) {
       Value cell_tmp;
       for (const slot_t cell : scratch_cells) {
         scratch.values_[cell] =
@@ -5011,8 +5027,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       auto& item =
           ordered_sum_inputs[static_cast<size_t>(&left_row - left.rows.data())];
       bool is_null = false;
-      RETURN_IF_FAIL(eval_pair_double(raw_aggregates.raw_slot_origin[0], scratch, &left_row,
-                                      right_row, &item.value, &is_null));
+      RETURN_IF_FAIL(eval_pair_double(raw_aggregates.raw_slot_origin[0],
+                                      scratch, &left_row, right_row,
+                                      &item.value, &is_null));
       item.gid = gid;
       item.nonnull = !is_null;
       return Status::kSuccess;
@@ -5037,8 +5054,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       return Status::kSuccess;
     }
     if (raw_aggregates.count_nonnull_only) {
-      const bool non_null = !raw_aggregates.count_right_column.has_value() ||
-                            !right_cell_is_null(r_idx, *raw_aggregates.count_right_column);
+      const bool non_null =
+          !raw_aggregates.count_right_column.has_value() ||
+          !right_cell_is_null(r_idx, *raw_aggregates.count_right_column);
       if (use_shared_direct_gid) {
         __atomic_store_n(&dw.matched[gid], 1, __ATOMIC_RELAXED);
         if (non_null) {
@@ -5060,8 +5078,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     if (single_double_sum) {
       double value = 0.0;
       bool is_null = false;
-      RETURN_IF_FAIL(eval_pair_double(raw_aggregates.raw_slot_origin[0], scratch, &left_row,
-                                      right_row, &value, &is_null));
+      RETURN_IF_FAIL(eval_pair_double(raw_aggregates.raw_slot_origin[0],
+                                      scratch, &left_row, right_row, &value,
+                                      &is_null));
       if (!is_null) {
         const double previous = dw.doubles[gid];
         const double next = previous + value;
@@ -5249,7 +5268,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // left-side numeric columns can charge those cells without a scratch row
   // or a bytecode evaluation.
   std::array<LeftNumericAgg, kRawAggregateCapacity> left_numeric{};
-  bool left_cell_agg_ready = raw_aggregates.raw_sum_fusion && !ordered_sum_charge &&
+  bool left_cell_agg_ready = raw_aggregates.raw_sum_fusion &&
+                             !ordered_sum_charge &&
                              !use_partitioned_count_distinct && agg_count > 0 &&
                              agg_count <= kRawAggregateCapacity;
   bool uses_double_arith_cell_op = false;
@@ -5815,22 +5835,37 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                                        residual_programs.empty();
   bool def_group_cell_probe =
       deferred_left_probe != nullptr && !use_preassigned_build_groups &&
-      !compact_counts && residual_programs.empty() && raw_aggregates.raw_sum_fusion &&
-      left_cell_agg_ready && !raw_aggregates.has_count_distinct && all_direct_group_keys &&
+      !compact_counts && residual_programs.empty() &&
+      raw_aggregates.raw_sum_fusion && left_cell_agg_ready &&
+      !raw_aggregates.has_count_distinct && all_direct_group_keys &&
       (int_group_key || layout.packed_2x32_group_key ||
        (layout.use_split_key_gid && !layout.use_fast_2key_year_lut));
   if (def_group_cell_probe) {
     const size_t base_proj_n = deferred_left_probe->projection.size();
+    const auto is_overwritten_or_oob = [&](size_t col) {
+      return col >= base_proj_n || def_overwritten_by_pk[col] != 0;
+    };
     for (size_t i = 0; i < agg_count; ++i) {
       const LeftNumericAgg& op = left_numeric[i];
       if ((op.col0 >= 0 &&
-           (std::cmp_greater_equal(op.col0, base_proj_n) ||
-            def_overwritten_by_pk[static_cast<size_t>(op.col0)] != 0)) ||
+           is_overwritten_or_oob(static_cast<size_t>(op.col0))) ||
           (op.col1 >= 0 &&
-           (std::cmp_greater_equal(op.col1, base_proj_n) ||
-            def_overwritten_by_pk[static_cast<size_t>(op.col1)] != 0))) {
+           is_overwritten_or_oob(static_cast<size_t>(op.col1)))) {
         def_group_cell_probe = false;
         break;
+      }
+      if (op.op == 9 || op.op == 14 || op.op == 16) {
+        for (const auto& st :
+             compiled_double_arith[static_cast<size_t>(op.orig_agg)].steps) {
+          if ((st.kind == 0 || st.kind == 8) &&
+              is_overwritten_or_oob(st.operand)) {
+            def_group_cell_probe = false;
+            break;
+          }
+        }
+        if (!def_group_cell_probe) {
+          break;
+        }
       }
     }
   }
@@ -5880,18 +5915,20 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   size_t dense_split_domain = 0;
   std::shared_ptr<QueryMemoryCharge> dense_split_charge;
   bool use_dense_split_direct_gid =
-      def_group_cell_probe && layout.use_split_key_gid && !layout.split_has_left_probe &&
-      layout.split_key_unpack_only && join_type == JoinType::kInner &&
-      !fusion->aggregates.empty() && layout.right_row_count > 0 &&
+      def_group_cell_probe && layout.use_split_key_gid &&
+      !layout.split_has_left_probe && layout.split_key_unpack_only &&
+      join_type == JoinType::kInner && !fusion->aggregates.empty() &&
+      layout.right_row_count > 0 &&
       (!layout.split_uses_right_subgid ||
        layout.split_right_rep_count == layout.split_right_subgid_count);
-  bool use_packed_double_cells = use_dense_split_direct_gid &&
-                                 !use_direct_gid_agg && !raw_aggregates.raw_count_fusion &&
-                                 agg_count == 1 &&
-                                 (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kSumDouble ||
-                                  raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble);
+  bool use_packed_double_cells =
+      use_dense_split_direct_gid && !use_direct_gid_agg &&
+      !raw_aggregates.raw_count_fusion && agg_count == 1 &&
+      (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kSumDouble ||
+       raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble);
   if (use_dense_split_direct_gid) {
-    uint64_t dom = layout.split_uses_right_subgid ? layout.split_right_subgid_count : 1ULL;
+    uint64_t dom =
+        layout.split_uses_right_subgid ? layout.split_right_subgid_count : 1ULL;
     for (size_t gi = 0; gi < def_pk_groups.size(); ++gi) {
       if (!def_pk_groups[gi].use_subgid) {
         continue;
@@ -5918,9 +5955,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                                          : 0))));
       const size_t bytes = workers * static_cast<size_t>(dom) *
                            std::max<size_t>(per_group_bytes, 16);
-      const size_t dense_byte_cap = (!raw_aggregates.raw_count_fusion && has_stat_raw_agg)
-                                        ? (size_t{192} << 20)
-                                        : (size_t{256} << 20);
+      const size_t dense_byte_cap =
+          (!raw_aggregates.raw_count_fusion && has_stat_raw_agg)
+              ? (size_t{192} << 20)
+              : (size_t{256} << 20);
       if (bytes <= dense_byte_cap) {
         dense_split_charge = TryReserveQueryMemory(bytes);
       }
@@ -5936,15 +5974,17 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   }
   JitDenseSplitPlan jit_dense_split;
   if (!use_dense_split_direct_gid && !use_direct_gid_agg &&
-      def_group_cell_probe && layout.use_split_key_gid && !layout.split_has_left_probe &&
-      layout.split_key_unpack_only && join_type == JoinType::kInner &&
-      deferred_left_probe != nullptr && !raw_aggregates.raw_count_fusion && raw_aggregates.raw_sum_fusion &&
+      def_group_cell_probe && layout.use_split_key_gid &&
+      !layout.split_has_left_probe && layout.split_key_unpack_only &&
+      join_type == JoinType::kInner && deferred_left_probe != nullptr &&
+      !raw_aggregates.raw_count_fusion && raw_aggregates.raw_sum_fusion &&
       agg_count == 1 && fusion->aggregates.size() == 1 &&
       (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kSumDouble ||
        raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble) &&
       use_dense_int_rows && !dense_int_idxs.empty() &&
       ranked_int_bits.empty() && left_columns.size() == 1 &&
-      left_key_offsets[0] == 0 && right_col_only && layout.right_row_count > 0 &&
+      left_key_offsets[0] == 0 && right_col_only &&
+      layout.right_row_count > 0 &&
       (!layout.split_uses_right_subgid ||
        layout.split_right_rep_count == layout.split_right_subgid_count) &&
       def_pk_groups.size() == 1 && def_pk_groups[0].use_subgid &&
@@ -6328,7 +6368,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         }
       }
       if (expr_ok) {
-        const bool is_avg = (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble);
+        const bool is_avg =
+            (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble);
         const bool raise_inf = raw_aggregates.slot_raises_inf[0];
         auto sk = JitDenseSplitRadixAgg::CompileScatter(kDenseSplitPartShift);
         auto ak = JitDenseSplitRadixAgg::CompileAccum(is_avg, raise_inf);
@@ -6355,12 +6396,14 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
-  if (layout.use_left_packed_key && layout.left_col_only && layout.left_pack_uses_dict &&
+  if (layout.use_left_packed_key && layout.left_col_only &&
+      layout.left_pack_uses_dict &&
       (use_preassigned_build_groups || compact_counts ||
-       !residual_programs.empty() || !raw_aggregates.raw_sum_fusion || raw_aggregates.has_count_distinct ||
-       !all_direct_group_keys || !left_cell_agg_ready ||
-       uses_double_arith_cell_op || right_ptr->HasSpill() ||
-       singleton_right_relation || !(integer_key || packed_2x32_int_key))) {
+       !residual_programs.empty() || !raw_aggregates.raw_sum_fusion ||
+       raw_aggregates.has_count_distinct || !all_direct_group_keys ||
+       !left_cell_agg_ready || uses_double_arith_cell_op ||
+       right_ptr->HasSpill() || singleton_right_relation ||
+       !(integer_key || packed_2x32_int_key))) {
     layout.use_left_packed_key = false;
     layout.left_pack_unpack_only = false;
   }
@@ -6370,7 +6413,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
   // (packed_2x32_join_key_bijection_sound)
   const bool small_build_packed_2x32 =
-      (layout.packed_2x32_group_key || (layout.use_split_key_gid && layout.split_key_unpack_only)) &&
+      (layout.packed_2x32_group_key ||
+       (layout.use_split_key_gid && layout.split_key_unpack_only)) &&
       layout.right_row_count <= 512 && effective_left_rows <= 4000000;
   const bool bounded_packed_radix =
       small_build_packed_2x32 && layout.packed_2x32_group_key &&
@@ -6378,12 +6422,13 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       deferred_left_probe != nullptr;
   std::shared_ptr<QueryMemoryCharge> bounded_radix_charge;
   if (workers > 1 && effective_left_rows >= 2000000 &&
-      (!small_build_packed_2x32 || bounded_packed_radix) && raw_aggregates.raw_sum_fusion &&
-      !use_preassigned_build_groups && !use_direct_gid_agg &&
-      !use_dense_split_direct_gid && !jit_dense_split.active &&
-      !ordered_sum_charge && !scalar_fact_charge && !compact_counts &&
-      !raw_aggregates.has_count_distinct && residual_programs.empty() &&
-      all_direct_group_keys && !fusion->group_keys.empty() && !fusion->having &&
+      (!small_build_packed_2x32 || bounded_packed_radix) &&
+      raw_aggregates.raw_sum_fusion && !use_preassigned_build_groups &&
+      !use_direct_gid_agg && !use_dense_split_direct_gid &&
+      !jit_dense_split.active && !ordered_sum_charge && !scalar_fact_charge &&
+      !compact_counts && !raw_aggregates.has_count_distinct &&
+      residual_programs.empty() && all_direct_group_keys &&
+      !fusion->group_keys.empty() && !fusion->having &&
       !fusion->post_having_active && fusion->topn_limit == 0 &&
       !fusion->rollup_count_distribution && left_cell_agg_ready &&
       agg_count >= 1 && join_type == JoinType::kInner &&
@@ -6469,7 +6514,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   } else if (!group_capacity_charge &&
              (deferred_left_probe != nullptr || left.HasColumnarOnly()) &&
              !left.HasSpill() && effective_left_rows >= 32768 &&
-             (int_group_key || layout.use_split_key_gid || layout.packed_2x32_group_key)) {
+             (int_group_key || layout.use_split_key_gid ||
+              layout.packed_2x32_group_key)) {
     const size_t max_reserve =
         effective_left_rows >= 2000000 ? size_t{65536} : size_t{8192};
     const size_t capacity =
@@ -7158,12 +7204,13 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   }
   if (layout.left_col_only && packed_2x32_int_key && use_unique_int_table &&
       join_type == JoinType::kInner && residual_programs.empty() &&
-      single_double_sum && !raw_aggregates.has_count_distinct && agg_count == 1 &&
-      !right_ptr->HasSpill() && !left.HasSpill() && child_shapes.size() == 1 &&
-      child_shapes[0].profit_col0 >= 0 && key_shapes.size() == 2 &&
-      fusion->having == nullptr && !fusion->post_having_active &&
-      fusion->output_sink == nullptr && !fusion->rollup_count_distribution &&
-      fusion->select_items.size() == 3 && fusion->select_items[0] != nullptr &&
+      single_double_sum && !raw_aggregates.has_count_distinct &&
+      agg_count == 1 && !right_ptr->HasSpill() && !left.HasSpill() &&
+      child_shapes.size() == 1 && child_shapes[0].profit_col0 >= 0 &&
+      key_shapes.size() == 2 && fusion->having == nullptr &&
+      !fusion->post_having_active && fusion->output_sink == nullptr &&
+      !fusion->rollup_count_distribution && fusion->select_items.size() == 3 &&
+      fusion->select_items[0] != nullptr &&
       fusion->select_items[1] != nullptr &&
       fusion->select_items[2] != nullptr &&
       fusion->select_items[2]->Type() == TypeTag::kAggregateExp &&
@@ -7218,111 +7265,117 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   FusedGroupProbe probe_task{
       .layout = layout,
       .raw_aggregates = raw_aggregates,
-      .source = {
-          .left = left,
-          .fusion = fusion,
-          .deferred_left_probe = deferred_left_probe,
-          .right_ptr = right_ptr,
-          .left_width = left_width,
-          .residual_programs = residual_programs,
-          .key_shapes = key_shapes,
-          .left_columns = left_columns,
-          .left_key_offsets = left_key_offsets,
-          .total_left = total_left,
-          .aggregate_shapes = aggregate_shapes,
-          .read_right_cell = read_right_cell,
-          .def_base_types = def_base_types,
-          .def_overwritten_by_pk = def_overwritten_by_pk,
-          .prepared_pk_lookups = prepared_pk_lookups,
-          .def_pk_groups = def_pk_groups,
-          .def_col_to_pk_lookup = def_col_to_pk_lookup,
-          .workers = workers,
-          .probe_chunk_rows = probe_chunk_rows,
-          .chunk_count = chunk_count,
-          .col_morsels = col_morsels,
-          .int_group_slot = int_group_slot,
-          .join_type = join_type,
-          .singleton_right_relation = singleton_right_relation,
-          .all_direct_group_keys = all_direct_group_keys,
-          .integer_key = integer_key,
-          .composite_int_key = composite_int_key,
-          .int_group_key = int_group_key,
-          .int_group_type = int_group_type,
-          .anti_unmatched_only = anti_unmatched_only,
-          .bulk_raw_count = bulk_raw_count,
-          .compact_raw_left_key = compact_raw_left_key,
-          .compact_counts = compact_counts,
-          .compact_log_allowed = compact_log_allowed,
-      },
-      .keys = {
-          .int_buckets = int_buckets,
-          .composite_buckets = composite_buckets,
-          .dense_composite_keys = dense_composite_keys,
-          .dense_composite_rows = dense_composite_rows,
-          .dense_composite_min = dense_composite_min,
-          .key_buckets = key_buckets,
-          .bulk_counts = bulk_counts,
-          .dense_bulk_counts = dense_bulk_counts,
-          .dense_bulk_min = dense_bulk_min,
-          .key_cache = key_cache,
-          .key_cache_charge = key_cache_charge,
-          .dense_int_idxs = dense_int_idxs,
-          .ranked_int_bits = ranked_int_bits,
-          .ranked_int_prefix = ranked_int_prefix,
-          .ranked_int_rows = ranked_int_rows,
-          .ranked_int_span = ranked_int_span,
-          .dense_int_min = dense_int_min,
-          .unique_int_table = unique_int_table,
-          .unique_int_mask = unique_int_mask,
-          .fanout_key_bounds = fanout_key_bounds,
-          .right_row_gid = right_row_gid,
-          .use_dense_composite = use_dense_composite,
-          .use_dense_bulk = use_dense_bulk,
-          .use_dense_int_rows = use_dense_int_rows,
-          .packed_2x32_int_key = packed_2x32_int_key,
-          .use_unique_int_table = use_unique_int_table,
-          .identity_right_gid = identity_right_gid,
-          .use_preassigned_build_groups = use_preassigned_build_groups,
-      },
-      .direct = {
-          .agg_count = agg_count,
-          .direct_gid_workers = direct_gid_workers,
-          .ordered_sum_charge = ordered_sum_charge,
-          .use_direct_gid_agg = use_direct_gid_agg,
-          .use_partitioned_count_distinct = use_partitioned_count_distinct,
-          .single_double_sum = single_double_sum,
-          .use_shared_direct_gid = use_shared_direct_gid,
-          .scalar_fact_charge = scalar_fact_charge,
-      },
-      .deferred = {
-          .left_numeric = left_numeric,
-          .compiled_double_arith = compiled_double_arith,
-          .disjoint_bucket5_slots = disjoint_bucket5_slots,
-          .dense_pk_group_indices = dense_pk_group_indices,
-          .radix_primary = radix_primary,
-          .worker_radix_buckets = worker_radix_buckets,
-          .flat_run_index = flat_run_index,
-          .flat_run_bounds = flat_run_bounds,
-          .disjoint_bucket5_col0 = disjoint_bucket5_col0,
-          .disjoint_bucket5_col1 = disjoint_bucket5_col1,
-          .left_cell_agg_ready = left_cell_agg_ready,
-          .uses_double_arith_cell_op = uses_double_arith_cell_op,
-          .left_numeric_probe = left_numeric_probe,
-          .disjoint_bucket5_ready = disjoint_bucket5_ready,
-          .def_compact_split_probe = def_compact_split_probe,
-          .def_group_cell_probe = def_group_cell_probe,
-          .use_dense_split_direct_gid = use_dense_split_direct_gid,
-          .use_packed_double_cells = use_packed_double_cells,
-          .use_radix_agg = use_radix_agg,
-          .radix_tuple_is_int = radix_tuple_is_int,
-          .disjoint_direct_groups = disjoint_direct_groups,
-      },
-      .callbacks = {
-          .record_compact_split = std::ref(record_compact_split),
-          .process_pair = std::ref(process_pair),
-          .unmatched_left = std::ref(unmatched_left),
-          .accumulate_preassigned_pair = std::ref(accumulate_preassigned_pair),
-      },
+      .source =
+          {
+              .left = left,
+              .fusion = fusion,
+              .deferred_left_probe = deferred_left_probe,
+              .right_ptr = right_ptr,
+              .left_width = left_width,
+              .residual_programs = residual_programs,
+              .key_shapes = key_shapes,
+              .left_columns = left_columns,
+              .left_key_offsets = left_key_offsets,
+              .total_left = total_left,
+              .aggregate_shapes = aggregate_shapes,
+              .read_right_cell = read_right_cell,
+              .def_base_types = def_base_types,
+              .def_overwritten_by_pk = def_overwritten_by_pk,
+              .prepared_pk_lookups = prepared_pk_lookups,
+              .def_pk_groups = def_pk_groups,
+              .def_col_to_pk_lookup = def_col_to_pk_lookup,
+              .workers = workers,
+              .probe_chunk_rows = probe_chunk_rows,
+              .chunk_count = chunk_count,
+              .col_morsels = col_morsels,
+              .int_group_slot = int_group_slot,
+              .join_type = join_type,
+              .singleton_right_relation = singleton_right_relation,
+              .all_direct_group_keys = all_direct_group_keys,
+              .integer_key = integer_key,
+              .composite_int_key = composite_int_key,
+              .int_group_key = int_group_key,
+              .int_group_type = int_group_type,
+              .anti_unmatched_only = anti_unmatched_only,
+              .bulk_raw_count = bulk_raw_count,
+              .compact_raw_left_key = compact_raw_left_key,
+              .compact_counts = compact_counts,
+              .compact_log_allowed = compact_log_allowed,
+          },
+      .keys =
+          {
+              .int_buckets = int_buckets,
+              .composite_buckets = composite_buckets,
+              .dense_composite_keys = dense_composite_keys,
+              .dense_composite_rows = dense_composite_rows,
+              .dense_composite_min = dense_composite_min,
+              .key_buckets = key_buckets,
+              .bulk_counts = bulk_counts,
+              .dense_bulk_counts = dense_bulk_counts,
+              .dense_bulk_min = dense_bulk_min,
+              .key_cache = key_cache,
+              .key_cache_charge = key_cache_charge,
+              .dense_int_idxs = dense_int_idxs,
+              .ranked_int_bits = ranked_int_bits,
+              .ranked_int_prefix = ranked_int_prefix,
+              .ranked_int_rows = ranked_int_rows,
+              .ranked_int_span = ranked_int_span,
+              .dense_int_min = dense_int_min,
+              .unique_int_table = unique_int_table,
+              .unique_int_mask = unique_int_mask,
+              .fanout_key_bounds = fanout_key_bounds,
+              .right_row_gid = right_row_gid,
+              .use_dense_composite = use_dense_composite,
+              .use_dense_bulk = use_dense_bulk,
+              .use_dense_int_rows = use_dense_int_rows,
+              .packed_2x32_int_key = packed_2x32_int_key,
+              .use_unique_int_table = use_unique_int_table,
+              .identity_right_gid = identity_right_gid,
+              .use_preassigned_build_groups = use_preassigned_build_groups,
+          },
+      .direct =
+          {
+              .agg_count = agg_count,
+              .direct_gid_workers = direct_gid_workers,
+              .ordered_sum_charge = ordered_sum_charge,
+              .use_direct_gid_agg = use_direct_gid_agg,
+              .use_partitioned_count_distinct = use_partitioned_count_distinct,
+              .single_double_sum = single_double_sum,
+              .use_shared_direct_gid = use_shared_direct_gid,
+              .scalar_fact_charge = scalar_fact_charge,
+          },
+      .deferred =
+          {
+              .left_numeric = left_numeric,
+              .compiled_double_arith = compiled_double_arith,
+              .disjoint_bucket5_slots = disjoint_bucket5_slots,
+              .dense_pk_group_indices = dense_pk_group_indices,
+              .radix_primary = radix_primary,
+              .worker_radix_buckets = worker_radix_buckets,
+              .flat_run_index = flat_run_index,
+              .flat_run_bounds = flat_run_bounds,
+              .disjoint_bucket5_col0 = disjoint_bucket5_col0,
+              .disjoint_bucket5_col1 = disjoint_bucket5_col1,
+              .left_cell_agg_ready = left_cell_agg_ready,
+              .uses_double_arith_cell_op = uses_double_arith_cell_op,
+              .left_numeric_probe = left_numeric_probe,
+              .disjoint_bucket5_ready = disjoint_bucket5_ready,
+              .def_compact_split_probe = def_compact_split_probe,
+              .def_group_cell_probe = def_group_cell_probe,
+              .use_dense_split_direct_gid = use_dense_split_direct_gid,
+              .use_packed_double_cells = use_packed_double_cells,
+              .use_radix_agg = use_radix_agg,
+              .radix_tuple_is_int = radix_tuple_is_int,
+              .disjoint_direct_groups = disjoint_direct_groups,
+          },
+      .callbacks =
+          {
+              .record_compact_split = std::ref(record_compact_split),
+              .process_pair = std::ref(process_pair),
+              .unmatched_left = std::ref(unmatched_left),
+              .accumulate_preassigned_pair =
+                  std::ref(accumulate_preassigned_pair),
+          },
   };
 
   const bool track_group_phases =
@@ -7404,8 +7457,16 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       if (!g.key.values_.empty()) {
         return g.key.values_[k];
       }
-      return read_group_pair_cell(
+      const Value& raw = read_group_pair_cell(
           g, static_cast<size_t>(key_shapes[k].direct_column), scratch_v);
+      if (raw.IsCaseInsensitive() || (raw.type == ValueType::kDouble &&
+                                      (std::isnan(raw.value.double_value) ||
+                                       raw.value.double_value == 0.0)))
+          [[unlikely]] {
+        *scratch_v = CanonicalDistinctValue(raw);
+        return *scratch_v;
+      }
+      return raw;
     };
     if (!int_key_indices.empty()) {
       for (const size_t ik : int_key_indices) {
@@ -7450,16 +7511,19 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   std::vector<FusedGroup> groups;
   FusedRawArena merged_raw_arena;
   merged_raw_arena.has_stat = has_stat_raw_agg;
-  merged_raw_arena.has_double = !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
+  merged_raw_arena.has_double =
+      !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
   merged_raw_arena.has_int = !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
   std::vector<FusedRawArena> extra_merged_arenas;
   std::deque<AggregateAccumulator> states;
   if (compact_counts) {
     if (compact_split_key_only) {
       const uint64_t r_mask =
-          (!layout.split_uses_right_subgid || layout.split_right_subgid_count <= 1)
+          (!layout.split_uses_right_subgid ||
+           layout.split_right_subgid_count <= 1)
               ? 0ULL
-              : ((uint64_t{1} << std::bit_width(layout.split_right_subgid_count - 1)) -
+              : ((uint64_t{1}
+                  << std::bit_width(layout.split_right_subgid_count - 1)) -
                  1ULL);
       const auto make_split_group = [&](uint64_t packed_u64, int64_t cnt) {
         FusedGroup group;
@@ -7467,8 +7531,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         group.has_key_hash = true;
         group.rep_left = nullptr;
         if (layout.split_uses_right_subgid) {
-          const auto r_subgid =
-              static_cast<size_t>((packed_u64 >> layout.split_right_shift) & r_mask);
+          const auto r_subgid = static_cast<size_t>(
+              (packed_u64 >> layout.split_right_shift) & r_mask);
           group.rep_right_idx = layout.split_right_rep_ptr[r_subgid];
         } else if (layout.right_row_count > 0) {
           group.rep_right_idx = 0;
@@ -7687,7 +7751,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             nullptr;
         uint8_t prefilter_limit = 0;
         if (!prefilter_disabled) {
-          if (layout.compact_integer_threshold && *layout.compact_integer_threshold >= 3 &&
+          if (layout.compact_integer_threshold &&
+              *layout.compact_integer_threshold >= 3 &&
               *layout.compact_integer_threshold <= 254) {
             prefilter_limit =
                 static_cast<uint8_t>(*layout.compact_integer_threshold + 1);
@@ -7933,7 +7998,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           }
           const uint32_t r_subgid = tmp_gid;
           if (layout.split_uses_right_subgid) {
-            packed_u64 |= static_cast<uint64_t>(r_subgid) << layout.split_right_shift;
+            packed_u64 |= static_cast<uint64_t>(r_subgid)
+                          << layout.split_right_shift;
           }
           grp.key_hash = packed_u64;
           grp.has_key_hash = true;
@@ -7975,7 +8041,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           }
           const uint32_t r_subgid = tmp_gid;
           if (layout.split_uses_right_subgid) {
-            packed_u64 |= static_cast<uint64_t>(r_subgid) << layout.split_right_shift;
+            packed_u64 |= static_cast<uint64_t>(r_subgid)
+                          << layout.split_right_shift;
           }
           grp.key_hash = packed_u64;
           grp.has_key_hash = true;
@@ -8242,32 +8309,32 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   bool use_group_ptrs = false;
   if (use_radix_agg) {
     CompactRadixGroups compact_radix{
-      .raw_aggregates = raw_aggregates,
-      .layout = layout,
-      .context = context,
-      .left = left,
-      .right_arg = right_arg,
-      .fusion = fusion,
-      .right_col_only = right_col_only,
-      .right_col_owner = right_col_owner,
-      .right_locator = right_locator,
-      .right = right,
-      .join_begin = join_begin,
-      .result = result,
-      .equality_keys = equality_keys,
-      .left_width = left_width,
-      .prepared_pk_lookups = prepared_pk_lookups,
-      .def_pk_groups = def_pk_groups,
-      .def_col_to_pk_lookup = def_col_to_pk_lookup,
-      .has_stat_raw_agg = has_stat_raw_agg,
-      .workers = workers,
-      .locals = locals,
-      .agg_count = agg_count,
-      .left_numeric = left_numeric,
-      .radix_tuple_is_int = radix_tuple_is_int,
-      .bounded_radix_charge = bounded_radix_charge,
-      .worker_radix_buckets = worker_radix_buckets,
-      .track_group_phases = track_group_phases,
+        .raw_aggregates = raw_aggregates,
+        .layout = layout,
+        .context = context,
+        .left = left,
+        .right_arg = right_arg,
+        .fusion = fusion,
+        .right_col_only = right_col_only,
+        .right_col_owner = right_col_owner,
+        .right_locator = right_locator,
+        .right = right,
+        .join_begin = join_begin,
+        .result = result,
+        .equality_keys = equality_keys,
+        .left_width = left_width,
+        .prepared_pk_lookups = prepared_pk_lookups,
+        .def_pk_groups = def_pk_groups,
+        .def_col_to_pk_lookup = def_col_to_pk_lookup,
+        .has_stat_raw_agg = has_stat_raw_agg,
+        .workers = workers,
+        .locals = locals,
+        .agg_count = agg_count,
+        .left_numeric = left_numeric,
+        .radix_tuple_is_int = radix_tuple_is_int,
+        .bounded_radix_charge = bounded_radix_charge,
+        .worker_radix_buckets = worker_radix_buckets,
+        .track_group_phases = track_group_phases,
     };
     ASSIGN_OR_RETURN(bool, emitted, compact_radix.TryEmit());
     if (emitted) {
@@ -8277,8 +8344,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     radix_part_groups.resize(kRadixParts);
     for (size_t p = 0; p < kRadixParts; ++p) {
       radix_part_arenas[p].has_stat = has_stat_raw_agg;
-      radix_part_arenas[p].has_double = !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
-      radix_part_arenas[p].has_int = !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
+      radix_part_arenas[p].has_double =
+          !raw_aggregates.raw_sum_fusion || has_double_raw_agg;
+      radix_part_arenas[p].has_int =
+          !raw_aggregates.raw_sum_fusion || has_int_raw_agg;
     }
     const bool has_split_rep_right =
         layout.split_right_rep_ptr != nullptr &&
@@ -8291,8 +8360,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                    ? layout.left_pack_right_mask
                    : (layout.split_right_subgid_count <= 1
                           ? 0ULL
-                          : ((uint64_t{1}
-                              << std::bit_width(layout.split_right_subgid_count - 1)) -
+                          : ((uint64_t{1} << std::bit_width(
+                                  layout.split_right_subgid_count - 1)) -
                              1ULL)));
     std::atomic<size_t> next_part{0};
     const size_t part_workers = std::min<size_t>(workers, kRadixParts);
@@ -8483,7 +8552,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     const bool partitionable_int = int_group_key && all_direct_group_keys;
     const bool partitionable =
         merge_workers > 1 && groups.empty() && all_direct_group_keys &&
-        (raw_aggregates.raw_sum_fusion || raw_aggregates.raw_count_fusion || fusion->aggregates.empty()) &&
+        (raw_aggregates.raw_sum_fusion || raw_aggregates.raw_count_fusion ||
+         fusion->aggregates.empty()) &&
         (partitionable_hash || partitionable_int) &&
         ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RAW_PARTITION_MERGE") ==
             nullptr;
@@ -8545,8 +8615,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }));
       std::vector<std::vector<MergedRef>> merged(merge_workers);
       std::vector<FusedGroup*> first_groups(total_worker_groups, nullptr);
-      const bool exact_packed_hash =
-          layout.use_split_key_gid || layout.packed_2x32_group_key || layout.use_left_packed_key;
+      const bool exact_packed_hash = layout.use_split_key_gid ||
+                                     layout.packed_2x32_group_key ||
+                                     layout.use_left_packed_key;
       RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t p) {
         FlatIntKeyMap<size_t> index;
         index.Reserve(partitions[p].size());
@@ -8860,7 +8931,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
-  const size_t final_group_count = use_group_ptrs ? group_ptrs.size() : groups.size();
+  const size_t final_group_count =
+      use_group_ptrs ? group_ptrs.size() : groups.size();
   if (!use_group_ptrs && workers > 1 && groups.size() >= 16384) {
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
       const size_t begin = (groups.size() * w) / workers;
@@ -8933,8 +9005,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               << (deferred_left_probe == nullptr
                       ? 0
                       : deferred_left_probe->pk_lookups.size())
-              << " raw=" << raw_aggregates.raw_sum_fusion << " aggs=" << agg_count
-              << " darith="
+              << " raw=" << raw_aggregates.raw_sum_fusion
+              << " aggs=" << agg_count << " darith="
               << (!double_arithmetic.empty() && double_arithmetic[0])
               << " width=" << left_width << " keys=";
     for (size_t ki = 0; ki < key_programs.size() && ki < 10; ++ki) {

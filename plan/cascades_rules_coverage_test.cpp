@@ -212,7 +212,7 @@ class CascadesRulesCoverageTest : public ::testing::Test {
 
     auto stat_tx = database_->BeginContext();
     for (const char* name : {"Sc1", "Sc2", "Sc3", "Sc4", "Dim", "Fact"}) {
-  ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, name));
+      ASSERT_SUCCESS(database_->RefreshStatistics(stat_tx, name));
     }
     ASSERT_SUCCESS(stat_tx.PreCommit());
   }
@@ -245,7 +245,8 @@ TEST_F(CascadesRulesCoverageTest, GroupedSqlSelectsHashAndStreamAlternatives) {
   // default grouped route is the relational interpreter (same rows,
   // different plan text), so the shapes only hold under the
   // TINYLAMB_GROUPED_ROUTE=cascades escape hatch.
-  const char* grouped_route = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+  const char* grouped_route =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
   if (grouped_route == nullptr ||
       std::string_view(grouped_route) != "cascades") {
     GTEST_SKIP() << "plan-shape pins require the cascades grouped route";
@@ -426,7 +427,7 @@ TEST_F(CascadesRulesCoverageTest, LeftJoinFilterOnRightSideStaysAbove) {
 }
 
 TEST_F(CascadesRulesCoverageTest, OuterJoinSliceEliminatesUnusedUniqueRight) {
-  // Only Dim's unique key is referenced; Fact is dropped from the plan.
+  // Only Dim's unique key is referenced; Dim is dropped from the plan.
   const auto rows =
       Run("SELECT fact.fk, dim.k FROM fact LEFT JOIN dim ON fact.fk = dim.k "
           "WHERE fact.fk < 3");
@@ -740,10 +741,21 @@ TEST_F(CascadesRulesCoverageTest, ProjectionPushedThroughUnion) {
 
 TEST_F(CascadesRulesCoverageTest, ExceptWithNullSafeComparison) {
   // EXCEPT must treat NULL rows as equal (IS NOT DISTINCT FROM lowering).
-  const auto rows =
-      Run("SELECT fk FROM fact WHERE payload >= 12 EXCEPT DISTINCT "
-          "SELECT fk FROM fact WHERE payload >= 12");
-  EXPECT_EQ(rows.size(), 0U);
+  const auto cancelled =
+      Run("SELECT CASE WHEN payload < 2 THEN NULL ELSE fk END AS fk FROM fact "
+          "WHERE payload < 5 EXCEPT DISTINCT "
+          "SELECT CASE WHEN payload < 2 THEN NULL ELSE fk END AS fk FROM fact "
+          "WHERE payload < 3 ORDER BY fk");
+  ASSERT_EQ(cancelled.size(), 2U);
+  EXPECT_EQ(cancelled[0][0], Value(int64_t{3}));
+  EXPECT_EQ(cancelled[1][0], Value(int64_t{4}));
+
+  const auto retained =
+      Run("SELECT CASE WHEN payload = 0 THEN NULL ELSE fk END AS fk FROM fact "
+          "WHERE payload < 3 EXCEPT DISTINCT "
+          "SELECT fk FROM fact WHERE payload < 3");
+  ASSERT_EQ(retained.size(), 1U);
+  EXPECT_TRUE(retained[0][0].IsNull());
 }
 
 // ---------------------------------------------------------------------------

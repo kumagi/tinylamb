@@ -61,8 +61,9 @@ size_t MinMaxIndexExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       }
       // Valid only because the source is ordered on value_slot_ (ascending
       // for MIN / descending for MAX) -- see the constructor contract.
-      // Check the neighbours already in this batch: an unordered child no
-      // longer silently turns an arbitrary value into MIN/MAX.
+      // Spot-check the neighbours already fetched in this first batch (without
+      // pulling further batches, which would defeat the early-stop fast path)
+      // to catch intra-batch unordered sources early.
       const Value first = column.ValueAt(i);
       for (size_t j = i + 1; j < batch.Size(); ++j) {
         if (column.IsNull(j)) {

@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_78a763bd08
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_8f2274feca
 import TinylambOpt.ResearchGoals.ExecutionStrategies.SearchBounds
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1de3f9c769
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_542b5c39fc
 
 /-!
 These contracts describe the state or ordering needed for alternative SQL execution
@@ -19,6 +20,7 @@ Proved (8 claims, including the following)
 -/
 
 namespace TinylambOpt.ResearchProofs.ExecutionStrategies.SearchBounds
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_542b5c39fc.V1 (pairwise_le_to_lt)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1de3f9c769.V1 (nodup_eraseDups nodup_keys_dec perm_sum')
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_78a763bd08.V1 (sum_map_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f2274feca.V1 (count_append_singleton split_entry)
@@ -505,19 +507,6 @@ private theorem sum_range_le (f g : Nat → Nat) (n : Nat) (h : ∀ s, s < n →
       omega
 
 
-private theorem pairwise_le_nodup_strict {l : List Nat} (hle : l.Pairwise (fun a b => a ≤ b))
-    (hnd : l.Nodup) : l.Pairwise (fun a b => a < b) := by
-  induction l with
-  | nil => simp
-  | cons a as ih =>
-      have hle' := List.pairwise_cons.mp hle
-      have hnd' := List.pairwise_cons.mp hnd
-      apply List.Pairwise.cons
-      · intro b hb
-        have h : a ≤ b := hle'.1 b hb
-        have hne : a ≠ b := hnd'.1 b hb
-        omega
-      · exact ih hle'.2 hnd'.2
 
 
 private theorem sum_le_sum_nodup_zero (l L : List Nat) (f : Nat → Nat) (hl : l.Nodup)
@@ -635,7 +624,7 @@ private theorem topk_sum (α : List Nat) (hα : Desc α) (is : List Nat)
       (trans := by intro a b c h1 h2; simp only [decide_eq_true_eq] at h1 h2 ⊢; exact Nat.le_trans h1 h2)
       (total := by intro a b; simp only [decide_eq_true_eq, Bool.or_eq_true]; omega) is
     simpa only [decide_eq_true_eq] using h
-  have hinc : isAsc.Pairwise (fun a b => a < b) := pairwise_le_nodup_strict hasc hndAsc
+  have hinc : isAsc.Pairwise (fun a b => a < b) := pairwise_le_to_lt hasc hndAsc
   have hlenle : is.length ≤ α.length := nodup_length_le_of_lt is hnd hlt
   have hlenAsc : isAsc.length = is.length := hp.length_eq
   -- compare termwise with α.take
@@ -2220,7 +2209,7 @@ private theorem ascending_fst (l : List (Nat × Nat)) (hnd : (l.map Prod.fst).No
     simpa only [decide_eq_true_eq] using hpair0
   have hasc : ((l.mergeSort (fun p q : Nat × Nat => p.1 ≤ q.1)).map Prod.fst).Pairwise
       (fun a b : Nat => a ≤ b) := hpair.map Prod.fst (by intro p q hpq; exact hpq)
-  exact pairwise_le_nodup_strict hasc ((hp.map Prod.fst).nodup_iff.mpr hnd)
+  exact pairwise_le_to_lt hasc ((hp.map Prod.fst).nodup_iff.mpr hnd)
 
 
 theorem SortedDegreeBound_sound :

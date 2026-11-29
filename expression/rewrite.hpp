@@ -226,13 +226,6 @@ enum class Volatility : uint8_t {
 
 [[nodiscard]] Volatility GetFunctionVolatility(std::string_view func_name);
 
-// True when the expression can be evaluated more times without changing
-// results: immutable, non-throwing scalar tree, no volatile functions, and no
-// subquery or aggregate subtrees. A deterministic expression that can still
-// raise (1/0, CAST('abc' AS INT64)) is NOT safe: duplicating or fanning it out
-// changes which branch raises first. Rewrites that duplicate an expression
-// (x + x -> x * 2, predicate fan-out into several FILTER clauses) must gate
-// on this.
 class ScopedActiveRewriteSchema {
  public:
   explicit ScopedActiveRewriteSchema(const Schema* schema);
@@ -247,6 +240,13 @@ class ScopedActiveRewriteSchema {
   const Schema* saved_;
 };
 
+// True when the expression can be evaluated more times without changing
+// results: immutable, non-throwing scalar tree, no volatile functions, and no
+// subquery or aggregate subtrees. A deterministic expression that can still
+// raise (1/0, CAST('abc' AS INT64)) is NOT safe: duplicating or fanning it out
+// changes which branch raises first. Rewrites that duplicate an expression
+// (x + x -> x * 2, predicate fan-out into several FILTER clauses) must gate
+// on this.
 [[nodiscard]] bool SafeToReduceEvaluationCount(const Expression& expression);
 [[nodiscard]] bool SafeToReduceEvaluationCountWithSchema(
     const Expression& expression, const Schema& schema);

@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_833ed6e7ea
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_DeltaBytes_FrameSlice
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_beb5b85825.V1 (slice_concat)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (gen)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_833ed6e7ea.V1 (edges_append getLast?_append_right getLast_cons_eq_getD stitch_agg)
 
@@ -61,23 +63,6 @@ private theorem combine_reference (h : stitch f) (ps : List (List Nat)) :
     combine f ps = f.reference ps.flatten := by
   simpa [combine] using foldl_reference f h ps []
 
-private theorem slice_concat (a p z : List Nat) (lo hi : Nat) (hlo : lo ≤ a.length) :
-    a.drop lo ++ p ++ z.take hi =
-      ((a ++ p ++ z).drop lo).take (a.length - lo + p.length + hi) := by
-  rw [show a ++ p ++ z = a ++ (p ++ z) by simp only [List.append_assoc],
-    List.drop_append_of_le_length hlo, List.take_append]
-  have hd : (a.drop lo).length = a.length - lo := by simp
-  rw [hd]
-  have hN : a.length - lo + p.length + hi - (a.length - lo) = p.length + hi := by omega
-  rw [hN, List.take_append]
-  have hp : p.length + hi - p.length = hi := by omega
-  rw [hp]
-  have htakeA : List.take (a.length - lo + p.length + hi) (a.drop lo) = a.drop lo :=
-    List.take_of_length_le (by simp [hd]; omega)
-  have htakeP : List.take (p.length + hi) p = p :=
-    List.take_of_length_le (by omega)
-  rw [htakeA, htakeP]
-  exact List.append_assoc _ _ _
 
 private theorem frameSlice_of_stitch (h : stitch f) : frameSlice f := by
   intro a ps z lo hi hlo

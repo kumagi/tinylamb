@@ -18,6 +18,7 @@
 #define TINYLAMB_TABLE_TLCS_FILE_HPP
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -78,12 +79,26 @@ enum class TlcsDictKind : uint8_t {
 };
 
 // Persistent columnar file reader/directory (`<db>.tlcs.<first_pid>`).
-// Keeps only block zone maps and small (<=254 entry) dictionaries in memory
-// (~tens of MB even on SF=100 tables). When the expanded file fits inside
-// `min(ColumnarPoolLimit() / 2, kDefaultResidentMmapLimitBytes)`, it maps the
-// file and exposes a resident `LSTableStore` (`is_persistent_tlcs = true`).
-// Larger tables run in paged mode using projected `platform::Pread` calls
-// with a bounded LRU cache for point lookups.
+// Keeps resident metadata and independently budgeted bounded caches in memory:
+// block zone maps, small (<=254 entry) dictionaries, directory groups
+// (`DirCacheLimitBytes()`), point-read decoded/encoded caches
+// (`PointReadCacheLimitBytes()`), varchar bounds cache, and per-column integer
+// frequency histograms. Memory-mapping uses three tiers governed by
+// `mmap_cap = min(ColumnarPoolLimit() / 2,
+// env_limit.value_or(kDefaultResidentMmapLimitBytes))`:
+//   1. Eager resident (`fsize <= min(mmap_cap, kEagerResidentFileBytes)`, 64
+//   MiB
+//      by default; `mmap_cap` when `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` is set):
+//      maps the file and exposes a resident `LSTableStore`
+//      (`is_persistent_tlcs = true`).
+//   2. Mmap-only paged (`resident_cap < fsize <= map_only_cap`, where
+//      `map_only_cap = min(kEagerResidentFileBytes, max(mmap_cap,
+//      budget.Limit() / 2))` when no env override is set): maps the file
+//      read-only (`resident_mmap_`) while keeping `IsPaged() == true` and
+//      serving column reads through the paged caches.
+//   3. Pure paged (`fsize > map_only_cap` or `AlwaysSpill` enabled): uses
+//      projected `platform::Pread` calls with bounded LRU caches for directory
+//      groups and point lookups.
 class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
  public:
   static constexpr uint64_t kDefaultResidentMmapLimitBytes = uint64_t{1}
@@ -238,13 +253,14 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] const std::string& Path() const noexcept { return path_; }
   [[nodiscard]] uint64_t FileSize() const noexcept { return file_size_; }
   [[nodiscard]] uint64_t LayoutGeneration() const noexcept {
-    return layout_generation_;
+    return layout_generation_.load(std::memory_order_acquire);
   }
   void BindLayoutGeneration(uint64_t generation) noexcept {
-    layout_generation_ = generation;
+    layout_generation_.store(generation, std::memory_order_release);
     std::scoped_lock lk(resident_mu_);
     if (resident_store_ != nullptr) {
-      resident_store_->layout_generation = generation;
+      resident_store_->layout_generation.store(generation,
+                                               std::memory_order_release);
     }
   }
   [[nodiscard]] page_id_t FirstPageId() const noexcept { return first_pid_; }
@@ -543,7 +559,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   int fd_{-1};
   uint64_t file_size_{0};
   uint32_t format_version_{kFormatVersion};
-  uint64_t layout_generation_{0};
+  std::atomic<uint64_t> layout_generation_{0};
   page_id_t first_pid_{0};
   uint64_t total_rows_{0};
   uint32_t block_count_{0};
@@ -663,8 +679,10 @@ struct PendingTlcsCommit {
                                       const std::string& final_path);
 
 // Convenience helper for tests/callers: streams `table` into `final_path`
-// without touching `PageManager` (preserving original `old_pids` as block
-// pids).
+// without touching `PageManager`, borrowing a unique prefix of `old_pids` as
+// synthetic block ids. Because blocks pack up to `kMaxColumnarRows` across
+// chain pages (and pages are not stub-replaced), block ids are unique keys
+// only, not a 1:1 page-to-block content mapping.
 [[nodiscard]] Status WriteTableToTlcsReadOnly(Transaction& txn,
                                               const Table& table,
                                               const TlcsFile* existing_tlcs,

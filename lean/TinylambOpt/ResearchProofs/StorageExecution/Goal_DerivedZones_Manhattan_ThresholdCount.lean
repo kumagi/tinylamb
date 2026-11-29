@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_9c49212edb
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Manhattan_ThresholdCount
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V2 (smallBounds)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9c49212edb.V1 (countP_len_of countP_zero_of inside_scores length_scores sum_filtered_eq_if sum_le_sum_of)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
@@ -25,9 +27,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
 abbrev Page := List (Option Row) × Bounds × Bounds
 
 -- Small-input truth checks before attempting the proof.
-private def smallBounds : List Bounds :=
-  (List.range 4).flatMap fun lo =>
-    ((List.range 4).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
 private def siCounterexamples : List (Bounds × Bounds × Nat × Nat × Nat) :=
   smallBounds.flatMap fun a =>

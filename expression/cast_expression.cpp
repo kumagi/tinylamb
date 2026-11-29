@@ -120,8 +120,8 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct, std::string_view* zone,
     int month = 0;
     int day = 0;
     if (first < 1 || first > static_cast<int>(std::chrono::year::max()) ||
-        !number(&month, 2) || !take('-') ||
-        !number(&day, 2) || month < 1 || month > 12 || day < 1 || day > 31) {
+        !number(&month, 2) || !take('-') || !number(&day, 2) || month < 1 ||
+        month > 12 || day < 1 || day > 31) {
       return false;
     }
     ct->year = first;
@@ -188,7 +188,8 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct, std::string_view* zone,
           const char ch = s[i];
           // NOLINTNEXTLINE(readability-implicit-bool-conversion) explicit
           // intent
-          if ((std::isdigit(static_cast<unsigned char>(ch)) == 0) && ch != ':' &&
+          if ((std::isdigit(static_cast<unsigned char>(ch)) == 0) &&
+              ch != ':' &&
               (std::isspace(static_cast<unsigned char>(ch)) == 0)) {
             return false;
           }
@@ -321,9 +322,7 @@ StatusOr<Value> CastCivilTime(std::string_view text, std::string_view target) {
       ct = ShiftCivilTimeSeconds(ct, local_offset);
     }
   }
-  if (ct.year < 1 ||
-      (target == "DATE" ? ct.year > static_cast<int>(std::chrono::year::max())
-                        : ct.year > 9999)) {
+  if (ct.year < 1 || ct.year > 9999) {
     return invalid();
   }
   if (target == "TIME") {
@@ -647,8 +646,8 @@ std::vector<std::pair<std::string, std::string>> SplitStructMembers(
   // Every member needs at least one ':', so the number of colons is a tight
   // upper bound. Reserving body.size()+1 overallocated a ~64-byte pair per
   // input character for typical {"a":1,...} text.
-  members.reserve(static_cast<size_t>(
-      std::count(body.begin(), body.end(), ':')));
+  members.reserve(
+      static_cast<size_t>(std::count(body.begin(), body.end(), ':')));
   int depth = 0;
   bool in_string = false;
   size_t segment_begin = 0;
@@ -904,9 +903,13 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
     // UUID values are stored as their canonical lowercase text form.
     return {ValueType::kVarChar, TypeTag::kVarChar};
   }
+  if (upper == "STRUCT" || upper.starts_with("STRUCT<")) {
+    // STRUCT casts evaluate to canonical struct-JSON stored as VARCHAR.
+    return {ValueType::kVarChar, TypeTag::kVarChar};
+  }
   // ARRAY<...> was returned by the early check above; this duplicate was
   // unreachable and only risked divergent behavior if that check moved.
-  // Enums or user types default to int64 or varchar
+  // Enums or unrecognized user types default to int64.
   return {ValueType::kInt64, TypeTag::kBigInt};
 }
 
@@ -1136,8 +1139,10 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           }
           continue;
         }
-        const bool starts_quoted = !raw_member.empty() && raw_member.front() == '"';
-        const bool ends_quoted = !raw_member.empty() && raw_member.back() == '"';
+        const bool starts_quoted =
+            !raw_member.empty() && raw_member.front() == '"';
+        const bool ends_quoted =
+            !raw_member.empty() && raw_member.back() == '"';
         if (starts_quoted != ends_quoted) {
           return fail();
         }
@@ -1602,7 +1607,10 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             return StatusError(StatusCode::kInvalidArgument,
                                "invalid float string: " + s);
           }
-          if (errno == ERANGE) {
+          // strtod sets errno = ERANGE for subnormal underflow as well as
+          // overflow; match AST literal parsing by accepting subnormals and
+          // rejecting only true overflow (infinity).
+          if (std::isinf(parsed)) {
             return StatusError(StatusCode::kInvalidArgument,
                                "float out of range: " + s);
           }
@@ -1764,11 +1772,17 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       default:
         break;
     }
-  } catch (const std::exception&) {
+  } catch (const std::bad_alloc&) {
     if (safe) {
       return Value();
     }
-    throw;
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory during cast to " + type_name);
+  } catch (const std::exception& e) {
+    if (safe) {
+      return Value();
+    }
+    return StatusError(StatusCode::kRuntimeError, e.what());
   }
 
   if (safe) {

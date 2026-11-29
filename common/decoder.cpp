@@ -53,6 +53,7 @@ Decoder& Decoder::operator>>(uint8_t& u8) {
   is_->read(reinterpret_cast<char*>(&u8), sizeof(u8));
   if (is_->gcount() != static_cast<std::streamsize>(sizeof(u8))) {
     u8 = 0;
+    is_->setstate(std::ios::failbit);
   }
   return *this;
 }
@@ -60,6 +61,11 @@ Decoder& Decoder::operator>>(uint8_t& u8) {
 Decoder& Decoder::operator>>(uint32_t& u32) {
   std::array<char, sizeof(u32)> bytes{};
   is_->read(bytes.data(), bytes.size());
+  if (is_->gcount() != static_cast<std::streamsize>(bytes.size())) {
+    u32 = 0;
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   DeserializeU32(bytes.data(), &u32);
   return *this;
 }
@@ -67,6 +73,11 @@ Decoder& Decoder::operator>>(uint32_t& u32) {
 Decoder& Decoder::operator>>(slot_t& slot) {
   std::array<char, sizeof(slot)> bytes{};
   is_->read(bytes.data(), bytes.size());
+  if (is_->gcount() != static_cast<std::streamsize>(bytes.size())) {
+    slot = 0;
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   DeserializeSlot(bytes.data(), &slot);
   return *this;
 }
@@ -74,6 +85,11 @@ Decoder& Decoder::operator>>(slot_t& slot) {
 Decoder& Decoder::operator>>(int64_t& i64) {
   std::array<char, sizeof(i64)> bytes{};
   is_->read(bytes.data(), bytes.size());
+  if (is_->gcount() != static_cast<std::streamsize>(bytes.size())) {
+    i64 = 0;
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   DeserializeInteger(bytes.data(), &i64);
   return *this;
 }
@@ -81,6 +97,11 @@ Decoder& Decoder::operator>>(int64_t& i64) {
 Decoder& Decoder::operator>>(uint64_t& u64) {
   std::array<char, sizeof(u64)> bytes{};
   is_->read(bytes.data(), bytes.size());
+  if (is_->gcount() != static_cast<std::streamsize>(bytes.size())) {
+    u64 = 0;
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   DeserializeU64(bytes.data(), &u64);
   return *this;
 }
@@ -88,6 +109,11 @@ Decoder& Decoder::operator>>(uint64_t& u64) {
 Decoder& Decoder::operator>>(double& d) {
   std::array<char, sizeof(d)> bytes{};
   is_->read(bytes.data(), bytes.size());
+  if (is_->gcount() != static_cast<std::streamsize>(bytes.size())) {
+    d = 0.0;
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   DeserializeDouble(bytes.data(), &d);
   return *this;
 }
@@ -97,7 +123,9 @@ Decoder& Decoder::operator>>(ValueType& v) {
   // materializing an invalid enum value that later switches must handle.
   uint8_t raw = 0;
   is_->read(reinterpret_cast<char*>(&raw), sizeof(raw));
-  if (raw > static_cast<uint8_t>(ValueType::kArray)) {
+  if (is_->gcount() != static_cast<std::streamsize>(sizeof(raw)) ||
+      raw > static_cast<uint8_t>(ValueType::kArray)) {
+    v = ValueType::kNull;
     is_->setstate(std::ios::failbit);
     return *this;
   }
@@ -111,6 +139,11 @@ Decoder& Decoder::operator>>(bool& v) {
   // corrupted stream carrying 0xFF).
   uint8_t raw = 0;
   is_->read(reinterpret_cast<char*>(&raw), sizeof(raw));
+  if (is_->gcount() != static_cast<std::streamsize>(sizeof(raw))) {
+    v = false;
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   v = raw != 0;
   return *this;
 }

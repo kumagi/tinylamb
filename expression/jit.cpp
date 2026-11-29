@@ -144,9 +144,11 @@ bool JitInt64Kernels::CanUseUncheckedSumWithEnvelope(
          hi_env <= std::numeric_limits<int64_t>::max();
 }
 
-bool JitInt64Kernels::CanUseUncheckedSumForInitialRange(
-    int64_t init_lo, int64_t init_hi, int64_t min_value, int64_t max_value,
-    size_t count) noexcept {
+bool JitInt64Kernels::CanUseUncheckedSumForInitialRange(int64_t init_lo,
+                                                        int64_t init_hi,
+                                                        int64_t min_value,
+                                                        int64_t max_value,
+                                                        size_t count) noexcept {
   if (init_lo > init_hi) {
     return false;
   }
@@ -1168,8 +1170,7 @@ std::optional<JitLiteralSearch> JitLiteralSearch::Compile(
   // Process-lifetime cache: lazy init is thread-safe by C++11 and every
   // subsequent access is serialized by jit_cache_mutex below.
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): process-lifetime JIT cache.
-  static auto cache = std::make_unique<std::unordered_map<std::string, Entry>>();
+  static auto* const cache = new std::unordered_map<std::string, Entry>();
   const std::scoped_lock lock(jit_cache_mutex);
   std::string key(needle);
   const auto cached = cache->find(key);
@@ -1358,7 +1359,10 @@ std::optional<JitDelimitedCapture> JitDelimitedCapture::Compile(
     std::unique_ptr<llvm::orc::LLJIT> jit;
     CaptureFn capture;
   };
-  static auto cache = std::make_unique<std::unordered_map<std::string, Entry>>();
+  // ORC must outlive compiled function pointers, including at static
+  // destruction (process-lifetime cache).
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new std::unordered_map<std::string, Entry>();
   std::string key(1, static_cast<char>(capture.delimiter));
   for (const auto& prefix : capture.prefixes) {
     key.push_back(static_cast<char>(prefix.size()));
@@ -1579,7 +1583,8 @@ std::optional<JitGroupHash> JitGroupHash::Compile() {
     return std::nullopt;
   }
   const std::scoped_lock lock(jit_cache_mutex);
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): process-lifetime JIT owner.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): process-lifetime JIT
+  // owner.
   static auto* const owner = new std::unique_ptr<llvm::orc::LLJIT>;
   static HashFn compiled = nullptr;
   if (compiled != nullptr) {
@@ -2867,8 +2872,8 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
                 right.bits, const_cast<llvm::Value*>(i64_zero));
             if (left.is_null == builder.getFalse() &&
                 right.is_null == builder.getFalse()) {
-              res = {.bits = builder.CreateZExt(builder.CreateAnd(l_nz, r_nz),
-                                                i64),
+              res = {.bits =
+                         builder.CreateZExt(builder.CreateAnd(l_nz, r_nz), i64),
                      .is_null = builder.getFalse()};
             } else {
               llvm::Value* lt =
@@ -2876,9 +2881,9 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
               llvm::Value* rt =
                   builder.CreateAnd(builder.CreateNot(right.is_null), r_nz);
               llvm::Value* r_null_or_t = builder.CreateOr(right.is_null, r_nz);
-              llvm::Value* res_null = builder.CreateOr(
-                  builder.CreateAnd(left.is_null, r_null_or_t),
-                  builder.CreateAnd(lt, right.is_null));
+              llvm::Value* res_null =
+                  builder.CreateOr(builder.CreateAnd(left.is_null, r_null_or_t),
+                                   builder.CreateAnd(lt, right.is_null));
               res = {.bits = builder.CreateZExt(builder.CreateAnd(lt, rt), i64),
                      .is_null = res_null};
             }
@@ -2891,9 +2896,9 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
                 right.bits, const_cast<llvm::Value*>(i64_zero));
             if (left.is_null == builder.getFalse() &&
                 right.is_null == builder.getFalse()) {
-              res = {.bits =
-                         builder.CreateZExt(builder.CreateOr(l_nz, r_nz), i64),
-                     .is_null = builder.getFalse()};
+              res = {
+                  .bits = builder.CreateZExt(builder.CreateOr(l_nz, r_nz), i64),
+                  .is_null = builder.getFalse()};
             } else {
               llvm::Value* lt =
                   builder.CreateAnd(builder.CreateNot(left.is_null), l_nz);
@@ -3031,7 +3036,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
       case BytecodeOp::kDivInt64Const:
       case BytecodeOp::kModInt64Const: {
         // Lean proof: lean/TinylambOpt/ResearchProofs/ReciprocalDivMod.lean
-        //   (est_bounds, divModConst_sound)
+        //   (est_bounds, sound)
         const ReciprocalDivModSpec& rspec = spec.reciprocals[inst.operand];
         SsaLane child = stk.back();
         llvm::Type* i128 = builder.getInt128Ty();
@@ -3461,9 +3466,9 @@ bool JitBranchlessProgram::ProveOverflowFree(
         const bool may_jump =
             inst.opcode == BytecodeOp::kJumpIfTrue ? may_be_true : may_be_false;
         const bool may_fall =
-            top.may_be_null || (inst.opcode == BytecodeOp::kJumpIfTrue
-                                    ? may_be_false
-                                    : may_be_true);
+            top.may_be_null ||
+            (inst.opcode == BytecodeOp::kJumpIfTrue ? may_be_false
+                                                    : may_be_true);
         if (may_jump) {
           std::vector<AbstractSlot> taken = stk;
           const int64_t norm = inst.opcode == BytecodeOp::kJumpIfTrue ? 1 : 0;
@@ -3471,10 +3476,9 @@ bool JitBranchlessProgram::ProveOverflowFree(
                           .may_be_null = false,
                           .lo = norm,
                           .hi = norm};
-          edges.push_back(
-              {.target = pc + static_cast<size_t>(inst.jump_target),
-               .may_be_active = true,
-               .stk = std::move(taken)});
+          edges.push_back({.target = pc + static_cast<size_t>(inst.jump_target),
+                           .may_be_active = true,
+                           .stk = std::move(taken)});
         }
         if (may_fall) {
           edges.push_back(
@@ -3634,14 +3638,19 @@ bool JitBranchlessProgram::ProveOverflowFree(
                   right.lo <= -1 && -1 <= right.hi) {
                 return false;
               }
-              const int64_t max_abs_div =
-                  std::max(right.lo == std::numeric_limits<int64_t>::min()
-                               ? std::numeric_limits<int64_t>::max()
-                               : std::abs(right.lo),
-                           right.hi == std::numeric_limits<int64_t>::min()
-                               ? std::numeric_limits<int64_t>::max()
-                               : std::abs(right.hi));
-              const int64_t bound = std::max<int64_t>(0, max_abs_div - 1);
+              const auto abs_u64 = [](int64_t v) -> uint64_t {
+                return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
+                             : static_cast<uint64_t>(v);
+              };
+              const uint64_t max_abs_div =
+                  std::max(abs_u64(right.lo), abs_u64(right.hi));
+              // |a % b| <= |b| - 1; for b = INT64_MIN (|b| = 2^63), the
+              // remainder magnitude can reach INT64_MAX.
+              const uint64_t bound_u64 =
+                  max_abs_div > 0 ? (max_abs_div - 1) : 0;
+              const int64_t bound = static_cast<int64_t>(std::min<uint64_t>(
+                  bound_u64,
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
               res = {.may_be_nonnull = true,
                      .may_be_null = res_may_null,
                      .lo = left.lo < 0 ? -bound : 0,
@@ -3726,8 +3735,7 @@ bool JitBranchlessProgram::ProveOverflowFree(
         if (!child.may_be_nonnull) {
           stk.back() = {.may_be_nonnull = false, .may_be_null = true};
         } else {
-          const bool always_in =
-              (child.lo >= rspec.lo && child.hi <= rspec.hi);
+          const bool always_in = (child.lo >= rspec.lo && child.hi <= rspec.hi);
           const bool always_out = (child.hi < rspec.lo || child.lo > rspec.hi);
           stk.back() = {.may_be_nonnull = true,
                         .may_be_null = child.may_be_null,
@@ -3989,12 +3997,11 @@ bool JitBranchlessProgram::FilterFirstMatch(
     *out_used_unchecked = unchecked;
   }
 
-  const Impl::FilterFn fn =
-      any_input_nulls
-          ? (unchecked ? impl_->filter_nullable_unchecked
-                       : impl_->filter_nullable_checked)
-          : (unchecked ? impl_->filter_nonnull_unchecked
-                       : impl_->filter_nonnull_checked);
+  const Impl::FilterFn fn = any_input_nulls
+                                ? (unchecked ? impl_->filter_nullable_unchecked
+                                             : impl_->filter_nullable_checked)
+                                : (unchecked ? impl_->filter_nonnull_unchecked
+                                             : impl_->filter_nonnull_checked);
 
   std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
   std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
@@ -4276,57 +4283,57 @@ JitDenseSplitRadixAgg::CompileExtract(ExtractSpec spec) {
 
   const auto [raw_val, is_coalesce] = [&]() -> std::pair<llvm::Value*, bool> {
     switch (spec.op) {
-    case ExprOp::kColDouble:
-      return {LoadAsDouble(b, v_ptrs[0], r64, false), false};
-    case ExprOp::kColInt64:
-      return {LoadAsDouble(b, v_ptrs[0], r64, true), false};
-    case ExprOp::kSubDouble:
-      return {b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
-                           LoadAsDouble(b, v_ptrs[1], r64, false)),
-              false};
-    case ExprOp::kAddDouble:
-      return {b.CreateFAdd(LoadAsDouble(b, v_ptrs[0], r64, false),
-                           LoadAsDouble(b, v_ptrs[1], r64, false)),
-              false};
-    case ExprOp::kSubDivConst:
-      return {b.CreateFDiv(
-                  b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
-                               LoadAsDouble(b, v_ptrs[1], r64, false)),
-                  div_const),
-              false};
-    case ExprOp::kSubSubAddDivConst: {
-      auto* d01 = b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
-                               LoadAsDouble(b, v_ptrs[1], r64, false));
-      auto* d2 = b.CreateFSub(d01, LoadAsDouble(b, v_ptrs[2], r64, false));
-      auto* d3 = b.CreateFAdd(d2, LoadAsDouble(b, v_ptrs[3], r64, false));
-      return {b.CreateFDiv(d3, div_const), false};
-    }
-    case ExprOp::kMulDoubleInt:
-      return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                           LoadAsDouble(b, v_ptrs[1], r64, true)),
-              false};
-    case ExprOp::kCoalesceMulZero:
-      return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                           LoadAsDouble(b, v_ptrs[1], r64, true)),
-              true};
-    case ExprOp::kMulDoubleDouble:
-      return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                           LoadAsDouble(b, v_ptrs[1], r64, false)),
-              false};
-    case ExprOp::kCoalesceMulDoubleZero:
-      return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
-                           LoadAsDouble(b, v_ptrs[1], r64, false)),
-              true};
-    case ExprOp::kMulIntInt:
-      return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
-                           LoadAsDouble(b, v_ptrs[1], r64, true)),
-              false};
-    case ExprOp::kCoalesceMulIntZero:
-      return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
-                           LoadAsDouble(b, v_ptrs[1], r64, true)),
-              true};
-    default:
-      llvm_unreachable("unexpected expression op in fused grouped join");
+      case ExprOp::kColDouble:
+        return {LoadAsDouble(b, v_ptrs[0], r64, false), false};
+      case ExprOp::kColInt64:
+        return {LoadAsDouble(b, v_ptrs[0], r64, true), false};
+      case ExprOp::kSubDouble:
+        return {b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
+                             LoadAsDouble(b, v_ptrs[1], r64, false)),
+                false};
+      case ExprOp::kAddDouble:
+        return {b.CreateFAdd(LoadAsDouble(b, v_ptrs[0], r64, false),
+                             LoadAsDouble(b, v_ptrs[1], r64, false)),
+                false};
+      case ExprOp::kSubDivConst:
+        return {
+            b.CreateFDiv(b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                      LoadAsDouble(b, v_ptrs[1], r64, false)),
+                         div_const),
+            false};
+      case ExprOp::kSubSubAddDivConst: {
+        auto* d01 = b.CreateFSub(LoadAsDouble(b, v_ptrs[0], r64, false),
+                                 LoadAsDouble(b, v_ptrs[1], r64, false));
+        auto* d2 = b.CreateFSub(d01, LoadAsDouble(b, v_ptrs[2], r64, false));
+        auto* d3 = b.CreateFAdd(d2, LoadAsDouble(b, v_ptrs[3], r64, false));
+        return {b.CreateFDiv(d3, div_const), false};
+      }
+      case ExprOp::kMulDoubleInt:
+        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                             LoadAsDouble(b, v_ptrs[1], r64, true)),
+                false};
+      case ExprOp::kCoalesceMulZero:
+        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                             LoadAsDouble(b, v_ptrs[1], r64, true)),
+                true};
+      case ExprOp::kMulDoubleDouble:
+        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                             LoadAsDouble(b, v_ptrs[1], r64, false)),
+                false};
+      case ExprOp::kCoalesceMulDoubleZero:
+        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, false),
+                             LoadAsDouble(b, v_ptrs[1], r64, false)),
+                true};
+      case ExprOp::kMulIntInt:
+        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
+                             LoadAsDouble(b, v_ptrs[1], r64, true)),
+                false};
+      case ExprOp::kCoalesceMulIntZero:
+        return {b.CreateFMul(LoadAsDouble(b, v_ptrs[0], r64, true),
+                             LoadAsDouble(b, v_ptrs[1], r64, true)),
+                true};
+      default:
+        llvm_unreachable("unexpected expression op in fused grouped join");
     }
   }();
 
@@ -5590,8 +5597,8 @@ std::optional<JitRadixKeyDoubleAgg> JitRadixKeyDoubleAgg::Compile(
 
     b.SetInsertPoint(next_slot);
     // Lean proof:
-    //   lean/TinylambOpt/ResearchProofs/JitFrontiers/BailoutState/
-    //     (Goal_SumValid_FullTableHit, Goal_SumValid_BailReason)
+    //   lean/TinylambOpt/ResearchProofs/JitFrontiers/BailoutState_All.lean
+    //     (SumValid_FullTableHit, SumValid_BailReason)
     // Guarantee probe termination even if max_load == ht_mask + 1 while still
     // allowing existing-key hits at capacity without spurious resize.
     auto* next_slot_idx =

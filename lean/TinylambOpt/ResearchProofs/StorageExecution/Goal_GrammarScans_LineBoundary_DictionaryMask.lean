@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f38152c2dd
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -17,6 +18,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_DictionaryMask
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f38152c2dd.V1 (foldl_append_step)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9.V1 (replicate_succ_last)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V2 (samples)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V1 (applyT_chain chain_length power_length sampleIds)
@@ -61,11 +63,6 @@ private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
   have hi : q < (List.range t.length).length := by simpa using hq
   simp [List.getElem?_eq_getElem hi]
 
-private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
-    (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
-  induction xs generalizing q with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :

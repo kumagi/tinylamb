@@ -72,7 +72,7 @@ class IndexScanIterator : public IteratorBase {
            ascending_ == rhs.ascending_ && resolve_head_ == rhs.resolve_head_ &&
            is_unique_ == rhs.is_unique_ && invalidated_ == rhs.invalidated_ &&
            status_ == rhs.status_ && value_offset_ == rhs.value_offset_ &&
-           begin_ == rhs.begin_ && end_ == rhs.end_ &&
+           begin_key_ == rhs.begin_key_ && end_key_ == rhs.end_key_ &&
            entry_loaded_ == rhs.entry_loaded_ &&
            cache_heap_images_ == rhs.cache_heap_images_ &&
            integer_peeks_ == rhs.integer_peeks_ &&
@@ -142,7 +142,8 @@ class IndexScanIterator : public IteratorBase {
   // DISTINCT consumer; invisible candidates must still advance row by row.
   void AdvanceToNextKey();
   void SetDistinctKeysMode(bool enable) { distinct_keys_mode_ = enable; }
-  void UpdateIteratorState();
+  void UpdateIteratorState(bool step_backward = false);
+  bool ReloadResolveHeadValueList();
   void ResolveRow() const;
   void DecodeVisibleRow(std::string_view image) const;
   // kUnique entries normally hold a single position per key, but a key
@@ -154,8 +155,8 @@ class IndexScanIterator : public IteratorBase {
   const Table& table_;
   const Index& index_;
   Transaction& txn_;
-  Value begin_;
-  Value end_;
+  std::vector<Value> begin_key_;
+  std::vector<Value> end_key_;
   bool ascending_;
   bool resolve_head_;
   bool is_unique_;
@@ -165,11 +166,11 @@ class IndexScanIterator : public IteratorBase {
   // The mutable members in this class are lazy caches filled by the const
   // resolve paths (ResolveRow / DecodeVisibleRow / TryReadIndexOnly) and by
   // operator* const: sticky status, the resolved row, the heap-image cache
-  // and the index-only chain-probe memo.  They are per-iterator state: the
-  // copy/move constructors are deleted above and every scan owns its own
-  // iterator, so no two threads ever touch the same instance.  No mutex or
-  // atomic is required -- `mutable` only lets these caches be written from
-  // const methods without casting away constness at each call site.
+  // and the index-only chain-probe memo.  They are per-iterator state: copy
+  // and move constructors are deleted above, and callers are expected to use
+  // each iterator from a single thread (one iterator per scan/partition).  No
+  // mutex or atomic is required -- `mutable` only lets these caches be written
+  // from const methods without casting away constness at each call site.
   mutable Status status_{Status::kSuccess};
   // -1 means "not positioned"; otherwise an index into the non-unique
   // value list of the current key. Signed so the sentinel cannot wrap.

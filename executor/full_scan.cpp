@@ -89,12 +89,14 @@ bool FullScan::AttachRuntimeFilter(
 }
 
 size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
-  std::scoped_lock lock(state_mutex_);
-  if (typed_folded_) {
-    destination->Reset();
-    return 0;
+  {
+    std::scoped_lock lock(state_mutex_);
+    if (typed_folded_) {
+      destination->Reset();
+      return 0;
+    }
+    started_ = true;
   }
-  started_ = true;
   const size_t remaining = max_rows_ - std::min(emitted_, max_rows_);
   const size_t batch_limit = std::min(max_rows, remaining);
   destination->Reset(output_schema_, batch_limit);

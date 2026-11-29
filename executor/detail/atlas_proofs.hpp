@@ -633,7 +633,8 @@ struct PlanChoice {
   std::vector<PlanChoice> sorted(choices.begin(), choices.end());
   std::stable_sort(sorted.begin(), sorted.end(),
                    [](const PlanChoice& a, const PlanChoice& b) {
-                     return a.benefit * b.cost > b.benefit * a.cost;
+                     return static_cast<unsigned __int128>(a.benefit) * b.cost >
+                            static_cast<unsigned __int128>(b.benefit) * a.cost;
                    });
   std::vector<size_t> ids;
   ids.reserve(sorted.size());

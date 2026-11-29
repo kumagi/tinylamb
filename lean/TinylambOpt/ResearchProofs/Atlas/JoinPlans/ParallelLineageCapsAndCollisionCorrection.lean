@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_afd98ed019
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_52b4f3009d
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_8e5826ea2b
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d3b6da1347
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f3cc82c54e
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -22,6 +24,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.ParallelLineageCapsAndCollisionCorrection
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f3cc82c54e.V1 (list_sum_congr_nat)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d3b6da1347.V1 (e0 e1)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_8f6d824e18.V1 (list_sum_zero)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_afd98ed019.V1 (bindings)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_52b4f3009d.V1 (list_sum_congr put_self)
@@ -108,13 +112,6 @@ private theorem nat_sum_const {α} (l : List α) (c : Nat) :
   | nil => simp
   | cons a l ih => simp [ih, Nat.add_mul, Nat.add_comm]
 
-private theorem nat_sum_congr {α} (l : List α) (f g : α → Nat)
-    (h : ∀ x ∈ l, f x = g x) : (l.map f).sum = (l.map g).sum := by
-  induction l with
-  | nil => rfl
-  | cons a l ih =>
-      simp only [List.map_cons, List.sum_cons]
-      rw [h a (by simp), ih (fun x hx => h x (by simp [hx]))]
 
 /-! ## Finite-support injection machinery for integral edge-cover bounds. -/
 
@@ -234,7 +231,7 @@ private theorem supportList_length (p : Pattern) (n : Nat) (db : DB) (b : Bind) 
     (supportList p n db b a).length = support n db a p b := by
   unfold supportList support domain
   rw [List.length_flatMap]
-  apply nat_sum_congr
+  apply list_sum_congr_nat
   intro x hx
   rw [List.length_map, ← List.countP_eq_length_filter]
 
@@ -490,8 +487,6 @@ private theorem pow_mono_of_pos {x a b : Nat} (hx : 0 < x) (hab : a ≤ b) : x^a
   rw [hs, Nat.pow_add]
   exact Nat.le_mul_of_pos_right (x^a) (show 0 < x ^ (b - a) from Nat.pow_pos hx)
 
-private def e0 : Atom := ⟨0, 0, 1⟩
-private def e1 : Atom := ⟨0, 1, 2⟩
 private def e2 : Atom := ⟨0, 0, 1⟩
 private def e3 : Atom := ⟨1, 2, 3⟩
 private def e4 : Atom := ⟨1, 3, 0⟩

@@ -56,22 +56,34 @@ MultiIndexCoveringScan::MultiIndexCoveringScan(
     }
     participants_.push_back(std::move(participant));
   }
+  std::vector<bool> slot_covered(output_schema_.ColumnCount(), false);
+  for (const Participant& participant : participants_) {
+    for (const auto& [out, entry] : participant.fills) {
+      if (out < slot_covered.size()) {
+        slot_covered[out] = true;
+      }
+    }
+  }
+  all_slots_covered_ =
+      output_slots_.size() == output_schema_.ColumnCount() &&
+      std::ranges::all_of(slot_covered, [](bool covered) { return covered; });
 }
 
 bool MultiIndexCoveringScan::AllGuardsHoldLocks() const {
-  return std::ranges::all_of(guards_, [](const auto& guard) {
-    return guard.HoldsLock();
-  });
+  return std::ranges::all_of(
+      guards_, [](const auto& guard) { return guard.HoldsLock(); });
 }
 
-void MultiIndexCoveringScan::FillFromImage(Row* values,
+bool MultiIndexCoveringScan::FillFromImage(Row* values,
                                            const Participant& participant,
                                            const Row& image) {
   for (const auto& [output, entry] : participant.fills) {
-    if (entry < image.Count() && output < values->Count()) {
-      (*values)[output] = image[entry];
+    if (entry >= image.Count() || output >= values->Count()) {
+      return false;
     }
+    (*values)[output] = image[entry];
   }
+  return true;
 }
 
 void MultiIndexCoveringScan::Build() {
@@ -91,11 +103,14 @@ void MultiIndexCoveringScan::Build() {
       if (i == 0) {
         Candidate candidate;
         candidate.values.values_.resize(output_schema_.ColumnCount());
-        Row image;
-        if (iter.TryReadIndexOnly(&image)) {
-          FillFromImage(&candidate.values, participant, image);
-        } else {
+        if (!all_slots_covered_) {
           candidate.heap_needed = true;
+        } else {
+          Row image;
+          if (!iter.TryReadIndexOnly(&image) ||
+              !FillFromImage(&candidate.values, participant, image)) {
+            candidate.heap_needed = true;
+          }
         }
         // Duplicate entries of one index (repeated keys on a non-unique
         // index) collapse onto the same position.
@@ -117,9 +132,8 @@ void MultiIndexCoveringScan::Build() {
         continue;
       }
       Row image;
-      if (iter.TryReadIndexOnly(&image)) {
-        FillFromImage(&found->second.values, participant, image);
-      } else {
+      if (!iter.TryReadIndexOnly(&image) ||
+          !FillFromImage(&found->second.values, participant, image)) {
         found->second.heap_needed = true;
       }
     }
@@ -131,9 +145,10 @@ void MultiIndexCoveringScan::Build() {
       continue;
     }
     // Drop every position this participant did not see: the surviving set is
-    // the intersection of the participating ranges, which is exactly the rows
-    // every participating conjunct admits (each range is a superset of the
-    // rows satisfying its own conjunct).
+    // the intersection of the participating ranges, which is a superset of the
+    // rows every participating conjunct admits (each range is a superset of
+    // the rows satisfying its own conjunct); NextBatch rechecks the full
+    // predicate on the covered columns.
     for (auto candidate = candidates_.begin();
          candidate != candidates_.end();) {
       if (candidate->second.seen_generation != i) {

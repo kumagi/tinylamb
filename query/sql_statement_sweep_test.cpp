@@ -169,7 +169,7 @@ std::unique_ptr<Database> SqlStatementSweepTest::database_ = nullptr;
 std::unique_ptr<TransactionContext> SqlStatementSweepTest::context_ = nullptr;
 std::unique_ptr<SqlEngine> SqlStatementSweepTest::engine_ = nullptr;
 
-// Deterministic fixture data: 10-row t, 4-row g, 9500-row big
+// Deterministic fixture data: 10-row t, 4-row g, 8300-row big
 // (multi-chunk cached aggregation), 8-row emp, empty st_t.
 std::vector<std::string> SqlStatementSweepTest::Bootstrap() {
   return {
@@ -3276,8 +3276,7 @@ TEST_F(SqlStatementSweepTest, PinnedDumpTable) {
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.first);
-    const auto rows =
-        RunSql(dump_engine.get(), dump_context.get(), c.first);
+    const auto rows = RunSql(dump_engine.get(), dump_context.get(), c.first);
     EXPECT_PRED2(DumpMatches, Dump(rows), c.second);
   }
   dump_context.reset();
@@ -3326,10 +3325,9 @@ TEST_F(SqlStatementSweepTest, EmptyCtasStructInsertInfersLiteralTypes) {
         "INSERT INTO st_t (id, s) VALUES (3, STRUCT(20 AS x, 'three' AS y))"}) {
     EXPECT_NO_THROW(RunSql(engine_.get(), context_.get(), sql)) << sql;
   }
-  EXPECT_EQ(RunSql(engine_.get(), context_.get(),
-                   "SELECT id FROM st_t ORDER BY id"),
-            std::vector<Row>({Row({Value(1)}), Row({Value(2)}),
-                              Row({Value(3)})}));
+  EXPECT_EQ(
+      RunSql(engine_.get(), context_.get(), "SELECT id FROM st_t ORDER BY id"),
+      std::vector<Row>({Row({Value(1)}), Row({Value(2)}), Row({Value(3)})}));
 }
 
 // EXPLAIN and nondeterministic statements: executed for coverage of

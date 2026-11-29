@@ -644,6 +644,10 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
         const std::string& p = parts[idx];
         const int unit = fi + static_cast<int>(idx);
         if (p.find(':') != std::string::npos) {
+          if (unit < 3 || ti < 3) {
+            ok = false;
+            break;
+          }
           int64_t th = 0, tm = 0;
           double ts = 0.0;
           // The sign belongs to the whole H:M:S component: "-0:30:00" is
@@ -688,7 +692,12 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
         }
         int64_t val = 0;
         try {
-          val = std::stoll(p);
+          size_t consumed = 0;
+          val = std::stoll(p, &consumed);
+          if (consumed != p.size()) {
+            ok = false;
+            break;
+          }
         } catch (...) {
           ok = false;
           break;
@@ -771,6 +780,18 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       minute_to_second = (lo == 4 && hi == 5);
     }
   }
+  if (parts.size() > 3) {
+    // Generic composite literals accept at most three components
+    // ([Y-M] [D] [H:M:S]); an explicit unit range with 4+ parts is handled
+    // above, so anything with 4+ parts reaching here has an extra component
+    // that must not be silently reinterpreted as the leading unit.
+    std::string msg = "'";
+    msg += s;
+    msg += "': Unexpected component '";
+    msg += parts[3];
+    msg += "'";
+    return fail(msg);
+  }
   for (size_t idx = 0; idx < parts.size(); ++idx) {
     const auto& p = parts[idx];
     if (p.find(':') != std::string::npos) {
@@ -790,9 +811,9 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       // unit-range arm above). %n is not reached on a short conversion, so
       // the two-field H:M spelling gets its own pass.
       int consumed = 0;
-      const int converted =
-          sscanf(time_part.c_str(),  // NOLINT(cert-err34-c): checked count and %n.
-                 "%" SCNd64 ":%" SCNd64 ":%lf%n", &th, &tm, &ts, &consumed);
+      const int converted = sscanf(
+          time_part.c_str(),  // NOLINT(cert-err34-c): checked count and %n.
+          "%" SCNd64 ":%" SCNd64 ":%lf%n", &th, &tm, &ts, &consumed);
       bool time_ok = converted == 3 && consumed > 0 &&
                      static_cast<size_t>(consumed) == time_part.size();
       if (!time_ok && allow_two_field_time) {
@@ -802,9 +823,11 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
         double ms_seconds = 0.0;
         const int converted_hm =
             minute_to_second
-                ? sscanf(time_part.c_str(), "%" SCNd64 ":%lf%n", &hm_tm,  // NOLINT(cert-err34-c): checked count and %n.
+                ? sscanf(time_part.c_str(), "%" SCNd64 ":%lf%n",
+                         &hm_tm,  // NOLINT(cert-err34-c): checked count and %n.
                          &ms_seconds, &consumed_hm)
-                : sscanf(time_part.c_str(), "%" SCNd64 ":%" SCNd64 "%n", &hm_th,  // NOLINT(cert-err34-c): checked count and %n.
+                : sscanf(time_part.c_str(), "%" SCNd64 ":%" SCNd64 "%n",
+                         &hm_th,  // NOLINT(cert-err34-c): checked count and %n.
                          &hm_tm, &consumed_hm);
         if (converted_hm == 2 && consumed_hm > 0 &&
             static_cast<size_t>(consumed_hm) == time_part.size()) {

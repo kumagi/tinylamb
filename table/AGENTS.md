@@ -48,11 +48,12 @@ ops to accelerate consecutive ops inside one UPDATE.
   `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
   columnar files with `DirGroupMeta` directory groups and mmap / paged `Pread`
   + bounded LRU cache, `MemTable`, `SkipList`, `SortedRun`, `PaxChunk`,
-  `Fragment`, `WorkloadTracker`) and their 11 libFuzzer / GTest storage
+  `Fragment`, `WorkloadTracker`) and their 13 libFuzzer storage
   harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `pax_mutate_fuzzer`,
   `lsm_merge_fuzzer`, `memtable_model_fuzzer`, `schema_fuzzer`,
   `chunk_footer_fuzzer`, `region_scheme_fuzzer`, `nullmap_varchar_fuzzer`,
-  `footer_sections_fuzzer`, `encode_agree_fuzzer`, replayed in
+  `footer_sections_fuzzer`, `encode_agree_fuzzer`, `tlcs_compression_fuzzer`,
+  `tlcs_file_fuzzer`; the first 11 are replayed in the GTest harness
   `pax_storage_fuzzer_test`). All reside in `namespace tinylamb` and use
   `common/` and `type/` directly.
   `TlcsFile`'s `cache_mu_`, `dir_cache_mu_`, `resident_mu_`,
@@ -70,8 +71,10 @@ ops to accelerate consecutive ops inside one UPDATE.
   rewrite leaves a pre-image an older snapshot can resolve, and MVCC versions
   are in-memory only, so no measurement of current images speaks for it).
   Generations are seeded from a process-global counter with a $2^{32}$ stride
-  (starting at 1 each process); the process does not track stamps written by
-  previous processes, so no cross-process guarantee of uniqueness is made.
+  whose initial value is mixed from `system_clock::now() ^ pid` (see
+  `NextLayoutGenerationSeed` in `common/incarnation.hpp`); this reduces
+  collisions across restarts, though the process does not persist stamps from
+  previous processes so no cross-process guarantee of uniqueness is made.
 
 ## Layering notes (allowlisted edges)
 

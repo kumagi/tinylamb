@@ -1,0 +1,16 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795762942659119
+-- profile: pool=65536 columnar=0 opmem=0 spill=0 temp=0 route=0
+-- failure: oom / rss_limit_exceeded / session :: child RSS 389.6 MiB exceeded --rss-limit-mb=384 MiB | last op:  | 
+create t0 32 7591 5458
+create t1 46 23090 185 1000 1000000 0
+ins_bulk t0 1 433 234
+ins_bulk t0 434 616 895
+ins_copy t1 t0 151 397 247
+snap open rw
+q ord=0 heavy=0 take=-1 nv=2 vs=520137669 ex=0 snap=0 :: SELECT a.k AS c1, (SELECT COUNT(*) FROM t0 b WHERE b.g = a.g AND b.k < a.k + 40) AS c2 FROM t1 a WHERE a.k BETWEEN 281 AND 405
+commit
+q ord=0 heavy=0 take=-1 nv=2 vs=372549544 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, LENGTH(a.pad) AS c3, a.v AS c4, b.t AS c5 FROM t1 a JOIN t1 b ON a.g = b.g AND a.v < b.v WHERE a.v BETWEEN 929 AND 1382
+ins_copy t1 t0 161 413 484
+upd t1 all 0 0 1 0 padapp 0 0 none 0 0
+upd t0 all 0 0 1 0 pad 1760 35 tagnull 0 0

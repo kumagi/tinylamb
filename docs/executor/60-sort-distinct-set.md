@@ -91,9 +91,9 @@ optimizer 側は同じ契約を `PhysicalProperties::collation`（空文字が�
 
 ### 3.2 `WITH TIES`
 
-境界キーと同じキーを持つ行数は、固定容量のヒープだけでは判断できない。そのため、全入力を保持して整列する。`offset` の後に `limit` 行を取った境界を求め、最後の行とすべての整列キーが等しい後続行を追加する。
+既定では（`TINYLAMB_DISABLE_OUTER_FETCH_TIES` が未設定のとき）、容量 `K = offset + limit` の有界ヒープと境界同順位バッファ `boundary_ties` を組み合わせたストリーミング実装で処理する。`O(N log K + T)` 時間・`O(K + T)` メモリ（`T` は境界キーと同順位の行数）で動作し、`TINYLAMB_DISABLE_OUTER_FETCH_TIES` 指定時のみ全入力整列（`O(N log N)` / `O(N)`）へフォールバックする。
 
-この経路は `O(N log N)` 時間と `O(N)` メモリを使う。同順位行の判定には `EqualUnderCollation` を使い、`NULL` 同士、全 `NaN`、`-0.0/+0.0`、および case-insensitive な文字列peer はそれぞれ同じキーとして扱う。
+境界同順位の判定には `SortKeyOrder`（`orders[i].Compare`、方向・照合順序込み）を使い、`NULL` 同士、全 `NaN`、`-0.0/+0.0`、および case-insensitive な文字列 peer はそれぞれ同順位として扱う。
 
 どちらの処理でも行位置を保存し、キー式の評価に失敗した場合は最初のエラーを保持する。
 
@@ -192,7 +192,7 @@ SQL は結果の列挙順を保証しない。メモリ内の処理では、第 
 
 対応区画をメモリへ読み、通常の集合演算を行って区画結果を連結する。スピル形式は行位置を保持しないため、この経路の出力位置は無効になる。
 
-`UNION ALL` は重複集合を必要としないためスピル切替の対象外だが、旧 `SetOperationExecutor` は全入力をメモリへ保持してから連結していた（既定の `PipelineLowering` 経路は `OocSetOpInputSink`（`OocSetOpCoordinator` とステージ連結）により扱う）。
+`UNION ALL` も旧 `SetOperationExecutor` で行を材料化する際には同じクエリメモリ予算に従い、予算超過時はスピルへ切り替える（免除すると OOC 上限を迂回するため）。既定の `PipelineLowering` 経路は `OocSetOpInputSink`（`OocSetOpCoordinator` とステージ連結）により扱う。
 
 ## 10. `MergeAppendExecutor`
 

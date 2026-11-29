@@ -295,37 +295,7 @@ bool CanBorrowJoinKeys(const Relation& a, const Relation& b,
     }
     return ok.load(std::memory_order_relaxed);
   };
-  // The same relation is probed once per join shape; memoise the per-column
-  // uniformity check so repeated calls do not re-scan all rows.
-  struct UniformMemo {
-    const Relation* rel{nullptr};
-    size_t rows{0};
-    std::vector<slot_t> columns;
-    std::vector<int64_t> biases;
-    bool ok{false};
-  };
-  static thread_local std::vector<UniformMemo> memo;
-  const auto memoized_uniform = [&](const Relation& rel,
-                                    const std::vector<slot_t>& columns,
-                                    const std::vector<int64_t>& biases) {
-    for (const auto& entry : memo) {
-      if (entry.rel == &rel && entry.rows == rel.rows.size() &&
-          entry.columns == columns && entry.biases == biases) {
-        return entry.ok;
-      }
-    }
-    const bool ok = uniform(rel, columns, biases);
-    if (memo.size() < 16) {
-      memo.push_back(UniformMemo{.rel = &rel,
-                                 .rows = rel.rows.size(),
-                                 .columns = columns,
-                                 .biases = biases,
-                                 .ok = ok});
-    }
-    return ok;
-  };
-  return memoized_uniform(a, a_columns, a_biases) &&
-         memoized_uniform(b, b_columns, b_biases);
+  return uniform(a, a_columns, a_biases) && uniform(b, b_columns, b_biases);
 }
 
 void AppendMemcomparableVarChar(std::string_view input, std::string* output) {
@@ -466,8 +436,9 @@ std::string EncodeJoinKeyInternal(const Row& row,
 std::string EncodeJoinKey(const Row& row, const std::vector<slot_t>& columns,
                           const std::vector<int64_t>* offsets) {
   // Join keys canonicalize doubles the way SQL equality demands: -0 folds to
-  // +0 so both zeros share a bucket, while NaN bit patterns stay distinct
-  // (NaN never joins with anything).
+  // +0 and every NaN canonicalizes to one quiet-NaN image (matching
+  // Value::operator== and AppendMemcomparableDouble), so equal values and NaN
+  // peers share a bucket.
   return EncodeJoinKeyInternal(row, columns, false, true, offsets);
 }
 

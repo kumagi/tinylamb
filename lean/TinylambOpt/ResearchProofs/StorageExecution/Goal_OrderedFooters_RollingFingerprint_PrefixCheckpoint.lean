@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_0929880295
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ba339cc19
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_RollingFingerprint_PrefixCheckpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ba339cc19.V1 (mr)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0929880295.V1 (B M hpow hpow_append)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -59,10 +61,6 @@ private theorem mod_outer_left (a c : Nat) : (a + c) % M = (a % M + c) % M :=
 private theorem mod_outer_right (a c : Nat) : (a + c) % M = (a + c % M) % M :=
   (Nat.add_mod_mod a c M).symm
 
-private theorem mod_mul_right_lemma (a b : Nat) : (a * (b % M)) % M = (a * b) % M := by
-  calc (a * (b % M)) % M = (a % M * ((b % M) % M)) % M := Nat.mul_mod a (b % M) M
-    _ = (a % M * (b % M)) % M := congrArg (fun t => (a % M * t) % M) (Nat.mod_mod b M)
-    _ = (a * b) % M := (Nat.mul_mod a b M).symm
 
 private theorem mod_add_congr_left {a b c : Nat} (h : a % M = b % M) : (a + c) % M = (b + c) % M := by
   calc (a + c) % M = (a % M + c) % M := mod_outer_left a c
@@ -76,7 +74,7 @@ private theorem finger_step (T Ps Hs x : Nat) :
   calc
     (B * (Y % M) + x) % M
         = ((B * (Y % M)) % M + x) % M := mod_outer_left _ _
-    _ = ((B * Y) % M + x) % M := congrArg (fun t => (t + x) % M) (mod_mul_right_lemma B Y)
+    _ = ((B * Y) % M + x) % M := congrArg (fun t => (t + x) % M) (mr B Y)
     _ = (B * Y + x) % M := Nat.mod_add_mod _ _ _
     _ = (B * (T * Ps % M) + B * Hs + x) % M := by
           exact congrArg (fun t => (t + x) % M) (Nat.mul_add B (T * Ps % M) Hs)
@@ -84,11 +82,11 @@ private theorem finger_step (T Ps Hs x : Nat) :
     _ = (T * (Ps * B) + (B * Hs + x)) % M := by
           apply mod_add_congr_left
           calc (B * (T * Ps % M)) % M = (B * (T * Ps)) % M := by
-                 exact mod_mul_right_lemma B (T * Ps)
+                 exact mr B (T * Ps)
                _ = (T * (Ps * B)) % M := by congr 1; ac_rfl
     _ = (T * (Ps * B % M) + (B * Hs + x)) % M := by
           apply mod_add_congr_left
-          exact (mod_mul_right_lemma T (Ps * B)).symm
+          exact (mr T (Ps * B)).symm
     _ = (T * (Ps * B % M) + (B * Hs + x) % M) % M := mod_outer_right _ _
     _ = (T * (Ps * B % M) % M + (B * Hs + x) % M) % M := mod_outer_left _ _
 

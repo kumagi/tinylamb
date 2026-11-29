@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5a76e47462
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901
 import TinylambOpt.ResearchGoals.StorageExecution.BitLayouts
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3dccfc3bfe
 
 /-!
 SQL column readers can work with packed bits when lookup and filtering preserve the
@@ -17,6 +18,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BitLayouts_RotatedPlane_DictionaryProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3dccfc3bfe.V1 (rotated_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5a76e47462.V1 (atByte_little file_testBit)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V2 (testBit_foldl_row)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_00294d9901.V1 (dictionaryProbe_of_lossless mem_lanes mod_two_mul mod_two_pow_succ testBit_image_fold)
@@ -189,18 +191,6 @@ private theorem rotated_nonoverlap : ∀ n w i j a b, i < n → j < n → a < w 
   have hmodEq : (i + a) % n = (j + a) % n := by omega
   exact ⟨rotated_mod_injective hi hj hmodEq, rfl⟩
 
-private theorem rotated_bound : ∀ n w i b, i < n → b < w →
-    layout.bit n w i b < 8 * byteCount (layout.capacity n w) := by
-  intro n w i b hi hb
-  have hn : 0 < n := by omega
-  have hr : (i + b) % n < n := Nat.mod_lt _ hn
-  have hmul : (b + 1) * n ≤ w * n := Nat.mul_le_mul_right n (by omega)
-  have hceil : n * w ≤ 8 * byteCount (n * w) := by
-    unfold byteCount
-    omega
-  simp only [layout, Nat.succ_mul] at hmul ⊢
-  rw [Nat.mul_comm w n] at hmul
-  omega
 
 private theorem rotated_lossless : lossless layout :=
   lossless_of_nonoverlap layout rotated_nonoverlap rotated_bound

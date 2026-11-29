@@ -13,6 +13,7 @@
 
 #include "common/status_or.hpp"
 #include "executor/executor_base.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
@@ -50,6 +51,7 @@ class TableSampleExecutor final : public ExecutorBase {
     uint64_t priority{0};
     uint64_t ordinal{0};
     size_t partition{0};
+    size_t charged_bytes{0};
 
     bool operator<(const Candidate& other) const {
       if (priority != other.priority) {
@@ -92,6 +94,7 @@ class TableSampleExecutor final : public ExecutorBase {
   std::unordered_map<uint64_t, bool> page_decisions_;
   std::vector<Candidate> output_rows_;
   size_t output_offset_{0};
+  QueryMemoryCharge charge_;
 };
 
 }  // namespace tinylamb

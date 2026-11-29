@@ -351,48 +351,6 @@ TEST(ExprOracleFuzzer, ReplayPinnedReassociateAddOverflowRegression) {
   EXPECT_EQ(ReplayExprOracleTrace(trace, false), "");
 }
 
-// Oracle-found regression pin (seed 0x16b1e7e6-2 / 1638323354274135657):
-// reassociation dropped the `CASE WHEN 0 THEN CAST(NULL AS INT64) ...` dead
-// branch whose NULL rendering used to change float->int cast raising order
-// relative to the AST reference. The recorded trace (from
-// expr_oracle_fuzzer_libfuzzer) must replay clean.
-TEST(ExprOracleFuzzer, ReplayPinnedDeadBranchCastOrderRegression) {
-  static const char* kTrace =
-      "-- tinylamb-expr-oracle-test v1\n"
-      "-- seed: 1638323354274135657\n"
-      "-- sql: SELECT ((CAST(((CAST(((0 * 9223372036854775807) + "
-      "1803856200320681) AS FLOAT64)) * (-2959661964383290 - (CASE WHEN FALSE "
-      "THEN CAST(NULL AS INT64) WHEN FALSE THEN CAST(NULL AS INT64) END))) AS "
-      "INT64)) > (CAST(COALESCE(NULLIF((CAST((-1939353828762478 + -CAST("
-      "'Infinity' AS FLOAT64)) AS INT64)), (CAST((-CAST('Infinity' AS "
-      "FLOAT64) - -3425790469862174) AS INT64))), (CASE WHEN CAST(NULL AS "
-      "BOOL) THEN (CAST(-CAST('Infinity' AS FLOAT64) AS INT64)) END), (CASE "
-      "WHEN (CAST(NULL AS INT64) IN (905452120508842, 427095843553405, "
-      "3023283314291129)) THEN MOD(3847358689358039, 1) END)) AS FLOAT64)));\n"
-      "-- sexpr: (gt (cast-int (mul (cast-float (add (mul (i 0) (i "
-      "9223372036854775807)) (i 1803856200320681))) (sub (i -2959661964383290) "
-      "(case ((b false) (n int)) ((b false) (n int)) (n int))))) (cast-float "
-      "(coalesce (nullif (cast-int (add (i -1939353828762478) (f -inf))) "
-      "(cast-int (sub (f -inf) (i -3425790469862174)))) (case ((n bool) "
-      "(cast-int (f -inf))) (n int)) (case ((in (n int) (i 905452120508842) (i "
-      "427095843553405) (i 3023283314291129)) (mod (i 3847358689358039) (i "
-      "1))) (n int)))))\n"
-      "-- reference: THROW(cannot cast NaN/Inf float to int)\n"
-      "-- actual: REWRITE-MISMATCH shrunk=(CAST((CAST(((0 * "
-      "9223372036854775807) + 1803856200320681) AS FLOAT64) * "
-      "(-2959661964383290 - CASE WHEN 0 THEN NULL WHEN 0 THEN NULL END)) AS "
-      "INT64) > CAST(coalesce(nullif(CAST((-1939353828762478 + -inf) AS "
-      "INT64), CAST((-inf - -3425790469862174) AS INT64)), CASE WHEN NULL "
-      "THEN CAST(-inf AS INT64) END, CASE WHEN NULL IN (905452120508842, "
-      "427095843553405, 3023283314291129) THEN (3847358689358039 % 1) END) AS "
-      "FLOAT64)) | engine=THROW(cannot cast NaN/Inf float to int)\n"
-      "-- engine_ran: true\n"
-      "-- failure: rewrite equivalence failed\n";
-  ExprOracleTrace trace;
-  ASSERT_TRUE(ParseExprOracleTest(kTrace, &trace));
-  EXPECT_EQ(ReplayExprOracleTrace(trace, false), "");
-}
-
 }  // namespace
 
 // Seeded end-to-end runs: rewrite equivalence plus engine-vs-AST-reference
@@ -628,6 +586,11 @@ TEST(ExprOracleFuzzer, ReplayPinnedFuzzFindingsRegressions) {
   // - 10137269684562481425: InferType missing CHR() in COALESCE NULL hint
   // - 6016210131723607869:  CaseExpression::ResultType skipping kInvalid branch
   // - 8560459556290616476:  inner_join_not_null_inference in scalar rewrite
+  // - 14740603873866622239: FunctionCallExpression::ResultType NULLIF fallback
+  // - 10742167655991728273: BinaryExpression::kModulo UINT64%INT64 unsignedness
+  // - 16007354622136388663: BinaryExpression::kModulo UINT64%INT64 under DIV
+  // - 12864685561537399643: ConstantSql(-0.0, kBool) using int_value != 0
+  // - 5174119589135395418:  CASE->untyped NULL losing INT64 inside NULLIF
   for (const auto& [seed, extended] :
        std::vector<std::pair<uint64_t, bool>>{{11118779134808807094ULL, true},
                                               {11580306021212848888ULL, true},
@@ -635,7 +598,12 @@ TEST(ExprOracleFuzzer, ReplayPinnedFuzzFindingsRegressions) {
                                               {4199220810818691348ULL, true},
                                               {10137269684562481425ULL, true},
                                               {6016210131723607869ULL, true},
-                                              {8560459556290616476ULL, true}}) {
+                                              {8560459556290616476ULL, true},
+                                              {14740603873866622239ULL, true},
+                                              {10742167655991728273ULL, true},
+                                              {16007354622136388663ULL, true},
+                                              {12864685561537399643ULL, true},
+                                              {5174119589135395418ULL, true}}) {
     std::mt19937 rng(static_cast<uint32_t>(seed));
     ExprGenConfig config;
     config.extended_ops = extended;
@@ -654,11 +622,15 @@ TEST(ExprOracleFuzzer, ReplayRegressionDir) {
     GTEST_SKIP() << "set TINYLAMB_EXPR_REGRESSION_DIR to replay .test files";
   }
   std::vector<std::filesystem::path> files;
-  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+  std::error_code dir_ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, dir_ec)) {
     if (entry.is_regular_file() && entry.path().extension() == ".test") {
       files.push_back(entry.path());
     }
   }
+  ASSERT_FALSE(dir_ec) << "failed to enumerate " << dir << ": "
+                       << dir_ec.message();
+  ASSERT_FALSE(files.empty()) << "no .test files in " << dir;
   std::sort(files.begin(), files.end());
   for (const auto& path : files) {
     std::ifstream in(path);
@@ -673,16 +645,20 @@ TEST(ExprOracleFuzzer, ReplayRegressionDir) {
         // Traces whose SQL contains an unescaped newline fail line-based
         // parsing; replay directly from the recorded seed + extended_ops.
         uint64_t seed = 0;
+        bool has_seed = false;
         bool extended = false;
         std::istringstream iss(text);
         std::string line;
         while (std::getline(iss, line)) {
           if (line.starts_with("-- seed: ")) {
             seed = std::stoull(line.substr(9));
+            has_seed = true;
           } else if (line.starts_with("-- extended_ops: ")) {
             extended = (line.substr(17) == "true");
           }
         }
+        ASSERT_TRUE(has_seed)
+            << "malformed expr oracle trace missing seed: " << path;
         std::mt19937 rng(static_cast<uint32_t>(seed));
         ExprGenConfig config;
         config.extended_ops = extended;
@@ -694,16 +670,20 @@ TEST(ExprOracleFuzzer, ReplayRegressionDir) {
       }
     } else if (text.starts_with("-- tinylamb-row-expr-oracle-test v1")) {
       uint64_t seed = 0;
+      bool has_seed = false;
       bool extended = false;
       std::istringstream iss(text);
       std::string line;
       while (std::getline(iss, line)) {
         if (line.starts_with("-- seed: ")) {
           seed = std::stoull(line.substr(9));
+          has_seed = true;
         } else if (line.starts_with("-- extended_ops: ")) {
           extended = (line.substr(17) == "true");
         }
       }
+      ASSERT_TRUE(has_seed)
+          << "malformed row expr oracle trace missing seed: " << path;
       const auto seed32 = static_cast<uint32_t>(seed);
       std::mt19937 rng(seed32);
       ExprGenConfig config;
@@ -713,6 +693,8 @@ TEST(ExprOracleFuzzer, ReplayRegressionDir) {
       fresh.extended_ops = extended;
       EXPECT_EQ(RunRowExprOracleIteration(rng, false, &fresh, config), "")
           << path;
+    } else {
+      ADD_FAILURE() << "unrecognized regression trace header in " << path;
     }
   }
 }

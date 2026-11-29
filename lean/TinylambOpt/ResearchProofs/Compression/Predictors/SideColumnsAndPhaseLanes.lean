@@ -4,6 +4,7 @@ import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_016b677676
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d0edc7ecb1
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_049e221655
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -25,6 +26,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.SideColumnsAndPhaseLanes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd.V1 (encode_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_049e221655.V1 (width_mono)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d0edc7ecb1.V1 (byteCount_mono lt_two_pow_width pack_length ubytes_le_iff uleb_len_le_succ uleb_len_succ width_eq width_le_iff width_le_of_lt_pow)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_016b677676.V1 (unzig_zero)
@@ -109,12 +111,6 @@ private theorem restore_eq_of_predict_eq (p q : Predict) (s1 s2 : Nat → Int) (
       rw [h0'] at hrec
       simp [restore, h0', hrec]
 
-private theorem encode_length (p : Predict) (side : Nat → Int) (i : Nat) (h : List Int) :
-    ∀ xs, (encode p side i h xs).length = xs.length := by
-  intro xs
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih => simp [encode, ih]
 
 /-! ## Wire cost helpers -/
 

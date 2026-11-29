@@ -4,6 +4,7 @@ import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_79738c8fd1
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_5ae5fe4a25
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_45e7bc961d
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -18,6 +19,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_CoGroup_IntersectAll
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_45e7bc961d.V1 (sum_eq_single_of_nodup)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (eraseDups_nodup)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_5ae5fe4a25.V1 (mem_keys_of_mass_pos)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_79738c8fd1.V1 (count_expand_eq_mass count_filter_beq)
@@ -31,23 +33,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.CoGroup
 
 
 
-private theorem sum_eq_single_of_nodup (xs : List Nat) (hn : xs.Nodup) (k : Nat)
-    (f : Nat → Nat) :
-    (xs.map (fun x => if x = k then f x else 0)).sum = if k ∈ xs then f k else 0 := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.map_cons, List.sum_cons]
-      by_cases hxk : x = k
-      · subst x
-        have hnot : k ∉ xs := hn.1
-        simpa [hnot] using (ih hn.2)
-      · have hi := ih hn.2
-        have hkx : k ≠ x := fun h => hxk h.symm
-        by_cases hk : k ∈ xs
-        · simp [hxk, hkx, hk, hi]
-        · simp [hxk, hkx, hk, hi]
 
 
 

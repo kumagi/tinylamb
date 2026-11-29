@@ -26,8 +26,10 @@ thread_local size_t g_replacement_full_compiles = 0;
 std::string Utf8RegexPattern(std::string_view pattern) {
   // std::regex searches bytes. An unescaped wildcard in a STRING pattern
   // consumes a full code point; in a BYTES pattern it consumes one byte.
+  // Exclude all four ECMAScript LineTerminators: LF (\x0A), CR (\x0D),
+  // U+2028 (E2 80 A8), and U+2029 (E2 80 A9).
   constexpr std::string_view dot =
-      R"((?:[\x00-\x09\x0B\x0C\x0E-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3}))";
+      R"((?:[\x00-\x09\x0B\x0C\x0E-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0\xE1\xE3-\xEF][\x80-\xBF]{2}|\xE2[\x81-\xBF][\x80-\xBF]|\xE2\x80[\x80-\xA7\xAA-\xBF]|[\xF0-\xF4][\x80-\xBF]{3}))";
   std::string converted;
   // Count only the unescaped dots outside character classes that will expand.
   size_t dots = 0;
@@ -1130,16 +1132,21 @@ struct FastRegexParser {
     if (esc == 'n' || esc == 'r' || esc == 't' || esc == 'f' || esc == 'v' ||
         IsPunctEscape(esc)) {
       char ch = esc;
-      if (esc == 'n') { ch = '\n';
-}
-      if (esc == 'r') { ch = '\r';
-}
-      if (esc == 't') { ch = '\t';
-}
-      if (esc == 'f') { ch = '\f';
-}
-      if (esc == 'v') { ch = '\v';
-}
+      if (esc == 'n') {
+        ch = '\n';
+      }
+      if (esc == 'r') {
+        ch = '\r';
+      }
+      if (esc == 't') {
+        ch = '\t';
+      }
+      if (esc == 'f') {
+        ch = '\f';
+      }
+      if (esc == 'v') {
+        ch = '\v';
+      }
       out->kind = FastRegexAstNode::Kind::kLiteral;
       out->literal.assign(1, ch);
       return true;
@@ -1284,8 +1291,7 @@ struct FastRegexParser {
               }
               end_val = static_cast<uint8_t>(tmp.literal[0]);
             } else {
-              const auto end_uc =
-                  static_cast<unsigned char>(pat[pos++]);
+              const auto end_uc = static_cast<unsigned char>(pat[pos++]);
               if (end_uc >= 128U) {
                 aborted = true;
                 return {};
@@ -1455,25 +1461,29 @@ struct NfaCompiler {
         return {};  // anchors cannot be checked unanchored
       case FastRegexAstNode::Kind::kEmpty: {
         auto s = NewState();
-        if (!s) { return {};
-}
+        if (!s) {
+          return {};
+        }
         return {.entry = *s, .exit = *s, .ok = true};
       }
       case FastRegexAstNode::Kind::kLiteral: {
         if (node.literal.empty()) {
           auto s = NewState();
-          if (!s) { return {};
-}
+          if (!s) {
+            return {};
+          }
           return {.entry = *s, .exit = *s, .ok = true};
         }
         auto first = NewState();
-        if (!first) { return {};
-}
+        if (!first) {
+          return {};
+        }
         uint8_t cur = *first;
         for (const char ch : node.literal) {
           auto next = NewState();
-          if (!next) { return {};
-}
+          if (!next) {
+            return {};
+          }
           byte_consume_mask[static_cast<uint8_t>(ch)] |= uint64_t{1} << cur;
           consume_target[cur] = *next;
           cur = *next;
@@ -1483,8 +1493,9 @@ struct NfaCompiler {
       case FastRegexAstNode::Kind::kCharSet: {
         auto u = NewState();
         auto v = NewState();
-        if (!u || !v) { return {};
-}
+        if (!u || !v) {
+          return {};
+        }
         const uint64_t bit = uint64_t{1} << *u;
         for (size_t b = 0; b < 64; ++b) {
           if ((node.charset[0] & (uint64_t{1} << b)) != 0) {
@@ -1500,17 +1511,20 @@ struct NfaCompiler {
       case FastRegexAstNode::Kind::kConcat: {
         if (node.children.empty()) {
           auto s = NewState();
-          if (!s) { return {};
-}
+          if (!s) {
+            return {};
+          }
           return {.entry = *s, .exit = *s, .ok = true};
         }
         Frag acc = Compile(node.children[0]);
-        if (!acc.ok) { return {};
-}
+        if (!acc.ok) {
+          return {};
+        }
         for (size_t i = 1; i < node.children.size(); ++i) {
           Frag rhs = Compile(node.children[i]);
-          if (!rhs.ok) { return {};
-}
+          if (!rhs.ok) {
+            return {};
+          }
           eps_adj[acc.exit] |= uint64_t{1} << rhs.entry;
           acc.exit = rhs.exit;
         }
@@ -1519,12 +1533,14 @@ struct NfaCompiler {
       case FastRegexAstNode::Kind::kAlt: {
         auto entry = NewState();
         auto exit = NewState();
-        if (!entry || !exit) { return {};
-}
+        if (!entry || !exit) {
+          return {};
+        }
         for (const FastRegexAstNode& ch : node.children) {
           Frag sub = Compile(ch);
-          if (!sub.ok) { return {};
-}
+          if (!sub.ok) {
+            return {};
+          }
           eps_adj[*entry] |= uint64_t{1} << sub.entry;
           eps_adj[sub.exit] |= uint64_t{1} << *exit;
         }
@@ -1539,11 +1555,13 @@ struct NfaCompiler {
           // Star: child*
           auto entry = NewState();
           auto exit = NewState();
-          if (!entry || !exit) { return {};
-}
+          if (!entry || !exit) {
+            return {};
+          }
           Frag sub = Compile(child);
-          if (!sub.ok) { return {};
-}
+          if (!sub.ok) {
+            return {};
+          }
           eps_adj[*entry] |=
               (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
           eps_adj[sub.exit] |=
@@ -1553,11 +1571,13 @@ struct NfaCompiler {
         if (node.min_rep == 1 && node.max_rep == -1) {
           // Plus: child+
           auto exit = NewState();
-          if (!exit) { return {};
-}
+          if (!exit) {
+            return {};
+          }
           Frag sub = Compile(child);
-          if (!sub.ok) { return {};
-}
+          if (!sub.ok) {
+            return {};
+          }
           eps_adj[sub.exit] |=
               (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
           return {.entry = sub.entry, .exit = *exit, .ok = true};
@@ -1566,11 +1586,13 @@ struct NfaCompiler {
           // Opt: child?
           auto entry = NewState();
           auto exit = NewState();
-          if (!entry || !exit) { return {};
-}
+          if (!entry || !exit) {
+            return {};
+          }
           Frag sub = Compile(child);
-          if (!sub.ok) { return {};
-}
+          if (!sub.ok) {
+            return {};
+          }
           eps_adj[*entry] |=
               (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
           eps_adj[sub.exit] |= uint64_t{1} << *exit;
@@ -1582,13 +1604,15 @@ struct NfaCompiler {
           return {};
         }
         auto start = NewState();
-        if (!start) { return {};
-}
+        if (!start) {
+          return {};
+        }
         Frag cur{.entry = *start, .exit = *start, .ok = true};
         for (int i = 0; i < node.min_rep; ++i) {
           Frag copy = Compile(child);
-          if (!copy.ok) { return {};
-}
+          if (!copy.ok) {
+            return {};
+          }
           eps_adj[cur.exit] |= uint64_t{1} << copy.entry;
           cur.exit = copy.exit;
         }
@@ -1596,11 +1620,13 @@ struct NfaCompiler {
           // Remaining is child*
           auto star_entry = NewState();
           auto star_exit = NewState();
-          if (!star_entry || !star_exit) { return {};
-}
+          if (!star_entry || !star_exit) {
+            return {};
+          }
           Frag sub = Compile(child);
-          if (!sub.ok) { return {};
-}
+          if (!sub.ok) {
+            return {};
+          }
           eps_adj[*star_entry] |=
               (uint64_t{1} << sub.entry) | (uint64_t{1} << *star_exit);
           eps_adj[sub.exit] |=
@@ -1612,11 +1638,13 @@ struct NfaCompiler {
         for (int i = node.min_rep; i < node.max_rep; ++i) {
           auto opt_entry = NewState();
           auto opt_exit = NewState();
-          if (!opt_entry || !opt_exit) { return {};
-}
+          if (!opt_entry || !opt_exit) {
+            return {};
+          }
           Frag sub = Compile(child);
-          if (!sub.ok) { return {};
-}
+          if (!sub.ok) {
+            return {};
+          }
           eps_adj[*opt_entry] |=
               (uint64_t{1} << sub.entry) | (uint64_t{1} << *opt_exit);
           eps_adj[sub.exit] |= uint64_t{1} << *opt_exit;
@@ -1775,9 +1803,6 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
     return StatusError(StatusCode::kInvalidArgument,
                        "REGEXP_INSTR occurrence_position must be 0 or 1");
   }
-  if (pattern.empty()) {
-    return int64_t{0};
-  }
 
   // Validate repetition on the source pattern. The wildcard expansion has
   // one disjoint, fixed-width alternative for each possible lead byte.
@@ -1873,7 +1898,8 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
     if (program->single_capture.has_value()) {
       return captures[*program->single_capture];
     }
-    RETURN_IF_FAIL(ApplyRewritePieces(program->rewrite_pieces, captures, scratch));
+    RETURN_IF_FAIL(
+        ApplyRewritePieces(program->rewrite_pieces, captures, scratch));
     return std::string_view(*scratch);
   }
 
@@ -1898,7 +1924,8 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
         captures[i] = sub.empty() ? std::string_view("", 0)
                                   : std::string_view(sub.data(), sub.size());
       }
-      RETURN_IF_FAIL(ApplyRewritePieces(program->rewrite_pieces, captures, scratch));
+      RETURN_IF_FAIL(
+          ApplyRewritePieces(program->rewrite_pieces, captures, scratch));
       return std::string_view(*scratch);
     }
     scratch->assign(input.data(), input.size());

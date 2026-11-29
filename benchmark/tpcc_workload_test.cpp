@@ -1,6 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "common/test_util.hpp"
 #include "benchmark/tpcc_workload.hpp"
 
 #include <gtest/gtest.h>
@@ -17,6 +16,7 @@
 #include "common/constants.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -177,8 +177,8 @@ TEST(TpccScaleTest, NurandCLastDelta) {
     const int delta = std::abs(nurand.c_last_load - nurand.c_last_run);
     EXPECT_GE(delta, 65) << "seed=" << seed;
     EXPECT_LE(delta, 119) << "seed=" << seed;
-    EXPECT_NE(delta, 96) << (seed != 0U);
-    EXPECT_NE(delta, 112) << (seed != 0U);
+    EXPECT_NE(delta, 96) << "seed=" << seed;
+    EXPECT_NE(delta, 112) << "seed=" << seed;
     EXPECT_GE(nurand.c_last_load, 0);
     EXPECT_LE(nurand.c_last_load, 255);
     EXPECT_GE(nurand.c_last_run, 0);
@@ -448,12 +448,11 @@ TEST_F(TpccWorkloadTest, PaymentNameLookupAndBcCreditUpdate) {
     ASSERT_TRUE(payment.committed) << payment.error;
     EXPECT_GT(payment.amount, 0.0);
   }
-  if (bc_customers[0][0] != Value(int64_t{0})) {
-    const std::vector<Row> rewritten =
-        Run("SELECT COUNT(*) FROM customer WHERE c_data <> 'customer data';");
-    ASSERT_EQ(rewritten.size(), 1);
-    EXPECT_NE(rewritten[0][0], Value(int64_t{0}));
-  }
+  ASSERT_NE(bc_customers[0][0], Value(int64_t{0}));
+  const std::vector<Row> rewritten =
+      Run("SELECT COUNT(*) FROM customer WHERE c_data <> 'customer data';");
+  ASSERT_EQ(rewritten.size(), 1);
+  EXPECT_NE(rewritten[0][0], Value(int64_t{0}));
   const std::vector<Row> history = Run("SELECT COUNT(*) FROM history;");
   ASSERT_EQ(history.size(), 1);
   EXPECT_EQ(history[0][0], Value(70));
@@ -1222,9 +1221,11 @@ TEST_F(TpccWorkloadTest, StockLevelRespectsDistinctItemWindow) {
       Run("SELECT d_next_o_id FROM district WHERE d_w_id = 1 AND d_id = 1;");
   ASSERT_EQ(next.size(), 1);
   const int64_t next_order = next[0][0].value.int_value;
+  const int64_t window_start = std::max<int64_t>(1, next_order - 20);
   const std::vector<Row> items =
       Run("SELECT COUNT(DISTINCT ol_i_id) FROM order_line WHERE ol_w_id = 1 "
-          "AND ol_d_id = 1 AND ol_o_id >= 1 AND ol_o_id < " +
+          "AND ol_d_id = 1 AND ol_o_id >= " +
+          std::to_string(window_start) + " AND ol_o_id < " +
           std::to_string(next_order) + ";");
   ASSERT_EQ(items.size(), 1);
   const int64_t distinct_items = items[0][0].value.int_value;

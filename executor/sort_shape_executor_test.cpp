@@ -696,11 +696,15 @@ TEST(SortShapeExecutorTest, IncrementalSortRunOffsetSkipsCoveredRuns) {
   ASSERT_EQ(ref.status, Status::kSuccess);
   ASSERT_EQ(ref.rows.size(), input.size());
 
-  for (size_t off = 1; off <= input.size() + 2; ++off) {
+  for (size_t off = 0; off <= input.size() + 2; ++off) {
     auto exec = std::make_shared<IncrementalSortExecutor>(
         std::make_shared<PositionedRows>(input), schema, prefix_keys,
         suffix_keys);
-    ASSERT_TRUE(exec->TryPushOffset(off));
+    if (off == 0) {
+      EXPECT_FALSE(exec->TryPushOffset(0));
+    } else {
+      ASSERT_TRUE(exec->TryPushOffset(off));
+    }
     const Collected got = collect_exec(exec);
     ASSERT_EQ(got.status, Status::kSuccess) << "off=" << off;
     const size_t expected_n =

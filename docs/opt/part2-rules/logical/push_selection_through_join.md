@@ -51,7 +51,7 @@ graph TD
 
 押し込み対象となる連言の条件は以下のとおりです。
 
-- 連言が参照する列のうち、スキーマ名で修飾された関係名の集合が単一であり、かつ左辺関係許可リストに含まれること。未修飾の列名を含む連言は帰属が未確定であるため、押し込みを行わず残差として保持します。
+- 連言が参照する列のうち、スキーマ名で修飾された関係名の集合が単一であり、その関係が現在の Memo に登録されており（`memo.ContainsRelation({...})`）、かつ左辺関係許可リストに含まれること。未修飾の列名を含む連言や現在の Memo に存在しない関係（Apply 配下の外側参照など）は押し込みを行わず残差として保持します。
 - 複数表を参照する `OR` 式に対しては、`PushOrLocalConditions` を用いて表ごとの局所条件の抽出を試みます。抽出に成功した場合でも、元の `OR` 連言自体は残差として上位 Selection に残します。
 
 ## 意味論的根拠と安全性
@@ -88,7 +88,8 @@ std::vector<Expression> PushSingleRelationConjuncts(
         touched.insert(column.schema);
       }
     }
-    if (touched.size() == 1 && relation_enabled(*touched.begin())) {
+    if (touched.size() == 1 && memo.ContainsRelation({*touched.begin()}) &&
+        relation_enabled(*touched.begin())) {
       memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), conjunct);
       continue;
     }

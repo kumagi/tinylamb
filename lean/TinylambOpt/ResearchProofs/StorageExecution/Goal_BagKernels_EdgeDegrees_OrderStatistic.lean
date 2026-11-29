@@ -1,5 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_94e4d848c0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5a12092579
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1fa028138a
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,55 +18,16 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_EdgeDegrees_OrderStatistic
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1fa028138a.V1 (perm_sum sorted_mergeSort)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5a12092579.V1 (count_eq_one_of_mem_nodup nodup_eraseDups)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6767eacdb.V1 (count_expand_eq_mass)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_94e4d848c0.V1 (sum_replicate)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels.EdgeDegrees
 
-private theorem count_eq_one_of_mem_nodup {α : Type} [BEq α] [LawfulBEq α]
-    {l : List α} {a : α} (hn : l.Nodup) (ha : a ∈ l) : l.count a = 1 := by
-  induction l with
-  | nil => cases ha
-  | cons b bs ih =>
-      rw [List.nodup_cons] at hn
-      simp only [List.mem_cons] at ha
-      rw [List.count_cons]
-      by_cases hba : b = a
-      · subst a
-        simp [List.count_eq_zero_of_not_mem hn.1]
-      · have ha' : a ∈ bs := by
-          cases ha with
-          | inl h => exact (hba h.symm).elim
-          | inr h => exact h
-        have hbeq : (b == a) = false := by simp [hba]
-        simp [hbeq, ih hn.2 ha']
 
-private theorem nodup_eraseDups {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
-    l.eraseDups.Nodup := by
-  let motive : Nat → Prop := fun n => ∀ l : List α, l.length = n → l.eraseDups.Nodup
-  have h : motive l.length := Nat.strongRecOn l.length (fun n ih l hl => by
-    cases l with
-    | nil => simp [List.eraseDups_nil]
-    | cons b bs =>
-        rw [List.eraseDups_cons, List.nodup_cons]
-        constructor
-        · intro hb
-          rw [List.mem_eraseDups] at hb
-          have hb' := (List.mem_filter.mp hb).2
-          simp at hb'
-        · apply ih (bs.filter (fun x => !x == b)).length
-          · have hle := List.length_filter_le (fun x => !x == b) bs
-            simp only [List.length_cons] at hl
-            omega
-          · rfl)
-  exact h l rfl
 
-private theorem perm_sum {l₁ l₂ : List Nat} (h : l₁.Perm l₂) : l₁.sum = l₂.sum := by
-  induction h with
-  | nil => rfl
-  | cons x h ih => simpa using ih
-  | swap x y l => simp [Nat.add_left_comm]
-  | trans h₁ h₂ ih₁ ih₂ => exact ih₁.trans ih₂
 
 
 private theorem sum_flatMap (l : List Nat) (g : Nat → List Nat) :
@@ -144,16 +108,6 @@ private theorem countP_eq_sum_toNat (l : List Nat) (p : Nat → Bool) :
   | cons a as ih =>
       cases h : p a <;> simp [h, ih, Nat.add_comm]
 
-private theorem count_expand_eq_mass (es : List (Nat × Nat)) (k : Nat) :
-    (bag.expand es).count k = bag.mass es k := by
-  induction es with
-  | nil => simp [bag]
-  | cons e es ih =>
-      obtain ⟨a, b⟩ := e
-      change (List.count k ([a, b] ++ bag.expand es)) =
-        List.count k (a :: es.map Prod.fst) + List.count k (b :: es.map Prod.snd)
-      rw [List.count_append, List.count_cons, List.count_cons, ih]
-      simp [bag, List.count_cons, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
 
 private theorem mass_eq_count_keys (es : List (Nat × Nat)) (k : Nat) :
     bag.mass es k = (bag.keys es).count k := by
@@ -182,11 +136,6 @@ private theorem below_eq_countP (es : List (Nat × Nat)) (z : Nat) :
   rw [← countP_eq_sum_toNat]
   exact (keys_perm_expand es).countP_eq (fun y => decide (y ≤ z))
 
-private theorem sorted_mergeSort (l : List Nat) : l.mergeSort.Pairwise (fun a b => a ≤ b) := by
-  simpa using (List.pairwise_mergeSort
-    (le := fun a b : Nat => decide (a ≤ b))
-    (by intro a b c hab hbc; simp at hab hbc ⊢; omega)
-    (by intro a b; simp [Nat.le_total]) l)
 
 private theorem mem_expand_mem_keys (es : List (Nat × Nat)) (k : Nat)
     (h : k ∈ bag.expand es) : k ∈ bag.keys es := by

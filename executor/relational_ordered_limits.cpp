@@ -953,8 +953,8 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
       return !nulls_first;
     }
     if (a.type == ValueType::kVarChar && b.type == ValueType::kVarChar) {
-      return asc ? (a.value.varchar_value < b.value.varchar_value)
-                 : (a.value.varchar_value > b.value.varchar_value);
+      const int cmp = CompareForOrderBy(a, b);
+      return asc ? (cmp < 0) : (cmp > 0);
     }
     return asc ? (a.value.int_value < b.value.int_value)
                : (a.value.int_value > b.value.int_value);
@@ -967,7 +967,7 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
       return false;
     }
     if (a.type == ValueType::kVarChar && b.type == ValueType::kVarChar) {
-      return a.value.varchar_value == b.value.varchar_value;
+      return CompareForOrderBy(a, b) == 0;
     }
     return a.value.int_value == b.value.int_value;
   };

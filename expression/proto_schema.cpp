@@ -3,8 +3,6 @@
  */
 #include "expression/proto_schema.hpp"
 
-#include "common/log_message.hpp"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +12,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "common/log_message.hpp"
 
 namespace tinylamb {
 namespace {
@@ -312,8 +312,8 @@ bool EnumValueForMember(std::string_view enum_short_name, std::string_view name,
 std::optional<int64_t> OrdinalForEnumMemberName(std::string_view name) {
   for (const EnumSchema& schema : Enums()) {
     for (const auto& [member, ordinal] : schema.members) {
-      // Enum member names are case sensitive (as in EnumValueForMember);
-      // only the enum *type* name matches case-insensitively via NameMatches.
+      // Enum member names are case sensitive; return the first match across
+      // all registered enums.
       if (member == name) {
         return ordinal;
       }
@@ -341,6 +341,27 @@ bool EnumIsOpen(std::string_view enum_short_name) {
 std::string_view ShortTypeName(std::string_view full_name) {
   const size_t dot = full_name.rfind('.');
   return dot == std::string_view::npos ? full_name : full_name.substr(dot + 1);
+}
+
+std::optional<ProtoFieldSchema> FindUniqueProtoField(
+    std::string_view field_name) {
+  std::optional<ProtoFieldSchema> found;
+  for (const auto& [msg_name, fields] : Messages()) {
+    for (const ProtoFieldSchema& field : fields) {
+      if (field.name != field_name) {
+        continue;
+      }
+      if (!found.has_value()) {
+        found = field;
+      } else if (found->repeated != field.repeated ||
+                 found->type_name != field.type_name ||
+                 found->is_message != field.is_message ||
+                 found->is_enum != field.is_enum) {
+        return std::nullopt;
+      }
+    }
+  }
+  return found;
 }
 
 }  // namespace tinylamb

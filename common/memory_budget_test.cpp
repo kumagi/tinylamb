@@ -24,8 +24,9 @@ namespace {
 // A release-listener callback captures local counters by reference. If an
 // ASSERT/exception/GTEST_SKIP ends the test early, an explicit unregister at
 // the bottom is skipped and the global budget keeps a dangling reference.
-class ScopedReleaseListener {  // NOLINT(cppcoreguidelines-special-member-functions):
-                               // scope-owned cleanup.
+class
+    ScopedReleaseListener {  // NOLINT(cppcoreguidelines-special-member-functions):
+                             // scope-owned cleanup.
 
  public:
   ScopedReleaseListener(ProcessMemoryBudget& budget, uint64_t id)
@@ -41,8 +42,9 @@ class ScopedReleaseListener {  // NOLINT(cppcoreguidelines-special-member-functi
 
 TEST(MemoryBudgetTest, ServerBufferFloorRejectsOverflowAndCanBeReleased) {
   auto& budget = ProcessMemoryBudget::Global();
-  struct ResetBudgetOnExit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                              // scope-owned cleanup.
+  struct
+      ResetBudgetOnExit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                           // scope-owned cleanup.
     ProcessMemoryBudget& budget;
     ~ResetBudgetOnExit() { budget.ResetForTest(0); }
   } reset{budget};
@@ -61,8 +63,9 @@ TEST(MemoryBudgetTest, ServerBufferFloorRejectsOverflowAndCanBeReleased) {
 // A failing ASSERT inside a budget test must not leave the process-global
 // soft limit pinned to a test value; restore the uncapped default on scope
 // exit (same contract as the explicit ResetForTest(0) at each test's end).
-class ScopedBudgetUncapped {  // NOLINT(cppcoreguidelines-special-member-functions):
-                              // scope-owned cleanup.
+class
+    ScopedBudgetUncapped {  // NOLINT(cppcoreguidelines-special-member-functions):
+                            // scope-owned cleanup.
 
  public:
   ~ScopedBudgetUncapped() { ProcessMemoryBudget::Global().ResetForTest(0); }
@@ -359,12 +362,28 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
   const int saved_trim =
       mallopt(M_TRIM_THRESHOLD, 1 << 30);  // NOLINT(concurrency-mt-unsafe)
 #endif
-  auto restore_mallopt = [&] {
+  struct MalloptRestoreGuard {
 #ifdef TINYLAMB_MEMORY_TEST_CAN_MALLOPT
-    mallopt(M_MMAP_THRESHOLD, saved_mmap);  // NOLINT(concurrency-mt-unsafe)
-    mallopt(M_TRIM_THRESHOLD, saved_trim);  // NOLINT(concurrency-mt-unsafe)
+    int saved_mmap;
+    int saved_trim;
+    MalloptRestoreGuard(int mmap_val, int trim_val)
+        : saved_mmap(mmap_val), saved_trim(trim_val) {}
+    MalloptRestoreGuard(const MalloptRestoreGuard&) = delete;
+    MalloptRestoreGuard& operator=(const MalloptRestoreGuard&) = delete;
+    MalloptRestoreGuard(MalloptRestoreGuard&&) = delete;
+    MalloptRestoreGuard& operator=(MalloptRestoreGuard&&) = delete;
+    ~MalloptRestoreGuard() {
+      mallopt(M_MMAP_THRESHOLD, saved_mmap);  // NOLINT(concurrency-mt-unsafe)
+      mallopt(M_TRIM_THRESHOLD, saved_trim);  // NOLINT(concurrency-mt-unsafe)
+    }
 #endif
   };
+#ifdef TINYLAMB_MEMORY_TEST_CAN_MALLOPT
+  MalloptRestoreGuard mallopt_guard(saved_mmap, saved_trim);
+#else
+  MalloptRestoreGuard mallopt_guard{};
+  (void)mallopt_guard;
+#endif
   constexpr size_t kChunk = size_t{384} << 20;
   std::vector<char> retained(kChunk);
   for (size_t i = 0; i < kChunk; i += 4096) {
@@ -375,7 +394,6 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   const uint64_t rss_retained = platform::CurrentProcessRssBytes();
   if (rss_retained < base + (size_t{256} << 20)) {
-    restore_mallopt();
     GTEST_SKIP() << "allocator returned the pages on free; nothing to purge";
   }
   // Place the RSS cap strictly between the retained-heap reading and the
@@ -408,7 +426,6 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
   }
   b.ResetForTest(0);
   if (!refused_before) {
-    restore_mallopt();
     GTEST_SKIP() << "RSS gate never closed (noise in RSS readings)";
   }
   if (!reclaimed) {
@@ -420,7 +437,6 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
     const bool manual_purge_ran = platform::ReleaseFreeHeapToOs();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     const uint64_t rss_after_manual_purge = platform::CurrentProcessRssBytes();
-    restore_mallopt();
     if (manual_purge_ran && rss_after_manual_purge < gate) {
       GTEST_FAIL() << "TryReserveWithReclaim refused a grant that a heap purge "
                       "would have admitted (#982 retained-heap starvation): "
@@ -429,7 +445,6 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
     GTEST_SKIP() << "purge left RSS above the cap on this allocator: "
                  << status.GetMessage();
   }
-  restore_mallopt();
 }
 
 // #1054: Release() is the OOC free hot path; the notification must not take

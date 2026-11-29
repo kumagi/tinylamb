@@ -30,7 +30,8 @@ struct ProtoFieldSchema {
 struct EnumSchema {
   std::string short_name;                                // e.g. "TestEnum"
   std::vector<std::pair<std::string, int64_t>> members;  // (name, ordinal)
-  bool closed{true};  // true for proto2 closed enums; false for proto3 open enums
+  bool closed{
+      true};  // true for proto2 closed enums; false for proto3 open enums
 };
 
 // The full enum registry (single source of truth; T4465: callers must not
@@ -40,6 +41,12 @@ struct EnumSchema {
 // Returns nullptr when the message is unknown.
 [[nodiscard]] const std::vector<ProtoFieldSchema>* FindProtoMessageFields(
     const std::string& full_name);
+
+// Looks up a registered compliance-proto field by exact name when every
+// registered message defining it agrees on its scalar/repeated type.
+// Returns std::nullopt if unknown or ambiguous.
+[[nodiscard]] std::optional<ProtoFieldSchema> FindUniqueProtoField(
+    std::string_view field_name);
 
 // Exact member lookup: returns the canonical member name for an ordinal, or
 // empty when unknown.

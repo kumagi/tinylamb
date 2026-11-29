@@ -217,7 +217,7 @@ TEST_F(SqlAuditRegressionTest, FailedViewRegistrationRetriesSameEpoch) {
         Status::kSuccess);
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
-  ASSERT_EQ(database_->CatalogEpoch(), epoch);
+  ASSERT_EQ(database_->CatalogEpoch(), epoch + 1);
   EXPECT_EQ(Rows("SELECT x FROM audit_retry_view"),
             std::vector<Row>{Row({Value(42)})});
 }

@@ -136,7 +136,7 @@ TEST_F(SqlCastMatrixCoverageTest, FloatEdges) {
   ExpectSafeCastNull("1e30 AS INT64");
   ExpectCast("'inf' AS FLOAT64",
              (Value(std::numeric_limits<double>::infinity())));
-  ExpectCastError("CAST('nan' AS INT64)");
+  ExpectCastError("'nan' AS INT64");
 }
 
 TEST_F(SqlCastMatrixCoverageTest, BoolConversions) {

@@ -131,6 +131,9 @@ TEST_F(QueryTest, NotNullColumnEnforcesInsertAndUpdateAndRewritesCount) {
   const std::string distinct_plan =
       explain("EXPLAIN SELECT COUNT(DISTINCT a) FROM nn;");
   EXPECT_NE(distinct_plan.find(": COUNT("), std::string::npos) << distinct_plan;
+  EXPECT_NE(distinct_plan.find("DISTINCT"), std::string::npos) << distinct_plan;
+  EXPECT_EQ(distinct_plan.find(": COUNT(*)"), std::string::npos)
+      << distinct_plan;
 
   // Values are identical under the rewrite: full table, filtered, empty,
   // and grouped shapes.  The grouped shape is a value-only check: a plain
@@ -1124,7 +1127,7 @@ TEST_F(QueryTest, TemplateCacheKeepsQuantifierMode) {
 // `array_element_sql_type_` dropped, so the runtime element-type inference
 // emitted ARRAY<STRING> where the first (cached-tree) run emitted
 // ARRAY<INT64>.  The lambda desugars to ARRAY(SELECT ... FROM UNNEST ...) and
-// the `1` literal makes the statement templatable.
+// the `'a'` string literal makes the statement templatable.
 TEST_F(QueryTest, TemplateCacheKeepsArraySubqueryElementType) {
   TransactionContext ctx = db_->BeginContext();
   RunSql(ctx, *db_, "CREATE TABLE t (k INT64, arr ARRAY<INT64>);");
@@ -1580,7 +1583,7 @@ TEST_F(QueryTest, SqlEngineExplainRequiresQuery) {
   // Act + Assert -- bare EXPLAIN is rejected with a precise message.
   StatusOr<Executor> prepared = engine.Prepare(ctx, "EXPLAIN");
   EXPECT_FALSE(prepared.HasValue());
-  EXPECT_EQ(prepared.GetStatus(), Status::kUnknown);
+  EXPECT_EQ(prepared.GetStatus(), Status::kInvalidArgument);
   EXPECT_EQ(engine.LastError(), "EXPLAIN requires a query");
   EXPECT_EQ(tinylamb::Status::kSuccess, ctx.txn_.Abort());
 }
@@ -1913,15 +1916,14 @@ TEST_F(QueryTest, SqlEngineTemplateCacheEvictsFullShard) {
   // loop stops as soon as a shard actually overflows (16 shards x 64 entries
   // => at most 1025 fingerprints by pigeonhole; the bound is just a guard).
   for (size_t i = 0;
-       i < 2048 &&
-       PlanCacheStats().template_evictions.load(std::memory_order_relaxed) ==
-           evictions_before;
+       i < 2048 && PlanCacheStats().template_evictions.load(
+                       std::memory_order_relaxed) == evictions_before;
        ++i) {
     const std::string sql =
         "INSERT INTO tpl_t /* " + std::to_string(i) + " */ VALUES (1);";
     TransactionContext ctx = db_->BeginContext();
-    ASSERT_TRUE(engine.Prepare(ctx, sql).HasValue())
-        << sql << "\n" << engine.LastError();
+    ASSERT_TRUE(engine.Prepare(ctx, sql).HasValue()) << sql << "\n"
+                                                     << engine.LastError();
     ASSERT_SUCCESS(ctx.txn_.Abort());
   }
   // Assert -- the shard really overflowed and dropped its oldest template.
@@ -2199,9 +2201,9 @@ TEST_F(QueryTest, WindowGroupsFrameUsesPeerGroups) {
                                                   std::move(input), nullptr, {})
                       .MoveValue();
   std::vector<Row> rows;
-  EXPECT_EQ(tinylamb::Status::kSuccess,
-            windowed.input.ForEachRow(
-                [&](const Row& row) { rows.push_back(row); }));
+  EXPECT_EQ(
+      tinylamb::Status::kSuccess,
+      windowed.input.ForEachRow([&](const Row& row) { rows.push_back(row); }));
   ASSERT_EQ(rows.size(), 4U);
   EXPECT_EQ(rows[0][1], Value(20));
   EXPECT_EQ(rows[1][1], Value(20));
@@ -2235,9 +2237,9 @@ TEST_F(QueryTest, WindowFrameExclusionRemovesCurrentRow) {
                                                   std::move(input), nullptr, {})
                       .MoveValue();
   std::vector<Row> rows;
-  EXPECT_EQ(tinylamb::Status::kSuccess,
-            windowed.input.ForEachRow(
-                [&](const Row& row) { rows.push_back(row); }));
+  EXPECT_EQ(
+      tinylamb::Status::kSuccess,
+      windowed.input.ForEachRow([&](const Row& row) { rows.push_back(row); }));
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_TRUE(rows[0][1].IsNull());
   EXPECT_EQ(rows[1][1], Value(10));
@@ -2689,10 +2691,6 @@ TEST_F(QueryTest, SqlEngineNullSafeJoinMatchesNulls) {
 
 TEST_F(QueryTest, UsingColumnSignednessMismatchDoesNotJoin) {
   TransactionContext ctx = db_->BeginContext();
-  RunSql(ctx, *db_,
-         "SELECT * FROM (SELECT -1 AS x) a "
-         "JOIN (SELECT CAST(18446744073709551615 AS UINT64) AS x) b "
-         "USING (x);");
   const auto rows =
       RunSql(ctx, *db_,
              "SELECT * FROM (SELECT -1 AS x) a "

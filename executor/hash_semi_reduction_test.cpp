@@ -750,7 +750,8 @@ TEST_F(HashSemiReductionExecutorTest, SemiJoinReducesTheBuildSide) {
   auto join = std::make_shared<HashJoin>(
       std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
       std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/1,
+      HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+      /*right_width=*/1,
       /*left_width=*/2);
   join->EnableSemiReduction();
   EXPECT_EQ(SortedText(Drain(join.get())),
@@ -779,7 +780,7 @@ TEST_F(HashSemiReductionExecutorTest, DuplicateAndUnmatchedBuildKeysArePruned) {
       std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
       std::make_shared<ConstantExecutor>(std::move(build)),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSemi,
-      /*right_width=*/1, /*left_width=*/2);
+      /*worker_count=*/1, /*right_width=*/1, /*left_width=*/2);
   join->EnableSemiReduction();
   EXPECT_EQ(SortedText(Drain(join.get())),
             (std::vector<std::string>{"1|10", "1|11", "2|20", "7|70"}));
@@ -804,7 +805,7 @@ TEST_F(HashSemiReductionExecutorTest, NullSafeKeysMatchNullToNull) {
         std::make_shared<ConstantExecutor>(
             std::vector<Row>{Row({Value()}), Row({Value(int64_t{2})})}),
         std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSemi,
-        /*right_width=*/1, /*left_width=*/2);
+        /*worker_count=*/1, /*right_width=*/1, /*left_width=*/2);
     join->SetJoinAnnotations({true}, Expression());
     if (enable) {
       join->EnableSemiReduction();
@@ -828,7 +829,8 @@ TEST_F(HashSemiReductionExecutorTest, CompositeKeysAreDomainRestrictedToo) {
   auto join = std::make_shared<HashJoin>(
       std::make_shared<ConstantExecutor>(probe), std::vector<slot_t>{0, 1},
       std::make_shared<ConstantExecutor>(build), std::vector<slot_t>{0, 1},
-      HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/2,
+      HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+      /*right_width=*/2,
       /*left_width=*/3);
   join->EnableSemiReduction();
   EXPECT_EQ(SortedText(Drain(join.get())),
@@ -849,7 +851,8 @@ TEST_F(HashSemiReductionExecutorTest, EmptyProbeSideEmptiesTheBuild) {
     auto join = std::make_shared<HashJoin>(
         std::make_shared<ConstantExecutor>(empty), std::vector<slot_t>{0},
         std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
-        HashJoinMode::kInMemory, kind, /*right_width=*/1, /*left_width=*/2);
+        HashJoinMode::kInMemory, kind, /*worker_count=*/1, /*right_width=*/1,
+        /*left_width=*/2);
     join->EnableSemiReduction();
     EXPECT_EQ(SortedText(Drain(join.get())), expected)
         << "kind=" << static_cast<int>(kind);
@@ -867,7 +870,7 @@ TEST_F(HashSemiReductionExecutorTest, EmptyBuildSideEmitsEveryProbeRowForAnti) {
       std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
       std::make_shared<ConstantExecutor>(std::vector<Row>{}),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kAnti,
-      /*right_width=*/1, /*left_width=*/2);
+      /*worker_count=*/1, /*right_width=*/1, /*left_width=*/2);
   join->EnableSemiReduction();
   EXPECT_EQ(
       SortedText(Drain(join.get())),
@@ -885,7 +888,8 @@ TEST_F(HashSemiReductionExecutorTest, NotInOverANullBuildKeyEmitsNothing) {
         std::make_shared<ConstantExecutor>(
             std::vector<Row>{Row({Value()}), Row({Value(int64_t{1})})}),
         std::vector<slot_t>{0}, HashJoinMode::kInMemory,
-        JoinKind::kNullAwareAnti, /*right_width=*/1, /*left_width=*/2);
+        JoinKind::kNullAwareAnti, /*worker_count=*/1, /*right_width=*/1,
+        /*left_width=*/2);
     if (enable) {
       join->EnableSemiReduction();
     }
@@ -911,7 +915,7 @@ TEST_F(HashSemiReductionExecutorTest, DomainCapFallsBackWithoutChangingRows) {
         std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
         std::make_shared<ConstantExecutor>(std::move(build)),
         std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSemi,
-        /*right_width=*/1, /*left_width=*/2);
+        /*worker_count=*/1, /*right_width=*/1, /*left_width=*/2);
     join->EnableSemiReduction();
     EXPECT_EQ(SortedText(Drain(join.get())),
               (std::vector<std::string>{"1|10", "1|11", "2|20"}));
@@ -931,12 +935,12 @@ TEST_F(HashSemiReductionExecutorTest, DomainCapFallsBackWithoutChangingRows) {
       std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
       std::make_shared<ConstantExecutor>(std::move(build)),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSemi,
-      /*right_width=*/1, /*left_width=*/2);
+      /*worker_count=*/1, /*right_width=*/1, /*left_width=*/2);
   join->EnableSemiReduction();
   EXPECT_EQ(SortedText(Drain(join.get())),
             (std::vector<std::string>{"1|10", "1|11", "2|20"}));
   EXPECT_EQ(join->SemiReductionDescription(), "probe_key_domain");
-  EXPECT_EQ(restore, size_t{1} << 20);
+  EXPECT_EQ(HashJoin::SemiReductionMaxDomainKeysForTest(), restore);
 }
 
 TEST_F(HashSemiReductionExecutorTest, SpilledBuildSideAgreesWithThePlainPath) {
@@ -962,7 +966,8 @@ TEST_F(HashSemiReductionExecutorTest, SpilledBuildSideAgreesWithThePlainPath) {
     auto join = std::make_shared<HashJoin>(
         std::make_shared<ConstantExecutor>(probe), std::vector<slot_t>{0},
         std::make_shared<ConstantExecutor>(build), std::vector<slot_t>{0},
-        HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/3,
+        HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+        /*right_width=*/3,
         /*left_width=*/2);
     if (enable) {
       join->EnableSemiReduction();
@@ -1002,7 +1007,8 @@ TEST_F(HashSemiReductionExecutorTest, SpilledProbeSideAgreesWithThePlainPath) {
     auto join = std::make_shared<HashJoin>(
         std::make_shared<ConstantExecutor>(probe), std::vector<slot_t>{0},
         std::make_shared<ConstantExecutor>(build), std::vector<slot_t>{0},
-        HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/1,
+        HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+        /*right_width=*/1,
         /*left_width=*/3);
     if (enable) {
       join->EnableSemiReduction();
@@ -1055,7 +1061,8 @@ TEST_F(HashSemiReductionExecutorTest, ParallelProbeScanAgreesWithTheSerialOne) {
     auto join = std::make_shared<HashJoin>(
         std::move(probe), std::vector<slot_t>{0},
         std::make_shared<ConstantExecutor>(build), std::vector<slot_t>{0},
-        HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/1,
+        HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+        /*right_width=*/1,
         /*left_width=*/2);
     if (enable) {
       join->EnableSemiReduction();
@@ -1085,7 +1092,7 @@ TEST_F(HashSemiReductionExecutorTest, RowPositionsSurviveTheReduction) {
       std::make_shared<FullScan>(context_->txn_, *table_),
       std::vector<slot_t>{0}, std::make_shared<ConstantExecutor>(BuildRows()),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSemi,
-      /*right_width=*/1,
+      /*worker_count=*/1, /*right_width=*/1,
       /*left_width=*/2);
   join->EnableSemiReduction();
   std::vector<RowPosition> positions;
@@ -1109,7 +1116,7 @@ TEST_F(HashSemiReductionExecutorTest, RowPositionsSurviveTheReduction) {
       std::make_shared<FullScan>(context_->txn_, *table_),
       std::vector<slot_t>{0}, std::make_shared<ConstantExecutor>(BuildRows()),
       std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSemi,
-      /*right_width=*/1,
+      /*worker_count=*/1, /*right_width=*/1,
       /*left_width=*/2);
   std::vector<RowPosition> plain_positions;
   while (plain->Next(&row, &position)) {
@@ -1125,7 +1132,8 @@ TEST_F(HashSemiReductionExecutorTest, BatchPathAgreesWithTheRowPath) {
   auto join = std::make_shared<HashJoin>(
       std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
       std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/1,
+      HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+      /*right_width=*/1,
       /*left_width=*/2);
   join->EnableSemiReduction();
   DataChunk chunk;
@@ -1154,7 +1162,8 @@ TEST_F(HashSemiReductionExecutorTest, ExplainNamesTheReductionAndItsCounters) {
   auto join = std::make_shared<HashJoin>(
       std::make_shared<ConstantExecutor>(ProbeRows()), std::vector<slot_t>{0},
       std::make_shared<ConstantExecutor>(BuildRows()), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kSemi, /*right_width=*/1,
+      HashJoinMode::kInMemory, JoinKind::kSemi, /*worker_count=*/1,
+      /*right_width=*/1,
       /*left_width=*/2);
   join->EnableSemiReduction();
   ASSERT_EQ(Drain(join.get()).size(), 3U);

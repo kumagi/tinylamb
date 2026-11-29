@@ -17,6 +17,15 @@ waiting on an outer one.
    `tlcs_attach_mu_` before `catalog_mu_`.
 2. PageManager `blocks_mu_` (short map lookup/insert) → `Page` content latch
    (`PageRef`)
+2a. Layout-commit gate (`TransactionManager::layout_commit_mu_`): acquired at
+   the top of `PreCommit` (unique lock for DDL layout-generation checks such
+   as `CREATE INDEX`, shared lock for DML commits that mutate table
+   incarnations) and held across `RemoveWaitForEdgesOf` (7), `chain_mu_` (8),
+   `Logger::AddLog` (5), `CommitVersions()` (3, 6, 6a, transaction table lock),
+   and layout-generation bumps; released before `Abort()` and before
+   `WaitForWalDurable()`. Never acquire `layout_commit_mu_` while holding any
+   index gate, logger latch, version shard mutex, wait-for graph mutex,
+   transaction table lock, or `chain_mu_`.
 3. Index mutation gate(s) (`TransactionManager::AcquireIndexReadGuard` /
    `AcquireIndexWriteGuard`) → `PageManager` `trees_mu_` → per-tree
    `LsmTreeState::mutex`
@@ -37,9 +46,10 @@ waiting on an outer one.
 8. Transaction table lock → per-transaction `Transaction::chain_mu_` (the
    checkpoint's active-transaction snapshot iterates the registry and takes
    each transaction's chain mutex below it). WAL chain maintenance
-   (`AppendLog`, `PreCommit`'s commit record, `Abort`'s terminator) takes
-   ONLY the transaction's own chain mutex — never the table lock while
-   holding it (registry cleanup happens after the mutex is released).
+   (`AppendLog`, `PreCommit`'s commit record, `Abort`'s terminator) takes the
+   transaction's own chain mutex (with `PreCommit` optionally holding outer
+   `layout_commit_mu_` per 2a) — never the table lock while holding `chain_mu_`
+   (registry cleanup happens after the mutex is released).
 ```
 
 Timeout diagnostics (`RecordIntentWaitTimeout`) and reservation diagnostics

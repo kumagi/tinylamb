@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dac858c25c
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_AlternatingSign_CancelPairs
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dac858c25c.V1 (altTerm rows_alt)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (even_or_odd)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
@@ -27,13 +29,7 @@ private theorem range_succ_map_sum (f : Nat → Int) (n : Nat) :
   simp
 
 
-private def altTerm (c : Config) (i : Nat) : Int :=
-  (if i % 2 == 0 then (1 : Int) else -1) * (c.base + c.step * (i : Int))
 
-private theorem rows_alt (c : Config) :
-    (rows layout c).map Prod.snd = (List.range c.n).map (altTerm c) := by
-  unfold rows
-  simp [layout, altTerm]
 
 private theorem alt_sum_closed (c : Config) : ∀ n : Nat,
     ((List.range n).map (altTerm c)).sum = -c.step * ((n / 2 : Nat) : Int) +

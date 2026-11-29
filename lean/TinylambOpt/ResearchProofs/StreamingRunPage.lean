@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5981416ba9
 import TinylambOpt.ResearchGoals.StreamingRunPage
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d71b62bcc4
 
 /-!
 Proved
@@ -13,6 +14,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.StreamingRunPage`.
 -/
 
 namespace TinylambOpt.ResearchProofs.StreamingRunPage
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d71b62bcc4.V1 (bool_ne_false)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5981416ba9.V1 (beq_lt_true bneq_gt_false bneq_gt_true cmpInt_gt cmpInt_lt)
 
 open TinylambOpt.ResearchGoals.StreamingRunPage
@@ -1243,10 +1245,6 @@ private def ValidBlocks (bs : List (List Row)) : Prop :=
   (∀ b ∈ bs, ∀ x ∈ b, ∀ y ∈ b, x.pkey = y.pkey) ∧
     List.Pairwise (fun A B : List Row => ∀ a ∈ A, ∀ b ∈ B, a.pkey < b.pkey) bs
 
-private theorem beq_false_of_not (b : Bool) (h : ¬ b = true) : b = false := by
-  cases b with
-  | true => exact absurd rfl h
-  | false => rfl
 
 private theorem any_some {α : Type} (f : α → Bool) (x : α) : (some x).any f = f x := rfl
 
@@ -1588,7 +1586,7 @@ private theorem obs_flush_feed_block {s : Cursor} (B : List Row) (p : Int)
                 rw [beq_iff_eq.mp hb2] at hc
                 simp [rowKey, hcp] at hc
               exact False.elim hbad
-            · exact beq_false_of_not _ hb2
+            · exact bool_ne_false _ hb2
           have hfirst : emit s c = {s with stopped := true} :=
             emit_need_zero_stop hst (by simp [hskip]) hneed hbnc
           rw [hcse, List.foldl_cons, hfirst, fold_emit_stopped (by simp)]
@@ -1603,7 +1601,7 @@ private theorem obs_flush_feed_block {s : Cursor} (B : List Row) (p : Int)
               pending := (b :: t).reverse,
               peak := max s.peak (b :: t).length } := by
           have := fold_feed_buffer (b :: t) p hst (fun x hx => absurd hx (by simp [hp])) hB
-            (beq_false_of_not _ hc) (by simp [hp])
+            (bool_ne_false _ hc) (by simp [hp])
           rwa [hp, List.append_nil, List.length_nil, Nat.add_zero] at this
         have hh : flush { s with
               pending := (b :: t).reverse,

@@ -684,11 +684,19 @@ Status HashAggregateExecutor::BuildSerial() {
         RETURN_IF_FAIL(AppendToPartition(image));
         continue;
       }
-      const size_t bytes = EstimateRowBytes(image) + sizeof(RowPosition);
+      // Before partitioning, each row is resident both in the group table /
+      // accumulators and in `buffer_` (so a later spill can replay it). Charge
+      // both residencies so spill triggers before actual memory exceeds the
+      // configured budget.
+      const size_t row_bytes = EstimateRowBytes(image);
+      const size_t table_bytes = row_bytes + sizeof(RowPosition);
+      const size_t replay_bytes = row_bytes;
+      const size_t bytes = table_bytes + replay_bytes;
       const bool over_groups = table_.size() >= group_capacity_;
       const bool over_bytes =
           (options_.memory_budget_bytes != 0 &&
-           charge.Bytes() + bytes > options_.memory_budget_bytes) ||
+           (bytes > options_.memory_budget_bytes ||
+            charge.Bytes() > options_.memory_budget_bytes - bytes)) ||
           !QueryMemoryBudget::Global().CanReserve(bytes);
       if (over_groups || over_bytes) {
         // The group table is this shape's memory, and the buffered rows exist
@@ -714,6 +722,8 @@ Status HashAggregateExecutor::BuildSerial() {
     return GetStatus();
   }
   if (!partitioning) {
+    buffer_.clear();
+    buffer_.shrink_to_fit();
     // A scalar payload has exactly one group even over an empty input.
     if (table_.empty() && group_keys_.empty()) {
       ASSIGN_OR_RETURN(size_t, scalar_group,

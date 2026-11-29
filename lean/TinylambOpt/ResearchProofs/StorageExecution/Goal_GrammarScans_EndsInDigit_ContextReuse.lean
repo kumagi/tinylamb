@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_1c7d34f3e4
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_ContextReuse
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_1c7d34f3e4.V1 (power_length replicate_succ_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V3 (applyT_chain)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (applyT_power_zero chain_length getD_range)
 
@@ -61,16 +63,6 @@ example : check := by native_decide
 -/
 
 
-private theorem power_length (n : Nat) (t : Table) : (power n t).length = t.length := by
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-      unfold power
-      by_cases hn : n = 0
-      · simp [hn]
-      · simp only [hn, dite_false]
-        have hlt : n / 2 < n := Nat.div_lt_self (Nat.pos_of_ne_zero hn) (by decide)
-        have ihh := ih (n / 2) hlt
-        by_cases he : n % 2 == 0 <;> simp [he, chain_length, ihh]
 
 private theorem compile_length (x : Rope) : (compile reader x).length = reader.states := by
   induction x with
@@ -98,9 +90,6 @@ private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
   | nil => simp
   | cons x xs ih => simp [ih]
 
-private theorem replicate_succ_append (n : Nat) (xs : Bytes) :
-    List.replicate (n + 1) xs = List.replicate n xs ++ [xs] := by
-  simpa using (List.replicate_append_replicate (n := n) (a := xs) (m := 1)).symm
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :
     ((List.replicate (n + 1) xs).flatten).foldl reader.step q =

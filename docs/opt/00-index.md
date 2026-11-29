@@ -146,10 +146,10 @@
 | `constant_unnest_to_values` | 現行登録 | draft |
 | `limit_prefix_ordered_window` | 現行登録 | draft |
 | `limit_prefix_unordered_window` | 現行登録 | draft |
-| `disjoint_union_group_by_bypass` | 現行登録 | draft |
-| `outer_to_anti_join_through_inner_join` | 現行登録 | draft |
-| `self_join_agg_to_window` | 現行登録 | draft |
-| `eager_distinct_fact_keys_before_join` | 現行登録 | draft |
+| `disjoint_union_group_by_bypass` | 現行登録 | 未執筆 |
+| `outer_to_anti_join_through_inner_join` | 現行登録 | 未執筆 |
+| `self_join_agg_to_window` | 現行登録 | 未執筆 |
+| `eager_distinct_fact_keys_before_join` | 現行登録 | 未執筆 |
 
 ### 実装 Rule(46 本)
 

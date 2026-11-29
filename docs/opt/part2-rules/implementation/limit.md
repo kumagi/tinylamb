@@ -53,7 +53,7 @@ if (children.size() != 1) {
 
 ### 1. TopN 融合経路
 
-子プランが `SortPlan` であり、かつ `limit_count != 0` の場合、ソートキーを継承して `TopNPlan` を構築します。
+子プランが `SortPlan` であり、かつ `limit_count != 0` の場合、ソートキーと `logical.with_ties` を継承して `TopNPlan` を構築し、`LimitReadRows` / `LimitOutputRows` でコストと推定行数を算出します（なお、直後の `logical.with_ties && logical.limit_count != 0` による打ち切りガードは通常の `LimitPlan` 経路にのみ適用されます）。
 
 ```cpp
 if (logical.limit_count != 0) {
@@ -69,14 +69,18 @@ if (logical.limit_count != 0) {
     }
     Plan topn = std::make_shared<TopNPlan>(
         sort->Child(), std::move(keys), logical.limit_count,
-        logical.limit_offset, /*with_ties=*/false,
+        logical.limit_offset, logical.with_ties,
         logical.prior_limit_offset);
-    return std::vector<PlanAlternative>{PlanAlternative{
-        .plan = std::move(topn),
-        .local_cost = children[0].estimated_rows,
-        .estimated_rows = static_cast<double>(
-            std::min(children[0].estimated_rows,
-                     static_cast<double>(logical.limit_count)))}};
+    const double rows = LimitReadRows(children[0].estimated_rows,
+                                      logical.limit_count,
+                                      logical.limit_offset);
+    const double emitted = LimitOutputRows(children[0].estimated_rows,
+                                           logical.limit_count,
+                                           logical.limit_offset);
+    return std::vector<PlanAlternative>{
+        PlanAlternative{.plan = std::move(topn),
+                        .local_cost = rows,
+                        .estimated_rows = emitted}};
   }
 }
 ```

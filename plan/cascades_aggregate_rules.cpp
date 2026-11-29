@@ -183,10 +183,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
               input_relations,
               "idempotent_agg_semi:" + GroupIdsTag({survivor_id, other_id}) +
                   PredicateTag(join_expr.predicate));
-          InheritBranchLocal(memo, semi_group, group);
           if (semi_group == group || semi_group == input_id) {
             continue;
           }
+          InheritBranchLocal(memo, semi_group, group);
           memo.AddExpression(
               semi_group,
               LogicalExpression{.operation = LogicalOperator::kSemiJoin,
@@ -355,10 +355,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
               input_relations,
               "sel-having-extremum:" + GroupIdsTag({input_id}) +
                   combined_pushed->ToString());
-          InheritBranchLocal(memo, filtered, group);
           if (filtered == group || filtered == agg_id || filtered == input_id) {
             continue;
           }
+          InheritBranchLocal(memo, filtered, group);
           memo.AddExpression(
               filtered,
               LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -368,10 +368,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
               group_relations,
               "agg-having-extremum-pushed:" + GroupIdsTag({filtered}) +
                   TargetListFingerprint(aggregation.target_list));
-          InheritBranchLocal(memo, new_agg, group);
           if (new_agg == group || new_agg == filtered) {
             continue;
           }
+          InheritBranchLocal(memo, new_agg, group);
           LogicalExpression pushed_agg = aggregation;
           pushed_agg.children = {filtered};
           memo.AddExpression(new_agg, std::move(pushed_agg));
@@ -516,11 +516,11 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 join_relations,
                 "demoted_outer_having:" + GroupIdsTag({left_id, right_id}) +
                     PredicateTag(join_expr.predicate));
-            InheritBranchLocal(memo, inner_join_group, group);
             if (inner_join_group == group || inner_join_group == agg_id ||
                 inner_join_group == join_group_id) {
               continue;
             }
+            InheritBranchLocal(memo, inner_join_group, group);
             const bool has_pred = join_expr.predicate && *join_expr.predicate;
             memo.AddExpression(
                 inner_join_group,
@@ -538,10 +538,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 group_relations,
                 "agg-over-demoted-outer:" + GroupIdsTag({inner_join_group}) +
                     *target_fingerprint);
-            InheritBranchLocal(memo, new_agg, group);
             if (new_agg == group || new_agg == inner_join_group) {
               continue;
             }
+            InheritBranchLocal(memo, new_agg, group);
             LogicalExpression agg_over_inner = aggregation;
             agg_over_inner.children = {inner_join_group};
             memo.AddExpression(new_agg, std::move(agg_over_inner));
@@ -881,11 +881,11 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 side_relations, "eager_pre_agg:" + GroupIdsTag({pre_input_id}) +
                                     pre_key_tag +
                                     TargetListFingerprint(pre_targets));
-            InheritBranchLocal(memo, pre_agg_group, group);
             if (pre_agg_group == group || pre_agg_group == input_id ||
                 pre_agg_group == side_id) {
               continue;
             }
+            InheritBranchLocal(memo, pre_agg_group, group);
             memo.AddExpression(
                 pre_agg_group,
                 LogicalExpression{
@@ -900,10 +900,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 input_relations,
                 "eager_agg_join:" + GroupIdsTag({new_left, new_right}) +
                     PredicateTag(join_expr.predicate));
-            InheritBranchLocal(memo, post_join_group, group);
             if (post_join_group == group || post_join_group == input_id) {
               continue;
             }
+            InheritBranchLocal(memo, post_join_group, group);
             memo.AddExpression(
                 post_join_group,
                 LogicalExpression{.operation = LogicalOperator::kJoin,
@@ -957,8 +957,9 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
         if (group_key_cols.empty()) {
           return;
         }
-        // Copy by value: EnsureDerivedGroup below may reallocate
-        // memo.groups_.
+        // Reference bind only: caller ExploreGroup copies `expression` by value
+        // before invoking Rule::Apply, so `orig` survives memo.groups_
+        // reallocation in EnsureDerivedGroup below.
         const LogicalExpression& orig = expression;
         const std::vector<LogicalExpression> union_candidates =
             memo.Get(input_id).expressions;
@@ -1051,10 +1052,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
             const GroupId branch_agg = memo.EnsureDerivedGroup(
                 branch_rels, "disjoint_union_agg_branch_" + std::to_string(i) +
                                  ":" + std::to_string(branch_id) + ":" + fp);
-            InheritBranchLocal(memo, branch_agg, group);
             if (branch_agg == branch_id || branch_agg == group) {
               break;
             }
+            InheritBranchLocal(memo, branch_agg, group);
             LogicalExpression branch_expr = orig;
             branch_expr.children = {branch_id};
             memo.AddExpression(branch_agg, std::move(branch_expr));
@@ -1221,10 +1222,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                   ac_rels_vec,
                   "anti_thru_inner_ac:" + GroupIdsTag({a_id, c_id}) +
                       PredicateTag(join_c.predicate));
-              InheritBranchLocal(memo, ac_join_group, group);
               if (ac_join_group == group || ac_join_group == input_id) {
                 continue;
               }
+              InheritBranchLocal(memo, ac_join_group, group);
               memo.AddExpression(
                   ac_join_group,
                   LogicalExpression{.operation = LogicalOperator::kJoin,
@@ -1248,10 +1249,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                     input_relations, "outer_to_anti_base_thru:" +
                                          GroupIdsTag({ac_join_group, b_id}) +
                                          PredicateTag(ojoin.predicate));
-                InheritBranchLocal(memo, anti_group, group);
                 if (anti_group == group || anti_group == input_id) {
                   continue;
                 }
+                InheritBranchLocal(memo, anti_group, group);
                 memo.AddExpression(
                     anti_group,
                     LogicalExpression{.operation = LogicalOperator::kAntiJoin,
@@ -1647,11 +1648,11 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 const GroupId win_base = memo.EnsureDerivedGroup(
                     out_rels, "self_join_win_base:" +
                                   GroupIdsTag({s_id, agg_id}) + shared_table);
-                InheritBranchLocal(memo, win_base, group);
                 if (win_base == group || win_base == s_id ||
                     win_base == agg_id) {
                   continue;
                 }
+                InheritBranchLocal(memo, win_base, group);
                 memo.AddExpression(
                     win_base,
                     LogicalExpression{.operation = LogicalOperator::kScan,
@@ -1660,10 +1661,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 const GroupId win_group = memo.EnsureDerivedGroup(
                     out_rels, "self_join_win:" + GroupIdsTag({win_base}) +
                                   win_col_name + "=" + win_call->ToString());
-                InheritBranchLocal(memo, win_group, group);
                 if (win_group == group || win_group == win_base) {
                   continue;
                 }
+                InheritBranchLocal(memo, win_group, group);
                 memo.AddExpression(
                     win_group,
                     LogicalExpression{.operation = LogicalOperator::kWindow,
@@ -1677,11 +1678,11 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 const GroupId new_sel_group = memo.EnsureDerivedGroup(
                     out_rels, "self_join_win_sel:" + GroupIdsTag({win_group}) +
                                   new_sel_pred->ToString());
-                InheritBranchLocal(memo, new_sel_group, group);
                 if (new_sel_group == group || new_sel_group == win_group ||
                     new_sel_group == win_base) {
                   continue;
                 }
+                InheritBranchLocal(memo, new_sel_group, group);
                 memo.AddExpression(
                     new_sel_group,
                     LogicalExpression{.operation = LogicalOperator::kSelection,
@@ -1850,10 +1851,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                   const GroupId fact_proj_group = memo.EnsureDerivedGroup(
                       fact_rels_vec, "eager_distinct_fact_proj:" +
                                          GroupIdsTag({fact_id}) + fk_tag);
-                  InheritBranchLocal(memo, fact_proj_group, group);
                   if (fact_proj_group == group || fact_proj_group == fact_id) {
                     continue;
                   }
+                  InheritBranchLocal(memo, fact_proj_group, group);
                   memo.AddExpression(
                       fact_proj_group,
                       LogicalExpression{
@@ -1865,11 +1866,11 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                       fact_rels_vec,
                       "eager_distinct_fact:" + GroupIdsTag({fact_proj_group}) +
                           fk_tag);
-                  InheritBranchLocal(memo, fact_dist_group, group);
                   if (fact_dist_group == group ||
                       fact_dist_group == fact_proj_group) {
                     continue;
                   }
+                  InheritBranchLocal(memo, fact_dist_group, group);
                   memo.AddExpression(
                       fact_dist_group,
                       LogicalExpression{.operation = LogicalOperator::kDistinct,
@@ -1883,10 +1884,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                       j1_rels, "eager_distinct_post_j1:" +
                                    GroupIdsTag({new_j1_left, new_j1_right}) +
                                    PredicateTag(j1.predicate));
-                  InheritBranchLocal(memo, new_j1_group, group);
                   if (new_j1_group == group || new_j1_group == j1_id) {
                     continue;
                   }
+                  InheritBranchLocal(memo, new_j1_group, group);
                   memo.AddExpression(
                       new_j1_group,
                       LogicalExpression{.operation = LogicalOperator::kJoin,
@@ -1901,10 +1902,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                       j2_rels, "eager_distinct_post_j2:" +
                                    GroupIdsTag({new_j2_left, new_j2_right}) +
                                    PredicateTag(j2.predicate));
-                  InheritBranchLocal(memo, new_j2_group, group);
                   if (new_j2_group == group || new_j2_group == j2_id) {
                     continue;
                   }
+                  InheritBranchLocal(memo, new_j2_group, group);
                   memo.AddExpression(
                       new_j2_group,
                       LogicalExpression{.operation = LogicalOperator::kJoin,
@@ -1918,10 +1919,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                       "eager_distinct_post_proj:" +
                           GroupIdsTag({new_j2_group}) +
                           TargetListFingerprint(new_proj.target_list));
-                  InheritBranchLocal(memo, new_proj_group, group);
                   if (new_proj_group == group || new_proj_group == proj_id) {
                     continue;
                   }
+                  InheritBranchLocal(memo, new_proj_group, group);
                   memo.AddExpression(new_proj_group, std::move(new_proj));
 
                   LogicalExpression new_dist = orig_dist;

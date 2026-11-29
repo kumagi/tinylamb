@@ -525,8 +525,22 @@ bool MapsToExactEqualityKey(const Schema& left, const Schema& right,
 
 namespace {
 
+// Matches the timestamp-shape check in expression/binary_expression.hpp: two
+// VARCHAR values with different timezone offsets representing the same instant
+// compare equal in the AST, so raw-byte hash/merge join keys are unsafe.
+bool LooksLikeTimestampText(const Value& cell) {
+  if (cell.IsNull() || cell.type != ValueType::kVarChar) {
+    return false;
+  }
+  const std::string_view text = cell.AsStringView();
+  return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
+         (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
+         text[16] == ':';
+}
+
 // A VARCHAR's collation can live on the value without being declared by the
-// schema. A raw-byte hash key is unsafe if either input carries a collation.
+// schema. A raw-byte hash key is unsafe if either input carries a collation
+// or timestamp-shaped text whose equality normalizes timezone offsets.
 StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
   // `uniform_cell_types` only promises the declared ValueType for non-NULL
   // cells; inspect the actual cells so a COLLATE tag can never be missed.
@@ -547,7 +561,9 @@ StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
       const auto& values = chunk.columns[column];
       for (size_t row = 0; row < chunk.rows; ++row) {
         values.WriteValueInto(row, &cell);
-        if (!cell.IsNull() && (cell.IsCaseInsensitive() || cell.IsInterval())) {
+        if (!cell.IsNull() &&
+            (cell.IsCaseInsensitive() || cell.IsInterval() ||
+             LooksLikeTimestampText(cell))) {
           return true;
         }
       }
@@ -556,7 +572,8 @@ StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
   }
   const auto collated = [column](const Row& row) {
     return column < row.Count() && !row[column].IsNull() &&
-           (row[column].IsCaseInsensitive() || row[column].IsInterval());
+           (row[column].IsCaseInsensitive() || row[column].IsInterval() ||
+            LooksLikeTimestampText(row[column]));
   };
   if (!relation.HasSpill()) {
     return std::ranges::any_of(relation.rows, collated);

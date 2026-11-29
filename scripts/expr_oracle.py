@@ -17,8 +17,8 @@ those, printing OK/ERROR/UNKNOWN per case. Compare its verdict with the
 the engine or this script.
 
 Output per case: `OK <value>`, `ERROR <message>`, or `UNKNOWN <reason>`.
-UNKNOWN means this script does not model the case (e.g. float MOD); it is
-a deliberate abstention, never a pass or fail.
+UNKNOWN means this script does not model the case (e.g. non-equality string
+comparison); it is a deliberate abstention, never a pass or fail.
 
 Semantic mapping ([PY-DIFF] = differs from raw Python):
 - NULL: typed ((n int|float|bool|string)); propagates through arithmetic,
@@ -131,6 +131,12 @@ def arith(op, a, b):
 def compare(op, a, b):
     if is_null(a) or is_null(b):
         return Null("bool")
+    # Mixed INT64/FLOAT64 comparison coerces both operands to IEEE-754 double,
+    # matching the C++ engine rather than Python's exact int-vs-float rules.
+    if (isinstance(a, float) and isinstance(b, int) and not isinstance(b, bool)) or (
+        isinstance(b, float) and isinstance(a, int) and not isinstance(a, bool)
+    ):
+        a, b = float(a), float(b)
     if isinstance(a, float) and isinstance(b, float):
         import math
         if math.isnan(a) or math.isnan(b):
@@ -270,17 +276,47 @@ def eval_cast(tag, v):
             if rounded >= 2**63 or rounded < -(2**63):
                 raise OracleError("int overflow casting from float")
             return check_int_range(rounded)
+        if isinstance(v, str):
+            s = v.strip()
+            # Match C++ CastExpression: trim whitespace, allow optional +/- on
+            # both 0x/0X hex and base-10, and reject Python's '_' digit
+            # separators.
+            if re.fullmatch(r"[+-]?0[xX][0-9a-fA-F]+", s):
+                parsed = int(s, 16)
+            elif re.fullmatch(r"[+-]?[0-9]+", s):
+                parsed = int(s, 10)
+            else:
+                raise OracleError("cannot cast string to INT64")
+            return check_int_range(parsed)
         raise OracleError("cannot cast to INT64")
     if tag == "cast-float":
         if isinstance(v, bool):
             return float(v)
         if isinstance(v, (int, float)):
             return float(v)
+        if isinstance(v, str):
+            try:
+                return float(v.strip())
+            except ValueError:
+                raise OracleError("cannot cast string to FLOAT64")
         raise OracleError("cannot cast to FLOAT64")
     if tag == "cast-bool":
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s in ("true", "t", "1"):
+                return True
+            if s in ("false", "f", "0"):
+                return False
+            raise OracleError("cannot cast string to BOOL")
         t = truthy(v)
         return Null("bool") if t is None else t
     if tag == "cast-string":
+        if isinstance(v, str):
+            return v
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, int):
+            return str(v)
         return render(v)
     raise OracleError("unknown cast: " + tag)
 
@@ -387,6 +423,8 @@ def eval_node(node):
         vals = [eval_node(a) for a in node[1:]]
         if any(is_null(v) for v in vals):
             return Null("int")
+        if any(isinstance(v, float) and math.isnan(v) for v in vals):
+            return float("nan")
         try:
             return max(vals) if op == "greatest" else min(vals)
         except TypeError:
@@ -479,10 +517,18 @@ def eval_node(node):
                 raise OracleError("integer overflow in " + op.upper())
             return -res if a < 0 else res
         if isinstance(a, float):
-            if math.isnan(a):
+            if math.isnan(a) or math.isinf(a):
                 return a
+            # Match engine saturation thresholds for extreme precision digits
+            # instead of letting 10.0**digits raise OverflowError or divide by 0.
+            if digits > 308:
+                return a
+            if digits < -308:
+                return math.copysign(0.0, a)
             factor = 10.0**digits
             x = a * factor
+            if math.isinf(x):
+                return a
             if op == "round":
                 # std::round: half away from zero.
                 res = math.copysign(math.floor(abs(x) + 0.5), x)
@@ -538,7 +584,8 @@ def eval_node(node):
                 return float("nan")
             return math.copysign(float("inf"), lf)
         res = lf / rf
-        if op == "safe_divide" and (math.isinf(res) or math.isnan(res)):
+        if (op == "safe_divide" and math.isfinite(lf) and math.isfinite(rf) and
+                (math.isinf(res) or math.isnan(res))):
             return Null("float")
         return res
     if op == "sqrt":
@@ -650,7 +697,7 @@ def eval_node(node):
         a = eval_node(node[1])
         if is_null(a):
             return Null("int")
-        return a.encode()[0] if a else 0
+        return ord(a[0]) if a else 0
     if op == "unicode":
         a = eval_node(node[1])
         if is_null(a):
@@ -692,12 +739,13 @@ def eval_node(node):
         a = eval_node(node[1])
         if is_null(a):
             return Null("string")
-        # Engine applies C toupper/tolower per byte (ASCII-only).
-        if op == "upper":
-            return "".join(
-                chr(ord(c) - 32) if "a" <= c <= "z" else c for c in a)
-        return "".join(
-            chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in a)
+        # Engine applies 1:1 per-codepoint std::ctype<wchar_t>::toupper/tolower
+        # (non-expanding: e.g. 'ß' stays 'ß' rather than expanding to 'SS').
+        out = []
+        for ch in a:
+            mapped = ch.upper() if op == "upper" else ch.lower()
+            out.append(mapped if len(mapped) == 1 else ch)
+        return "".join(out)
     if op in ("trim", "ltrim", "rtrim"):
         s = eval_node(node[1])
         cutset = eval_node(node[2]) if len(node) > 2 else " \t\n\r\x0b\x0c"
@@ -729,8 +777,8 @@ def eval_node(node):
         needle = eval_node(node[2])
         if is_null(hay) or is_null(needle):
             return Null("int")
-        # Engine searches bytes; encode both for multi-byte parity.
-        pos = hay.encode().find(needle.encode())
+        # Engine counts Unicode code points (1-based; 0 when absent).
+        pos = hay.find(needle)
         return 0 if pos < 0 else pos + 1
     if op in ("lpad", "rpad"):
         s = eval_node(node[1])

@@ -1301,7 +1301,9 @@ TEST(GroupedAggregateTest, AKeylessPayloadNeedsNoInputOrder) {
 TEST(GroupedAggregateTest, ParallelHashBuildReportsNonStandardWorkerFailure) {
   class ThrowingBatch final : public ExecutorBase {
    public:
-    size_t NextBatch(DataChunk* /*destination*/, size_t /*max_rows*/) override { throw 5; }
+    size_t NextBatch(DataChunk* /*destination*/, size_t /*max_rows*/) override {
+      throw 5;
+    }
     void Dump(std::ostream& /*o*/, int /*indent*/) const override {}
   };
 
@@ -1693,6 +1695,39 @@ TEST(AggregateGroupTableTest, StateArenaAndBorrowedKeysSpanBlockBoundaries) {
     const int64_t expected = k < 100 ? 2 : (k < 300 ? 5 : 3);
     EXPECT_EQ(out.Value()[1].AsInt64(), expected) << "group key " << k;
   }
+}
+
+TEST(GroupedAggregateTest, ReplayBufferIsChargedAgainstMemoryBudget) {
+  // 4 rows with a single group key so group_capacity_ is never the trigger;
+  // only the byte budget decides whether BuildSerial spills.
+  const std::vector<Row> rows = MakeManyRows(1, 4);
+  ASSERT_EQ(rows.size(), 4U);
+  const size_t single_row_bytes = EstimateRowBytes(rows.front());
+  const size_t single_pass_bytes =
+      rows.size() * (single_row_bytes + sizeof(RowPosition));
+
+  // A budget that fits only the table-side estimate (1x) must spill once the
+  // replay buffer's residency is accounted for too.
+  GroupedAggregateOptions tight;
+  tight.memory_budget_bytes = single_pass_bytes;
+  tight.spill_partition_count = 4;
+  const auto tight_exec =
+      HashShape(rows, {Key("k")}, {CountStar(), Sum(V())}, nullptr, tight);
+  const Collected tight_out = Collect(tight_exec);
+  ASSERT_EQ(tight_out.status, Status::kSuccess);
+  EXPECT_TRUE(tight_exec->Spilled());
+
+  // A generous budget that covers both table and replay buffer stays in memory.
+  GroupedAggregateOptions generous;
+  generous.memory_budget_bytes =
+      (rows.size() * ((2 * single_row_bytes) + sizeof(RowPosition))) + 1024;
+  generous.spill_partition_count = 4;
+  const auto generous_exec =
+      HashShape(rows, {Key("k")}, {CountStar(), Sum(V())}, nullptr, generous);
+  const Collected generous_out = Collect(generous_exec);
+  ASSERT_EQ(generous_out.status, Status::kSuccess);
+  EXPECT_FALSE(generous_exec->Spilled());
+  EXPECT_EQ(tight_out.rows, generous_out.rows);
 }
 
 }  // namespace tinylamb

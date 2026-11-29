@@ -1151,7 +1151,7 @@ std::string ConstantSql(const Value& v, GenType type) {
   // Bools are stored as INT64 0/1, so inspect the generated type before the
   // generic INT64 formatter below.
   if (type == GenType::kBool) {
-    return v.value.int_value != 0 ? "TRUE" : "FALSE";
+    return v.Truthy() ? "TRUE" : "FALSE";
   }
   if (v.type == ValueType::kInt64) {
     // P668/5037 harness fidelity: an unsigned-tagged (collation tag 3) leaf
@@ -1765,7 +1765,7 @@ std::string CheckSimplifyEquivalence(const Expression& expr) {
   try {
     ExpressionRuleSet rules = ExpressionRuleSet::Default();
     rules.Remove("inner_join_not_null_inference");
-    rewritten = ExpressionRewriter(std::move(rules)).Rewrite(expr);
+    rewritten = ExpressionRewriter(rules).Rewrite(expr);
     rewritten = RewriteTypedArithmetic(rewritten, Schema());
   } catch (const std::exception& error) {
     return std::string("rewriter threw: ") + error.what() +

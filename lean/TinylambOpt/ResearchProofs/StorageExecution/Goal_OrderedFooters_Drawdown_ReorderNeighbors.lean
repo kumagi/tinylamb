@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1da8da173d
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_147a0992de
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -15,13 +16,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_ReorderNeighbors
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_147a0992de.V1 (mn)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1da8da173d.V1 (peak_cons)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.Drawdown
 open TinylambOpt.ResearchGoals.Compression.Wire
 
-private def mn (xs : List Nat) : Nat := xs.min?.getD 0
 
 private def dd (xs : List Nat) : Nat :=
   peak (xs.zipIdx.map (fun (x,i) => x - ((xs.drop i).min?.getD x)))

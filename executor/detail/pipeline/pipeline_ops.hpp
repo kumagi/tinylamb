@@ -52,9 +52,15 @@ class ChunkVectorSource final : public PipelineSource {
 
 class RowVectorSource final : public PipelineSource {
  public:
-  explicit RowVectorSource(std::vector<Row> rows,
-                           std::string label = "RowVector")
-      : rows_(std::move(rows)), label_(std::move(label)) {}
+  explicit RowVectorSource(
+      std::vector<Row> rows, std::string label = "RowVector",
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+      std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
+          std::nullopt)
+      : rows_(std::move(rows)),
+        label_(std::move(label)),
+        guard_(std::move(guard)),
+        grant_cache_(std::move(grant_cache)) {}
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
@@ -64,6 +70,8 @@ class RowVectorSource final : public PipelineSource {
   std::vector<Row> rows_;
   size_t idx_{0};
   std::string label_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
 class SpillableStoreSource final : public PipelineSource {

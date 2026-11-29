@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4f71c16943
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3bb3f6ddef
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_HubWithChords_ChordComponents
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3bb3f6ddef.V1 (rsum_const_mul)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_dee3cb1d42.V1 (rsum_congr rsum_mul_const)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4f71c16943.V1 (integrate_congr integrate_perm integrate_swap put_comm_ne put_same put_self rsum rsum_comm rsum_succ sum_add sum_congr sum_mul_left sum_mul_right sum_swap sum_zero)
 
@@ -35,8 +37,6 @@ open TinylambOpt.ResearchGoals.Frontiers.Contractions (total dot)
 
 
 
-private theorem rsum_const_mul (n : Nat) (c : Int) (f : Nat → Int) :
-    rsum n (fun i => c * f i) = c * rsum n f := sum_mul_left (List.range n) c f
 
 
 

@@ -1,21 +1,22 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "common/platform/process.hpp"
 #include "query/sql_aggregate_fuzzer.hpp"
 
-#include <filesystem>
-#include <system_error>
 #include <dirent.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -37,10 +38,10 @@ std::vector<std::string> ListTestFiles(const std::string& dir) {
 }
 
 void RunSeededAggregateRange(uint32_t begin_seed, uint32_t end_seed) {
-  int group_queries = 0;
-  int window_queries = 0;
-  int primary_key_group_queries = 0;
-  const int count = static_cast<int>(end_seed - begin_seed);
+  uint64_t group_queries = 0;
+  uint64_t window_queries = 0;
+  uint64_t primary_key_group_queries = 0;
+  const uint64_t count = static_cast<uint64_t>(end_seed - begin_seed);
   for (uint32_t seed = begin_seed; seed < end_seed; ++seed) {
     std::mt19937 rng(seed);
     AggStats stats;
@@ -58,35 +59,56 @@ void RunSeededAggregateRange(uint32_t begin_seed, uint32_t end_seed) {
                           << SerializeAggregateTest(seed, trace, "seeded run")
                           << "\n"
                           << report;
-    group_queries += stats.group_queries;
-    window_queries += stats.window_queries;
-    primary_key_group_queries += stats.primary_key_group_queries;
+    group_queries += static_cast<uint64_t>(stats.group_queries);
+    window_queries += static_cast<uint64_t>(stats.window_queries);
+    primary_key_group_queries +=
+        static_cast<uint64_t>(stats.primary_key_group_queries);
   }
-  EXPECT_GT(group_queries, count) << "GROUP BY oracle almost never ran";
-  EXPECT_GT(window_queries, 0) << "window oracle never ran";
+  if (count >= 8) {
+    EXPECT_GT(group_queries, count) << "GROUP BY oracle almost never ran";
+    EXPECT_GT(window_queries, 0U) << "window oracle never ran";
+  } else if (count > 0) {
+    EXPECT_GT(group_queries + window_queries, 0U)
+        << "aggregate/window oracle never ran";
+  }
   EXPECT_EQ(primary_key_group_queries, count);
 }
 
 }  // namespace
 
 TEST(SqlAggregateFuzzer, SeededAggregatesMatchMirrorShard0) {
-  uint32_t end_seed = 24;
+  constexpr uint32_t kMaxFuzzIters = 10000;
+  uint32_t end_seed = 8;
   if (const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS")) {
     char* end = nullptr;
     errno = 0;
     const unsigned long parsed = std::strtoul(scale, &end, 10);
-    if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
-        parsed <= std::numeric_limits<uint32_t>::max()) {
-      end_seed = static_cast<uint32_t>(parsed);
+    if (errno == 0 && end != scale && *end == '\0' && parsed > 0) {
+      end_seed =
+          static_cast<uint32_t>(std::min<unsigned long>(parsed, kMaxFuzzIters));
     }
   }
   RunSeededAggregateRange(0, end_seed);
 }
 
 TEST(SqlAggregateFuzzer, SeededAggregatesMatchMirrorShard1) {
-  // Keep the fixed 24..48 range even when shard0's env override is set;
-  // skipping it silently used to drop those regression seeds entirely.
-  RunSeededAggregateRange(24, 48);
+  RunSeededAggregateRange(8, 16);
+}
+
+TEST(SqlAggregateFuzzer, SeededAggregatesMatchMirrorShard2) {
+  RunSeededAggregateRange(16, 24);
+}
+
+TEST(SqlAggregateFuzzer, SeededAggregatesMatchMirrorShard3) {
+  RunSeededAggregateRange(24, 32);
+}
+
+TEST(SqlAggregateFuzzer, SeededAggregatesMatchMirrorShard4) {
+  RunSeededAggregateRange(32, 40);
+}
+
+TEST(SqlAggregateFuzzer, SeededAggregatesMatchMirrorShard5) {
+  RunSeededAggregateRange(40, 48);
 }
 
 TEST(SqlAggregateFuzzer, TestFileRoundTripDetectsMismatch) {
@@ -132,7 +154,8 @@ TEST(SqlAggregateFuzzer, TestFileRoundTripDetectsMismatch) {
 // TINYLAMB_AGGREGATE_REGRESSION_DIR at a directory to enable; with no
 // directory the test passes trivially.
 TEST(SqlAggregateFuzzer, ReplayCommittedRegressionFiles) {
-  const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_AGGREGATE_REGRESSION_DIR");
+  const char* dir =
+      ::tinylamb::platform::GetEnv("TINYLAMB_AGGREGATE_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "skipped";
   }

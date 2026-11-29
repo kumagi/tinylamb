@@ -460,15 +460,30 @@ bool WantsWrite(uint32_t interest) { return (interest & kPollWritable) != 0U; }
 
 bool ApplyInterest(int kq, int fd, uint32_t before, uint32_t after,
                    bool fresh) {
+  enum class ReadAction { kNone, kAdded, kRemoved };
+  ReadAction read_action = ReadAction::kNone;
   if (WantsRead(after) && (fresh || !WantsRead(before))) {
     if (!ChangeFilter(kq, fd, EVFILT_READ, true)) return false;
+    read_action = ReadAction::kAdded;
   } else if (!WantsRead(after) && (fresh || WantsRead(before))) {
     if (!ChangeFilter(kq, fd, EVFILT_READ, false)) return false;
+    read_action = ReadAction::kRemoved;
   }
+  bool write_ok = true;
   if (WantsWrite(after) && (fresh || !WantsWrite(before))) {
-    if (!ChangeFilter(kq, fd, EVFILT_WRITE, true)) return false;
+    write_ok = ChangeFilter(kq, fd, EVFILT_WRITE, true);
   } else if (!WantsWrite(after) && (fresh || WantsWrite(before))) {
-    if (!ChangeFilter(kq, fd, EVFILT_WRITE, false)) return false;
+    write_ok = ChangeFilter(kq, fd, EVFILT_WRITE, false);
+  }
+  if (!write_ok) {
+    const int saved_errno = errno;
+    if (read_action == ReadAction::kAdded) {
+      (void)ChangeFilter(kq, fd, EVFILT_READ, false);
+    } else if (read_action == ReadAction::kRemoved) {
+      (void)ChangeFilter(kq, fd, EVFILT_READ, true);
+    }
+    errno = saved_errno;
+    return false;
   }
   return true;
 }
@@ -523,8 +538,11 @@ bool EventPoller::Remove(SocketFd fd) {
     return false;
   }
   const uint32_t before = found->second;
+  if (!ApplyInterest(poll_fd_, fd, before, 0, /*fresh=*/false)) {
+    return false;
+  }
   interest_.erase(found);
-  return ApplyInterest(poll_fd_, fd, before, 0, /*fresh=*/false);
+  return true;
 }
 
 int EventPoller::Wait(std::span<PollResult> out, int timeout_ms) {

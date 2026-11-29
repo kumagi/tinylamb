@@ -1139,7 +1139,7 @@ StatusOr<SelectSource> ExpandUnpivotSource(const SelectSource& base,
                         : named.name);
           if (in_columns.contains(col)) {
             continue;  // NOLINT(readability-braces-around-statements)
-}
+          }
           branch_select.emplace_back(
               named.name,
               ColumnValueExp(ColumnName(
@@ -1490,6 +1490,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       // path and the attribute list.  GoogleSQL requires constant literals
       // here, so the expression must evaluate without a row.
       std::optional<Value> column_default;
+      bool saw_column_default = false;
       const GoogleSqlAstNode* column_schema =
           definition->Child("SimpleColumnSchema");
       if (column_schema == nullptr) {
@@ -1505,9 +1506,12 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
           // An ARRAY/STRUCT column schema nests its element type as a
           // child *ColumnSchema node; that is the type, not a DEFAULT.
           if (kind == "PathExpression" || kind == "TypeParameterList" ||
-              kind == "ColumnAttributeList" || kind == "Collate" ||
-              kind.ends_with("ColumnSchema")) {
+              kind == "ColumnAttributeList" || kind.ends_with("ColumnSchema")) {
             continue;
+          }
+          if (kind == "Collate") {
+            return AstError<std::unique_ptr<Statement>>(
+                "GoogleSQL AST: column COLLATE is not supported");
           }
           // A column-level OPTIONS list is a trailing schema child, not a
           // DEFAULT expression. Reject it explicitly instead of feeding a
@@ -1516,10 +1520,11 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             return AstError<std::unique_ptr<Statement>>(
                 "GoogleSQL AST: column OPTIONS are not supported");
           }
-          if (column_default.has_value()) {
+          if (saw_column_default) {
             return AstError<std::unique_ptr<Statement>>(
                 "GoogleSQL AST: column has more than one DEFAULT clause");
           }
+          saw_column_default = true;
           ASSIGN_OR_RETURN(Expression, default_expr, (VisitExpression(*child)));
           // The clause freezes one value for every future INSERT, so
           // volatile calls (RAND()) and subqueries must not reach it.
@@ -1533,11 +1538,11 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             return AstError<std::unique_ptr<Statement>>(
                 "column DEFAULT must be a constant expression");
           }
-          if (evaluated.Value().IsNull()) {
-            return AstError<std::unique_ptr<Statement>>(
-                "column DEFAULT must not be NULL");
+          // Undeclared defaults are NULL, so DEFAULT NULL normalizes to no
+          // explicit Constraint::kDefault payload.
+          if (!evaluated.Value().IsNull()) {
+            column_default = evaluated.MoveValue();
           }
-          column_default = evaluated.MoveValue();
         }
       }
       Column col(std::move(col_name), col_info.type);
@@ -1616,8 +1621,11 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
     }
     // Table-level PRIMARY KEY (k): a single-column key rides the same
     // column constraint slot as the column-level `k INT64 PRIMARY KEY`
-    // spelling, so uniqueness is enforced identically. Composite keys have
-    // no slot to live in; they stay declarative (unenforced) as before.
+    // spelling, so uniqueness is enforced identically. Composite keys do not
+    // fit in the single per-column constraint slot; instead, each key column
+    // is marked NOT NULL and uniqueness is enforced at runtime via a backing
+    // unique index created by ExecuteCreateTable.
+    std::vector<std::string> composite_primary_key;
     for (const GoogleSqlAstNode* pk : elements->Children("PrimaryKey")) {
       if (pk->detail.find("NOT ENFORCED") != std::string::npos) {
         continue;
@@ -1638,7 +1646,46 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
         ASSIGN_OR_RETURN(std::string, h_key, (Identifier(*id)));
         key_columns.push_back(std::move(h_key));
       }
-      if (key_columns.size() != 1) {
+      if (key_columns.empty()) {
+        return AstError<std::unique_ptr<Statement>>(
+            "GoogleSQL AST: empty PRIMARY KEY");
+      }
+      if (key_columns.size() > 1) {
+        if (!composite_primary_key.empty()) {
+          return AstError<std::unique_ptr<Statement>>(
+              "GoogleSQL AST: multiple PRIMARY KEY constraints");
+        }
+        for (const std::string& kc : key_columns) {
+          auto target =
+              std::ranges::find_if(columns, [&](const Column& column) {
+                return IdentifierEquals(column.Name().name, kc);
+              });
+          if (target == columns.end()) {
+            return AstError<std::unique_ptr<Statement>>(
+                "PRIMARY KEY column not found: " + kc);
+          }
+          const Constraint::ConstraintType existing =
+              target->GetConstraint().ctype;
+          if (existing != Constraint::kNothing &&
+              existing != Constraint::kNotNull) {
+            return AstError<std::unique_ptr<Statement>>(
+                "column " + target->Name().name +
+                " cannot combine PRIMARY KEY with its existing constraint");
+          }
+          if (existing == Constraint::kNothing) {
+            const bool was_unsigned = target->IsUnsigned();
+            const uint8_t integer_bits = target->IntegerBits();
+            const bool is_interval = target->IsInterval();
+            const TextDomain text_domain = target->GetTextDomain();
+            *target = Column(target->Name().name, target->Type(),
+                             Constraint(Constraint::kNotNull));
+            target->SetUnsigned(was_unsigned);
+            target->SetIntegerBits(integer_bits);
+            target->SetInterval(is_interval);
+            target->SetTextDomain(text_domain);
+          }
+        }
+        composite_primary_key = std::move(key_columns);
         continue;
       }
       auto target = std::ranges::find_if(columns, [&](const Column& column) {
@@ -1744,6 +1791,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
         std::move(h_tbl), std::move(columns), std::move(foreign_keys),
         if_not_exists, or_replace);
     statement->SetEngine(std::move(create_engine));
+    if (!composite_primary_key.empty()) {
+      statement->SetPrimaryKeyColumns(std::move(composite_primary_key));
+    }
     return statement;
   }
   const GoogleSqlAstNode* query = root.Child("Query");

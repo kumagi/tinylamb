@@ -27,6 +27,7 @@
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
@@ -132,6 +133,7 @@ class WindowExecutor : public ExecutorBase {
   size_t next_spill_{0};
   size_t spill_file_count_{0};
   size_t peak_resident_rows_{0};
+  QueryMemoryCharge resident_charge_;
 };
 
 }  // namespace tinylamb

@@ -46,7 +46,8 @@ struct Cursor {
             "+-/.:_eE "};  // grammar punctuation
         out.push_back(kPunct[Next() % kPunct.size()]);
       } else {
-        out.push_back(static_cast<char>('0' + (b % 43)));  // digits..z
+        out.push_back(static_cast<char>(
+            '0' + (b % 43)));  // '0'..'Z' (digits, uppercase, and punctuation)
       }
     }
     return out;

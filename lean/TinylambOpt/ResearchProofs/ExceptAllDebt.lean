@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.ExceptAllDebt
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8
 
 /-!
 Proved
@@ -9,6 +10,7 @@ The reference model is defined in `TinylambOpt.ResearchGoals.ExceptAllDebt`.
 -/
 
 namespace TinylambOpt.ResearchProofs.ExceptAllDebt
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8.V1 (bool_eq_false_of_not)
 
 open TinylambOpt.ResearchGoals.ExceptAllDebt
 
@@ -25,10 +27,6 @@ then yields `Perm` via `List.perm_iff_count`.
 
 /-! ## Small helpers -/
 
-private theorem beq_eq_false_of_ne_true {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b with
-  | true => exact (h rfl).elim
-  | false => rfl
 
 /-- `Int.toNat` of the signed difference matches truncated `Nat` subtraction. -/
 private theorem toNat_sub_cast (a b : Nat) :
@@ -169,7 +167,7 @@ private theorem natKeySum_eq_of_mem (k : Row) (v : Int) :
 /-- No key equal to `k` occurs among the entries of `m`. -/
 private theorem not_beq_mem_toList (m : Counts) (k : Row)
     (hc : ¬(m.contains k = true)) : ∀ q ∈ m.toList, (q.1 == k) = false := by
-  have hc' : m.contains k = false := beq_eq_false_of_ne_true hc
+  have hc' : m.contains k = false := bool_eq_false_of_not hc
   intro q hq
   by_cases hqk : (q.1 == k) = true
   · have hqke : q.1 = k := beq_iff_eq.mp hqk
@@ -180,7 +178,7 @@ private theorem not_beq_mem_toList (m : Counts) (k : Row)
     have hnone := Std.HashMap.getElem?_eq_none_of_contains_eq_false hc'
     rw [hnone] at hsome
     cases hsome
-  · exact beq_eq_false_of_ne_true hqk
+  · exact bool_eq_false_of_not hqk
 
 /-- The keyed sum over a map's entry list recovers `getD`. -/
 private theorem keySum_toList (m : Counts) (k : Row) : keySum k m.toList = m.getD k 0 := by
@@ -192,7 +190,7 @@ private theorem keySum_toList (m : Counts) (k : Row) : keySum k m.toList = m.get
     exact keySum_eq_of_mem k (m.getD k 0) m.toList Std.HashMap.distinct_keys_toList hmem
   · rw [keySum_eq_zero k m.toList (not_beq_mem_toList m k hc)]
     exact (Std.HashMap.getD_eq_fallback_of_contains_eq_false (fallback := (0 : Int))
-      (beq_eq_false_of_ne_true hc)).symm
+      (bool_eq_false_of_not hc)).symm
 
 private theorem natKeySum_toList (m : Counts) (k : Row) :
     natKeySum k m.toList = (m.getD k 0).toNat := by
@@ -204,7 +202,7 @@ private theorem natKeySum_toList (m : Counts) (k : Row) :
     exact natKeySum_eq_of_mem k (m.getD k 0) m.toList Std.HashMap.distinct_keys_toList hmem
   · rw [natKeySum_eq_zero k m.toList (not_beq_mem_toList m k hc)]
     rw [Std.HashMap.getD_eq_fallback_of_contains_eq_false (fallback := (0 : Int))
-      (beq_eq_false_of_ne_true hc)]
+      (bool_eq_false_of_not hc)]
     simp
 
 /-! ## Output side -/

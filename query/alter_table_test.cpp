@@ -13,11 +13,11 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
-#include "table/table.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "table/table.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -89,7 +89,8 @@ TEST_F(AlterTableTest, RenameTableMovesRowsAndDropsOldName) {
   EXPECT_FALSE(stale.HasValue());
   Commit();
   // The rename persists across a reopen. Tear down the engine, context, and
-  // database before reopening so PagePool can retire its in-memory pages.
+  // database before reopening so PageManager and WAL state are released and
+  // the fresh open replays the WAL.
   engine_.reset();
   context_.reset();
   database_.reset();

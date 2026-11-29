@@ -22,10 +22,11 @@ the real golden corpus. Cases tinylamb cannot execute yet are expected to fail
 the parameterized `googlesql_compliance_test` binary; they are not rewritten
 to match local bugs.
 
-The harness skips a case only when:
+The harness skips a case when:
 
-- GoogleSQL is not built (`TINYLAMB_ENABLE_GOOGLESQL=OFF`), or
-- the SQL/name/features mention differential privacy or anonymization.
+- GoogleSQL is not built (`TINYLAMB_ENABLE_GOOGLESQL=OFF`),
+- the SQL/name/features mention differential privacy or anonymization, or
+- `CaseFeatureSupported()` rejects the case's `required_features` or `forbidden_features` tags.
 
 ## tinylamb optimizer expectations
 

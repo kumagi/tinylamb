@@ -1,6 +1,8 @@
 # `benchmark/` — above all layers, may include anything
 
-Standalone binaries only; never linked into the DB or tests. TPC-H DBGEN is
+Standalone benchmark binaries (plus the `tinylamb_tpcc` workload library, which
+is also linked by `tpcc_workload_test` / `tpcc_workload_extra_test`); never
+linked into DB core libraries. TPC-H DBGEN is
 an executable build dependency of the TPC-H benchmark alone (pinned commit,
 not fetched for normal builds).
 
@@ -14,7 +16,7 @@ not fetched for normal builds).
   `tinylamb_tpcc_benchmark` / `tinylamb_tpcc` lib (multi-client OLTP, TPS +
   per-type latency; callgrind-capable).
 - `pg_read_benchmark.cpp` → `tinylamb_pg_read_benchmark`: raw-socket parallel
-  read load generator, links `Threads` only (no DB link).
+  read load generator, links `tinylamb::common` and `Threads` only (no DB link).
 - `expression_jit_benchmark.cpp` →
   `tinylamb_expression_jit_benchmark` (**`EXCLUDE_FROM_ALL`**): scalar-vs-JIT
   on INT64 filters, reports compile ms + break-even row count (LLVM

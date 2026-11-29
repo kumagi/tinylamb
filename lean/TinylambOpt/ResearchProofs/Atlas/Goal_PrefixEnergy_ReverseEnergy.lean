@@ -1,6 +1,8 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_5758344c96
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_7e071d8077
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_23f6ef971c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ca65d5e3c6
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -16,6 +18,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PrefixEnergy_ReverseEnergy
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ca65d5e3c6.V1 (measure_append_singleton prefs_append)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_23f6ef971c.V1 (prefs_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5758344c96.V1 (prefs_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_7e071d8077.V1 (sum_map_sq_affine)
 
@@ -33,22 +37,7 @@ open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
         (size x + 1) * x.sum ^ 2) |>.length)
 
 
-private theorem prefs_length (x : Series) : (prefs x).length = x.length := by
-  simp [prefs]
 
-private theorem prefs_append (xs ys : Series) :
-    prefs (xs ++ ys) = prefs xs ++ (prefs ys).map (fun v => xs.sum + v) := by
-  induction xs with
-  | nil => simp [prefs]
-  | cons a xs ih =>
-      rw [List.cons_append, prefs_cons, prefs_cons, ih]
-      simp only [List.map_append, List.cons_append, List.map_map,
-        Function.comp_def, List.sum_cons]
-      rw [show (prefs ys).map (fun v => a + (xs.sum + v)) =
-          (prefs ys).map (fun v => a + xs.sum + v) by
-        apply List.map_congr_left
-        intro v hv
-        grind]
 
 private theorem sum_map_add_const (c : Int) (xs : List Int) :
     (xs.map (fun v => c + v)).sum = (xs.length : Int) * c + xs.sum := by
@@ -60,13 +49,6 @@ private theorem sum_map_add_const (c : Int) (xs : List Int) :
       grind
 
 
-private theorem exposure_append_singleton (xs : Series) (a : Int) :
-    PrefixExposure.measure (xs ++ [a]) =
-      PrefixExposure.measure xs + xs.sum + a := by
-  unfold PrefixExposure.measure
-  rw [prefs_append]
-  simp [prefs]
-  grind
 
 private theorem exposure_cons (a : Int) (xs : Series) :
     PrefixExposure.measure (a :: xs) =

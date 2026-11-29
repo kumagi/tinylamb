@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_94ad564269
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -17,6 +18,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_94ad564269.V1 (gs_digit_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50.V1 (gs_flatten_replicate_add gs_foldl_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_chain_bound gs_compile_length gs_length_expand gs_power_length gs_sum_replicate_nat)
 
@@ -202,12 +204,6 @@ private theorem gs_periodJump_of_closed (r : Reader) (h : GsClosed r) : periodJu
 
 /-! EndsInDigit's step function is a two-state transition. -/
 
-private theorem gs_digit_closed : GsClosed reader := by
-  intro q b hq
-  dsimp [reader]
-  have hle : (decide (48 ≤ b ∧ b ≤ 57)).toNat ≤ 1 := by
-    cases h : decide (48 ≤ b ∧ b ≤ 57) <;> simp [h]
-  omega
 
 theorem sound_PeriodJump : EndsInDigit.PeriodJump.Goal :=
   gs_periodJump_of_closed reader gs_digit_closed

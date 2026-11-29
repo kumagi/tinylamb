@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-#include "common/platform/process.hpp"
 #include "recovery/checkpoint_manager.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -32,6 +32,7 @@
 
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "page/page_manager.hpp"
 #include "recovery/logger.hpp"
 #include "transaction/transaction.hpp"
@@ -53,7 +54,14 @@ CheckpointManager::CheckpointManager(std::string_view path,
   if (pm_ != nullptr) {
     pm_->SetCompactionCallback([this] { RequestCompaction(); });
   }
-  checkpoint_worker_ = std::thread([this] { WorkerThreadTask(); });
+  try {
+    checkpoint_worker_ = std::thread([this] { WorkerThreadTask(); });
+  } catch (...) {
+    if (pm_ != nullptr) {
+      pm_->SetCompactionCallback(nullptr);
+    }
+    throw;
+  }
 }
 
 CheckpointManager::~CheckpointManager() { Stop(); }
@@ -257,9 +265,9 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
     try {
       func_for_test();
     } catch (const std::exception& error) {
-      return StatusError(StatusCode::kRuntimeError,
-                         std::string("checkpoint test hook failed: ") +
-                             error.what());
+      return StatusError(
+          StatusCode::kRuntimeError,
+          std::string("checkpoint test hook failed: ") + error.what());
     } catch (...) {
       return StatusError(StatusCode::kRuntimeError,
                          "checkpoint test hook failed with unknown exception");
@@ -314,11 +322,13 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
 
 uint64_t CheckpointManager::DefaultWalRetentionWarnBytes() noexcept {
   static const uint64_t kDefaultBytes = []() -> uint64_t {
-    const char* raw = ::tinylamb::platform::GetEnv("TINYLAMB_WAL_RETENTION_WARN_BYTES");
+    const char* raw =
+        ::tinylamb::platform::GetEnv("TINYLAMB_WAL_RETENTION_WARN_BYTES");
     if (raw == nullptr || *raw == '\0') {
       return uint64_t{64} << 20;
     }
-    if (*raw == '-' || *raw == '+') {
+    if (*raw == '-' || *raw == '+' ||
+        std::isspace(static_cast<unsigned char>(*raw)) != 0) {
       return uint64_t{64} << 20;
     }
     char* end = nullptr;
@@ -363,7 +373,8 @@ void CheckpointManager::MaybeWarnWalRetention(
             << "B, lowest_retained_lsn=" << lowest_retained_lsn
             << ", durable_lsn=" << durable_lsn
             << ", replay_anchor_lsn=" << replay_anchor_lsn
-            << ", oldest_active_txn=" << oldest_txn
+            << ", oldest_active_txn="
+            << oldest_txn
             // With no active transaction there is no "oldest first LSN";
             // printing the checkpoint's replay anchor under that label would
             // misdiagnose the retention cause.

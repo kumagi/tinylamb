@@ -102,8 +102,11 @@ $(\text{pred}) = 0$ を反転する際、左辺の述語に応じた正確な補
 `val.value.int_value == 0` の分岐では、対象ノードの単項演算子を取り出し、`switch` 文により補数演算子を選択します。
 
 ```cpp
-          UnaryOperation complement;
-          switch (unary.Op()) {
+          // (pred) = 0 -> NOT pred.  Map each predicate to its exact
+          // complement; the old code always produced `child IS NOT TRUE`,
+          // which inverts `x IS FALSE` into the wrong predicate.
+          UnaryOperation complement = UnaryOperation::kIsNotTrue;
+          switch (left_op) {
             case UnaryOperation::kIsTrue:
               complement = UnaryOperation::kIsNotTrue;
               break;
@@ -119,7 +122,7 @@ $(\text{pred}) = 0$ を反転する際、左辺の述語に応じた正確な補
             default:
               return Expression{};
           }
-          return UnaryExpressionExp(unary.Child(), complement);
+          return UnaryExpressionExp(child, complement);
 ```
 
 マッチした補数演算子と元の子ノードを用いて新たな `UnaryExpression` を構築して返します。guard 条件を型検査・演算子種別・定数値の各段階へ明確に切り分けることで、過度なオブジェクト走査を伴わずに $O(1)$ で変換を完結させています。

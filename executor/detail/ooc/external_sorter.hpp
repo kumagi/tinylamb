@@ -30,11 +30,13 @@ struct OocSortKey {
 // (`ooca-v2.md` §5.2, ADR 0005 / ADR 0006).
 //
 // - Keeps purely in-memory sort / Top-N max-heap when inputs fit within
-//   `memory_budget_bytes` (0 SpillStore FDs, zero spill overhead).
-// - Spills sorted runs framed via `WriteRowBlock` when exceeding budget, then
-//   performs multi-pass K-way merges keeping active reader/writer buffers
-//   inside budget and immediately dropping consumed source runs for block
-//   reuse.
+//   `memory_budget_bytes` and forced spill (`options_.force_spill` /
+//   `ProcessMemoryBudget::Global().AlwaysSpillEnabled()`) is disabled
+//   (0 SpillStore FDs, zero spill overhead).
+// - Spills sorted runs framed via `WriteRowBlock` when exceeding budget or
+//   when forced spill is enabled, then performs multi-pass K-way merges
+//   keeping active reader/writer buffers inside budget and immediately
+//   dropping consumed source runs for block reuse.
 class ExternalSorter {
  public:
   struct Options {

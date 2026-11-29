@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_385b98671f
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4fe75b8397
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b41d90c06e
 
 /-!
 An ordered access path needs to preserve the rows and boundaries selected by the SQL
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_EndpointContact_PageVerdict
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b41d90c06e.V1 (sum_map_left_mul)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_385b98671f.V1 (sum_filter_eq_sum_if)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4fe75b8397.V1 (boxIn)
 
@@ -43,11 +45,6 @@ private theorem scan_eq_sum_weight (b : Int) (p : Point) (rs : Rows)
   rw [stencil_id b p r.1 (hb r hr)]
   by_cases hc : EndpointContact.shape.qualifies p r.1 <;> simp [hc]
 
-private theorem sum_map_snd_const (rs : Rows) (c : Int) :
-    (rs.map (fun r => c * r.2)).sum = c * (rs.map Prod.snd).sum := by
-  induction rs with
-  | nil => simp
-  | cons r rs ih => simp [ih, Int.mul_add]
 
 private theorem uniform_cases (g : Page) (q : Box) (c : Int) (hvalid : valid g)
     (hg : uniform g q = some c) :
@@ -137,7 +134,7 @@ theorem sound_EndpointContact_PageVerdict : EndpointContact.PageVerdict.Goal := 
             simp [hrbox.1, hrbox.2.1, hrbox.2.2]
             omega
           rw [hsw]
-        rw [hsum, sum_map_snd_const]
+        rw [hsum, sum_map_left_mul]
         have hassoc : c1 + (c2 + c3) = c1 + c2 + c3 := by omega
         rw [hassoc]
 

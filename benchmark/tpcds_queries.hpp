@@ -22,6 +22,9 @@
 //  - q70 / q86 keep their rank() OVER (PARTITION BY <grouping() folds>) over
 //    ROLLUP groups: window calls see the combined result of every grouping
 //    set (expanded into a UNION ALL with the windows evaluated in a wrapper);
+//  - q89 preserves the official TPC-DS v2.7 template literal `'birdal'`
+//    verbatim (an upstream typo for 'bridal'; the fixture's Jewelry class pool
+//    does not contain 'birdal', and `tpcds_query_test_part2.cpp` mirrors this);
 //  - q92 keeps the correlated 1.3 * avg scalar subquery and the 90-day
 //    date window; bare date-string literals are spelled as DATE casts to
 //    match the other ports;
@@ -143,13 +146,13 @@ inline constexpr std::string_view kQ17Sql = R"sql(SELECT
   avg(ss_quantity) AS store_sales_quantityave,
   stddev_samp(ss_quantity) AS store_sales_quantitystdev,
   stddev_samp(ss_quantity) / avg(ss_quantity) AS store_sales_quantitycov,
-  count(sr_return_quantity) as_store_returns_quantitycount,
-  avg(sr_return_quantity) as_store_returns_quantityave,
-  stddev_samp(sr_return_quantity) as_store_returns_quantitystdev,
+  count(sr_return_quantity) AS store_returns_quantitycount,
+  avg(sr_return_quantity) AS store_returns_quantityave,
+  stddev_samp(sr_return_quantity) AS store_returns_quantitystdev,
   stddev_samp(sr_return_quantity) / avg(sr_return_quantity) AS store_returns_quantitycov,
   count(cs_quantity) AS catalog_sales_quantitycount,
   avg(cs_quantity) AS catalog_sales_quantityave,
-  stddev_samp(cs_quantity) / avg(cs_quantity) AS catalog_sales_quantitystdev,
+  stddev_samp(cs_quantity) AS catalog_sales_quantitystdev,
   stddev_samp(cs_quantity) / avg(cs_quantity) AS catalog_sales_quantitycov
 FROM store_sales, store_returns, catalog_sales, date_dim d1, date_dim d2, date_dim d3, store, item
 WHERE d1.d_quarter_name = '2001Q1'
@@ -3945,7 +3948,7 @@ inline constexpr std::array<TpcdsQuery, 94> kQueries = {{
      .total_order = false},
     {.name = "q49",
      .sql = kQ49Sql,
-     .order_key_index = 3,
+     .order_key_index = 0,
      .order_descending = false,
      .total_order = false},
     {.name = "q51",

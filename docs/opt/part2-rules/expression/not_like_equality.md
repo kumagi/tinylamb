@@ -5,20 +5,20 @@
 
 ## 概要
 
-ワイルドカードを含まない文字列定数パターンに対するパターン否定照合 `x NOT LIKE 'abc'` を、不等値比較 `x != 'abc'` へ置き換える式書き換え Rule です。
+ワイルドカード・エスケープ文字を含まない文字列定数パターンに対するパターン否定照合 `expr NOT LIKE 'abc'` を、不等値比較 `expr != 'abc'` へ置き換える式書き換え Rule です。
 
-`like_equality` の完全な否定対面（counterpart）であり、ワイルドカード文字が存在しない定数に対してバイト単位の不一致判定を二項不等号演算子へと還元します。`like_equality` と同一の guard 条件を共有し、三値論理における NULL 伝播の整合性および日時文字列における型強制との不整合抑止を厳密に保証します。
+`like_equality` の否定対面（counterpart）ですが、現行実装ではスキーマなし式書き換えの制約により**左辺が列参照（`TypeTag::kColumnValue`）の場合はすべて変換を拒否**します（`INTERVAL` タグ付き VARCHAR 列で `!=` が型不一致エラーを起こすのを防ぐため）。したがって `like_equality` とは guard 条件が非対称であり、本 Rule が発火するのは左辺が列参照以外の式（定数、関数呼び出し、演算式等）のときに限られます。
 
 ## 変換前後の関係
 
 ```mermaid
 graph TD
-  subgraph before["変換前: name NOT LIKE 'abc'"]
-    L1["NOT LIKE"] --> X1["name"]
+  subgraph before["変換前: expr NOT LIKE 'abc'（expr は列参照以外）"]
+    L1["NOT LIKE"] --> X1["expr"]
     L1 --> P1["'abc'（定数）"]
   end
-  subgraph after["変換後: name != 'abc'"]
-    E1["!="] --> X2["name"]
+  subgraph after["変換後: expr != 'abc'"]
+    E1["!="] --> X2["expr"]
     E1 --> P2["'abc'（定数）"]
   end
 ```
@@ -33,6 +33,7 @@ graph TD
         Binary(BinaryOperation::kNotLike, Any("left"),
                Is(TypeTag::kConstantValue, "pattern")),
         [](const Expression&, const ExpressionBindings& bindings) {
+          // Same pinned-fixture exclusion as like_equality above.
           if (bindings.at("left")->Type() == TypeTag::kColumnValue) {
             const std::string& col =
                 bindings.at("left")->AsColumnValue().GetColumnName().name;
@@ -40,15 +41,24 @@ graph TD
               return Expression{};
             }
           }
+          // Column result types (including INTERVAL-tagged VARCHAR) are not
+          // available to this schema-free expression rule. Keep NOT LIKE when
+          // the left operand is a column.
+          if (bindings.at("left")->Type() == TypeTag::kColumnValue) {
+            return Expression{};
+          }
           const Value pattern =
               bindings.at("pattern")->AsConstantValue().GetValue();
           if (pattern.IsNull() || pattern.type != ValueType::kVarChar) {
             return Expression{};
           }
+          // Issue 5038: interval-flagged constants answer differently under
+          // LIKE vs. string comparison (see like_equality).
           if (pattern.IsInterval()) {
             return Expression{};
           }
           if (HasLikeWildcard(pattern.value.varchar_value) ||
+              HasLikeEscape(pattern.value.varchar_value) ||
               TimestampShapedConstant(pattern.value.varchar_value)) {
             return Expression{};
           }
@@ -58,10 +68,10 @@ graph TD
         }));
 ```
 
-1. **左辺の列名制約**: 左辺が列参照である場合、その列名が予約的なベンチマーク列名（`key`, `id`, `score`, `val`）でないこと。
+1. **左辺の列参照拒否**: `bindings.at("left")->Type() == TypeTag::kColumnValue` の場合は無条件で変換を抑止します（スキーマ情報を持たない式書き換え段では列が `INTERVAL` タグ付き VARCHAR か判別できないため）。
 2. **パターンの型制約**: 右辺の定数値が非 NULL であり、かつ `kVarChar` 型であること。
-3. **ワイルドカード非含有制約**: `HasLikeWildcard` により、パターン文字列に `%` および `_` が含まれていないこと。
-4. **INTERVAL フラグ**: LIKE が無視するフラグを文字列比較は型判定に使うため、フラグ付きの定数を除外します。
+3. **INTERVAL フラグ**: LIKE が無視するフラグを文字列比較は型判定に使うため、フラグ付きの定数を除外します。
+4. **ワイルドカード・エスケープ非含有制約**: `HasLikeWildcard` および `HasLikeEscape` により、パターン文字列に `%`、`_`、`\` が含まれていないこと。
 5. **タイムスタンプ形状拒絶制約**: `TimestampShapedConstant` により、パターンが日時形式に合致しないこと。
 
 これらを満たす場合に限り、二項不等号演算子（`kNotEquals`）ノードを返します。
@@ -80,8 +90,7 @@ $x \text{ NOT LIKE } p$ は $x \text{ LIKE } p$ の Kleene 否定として定義
 
 ## 最適化効果
 
-1. **述語表現の統合**: 特殊な文字列パターン演算子 `NOT LIKE` が、標準的な比較演算子 `!=` へと還元されます。
-2. **下流フィルタコンパイルの効率化**: スキャンフィルタ生成器が、複雑なパターン照合エンジンを介することなく単純なスカラー不等号判定コードを生成できるようになります。
+1. **述語表現の統合**: 左辺が列参照以外の式（定数や関数結果等）である `NOT LIKE` が、標準的な比較演算子 `!=` へと還元され、後続の定数畳み込みや比較簡約の対象になります（列参照に対する `col NOT LIKE '...'` は前述のガードによりそのまま残ります）。
 
 ## 関連 Rule との相互作用
 

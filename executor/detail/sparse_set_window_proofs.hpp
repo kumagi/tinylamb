@@ -156,8 +156,9 @@ template <typename HourFn>
 [[nodiscard]] inline bool CanAbandonNonPositivePriorYearGroup(
     int64_t seen_sum, size_t pending_rows,
     int64_t per_row_upper_bound) noexcept {
-  return seen_sum +
-             (static_cast<int64_t>(pending_rows) * per_row_upper_bound) <=
+  return static_cast<__int128>(seen_sum) +
+             (static_cast<__int128>(pending_rows) *
+              static_cast<__int128>(per_row_upper_bound)) <=
          0;
 }
 

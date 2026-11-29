@@ -16,13 +16,111 @@
 
 #include <cstdlib>
 
-#include "common/test_util.hpp"
 #include "common/platform/process.hpp"
+#include "common/test_util.hpp"
+#include "executor/detail/columnar_join.hpp"
 #include "executor/relational_regression_test.hpp"
+#include "expression/bytecode.hpp"
 #include "table/tlcs_file.hpp"
 
 namespace tinylamb {
 namespace {
+TEST_F(RelationalRegressionTest, ColumnarHashJoinKeepsScaledResidualMatches) {
+  using Op = BinaryOperation;
+  using relational_detail::Relation;
+  auto reader = rs_->BeginReadOnlyContext();
+  const Schema left_schema("l",
+                           {Column(ColumnName("l", "k"), ValueType::kInt64),
+                            Column(ColumnName("l", "x"), ValueType::kDouble)});
+  const Schema right_schema("r",
+                            {Column(ColumnName("r", "k"), ValueType::kInt64),
+                             Column(ColumnName("r", "y"), ValueType::kDouble)});
+  const Schema combined = left_schema + right_schema;
+  const std::vector<Row> left_rows{
+      Row({Value(1), Value(4.0)}), Row({Value(1), Value(1.5)}),
+      Row({Value(1), Value()}), Row({Value(2), Value(0.0)}),
+      Row({Value(), Value(3.0)})};
+  const std::vector<Row> right_rows{
+      Row({Value(2), Value(2.0)}), Row({Value(2), Value(1.0)}),
+      Row({Value(2), Value()}), Row({Value(4), Value(-1.0)})};
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, left_input,
+      relational_detail::BuildColumnarTableFromRows(left_schema, left_rows));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<relational_detail::ColumnarTable>, right_input,
+      relational_detail::BuildColumnarTableFromRows(right_schema, right_rows));
+  const auto x = ColumnValueExp(ColumnName("l", "x"));
+  const auto y = ColumnValueExp(ColumnName("r", "y"));
+  const auto scale = ConstantValueExp(Value(2.0));
+  const auto eq = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")), Op::kAdd,
+                          ConstantValueExp(Value(1))),
+      Op::kEquals, ColumnValueExp(ColumnName("r", "k")));
+  std::vector<Expression> conditions;
+  for (const auto op : {Op::kLessThan, Op::kLessThanEquals, Op::kGreaterThan,
+                        Op::kGreaterThanEquals}) {
+    conditions.push_back(BinaryExpressionExp(
+        x, op, BinaryExpressionExp(y, Op::kMultiply, scale)));
+    conditions.push_back(BinaryExpressionExp(
+        BinaryExpressionExp(scale, Op::kMultiply, x), op, y));
+  }
+  for (const auto& condition : conditions) {
+    SCOPED_TRACE(condition->ToString());
+    Relation left, right;
+    left.schema = left_schema;
+    right.schema = right_schema;
+    left.SetColumnarTable(left_input, true);
+    right.SetColumnarTable(right_input, true);
+    const auto predicate = BinaryExpressionExp(eq, Op::kAnd, condition);
+    const std::vector<Expression> residual{eq, condition};
+    std::vector<BytecodeProgram> programs;
+    for (const auto& expression : residual) {
+      auto program = BytecodeCompiler::CompileRowCached(
+          expression, combined, BytecodeCompiler::Context::kFilter);
+      ASSERT_TRUE(program);
+      programs.push_back(std::move(*program));
+    }
+    std::vector<Row> expected;
+    std::vector<bool> matched_right(right_rows.size());
+    for (const auto& l : left_rows) {
+      bool matched_left = false;
+      for (size_t i = 0; i < right_rows.size(); ++i) {
+        const auto& r = right_rows[i];
+        const Row pair({l[0], l[1], r[0], r[1]});
+        ASSIGN_OR_ASSERT_FAIL(Value, keep,
+                              predicate->TryEvaluate(pair, combined));
+        if (keep.Truthy()) {
+          matched_left = true;
+          matched_right[i] = true;
+          expected.push_back(pair);
+        }
+      }
+      if (!matched_left) {
+        expected.push_back(Row({l[0], l[1], Value(), Value()}));
+      }
+    }
+    for (size_t i = 0; i < right_rows.size(); ++i) {
+      if (!matched_right[i]) {
+        expected.push_back(
+            Row({Value(), Value(), right_rows[i][0], right_rows[i][1]}));
+      }
+    }
+
+    const Relation stats;
+
+    ASSIGN_OR_ASSERT_FAIL(
+        std::optional<Relation>, result,
+        relational_detail::TryColumnarHashJoin(
+            reader, left, right, false, true, true, false, false, {0}, {0}, {1},
+            {0}, residual, programs, nullptr, stats));
+
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->HasColumnarOnly());
+    ASSERT_SUCCESS(result->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result->rows, expected));
+  }
+}
+
 TEST_F(RelationalRegressionTest, ScalarSubqueryReadsEachInheritedCteBinding) {
   auto subquery = std::make_shared<SelectStatement>(
       std::vector<NamedExpression>{NamedExpression("n", ColumnValueExp("n"))},

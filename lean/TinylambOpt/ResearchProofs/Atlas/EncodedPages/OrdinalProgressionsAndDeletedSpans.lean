@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d69bb9e876
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_00d0372ecd
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -25,6 +26,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.OrdinalProgressionsAndDeletedSpans
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_00d0372ecd.V1 (filter_range_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d69bb9e876.V1 (affine_inj alignedProduct_of_rows_lanes aligned_lane bezout_reduced_inverse bezout_spec choose2_succ common_gap_dvd contains_bounds contains_const_iff contains_dvd contains_iff_mem contains_step_one_ite contains_values_of_step0 countP_eq_sum countP_range_beq count_lane_val count_prog_mem_pos count_values_mem decide_eq_of_iff deleteProgression_of_rows_lanes delete_lane deleted_sum_lane dvd_of_dvd_pair filterMap_congr' filterMap_some_eq_map filter_congr_bool firstAt_stride_one first_le_of_congruence first_root_dvd flatMap_filter_length flatMap_map_filter_sum flatMap_map_sum flatMap_map_sum_nat intersection_contains intersection_main_form intersection_step0_left intersection_step0_right intersection_step_one_right intersection_step_pos lanePoints laneVal_inj laneVal_mem_values lane_join_count lcm_eq_div_mul list_sum_perm map_pair_filter mem_of_bounds_dvd nodup_flatMap_unique nodup_map_of_injective overlap_exists partialSum_eq_sum partialSum_succ positions_contains_index positions_cover progMem progVal range_filterMap_all reduced_coprime residueJoin_of_rows_lanes root_dvd rows_lanes_LO rows_lanes_SC rows_lanes_SS rows_map_SC rows_map_SS rows_range_map slopeAt_stride_one span_contains_iff squares_succ sum_affine sum_filter_not_int sum_ite_nat sum_map_add_int sum_map_const_int sum_map_ite_zero sum_map_mul_int sum_map_mul_int_nat sum_map_sub_int sum_map_zero_int sum_map_zero_nat sum_prod_affine sum_range_k sum_squares_eq tri_succ values_cover)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
@@ -230,51 +232,6 @@ private theorem rows_DS (c : Config) :
   · have hy : i < c.split ∨ c.split + width c ≤ i := by omega
     simp [h, hy]
 
-private theorem filter_range_eq_DS (n s t : Nat) (hst : s ≤ t) :
-    (List.range n).filter (fun i => decide (i < s ∨ t ≤ i)) =
-      (List.range (min n s)) ++ (List.range n).drop (min n t) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-      rw [List.range_succ, List.filter_append, ih]
-      simp only [List.filter_cons, List.filter_nil]
-      by_cases hns : n < s
-      · have hmins : min n s = n := by omega
-        have hmins' : min (n + 1) s = n + 1 := by omega
-        have hmint : min n t = n := by omega
-        have hmint' : min (n + 1) t = n + 1 := by omega
-        have hkeep : decide (n < s ∨ t ≤ n) = true := by simp [hns]
-        simp [hkeep, hmins, hmins', hmint, hmint', List.range_succ]
-        rw [show List.drop n (List.range n) = [] by simp]
-        rw [show List.drop (n + 1) (List.range n ++ [n]) = [] by
-          have hlen : (List.range n ++ [n]).length = n + 1 := by simp
-          simp [hlen]]
-        simp
-      · have hsn : s ≤ n := by omega
-        have hmins : min n s = s := by omega
-        have hmins' : min (n + 1) s = s := by omega
-        by_cases htn : t ≤ n
-        · have hmint : min n t = t := by omega
-          have hmint' : min (n + 1) t = t := by omega
-          have hkeep : decide (n < s ∨ t ≤ n) = true := by simp [htn]
-          rw [hkeep]
-          rw [hmins, hmins', hmint, hmint']
-          simp only [ite_true, List.append_assoc]
-          congr 1
-          rw [List.drop_append]
-          simp only [List.length_range]
-          have hsub : t - n = 0 := by omega
-          rw [hsub]
-          simp
-        · have hnt : n < t := by omega
-          have hmint : min n t = n := by omega
-          have hmint' : min (n + 1) t = n + 1 := by omega
-          have hkeep : decide (n < s ∨ t ≤ n) = false := by simp [hns, htn]
-          simp [hkeep, hmins, hmins', hmint, hmint']
-          rw [show List.drop n (List.range n) = [] by simp]
-          rw [show List.drop (n + 1) (List.range n ++ [n]) = [] by
-            have hlen : (List.range n ++ [n]).length = n + 1 := by simp
-            simp [hlen]]
 
 private theorem drop_range_min (n t : Nat) :
     (List.range n).drop (min n t) = (List.range (n - t)).map (fun i => min n t + i) := by
@@ -296,7 +253,7 @@ private theorem rows_lanes_DS (c : Config) :
   have hst : c.split ≤ c.split + width c := by
     have : 0 < width c := by simp [width]
     omega
-  rw [filter_range_eq_DS c.n c.split (c.split + width c) hst]
+  rw [filter_range_eq c.n c.split (c.split + width c) hst]
   rw [show DeletedSpan.layout.lanes c =
       [span c 0 c.split c.base c.step,
        span c (c.split + width c) c.n (c.base + c.step * (c.split + width c)) c.step] by rfl]

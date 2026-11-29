@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a7baa5a09b
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -14,14 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_PositiveJumps_FilterBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a7baa5a09b.V1 (rowsOf)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 
 /-! ### Exhaustive sanity check on small inputs -/
 
-private def rowsOf : Nat → List Int → List (List Int)
-  | 0, _ => [[]]
-  | n + 1, pool => pool.flatMap (fun v => (rowsOf n pool).map (v :: ·))
 
 private def boolMasks : Nat → List (List Bool)
   | 0 => [[]]

@@ -72,6 +72,29 @@ struct ArrayPayload : ValuePayload {
   std::vector<Value> elements;
 };
 
+size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
+  if (payload_ == nullptr) {
+    return 0;
+  }
+  constexpr size_t kHeapPayloadOverhead = 96;
+  if (!payload_->is_array) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+    const auto* str = static_cast<const StringPayload*>(payload_);
+    return kHeapPayloadOverhead +
+           std::max(str->text.size(), str->text.capacity());
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+  const auto* arr = static_cast<const ArrayPayload*>(payload_);
+  size_t total =
+      kHeapPayloadOverhead +
+      std::max(arr->element_sql_type.size(), arr->element_sql_type.capacity()) +
+      (arr->elements.capacity() * sizeof(Value));
+  for (const Value& elem : arr->elements) {
+    total += elem.owned_data.RetainedHeapBytes();
+  }
+  return total;
+}
+
 OwnedValuePayload::OwnedValuePayload(std::string text) {
   if (!text.empty()) {
     payload_ = std::make_unique<StringPayload>(std::move(text)).release();
@@ -688,6 +711,11 @@ Status Value::CheckSerializableWithDepth(size_t depth) const {
       }
       return Status::kSuccess;
     case ValueType::kArray:
+      constexpr size_t kMaxEncodedArrayElements = size_t{1} << 20;
+      if (ArrayElements().size() > kMaxEncodedArrayElements) {
+        return StatusError(StatusCode::kTooBigData,
+                           "array element count exceeds persistence limit");
+      }
       if (ArrayElementSqlType().size() >
           std::numeric_limits<bin_size_t>::max()) {
         return StatusError(StatusCode::kTooBigData,
@@ -777,6 +805,8 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
     case ValueType::kArray: {
       static thread_local size_t deserialize_depth = 0;
       if (deserialize_depth >= kMaxArrayNestingDepth) {
+        owned_data.clear();
+        type = ValueType::kNull;
         *out_status = StatusError(StatusCode::kCorrupt,
                                   "corrupt array: nesting depth exceeded");
         return 0;
@@ -1343,10 +1373,21 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
     case ValueType::kArray: {
       std::string encoded(1, static_cast<char>(ValueType::kArray));
       const auto& elements = ArrayElements();
+      constexpr size_t kMaxEncodedArrayElements = 1U << 20;
+      if (elements.size() > kMaxEncodedArrayElements) {
+        return StatusError(StatusCode::kTooBigData,
+                           "array has too many elements to encode");
+      }
       const auto count = static_cast<uint32_t>(elements.size());
       const uint32_t be = htobe32(count);
       encoded.append(reinterpret_cast<const char*>(&be), sizeof(be));
-      encoded.append(ArrayElementSqlType());
+      const std::string_view element_type =
+          CanonicalArrayElementType(ArrayElementSqlType());
+      if (element_type.size() > std::numeric_limits<bin_size_t>::max()) {
+        return StatusError(StatusCode::kTooBigData,
+                           "array type name too long to encode");
+      }
+      encoded.append(element_type);
       encoded.push_back('\0');
       for (const Value& element : elements) {
         if (element.IsNull()) {
@@ -1431,13 +1472,18 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
     case ValueType::kDouble:
       return EncodeMemcomparableFormatDoubleTo(dst, value.double_value);
     case ValueType::kArray: {
+      const auto& elements = ArrayElements();
+      constexpr size_t kMaxEncodedArrayElements = 1U << 20;
+      if (elements.size() > kMaxEncodedArrayElements) {
+        throw std::runtime_error("array has too many elements to encode");
+      }
       char* cursor = dst;
       *cursor++ = static_cast<char>(ValueType::kArray);
-      const auto& elements = ArrayElements();
       const uint32_t count = htobe32(static_cast<uint32_t>(elements.size()));
       std::memcpy(cursor, &count, sizeof(count));
       cursor += sizeof(count);
-      const auto& sql_type = ArrayElementSqlType();
+      const std::string_view sql_type =
+          CanonicalArrayElementType(ArrayElementSqlType());
       std::memcpy(cursor, sql_type.data(), sql_type.size());
       cursor += sql_type.size();
       *cursor++ = '\0';
@@ -1581,9 +1627,10 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
       const uint32_t count = be32toh(be);
       const char* type_begin = p;
       // Bounded scan: a corrupt image without a terminator must not walk off
-      // the key buffer.  Real SQL type names are far shorter than this cap.
+      // the key buffer, and the cap matches CheckSerializable / encode.
       while (p != end && *p != '\0') {
-        if (static_cast<size_t>(p - type_begin) >= 64) {
+        if (static_cast<size_t>(p - type_begin) >=
+            std::numeric_limits<bin_size_t>::max()) {
           return StatusError(StatusCode::kCorrupt,
                              "corrupt memcomparable array type name");
         }
@@ -1593,7 +1640,11 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
         return StatusError(StatusCode::kCorrupt,
                            "corrupt memcomparable array type name");
       }
-      std::string sql_type(type_begin, p);
+      // Canonicalize legacy or synonym element type spellings (e.g. "DOUBLE",
+      // "BIGINT", "STRING(10)") written by older encoders or in-tree producers
+      // rather than rejecting persisted index keys as corrupt.
+      std::string sql_type(
+          CanonicalArrayElementType(std::string_view(type_begin, p)));
       ++p;
       // The count comes from the encoded image; a corrupt key may carry an
       // absurd value, so reject reservations beyond any real page-sized
@@ -2197,6 +2248,25 @@ std::ostream& operator<<(std::ostream& o, const Value& v) {
 }
 
 Encoder& operator<<(Encoder& a, const Value& v) {
+  if (v.type == tinylamb::ValueType::kArray) {
+    static thread_local size_t encoder_depth = 0;
+    if (encoder_depth >= Value::kMaxArrayNestingDepth) {
+      a.SetFormatError("array nesting depth exceeds maximum");
+      return a;
+    }
+    struct DepthGuard {
+      DepthGuard(const DepthGuard&) = delete;
+      DepthGuard(DepthGuard&&) = delete;
+      DepthGuard& operator=(const DepthGuard&) = delete;
+      DepthGuard& operator=(DepthGuard&&) = delete;
+      DepthGuard() { ++encoder_depth; }
+      ~DepthGuard() { --encoder_depth; }
+    } guard;
+    a << static_cast<uint8_t>(static_cast<uint8_t>(v.type) |
+                              (v.Collation() << 3));
+    a << v.ArrayElementSqlType() << v.ArrayElements();
+    return a;
+  }
   a << static_cast<uint8_t>(static_cast<uint8_t>(v.type) |
                             (v.Collation() << 3));
   switch (v.type) {
@@ -2213,7 +2283,6 @@ Encoder& operator<<(Encoder& a, const Value& v) {
       a << v.value.double_value;
       break;
     case tinylamb::ValueType::kArray:
-      a << v.ArrayElementSqlType() << v.ArrayElements();
       break;
   }
   return a;
@@ -2222,12 +2291,21 @@ Encoder& operator<<(Encoder& a, const Value& v) {
 Decoder& operator>>(Decoder& e, Value& v) {
   uint8_t encoded_type = 0;
   e >> encoded_type;
-  v.type = static_cast<ValueType>(encoded_type & 7);
-  v.collation_ = encoded_type >> 3;
-  if (v.collation_ > 4) {
+  if (e.Failed()) {
+    v = Value{};
+    return e;
+  }
+  const uint8_t raw_type = encoded_type & 7;
+  const uint8_t collation = encoded_type >> 3;
+  // Reject a corrupt type/collation tag before touching `v`: leaving an
+  // invalid ValueType installed makes a later Size()/hash CHECK-fail.
+  if (raw_type > static_cast<uint8_t>(ValueType::kArray) || collation > 4) {
+    v = Value{};
     e.Fail();
     return e;
   }
+  v.type = static_cast<ValueType>(raw_type);
+  v.collation_ = collation;
   switch (v.type) {
     case tinylamb::ValueType::kNull:
       // Keep the stream's tag: the Encoder writes Collation()<<3 for every
@@ -2246,9 +2324,25 @@ Decoder& operator>>(Decoder& e, Value& v) {
       e >> v.value.double_value;
       break;
     case tinylamb::ValueType::kArray: {
+      static thread_local size_t decoder_depth = 0;
+      if (decoder_depth >= Value::kMaxArrayNestingDepth) {
+        e.Fail();
+        return e;
+      }
+      struct DepthGuard {
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard(DepthGuard&&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+        DepthGuard& operator=(DepthGuard&&) = delete;
+        DepthGuard() { ++decoder_depth; }
+        ~DepthGuard() { --decoder_depth; }
+      } guard;
       std::string sql_type;
       std::vector<Value> elements;
       e >> sql_type >> elements;
+      if (e.Failed()) {
+        return e;
+      }
       // Value::Array produces a fresh value with collation 0; move-assigning
       // it would overwrite the tag decoded above. Keep it so ARRAY round-trips
       // through Encoder/Decoder without losing its collation.

@@ -113,9 +113,9 @@ std::string SortPlan::KeysToString() const {
 std::string SortPlan::MemorySuffix() const { return {}; }
 
 void SortPlan::Dump(std::ostream& output, int indent) const {
-  output << Indent(static_cast<size_t>(indent)) << StrategyName() << ": ["
-         << KeysToString() << "]" << MemorySuffix() << "\n"
-         << Indent(static_cast<size_t>(indent) + 2);
+  output << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
+         << StrategyName() << ": [" << KeysToString() << "]" << MemorySuffix()
+         << "\n";
   DumpChild(output, *child_, indent + 2);
 }
 

@@ -313,9 +313,9 @@ TEST(WriteIntentWaitTest, WaiterGivesUpAfterWaitLimit) {
 
   std::thread waiter([&] {
     Transaction t2 = tm.Begin();
-    // The waiter is younger than the holder, so kWaitDie/kWoundWait both
-    // make it wait; the holder never releases, and only the wait limit can
-    // end the wait.
+    // The waiter is younger than the holder, so kWoundWait makes it wait (by
+    // contrast, kWaitDie would abort it immediately); the holder never
+    // releases, and only the wait limit can end the wait.
     const auto start = std::chrono::steady_clock::now();
     EXPECT_FALSE(t2.AddWriteSet(contested));
     const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -430,8 +430,8 @@ TEST(WriteIntentWaitTest, WaiterGivesUpWhenHolderStartsAbort) {
   CHECK(logger_holder != nullptr);
   Logger& logger = *logger_holder;
   TransactionManager tm(nullptr, &logger, nullptr);
-  // Default kDeadlockDetect: unrestricted waiting, so only the abort flag
-  // (not the policy) can end this wait early.
+  // Default kDeadlockDetect: bounded, detector-assisted waiting, so only the
+  // abort flag (not the policy) can end this wait early within the 10 s cap.
   tm.SetWriteIntentWaitLimit(std::chrono::seconds(10));
 
   const RowPosition contested(72, 3);

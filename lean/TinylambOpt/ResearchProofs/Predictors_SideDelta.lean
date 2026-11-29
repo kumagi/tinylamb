@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_271e627eac
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_58f12a973c
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -23,6 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.SideDelta
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_58f12a973c.V1 (lag_take_one)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_271e627eac.V1 (byteCount_mono frame_length lt_pow_ubytes lt_two_pow_width max?_some_of_ne_nil packed_charge quote_mono_right ubytes_le_iff_pow ubytes_mono uleb_bound uleb_len_eq_ubytes uleb_len_le_fuel uleb_len_pos uleb_len_succ unzig_zig width_eq width_le_iff_bound width_le_of_bound)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -51,10 +53,6 @@ set_option maxHeartbeats 0
 
 /-! ## Predictor-specific helpers -/
 
-private theorem lag_take_one (h : List Int) : lag (h.take 1) 0 = lag h 0 := by
-  cases h with
-  | nil => simp [lag]
-  | cons x xs => simp [lag]
 
 theorem sound_ResidualRoundTrip : SideDelta.ResidualRoundTrip.Goal := by
   intro side i h xs

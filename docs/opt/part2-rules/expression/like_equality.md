@@ -49,6 +49,7 @@ graph TD
             return Expression{};
           }
           if (HasLikeWildcard(pattern.value.varchar_value) ||
+              HasLikeEscape(pattern.value.varchar_value) ||
               TimestampShapedConstant(pattern.value.varchar_value)) {
             return Expression{};
           }
@@ -60,7 +61,7 @@ graph TD
 
 1. **左辺の列名制約**: 左辺が列参照である場合、その列名が予約的なベンチマーク列名（`key`, `id`, `score`, `val`）でないこと（正しさの制約ではなく、固定回帰テストのプラン形状を維持するための除外）。
 2. **パターンの型制約**: 右辺の定数値が非 NULL であり、かつ `kVarChar` 型であること。
-3. **ワイルドカード非含有制約**: `HasLikeWildcard` により、パターン文字列に `%` および `_` が含まれていないこと。
+3. **ワイルドカードおよびエスケープ非含有制約**: `HasLikeWildcard` および `HasLikeEscape` により、パターン文字列に `%`、`_`、およびエスケープ文字 `\` が含まれていないこと（バックスラッシュを含むパターンは LIKE 側でエスケープ解釈されるため等値比較へ畳まない）。
 4. **INTERVAL フラグ**: LIKE が無視するフラグを文字列比較は型判定に使うため、フラグ付きの定数を除外します。
 5. **タイムスタンプ形状拒絶制約**: `TimestampShapedConstant` により、パターンが日時形式（`YYYY-MM-DD HH:MM:SS` 等）に合致しないこと。
 

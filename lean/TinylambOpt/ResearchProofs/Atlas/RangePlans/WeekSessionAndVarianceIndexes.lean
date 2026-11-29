@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_53ad11da2c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_7d555bc594
 import TinylambOpt.ResearchGoals.Atlas.RangePlans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_180b12e5a0
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_ea283b34c7
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0a812b3806.V1 (natAbs_add_one_iff neighbor_ne point_beq_eq point_beq_false_of_ne point_beq_true_iff qualifies_iff sum_filter_map_cons)
 
@@ -29,6 +31,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.RangePlans.WeekSessionAndVarianceIndexes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ea283b34c7.V1 (sum_map_zero)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_ba24103a0b.V1 (scan_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_180b12e5a0.V1 (filter_nil_of_forall_not)
 
 open TinylambOpt.ResearchGoals.Atlas.RangePlans
@@ -50,9 +54,6 @@ private theorem memBox_eq (q : Box) (v : Point) :
   rfl
 
 
-private theorem scan_cons (s : Shape) (p : Point) (r : Point × Int) (rs : Rows) :
-    scan s p (r :: rs) = (if s.qualifies p r.1 then r.2 else 0) + scan s p rs := by
-  by_cases h : s.qualifies p r.1 = true <;> simp [scan, h]
 
 
 private theorem prefixMass_cons (r : Point × Int) (rs : Rows) (x y : Int) :
@@ -116,10 +117,6 @@ private theorem sum_map_mul_const' {α : Type} (xs : List α) (f : α → Int) (
   | nil => simp
   | cons x xs ih => simp [ih, Int.add_mul]
 
-private theorem sum_map_zero {β : Type} (bs : List β) : (bs.map (fun _ => (0 : Int))).sum = 0 := by
-  induction bs with
-  | nil => simp
-  | cons b bs ih => simp [ih]
 
 private theorem sum_swap {α β : Type} (as : List α) (bs : List β)
     (f : α → β → Int) :

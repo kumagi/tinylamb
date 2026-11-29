@@ -93,8 +93,15 @@ SkipScanDistinct::SkipScanDistinct(
                             ? std::move(index_read_guard)
                             : txn.AcquireIndexReadGuard(index.Root())),
       bpt_(index.Root()),
-      iter_(&bpt_, &txn_, EncodeParts(begin_key_),
-            EncodeEndParts(index_, end_key_), ascending_) {}
+      iter_() {
+  if (txn_.HasTransactionManager() && !index_read_guard_.HoldsLock()) {
+    finished_ = true;
+    FailWith(Status::kConflicts);
+    return;
+  }
+  iter_ = BPlusTreeIterator(&bpt_, &txn_, EncodeParts(begin_key_),
+                            EncodeEndParts(index_, end_key_), ascending_);
+}
 
 Status SkipScanDistinct::ResolveCurrentRow() {
   current_row_.Clear();
@@ -324,8 +331,18 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
       }
     }
   }
+  if (GetStatus() != Status::kSuccess) {
+    finished_ = true;
+    destination->Reset();
+    return 0;
+  }
   if (!iter_.IsValid()) {
     finished_ = true;
+    if (iter_.GetStatus() != Status::kSuccess) {
+      FailWith(iter_.GetStatus());
+      destination->Reset();
+      return 0;
+    }
   }
   return destination->Size();
 }

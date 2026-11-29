@@ -128,9 +128,9 @@ TEST(ProtoTextPlausibilityTest, LooksLikeProtoTextClassifiesBodies) {
 TEST(ProtoTextNormalizeTest, CanonicalizesSpacingAndOrdersExtensions) {
   const auto normalized = NormalizeProtoText("b: 2 [x.y]: 1 a: 0");
   if (!normalized.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   assert(normalized.has_value());
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   EXPECT_EQ(*normalized, "b: 2 a: 0 [x.y]: 1");
@@ -139,18 +139,18 @@ TEST(ProtoTextNormalizeTest, CanonicalizesSpacingAndOrdersExtensions) {
   // extension entries move after plain fields); it re-nests recursively.
   const auto nested = NormalizeProtoText("m { b: 2 a: 1 }");
   if (!nested.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   assert(nested.has_value());
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   EXPECT_EQ(*nested, "m { b: 2 a: 1 }");
 
   const auto empty = NormalizeProtoText("   ");
   if (!empty.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_EQ(empty.value(), "");  // NOLINT(bugprone-unchecked-optional-access)
 
   EXPECT_FALSE(NormalizeProtoText("a:").has_value());
@@ -284,9 +284,9 @@ TEST(ProtoTextSetFieldTest, UpdatesCreatesAndClears) {
   ASSERT_TRUE(updated_or.HasValue()) << updated_or.GetStatus();
   auto updated = updated_or.MoveValue();
   if (!updated.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_EQ(*updated, "a: 1 b: 9");
 
   // Append a new field at the end.
@@ -294,9 +294,9 @@ TEST(ProtoTextSetFieldTest, UpdatesCreatesAndClears) {
   ASSERT_TRUE(appended_or.HasValue()) << appended_or.GetStatus();
   auto appended = appended_or.MoveValue();
   if (!appended.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_EQ(*appended, "a: 1 c: 3");
 
   // A NULL clears the field.
@@ -304,9 +304,9 @@ TEST(ProtoTextSetFieldTest, UpdatesCreatesAndClears) {
   ASSERT_TRUE(cleared_or.HasValue()) << cleared_or.GetStatus();
   auto cleared = cleared_or.MoveValue();
   if (!cleared.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_EQ(*cleared, "b: 2");
 
   // Dotted paths reach into nested messages.
@@ -315,9 +315,9 @@ TEST(ProtoTextSetFieldTest, UpdatesCreatesAndClears) {
   ASSERT_TRUE(nested_or.HasValue()) << nested_or.GetStatus();
   auto nested = nested_or.MoveValue();
   if (!nested.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_NE(nested->find("inner: 5"), std::string::npos);
   Value out;
   auto extracted = TryProtoTextExtractField(*nested, "m", &out);
@@ -378,9 +378,9 @@ TEST(ProtoTextSetFieldTest, OuterBracesAreOptional) {
   auto updated = TryProtoTextSetField("{ a: 1 }", {"a"}, Value(int64_t{4}), "")
                      .MoveValue();
   if (!updated.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   assert(updated.has_value());
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   EXPECT_EQ(*updated, "a: 4");
@@ -428,8 +428,7 @@ TEST(ProtoTextWriteTest, VarCharValuesQuotedEnumMembersStayBare) {
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)  // test/fuzzer
     // assumes success
     if (!again.has_value()) {
-      ADD_FAILURE()
-        << *updated;
+      ADD_FAILURE() << *updated;
       return;
     }  // NOLINT(bugprone-unchecked-optional-access)
   }
@@ -440,9 +439,9 @@ TEST(ProtoTextWriteTest, VarCharValuesQuotedEnumMembersStayBare) {
                                        Value(std::string("TESTENUM1")), type)
                       .MoveValue();
   if (!enum_set.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   EXPECT_NE(enum_set->find("test_enum: TESTENUM1"), std::string::npos);
   Value enum_out;
@@ -518,8 +517,9 @@ TEST(ProtoTextExtractFieldTest, DateDecimalDecodesYearsBefore1000) {
     }
     const std::string& serialized_text = *serialized.Value();
     Value decoded;
-    ASSERT_TRUE(TryProtoTextExtractField(serialized_text, "date_decimal", &decoded)
-                    .MoveValue())
+    ASSERT_TRUE(
+        TryProtoTextExtractField(serialized_text, "date_decimal", &decoded)
+            .MoveValue())
         << text << " -> " << serialized_text;
     EXPECT_EQ(decoded.type, ValueType::kDate) << text;
     EXPECT_EQ(decoded, original) << text << " -> " << serialized_text;
@@ -554,19 +554,15 @@ TEST(ProtoTextSetFieldTest, DateDecimalWritePreservesFiveDigitYears) {
   EXPECT_EQ(invalid.GetStatus(), StatusCode::kInvalidArgument);
 }
 
-// T3665: nested reads must follow the WHOLE path the way the SetField side
-// descends; passing only the leaf name looked for a top-level field and
-// missed anything inside a message (nested DML could write msg.a.b but the
-// matching read never found it).
 TEST(ProtoTextParseTest, WireDecoderRejectsAnIncompleteKnownSubmessage) {
   const std::string type = "googlesql_test.KitchenSinkPB";
   // The first two fields are valid. Field 22 carries a known nested message.
   const std::string complete = "\x08\x01\x10\x02\xb2\x01\x02\x08\x07";
   const auto decoded = DecodeProtoWireBytes(type, complete);
   if (!decoded.has_value()) {
-      ADD_FAILURE() << "expected optional value";
-      return;
-    }
+    ADD_FAILURE() << "expected optional value";
+    return;
+  }
   EXPECT_NE(decoded->find("nested_int64: 7"), std::string::npos);
   const std::string incomplete = "\x08\x01\x10\x02\xb2\x01\x01\x08";
   EXPECT_FALSE(DecodeProtoWireBytes(type, incomplete).has_value());
@@ -592,6 +588,10 @@ TEST(ProtoTextParseTest, WireDecoderKeepsNegativeAndLargeProto2EnumMembers) {
   }
 }
 
+// T3665: nested reads must follow the WHOLE path the way the SetField side
+// descends; passing only the leaf name looked for a top-level field and
+// missed anything inside a message (nested DML could write msg.a.b but the
+// matching read never found it).
 TEST(ProtoTextParseTest, GetFieldPathDescendsNestedMessages) {
   Value out;
   ASSERT_TRUE(

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_10b38472aa
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -14,17 +15,12 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_MinimumDelta_StrictSavings
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_10b38472aa.V1 (chosen_add_saved min_add_sub_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.MinimumDelta
 
-private theorem min_add_sub_eq (a b : Nat) : min a b + (b - a) = b := by
-  omega
 
-private theorem chosen_add_saved (f : Writer) (xs : List Nat) :
-    chosen f xs + saved f xs = (raw xs).length := by
-  unfold chosen saved
-  simpa using min_add_sub_eq (frame f xs).length (raw xs).length
 
 theorem sound_StrictSavings : MinimumDelta.StrictSavings.Goal := by
   intro ps fee

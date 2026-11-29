@@ -95,7 +95,8 @@ struct LogicalExpression {
   // migration of WITH TIES queries, which still route to the relational
   // engine via SelectStatement::complex_.
   bool with_ties{false};
-  // Opaque JoinKind value for kOuterJoin (0 = LEFT, 1 = RIGHT, 2 = FULL).
+  // Local outer-join type code for kOuterJoin (0 = LEFT, 1 = RIGHT, 2 = FULL;
+  // not a JoinKind enum value).
   uint8_t join_type{0};
   std::shared_ptr<const SelectStatement> relational_statement{};
   Schema output_schema{};
@@ -157,6 +158,10 @@ struct LogicalProperties {
   std::unordered_set<std::string> not_null_columns{};
   std::vector<std::unordered_set<std::string>> equivalence_classes{};
   bool max_1_row{false};
+  // Bare-vs-qualified name matching is only sound when a single relation is in
+  // scope; multi-relation groups require exact names so t.x and u.x are never
+  // conflated through a bare x.
+  bool single_relation{false};
 
   [[nodiscard]] bool IsUniqueOn(
       const std::unordered_set<std::string>& columns) const;
@@ -174,7 +179,8 @@ struct Group {
   // implementation of this group (D1: the group, not the expression, owns the
   // scan filter so all alternatives filter identically).
   Expression filter{};
-  // Bitset over the memo-wide relation index (join-graph metadata; not design.md D5).
+  // Bitset over the memo-wide relation index (join-graph metadata; not
+  // design.md D5).
   uint64_t relation_mask{0};
   // Non-empty for derived root-layer groups (Selection/Projection/
   // Aggregation/Limit chains); distinguishes groups that share a relation set.
@@ -186,10 +192,10 @@ struct Group {
   // key set, so this vector is always consistent with the group identity.
   std::vector<ColumnName> dynamic_filter_keys{};
   // Probe-side join keys whose distinct values bound the build side of a
-  // semi/anti join, recorded by the `semi_reduction_pushdown_join` rule
-  // (Phase 2 "Hash Semi Reduction"). Like `dynamic_filter_keys` this is purely
-  // logical: it names WHICH columns carry the join key, never how the executor
-  // should shrink the hash build.
+  // semi/anti join, recorded by the `semi_reduction_pushdown_semi_join` /
+  // `semi_reduction_pushdown_anti_join` rules. Like `dynamic_filter_keys` this
+  // is purely logical: it names WHICH columns carry the join key, never how
+  // the executor should shrink the hash build.
   std::vector<ColumnName> semi_reduction_probe_keys{};
   bool sample_barrier{false};
   // True when the Selections in this group carry a predicate that holds for
@@ -265,7 +271,7 @@ class Memo {
                                                       uint8_t join_type);
   // Merges `predicate` into a single-relation group's scan filter (used by
   // pushdown rules); idempotent through conjunct canonicalization.
-  void MergeScanFilter(GroupId group, const Expression& predicate);
+  bool MergeScanFilter(GroupId group, const Expression& predicate);
 
   // D5 connectivity: true when some stored conjunct crosses the cut between
   // `left_mask` and its complement within `within_mask`.
@@ -286,7 +292,7 @@ class Memo {
   [[nodiscard]] bool JoinGraphConnected() const;
   [[nodiscard]] bool HasColumnEqualityConjunct() const;
 
-  // Snapshot-proven 1:1 joins . The optimizer records a
+  // Snapshot-proven 1:1 joins. The optimizer records a
   // directed pair (outer, inner) when every non-NULL outer join key is
   // observed, in the planning snapshot, to be present in the inner UNIQUE
   // key: each outer row then matches exactly one inner row. Logical rules
@@ -667,6 +673,8 @@ class RuleSet {
   std::vector<Rule> rules_;
 };
 
+class ImplementationRuleSet;
+
 // Explicit, immutable-per-search context handed to implementation rules
 // (D4). Replaces the former thread-local closure: no mutable shared state,
 // reentrant on one thread, safe under concurrent queries.
@@ -679,6 +687,7 @@ struct RuleContext {
   // The optimizer computes them once from the whole query.
   std::unordered_map<std::string, std::vector<NamedExpression>>
       scan_projections;
+  const ImplementationRuleSet* implementation_rules{nullptr};
 
   static const RuleContext& Empty();
 };

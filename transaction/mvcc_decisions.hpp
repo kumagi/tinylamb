@@ -88,8 +88,9 @@ struct SealedWriteTx {
 // Lean proof:
 //   lean/TinylambOpt/ResearchProofs/EngineDecisions/Goal_MVCC_ChainSummary.lean
 //     (ChainSummary.Goal)
-// Intern runs of identical payloads and identical unflushed WAL dependencies
-// into separate timestamped arrays while preserving head_ts for FCW conflicts.
+// Intern runs of identical payloads and identical WAL dependency boundaries
+// (`wal_end`, regardless of compaction-time durability) into separate
+// timestamped arrays while preserving head_ts for FCW conflicts.
 // ============================================================================
 struct ChainVersionEntry {
   uint64_t ts{0};
@@ -141,14 +142,15 @@ struct CompactedVersionChain {
   out.head_ts = oldest_first.back().ts;
   out.payload_runs.push_back(oldest_first[0]);
   out.dep_runs.push_back(oldest_first[0]);
-  auto eff_dep = [durable](const ChainVersionEntry& v) noexcept -> uint64_t {
-    return v.wal_end <= durable ? 0 : v.wal_end;
-  };
+  // Preserve every distinct wal_end boundary (not only those above `durable`)
+  // so DependencyAt(snap, query_durable) remains exact for any query_durable,
+  // including values smaller than the compaction-time durable watermark.
+  (void)durable;
   for (size_t i = 1; i < oldest_first.size(); ++i) {
     if (oldest_first[i].payload != oldest_first[i - 1].payload) {
       out.payload_runs.push_back(oldest_first[i]);
     }
-    if (eff_dep(oldest_first[i]) != eff_dep(oldest_first[i - 1])) {
+    if (oldest_first[i].wal_end != oldest_first[i - 1].wal_end) {
       out.dep_runs.push_back(oldest_first[i]);
     }
   }

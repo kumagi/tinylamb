@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/exception_status.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -776,6 +777,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         mapped.expression = ReapplyCollation(
             ConstantValueExp(Value(static_cast<int64_t>(*target_col + 1))),
             statement.OrderBy()[oi].expression);
+        mapped.ordinal_resolved = false;
         mapped_order.push_back(std::move(mapped));
       }
       if (all_mapped) {
@@ -1234,108 +1236,115 @@ StatusOr<Relation> Project(TransactionContext& context,
             for (size_t w = 0; w < workers; ++w) {
               threads.emplace_back([&, w] {
                 WorkerLocal& local = locals[w];
-                // Positional, context-free accumulation only: TryEvaluate is
-                // not safe on worker threads (the shared TransactionContext
-                // and evaluator state are single-threaded contracts).
-                std::vector<Value> key_values;
-                key_values.reserve(parallel_key_offsets.size());
-                // Static rotation: worker w folds chunks w, w+W, w+2W, ... .
-                for (size_t chunk = w; chunk < chunk_count; chunk += workers) {
-                  const size_t begin = chunk * chunk_rows;
-                  const size_t end = std::min(total_rows, begin + chunk_rows);
-                  for (size_t ri = begin; ri < end; ++ri) {
-                    const Row& row = input.rows[ri];
-                    size_t group_index = 0;
-                    if (single_int_key && !row[single_int_slot].IsNull() &&
-                        row[single_int_slot].type == single_int_type &&
-                        !row[single_int_slot].IsUnsigned()) {
-                      bool inserted = false;
-                      size_t* slot = local.int_offsets.TryEmplace(
-                          row[single_int_slot].value.int_value, &inserted);
-                      if (inserted) {
-                        *slot = local.groups.size();
-                        GroupState group;
-                        group.accumulator_offset = local.states.size();
-                        for (size_t i = 0; i < aggregate_expressions.size();
-                             ++i) {
-                          local.states.emplace_back(aggregate_expressions[i],
-                                                    parallel_shapes[i]);
+                try {
+                  // Positional, context-free accumulation only: TryEvaluate is
+                  // not safe on worker threads (the shared TransactionContext
+                  // and evaluator state are single-threaded contracts).
+                  std::vector<Value> key_values;
+                  key_values.reserve(parallel_key_offsets.size());
+                  // Static rotation: worker w folds chunks w, w+W, w+2W, ... .
+                  for (size_t chunk = w; chunk < chunk_count;
+                       chunk += workers) {
+                    const size_t begin = chunk * chunk_rows;
+                    const size_t end = std::min(total_rows, begin + chunk_rows);
+                    for (size_t ri = begin; ri < end; ++ri) {
+                      const Row& row = input.rows[ri];
+                      size_t group_index = 0;
+                      if (single_int_key && !row[single_int_slot].IsNull() &&
+                          row[single_int_slot].type == single_int_type &&
+                          !row[single_int_slot].IsUnsigned()) {
+                        bool inserted = false;
+                        size_t* slot = local.int_offsets.TryEmplace(
+                            row[single_int_slot].value.int_value, &inserted);
+                        if (inserted) {
+                          *slot = local.groups.size();
+                          GroupState group;
+                          group.accumulator_offset = local.states.size();
+                          for (size_t i = 0; i < aggregate_expressions.size();
+                               ++i) {
+                            local.states.emplace_back(aggregate_expressions[i],
+                                                      parallel_shapes[i]);
+                          }
+                          group.representative = row;
+                          local.groups.push_back(std::move(group));
                         }
-                        group.representative = row;
-                        local.groups.push_back(std::move(group));
+                        group_index = *slot;
+                      } else {
+                        key_values.clear();
+                        for (size_t ki = 0; ki < parallel_key_offsets.size();
+                             ++ki) {
+                          if (parallel_key_offsets[ki].has_value()) {
+                            key_values.push_back(CanonicalDistinctValue(
+                                row[*parallel_key_offsets[ki]]));
+                            continue;
+                          }
+                          StatusOr<Value> computed = TryEvaluateRowAuto(
+                              parallel_key_programs[ki], row);
+                          if (!computed.HasValue()) {
+                            local.error = computed.GetStatus();
+                            return;
+                          }
+                          key_values.push_back(
+                              CanonicalDistinctValue(computed.Value()));
+                        }
+                        Row key(std::move(key_values));
+                        key_values.clear();
+                        auto [iter, inserted] =
+                            local.offsets.emplace(key, local.groups.size());
+                        if (inserted) {
+                          GroupState group;
+                          group.accumulator_offset = local.states.size();
+                          for (size_t i = 0; i < aggregate_expressions.size();
+                               ++i) {
+                            local.states.emplace_back(aggregate_expressions[i],
+                                                      parallel_shapes[i]);
+                          }
+                          group.representative = row;
+                          local.groups.push_back(std::move(group));
+                        }
+                        group_index = iter->second;
                       }
-                      group_index = *slot;
-                    } else {
-                      key_values.clear();
-                      for (size_t ki = 0; ki < parallel_key_offsets.size();
-                           ++ki) {
-                        if (parallel_key_offsets[ki].has_value()) {
-                          key_values.push_back(CanonicalDistinctValue(
-                              row[*parallel_key_offsets[ki]]));
+                      GroupState& group = local.groups[group_index];
+                      for (size_t i = 0; i < aggregate_expressions.size();
+                           ++i) {
+                        AggregateAccumulator& accumulator =
+                            local.states[group.accumulator_offset + i];
+                        if (parallel_count_star[i]) {
+                          Status st = accumulator.Add(Value(1));
+                          if (st != Status::kSuccess) {
+                            local.error = st;
+                            return;
+                          }
+                          continue;
+                        }
+                        if (parallel_child_offsets[i].has_value()) {
+                          Status st =
+                              accumulator.Add(row[*parallel_child_offsets[i]]);
+                          if (st != Status::kSuccess) {
+                            local.error = st;
+                            return;
+                          }
                           continue;
                         }
                         StatusOr<Value> computed =
-                            TryEvaluateRowAuto(parallel_key_programs[ki], row);
+                            TryEvaluateRowAuto(parallel_child_programs[i], row);
                         if (!computed.HasValue()) {
                           local.error = computed.GetStatus();
                           return;
                         }
-                        key_values.push_back(
-                            CanonicalDistinctValue(computed.Value()));
-                      }
-                      Row key(std::move(key_values));
-                      key_values.clear();
-                      auto [iter, inserted] =
-                          local.offsets.emplace(key, local.groups.size());
-                      if (inserted) {
-                        GroupState group;
-                        group.accumulator_offset = local.states.size();
-                        for (size_t i = 0; i < aggregate_expressions.size();
-                             ++i) {
-                          local.states.emplace_back(aggregate_expressions[i],
-                                                    parallel_shapes[i]);
-                        }
-                        group.representative = row;
-                        local.groups.push_back(std::move(group));
-                      }
-                      group_index = iter->second;
-                    }
-                    GroupState& group = local.groups[group_index];
-                    for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-                      AggregateAccumulator& accumulator =
-                          local.states[group.accumulator_offset + i];
-                      if (parallel_count_star[i]) {
-                        Status st = accumulator.Add(Value(1));
+                        Status st = accumulator.Add(computed.Value());
                         if (st != Status::kSuccess) {
                           local.error = st;
                           return;
                         }
-                        continue;
                       }
-                      if (parallel_child_offsets[i].has_value()) {
-                        Status st =
-                            accumulator.Add(row[*parallel_child_offsets[i]]);
-                        if (st != Status::kSuccess) {
-                          local.error = st;
-                          return;
-                        }
-                        continue;
-                      }
-                      StatusOr<Value> computed =
-                          TryEvaluateRowAuto(parallel_child_programs[i], row);
-                      if (!computed.HasValue()) {
-                        local.error = computed.GetStatus();
-                        return;
-                      }
-                      Status st = accumulator.Add(computed.Value());
-                      if (st != Status::kSuccess) {
-                        local.error = st;
-                        return;
-                      }
+                      ++local.input_rows;
+                      local.aggregate_updates += aggregate_expressions.size();
                     }
-                    ++local.input_rows;
-                    local.aggregate_updates += aggregate_expressions.size();
                   }
+                } catch (...) {
+                  local.error =
+                      StatusFromCurrentException("parallel group by worker");
                 }
               });
             }
@@ -1931,6 +1940,9 @@ StatusOr<Relation> Project(TransactionContext& context,
       resolved_order_expressions.size());
   for (size_t order_index = 0; order_index < resolved_order_expressions.size();
        ++order_index) {
+    if (order_index < order_by.size() && order_by[order_index].ordinal_resolved) {
+      continue;
+    }
     auto& resolved_order_expression = resolved_order_expressions[order_index];
     const Expression& expression = resolved_order_expression;
     // `ORDER BY 1 COLLATE 'und:ci'` arrives as COLLATE(<int>, 'spec'): the
@@ -4309,6 +4321,9 @@ StatusOr<bool> TryApplySkylineAntiJoin(
 
   RETURN_IF_FAIL(input->FinishSpill());
   RETURN_IF_FAIL(input->EnsureRowsMaterialized());
+  if (input->HasSpill()) {
+    return false;
+  }
   const size_t n = input->rows.size();
   const size_t x_col = dims[0].col_offset;
   const size_t y_col = dims[1].col_offset;
@@ -4556,6 +4571,48 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
     }  // if (!skyline_applied)
     if (context.execution_runtime() != nullptr) {
       context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
+    }
+  }
+
+  const bool is_grouped_stmt =
+      !statement.GroupBy().empty() ||
+      std::any_of(statement.SelectList().begin(), statement.SelectList().end(),
+                  [](const NamedExpression& projection) {
+                    return projection.expression != nullptr &&
+                           ContainsAggregate(projection.expression);
+                  }) ||
+      ContainsAggregate(statement.Having());
+  if (statement.Distinct() && statement.HasDistinctOn() && !is_grouped_stmt) {
+    // Evaluate DISTINCT ON against the pre-projection input schema whenever
+    // its key expressions (and any ORDER BY terms) resolve there, so keys
+    // omitted from the SELECT list (e.g. `SELECT DISTINCT ON (k) v FROM t
+    // ORDER BY k`) are never evaluated against the narrower projected schema.
+    std::vector<SelectStatement::OrderByTerm> distinct_terms;
+    distinct_terms.reserve(statement.DistinctOn().size());
+    for (const Expression& expr : statement.DistinctOn()) {
+      distinct_terms.push_back(SelectStatement::OrderByTerm{
+          .expression = expr, .ascending = true, .nulls_first = std::nullopt});
+    }
+    const bool keys_on_input =
+        OrderByResolvableOnSchema(distinct_terms, input.schema);
+    const bool order_on_input =
+        statement.OrderBy().empty() ||
+        OrderByResolvableOnSchema(statement.OrderBy(), input.schema);
+    if (keys_on_input && order_on_input) {
+      if (!statement.OrderBy().empty()) {
+        RETURN_IF_FAIL(
+            ApplyOrderBy(context, statement, &input, outer, ctes, false));
+      }
+      ASSIGN_OR_RETURN(Relation, deduped,
+                       (DistinctOf(std::move(input), statement.DistinctOn(),
+                                   &context, outer, &ctes)));
+      SelectStatement proj_stmt = statement;
+      proj_stmt.SetOrderBy({});
+      ASSIGN_OR_RETURN(Relation, projected,
+                       (Project(context, proj_stmt, std::move(deduped), outer,
+                                ctes, hidden_columns)));
+      return LimitedRows(statement, std::move(projected), &context, outer,
+                         &ctes);
     }
   }
 

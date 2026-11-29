@@ -76,11 +76,12 @@ class SamplePlan final : public PlanBase {
            spec_.method != TableSampleMethod::kSystem &&
            child_->OrderIsMeasured();
   }
-  // Sampling only ever shrinks the child's row stream, so a limit the child
-  // already enforces still bounds this node's output exactly.
+  // Sampling only ever shrinks the child's row stream, so a zero-offset limit
+  // the child already enforces still bounds this node's output; a non-zero
+  // offset is applied before sampling and does not enforce an outer offset.
   [[nodiscard]] bool EnforcesLimit(size_t limit_count,
                                    size_t limit_offset) const override {
-    return child_->EnforcesLimit(limit_count, limit_offset);
+    return limit_offset == 0 && child_->EnforcesLimit(limit_count, 0);
   }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;

@@ -2,6 +2,7 @@
 #include <cstdlib>
 
 #include "common/platform/process.hpp"
+#include "common/test_util.hpp"
 #include "plan/cascades_test.hpp"
 
 namespace tinylamb::cascades {
@@ -610,7 +611,7 @@ TEST(CascadesTest, PushDownLimitThroughJoinOnUniqueKey) {
   // count at one but does NOT prove every left row matches, so an unmatched
   // left row inside the limit prefix silently shrinks the result: with
   // L = {1, 2, 3}, R matching only key 3, `LIMIT 2` must return the single
-  // row {3} (first two join outputs), while the pushed plan returned the
+  // row {3} (the only join output), while the pushed plan returned the
   // matches of {1, 2} -- one row fewer.  Re-enabling requires
   // referential-integrity metadata proving ">= 1 match per left row".
   Memo memo;
@@ -2603,7 +2604,7 @@ TEST(CascadesTest, EliminateTrueSelectionPreservesInputScanFilter) {
 }
 
 TEST(CascadesTest, WindowHaloTopNPushesSliceAndPreservesOffset) {
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_WINDOW_HALO");
+  const ScopedEnvVar env_guard("TINYLAMB_DISABLE_WINDOW_HALO", nullptr);
   Memo memo;
   const GroupId scan = memo.Build({"t"});
 
@@ -2713,7 +2714,7 @@ TEST(CascadesTest, WindowHaloTopNPushesSliceAndPreservesOffset) {
 }
 
 TEST(CascadesTest, OuterFetchTiesPushesThroughLeftJoin) {
-  ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_OUTER_FETCH_TIES");
+  const ScopedEnvVar env_guard("TINYLAMB_DISABLE_OUTER_FETCH_TIES", nullptr);
   for (const bool with_ties : {false, true}) {
     Memo memo;
     (void)memo.Build({"l", "r"});

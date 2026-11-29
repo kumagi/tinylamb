@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_778f190477
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_df6d0a7a92
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c7a7e0d3a2
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -18,6 +19,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_AdjacentBucket_RepeatedProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c7a7e0d3a2.V1 (sum_indicator_nodup)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_df6d0a7a92.V1 (sum_map_add_nat)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_778f190477.V1 (filter_lt_prefix_filter_lt width_pow_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (count_cons_add valid_lt valid_pairwise)
@@ -494,29 +496,6 @@ private theorem eraseDups_nodup {α : Type} [DecidableEq α] [LawfulBEq α] (xs 
 
 
 
-private theorem sum_indicator_nodup {α : Type} [DecidableEq α] (xs : List α)
-    (hnd : xs.Nodup) (a : α) (v : Nat) (ha : a ∈ xs) :
-    (xs.map (fun x => if x = a then v else 0)).sum = v := by
-  induction xs with
-  | nil => simp at ha
-  | cons b bs ih =>
-    have hnd' := List.nodup_cons.mp hnd
-    by_cases hba : b = a
-    · subst b
-      have hz := sum_zero_map bs (fun x => if x = a then v else 0)
-        (fun x hx => by
-          have hxa : x ≠ a := by
-            intro heq
-            subst x
-            exact hnd'.1 hx
-          simp [hxa])
-      simp [hz]
-    · have hmem : a ∈ bs := by
-        simp only [List.mem_cons] at ha
-        rcases ha with heq | hmem
-        · exact (hba heq.symm).elim
-        · exact hmem
-      simp [hba, ih hnd'.2 hmem]
 
 
 private theorem sum_map_eraseDups_count_mul {α : Type} [DecidableEq α] [LawfulBEq α]

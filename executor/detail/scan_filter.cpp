@@ -180,6 +180,7 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
       const std::string_view lhs = left.value.varchar_value;
       const std::string_view rhs = right.value.varchar_value;
       if (left.IsCaseInsensitive() || right.IsCaseInsensitive() ||
+          left.IsInterval() || right.IsInterval() ||
           (LooksLikeTimestampText(lhs) && LooksLikeTimestampText(rhs))) {
         StatusOr<Value> cmp = TryBinary(pred.op, left, right);
         return exact(std::move(cmp));
@@ -200,10 +201,11 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
   // Plain string constants pre-qualified at compile time compare byte-exact;
   // routing them through TryEvaluateBinary cost two extra scans per row.
   // A cell carrying a case-insensitive collation tag (e.g. a CTE column
-  // produced by COLLATE(s, 'und:ci')) must fold both sides like the checked
-  // evaluator does; only untagged cells may take the byte-exact route.
+  // produced by COLLATE(s, 'und:ci')) or an interval tag (collation tag 4)
+  // must route through the checked evaluator so CI folding and canonical
+  // INTERVAL/STRING type-mismatch errors are preserved.
   if (pred.plain_string_payload && value.type == ValueType::kVarChar &&
-      value.IsCaseInsensitive()) {
+      (value.IsCaseInsensitive() || value.IsInterval())) {
     StatusOr<Value> cmp = TryBinary(pred.op, value, pred.constant);
     return exact(std::move(cmp));
   }
@@ -3225,6 +3227,7 @@ CompiledScanFilter::DisjunctiveBranch CompileAndBranch(
     const FilterCompileEnv* env) {
   CompiledScanFilter::DisjunctiveBranch branch;
   std::vector<Expression> conjuncts = SplitConjuncts(and_expr);
+  bool seen_may_throw = false;
   for (const Expression& raw_conjunct : conjuncts) {
     const Expression expanded =
         (raw_conjunct && raw_conjunct->Type() == TypeTag::kUnaryExp &&
@@ -3232,6 +3235,10 @@ CompiledScanFilter::DisjunctiveBranch CompileAndBranch(
             ? TryExpandConstantInList(raw_conjunct)
             : raw_conjunct;
     for (const Expression& conjunct : SplitConjuncts(expanded)) {
+      if (seen_may_throw) {
+        branch.residual.push_back(conjunct);
+        continue;
+      }
       if (auto simple = TryCompileSimpleCompare(conjunct, schema)) {
         branch.simple.push_back(std::move(*simple));
       } else if (auto prefix_in = TryCompilePrefixIn(conjunct, schema)) {
@@ -3251,9 +3258,15 @@ CompiledScanFilter::DisjunctiveBranch CompileAndBranch(
           branch.prebuilt_membership.push_back(std::move(*existence));
         } else {
           branch.residual.push_back(conjunct);
+          if (!AuditIsErrorFreePredicateForOrdering(conjunct, schema)) {
+            seen_may_throw = true;
+          }
         }
       } else {
         branch.residual.push_back(conjunct);
+        if (!AuditIsErrorFreePredicateForOrdering(conjunct, schema)) {
+          seen_may_throw = true;
+        }
       }
     }
   }
@@ -3266,9 +3279,9 @@ CompiledScanFilter::DisjunctiveBranch CompileAndBranch(
 // calls (rand/...) must not change in evaluation count, stable calls keep
 // per-row timing meaning inside one statement (conservatively -- kImmutable
 // only), parameter slots bind later than this compile, and subqueries /
-// aggregates need the runtime context.  Anything referencing a column
-// fails the empty-schema evaluation and stays runtime, which makes this
-// self-gating: only genuinely constant trees pass.
+// aggregates need the runtime context.  Anything referencing a column is
+// rejected up front by `predicate->TouchedColumns().empty()` before evaluating
+// on an empty schema, so only genuinely column-free constant trees pass.
 }  // namespace
 
 std::optional<Value> TryDecideConstantConjunct(const Expression& predicate) {
@@ -3350,11 +3363,10 @@ CompiledScanFilter CompileScanFilterUncached(
       continue;
     }
     // Constant-residual boundary: a conjunct with a compile-time value is a
-    // fact, not a per-row predicate.  Deterministic gate: no volatile call
-    // (rand/... change per evaluation), no parameter slot (the slot table
-    // arrives with the statement, after this compile), no subquery.  The
-    // empty-schema TryEvaluate is itself the column gate: a conjunct that
-    // references a column cannot be resolved and stays a runtime predicate.
+    // fact, not a per-row predicate.  TryDecideConstantConjunct enforces the
+    // deterministic gate (no volatile call, no parameter slot, no subquery)
+    // and the explicit `predicate->TouchedColumns().empty()` hard column gate
+    // before evaluating on an empty schema.
     if (std::optional<Value> decided = TryDecideConstantConjunct(predicate);
         decided.has_value()) {
       // Mirror the constant-conjunct rule exactly once instead of per row:
@@ -3395,13 +3407,10 @@ CompiledScanFilter CompileScanFilterUncached(
     // Only create disjunctive branches when the branch has at least one
     // SimpleCompare predicate AND no query subexpressions.  Otherwise
     // the branch evaluation overhead exceeds the original tree traversal.
-    // Also require the OR tree to be error-free under reordering: branch
-    // decomposition evaluates simple compares before residuals and
-    // short-circuits on NULL, which would suppress runtime errors (e.g.
-    // ABS(INT64_MIN)) that the AST reference raises.
+    // Error ordering across potentially-throwing predicates is preserved
+    // per-branch by CompileAndBranch's seen_may_throw barrier.
     if (eff_predicate->Type() == TypeTag::kBinaryExp &&
-        eff_predicate->AsBinaryExpression().Op() == BinaryOperation::kOr &&
-        AuditIsErrorFreePredicateForOrdering(eff_predicate, schema)) {
+        eff_predicate->AsBinaryExpression().Op() == BinaryOperation::kOr) {
       std::vector<Expression> disjuncts = SplitDisjuncts(eff_predicate);
       const bool had_query = ContainsQuery(eff_predicate);
       if (disjuncts.size() >= 2 && (!had_query || env != nullptr)) {
@@ -3413,6 +3422,18 @@ CompiledScanFilter CompileScanFilterUncached(
           if (had_query &&
               std::ranges::any_of(branch.residual, [](const Expression& expr) {
                 return ContainsQuery(expr);
+              })) {
+            all_branches_usable = false;
+            break;
+          }
+          // A branch's simple/prefix/membership predicates collapse NULL into
+          // false and short-circuit `branch.residual`. In SQL 3VL,
+          // `NULL AND <throws>` must still evaluate `<throws>` and propagate
+          // the error out of an enclosing OR even if a later branch is TRUE.
+          // Keep the OR in `compiled.residual` whenever any branch carries a
+          // potentially-throwing residual expression.
+          if (std::ranges::any_of(branch.residual, [&](const Expression& expr) {
+                return !AuditIsErrorFreePredicateForOrdering(expr, schema);
               })) {
             all_branches_usable = false;
             break;
@@ -3935,6 +3956,20 @@ CompiledScanFilter CompileScanFilter(const std::vector<Expression>& predicates,
     frozen.push_back(FreezeScalarBindings(predicate));
   }
   auto filter = CompileScanFilterUncached(frozen, schema, env);
+  // Prebuilt membership / scalar-compare sets are evaluated against the
+  // compiling transaction's MVCC snapshot and must never be reused from the
+  // thread-local cache across transactions.
+  const bool has_prebuilt =
+      !filter.prebuilt_membership.empty() ||
+      !filter.prebuilt_scalar_compare.empty() ||
+      std::ranges::any_of(
+          filter.disjunctive_branches,
+          [](const CompiledScanFilter::DisjunctiveBranch& branch) {
+            return !branch.prebuilt_membership.empty();
+          });
+  if (has_prebuilt) {
+    return filter;
+  }
   // Overcharge AST ownership by the key size, then account the expanded OR
   // branches separately: their cross-product can exceed the input AST size.
   size_t bytes = (key->capacity() * 64) + sizeof(CompiledScanFilter);

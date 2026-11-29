@@ -2,6 +2,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_22ff0c20ce
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_12a60ea468
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_b1766d569f
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_037377e818
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fc4a73c083
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -17,6 +19,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SparsePlanes_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fc4a73c083.V1 (ubytes_pos)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_037377e818.V1 (pageLimit_succ sum_four)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_22ff0c20ce.V1 (min?_getD_le_mem_nat parts_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_b1766d569f.V1 (uleb_len_le_iff uleb_len_le_one uleb_len_le_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_12a60ea468.V1 (lt_two_pow_width ubytes_le_iff uleb_len_pos uleb_len_succ width_eq width_le_iff)
@@ -55,7 +59,6 @@ private def gen (k n : Nat) : List (List Nat) :=
 
 
 
-private theorem ubytes_pos (n : Nat) : 0 < ubytes n := Nat.le_max_left _ _
 
 
 private theorem uleb_len_eq_ubytes (n : Nat) : (uleb n).length = ubytes n := by
@@ -74,11 +77,6 @@ private theorem ubytes_mono {a b : Nat} (hab : a ≤ b) : ubytes a ≤ ubytes b 
   (ubytes_le_iff a (ubytes b) (ubytes_pos b)).mpr
     (Nat.lt_of_le_of_lt hab (ubytes_lt_pow b))
 
-private theorem sum_four (xs : List Nat) : (xs.map (fun _ => 4)).sum = 4 * xs.length := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih =>
-      simp [ih, Nat.mul_add, Nat.add_comm]
 
 private theorem raw_len (xs : List Nat) : (raw xs).length = 1 + ubytes xs.length + 4*xs.length := by
   simp [raw, fixed, little, uleb_len_eq_ubytes, List.length_flatMap, sum_four]
@@ -96,30 +94,6 @@ private theorem chosen_le_raw_bound (f : Writer) (cap : Nat) {p : List Nat} (hpl
 
 /-! ## pageLimit の再帰式 -/
 
-private theorem pageLimit_succ (n cap : Nat) (hcap : 0 < cap) (hn : 0 < n) :
-    pageLimit n cap = 1 + pageLimit (n - cap) cap := by
-  unfold pageLimit
-  by_cases hle : cap ≤ n
-  · calc
-      (n + cap - 1) / cap = ((n - cap + cap - 1) + cap) / cap := by
-        congr 1
-        omega
-      _ = (n - cap + cap - 1) / cap + 1 := by
-        simpa [Nat.mul_one] using (Nat.add_mul_div_left (n - cap + cap - 1) 1 hcap)
-      _ = 1 + (n - cap + cap - 1) / cap := by omega
-  · have hnlt : n < cap := by omega
-    have hleft : (n + cap - 1) / cap = 1 := by
-      have hrewrite : n + cap - 1 = (n - 1) + cap := by omega
-      rw [hrewrite]
-      rw [show ((n - 1) + cap) / cap = (n - 1) / cap + 1 by
-        simpa [Nat.mul_one] using (Nat.add_mul_div_left (n - 1) 1 hcap)]
-      have hzero : (n - 1) / cap = 0 := Nat.div_eq_of_lt (by omega)
-      omega
-    have hright : (n - cap + cap - 1) / cap = 0 := by
-      have hz : n - cap = 0 := by omega
-      rw [hz]
-      simpa using Nat.div_eq_of_lt (Nat.sub_lt hcap (by decide : 0 < 1))
-    omega
 
 /-! ## 区分分割の構成 -/
 

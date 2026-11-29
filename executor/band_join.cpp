@@ -215,6 +215,8 @@ BandJoin::PostingBandSpec BandJoin::CompilePostingBandSpec(
 
   bool all_covered = !predicate_conjuncts_.empty();
   bool any_nonzero_offset = false;
+  int64_t min_offset = 0;
+  int64_t max_offset = 0;
   for (const Expression& conjunct : predicate_conjuncts_) {
     if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
       all_covered = false;
@@ -231,7 +233,11 @@ BandJoin::PostingBandSpec BandJoin::CompilePostingBandSpec(
     if (rcol.has_value() && *rcol == right_slot &&
         extract_shifted_left(bin.Left(), &offset)) {
       // (left + offset) <op> right
-      any_nonzero_offset = any_nonzero_offset || (offset != 0);
+      if (offset != 0) {
+        any_nonzero_offset = true;
+        min_offset = std::min(min_offset, offset);
+        max_offset = std::max(max_offset, offset);
+      }
       switch (bin.Op()) {
         case BinaryOperation::kLessThan:
           tighten_lower(offset, false);
@@ -252,7 +258,11 @@ BandJoin::PostingBandSpec BandJoin::CompilePostingBandSpec(
     } else if (lcol.has_value() && *lcol == right_slot &&
                extract_shifted_left(bin.Right(), &offset)) {
       // right <op> (left + offset)
-      any_nonzero_offset = any_nonzero_offset || (offset != 0);
+      if (offset != 0) {
+        any_nonzero_offset = true;
+        min_offset = std::min(min_offset, offset);
+        max_offset = std::max(max_offset, offset);
+      }
       switch (bin.Op()) {
         case BinaryOperation::kGreaterThan:
           tighten_lower(offset, false);
@@ -275,7 +285,8 @@ BandJoin::PostingBandSpec BandJoin::CompilePostingBandSpec(
     }
   }
   // If any conjunct used `left + offset` with non-zero offset, ensure no left
-  // key can overflow int64_t when adding offset (otherwise SQL raises overflow).
+  // key can overflow int64_t under any observed conjunct offset (including
+  // looser offsets discarded by tightening, otherwise SQL raises overflow).
   if (all_covered && any_nonzero_offset) {
     constexpr auto kMinI64 =
         static_cast<__int128>(std::numeric_limits<int64_t>::min());
@@ -287,12 +298,7 @@ BandJoin::PostingBandSpec BandJoin::CompilePostingBandSpec(
         continue;
       }
       const auto lv = static_cast<__int128>(v.value.int_value);
-      if ((spec.has_lower &&
-           (lv + spec.lower_offset < kMinI64 ||
-            lv + spec.lower_offset > kMaxI64)) ||
-          (spec.has_upper &&
-           (lv + spec.upper_offset < kMinI64 ||
-            lv + spec.upper_offset > kMaxI64))) {
+      if (lv + min_offset < kMinI64 || lv + max_offset > kMaxI64) {
         all_covered = false;
         break;
       }
@@ -322,13 +328,13 @@ std::pair<size_t, size_t> BandJoin::CandidateRange(
         return {0, 0};
       }
       if (spec.lower_inclusive ? (r_min < lo) : (r_min <= lo)) {
-        const auto it = std::lower_bound(
-            right_keys_.begin(), right_keys_.end(), lo,
-            [inclusive = spec.lower_inclusive](const RightKey& key,
-                                               __int128 bound) {
-              const auto kv = static_cast<__int128>(key.value);
-              return inclusive ? (kv < bound) : (kv <= bound);
-            });
+        const auto it =
+            std::lower_bound(right_keys_.begin(), right_keys_.end(), lo,
+                             [inclusive = spec.lower_inclusive](
+                                 const RightKey& key, __int128 bound) {
+                               const auto kv = static_cast<__int128>(key.value);
+                               return inclusive ? (kv < bound) : (kv <= bound);
+                             });
         begin = static_cast<size_t>(it - right_keys_.begin());
       }
     }
@@ -352,26 +358,12 @@ std::pair<size_t, size_t> BandJoin::CandidateRange(
     return begin < end ? std::pair<size_t, size_t>{begin, end}
                        : std::pair<size_t, size_t>{0, 0};
   }
-  const auto lower = std::lower_bound(
-      right_keys_.begin(), right_keys_.end(), value,
-      [](const RightKey& key, int64_t bound) { return key.value < bound; });
-  const auto upper = std::upper_bound(
-      right_keys_.begin(), right_keys_.end(), value,
-      [](int64_t bound, const RightKey& key) { return bound < key.value; });
-  const size_t lower_index = static_cast<size_t>(lower - right_keys_.begin());
-  const size_t upper_index = static_cast<size_t>(upper - right_keys_.begin());
-  switch (comparison_) {
-    case BinaryOperation::kLessThan:
-      return {upper_index, right_keys_.size()};
-    case BinaryOperation::kLessThanEquals:
-      return {lower_index, right_keys_.size()};
-    case BinaryOperation::kGreaterThan:
-      return {0, lower_index};
-    case BinaryOperation::kGreaterThanEquals:
-      return {0, upper_index};
-    default:
-      return {0, 0};
-  }
+  // CompilePostingBandSpec could not derive any bound on the right key from
+  // the resolved predicate conjuncts (e.g. non-canonical arithmetic such as
+  // `r.k - l.k > 5`). Guessing a range from `comparison_` alone could be
+  // disjoint from the true predicate, so scan all right keys and let
+  // PairPasses evaluate the exact predicate.
+  return {0, right_keys_.size()};
 }
 
 Status BandJoin::Materialize() {

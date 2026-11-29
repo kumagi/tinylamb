@@ -2,6 +2,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_0ceb844fc3
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_bc3d1a43c3
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dea9c188da
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_94ad564269
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -18,6 +20,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_ReverseScan
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_94ad564269.V1 (gs_digit_closed)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dea9c188da.V1 (gs_flatten_replicate_add)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0ceb844fc3.V1 (gs_foldl_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_bc3d1a43c3.V1 (gs_chain_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_compile_length gs_expand_reverse gs_length_expand gs_power_length gs_sum_replicate_nat)
@@ -81,15 +85,6 @@ private theorem gs_compile_bound (r : Reader) (h : GsClosed r) (x : Rope) :
                   (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))
                   (ihk (k / 2) (Nat.div_lt_self (by omega) (by decide)))) ih
 
-private theorem gs_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem gs_power_apply_of (r : Reader) (h : GsClosed r) (x : Rope)
     (ha : ∀ q, q < r.states →
@@ -180,10 +175,6 @@ private theorem gs_reverseScan_of_closed (r : Reader) (h : GsClosed r) :
   unfold matched
   rw [gs_compile_apply r h (reverse x) q hq, gs_expand_reverse]
 
-private theorem gs_digit_closed : GsClosed reader := by
-  intro q b hq
-  change (decide (48 ≤ b ∧ b ≤ 57)).toNat < 2
-  cases h : decide (48 ≤ b ∧ b ≤ 57) <;> simp [h]
 
 theorem sound_ReverseScan : EndsInDigit.ReverseScan.Goal :=
   gs_reverseScan_of_closed reader gs_digit_closed

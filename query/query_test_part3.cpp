@@ -2506,7 +2506,8 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
       std::filesystem::temp_directory_path() /
       ("tinylamb-spill-test-" + RandomString());
   std::filesystem::create_directories(spill_isolation_dir);
-  ::tinylamb::platform::SetEnv("TINYLAMB_TEMP", spill_isolation_dir.c_str(), 1);
+  ::tinylamb::platform::SetEnv("TINYLAMB_TEMP",
+                               spill_isolation_dir.string().c_str(), 1);
   // Restore the process-global budget cap and TINYLAMB_TEMP on every exit
   // path: the ASSERT_* checks below return early on failure, and without
   // this guard a failed assertion would leak both into later tests.

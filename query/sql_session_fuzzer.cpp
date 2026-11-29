@@ -1325,12 +1325,13 @@ std::string CheckIndexProbe(Database& db, TransactionContext& ctx, Gen& g,
 // ---------------------------------------------------------------------------
 // Dual-transaction sessions: two contexts interleave point DML on one thread.
 // Snapshot isolation means each context sees (committed at its own Begin) +
-// its own writes, so the mirror keeps three states — `committed`, and a
-// base+view pair per txn.  A commit merges the txn's delta (diff of its base
-// and its view) into committed; an abort/crash drops it.  Write-write
-// conflicts are deterministic under the default kLegacy deadlock policy: the
-// would-be waiter's bounded intent wait can never be satisfied on a single
-// thread, so the statement fails and nothing is applied.
+// its own writes, so the mirror keeps `committed`, a per-txn `view`, and an
+// `owner` map tracking each txn's written keys.  A commit merges the txn's
+// written keys from `view` into `committed` via ApplyDelta; an abort/crash
+// drops them.  Write-write conflicts are deterministic under the default
+// kLegacy deadlock policy: the would-be waiter's bounded intent wait can never
+// be satisfied on a single thread, so the statement fails and nothing is
+// applied.
 // ---------------------------------------------------------------------------
 
 int64_t RowU(const Row& r) { return r[0].value.int_value; }
@@ -1526,7 +1527,6 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
   std::array<TransactionContext, 2> ctxs = {db->BeginContext(),
                                             db->BeginContext()};
   t.steps.push_back({.is_begin = true, .txn = 1});
-  std::array<std::vector<MirrorTable>, 2> base = {committed, committed};
   std::array<std::vector<MirrorTable>, 2> view = {committed, committed};
   // owner[(table,u)] = holder of an uncommitted write/intent on that row.
   std::map<std::pair<std::string, int64_t>, OwnerInfo> owner;
@@ -1575,7 +1575,6 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
         it = it->second.txn == x ? owner.erase(it) : std::next(it);
       }
       ctxs[static_cast<size_t>(x)] = db->BeginContext();
-      base[static_cast<size_t>(x)] = committed;
       view[static_cast<size_t>(x)] = committed;
       t.steps.push_back({.is_commit = true, .txn = x});
       if (stats != nullptr) {
@@ -1596,7 +1595,6 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
         it = it->second.txn == x ? owner.erase(it) : std::next(it);
       }
       ctxs[static_cast<size_t>(x)] = db->BeginContext();
-      base[static_cast<size_t>(x)] = committed;
       view[static_cast<size_t>(x)] = committed;
       t.steps.push_back({.is_abort = true, .txn = x});
       if (stats != nullptr) {
@@ -1618,8 +1616,8 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
       ctxs[static_cast<size_t>(0)] = db->BeginContext();
       ctxs[static_cast<size_t>(1)] = db->BeginContext();
       owner.clear();
-      base[static_cast<size_t>(0)] = view[static_cast<size_t>(0)] = committed;
-      base[static_cast<size_t>(1)] = view[static_cast<size_t>(1)] = committed;
+      view[static_cast<size_t>(0)] = committed;
+      view[static_cast<size_t>(1)] = committed;
       t.steps.push_back({.is_crash = true});
       if (stats != nullptr) {
         ++stats->crashes;
@@ -1844,7 +1842,6 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
     const auto written = WrittenKeys(owner, x);
     ApplyDelta(committed, view[static_cast<size_t>(x)], written);
     ctxs[static_cast<size_t>(x)] = db->BeginContext();
-    base[static_cast<size_t>(x)] = committed;
     view[static_cast<size_t>(x)] = committed;
     t.steps.push_back({.is_commit = true, .txn = x});
     if (stats != nullptr) {
@@ -2049,9 +2046,6 @@ std::string RunSessionIteration(std::mt19937& rng, bool verbose,
       t.steps.push_back({.is_checkpoint = true});
       if (stats != nullptr) {
         ++stats->checkpoints;
-      }
-      if (verbose) {
-        std::cerr << "[session][stmt] --CHECKPOINT--\n";
       }
       if (std::string mismatch = check_all_tables(); !mismatch.empty()) {
         for (size_t si = 0; si < t.steps.size(); ++si) {
@@ -3320,7 +3314,9 @@ void SessionFuzzTry(const uint8_t* data, size_t size, bool verbose) {
   for (size_t i = 0; i < size; ++i) {
     seed = (seed * 257) + data[i] + 1;
   }
-  std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
+  std::seed_seq seq{static_cast<uint32_t>(seed),
+                    static_cast<uint32_t>(seed >> 32)};
+  std::mt19937 rng(seq);
   SessionTrace trace;
   std::string report = RunSessionIteration(rng, verbose, nullptr, &trace);
   if (report.empty()) {

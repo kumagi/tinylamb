@@ -1,0 +1,21 @@
+-- tinylamb-griffin-test v1
+-- seed: 7386948519359395466
+-- stmt: SELECT id FROM c WHERE NOT (id < ALL (SELECT id FROM c WHERE grp IS NOT NULL)) ORDER BY id;
+-- stmt: CREATE TABLE rs (r STRING, c STRING, n INT64);
+-- stmt: SELECT id FROM c WHERE val > ANY (SELECT val FROM c) ORDER BY id;
+-- stmt: WITH big AS (SELECT grp, SUM(val) sv FROM r GROUP BY grp) SELECT r.id FROM r JOIN big ON r.grp = big.grp WHERE big.sv > 20;
+-- stmt: SELECT id, (SELECT MAX(val) FROM c d WHERE d.grp = c.grp) mx FROM c ORDER BY id;
+-- stmt: SELECT id FROM c WHERE EXISTS (SELECT 1 FROM c d WHERE d.grp = c.grp AND d.val > c.val);
+-- stmt: SELECT r, GROUPING(r), GROUPING(c), COUNT(*) FROM rs GROUP BY CUBE (r, c) ORDER BY r;
+-- stmt: SELECT COUNT(*) FROM c WHERE val > (SELECT AVG(val) FROM c);
+-- stmt: CREATE TABLE c (id INT64, grp INT64, val INT64);
+-- stmt: SELECT grp, COUNT(*) FROM c GROUP BY grp UNION DISTINCT SELECT NULL, 0 ORDER BY grp;
+-- stmt: SELECT r, c, SUM(n) FROM rs GROUP BY GROUPING SETS ((r), (r, c), ()) ORDER BY r, c;
+-- stmt: INSERT INTO c VALUES (1, 1, 10), (2, 1, NULL), (3, 2, 30), (4, NULL, 5);
+-- stmt: INSERT INTO rs VALUES ('x', 'p', 1), ('x', 'q', 2), ('y', NULL, 3), (NULL, 'p', 4);
+-- stmt: SELECT id FROM c UNION SELECT 7 ORDER BY id;
+-- stmt: SELECT id FROM r WHERE grp IN (SELECT grp FROM r WHERE grp > 20);
+-- stmt: SELECT c, rs, SUM(n) FROM rs GROUP BY ROLLUP (c, rs) ORDER BY c, rs;
+-- ran_select: true
+-- executed_count: 16
+-- failure: evaluation-path mismatch

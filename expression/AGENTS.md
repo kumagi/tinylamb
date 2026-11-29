@@ -5,9 +5,9 @@ JIT are fast paths only — never introduce divergent behavior.
 `differential_test.cpp` pins parity over operators × NULL combinations ×
 edge cases (div-by-zero, `INT64_MIN/-1`, overflow, type mismatch).
 
-Value-context nuance: `bytecode.cpp` deliberately drops `MakeValueRules`
-(boolean-identity and other truthiness simplifications, ~14 rules) from the
-bytecode rewrite set. Those rules are sound only in predicate context; applying
+Value-context nuance: `bytecode.cpp` deliberately drops 16 rules in `MakeValueRules`
+(`inner_join_not_null_inference` plus 15 boolean-identity / truthiness /
+neutral-constant rules) from the bytecode rewrite set. Those rules are sound only in predicate context; applying
 them to a value-producing expression would return a normalized boolean where
 the AST returns the original value. Excluding them is what keeps bytecode
 values identical to AST values — it is not a divergence from the reference.
@@ -24,12 +24,17 @@ values identical to AST values — it is not a divergence from the reference.
   Short-circuit jumps preserve three-valued AND/OR + error conditions;
   unsupported shapes return `nullopt`/false and fall back to AST
   (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
-- `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), narrow non-NULL
-  INT64 kernels (`Filter/Project/Sum` + `CompileProjectionChecked` /
-  `CompileSumChecked` overflow-checked variants flagging wrapped lanes for
-  AST-identical overflow errors); runs target-aware LLVM O3 middle-end
-  (`TINYLAMB_JIT_DISABLE_OPT=1` disables, `TINYLAMB_JIT_DUMP_DIR` dumps IR/object
-  files); process-lifetime function-pointer cache.
+- `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), covering narrow
+  non-NULL INT64 kernels (`JitInt64Kernels`: `Filter/Project/Sum` +
+  `CompileProjectionChecked` / `CompileSumChecked` overflow-checked variants
+  flagging wrapped lanes for AST-identical overflow errors) as well as
+  specialized kernels (`JitLiteralSearch`, `JitDelimitedCapture`,
+  `JitGroupHash`, `JitDatePartHash`, `JitStringFingerprint`,
+  `JitBranchlessProgram`, `JitDenseSplitRadixAgg`, `JitPacked2x32HashProbe`,
+  `JitPacked2x32RadixDedup`, `JitRadixKeyDoubleAgg`); runs target-aware LLVM
+  O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1` disables,
+  `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files); process-lifetime
+  function-pointer cache.
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
   kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY
@@ -51,6 +56,6 @@ AST first, then Bytecode, then (only if INT64-narrow) JIT. Run
 `expression_test`, `function_call_test`.
 
 Note: `expression/bytecode.* -> executor/data_chunk.hpp` is an allowlisted
-edge. `BytecodeColumnView`/`BytecodeSink` are currently coupled to `DataChunk`'s
+edge. `BytecodeColumnView`/`BytecodeColumnSink` are currently coupled to `DataChunk`'s
 types, so this is a live dependency rather than a merely hypothetical one; it
 remains a separation candidate for a future refactor. Do not add more.

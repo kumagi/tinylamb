@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.JoinPlans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d7e8d7c499
 
 /-!
 Join planning can change the order or representation of matching work while preserving
@@ -12,6 +13,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.JoinPlans.HubWithChordsFractionalCap
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d7e8d7c499.V1 (int_sum_cast)
 
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans
 open TinylambOpt.ResearchGoals.Atlas.JoinPlans.HubWithChords
@@ -192,11 +194,6 @@ private theorem iN_cons_singleton (n v : Nat) (vs : List Nat) (b : Bind) (f : Bi
     iN n (v :: vs) b f = iN n vs b (fun b' => iN n [v] b' f) := by
   rw [iN_rotate, iN_snoc]
 
-private theorem int_sum_cast (l : List Nat) : ((l.sum : Nat) : Int) =
-    (l.map (fun x : Nat => (x : Int))).sum := by
-  induction l with
-  | nil => simp
-  | cons a l ih => simp [ih]
 
 private theorem int_list_sum_congr {α} (l : List α) (f g : α → Int)
     (h : ∀ a ∈ l, f a = g a) : (l.map f).sum = (l.map g).sum := by

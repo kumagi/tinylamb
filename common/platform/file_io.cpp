@@ -139,7 +139,11 @@ int OpenFile(const std::filesystem::path& path, OpenFlags flags, int mode) {
   if (flags.truncate) {
     os_flags |= O_TRUNC;
   }
-  return ::open(path.c_str(), os_flags, mode);
+  int fd = -1;
+  do {
+    fd = ::open(path.c_str(), os_flags, mode);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
 #endif
 }
 
@@ -155,15 +159,10 @@ void ReleaseFile(int fd) {
   if (fd < 0) {
     return;
   }
-#ifdef TINYLAMB_OS_WINDOWS
-  // _open_osfhandle transfers ownership to the CRT descriptor. _close owns
-  // releasing the OS handle too; calling CloseHandle on _get_osfhandle's
-  // borrowed value after a failed close can double-close a reused handle.
+  // Do not retry on EINTR: on Linux ::close releases the descriptor even when
+  // returning EINTR, so retrying risks closing a descriptor reused by another
+  // thread; on Windows _close owns releasing the OS handle as well.
   (void)CloseFile(fd);
-#else
-  while (CloseFile(fd) != 0 && errno == EINTR) {
-  }
-#endif
 }
 
 int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
@@ -193,8 +192,7 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
     sa.bInheritHandle = FALSE;
     h = ::CreateFileW(
         tmp_path.c_str(), GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
-        CREATE_NEW,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_NEW,
         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
       break;
@@ -215,8 +213,10 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
   return fd;
 #else
 #if defined(__linux__) && defined(O_TMPFILE)
-  const int tmp_fd =
-      ::open(target_dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  int tmp_fd = -1;
+  do {
+    tmp_fd = ::open(target_dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  } while (tmp_fd < 0 && errno == EINTR);
   if (tmp_fd >= 0) {
     return tmp_fd;
   }
@@ -224,8 +224,12 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
   // that fails for its own unrelated reason must not mask e.g. fd exhaustion.
   const int tmpfile_errno = errno;
 #endif
-  std::string tmpl = (target_dir / "tinylamb_tmp_XXXXXX").string();
-  const int fd = ::mkstemp(tmpl.data());
+  std::string tmpl;
+  int fd = -1;
+  do {
+    tmpl = (target_dir / "tinylamb_tmp_XXXXXX").string();
+    fd = ::mkstemp(tmpl.data());
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
 #if defined(__linux__) && defined(O_TMPFILE)
     if (tmpfile_errno != EOPNOTSUPP && tmpfile_errno != EISDIR &&
@@ -485,9 +489,10 @@ int UnlockFile(int fd) {
 int SyncDirectory(const std::filesystem::path& dir) {
 #ifdef TINYLAMB_OS_WINDOWS
   // Flush the directory entry itself so a rename is durable across a power
-  // loss. FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle.
+  // loss. FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle,
+  // and FlushFileBuffers requires write access on the handle.
   HANDLE h = ::CreateFileW(
-      dir.c_str(), GENERIC_READ,
+      dir.c_str(), GENERIC_READ | GENERIC_WRITE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (h == INVALID_HANDLE_VALUE) {
@@ -724,11 +729,11 @@ int MemoryMap::Open(const std::filesystem::path& path) {
     return -1;
   }
   void* view = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, map_size);
+  const DWORD view_err = view == nullptr ? ::GetLastError() : 0;
   (void)CloseFile(fd);
   if (view == nullptr) {
-    const DWORD err = ::GetLastError();
     ::CloseHandle(mapping);
-    errno = MapWin32ErrorToErrno(err);
+    errno = MapWin32ErrorToErrno(view_err);
     return -1;
   }
   mapping_handle_ = mapping;

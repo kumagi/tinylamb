@@ -55,6 +55,9 @@ class ExternalSorterOutputSource final : public PipelineSource {
   StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
+    if (max_rows == 0) {
+      return false;
+    }
     if (!sorter_ || (limit_.has_value() && emitted_ >= *limit_)) {
       return false;
     }
@@ -79,7 +82,9 @@ class ExternalSorterOutputSource final : public PipelineSource {
       ++emitted_;
     }
     if (out->Empty()) {
-      sorter_.reset();
+      if (!sorter_ || (limit_.has_value() && emitted_ >= *limit_)) {
+        sorter_.reset();
+      }
       return false;
     }
     return true;
@@ -215,7 +220,8 @@ class DistinctOutputSource final : public PipelineSource {
     while (out->Empty()) {
       if (emit_cursor_ < active_rows_.size()) {
         const size_t end =
-            emit_cursor_ + std::min(active_rows_.size() - emit_cursor_, max_rows);
+            emit_cursor_ +
+            std::min(active_rows_.size() - emit_cursor_, max_rows);
         out->Reserve(end - emit_cursor_);
         for (size_t i = emit_cursor_; i < end; ++i) {
           out->Append(std::move(active_rows_[i]));
@@ -467,7 +473,7 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
       const int offset = input_schema_.Offset(
           keys_[i].expression->AsColumnValue().GetColumnName());
       if (offset >= 0) {
-        if (std::cmp_greater(offset , std::numeric_limits<slot_t>::max())) {
+        if (std::cmp_greater(offset, std::numeric_limits<slot_t>::max())) {
           return StatusError(StatusCode::kInvalidArgument,
                              "sort key column slot is out of range");
         }
@@ -505,8 +511,7 @@ Status OocSortSink::EnsureSorter(PipelineContext* ctx, size_t payload_cols) {
                        "sort key column slot is out of range");
   }
   const size_t appended_cols = computed_key_indices_.size() + sequence_columns;
-  if (appended_cols > 0 &&
-      payload_cols_ > kSlotCount - appended_cols) {
+  if (appended_cols > 0 && payload_cols_ > kSlotCount - appended_cols) {
     return StatusError(StatusCode::kInvalidArgument,
                        "sort key column slot is out of range");
   }
@@ -706,7 +711,8 @@ StatusOr<Row> OocDistinctSink::ExtractKey(const Row& row) const {
   return Row(std::move(vals));
 }
 
-Status OocDistinctSink::SpillRow(RecursivePartitioner& partitioner, Row row, uint64_t seq) {
+Status OocDistinctSink::SpillRow(RecursivePartitioner& partitioner, Row row,
+                                 uint64_t seq) {
   if (preserve_input_order_) {
     if (seq > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       return StatusError(StatusCode::kTooBigData,
@@ -818,12 +824,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocDistinctSink::Finalize(
     unique_rows_.clear();
     index_map_.clear();
     mem_bytes_ = 0;
-    if (grant_cache_.has_value()) {
-      grant_cache_->ReleaseAll();
-    }
+    auto out_guard = std::move(consumer_guard_);
     consumer_guard_.reset();
-    return std::make_shared<RowVectorSource>(std::move(rows),
-                                             label_ + "Output");
+    auto out_cache = std::move(grant_cache_);
+    grant_cache_.reset();
+    return std::make_shared<RowVectorSource>(std::move(rows), label_ + "Output",
+                                             std::move(out_guard),
+                                             std::move(out_cache));
   }
   PartitionLeafSet leaves;
   RETURN_IF_FAIL(partition_key_status_);

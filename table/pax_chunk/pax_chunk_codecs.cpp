@@ -421,7 +421,7 @@ int64_t StreamVByteValueAt(const StreamVByteRegion& v, uint32_t i) {
 }
 
 // Bounds-checked header parse. Mirrors ValidateWalk's case 50 and the WASM
-// the WASM stream-vbyte decoder field for field: the header must echo the
+// stream-vbyte decoder field for field: the header must echo the
 // footer's stream_len, nblk must equal ceil(n/16), the control plane is exactly
 // ceil(n/4) bytes, every block_off must equal the walked prefix sum at its
 // block boundary, and the total must land on stream_len. `end` is the cell's
@@ -5152,12 +5152,10 @@ void DecodeBp128Block(const Bp128Region& region, uint32_t block,
       if (sh + w <= 64) {
         value = (w0 >> (64U - sh - w)) & mask;
       } else {
-        // The field crosses into the 9th byte: the HIGH-order bits of the
-        // value live in byte9's TOP bits and the low-order bits in w0's
-        // LOW bits. (The window's bit j holds the value's bit
-        // w-1+sh-j, so the value's bit f sits at w0's bit 64-w-sh+f --
-        // the shift is a LEFT one once the field crosses the word
-        // boundary, and the high part comes from byte9's top bits.)
+        // The field crosses into the 9th byte: in the MSB-first packed stream,
+        // the HIGH-order bits of the value live in w0's LOW bits (shifted left
+        // by h) and the LOW-order h bits live in byte9's TOP bits (shifted
+        // right by 8 - h). (Value bit f sits at w0's bit 64 - w - sh + f.)
         if (decoded.packed + byte_off + 9 > decoded.packed_end) {
           break;
         }

@@ -81,6 +81,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       left.in_memory_hash_joins + right.in_memory_hash_joins;
   result.nested_loop_joins = left.nested_loop_joins + right.nested_loop_joins;
   result.join_comparisons = left.join_comparisons + right.join_comparisons;
+  const size_t initial_join_comparisons = result.join_comparisons;
   result.peak_intermediate_rows =
       std::max(left.peak_intermediate_rows, right.peak_intermediate_rows);
   std::vector<std::string> merged_using;
@@ -257,6 +258,43 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     std::vector<Value> nulls(right.schema.ColumnCount());
     result.AddRow(ConcatRows(left_row, Row(std::move(nulls))));
   };
+  const auto validate_residual_if_unevaluated =
+      [&](const Relation& target) -> Status {
+    if (residual_error != Status::kSuccess) {
+      return residual_error;
+    }
+    if (target.join_comparisons != initial_join_comparisons ||
+        residual.empty()) {
+      return Status::kSuccess;
+    }
+    Row dummy_row(std::vector<Value>(target.schema.ColumnCount()));
+    Scope scope{.row = &dummy_row, .schema = &target.schema, .outer = outer};
+    scope.using_columns = target.using_columns.get();
+    const auto validate_columns = [&](const auto& self,
+                                      const Expression& expr) -> Status {
+      if (!expr || expr->Type() == TypeTag::kQueryExp) {
+        return Status::kSuccess;
+      }
+      if (expr->Type() == TypeTag::kColumnValue) {
+        const ColumnName& col = expr->AsColumnValue().GetColumnName();
+        if (col.name != "*") {
+          StatusOr<Value> val = TryLookup(col, scope);
+          if (!val.HasValue()) {
+            return val.GetStatus();
+          }
+        }
+        return Status::kSuccess;
+      }
+      for (const Expression& child : ExpressionChildren(expr)) {
+        RETURN_IF_FAIL(self(self, child));
+      }
+      return Status::kSuccess;
+    };
+    for (const Expression& predicate : residual) {
+      RETURN_IF_FAIL(validate_columns(validate_columns, predicate));
+    }
+    return Status::kSuccess;
+  };
 
   if (equality_keys.empty()) {
     ++result.nested_loop_joins;
@@ -432,7 +470,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       if (context.execution_runtime() != nullptr) {
         context.execution_runtime()->join_ms += ElapsedMs(join_begin);
       }
-      RETURN_IF_FAIL(residual_error);
+      RETURN_IF_FAIL(validate_residual_if_unevaluated(joined));
       return joined;
     }
     ++result.in_memory_hash_joins;
@@ -451,6 +489,29 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     }
     if (build_side_mut->HasColumnarOnly()) {
       RETURN_IF_FAIL(build_side_mut->EnsureRowsMaterialized());
+      if (build_side_mut->HasSpill()) {
+        if (result.in_memory_hash_joins > 0) {
+          --result.in_memory_hash_joins;
+        }
+        ++result.hybrid_hash_joins;
+        ASSIGN_OR_RETURN(
+            Relation, joined,
+            (HybridHashJoin(std::move(left), std::move(right), left_columns,
+                            right_columns, matches, want_left_nulls,
+                            &result.join_comparisons, has_null_safe_key,
+                            want_right_nulls)));
+        joined.hash_joins = result.hash_joins;
+        joined.hybrid_hash_joins = result.hybrid_hash_joins;
+        joined.in_memory_hash_joins = result.in_memory_hash_joins;
+        joined.nested_loop_joins = result.nested_loop_joins;
+        joined.join_comparisons = result.join_comparisons;
+        joined.using_columns = result.using_columns;
+        if (context.execution_runtime() != nullptr) {
+          context.execution_runtime()->join_ms += ElapsedMs(join_begin);
+        }
+        RETURN_IF_FAIL(validate_residual_if_unevaluated(joined));
+        return joined;
+      }
     }
     if (probe_side.HasColumnarOnly() &&
         QueryMemoryBudget::Global().CanReserve(probe_side.TotalRows() * 128)) {
@@ -836,40 +897,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
   if (context.execution_runtime() != nullptr) {
     context.execution_runtime()->join_ms += ElapsedMs(join_begin);
   }
-  if (residual_error == Status::kSuccess && result.join_comparisons == 0 &&
-      !residual.empty()) {
-    Row dummy_row(std::vector<Value>(result.schema.ColumnCount()));
-    Scope scope{.row = &dummy_row, .schema = &result.schema, .outer = outer};
-    scope.using_columns = result.using_columns.get();
-    const auto validate_columns = [&](const auto& self,
-                                      const Expression& expr) -> Status {
-      if (!expr || expr->Type() == TypeTag::kQueryExp) {
-        return Status::kSuccess;
-      }
-      if (expr->Type() == TypeTag::kColumnValue) {
-        const ColumnName& col = expr->AsColumnValue().GetColumnName();
-        if (col.name != "*") {
-          StatusOr<Value> val = TryLookup(col, scope);
-          if (!val.HasValue()) {
-            return val.GetStatus();
-          }
-        }
-        return Status::kSuccess;
-      }
-      for (const Expression& child : ExpressionChildren(expr)) {
-        RETURN_IF_FAIL(self(self, child));
-      }
-      return Status::kSuccess;
-    };
-    for (const Expression& predicate : residual) {
-      const Status st = validate_columns(validate_columns, predicate);
-      if (st != Status::kSuccess) {
-        residual_error = st;
-        break;
-      }
-    }
-  }
-  RETURN_IF_FAIL(residual_error);
+  RETURN_IF_FAIL(validate_residual_if_unevaluated(result));
   return result;
 }
 

@@ -498,7 +498,7 @@ TEST(BandJoinTest, SwappedChildOrderReturnsTheSamePairs) {
     EXPECT_EQ(output[0], (Row({Value(2), Value(3)})));
     EXPECT_EQ(join.GetStatus(), Status::kSuccess);
   }
-  // Swapped order: left = r, right = l, and the operator mirrored to `>`.
+  // Swapped order: left = r, right = l, and the operator mirrored to `>=`.
   {
     const Schema combined = r_schema + l_schema;
     BandJoin join(Source(r_rows), {0}, Source(l_rows), {0},

@@ -38,8 +38,8 @@ graph TD
    }
    ```
 
-   反対側のオペランドが `SafeToReduceEvaluationCount` を満たす必要があります。
-2. **単項演算経路**: 任意の単項演算（`IS NULL`、`NOT`、単項マイナス等）が `CASE` 式を包んでいる場合。
+   反対側のオペランドが `SafeToReduceEvaluationCount` を満たす必要があります。さらに、`CASE` 式が右オペランドにある場合（`left <op> CASE ...`）は、左オペランドに対して `ExpressionCannotThrow(left)` も要求します（左オペランドが例外を送出し得る場合、各 `WHEN`/`ELSE` 分岐へ押し込むと短絡評価下での例外送出タイミングや送出有無が変化するため）。
+2. **単項演算経路**: `IS NULL`（`kIsNull`）、`IS NOT NULL`（`kIsNotNull`）、`NOT`（`kNot`）の 3 種のみが `CASE` 式を包んでいる場合。`CaseExpression::TryEvaluate` は他分岐が `DOUBLE` のときに `INT64` 分岐を `DOUBLE` へ昇格（`CoerceCaseBranch`）させるため、型依存の単項演算（単項マイナス `-`、ビット反転 `~`、`IS [NOT] TRUE/FALSE`）を分岐内へ押し込むと昇格がバイパスされ、`-INT64_MIN` のオーバーフローやエラー送出する `DOUBLE` の誤った真偽値化など意味論が変化します。したがって `INT64 -> DOUBLE` 昇格に対して不変な上記 3 演算子のみを許可しています。
 3. **IN 式経路**: IN 式の評価対象が `CASE` 式であり、リストの全要素が `SafeToReduceEvaluationCount` を満たす場合。
 4. **CAST 経路**: CAST 式の対象が `CASE` 式である場合。
 

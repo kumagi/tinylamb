@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_1ee9bb02c9
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_45c1508310
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd6498b75
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_GiniDistance_VarianceFence
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7cd6498b75.V1 (smallPool)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1ee9bb02c9.V1 (sq_nonneg)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_45c1508310.V1 (flatMap_map pairs_cons rowsOf zipIdx_add)
 
@@ -25,7 +27,6 @@ open TinylambOpt.ResearchGoals.PairAggregates (choose2)
 /-! ### Exhaustive sanity check on small inputs -/
 
 
-private def smallPool : List Int := [-2, -1, 0, 1, 2]
 
 #eval (rowsOf 4 smallPool).all (fun x =>
   decide (GiniDistance.measure x ^ 2 ≤

@@ -6,6 +6,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Sig_41a657cf58
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_23942b1d24
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1da8da173d
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_8ff5692e74
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_0915d01987
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_fc4a73c083
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -29,6 +31,8 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.IntegerFrames
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_fc4a73c083.V1 (ubytes_pos)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_0915d01987.V1 (uleb_bounds)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_8ff5692e74.V1 (fromLittle_append fromLittle_lt pack_length peak_le_of_mem)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1da8da173d.V1 (peak_cons)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_23942b1d24.V1 (byteCount_mono)
@@ -411,9 +415,6 @@ theorem sound_PatchedInverse : PatchedInverse.Goal := by
 
 
 
-private theorem ubytes_pos (n : Nat) : 0 < ubytes n := by
-  unfold ubytes
-  omega
 
 private theorem ubytes_le_iff (n k : Nat) (hk : 0 < k) : ubytes n ≤ k ↔ n < 128^k := by
   constructor
@@ -468,24 +469,6 @@ private theorem uleb_len_le_pow (n k : Nat) (hk : 0 < k) (h : n < 128^k) :
           have ih' := ih (n/128) hkpos hdiv
           omega
 
-private theorem uleb_len_bound (n : Nat) : n < 128 ^ (uleb n).length := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      by_cases hn : n < 128
-      · simp [uleb, hn]
-      · rw [uleb]
-        simp only [hn, ite_false, List.length_cons]
-        have hlt : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
-        have ih' := ih (n/128) hlt
-        have hstep : n / 128 + 1 ≤ 128 ^ (uleb (n/128)).length := Nat.succ_le_of_lt ih'
-        have hmul := Nat.mul_le_mul_left 128 hstep
-        rw [Nat.mul_add] at hmul
-        simp only [Nat.mul_one] at hmul
-        have hn' : n < 128 * (n/128 + 1) := by
-          have hm := Nat.mod_add_div n 128
-          omega
-        rw [Nat.pow_succ]
-        omega
 
 private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
   apply Nat.le_antisymm
@@ -496,7 +479,7 @@ private theorem uleb_length (n : Nat) : (uleb n).length = ubytes n := by
         simp [hn]
       · rw [uleb]
         simp [hn]
-    exact (ubytes_le_iff n (uleb n).length hpos).mpr (uleb_len_bound n)
+    exact (ubytes_le_iff n (uleb n).length hpos).mpr (uleb_bounds n)
 
 private theorem patchStream_length (ps : List (Nat × Nat)) :
     (patchStream ps).length = (ps.map (fun (i,h) => ubytes i + ubytes h)).sum := by

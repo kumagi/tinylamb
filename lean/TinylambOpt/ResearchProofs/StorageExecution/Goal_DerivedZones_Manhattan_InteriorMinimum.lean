@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a
 
 /-!
 Scan pruning can exploit derived bounds only when every matching row remains covered by
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_DerivedZones_Manhattan_InteriorMinimum
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d004c69a.V1 (smallBounds)
 
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones
 open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
@@ -21,9 +23,6 @@ open TinylambOpt.ResearchGoals.StorageExecution.DerivedZones.Manhattan
 -- Exhaustive small-grid check: every bounds pair with lo <= hi <= 5 and every
 -- t in 0..5; no instance with t inside both rectangles has a nonzero lower
 -- certificate, so the goal is true rather than refutable.
-private def smallBounds : List Bounds :=
-  (List.range 6).flatMap fun lo =>
-    ((List.range 6).filter (fun hi => decide (lo ≤ hi))).map fun hi => ⟨lo, hi⟩
 
 private def counterexamples : List (Bounds × Bounds × Nat) :=
   smallBounds.flatMap fun a =>

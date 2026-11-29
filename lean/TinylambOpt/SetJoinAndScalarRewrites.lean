@@ -1,5 +1,6 @@
 import TinylambOpt.AvgMinMaxHavingDistinct
 import TinylambOpt.NullRejectionAndGroupRewrites
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_44f3f9e2ce
 
 /-!
 These proofs relate DISTINCT set operations to semi-joins and anti-joins and cover
@@ -21,6 +22,7 @@ C++ 実装ごと Lean 4 に落とし、**新たに発見した実在バグ 6 件
 -/
 
 namespace TinylambOpt
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_44f3f9e2ce.V1 (filter_true_gen)
 
 /-!
 ## 1. 集合演算と `IS NOT DISTINCT FROM` × `NaN` トラップ
@@ -709,11 +711,6 @@ theorem distinct_eager_over_join_sound {L R : Type} [DecidableEq L] [DecidableEq
     intro lr
     simp only [mem_distinctKeys, leftOuterJoin, List.mem_flatMap]
 
-private theorem filter_true_self {α : Type} (xs : List α) :
-    xs.filter (fun _ => true) = xs := by
-  induction xs with
-  | nil => rfl
-  | cons x tl ih => simp [List.filter, ih]
 
 /-- ✅ **完全正当性定理 (`not_null_is_not_null_elimination`, `eliminate_true_selection`, `eliminate_false_selection`)** -/
 theorem not_null_and_trivial_selection_sound {Row α : Type}
@@ -721,7 +718,7 @@ theorem not_null_and_trivial_selection_sound {Row α : Type}
     rs.filter (fun r => (col r).isSome) = rs ∧
     rs.filter (fun _ => SqlBool.tTrue.inWhere) = rs ∧
     rs.filter (fun _ => SqlBool.tFalse.inWhere) = [] := by
-  refine ⟨?_, filter_true_self rs, filter_false_nil rs⟩
+  refine ⟨?_, filter_true_gen rs, filter_false_nil rs⟩
   induction rs with
   | nil => rfl
   | cons r tl ih =>

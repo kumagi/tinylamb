@@ -83,8 +83,8 @@ bool RelationRenamePlan::IsOrderedBy(
 }
 
 void RelationRenamePlan::Dump(std::ostream& o, int indent) const {
-  o << "Rename: " << physical_ << " AS " << relation_ << "\n"
-    << Indent(static_cast<size_t>(indent) + 2);
+  o << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
+    << "Rename: " << physical_ << " AS " << relation_ << "\n";
   DumpChild(o, *src_, indent + 2);
 }
 

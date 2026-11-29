@@ -544,9 +544,9 @@ namespace tinylamb::benchmark_rematch {
     std::span<const uint8_t> mask) {
   std::vector<uint32_t> sel;
   sel.reserve(mask.size());
-  for (uint32_t i = 0; i < mask.size(); ++i) {
+  for (size_t i = 0; i < mask.size(); ++i) {
     if (mask[i] != 0) {
-      sel.push_back(i);
+      sel.push_back(static_cast<uint32_t>(i));
     }
   }
   return sel;

@@ -290,7 +290,7 @@ struct Rle8Run {
 };
 struct Rle8Region {
   Rle8Region()  // NOLINT(cppcoreguidelines-pro-type-member-init)
-       = default;
+      = default;
 
   uint32_t n{0};
   uint32_t total_runs{0};
@@ -936,8 +936,8 @@ struct PostingsBitCursor {
           held -= zeros + 1;
           break;
         }
-        q += held;  // all-ones window: refill and keep counting
       }
+      q += held;  // all-ones window: refill and keep counting
       if (!Refill()) {
         return false;
       }
@@ -1750,7 +1750,8 @@ bool AlpRdTansDecodeBp128(const char* leaf, size_t leaf_len, uint32_t raw_len,
 // form is what row-at-a-time random access uses to avoid a heap allocation per
 // probe.
 bool AlpRdTansDecodeBlock(const AlpRdTansRegion& region, uint32_t block,
-                          std::span<uint64_t> out, uint32_t* rows_out = nullptr);
+                          std::span<uint64_t> out,
+                          uint32_t* rows_out = nullptr);
 bool AlpRdTansDecodeBlock(const AlpRdTansRegion& region, uint32_t block,
                           std::vector<uint64_t>* values);
 bool ParseAlpRdTansRegion(const char* region, uint32_t n, uint32_t param,
@@ -1885,7 +1886,8 @@ bool PBitSOrderedMatch(PaxChunk::CompareOp op, uint64_t value,
 bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
                 uint32_t local);
 bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c);
-const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g, uint32_t c);
+const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
+                             bool* truncated = nullptr);
 const char* RegionEndAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
                         const std::vector<char>& data);
 bool DecodeInnerI64All(const char* r, uint8_t scheme, uint32_t param,

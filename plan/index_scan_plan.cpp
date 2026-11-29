@@ -115,9 +115,8 @@ bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
       // resolved to the scanned table, so only reject when the request names
       // a relation and it is not the provided (or implied scan) relation.
       const std::string_view provided_relation =
-          provided[i].schema.empty()
-              ? scan_relation
-              : std::string_view(provided[i].schema);
+          provided[i].schema.empty() ? scan_relation
+                                     : std::string_view(provided[i].schema);
       if (column.name != provided[i].name ||
           (!column.schema.empty() && column.schema != provided_relation) ||
           ascending[i] != scan_ascending) {
@@ -125,10 +124,11 @@ bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
       }
       continue;
     }
-    // An affine expression with a non-zero constant multiplier preserves
-    // index order (or reverses it when the multiplier is negative).  The
-    // projection executor evaluates the expression after the scan; no sort
-    // is needed for ORDER BY id + constant.
+    // A pure scaling expression (`k * c`) with a non-zero right-hand integer
+    // constant multiplier preserves index order (or reverses it when negative).
+    // Unary negation (`-k`) and additive offsets (`k + c` / `k - c`) are
+    // rejected in AffineColumn (the latter because signed overflow can wrap
+    // and break order).
     int64_t multiplier = 1;
     if (!AffineColumn(expressions[i], provided[i], &multiplier) ||
         multiplier == 0) {
@@ -358,8 +358,11 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
     return false;
   }
   const ColumnStats& col = stats_.Column(index_.sc_.key_[key_pos]);
-  if (col.Unmeasured() || col.NonNullCount() == 0) {
-    return col.NonNullCount() == 0;
+  if (col.Unmeasured()) {
+    return false;
+  }
+  if (col.NonNullCount() == 0) {
+    return true;
   }
   const auto& lowest = col.LowestValues();
   return !lowest.empty() && lowest.front().value.type == ValueType::kDouble &&
@@ -370,18 +373,39 @@ bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                 const std::vector<bool>& ascending) const {
   // Point ranges are sorted and disjoint before construction, so scanning
   // them in sequence preserves the advertised global key order.
-  return OrderMatches(provided_order_, ascending_, expressions, ascending, {},
-                      table_.GetSchema().Name()) &&
-         DoubleKeyOrderIsSound();
+  if (!OrderMatches(provided_order_, ascending_, expressions, ascending, {},
+                    table_.GetSchema().Name()) ||
+      !DoubleKeyOrderIsSound()) {
+    return false;
+  }
+  // ARRAY memcomparable keys are count-first whereas ORDER BY is lexicographic.
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    const int off = table_.GetSchema().Offset(provided_order_[i]);
+    if (off >= 0 &&
+        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool IndexScanPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  return OrderMatches(provided_order_, ascending_, expressions, ascending,
-                      nulls_first, table_.GetSchema().Name()) &&
-         DoubleKeyOrderIsSound();
+  if (!OrderMatches(provided_order_, ascending_, expressions, ascending,
+                    nulls_first, table_.GetSchema().Name()) ||
+      !DoubleKeyOrderIsSound()) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    const int off = table_.GetSchema().Offset(provided_order_[i]);
+    if (off >= 0 &&
+        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
@@ -538,7 +562,7 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       continue;
     }
     const auto& binary = conjunct->AsBinaryExpression();
-    if (!IsComparison(binary.Op())) {
+    if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
       continue;
     }
     const ColumnValue* column = nullptr;

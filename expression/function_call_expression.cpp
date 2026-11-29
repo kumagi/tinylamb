@@ -75,6 +75,7 @@
 #include "expression/interval_expression.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/json_text.hpp"
+#include "expression/proto_schema.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/sql_udf.hpp"
@@ -91,6 +92,59 @@
 namespace tinylamb {
 
 namespace {
+
+std::string TruncateUtf8CodePoints(std::string_view s, size_t max_cps) {
+  size_t cps = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if ((static_cast<unsigned char>(s[i]) & 0xC0U) != 0x80U) {
+      if (cps == max_cps) {
+        return std::string(s.substr(0, i));
+      }
+      ++cps;
+    }
+  }
+  return std::string(s);
+}
+
+Type GetFieldResultType(const std::vector<Expression>& args) {
+  if (!args.empty() && args[0]) {
+    if (args[0]->Type() == TypeTag::kFunctionCallExp &&
+        args[0]->AsFunctionCallExpression().FuncName() == "__struct_json__") {
+      return {TypeTag::kVarChar};
+    }
+    if (args[0]->Type() == TypeTag::kConstantValue) {
+      const Value& base = args[0]->AsConstantValue().GetValue();
+      if (base.type == ValueType::kVarChar &&
+          !base.value.varchar_value.empty() &&
+          base.value.varchar_value.front() == '{') {
+        return {TypeTag::kVarChar};
+      }
+    }
+  }
+  if (args.size() > 1 && args[1] &&
+      args[1]->Type() == TypeTag::kConstantValue) {
+    const Value& field = args[1]->AsConstantValue().GetValue();
+    if (field.type == ValueType::kVarChar) {
+      const std::string_view name = field.value.varchar_value;
+      if (name != "id" && name != "value" && name != "date" &&
+          name != "where") {
+        if (const auto schema = FindUniqueProtoField(name);
+            schema.has_value()) {
+          if (schema->repeated) {
+            return {TypeTag::kArray};
+          }
+          if (!schema->is_message && !schema->is_enum &&
+              (schema->type_name == "int32" || schema->type_name == "int64" ||
+               schema->type_name == "uint32" || schema->type_name == "uint64" ||
+               schema->type_name == "bool")) {
+            return {TypeTag::kBigInt};
+          }
+        }
+      }
+    }
+  }
+  return {TypeTag::kVarChar};
+}
 
 // ARRAY inference must use an explicit builtin list, never a name suffix:
 // a scalar UDF named `foo_array` is not array-returning and would get a bogus
@@ -127,17 +181,155 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
   const std::string input(s);
   int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
   bool matched = false;
+  int consumed = 0;
+  bool has_time = false;
   // Conversion errors are tolerated: unparsed fields fall through to the
   // alternative formats below and remain zero-initialized on total failure.
   // A field width of 9 caps each conversion at 9 characters, so the result
   // always fits in `int` (no C11 7.21.6.2p10 UB for overlong numbers); every
   // value that passes the range checks below is far shorter.
-  // NOLINTNEXTLINE(cert-err34-c)
-  if (sscanf(input.c_str(), "%9d-%9d-%9d %9d:%9d:%9d", &Y, &M, &D, &h, &m,
-             &sec) >= 3 ||
-      // NOLINTNEXTLINE(cert-err34-c)
-      sscanf(input.c_str(), "%9d-%9d-%9dT%9d:%9d:%9d", &Y, &M, &D, &h, &m,
-             &sec) >= 3) {
+  auto parse_datetime = [&]() -> bool {
+    int n = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    if (sscanf(input.c_str(), "%9d-%9d-%9d %9d:%9d:%9d%n", &Y, &M, &D, &h, &m,
+               &sec, &n) == 6 &&
+        n > 0) {
+      consumed = n;
+      has_time = true;
+      return true;
+    }
+    n = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    if ((sscanf(input.c_str(), "%9d-%9d-%9dT%9d:%9d:%9d%n", &Y, &M, &D, &h, &m,
+                &sec, &n) == 6 ||
+         // NOLINTNEXTLINE(cert-err34-c)
+         sscanf(input.c_str(), "%9d-%9d-%9dt%9d:%9d:%9d%n", &Y, &M, &D, &h, &m,
+                &sec, &n) == 6) &&
+        n > 0) {
+      consumed = n;
+      has_time = true;
+      return true;
+    }
+    n = 0;
+    h = m = sec = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    if (sscanf(input.c_str(), "%9d-%9d-%9d %9d:%9d%n", &Y, &M, &D, &h, &m,
+               &n) == 5 &&
+        n > 0) {
+      consumed = n;
+      has_time = true;
+      return true;
+    }
+    n = 0;
+    h = m = sec = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    if ((sscanf(input.c_str(), "%9d-%9d-%9dT%9d:%9d%n", &Y, &M, &D, &h, &m,
+                &n) == 5 ||
+         // NOLINTNEXTLINE(cert-err34-c)
+         sscanf(input.c_str(), "%9d-%9d-%9dt%9d:%9d%n", &Y, &M, &D, &h, &m,
+                &n) == 5) &&
+        n > 0) {
+      consumed = n;
+      has_time = true;
+      return true;
+    }
+    n = 0;
+    h = m = sec = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    if (sscanf(input.c_str(), "%9d-%9d-%9d%n", &Y, &M, &D, &n) == 3 && n > 0) {
+      consumed = n;
+      return true;
+    }
+    return false;
+  };
+  auto parse_fraction_and_tail = [&](bool allow_fraction) -> bool {
+    size_t pos = static_cast<size_t>(consumed);
+    if (allow_fraction && pos < s.size() && s[pos] == '.') {
+      size_t end_digits = pos + 1;
+      while (end_digits < s.size() && s[end_digits] >= '0' &&
+             s[end_digits] <= '9') {
+        ++end_digits;
+      }
+      if (end_digits == pos + 1) {
+        return false;  // A '.' must be followed by at least one digit.
+      }
+      const size_t frac_digits = end_digits - (pos + 1);
+      if (frac_digits > 9) {
+        return false;  // GoogleSQL allows at most 9 fractional digits.
+      }
+      std::string frac_str(s.substr(pos + 1, frac_digits));
+      while (frac_str.size() < 9) {
+        frac_str.push_back('0');
+      }
+      // from_chars cannot throw; stoll would turn a malformed fraction into
+      // an exception crossing the Status boundary of ParseCivilTime.
+      int64_t nanos = 0;
+      const char* frac_begin = frac_str.data();
+      const char* frac_end = frac_begin + frac_str.size();
+      const auto [parsed_end, parse_ec] =
+          std::from_chars(frac_begin, frac_end, nanos);
+      if (parse_ec != std::errc{} || parsed_end != frac_end) {
+        return false;
+      }
+      ct->subsecond_nanos = nanos;
+      pos = end_digits;
+    }
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' ||
+                              s[pos] == '\r' || s[pos] == '\n')) {
+      ++pos;
+    }
+    if (allow_fraction && pos < s.size()) {
+      const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+      if (s[pos] == 'Z' || s[pos] == 'z') {
+        ++pos;
+      } else if (pos + 3 <= s.size() &&
+                 (s.substr(pos, 3) == "UTC" || s.substr(pos, 3) == "utc")) {
+        pos += 3;
+      } else if ((s[pos] == '+' || s[pos] == '-') && pos + 3 <= s.size() &&
+                 is_digit(s[pos + 1]) && is_digit(s[pos + 2])) {
+        const int tz_h = (s[pos + 1] - '0') * 10 + (s[pos + 2] - '0');
+        if (tz_h > 23) {
+          return false;
+        }
+        pos += 3;
+        if (pos < s.size() && s[pos] == ':') {
+          if (pos + 3 > s.size() || !is_digit(s[pos + 1]) ||
+              !is_digit(s[pos + 2])) {
+            return false;
+          }
+          const int tz_m = (s[pos + 1] - '0') * 10 + (s[pos + 2] - '0');
+          if (tz_m > 59) {
+            return false;
+          }
+          pos += 3;
+          if (pos < s.size() && s[pos] == ':') {
+            if (pos + 3 > s.size() || !is_digit(s[pos + 1]) ||
+                !is_digit(s[pos + 2])) {
+              return false;
+            }
+            const int tz_s = (s[pos + 1] - '0') * 10 + (s[pos + 2] - '0');
+            if (tz_s > 59) {
+              return false;
+            }
+            pos += 3;
+          }
+        } else if (pos + 2 <= s.size() && is_digit(s[pos]) &&
+                   is_digit(s[pos + 1])) {
+          const int tz_m = (s[pos] - '0') * 10 + (s[pos + 1] - '0');
+          if (tz_m > 59) {
+            return false;
+          }
+          pos += 2;
+        }
+      }
+      while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' ||
+                                s[pos] == '\r' || s[pos] == '\n')) {
+        ++pos;
+      }
+    }
+    return pos == s.size();
+  };
+  if (parse_datetime()) {
     ct->year = Y;
     ct->month = M;
     ct->day = D;
@@ -145,76 +337,28 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
     ct->minute = m;
     ct->second = sec;
     ct->subsecond_nanos = 0;
-    size_t dot = s.find('.');
-    if (dot != std::string_view::npos) {
-      size_t end_digits = dot + 1;
-      while (end_digits < s.size() && s[end_digits] >= '0' &&
-             s[end_digits] <= '9') {
-        ++end_digits;
-      }
-      if (end_digits == dot + 1) {
-        return false;  // A '.' must be followed by at least one digit.
-      }
-      std::string frac_str(s.substr(dot + 1, end_digits - (dot + 1)));
-      while (frac_str.size() < 9) {
-        frac_str.push_back('0');
-      }
-      if (frac_str.size() > 9) {
-        frac_str = frac_str.substr(0, 9);
-      }
-      // from_chars cannot throw; stoll would turn a malformed fraction into
-      // an exception crossing the Status boundary of ParseCivilTime.
-      int64_t nanos = 0;
-      const char* frac_begin = frac_str.data();
-      const char* frac_end = frac_begin + frac_str.size();
-      const auto [parsed_end, parse_ec] =
-          std::from_chars(frac_begin, frac_end, nanos);
-      if (parse_ec != std::errc{} || parsed_end != frac_end) {
-        return false;
-      }
-      ct->subsecond_nanos = nanos;
+    if (!parse_fraction_and_tail(has_time)) {
+      return false;
     }
     matched = true;
-  }
-  // NOLINTNEXTLINE(cert-err34-c)
-  else if (sscanf(input.c_str(), "%9d:%9d:%9d", &h, &m, &sec) >= 3) {
-    ct->year = 1970;
-    ct->month = 1;
-    ct->day = 1;
-    ct->hour = h;
-    ct->minute = m;
-    ct->second = sec;
-    ct->subsecond_nanos = 0;
-    size_t dot = s.find('.');
-    if (dot != std::string_view::npos) {
-      size_t end_digits = dot + 1;
-      while (end_digits < s.size() && s[end_digits] >= '0' &&
-             s[end_digits] <= '9') {
-        ++end_digits;
-      }
-      if (end_digits == dot + 1) {
-        return false;  // A '.' must be followed by at least one digit.
-      }
-      std::string frac_str(s.substr(dot + 1, end_digits - (dot + 1)));
-      while (frac_str.size() < 9) {
-        frac_str.push_back('0');
-      }
-      if (frac_str.size() > 9) {
-        frac_str = frac_str.substr(0, 9);
-      }
-      // from_chars cannot throw; stoll would turn a malformed fraction into
-      // an exception crossing the Status boundary of ParseCivilTime.
-      int64_t nanos = 0;
-      const char* frac_begin = frac_str.data();
-      const char* frac_end = frac_begin + frac_str.size();
-      const auto [parsed_end, parse_ec] =
-          std::from_chars(frac_begin, frac_end, nanos);
-      if (parse_ec != std::errc{} || parsed_end != frac_end) {
+  } else {
+    int n = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    if (sscanf(input.c_str(), "%9d:%9d:%9d%n", &h, &m, &sec, &n) == 3 &&
+        n > 0) {
+      consumed = n;
+      ct->year = 1970;
+      ct->month = 1;
+      ct->day = 1;
+      ct->hour = h;
+      ct->minute = m;
+      ct->second = sec;
+      ct->subsecond_nanos = 0;
+      if (!parse_fraction_and_tail(true)) {
         return false;
       }
-      ct->subsecond_nanos = nanos;
+      matched = true;
     }
-    matched = true;
   }
   if (matched) {
     if (ct->year < 1 || ct->year > 9999 || ct->month < 1 || ct->month > 12 ||
@@ -623,7 +767,35 @@ StatusOr<bool> ProtoTextExtractFieldShim(std::string_view text,
   if (matches.size() == 1) {
     *out = std::move(matches[0]);
   } else {
-    *out = Value::Array(std::move(matches), "INT64");
+    std::string elem_type;
+    for (const Value& element : matches) {
+      if (element.IsNull()) {
+        continue;
+      }
+      switch (element.type) {
+        case ValueType::kInt64:
+          elem_type = element.IsUnsigned() ? "UINT64" : "INT64";
+          break;
+        case ValueType::kDouble:
+          elem_type = "DOUBLE";
+          break;
+        case ValueType::kVarChar:
+          elem_type = "STRING";
+          break;
+        case ValueType::kDate:
+          elem_type = "DATE";
+          break;
+        default:
+          break;
+      }
+      if (!elem_type.empty()) {
+        break;
+      }
+    }
+    if (elem_type.empty()) {
+      elem_type = "INT64";
+    }
+    *out = Value::Array(std::move(matches), std::move(elem_type));
   }
   return true;
 }
@@ -1204,10 +1376,8 @@ StatusOr<Value> FormatFunction(const std::string& name,
       }
 
       if (precision >= 0 && (spec == 't' || spec == 'T' || spec == 's')) {
-        if (formatted_item.size() > static_cast<size_t>(precision)) {
-          formatted_item =
-              formatted_item.substr(0, static_cast<size_t>(precision));
-        }
+        formatted_item = TruncateUtf8CodePoints(formatted_item,
+                                                static_cast<size_t>(precision));
       }
       if (precision >= 0 &&
           (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' ||
@@ -1330,7 +1500,8 @@ Status MergeCoalesceType(TypeTag candidate, TypeTag* common) {
 }
 
 StatusOr<Value> ExecuteBuiltin(const std::string& name,
-                               const std::vector<Value>& values) {
+                               const std::vector<Value>& values,
+                               EvaluationContext* context = nullptr) {
   // A length-bearing view keeps builtin dispatch from repeatedly measuring
   // literal names through the out-of-line std::string comparison overload.
   const std::string_view name_view(name);
@@ -1481,29 +1652,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   auto utf8_offsets = [](std::string_view s) -> std::vector<size_t> {
     std::vector<size_t> offsets;
     offsets.reserve(s.size() + 1);
-    for (size_t i = 0; i < s.size();) {
+    for (size_t i = 0; i < s.size(); ++i) {
       const auto c = static_cast<unsigned char>(s[i]);
-      if ((c & 0xC0) == 0x80) {
-        // Orphan continuation byte: LENGTH/CHAR_LENGTH skip these, so they
-        // must not count as a character here either.  Keep utf8_len and the
-        // SUBSTR/LPAD/RIGHT offsets consistent with LENGTH.
-        i += 1;
-        continue;
-      }
-      offsets.push_back(i);
-      if ((c & 0xE0) == 0xC0) {
-        i += static_cast<size_t>((i + 1 < s.size()) ? 2 : 1);
-      } else if ((c & 0xF0) == 0xE0) {
-        i += static_cast<size_t>(
-            (i + 2 < s.size()) ? 3 : (i + 1 < s.size() ? 2 : 1));
-      } else if ((c & 0xF8) == 0xF0) {
-        i += static_cast<size_t>(
-            (i + 3 < s.size())
-                ? 4
-                : (i + 2 < s.size() ? 3 : (i + 1 < s.size() ? 2 : 1)));
-      } else {
-        // ASCII byte or invalid lead byte: advance by one.
-        i += 1;
+      if ((c & 0xC0) != 0x80) {
+        // Every non-continuation byte starts a character, matching
+        // LENGTH/CHAR_LENGTH even for truncated/malformed UTF-8 sequences.
+        offsets.push_back(i);
       }
     }
     offsets.push_back(s.size());
@@ -1635,8 +1789,68 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
-    const std::string object = raw_str(values[0]);
     const std::string field = raw_str(values[1]);
+    if (values[0].type == ValueType::kArray) {
+      std::vector<Value> flattened;
+      std::string elem_type;
+      auto infer_elem_type = [](const Value& v) -> std::string {
+        switch (v.type) {
+          case ValueType::kInt64:
+            return v.IsUnsigned() ? "UINT64" : "INT64";
+          case ValueType::kDouble:
+            return "DOUBLE";
+          case ValueType::kVarChar:
+            return "STRING";
+          case ValueType::kDate:
+            return "DATE";
+          case ValueType::kArray:
+            return "ARRAY<" + v.ArrayElementSqlType() + ">";
+          default:
+            return "";
+        }
+      };
+      bool saw_nested_array = false;
+      std::vector<std::optional<Value>> pending;
+      pending.reserve(values[0].ArrayElements().size());
+      for (const Value& elem : values[0].ArrayElements()) {
+        if (elem.IsNull()) {
+          pending.emplace_back(std::nullopt);
+          continue;
+        }
+        ASSIGN_OR_RETURN(Value, sub,
+                         ExecuteFunction("get_field", {elem, values[1]}));
+        if (sub.IsNull()) {
+          pending.emplace_back(std::nullopt);
+          continue;
+        }
+        if (sub.type == ValueType::kArray) {
+          saw_nested_array = true;
+          if (elem_type.empty()) {
+            elem_type = sub.ArrayElementSqlType();
+          }
+          for (const Value& inner : sub.ArrayElements()) {
+            if (elem_type.empty() && !inner.IsNull()) {
+              elem_type = infer_elem_type(inner);
+            }
+            pending.emplace_back(inner);
+          }
+        } else {
+          if (elem_type.empty()) {
+            elem_type = infer_elem_type(sub);
+          }
+          pending.emplace_back(std::move(sub));
+        }
+      }
+      for (auto& item : pending) {
+        if (item.has_value()) {
+          flattened.push_back(std::move(*item));
+        } else if (!saw_nested_array) {
+          flattened.emplace_back();
+        }
+      }
+      return Value::Array(std::move(flattened), std::move(elem_type));
+    }
+    const std::string object = raw_str(values[0]);
     // Proto TEXT payloads resolve through the shared extractor (defaults,
     // has_ bits, repeated arrays) instead of the JSON member scan.
     Value proto_value;
@@ -1676,6 +1890,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     ASSIGN_OR_RETURN(Value, lower,
                      TryEvaluateBinary(BinaryOperation::kGreaterThanEquals,
                                        values[0], values[1]));
+    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
+        lower.value.int_value == 0) {
+      return Value(int64_t{0});
+    }
     ASSIGN_OR_RETURN(Value, upper,
                      TryEvaluateBinary(BinaryOperation::kLessThanEquals,
                                        values[0], values[2]));
@@ -1715,10 +1933,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           return parsed;
         }
       }
-      // Anonymous struct members (`STRUCT(2)` stores {"f1":2}) are still
-      // addressable by any field reference when unambiguous: a single-member
-      // object exposes its only value positionally.
-      if (members.size() == 1) {
+      // Truly anonymous single-member objects (empty key) expose their only
+      // value positionally; named single-member structs must not match typos
+      // or missing field names.
+      if (members.size() == 1 && members.front().first.empty()) {
         Value parsed;
         if (!JsonTextToValue(members.front().second, &parsed)) {
           return Value();
@@ -1878,6 +2096,52 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "CONCAT requires at least one argument");
     }
+    bool any_array = false;
+    bool any_non_array = false;
+    bool any_null = false;
+    for (const auto& value : values) {
+      if (value.IsNull()) {
+        any_null = true;
+      } else if (value.type == ValueType::kArray) {
+        any_array = true;
+      } else {
+        any_non_array = true;
+      }
+    }
+    if (any_array) {
+      if (any_non_array) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "No matching signature for CONCAT/|| with ARRAY "
+                           "and non-ARRAY arguments");
+      }
+      if (any_null) {
+        return Value();
+      }
+      std::vector<Value> combined;
+      std::string element_type;
+      auto normalize_elem_type = [](std::string t) {
+        for (char& ch : t) {
+          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        return t;
+      };
+      for (const auto& value : values) {
+        const std::string cur_type =
+            normalize_elem_type(value.ArrayElementSqlType());
+        if (!cur_type.empty()) {
+          if (element_type.empty()) {
+            element_type = cur_type;
+          } else if (element_type != cur_type) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "No matching signature for CONCAT/|| with "
+                               "mismatched ARRAY element types");
+          }
+        }
+        const auto& elems = value.ArrayElements();
+        combined.insert(combined.end(), elems.begin(), elems.end());
+      }
+      return Value::Array(std::move(combined), std::move(element_type));
+    }
     // Materialize non-VARCHAR arguments once: the earlier size pass used to
     // call AsString() a second time for every scalar argument. Own the
     // converted strings up front (reserve keeps the views valid even for
@@ -1972,7 +2236,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (input.type != ValueType::kInt64) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "BIT_COUNT requires an INT32/INT64 argument");
+                         "BIT_COUNT requires an INT64 argument");
     }
     // The runtime value model keeps every integer in an INT64 slot (INT32
     // declarations are width-validated at cast time only), so the popcount
@@ -2726,7 +2990,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (start > 0) {
       actual_start = start - 1;
     } else if (start < 0) {
-      actual_start = static_cast<int64_t>(total_cps) + start;
+      const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
+      actual_start =
+          neg_mag >= total_cps ? 0 : static_cast<int64_t>(total_cps - neg_mag);
     } else {
       actual_start = 0;
     }
@@ -2745,7 +3011,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   if (name_view == "byte_substr") {
     if (values.size() < 2 || values.size() > 3) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "SUBSTR requires two or three arguments");
+                         "BYTE_SUBSTR requires two or three arguments");
     }
     if (values[0].IsNull() || values[1].IsNull() ||
         (values.size() == 3 && values[2].IsNull())) {
@@ -2758,13 +3024,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "BYTE_SUBSTR argument type mismatch");
     }
     const std::string input = raw_str(values[0]);
-    const int64_t start = to_i64(values[1], 0);
+    // Match SUBSTR: keep the raw bit pattern so a UINT64 start near 2^64
+    // remains a negative end-relative offset instead of saturating.
+    const int64_t start = values[1].value.int_value;
     int64_t len = 0;
     if (values.size() == 3) {
       len = to_i64(values[2], 0);
       if (len < 0) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "SUBSTR length cannot be negative");
+                           "BYTE_SUBSTR length cannot be negative");
       }
       if (len == 0) {
         return Value(std::string());
@@ -2776,7 +3044,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (start > 0) {
       actual_start = start - 1;
     } else if (start < 0) {
-      actual_start = static_cast<int64_t>(total_bytes) + start;
+      const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
+      actual_start = neg_mag >= total_bytes
+                         ? 0
+                         : static_cast<int64_t>(total_bytes - neg_mag);
     } else {
       actual_start = 0;
     }
@@ -2876,8 +3147,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     // not a "no match" result. A negative position is valid and requests a
     // backward search from the end of the string (like MySQL's INSTR).
     if (position == 0 || occurrence <= 0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "position and occurrence must be positive");
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "position must be non-zero and occurrence must be positive");
     }
     const auto s_offsets = utf8_offsets(source);
     const size_t s_cps = s_offsets.size() > 1 ? s_offsets.size() - 1 : 0;
@@ -2899,8 +3171,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
       }
     } else {
-      const int64_t target_cp = static_cast<int64_t>(s_cps) + position;
-      if (target_cp >= 0) {
+      const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(position);
+      if (neg_mag <= s_cps) {
+        const int64_t target_cp = static_cast<int64_t>(s_cps - neg_mag);
         for (int64_t cp = target_cp; cp >= 0; --cp) {
           if (static_cast<size_t>(cp) + t_cps <= s_cps) {
             const size_t b_start = s_offsets[static_cast<size_t>(cp)];
@@ -2957,21 +3230,24 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "Pattern in LPAD/RPAD contains no characters");
     }
     const size_t needed = static_cast<size_t>(target_len) - total_cps;
-    std::string pad_str;
-    pad_str.reserve((needed / pad_cps + 1) * pad.size());
-    for (size_t i = 0; i < needed / pad_cps; ++i) {
-      pad_str += pad;
-    }
-    if (needed % pad_cps != 0) {
-      pad_str += utf8_substr(pad, 0, needed % pad_cps);
-    }
-    // The 1MB cap is in bytes (REPEAT parity): pad code points can expand
-    // to ~4x that in UTF-8, so check the real output size.
-    if (s.size() + pad_str.size() > 1000000) {
+    const size_t full_repeats = needed / pad_cps;
+    const std::string tail =
+        (needed % pad_cps != 0) ? utf8_substr(pad, 0, needed % pad_cps) : "";
+    // Check the 1MB byte cap before reserving so a malformed-UTF8 pad with
+    // large byte size and small pad_cps cannot throw bad_alloc/length_error.
+    if (s.size() > 1000000 || tail.size() > 1000000 - s.size() ||
+        (full_repeats > 0 &&
+         pad.size() > (1000000 - s.size() - tail.size()) / full_repeats)) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
     }
+    std::string pad_str;
+    pad_str.reserve(full_repeats * pad.size() + tail.size());
+    for (size_t i = 0; i < full_repeats; ++i) {
+      pad_str += pad;
+    }
+    pad_str += tail;
     return Value(name_view == "lpad" ? pad_str + s : s + pad_str);
   }
   if (name_view == "trim") {
@@ -3084,10 +3360,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return false;  // NULL elements never match (GoogleSQL semantics)
       }
       if (v.type == ValueType::kArray) {
-        return std::ranges::any_of(v.ArrayElements(),
-                                   [&](const Value& element) {
-                                     return walk(element);
-                                   });
+        return std::ranges::any_of(
+            v.ArrayElements(),
+            [&](const Value& element) { return walk(element); });
       }
       return UnicodeCaseFold(raw_str(v)).find(needle) != std::string::npos;
     };
@@ -3154,7 +3429,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   if (name_view == "byte_reverse") {
     if (values.size() != 1) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "REVERSE requires 1 argument");
+                         "BYTE_REVERSE requires 1 argument");
     }
     if (values[0].IsNull()) {
       return Value();
@@ -3288,9 +3563,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   }
 
   if (name_view == "left" || name_view == "byte_left") {
+    const char* fn_label = name_view == "byte_left" ? "BYTE_LEFT" : "LEFT";
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "LEFT requires 2 arguments");
+                         std::string(fn_label) + " requires 2 arguments");
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
@@ -3298,9 +3574,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const int64_t len = to_i64(values[1], 0);
     if (len < 0) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "Second argument (length) for LEFT cannot be negative");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Second argument (length) for " +
+                             std::string(fn_label) + " cannot be negative");
     }
     if (len == 0) {
       return Value(std::string());
@@ -3312,9 +3588,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   }
 
   if (name_view == "right" || name_view == "byte_right") {
+    const char* fn_label = name_view == "byte_right" ? "BYTE_RIGHT" : "RIGHT";
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "RIGHT requires 2 arguments");
+                         std::string(fn_label) + " requires 2 arguments");
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
@@ -3322,9 +3599,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const int64_t len = to_i64(values[1], 0);
     if (len < 0) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "Second argument (length) for RIGHT cannot be negative");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Second argument (length) for " +
+                             std::string(fn_label) + " cannot be negative");
     }
     if (len == 0) {
       return Value(std::string());
@@ -4288,6 +4565,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].type == ValueType::kInt64 &&
         values[1].type == ValueType::kInt64) {
+      if (values[0].IsUnsigned() != values[1].IsUnsigned() &&
+          ((!values[0].IsUnsigned() && values[0].value.int_value < 0) ||
+           (!values[1].IsUnsigned() && values[1].value.int_value < 0) ||
+           (name_view == "safe_subtract" && values[1].IsUnsigned()))) {
+        const BinaryOperation arith_op =
+            name_view == "safe_add"
+                ? BinaryOperation::kAdd
+                : (name_view == "safe_subtract" ? BinaryOperation::kSubtract
+                                                : BinaryOperation::kMultiply);
+        auto res = values[0].TryArithmetic(values[1], arith_op);
+        if (!res.HasValue()) {
+          return Value();
+        }
+        return res.Value();
+      }
       if (values[0].IsUnsigned() || values[1].IsUnsigned()) {
         const auto l = static_cast<uint64_t>(values[0].value.int_value);
         const auto r = static_cast<uint64_t>(values[1].value.int_value);
@@ -4803,7 +5095,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         ct.second = total_s;
       }
     }
-    if (rem_mins != 0) {
+    if (rem_mins != 0 || ct.minute < 0 || ct.minute >= 60) {
       int total_m = ct.minute - rem_mins;
       if (total_m >= 60) {
         ct.minute = total_m - 60;
@@ -5600,10 +5892,30 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     int64_t step_days = 1;
     int64_t step_months = 0;
+    bool step_unsigned_overflow = false;
     if (values.size() == 3) {
       const Value& step = values[2];
       if (step.type == ValueType::kInt64) {
-        step_days = step.value.int_value;
+        if (step.IsUnsigned()) {
+          const uint64_t ustep = static_cast<uint64_t>(step.value.int_value);
+          if (ustep == 0) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "Sequence step cannot be 0.");
+          }
+          if (start_days > end_days) {
+            return Value::Array({}, "DATE");
+          }
+          if (ustep >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            // Positive unsigned step larger than the entire DATE span: only
+            // start_days itself fits in [start_days, end_days].
+            step_unsigned_overflow = true;
+          } else {
+            step_days = static_cast<int64_t>(ustep);
+          }
+        } else {
+          step_days = step.value.int_value;
+        }
       } else {
         const std::string text = raw_str(step);
         ASSIGN_OR_RETURN(IntervalValue, parsed,
@@ -5622,6 +5934,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           step_days = parsed.days;
         }
       }
+    }
+    if (step_unsigned_overflow) {
+      return Value::Array({Value::DateFromDays(start_days)}, "DATE");
     }
     if (step_days == 0 && step_months == 0) {
       return StatusError(StatusCode::kIsInfinity, "Sequence step cannot be 0.");
@@ -5796,9 +6111,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         std::string text(buffer.data());
         if (frac != 0) {
           std::array<char, 12> digits{};
-          const int written = std::snprintf(
-              digits.data(), digits.size(), ".%06lld",
-              static_cast<long long>(frac));
+          const int written =
+              std::snprintf(digits.data(), digits.size(), ".%06lld",
+                            static_cast<long long>(frac));
           if (written < 0 || static_cast<size_t>(written) >= digits.size()) {
             return StatusError(StatusCode::kInvalidArgument,
                                "TIMESTAMP fractional seconds out of range");
@@ -5826,6 +6141,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     ASSIGN_OR_RETURN(SqlUdfBinding, binding, BindSqlUdfArguments(*udf, values));
     RETURN_IF_FAIL(SqlUdfDepthGuard::CheckAvailable());
     SqlUdfDepthGuard depth_guard;
+    if (context != nullptr) {
+      return udf->body->TryEvaluate(binding.row, binding.schema, *context);
+    }
     return udf->body->TryEvaluate(binding.row, binding.schema);
   }
   return StatusError(StatusCode::kInvalidArgument,
@@ -6096,21 +6414,24 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
     return true;
   }
   if (!trimmed.empty()) {
-    size_t consumed = 0;
+    const std::string token(trimmed);
     try {
-      const std::string token(trimmed);
+      size_t consumed = 0;
       const int64_t as_int = std::stoll(token, &consumed);
       if (consumed == trimmed.size()) {
         *parsed = Value(as_int);
         return true;
       }
+    } catch (const std::exception&) {
+    }
+    try {
+      size_t consumed = 0;
       const double as_double = std::stod(token, &consumed);
       if (consumed == trimmed.size()) {
         *parsed = Value(as_double);
         return true;
       }
     } catch (const std::exception&) {
-      consumed = 0;
     }
   }
   // Struct values encode nested arrays using Value::AsString(), for example
@@ -6439,7 +6760,9 @@ std::string EncodeStructMemberJson(const Value& value) {
 std::unordered_set<ColumnName> FunctionCallExpression::TouchedColumns() const {
   std::unordered_set<ColumnName> result;
   for (const auto& arg : args_) {
-    result.merge(arg->TouchedColumns());
+    if (arg) {
+      result.merge(arg->TouchedColumns());
+    }
   }
   return result;
 }
@@ -6453,6 +6776,9 @@ namespace {
 bool IfBranchesPromoteToDouble(const std::vector<Expression>& args,
                                const Schema& schema, const size_t from) {
   for (size_t i = from; i < args.size(); ++i) {
+    if (!args[i]) {
+      continue;
+    }
     try {
       if (args[i]->ResultType(schema).GetType() == TypeTag::kDouble) {
         return true;
@@ -6468,6 +6794,9 @@ bool IfBranchesPromoteToDouble(const std::vector<Expression>& args,
                                const Schema& left, const Schema& right,
                                const size_t from) {
   for (size_t i = from; i < args.size(); ++i) {
+    if (!args[i]) {
+      continue;
+    }
     try {
       if (args[i]->ResultType(left, right).GetType() == TypeTag::kDouble) {
         return true;
@@ -6541,7 +6870,8 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     return EvaluateRowStructLiteral(args_, row, schema);
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.size() != 2 || args_[1]->Type() != TypeTag::kIntervalExp) {
+    if (args_.size() != 2 || args_[1] == nullptr ||
+        args_[1]->Type() != TypeTag::kIntervalExp) {
       return StatusError(StatusCode::kInvalidArgument,
                          "DATE_ADD/DATE_SUB requires DATE and INTERVAL");
     }
@@ -6611,6 +6941,29 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     }
     return Value();
   }
+  if (func_name_ == "__between") {
+    // X BETWEEN lo AND hi with X evaluated once and short-circuiting on
+    // lower == FALSE (matching `X >= lo AND X <= hi` AST semantics so an
+    // error in `hi` does not fire when `X >= lo` is already false).
+    if (args_.size() != 3) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__between requires 3 arguments");
+    }
+    ASSIGN_OR_RETURN(Value, lhs, args_[0]->TryEvaluate(row, schema));
+    ASSIGN_OR_RETURN(Value, lo, args_[1]->TryEvaluate(row, schema));
+    ASSIGN_OR_RETURN(
+        Value, lower,
+        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
+    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
+        lower.value.int_value == 0) {
+      return Value(int64_t{0});
+    }
+    ASSIGN_OR_RETURN(Value, hi, args_[2]->TryEvaluate(row, schema));
+    ASSIGN_OR_RETURN(
+        Value, upper,
+        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
+    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
+  }
   if (func_name_ == "ifnull") {
     if (args_.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -6664,7 +7017,8 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
                                     left_schema + right_schema);
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.size() != 2 || args_[1]->Type() != TypeTag::kIntervalExp) {
+    if (args_.size() != 2 || args_[1] == nullptr ||
+        args_[1]->Type() != TypeTag::kIntervalExp) {
       return StatusError(StatusCode::kInvalidArgument,
                          "DATE_ADD/DATE_SUB requires DATE and INTERVAL");
     }
@@ -6745,6 +7099,35 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     }
     return Value();
   }
+  if (func_name_ == "__between") {
+    // X BETWEEN lo AND hi with X evaluated once and short-circuiting on
+    // lower == FALSE (matching `X >= lo AND X <= hi` AST semantics so an
+    // error in `hi` does not fire when `X >= lo` is already false).
+    if (args_.size() != 3) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__between requires 3 arguments");
+    }
+    ASSIGN_OR_RETURN(
+        Value, lhs,
+        (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
+    ASSIGN_OR_RETURN(
+        Value, lo,
+        (args_[1]->TryEvaluate(left, left_schema, right, right_schema)));
+    ASSIGN_OR_RETURN(
+        Value, lower,
+        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
+    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
+        lower.value.int_value == 0) {
+      return Value(int64_t{0});
+    }
+    ASSIGN_OR_RETURN(
+        Value, hi,
+        (args_[2]->TryEvaluate(left, left_schema, right, right_schema)));
+    ASSIGN_OR_RETURN(
+        Value, upper,
+        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
+    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
+  }
   if (func_name_ == "ifnull") {
     if (args_.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -6789,7 +7172,8 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     return EvaluateRowStruct(alias_value, row, schema);
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    if (args_.size() != 2 || args_[1]->Type() != TypeTag::kIntervalExp) {
+    if (args_.size() != 2 || args_[1] == nullptr ||
+        args_[1]->Type() != TypeTag::kIntervalExp) {
       return StatusError(StatusCode::kInvalidArgument,
                          "DATE_ADD/DATE_SUB requires DATE and INTERVAL");
     }
@@ -6860,6 +7244,29 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     }
     return Value();
   }
+  if (func_name_ == "__between") {
+    // X BETWEEN lo AND hi with X evaluated once and short-circuiting on
+    // lower == FALSE (matching `X >= lo AND X <= hi` AST semantics so an
+    // error in `hi` does not fire when `X >= lo` is already false).
+    if (args_.size() != 3) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__between requires 3 arguments");
+    }
+    ASSIGN_OR_RETURN(Value, lhs, args_[0]->TryEvaluate(row, schema, context));
+    ASSIGN_OR_RETURN(Value, lo, args_[1]->TryEvaluate(row, schema, context));
+    ASSIGN_OR_RETURN(
+        Value, lower,
+        TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
+    if (!lower.IsNull() && lower.type == ValueType::kInt64 &&
+        lower.value.int_value == 0) {
+      return Value(int64_t{0});
+    }
+    ASSIGN_OR_RETURN(Value, hi, args_[2]->TryEvaluate(row, schema, context));
+    ASSIGN_OR_RETURN(
+        Value, upper,
+        TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
+    return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
+  }
   if (func_name_ == "ifnull") {
     if (args_.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -6880,7 +7287,7 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema, context));
     values.push_back(std::move(value));
   }
-  return ExecuteFunction(func_name_, values);
+  return ExecuteBuiltin(func_name_, values, &context);
 }
 
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
@@ -6906,32 +7313,31 @@ Value FunctionCallExpression::Evaluate(const Row& row, const Schema& schema,
 
 Type FunctionCallExpression::ResultType(const Schema& schema) const {
   if (func_name_ == "__get_field_safe" || func_name_ == "get_field") {
-    if (args_.size() > 1 && args_[1]->Type() == TypeTag::kConstantValue) {
-      const Value& field = args_[1]->AsConstantValue().GetValue();
-      if (field.type == ValueType::kVarChar) {
-        const std::string name(field.value.varchar_value);
-        if (name == "str_value") {
-          return {TypeTag::kArray};
-        }
-        if (name.starts_with("int") || name.starts_with("uint") ||
-            name.starts_with("fixed") || name.starts_with("sfixed") ||
-            name.starts_with("sint") || name == "bool_val") {
-          return {TypeTag::kBigInt};
-        }
-      }
-    }
-    return {TypeTag::kVarChar};
+    return GetFieldResultType(args_);
   }
   if (func_name_ == "greatest" || func_name_ == "least") {
     if (args_.empty()) {
       return {TypeTag::kInvalid};
     }
+    tinylamb::Type first_valid{TypeTag::kInvalid};
     for (const auto& arg : args_) {
-      if (arg && arg->ResultType(schema).GetType() == TypeTag::kDouble) {
-        return {TypeTag::kDouble};
+      if (!arg) {
+        continue;
+      }
+      try {
+        const tinylamb::Type t = arg->ResultType(schema);
+        if (t.GetType() == TypeTag::kDouble) {
+          return {TypeTag::kDouble};
+        }
+        if (first_valid.GetType() == TypeTag::kInvalid &&
+            t.GetType() != TypeTag::kInvalid) {
+          first_valid = t;
+        }
+      } catch (const std::exception&) {
+        continue;
       }
     }
-    return args_[0]->ResultType(schema);
+    return first_valid;
   }
   if (func_name_ == "coalesce") {
     const auto common = CoalesceType(schema);
@@ -6968,7 +7374,20 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     if (!args_[0]) {
       return {TypeTag::kInvalid};
     }
-    return args_[0]->ResultType(schema);
+    try {
+      const tinylamb::Type first = args_[0]->ResultType(schema);
+      if (first.GetType() != TypeTag::kInvalid) {
+        return first;
+      }
+    } catch (const std::exception&) {
+    }
+    if (args_.size() >= 2 && args_[1]) {
+      try {
+        return args_[1]->ResultType(schema);
+      } catch (const std::exception&) {
+      }
+    }
+    return {TypeTag::kInvalid};
   }
   if (func_name_ == "if") {
     if (args_.size() < 2) {
@@ -7007,15 +7426,32 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     if (IfBranchesPromoteToDouble(args_, schema, 0)) {
       return {TypeTag::kDouble};
     }
-    return args_[0]->ResultType(schema);
+    for (const auto& arg : args_) {
+      if (!arg) {
+        continue;
+      }
+      try {
+        const tinylamb::Type t = arg->ResultType(schema);
+        if (t.GetType() != TypeTag::kInvalid) {
+          return t;
+        }
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return {TypeTag::kInvalid};
   }
   if (func_name_ == "nulliferror") {
-    if (args_.empty()) {
+    if (args_.empty() || !args_[0]) {
       return {TypeTag::kInvalid};
     }
     // NULLIFERROR has no fallback branch to promote against: it never uses
     // args_[1], so its declared type is just the expression's type.
-    return args_[0]->ResultType(schema);
+    try {
+      return args_[0]->ResultType(schema);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
   if (func_name_ == "iserror") {
     return {TypeTag::kBigInt};
@@ -7036,14 +7472,29 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "json_remove" || func_name_ == "lax_string") {
     return {TypeTag::kVarChar};
   }
-  if (func_name_ == "concat" || func_name_ == "current_timestamp" ||
-      func_name_ == "format" || func_name_ == "substr" ||
-      func_name_ == "substring" || func_name_ == "upper" ||
-      func_name_ == "lower" || func_name_ == "trim" || func_name_ == "ltrim" ||
-      func_name_ == "rtrim" || func_name_ == "replace" ||
-      func_name_ == "repeat" || func_name_ == "reverse" ||
-      func_name_ == "split_substr" || func_name_ == "byte_substr" ||
-      func_name_ == "byte_reverse" || func_name_ == "code_points_to_string" ||
+  if (func_name_ == "concat") {
+    for (const Expression& arg : args_) {
+      if (!arg) {
+        continue;
+      }
+      try {
+        if (arg->ResultType(schema).GetType() == TypeTag::kArray) {
+          return {TypeTag::kArray};
+        }
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return {TypeTag::kVarChar};
+  }
+  if (func_name_ == "current_timestamp" || func_name_ == "format" ||
+      func_name_ == "substr" || func_name_ == "substring" ||
+      func_name_ == "upper" || func_name_ == "lower" || func_name_ == "trim" ||
+      func_name_ == "ltrim" || func_name_ == "rtrim" ||
+      func_name_ == "replace" || func_name_ == "repeat" ||
+      func_name_ == "reverse" || func_name_ == "split_substr" ||
+      func_name_ == "byte_substr" || func_name_ == "byte_reverse" ||
+      func_name_ == "code_points_to_string" ||
       func_name_ == "code_points_to_bytes" || func_name_ == "left" ||
       func_name_ == "right" || func_name_ == "lpad" || func_name_ == "rpad" ||
       func_name_ == "initcap" || func_name_ == "chr" ||
@@ -7078,11 +7529,25 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       return {TypeTag::kBigInt};
     }
     for (const auto& arg : args_) {
-      if (arg && arg->ResultType(schema).GetType() == TypeTag::kDouble) {
-        return {TypeTag::kDouble};
+      if (!arg) {
+        continue;
+      }
+      try {
+        if (arg->ResultType(schema).GetType() == TypeTag::kDouble) {
+          return {TypeTag::kDouble};
+        }
+      } catch (const std::exception&) {
+        continue;
       }
     }
-    return args_[0]->ResultType(schema);
+    if (!args_[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return args_[0]->ResultType(schema);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
 
   if (func_name_ == "abs" || func_name_ == "sign" || func_name_ == "round" ||
@@ -7092,7 +7557,14 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     if (args_.empty()) {
       return {TypeTag::kBigInt};
     }
-    return args_[0]->ResultType(schema);
+    if (!args_[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return args_[0]->ResultType(schema);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
       func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
@@ -7108,8 +7580,14 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    return args_.empty() ? tinylamb::Type(TypeTag::kInvalid)
-                         : args_[0]->ResultType(schema);
+    if (args_.empty() || !args_[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return args_[0]->ResultType(schema);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
   // Match the runtime value types of these builtins.
   if (func_name_ == "error") {
@@ -7133,32 +7611,31 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
 Type FunctionCallExpression::ResultType(const Schema& left,
                                         const Schema& right) const {
   if (func_name_ == "__get_field_safe" || func_name_ == "get_field") {
-    if (args_.size() > 1 && args_[1]->Type() == TypeTag::kConstantValue) {
-      const Value& field = args_[1]->AsConstantValue().GetValue();
-      if (field.type == ValueType::kVarChar) {
-        const std::string name(field.value.varchar_value);
-        if (name == "str_value") {
-          return {TypeTag::kArray};
-        }
-        if (name.starts_with("int") || name.starts_with("uint") ||
-            name.starts_with("fixed") || name.starts_with("sfixed") ||
-            name.starts_with("sint") || name == "bool_val") {
-          return {TypeTag::kBigInt};
-        }
-      }
-    }
-    return {TypeTag::kVarChar};
+    return GetFieldResultType(args_);
   }
   if (func_name_ == "greatest" || func_name_ == "least") {
     if (args_.empty()) {
       return {TypeTag::kInvalid};
     }
+    tinylamb::Type first_valid{TypeTag::kInvalid};
     for (const auto& arg : args_) {
-      if (arg && arg->ResultType(left, right).GetType() == TypeTag::kDouble) {
-        return {TypeTag::kDouble};
+      if (!arg) {
+        continue;
+      }
+      try {
+        const tinylamb::Type t = arg->ResultType(left, right);
+        if (t.GetType() == TypeTag::kDouble) {
+          return {TypeTag::kDouble};
+        }
+        if (first_valid.GetType() == TypeTag::kInvalid &&
+            t.GetType() != TypeTag::kInvalid) {
+          first_valid = t;
+        }
+      } catch (const std::exception&) {
+        continue;
       }
     }
-    return args_[0]->ResultType(left, right);
+    return first_valid;
   }
   if (func_name_ == "coalesce") {
     const auto common = CoalesceType(left, &right);
@@ -7191,7 +7668,20 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (!args_[0]) {
       return {TypeTag::kInvalid};
     }
-    return args_[0]->ResultType(left, right);
+    try {
+      const tinylamb::Type first = args_[0]->ResultType(left, right);
+      if (first.GetType() != TypeTag::kInvalid) {
+        return first;
+      }
+    } catch (const std::exception&) {
+    }
+    if (args_.size() >= 2 && args_[1]) {
+      try {
+        return args_[1]->ResultType(left, right);
+      } catch (const std::exception&) {
+      }
+    }
+    return {TypeTag::kInvalid};
   }
   if (func_name_ == "if") {
     if (args_.size() < 2) {
@@ -7207,9 +7697,13 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       if (!args_[i]) {
         continue;
       }
-      const tinylamb::Type candidate = args_[i]->ResultType(left, right);
-      if (candidate.GetType() != TypeTag::kInvalid) {
-        return candidate;
+      try {
+        const tinylamb::Type candidate = args_[i]->ResultType(left, right);
+        if (candidate.GetType() != TypeTag::kInvalid) {
+          return candidate;
+        }
+      } catch (const std::exception&) {
+        continue;
       }
     }
     return {TypeTag::kInvalid};
@@ -7221,13 +7715,30 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (IfBranchesPromoteToDouble(args_, left, right, 0)) {
       return {TypeTag::kDouble};
     }
-    return args_[0]->ResultType(left, right);
+    for (const auto& arg : args_) {
+      if (!arg) {
+        continue;
+      }
+      try {
+        const tinylamb::Type t = arg->ResultType(left, right);
+        if (t.GetType() != TypeTag::kInvalid) {
+          return t;
+        }
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return {TypeTag::kInvalid};
   }
   if (func_name_ == "nulliferror") {
-    if (args_.empty()) {
+    if (args_.empty() || !args_[0]) {
       return {TypeTag::kInvalid};
     }
-    return args_[0]->ResultType(left, right);
+    try {
+      return args_[0]->ResultType(left, right);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
   if (func_name_ == "iserror") {
     return {TypeTag::kBigInt};
@@ -7248,14 +7759,29 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "json_remove" || func_name_ == "lax_string") {
     return {TypeTag::kVarChar};
   }
-  if (func_name_ == "concat" || func_name_ == "current_timestamp" ||
-      func_name_ == "format" || func_name_ == "substr" ||
-      func_name_ == "substring" || func_name_ == "upper" ||
-      func_name_ == "lower" || func_name_ == "trim" || func_name_ == "ltrim" ||
-      func_name_ == "rtrim" || func_name_ == "replace" ||
-      func_name_ == "repeat" || func_name_ == "reverse" ||
-      func_name_ == "split_substr" || func_name_ == "byte_substr" ||
-      func_name_ == "byte_reverse" || func_name_ == "code_points_to_string" ||
+  if (func_name_ == "concat") {
+    for (const Expression& arg : args_) {
+      if (!arg) {
+        continue;
+      }
+      try {
+        if (arg->ResultType(left, right).GetType() == TypeTag::kArray) {
+          return {TypeTag::kArray};
+        }
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return {TypeTag::kVarChar};
+  }
+  if (func_name_ == "current_timestamp" || func_name_ == "format" ||
+      func_name_ == "substr" || func_name_ == "substring" ||
+      func_name_ == "upper" || func_name_ == "lower" || func_name_ == "trim" ||
+      func_name_ == "ltrim" || func_name_ == "rtrim" ||
+      func_name_ == "replace" || func_name_ == "repeat" ||
+      func_name_ == "reverse" || func_name_ == "split_substr" ||
+      func_name_ == "byte_substr" || func_name_ == "byte_reverse" ||
+      func_name_ == "code_points_to_string" ||
       func_name_ == "code_points_to_bytes" || func_name_ == "left" ||
       func_name_ == "right" || func_name_ == "lpad" || func_name_ == "rpad" ||
       func_name_ == "initcap" || func_name_ == "chr" ||
@@ -7290,11 +7816,25 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       return {TypeTag::kBigInt};
     }
     for (const auto& arg : args_) {
-      if (arg && arg->ResultType(left, right).GetType() == TypeTag::kDouble) {
-        return {TypeTag::kDouble};
+      if (!arg) {
+        continue;
+      }
+      try {
+        if (arg->ResultType(left, right).GetType() == TypeTag::kDouble) {
+          return {TypeTag::kDouble};
+        }
+      } catch (const std::exception&) {
+        continue;
       }
     }
-    return args_[0]->ResultType(left, right);
+    if (!args_[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return args_[0]->ResultType(left, right);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
 
   if (func_name_ == "abs" || func_name_ == "sign" || func_name_ == "round" ||
@@ -7304,7 +7844,14 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (args_.empty()) {
       return {TypeTag::kBigInt};
     }
-    return args_[0]->ResultType(left, right);
+    if (!args_[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return args_[0]->ResultType(left, right);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
       func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
@@ -7320,8 +7867,14 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     return {TypeTag::kDouble};
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
-    return args_.empty() ? tinylamb::Type(TypeTag::kInvalid)
-                         : args_[0]->ResultType(left, right);
+    if (args_.empty() || !args_[0]) {
+      return {TypeTag::kInvalid};
+    }
+    try {
+      return args_[0]->ResultType(left, right);
+    } catch (const std::exception&) {
+      return {TypeTag::kInvalid};
+    }
   }
   // Keep both ResultType overloads in sync.
   if (func_name_ == "error") {

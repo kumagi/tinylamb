@@ -22,9 +22,9 @@ class Statement;
 // otherwise.  Shared by TIMESTAMP literals, typed array elements, and the
 // SQL-template binder (which must reproduce the literal normalization when
 // re-binding a cached template).  Returns nullopt for literals the visitor
-// rejects (unparsable text, unknown named zones, impossible dates, second >=
-// 60, fractional seconds without digits) so the template scanner can decline
-// to cache them.
+// rejects (unparsable text, unknown named zones, impossible dates, second >
+// 60, fractional seconds without digits; leap second 60 is accepted and rolled
+// into the next minute) so the template scanner can decline to cache them.
 std::optional<std::string> NormalizeTimestampText(const std::string& text);
 
 // Decodes the backslash escape sequences inside an already quote-stripped,
@@ -43,6 +43,9 @@ struct StoredViewDefinition {
   // definition; surfaced in the kCorrupt error at FROM resolution so the
   // underlying cause is not lost.
   std::string load_error;
+  // Session-only TEMP views are never persisted to the durable catalog and
+  // must survive catalog-driven pruning in EnsureViewsRegistered.
+  bool is_temp{false};
 };
 
 // Session-scoped (thread-local) view registry.
@@ -56,7 +59,7 @@ std::unordered_map<std::string, StoredViewDefinition>& ViewRegistry();
 // through the visitor directly).
 void RegisterViewDefinition(std::string_view name,
                             const GoogleSqlAstNode& query,
-                            std::string_view source);
+                            std::string_view source, bool is_temp = false);
 
 // Session scope for CREATE [TEMP] FUNCTION definitions, which live in a
 // thread-local registry. Each server connection scopes lookups to its own id,

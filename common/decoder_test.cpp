@@ -9,11 +9,15 @@
 
 #include "common/decoder.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <functional>
 #include <limits>
 #include <new>
@@ -75,7 +79,7 @@ void* operator new[](std::size_t n) {
 }
 void* operator new(std::size_t n, std::align_val_t a) {
   CountAllocationIfActive();
-  const auto align = static_cast<std::size_t>(a);
+  const auto align = std::max(static_cast<std::size_t>(a), sizeof(void*));
   std::size_t size = n == 0 ? 1 : n;
   if (!std::has_single_bit(align) ||
       size > std::numeric_limits<std::size_t>::max() - (align - 1)) {
@@ -84,7 +88,11 @@ void* operator new(std::size_t n, std::align_val_t a) {
   size = (size + align - 1) & ~(align - 1);
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // aligned operator new.
+#ifdef _WIN32
+  void* p = _aligned_malloc(size, align);
+#else
   void* p = std::aligned_alloc(align, size);
+#endif
   if (p == nullptr) {
     throw std::bad_alloc();
   }
@@ -116,25 +124,41 @@ void operator delete[](void* p, std::size_t /*unused*/) noexcept {
 void operator delete(void* p, std::align_val_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // aligned global delete.
+#ifdef _WIN32
+  _aligned_free(p);
+#else
   std::free(p);
+#endif
 }
 void operator delete[](void* p, std::align_val_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // aligned global delete[].
+#ifdef _WIN32
+  _aligned_free(p);
+#else
   std::free(p);
+#endif
 }
 void operator delete(void* p, std::size_t /*unused*/,
                      std::align_val_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // aligned sized delete.
+#ifdef _WIN32
+  _aligned_free(p);
+#else
   std::free(p);
+#endif
 }
 // NOLINTNEXTLINE(cppcoreguidelines-no-malloc) raw-buffer test
 void operator delete[](void* p, std::size_t /*unused*/,
                        std::align_val_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // aligned sized delete[].
+#ifdef _WIN32
+  _aligned_free(p);
+#else
   std::free(p);
+#endif
 }
 // NOLINTEND(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
 

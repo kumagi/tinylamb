@@ -333,6 +333,9 @@ void TransactionManager::DeadlockDetectorLoop() {
     if (deadlock_detector_stop_.load(std::memory_order_acquire)) {
       break;
     }
+    if (GetDeadlockPolicy() != DeadlockPolicy::kDeadlockDetect) {
+      continue;
+    }
     if (wait_for_edge_count_.load(std::memory_order_relaxed) == 0 ||
         wait_for_generation_.load(std::memory_order_acquire) ==
             analyzed_generation) {
@@ -551,12 +554,45 @@ Status TransactionManager::PreCommit(Transaction& txn,
     return StatusError(StatusCode::kIOError,
                        "transaction manager is fail-stopped");
   }
+  std::unique_lock<std::shared_mutex> ddl_layout_guard;
+  std::shared_lock<std::shared_mutex> dml_layout_guard;
+  if (!txn.layout_generation_checks_.empty()) {
+    ddl_layout_guard = std::unique_lock<std::shared_mutex>(layout_commit_mu_);
+  } else if (!txn.mutated_incarnations_.empty()) {
+    dml_layout_guard = std::shared_lock<std::shared_mutex>(layout_commit_mu_);
+  }
+  auto release_layout_guards = [&]() {
+    if (ddl_layout_guard.owns_lock()) {
+      ddl_layout_guard.unlock();
+    }
+    if (dml_layout_guard.owns_lock()) {
+      dml_layout_guard.unlock();
+    }
+  };
+  auto layout_generation_stale = [&]() {
+    for (const auto& check : txn.layout_generation_checks_) {
+      if (check.incarnation != nullptr &&
+          check.incarnation->LayoutGeneration() != check.expected_generation) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (layout_generation_stale()) {
+    release_layout_guards();
+    const Status abort_status = Abort(txn);
+    return abort_status == Status::kSuccess
+               ? StatusError(StatusCode::kConflicts,
+                             "table was modified before CREATE INDEX "
+                             "committed; retry")
+               : abort_status;
+  }
   // txn.IsFinished() is already reported as kRuntimeError above; no second
   // (NDEBUG-sensitive) assertion is needed on this path.
-  // Drop every wait-for edge in which this transaction is the holder: the
-  // pending intent is about to be released and any later waiter must not see
-  // a stale holder reference. We do this before the WAL barrier so the
-  // detector cannot try to wound us mid-commit.
+  // Drop every wait-for edge in which this transaction is the holder or waiter:
+  // the pending intent is about to be released and any later waiter must not
+  // see a stale reference. We do this before the WAL barrier so the detector
+  // cannot try to wound us mid-commit.
   if (!txn.IsReadOnly()) {
     RemoveWaitForEdgesOf(txn.ID());
   }
@@ -579,6 +615,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
     lsn_t commit_start = 0;
     lsn_t commit_end = 0;
     bool append_failed = true;
+    bool layout_conflict = false;
     Status append_status = Status::kSuccess;
     {
       // The commit record append, the prev_lsn update, and the kCommitted
@@ -593,40 +630,61 @@ Status TransactionManager::PreCommit(Transaction& txn,
       // mutex replaces the former manager-wide chain_publish_mu_, which
       // serialized every WAL append of every transaction on one lock.
       std::scoped_lock chain_guard(txn.chain_mu_);
-      txn.serialization_scratch_.clear();
-      commit_log.SerializeTo(txn.serialization_scratch_);
-      StatusOr<lsn_t> appended = logger_->AddLog(txn.serialization_scratch_);
-      if (appended.HasValue()) {
-        commit_start = appended.MoveValue();
-        txn.prev_lsn_ = commit_start;
-        // Record this transaction's own COMMIT end, without including bytes
-        // a concurrent producer may append before a BufferedLSN() lookup.
-        // AddLog writes the serialized payload verbatim at the returned LSN
-        // (after any segment pre-roll), and the payload already contains its
-        // framing/CRC, so start + payload size is the exact record end. Only
-        // a future logger that adds its own envelope would need this changed.
-        commit_end = commit_start +
-                     static_cast<lsn_t>(txn.serialization_scratch_.size());
-        txn.prev_end_lsn_ = commit_end;
-        txn.SetStatus(TransactionStatus::kCommitted);
-        append_failed = false;
-      } else {
-        // A dead logger cannot take compensation logs, so full rollback is
-        // impossible.  The status flips to kAborted INSIDE the chain mutex
-        // so the checkpoint snapshot cannot see a running transaction whose
-        // commit record will never exist.  Registry/intent cleanup follows
-        // outside the mutex: ForgetTransaction takes the transaction-table
-        // lock, and the checkpoint nests chain locks below that same lock
-        // (table lock -> chain mutex), so the reverse order here would
-        // deadlock against a concurrent snapshot.
-        if (page_manager_ != nullptr) {
-          fail_stop_.store(true, std::memory_order_release);
-        }
-        append_status = appended.GetStatus();
+      // Re-verify layout generations immediately before appending COMMIT so a
+      // concurrent DML that started mutating the table after PreCommit entry
+      // is still rejected before this DDL becomes durable.
+      if (layout_generation_stale()) {
+        layout_conflict = true;
+      } else if (logger_ == nullptr) {
+        append_status =
+            StatusError(StatusCode::kIOError, "no WAL configured for commit");
         txn.SetStatus(TransactionStatus::kAborted);
+      } else {
+        txn.serialization_scratch_.clear();
+        commit_log.SerializeTo(txn.serialization_scratch_);
+        StatusOr<lsn_t> appended = logger_->AddLog(txn.serialization_scratch_);
+        if (appended.HasValue()) {
+          commit_start = appended.MoveValue();
+          txn.prev_lsn_ = commit_start;
+          // Record this transaction's own COMMIT end, without including bytes
+          // a concurrent producer may append before a BufferedLSN() lookup.
+          // AddLog writes the serialized payload verbatim at the returned LSN
+          // (after any segment pre-roll), and the payload already contains its
+          // framing/CRC, so start + payload size is the exact record end. Only
+          // a future logger that adds its own envelope would need this changed.
+          commit_end = commit_start +
+                       static_cast<lsn_t>(txn.serialization_scratch_.size());
+          txn.prev_end_lsn_ = commit_end;
+          txn.SetStatus(TransactionStatus::kCommitted);
+          append_failed = false;
+        } else {
+          // A dead logger cannot take compensation logs, so full rollback is
+          // impossible.  The status flips to kAborted INSIDE the chain mutex
+          // so the checkpoint snapshot cannot see a running transaction whose
+          // commit record will never exist.  Registry/intent cleanup follows
+          // outside the mutex: ForgetTransaction takes the transaction-table
+          // lock, and the checkpoint nests chain locks below that same lock
+          // (table lock -> chain mutex), so the reverse order here would
+          // deadlock against a concurrent snapshot.
+          if (page_manager_ != nullptr) {
+            fail_stop_.store(true, std::memory_order_release);
+          }
+          append_status = appended.GetStatus();
+          txn.SetStatus(TransactionStatus::kAborted);
+        }
       }
     }
+    if (layout_conflict) {
+      release_layout_guards();
+      const Status abort_status = Abort(txn);
+      return abort_status == Status::kSuccess
+                 ? StatusError(StatusCode::kConflicts,
+                               "table was modified before CREATE INDEX "
+                               "committed; retry")
+                 : abort_status;
+    }
     if (append_failed) {
+      release_layout_guards();
       // Same exception discipline as Abort(): the undo replay can throw
       // (e.g. std::bad_alloc while restoring an image), and PreCommit's
       // callers only understand a Status. Finish the cleanup regardless.
@@ -657,6 +715,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
         CommitRecycledPageAllocation(txn, pid);
       }
       txn.recycled_page_allocations_.clear();
+      NotePublishedCommitLsn(commit_end);
       const Status applied =
           ApplyTransactionCommitRecords(txn, commit_start, commit_end);
       Status published = applied == Status::kSuccess
@@ -670,14 +729,20 @@ Status TransactionManager::PreCommit(Transaction& txn,
                    << txn.ID() << ": " << published;
         fail_stop_.store(true, std::memory_order_release);
         txn.SetStatus(TransactionStatus::kCommitted);
+        release_layout_guards();
         RemoveWaitForEdgesOf(txn.ID());
-        AbortVersions(txn);
+        try {
+          AbortVersions(txn);
+        } catch (...) {  // NOLINT(bugprone-empty-catch)
+        }
         ForgetTransaction(txn);
         // P2995: propagate the cause (CommitVersions' kNoSpace included);
         // flattening to kRuntimeError here stripped the reason from the
         // Status -> SQLSTATE mapping the server performs upstream.
         return published;
       }
+      txn.BumpMutatedTableLayoutGenerations();
+      release_layout_guards();
       // The index-undo reservations protected this transaction's right to
       // ABORT; past CommitVersions the commit is irrevocable, no physical
       // undo will ever run, and a restart's loser-undo is single-threaded
@@ -689,61 +754,6 @@ Status TransactionManager::PreCommit(Transaction& txn,
       // cascades was exactly this: drain waits riding other transactions'
       // commit fsyncs).
       ReleaseIndexUndoReservations(txn);
-      if (external_durability_target != nullptr) {
-        // Both barriers participate explicitly; never assume the own commit
-        // follows every dependency. Publication is already irrevocable, so
-        // the finished transaction needs no registry slot during this wait.
-        *external_durability_target =
-            std::max(synchronous_commit_.load() ? commit_end : lsn_t{0},
-                     txn.DurabilityDependence());
-        txn.DebugSetPhase(nullptr);
-        ForgetTransaction(txn);
-        return Status::kSuccess;
-      }
-      Status durable = Status::kSuccess;
-      txn.DebugSetPhase("commit-durable-wait");
-      if (synchronous_commit_) {
-        const bool measure = metrics_enabled_.load(std::memory_order_relaxed);
-        const auto wait_start = measure
-                                    ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
-        durable = WaitForWalDurable(commit_end);
-        if (measure && durable == Status::kSuccess) {
-          wal_wait_count_.fetch_add(1, std::memory_order_relaxed);
-          wal_wait_ns_.fetch_add(
-              static_cast<uint64_t>(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now() - wait_start)
-                      .count()),
-              std::memory_order_relaxed);
-        }
-      }
-      if (durable == Status::kSuccess) {
-        txn.DebugSetPhase("dependency-durable-wait");
-        // D4 barrier: the result this transaction produced depends on every
-        // commit it observed, not only its own.  synchronous_commit may skip
-        // the own-commit wait, but it never disables this dependency wait, and
-        // a read-only transaction is subject to the same barrier.
-        const lsn_t dependence = txn.DurabilityDependence();
-        if (dependence != 0) {
-          durable = WaitForWalDurable(dependence);
-        }
-      }
-      txn.DebugSetPhase(nullptr);
-      if (durable != Status::kSuccess) {
-        // The versions are already published (CommitVersions above) and other
-        // transactions may have read them and recorded D4 dependencies, so the
-        // commit cannot be retracted: a failed fsync must not retroactively
-        // un-commit visible data.  Keep kCommitted, release the registry slot,
-        // and report the durability failure so the caller knows the commit may
-        // not survive a crash.  Only the pre-publish AddLog-failure path above
-        // may report aborted.
-        RemoveWaitForEdgesOf(txn.ID());
-        ForgetTransaction(txn);
-        return durable;
-      }
-      ForgetTransaction(txn);
-      return Status::kSuccess;
     } catch (const std::exception& error) {
       // A throw here means the publication/retry machinery could not finish
       // (typically memory exhaustion). The versions may already be visible,
@@ -754,8 +764,14 @@ Status TransactionManager::PreCommit(Transaction& txn,
                  << txn.ID() << ": " << error.what();
       fail_stop_.store(true, std::memory_order_release);
       txn.SetStatus(TransactionStatus::kCommitted);
-      RemoveWaitForEdgesOf(txn.ID());
-      AbortVersions(txn);
+      try {
+        RemoveWaitForEdgesOf(txn.ID());
+      } catch (...) {
+      }
+      try {
+        AbortVersions(txn);
+      } catch (...) {
+      }
       ForgetTransaction(txn);
       // P2995: keep the causal code (bad_alloc -> kNoSpace) instead of
       // flattening to kRuntimeError.
@@ -765,12 +781,72 @@ Status TransactionManager::PreCommit(Transaction& txn,
                  << txn.ID() << " with an unknown exception";
       fail_stop_.store(true, std::memory_order_release);
       txn.SetStatus(TransactionStatus::kCommitted);
-      RemoveWaitForEdgesOf(txn.ID());
-      AbortVersions(txn);
+      try {
+        RemoveWaitForEdgesOf(txn.ID());
+      } catch (...) {
+      }
+      try {
+        AbortVersions(txn);
+      } catch (...) {
+      }
       ForgetTransaction(txn);
       return StatusError(StatusCode::kRuntimeError,
                          "PreCommit failed mid-publication");
     }
+    if (external_durability_target != nullptr) {
+      // Both barriers participate explicitly; never assume the own commit
+      // follows every dependency. Publication is already irrevocable, so
+      // the finished transaction needs no registry slot during this wait.
+      *external_durability_target =
+          std::max(synchronous_commit_.load() ? commit_end : lsn_t{0},
+                   txn.DurabilityDependence());
+      txn.DebugSetPhase(nullptr);
+      ForgetTransaction(txn);
+      return Status::kSuccess;
+    }
+    Status durable = Status::kSuccess;
+    txn.DebugSetPhase("commit-durable-wait");
+    if (synchronous_commit_) {
+      const bool measure = metrics_enabled_.load(std::memory_order_relaxed);
+      const auto wait_start = measure ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+      durable = WaitForWalDurable(commit_end);
+      if (measure && durable == Status::kSuccess) {
+        wal_wait_count_.fetch_add(1, std::memory_order_relaxed);
+        wal_wait_ns_.fetch_add(
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - wait_start)
+                    .count()),
+            std::memory_order_relaxed);
+      }
+    }
+    if (durable == Status::kSuccess) {
+      txn.DebugSetPhase("dependency-durable-wait");
+      // D4 barrier: the result this transaction produced depends on every
+      // commit it observed, not only its own.  synchronous_commit may skip
+      // the own-commit wait, but it never disables this dependency wait, and
+      // a read-only transaction is subject to the same barrier.
+      const lsn_t dependence = txn.DurabilityDependence();
+      if (dependence != 0) {
+        durable = WaitForWalDurable(dependence);
+      }
+    }
+    txn.DebugSetPhase(nullptr);
+    if (durable != Status::kSuccess) {
+      // The versions are already published (CommitVersions above) and other
+      // transactions may have read them and recorded D4 dependencies, so the
+      // commit cannot be retracted: a failed fsync must not retroactively
+      // un-commit visible data.  Keep kCommitted, release the registry slot,
+      // and report the durability failure so the caller knows the commit may
+      // not survive a crash.  Only the pre-publish AddLog-failure path above
+      // may report aborted.
+      RemoveWaitForEdgesOf(txn.ID());
+      ForgetTransaction(txn);
+      return durable;
+    }
+    ForgetTransaction(txn);
+    return Status::kSuccess;
   } else {
     txn.SetStatus(TransactionStatus::kCommitted);
     // D4 also applies to a write-capable context with no persistent work.
@@ -794,8 +870,8 @@ Status TransactionManager::PreCommit(Transaction& txn,
         // checkpoint, wounding, or deadlock scan would dereference freed
         // memory, and the orphaned snapshot would pin MVCC GC forever.
         RemoveWaitForEdgesOf(txn.ID());
-        ForgetTransaction(txn);
         txn.SetStatus(TransactionStatus::kAborted);
+        ForgetTransaction(txn);
         txn.DebugSetPhase(nullptr);
         return durable;
       }
@@ -941,9 +1017,14 @@ TransactionManager::VersionChain& TransactionManager::GetOrCreateVersionChain(
     VersionShard& shard, const RowPosition& rp) {
   auto [it, inserted] = shard.versions.try_emplace(rp);
   if (inserted) {
+    try {
+      PageChainCreated(rp.page_id);
+    } catch (...) {
+      shard.versions.erase(it);
+      throw;
+    }
     page_chain_counts_[PageChainShardIndex(rp.page_id)].fetch_add(
         1, std::memory_order_relaxed);
-    PageChainCreated(rp.page_id);
   }
   return it->second;
 }
@@ -1061,7 +1142,7 @@ bool TransactionManager::AcquireWriteIntent(
   static const bool kProgressResetDisabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_INTENT_NO_PROGRESS_RESET") !=
       nullptr;
-  auto check_holder_progress = [&]() {
+  auto check_holder_progress = [&]() -> bool {
     const txn_id_t current = holder_id();
     if (current != observed_holder) {
       observed_holder = current;
@@ -1080,34 +1161,55 @@ bool TransactionManager::AcquireWriteIntent(
           }
         }
       }
+      return true;
     }
+    return false;
   };
   // Try-lock path: caller (TryAddWriteSet) does not want to wait, regardless
   // of the policy, or the kNoWait policy forbids every wait. The current
   // pending owner is enough information to make the decision.
   if (!wait || policy == DeadlockPolicy::kNoWait) {
     if (available_for_self()) {
-      VersionChain& chain = GetOrCreateVersionChain(shard, rp);
-      if (chain.pending) {
-        return chain.pending->owner == txn.ID();
+      try {
+        VersionChain& chain = GetOrCreateVersionChain(shard, rp);
+        if (chain.pending) {
+          return chain.pending->owner == txn.ID();
+        }
+        const bool installed_before =
+            chain.committed.empty() && before.has_value()
+                ? InstallBaseBeforeImageLocked(&chain, before)
+                : false;
+        chain.pending =
+            PendingVersion{.owner = txn.ID(),
+                           .owner_thread = std::this_thread::get_id(),
+                           .payload = {},
+                           .staged = false};
+        const bool should_spill =
+            installed_before &&
+            version_payload_resident_bytes_.load(std::memory_order_relaxed) >
+                EffectiveVersionSpillThresholdBytes();
+        if (should_spill) {
+          lock.unlock();
+          try {
+            MaybeSpillColdVersionPayloads();
+          } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
+            // Best-effort spill after intent acquisition; never enter the outer
+            // catch block without holding shard.mutex.
+          }
+        }
+        return true;
+      } catch (const std::bad_alloc&) {
+        if (auto found = shard.versions.find(rp);
+            found != shard.versions.end() && !found->second.pending &&
+            found->second.committed.empty()) {
+          shard.versions.erase(found);
+          ForgetVersionChain(rp);
+        }
+        txn.RecordWriteSetFailure(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "out of memory acquiring write intent"));
+        return false;
       }
-      chain.pending = PendingVersion{.owner = txn.ID(),
-                                     .owner_thread = std::this_thread::get_id(),
-                                     .payload = {},
-                                     .staged = false};
-      const bool installed_before =
-          chain.committed.empty() && before.has_value()
-              ? InstallBaseBeforeImageLocked(&chain, before)
-              : false;
-      const bool should_spill =
-          installed_before &&
-          version_payload_resident_bytes_.load(std::memory_order_relaxed) >
-              EffectiveVersionSpillThresholdBytes();
-      if (should_spill) {
-        lock.unlock();
-        MaybeSpillColdVersionPayloads();
-      }
-      return true;
     }
     if (measure) {
       write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
@@ -1186,7 +1288,18 @@ bool TransactionManager::AcquireWriteIntent(
       // unbounded wait() could sleep through a cross-shard wound forever.
       txn.DebugSetPhase("intent-wait");
       while (!available()) {
-        check_holder_progress();
+        if (check_holder_progress() && observed_holder != 0 &&
+            observed_holder != txn.ID() && txn.ID() > observed_holder) {
+          // A handover installed an older holder while we waited: re-evaluate
+          // Wait-Die so a younger waiter never waits on an older holder.
+          if (measure) {
+            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+          }
+          txn.RecordIntentWaitFailure(
+              Transaction::IntentWaitFailure::kConflict);
+          txn.DebugSetPhase(nullptr);
+          return false;
+        }
         // The holder started aborting: its undo walk may need the page
         // latch THIS waiter holds, and its write is about to roll back, so
         // waiting is pointless and possibly a latch cycle. Give up at once.
@@ -1243,13 +1356,15 @@ bool TransactionManager::AcquireWriteIntent(
       // observe the wound and the executor will unwind. This is the classic
       // preemptive scheme and is well-suited to short TPC-C critical
       // sections where the wounded transaction has barely started.
-      const txn_id_t current_holder = holder_id();
-      if (current_holder != 0 && current_holder != txn.ID() &&
-          txn.ID() < current_holder) {
+      auto wound_holder = [&](txn_id_t target_holder) {
+        if (target_holder == 0 || target_holder == txn.ID() ||
+            txn.ID() >= target_holder) {
+          return;
+        }
         // Find the holder's Transaction* and wound it. The active registry
         // is the only place that holds the live pointer.
         std::scoped_lock registry_lock(transaction_table_lock);
-        auto found = active_transactions_.find(current_holder);
+        auto found = active_transactions_.find(target_holder);
         if (found != active_transactions_.end() && found->second != nullptr) {
           found->second->Wound();
         }
@@ -1261,7 +1376,8 @@ bool TransactionManager::AcquireWriteIntent(
         for (VersionShard& other : version_shards_) {
           other.write_intent_released.notify_all();
         }
-      }
+      };
+      wound_holder(holder_id());
       auto available = [&] {
         if (txn.IsWounded()) {
           return true;
@@ -1279,7 +1395,12 @@ bool TransactionManager::AcquireWriteIntent(
       // unbounded wait() could sleep through a cross-shard wound forever.
       txn.DebugSetPhase("intent-wait");
       while (!available()) {
-        check_holder_progress();
+        if (check_holder_progress()) {
+          // A handover installed a new holder while we waited: if the new
+          // holder is younger than us, wound it too so Wound-Wait stays
+          // deadlock-free across handovers.
+          wound_holder(observed_holder);
+        }
         // Holder aborting: see the kWaitDie branch. The holder id can move
         // while we wait only after the intent is released (which makes
         // available() true), so checking the entry holder is sufficient.
@@ -1411,48 +1532,71 @@ bool TransactionManager::AcquireWriteIntent(
       break;
   }
   txn.DebugSetPhase(nullptr);
-  VersionChain& chain = GetOrCreateVersionChain(shard, rp);
-  if (chain.pending) {
-    const bool ours = chain.pending->owner == txn.ID();
-    // The write set may have pre-reserved this intent without a
-    // before-image (TryAddWriteSet); the actual update now supplies one.
-    // Install it so concurrent snapshots keep reading the pre-update value
-    // instead of falling back to the (soon overwritten) heap image.
+  try {
+    VersionChain& chain = GetOrCreateVersionChain(shard, rp);
+    if (chain.pending) {
+      const bool ours = chain.pending->owner == txn.ID();
+      // The write set may have pre-reserved this intent without a
+      // before-image (TryAddWriteSet); the actual update now supplies one.
+      // Install it so concurrent snapshots keep reading the pre-update value
+      // instead of falling back to the (soon overwritten) heap image.
+      const bool installed_before =
+          (ours && before && chain.committed.empty())
+              ? InstallBaseBeforeImageLocked(&chain, before)
+              : false;
+      const bool should_spill =
+          installed_before &&
+          version_payload_resident_bytes_.load(std::memory_order_relaxed) >
+              EffectiveVersionSpillThresholdBytes();
+      if (should_spill) {
+        lock.unlock();
+        try {
+          MaybeSpillColdVersionPayloads();
+        } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
+          // Best-effort spill after intent acquisition; never enter the outer
+          // catch block without holding shard.mutex.
+        }
+      }
+      return ours;
+    }
+    // Strict write locking: a conflicting writer waits, then evaluates against
+    // the latest physical row after reserving its own unstaged intent. This is
+    // the TPC-C isolation behavior (T2 waits and completes), not SI's
+    // first-updater-wins abort.
     const bool installed_before =
-        (ours && before && chain.committed.empty())
+        before && chain.committed.empty()
             ? InstallBaseBeforeImageLocked(&chain, before)
             : false;
+    chain.pending = PendingVersion{.owner = txn.ID(),
+                                   .owner_thread = std::this_thread::get_id(),
+                                   .payload = {},
+                                   .staged = false};
     const bool should_spill =
         installed_before &&
         version_payload_resident_bytes_.load(std::memory_order_relaxed) >
             EffectiveVersionSpillThresholdBytes();
     if (should_spill) {
       lock.unlock();
-      MaybeSpillColdVersionPayloads();
+      try {
+        MaybeSpillColdVersionPayloads();
+      } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
+        // Best-effort spill after intent acquisition; never enter the outer
+        // catch block without holding shard.mutex.
+      }
     }
-    return ours;
+    return true;
+  } catch (const std::bad_alloc&) {
+    if (auto found = shard.versions.find(rp); found != shard.versions.end() &&
+                                              !found->second.pending &&
+                                              found->second.committed.empty()) {
+      shard.versions.erase(found);
+      ForgetVersionChain(rp);
+    }
+    txn.RecordWriteSetFailure(
+        StatusError(StatusCode::kMemoryLimitExceeded,
+                    "out of memory acquiring write intent"));
+    return false;
   }
-  // Strict write locking: a conflicting writer waits, then evaluates against
-  // the latest physical row after reserving its own unstaged intent. This is
-  // the TPC-C isolation behavior (T2 waits and completes), not SI's
-  // first-updater-wins abort.
-  chain.pending = PendingVersion{.owner = txn.ID(),
-                                 .owner_thread = std::this_thread::get_id(),
-                                 .payload = {},
-                                 .staged = false};
-  const bool installed_before =
-      before && chain.committed.empty()
-          ? InstallBaseBeforeImageLocked(&chain, before)
-          : false;
-  const bool should_spill =
-      installed_before &&
-      version_payload_resident_bytes_.load(std::memory_order_relaxed) >
-          EffectiveVersionSpillThresholdBytes();
-  if (should_spill) {
-    lock.unlock();
-    MaybeSpillColdVersionPayloads();
-  }
-  return true;
 }
 
 bool TransactionManager::HasForeignWriteIntent(const Transaction& txn,
@@ -1550,6 +1694,9 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     }
     return found->second.pending->owner == txn.ID();
   };
+  static const bool kProgressResetDisabled =
+      ::tinylamb::platform::GetEnv("TINYLAMB_INTENT_NO_PROGRESS_RESET") !=
+      nullptr;
   txn.DebugSetPhase("unique-intent-wait");
   while (!available()) {
     const txn_id_t current = holder_id();
@@ -1558,13 +1705,15 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
       if (current != 0 && current != txn.ID()) {
         AddWaitForEdge(txn.ID(), current, rp);
       }
-      wait_begin = std::chrono::steady_clock::now();
-      intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
-      if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-        const auto stmt_tp =
-            std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sd));
-        if (stmt_tp < intent_wait_deadline) {
-          intent_wait_deadline = stmt_tp;
+      if (!kProgressResetDisabled) {
+        wait_begin = std::chrono::steady_clock::now();
+        intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
+        if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
+          const auto stmt_tp = std::chrono::steady_clock::time_point(
+              std::chrono::nanoseconds(sd));
+          if (stmt_tp < intent_wait_deadline) {
+            intent_wait_deadline = stmt_tp;
+          }
         }
       }
     }
@@ -1614,6 +1763,9 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
 }
 
 Status TransactionManager::WaitForWalDurable(lsn_t lsn) {
+  if (logger_ == nullptr) {
+    return Status::kSuccess;
+  }
   DurabilityBarrierGuard guard(*this);
   return logger_->WaitForDurable(lsn);
 }
@@ -1623,8 +1775,8 @@ bool TransactionManager::ExtendIntentDeadlineForDurabilityBarrier(
     std::chrono::steady_clock::time_point* deadline) const {
   const bool barrier_in_flight =
       durability_barrier_waits_.load(std::memory_order_acquire) > 0;
-  const lsn_t buffered = logger_->BufferedLSN();
-  const lsn_t durable = logger_->DurableLSN();
+  const lsn_t buffered = logger_ == nullptr ? 0 : logger_->BufferedLSN();
+  const lsn_t durable = logger_ == nullptr ? 0 : logger_->DurableLSN();
   // A group-commit backlog means producers are outrunning fsyncs: holders
   // between statements stall on their next WAL append or page write-back
   // for as long as the pipeline needs to drain.  One-eighth of the ring
@@ -1758,24 +1910,26 @@ bool TransactionManager::SnapshotSeesRow(const Transaction& txn,
 
 bool TransactionManager::ReleaseWriteIntent(Transaction& txn,
                                             const RowPosition& rp) {
-  VersionShard& shard = version_shards_[VersionShardIndex(rp)];
-  std::scoped_lock lock(shard.mutex);
-  const auto found = shard.versions.find(rp);
-  if (found == shard.versions.end()) {
-    return true;
+  {
+    VersionShard& shard = version_shards_[VersionShardIndex(rp)];
+    std::scoped_lock lock(shard.mutex);
+    const auto found = shard.versions.find(rp);
+    if (found != shard.versions.end()) {
+      VersionChain& chain = found->second;
+      if (!chain.pending || chain.pending->owner != txn.ID() ||
+          chain.pending->staged) {
+        return false;
+      }
+      ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
+      chain.pending.reset();
+      shard.write_intent_released.notify_all();
+      if (chain.committed.empty()) {
+        ForgetVersionChain(rp);
+        shard.versions.erase(found);
+      }
+    }
   }
-  VersionChain& chain = found->second;
-  if (!chain.pending || chain.pending->owner != txn.ID() ||
-      chain.pending->staged) {
-    return false;
-  }
-  ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
-  chain.pending.reset();
-  shard.write_intent_released.notify_all();
-  if (chain.committed.empty()) {
-    ForgetVersionChain(rp);
-    shard.versions.erase(found);
-  }
+  txn.write_set_.erase(rp);
   return true;
 }
 
@@ -1934,7 +2088,11 @@ StatusOr<std::optional<std::string>> TransactionManager::ReadVersion(
       return Status::kNotExists;
     }
     if (!payload.spilled) {
-      return std::optional<std::string>(payload.inline_data);
+      try {
+        return std::optional<std::string>(payload.inline_data);
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
+      }
     }
     spilled_req->active = true;
     spilled_req->segment = payload.spilled_segment;
@@ -2058,7 +2216,11 @@ StatusOr<std::optional<std::string>> TransactionManager::ReadLatestVersion(
       return Status::kNotExists;
     }
     if (!selected->spilled) {
-      return std::optional<std::string>(selected->inline_data);
+      try {
+        return std::optional<std::string>(selected->inline_data);
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
+      }
     }
     spilled_seg = selected->spilled_segment;
     spill_offset = selected->spill_offset;
@@ -2241,7 +2403,13 @@ void TransactionManager::RegisterVersionWrite(
       base.begin_ts = 0;
       base.end_ts = std::numeric_limits<uint64_t>::max();
       AssignInlinePayload(&base.payload, std::move(before_copy));
-      chain.committed.push_back(std::move(base));
+      try {
+        chain.committed.push_back(std::move(base));
+      } catch (...) {
+        AssignInlinePayload(&base.payload, std::nullopt);
+        fail_stop_.store(true, std::memory_order_release);
+        return;
+      }
     }
     // AddWriteSet reserves the pending slot before the physical image changes.
     // Reaching this function without that reservation is an invariant breach.
@@ -2480,7 +2648,28 @@ TransactionManager::IndexReadGuard::IndexReadGuard(std::shared_mutex& mutex)
     borrowed_ = true;
     return;
   }
-  lock_ = std::shared_lock<std::shared_mutex>(mutex);
+  // Enforce canonical mutex-address order across nested IndexReadGuards
+  // (e.g. nested ProductPlan/LookupJoin executors): blocking shared_lock is
+  // only taken when no higher-address index gate is already held on this
+  // thread; out-of-order acquisitions use try_to_lock to prevent both TSan
+  // lock-order inversions and writer-queued deadlocks.
+  bool holds_higher = false;
+  for (const auto& entry : tls_held_index_read_gates) {
+    if (entry.second > 0 &&
+        std::less<const std::shared_mutex*>()(&mutex, entry.first)) {
+      holds_higher = true;
+      break;
+    }
+  }
+  if (holds_higher) {
+    lock_ = std::shared_lock<std::shared_mutex>(mutex, std::try_to_lock);
+    if (!lock_.owns_lock()) {
+      tracked_mutex_ = nullptr;
+      return;
+    }
+  } else {
+    lock_ = std::shared_lock<std::shared_mutex>(mutex);
+  }
   if (uint32_t* count = FindTlsGateCount(&mutex)) {
     *count = 1;
   } else {
@@ -2642,70 +2831,78 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
   const uint64_t commit_ts = AllocatePendingCommit();
   const size_t entry_count = txn.write_set_.size();
   size_t next = 0;
-  Status iter_status =
-      txn.write_set_.ForEach([&](const RowPosition& rp) -> Status {
-        bool retried_bad_alloc = false;
-        while (true) {
-          try {
-            VersionShard& shard = version_shards_[VersionShardIndex(rp)];
-            const bool measure =
-                metrics_enabled_.load(std::memory_order_relaxed);
-            const auto wait_start =
-                measure ? std::chrono::steady_clock::now()
-                        : std::chrono::steady_clock::time_point{};
-            std::scoped_lock lock(shard.mutex);
-            if (measure) {
-              commit_shard_mutex_wait_ns_.fetch_add(
-                  static_cast<uint64_t>(
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now() - wait_start)
-                          .count()),
-                  std::memory_order_relaxed);
-            }
-            const auto found = shard.versions.find(rp);
-            if (found == shard.versions.end()) {
-              ++next;
-              return Status::kSuccess;
-            }
-            VersionChain& chain = found->second;
-            if (!chain.pending || chain.pending->owner != txn.ID()) {
-              ++next;
-              return Status::kSuccess;
-            }
-            if (!chain.pending->staged) {
-              ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
-              chain.pending.reset();
-              shard.write_intent_released.notify_all();
-              ++next;
-              return Status::kSuccess;
-            }
-            // Pre-reserve before moving `pending->payload` so a bad_alloc
-            // retry leaves pending completely intact and moving transfers
-            // inline or spilled state with zero copy or net byte delta.
-            chain.committed.reserve(chain.committed.size() + 1);
-            if (!chain.committed.empty()) {
-              chain.committed.back().end_ts = commit_ts;
-            }
-            CommittedVersion committed;
-            committed.begin_ts = commit_ts;
-            committed.end_ts = std::numeric_limits<uint64_t>::max();
-            committed.payload = std::move(chain.pending->payload);
-            committed.commit_lsn = commit_lsn;
-            chain.committed.push_back(std::move(committed));
+  Status iter_status = Status::kSuccess;
+  try {
+    iter_status = txn.write_set_.ForEach([&](const RowPosition& rp) -> Status {
+      bool retried_bad_alloc = false;
+      while (true) {
+        try {
+          VersionShard& shard = version_shards_[VersionShardIndex(rp)];
+          const bool measure = metrics_enabled_.load(std::memory_order_relaxed);
+          const auto wait_start = measure
+                                      ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+          std::scoped_lock lock(shard.mutex);
+          if (measure) {
+            commit_shard_mutex_wait_ns_.fetch_add(
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - wait_start)
+                        .count()),
+                std::memory_order_relaxed);
+          }
+          const auto found = shard.versions.find(rp);
+          if (found == shard.versions.end()) {
+            ++next;
+            return Status::kSuccess;
+          }
+          VersionChain& chain = found->second;
+          if (!chain.pending || chain.pending->owner != txn.ID()) {
+            ++next;
+            return Status::kSuccess;
+          }
+          if (!chain.pending->staged) {
+            ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
             chain.pending.reset();
             shard.write_intent_released.notify_all();
             ++next;
             return Status::kSuccess;
-          } catch (const std::bad_alloc&) {
-            if (retried_bad_alloc) {
-              return Status::kNoSpace;
-            }
-            retried_bad_alloc = true;
-            LOG(ERROR) << "commit publication hit bad_alloc at entry " << next
-                       << " of " << entry_count << ", retrying";
           }
+          // Pre-reserve before moving `pending->payload` so a bad_alloc
+          // retry leaves pending completely intact and moving transfers
+          // inline or spilled state with zero copy or net byte delta.
+          chain.committed.reserve(chain.committed.size() + 1);
+          if (!chain.committed.empty()) {
+            chain.committed.back().end_ts = commit_ts;
+          }
+          CommittedVersion committed;
+          committed.begin_ts = commit_ts;
+          committed.end_ts = std::numeric_limits<uint64_t>::max();
+          committed.payload = std::move(chain.pending->payload);
+          committed.commit_lsn = commit_lsn;
+          chain.committed.push_back(std::move(committed));
+          chain.pending.reset();
+          shard.write_intent_released.notify_all();
+          ++next;
+          return Status::kSuccess;
+        } catch (const std::bad_alloc&) {
+          if (retried_bad_alloc) {
+            return Status::kNoSpace;
+          }
+          retried_bad_alloc = true;
+          LOG(ERROR) << "commit publication hit bad_alloc at entry " << next
+                     << " of " << entry_count << ", retrying";
         }
-      });
+      }
+    });
+  } catch (...) {
+    // Any exception thrown by ForEach itself (e.g. SpillSegmentReader
+    // construction on a spilled write set) must still run the undo sweep and
+    // PublishCommit below so commit_ts is never leaked in
+    // unpublished_commits_.
+    iter_status =
+        StatusFromCurrentException("CommitVersions write-set iteration failed");
+  }
   if (iter_status != Status::kSuccess) {
     // Undo the entries this commit already appended before failing. Publishing
     // commit_ts lets later snapshots use timestamps at or after commit_ts, so
@@ -2825,17 +3022,18 @@ void TransactionManager::AbortVersions(Transaction& txn) {
     LOG(ERROR) << "AbortVersions failed streaming spilled write set for txn "
                << txn.ID() << ": " << st
                << "; sweeping version shards to release orphaned intents";
-    // ForEach's disk-spill arm drops the spill segment on the first read
-    // error (its UnwindGuard), so every entry past the failure point is gone
-    // and will never be visited. Clearing the write set here without releasing
-    // those intents would pin them to this now-finishing txn forever: GC only
-    // reclaims chains with no pending, and every later AcquireWriteIntent on
-    // those rows would wait on a dead owner (riding the escape hatch each
-    // time). Abort must always free its intents, so sweep every shard and drop
-    // any pending still owned by this txn. One leaf shard mutex at a time, the
-    // same lock footprint the GC sweep already uses. Exactly one shard mutex
-    // is held at a time and no other lock is nested inside it, so the sweep
-    // cannot deadlock against commit publication (docs/lock_order.md 6).
+    // ForEach stops early on the first spill read error (leaving its spill
+    // segment intact for callers that retry, though AbortVersions clears
+    // write_set_ below), so entries past the failure point were not visited.
+    // Clearing the write set here without releasing those intents would pin
+    // them to this now-finishing txn forever: GC only reclaims chains with no
+    // pending, and every later AcquireWriteIntent on those rows would wait on
+    // a dead owner (riding the escape hatch each time). Abort must always free
+    // its intents, so sweep every shard and drop any pending still owned by
+    // this txn. One leaf shard mutex at a time, the same lock footprint the GC
+    // sweep already uses. Exactly one shard mutex is held at a time and no
+    // other lock is nested inside it, so the sweep cannot deadlock against
+    // commit publication (docs/lock_order.md 6).
     for (VersionShard& shard : version_shards_) {
       std::scoped_lock lock(shard.mutex);
       bool released = false;
@@ -2978,7 +3176,12 @@ bool TransactionManager::InstallBaseBeforeImageLocked(
   base.begin_ts = 0;
   base.end_ts = std::numeric_limits<uint64_t>::max();
   AssignInlinePayloadView(&base.payload, before);
-  chain->committed.push_back(std::move(base));
+  try {
+    chain->committed.push_back(std::move(base));
+  } catch (...) {
+    AssignInlinePayload(&base.payload, std::nullopt);
+    throw;
+  }
   return true;
 }
 
@@ -3076,8 +3279,11 @@ void TransactionManager::SpillColdVersionPayloadsLockedSweep() {
         target_bytes) {
       break;
     }
+    // Advance by a stride coprime to kVersionShardCount so repeated early-exit
+    // sweeps rotate their starting shard across the entire ring.
+    constexpr size_t kVersionSpillShardStep = 17;
     const size_t start_shard =
-        version_spill_shard_cursor_.fetch_add(kVersionShardCount,
+        version_spill_shard_cursor_.fetch_add(kVersionSpillShardStep,
                                               std::memory_order_relaxed) %
         kVersionShardCount;
     for (size_t i = 0; i < kVersionShardCount; ++i) {
@@ -3277,10 +3483,10 @@ void TransactionManager::SpillColdVersionPayloadsLockedSweep() {
 
 bool TransactionManager::HoldsWriteIntent(const Transaction& txn,
                                           const RowPosition& rp) const {
-  if (page_chain_counts_[PageChainShardIndex(rp.page_id)].load(
-          std::memory_order_acquire) == 0) {
-    return false;
-  }
+  // Do not use page_chain_counts_ as a negative fast path (same reason as
+  // HasForeignWriteIntent): a chain is inserted into shard.versions before
+  // page_chain_counts_ is incremented, so checking the count first could miss
+  // an own pending intent and let a spilled write-set accumulate duplicates.
   const VersionShard& shard = version_shards_[VersionShardIndex(rp)];
   std::scoped_lock lock(shard.mutex);
   const auto found = shard.versions.find(rp);
@@ -3612,24 +3818,48 @@ Status TransactionManager::ReserveIndexUndoBytes(Transaction& txn,
   // there makes a repeated finish a no-op. Growing the vector can throw; the
   // Status return keeps allocation failure inside this boundary instead of
   // unwinding through a caller that may hold a page latch.
+  bool recorded_local = false;
   if (mode != 3) {
     try {
       txn.index_undo_reservations_.emplace_back(pid, bytes);
+      recorded_local = true;
     } catch (const std::bad_alloc&) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "cannot record index undo reservation");
     }
   }
   if (mode != 2) {
-    IndexReservationShard& shard =
-        index_reservations_[IndexReservationShardIndex(pid)];
-    std::scoped_lock lock(shard.mutex);
-    auto [owner, inserted] = shard.bytes[pid].try_emplace(txn.ID(), 0);
-    if (inserted) {
-      ++shard.owner_pages[txn.ID()];
-      index_reservation_owner_entries_.fetch_add(1, std::memory_order_relaxed);
+    try {
+      IndexReservationShard& shard =
+          index_reservations_[IndexReservationShardIndex(pid)];
+      std::scoped_lock lock(shard.mutex);
+      auto [page_it, page_inserted] = shard.bytes.try_emplace(pid);
+      try {
+        auto [owner, inserted] = page_it->second.try_emplace(txn.ID(), 0);
+        if (inserted) {
+          try {
+            ++shard.owner_pages[txn.ID()];
+          } catch (...) {
+            page_it->second.erase(owner);
+            throw;
+          }
+          index_reservation_owner_entries_.fetch_add(1,
+                                                     std::memory_order_acq_rel);
+        }
+        owner->second += bytes;
+      } catch (...) {
+        if (page_inserted && page_it->second.empty()) {
+          shard.bytes.erase(page_it);
+        }
+        throw;
+      }
+    } catch (const std::bad_alloc&) {
+      if (recorded_local) {
+        txn.index_undo_reservations_.pop_back();
+      }
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "cannot record index undo reservation");
     }
-    owner->second += bytes;
   }
   return Status::kSuccess;
 }
@@ -3697,7 +3927,7 @@ bool TransactionManager::HasForeignIndexReservations(txn_id_t self) const {
   // Fast path: drained reservations need no shard locks at all. This is the
   // common re-evaluation outcome for drain waiters (every 25 ms slice plus
   // the deadline check), and previously cost 64 mutex acquisitions.
-  if (index_reservation_owner_entries_.load(std::memory_order_relaxed) == 0) {
+  if (index_reservation_owner_entries_.load(std::memory_order_acquire) == 0) {
     return false;
   }
   for (const IndexReservationShard& shard : index_reservations_) {
@@ -3729,12 +3959,21 @@ Status TransactionManager::WaitForAllIndexReservationsDrain(
   std::unique_lock drain_lock(reservation_drain_mu_);
   const auto wait_started = std::chrono::steady_clock::now();
   bool diagnosed = false;
+  uint64_t last_checked_epoch = 0;
+  bool need_check = true;
   // Single predicate evaluation per iteration: the loop head re-checks the
-  // drain state, so a release that lands exactly on the deadline still
-  // succeeds on the next pass instead of needing a second scan.
+  // drain state when a release has occurred since the last scan, so a release
+  // that lands right on the deadline still succeeds while unchanged 25 ms
+  // timer slices avoid re-locking all 64 shards.
   while (true) {
-    if (!HasForeignIndexReservations(self)) {
-      return Status::kSuccess;
+    const uint64_t release_epoch =
+        reservation_release_epoch_.load(std::memory_order_acquire);
+    if (need_check || release_epoch != last_checked_epoch) {
+      last_checked_epoch = release_epoch;
+      need_check = false;
+      if (!HasForeignIndexReservations(self)) {
+        return Status::kSuccess;
+      }
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       // Deadline with the foreign reservations still held: give up and let
@@ -3841,6 +4080,7 @@ void TransactionManager::ReleaseIndexUndoReservations(Transaction& txn) {
   if (txn.index_undo_reservations_.empty()) {
     return;
   }
+  bool released_owner_entry = false;
   for (const auto& [pid, bytes] : txn.index_undo_reservations_) {
     IndexReservationShard& shard =
         index_reservations_[IndexReservationShardIndex(pid)];
@@ -3865,12 +4105,16 @@ void TransactionManager::ReleaseIndexUndoReservations(Transaction& txn) {
       } else if (--summary->second == 0) {
         shard.owner_pages.erase(summary);
       }
-      index_reservation_owner_entries_.fetch_sub(1, std::memory_order_relaxed);
+      index_reservation_owner_entries_.fetch_sub(1, std::memory_order_acq_rel);
+      released_owner_entry = true;
       if (page->second.empty()) {
         shard.bytes.erase(page);
       }
     }
     shard.released.notify_all();
+  }
+  if (released_owner_entry) {
+    reservation_release_epoch_.fetch_add(1, std::memory_order_release);
   }
   {
     std::scoped_lock drain_lock(reservation_drain_mu_);
@@ -3882,7 +4126,7 @@ void TransactionManager::ReleaseIndexUndoReservations(Transaction& txn) {
   txn.index_undo_reservations_.clear();
 }
 
-void TransactionManager::ForgetTransaction(Transaction& txn) {
+void TransactionManager::ForgetTransaction(Transaction& txn) noexcept {
   ReleaseIndexUndoReservations(txn);
   // The registry lock here and the gc_mutex_ wake below are separate scoped
   // sections -- they are never held at the same time, so their order in this
@@ -4100,6 +4344,9 @@ StatusOr<lsn_t> TransactionManager::AddLog(const LogRecord& lr) {
     return StatusError(StatusCode::kIOError,
                        "transaction manager is fail-stopped");
   }
+  if (logger_ == nullptr) {
+    return StatusError(StatusCode::kIOError, "no WAL configured");
+  }
   // Reuse a per-thread scratch buffer instead of LogRecord::Serialize(): the
   // WAL append is a hot path and Logger::AddLog copies the payload under its
   // enqueue latch before returning, so a view of this buffer never escapes.
@@ -4110,7 +4357,7 @@ StatusOr<lsn_t> TransactionManager::AddLog(const LogRecord& lr) {
 }
 
 uint64_t TransactionManager::CommittedLSN() const {
-  return logger_->CommittedLSN();
+  return logger_ != nullptr ? logger_->CommittedLSN() : 0;
 }
 
 }  // namespace tinylamb

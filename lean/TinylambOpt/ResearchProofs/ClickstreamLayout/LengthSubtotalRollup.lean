@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_e5b70a338b
 import TinylambOpt.ResearchGoals.ClickstreamLayout.Execution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b84b870f27
 
 /-!
 These models describe encoded clickstream columns and the predicates and aggregates that
@@ -17,13 +18,12 @@ set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.ClickstreamLayout.LengthSubtotalRollup
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b84b870f27.V1 (byteLen nonemptyFlag)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_e5b70a338b.V1 (cut_seg drop_take_sum flag foldl_add scanl_get)
 
 open TinylambOpt.ResearchGoals.ClickstreamLayout.Execution
 open LengthRollup
 
-private abbrev byteLen (v : Option Word) : Nat := (v.getD []).length
-private abbrev nonemptyFlag (v : Option Word) : Nat := ((v.getD []).length != 0).toNat
 
 private def keep (v : Option Word) : Option Word :=
   v.bind (fun w => if List.isEmpty w = true then none else some w)

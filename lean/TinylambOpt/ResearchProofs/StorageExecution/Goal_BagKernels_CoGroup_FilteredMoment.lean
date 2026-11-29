@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8c2ed63b0f
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_CoGroup_FilteredMoment
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8c2ed63b0f.V1 (count_filter_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_21ca727fd0.V1 (count_eq_one_of_mem_nodup count_eraseDups_le_one dedup_weight_sum eraseDups_nodup sum_eq_of_mem_or_zero sum_eq_of_nodup_mem sum_filter_eq_sum_ite sum_map_eq_count_head sum_map_filter_eq)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -34,27 +36,6 @@ private abbrev B := bag
 
 /-! ## CoGroup bag facts -/
 
-private theorem count_filter_eq_self (b : List Nat) (x k : Nat) :
-    (b.filter (fun y => y == x)).count k = if x == k then b.count k else 0 := by
-  induction b with
-  | nil => simp
-  | cons y ys ih =>
-      rw [List.filter_cons]
-      by_cases hxk : x == k
-      · have hxeq : x = k := beq_iff_eq.mp hxk
-        subst k
-        by_cases hyx : y == x
-        · simp [hyx, ih, List.count_cons]
-        · simp [hyx, ih, List.count_cons]
-      · by_cases hyx : y == x
-        · have hyk : (y == k) = false := by
-            apply Bool.eq_false_of_ne_true
-            intro h
-            apply hxk
-            rw [← (beq_iff_eq.mp hyx)]
-            exact h
-          simp [hyx, ih, hxk, hyk, List.count_cons]
-        · simp [hyx, ih, hxk]
 
 private theorem count_expand_eq_mass (a b : List Nat) (k : Nat) :
     (B.expand (a, b)).count k = B.mass (a, b) k := by
@@ -65,7 +46,7 @@ private theorem count_expand_eq_mass (a b : List Nat) (k : Nat) :
   | cons x xs ih =>
       rw [List.map_cons, List.sum_cons, ih, List.count_cons]
       simp only [Function.comp_apply]
-      rw [count_filter_eq_self]
+      rw [count_filter_eq]
       by_cases hxk : x == k <;> simp [hxk, Nat.add_mul] <;> omega
 
 private theorem mem_keys_of_mem_expand (a b : List Nat) (k : Nat) :

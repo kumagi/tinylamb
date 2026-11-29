@@ -1,7 +1,7 @@
 # distinct_idempotent_aggregate_elimination
 
 - 状態: draft   /   執筆基準リビジョン: `9ce7837` + Lean拡張 (2026-11-18)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"distinct_idempotent_aggregate_elimination"`）、および `query/select_rewrites.cpp` の `StripIdempotentDistinctAggregates` / `executor/detail/aggregate_accumulator.cpp` の `AggregateAccumulator::AnalyzeShape`
+- 定義位置: `plan/cascades_aggregate_rules.cpp` の `RegisterAggregateAndDistinctRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"distinct_idempotent_aggregate_elimination"`）、および `query/select_rewrites.cpp` の `StripIdempotentDistinctAggregates` / `executor/detail/aggregate_accumulator.cpp` の `AggregateAccumulator::AnalyzeShape`
 - Lean 形式証明: `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean`（定理 `min_max_distinct_elim_sound`）
 
 ## 概要

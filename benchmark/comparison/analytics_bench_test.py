@@ -173,7 +173,7 @@ class ResultTest(unittest.TestCase):
                "unavailable": {"clickhouse": "not reachable"}}
         records = [
             {"family": "job", "query": "J1", "engine": "tinylamb", "status": "ok",
-             "median_ms": 12.0, "answer_match": True},
+             "median_ms": 12.0, "answer_match": False},
             {"family": "job", "query": "J1", "engine": "duckdb", "status": "ok",
              "median_ms": 6.0, "answer_match": True},
             {"family": "h2o", "query": "H1", "engine": "tinylamb", "status": "ok",
@@ -193,6 +193,10 @@ class ResultTest(unittest.TestCase):
             summary = json.loads((out / "summary.json").read_text())
             self.assertEqual(summary["family_totals_ms"]["job"]["duckdb"], 6.0)
             self.assertEqual(summary["fastest_family"]["h2o"], "duckdb")
+            self.assertFalse(summary["answer_match"]["tinylamb"])
+            self.assertTrue(summary["answer_match"]["duckdb"])
+            self.assertFalse(summary["answer_match_by_query"]["job:J1:tinylamb"])
+            self.assertTrue(summary["answer_match_by_query"]["h2o:H1:tinylamb"])
 
 
 class ClickHouseTest(unittest.TestCase):

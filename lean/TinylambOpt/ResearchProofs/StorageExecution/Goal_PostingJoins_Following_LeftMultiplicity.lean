@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_706bf5634f
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_8d6dc1190b
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_9c39aaffb3
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_Following_LeftMultiplicity
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_9c39aaffb3.V1 (optional_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_706bf5634f.V1 (lower_cut lower_eq_filter_length lower_le_length lower_le_of_ge lower_lt_of_lt lower_mono lower_sub_eq_filter width_pow_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_8d6dc1190b.V1 (Cut array_mono cut_unique filter_count_cut filter_lt_prefix_filter_lt searchBound_cut)
 
@@ -43,7 +45,6 @@ open TinylambOpt.ResearchGoals.Compression.Wire
 
 /-! ## Fan of a forward interval -/
 
-private theorem optional_eq (a b : Nat) : optional a b = if a < b then [(a, b)] else [] := rfl
 
 private theorem fan_following {u t v : Nat} {ys : List Nat} (hv : valid u ys) :
     fan search u t v ys = (ys.filter (fun y => decide (v < y && y ≤ v + t))).length := by

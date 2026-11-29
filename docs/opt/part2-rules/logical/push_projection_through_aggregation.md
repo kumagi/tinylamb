@@ -73,9 +73,13 @@ graph TD
 
 ## 実装の詳細
 
-集約が必要とする列(下の射影の出力)は grouping sets、`partition_by`、
-集約 target list、HAVING 述語のすべてから集めます。`*` は物理列ではないため
-除外します。
+集約が必要とする列(下の射影の出力)は grouping sets、集約 target list、
+HAVING 述語から集めます。`*` は物理列ではないため除外します。なお
+`partition_by` は `grouping_sets` が存在する段階ではパーティショニング用の
+メタデータに過ぎず(`Memo::AddExpression` が旧来の `partition_by` のみの表現を
+`grouping_sets` へ昇格させ、集約実装側も `partition_by` を無視するため)、
+その列を下の射影へ持ち込むと集約入力が無駄に広がるため意図的に収集対象から
+外しています。
 
 ```cpp
             std::unordered_set<ColumnName> needed_cols;
@@ -89,9 +93,12 @@ graph TD
                 }
               }
             };
-            for (const auto& g : agg.grouping_sets) collect_needed(g);
-            for (const auto& p : agg.partition_by) collect_needed(p);
-            for (const auto& t : agg.target_list) collect_needed(t.expression);
+            for (const auto& g : agg.grouping_sets) {
+              collect_needed(g);
+            }
+            for (const auto& t : agg.target_list) {
+              collect_needed(t.expression);
+            }
             if (agg.predicate) {
               collect_needed(*agg.predicate);
               if (*agg.predicate) {

@@ -288,10 +288,10 @@ class ColumnCollector {
                        : observed + ((f1 * (f1 - 1.0)) / 2.0);
       }
     }
-    const long double capped = std::clamp(
-        static_cast<long double>(estimate),
-        static_cast<long double>(runs.size()),
-        static_cast<long double>(non_null_count_));
+    const long double capped =
+        std::clamp(static_cast<long double>(estimate),
+                   static_cast<long double>(runs.size()),
+                   static_cast<long double>(non_null_count_));
     const auto llround_max =
         static_cast<size_t>(std::numeric_limits<long long>::max());
     if (capped >=
@@ -1047,7 +1047,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
       tracked_total >= static_cast<double>(non_null_count_)) {
     double exact = 0;
     for (const ValueFrequency* frequency : tracked) {
-      if (frequency->value < *value) {
+      if (CompareForOrderBy(frequency->value, *value) < 0) {
         exact += static_cast<double>(frequency->count);
       }
     }
@@ -1197,7 +1197,7 @@ ColumnStats ColumnStats::FromRawParts(
   return stats;
 }
 
-TableStatistics::TableStatistics(const Schema& schema)  {
+TableStatistics::TableStatistics(const Schema& schema) {
   stats_->reserve(schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     stats_->emplace_back(schema.GetColumn(i).Type());
@@ -1377,16 +1377,16 @@ double TableStatistics::EstimateCount(int column_index, const Value& from,
   if (!lower && !upper) {
     return static_cast<double>(row_count_);
   }
-  if (column_stats.Unmeasured()) {
-    // No measured distribution: a neutral third of the table instead of a
-    // "proven empty" zero that would make every range access look free.
-    return static_cast<double>(row_count_) / 3.0;
-  }
   if (lower && upper && *upper < *lower) {
     // An inverted range (e.g. BETWEEN 9 AND 3) is legitimately empty: report
     // zero instead of swapping, matching ColumnStats::EstimateRange and the
     // scan iterators (which yield no rows for such bounds).
     return 0;
+  }
+  if (column_stats.Unmeasured()) {
+    // No measured distribution: a neutral third of the table instead of a
+    // "proven empty" zero that would make every range access look free.
+    return static_cast<double>(row_count_) / 3.0;
   }
   return column_stats.EstimateRange(lower, true, upper, true);
 }

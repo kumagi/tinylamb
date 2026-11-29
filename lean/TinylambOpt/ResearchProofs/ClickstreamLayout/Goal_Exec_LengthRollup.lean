@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_2fef9e377a
 import TinylambOpt.ResearchGoals.ClickstreamLayout.Execution
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b84b870f27
 
 /-!
 These models describe encoded clickstream columns and the predicates and aggregates that
@@ -16,13 +17,12 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.ClickstreamLayout.Exec_LengthRollup
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b84b870f27.V1 (byteLen nonemptyFlag)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_2fef9e377a.V1 (cut_seg drop_take_sum flag foldl_add scanl_get sum_map_flatten)
 
 open TinylambOpt.ResearchGoals.ClickstreamLayout.Execution
 open LengthRollup
 
-private abbrev byteLen (v : Option Word) : Nat := (v.getD []).length
-private abbrev nonemptyFlag (v : Option Word) : Nat := ((v.getD []).length != 0).toNat
 
 
 

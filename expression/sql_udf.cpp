@@ -145,18 +145,24 @@ std::string EncodeStructJson(
   if (fields.size() <= (json_out.max_size() - 2) / kEstimatedFieldBytes) {
     json_out.reserve(2 + (fields.size() * kEstimatedFieldBytes));
   }
-  bool first = true;
-  for (const auto& [name, value] : fields) {
-    if (!first) {
-      json_out += ",";
-    }
-    first = false;
-    json_out += '"';
-    escape_into(json_out, name);
-    json_out += "\":";
+  auto append_value = [&](auto&& self, std::string& out,
+                          const Value& value) -> void {
     if (value.IsNull()) {
-      json_out += "null";
-      continue;
+      out += "null";
+      return;
+    }
+    if (value.type == ValueType::kArray) {
+      out += '[';
+      bool first_elem = true;
+      for (const Value& elem : value.ArrayElements()) {
+        if (!first_elem) {
+          out += ',';
+        }
+        first_elem = false;
+        self(self, out, elem);
+      }
+      out += ']';
+      return;
     }
     std::string text;
     bool is_string = false;
@@ -216,12 +222,23 @@ std::string EncodeStructJson(
         break;
     }
     if (is_string) {
-      json_out += '"';
-      escape_into(json_out, text);
-      json_out += '"';
+      out += '"';
+      escape_into(out, text);
+      out += '"';
     } else {
-      json_out += text;
+      out += text;
     }
+  };
+  bool first = true;
+  for (const auto& [name, value] : fields) {
+    if (!first) {
+      json_out += ",";
+    }
+    first = false;
+    json_out += '"';
+    escape_into(json_out, name);
+    json_out += "\":";
+    append_value(append_value, json_out, value);
   }
   json_out += "}";
   return json_out;

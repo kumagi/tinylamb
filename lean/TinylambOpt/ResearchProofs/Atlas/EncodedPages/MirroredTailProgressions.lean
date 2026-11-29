@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_26ddcbbd02
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -27,6 +28,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.MirroredTailProgressions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_26ddcbbd02.V1 (common_gap_dvd contains_bounds)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc.V1 (nodup_filter_local)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V2 (contains_const_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V1 (bezout_reduced_inverse bezout_spec choose2_succ contains_dvd contains_iff_mem filterMap_congr' filterMap_some_eq_map first_le_of_congruence first_root_dvd list_sum_perm mem_of_bounds_dvd partialSum_eq_sum partialSum_succ perm_length progMem progVal range_filterMap_all reduced_coprime root_dvd rows_range_map span_contains_iff squares_succ sum_map_add_int sum_map_const_int sum_map_ite_zero sum_map_mul_int sum_map_sub sum_range_succ sum_squares_eq tri_succ)
@@ -238,46 +240,8 @@ private theorem contains_one_zero (lo v : Int) (k : Nat) (hk : k ≤ 1) :
     rw [hv]
     exact ⟨0, Nat.zero_lt_succ 0, by simp [progVal]⟩
 
-private theorem contains_bounds (a : Progression) (v : Int) (h : contains a v = true) :
-    a.lo ≤ v ∧ v ≤ lastVal a := by
-  obtain ⟨k, hk, hval⟩ := (contains_iff_mem a v).mp h
-  unfold progVal at hval
-  have hsnon : (0 : Int) ≤ (a.step : Int) := by exact_mod_cast (Nat.zero_le a.step)
-  have hkint : (k : Int) ≤ ((a.n - 1 : Nat) : Int) := by exact_mod_cast (by omega)
-  have hmul' : (k : Int) * (a.step : Int) ≤ ((a.n - 1 : Nat) : Int) * (a.step : Int) :=
-    Int.mul_le_mul_of_nonneg_right hkint hsnon
-  unfold lastVal
-  constructor
-  · rw [hval]
-    exact Int.le_add_of_nonneg_right (Int.mul_nonneg (by omega) hsnon)
-  · rw [hval]
-    exact Int.add_le_add_left hmul' a.lo
 
 
-private theorem common_gap_dvd (a b : Progression) (v : Int)
-    (ha : contains a v = true) (hb : contains b v = true) :
-    (a.step.gcd b.step : Int) ∣ b.lo - a.lo := by
-  obtain ⟨i, _, hi⟩ := (contains_iff_mem a v).mp ha
-  obtain ⟨j, _, hj⟩ := (contains_iff_mem b v).mp hb
-  unfold progVal at hi hj
-  have hg1 : ((a.step.gcd b.step : Nat) : Int) ∣ (b.step : Int) := by
-    exact_mod_cast (Nat.gcd_dvd_right a.step b.step)
-  have hg2 : ((a.step.gcd b.step : Nat) : Int) ∣ (a.step : Int) := by
-    exact_mod_cast (Nat.gcd_dvd_left a.step b.step)
-  have h1 : ((a.step.gcd b.step : Nat) : Int) ∣ (a.step : Int) * (i : Int) := by
-    obtain ⟨c, hc⟩ := hg2
-    refine ⟨c * (i : Int), ?_⟩
-    rw [hc]
-    grind
-  have h2 : ((a.step.gcd b.step : Nat) : Int) ∣ (b.step : Int) * (j : Int) := by
-    obtain ⟨c, hc⟩ := hg1
-    refine ⟨c * (j : Int), ?_⟩
-    rw [hc]
-    grind
-  have heq : (a.step : Int) * (i : Int) - (b.step : Int) * (j : Int) = b.lo - a.lo := by
-    grind
-  rw [← heq]
-  exact Int.dvd_sub h1 h2
 
 private theorem intersection_contains (a b : Progression) (v : Int) :
     contains (intersection a b) v = true ↔ contains a v = true ∧ contains b v = true := by

@@ -64,25 +64,33 @@ class FlatIntKeyMap {
     return &slots_[slot].value;
   }
 
-  // Distinct aggregation owns the reservation alongside this map, including
-  // when an aggregate is moved to another worker during merge.
   template <typename Charge>
-  [[nodiscard]] bool TryInsertCharged(int64_t key, Charge& charge) {
+  [[nodiscard]] T* TryEmplaceCharged(int64_t key, Charge& charge,
+                                     bool* inserted = nullptr) {
     if ((size_ + 1) * 10 > Capacity() * 7) {
-      if (Find(key) != nullptr) {
-        return true;
+      if (const T* existing = Find(key); existing != nullptr) {
+        if (inserted != nullptr) {
+          *inserted = false;
+        }
+        return const_cast<T*>(existing);
       }
       const size_t next = NextCapacity();
       if (next <= Capacity() || next > slots_.max_size() ||
           !charge.TryAdd(next * sizeof(Slot))) {
-        return false;
+        return nullptr;
       }
       const size_t old_bytes = slots_.capacity() * sizeof(Slot);
       GrowTo(next);
       charge.Release(old_bytes);
     }
-    TryEmplace(key);
-    return true;
+    return TryEmplace(key, inserted);
+  }
+
+  // Distinct aggregation owns the reservation alongside this map, including
+  // when an aggregate is moved to another worker during merge.
+  template <typename Charge>
+  [[nodiscard]] bool TryInsertCharged(int64_t key, Charge& charge) {
+    return TryEmplaceCharged(key, charge) != nullptr;
   }
 
   [[nodiscard]] size_t Size() const noexcept { return size_; }

@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_c4b033e79a
 
 /-!
 SQL execution can use cumulative counts or ordered measures to answer range and rank
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_TiePairs_FanoutBound
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_c4b033e79a.V1 (countP_map_comp)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0e7b517384.V1 (sum_map_add_nat)
 
 open TinylambOpt.ResearchGoals.Atlas.OrderedMeasures
@@ -48,11 +50,6 @@ private def tieCount (x : Series) : Nat :=
 private def countSum (x : Series) : Nat :=
   (x.map (fun a => x.count a - 1)).sum
 
-private theorem countP_map_comp {α β : Type} (P : β → Bool) (g : α → β) (xs : List α) :
-    (xs.map g).countP P = xs.countP (fun x => P (g x)) := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => by_cases h : P (g x) = true <;> simp [h, ih]
 
 private theorem pairs_cons (a : Int) (xs : Series) :
     pairs (a :: xs) = xs.map (fun b => (a, b)) ++ pairs xs := by

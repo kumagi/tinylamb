@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_1f14511c49
 import TinylambOpt.ResearchGoals.Atlas.PlanSearch
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_44f3f9e2ce
 
 /-!
 The SQL optimizer can prune or reorganize its plan search only under the relevant
@@ -29,6 +30,7 @@ set_option maxRecDepth 10000
 universe u
 
 namespace TinylambOpt.ResearchProofs.Atlas.PlanSearch
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_44f3f9e2ce.V1 (filter_true_gen)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1f14511c49.V1 (good)
 
 open TinylambOpt.ResearchGoals.Atlas.PlanSearch
@@ -1694,8 +1696,6 @@ private theorem slope_mono (xs : RiskEnvelope.Costs) (a b : Nat) {y y' : Int}
   omega
 
 
-private theorem filter_true_gen {α : Type} (xs : List α) : xs.filter (fun _ => true) = xs := by
-  exact List.filter_eq_self.mpr (fun _ _ => rfl)
 private theorem natAbs_sub_comm (z y : Int) : (z-y).natAbs = (y-z).natAbs := by
   rw [show z - y = -(y-z) by omega, Int.natAbs_neg]
 private theorem toNat_sub_le_of_le (y z x : Int) (h : y ≤ z) : (x-z).toNat ≤ (x-y).toNat := by

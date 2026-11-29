@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_56f2bac0ec
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_307c4c3bd0
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6e06f1ee69
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SeparatedLengths_ByteFrontier
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6e06f1ee69.V1 (min?_eq_some_getD_of_mem_nat)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_56f2bac0ec.V1 (charge_append dpStep exists_eq_min_getD foldl_range_suffixAt min?_getD_le_mem_nat seg seg_shift suffixAt suffixAt_size)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_307c4c3bd0.V1 (forIn_yield_eq_foldl intervalEdge intervalEdge_shift mergeSort_head_min objective objective_cons parts_decompose parts_flatten parts_ne_nil parts_prepend plan_mem_parts plan_min)
 
@@ -29,14 +31,6 @@ so the byte frontier identity holds for every writer (in particular the
 StreamVByte writer). -/
 
 
-private theorem min?_eq_some_getD_of_mem_nat (l : List Nat) (x : Nat) (hx : x ∈ l) :
-    l.min? = some (l.min?.getD 0) := by
-  cases h : l.min? with
-  | none =>
-      have : l = [] := List.min?_eq_none_iff.mp h
-      subst this
-      simp at hx
-  | some v => simp
 
 
 

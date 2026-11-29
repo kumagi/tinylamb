@@ -292,6 +292,21 @@ TEST(ParallelMergeJoinTest, FailedChildLatchesStatusWithoutPartialResult) {
   EXPECT_NE(join.GetStatus(), Status::kSuccess);
 }
 
+TEST(ParallelMergeJoinTest, NullChildDoesNotCrash) {
+  {
+    ParallelMergeJoin join(nullptr, {0}, Src({IRow(1)}), {0}, 2,
+                           JoinKind::kInner, Expression(), Schema(), 1);
+    EXPECT_TRUE(Drain(&join).empty());
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+  }
+  {
+    ParallelMergeJoin join(Src({IRow(1)}), {0}, nullptr, {0}, 2,
+                           JoinKind::kInner, Expression(), Schema(), 1);
+    EXPECT_TRUE(Drain(&join).empty());
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+  }
+}
+
 // ===========================================================================
 // SharedBuildParallelHashJoin.
 // ===========================================================================

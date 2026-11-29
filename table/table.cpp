@@ -69,6 +69,13 @@ Decoder& operator>>(Decoder& d, Table::IndexValueType& t) {
   return d;
 }
 
+void Table::NoteRowMutationEnd(Transaction& txn) const {
+  if (incarnation_state_ != nullptr) {
+    incarnation_state_->BumpLayoutGeneration();
+    txn.AdvanceOwnLayoutGenerationCheck(incarnation_state_, 1);
+  }
+}
+
 Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   const auto out_of_range = [width = schema_.ColumnCount()](slot_t column) {
     return column >= width;
@@ -106,13 +113,50 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   };
 
   std::map<std::string, std::vector<IndexValueType>> grouped_multi;
+  size_t grouped_reserved_bytes = 0;
+  bool streaming_multi = false;
+  auto release_grouped_budget = [&] {
+    if (grouped_reserved_bytes > 0) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage,
+                                            grouped_reserved_bytes);
+      grouped_reserved_bytes = 0;
+    }
+  };
+  struct GroupedBudgetGuard {
+    decltype(release_grouped_budget)& fn;
+    explicit GroupedBudgetGuard(decltype(release_grouped_budget)& f) : fn(f) {}
+    GroupedBudgetGuard(const GroupedBudgetGuard&) = delete;
+    GroupedBudgetGuard& operator=(const GroupedBudgetGuard&) = delete;
+    GroupedBudgetGuard(GroupedBudgetGuard&&) = delete;
+    GroupedBudgetGuard& operator=(GroupedBudgetGuard&&) = delete;
+    ~GroupedBudgetGuard() { fn(); }
+  } grouped_budget_guard(release_grouped_budget);
+  auto flush_grouped_multi = [&]() -> Status {
+    if (grouped_multi.empty()) {
+      return Status::kSuccess;
+    }
+    auto index_write_guard = txn.AcquireIndexWriteGuard(root_pid);
+    BPlusTree bpt(root_pid);
+    page_id_t cursor = 0;
+    for (const auto& [key, rps] : grouped_multi) {
+      Status status = bpt.Insert(txn, key, Encode(rps), &cursor);
+      if (status != Status::kSuccess) {
+        return status;
+      }
+    }
+    grouped_multi.clear();
+    release_grouped_budget();
+    return Status::kSuccess;
+  };
+  constexpr size_t kMaxGroupedMultiBytes = size_t{64} << 20;
+
   Iterator it = BeginFullScan(txn);
   while (it.IsValid()) {
     const Row row = *it;
     const bool key_has_null = std::ranges::any_of(
         indexes_.back().sc_.key_,
         [&row](const slot_t key_column) { return row[key_column].IsNull(); });
-    if (!indexes_.back().IsUnique() || key_has_null) {
+    if ((!indexes_.back().IsUnique() || key_has_null) && !streaming_multi) {
       std::vector<Value> include_values;
       include_values.reserve(indexes_.back().sc_.include_.size());
       for (const slot_t& i : indexes_.back().sc_.include_) {
@@ -123,10 +167,27 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
         }
         include_values.push_back(row[i]);
       }
-      grouped_multi[indexes_.back().GenerateKey(row)].push_back(
-          IndexValueType{it.Position(), Row(std::move(include_values))});
-      ++it;
-      continue;
+      std::string key = indexes_.back().GenerateKey(row);
+      const size_t est_bytes = key.size() + sizeof(IndexValueType) +
+                               (include_values.size() * sizeof(Value)) + 64;
+      const bool within_cap =
+          grouped_reserved_bytes + est_bytes <= kMaxGroupedMultiBytes &&
+          ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kStorage,
+                                                   est_bytes);
+      if (within_cap) {
+        grouped_reserved_bytes += est_bytes;
+        grouped_multi[std::move(key)].push_back(
+            IndexValueType{it.Position(), Row(std::move(include_values))});
+        ++it;
+        continue;
+      }
+      // Budget reached: flush buffered keys and stream remaining rows directly.
+      Status flush_st = flush_grouped_multi();
+      if (flush_st != Status::kSuccess) {
+        undo();
+        return flush_st;
+      }
+      streaming_multi = true;
     }
     Status status = IndexInsert(txn, indexes_.back(), row, it.Position());
     if (status != Status::kSuccess) {
@@ -135,18 +196,9 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
     }
     ++it;
   }
-  if (!grouped_multi.empty()) {
-    auto index_write_guard = txn.AcquireIndexWriteGuard(root_pid);
-    BPlusTree bpt(root_pid);
-    page_id_t cursor = 0;
-    for (const auto& [key, rps] : grouped_multi) {
-      Status status = bpt.Insert(txn, key, Encode(rps), &cursor);
-      if (status != Status::kSuccess) {
-        index_write_guard.unlock();
-        undo();
-        return status;
-      }
-    }
+  if (Status flush_st = flush_grouped_multi(); flush_st != Status::kSuccess) {
+    undo();
+    return flush_st;
   }
   if (const Status scan_status = it.GetStatus();
       scan_status != Status::kSuccess) {
@@ -160,6 +212,9 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
     return {StatusCode::kConflicts,
             "table was modified while CREATE INDEX was scanning; retry"};
   }
+  // Extend the freshness bracket until PreCommit so a concurrent DML staged
+  // between scan completion and DDL commit is also caught.
+  txn.AddLayoutGenerationCheck(incarnation_state_, generation);
   return Status::kSuccess;
 }
 
@@ -205,21 +260,37 @@ Status Table::CheckRowConstraints(const Row& row) const {
   return Status::kSuccess;
 }
 
-Status Table::LinkReservedTableTail(Transaction& txn, PageRef& predecessor,
+Status Table::LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
                                     PageRef& successor) const {
   PageManager* const page_manager = txn.GetPageManager();
+  const page_id_t successor_pid = successor->PageID();
   Status reserved = page_manager->LinkReservedTableTail(
-      txn.ID(), first_pid_, predecessor->PageID(), successor->PageID());
+      txn.ID(), first_pid_, predecessor_pid, successor_pid);
   if (reserved != Status::kSuccess) {
+    successor.PageUnlock();
     txn.MarkFailed();
     return reserved;
   }
-  Status previous = successor->SetPrevPage(txn, predecessor->PageID());
+  Status previous = successor->SetPrevPage(txn, predecessor_pid);
+  successor.PageUnlock();
   if (previous != Status::kSuccess) {
     txn.MarkFailed();
     return previous;
   }
-  Status next = predecessor->SetNextPage(txn, successor->PageID());
+  StatusOr<PageRef> pred_result = page_manager->GetPage(predecessor_pid);
+  if (!pred_result.HasValue()) {
+    txn.MarkFailed();
+    return pred_result.GetStatus();
+  }
+  PageRef predecessor = pred_result.MoveValue();
+  if (predecessor.IsNull()) {
+    txn.MarkFailed();
+    return StatusError(StatusCode::kCorrupt,
+                       "table tail predecessor page is unreadable: " +
+                           std::to_string(predecessor_pid));
+  }
+  Status next = predecessor->SetNextPage(txn, successor_pid);
+  predecessor.PageUnlock();
   if (next != Status::kSuccess) {
     txn.MarkFailed();
     return next;
@@ -227,12 +298,25 @@ Status Table::LinkReservedTableTail(Transaction& txn, PageRef& predecessor,
   return Status::kSuccess;
 }
 
+void Table::NoteRowMutationStart(Transaction& txn,
+                                 bool rewrites_in_place) const {
+  if (incarnation_state_ == nullptr) {
+    return;
+  }
+  incarnation_state_->BumpLayoutGeneration();
+  txn.AdvanceOwnLayoutGenerationCheck(incarnation_state_, 1);
+  txn.NoteMutatedTableIncarnation(incarnation_state_);
+  if (rewrites_in_place) {
+    incarnation_state_->LatchRowRewrite();
+  }
+}
+
 StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
   // Opening the generation window first (and closing it on every exit below)
   // is what makes a concurrent ANALYZE unable to certify the chain: the row
   // this call appends may commit after the ANALYZE's snapshot yet still be
   // visible to a later reader.
-  const RowMutationScope mutation(*this, /*rewrites_in_place=*/false);
+  const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/false);
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   PageManager* const page_manager = txn.GetPageManager();
   RETURN_IF_FAIL(CheckRowConstraints(row));
@@ -261,10 +345,14 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
   StatusOr<slot_t> pos = ref->Insert(txn, serialized_row);
   txn.DebugSetPhase(nullptr);
   RowPosition rp;
+  bool check_prealloc = false;
   if (pos.HasValue()) {
     rp.page_id = ref->PageID();
     rp.slot = pos.Value();
+    check_prealloc = true;
   } else if (pos.GetStatus() == Status::kNoSpace) {
+    constexpr int kMaxUnreadableRetries = 250;
+    int unreadable_retries = 0;
     for (;;) {
       const page_id_t predecessor = ref->PageID();
       const page_id_t next = ref->body.row_page.next_page_id_;
@@ -278,26 +366,44 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
           // ReserveTableTail's expected-match guard below would reject every
           // growth attempt (kConflicts) for the life of the process.
           page_manager->AdvanceTableTail(first_pid_, predecessor, next);
+          ref.PageUnlock();
           ASSIGN_OR_RETURN(PageRef, next_page, page_manager->GetPage(next));
           if (next_page.IsNull()) {
             // The link this walk followed outran a later abort: the growth
             // that installed it lost its transaction, and its undo -- which
             // needs this page's latch -- is still pending. Yield the latch
             // and give the undo a real chance to land before re-reading.
+            if (++unreadable_retries > kMaxUnreadableRetries) {
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "table chain page is unreadable: " + std::to_string(next));
+            }
             LOG(ERROR) << "table " << schema_.Name() << " chain page " << next
                        << " is unreadable; waiting for its undo";
-            ref.PageUnlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             ASSIGN_OR_RETURN(PageRef, walk_retry,
                              page_manager->GetPage(predecessor));
+            if (walk_retry.IsNull() && predecessor != first_pid_) {
+              ASSIGN_OR_RETURN(PageRef, head,
+                               page_manager->GetPage(first_pid_));
+              walk_retry = std::move(head);
+            }
+            if (walk_retry.IsNull() ||
+                walk_retry->Type() != PageType::kRowPage) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "table predecessor page is unreadable: " +
+                                     std::to_string(predecessor));
+            }
             ref = std::move(walk_retry);
             continue;
           }
+          unreadable_retries = 0;
           ref = std::move(next_page);
           StatusOr<slot_t> next_pos = ref->Insert(txn, serialized_row);
           if (next_pos.GetStatus() == Status::kSuccess) {
             rp.page_id = ref->PageID();
             rp.slot = next_pos.Value();
+            check_prealloc = true;
             break;
           }
           if (next_pos.GetStatus() != Status::kNoSpace) {
@@ -313,6 +419,11 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
         if (retry.IsNull()) {
           ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
           retry = std::move(head);
+        }
+        if (retry.IsNull()) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "table head page is unreadable: " + std::to_string(first_pid_));
         }
         ref = std::move(retry);
         continue;
@@ -332,6 +443,11 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
           ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
           retry = std::move(head);
         }
+        if (retry.IsNull()) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "table head page is unreadable: " + std::to_string(first_pid_));
+        }
         ref = std::move(retry);
         continue;
       }
@@ -344,13 +460,23 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
       if (retry_result.Value().IsNull()) {
         page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
         ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
+        if (head.IsNull()) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "table head page is unreadable: " + std::to_string(first_pid_));
+        }
         ref = std::move(head);
         continue;
       }
       ref = retry_result.MoveValue();
       if (ref->body.row_page.next_page_id_ != 0) {
+        page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
         continue;
       }
+      // Release the landing page latch before AllocateNewPage: blocks_mu_
+      // precedes PageRef latches in docs/lock_order.md. The table-tail
+      // reservation keeps predecessor's tail position exclusive until linked.
+      ref.PageUnlock();
       StatusOr<PageRef> new_page_result =
           page_manager->AllocateNewPage(txn, PageType::kRowPage);
       if (!new_page_result.HasValue()) {
@@ -360,8 +486,9 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
       PageRef new_page = new_page_result.MoveValue();
       StatusOr<slot_t> new_pos = new_page->Insert(txn, serialized_row);
       if (!new_pos.HasValue()) {
-        const Status destroy_status =
-            page_manager->DestroyPage(txn, new_page.get());
+        Page* dead_page = &*new_page;
+        new_page.PageReleaseLatch();
+        const Status destroy_status = page_manager->DestroyPage(txn, dead_page);
         if (destroy_status != Status::kSuccess) {
           LOG(WARN) << "failed to destroy a page after row insert failure: "
                     << destroy_status;
@@ -371,7 +498,8 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
       }
       rp.page_id = new_page->PageID();
       rp.slot = new_pos.Value();
-      const Status link_status = LinkReservedTableTail(txn, ref, new_page);
+      const Status link_status =
+          LinkReservedTableTail(txn, predecessor, new_page);
       if (link_status != Status::kSuccess) {
         // The reservation is still ours when the link was refused; dropping
         // it here keeps other appenders from parking on a tail that will
@@ -379,27 +507,29 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
         page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
         return link_status;
       }
-      new_page.PageUnlock();
       break;
     }
   } else {
     return pos.GetStatus();
   }
   // Release the latch early: the index updates below re-enter row pages via
-  // GetPage(), which would otherwise self-deadlock on this page's latch.
-  // PageRef::PageUnlock is idempotent, so the destructor stays safe.
+  // GetPage(), and preallocation below calls AllocateNewPage() which takes
+  // blocks_mu_ (docs/lock_order.md: never hold a PageRef latch across
+  // blocks_mu_). PageRef::PageUnlock is idempotent, so the destructor stays
+  // safe.
   //
-  // Phase1-4 hotspot spread: while still holding the landing page's latch,
-  // pre-link an empty successor when it is nearly full and still the chain
-  // tail. Concurrent appenders then find last_pid_ already advanced instead
-  // of piling onto the same nearly-full page (and paying the allocation
-  // under its latch). The `next_page_id_ == 0` guard makes the rotation
-  // idempotent under latch serialization: whoever runs second sees the link
-  // and skips. Chain order and last_pid_'s "tail" meaning are unchanged.
-  if (ref->body.row_page.ShouldPreallocateNextBlock() &&
-      ref->body.row_page.next_page_id_ == 0) {
-    const Status claim =
-        page_manager->TryReserveTableTail(txn.ID(), first_pid_, ref->PageID());
+  // Phase1-4 hotspot spread: when the landing page is nearly full and still
+  // the chain tail, pre-link an empty successor after releasing its latch.
+  // TryReserveTableTail serializes concurrent appenders so whoever runs
+  // second gets kConflicts and skips.
+  const bool should_prealloc =
+      check_prealloc && ref->body.row_page.ShouldPreallocateNextBlock() &&
+      ref->body.row_page.next_page_id_ == 0;
+  const page_id_t prealloc_predecessor = should_prealloc ? ref->PageID() : 0;
+  ref.PageUnlock();
+  if (should_prealloc) {
+    const Status claim = page_manager->TryReserveTableTail(
+        txn.ID(), first_pid_, prealloc_predecessor);
     if (claim != Status::kSuccess && claim != Status::kConflicts) {
       LOG(ERROR) << "failed to reserve table tail: " << claim;
       txn.MarkFailed();
@@ -416,17 +546,16 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
         return successor_result.GetStatus();
       }
       PageRef successor = successor_result.MoveValue();
-      const Status link_status = LinkReservedTableTail(txn, ref, successor);
+      const Status link_status =
+          LinkReservedTableTail(txn, prealloc_predecessor, successor);
       if (link_status != Status::kSuccess) {
         // Same cleanup as the grow-from-scratch path: a failed link must not
         // strand the preallocated tail reservation until abort.
         page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
         return link_status;
       }
-      successor.PageUnlock();
     }
   }
-  ref.PageUnlock();
   for (size_t i = 0; i < indexes_.size(); ++i) {
     const Status status = IndexInsert(txn, indexes_[i], row, rp);
     if (status != Status::kSuccess) {
@@ -546,7 +675,7 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
   // relocates the row to another page and deletes the old slot. The rewrite
   // latch is latched conservatively in both cases so no clustering proof can
   // outlive a changed physical row (see Table::RowsRewrittenInPlace).
-  const RowMutationScope mutation(*this, /*rewrites_in_place=*/true);
+  const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
   StatusOr<TableLease> acquired = AcquireLease(txn.ID());
   if (!acquired.HasValue()) {
     return contextualize(acquired.GetStatus(), "lease");
@@ -791,6 +920,8 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
     return contextualize(Status::kCorrupt, "relocation target");
   }
   page = std::move(target);
+  constexpr int kMaxUnreadableRetries = 250;
+  int unreadable_retries = 0;
   for (;;) {
     StatusOr<slot_t> inserted = page->Insert(txn, serialized_row);
     if (inserted.HasValue()) {
@@ -808,17 +939,28 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
           page_manager->CheckTableTailPage(txn.ID(), first_pid_, next_page);
       if (visible == Status::kSuccess) {
         page_manager->AdvanceTableTail(first_pid_, predecessor, next_page);
+        page.PageUnlock();
         ASSIGN_OR_RETURN(PageRef, next_ref, page_manager->GetPage(next_page));
         if (next_ref.IsNull()) {
+          if (++unreadable_retries > kMaxUnreadableRetries) {
+            return contextualize(Status::kCorrupt, "relocation chain walk");
+          }
           LOG(ERROR) << "table " << schema_.Name() << " chain page "
                      << next_page << " is unreadable; waiting for its undo";
-          page.PageUnlock();
           std::this_thread::sleep_for(std::chrono::milliseconds(2));
           ASSIGN_OR_RETURN(PageRef, walk_retry,
                            page_manager->GetPage(predecessor));
+          if (walk_retry.IsNull() && predecessor != first_pid_) {
+            ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
+            walk_retry = std::move(head);
+          }
+          if (walk_retry.IsNull() || walk_retry->Type() != PageType::kRowPage) {
+            return contextualize(Status::kCorrupt, "relocation chain walk");
+          }
           page = std::move(walk_retry);
           continue;
         }
+        unreadable_retries = 0;
         page = std::move(next_ref);
         continue;
       }
@@ -829,6 +971,9 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
       if (retry.IsNull()) {
         ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
         retry = std::move(head);
+      }
+      if (retry.IsNull()) {
+        return contextualize(Status::kCorrupt, "relocation chain walk");
       }
       page = std::move(retry);
       continue;
@@ -846,6 +991,9 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
         ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
         retry = std::move(head);
       }
+      if (retry.IsNull()) {
+        return contextualize(Status::kCorrupt, "relocation chain walk");
+      }
       page = std::move(retry);
       continue;
     }
@@ -858,13 +1006,20 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
     if (retry_result.Value().IsNull()) {
       page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
       ASSIGN_OR_RETURN(PageRef, head, page_manager->GetPage(first_pid_));
+      if (head.IsNull()) {
+        return contextualize(Status::kCorrupt, "relocation chain walk");
+      }
       page = std::move(head);
       continue;
     }
     page = retry_result.MoveValue();
     if (page->body.row_page.next_page_id_ != 0) {
+      page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
       continue;
     }
+    // Release the landing page latch before AllocateNewPage
+    // (docs/lock_order.md: blocks_mu_ precedes PageRef latches).
+    page.PageUnlock();
     StatusOr<PageRef> new_page_result =
         page_manager->AllocateNewPage(txn, PageType::kRowPage);
     if (!new_page_result.HasValue()) {
@@ -874,8 +1029,9 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
     PageRef new_page = new_page_result.MoveValue();
     StatusOr<slot_t> new_slot = new_page->Insert(txn, serialized_row);
     if (!new_slot.HasValue()) {
-      const Status destroy_status =
-          page_manager->DestroyPage(txn, new_page.get());
+      Page* dead_page = &*new_page;
+      new_page.PageReleaseLatch();
+      const Status destroy_status = page_manager->DestroyPage(txn, dead_page);
       if (destroy_status != Status::kSuccess) {
         LOG(WARN) << "failed to destroy a page after tail insert failure: "
                   << destroy_status;
@@ -884,10 +1040,15 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
       return contextualize(new_slot.GetStatus(), "new tail insert");
     }
     new_pos = RowPosition(new_page->PageID(), new_slot.Value());
-    RETURN_IF_FAIL(contextualize(LinkReservedTableTail(txn, page, new_page),
-                                 "tail publication"));
-    new_page.PageUnlock();
-    page.PageUnlock();
+    Status link_status = contextualize(
+        LinkReservedTableTail(txn, predecessor, new_page), "tail publication");
+    if (link_status != Status::kSuccess) {
+      // The reservation is still ours when the link was refused; dropping it
+      // here keeps other appenders from parking on a tail that will never be
+      // published by this failed transaction (mirroring Table::Insert).
+      page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
+      return link_status;
+    }
     break;
   }
   // The copy at new_pos exists; now remove index entries and the original
@@ -967,7 +1128,7 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
   // A DELETE vacates the slot for a later reuse, so the row an older snapshot
   // still resolves and the row a later INSERT may put in the hole differ; the
   // rewrite latch covers both (see Table::RowsRewrittenInPlace).
-  const RowMutationScope mutation(*this, /*rewrites_in_place=*/true);
+  const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pos.page_id));
   ASSIGN_OR_RETURN(Row, original_row, Read(txn, pos));
@@ -1287,8 +1448,11 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
             return Status::kDuplicates;
           }
           StatusOr<Row> conflicting = ReadLatest(txn, existing.pos);
-          if (conflicting.HasValue() &&
-              SameIndexKey(idx, conflicting.Value(), new_row)) {
+          if (!conflicting.HasValue()) {
+            if (conflicting.GetStatus() != Status::kNotExists) {
+              return conflicting.GetStatus();
+            }
+          } else if (SameIndexKey(idx, conflicting.Value(), new_row)) {
             return Status::kDuplicates;
           }
           RETURN_IF_FAIL(bpt.Update(txn, key, Encode(val), &cursor));
@@ -1330,8 +1494,11 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
           // that moved the row to a different key leaves the old entry behind
           // for old snapshots, and the key here is free.
           StatusOr<Row> conflicting = ReadLatest(txn, value.pos);
-          if (conflicting.HasValue() &&
-              SameIndexKey(idx, conflicting.Value(), new_row)) {
+          if (!conflicting.HasValue()) {
+            if (conflicting.GetStatus() != Status::kNotExists) {
+              return conflicting.GetStatus();
+            }
+          } else if (SameIndexKey(idx, conflicting.Value(), new_row)) {
             return Status::kDuplicates;
           }
         }

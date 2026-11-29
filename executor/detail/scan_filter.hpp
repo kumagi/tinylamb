@@ -402,9 +402,10 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
 // Arena-cache variant of TryParallelFilterRows: filters the typed
 // BaseRelationArena mirror of a cached base relation.  Same ordering
 // contract -- contiguous per-worker ranges merged in source order, with
-// deferred rows reinserted at their original position.  Returns false
-// (touching nothing) for arenas below the parallel threshold, unsigned
-// cached columns, or a decided-reject filter.
+// deferred rows reinserted at their original position.  Returns true when
+// handled directly (including decided-reject filters and small arenas that
+// scan single-threaded), or false (touching nothing) when unsupported
+// (e.g. unsigned cached columns).
 bool TryFilterArenaCache(
     TransactionContext& context, const BaseRelationArena& arena,
     const Schema& cached_schema, const CompiledScanFilter* filter,

@@ -21,9 +21,10 @@ enum class HashJoinMode : uint8_t {
 };
 
 // EXPLAIN operator names come from HashJoin::Dump (executor/hash_join.cpp),
-// which renders "PartitionedHashJoin" / "PartitionedHashJoin (pipelined, ...)"
-// for these modes. There is deliberately no shared name helper here: keeping
-// one would risk drifting from the golden EXPLAIN output.
+// which renders "HybridHashJoin" for kHybrid and "PartitionedHashJoin" /
+// "PartitionedHashJoin (pipelined, ...)" for the remaining branches. There is
+// deliberately no shared name helper here: keeping one would risk drifting
+// from the golden EXPLAIN output.
 
 // Rough per-row footprint used by the planner when TableStatistics lack width.
 inline constexpr size_t kHashJoinRowBytesEstimate = 128;

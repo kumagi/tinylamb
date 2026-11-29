@@ -1179,7 +1179,7 @@ Executor IndexScanPlan::EmitExecutor(TransactionContext& txn) const {
                                        lock_rows_, wait_for_write_intent_,
                                        std::move(index_read_guard), prefetch);
   }
-  // ParallelIndexScan / ParallelIndexScan: a large ascending single-range
+  // ParallelIndexScan: a large ascending single-range
   // scan partitions at LSM key-range partition boundaries and scans the
   // partitions in parallel.  The morsel-ordered handoff keeps the key order, so
   // the plan's ordering claims stay valid; the residual predicate rides a
@@ -1700,11 +1700,12 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     // order, so the seek key is a real prefix of the stored key image even when
     // only some of a composite index's key columns are join keys.
     //
-    // Three shapes have no index probe and lower to the hash join over a full
-    // scan of the right table instead: a stale index read set, NULL-safe equi
-    // keys (the index seek has no NULL-key path), and an absent derived probe
-    // (no leading index key column is a join key, so there is no point lookup
-    // to perform in the first place).
+    // Four shapes have no index probe and lower to the hash join over a full
+    // scan of the right table instead: a missing/failed index read guard, a
+    // stale index read set, NULL-safe equi keys (the index seek has no
+    // NULL-key path), and an absent derived probe (no leading index key column
+    // is a join key, so there is no point lookup to perform in the first
+    // place).
     const auto hash_over_full_scan = [&] {
       auto join = std::make_shared<HashJoin>(
           std::move(left_executor), left,
@@ -1723,7 +1724,8 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
       }
       return join;
     };
-    if (ctx.txn_.IndexKeysMayBeStale(right_idx_->Root()) || any_null_safe ||
+    if (!index_read_guard.HoldsLock() ||
+        ctx.txn_.IndexKeysMayBeStale(right_idx_->Root()) || any_null_safe ||
         !Lookup()) {
       return hash_over_full_scan();
     }

@@ -1,7 +1,7 @@
 # constant_unnest_to_values
 
 - 状態: review / 執筆基準リビジョン: `67ee0c0` + 作業ツリー差分 (2026-11-11)
-- 定義位置: [plan/cascades.cpp](../../../../plan/cascades.cpp) の `RuleSet::Default()`、登録名 `constant_unnest_to_values`
+- 定義位置: [plan/cascades_predicate_rules.cpp](../../../../plan/cascades_predicate_rules.cpp) の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）、登録名 `constant_unnest_to_values`
 
 ## 概要
 

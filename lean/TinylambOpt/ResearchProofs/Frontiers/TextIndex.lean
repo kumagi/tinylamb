@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6268fd9341
 import TinylambOpt.ResearchGoals.Frontiers.TextIndex
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_017665cc99
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b52d6053e9
 
 /-!
 The modeled contracts identify when an incremental SQL operator can advance its frontier
@@ -23,6 +24,7 @@ Refuted by counterexample
 -/
 
 namespace TinylambOpt.ResearchProofs.Frontiers.TextIndex
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b52d6053e9.V1 (nodup_eraseDups_nat)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_017665cc99.V1 (drop_pred_of_preceding)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6268fd9341.V1 (mem_sa_iff pairwise_drop_lt_of_le_of_nodup sa_pairwise)
 
@@ -627,27 +629,6 @@ theorem SeparatedCount_sound : TinylambOpt.ResearchGoals.Frontiers.TextIndex.Sep
 
 /-! ## DistinctMarks -/
 
-private theorem nodup_eraseDups_nat : ∀ (l : List Nat), l.eraseDups.Nodup := by
-  intro l
-  have key : ∀ (n : Nat) (xs : List Nat), xs.length = n → xs.eraseDups.Nodup := by
-    intro n
-    induction n using Nat.strongRecOn with
-    | ind n ih =>
-        intro xs hxn
-        cases xs with
-        | nil => exact List.Pairwise.nil
-        | cons a as =>
-            rw [List.eraseDups_cons]
-            have hlen : (as.filter fun b => !b == a).length < n := by
-              rw [List.length_cons] at hxn
-              have hle := List.length_filter_le (fun b => !b == a) as
-              omega
-            refine List.Pairwise.cons (fun b hb => ?_)
-              (ih (as.filter fun b => !b == a).length hlen _ rfl)
-            have hb' := (List.mem_filter.mp (List.mem_eraseDups.mp hb)).2
-            rw [Nat.not_beq_eq_true_eq] at hb'
-            exact fun heq => hb' heq.symm
-  exact key l.length l rfl
 
 private theorem nodup_length_eq_of_mem_iff {l₁ l₂ : List Nat}
     (d₁ : l₁.Nodup) (d₂ : l₂.Nodup) (h : ∀ a, a ∈ l₁ ↔ a ∈ l₂) :

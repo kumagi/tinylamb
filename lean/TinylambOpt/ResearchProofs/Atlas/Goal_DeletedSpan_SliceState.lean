@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_aa9de9c234
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -21,6 +22,7 @@ set_option linter.unusedSimpArgs false
 set_option linter.unusedVariables false
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_DeletedSpan_SliceState
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_aa9de9c234.V1 (filterMap_ite_none_some)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_326064a74c.V1 (lanePoints_filter_eq lane_slice_count lane_slice_sum partialSum_eq_sum slice_from_rows_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V2 (choose2_succ sum_map_sub)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (beforePos_eq_min countP_eq_sum countP_sum_indicator decide_eq_of_iff filterMap_congr' filterMap_some_eq_map filter_congr_bool filter_map_pair_snd flatMap_congr_left flatMap_filter_length flatMap_filter_snd_sum lanePoints list_sum_perm map_pair_filter partialSum_succ perm_length pos_lt_iff range_count_between range_count_lt range_filterMap_all range_sum_between rows_range_map sum_map_add sum_map_mul_int tri_succ)
@@ -66,12 +68,6 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.DeletedSpan
 
 /-! ## DeletedSpan -/
 
-private theorem filterMap_if_eq_filter_map {α β : Type} (l : List α) (p : α → Bool) (f : α → β) :
-    l.filterMap (fun x => if p x then none else some (f x)) =
-      (l.filter (fun x => !p x)).map f := by
-  induction l with
-  | nil => simp
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih]
 
 private theorem range_filter_hole (n s w : Nat) :
     (List.range n).filter (fun i => !(s ≤ i && i < s + w)) =
@@ -126,7 +122,7 @@ private theorem rows_map (c : Config) :
       · exact False.elim (hp ⟨hsi, hlt⟩)
       · omega
   rw [hc]
-  exact filterMap_if_eq_filter_map (List.range c.n)
+  exact filterMap_ite_none_some (List.range c.n)
     (fun i : Nat => c.split ≤ i && i < c.split + width c)
     (fun i : Nat => (i, c.base + c.step * (i : Int)))
 

@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_0cd8ac3384
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_aa9de9c234
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -27,6 +28,7 @@ set_option linter.unusedVariables false
 set_option linter.deprecated false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.RaggedStripeProgressions
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_aa9de9c234.V1 (filterMap_ite_none_some)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V1 (ceilDiv_eq filterMap_congr' lanePoints_nodup mem_lanePoints perm_sum_nat pos_lt_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_0cd8ac3384.V1 (bezout_reduced_inverse bezout_spec choose2_succ common_gap_dvd contains_bounds contains_const_iff contains_dvd contains_if_single contains_iff_mem contains_iff_progVals countP_contains_prog countP_eq_sum_ite countP_map_const countP_map_eq count_eq_one_of_nodup_mem firstAt_eq_laneValAt first_le_of_congruence first_root_dvd intersection_contains intersection_step_pos joinCount_lane lanePoints lanePoints_snd lanePositions laneValAt laneVals lane_count_contains lane_inner_sum lane_residue_join lcm_dvd_of_dvd mem_lanePositions_iff mem_of_bounds_dvd nodup_filter nodup_map_of_injective partialSum_eq_sum partialSum_succ perm_of_nodup_mem perm_sum_eq positions_mem_iff_lane progMem progVal progVals progVals_nodup progVals_values_lane_perm range_filterMap_all reduced_coprime root_dvd span_contains_iff span_contains_iff_nat squares_succ sum_eq_single_idx sum_filter_eq_sum_ite sum_map_mul_const sum_map_zero_int sum_range_linear sum_range_quadratic sum_squares_eq tri_succ values_mem_iff_lane)
 
@@ -109,11 +111,6 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.RaggedStripe
 
 
 
-private theorem filterMap_ite_none_some {α β : Type} (l : List α) (p : α → Bool) (f : α → β) :
-    l.filterMap (fun x => if p x then none else some (f x)) = (l.filter (fun x => !p x)).map f := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => by_cases h : p x <;> simp [h, ih]
 
 private theorem rows_ragged_filter (c : Config) :
     rows layout c =

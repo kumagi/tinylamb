@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_7801350258
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f8d31c3343
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_58a57df3c5
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -19,6 +21,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_PercentEscape_Checkpoint
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_58a57df3c5.V1 (fp_flatten_replicate_add fp_length_expand)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f8d31c3343.V1 (fp_sum_replicate_nat)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9.V1 (replicate_succ_last)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_7801350258.V1 (stepBounded)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (take_add_eq_append)
@@ -191,29 +195,8 @@ private theorem applyT_power_eq_foldl_replicate (x : Rope) (n q : Nat) (hq : q <
 
 /-! ## Prefix scanning agrees with folding over the taken prefix -/
 
-private theorem gc_sum_replicate_nat (n m : Nat) :
-    (List.replicate n m).sum = n * m := by
-  induction n with
-  | zero => simp
-  | succ n ih => simp [List.replicate_succ, ih, Nat.succ_mul, Nat.add_comm]
 
-private theorem gc_length_expand (x : Rope) : extent x = (expand x).length := by
-  induction x with
-  | lit s => rfl
-  | cat a b iha ihb => simp [extent, expand, iha, ihb]
-  | rep k a iha =>
-      simp only [extent, expand, List.length_flatten, List.map_replicate,
-        gc_sum_replicate_nat, iha]
 
-private theorem gc_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
 
 private theorem gc_take_flatten_replicate_part (k n : Nat) (s : List Nat)
     (hs : 0 < s.length) (hlt : n < k * s.length) :
@@ -260,18 +243,18 @@ private theorem prefixSeek_pe : ∀ x q n, q < reader.states →
       rw [partialScan]
       by_cases hn : n ≤ extent a
       · rw [if_pos hn, iha q n hq]
-        rw [expand, List.take_append_of_le_length (by simpa [gc_length_expand] using hn)]
+        rw [expand, List.take_append_of_le_length (by simpa [fp_length_expand] using hn)]
       · rw [if_neg hn, applyT_compile_eq_foldl a hq]
         rw [expand, List.take_append,
-          List.take_of_length_le (by simpa [gc_length_expand] using Nat.le_of_not_ge hn),
+          List.take_of_length_le (by simpa [fp_length_expand] using Nat.le_of_not_ge hn),
           List.foldl_append]
-        simpa [gc_length_expand] using
+        simpa [fp_length_expand] using
           ihb _ (n - extent a) (foldl_step_bounded (expand a) hq)
   | rep k a iha =>
       rw [partialScan]
       by_cases hs : extent a = 0
       · rw [if_pos (by simp [hs])]
-        have hlen : (expand a).length = 0 := by rw [← gc_length_expand, hs]
+        have hlen : (expand a).length = 0 := by rw [← fp_length_expand, hs]
         have hempty : expand a = [] := List.length_eq_zero_iff.mp hlen
         change q = (((List.replicate k (expand a)).flatten).take n).foldl reader.step q
         rw [hempty]
@@ -293,8 +276,8 @@ private theorem prefixSeek_pe : ∀ x q n, q < reader.states →
             omega
           rw [applyT_power_eq_foldl_replicate a k q hq]
           rw [List.take_of_length_le (by
-            rw [← gc_length_expand (Rope.rep k a)]
-            simp only [extent, List.length_flatten, List.map_replicate, gc_sum_replicate_nat]
+            rw [← fp_length_expand (Rope.rep k a)]
+            simp only [extent, List.length_flatten, List.map_replicate, fp_sum_replicate_nat]
             exact hnge)]
           rfl
         · rw [if_neg (by simpa using hfull)]
@@ -321,8 +304,8 @@ private theorem prefixSeek_pe : ∀ x q n, q < reader.states →
             (applyT (power (n / extent a) (compile reader a)) q) = _
           rw [applyT_power_eq_foldl_replicate a (n / extent a) q hq, expand]
           rw [gc_take_flatten_replicate_part k n (expand a)
-            (by simpa [gc_length_expand] using hs0) (by simpa [gc_length_expand] using hnlt)]
-          rw [← gc_length_expand a, List.foldl_append]
+            (by simpa [fp_length_expand] using hs0) (by simpa [fp_length_expand] using hnlt)]
+          rw [← fp_length_expand a, List.foldl_append]
           exact iha _ (n % extent a) (foldl_step_bounded
             ((List.replicate (n / extent a) (expand a)).flatten) hq)
 

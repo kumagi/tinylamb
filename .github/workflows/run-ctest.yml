@@ -16,6 +16,7 @@ jobs:
         run: |
           python3 scripts/check_layering.py
           python3 scripts/check_ooc_invariants.py
+          python3 -m unittest -q scripts.bench_gate_test scripts.check_layering_test scripts.check_ooc_invariants_test
 
       - name: build and test
         run: |
@@ -31,8 +32,11 @@ jobs:
           # Scale tests (label "scale", TIMEOUT 600) are opt-in via
           # `ctest -L scale`; the default run excludes them so every
           # executed unit honors the 60-second contract.
-          ctest --test-dir build -j"$(nproc)" --output-on-failure -LE scale
-          python3 scripts/clean_root_artifacts.py
+          ctest --test-dir build -j"$(nproc)" --output-on-failure --no-tests=error -LE scale
+
+      - name: clean root artifacts
+        if: always()
+        run: python3 scripts/clean_root_artifacts.py
 
   # Informational only: continue-on-error below means failures do NOT gate CI.
   googlesql-compliance-non-gating:
@@ -50,5 +54,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON
           cmake --build build -j"$(nproc)" --target googlesql_compliance_test
-          ctest --test-dir build -R GoogleSqlCompliance --output-on-failure -j"$(nproc)"
-          python3 scripts/clean_root_artifacts.py
+          ctest --test-dir build -R GoogleSqlCompliance --output-on-failure --no-tests=error -j"$(nproc)"
+
+      - name: clean root artifacts
+        if: always()
+        run: python3 scripts/clean_root_artifacts.py

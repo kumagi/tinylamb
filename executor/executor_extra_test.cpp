@@ -492,6 +492,38 @@ TEST(ScanFilterExecutorTest,
   }
 }
 
+TEST(ScanFilterExecutorTest,
+     DisjunctiveBranchDoesNotSwallowErrorBehindNullSimplePredicate) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  const Expression branch0 = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("s"),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value("a"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kDivide,
+                              ConstantValueExp(Value(int64_t{0}))),
+          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0}))));
+  const Expression branch1 =
+      BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{0})));
+  const Expression or_pred =
+      BinaryExpressionExp(branch0, BinaryOperation::kOr, branch1);
+
+  const relational_detail::CompiledScanFilter compiled =
+      relational_detail::CompileScanFilter({or_pred}, schema);
+  const relational_detail::WorkerScanFilterPrograms programs =
+      relational_detail::CompileWorkerFilter(compiled, schema);
+  const Row row({Value(int64_t{0}), Value()});
+
+  EXPECT_TRUE(compiled.disjunctive_branches.empty());
+  ASSERT_TRUE(programs.complete);
+  EXPECT_EQ(
+      relational_detail::MatchScanFilterWorker(row, schema, compiled, programs),
+      2);
+}
+
 // The constant-residual boundary is for column-free trees only.  The
 // empty-schema TryEvaluate it relies on is not a column gate: an unbound
 // column does not reliably fail there, and an error-absorbing call
@@ -758,7 +790,8 @@ TEST(BatchNestedLoopJoinTest,
       "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const Schema right_schema(
       "r", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  // l.a != r.a AND l.b != r.b, yet branch 1 has 1 / 0 = 1 -> must NOT skip!
+  // l.a != r.a AND l.b != r.b, yet branch 1 divides 1 / 0 (throws) -> must NOT
+  // skip!
   Executor left = std::make_shared<ValuesExecutor>(
       std::vector<Row>{Row({Value(1), Value(2)})});
   Executor right = std::make_shared<ValuesExecutor>(
@@ -1029,8 +1062,8 @@ TEST(StatAggregateTest, VarianceAndStddevAcrossPaths) {
     ExpectStatValue(result, 2, 0.0);
     ExpectStatValue(result, 3, 0.0);
   }
-  // A single non-NULL value: the sample forms are NULL, the population forms
-  // are 0 -- even when that value is non-finite.
+  // A single non-finite value: the sample forms are NULL, and the population
+  // forms surface NaN (inf - inf).
   const double inf = std::numeric_limits<double>::infinity();
   for (const Row& result :
        RunStatAggregation(schema, {Row({Value(inf)})}, variance_aggregates())) {
@@ -1094,7 +1127,8 @@ TEST(StatAggregateTest, VarianceOnUnsignedInt64MatchesSerialPath) {
   ASSERT_EQ(results.size(), 2U);
   ASSERT_FALSE(results[0][0].IsNull());
   ASSERT_FALSE(results[1][0].IsNull());
-  // VAR_SAMP([0, d, 2d]) = 3d^2 / 2, well above zero.
+  // A single UINT64_MAX-class value among small ones yields variance well above
+  // 1e20.
   EXPECT_GT(results[0][0].value.double_value, 1.0e20);
   EXPECT_EQ(results[0][0].value.double_value, results[1][0].value.double_value);
   EXPECT_EQ(results[0][1].value.double_value, results[1][1].value.double_value);

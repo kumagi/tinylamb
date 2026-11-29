@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_7039d0d13c
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7929d9ad51
 
 /-!
 Ordered SQL scans and limits depend on preserving key order and ties across physical
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_Diagonal_StableLimit
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7929d9ad51.V1 (perm_range)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_7039d0d13c.V1 (filterMap_eq_filter_map filter_map_fst rawSel_pairwise sel_map_eq zipIdx_pairwise)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
@@ -28,13 +30,6 @@ open TinylambOpt.ResearchProofs.Compression.Wire
 -- `List.range rs.length` and `ordinal` simply reads back that permutation
 -- from the sidecar. So the Lexicographic argument applies verbatim here.
 
-private theorem perm_range (rs : List Row) : (perm key rs).Perm (List.range rs.length) := by
-  unfold perm
-  have h := List.mergeSort_perm (rs.zipIdx) (fun (x : Row × Nat) (y : Row × Nat) =>
-    let a := key x.1; let b := key y.1
-    a.1 < b.1 || (a.1 == b.1 && (a.2 < b.2 || (a.2 == b.2 && x.2 ≤ y.2))))
-  have hm := h.map Prod.snd
-  simpa [List.range_eq_range'] using hm
 
 private theorem perm_length (rs : List Row) : (perm key rs).length = rs.length := by
   simpa using (perm_range rs).length_eq

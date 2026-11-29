@@ -61,7 +61,9 @@ size_t Row::Serialize(char* dst) const {
     memset(dst, 0, bitmap_size);
     for (size_t i = 0; i < values_.size(); ++i) {
       if (values_[i].IsNull()) {
-        dst[i / 8] |= static_cast<char>(1U << (i % 8));  // NOLINT(bugprone-narrowing-conversions): byte mask fits in the low byte.
+        dst[i / 8] |= static_cast<char>(
+            1U << (i % 8));  // NOLINT(bugprone-narrowing-conversions): byte
+                             // mask fits in the low byte.
       }
     }
     dst += bitmap_size;
@@ -115,7 +117,8 @@ StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
   if (has_null) {
     for (slot_t i = 0; i < count; ++i) {
       if ((bitmap[i / 8] & static_cast<char>(1U << (i % 8))) != 0) {
-        values_[i] = Value{};  // SQL NULL; clears the payload, keeps capacity.
+        values_[i] = Value{};  // SQL NULL; resets visible value, keeps
+                               // owned_data capacity.
         continue;
       }
       const size_t consumed =
@@ -205,8 +208,8 @@ StatusOr<size_t> Row::TryDeserializeProjected(
     const bool keep = projection < kept_count && kept[projection] == i;
     if ((bitmap[i / 8] & static_cast<char>(1U << (i % 8))) != 0) {
       if (keep) {
-        // NULL slot; the reset clears the payload but keeps owned_data
-        // capacity, so a later non-NULL row refills without allocating.
+        // NULL slot; resets visible value while retaining any prior owned_data
+        // payload/capacity, so a later non-NULL row refills without allocating.
         values_[projection] = Value{};
         ++projection;
       }
@@ -517,16 +520,11 @@ StatusOr<std::optional<int64_t>> Row::TryPeekInteger(const char* src,
       // the peek without constructing a Value (row decode ran this per row).
       int64_t key = 0;
       DeserializeInteger(src, &key);
-      // UINT64 images are stored as raw int64 bits. Peeking reinterprets
-      // those bits as int64 so the value compares equal to the original
-      // Value's int_value (RuntimeFilter matches the bit pattern); a 2^63+
-      // value therefore wraps to a negative int64 here. int64 has no positive
-      // representation for it, and no caller reads this as a magnitude. DATE
-      // is a day-count domain and never takes part in unsigned key
-      // comparison, so ignore a stray unsigned flag on a DATE column.
-      if (type == ValueType::kInt64 && sc.GetColumn(i).IsUnsigned()) {
-        return static_cast<int64_t>(static_cast<uint64_t>(key));
-      }
+      // UINT64 images are stored as raw int64 bits. Peeking returns those raw
+      // bits as int64 so the value compares equal to the original Value's
+      // int_value (RuntimeFilter matches the bit pattern); a 2^63+ value
+      // therefore wraps to a negative int64 here. No caller reads this as a
+      // magnitude, and DATE is a signed day-count domain.
       return key;
     }
     if (is_null) {
@@ -613,10 +611,11 @@ namespace {
 size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
     const char* src, size_t max_len, size_t need, ValueType vt,
     size_t depth = 0) {
-  // Use the same limit (and the same >= boundary) as the other decode paths
-  // in value.cpp; `> 32` would accept a depth-33 array that the real decoder
-  // rejects as corrupt, so Peek and Deserialize would disagree.
-  if (depth >= Value::kMaxArrayNestingDepth) {
+  // Use the same limit (and the same >= boundary on kArray) as the other
+  // decode paths in value.cpp: 32 array levels (depths 0..31) are valid and
+  // their scalar leaves at depth 32 are allowed, while a 33rd nested array
+  // (depth == 32) is rejected.
+  if (vt == ValueType::kArray && depth >= Value::kMaxArrayNestingDepth) {
     throw std::runtime_error("array nesting depth exceeded");
   }
   switch (vt) {

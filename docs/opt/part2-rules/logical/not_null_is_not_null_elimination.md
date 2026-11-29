@@ -1,7 +1,7 @@
 # not_null_is_not_null_elimination
 
 - 状態: draft / 更新: 2026-10-02 (`9ce7837` 上の作業ツリー)
-- 定義: `plan/cascades.cpp` の `RuleSet::Default()`
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録、登録名 `"not_null_is_not_null_elimination"`）
 
 ## 変換と条件
 

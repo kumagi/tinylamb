@@ -234,26 +234,28 @@ class FakeRowSource : public ExecutorBase {
 TEST(MergeAppendExecutorTest, NullKeysOrderAfterValuesWhenAscending) {
   Schema schema("", {Column("k", ValueType::kInt64)});
   std::vector<SortExecutor::Key> keys{
-      SortExecutor::Key{.expression = ColumnValueExp("k"), .ascending = true}};
+      SortExecutor::Key{.expression = ColumnValueExp("k"),
+                        .ascending = true,
+                        .nulls_first = false}};
   std::vector<Executor> sources;
   sources.emplace_back(std::make_shared<FakeRowSource>(
-      std::vector<Row>{Row(std::vector<Value>{Value(int64_t{2})}),
-                       Row(std::vector<Value>{Value()}),
-                       Row(std::vector<Value>{Value(int64_t{1})})}));
-  MergeAppendExecutor ex(std::move(sources), {schema}, schema, std::move(keys));
-  std::vector<int64_t> non_null;
-  size_t nulls = 0;
+      std::vector<Row>{Row(std::vector<Value>{Value(int64_t{1})}),
+                       Row(std::vector<Value>{Value()})}));
+  sources.emplace_back(std::make_shared<FakeRowSource>(
+      std::vector<Row>{Row(std::vector<Value>{Value(int64_t{2})})}));
+  MergeAppendExecutor ex(std::move(sources), {schema, schema}, schema,
+                         std::move(keys));
+
+  std::vector<Value> emitted;
   Row row;
   while (ex.Next(&row, nullptr)) {
-    if (row.values_[0].IsNull()) {
-      ++nulls;
-    } else {
-      non_null.push_back(row.values_[0].value.int_value);
-    }
+    emitted.push_back(row.values_[0]);
   }
-  // Ascending default puts NULLs last; the real rows keep their order.
-  EXPECT_EQ(nulls, 1U);
-  EXPECT_EQ(non_null, std::vector<int64_t>({2, 1}));
+
+  ASSERT_EQ(emitted.size(), 3U);
+  EXPECT_EQ(emitted[0], Value(int64_t{1}));
+  EXPECT_EQ(emitted[1], Value(int64_t{2}));
+  EXPECT_TRUE(emitted[2].IsNull());
 }
 
 TEST(MergeAppendExecutorTest, Int64KeysPromoteIntoDoubleSchema) {

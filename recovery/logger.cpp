@@ -543,6 +543,14 @@ StatusOr<uint64_t> Logger::FindHighestSegment(const std::filesystem::path& base,
           StatusCode::kIOError,
           "Failed to scan " + dir.string() + ": " + ec.message());
     }
+    const std::string name = entry.path().filename().string();
+    if (!name.starts_with(prefix)) {
+      continue;
+    }
+    uint64_t index = 0;
+    if (!ParseSegmentSuffix(name, &index)) {
+      continue;
+    }
     const bool regular = entry.is_regular_file(ec);
     if (ec) {
       return StatusError(
@@ -550,14 +558,6 @@ StatusOr<uint64_t> Logger::FindHighestSegment(const std::filesystem::path& base,
           "Failed to inspect " + entry.path().string() + ": " + ec.message());
     }
     if (!regular) {
-      continue;
-    }
-    const std::string name = entry.path().filename().string();
-    if (!name.starts_with(prefix)) {
-      continue;
-    }
-    uint64_t index = 0;
-    if (!ParseSegmentSuffix(name, &index)) {
       continue;
     }
     *any = true;
@@ -590,6 +590,14 @@ StatusOr<uint64_t> Logger::FindLowestSegment(const std::filesystem::path& base,
           StatusCode::kIOError,
           "Failed to scan " + dir.string() + ": " + ec.message());
     }
+    const std::string name = entry.path().filename().string();
+    if (!name.starts_with(prefix)) {
+      continue;
+    }
+    uint64_t index = 0;
+    if (!ParseSegmentSuffix(name, &index)) {
+      continue;
+    }
     const bool regular = entry.is_regular_file(ec);
     if (ec) {
       return StatusError(
@@ -597,14 +605,6 @@ StatusOr<uint64_t> Logger::FindLowestSegment(const std::filesystem::path& base,
           "Failed to inspect " + entry.path().string() + ": " + ec.message());
     }
     if (!regular) {
-      continue;
-    }
-    const std::string name = entry.path().filename().string();
-    if (!name.starts_with(prefix)) {
-      continue;
-    }
-    uint64_t index = 0;
-    if (!ParseSegmentSuffix(name, &index)) {
       continue;
     }
     *any = true;
@@ -642,7 +642,16 @@ Status Logger::MigrateLegacyLog(const std::filesystem::path& base,
                            std::string(::tinylamb::platform::StrError(errno)));
   }
   auto close_src = [&src] { platform::CloseFile(src); };
-  std::vector<char> chunk(segment_size);
+  constexpr size_t kMigrationChunkBytes = size_t{1} << 20;
+  std::vector<char> chunk;
+  try {
+    chunk.resize(std::min<size_t>(segment_size, kMigrationChunkBytes));
+  } catch (const std::bad_alloc&) {
+    close_src();
+    return StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "Failed to allocate buffer to migrate legacy log " + base.string());
+  }
   uint64_t index = 1;
   for (uint64_t offset = segment_size; offset < file_size;
        offset += segment_size) {
@@ -662,8 +671,12 @@ Status Logger::MigrateLegacyLog(const std::filesystem::path& base,
     }
     size_t done = 0;
     while (done < want) {
-      const ssize_t n = platform::Pread(src, chunk.data(), want - done,
-                                        static_cast<int64_t>(offset + done));
+      const size_t to_read = std::min<size_t>(want - done, chunk.size());
+      ssize_t n = 0;
+      do {
+        n = platform::Pread(src, chunk.data(), to_read,
+                            static_cast<int64_t>(offset + done));
+      } while (n < 0 && errno == EINTR);
       if (n <= 0) {
         platform::CloseFile(dst);
         close_src();
@@ -827,6 +840,7 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
   }
   ASSIGN_OR_RETURN(int, fd, CreateFile(start_path));
   FixedTail fixed_tail;
+  bool repaired_torn_footer = false;
   if (fixed_size) {
     int64_t existing_frame_size = -1;
     if (existed && platform::FileSize(fd, &existing_frame_size) != 0) {
@@ -850,9 +864,11 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
     fixed_tail = tail.Value();
     // Rewriting both slots is only needed for a new or explicitly repaired
     // frame. A normal reopen keeps the alternating generation history.
-    const bool needs_init =
-        !existed || zero_length_frame ||
+    repaired_torn_footer =
+        existed && !zero_length_frame && allow_torn_footer &&
         !ReadFixedTail(fd, start_segment, segment_size, false).HasValue();
+    const bool needs_init =
+        !existed || zero_length_frame || repaired_torn_footer;
     if (ClearAppend(fd) != 0 ||
         (needs_init &&
          InitializeFixedFile(fd, start_segment, segment_size, fixed_tail.end,
@@ -968,8 +984,14 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
   logger->fixed_size_segments_ = fixed_size;
   logger->footer_generation_ = fixed_tail.generation;
   logger->lowest_segment_ = lowest_segment;
+  const lsn_t initial_durable_lsn = repaired_torn_footer
+                                        ? (static_cast<lsn_t>(start_segment) *
+                                           static_cast<lsn_t>(segment_size))
+                                        : file_size;
+  logger->pending_truncation_.store(repaired_torn_footer,
+                                    std::memory_order_release);
   logger->flushed_lsn_.store(file_size, std::memory_order_relaxed);
-  logger->durable_lsn_.store(file_size, std::memory_order_release);
+  logger->durable_lsn_.store(initial_durable_lsn, std::memory_order_release);
   logger->buffered_lsn_.store(file_size, std::memory_order_release);
   // The ring starts zeroed: every byte below the open-time WAL end lives
   // only in the segment files, and TryCopyBuffered must never serve the
@@ -1082,6 +1104,7 @@ void Logger::AdvanceDurable(lsn_t to) {
   {
     std::scoped_lock lock(durable_mu_);
     if (!failed_.load(std::memory_order_acquire) &&
+        !pending_truncation_.load(std::memory_order_acquire) &&
         to > durable_lsn_.load(std::memory_order_relaxed)) {
       durable_lsn_.store(to, std::memory_order_release);
     }
@@ -1142,6 +1165,7 @@ int Logger::SyncSegment(size_t logical_end) {
   const int result = FdataSync(dst_);
   const int saved = errno;
   sync_seq_.fetch_add(1, std::memory_order_relaxed);  // odd: update in progress
+  std::atomic_thread_fence(std::memory_order_release);
   sync_count_.fetch_add(1, std::memory_order_relaxed);
   sync_ns_.fetch_add(static_cast<uint64_t>(
                          std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1409,8 +1433,13 @@ Status Logger::TruncateTo(lsn_t valid_end) {
   dst_ = tail_fd;
   current_segment_ = tail_index;
   footer_generation_ = 0;
-  flushed_lsn_.store(valid_end, std::memory_order_relaxed);
-  durable_lsn_.store(valid_end, std::memory_order_release);
+  {
+    std::scoped_lock lock(durable_mu_);
+    pending_truncation_.store(false, std::memory_order_release);
+    flushed_lsn_.store(valid_end, std::memory_order_relaxed);
+    durable_lsn_.store(valid_end, std::memory_order_release);
+  }
+  durable_cv_.notify_all();
   buffered_lsn_.store(valid_end, std::memory_order_release);
   // Everything below the new end predates the truncation: the ring holds no
   // valid bytes for it (post-truncation appends start at valid_end).
@@ -1468,6 +1497,10 @@ bool Logger::TryCopyBuffered(lsn_t lsn, char* dst, size_t len) const {
   // also require the zeroing flag to be clear: a copy straddling the memset
   // reads a byte the memset wrote (after the flag store) and a whole-read
   // inside the window loads the flag while set (P424/473).
+  // On weakly ordered architectures (ARM64), an acquire/seq_cst load does not
+  // prevent prior plain memcpy loads from sinking past it. Fence so every ring
+  // read completes before re-checking buffered_lsn_ and ring_zeroing_.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   const lsn_t after = buffered_lsn_.load(std::memory_order_acquire);
   if (cap > std::numeric_limits<lsn_t>::max() - lsn) {
     return false;
@@ -1745,6 +1778,9 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
       // pre-roll value still observed the flag.
       zeroing = true;
       ring_zeroing_.store(true, std::memory_order_seq_cst);
+      // On weakly ordered architectures (ARM64), STLR alone does not prevent
+      // subsequent plain memset stores from hoisting ahead of the flag store.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       const size_t cap = buffer_.size();
       const auto to_zero =
           static_cast<size_t>(std::min<lsn_t>(next_lsn - lsn, cap));
@@ -2009,9 +2045,9 @@ void Logger::LoggerWork() {
           return;
         }
         last_sync = Clock::now();
+        AdvanceDurable(flushed_lsn_.load(std::memory_order_acquire));
       }
       dirty = false;
-      AdvanceDurable(flushed_lsn_.load(std::memory_order_relaxed));
     }
   }
   if (failed_.load(std::memory_order_acquire)) {

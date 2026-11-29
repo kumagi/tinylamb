@@ -794,11 +794,14 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   if (sup_w.map.Size() == 0) {
     return std::optional<Relation>(make_empty_result());
   }
-  if (static_cast<uint64_t>(sup_w.max_k - sup_w.min_k) + 1 <= 2000000) {
-    sup_w.arr.assign(static_cast<size_t>(sup_w.max_k - sup_w.min_k) + 1,
+  const uint64_t sup_diff =
+      static_cast<uint64_t>(sup_w.max_k) - static_cast<uint64_t>(sup_w.min_k);
+  if (sup_diff < 2000000) {
+    sup_w.arr.assign(static_cast<size_t>(sup_diff) + 1,
                      N2Mult{.all = 0, .chosen = 0});
     sup_w.map.ForEach([&](int64_t k, N2Mult m) {
-      sup_w.arr[static_cast<size_t>(k - sup_w.min_k)] = m;
+      sup_w.arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                    static_cast<uint64_t>(sup_w.min_k))] = m;
     });
   }
 
@@ -813,7 +816,8 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
         return 0;
       }
       if (!arr.empty()) {
-        return arr[static_cast<size_t>(k - min_k)];
+        return arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                       static_cast<uint64_t>(min_k))];
       }
       const uint32_t* p = map.Find(k);
       return p != nullptr ? *p : 0;
@@ -845,8 +849,11 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
         gmax = std::max(gmax, c_pk.max_int);
       }
       if (all_mm && gmin <= gmax &&
-          static_cast<uint64_t>(gmax - gmin) + 1 <= 20000000) {
-        const size_t span = static_cast<size_t>(gmax - gmin) + 1;
+          static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin) <
+              20000000) {
+        const size_t span = static_cast<size_t>(static_cast<uint64_t>(gmax) -
+                                                static_cast<uint64_t>(gmin)) +
+                            1;
         std::vector<std::atomic<uint32_t>> cnt(span);
         for (auto& a : cnt) {
           a.store(0, std::memory_order_relaxed);
@@ -972,8 +979,12 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
             gmax = std::max(gmax, c_pk.max_int);
           }
           if (all_mm && gmin <= gmax &&
-              static_cast<uint64_t>(gmax - gmin) + 1 <= 20000000) {
-            const size_t span = static_cast<size_t>(gmax - gmin) + 1;
+              static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin) <
+                  20000000) {
+            const size_t span =
+                static_cast<size_t>(static_cast<uint64_t>(gmax) -
+                                    static_cast<uint64_t>(gmin)) +
+                1;
             std::vector<std::atomic<uint32_t>> cnt(span);
             for (auto& a : cnt) {
               a.store(0, std::memory_order_relaxed);
@@ -1080,12 +1091,14 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     if (part_mult.map.Size() == 0) {
       return std::optional<Relation>(make_empty_result());
     }
-    if (static_cast<uint64_t>(part_mult.max_k - part_mult.min_k) + 1 <=
-        20000000) {
-      part_mult.arr.assign(
-          static_cast<size_t>(part_mult.max_k - part_mult.min_k) + 1, 0);
+    const uint64_t part_diff = static_cast<uint64_t>(part_mult.max_k) -
+                               static_cast<uint64_t>(part_mult.min_k);
+    if (part_diff < 20000000) {
+      part_mult.arr.assign(static_cast<size_t>(part_diff) + 1, 0);
       part_mult.map.ForEach([&](int64_t k, uint32_t m) {
-        part_mult.arr[static_cast<size_t>(k - part_mult.min_k)] = m;
+        part_mult.arr[static_cast<size_t>(
+            static_cast<uint64_t>(k) -
+            static_cast<uint64_t>(part_mult.min_k))] = m;
       });
     }
   }
@@ -1107,10 +1120,18 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       return std::optional<Relation>{};
     }
   }
-  const bool price_is_dbl =
-      schemas[fact_idx].GetColumn(fact_price_slot).Type() == ValueType::kDouble;
-  const bool disc_is_dbl =
-      schemas[fact_idx].GetColumn(fact_disc_slot).Type() == ValueType::kDouble;
+  const Column& price_col = schemas[fact_idx].GetColumn(fact_price_slot);
+  const Column& disc_col = schemas[fact_idx].GetColumn(fact_disc_slot);
+  const auto is_signed_int_or_double = [](const Column& c) {
+    return c.Type() == ValueType::kDouble ||
+           (c.Type() == ValueType::kInt64 && !c.IsUnsigned());
+  };
+  if (!is_signed_int_or_double(price_col) ||
+      !is_signed_int_or_double(disc_col)) {
+    return std::optional<Relation>{};
+  }
+  const bool price_is_dbl = price_col.Type() == ValueType::kDouble;
+  const bool disc_is_dbl = disc_col.Type() == ValueType::kDouble;
   auto double_at = [](const LSTableColumnBlock& col, uint32_t r,
                       bool is_dbl) noexcept -> double {
     const int64_t bits = col.IntAt(r);

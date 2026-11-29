@@ -302,27 +302,50 @@ class SegmentIndexedReader {
     RETURN_IF_FAIL(reader_.Open());
     blocks_.clear();
     cached_rows_.clear();
-    cached_block_idx_ = std::numeric_limits<size_t>::max();
+    cached_block_first_row_ = std::numeric_limits<uint64_t>::max();
+    cached_block_row_count_ = 0;
     uint64_t next_row = 0;
-    // Build the block directory from row-block headers only. Decoding every
-    // row here made dynamic LAG/LEAD and NTH_VALUE read and rebuild the whole
-    // spilled partition before producing the first result. The framed layout
-    // is [uint32 row_count][uint32 payload_bytes][payload...], so we can read
-    // the two header words and seek past the payload without touching a row.
+    // Build a bounded sparse block directory from row-block headers only.
+    // Capping the directory at kMaxBlockEntries (~6 KiB) with stride-doubling
+    // keeps memory strictly O(1) even on multi-million-row skewed partitions,
+    // while ReadAt binary-searches to the nearest anchor and skips headers.
+    static constexpr size_t kMaxBlockEntries = 256;
+    size_t stride = 1;
+    size_t block_idx = 0;
     std::array<uint32_t, 2> header{0, 0};
-    while (!reader_.Eof()) {
-      const uint64_t off = reader_.Offset();
-      RETURN_IF_FAIL(reader_.ReadExact(header.data(), sizeof(header)));
-      const uint32_t row_count = header[0];
-      const uint32_t payload_bytes = header[1];
-      if (payload_bytes > reader_.Remaining() ||
-          row_count > payload_bytes / sizeof(uint32_t)) {
-        return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+    try {
+      blocks_.reserve(std::min<size_t>(kMaxBlockEntries, 32));
+      while (!reader_.Eof()) {
+        const uint64_t off = reader_.Offset();
+        RETURN_IF_FAIL(reader_.ReadExact(header.data(), sizeof(header)));
+        const uint32_t row_count = header[0];
+        const uint32_t payload_bytes = header[1];
+        if (payload_bytes > reader_.Remaining() ||
+            row_count > payload_bytes / sizeof(uint32_t)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated row block payload");
+        }
+        if (block_idx % stride == 0) {
+          if (blocks_.size() >= kMaxBlockEntries) {
+            size_t write_idx = 0;
+            for (size_t i = 0; i < blocks_.size(); i += 2) {
+              blocks_[write_idx++] = blocks_[i];
+            }
+            blocks_.resize(write_idx);
+            stride *= 2;
+          }
+          if (block_idx % stride == 0) {
+            blocks_.push_back(BlockEntry{
+                .offset = off, .first_row = next_row, .row_count = row_count});
+          }
+        }
+        ++block_idx;
+        next_row += row_count;
+        RETURN_IF_FAIL(reader_.Seek(off + sizeof(header) + payload_bytes));
       }
-      blocks_.push_back(BlockEntry{
-          .offset = off, .first_row = next_row, .row_count = row_count});
-      next_row += row_count;
-      RETURN_IF_FAIL(reader_.Seek(off + sizeof(header) + payload_bytes));
+    } catch (const std::bad_alloc&) {
+      blocks_.clear();
+      return Status::kMemoryLimitExceeded;
     }
     total_rows_ = next_row;
     return Status::kSuccess;
@@ -333,12 +356,11 @@ class SegmentIndexedReader {
       return StatusError(StatusCode::kInvalidArgument,
                          "SegmentIndexedReader row index out of range");
     }
-    if (cached_block_idx_ < blocks_.size()) {
-      const BlockEntry& cur = blocks_[cached_block_idx_];
-      if (row_idx >= cur.first_row && row_idx < cur.first_row + cur.row_count) {
-        *out = cached_rows_[static_cast<size_t>(row_idx - cur.first_row)];
-        return Status::kSuccess;
-      }
+    if (cached_block_row_count_ > 0 && row_idx >= cached_block_first_row_ &&
+        row_idx < cached_block_first_row_ + cached_block_row_count_) {
+      *out =
+          cached_rows_[static_cast<size_t>(row_idx - cached_block_first_row_)];
+      return Status::kSuccess;
     }
     auto it = std::upper_bound(blocks_.begin(), blocks_.end(), row_idx,
                                [](uint64_t target, const BlockEntry& b) {
@@ -349,28 +371,48 @@ class SegmentIndexedReader {
                          "SegmentIndexedReader block directory lookup failed");
     }
     --it;
-    const size_t bidx = static_cast<size_t>(it - blocks_.begin());
-    RETURN_IF_FAIL(reader_.Seek(it->offset));
-    cached_rows_.clear();
-    // Invalidate the cached block up front: a failed decode must not leave a
-    // stale index pointing at rows that are no longer held.
-    cached_block_idx_ = std::numeric_limits<size_t>::max();
-    ASSIGN_OR_RETURN(bool, got_block,
-                     ReadRowBlock(&reader_, &cached_rows_, &scratch_));
-    if (!got_block) {
-      cached_block_idx_ = std::numeric_limits<size_t>::max();
-      return StatusError(StatusCode::kCorrupt,
-                         "SegmentIndexedReader failed to read indexed block");
+    uint64_t cur_off = it->offset;
+    uint64_t cur_first_row = it->first_row;
+    RETURN_IF_FAIL(reader_.Seek(cur_off));
+    // Advance past intermediate blocks (header-only) until the block
+    // containing `row_idx` is reached.
+    std::array<uint32_t, 2> header{0, 0};
+    while (!reader_.Eof()) {
+      cur_off = reader_.Offset();
+      RETURN_IF_FAIL(reader_.ReadExact(header.data(), sizeof(header)));
+      const uint32_t row_count = header[0];
+      const uint32_t payload_bytes = header[1];
+      if (payload_bytes > reader_.Remaining() ||
+          row_count > payload_bytes / sizeof(uint32_t)) {
+        return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+      }
+      if (row_idx < cur_first_row + row_count) {
+        RETURN_IF_FAIL(reader_.Seek(cur_off));
+        cached_rows_.clear();
+        cached_block_first_row_ = std::numeric_limits<uint64_t>::max();
+        cached_block_row_count_ = 0;
+        ASSIGN_OR_RETURN(bool, got_block,
+                         ReadRowBlock(&reader_, &cached_rows_, &scratch_));
+        if (!got_block) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "SegmentIndexedReader failed to read indexed block");
+        }
+        const auto local_idx = static_cast<size_t>(row_idx - cur_first_row);
+        if (local_idx >= cached_rows_.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "SegmentIndexedReader block row count mismatch");
+        }
+        cached_block_first_row_ = cur_first_row;
+        cached_block_row_count_ = cached_rows_.size();
+        *out = cached_rows_[local_idx];
+        return Status::kSuccess;
+      }
+      cur_first_row += row_count;
+      RETURN_IF_FAIL(reader_.Seek(cur_off + sizeof(header) + payload_bytes));
     }
-    cached_block_idx_ = bidx;
-    const auto local_idx = static_cast<size_t>(row_idx - it->first_row);
-    if (local_idx >= cached_rows_.size()) {
-      cached_block_idx_ = std::numeric_limits<size_t>::max();
-      return StatusError(StatusCode::kCorrupt,
-                         "SegmentIndexedReader block row count mismatch");
-    }
-    *out = cached_rows_[local_idx];
-    return Status::kSuccess;
+    return StatusError(StatusCode::kCorrupt,
+                       "SegmentIndexedReader failed to locate target block");
   }
 
   [[nodiscard]] uint64_t TotalRows() const noexcept { return total_rows_; }
@@ -385,7 +427,8 @@ class SegmentIndexedReader {
   SpillSegmentReader reader_;
   std::vector<BlockEntry> blocks_;
   std::vector<Row> cached_rows_;
-  size_t cached_block_idx_{std::numeric_limits<size_t>::max()};
+  uint64_t cached_block_first_row_{std::numeric_limits<uint64_t>::max()};
+  uint64_t cached_block_row_count_{0};
   uint64_t total_rows_{0};
   std::string scratch_;
 };
@@ -981,20 +1024,20 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         break;
       }
       case WindowFrameBoundType::kOffsetPreceding: {
-        const bool zero_interval = end_bound_.is_interval &&
-                                   end_bound_.interval.months == 0 &&
-                                   end_bound_.interval.days == 0;
-        if ((!end_bound_.is_interval && end_bound_.numeric == 0.0) ||
-            zero_interval) {
-          hi_idx = peer_end_;
-          break;
-        }
         std::optional<int64_t> boundary;
         if (end_bound_.is_interval) {
           ASSIGN_OR_RETURN(int64_t, b,
                            RangeIntervalBoundaryDays(key, ascending_ ? -1 : 1,
                                                      end_bound_.interval));
           boundary = b;
+          if (end_bound_.interval.months == 0 &&
+              end_bound_.interval.days == 0 && end_bound_.interval.nanos == 0) {
+            hi_idx = peer_end_;
+            break;
+          }
+        } else if (end_bound_.numeric == 0.0) {
+          hi_idx = peer_end_;
+          break;
         }
         if (!boundary.has_value() && IsNaNOrderKey(key)) {
           // NaN key: no candidate compares, so window_eval's end bound is
@@ -1032,23 +1075,16 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
             const double off = end_bound_.numeric;
             const bool key_int = key.type == ValueType::kInt64;
             const platform::ExtendedFloat asc_limit =
-                key_int ? static_cast<platform::ExtendedFloat>(
-                              key.value.int_value) -
+                key_int ? FrameNumericOf(key) -
                               static_cast<platform::ExtendedFloat>(off)
                         : static_cast<platform::ExtendedFloat>(
                               NumericValueOf(key) - off);
             const platform::ExtendedFloat desc_limit =
-                key_int ? static_cast<platform::ExtendedFloat>(
-                              key.value.int_value) +
+                key_int ? FrameNumericOf(key) +
                               static_cast<platform::ExtendedFloat>(off)
                         : static_cast<platform::ExtendedFloat>(
                               NumericValueOf(key) + off);
-            const platform::ExtendedFloat cand =
-                hi_ahead_key_.type == ValueType::kInt64
-                    ? static_cast<platform::ExtendedFloat>(
-                          hi_ahead_key_.value.int_value)
-                    : static_cast<platform::ExtendedFloat>(
-                          NumericValueOf(hi_ahead_key_));
+            const platform::ExtendedFloat cand = FrameNumericOf(hi_ahead_key_);
             ok = ascending_ ? (cand <= asc_limit) : (cand >= desc_limit);
           }
           if (ok) {
@@ -2667,7 +2703,8 @@ class SkewCallStream {
         // ANY future row can need. When the current frame is empty, clamping
         // to k_ discards rows that later (non-empty) frames still reference;
         // target_lo is already clamped to the never-decreasing raw bound.
-        const uint64_t keep_lo = target_lo;
+        const uint64_t keep_lo =
+            direct_streaming ? target_lo : std::min(k_, target_lo);
         const uint64_t keep_hi =
             direct_streaming ? target_hi : std::max(k_, target_hi);
 
@@ -2701,7 +2738,7 @@ class SkewCallStream {
           }
           const size_t rb = EstimateRowMemoryBytes(r);
           if (deque_bytes_ + rb > max_deque_bytes ||
-              (deque_grant_cache_.has_value() && !window_deque_.empty() &&
+              (deque_grant_cache_.has_value() &&
                !deque_grant_cache_->Reserve(rb))) {
             return StatusError(
                 StatusCode::kMemoryLimitExceeded,
@@ -2897,7 +2934,8 @@ class SkewCallStream {
         const uint64_t eff_hi = empty_frame ? k_ : target_hi;
         // eff_lo already carries the monotonically non-decreasing future
         // floor (RestartFloor); never clamp it up to k_ on an empty frame.
-        const uint64_t keep_lo = eff_lo;
+        const uint64_t keep_lo =
+            direct_streaming ? eff_lo : std::min(k_, eff_lo);
         const uint64_t keep_hi =
             direct_streaming ? eff_hi : std::max(k_, eff_hi);
 
@@ -2931,7 +2969,7 @@ class SkewCallStream {
           }
           const size_t rb = EstimateRowMemoryBytes(r);
           if (deque_bytes_ + rb > max_deque_bytes ||
-              (deque_grant_cache_.has_value() && !window_deque_.empty() &&
+              (deque_grant_cache_.has_value() &&
                !deque_grant_cache_->Reserve(rb))) {
             return StatusError(
                 StatusCode::kMemoryLimitExceeded,
@@ -3359,20 +3397,34 @@ StatusOr<SpillSegmentId> EvalSpilledCallsMaterializingSegment(
                            ? group.calls.size()
                            : (group.calls.empty() ? 0 : group.calls.size() - 1);
   SpillSegmentId active_seg = cur_seg;
+  auto drop_intermediate = [&]() noexcept {
+    if (active_seg != cur_seg && active_seg != kInvalidSpillSegmentId) {
+      store->DropSegment(active_seg);
+      active_seg = kInvalidSpillSegmentId;
+    }
+  };
   for (size_t ci = 0; ci < limit; ++ci) {
     const OocWindowSink::CallSpec& call = group.calls[ci];
     SkewCallStream stream(store, active_seg, total_rows, *call.expr,
                           input_schema, group.order_slots, txn, budget_bytes,
                           grant);
-    RETURN_IF_FAIL(stream.Init());
+    if (const Status init_st = stream.Init(); init_st != Status::kSuccess) {
+      drop_intermediate();
+      return init_st;
+    }
 
     SegmentRowWriter writer(store);
     const size_t target_slot = input_width + call.output_idx;
     Row r;
     Value v;
     while (true) {
-      ASSIGN_OR_RETURN(bool, got, stream.Next(&r, &v));
-      if (!got) {
+      StatusOr<bool> got_or = stream.Next(&r, &v);
+      if (!got_or.HasValue()) {
+        writer.Abort();  // NOLINT(bugprone-unused-return-value)
+        drop_intermediate();
+        return got_or.GetStatus();
+      }
+      if (!got_or.Value()) {
         break;
       }
       if (target_slot < r.values_.size()) {
@@ -3382,16 +3434,12 @@ StatusOr<SpillSegmentId> EvalSpilledCallsMaterializingSegment(
       if (st != Status::kSuccess) {
         writer.Abort();  // NOLINT(bugprone-unused-return-value): best-effort
                          // rollback preserves the primary error.
-        if (active_seg != cur_seg) {
-          store->DropSegment(active_seg);
-        }
+        drop_intermediate();
         return st;
       }
     }
     StatusOr<SpillSegmentId> next_seg = writer.Finish();
-    if (active_seg != cur_seg) {
-      store->DropSegment(active_seg);
-    }
+    drop_intermediate();
     ASSIGN_OR_RETURN(SpillSegmentId, finished_id, std::move(next_seg));
     active_seg = finished_id;
   }
@@ -3416,9 +3464,11 @@ class WindowBufferedSource final : public PipelineSource {
 
   StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
                            size_t max_rows) override {
+    if (max_rows == 0) {
+      return false;
+    }
     if (cursor_ >= rows_.size()) {
-      rows_.clear();
-      rows_.shrink_to_fit();
+      std::remove_reference_t<decltype(rows_)>().swap(rows_);
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
         grant_cache_.reset();
@@ -3444,8 +3494,7 @@ class WindowBufferedSource final : public PipelineSource {
     }
     cursor_ += count;
     if (cursor_ >= rows_.size()) {
-      rows_.clear();
-      rows_.shrink_to_fit();
+      std::remove_reference_t<decltype(rows_)>().swap(rows_);
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
         grant_cache_.reset();
@@ -3484,17 +3533,44 @@ class WindowPassthroughSpillSource final : public PipelineSource {
         guard_(std::move(guard)) {}
 
   Status Open(PipelineContext* /*ctx*/) override {
+    pending_.Reset();
+    pending_cursor_ = 0;
+    eof_ = false;
     return store_->ResetCursor();
   }
 
   StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
                            size_t max_rows) override {
-    (void)max_rows;
-    ASSIGN_OR_RETURN(bool, got, store_->NextChunk(out));
-    if (!got) {
-      store_->Reset();
-      guard_.reset();
+    if (max_rows == 0) {
+      out->Reset(output_schema_, 0);
       return false;
+    }
+    if (pending_cursor_ >= pending_.Size()) {
+      pending_.Reset();
+      pending_cursor_ = 0;
+      ASSIGN_OR_RETURN(bool, got, store_->NextChunk(&pending_));
+      if (!got) {
+        eof_ = true;
+        guard_.reset();
+        return false;
+      }
+    }
+    const size_t avail = pending_.Size() - pending_cursor_;
+    if (pending_cursor_ == 0 && avail <= max_rows) {
+      *out = std::move(pending_);
+      pending_.Reset();
+      return true;
+    }
+    const size_t count = std::min(max_rows, avail);
+    out->Reset(output_schema_, count);
+    for (size_t i = 0; i < count; ++i) {
+      out->Append(pending_.RowAt(pending_cursor_ + i),
+                  pending_.PositionAt(pending_cursor_ + i));
+    }
+    pending_cursor_ += count;
+    if (pending_cursor_ >= pending_.Size()) {
+      pending_.Reset();
+      pending_cursor_ = 0;
     }
     return true;
   }
@@ -3510,6 +3586,9 @@ class WindowPassthroughSpillSource final : public PipelineSource {
   Schema output_schema_;
   std::unique_ptr<SpillableStore> store_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+  DataChunk pending_;
+  size_t pending_cursor_{0};
+  bool eof_{false};
 };
 
 // Streaming output source evaluating the LAST SpecGroup partition-by-partition
@@ -3547,6 +3626,10 @@ class OocWindowStreamSource final : public PipelineSource {
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
+    if (max_rows == 0) {
+      out->Reset(output_schema_, 0);
+      return false;
+    }
     while (true) {
       // 1. Drain current in-memory partition rows if any.
       if (mem_cursor_ < active_mem_rows_.size()) {
@@ -3560,8 +3643,8 @@ class OocWindowStreamSource final : public PipelineSource {
         }
         mem_cursor_ += count;
         if (mem_cursor_ >= active_mem_rows_.size()) {
-          active_mem_rows_.clear();
-          active_mem_rows_.shrink_to_fit();
+          std::remove_reference_t<decltype(active_mem_rows_)>().swap(
+              active_mem_rows_);
           mem_cursor_ = 0;
           if (part_grant_cache_.has_value()) {
             part_grant_cache_->ReleaseAll();
@@ -3886,7 +3969,7 @@ class WindowRestoredOrderSource final : public PipelineSource {
 // (either group `g + 1` or the final `orig_seq` restore sorter).
 Status DrainSortedGroupIntoSorter(
     PipelineContext& ctx, const Schema& input_schema, size_t input_width,
-    size_t base_width, std::unique_ptr<ExternalSorter> src_sorter,
+    size_t base_width, ExternalSorter* src_sorter,
     const OocWindowSink::SpecGroup& cur_group, size_t budget_bytes,
     std::shared_ptr<std::atomic<bool>> runtime_spilled,
     const std::shared_ptr<std::atomic<uint64_t>>& runtime_partitions,
@@ -4170,23 +4253,23 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
   if (ooc_mode_) {
     return Status::kSuccess;
   }
-  ooc_mode_ = true;
-  if (grant_cache_.has_value()) {
-    grant_cache_->ReleaseAll();
-  }
   if (groups_.empty()) {
     SpillableStore::Options sopts;
     sopts.spill_store = &ctx->spill_store;
     sopts.memory_budget_bytes = budget_bytes_;
     sopts.grant = &ctx->grant;
     sopts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-    passthrough_store_ = std::make_unique<SpillableStore>(sopts);
-    for (Row& r : in_mem_rows_) {
-      RETURN_IF_FAIL(passthrough_store_->AppendRow(r));
+    auto local_store = std::make_unique<SpillableStore>(sopts);
+    for (const Row& r : in_mem_rows_) {
+      RETURN_IF_FAIL(local_store->AppendRow(r));
     }
-    in_mem_rows_.clear();
-    in_mem_rows_.shrink_to_fit();
+    passthrough_store_ = std::move(local_store);
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    std::remove_reference_t<decltype(in_mem_rows_)>().swap(in_mem_rows_);
     buffered_bytes_ = 0;
+    ooc_mode_ = true;
     return Status::kSuccess;
   }
 
@@ -4200,16 +4283,23 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
                    MakeSorterKeysForGroup(base_cols, groups_[0]));
   opts.keys = std::move(stage0_keys);
   opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  stage0_sorter_ = std::make_unique<ExternalSorter>(std::move(opts));
+  auto local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
 
-  for (Row& row : in_mem_rows_) {
+  uint64_t seq = next_seq_;
+  for (const Row& orig_row : in_mem_rows_) {
+    Row row = orig_row;
     row.values_.resize(base_cols);
-    RETURN_IF_FAIL(AppendKeyedRow(ctx, std::move(row), next_seq_++, groups_[0],
-                                  stage0_sorter_.get()));
+    RETURN_IF_FAIL(AppendKeyedRow(ctx, std::move(row), seq++, groups_[0],
+                                  local_sorter.get()));
   }
-  in_mem_rows_.clear();
-  in_mem_rows_.shrink_to_fit();
+  next_seq_ = seq;
+  stage0_sorter_ = std::move(local_sorter);
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
+  }
+  std::remove_reference_t<decltype(in_mem_rows_)>().swap(in_mem_rows_);
   buffered_bytes_ = 0;
+  ooc_mode_ = true;
   return Status::kSuccess;
 }
 
@@ -4323,6 +4413,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   }
   RETURN_IF_FAIL(stage0_sorter_->Finish());
   std::unique_ptr<ExternalSorter> cur_sorter = std::move(stage0_sorter_);
+  // Keep cur_sorter alive in stage0_sorter_ if a transient error aborts pass 0
+  // before cur_sorter is replaced by a downstream sorter, so a retry does not
+  // lose the input sorter.
+  bool restore_stage0_on_exit = true;
+  struct Stage0RestoreGuard {
+    std::unique_ptr<ExternalSorter>* dst;
+    std::unique_ptr<ExternalSorter>* cur;
+    bool* active;
+    ~Stage0RestoreGuard() {
+      if (*active && *cur != nullptr && *dst == nullptr) {
+        *dst = std::move(*cur);
+      }
+    }
+  } stage0_guard{&stage0_sorter_, &cur_sorter, &restore_stage0_on_exit};
   if (cur_sorter->Spilled()) {
     runtime_spilled_->store(true, std::memory_order_relaxed);
   }
@@ -4343,8 +4447,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
     next_opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
     auto next_sorter = std::make_unique<ExternalSorter>(std::move(next_opts));
 
+    // Once DrainSortedGroupIntoSorter starts consuming cur_sorter, its read
+    // cursor cannot be rewound; disarm the restore guard BEFORE draining so a
+    // retry cannot silently drop already-consumed leading rows.
+    restore_stage0_on_exit = false;
     RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
-        *ctx, input_schema_, input_width, base_cols, std::move(cur_sorter),
+        *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
         groups_[g], half_budget, runtime_spilled_, runtime_partitions_,
         runtime_peak_resident_rows_, groups_[g + 1], next_sorter.get()));
     cur_sorter.reset();
@@ -4382,8 +4490,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
     auto restore_sorter =
         std::make_unique<ExternalSorter>(std::move(restore_opts));
 
+    restore_stage0_on_exit = false;
     RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
-        *ctx, input_schema_, input_width, base_cols, std::move(cur_sorter),
+        *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
         last_group, half_budget, runtime_spilled_, runtime_partitions_,
         runtime_peak_resident_rows_, std::nullopt, restore_sorter.get()));
     cur_sorter.reset();

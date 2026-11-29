@@ -1,7 +1,7 @@
 # recursive_termination_predicate_pushdown
 
 - 状態: done   /   執筆基準リビジョン: `3880673` (2026-09-12)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`(登録式。登録コメントは
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）(登録式。登録コメントは
   "Push monotonic termination condition into recursive CTE child")
 
 ## 変換と適用条件

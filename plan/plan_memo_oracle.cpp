@@ -142,13 +142,11 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
     if (seen.size() != group.relations.size()) {
       return "group " + std::to_string(group_id) + " has duplicate relations";
     }
-    uint64_t expected_mask = 0;
-    try {
-      expected_mask = memo.RelationMask(group.relations);
-    } catch (const std::invalid_argument& e) {
+    if (!memo.ContainsRelation(group.relations)) {
       return "group " + std::to_string(group_id) +
-             " references relations outside the join graph: " + e.what();
+             " references relations outside the join graph";
     }
+    const uint64_t expected_mask = memo.RelationMask(group.relations);
     if (group.relation_mask != expected_mask) {
       return "group " + std::to_string(group_id) + " mask mismatch";
     }
@@ -649,6 +647,7 @@ std::string CheckComplexMemoEquivalence(const GeneratedComplexMemo& gen) {
   // 1. Fresh-build invariants
   size_t explored_root_count = 0;
   size_t explored_groups = 0;
+  bool explored_degraded = false;
   {
     cascades::Memo memo(kFuzzCap);
     cascades::GroupId root = 0;
@@ -685,6 +684,7 @@ std::string CheckComplexMemoEquivalence(const GeneratedComplexMemo& gen) {
     }
     explored_root_count = search.GetMemo().ExpressionCount(root);
     explored_groups = search.GetMemo().GroupCount();
+    explored_degraded = search.GetMemo().Degraded();
   }
 
   // 3. Determinism: rebuild + re-explore gives identical counts
@@ -719,7 +719,12 @@ std::string CheckComplexMemoEquivalence(const GeneratedComplexMemo& gen) {
       return "subset-explore invariant failed for " + gen.description + ": " +
              problem;
     }
-    if (search.GetMemo().ExpressionCount(root) > explored_root_count) {
+    // When either exploration hits kFuzzCap, the reduced rule set may
+    // legitimately avoid the cap and retain more root alternatives (see
+    // CheckExploreEquivalence above). Only assert strict monotonicity when
+    // neither side degraded.
+    if (!explored_degraded && !search.GetMemo().Degraded() &&
+        search.GetMemo().ExpressionCount(root) > explored_root_count) {
       return "rule-subset monotonicity failed for " + gen.description +
              ": reduced=" +
              std::to_string(search.GetMemo().ExpressionCount(root)) +

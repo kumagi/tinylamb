@@ -673,7 +673,7 @@ struct LSTableStore {
   static constexpr uint64_t kBuildByteLimit = uint64_t{4} << 30;
   static constexpr uint32_t kInvalidBlockIndex =
       std::numeric_limits<uint32_t>::max();
-  uint64_t layout_generation{0};
+  std::atomic<uint64_t> layout_generation{0};
   page_id_t first_pid{0};
   txn_id_t uncommitted_owner_txn{0};
   uint64_t total_rows{0};

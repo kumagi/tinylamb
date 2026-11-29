@@ -51,9 +51,10 @@ struct SessionStep {
   bool is_ddl{false};
   bool is_commit{false};
   bool is_abort{false};
-  // Crash boundary: discard the buffer pool, reopen the same database, and
-  // let ARIES recovery reconstruct the committed state (any in-flight
-  // transaction is loser-undone — mirror-wise a crash is an abort).
+  // Crash boundary: drop the in-memory PageManager state, reopen the same
+  // database, and let commit-filtered WAL recovery reconstruct the committed
+  // state (uncommitted in-flight transactions are ignored on replay —
+  // mirror-wise a crash is an abort).
   bool is_crash{false};
   // Fuzzy checkpoint: writes BEGIN/END checkpoint records + the master
   // record so a later crash recovers from the DPT instead of LSN 0.  No

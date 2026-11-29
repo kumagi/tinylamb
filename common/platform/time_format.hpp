@@ -47,7 +47,9 @@ bool LocalTime(std::time_t seconds, struct tm* out);
 //     a "%z" offset only in tm_gmtoff, and leaves the other fields alone.
 //   * strftime "%z"/"%Z" on macOS print the process's local zone; glibc uses
 //     the struct's tm_gmtoff/tm_zone.
-// On glibc these are plain pass-throughs.
+// On glibc FormatTime is a plain pass-through, while ParseTime zeroes
+// `tm->tm_gmtoff` before calling strptime(3) so a stale offset from an
+// earlier "%z" parse cannot leak when a format omits "%z" or fails.
 
 // Parses `input` per `format` into `tm`. Returns a pointer past the consumed
 // input, or nullptr on mismatch (like strptime).

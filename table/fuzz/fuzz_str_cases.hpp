@@ -235,7 +235,7 @@ inline constexpr auto kStrCases = std::to_array<StrCase>({
      .nshapes = 4},
     {.name = "DSTREAM",
      .expected = PaxChunk::Scheme::kDStream,
-     .col = 0,
+     .col = 2,
      .shapes = {4, 5, 6, 7},
      .nshapes = 4},
 });

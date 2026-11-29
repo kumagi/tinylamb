@@ -126,11 +126,19 @@ class ProcessMemoryBudget {
   }
   [[nodiscard]] size_t RssWarnLimit() const noexcept {
     // T1383: single source of truth for the ADR 0003 "RSS 警戒" threshold
-    // (0.875 * limit). Available()/CanReserve()/TryReserveNoFault() and
-    // UnderMemoryPressure() all read it instead of re-deriving the formula.
+    // (0.875 * limit). Available()/CanReserve()/TryReserveNoFault() (when
+    // respect_soft_limit=true) and UnderMemoryPressure() all read it instead
+    // of re-deriving the formula.
     const size_t l = limit_.load(std::memory_order_acquire);
     return l == 0 ? static_cast<size_t>(-1)
                   : l - l / 8;  // NOLINT(readability-math-missing-parentheses)
+  }
+  [[nodiscard]] size_t RssHardLimit() const noexcept {
+    // Single source of truth for the hard RSS reserve cap (0.9375 * limit)
+    // used when respect_soft_limit=false in TryReserveNoFault().
+    const size_t l = limit_.load(std::memory_order_acquire);
+    return l == 0 ? static_cast<size_t>(-1)
+                  : l - l / 16;  // NOLINT(readability-math-missing-parentheses)
   }
 
   [[nodiscard]] size_t StorageUsed() const noexcept {
@@ -436,8 +444,13 @@ class ProcessMemoryBudget {
   // fails the way a try_lock did (dropped notifications cost waiters a full
   // poll slice).  Published only under hooks_mu_.
   std::atomic<uint64_t> release_listener_count_{0};
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
   std::atomic<std::shared_ptr<const std::vector<ReleaseListenerEntry>>>
       release_view_;
+#else
+  std::shared_ptr<const std::vector<ReleaseListenerEntry>> release_view_;
+#endif
 
   std::atomic<size_t> op_memory_override_bytes_{0};
   std::atomic<bool> always_spill_enabled_{false};

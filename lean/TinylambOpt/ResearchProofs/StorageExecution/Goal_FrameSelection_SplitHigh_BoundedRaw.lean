@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_febe587064
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SplitHigh_BoundedRaw
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_febe587064.V1 (sum_map_le)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_78e5337946.V1 (uleb_len)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
@@ -45,13 +47,6 @@ private theorem raw_len (xs : List Nat) :
   simp [raw, uleb_len, hfixed, Nat.mul_comm, Nat.add_assoc]
   omega
 
-private theorem sum_le_sum_pointwise {α : Type} (f g : α → Nat) (l : List α)
-    (h : ∀ x ∈ l, f x ≤ g x) : (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => simp
-  | cons x xs ih =>
-      simp only [List.map_cons, List.sum_cons]
-      exact Nat.add_le_add (h x (by simp)) (ih (by intro y hy; exact h y (by simp [hy])))
 
 /-! Greedy partitioning into runs of at most `cap` rows, built from the tail so
     that it traces the defining recursion of `parts`. -/
@@ -212,7 +207,7 @@ theorem sound_BoundedRaw : SplitHigh.BoundedRaw.Goal := by
   have hcharge_le : charge write 0 ps ≤ (ps.map (fun p => (raw p).length)).sum := by
     unfold charge
     simp only [Nat.zero_add]
-    exact sum_le_sum_pointwise (fun p => chosen write p) (fun p => (raw p).length) ps
+    exact sum_map_le (fun p => chosen write p) (fun p => (raw p).length) ps
       (by intro p hp; exact Nat.min_le_right _ _)
   have hraw_le : ∀ p ∈ ps, (raw p).length ≤ p.length * 4 + (1 + ubytes cap) := by
     intro p hp
@@ -244,7 +239,7 @@ theorem sound_BoundedRaw : SplitHigh.BoundedRaw.Goal := by
     calc
       (ps.map (fun p => (raw p).length)).sum ≤
           (ps.map (fun p => p.length * 4 + (1 + ubytes cap))).sum :=
-        sum_le_sum_pointwise (fun p => (raw p).length)
+        sum_map_le (fun p => (raw p).length)
           (fun p => p.length * 4 + (1 + ubytes cap)) ps hraw_le
       _ = xs.length * 4 + ps.length * (1 + ubytes cap) := by rw [hsum_add, hsum4]
   have hcount : ps.length ≤ pageLimit xs.length cap := by

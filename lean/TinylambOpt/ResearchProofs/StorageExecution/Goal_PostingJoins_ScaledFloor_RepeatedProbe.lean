@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419
 import TinylambOpt.ResearchGoals.StorageExecution.PostingJoins
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b66abdf3d6
 
 /-!
 Posting-list execution can use key and interval structure to reduce the rows it examines
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_PostingJoins_ScaledFloor_RepeatedProbe
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b66abdf3d6.V1 (width_pow_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V4 (optional_none optional_some)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V2 (optional_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_96a1c11419.V1 (Cut drop_take_eq_take_drop getD_eq_getElem getD_toArray lt_min_iff_of_ltu member_append member_optional_iff optional_ordered valid_lt valid_pairwise)
@@ -146,20 +148,6 @@ private theorem searchBound_cut {xs : Array Nat} (v fuel lo hi : Nat)
         obtain ⟨hc, hlb, hub⟩ := hres
         exact ⟨hc, hlb, by omega⟩
 
-private theorem width_pow_bound (n : Nat) : n < 2 ^ (width n + 1) := by
-  unfold width
-  by_cases h : n == 0
-  · have hn : n = 0 := by simpa using h
-    subst hn
-    simp
-  · have hne : n ≠ 0 := by intro hz; simp [hz] at h
-    simp [h]
-    have hlt : n < 2 ^ (n.log2 + 1) :=
-      (Nat.log2_lt hne).mp (Nat.lt_succ_self _)
-    have hpow : (2 : Nat) ^ (n.log2 + 1 + 1) = 2 * 2 ^ (n.log2 + 1) := by
-      rw [Nat.pow_succ]; omega
-    rw [hpow]
-    omega
 
 private theorem lower_cut {ys : List Nat} (hs : ys.Pairwise (· ≤ ·)) (v : Nat) :
     Cut ys v (lower ys v) ∧ lower ys v ≤ ys.length := by

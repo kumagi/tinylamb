@@ -77,7 +77,8 @@ bool TryParseDouble(std::string_view token, double* out) {
 
 bool TryParseInt64(std::string_view token, int64_t* out) {
   const char* end = token.data() + token.size();
-  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage): from_chars receives the explicit end pointer.
+  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage): from_chars
+  // receives the explicit end pointer.
   const auto result = std::from_chars(token.data(), end, *out);
   return result.ec == std::errc{} && result.ptr == end;
 }
@@ -122,7 +123,17 @@ StatusOr<NamedExpression> BindNamed(
     const std::vector<Value>& parameters, size_t* index) {
   ASSIGN_OR_RETURN(Expression, bound_expr,
                    (BindExpression(item.expression, parameters, index)));
-  return NamedExpression{item.name, std::move(bound_expr)};
+  NamedExpression out{item.name, std::move(bound_expr)};
+  if (item.star_modifiers) {
+    auto modifiers = std::make_shared<StarModifiers>(*item.star_modifiers);
+    for (StarReplaceItem& replace : modifiers->replace_items) {
+      ASSIGN_OR_RETURN(Expression, bound_replace,
+                       (BindExpression(replace.expression, parameters, index)));
+      replace.expression = std::move(bound_replace);
+    }
+    out.star_modifiers = std::move(modifiers);
+  }
+  return out;
 }
 
 StatusOr<std::shared_ptr<SelectStatement>> BindSelect(
@@ -145,7 +156,9 @@ StatusOr<Expression> BindExpression(
       }
       if (*index >= parameters.size()) {
         return Status(Status::kInvalidArgument,
-                      "SQL template parameter underflow");
+                      "SQL template parameter underflow at index " +
+                          std::to_string(*index) + " (parameters size " +
+                          std::to_string(parameters.size()) + ")");
       }
       Value parameter = parameters[(*index)++];
       // The extractor reads `date '...'` from the SQL text as a bare string and
@@ -660,7 +673,10 @@ StatusOr<int64_t> BindDepthBound(bool is_literal, int64_t fallback,
     return fallback;
   }
   if (*index >= parameters.size()) {
-    return Status(Status::kInvalidArgument, "SQL template parameter underflow");
+    return Status(Status::kInvalidArgument,
+                  "SQL template parameter underflow at index " +
+                      std::to_string(*index) + " (parameters size " +
+                      std::to_string(parameters.size()) + ")");
   }
   const Value& value = parameters[(*index)++];
   if (value.type != ValueType::kInt64) {
@@ -861,7 +877,8 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
   for (const auto& term : select.OrderBy()) {
     ASSIGN_OR_RETURN(Expression, hv17536_0,
                      (BindExpression(term.expression, parameters, index)));
-    order.push_back({std::move(hv17536_0), term.ascending, term.nulls_first});
+    order.push_back({std::move(hv17536_0), term.ascending, term.nulls_first,
+                     term.ordinal_resolved});
   }
 
   auto result = std::make_shared<SelectStatement>(

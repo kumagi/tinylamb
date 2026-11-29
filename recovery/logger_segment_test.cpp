@@ -42,7 +42,7 @@ size_t ReadMetaSegmentSize(const std::string& base) {
   if (body.size() != 20) {
     return 0;
   }
-  // Serialization is big-endian (common/serdes.cpp).
+  // Serialization is big-endian (common/serdes.hpp).
   uint32_t magic = 0;
   for (size_t i = 0; i < 4; ++i) {
     magic = (magic << 8) | static_cast<uint8_t>(body[i]);
@@ -126,13 +126,27 @@ TEST_F(LoggerSegmentTest, SegmentMetadataWrittenAndValidated) {
   ASSERT_SUCCESS(logger->Finish());
 
   // A corrupt sidecar must fail closed instead of silently re-reading a
-  // wrong geometry.
-  std::string body = ReadFile(Logger::SegmentMetadataPath(base_));
-  ASSERT_EQ(body.size(), 20U);
-  body[9] = static_cast<char>(body[9] ^ 0x40);
-  WriteFile(Logger::SegmentMetadataPath(base_), body);
-  auto corrupt = Logger::Create(base_, 4096, 1, 4096);
-  EXPECT_FALSE(corrupt.HasValue());
+  // wrong geometry. Verify CRC, version, and size corruption independently.
+  const std::string original = ReadFile(Logger::SegmentMetadataPath(base_));
+  ASSERT_EQ(original.size(), 20U);
+
+  // Flip a CRC byte while keeping magic, version, and segment size intact.
+  std::string bad_crc = original;
+  bad_crc[19] = static_cast<char>(bad_crc[19] ^ 0x01);
+  WriteFile(Logger::SegmentMetadataPath(base_), bad_crc);
+  EXPECT_FALSE(Logger::Create(base_, 4096, 1, 4096).HasValue());
+
+  // Flip the version field.
+  std::string bad_version = original;
+  bad_version[7] = static_cast<char>(bad_version[7] ^ 0x01);
+  WriteFile(Logger::SegmentMetadataPath(base_), bad_version);
+  EXPECT_FALSE(Logger::Create(base_, 4096, 1, 4096).HasValue());
+
+  // Flip a segment-size byte.
+  std::string bad_size = original;
+  bad_size[9] = static_cast<char>(bad_size[9] ^ 0x40);
+  WriteFile(Logger::SegmentMetadataPath(base_), bad_size);
+  EXPECT_FALSE(Logger::Create(base_, 4096, 1, 4096).HasValue());
 }
 
 TEST_F(LoggerSegmentTest, CreateWritesMetadataAndAppendsAcrossSegments) {

@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f76c76e3ba
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_DeltaBytes_ReorderNeighbors
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f76c76e3ba.V1 (edges_append getLast?_append_right getLast_cons_eq_getD)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (gen)
 
 open TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
@@ -33,37 +35,8 @@ private def probe (n : Nat) : Bool :=
 
 #eval probe 2
 
-private theorem getLast_cons_eq_getD (x : Nat) (xs : List Nat) :
-    (x :: xs).getLast (by simp) = xs.getLast?.getD x := by
-  have h := List.getLast?_eq_some_getLast (l := x :: xs) (by simp)
-  rw [List.getLast?_cons] at h
-  simpa using h.symm
 
-private theorem getLast?_append_right (a b : List Nat) (hb : b ≠ []) :
-    (a ++ b).getLast? = b.getLast? := by
-  rw [List.getLast?_append]
-  cases b with
-  | nil => contradiction
-  | cons y ys => simp [List.getLast?_cons]
 
-private theorem edges_append (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) :
-    edges (a ++ b) = edges a ++ ((a.getLast ha, b.head hb) :: edges b) := by
-  induction a with
-  | nil => contradiction
-  | cons x xs ih =>
-      cases xs with
-      | nil =>
-          cases b with
-          | nil => contradiction
-          | cons y ys => simp [edges]
-      | cons y ys =>
-          have ha' : y :: ys ≠ [] := by simp
-          have hih := ih ha'
-          cases b with
-          | nil => contradiction
-          | cons z zs =>
-              simp [edges] at hih ⊢
-              simpa [List.getLast_cons] using hih
 
 /-- The DeltaBytes summary is a monoid homomorphism from list append. -/
 private theorem stitch_agg : DeltaBytes.Stitch.Goal := by

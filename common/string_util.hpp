@@ -22,6 +22,9 @@ namespace tinylamb {
 [[nodiscard]] inline int64_t InstrEmptyTargetPosition(size_t length,
                                                       int64_t position,
                                                       int64_t occurrence) {
+  if (position == 0 || occurrence <= 0) {
+    return 0;
+  }
   const uint64_t start =
       position > 0 ? static_cast<uint64_t>(position - 1)
                    : static_cast<uint64_t>(-(position + 1));

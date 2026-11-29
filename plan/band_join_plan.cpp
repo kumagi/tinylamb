@@ -122,9 +122,9 @@ bool BandJoinPlan::IsOrderedBy(
 }
 
 void BandJoinPlan::Dump(std::ostream& o, int indent) const {
-  o << ToString() << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  o << Indent(static_cast<size_t>(std::max(indent, 0))) << ToString() << "\n";
   DumpChild(o, *left_, indent + 2);
-  o << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  o << "\n";
   DumpChild(o, *right_, indent + 2);
 }
 

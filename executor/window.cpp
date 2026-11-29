@@ -5,6 +5,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -181,6 +183,7 @@ bool WindowExecutor::EnsureComputed() {
     for (Row& input_row : input) {
       rows_.push_back(std::move(input_row));
     }
+    peak_resident_rows_ = std::max(peak_resident_rows_, rows_.size());
     buffered_input_ready_ = true;
   }
   if (!ComputeColumns()) {
@@ -272,6 +275,7 @@ bool WindowExecutor::NextChunk() {
       return false;
     }
     buffered_done_ = true;
+    peak_resident_rows_ = std::max(peak_resident_rows_, rows_.size());
     if (rows_.empty()) {
       exhausted_ = true;
       return false;
@@ -293,10 +297,21 @@ bool WindowExecutor::NextChunk() {
     }
     drained_ = true;
   }
+  // Release the previous spill chunk's memory and budget charge before reading
+  // the next file so at most one partition file is resident at a time.
+  rows_.clear();
+  rows_.shrink_to_fit();
+  resident_charge_.ReleaseAll();
   while (next_spill_ < spills_.size()) {
     SpillFile& file = spills_[next_spill_++];
     if (file.Empty()) {
       continue;
+    }
+    const size_t est_bytes = static_cast<size_t>(std::min<uint64_t>(
+        file.FileBytes(), std::numeric_limits<size_t>::max()));
+    QueryMemoryCharge chunk_charge;
+    if (!chunk_charge.TryAdd(est_bytes)) {
+      chunk_charge.Add(est_bytes);
     }
     StatusOr<std::vector<Row>> chunk = file.ReadAllRows();
     if (!chunk.HasValue()) {
@@ -309,6 +324,16 @@ bool WindowExecutor::NextChunk() {
     if (rows_.empty()) {
       continue;
     }
+    size_t chunk_bytes = 0;
+    for (const Row& row : rows_) {
+      chunk_bytes += EstimateRowBytes(row);
+    }
+    if (chunk_bytes > chunk_charge.Bytes()) {
+      chunk_charge.Add(chunk_bytes - chunk_charge.Bytes());
+    } else if (chunk_bytes < chunk_charge.Bytes()) {
+      chunk_charge.Release(chunk_charge.Bytes() - chunk_bytes);
+    }
+    resident_charge_ = std::move(chunk_charge);
     appended_columns_ = 0;
     peak_resident_rows_ = std::max(peak_resident_rows_, rows_.size());
     if (!ComputeColumns()) {
@@ -316,6 +341,8 @@ bool WindowExecutor::NextChunk() {
       // next file and emit rows after an error.
       next_spill_ = spills_.size();
       rows_.clear();
+      rows_.shrink_to_fit();
+      resident_charge_.ReleaseAll();
       exhausted_ = true;
       return false;
     }
@@ -330,6 +357,7 @@ size_t WindowExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   if (destination == nullptr || max_rows == 0) {
     return 0;
   }
+  destination->Reset();
   if (read_offset_ >= rows_.size() && !NextChunk()) {
     return 0;
   }

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -47,7 +48,7 @@ bool ParsePort(const char* text, uint16_t* port) {
 }
 
 bool ReadFileToString(const std::string& path, std::string& out) {
-  int fd = ::open(path.c_str(), O_RDONLY);
+  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return false;
   char buf[65536];
   out.clear();
@@ -97,7 +98,10 @@ std::string ReadAllPipe(int fd) {
   return out;
 }
 
-void HandleClient(int client_fd, const std::string& expected_token) {
+std::atomic<uint64_t> g_auth_failures{0};
+
+void HandleClient(int client_fd, const std::string& expected_token,
+                  const std::string& shm_root) {
   distcomp::TuneTcpSocket(client_fd);
   std::string req;
   while (distcomp::RecvFrame(client_fd, req)) {
@@ -107,14 +111,21 @@ void HandleClient(int client_fd, const std::string& expected_token) {
     // The frame carries cwd/argv that are passed straight to execvp, so
     // authenticate BEFORE parsing any of it. The coordinator prepends the
     // shared secret as the first field on this TCP hop; every other caller is
-    // dropped without spawning a process.
+    // dropped without spawning a process, with bounded backoff to rate-limit
+    // brute-force attempts.
     std::string token;
     if (!distcomp::ReadStr(p, end, token) ||
         !distcomp::SecretEquals(token, expected_token)) {
+      const uint64_t fails =
+          g_auth_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t delay_ms =
+          std::min<uint64_t>(5000, 250 * std::min<uint64_t>(fails, 20));
       std::cerr << "distcomp_worker: rejecting unauthenticated request on fd "
-                << client_fd << "\n";
+                << client_fd << " (backoff " << delay_ms << "ms)\n";
+      std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
       break;
     }
+    g_auth_failures.store(0, std::memory_order_relaxed);
 
     std::string cwd;
     uint32_t argc = 0;
@@ -136,20 +147,37 @@ void HandleClient(int client_fd, const std::string& expected_token) {
     if (!ok || argv.empty()) break;
 
     uint64_t seq = g_job_seq.fetch_add(1, std::memory_order_relaxed);
-    std::string shm_prefix = "/dev/shm/distcomp_" + std::to_string(::getpid()) +
-                             "_" + std::to_string(seq);
+    std::string shm_prefix = shm_root + "/job_" + std::to_string(seq);
     std::string tmp_o = shm_prefix + ".o";
     std::string tmp_d = shm_prefix + ".d";
 
     bool has_o = false;
     bool has_d = false;
+    bool has_md = false;
+    bool has_mt = false;
+    std::string orig_o;
     std::vector<std::string> mod_argv = argv;
     for (size_t i = 1; i < mod_argv.size(); ++i) {
       if (mod_argv[i] == "-o" && i + 1 < mod_argv.size()) {
+        orig_o = mod_argv[i + 1];
         mod_argv[i + 1] = tmp_o;
         has_o = true;
         ++i;
-      } else if (mod_argv[i].rfind("-o", 0) == 0 && mod_argv[i].size() > 2) {
+      } else if (mod_argv[i].rfind("-o", 0) == 0 && mod_argv[i].size() > 2 &&
+                 mod_argv[i].rfind("-opt-", 0) != 0 &&
+                 mod_argv[i].find('=') == std::string::npos &&
+                 ([](const std::string& path) {
+                   auto ends_with = [&](const char* suffix) {
+                     const size_t n = std::strlen(suffix);
+                     return path.size() >= n &&
+                            path.compare(path.size() - n, n, suffix) == 0;
+                   };
+                   return path.find('/') != std::string::npos ||
+                          ends_with(".o") || ends_with(".obj") ||
+                          ends_with(".lo") || ends_with(".os") ||
+                          ends_with(".pch") || ends_with(".gch");
+                 })(mod_argv[i].substr(2))) {
+        orig_o = mod_argv[i].substr(2);
         mod_argv[i] = "-o" + tmp_o;
         has_o = true;
       } else if (mod_argv[i] == "-MF" && i + 1 < mod_argv.size()) {
@@ -159,15 +187,45 @@ void HandleClient(int client_fd, const std::string& expected_token) {
       } else if (mod_argv[i].rfind("-MF", 0) == 0 && mod_argv[i].size() > 3) {
         mod_argv[i] = "-MF" + tmp_d;
         has_d = true;
+      } else if (mod_argv[i] == "-MD" || mod_argv[i] == "-MMD") {
+        has_md = true;
+      } else if ((mod_argv[i] == "-MT" || mod_argv[i] == "-MQ") &&
+                 i + 1 < mod_argv.size()) {
+        has_mt = true;
+        ++i;
+      } else if ((mod_argv[i].rfind("-MT", 0) == 0 ||
+                  mod_argv[i].rfind("-MQ", 0) == 0) &&
+                 mod_argv[i].size() > 3) {
+        has_mt = true;
       }
     }
+    if (has_md && !has_d) {
+      mod_argv.push_back("-MF");
+      mod_argv.push_back(tmp_d);
+      has_d = true;
+    }
+    if (has_md && !has_mt && !orig_o.empty()) {
+      mod_argv.push_back("-MT");
+      mod_argv.push_back(orig_o);
+    }
+
+    if (cwd.empty()) {
+      break;
+    }
+
+    // Build argv pointer array BEFORE fork() so the child performs no heap
+    // allocations in a multithreaded process after fork().
+    std::vector<char*> c_args;
+    c_args.reserve(mod_argv.size() + 1);
+    for (auto& s : mod_argv) c_args.push_back(s.data());
+    c_args.push_back(nullptr);
 
     int out_pipe[2];
     int err_pipe[2];
-    if (::pipe(out_pipe) != 0) {
+    if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
       break;
     }
-    if (::pipe(err_pipe) != 0) {
+    if (::pipe2(err_pipe, O_CLOEXEC) != 0) {
       // The first pipe was created; close it before leaving the loop.
       ::close(out_pipe[0]);
       ::close(out_pipe[1]);
@@ -198,48 +256,19 @@ void HandleClient(int client_fd, const std::string& expected_token) {
       continue;
     }
     if (pid == 0) {
-      ::close(out_pipe[0]);
-      ::close(err_pipe[0]);
+      // Restore default SIGPIPE so compiler children do not inherit SIG_IGN.
+      std::signal(SIGPIPE, SIG_DFL);
       ::dup2(out_pipe[1], STDOUT_FILENO);
       ::dup2(err_pipe[1], STDERR_FILENO);
-      ::close(out_pipe[1]);
-      ::close(err_pipe[1]);
-      if (!cwd.empty()) {
-        if (::chdir(cwd.c_str()) != 0) {
-          std::perror("chdir");
-          ::_exit(127);
-        }
+      if (::chdir(cwd.c_str()) != 0) {
+        ::_exit(127);
       }
-      std::vector<char*> c_args;
-      c_args.reserve(mod_argv.size() + 1);
-      for (auto& s : mod_argv) c_args.push_back(s.data());
-      c_args.push_back(nullptr);
       ::execvp(c_args[0], c_args.data());
-      std::perror("execvp");
       ::_exit(127);
     }
 
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
-
-    if (pid < 0) {
-      // fork() failed: never reach waitpid(-1) below — it would reap a child
-      // belonging to a sibling compile thread and corrupt its exit status.
-      const int fork_errno = errno;
-      ::close(out_pipe[0]);
-      ::close(err_pipe[0]);
-      std::string resp;
-      distcomp::AppendI32(resp, 1);
-      distcomp::AppendStr(resp, "");
-      distcomp::AppendStr(
-          resp, std::string("fork failed: ") + ::tinylamb::platform::StrError(fork_errno));
-      distcomp::AppendStr(resp, "");
-      distcomp::AppendStr(resp, "");
-      if (!distcomp::SendFrame(client_fd, resp)) {
-        break;
-      }
-      continue;
-    }
 
     std::string out_str;
     std::string err_str;
@@ -321,17 +350,36 @@ int main(int argc, char** argv) {
       bind_ip = argv[++i];
     } else if (arg == "--token" && i + 1 < argc) {
       expected_token = argv[++i];
+      // Scrub plaintext secret from /proc/<pid>/cmdline.
+      std::memset(argv[i], 0, std::strlen(argv[i]));
     }
   }
   // Fail closed: without a shared secret this socket would let any TCP
   // peer choose an arbitrary argv/cwd for execvp (remote code execution).
   if (expected_token.empty()) {
     std::cerr << "distcomp_worker: a shared secret is required; set "
-                 "DISTCOMP_TOKEN or pass --token\n";
+                 "DISTCOMP_TOKEN (or pass --token, which overrides "
+                 "DISTCOMP_TOKEN)\n";
     return 1;
   }
+  // Private 0700 per-worker directory in /dev/shm prevents predictable temp
+  // paths and symlink attacks by other local users.
+  std::string shm_template = "/dev/shm/distcomp_XXXXXX";
+  char* shm_dir_c = ::mkdtemp(shm_template.data());
+  if (shm_dir_c == nullptr) {
+    std::perror("mkdtemp /dev/shm/distcomp_XXXXXX");
+    return 1;
+  }
+  const std::string shm_root(shm_dir_c);
+  struct ShmDirGuard {
+    std::string path;
+    ~ShmDirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } shm_guard{shm_root};
 
-  int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+  int srv = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (srv < 0) {
     std::perror("socket");
     return 1;
@@ -361,7 +409,7 @@ int main(int argc, char** argv) {
   std::cout << "distcomp_worker listening on " << bind_ip << ":" << port
             << std::endl;
   for (;;) {
-    int cfd = ::accept(srv, nullptr, nullptr);
+    int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
       if (errno == EINTR) continue;
       std::perror("accept");
@@ -374,9 +422,9 @@ int main(int argc, char** argv) {
       continue;
     }
     try {
-      std::thread([cfd, token = expected_token] {
+      std::thread([cfd, token = expected_token, shm_root] {
         try {
-          HandleClient(cfd, token);
+          HandleClient(cfd, token, shm_root);
         } catch (const std::exception& error) {
           std::cerr << "distcomp worker: " << error.what() << '\n';
           ::close(cfd);

@@ -47,6 +47,9 @@ namespace tinylamb {
 
 class SelectStatement;
 struct SetOperationTree;
+inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
+                                              const SetOperationTree* tree,
+                                              const SelectStatement* self);
 
 // Metadata needed by the relational executor for WITH RECURSIVE.  The
 // recursive body remains a normal SelectStatement; these fields identify the
@@ -338,6 +341,12 @@ class CreateTableStatement : public Statement {
   // Empty = the clause was not given.
   void SetEngine(std::string engine) { engine_ = std::move(engine); }
   [[nodiscard]] const std::string& Engine() const { return engine_; }
+  void SetPrimaryKeyColumns(std::vector<std::string> cols) {
+    primary_key_columns_ = std::move(cols);
+  }
+  [[nodiscard]] const std::vector<std::string>& PrimaryKeyColumns() const {
+    return primary_key_columns_;
+  }
 
   void Dump(std::ostream& o) const override {
     o << "table=" << table_name_;
@@ -389,6 +398,7 @@ class CreateTableStatement : public Statement {
   bool if_not_exists_ = false;
   bool or_replace_ = false;
   std::string engine_;
+  std::vector<std::string> primary_key_columns_;
 };
 
 // CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS <query>.  The result is
@@ -452,8 +462,8 @@ class CreateViewStatement : public Statement {
   [[nodiscard]] const std::string& QueryText() const { return query_text_; }
   void Dump(std::ostream& o) const override {
     o << "view=" << view_name_ << (or_replace_ ? " or_replace" : "")
-      << (if_not_exists_ ? " if_not_exists" : "")
-      << (is_temp_ ? " temp" : "") << " AS " << query_text_;
+      << (if_not_exists_ ? " if_not_exists" : "") << (is_temp_ ? " temp" : "")
+      << " AS " << query_text_;
   }
 
  private:
@@ -508,8 +518,7 @@ class CreateObjectStatement : public Statement {
   }
   void Dump(std::ostream& o) const override {
     o << "create_object=" << StatementTypeName(Type())
-      << " has_side_effect=" << static_cast<bool>(side_effect_)
-      << " result=[";
+      << " has_side_effect=" << static_cast<bool>(side_effect_) << " result=[";
     for (size_t i = 0; i < result_projection_.size(); ++i) {
       if (i != 0U) {
         o << ", ";
@@ -570,14 +579,18 @@ class SelectStatement : public Statement {
     // Present when the SQL spelled out NULLS FIRST / NULLS LAST; absent keeps
     // the engine default (NULLS FIRST on ASC, NULLS LAST on DESC).
     std::optional<bool> nulls_first;
+    // Set once an ORDER BY ordinal has been substituted with its SELECT-list
+    // expression so downstream passes do not re-interpret an integer-literal
+    // projection as a second ordinal.
+    bool ordinal_resolved{false};
   };
 
   SelectStatement() : Statement(StatementType::kSelect) {}
   SelectStatement(std::vector<NamedExpression> select_list,
                   std::vector<std::string> from_clause, Expression where_clause,
                   std::vector<OrderByTerm> order_by = {},
-                  std::optional<size_t> limit = std::nullopt,
-                  size_t offset = 0, bool distinct = false)
+                  std::optional<size_t> limit = std::nullopt, size_t offset = 0,
+                  bool distinct = false)
       : Statement(StatementType::kSelect),
         select_list_(std::move(select_list)),
         from_clause_(std::move(from_clause)),
@@ -934,6 +947,17 @@ class SelectStatement : public Statement {
     for (const NamedExpression& item : select_list_) {
       append_string(item.name);
       append_expression(append_expression, item.expression);
+      if (item.star_modifiers) {
+        stream << "star_mod;ex=";
+        for (const std::string& ex : item.star_modifiers->except_columns) {
+          append_string(ex);
+        }
+        stream << "rep=";
+        for (const StarReplaceItem& rep : item.star_modifiers->replace_items) {
+          append_string(rep.column);
+          append_expression(append_expression, rep.expression);
+        }
+      }
     }
     stream << "from;";
     for (const std::string& table : from_clause_) {
@@ -1031,8 +1055,9 @@ class SelectStatement : public Statement {
     }
     stream << "union_flags;" << union_distinct_ << ':' << union_by_name_
            << ";struct;" << as_struct_ << ";complex;" << complex_
-           << ";forupdate;" << for_update_ << ";tree;"
-           << static_cast<const void*>(set_operation_tree_.get()) << ';';
+           << ";forupdate;" << for_update_ << ";tree;";
+    AppendSetOperationTreeFingerprint(stream, set_operation_tree_.get(), this);
+    stream << ';';
     return stream.str();
   }
   void Dump(std::ostream& o) const override {
@@ -1225,6 +1250,39 @@ struct SetOperationTree {
   bool disjoint_ordered_by_head{false};
 };
 
+inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
+                                              const SetOperationTree* tree,
+                                              const SelectStatement* self) {
+  if (tree == nullptr) {
+    stream << "<null>";
+    return;
+  }
+  stream << "g=" << tree->grouped << ";d=" << tree->disjoint_ordered_by_head
+         << ";first=";
+  if (tree->first == nullptr) {
+    stream << "<null>";
+  } else if (tree->first.get() == self) {
+    stream << "<self>";
+  } else {
+    stream << tree->first->Fingerprint();
+  }
+  stream << ";branches=" << tree->branches.size() << ';';
+  for (size_t i = 0; i < tree->branches.size(); ++i) {
+    stream << (i < tree->kinds.size()
+                   ? static_cast<int>(tree->kinds[i])
+                   : static_cast<int>(SetOperationKind::kUnionAll))
+           << ':';
+    if (tree->branches[i] == nullptr) {
+      stream << "<null>";
+    } else if (tree->branches[i].get() == self) {
+      stream << "<self>";
+    } else {
+      stream << tree->branches[i]->Fingerprint();
+    }
+    stream << ';';
+  }
+}
+
 enum class InsertMode : uint8_t { kDefault, kIgnore, kUpdate, kReplace };
 
 class InsertStatement : public Statement {
@@ -1281,8 +1339,9 @@ class InsertStatement : public Statement {
     if (!columns_.empty()) {
       o << " columns=[";
       for (size_t i = 0; i < columns_.size(); ++i) {
-        if (i != 0U) { o << ", ";
-}
+        if (i != 0U) {
+          o << ", ";
+        }
         o << columns_[i];
       }
       o << "]";
@@ -1542,6 +1601,9 @@ class DeleteStatement : public Statement {
       o << *where_clause_;
     } else {
       o << "(null)";
+    }
+    if (assert_rows_modified_ >= 0) {
+      o << " assert_rows_modified=" << assert_rows_modified_;
     }
   }
 

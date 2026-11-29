@@ -558,15 +558,22 @@ struct AffinePatch {
   return std::nullopt;
 }
 
-// SeekIntervals: exact half-open distance-band seek range `[center - d, center
+// SeekIntervals: exact closed distance-band seek range `[center - d, center
 // + d]` clipped to `[lower_bound, upper_bound]`.
 [[nodiscard]] constexpr std::pair<int64_t, int64_t> ClippedDistanceBandSeek(
     int64_t center, int64_t dist, int64_t lower_bound,
     int64_t upper_bound) noexcept {
-  const int64_t lo = std::max(lower_bound, center - dist);
-  const int64_t hi = std::min(upper_bound, center + dist);
-  return lo <= hi ? std::pair<int64_t, int64_t>{lo, hi}
-                  : std::pair<int64_t, int64_t>{1, 0};
+  if (dist < 0 || lower_bound > upper_bound) {
+    return {1, 0};
+  }
+  const __int128 lo128 =
+      std::max<__int128>(lower_bound, static_cast<__int128>(center) - dist);
+  const __int128 hi128 =
+      std::min<__int128>(upper_bound, static_cast<__int128>(center) + dist);
+  if (lo128 > hi128) {
+    return {1, 0};
+  }
+  return {static_cast<int64_t>(lo128), static_cast<int64_t>(hi128)};
 }
 
 }  // namespace tinylamb::benchmark_rematch

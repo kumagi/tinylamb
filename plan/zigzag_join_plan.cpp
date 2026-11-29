@@ -112,9 +112,10 @@ bool ZigZagJoinPlan::IsOrderedBy(
 }
 
 void ZigZagJoinPlan::Dump(std::ostream& output, int indent) const {
-  output << ToString() << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  output << Indent(static_cast<size_t>(std::max(indent, 0))) << ToString()
+         << "\n";
   DumpChild(output, *left_, indent + 2);
-  output << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  output << "\n";
   DumpChild(output, *right_, indent + 2);
 }
 

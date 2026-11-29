@@ -28,7 +28,7 @@ class Transaction;
 // page carries no version chains needs no heap fetch at all.  A position on a
 // chain-bearing page falls back to the heap read (which resolves the snapshot
 // version), and a position that is not in every participant's range is
-// dropped -- the intersection is exactly the rows every participating
+// dropped -- the intersection is a superset of the rows every participating
 // conjunct admits, and the predicate recheck on the covered columns decides
 // the rest.
 //
@@ -79,7 +79,7 @@ class MultiIndexCoveringScan : public ExecutorBase {
   };
 
   void Build();
-  static void FillFromImage(Row* values, const Participant& participant,
+  static bool FillFromImage(Row* values, const Participant& participant,
                             const Row& image);
   [[nodiscard]] StatusOr<Row> AssembleFromHeap(const Row& heap_row) const;
 
@@ -91,6 +91,7 @@ class MultiIndexCoveringScan : public ExecutorBase {
   std::vector<Expression> where_conjuncts_;
   std::vector<slot_t> output_slots_;
   Schema output_schema_;
+  bool all_slots_covered_{false};
   std::unordered_map<RowPosition, Candidate> candidates_;
   std::vector<RowPosition> positions_;
   size_t next_position_{0};

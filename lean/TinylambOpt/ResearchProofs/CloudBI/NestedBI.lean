@@ -1,6 +1,9 @@
 import TinylambOpt.ResearchGoals.CloudBI.NestedBI
 import TinylambOpt.ResearchProofs.CloudBI.Common
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_14617b046e
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b7d9b06c46
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_8139b7f0ce
 
 /-!
 These models describe SQL scans and aggregates over file metadata and selected column
@@ -24,6 +27,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.CloudBI.NestedBI
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_8139b7f0ce.V1 (beq_comm)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b7d9b06c46.V1 (natbeq_true)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_36813116b8.V1 (bool_eq_false_of_not)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_14617b046e.V1 (filter_all_true)
 
 open TinylambOpt.ResearchGoals.AnalyticsWorkloads
@@ -34,10 +40,7 @@ open TinylambOpt.ResearchProofs.CloudBI.Helpers
 
 private theorem scale_eq_scaleT (a : Totals) (n : Nat) : scale a n = scaleT a n := rfl
 
-private theorem natbeq_swap (a b : Nat) : (a == b) = (b == a) := by
-  cases h : a == b <;> cases h' : b == a <;> simp_all (config := { decide := true })
 
-private theorem natbeq_true {a b : Nat} (h : (a == b) = true) : a = b := by simpa using h
 
 private theorem natbeq_false_of_ne {a b : Nat} (h : a ≠ b) : (a == b) = false := by
   cases h' : a == b <;> simp_all (config := { decide := true })
@@ -511,10 +514,6 @@ private theorem lenbeq0 {l : List α} :
   | succ m =>
       exact ⟨fun hz => absurd hz Bool.false_ne_true, fun hf => absurd hf (Nat.succ_ne_zero m)⟩
 
-private theorem bool_not_true {b : Bool} (h : ¬(b = true)) : b = false := by
-  cases b with
-  | true => exact absurd rfl h
-  | false => rfl
 
 private theorem finish_congr {xs ys : List (Option Int)}
     (he : (xs.filterMap id = []) ↔ (ys.filterMap id = []))

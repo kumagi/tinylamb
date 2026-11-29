@@ -49,10 +49,9 @@ the server CMake target is not restricted to Linux.
   there is no hard 1M-row result cap; large results are governed by query memory grants. `StatusCode::kMemoryLimitExceeded`
   maps to PostgreSQL SQLSTATE `53200` (`out_of_memory`), and `kNoSpace` maps to
   `53100` (`disk_full`). An unset `read_worker_threads` uses hardware concurrency (1–16 workers).
-  An explicit zero leaves no worker: only read-only queries run inline;
-  session tasks (DML, BEGIN/COMMIT/ROLLBACK, cleanup) have no consumer and
-  are answered with `53000 no read workers available` instead of running
-  inline.
+  An explicit zero starts no worker threads: reads, DML/transactions, and
+  cleanup tasks all run inline on the event loop (`53000` is only returned if a
+  worker-dispatched task races with server shutdown).
 
 Catalog changes stay on epoll and fail with SQLSTATE 55006 while a foreign
 transaction block or worker task/completion/cleanup is outstanding. There is
@@ -63,8 +62,10 @@ commit messages are queued behind them.
 
 ## Contract to preserve
 
-Simple-Query multi-statement + streaming responses. Do not claim full
-protocol compatibility — extended-protocol support does not exist.
+Simple-Query multi-statement + Extended-Query (`Parse`/`Bind`/`Describe`/
+`Execute`/`Close`/`Sync`/`Flush`) + streaming responses (Text and Binary result
+formats). Do not claim full PostgreSQL wire compatibility — unsupported
+frontend message types are rejected with `0A000`.
 `Execute`/`Prepare` on `SqlEngine` is the only DB entry; no direct storage
 calls from here. One registered exception: `--force`/`force_recovery` sets
 the process-static `RecoveryManager::SetTornTailTruncationAllowed(true)`.

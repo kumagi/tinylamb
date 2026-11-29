@@ -197,7 +197,6 @@ uint32_t SelectIntegerRange(const LSTableColumnBlock& col, uint32_t count,
   return selected;
 }
 
-
 Value ReadLSTableCellValue(const LSTableColumnBlock& col, uint32_t r) {
   if (col.IsNull(r) || col.type == ValueType::kNull) {
     return {};
@@ -942,7 +941,8 @@ bool TryParallelTableScan(
       }
       const Column& col = result_schema.GetColumn(pred.column);
       const bool int_ok =
-          pred.int_payload && !col.IsUnsigned() &&
+          pred.int_payload && !pred.constant.IsNull() &&
+          !pred.constant.IsUnsigned() && !col.IsUnsigned() &&
           (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate);
       const bool dbl_ok =
           pred.double_payload && col.Type() == ValueType::kDouble;
@@ -956,7 +956,8 @@ bool TryParallelTableScan(
       if (!morsel_filter_batch_ok) {
         break;
       }
-      if (pm.negated || pm.column >= result_schema.ColumnCount() ||
+      if (pm.negated || pm.packed_pair_col2.has_value() ||
+          pm.column >= result_schema.ColumnCount() ||
           (pm.runtime_filter == nullptr && pm.values == nullptr)) {
         morsel_filter_batch_ok = false;
         break;
@@ -1234,8 +1235,10 @@ bool TryParallelTableScan(
       has_post_simple_filter && !worker_filter_disabled
           ? CompileWorkerFilter(*scan_filter, result_schema)
           : WorkerScanFilterPrograms{};
-  std::vector<std::vector<Row>> deferred_rows(worker_programs.complete ? workers
-                                                                       : 0);
+  std::vector<Relation> deferred_rows(worker_programs.complete ? workers : 0);
+  for (Relation& deferred : deferred_rows) {
+    deferred.schema = result_schema;
+  }
   std::mutex error_mu;
   Status error_ex{Status::kSuccess};
   std::optional<std::vector<slot_t>> proj_opt;
@@ -1254,7 +1257,9 @@ bool TryParallelTableScan(
                                                  compare.constant);
       })) {
     result->schema = result_schema;
-    *error = Status::kSuccess;
+    if (error != nullptr) {
+      *error = Status::kSuccess;
+    }
     return true;
   }
 
@@ -4141,8 +4146,9 @@ bool TryParallelTableScan(
                   }
                   continue;
                 }
-                if (pred.negated || pred.values == nullptr ||
-                    pred.values->Empty()) {
+                // Packed pair bounds are in the combined key domain.
+                if (pred.negated || pred.packed_pair_col2.has_value() ||
+                    pred.values == nullptr || pred.values->Empty()) {
                   continue;
                 }
                 const slot_t full_col = to_full_col(pred.column);
@@ -4977,7 +4983,7 @@ bool TryParallelTableScan(
                     case 1:
                       break;
                     default:
-                      deferred_rows[w].push_back(std::move(row));
+                      deferred_rows[w].AddRow(std::move(row));
                       continue;
                   }
                 } else if (filter_during_scan && scan_filter &&
@@ -5342,7 +5348,7 @@ bool TryParallelTableScan(
               case 1:
                 break;
               default:
-                deferred_rows[w].push_back(std::move(*iterator));
+                deferred_rows[w].AddRow(std::move(*iterator));
                 matches = false;
                 break;
             }
@@ -5415,8 +5421,10 @@ bool TryParallelTableScan(
     bool deferred_chunk_init = false;
     for (size_t w = 0; w < workers; ++w) {
       merged->AppendTable(std::move(worker_columnar[w]));
-      if (w < deferred_rows.size() && !deferred_rows[w].empty()) {
-        for (Row& row : deferred_rows[w]) {
+      if (w < deferred_rows.size() && deferred_rows[w].TotalRows() > 0) {
+        record_error(deferred_rows[w].FinishSpill());
+        record_error(deferred_rows[w].GetStatus());
+        record_error(deferred_rows[w].ForEachRow([&](const Row& row) {
           Status deferred_error{Status::kSuccess};
           if (MatchScanFilter(row, result_schema, *scan_filter, outer, context,
                               ctes, &deferred_error)) {
@@ -5527,8 +5535,8 @@ bool TryParallelTableScan(
           if (!deferred_error.ok()) {
             record_error(std::move(deferred_error));
           }
-        }
-        deferred_rows[w].clear();
+        }));
+        deferred_rows[w].ResetContents();
       }
       record_error(shards[w].GetStatus());
       shards[w].ResetContents();
@@ -5578,7 +5586,7 @@ bool TryParallelTableScan(
     if (can_parallel_merge) {
       for (size_t w = 0; w < workers; ++w) {
         if (shards[w].HasSpill() ||
-            (w < deferred_rows.size() && !deferred_rows[w].empty())) {
+            (w < deferred_rows.size() && deferred_rows[w].TotalRows() > 0)) {
           can_parallel_merge = false;
           break;
         }
@@ -5625,19 +5633,21 @@ bool TryParallelTableScan(
       // Workers decided every row except the deferred ones; move results and
       // re-check the deferred rows with the contextual evaluator.
       for (size_t w = 0; w < workers; ++w) {
-        if (w < deferred_rows.size()) {
-          for (Row& row : deferred_rows[w]) {
+        if (w < deferred_rows.size() && deferred_rows[w].TotalRows() > 0) {
+          record_error(deferred_rows[w].FinishSpill());
+          record_error(deferred_rows[w].GetStatus());
+          record_error(deferred_rows[w].ForEachRow([&](const Row& row) {
             Status deferred_error{Status::kSuccess};
             if (MatchScanFilter(row, result_schema, *scan_filter, outer,
                                 context, ctes, &deferred_error)) {
-              result->AddRow(std::move(row));
+              result->AddRow(Row(row));
               record_error(result->GetStatus());
             }
             if (!deferred_error.ok() && error != nullptr && error->ok()) {
               *error = std::move(deferred_error);
             }
-          }
-          deferred_rows[w].clear();
+          }));
+          deferred_rows[w].ResetContents();
         }
         record_error(shards[w].FinishSpill());
         if (!shards[w].HasSpill()) {

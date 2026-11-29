@@ -451,9 +451,14 @@ void AppendSideSingleRowToColumnarChunk(const ColumnarChunk& single_src,
   const size_t ncols = schema.ColumnCount();
   Value v;
   for (size_t c = 0; c < ncols; ++c) {
+    ColumnarColumn out;
+    if (c >= single_src.columns.size()) {
+      out.SetConstantNull(schema.GetColumn(c).Type(), false, false, row_count);
+      dst->columns.push_back(std::move(out));
+      continue;
+    }
     const ColumnarColumn& src = single_src.columns[c];
     src.WriteValueInto(0, &v);
-    ColumnarColumn out;
     const bool scalar_ok =
         !v.IsNull() && !v.IsCaseInsensitive() && v.type != ValueType::kArray &&
         (v.type == ValueType::kVarChar
@@ -3158,6 +3163,54 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
         out_table->total_rows += batch.size();
         emit_unmatched_slice(batch, &out_table->chunks);
       }
+    }
+  }
+
+  // A lazy `kGathered` ColumnarTable hides wide-row fan-out (e.g. a 300-row
+  // self-join with 6 KiB VARCHAR columns expanding to 30k x 12 KiB = 360 MiB)
+  // behind a tiny gather index. Sample the actual output rows; if wide output
+  // rows would exceed Relation::kMaxResidentRelationBytes, stream `out_table`
+  // directly into a spilled Relation in O(1) RAM instead of discarding the
+  // computed join result or forcing a 360 MiB resident materialization.
+  if (out_table != nullptr && out_table->total_rows > 0) {
+    size_t sampled_rows = 0;
+    size_t sampled_bytes = 0;
+    Row scratch;
+    for (const ColumnarChunk& ch : out_table->chunks) {
+      if (ch.rows == 0) {
+        continue;
+      }
+      const size_t step = std::max<size_t>(1, ch.rows / 4);
+      for (size_t r = 0; r < ch.rows && sampled_rows < 8; r += step) {
+        ch.MaterializeRowInto(r, &scratch);
+        sampled_bytes += EstimateRowBytes(scratch);
+        ++sampled_rows;
+      }
+      if (sampled_rows >= 8) {
+        break;
+      }
+    }
+    const size_t avg_out_row =
+        sampled_rows > 0 ? (sampled_bytes / sampled_rows) : 0;
+    if (avg_out_row > 512 && avg_out_row > Relation::kMaxResidentRelationBytes /
+                                               out_table->total_rows) {
+      Relation spilled_out = FinalizeColumnarJoinResult(
+          context, result_schema, std::move(using_columns), stats_seed,
+          total_comparisons, nullptr);
+      spilled_out.peak_intermediate_rows =
+          std::max(spilled_out.peak_intermediate_rows, out_table->total_rows);
+      spilled_out.EnsureSpill();
+      for (const ColumnarChunk& ch : out_table->chunks) {
+        for (size_t r = 0; r < ch.rows; ++r) {
+          ch.MaterializeRowInto(r, &scratch);
+          spilled_out.AddRow(std::move(scratch));
+          scratch = Row();
+        }
+      }
+      if (spilled_out.GetStatus() != Status::kSuccess) {
+        return spilled_out.GetStatus();
+      }
+      return std::optional<Relation>{std::move(spilled_out)};
     }
   }
 

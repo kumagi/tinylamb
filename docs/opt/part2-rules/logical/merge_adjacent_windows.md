@@ -42,7 +42,7 @@ graph TD
 変換ラムダ内で以下のガード条件を厳格に判定します。
 
 1. **演算子とノード形状**: 外側式が `kWindow` であり単一の子を持つこと。また、内側グループ内に `kWindow` で子を1 つ持ち、その子が親グループ自身でない代替式が存在すること（自己循環の防止）。
-2. **PARTITION BY の完全一致**: 両ノードのパーティションキーの要素数が一致し、各キー式の文字列表現（`ToString()`）が完全に一致すること。
+2. **PARTITION BY の完全一致**: 両ノードのパーティションキーの要素数が一致し、各キー式の文字列表現（`ToString()`）が完全に一致すること。明示的に与えられた IR で `partition_by` の要素が null になり得るため、null 要素は `"<null>"` に正規化した上で安全に比較します（双方とも null なら一致とみなします）。
 
    ```cpp
              if (expression.partition_by.size() !=
@@ -51,8 +51,15 @@ graph TD
              }
              bool part_match = true;
              for (size_t i = 0; i < expression.partition_by.size(); ++i) {
-               if (expression.partition_by[i]->ToString() !=
-                   inner_win.partition_by[i]->ToString()) {
+               const std::string lhs =
+                   expression.partition_by[i]
+                       ? expression.partition_by[i]->ToString()
+                       : std::string("<null>");
+               const std::string rhs =
+                   inner_win.partition_by[i]
+                       ? inner_win.partition_by[i]->ToString()
+                       : std::string("<null>");
+               if (lhs != rhs) {
                  part_match = false;
                  break;
                }

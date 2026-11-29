@@ -1,0 +1,10 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795841657906484
+-- profile: pool=131072 columnar=262144 opmem=0 spill=1 temp=0 route=0
+-- failure: hang / q :: multi-column uncorrelated (a.g, a.t) IN (SELECT b.g, b.t FROM t0 b) must hash-probe in O(N+M) instead of O(N*M)
+create t0 2 7 1 2 11 1
+create t2 50 2 20
+ins_bulk t0 1 1500 667
+ins_bulk t2 1 1500 10
+commit
+q ord=0 heavy=0 take=-1 nv=2 vs=1060448584 ex=0 snap=0 :: SELECT a.k AS c1, a.v AS c2, a.t AS c3 FROM t2 a WHERE (a.g, a.t) IN (SELECT b.g, b.t FROM t0 b) AND a.t = 'A'

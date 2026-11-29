@@ -76,7 +76,7 @@ if (kind == JoinAlternativeKind::kSemi ||
 }
 ```
 
-プラン構築時には `MergeJoinPlan` に対し、結合種別として `AntiJoinKind()`、残余述語として `merge_residual` を引き渡します。局所コストは両入力の走査コストに、ソート順が不足している場合に挿入される `SortPlan` のソートコストを加算した値となります。
+プラン構築時には `MergeJoinPlan` に対し、結合種別として `AntiJoinKind()`、残余述語として `merge_residual` を引き渡します。局所コストは両入力の走査コスト $|L| + |R|$ を基準とし、両入力がすでに結合キー順に整列済みかつ $\max(|L|, |R|) \ge 1024$（`kOrderedMergeJoinRowsThreshold`）の場合は 20% 割引（`local_cost *= 0.8`）を適用したうえで、ソート順が不足している場合に挿入される `SortPlan` のソートコストを加算した値となります。
 
 ## 最適化効果
 

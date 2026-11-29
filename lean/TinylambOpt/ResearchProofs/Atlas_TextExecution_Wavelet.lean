@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_c2baff094b
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_48bb20154f
 import TinylambOpt.ResearchGoals.Atlas.TextExecution
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0ce965de83
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_b498b77fb6
 
 /-!
 SQL string predicates can use encoded or summarized text when the modeled match,
@@ -24,6 +25,7 @@ Proved
   pairs (upper bit a) (upper bit b)`
 -/
 namespace TinylambOpt.ResearchProofs.Atlas.TextExecution.Wavelet
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_b498b77fb6.V1 (leBool_trans)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_0ce965de83.V1 (filter_take_drop)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_c2baff094b.V1 (filter_take_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_48bb20154f.V1 (filter_eq_nil_of_all filter_eq_self_of_all lt_two_pow_of_testBit_false testBit_true_of_upper two_pow_pos)
@@ -174,10 +176,6 @@ private theorem map_mod_add_eq_self (d : Nat) (us : Word)
         exact h z (by simp [hz])
       simp [mod_add_two_pow_of_upper hybit hy.2, ih ht]
 
-private theorem leBool_trans (a b c : Nat) (hab : decide (a ≤ b) = true)
-    (hbc : decide (b ≤ c) = true) : decide (a ≤ c) = true := by
-  simp at hab hbc ⊢
-  omega
 
 private theorem leBool_total (a b : Nat) : decide (a ≤ b) || decide (b ≤ a) = true := by
   simp

@@ -1682,6 +1682,10 @@ bool CompilePredicatesFromTypedPlan(const TypedAggregationPlan& plan,
   if (!plan.filter_programs.empty() && !plan.only_null_filter_programs) {
     return false;
   }
+  out->compares.clear();
+  out->inlists.clear();
+  out->nulls.clear();
+  out->derived_compares.clear();
   out->compares.reserve(plan.filter_compares.size());
   for (TypedFilterCompare cmp : plan.filter_compares) {
     cmp.left = MapSlot(cmp.left, proj_to_full);

@@ -46,11 +46,14 @@ if ((name == "regexp_contains" || name == "regexp_like" ||
 
 - 対象関数は `regexp_contains` / `regexp_like` / `regexp_match` の 3 種であること。`regexp_match` は両端アンカーの完全一致関数なので `full_match` フラグで区別します。
 - 第 1 引数（被検査対象の式）が存在し、第 2 引数（パターン）が非 NULL の VARCHAR 定数リテラルであること。
-- 入力式とパターンの双方が「安全」(`unsafe_input == false`)であること。`unsafe_input` は、パターン値または入力式が大小文字非区別コレーションタグ付き、あるいは入力が NULL でない非 VARCHAR 定数であることを静的に証明できる場合に立ちます（`=` と `LIKE` は非区別コレーション下で畳み込まれ、`=` は非 VARCHAR を強制変換し、`LIKE` は非 VARCHAR を拒否するため、REGEXP_* のバイト列比較と意味がずれます）。
+- 入力式とパターンの双方が「安全」(`unsafe_input == false`)であること。`unsafe_input` は、以下のいずれかに該当する場合に立ちます（`=` と `LIKE` は非区別コレーション下で畳み込まれ、`=` は非 VARCHAR を強制変換し、`LIKE` は非 VARCHAR を拒否するため、REGEXP_* のバイト列比較と意味がずれます）。
+  - `ActiveRewriteSchema()` が利用可能かつ入力が定数でない場合に、`TryResolveSchemaBoundNonThrowingType` で入力型が `kVarChar` と解決できない（`non_varchar_schema_input`）。
+  - パターン値または入力式が大小文字非区別コレーションタグ付き。
+  - 入力が NULL でない非 VARCHAR 定数。
 - パターン文字列を `ExtractRegexPrefix` により解析し、先頭が `^` で始まり、エスケープされていないメタ文字（`.` `*` `+` `?` `[` `(` `|` `\` 等）が現れるまでの接頭辞 `prefix` と、その後の `remainder` を取得します。
 - `remainder` に応じて以下のように分岐します。
   - `remainder == "$"`、または `full_match`（`regexp_match`）で `remainder` が空文字列: 完全一致として等値比較 `=` に置換（ただしタイムスタンプ形状でないこと）。
-  - `remainder` が `".*"`, `".*$"`, または `full_match` でない場合の空文字列 `""`: 前方一致として `LIKE 'prefix%'` に置換（ただし接頭辞に LIKE ワイルドカード `%` / `_` を含まないこと）。
+  - `remainder` が `".*"`, `".*$"`, または `full_match` でない場合の空文字列 `""`: 前方一致として `LIKE 'prefix%'` に置換（ただし接頭辞に LIKE ワイルドカード `%` / `_` およびエスケープ文字 `\` を含まないこと、`!HasLikeWildcard(prefix) && !HasLikeEscape(prefix)`）。
 
 ## 意味論的根拠と三値論理・例外保護
 
@@ -69,7 +72,7 @@ if ((remainder == "$" || (full_match && remainder.empty())) &&
 // ...(省略: LIKE 分岐)...
 if ((remainder == ".*" || remainder == ".*$" ||
      (!full_match && remainder.empty())) &&
-    !HasLikeWildcard(prefix)) {
+    !HasLikeWildcard(prefix) && !HasLikeEscape(prefix)) {
   return BinaryExpressionExp(
       input, BinaryOperation::kLike,
       ConstantValueExp(Value(std::string(prefix + "%"))));
@@ -78,7 +81,7 @@ if ((remainder == ".*" || remainder == ".*$" ||
 
 tinylamb の `=` 比較演算子は、日時・タイムスタンプ形式の文字列に対して暗黙にエポック秒への型強制変換を実施して比較します。しかし正規表現マッチは厳密なバイト列一致として動作するため、たとえば `'2020-01-01T12:00:00'` と `'2020-01-01 12:00:00'` は `=` では一致しますが正規表現では不一致となります。この乖離を防ぐため、`TimestampShapedConstant` によりタイムスタンプ形状のパターンに対する `=` 変換を拒否します。
 
-同様に、`LIKE` 演算子への変換では文字列のバイト列比較がそのまま行われるため、型強制変換による意味のズレは生じませんが、`%` と `_` が `LIKE` ではワイルドカードとして解釈される点だけは別途 `HasLikeWildcard` で拒否します。
+同様に、`LIKE` 演算子への変換では文字列のバイト列比較がそのまま行われるため、型強制変換による意味のズレは生じませんが、`%` と `_` が `LIKE` ではワイルドカード、`\` がエスケープ文字として解釈される点だけは別途 `HasLikeWildcard` と `HasLikeEscape` で拒否します。
 
 さらに `unsafe_input` ガードは、コレーションタグと定数入力の型という 2 つの静的に判定可能な危険をまとめて弾きます。`=` と `LIKE` はオペランドを大小文字非区別コレーションの下で畳み込みますが、`REGEXP_*` は `AsString()` の生バイト列を比較するため、`COLLATE(..., 'und:ci')` を被せた入力や CI タグ付き定数を変換すると `'ABC'` が `'^abc.*'` に誤って一致してしまいます。また `=` は非 VARCHAR 定数を強制変換し（`regexp_match(1, '^01$')` のような整数→文字列の丸めで真偽が反転する）、`LIKE` は非 VARCHAR オペランドを拒否します。これらは式のみから証明できる場合に限り変換を拒否し、証明できない入力はそのまま残します。
 
@@ -112,5 +115,5 @@ tinylamb の `=` 比較演算子は、日時・タイムスタンプ形式の文
 
 変換を拒否する側は `ExpressionRewriteTest.RegexpPrefixExtractionRefusesUnsafeRewrites` で検証しています。
 
-- 接頭辞に `%` / `_` を含むパターンは `LIKE` へ変換しないこと（`'='` への変換は許可）。
-- `COLLATE(..., 'und:ci')` の入力、CI タグ付き定数、非 VARCHAR 定数入力は変換しないか、定数畳み込みが REGEXP_* 本来のバイト列比較の答えを保つこと。
+- 接頭辞に `%` / `_` / `\` を含むパターンは `LIKE` へ変換しないこと（`'='` への変換は許可）。
+- `COLLATE(..., 'und:ci')` の入力、CI タグ付き定数、非 VARCHAR 定数入力、およびスキーマ束縛時に非 VARCHAR と解決される入力は変換しないか、定数畳み込みが REGEXP_* 本来のバイト列比較の答えを保つこと。

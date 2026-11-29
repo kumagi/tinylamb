@@ -189,8 +189,9 @@ bool IsComparisonOp(BinaryOperation op) {
 // interval literals as "<amount> <unit>" ("3 day"), while the AST/bytecode
 // layer carries the canonical IntervalValue text ("0-0 3 0:0:0").  Calendar
 // months are applied first (clamped to month end) and then days, matching
-// DATE_ADD semantics; a time component is day-granularity noise for a DATE
-// and is ignored.
+// DATE_ADD semantics; a nonzero time component (`iv.nanos != 0`) is rejected
+// with `StatusCode::kInvalidArgument` (GoogleSQL DATE arithmetic only accepts
+// day-granularity intervals).
 StatusOr<IntervalValue> TryParseIntervalOperand(std::string_view text) {
   while (!text.empty() &&
          (std::isspace(static_cast<unsigned char>(text.front())) != 0)) {
@@ -688,7 +689,11 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           return std::nullopt;
         }
         instant.seconds -= default_offset.Value();
-      } else if (text[zone] != 'Z' && text[zone] != 'z') {
+      } else if (text[zone] == 'Z' || text[zone] == 'z') {
+        if (zone + 1 != text.size()) {
+          return std::nullopt;
+        }
+      } else {
         // An explicit numeric offset names the string's own zone: convert to
         // UTC instead of silently treating every offset as UTC.  "+05:30"
         // means local time is 5h30 AHEAD of UTC, so UTC = civil - offset.
@@ -916,13 +921,6 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
               signed_result = static_cast<int64_t>(lhs) * right.value.int_value;
             }
             break;
-          case BinaryOperation::kModulo:
-            if (right.value.int_value == 0) {
-              return StatusError(StatusCode::kIsInfinity, "modulo by zero");
-            }
-            fits_signed = true;
-            signed_result = static_cast<int64_t>(lhs) % right.value.int_value;
-            break;
           default:
             break;
         }
@@ -939,10 +937,16 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           }
           break;
         case BinaryOperation::kSubtract:
-          unsigned_result = lhs - rhs;
+          if (__builtin_sub_overflow(lhs, rhs, &unsigned_result)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "integer overflow on '-'");
+          }
           break;
         case BinaryOperation::kMultiply:
-          unsigned_result = lhs * rhs;
+          if (__builtin_mul_overflow(lhs, rhs, &unsigned_result)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "integer overflow on '*'");
+          }
           break;
         case BinaryOperation::kModulo:
           if (rhs == 0) {
@@ -1320,11 +1324,11 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       }
       bool lt = false;
       if (op == BinaryOperation::kLessThanEquals) {
-        auto cmp = folded_left->TryLess(*folded_right);
-        lt = cmp.HasValue() && cmp.Value();
+        ASSIGN_OR_RETURN(bool, cmp, folded_left->TryLess(*folded_right));
+        lt = cmp;
       } else {
-        auto cmp = folded_left->TryGreater(*folded_right);
-        lt = cmp.HasValue() && cmp.Value();
+        ASSIGN_OR_RETURN(bool, cmp, folded_left->TryGreater(*folded_right));
+        lt = cmp;
       }
       return Value(lt || *folded_left == *folded_right);
     }

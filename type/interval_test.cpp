@@ -319,6 +319,10 @@ TEST(IntervalTest, ParseUnitRanges) {
   // must not be dropped silently and reinterpreted (audit: "unexpected
   // component").
   EXPECT_FALSE(IntervalValue::TryParse("1 2 3", "year to month").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("1 2 3 4").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("1 2 3 4", "hour to second").HasValue());
+  EXPECT_FALSE(
+      IntervalValue::TryParse("1 2 3 4 5", "day to second").HasValue());
   // The range spelling with a mismatched part count defers to the generic
   // accumulation, which stores raw fields without a final re-check.
   EXPECT_EQ(

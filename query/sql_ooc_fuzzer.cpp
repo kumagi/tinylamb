@@ -107,8 +107,6 @@ std::string Shorten(std::string_view s, size_t n = 80) {
 }
 
 // Tag column domain: index 0 is NULL.
-// NOLINTNEXTLINE(modernize-avoid-c-arrays)  // runtime-sized buffer, std::array
-// not applicable
 constexpr std::array<std::string_view, 5> kTags{"", "a", "bb", "ccc", "dddd"};
 constexpr int kTagCount = 5;
 
@@ -1182,9 +1180,11 @@ class OocSession {
     int64_t hi = 0;
     int64_t salt = 0;
     MTable* t = tok.size() == 5 ? FindTable(work_, tok[1]) : nullptr;
+    constexpr int64_t kMaxBulkInsertSpan = 1000000;
     if (t == nullptr || !ParseI64(tok[2], &lo) || !ParseI64(tok[3], &hi) ||
         !ParseI64(tok[4], &salt) || lo < 1 || hi < lo || salt < 0 ||
-        (values && hi - lo >= 64)) {
+        hi == std::numeric_limits<int64_t>::max() ||
+        hi - lo >= (values ? 64 : kMaxBulkInsertSpan)) {
       return "malformed insert op\n";
     }
     for (int64_t x = lo; x <= hi; ++x) {
@@ -1440,8 +1440,9 @@ class OocSession {
     // non-copyable by design
     // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions): local scope
     // guard.
-    struct RestoreKnobs {  // NOLINT(cppcoreguidelines-special-member-functions):
-                           // local scope guard.
+    struct
+        RestoreKnobs {  // NOLINT(cppcoreguidelines-special-member-functions):
+                        // local scope guard.
       OocSession* self;
       Knobs knobs;
       ~RestoreKnobs() { self->SetKnobs(knobs); }
@@ -2089,8 +2090,6 @@ class OocSession {
     for (const auto& [gk, members] : groups) {
       const auto m = static_cast<int64_t>(members.size());
       // Rows per tag, so RANK is O(1) per row even for one huge partition.
-      // NOLINTNEXTLINE(modernize-avoid-c-arrays)  // runtime-sized buffer,
-      // std::array not applicable
       std::array<int64_t, kTagCount> per_tag{};
       for (const auto& member : members) {
         ++per_tag[member.second->tag];
@@ -2449,6 +2448,7 @@ class OocSession {
       DropPending();
       const StatusCode code = ref.status.GetCode();
       if (code == StatusCode::kMemoryLimitExceeded ||
+          code == StatusCode::kNoSpace ||
           (heavy != 0 && code == StatusCode::kTooBigData)) {
         Bump(&OocStats::diff_tolerated);
         NoteFailedRead(ctx);
@@ -2473,8 +2473,6 @@ class OocSession {
     for (int64_t i = 0; i < nv; ++i) {
       Knobs k = session;
       if (i > 0 || k == relaxed) {
-        // NOLINTNEXTLINE(modernize-avoid-c-arrays)  // runtime-sized buffer,
-        // std::array not applicable
         static constexpr std::array<size_t, 6> kBudgets{
             size_t{4} << 10,   size_t{16} << 10, size_t{64} << 10,
             size_t{256} << 10, size_t{1} << 20,  0};
@@ -2733,6 +2731,7 @@ class OocSession {
   // Open descriptors of unlinked files: every SpillStore / SpillFile keeps
   // one while it lives (Linux only; 0 elsewhere).
   static int DeletedFdCount() {
+#ifdef __linux__
     int count = 0;
     std::error_code ec;
     for (std::filesystem::directory_iterator it("/proc/self/fd", ec), end;
@@ -2745,6 +2744,9 @@ class OocSession {
       }
     }
     return count;
+#else
+    return 0;
+#endif
   }
 
   // After a statement finished (no live QueryResult), the query pool must be
@@ -3194,6 +3196,9 @@ class Driver {
       if (free) {
         lo = cand;
       }
+    }
+    if (lo > std::numeric_limits<int64_t>::max() - cnt) {
+      return "";
     }
     return std::string(values ? "ins_values " : "ins_bulk ") + t.name + " " +
            I(lo) + " " + I(lo + cnt - 1) + " " + I(g_.Pick(0, 999));

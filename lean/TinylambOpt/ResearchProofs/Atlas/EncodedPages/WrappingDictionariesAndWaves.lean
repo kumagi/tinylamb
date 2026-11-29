@@ -4,6 +4,8 @@ import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_8d34641c3b
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a7cc89dc62
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_37e5cb369c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_74d74c164c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_e19fef9103
 
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_494b20cb64.V1 (filter_congr_bool lanePoints range_count_between range_count_lt range_sum_between residue_count_eq_zero_of_ge residue_lt_of_count sum_const_one_range sum_map_le sum_map_sub_nat)
 
@@ -31,6 +33,8 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.WrappingDictionariesAndWaves
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_e19fef9103.V1 (count_take_get mod_step_count striped_sum_partition_nat sum_eq_single)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_74d74c164c.V1 (filter_map_pair_snd)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_37e5cb369c.V1 (ceilDiv_eq pos_lt_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a7cc89dc62.V1 (sum_natCast_eq)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_8d34641c3b.V1 (succ_mod_step)
@@ -81,57 +85,9 @@ private theorem sum_congr_int {α : Type} (l : List α) (f g : α → Int)
 
 
 
-private theorem sum_eq_single (p r : Nat) (hr : r < p) (f : Nat → Nat) :
-    ((List.range p).map (fun x => if x == r then f x else 0)).sum = f r := by
-  have hconst : ∀ x, (if x == r then f x else 0) = if x == r then f r else 0 := by
-    intro x
-    by_cases h : x == r
-    · have h' : x = r := Nat.eq_of_beq_eq_true h
-      simp [h, h']
-    · simp [h]
-  rw [show (List.range p).map (fun x => if x == r then f x else 0) =
-      (List.range p).map (fun x => if x == r then f r else 0) from
-      List.map_congr_left (fun x hx => hconst x)]
-  rw [show (List.range p).map (fun x => if x == r then f r else 0) =
-      (List.range p).map (fun x => if x == r then f r + 0 else 0) by
-        apply List.map_congr_left
-        intro x hx
-        by_cases h : x == r <;> simp [h]]
-  rw [sum_update_nat p r hr (fun _ : Nat => 0) (f r), sum_map_zero_nat]
-  simp
 
 
 
-private theorem count_take_get : ∀ (k : Nat) (l : List Int) (v : Int),
-    (l.take k).count v =
-      ((List.range k).map (fun r => if r < l.length && l[r]?.getD 0 == v then 1 else 0)).sum := by
-  intro k
-  induction k with
-  | zero => intro l v; simp
-  | succ k ih =>
-      intro l v
-      cases l with
-      | nil => simp [sum_map_zero_nat]
-      | cons a as =>
-          simp only [List.length_cons]
-          rw [show k + 1 = Nat.succ k by omega, List.take_succ_cons]
-          rw [List.count_cons]
-          rw [ih as v]
-          rw [range_succ_map']
-          simp only [List.sum_cons, List.getElem?_cons_zero, Option.getD_some,
-            List.getElem?_cons_succ]
-          have hsimp : ∀ i : Nat,
-              (if i + 1 < as.length + 1 && as[i]?.getD 0 == v then 1 else 0) =
-              if i < as.length && as[i]?.getD 0 == v then 1 else 0 := by
-            intro i
-            by_cases h : i < as.length && as[i]?.getD 0 == v <;> simp [h] <;> omega
-          rw [show (List.range k).map (fun i : Nat =>
-              if i + 1 < as.length + 1 && as[i]?.getD 0 == v then 1 else 0) =
-              (List.range k).map (fun i : Nat =>
-              if i < as.length && as[i]?.getD 0 == v then 1 else 0) from
-              List.map_congr_left (fun i hi => hsimp i)]
-          simp
-          omega
 
 
 
@@ -299,29 +255,6 @@ private theorem slice_from_perm (lay : Layout) (c : Config) (lo hi : Nat) (hle :
 /-! ## Modular residue partitions and striped lanes -/
 
 
-private theorem mod_step_count (n p r : Nat) (hp : 0 < p) (hr : r < p) :
-    (n - r + p - 1) / p = n / p + if r < n % p then 1 else 0 := by
-  have hd := Nat.div_add_mod n p
-  have hs := Nat.mod_lt n hp
-  by_cases hnr : n < r
-  · have hdiv : n / p = 0 := Nat.div_eq_of_lt (by omega)
-    have hm : n - r + p - 1 = p - 1 := by grind
-    have hnot : ¬ r < n % p := by omega
-    have hpdiv : (p - 1) / p = 0 := Nat.div_eq_of_lt (Nat.sub_lt hp (by omega : 0 < 1))
-    simp [hm, hdiv, hnot, hpdiv]
-  · have hrn : r ≤ n := by omega
-    have hsub : n - r + p - 1 = n / p * p + (n % p + p - 1 - r) := by grind
-    rw [hsub, Nat.mul_comm (n / p) p]
-    rw [Nat.mul_add_div hp (n / p) (n % p + p - 1 - r)]
-    by_cases hlt : r < n % p
-    · have hge : p ≤ n % p + p - 1 - r := by omega
-      have hlt2 : n % p + p - 1 - r < 2 * p := by omega
-      have hdiv2 : (n % p + p - 1 - r) / p = 1 := div_eq_one_of_bounds _ _ hp hge hlt2
-      simp [hlt, hdiv2]
-    · have hle : n % p ≤ r := by omega
-      have hlt2 : n % p + p - 1 - r < p := by omega
-      have hdiv2 : (n % p + p - 1 - r) / p = 0 := Nat.div_eq_of_lt hlt2
-      simp [hlt, hdiv2]
 
 
 
@@ -675,29 +608,6 @@ private theorem sum_filter_const_nat {α : Type} (l : List α) (p : α → Bool)
   | nil => simp
   | cons x xs ih => by_cases h : p x <;> simp [h, ih, Nat.mul_add] <;> omega
 
-private theorem striped_sum_partition_nat (p : Nat) (hp : 0 < p) (F : Nat → Nat) :
-    ∀ xs : List Nat, (xs.map F).sum =
-      ((List.range p).map (fun r => ((xs.filter (fun i => i % p == r)).map F).sum)).sum := by
-  intro xs
-  induction xs with
-  | nil =>
-      rw [List.map_nil, List.sum_nil]
-      have hz := sum_map_zero_nat (List.range p)
-      exact hz.symm
-  | cons x xs ih =>
-      rw [List.map_cons, List.sum_cons, ih]
-      rw [← sum_update_nat p (x % p) (Nat.mod_lt x hp)
-        (fun r => ((xs.filter (fun i => i % p == r)).map F).sum) (F x)]
-      apply congrArg List.sum
-      apply List.map_congr_left
-      intro r hr
-      by_cases h : x % p == r
-      · have h' : x % p = r := Nat.eq_of_beq_eq_true h
-        simp [h, h']
-      · have h' : x % p ≠ r := by intro e; exact h (by rw [e]; simp)
-        simp [h']
-        intro hrx
-        exact (h' hrx.symm).elim
 
 private theorem count_residue_mod (n p r : Nat) (hp : 0 < p) (hr : r < p) :
     ((List.range n).filter (fun i => i % p == r)).length = (n - r + p - 1) / p := by
@@ -711,12 +621,6 @@ private theorem count_residue_mod (n p r : Nat) (hp : 0 < p) (hr : r < p) :
       by_cases h : n % p == r <;> simp [h]
 
 
-private theorem filter_map_pair_snd {α : Type} [BEq α] (xs : List Nat) (f : Nat → α) (v : α) :
-    ((xs.map (fun i => (i, f i))).filter (fun r => r.2 == v)).map Prod.fst =
-      xs.filter (fun i => f i == v) := by
-  induction xs with
-  | nil => simp
-  | cons x xs ih => by_cases h : f x == v <;> simp [h, ih]
 
 /-! ## Finite progressions and Chinese-remainder intersections -/
 

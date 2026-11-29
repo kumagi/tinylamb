@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_47f3a7ffde
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_56d1431c9c
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EscapedTail_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_56d1431c9c.V1 (foldl_append_step foldl_step_bounded stepBounded)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_47f3a7ffde.V1 (applyT_chain power_length replicate_succ_last)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V1 (applyT_power_zero chain_length getD_range)
 
@@ -60,11 +62,6 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
 
 
 
-private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
-    (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
-  induction xs generalizing q with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :
@@ -87,16 +84,7 @@ private theorem foldl_flatten_replicate_add (m n : Nat) (xs : Bytes) (q : Nat) :
 
 /-! ## `EscapedTail.reader` specifics -/
 
-private theorem stepBounded : ∀ q b, q < reader.states → reader.step q b < reader.states := by
-  intro q b hq
-  have hq' : q = 0 ∨ q = 1 := by simp [reader] at hq; omega
-  rcases hq' with rfl | rfl <;> by_cases hb : b = 92 <;> simp [reader, hb]
 
-private theorem foldl_step_bounded (xs : Bytes) {q : Nat} (hq : q < reader.states) :
-    xs.foldl reader.step q < reader.states := by
-  induction xs generalizing q with
-  | nil => simpa
-  | cons x xs ih => exact ih (stepBounded q x hq)
 
 private theorem applyT_compile_eq_foldl (x : Rope) {q : Nat} (hq : q < reader.states) :
     applyT (compile reader x) q = (expand x).foldl reader.step q := by

@@ -2,6 +2,7 @@
 #pragma once
 #include "executor/detail/fused_group_storage.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb::relational_detail {
 
@@ -18,9 +19,11 @@ inline uint64_t HashFusedKeyValue(const Value& value) {
   if (value.IsNull()) {
     return 0;
   }
-  if (value.type == ValueType::kVarChar && !value.IsInterval() &&
-      !value.IsCaseInsensitive()) {
-    return std::hash<std::string_view>{}(value.value.varchar_value);
+  if (value.type == ValueType::kVarChar && !value.IsInterval()) {
+    // Hash every non-interval VARCHAR through HashFoldedForCollation so
+    // equal CI-tagged and untagged peers always land in the same bucket;
+    // equality still decides exact vs folded comparison.
+    return HashFoldedForCollation(value.value.varchar_value);
   }
   if ((value.type == ValueType::kInt64 || value.type == ValueType::kDate) &&
       !value.IsUnsigned()) {

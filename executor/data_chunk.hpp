@@ -206,6 +206,10 @@ class DataChunk {
   [[nodiscard]] bool Empty() const { return size_ == 0; }
   [[nodiscard]] size_t ColumnCount() const { return columns_.size(); }
   [[nodiscard]] bool HasLayout(const Schema& schema) const;
+  // Like HasLayout, and also verifies the chunk was initialized with column
+  // names matching `schema` in order (case-insensitively), preventing slot
+  // aliasing when two same-typed columns are swapped or renamed.
+  [[nodiscard]] bool HasNamedLayout(const Schema& schema) const;
   [[nodiscard]] const ColumnVector& ColumnAt(size_t index) const {
     CHECK_MSG(index < columns_.size(), "DataChunk::ColumnAt out of range");
     return columns_[index];
@@ -243,6 +247,7 @@ class DataChunk {
   void EnsureLayout(const Row& row);
 
   std::vector<ColumnVector> columns_;
+  std::vector<std::string> column_names_;
   std::vector<ZoneMap> zone_maps_;
   std::vector<RowPosition> positions_;
   size_t size_{0};

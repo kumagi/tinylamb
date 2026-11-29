@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6f62bad6a9
 import TinylambOpt.ResearchGoals.Compression.Predictors
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_e81f145ae6
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -23,6 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.Previous
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_3710d27b8b.V1 (le_peak)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_e81f145ae6.V1 (lt_two_pow_width ubytes_le_iff uleb_len_le uleb_len_le_one uleb_len_le_succ uleb_len_pos uleb_len_succ unzig_zig width_eq width_le_iff)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6f62bad6a9.V1 (lag_take_one max?_some_of_ne_nil)
 
@@ -51,17 +53,6 @@ private theorem uleb_len (n : Nat) : (uleb n).length = ubytes n := by
       ((uleb_len_le n (uleb n).length hlenpos).mp (Nat.le_refl _))
 
 
-private theorem le_peak {xs : List Nat} {x : Nat} (hx : x ∈ xs) : x ≤ peak xs := by
-  have hxsne : xs ≠ [] := by
-    intro hnil
-    subst xs
-    simp at hx
-  obtain ⟨m, hm⟩ := max?_some_of_ne_nil (xs := xs) hxsne
-  have hmprops := List.max?_eq_some_iff.mp hm
-  have hxm : x ≤ m := hmprops.2 x hx
-  have hp : peak xs = m := by simp [peak, hm]
-  rw [hp]
-  exact hxm
 
 private theorem byteCount_mono' {a b : Nat} (hab : a ≤ b) : byteCount a ≤ byteCount b := by
   unfold byteCount

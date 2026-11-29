@@ -28,15 +28,16 @@ void ClearRelationRows(std::vector<Row>& rows) noexcept {
       const size_t workers = ParallelWorkerCount(rows.size() / 4096);
       if (workers > 1) {
         if (RunParallelTasks(workers, [&](size_t w) {
-          const size_t begin = rows.size() * w / workers;
-          const size_t end = rows.size() * (w + 1) / workers;
-          // NOLINTNEXTLINE(bugprone-inc-dec-in-conditions): canonical counted loop.
-          for (size_t r = begin; r < end; ++r) {
-            // swap is noexcept and leaves an empty, valid row. The ordinary
-            // clear below also handles any work not started on a failure.
-            std::vector<Value>().swap(rows[r].values_);
-          }
-        }) != Status::kSuccess) {
+              const size_t begin = rows.size() * w / workers;
+              const size_t end = rows.size() * (w + 1) / workers;
+              // Canonical counted loop.
+              // NOLINTNEXTLINE(bugprone-inc-dec-in-conditions)
+              for (size_t r = begin; r < end; ++r) {
+                // swap is noexcept and leaves an empty, valid row. The ordinary
+                // clear below also handles any work not started on a failure.
+                std::vector<Value>().swap(rows[r].values_);
+              }
+            }) != Status::kSuccess) {
           // The serial clear below completes any ranges left by a scheduler
           // failure.
         }
@@ -179,6 +180,25 @@ Status Relation::EnsureRowsMaterializedChecked() {
   uniform_cell_types = uniform_ok;
   peak_intermediate_rows = std::max(peak_intermediate_rows, rows.size());
   columnar.reset();
+  // Re-account resident bytes for the materialized Row vector: the prior
+  // columnar charge only counted compressed/gather-index storage, not the
+  // expanded rows now resident in `rows`.
+  size_t materialized_bytes = 0;
+  for (const Row& row : rows) {
+    materialized_bytes += EstimateRowBytes(row) + sizeof(RowPosition);
+  }
+  ReleaseCharge();
+  charged_bytes_ = materialized_bytes;
+  pending_charge_ = materialized_bytes;
+  if (pending_charge_ >= ChargeFlushGranularity()) {
+    FlushPendingCharge();
+  }
+  if (!HasSpill() && charged_bytes_ > MaxResidentRelationBytes()) {
+    EnsureSpill();
+    if (spill_error_ != Status::kSuccess) {
+      return spill_error_;
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -199,6 +219,17 @@ size_t Relation::ChargeFlushGranularity() {
 
 bool Relation::HasAmpleMemoryBudget() {
   return QueryMemoryBudget::Global().Remaining() >= (size_t{512} << 20);
+}
+
+size_t Relation::MaxResidentRelationBytes() noexcept {
+  const size_t rem = QueryMemoryBudget::Global().Remaining();
+  if (rem == static_cast<size_t>(-1)) {
+    return size_t{2} << 30;
+  }
+  if (rem >= (size_t{2} << 30)) {
+    return std::min<size_t>(rem / 4, size_t{4} << 30);
+  }
+  return kMaxResidentRelationBytes;
 }
 
 void Relation::FlushPendingCharge() {
@@ -318,6 +349,7 @@ void Relation::AddRowSlowWithBytes(Row row, size_t bytes,
   // The pending (not yet applied) charge joins the soft-limit check so spill
   // decisions see the same total usage the immediate-charge version tracked.
   if (spill || spill_tail_ || !extra_spills.empty() ||
+      charged_bytes_ + bytes > MaxResidentRelationBytes() ||
       !QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_)) {
     FlushPendingCharge();
     if (!spill_tail_) {
@@ -428,6 +460,9 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
     if (first_error.ok() && ms != Status::kSuccess) {
       first_error = ms;
     }
+    if (out->HasSpill()) {
+      any_spilled = true;
+    }
     out->columnar.reset();
   }
   for (Relation& shard : shards) {
@@ -436,11 +471,25 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
       if (first_error.ok() && ms != Status::kSuccess) {
         first_error = ms;
       }
-      total_in_memory += shard.rows.size();
+      if (shard.HasSpill()) {
+        any_spilled = true;
+      }
       shard.columnar.reset();
     }
   }
-  if (!any_spilled && total_in_memory > 0 &&
+  size_t total_charged_bytes = out->charged_bytes_;
+  total_in_memory = 0;
+  total_pending_charge = 0;
+  for (const Relation& shard : shards) {
+    total_charged_bytes += shard.charged_bytes_;
+    if (!shard.HasSpill()) {
+      total_in_memory += shard.rows.size();
+    }
+    total_pending_charge += shard.pending_charge_;
+  }
+  const bool over_resident_cap =
+      total_charged_bytes > MaxResidentRelationBytes();
+  if (!any_spilled && !over_resident_cap && total_in_memory > 0 &&
       QueryMemoryBudget::Global().CanReserve(total_pending_charge +
                                              out->pending_charge_)) {
     const bool initial_empty = out->rows.empty();
@@ -507,6 +556,38 @@ Status Relation::MergeShardsInto(std::vector<Relation>& shards, Relation* out) {
         std::max(out->peak_intermediate_rows, out->rows.size());
     for (Relation& shard : shards) {
       shard.ResetContents();
+    }
+    return first_error;
+  }
+  if (over_resident_cap) {
+    if (!out->rows.empty()) {
+      out->EnsureSpill();
+      if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
+        first_error = out->GetStatus();
+      }
+    }
+    for (Relation& shard : shards) {
+      if (!shard.rows.empty()) {
+        shard.EnsureSpill();
+        if (first_error.ok() && shard.GetStatus() != Status::kSuccess) {
+          first_error = shard.GetStatus();
+        }
+      }
+      if (shard.HasSpill()) {
+        const Status it = out->AdoptSpilledShard(std::move(shard));
+        if (first_error.ok() && it != Status::kSuccess) {
+          first_error = it;
+        }
+      } else {
+        out->MergeInMemoryShard(std::move(shard));
+        if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
+          first_error = out->GetStatus();
+        }
+        shard.ResetContents();  // NOLINT(bugprone-use-after-move)
+      }
+    }
+    if (first_error.ok() && out->GetStatus() != Status::kSuccess) {
+      first_error = out->GetStatus();
     }
     return first_error;
   }
@@ -616,8 +697,10 @@ void Relation::MergeInMemoryShard(Relation&& shard) {
   if (HasSpill() || !shard.uniform_cell_types) {
     uniform_cell_types = false;
   }
-  if (!HasSpill() && QueryMemoryBudget::Global().CanReserve(
-                         shard.pending_charge_ + pending_charge_)) {
+  if (!HasSpill() &&
+      charged_bytes_ + shard.charged_bytes_ <= MaxResidentRelationBytes() &&
+      QueryMemoryBudget::Global().CanReserve(shard.pending_charge_ +
+                                             pending_charge_)) {
     charged_bytes_ += shard.charged_bytes_;
     pending_charge_ += shard.pending_charge_;
     shard.charged_bytes_ = 0;

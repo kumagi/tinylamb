@@ -295,8 +295,11 @@ TEST_F(TpcdsQueryTest, QueryPipelineStagesAreBitDeterministic) {
   };
   for (size_t stage = 0; stage < stages.size(); ++stage) {
     SCOPED_TRACE("stage " + std::to_string(stage) + ": " + stages[stage]);
+    // Run 1 warms plan-feedback statistics; baseline from the warm run 2
+    // (same contract as ParallelFloatAggregatesAreBitDeterministic below).
+    (void)RunSql(stages[stage]);
     const std::string expected = fingerprint(RunSql(stages[stage]));
-    for (int run = 2; run <= 4; ++run) {
+    for (int run = 3; run <= 5; ++run) {
       EXPECT_EQ(fingerprint(RunSql(stages[stage])), expected)
           << "stage " << stage << " run " << run << " changed";
     }

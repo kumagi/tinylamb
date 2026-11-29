@@ -310,12 +310,9 @@ int FuzzRowCodecOneInput(const uint8_t* data, size_t size) {
     }
   }
 
-  // Either the decoders rejected malformed input (rejections > 0) or every
-  // attempted decode produced a shape-valid row (checked at each site above).
-  // Keep the counter live as part of that contract instead of discarding it.
-  if (rejections < 0) {
-    CodecFail("negative rejection count");
-  }
+  // Every accepted decode above has already been shape-validated at its call
+  // site; malformed inputs simply increment `rejections` without crashing.
+  (void)rejections;
   return 0;
 }
 

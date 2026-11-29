@@ -1,0 +1,8 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795773944512544
+-- profile: pool=16384 columnar=0 opmem=0 spill=0 temp=0 route=0
+-- failure: CompactTableToTlcs(t#) failed :: op 3 `compact t1`: CompactTableToTlcs(t1) failed: MemoryLimitExceeded: TLCS compaction index rebuild exceeded memory budget
+create t1 37 227 2393
+index t1 ix0 pad
+ins_bulk t1 1 125 363
+compact t1

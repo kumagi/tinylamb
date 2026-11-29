@@ -229,13 +229,14 @@ struct ClockWindowChoice {
 [[nodiscard]] inline ClockWindowChoice ChooseOptimalClockWindow(
     std::span<const int64_t> deltas, unsigned bit_width,
     size_t exception_bytes) {
-  const int64_t span = bit_width >= 62 ? std::numeric_limits<int64_t>::max()
+  const int64_t span = bit_width >= 63 ? std::numeric_limits<int64_t>::max()
                                        : ((int64_t{1} << bit_width) - 1);
   const size_t packed_bytes = (deltas.size() * bit_width + 7U) / 8U;
   auto eval_cost = [&](int64_t low) -> size_t {
     size_t misses = 0;
     for (const int64_t d : deltas) {
-      if (d < low || (d - low) > span) {
+      if (d < low ||
+          (static_cast<__int128>(d) - static_cast<__int128>(low)) > span) {
         ++misses;
       }
     }

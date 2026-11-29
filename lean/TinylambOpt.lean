@@ -908,7 +908,6 @@ import TinylambOpt.ResearchGoals.QueryRewrites
 import TinylambOpt.ResearchGoals.RestartRaces
 import TinylambOpt.ResearchGoals.ClickstreamLayout
 import TinylambOpt.ResearchGoals.EngineDecisions
-import TinylambOpt.ResearchGoals.AnalyticalOptimizerStatistics
 import TinylambOpt.ResearchGoals.ResourcePolicies
 import TinylambOpt.ResearchGoals.DatabaseCorrectness
 import TinylambOpt.ResearchGoals.LayerContracts
@@ -1342,6 +1341,10 @@ import TinylambOpt.ProposedGoals.BenchmarkRematch.TpcdsPart1
 import TinylambOpt.ProposedGoals.BenchmarkRematch.TpcdsPart2
 import TinylambOpt.ProposedGoals.BenchmarkRematch.ClickBench
 import TinylambOpt.ProposedGoals.BenchmarkRematch.AnalyticsAndCloudBI
+
+-- EVO-X2 SF=30 scaling/execution goals and their machine-checked proofs.
+import TinylambOpt.ResearchGoals.SF30ScalingAndJoinCliffs
+import TinylambOpt.ResearchProofs.SF30ScalingAndJoinCliffs
 
 /-!
 This module exposes the project’s formal models, proofs, and counterexamples. SQL

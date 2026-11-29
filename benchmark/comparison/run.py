@@ -40,6 +40,8 @@ def file_sha256(path):
 class Client:
     def __init__(self, engine, ports, timeout=30):
         self.engine = engine
+        self.binary_client = None
+        self.in_transaction = False
         if engine == "oracle":
             from oracle_support import Client as OracleClient
             self.oracle = OracleClient(ports, timeout)
@@ -83,7 +85,12 @@ class Client:
             return self.oracle.execute(sql)
         if self.engine == "duckdb":
             return self.duckdb.execute(sql)
-        if self.binary_client is not None:
+        stripped = sql.lstrip().upper()
+        if stripped.startswith(("BEGIN", "START TRANSACTION")):
+            self.in_transaction = True
+        elif stripped.startswith(("COMMIT", "ROLLBACK", "END")):
+            self.in_transaction = False
+        if self.binary_client is not None and not self.in_transaction:
             from pg_binary_client import is_single_select_sql
             if is_single_select_sql(sql):
                 return self.binary_client.query(sql)
@@ -91,6 +98,9 @@ class Client:
         return self.cursor.fetchall() if self.cursor.description else []
 
     def close(self):
+        if self.engine == "oracle":
+            self.oracle.close()
+            return
         if self.engine == "duckdb":
             self.duckdb.close()
             return

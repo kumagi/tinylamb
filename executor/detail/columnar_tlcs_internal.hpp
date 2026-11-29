@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/regex_guard.hpp"
@@ -80,9 +81,36 @@ class PagedStringArena {
 
   [[nodiscard]] size_t AllocatedBytes() const noexcept { return total_bytes_; }
 
+  // Per-arena memo for whether a dictionary's entries are strictly byte-sorted.
+  // Scoped to the arena's lifetime (one query/worker) so a freed and reused
+  // dictionary address in a later query can never inherit a stale result.
+  [[nodiscard]] bool IsDictByteSorted(
+      const LSTableColumnDictionary* dict) noexcept {
+    if (dict == nullptr || !dict->codes_follow_string_order) {
+      return false;
+    }
+    for (const auto& [cached_dict, sorted] : dict_byte_sorted_cache_) {
+      if (cached_dict == dict) {
+        return sorted;
+      }
+    }
+    const size_t n = dict->StringEntryCount();
+    bool sorted = true;
+    for (size_t k = 1; k < n; ++k) {
+      if (!(dict->StringEntryAt(k - 1) < dict->StringEntryAt(k))) {
+        sorted = false;
+        break;
+      }
+    }
+    dict_byte_sorted_cache_.emplace_back(dict, sorted);
+    return sorted;
+  }
+
  private:
   static constexpr size_t kChunkBytes = size_t{256} << 10;
   std::vector<std::vector<char>> chunks_;
+  std::vector<std::pair<const LSTableColumnDictionary*, bool>>
+      dict_byte_sorted_cache_;
   size_t current_pos_{0};
   size_t current_cap_{0};
   size_t total_bytes_{0};
@@ -303,8 +331,8 @@ struct GroupKeySliceHasher {
         if (d == 0.0) {
           d = 0.0;
         }
-        uint64_t bits = std::isnan(d) ? 0x7ff8000000000000ULL
-                                      : std::bit_cast<uint64_t>(d);
+        uint64_t bits =
+            std::isnan(d) ? 0x7ff8000000000000ULL : std::bit_cast<uint64_t>(d);
         return MixHash64(bits);
       }
       default:
@@ -474,7 +502,6 @@ struct ColumnarStageSchedule {
   // (e.g. `URL NOT LIKE '%.google.%'` alongside `Title LIKE '%Google%'`),
   // decoded only after `stage1b` and `stage1a` survive!
   std::vector<slot_t> stage1c_cols;
-  std::vector<uint8_t> col_in_payload;
   std::vector<slot_t> stage2_cols;
   std::vector<uint8_t> stage2_len_only;
   // Conditional `CASE WHEN` target columns decoded only when at least one
@@ -1013,7 +1040,8 @@ bool CompilePredicatesFromTypedPlan(const TypedAggregationPlan& plan,
                                     const Schema& table_schema,
                                     ColumnarPredicateSet* out);
 
-inline slot_t MapSlot(size_t slot, std::span<const slot_t> proj_to_full) noexcept {
+inline slot_t MapSlot(size_t slot,
+                      std::span<const slot_t> proj_to_full) noexcept {
   return proj_to_full.empty() ? static_cast<slot_t>(slot) : proj_to_full[slot];
 }
 

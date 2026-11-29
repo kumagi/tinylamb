@@ -209,7 +209,11 @@ StatusOr<std::optional<Relation>> TryExecuteColumnarNullMaskScalarCounts(
     }
     bool chunk_any_null = false;
     for (const ColumnarColumn& cc : ch.columns) {
-      if (cc.has_null || cc.type == ValueType::kNull) {
+      if (cc.has_null || cc.type == ValueType::kNull || !cc.is_uniform ||
+          cc.encoding == ColumnarColumn::Encoding::kDictionary ||
+          cc.encoding == ColumnarColumn::Encoding::kGathered ||
+          (cc.encoding == ColumnarColumn::Encoding::kConstant &&
+           cc.const_is_null)) {
         chunk_any_null = true;
         break;
       }

@@ -177,11 +177,14 @@ LookupJoin::LookupJoin(Transaction& txn, Executor left,
   }
   if (range_position_) {
     // Remember the index key column's declared type: a bound of any other type
-    // encodes into a different key space and must not reach the seek. The
-    // alignment loop above already proved the offset is in range.
-    range_key_type_ = right_.GetSchema()
-                          .GetColumn(right_idx_.sc_.key_[*range_position_])
-                          .Type();
+    // (or any bound against an unsigned INT64 key, whose memcomparable prefix
+    // differs from signed INT64) encodes into a different key space and must
+    // not reach the seek. The alignment loop above already proved the offset
+    // is in range.
+    const Column& range_col =
+        right_.GetSchema().GetColumn(right_idx_.sc_.key_[*range_position_]);
+    range_key_type_ =
+        range_col.IsUnsigned() ? ValueType::kNull : range_col.Type();
   }
   // A single-value unique index stores exactly one position per key, so a
   // point probe on the complete key has at most one candidate to examine.

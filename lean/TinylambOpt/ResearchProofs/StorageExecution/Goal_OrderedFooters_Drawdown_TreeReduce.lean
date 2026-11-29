@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_02e1206138
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fdb3176f7
 import TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_79696c6de7
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d131ca4efe
 
 /-!
 A footer can guide sorted scans and key-range probes when its indexed summary is
@@ -17,6 +18,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_OrderedFooters_Drawdown_TreeReduce
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d131ca4efe.V1 (treeReduce_of_stitch)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_79696c6de7.V1 (zipIdx_add)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_02e1206138.V1 (hi)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9fdb3176f7.V1 (peak_cons)
@@ -194,13 +196,6 @@ private theorem stitch_agg : stitch agg := by
           rw [ddAlt_append (ax :: as) (bx :: bs) (by simp) (by simp)]
           omega
 
-private theorem treeReduce_of_stitch {σ : Type} (f : Fold σ) (h : stitch f) : treeReduce f := by
-  intro t
-  induction t with
-  | leaf xs => rfl
-  | node a b iha ihb =>
-      change f.join (rootState f a) (rootState f b) = f.reference (plain a ++ plain b)
-      rw [iha, ihb, h]
 
 theorem sound_TreeReduce : Drawdown.TreeReduce.Goal := by
   exact treeReduce_of_stitch agg stitch_agg

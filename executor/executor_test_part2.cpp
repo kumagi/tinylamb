@@ -1427,12 +1427,12 @@ TEST_F(ExecutorTest, RelationalHybridHashLeftJoinSpillsUnderBudget) {
 }
 
 // D8 (docs/design.md) acceptance: hybrid hash join with spill, compared
-// against the same query with no memory budget.  Covers null-safe equality,
-// RIGHT OUTER and FULL OUTER, and mixed resident/spill inputs.  A budget of
-// A 64KiB budget puts the 200-row wide tables under spill pressure so the
-// partition handling code runs; these tests assert result equivalence, not
-// the spill count itself (the sibling test above pins the spill marker).
-// (resident build, spilled build, unmatched spill rows) is exercised.
+// against the same query with no memory budget. Covers null-safe equality,
+// RIGHT OUTER and FULL OUTER, and mixed resident/spill inputs (resident build,
+// spilled build, unmatched spill rows). A 64KiB budget puts the 200-row wide
+// tables under spill pressure so the partition handling code runs; these tests
+// assert result equivalence, not the spill count itself (the sibling test
+// above pins the spill marker).
 
 TEST_F(ExecutorTest, RelationalNullSafeInnerJoinSpillMatchesUnbudgeted) {
   CreateWideTableWithNullKeys(*rs_, "NullSafeJoin", 200);

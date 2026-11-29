@@ -1192,8 +1192,9 @@ TEST_F(OptimizerTest, IndexJoinRulePushesOneRangeBoundIntoTheProbe) {
   ASSERT_NE(rule, nullptr);
 
   const TableStatistics left_ts = *left_stats.Value();
+  const TableStatistics right_ts = *right_stats.Value();
   Plan left_plan = std::make_shared<FullScanPlan>(*left.Value(), left_ts);
-  Plan right_plan = std::make_shared<FullScanPlan>(*right.Value(), left_ts);
+  Plan right_plan = std::make_shared<FullScanPlan>(*right.Value(), right_ts);
   cascades::Memo memo;
   const cascades::GroupId root = memo.Build({"ProbeLeft", "ProbeRight"});
   const cascades::GroupId right_group =
@@ -1337,8 +1338,9 @@ TEST_F(OptimizerTest, IndexJoinRuleAdoptsBothIntervalBoundsIntoTheProbe) {
   ASSERT_NE(rule, nullptr);
 
   const TableStatistics left_ts = *left_stats.Value();
+  const TableStatistics right_ts = *right_stats.Value();
   Plan left_plan = std::make_shared<FullScanPlan>(*left.Value(), left_ts);
-  Plan right_plan = std::make_shared<FullScanPlan>(*right.Value(), left_ts);
+  Plan right_plan = std::make_shared<FullScanPlan>(*right.Value(), right_ts);
   cascades::Memo memo;
   const cascades::GroupId root = memo.Build({"IntervalLeft", "IntervalRight"});
   const cascades::GroupId right_group =
@@ -1484,8 +1486,9 @@ TEST_F(OptimizerTest, IndexJoinRuleKeepsUnprobedPredicatesResidual) {
   ASSERT_NE(rule, nullptr);
 
   const TableStatistics left_ts = *left_stats.Value();
+  const TableStatistics right_ts = *right_stats.Value();
   Plan left_plan = std::make_shared<FullScanPlan>(*left.Value(), left_ts);
-  Plan right_plan = std::make_shared<FullScanPlan>(*right.Value(), left_ts);
+  Plan right_plan = std::make_shared<FullScanPlan>(*right.Value(), right_ts);
   cascades::Memo memo;
   const cascades::GroupId root = memo.Build({"ProbeLeft", "ProbeRight"});
   const cascades::GroupId right_group =
@@ -1536,13 +1539,8 @@ TEST_F(OptimizerTest, IndexJoinRuleKeepsUnprobedPredicatesResidual) {
   ASSERT_SUCCESS(context.PreCommit());
 }
 
-// A band join planned through the full memo: join_commutativity registers both
-// child orders, so the band_join rule can be handed children whose order is the
-// reverse of the one the predicate is written in. The seed-17 SqlJoinFuzzer
-// regression came from here -- the candidate range followed the *written*
-// operator while the children's order was swapped, so the range and the
-// residual re-check disagreed and the join lost rows. Whichever orientation
-// wins, the pairs must equal the nested-loop mirror below.
+// With two ordered indexes on the join key, the optimizer selects ZigZagJoin
+// and falls back to a non-zigzag plan when the rule is disabled.
 TEST_F(OptimizerTest, ZigZagJoinChoosesTwoOrderedIndexesAndCanFallback) {
   // Duplicate-heavy indexes amortize distinct-key cursor navigation. With
   // unique keys the newly calibrated full scan + hash/index join is cheaper.

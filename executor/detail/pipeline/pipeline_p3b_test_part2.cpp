@@ -5,8 +5,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +36,7 @@
 #include "expression/window_function_expression.hpp"
 #include "query/sql_engine.hpp"
 #include "query/statement.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -906,6 +909,244 @@ TEST(PipelineP3bTest, OocBandJoinCandidatePruningMatchesEveryComparison) {
         << "op=" << static_cast<int>(op);
     EXPECT_EQ(out, expected_rows) << "op=" << static_cast<int>(op);
   }
+}
+
+TEST(PipelineP3bTest, MergeAppendCoercesKeysAndKeepsDuplicatesAcrossBatches) {
+  const Schema ints("i", {Column("k", ValueType::kInt64)});
+  const Schema doubles("d", {Column("k", ValueType::kDouble)});
+  const auto k = ColumnValueExp("k");
+  const auto input = [](const Schema& schema,
+                        std::initializer_list<std::vector<Value>> groups) {
+    std::vector<DataChunk> chunks;
+    for (const auto& group : groups) {
+      DataChunk chunk;
+      chunk.Reset(schema, group.size());
+      for (const Value& value : group) {
+        chunk.Append(Row({value}), RowPosition());
+      }
+      chunks.push_back(std::move(chunk));
+    }
+    return std::make_shared<ChunkVectorSource>(std::move(chunks));
+  };
+  const auto filter = std::make_shared<FilterOp>(
+      BinaryExpressionExp(k, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0))),
+      ints);
+  auto merge = std::make_shared<OocMergeAppendSource>(
+      std::vector<OocSetOpInputStream>{
+          {input(ints, {{Value(-1)}, {Value(2), Value(2)}, {Value(4)}}),
+           {filter},
+           ints},
+          {input(doubles, {{Value(1.5)}, {Value(2.0), Value()}}), {}, doubles},
+          {std::make_shared<EmptyPipelineSource>(), {}, doubles}},
+      std::vector<OocSortSink::KeySpec>{
+          {.expression = k, .ascending = true, .nulls_first = false}},
+      doubles);
+  PipelineGraph graph;
+  graph.output_schema = doubles;
+  graph.stages.push_back(
+      PipelineStage{.id = 0, .name = "Root", .source = merge});
+  PipelineExecutor executor(nullptr, std::move(graph));
+  const std::vector<Row> expected{Row({Value(1.5)}), Row({Value(2.0)}),
+                                  Row({Value(2.0)}), Row({Value(2.0)}),
+                                  Row({Value(4.0)}), Row({Value()})};
+
+  const auto rows = DrainExecutor(&executor);
+  std::ostringstream explain;
+  merge->Explain(explain, 2);
+
+  EXPECT_EQ(executor.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rows, expected);
+  EXPECT_NE(explain.str().find("MergeAppend"), std::string::npos);
+  EXPECT_NE(explain.str().find("Selection"), std::string::npos);
+}
+
+TEST(PipelineP3bTest, IncrementalSortMergesCollatedPeersAndDropsComputedKeys) {
+  const TestKnobsGuard budget(64ULL << 10, true);
+  const Schema schema(
+      "t", {Column("g", ValueType::kVarChar), Column("x", ValueType::kInt64)});
+  const auto a = Row({Value("a"), Value(2)});
+  const auto upper_a = Row({Value("A"), Value(7)});
+  const auto b = Row({Value("b"), Value(4)});
+  const auto c = Row({Value("c"), Value(9)});
+  const auto upper_c = Row({Value("C"), Value(12)});
+  const auto d = Row({Value("d"), Value(1)});
+  const auto x = ColumnValueExp("x");
+  const auto negative_x = BinaryExpressionExp(ConstantValueExp(Value(0)),
+                                              BinaryOperation::kSubtract, x);
+  auto sort = std::make_shared<IncrementalSortSource>(
+      std::make_shared<RowVectorSource>(
+          std::vector<Row>{a, upper_a, b, c, upper_c, d}),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, schema,
+      std::vector<OocSortSink::KeySpec>{
+          {.expression = ColumnValueExp("g"),
+           .ascending = true,
+           .nulls_first = true,
+           .collation = Collation::kCaseInsensitive}},
+      std::vector<OocSortSink::KeySpec>{
+          {.expression = negative_x, .ascending = true, .nulls_first = false}});
+  PipelineGraph graph;
+  graph.output_schema = schema;
+  graph.stages.push_back(
+      PipelineStage{.id = 0, .name = "Root", .source = sort});
+  PipelineExecutor executor(nullptr, std::move(graph));
+
+  const auto rows = DrainExecutor(&executor);
+  std::ostringstream explain;
+  sort->Explain(explain, 2);
+
+  EXPECT_EQ(executor.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rows, (std::vector<Row>{upper_a, a, b, upper_c, c, d}));
+  EXPECT_NE(explain.str().find("singleton_runs=2"), std::string::npos);
+}
+
+TEST(PipelineP3bTest, MinMaxIndexSourceSkipsNullsAndReturnsNullForEmptyScan) {
+  const Schema input_schema(
+      "t", {Column("id", ValueType::kInt64), Column("n", ValueType::kInt64)});
+  const Schema output_schema("out", {Column("n", ValueType::kInt64)});
+  const auto filter = std::make_shared<FilterOp>(
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0))),
+      input_schema);
+  const std::vector<Row> rows{
+      Row({Value(-1), Value(9)}), Row({Value(1), Value()}),
+      Row({Value(2), Value(7)}), Row({Value(3), Value(4)})};
+
+  for (const bool empty : {false, true}) {
+    auto source = std::make_shared<MinMaxIndexSource>(
+        std::make_shared<RowVectorSource>(empty ? std::vector<Row>() : rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{filter}, output_schema,
+        1);
+    PipelineGraph graph;
+    graph.output_schema = output_schema;
+    graph.stages.push_back(
+        PipelineStage{.id = 0, .name = "Root", .source = source});
+    PipelineExecutor executor(nullptr, std::move(graph));
+
+    const auto output = DrainExecutor(&executor);
+    std::ostringstream explain;
+    source->Explain(explain, 2);
+
+    EXPECT_EQ(executor.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(output, (std::vector<Row>{Row({empty ? Value() : Value(7)})}));
+    EXPECT_NE(explain.str().find("MinMaxIndex limit=1"), std::string::npos);
+  }
+}
+
+TEST(PipelineP3bTest, SpilledWindowKeepsEmptyAndClampedRowsFrames) {
+  const std::string prefix = "p3b_window_rows_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema input_schema("t", {Column("k", ValueType::kInt64),
+                                  Column("pad", ValueType::kVarChar)});
+  constexpr int64_t kRows = 384;
+  const Value padding(std::string(384, 'w'));
+  std::vector<Row> inputs;
+  std::vector<Row> expected;
+  std::vector<int64_t> suffix_xor(static_cast<size_t>(kRows + 1));
+  for (int64_t i = kRows; i > 0; --i) {
+    suffix_xor[static_cast<size_t>(i - 1)] =
+        suffix_xor[static_cast<size_t>(i)] ^ (i - 1);
+  }
+  for (int64_t i = 0; i < kRows; ++i) {
+    inputs.push_back(Row({Value(i), padding}));
+    const int64_t prefix_count = std::max<int64_t>(0, i - 1);
+    const int64_t through_following = std::min(i + 2, kRows - 1);
+    const int64_t suffix_count = std::max<int64_t>(0, kRows - i - 2);
+    expected.push_back(Row({
+        Value(i),
+        padding,
+        Value(prefix_count),
+        Value(through_following * (through_following + 1) / 2),
+        Value(suffix_count),
+        suffix_count == 0 ? Value()
+                          : Value(suffix_xor[static_cast<size_t>(i + 2)]),
+    }));
+  }
+  const auto k = ColumnValueExp("k");
+  const std::vector<WindowOrderTerm> order{
+      {.expression = k, .ascending = true, .nulls_first = std::nullopt}};
+  const WindowFrameBound beginning{
+      .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
+  const WindowFrameBound end{.type = WindowFrameBoundType::kUnboundedFollowing,
+                             .offset = nullptr};
+  const WindowFrameBound preceding{
+      .type = WindowFrameBoundType::kOffsetPreceding,
+      .offset = ConstantValueExp(Value(2))};
+  const WindowFrameBound following{
+      .type = WindowFrameBoundType::kOffsetFollowing,
+      .offset = ConstantValueExp(Value(2))};
+  const std::vector<NamedExpression> outputs{
+      {"prefix_count",
+       MakeWindowCall("COUNT", {k}, order, WindowFrameUnit::kRows, beginning,
+                      preceding, true)},
+      {"prefix_sum", MakeWindowCall("SUM", {k}, order, WindowFrameUnit::kRows,
+                                    beginning, following, true)},
+      {"suffix_count",
+       MakeWindowCall("COUNT", {k}, order, WindowFrameUnit::kRows, following,
+                      end, true)},
+      {"suffix_xor",
+       MakeWindowCall("BIT_XOR", {k}, order, WindowFrameUnit::kRows, following,
+                      end, true)},
+  };
+  const Schema output_schema =
+      input_schema + Schema("w", {Column("prefix_count", ValueType::kInt64),
+                                  Column("prefix_sum", ValueType::kInt64),
+                                  Column("suffix_count", ValueType::kInt64),
+                                  Column("suffix_xor", ValueType::kInt64)});
+  const TestKnobsGuard budget(32ULL << 10, true);
+  auto sink = std::make_shared<OocWindowSink>(input_schema, output_schema,
+                                              outputs, true, true);
+  Status status;
+
+  const auto actual =
+      ExecuteSink(output_schema, inputs, sink, &status, nullptr, &reader);
+
+  ASSERT_EQ(status, Status::kSuccess);
+  EXPECT_TRUE(sink->Spilled());
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < actual.size(); ++i) {
+    ASSERT_EQ(actual[i], expected[i]) << "row " << i;
+  }
+}
+
+TEST(PipelineP3bTest, WindowWithoutOutputsStreamsSpilledInputInSmallBatches) {
+  const TestKnobsGuard budget(32ULL << 10, true);
+  const Schema schema("t", {Column("n", ValueType::kInt64)});
+  const std::vector<Row> expected{Row({Value(3)}), Row({Value()}),
+                                  Row({Value(2)})};
+  auto sink = std::make_shared<OocWindowSink>(
+      schema, schema, std::vector<NamedExpression>{}, true, true);
+  auto output = std::make_shared<DeferredPipelineSource>("WindowOut");
+  PipelineGraph graph;
+  graph.output_schema = schema;
+  graph.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "WindowInput",
+                    .source = std::make_shared<RowVectorSource>(expected),
+                    .operators = {},
+                    .sink = sink,
+                    .output_binding = output});
+  graph.stages.push_back(PipelineStage{.id = 1,
+                                       .name = "Root",
+                                       .source = output,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+  PipelineExecutor executor(nullptr, std::move(graph));
+  std::vector<Row> actual;
+  DataChunk batch;
+
+  EXPECT_EQ(executor.NextBatch(&batch, 0), 0U);
+  while (executor.NextBatch(&batch, 1) != 0) {
+    ASSERT_EQ(batch.Size(), 1U);
+    actual.push_back(batch.RowAt(0));
+  }
+
+  EXPECT_EQ(executor.GetStatus(), Status::kSuccess);
+  EXPECT_TRUE(sink->Spilled());
+  EXPECT_EQ(actual, expected);
 }
 
 // T3511: a null store is a misconfiguration and must fail Open loudly at

@@ -94,9 +94,10 @@ TEST_F(ExecutorTest, RelationalUncorrelatedMembershipAndExistsFold) {
 }
 
 // Correlated subqueries must never fold: the per-row verdict decides the row.
-// min(score of the OTHER rows) is 1.2 for every outer row, so keys 1, 2, 3
-// (score >= 1.2) qualify while key 0 (1.2 > 1.2 is false) does not.  A wrong
-// compile-time fold would use one global constant instead and keep key 0.
+// min(score of the OTHER rows) is 4.14 for key 0 and 1.2 for keys 1, 2, 3, so
+// keys 1, 2, 3 (score >= 1.2) qualify while key 0 (1.2 >= 4.14 is false) does
+// not. A wrong compile-time fold would use one global constant instead and
+// keep key 0.
 TEST_F(ExecutorTest, RelationalCorrelatedSubqueryStaysPerRow) {
   const auto rows =
       RelationalRun(*rs_,

@@ -181,40 +181,46 @@ StatusOr<std::optional<Relation>> DenseFilteredGroups::TryRun() const {
       }
       if (prev_w < workers && w_keys[prev_w].back() == w_keys[tid].front()) {
         w_sums[prev_w].back() += w_sums[tid].front();
+        if (!std::isfinite(w_sums[prev_w].back())) {
+          saw_nonfinite.store(true, std::memory_order_relaxed);
+          break;
+        }
         start_off[tid] = 1;
       }
       if (start_off[tid] < w_keys[tid].size()) {
         prev_w = tid;
       }
     }
-    auto out_table = std::make_shared<ColumnarTable>();
-    const ValueType gtype = left.schema.GetColumn(g_pcol).Type();
-    size_t total_out_groups = 0;
-    if (fusion->post_having_active) {
-      // Lean proof: lean/TinylambOpt/JoinAndAggregatePushdown.lean
-      //   (grouped_having_global_sum_fubini_sound)
+    if (!saw_nonfinite.load(std::memory_order_relaxed)) {
+      auto out_table = std::make_shared<ColumnarTable>();
+      const ValueType gtype = left.schema.GetColumn(g_pcol).Type();
+      size_t total_out_groups = 0;
       double threshold = fusion->post_having_constant_or_factor;
-      bool valid_threshold = true;
-      if (fusion->post_having_is_self_sum_factor) {
-        double grand_total = 0.0;
-        bool any_group = false;
-        for (size_t tid = 0; tid < workers; ++tid) {
-          const size_t s0 = start_off[tid];
-          for (size_t i = s0; i < w_sums[tid].size(); ++i) {
-            any_group = true;
-            grand_total += w_sums[tid][i];
+      bool apply_having_inline = false;
+      if (fusion->post_having_active) {
+        // Lean proof: lean/TinylambOpt/JoinAndAggregatePushdown.lean
+        //   (grouped_having_global_sum_fubini_sound)
+        if (fusion->post_having_is_self_sum_factor) {
+          double grand_total = 0.0;
+          bool any_group = false;
+          for (size_t tid = 0; tid < workers; ++tid) {
+            const size_t s0 = start_off[tid];
+            for (size_t i = s0; i < w_sums[tid].size(); ++i) {
+              any_group = true;
+              grand_total += w_sums[tid][i];
+            }
           }
-        }
-        if (!any_group) {
-          valid_threshold = false;
-        } else {
+          if (!any_group) {
+            return std::optional<Relation>{};
+          }
           threshold = grand_total * fusion->post_having_constant_or_factor;
-          if (!std::isfinite(threshold)) {
-            valid_threshold = false;
-          }
         }
+        if (!std::isfinite(threshold)) {
+          return std::optional<Relation>{};
+        }
+        apply_having_inline = true;
       }
-      if (valid_threshold) {
+      if (apply_having_inline) {
         const BinaryOperation hop = fusion->post_having_op;
         ColumnarColumn col_k;
         col_k.type = gtype;
@@ -269,64 +275,65 @@ StatusOr<std::optional<Relation>> DenseFilteredGroups::TryRun() const {
           chunk.columns.push_back(std::move(col_s));
           out_table->AppendChunk(std::move(chunk));
         }
+        fusion->post_having_applied = true;
+      } else {
+        for (size_t tid = 0; tid < workers; ++tid) {
+          const size_t s0 = start_off[tid];
+          if (s0 >= w_keys[tid].size()) {
+            continue;
+          }
+          const size_t cnt = w_keys[tid].size() - s0;
+          total_out_groups += cnt;
+          ColumnarColumn col_k;
+          col_k.type = gtype;
+          col_k.is_uniform = true;
+          col_k.has_null = false;
+          col_k.encoding = ColumnarColumn::Encoding::kFlat;
+          if (s0 == 0) {
+            col_k.ints = std::move(w_keys[tid]);
+          } else {
+            col_k.ints.assign(w_keys[tid].begin() + static_cast<ptrdiff_t>(s0),
+                              w_keys[tid].end());
+          }
+          ColumnarColumn col_s;
+          col_s.type = ValueType::kDouble;
+          col_s.is_uniform = true;
+          col_s.has_null = false;
+          col_s.encoding = ColumnarColumn::Encoding::kFlat;
+          if (s0 == 0) {
+            col_s.doubles = std::move(w_sums[tid]);
+          } else {
+            col_s.doubles.assign(
+                w_sums[tid].begin() + static_cast<ptrdiff_t>(s0),
+                w_sums[tid].end());
+          }
+          ColumnarChunk chunk;
+          chunk.rows = cnt;
+          chunk.columns.push_back(std::move(col_k));
+          chunk.columns.push_back(std::move(col_s));
+          out_table->AppendChunk(std::move(chunk));
+        }
       }
-      fusion->post_having_applied = true;
-    } else {
-      for (size_t tid = 0; tid < workers; ++tid) {
-        const size_t s0 = start_off[tid];
-        if (s0 >= w_keys[tid].size()) {
-          continue;
-        }
-        const size_t cnt = w_keys[tid].size() - s0;
-        total_out_groups += cnt;
-        ColumnarColumn col_k;
-        col_k.type = gtype;
-        col_k.is_uniform = true;
-        col_k.has_null = false;
-        col_k.encoding = ColumnarColumn::Encoding::kFlat;
-        if (s0 == 0) {
-          col_k.ints = std::move(w_keys[tid]);
-        } else {
-          col_k.ints.assign(w_keys[tid].begin() + static_cast<ptrdiff_t>(s0),
-                            w_keys[tid].end());
-        }
-        ColumnarColumn col_s;
-        col_s.type = ValueType::kDouble;
-        col_s.is_uniform = true;
-        col_s.has_null = false;
-        col_s.encoding = ColumnarColumn::Encoding::kFlat;
-        if (s0 == 0) {
-          col_s.doubles = std::move(w_sums[tid]);
-        } else {
-          col_s.doubles.assign(w_sums[tid].begin() + static_cast<ptrdiff_t>(s0),
-                               w_sums[tid].end());
-        }
-        ColumnarChunk chunk;
-        chunk.rows = cnt;
-        chunk.columns.push_back(std::move(col_k));
-        chunk.columns.push_back(std::move(col_s));
-        out_table->AppendChunk(std::move(chunk));
+      Relation out_rel(context.execution_runtime());
+      std::string n0 =
+          !fusion->select_names.empty() && !fusion->select_names[0].empty()
+              ? fusion->select_names[0]
+              : left.schema.GetColumn(g_pcol).Name().name;
+      std::string n1 =
+          fusion->select_names.size() > 1 && !fusion->select_names[1].empty()
+              ? fusion->select_names[1]
+              : "agg_0";
+      out_rel.schema = Schema("", {Column(std::move(n0), gtype),
+                                   Column(std::move(n1), ValueType::kDouble)});
+      out_rel.SetColumnarTable(std::move(out_table), total_out_groups > 0);
+      out_rel.peak_intermediate_rows = total_out_groups;
+      if (context.execution_runtime() != nullptr) {
+        context.execution_runtime()->join_ms += ElapsedMs(join_begin);
+        ++context.execution_runtime()->grouped_join_fusions;
       }
+      fusion->fired = true;
+      return std::optional<Relation>(std::move(out_rel));
     }
-    Relation out_rel(context.execution_runtime());
-    std::string n0 =
-        !fusion->select_names.empty() && !fusion->select_names[0].empty()
-            ? fusion->select_names[0]
-            : left.schema.GetColumn(g_pcol).Name().name;
-    std::string n1 =
-        fusion->select_names.size() > 1 && !fusion->select_names[1].empty()
-            ? fusion->select_names[1]
-            : "agg_0";
-    out_rel.schema = Schema("", {Column(std::move(n0), gtype),
-                                 Column(std::move(n1), ValueType::kDouble)});
-    out_rel.SetColumnarTable(std::move(out_table), total_out_groups > 0);
-    out_rel.peak_intermediate_rows = total_out_groups;
-    if (context.execution_runtime() != nullptr) {
-      context.execution_runtime()->join_ms += ElapsedMs(join_begin);
-      ++context.execution_runtime()->grouped_join_fusions;
-    }
-    fusion->fired = true;
-    return std::optional<Relation>(std::move(out_rel));
   }
   return std::optional<Relation>{};
 }

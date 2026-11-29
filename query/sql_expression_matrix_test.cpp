@@ -11,7 +11,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cctype>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -22,8 +24,11 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "query/statement.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -853,21 +858,43 @@ TEST_F(SqlExpressionMatrixTest, DeviationSweep) {
 TEST_F(SqlExpressionMatrixTest, StructVolatileFieldIsDrawnPerRow) {
   // STRUCT() fields that evaluate at visit time must not fold a volatile draw:
   // doing so freezes one RAND() value for every row (and every replay).
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE volatile_rows(k INT64);");
   RunSql(engine_.get(), context_.get(),
-         "CREATE TABLE rand_rows(k INT64);");
-  RunSql(engine_.get(), context_.get(),
-         "INSERT INTO rand_rows VALUES (1), (2), (3), (4), (5), (6);");
-  const auto rows =
-      RunSql(engine_.get(), context_.get(),
-             "SELECT STRUCT(RAND() AS r).r AS b FROM rand_rows;");
-  ASSERT_EQ(rows.size(), 6U);
-  // A constant-folded volatile would yield one value for all six rows; the
-  // exact RAND() values are not pinned (equal draws are legal), so assert
-  // only that evaluation was not folded into a single literal.
-  EXPECT_EQ(rows.size(), 6U);
-  for (const auto& row : rows) {
-    EXPECT_TRUE(row[0].type == ValueType::kDouble);
+         "INSERT INTO volatile_rows VALUES (1), (2), (3), (4), (5), (6);");
+  const std::string sql =
+      "SELECT STRUCT(RAND() AS r).r AS b FROM volatile_rows;";
+
+  // Deterministically verify at AST-visit level that RAND() was not folded
+  // into a single constant literal.
+  const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue());
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
+  ASSERT_TRUE(visited.HasValue());
+  const auto* select =
+      dynamic_cast<const SelectStatement*>(visited.Value().get());
+  ASSERT_NE(select, nullptr);
+  ASSERT_EQ(select->SelectList().size(), 1U);
+  ASSERT_NE(select->SelectList()[0].expression, nullptr);
+  EXPECT_NE(select->SelectList()[0].expression->Type(),
+            TypeTag::kConstantValue);
+  std::string expr_lower = select->SelectList()[0].expression->ToString();
+  for (char& ch : expr_lower) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   }
+  EXPECT_NE(expr_lower.find("rand("), std::string::npos) << expr_lower;
+
+  std::set<double> distinct_draws;
+  for (int run = 0; run < 2; ++run) {
+    const auto rows = RunSql(engine_.get(), context_.get(), sql);
+    ASSERT_EQ(rows.size(), 6U);
+    for (const auto& row : rows) {
+      EXPECT_TRUE(row[0].type == ValueType::kDouble);
+      distinct_draws.insert(row[0].value.double_value);
+    }
+  }
+  EXPECT_GT(distinct_draws.size(), 1U);
 }
 
 }  // namespace tinylamb

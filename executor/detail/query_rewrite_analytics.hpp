@@ -183,13 +183,19 @@ struct PostZoneRow {
 }
 
 // H2O H2: StableDescendingCountBuckets.Goal
-// Scatters completed `(group_id, count)` entries into `0..max_count` buckets
-// and emits them in descending count order, matching stable mergeSort.
+// Scatters completed `(group_id, count)` entries into `0..effective_max`
+// buckets (where `effective_max` is `max_count` extended to the largest
+// observed group count) and emits them in descending count order, matching
+// stable mergeSort.
 [[nodiscard]] inline std::vector<std::pair<uint64_t, uint64_t>>
 StableDescendingCountBucketSort(
     std::span<const std::pair<uint64_t, uint64_t>> groups, uint64_t max_count) {
+  uint64_t effective_max = max_count;
+  for (const auto& g : groups) {
+    effective_max = std::max(effective_max, g.second);
+  }
   std::vector<std::vector<std::pair<uint64_t, uint64_t>>> buckets(
-      static_cast<size_t>(max_count) + 1U);
+      static_cast<size_t>(effective_max) + 1U);
   for (const auto& g : groups) {
     buckets[static_cast<size_t>(g.second)].push_back(g);
   }

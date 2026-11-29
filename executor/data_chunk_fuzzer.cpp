@@ -104,12 +104,12 @@ void CheckChunkMatches(const DataChunk& a, const DataChunk& b,
     std::abort();
   };
   if (a.Size() != b.Size()) {
-    fail("row count " + std::to_string(a.Size()) + " != " +
-         std::to_string(b.Size()));
+    fail("row count " + std::to_string(a.Size()) +
+         " != " + std::to_string(b.Size()));
   }
   if (a.ColumnCount() != b.ColumnCount()) {
-    fail("column count " + std::to_string(a.ColumnCount()) + " != " +
-         std::to_string(b.ColumnCount()));
+    fail("column count " + std::to_string(a.ColumnCount()) +
+         " != " + std::to_string(b.ColumnCount()));
   }
   for (size_t row = 0; row < a.Size(); ++row) {
     if (Row left = a.RowAt(row); !(left == b.RowAt(row))) {
@@ -137,6 +137,23 @@ void CheckChunkMatches(const DataChunk& a, const DataChunk& b,
     }
     if (!SameOptionalValue(za.Maximum(), zb.Maximum())) {
       fail(where + " maximum differs");
+    }
+    if (a.ColumnAt(col).Type() == ValueType::kInt64) {
+      if (!(a.AggregateBitAnd(col) == b.AggregateBitAnd(col))) {
+        fail("col " + std::to_string(col) + " BIT_AND differs");
+      }
+      if (!(a.AggregateBitOr(col) == b.AggregateBitOr(col))) {
+        fail("col " + std::to_string(col) + " BIT_OR differs");
+      }
+      if (!(a.AggregateBitXor(col) == b.AggregateBitXor(col))) {
+        fail("col " + std::to_string(col) + " BIT_XOR differs");
+      }
+      if (!(a.AggregateLogicalAnd(col) == b.AggregateLogicalAnd(col))) {
+        fail("col " + std::to_string(col) + " LOGICAL_AND differs");
+      }
+      if (!(a.AggregateLogicalOr(col) == b.AggregateLogicalOr(col))) {
+        fail("col " + std::to_string(col) + " LOGICAL_OR differs");
+      }
     }
   }
 }

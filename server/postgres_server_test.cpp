@@ -1239,6 +1239,7 @@ TEST(PostgresServerTest, ServerDestructorClosesLiveClients) {
     std::string run_error;
     int run_result = -1;
     std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
 
     // Act -- a client completes startup but is never closed by the test;
     // the server is stopped and destroyed while the client is still connected
@@ -1881,11 +1882,12 @@ TEST(PostgresServerTest, ConcurrentWriteTransactionsOverTcp) {
   database.DeleteAll();
 }
 
-// Every write statement of every session runs on the single event-loop
-// thread, so a writer that WAITED for another session's write intent blocked
-// the only thread able to commit the holder: each row conflict stalled the
-// whole server for the 5 s write-intent escape hatch.  The conflicting
-// statement must fail at once and the holder must commit normally.
+// PostgresServer enables NoWait deadlock policy so a bounded worker pool (or
+// the event loop when read_worker_threads == 0) cannot fill with writers
+// waiting for another session's write intent while the holder's COMMIT is
+// queued behind them. The conflicting statement must fail at once instead of
+// stalling for the 5 s write-intent wait cap, and the holder must commit
+// normally.
 TEST(PostgresServerTest, RowConflictFailsFastInsteadOfStallingTheLoop) {
   const std::string path = "postgres_server_conflict_test-" + RandomString();
   {
@@ -3806,6 +3808,73 @@ TEST(PostgresServerTest, ExtendedQueryBinaryFormatEndToEnd) {
     EXPECT_EQ(data_rows[1].size(), 26U);
     EXPECT_EQ(pgwire::ReadUint32(data_rows[0], 2).Value(), 8U);
     EXPECT_EQ(pgwire::ReadUint32(data_rows[0], 14).Value(), 8U);
+
+    close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  auto database_holder = Database::Create(path).MoveValue();
+  CHECK(database_holder != nullptr);
+  Database& database = *database_holder;
+  database.DeleteAll();
+}
+
+TEST(PostgresServerTest, ExtendedQueryExecuteErrorMarksPortalCompleted) {
+  const std::string path = "postgres_server_ext_err_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+
+    std::string parse_body;
+    parse_body.append("q_err", 6);
+    const std::string sql = "SELECT * FROM no_such_table_for_portal_test";
+    parse_body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&parse_body, 0);
+
+    std::string bind_body;
+    bind_body.append("p_err", 6);
+    bind_body.append("q_err", 6);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+
+    std::string exec_body;
+    exec_body.append("p_err", 6);
+    pgwire::AppendUint32(&exec_body, 0);
+
+    ASSERT_TRUE(SendAll(client, frame('P', parse_body) + frame('B', bind_body) +
+                                    frame('E', exec_body) + frame('S', {})));
+    const std::string first_reply = ReadUntilReady(client);
+
+    EXPECT_NE(first_reply.find('E'), std::string::npos) << first_reply;
+    EXPECT_EQ(first_reply.find("55000"), std::string::npos) << first_reply;
+
+    ASSERT_TRUE(SendAll(client, frame('E', exec_body) + frame('S', {})));
+    const std::string second_reply = ReadUntilReady(client);
+
+    EXPECT_NE(second_reply.find("55000"), std::string::npos) << second_reply;
+    EXPECT_NE(second_reply.find("has already been completed"),
+              std::string::npos)
+        << second_reply;
 
     close(client);
     server.RequestStop();

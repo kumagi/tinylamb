@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.ExecutorResources
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_6af88742f5
 
 /-!
 SQL operators may batch or defer work under the modeled memory and resource ownership
@@ -18,6 +19,7 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Atlas.ExecutorResources.Pipeline
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_6af88742f5.V1 (max?_getD_cons)
 
 open TinylambOpt.ResearchGoals.Atlas.ExecutorResources.Pipeline
 
@@ -31,10 +33,6 @@ private def cuts (s : Nat) : List Job → List Nat
   | [] => []
   | (a, b) :: rest => (s + a + b + sumS rest) :: cuts (s + a) rest
 
-private theorem max?_getD_cons (x : Nat) (xs : List Nat) :
-    (x :: xs).max?.getD 0 = max x (xs.max?.getD 0) := by
-  rw [List.max?_cons]
-  cases h : xs.max? <;> simp [h]
 
 private theorem le_max?_getD (x : Nat) (xs : List Nat) : x ≤ (x :: xs).max?.getD 0 := by
   rw [max?_getD_cons]

@@ -98,8 +98,21 @@ void CrossJoin::TableConstruct() {
     // size, so capacity is exhausted every batch and the whole vector is
     // reallocated+copied each iteration. push_back's geometric growth is
     // already amortized O(1).
+    size_t batch_bytes = batch.Size() * sizeof(Row);
     for (size_t i = 0; i < batch.Size(); ++i) {
-      right_table_.push_back(batch.RowAt(i));
+      Row row = batch.RowAt(i);
+      batch_bytes += row.Size();
+      right_table_.push_back(std::move(row));
+    }
+    if (!right_charge_.TryAdd(batch_bytes)) {
+      right_table_.clear();
+      right_table_.shrink_to_fit();
+      right_charge_.ReleaseAll();
+      FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
+                           "CrossJoin right side exceeded memory budget"));
+      right_iter_ = right_table_.end();
+      table_constructed_ = true;
+      return;
     }
   }
   FailWithChildOf(*right_);

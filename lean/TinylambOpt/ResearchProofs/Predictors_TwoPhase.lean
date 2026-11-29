@@ -3,6 +3,8 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_5125cdaef3
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_9fedd3ab13
 import TinylambOpt.ResearchGoals.Compression.Predictors
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_16eadc0034
 
 /-!
 The modeled encoding and decoding contracts support compressed columns without changing
@@ -23,6 +25,8 @@ Proved
 -/
 
 namespace TinylambOpt.ResearchProofs.Compression.Predictors.TwoPhase
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_16eadc0034.V1 (restore_encode)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_2c6e2029bd.V1 (certificate_tail encode_length max?_some_of_ne_nil)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_02867c8f2e.V1 (width_spec)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5125cdaef3.V1 (pack_length uleb_len_bound)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_4341169b5c.V1 (byteCount_mono ubytes_pos)
@@ -38,33 +42,8 @@ set_option maxRecDepth 10000
 /-! ## Generic codec helpers -/
 
 
-private theorem restore_encode (p : Predict) (side : Nat → Int) :
-    ∀ (i : Nat) (h xs : List Int), restore p side i h (encode p side i h xs) = xs := by
-  intro i h xs
-  induction xs generalizing i h with
-  | nil => simp [encode, restore]
-  | cons x xs ih =>
-      simp only [encode, restore]
-      rw [unzig_zig]
-      rw [show p i h side + (x - p i h side) = x by omega]
-      congr 1
-      exact ih (i + 1) (x :: h)
 
-private theorem encode_length (p : Predict) (side : Nat → Int) (i : Nat) (h : List Int) :
-    ∀ xs, (encode p side i h xs).length = xs.length := by
-  intro xs
-  induction xs generalizing i h with
-  | nil => simp [encode]
-  | cons x xs ih => simp [encode, ih]
 
-private theorem certificate_tail (p : Predict) (side : Nat → Int) (i : Nat) (h : List Int)
-    (x : Int) (xs : List Int) (w : Nat) (hc : certificate p side i h (x :: xs) w) :
-    certificate p side (i + 1) (x :: h) xs w := by
-  intro j hj
-  have hsource := hc (j + 1) (by simpa using hj)
-  dsimp [certificate] at hsource ⊢
-  simpa [List.take_succ_cons, List.reverse_cons, List.append_assoc,
-    Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using hsource
 
 private theorem encode_cert (p : Predict) (side : Nat → Int) (i : Nat) (h : List Int)
     (xs : List Int) (w : Nat) (hc : certificate p side i h xs w) :
@@ -89,14 +68,6 @@ private theorem width_le_of_lt (n w : Nat) (h : n < 2 ^ w) : width n ≤ w := by
     simp [hn]
     omega
 
-private theorem max?_some_of_ne_nil : ∀ {xs : List Nat}, xs ≠ [] → ∃ m, xs.max? = some m := by
-  intro xs
-  cases xs with
-  | nil => simp
-  | cons a as =>
-      intro _
-      rw [List.max?_cons]
-      exact ⟨as.max?.elim a (max a), rfl⟩
 
 private theorem peak_mem {xs : List Nat} (hne : xs ≠ []) : peak xs ∈ xs := by
   obtain ⟨m, hm⟩ := max?_some_of_ne_nil hne

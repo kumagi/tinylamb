@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069
 import TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_7929d9ad51
 
 /-!
 Ordered SQL scans and limits depend on preserving key order and ties across physical
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_ClusterOrder_Diagonal_TriangularPrefix
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_7929d9ad51.V1 (perm_range)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_e12640f069.V1 (list_eq_map_range_getD rowAt_of_mem_zipIdx)
 
 open TinylambOpt.ResearchGoals.StorageExecution.ClusterOrder
@@ -39,20 +41,10 @@ private theorem tagLe_total (key : Key) (x y : Row × Nat) :
 
 
 
-private theorem perm_perm_range (rs : List Row) : (perm key rs).Perm (List.range rs.length) := by
-  unfold perm
-  let cmp := fun (x : Row × Nat) (y : Row × Nat) =>
-    let a := key x.1; let b := key y.1
-    a.1 < b.1 || (a.1 == b.1 && (a.2 < b.2 || (a.2 == b.2 && x.2 ≤ y.2)))
-  have hmap := (List.mergeSort_perm rs.zipIdx cmp).map Prod.snd
-  have hz : rs.zipIdx.map Prod.snd = List.range rs.length := by
-    rw [List.zipIdx_map_snd]
-    exact List.range_eq_range'.symm
-  simpa [hz, cmp] using hmap
 
 private theorem physical_perm (rs : List Row) : (physical key rs).Perm rs := by
   unfold physical
-  have h1 := (perm_perm_range rs).map (fun i => rs[i]?.getD (0, 0))
+  have h1 := (perm_range rs).map (fun i => rs[i]?.getD (0, 0))
   have h2 : (List.range rs.length).map (fun i => rs[i]?.getD (0, 0)) = rs :=
     (list_eq_map_range_getD rs (0, 0)).symm
   simpa [h2] using h1

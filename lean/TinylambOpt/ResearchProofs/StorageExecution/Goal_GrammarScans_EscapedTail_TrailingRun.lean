@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_56d1431c9c
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -18,6 +19,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EscapedTail_TrailingRun
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_56d1431c9c.V1 (foldl_append_step foldl_step_bounded stepBounded)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_5aaa74aab9.V1 (replicate_succ_last)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (power_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_b85c35b220.V1 (applyT_chain applyT_power_zero chain_length getD_range)
@@ -61,11 +63,6 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
 
 
 
-private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
-    (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
-  induction xs generalizing q with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :
@@ -88,20 +85,7 @@ private theorem foldl_flatten_replicate_add (m n : Nat) (xs : Bytes) (q : Nat) :
 
 /-! ## `EscapedTail.reader` specifics -/
 
-private theorem stepBounded : ∀ q b, q < reader.states → reader.step q b < reader.states := by
-  intro q b hq
-  have hq2 : q < 2 := by simpa [reader] using hq
-  by_cases hb : b = 92
-  · subst b
-    simp [reader]
-    omega
-  · simp [reader, hb]
 
-private theorem foldl_step_bounded (xs : Bytes) {q : Nat} (hq : q < reader.states) :
-    xs.foldl reader.step q < reader.states := by
-  induction xs generalizing q with
-  | nil => simpa
-  | cons x xs ih => exact ih (stepBounded q x hq)
 
 /-- The compiled table of a rope agrees with interpreting its expanded bytes
 from any valid state. -/

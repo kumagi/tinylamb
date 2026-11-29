@@ -25,20 +25,9 @@ namespace {
 // Seeded end-to-end runs: crash oracle plus bytecode-vs-AST differential for
 // every executed SELECT. A non-empty report is a logic bug in the bytecode
 // compiler, the JIT kernels, or the executor.
-TEST(GriffinFuzzer, SeededIterationsHoldOracles) {
-  const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
-  int kIterations = 64;
-  if (scale != nullptr) {
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(scale, &end, 10);
-    if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
-        parsed <= std::numeric_limits<int>::max()) {
-      kIterations = static_cast<int>(parsed);
-    }
-  }
+void RunSeededGriffinRange(uint32_t first_seed, uint32_t end_seed) {
   int ran_select = 0;
-  for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
+  for (uint32_t seed = first_seed; seed < end_seed; ++seed) {
     const uint64_t packed = (static_cast<uint64_t>(seed) << 32) | seed;
     std::mt19937 rng(seed);
     GriffinTrace trace;
@@ -53,8 +42,49 @@ TEST(GriffinFuzzer, SeededIterationsHoldOracles) {
   }
   // The differential oracle must actually execute SELECTs (not skip every
   // iteration), or the sweep is vacuous.
-  EXPECT_GT(ran_select, kIterations / 2);
+  const int count = static_cast<int>(end_seed - first_seed);
+  EXPECT_GT(ran_select, count / 2);
 }
+
+bool GriffinItersEnvValid(uint32_t* out = nullptr) {
+  const char* scale = ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_ITERS");
+  if (scale == nullptr) {
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(scale, &end, 10);
+  if (errno == 0 && end != scale && *end == '\0' && parsed > 0 &&
+      parsed <= std::numeric_limits<int>::max()) {
+    if (out != nullptr) {
+      *out = static_cast<uint32_t>(parsed);
+    }
+    return true;
+  }
+  return false;
+}
+
+TEST(GriffinFuzzer, SeededIterationsHoldOracles) {
+  uint32_t end_seed = 8;
+  GriffinItersEnvValid(&end_seed);
+  RunSeededGriffinRange(0, end_seed);
+}
+
+#define TINYLAMB_GRIFFIN_SHARD(idx, lo, hi)                          \
+  TEST(GriffinFuzzer, SeededIterationsHoldOraclesShard##idx) {       \
+    if (GriffinItersEnvValid()) {                                    \
+      GTEST_SKIP() << "overridden by TINYLAMB_FUZZ_ITERS";           \
+    }                                                                \
+    RunSeededGriffinRange(lo, hi);                                   \
+  }
+TINYLAMB_GRIFFIN_SHARD(1, 8, 16)
+TINYLAMB_GRIFFIN_SHARD(2, 16, 24)
+TINYLAMB_GRIFFIN_SHARD(3, 24, 32)
+TINYLAMB_GRIFFIN_SHARD(4, 32, 40)
+TINYLAMB_GRIFFIN_SHARD(5, 40, 48)
+TINYLAMB_GRIFFIN_SHARD(6, 48, 56)
+TINYLAMB_GRIFFIN_SHARD(7, 56, 64)
+#undef TINYLAMB_GRIFFIN_SHARD
 
 // Failure->file->replay pipeline: serialize/parse round-trips, replay of a
 // healthy trace holds, and a tampered trace is reported, not replayed clean.

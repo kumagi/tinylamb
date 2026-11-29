@@ -82,7 +82,7 @@ enum class BytecodeOp : uint8_t {
   // Pops one signed INT64/DATE value and checks wrapping range [lo, hi].
   kInt64InRange,
   // Lean proof: lean/TinylambOpt/ResearchProofs/ReciprocalDivMod.lean
-  //   (est_bounds, divModConst_sound)
+  //   (est_bounds, sound)
   // Pops one signed INT64 value and divides/modulos by non-trivial constant
   // (|d| >= 2) using ceil(2^64 / |d|) 128-bit multiply-high + 1-step fixup.
   kDivInt64Const,

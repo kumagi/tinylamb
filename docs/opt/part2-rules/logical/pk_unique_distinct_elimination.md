@@ -1,7 +1,7 @@
 # pk_unique_distinct_elimination
 
 - 状態: draft / 更新: 2026-10-02 (`9ce7837` 上の作業ツリー)
-- 定義: `plan/cascades.cpp` の `RuleSet::Default()`
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録、登録名 `"pk_unique_distinct_elimination"`）
 
 ## 変換と条件
 

@@ -1008,7 +1008,7 @@ TpccTransactionResult TpccWorkload::NewOrder() {
       const int item_id = item_ids[line];
       const int quantity = quantities[line];
       sql << " WHEN s_i_id = " << item_id
-          << " THEN CASE WHEN s_quantity >= " << quantity + 10
+          << " THEN CASE WHEN s_quantity > " << quantity + 10
           << " THEN s_quantity - " << quantity << " ELSE s_quantity + 91 - "
           << quantity << " END";
     }

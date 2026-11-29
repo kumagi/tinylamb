@@ -538,7 +538,7 @@ def run(args):
         elif len(limits) == 2 and limits[0] <= limits[1]:
             cpus.update(range(limits[0], limits[1] + 1))
         else:
-            parser.error('--cpus must be a comma-separated list of CPUs or ranges')
+            raise SystemExit('error: --cpus must be a comma-separated list of CPUs or ranges')
     os.sched_setaffinity(0, cpus)
     if args.server_pid:
         # Pin all current server threads, and the main thread inherited by new

@@ -469,10 +469,11 @@ theorem repairedRejectsAndNeverFalse_sound (other : Nat → Option Int) :
 ## Audit 2: `plan/cascades_search.cpp` (`DeriveLogicalProperties` on `kOuterJoin`)
    + `pk_unique_distinct_elimination` の自己比較 `ON R.pk = R.col` バグ監査
 
-C++ の `kOuterJoin` プロパティ導出（`cascades_search.cpp:538-568`）は、
+C++ の旧 `kOuterJoin` プロパティ導出（現行実装は `plan/cascades_search.cpp:627-675` で修正済み）は、
 `ON` の等価連言 `lhs = rhs` において **片方が右側列でありさえすれば** `right_join_cols` に追加していました。
 そのため `ON R.pk = R.col`（右テーブル内の列同士の比較！）でも `R.pk` が `right_join_cols` に入り、
 左側の主キーが結合後も一意であると誤認定され、`pk_unique_distinct_elimination` が `DISTINCT` を誤消去していました！
+現行の `plan/cascades_search.cpp:627-675` では相手側が左列または非 NULL 定数（`binds_per_left_row`）であることを要求するように修正済みです。
 -/
 
 structure AuditRightRow where
@@ -487,7 +488,7 @@ inductive OnOperand where
   | constLit : Nat → OnOperand
   deriving DecidableEq, Repr
 
-/-- 既存 C++ の `right_join_cols` 収集判定: `lhs` または `rhs` に `rightPk` が現れれば無条件に true！ -/
+/-- 修正前の C++ における `right_join_cols` 収集判定: `lhs` または `rhs` に `rightPk` が現れれば無条件に true（現行 C++ は `binds_per_left_row` で修正済み） -/
 def cppBuggyPinsRightPk (lhs rhs : OnOperand) : Bool :=
   lhs == .rightPk || rhs == .rightPk
 
@@ -666,7 +667,7 @@ theorem repaired_distinct_over_group_by_nodup {T K V Out : Type} [DecidableEq K]
     exact hN.1 (hkk ▸ hk')
 
 /-!
-## Audit 5: `plan/cascades.cpp` (`aggregate_union_transpose`) の
+## Audit 5: `plan/cascades_predicate_rules.cpp` (`aggregate_union_transpose`, 旧 `plan/cascades.cpp`) の
    複合式ターゲット `SUM(x) + 1` / `AVG(x) + 1` および `HAVING` 欠落バグ監査
 
 C++ の `aggregate_union_transpose` は：

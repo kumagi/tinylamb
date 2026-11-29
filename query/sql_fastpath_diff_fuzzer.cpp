@@ -169,7 +169,8 @@ bool ExecDdlOrDml(Database& db, const std::string& sql) {
   return ctx.PreCommit() == Status::kSuccess;
 }
 
-std::string RandPred(FuzzedDataProvider& fdp, const std::string& alias) {
+std::string RandPred(FuzzedDataProvider& fdp, const std::string& alias,
+                     const std::string& val_col = "v") {
   const int kind = fdp.ConsumeIntegralInRange<int>(0, 7);
   const std::string p = alias.empty() ? "" : alias + ".";
   if (kind == 0) {
@@ -179,10 +180,10 @@ std::string RandPred(FuzzedDataProvider& fdp, const std::string& alias) {
     return p + "k != " + std::to_string(fdp.ConsumeIntegralInRange<int>(0, 6));
   }
   if (kind == 2) {
-    return p + "v IS NOT NULL";
+    return p + val_col + " IS NOT NULL";
   }
   if (kind == 3) {
-    return p + "v IS NULL OR " + p + "v > " +
+    return p + val_col + " IS NULL OR " + p + val_col + " > " +
            std::to_string(fdp.ConsumeIntegralInRange<int>(-10, 10));
   }
   if (kind == 4) {
@@ -202,8 +203,8 @@ std::string RandPred(FuzzedDataProvider& fdp, const std::string& alias) {
 std::string BuildAnalyticalQuery(FuzzedDataProvider& fdp, bool* ordered_out) {
   *ordered_out = false;
   const int shape = fdp.ConsumeIntegralInRange<int>(0, 5);
-  const std::string pred_f = RandPred(fdp, "f");
-  const std::string pred_d = RandPred(fdp, "d");
+  const std::string pred_f = RandPred(fdp, "f", "v");
+  const std::string pred_d = RandPred(fdp, "d", "w");
 
   if (shape == 0) {
     // Single-table TLCS columnar fast-path GROUP BY + aggregates + HAVING
@@ -222,7 +223,8 @@ std::string BuildAnalyticalQuery(FuzzedDataProvider& fdp, bool* ordered_out) {
     return sql;
   }
   if (shape == 1) {
-    // Fused grouped join: fact JOIN dim1 (+ optional dim2) + GROUP BY + ORDER BY LIMIT
+    // Fused grouped join: fact JOIN dim1 (+ optional dim2) + GROUP BY + ORDER
+    // BY LIMIT
     const char* join_kw = fdp.ConsumeBool() ? "INNER JOIN" : "LEFT JOIN";
     std::string sql =
         "SELECT d.grp, COUNT(*), SUM(f.v), MIN(f.v), MAX(f.v) "
@@ -238,7 +240,8 @@ std::string BuildAnalyticalQuery(FuzzedDataProvider& fdp, bool* ordered_out) {
   }
   if (shape == 2) {
     // 3-way star join + factorized/fused grouped aggregate
-    return "SELECT d1.grp, d2.cat, COUNT(*), SUM(f.v + d1.w), COUNT(DISTINCT f.tag) "
+    return "SELECT d1.grp, d2.cat, COUNT(*), SUM(f.v + d1.w), COUNT(DISTINCT "
+           "f.tag) "
            "FROM fact f "
            "JOIN dim1 d1 ON f.k = d1.k "
            "LEFT JOIN dim2 d2 ON f.k2 = d2.k2 "
@@ -257,18 +260,21 @@ std::string BuildAnalyticalQuery(FuzzedDataProvider& fdp, bool* ordered_out) {
   if (shape == 4) {
     // Window + QUALIFY over join
     return "SELECT f.id, f.k, f.v, "
-           "ROW_NUMBER() OVER (PARTITION BY f.k ORDER BY f.v DESC, f.id ASC) AS rn, "
+           "ROW_NUMBER() OVER (PARTITION BY f.k ORDER BY f.v DESC, f.id ASC) "
+           "AS rn, "
            "SUM(f.v) OVER (PARTITION BY f.k) AS s "
            "FROM fact f WHERE " +
            pred_f +
-           " QUALIFY ROW_NUMBER() OVER (PARTITION BY f.k ORDER BY f.v DESC, f.id ASC) <= " +
+           " QUALIFY ROW_NUMBER() OVER (PARTITION BY f.k ORDER BY f.v DESC, "
+           "f.id ASC) <= " +
            std::to_string(fdp.ConsumeIntegralInRange<int>(1, 3));
   }
   // Set operation + EXISTS / NOT EXISTS
   const char* setop = fdp.ConsumeBool() ? "UNION ALL" : "EXCEPT DISTINCT";
-  return "(SELECT f.k, f.tag FROM fact f WHERE EXISTS (SELECT 1 FROM dim1 d WHERE d.k = f.k AND " +
-         pred_d + ")) " + setop +
-         " (SELECT d.k, d.tag FROM dim1 d WHERE " + pred_d + ")";
+  return "(SELECT f.k, f.tag FROM fact f WHERE EXISTS (SELECT 1 FROM dim1 d "
+         "WHERE d.k = f.k AND " +
+         pred_d + ")) " + setop + " (SELECT d.k, d.tag FROM dim1 d WHERE " +
+         pred_d + ")";
 }
 
 }  // namespace
@@ -281,9 +287,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
   FuzzedDataProvider fdp(data, size);
 
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("fastpath_diff_" + RandomString(10));
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                    ("fastpath_diff_" + RandomString(10));
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
 
@@ -329,49 +334,67 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       }
       sql += make_tuple(i);
     }
-    assert(ExecDdlOrDml(*db_fast, sql));
-    assert(ExecDdlOrDml(*db_ref, sql));
+    if (!ExecDdlOrDml(*db_fast, sql) || !ExecDdlOrDml(*db_ref, sql)) {
+      return false;
+    }
+    return true;
   };
 
   const int nfact = fdp.ConsumeIntegralInRange<int>(1, 40);
   const int ndim1 = fdp.ConsumeIntegralInRange<int>(1, 12);
   const int ndim2 = fdp.ConsumeIntegralInRange<int>(1, 8);
 
-  insert_table("INSERT INTO fact", nfact, [&](int i) {
+  const bool ok_fact = insert_table("INSERT INTO fact", nfact, [&](int i) {
     return "(" + std::to_string(i) + ", " + val_or_null(0, 8) + ", " +
            val_or_null(0, 6) + ", " + val_or_null(-20, 20) + ", " +
            kTags[fdp.ConsumeIntegralInRange<size_t>(0, 5)] + ")";
   });
-  insert_table("INSERT INTO dim1", ndim1, [&](int i) {
-    return "(" + (fdp.ConsumeBool() ? std::to_string(i % 8) : val_or_null(0, 8)) +
+  const bool ok_dim1 = insert_table("INSERT INTO dim1", ndim1, [&](int i) {
+    return "(" +
+           (fdp.ConsumeBool() ? std::to_string(i % 8) : val_or_null(0, 8)) +
            ", " + val_or_null(0, 4) + ", " + val_or_null(-5, 5) + ", " +
            kTags[fdp.ConsumeIntegralInRange<size_t>(0, 5)] + ")";
   });
-  insert_table("INSERT INTO dim2", ndim2, [&](int i) {
-    return "(" + (fdp.ConsumeBool() ? std::to_string(i % 6) : val_or_null(0, 6)) +
+  const bool ok_dim2 = insert_table("INSERT INTO dim2", ndim2, [&](int i) {
+    return "(" +
+           (fdp.ConsumeBool() ? std::to_string(i % 6) : val_or_null(0, 6)) +
            ", " + kTags[fdp.ConsumeIntegralInRange<size_t>(0, 5)] + ")";
   });
+  if (!ok_fact || !ok_dim1 || !ok_dim2) {
+    db_fast.reset();
+    db_ref.reset();
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+  }
 
   // Compact db_fast to TLCS so columnar_tlcs_fast_path + fused_grouped_join
   // engage!
-  std::ignore = db_fast->CompactAllTablesToTlcs();
+  if (const Status compact_st = db_fast->CompactAllTablesToTlcs();
+      compact_st != Status::kSuccess) {
+    db_fast.reset();
+    db_ref.reset();
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+  }
 
   const int nqueries = fdp.ConsumeIntegralInRange<int>(1, 4);
   for (int q = 0; q < nqueries && fdp.remaining_bytes() > 0; ++q) {
     bool ordered = false;
     const std::string sql = BuildAnalyticalQuery(fdp, &ordered);
-    ExecOut fast_out =
-        RunQuery(*db_fast, sql, /*legacy_fallback=*/false, /*sort_rows=*/!ordered);
-    ExecOut ref_out =
-        RunQuery(*db_ref, sql, /*legacy_fallback=*/true, /*sort_rows=*/!ordered);
-    if (fast_out.ok != ref_out.ok || (fast_out.ok && fast_out.rows != ref_out.rows)) {
-      std::fprintf(stderr,
-                   "[SQL-FASTPATH-DIFF MISMATCH]\nSQL: %s\n"
-                   "fast.ok=%d (rows=%zu err=%s)\nref.ok=%d (rows=%zu err=%s)\n",
-                   sql.c_str(), fast_out.ok ? 1 : 0, fast_out.rows.size(),
-                   fast_out.err.c_str(), ref_out.ok ? 1 : 0, ref_out.rows.size(),
-                   ref_out.err.c_str());
-      assert(false);
+    ExecOut fast_out = RunQuery(*db_fast, sql, /*legacy_fallback=*/false,
+                                /*sort_rows=*/!ordered);
+    ExecOut ref_out = RunQuery(*db_ref, sql, /*legacy_fallback=*/true,
+                               /*sort_rows=*/!ordered);
+    if (fast_out.ok != ref_out.ok ||
+        (fast_out.ok && fast_out.rows != ref_out.rows)) {
+      std::fprintf(
+          stderr,
+          "[SQL-FASTPATH-DIFF MISMATCH]\nSQL: %s\n"
+          "fast.ok=%d (rows=%zu err=%s)\nref.ok=%d (rows=%zu err=%s)\n",
+          sql.c_str(), fast_out.ok ? 1 : 0, fast_out.rows.size(),
+          fast_out.err.c_str(), ref_out.ok ? 1 : 0, ref_out.rows.size(),
+          ref_out.err.c_str());
+      std::abort();
     }
   }
 

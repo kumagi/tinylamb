@@ -828,13 +828,13 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
   bool tail_done = false;
   uint64_t tail_cnt = 0;
   uint64_t tail_sum = 0;  // two's-complement u64 accumulator
-  const auto eval_tail = [&]() {
+  const auto eval_tail = [&]() -> bool {
     if (tail_done) {
-      return;
+      return true;
     }
     tail_done = true;
     if (nexc == 0) {
-      return;
+      return true;
     }
     std::array<int64_t, 256> exc_stack{};
     std::vector<int64_t> exc_heap;
@@ -845,14 +845,17 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
       exc_heap.resize(nexc);
       exc = exc_heap.data();
     }
-    DecodeInnerI64All(region + kTopkHeader + nib_bytes, ischeme, iparam, nexc,
-                      region_end, exc);
+    if (!DecodeInnerI64All(region + kTopkHeader + nib_bytes, ischeme, iparam,
+                           nexc, region_end, exc)) {
+      return false;
+    }
     for (uint32_t e = 0; e < nexc; ++e) {
       if (RleDictMatch(op, exc[e], lit)) {
         ++tail_cnt;
         tail_sum += static_cast<uint64_t>(exc[e]);
       }
     }
+    return true;
   };
   uint64_t cnt = 0;
   uint64_t sum = 0;  // two's-complement u64 accumulator
@@ -879,7 +882,9 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
     // does not re-check (it never decodes the exception values), while the
     // decode path counts a hostile exception equal to a hot value. Always
     // fold the tail so this fast path agrees with the decode path.
-    eval_tail();
+    if (!eval_tail()) {
+      return false;
+    }
     cnt += tail_cnt;
     sum += tail_sum;
   } else {
@@ -897,7 +902,9 @@ bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
     }
     // Cold tail: exception values live outside the hot set but can still
     // sit inside the predicate window.
-    eval_tail();
+    if (!eval_tail()) {
+      return false;
+    }
     cnt += tail_cnt;
     sum += tail_sum;
   }
@@ -2329,6 +2336,13 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
     if (sc.GetColumn(i).IsInterval()) {
       return StatusError(StatusCode::kNotImplemented,
                          "PAX interval columns require tagged string kernels");
+    }
+    const ValueType vt = sc.GetColumn(i).Type();
+    if (vt != ValueType::kInt64 && vt != ValueType::kDouble &&
+        vt != ValueType::kVarChar && vt != ValueType::kNull) {
+      return StatusError(
+          StatusCode::kNotImplemented,
+          "PAX supports only INT64, DOUBLE, VARCHAR, and NULL column types");
     }
   }
   // Verify the run contract before publishing binary-search zone maps.
@@ -3963,8 +3977,14 @@ bool DecodeVarcharColumnRgInto(const PaxChunk& chunk, uint32_t g, slot_t c,
     if (CellIsNull(f, g, c, i)) {
       continue;  // placeholder ""
     }
-    (*out)[i] =
-        VarcharRegionAt(region, s, prm, rc, i, region_end, &fsst).MoveString();
+    Value tv = VarcharRegionAt(region, s, prm, rc, i, region_end, &fsst);
+    if (tv.type != ValueType::kVarChar) {
+      // Unknown/corrupt scheme: VarcharRegionAt returns a null Value on its
+      // default arm, whereas legitimate NULLs were filtered by CellIsNull
+      // above. Abort the bulk cache fill instead of throwing from MoveString.
+      return false;
+    }
+    (*out)[i] = tv.MoveString();
   }
   return true;
 }
@@ -4668,7 +4688,7 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
           const size_t null_bytes = (static_cast<size_t>(rc) + 7) / 8;
           const size_t null_byte = (static_cast<size_t>(col_idx) * null_bytes) +
                                    (global_row_index >> 3);
-          if (null_byte < footer_.null_bitmaps.size() &&
+          if (null_byte >= footer_.null_bitmaps.size() ||
               ((static_cast<unsigned>(footer_.null_bitmaps[null_byte]) >>
                 (7U - (global_row_index & 7))) &
                1U) != 0) {
@@ -4745,9 +4765,9 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
       }
       const ValueType vt = sc.GetColumn(col_idx).Type();
       // kD2Pfor sequential cursor: the chunk is immutable, so the only
-      // mutable state is this thread's cursor, keyed on the region identity
-      // (same region pointers + params + row count imply the same parse --
-      // whether the chunk is the same object or a byte-identical reload).
+      // mutable state is this thread's cursor, keyed on the chunk instance id
+      // plus region identity (pointer equality alone is not safe across chunk
+      // destruction and heap address reuse).
       // Sequential column walks (the columnar-scan shape) then cost two
       // adds per row instead of a checkpoint replay; any jump re-parses
       // nothing and just replays the walk (same bits as Int64AtFast).
@@ -4760,13 +4780,15 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
           uint64_t sd = 0;
           uint32_t rc = 0;
           uint32_t prm = 0;
+          uint64_t chunk_id = 0;
           const char* region = nullptr;
           const char* region_end = nullptr;
           D2PforRegion p{};
         };
         static thread_local ColCursor cur;
-        if (cur.region != region || cur.region_end != region_end ||
-            cur.prm != prm || cur.rc != rc) {
+        if (cur.chunk_id != instance_id_ || cur.region != region ||
+            cur.region_end != region_end || cur.prm != prm || cur.rc != rc) {
+          cur.chunk_id = instance_id_;
           cur.region = region;
           cur.region_end = region_end;
           cur.prm = prm;

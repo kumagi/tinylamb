@@ -48,7 +48,9 @@ namespace tinylamb::relational_detail {
 namespace {
 
 constexpr size_t kMaxCollapsedAggs = 16;
-constexpr size_t kMaxDenseKeySpan = 65536;
+// Cover SF=30 analytics key domains (e.g. LDBC-SNB 90K forums, H2O id4) in the
+// parallel dense accumulator path without spilling to serial hash maps.
+constexpr size_t kMaxDenseKeySpan = 524288;
 constexpr uint32_t kAbsentSlot = std::numeric_limits<uint32_t>::max();
 
 struct TransparentStringHash {
@@ -84,21 +86,43 @@ struct AggSlotState {
   bool invalid{false};
 };
 
+inline bool AddCheckedCount(AggSlotState* st, uint64_t delta) noexcept {
+  constexpr uint64_t kMaxInt64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (delta > kMaxInt64 || st->count > kMaxInt64 - delta) {
+    st->invalid = true;
+    return false;
+  }
+  st->count += delta;
+  return true;
+}
+
+inline bool AddCheckedScaledCount(AggSlotState* st, uint64_t count,
+                                  uint64_t scale) noexcept {
+  constexpr uint64_t kMaxInt64 =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  const unsigned __int128 prod = static_cast<unsigned __int128>(count) *
+                                 static_cast<unsigned __int128>(scale);
+  if (prod > kMaxInt64) {
+    st->invalid = true;
+    return false;
+  }
+  return AddCheckedCount(st, static_cast<uint64_t>(prod));
+}
+
 inline bool AddValueWithWeight(AggSlotState* st, SimpleAggKind kind,
                                const Value& val, uint64_t weight) noexcept {
   if (st->invalid || weight == 0) {
     return !st->invalid;
   }
   if (kind == SimpleAggKind::kCountStar) {
-    st->count += weight;
-    return true;
+    return AddCheckedCount(st, weight);
   }
   if (val.IsNull()) {
     return true;
   }
   if (kind == SimpleAggKind::kCount) {
-    st->count += weight;
-    return true;
+    return AddCheckedCount(st, weight);
   }
   if (kind == SimpleAggKind::kSum || kind == SimpleAggKind::kAvg) {
     if (val.type == ValueType::kInt64 && !val.IsUnsigned() &&
@@ -117,24 +141,28 @@ inline bool AddValueWithWeight(AggSlotState* st, SimpleAggKind kind,
       } else if (prod < 0) {
         st->neg_i128 += prod;
       }
-      st->count += weight;
-      return true;
+      return AddCheckedCount(st, weight);
     }
     if (val.type == ValueType::kDouble && !std::isnan(val.value.double_value) &&
         std::isfinite(val.value.double_value)) {
+      // Multiplying a DOUBLE by multiplicity > 1 re-associates IEEE-754
+      // addition and can diverge from row-ordered summation near/above 2^53.
+      if (weight > 1) {
+        st->invalid = true;
+        return false;
+      }
       if (st->numeric_mode == 0) {
         st->numeric_mode = 2;
       } else if (st->numeric_mode != 2) {
         st->invalid = true;
         return false;
       }
-      st->sum_dbl += val.value.double_value * static_cast<double>(weight);
+      st->sum_dbl += val.value.double_value;
       if (!std::isfinite(st->sum_dbl)) {
         st->invalid = true;
         return false;
       }
-      st->count += weight;
-      return true;
+      return AddCheckedCount(st, weight);
     }
     st->invalid = true;
     return false;
@@ -176,8 +204,7 @@ inline bool AddEntryCellWithWeight(AggSlotState* st, SimpleAggKind kind,
     return !st->invalid;
   }
   if (kind == SimpleAggKind::kCountStar) {
-    st->count += weight;
-    return true;
+    return AddCheckedCount(st, weight);
   }
   if (row != nullptr) {
     return AddValueWithWeight(st, kind, (*row)[col], weight);
@@ -204,8 +231,7 @@ inline bool AddEntryCellWithWeight(AggSlotState* st, SimpleAggKind kind,
       } else if (prod < 0) {
         st->neg_i128 += prod;
       }
-      st->count += weight;
-      return true;
+      return AddCheckedCount(st, weight);
     }
     if (cc.type == ValueType::kDouble) {
       double dv = 0.0;
@@ -227,8 +253,7 @@ inline bool AddEntryCellWithWeight(AggSlotState* st, SimpleAggKind kind,
         st->invalid = true;
         return false;
       }
-      st->count += weight;
-      return true;
+      return AddCheckedCount(st, weight);
     }
   }
   Value tmp;
@@ -246,8 +271,7 @@ inline bool MergeAggSlot(AggSlotState* dst, const AggSlotState& src,
     return true;
   }
   if (kind == SimpleAggKind::kCountStar || kind == SimpleAggKind::kCount) {
-    dst->count += src.count * scale;
-    return true;
+    return AddCheckedScaledCount(dst, src.count, scale);
   }
   if (kind == SimpleAggKind::kSum || kind == SimpleAggKind::kAvg) {
     if (src.numeric_mode == 0) {
@@ -264,16 +288,18 @@ inline bool MergeAggSlot(AggSlotState* dst, const AggSlotState& src,
       dst->sum_i128 += src.sum_i128 * sc;
       dst->pos_i128 += src.pos_i128 * sc;
       dst->neg_i128 += src.neg_i128 * sc;
-      dst->count += src.count * scale;
-      return true;
+      return AddCheckedScaledCount(dst, src.count, scale);
     }
-    dst->sum_dbl += src.sum_dbl * static_cast<double>(scale);
+    if (scale > 1) {
+      dst->invalid = true;
+      return false;
+    }
+    dst->sum_dbl += src.sum_dbl;
     if (!std::isfinite(dst->sum_dbl)) {
       dst->invalid = true;
       return false;
     }
-    dst->count += src.count * scale;
-    return true;
+    return AddCheckedScaledCount(dst, src.count, scale);
   }
   if (!src.has_extremum) {
     return true;
@@ -313,6 +339,10 @@ inline bool FinishAggSlot(const AggSlotState& st, SimpleAggKind kind,
   switch (kind) {
     case SimpleAggKind::kCountStar:
     case SimpleAggKind::kCount:
+      if (st.count >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
       *out = Value(static_cast<int64_t>(st.count));
       return true;
     case SimpleAggKind::kSum: {
@@ -342,14 +372,16 @@ inline bool FinishAggSlot(const AggSlotState& st, SimpleAggKind kind,
         return true;
       }
       if (st.numeric_mode == 1) {
-        const __int128 max64 = std::numeric_limits<int64_t>::max();
-        const __int128 min64 = std::numeric_limits<int64_t>::min();
-        if (st.pos_i128 > max64 || st.neg_i128 < min64 || st.sum_i128 > max64 ||
-            st.sum_i128 < min64) {
+        // Canonical AVG accumulates INT64 values in IEEE-754 double, which is
+        // bit-exact only while partial sums stay within [-2^53, 2^53]. Beyond
+        // that, fall back to the canonical path to avoid 1-ULP divergence.
+        constexpr __int128 kMaxExactDouble = __int128{1} << 53;
+        if (st.pos_i128 > kMaxExactDouble || st.neg_i128 < -kMaxExactDouble ||
+            st.sum_i128 > kMaxExactDouble || st.sum_i128 < -kMaxExactDouble) {
           return false;
         }
-        *out = Value(static_cast<double>(static_cast<long double>(st.sum_i128) /
-                                         static_cast<long double>(st.count)));
+        *out = Value(static_cast<double>(st.sum_i128) /
+                     static_cast<double>(st.count));
         return true;
       }
       if (!std::isfinite(st.sum_dbl)) {
@@ -540,8 +572,7 @@ struct DecodedIntColumnView {
 
 inline DecodedIntColumnView DecodeIntColumnChunk(
     const ColumnarColumn& cc, size_t n_rows, ValueType expected_type,
-    std::vector<int64_t>* val_scratch,
-    std::vector<uint8_t>* null_scratch) noexcept {
+    std::vector<int64_t>* val_scratch, std::vector<uint8_t>* null_scratch) {
   DecodedIntColumnView view;
   if (!cc.is_uniform || cc.is_unsigned || cc.is_interval ||
       cc.type != expected_type) {
@@ -775,7 +806,9 @@ std::string EncodeKeyTuple(const std::vector<Value>& vals) {
       }
       case ValueType::kDouble: {
         double d = v.value.double_value;
-        if (d == 0.0) {
+        if (std::isnan(d)) {
+          d = std::numeric_limits<double>::quiet_NaN();
+        } else if (d == 0.0) {
           d = 0.0;  // normalize -0.0 == +0.0
         }
         uint64_t u = 0;
@@ -954,9 +987,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     const std::vector<BytecodeProgram>& key_programs,
     const std::vector<BytecodeProgram>& child_programs, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN") !=
-      nullptr;
+  const bool disabled = ::tinylamb::platform::GetEnv(
+                            "TINYLAMB_DISABLE_COLLAPSED_RIGHT_JOIN") != nullptr;
   if (disabled || fusion == nullptr || !fusion->eligible || fusion->fired ||
       outer != nullptr || !ctes.empty() || !residuals.empty() ||
       left.HasSpill() || right.HasSpill() || left.using_columns != nullptr ||
@@ -1864,7 +1896,10 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
           // Accumulate probe aggregates weighted by `weight`.
           for (const slot_t ai : probe_agg_indices) {
             if (fusion->count_star[ai]) {
-              dst_aggs[ai].count += weight;
+              if (!AddCheckedCount(&dst_aggs[ai], weight)) {
+                wl.invalid = true;
+                return false;
+              }
               continue;
             }
             if (agg_direct_col[ai]) {
@@ -2037,9 +2072,8 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     const std::vector<uint8_t>& absorbed,
     const std::vector<PredicateInfo>& predicates, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
-  static const bool disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE") !=
-      nullptr;
+  const bool disabled = ::tinylamb::platform::GetEnv(
+                            "TINYLAMB_DISABLE_FACTORIZED_JOIN_TREE") != nullptr;
   if (disabled || fusion == nullptr || !fusion->eligible || fusion->fired ||
       outer != nullptr || !ctes.empty() || fusion->rollup_count_distribution ||
       fusion->anti_unmatched_only || fusion->aggregates.empty() ||
@@ -2317,7 +2351,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     return uf_to_eq[uf_find(uf_find, it->second)];
   };
 
-  // Validate GROUP BY keys: must all be simple ColumnValues (or constant).
+  // Validate GROUP BY keys: must all be simple ColumnValues.
   struct GroupKeyRef {
     bool is_col{false};
     size_t orig_ar{0};
@@ -3493,7 +3527,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           target.sum_i128 += ds.sum_i128 * sc;
           target.pos_i128 += ds.pos_i128 * sc;
           target.neg_i128 += ds.neg_i128 * sc;
-          target.count += ds.agg_count * w_other;
+          if (!AddCheckedScaledCount(&target, ds.agg_count, w_other)) {
+            return false;
+          }
         }
         continue;
       }
@@ -3632,7 +3668,10 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             }
             for (size_t ai = 0; ai < n_aggs; ++ai) {
               if (agg_kinds[ai] == SimpleAggKind::kCountStar) {
-                (*dst)[ai].count += wt;
+                if (!AddCheckedCount(&(*dst)[ai], wt)) {
+                  wl.invalid = true;
+                  return;
+                }
               }
             }
             if (!merge_child_owned_aggs(dst, cw.data(), csid.data(), wt)) {
@@ -3684,7 +3723,10 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             }
             for (size_t ai = 0; ai < n_aggs; ++ai) {
               if (agg_kinds[ai] == SimpleAggKind::kCountStar) {
-                (*dst)[ai].count += wt;
+                if (!AddCheckedCount(&(*dst)[ai], wt)) {
+                  wl.invalid = true;
+                  return;
+                }
               }
             }
             if (!merge_child_owned_aggs(dst, cw.data(), csid.data(), wt)) {
@@ -3769,7 +3811,10 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
 
             for (size_t ai = 0; ai < n_aggs; ++ai) {
               if (agg_kinds[ai] == SimpleAggKind::kCountStar) {
-                (*dst)[ai].count += wt;
+                if (!AddCheckedCount(&(*dst)[ai], wt)) {
+                  wl.invalid = true;
+                  return false;
+                }
               } else if (agg_is_root[ai]) {
                 if (!AddEntryCellWithWeight(&(*dst)[ai], agg_kinds[ai], chunk,
                                             r, ri, agg_root_col[ai], wt)) {
@@ -3932,7 +3977,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
     const std::vector<uint8_t>& absorbed,
     const std::vector<PredicateInfo>& predicates, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
-  static const bool disabled =
+  const bool disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP") !=
       nullptr;
   if (disabled || fusion == nullptr || !fusion->eligible || fusion->fired ||

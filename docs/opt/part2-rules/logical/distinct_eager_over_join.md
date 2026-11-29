@@ -1,7 +1,7 @@
 # distinct_eager_over_join
 
 - 状態: draft / 更新: 2026-11-17
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録名 `"distinct_eager_over_join"`、パターン: `Distinct(Any("input"))`、target: `LogicalOperator::kDistinct`）
+- 定義位置: `plan/cascades_predicate_rules.cpp` の `RegisterPredicateAndJoinRules()`（`plan/cascades.cpp` の `RuleSet::Default()` から登録）（登録名 `"distinct_eager_over_join"`、パターン: `Distinct(Any("input"))`、target: `LogicalOperator::kDistinct`）
 
 ## 概要
 

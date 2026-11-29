@@ -1028,7 +1028,9 @@ TEST_F(AggregateShapeTest, TheRuleOffersBothGroupedShapesAndTheKeylessStream) {
   // Both report the estimated group count the parent costs against.
   EXPECT_EQ(alternatives[0].estimated_rows, alternatives[1].estimated_rows);
   EXPECT_EQ(alternatives[0].plan->EmitRowCount(),
-            alternatives[0].plan->GetStats().Rows());
+            static_cast<size_t>(alternatives[0].estimated_rows));
+  EXPECT_EQ(alternatives[1].plan->EmitRowCount(),
+            static_cast<size_t>(alternatives[1].estimated_rows));
 }
 
 TEST_F(AggregateShapeTest, TheStreamShapeNeedsAnOrderedInput) {

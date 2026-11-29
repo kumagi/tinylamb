@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_99a70dafeb
 import TinylambOpt.ResearchGoals.StorageExecution.BagKernels
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_a17babb84a
 
 /-!
 A grouped or join aggregate can operate on distinct keys and multiplicities instead of
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_BagKernels_DeletedOrdinals_AntiRevenue
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_a17babb84a.V1 (sum_eq_of_nodup_mem)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_99a70dafeb.V1 (contains_true_iff_mem countP_not_add count_del_eq_idxs_filter count_eq_one_of_mem_nodup count_expand_eq_idxs_filter count_map_fst_filter idxs idxs_length idxs_nodup mem_ds_filter_iff mem_idxs_iff_getElem? mem_zipIdx_filter_snd_iff nodup_eraseDups perm_of_nodup_mem_iff zipIdx_filter_fst zipIdx_snd_nodup)
 
 open TinylambOpt.ResearchGoals.StorageExecution.BagKernels
@@ -98,17 +100,6 @@ private theorem sum_filter_eq_sum_ite {α : Type} (L : List α) (p : α → Bool
       by_cases h : p x = true <;> simp [h, ih]
 
 
-private theorem sum_eq_of_nodup_mem (l₁ l₂ : List Nat) (f : Nat → Nat)
-    (hnd₁ : l₁.Nodup) (hnd₂ : l₂.Nodup) (hmem : ∀ d, d ∈ l₁ ↔ d ∈ l₂) :
-    (l₁.map f).sum = (l₂.map f).sum := by
-  have hperm : l₁.Perm l₂ := List.perm_iff_count.mpr (by
-    intro d
-    by_cases hd : d ∈ l₁
-    · have hd2 : d ∈ l₂ := (hmem d).1 hd
-      rw [count_eq_one_of_mem_nodup hnd₁ hd, count_eq_one_of_mem_nodup hnd₂ hd2]
-    · have hd2 : d ∉ l₂ := by intro h; exact hd ((hmem d).2 h)
-      rw [List.count_eq_zero_of_not_mem hd, List.count_eq_zero_of_not_mem hd2])
-  exact List.Perm.sum_nat (hperm.map f)
 
 private theorem sum_map_filter_eq {α : Type} (l : List α) (f : α → Nat) (p : α → Bool)
     (hz : ∀ x ∈ l, p x = false → f x = 0) :

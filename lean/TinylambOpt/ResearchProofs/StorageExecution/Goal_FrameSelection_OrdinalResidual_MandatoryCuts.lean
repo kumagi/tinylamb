@@ -3,6 +3,7 @@ import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 import TinylambOpt.ResearchProofs.Compression.Wire
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_7c8f6be3ac
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f96da4828a
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -18,6 +19,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_OrdinalResidual_MandatoryCuts
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f96da4828a.V1 (chosen_ge_two frame_len_ge_two raw_len_ge_two)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d6d8382f2a.V1 (charge_ge_mul pageLimit_le_of_cover)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_7c8f6be3ac.V1 (parts_flatten)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_a782d9595b.V1 (uleb_len_eq_ubytes)
@@ -35,19 +37,8 @@ private theorem parts_length_sum (xs : List Nat) (ps : List (List Nat))
   have := congrArg List.length hf
   simpa [List.length_flatten] using this
 
-private theorem raw_len_ge_two (xs : List Nat) : 2 ≤ (raw xs).length := by
-  simp [raw, uleb_len_eq_ubytes]
-  have : 1 ≤ ubytes xs.length := Nat.le_max_left _ _
-  omega
 
-private theorem frame_len_ge_two (f : Writer) (xs : List Nat) :
-    2 ≤ (frame f xs).length := by
-  simp [frame, uleb_len_eq_ubytes]
-  have : 1 ≤ ubytes xs.length := Nat.le_max_left _ _
-  omega
 
-private theorem chosen_ge_two (f : Writer) (xs : List Nat) : 2 ≤ chosen f xs := by
-  exact Nat.le_min.mpr ⟨frame_len_ge_two f xs, raw_len_ge_two xs⟩
 
 
 

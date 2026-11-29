@@ -24,6 +24,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/query_memory.hpp"
 #include "query/fuzz_scoped_db.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -412,9 +413,11 @@ std::optional<std::vector<Row>> RunRowsMode(Database& db,
                                             TransactionContext& ctx,
                                             const std::string& sql,
                                             bool force_relational,
-                                            std::string* error) {
+                                            std::string* error,
+                                            bool bypass_template_cache) {
   SqlEngine engine(db);
   engine.SetForceRelationalFallback(force_relational);
+  engine.SetBypassTemplateCache(bypass_template_cache);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     if (error != nullptr) {
@@ -458,7 +461,7 @@ std::optional<std::string> RunScalar(Database& db, TransactionContext& ctx,
                                      const std::string& sql,
                                      std::string* error) {
   auto rows = RunRows(db, ctx, sql, error);
-  if (!rows.has_value() || rows->size() != 1) {
+  if (!rows.has_value() || rows->size() != 1 || (*rows)[0].Count() < 1) {
     return std::nullopt;
   }
   const Value& value = (*rows)[0][0];
@@ -600,8 +603,11 @@ bool CheckRecursive(Database& db, TransactionContext& ctx, const OracleTrace& t,
 bool CheckTlp(Database& db, TransactionContext& ctx,
               const std::vector<std::string>& tlp, std::string* report,
               bool verbose) {
+  if (tlp.empty()) {
+    return true;  // Optional arm was not recorded.
+  }
   if (tlp.size() != 4) {
-    return true;
+    return false;  // Partial trace: report a skipped recorded arm.
   }
   std::string error;
   auto r0 = RunRows(db, ctx, tlp[0], &error);
@@ -1143,13 +1149,12 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
   // probes an inconsistent catalog. Roll back the partial work first, then
   // continue from a fresh context.
   const Status rollback_status =
-      !lst_ready || ctx.txn_.PreCommit() != Status::kSuccess
-          ? ctx.txn_.Abort()
-          : Status::kSuccess;
+      !lst_ready || ctx.txn_.PreCommit() != Status::kSuccess ? ctx.txn_.Abort()
+                                                             : Status::kSuccess;
   ctx = db.BeginContext();
   if (rollback_status != Status::kSuccess) {
-    *report += "[XMODE SETUP ROLLBACK FAILED] " + rollback_status.GetMessage() +
-               "\n";
+    *report +=
+        "[XMODE SETUP ROLLBACK FAILED] " + rollback_status.GetMessage() + "\n";
     return false;
   }
 
@@ -1320,14 +1325,31 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
         "SELECT z_cte.v, a_cte.v FROM z_cte, a_cte WHERE z_cte.v >= -5;";
     if (auto w = cached_engine.Execute(ctx, warm_sql); w.HasValue()) {
       w.Value().Drain();
+      const uint64_t template_hits_before =
+          PlanCacheStats().template_hits.load(std::memory_order_relaxed);
+      const uint64_t plan_hits_before =
+          PlanCacheStats().hits.load(std::memory_order_relaxed);
       if (auto r_cached = cached_engine.Execute(ctx, rebound_sql);
           r_cached.HasValue()) {
+        const uint64_t template_hits_after =
+            PlanCacheStats().template_hits.load(std::memory_order_relaxed);
+        const uint64_t plan_hits_after =
+            PlanCacheStats().hits.load(std::memory_order_relaxed);
         std::vector<Row> cached_rows = r_cached.Value().Collect();
         if (r_cached.Value().GetStatus().ok()) {
+          if (!ctx.txn_.IsCatalogDirty() &&
+              template_hits_after <= template_hits_before &&
+              plan_hits_after <= plan_hits_before) {
+            *report += "[TEMPLATE-CACHE CTE REBIND MISS]\n";
+            *report += "  warm:    " + warm_sql + "\n";
+            *report += "  rebound: " + rebound_sql + "\n";
+            return true;
+          }
           std::string ref_err;
           ScopedEnv bc("TINYLAMB_DISABLE_BYTECODE", "1");
           if (auto ref_rows = RunRowsMode(db, ctx, rebound_sql,
-                                          /*force_relational=*/true, &ref_err);
+                                          /*force_relational=*/true, &ref_err,
+                                          /*bypass_template_cache=*/true);
               ref_rows.has_value()) {
             const std::vector<std::string> s_cached =
                 SerializeSorted(cached_rows);
@@ -1721,6 +1743,10 @@ bool CheckTopTies(Database& db, TransactionContext& ctx, const OracleTrace& t,
   }
   std::set<int64_t> got;
   for (const Row& r : *rows) {
+    if (r.Count() < 1) {
+      *report += "[WITH TIES MISMATCH]\n  empty row returned\n";
+      return true;
+    }
     got.insert(CellInt(r[0]));
   }
   if (got != expected) {

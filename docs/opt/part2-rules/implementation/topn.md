@@ -83,7 +83,7 @@ graph TD
 - **ローカルコスト**: 有界ヒープ容量を `min(rows, limit_count + limit_offset)` として $N \log_2(\max(2, capacity))$ を計上します。WITH TIES には境界同順位の追加処理として 5% の係数を加えます。
 - **出力行数**: `LimitOutputRows` により、OFFSET 減算後の行数と LIMIT 値の最小値が算出されます。
 
-子が要求順序を既に満たす場合は `LimitPlan`（追加ローカルコスト 0）を生成します。キーの prefix だけを満たす場合は `IncrementalSortPlan` の上に `LimitPlan` を置き、全キーを満たさない場合に有界ヒープを使う `TopNPlan` を選択します。
+`!logical.with_ties` かつ子の出力順序が要求照合順序を満たす（`SatisfiesOrderingCollation`）場合に限り、子が要求順序を既に満たしていれば `LimitPlan`（追加ローカルコスト 0）を生成し、キーの prefix だけを満たしていれば `IncrementalSortPlan` の上に `LimitPlan` を置きます。`WITH TIES` が指定されている場合、照合順序が一致しない場合、または prefix も満たさない場合は有界ヒープを使う `TopNPlan` を選択します。
 
 ## 最適化効果
 

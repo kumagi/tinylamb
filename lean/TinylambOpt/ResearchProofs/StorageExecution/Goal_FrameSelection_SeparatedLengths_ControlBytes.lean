@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_12a722b256
 
 /-!
 A scan can skip or partially decode compressed frames while preserving selected values
@@ -14,14 +15,13 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_FrameSelection_SeparatedLengths_ControlBytes
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_12a722b256.V1 (little_len)
 
 open TinylambOpt.ResearchGoals.Compression.Wire
 open TinylambOpt.ResearchGoals.StorageExecution
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection
 open TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.SeparatedLengths
 
-private theorem little_len (n k : Nat) : (little n k).length = k := by
-  simp [little]
 
 private theorem pack_len (w : Nat) (ys : List Nat) :
     (pack w ys).length = byteCount (ys.length * w) := by

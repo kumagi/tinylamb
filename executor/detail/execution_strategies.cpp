@@ -38,6 +38,9 @@ void SparseMinimumTable::Build(const std::vector<int64_t>& xs) {
 }
 
 int64_t SparseMinimumTable::Query(size_t l, size_t r) const {
+  if (st.empty() || l >= r || r > st[0].size()) {
+    return 0;
+  }
   const size_t len = r - l;
   const auto k = static_cast<size_t>(std::bit_width(len) - 1);
   return std::min(st[k][l], st[k][r - (size_t{1} << k)]);
@@ -92,7 +95,7 @@ size_t SessionBoundaryCount(const std::vector<int64_t>& ts, int64_t gap) {
   }
   size_t sessions = 1;
   for (size_t i = 1; i < ts.size(); ++i) {
-    if (ts[i] - ts[i - 1] > gap) {
+    if (static_cast<__int128>(ts[i]) - static_cast<__int128>(ts[i - 1]) > gap) {
       ++sessions;
     }
   }
@@ -116,6 +119,9 @@ std::vector<std::pair<size_t, size_t>> PeerRankRuns(
 
 std::optional<int64_t> ExcludePeerSelect(const std::vector<int64_t>& xs,
                                          size_t a, size_t b, size_t k) {
+  if (a > b || b > xs.size()) {
+    return std::nullopt;
+  }
   const size_t total = xs.size() - (b - a);
   if (k >= total) {
     return std::nullopt;
@@ -132,13 +138,16 @@ std::string DisjointRangeFold(const std::vector<std::string>& xs, size_t l,
   return out;
 }
 
-int64_t WaveletQuantile(const std::vector<uint64_t>& xs, size_t l, size_t r,
-                        size_t k) {
+uint64_t WaveletQuantile(const std::vector<uint64_t>& xs, size_t l, size_t r,
+                         size_t k) {
+  if (l >= r || r > xs.size() || k >= (r - l)) {
+    return 0;
+  }
   std::vector<uint64_t> slice(xs.begin() + static_cast<std::ptrdiff_t>(l),
                               xs.begin() + static_cast<std::ptrdiff_t>(r));
   std::nth_element(slice.begin(),
                    slice.begin() + static_cast<std::ptrdiff_t>(k), slice.end());
-  return static_cast<int64_t>(slice[k]);
+  return slice[k];
 }
 
 // ============================================================================
@@ -510,7 +519,7 @@ std::vector<std::pair<uint64_t, uint64_t>> RangeCoalescing(
     const std::vector<uint64_t>& sorted_keys, uint64_t gap) {
   std::vector<std::pair<uint64_t, uint64_t>> out;
   for (uint64_t k : sorted_keys) {
-    if (out.empty() || k > out.back().second + gap) {
+    if (out.empty() || (k > out.back().second && k - out.back().second > gap)) {
       out.emplace_back(k, k);
     } else {
       out.back().second = std::max(out.back().second, k);
@@ -552,26 +561,69 @@ int64_t AbsoluteDistanceSum(std::vector<int64_t> xs) {
     half_sum += (static_cast<__int128>(i) * xs[i]) - pref;
     pref += xs[i];
   }
-  return static_cast<int64_t>(half_sum * 2);
+  const __int128 total = half_sum * 2;
+  if (total > std::numeric_limits<int64_t>::max()) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return static_cast<int64_t>(total);
 }
 
 int64_t SquaredDistanceSum(const std::vector<int64_t>& xs,
                            const std::vector<int64_t>& ys) {
-  __int128 sx = 0;
-  __int128 sx2 = 0;
-  for (int64_t x : xs) {
-    sx += x;
-    sx2 += static_cast<__int128>(x) * x;
+  if (xs.empty() || ys.empty()) {
+    return 0;
   }
+  // Shift both arrays by xs[0] so (x - y)^2 = (dx - dy)^2 stays small when
+  // inputs are clustered near INT64 extremes. Any single pair with
+  // |x - y| > floor(sqrt(INT64_MAX)) already exceeds INT64_MAX.
+  constexpr __int128 kMaxSingleDiff = 3037000499;
+  constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+  constexpr __int128 kMaxInt128 =
+      static_cast<__int128>((static_cast<unsigned __int128>(1) << 127) - 1);
+  const __int128 origin = xs[0];
   __int128 sy = 0;
   __int128 sy2 = 0;
   for (int64_t y : ys) {
-    sy += y;
-    sy2 += static_cast<__int128>(y) * y;
+    const __int128 dy = static_cast<__int128>(y) - origin;
+    if (dy > kMaxSingleDiff || dy < -kMaxSingleDiff) {
+      return kMaxInt64;
+    }
+    sy += dy;
+    sy2 += dy * dy;
+    if (sy2 > kMaxInt64) {
+      // Every term (xs[0] - y)^2 = dy^2 is included in the total sum.
+      return kMaxInt64;
+    }
   }
-  return static_cast<int64_t>((static_cast<__int128>(ys.size()) * sx2) +
-                              (static_cast<__int128>(xs.size()) * sy2) -
-                              (2 * sx * sy));
+  __int128 sx = 0;
+  __int128 sx2 = 0;
+  for (int64_t x : xs) {
+    const __int128 dx = static_cast<__int128>(x) - origin;
+    if (dx > 2 * kMaxSingleDiff || dx < -2 * kMaxSingleDiff) {
+      return kMaxInt64;
+    }
+    sx += dx;
+    const __int128 d2 = dx * dx;
+    if (sx2 > kMaxInt128 - d2) {
+      return kMaxInt64;
+    }
+    sx2 += d2;
+  }
+  const __int128 n = static_cast<__int128>(xs.size());
+  const __int128 m = static_cast<__int128>(ys.size());
+  if (sx2 > 0 && m > kMaxInt128 / sx2) {
+    return kMaxInt64;
+  }
+  const __int128 term1 = m * sx2;
+  const __int128 term2 = n * sy2;
+  if (term1 > kMaxInt128 - term2) {
+    return kMaxInt64;
+  }
+  const __int128 total = (term1 + term2) - (2 * sx * sy);
+  if (total > kMaxInt64) {
+    return kMaxInt64;
+  }
+  return static_cast<int64_t>(total);
 }
 
 uint64_t ResidualInequalityCount(std::vector<int64_t> l, std::vector<int64_t> r,
@@ -598,7 +650,7 @@ uint64_t SameGroupPairsCount(const std::vector<int64_t>& keys) {
   uint64_t total = 0;
   for (const auto& [k, c] : freq) {
     (void)k;
-    total += (c * (c - 1)) / 2;
+    total += ((c & 1ULL) == 0) ? ((c / 2) * (c - 1)) : (c * ((c - 1) / 2));
   }
   return total;
 }
@@ -612,7 +664,13 @@ uint64_t ComplementProbeCount(const std::vector<int64_t>& xs,
   }
   uint64_t total = 0;
   for (int64_t x : xs) {
-    if (auto it = fy.find(target - x); it != fy.end()) {
+    const __int128 need =
+        static_cast<__int128>(target) - static_cast<__int128>(x);
+    if (need < std::numeric_limits<int64_t>::min() ||
+        need > std::numeric_limits<int64_t>::max()) {
+      continue;
+    }
+    if (auto it = fy.find(static_cast<int64_t>(need)); it != fy.end()) {
       total += it->second;
     }
   }
@@ -825,10 +883,11 @@ int64_t OverlapDot(const std::vector<std::pair<int64_t, size_t>>& a,
   size_t j = 0;
   size_t ra = a.empty() ? 0 : a[0].second;
   size_t rb = b.empty() ? 0 : b[0].second;
-  int64_t sum = 0;
+  __int128 sum = 0;
   while (i < a.size() && j < b.size()) {
     const size_t take = std::min(ra, rb);
-    sum += a[i].first * b[j].first * static_cast<int64_t>(take);
+    sum += static_cast<__int128>(a[i].first) *
+           static_cast<__int128>(b[j].first) * static_cast<__int128>(take);
     ra -= take;
     rb -= take;
     if (ra == 0) {
@@ -840,7 +899,13 @@ int64_t OverlapDot(const std::vector<std::pair<int64_t, size_t>>& a,
       rb = j < b.size() ? b[j].second : 0;
     }
   }
-  return sum;
+  if (sum > std::numeric_limits<int64_t>::max()) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (sum < std::numeric_limits<int64_t>::min()) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return static_cast<int64_t>(sum);
 }
 
 std::vector<int64_t> ApplyRangeEdits(
@@ -1288,8 +1353,19 @@ std::vector<VersionedEntry> BottomTombstoneGC(
     uint64_t oldest_active_txn) {
   std::vector<VersionedEntry> out;
   out.reserve(ordered_entries.size());
+  bool dropping_key = false;
+  int64_t dropped_key = 0;
   for (const auto& e : ordered_entries) {
+    if (dropping_key && e.key == dropped_key) {
+      // Every older version of this key is masked by the dropped tombstone
+      // for all snapshots t >= oldest_active_txn; keeping it would resurrect
+      // the deleted key.
+      continue;
+    }
+    dropping_key = false;
     if (e.is_tombstone && e.seq <= oldest_active_txn) {
+      dropping_key = true;
+      dropped_key = e.key;
       continue;
     }
     out.push_back(e);

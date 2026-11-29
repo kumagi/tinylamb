@@ -1533,6 +1533,9 @@ TEST(GoogleSqlAstTest, UnitlessIntervalLiteralsReturnStatusNotThrow) {
     if (parsed.HasValue()) {
       (void)GoogleSqlAstVisitor::Visit(*parsed.Value());
       exercised = true;
+    } else {
+      EXPECT_NE(parsed.GetStatus(), Status::kSuccess);
+      exercised = true;
     }
   });
   // The original crash input must actually reach one of the two paths; a
