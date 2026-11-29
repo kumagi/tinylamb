@@ -1467,8 +1467,11 @@ TEST(ExpressionRewriteTest, DedupeInListAndUniformCaseResult) {
 }
 
 TEST(ExpressionRewriteTest, WildcardFreeLikeBecomesEquality) {
-  auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Schema schema("t", {Column("name", ValueType::kVarChar)});
+  auto rewrite = [&schema](const Expression& expression) {
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+    rewriter.set_schema(&schema);
+    return rewriter.Rewrite(expression);
   };
 
   Expression like_exact =
@@ -1480,6 +1483,14 @@ TEST(ExpressionRewriteTest, WildcardFreeLikeBecomesEquality) {
   EXPECT_EQ(
       rewritten->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
       Value("abc"));
+
+  // Without a schema (or when the column carries an INTERVAL tag), LIKE on a
+  // column must stay LIKE so it cannot introduce an INTERVAL/STRING mismatch.
+  EXPECT_EQ(ExpressionRewriter(ExpressionRuleSet::Default())
+                .Rewrite(like_exact)
+                ->AsBinaryExpression()
+                .Op(),
+            BinaryOperation::kLike);
 
   Expression not_like_exact =
       BinaryExpressionExp(ColumnValueExp("name"), BinaryOperation::kNotLike,
@@ -1510,8 +1521,13 @@ TEST(ExpressionRewriteTest, WildcardFreeLikeBecomesEquality) {
 // The bytecode compiler folds before evaluating, so the AST reference
 // answers FALSE where the VM raises "INTERVAL/STRING type mismatch".
 TEST(ExpressionRewriteTest, LikeOfIntervalConstantDoesNotFoldToEquality) {
-  auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Column iv_col("iv", ValueType::kVarChar);
+  iv_col.SetInterval(true);
+  Schema schema("t", {Column("col_s", ValueType::kVarChar), iv_col});
+  auto rewrite = [&schema](const Expression& expression) {
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+    rewriter.set_schema(&schema);
+    return rewriter.Rewrite(expression);
   };
   const Value interval_pattern = Value("-0-1 -1 0:0:0").WithInterval();
 
@@ -1519,6 +1535,12 @@ TEST(ExpressionRewriteTest, LikeOfIntervalConstantDoesNotFoldToEquality) {
       BinaryExpressionExp(ColumnValueExp("col_s"), BinaryOperation::kLike,
                           ConstantValueExp(interval_pattern));
   EXPECT_EQ(rewrite(like_interval)->AsBinaryExpression().Op(),
+            BinaryOperation::kLike);
+
+  Expression like_interval_col =
+      BinaryExpressionExp(ColumnValueExp("iv"), BinaryOperation::kLike,
+                          ConstantValueExp(Value("abc")));
+  EXPECT_EQ(rewrite(like_interval_col)->AsBinaryExpression().Op(),
             BinaryOperation::kLike);
 
   Expression not_like_interval =
@@ -2370,6 +2392,14 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
         << "regexp call must not be rewritten: " << *rewritten;
   };
 
+  // Brace-wrapped struct-shaped strings compare field-wise (ignoring
+  // whitespace) under `=` via StructJsonCompare, whereas REGEXP_MATCH /
+  // REGEXP_CONTAINS compare raw bytes.
+  assert_untouched(FunctionCallExp(
+      "regexp_match", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}));
+  assert_untouched(FunctionCallExp(
+      "regexp_contains", {str, ConstantValueExp(Value(R"(^\{"a":1\}$)"))}));
+
   // '%' is literal in the regex but a wildcard in LIKE: '50%' + '%' would
   // match "50abc" where ^50%.* does not.
   assert_untouched(FunctionCallExp("regexp_contains",
@@ -3105,8 +3135,11 @@ TEST(ExpressionRewriteTest, LikeEqualityRefusesTimestampShapedPattern) {
   // `=` on two timestamp-shaped varchars coerces both sides to epoch
   // seconds (accepting 'T' vs ' ' separators), while LIKE compares bytes;
   // rewriting LIKE to `=` for such a constant changes results.
-  auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Schema schema("t", {Column("note", ValueType::kVarChar)});
+  auto rewrite = [&schema](const Expression& expression) {
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+    rewriter.set_schema(&schema);
+    return rewriter.Rewrite(expression);
   };
   Expression note = ColumnValueExp("note");
 

@@ -115,16 +115,68 @@ std::ostream& operator<<(std::ostream& o, const Constraint& c) {
   return o;
 }
 
+namespace {
+
+bool NeedsForeignKeyQuoting(std::string_view ident) {
+  if (ident.empty()) {
+    return false;
+  }
+  if (ident.front() == ' ' || ident.front() == '\t' || ident.back() == ' ' ||
+      ident.back() == '\t') {
+    return true;
+  }
+  return ident.find_first_of("(),\"") != std::string_view::npos;
+}
+
+void AppendForeignKeyIdentifier(std::string* out, std::string_view ident) {
+  if (!NeedsForeignKeyQuoting(ident)) {
+    out->append(ident);
+    return;
+  }
+  out->push_back('"');
+  for (const char ch : ident) {
+    if (ch == '"') {
+      out->push_back('"');
+    }
+    out->push_back(ch);
+  }
+  out->push_back('"');
+}
+
+bool ParseQuotedIdentifier(std::string_view ref, size_t* pos,
+                           std::string* out) {
+  size_t i = *pos + 1;
+  std::string result;
+  while (i < ref.size()) {
+    if (ref[i] == '"') {
+      if (i + 1 < ref.size() && ref[i + 1] == '"') {
+        result.push_back('"');
+        i += 2;
+        continue;
+      }
+      *pos = i + 1;
+      *out = std::move(result);
+      return true;
+    }
+    result.push_back(ref[i]);
+    ++i;
+  }
+  return false;
+}
+
+}  // namespace
+
 std::string FormatForeignKeyReference(std::string_view table,
                                       const std::vector<std::string>& columns) {
-  std::string out(table);
+  std::string out;
+  AppendForeignKeyIdentifier(&out, table);
   if (!columns.empty()) {
     out += "(";
     for (size_t i = 0; i < columns.size(); ++i) {
       if (i != 0) {
         out += ",";
       }
-      out += columns[i];
+      AppendForeignKeyIdentifier(&out, columns[i]);
     }
     out += ")";
   }
@@ -141,45 +193,73 @@ bool ParseForeignKeyReference(const Constraint& constraint, std::string* table,
       (constraint.value.type == ValueType::kVarChar)
           ? std::string(constraint.value.value.varchar_value)
           : constraint.value.AsString();
-  const size_t open = ref.find('(');
-  std::string table_part =
-      (open == std::string::npos) ? ref : ref.substr(0, open);
-  if (table_part.size() >= 2 && table_part.starts_with('"') &&
-      table_part.ends_with('"')) {
-    table_part = table_part.substr(1, table_part.size() - 2);
-  }
-  if (table_part.empty()) {
+  if (ref.empty()) {
     return false;
   }
-  std::vector<std::string> parsed;
-  if (open != std::string::npos) {
-    if (!ref.ends_with(')')) {
+  size_t pos = 0;
+  std::string table_part;
+  if (ref[0] == '"') {
+    if (!ParseQuotedIdentifier(ref, &pos, &table_part) || table_part.empty()) {
       return false;
     }
-    size_t pos = open + 1;
-    while (pos < ref.size() - 1) {
-      const size_t comma = ref.find(',', pos);
-      const size_t end = (comma == std::string::npos) ? ref.size() - 1 : comma;
-      std::string col = ref.substr(pos, end - pos);
-      // Trim ASCII whitespace; quoted identifiers keep their quotes.
-      while (!col.empty() && (col.front() == ' ' || col.front() == '\t')) {
-        col.erase(col.begin());
+    if (pos < ref.size() && ref[pos] != '(') {
+      return false;
+    }
+  } else {
+    const size_t open = ref.find('(');
+    table_part = (open == std::string::npos) ? ref : ref.substr(0, open);
+    if (table_part.empty()) {
+      return false;
+    }
+    pos = (open == std::string::npos) ? ref.size() : open;
+  }
+  std::vector<std::string> parsed;
+  if (pos < ref.size()) {
+    ++pos;  // consume '('
+    while (true) {
+      while (pos < ref.size() && (ref[pos] == ' ' || ref[pos] == '\t')) {
+        ++pos;
       }
-      while (!col.empty() && (col.back() == ' ' || col.back() == '\t')) {
-        col.pop_back();
-      }
-      if (col.empty()) {
+      if (pos >= ref.size()) {
         return false;
       }
+      std::string col;
+      if (ref[pos] == '"') {
+        if (!ParseQuotedIdentifier(ref, &pos, &col) || col.empty()) {
+          return false;
+        }
+        while (pos < ref.size() && (ref[pos] == ' ' || ref[pos] == '\t')) {
+          ++pos;
+        }
+      } else {
+        const size_t start = pos;
+        while (pos < ref.size() && ref[pos] != ',' && ref[pos] != ')') {
+          ++pos;
+        }
+        size_t end = pos;
+        while (end > start && (ref[end - 1] == ' ' || ref[end - 1] == '\t')) {
+          --end;
+        }
+        col = ref.substr(start, end - start);
+        if (col.empty()) {
+          return false;
+        }
+      }
       parsed.push_back(std::move(col));
-      pos = end + 1;
-    }
-    // A trailing comma ("t(a,)") leaves pos exactly on the closing ')':
-    // reject it instead of silently accepting the truncated column list.
-    if (pos == ref.size() - 1) {
+      if (pos >= ref.size()) {
+        return false;
+      }
+      if (ref[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (ref[pos] == ')') {
+        ++pos;
+        break;
+      }
       return false;
     }
-    if (parsed.empty()) {
+    if (pos != ref.size() || parsed.empty()) {
       return false;
     }
   }

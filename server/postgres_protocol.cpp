@@ -263,7 +263,11 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       if (d == -std::numeric_limits<double>::infinity()) {
         return std::string("CAST('-Infinity' AS FLOAT64)");
       }
-      return FormatDoubleShortest(d);
+      std::string literal = FormatDoubleShortest(d);
+      if (literal.find_first_of(".eE") == std::string::npos) {
+        literal.append(".0");
+      }
+      return literal;
     }
     if (param_oid == 1082 && bytes.size() == 4) {  // date
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
@@ -282,7 +286,15 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       return "DATE '" + Value::DateFromDays(unix_days).AsString() + "'";
     }
     if (param_oid == 16 && bytes.size() == 1) {  // bool
-      return bytes[0] != 0 ? std::string("TRUE") : std::string("FALSE");
+      const auto raw = static_cast<unsigned char>(bytes[0]);
+      if (raw == 0U) {
+        return std::string("FALSE");
+      }
+      if (raw == 1U) {
+        return std::string("TRUE");
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid binary boolean parameter value");
     }
     if (param_oid != 0 && param_oid != 25 && param_oid != 1042 &&
         param_oid != 1043) {
@@ -346,7 +358,11 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
     if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() &&
         std::isfinite(parsed)) {
-      return std::string(sv);
+      std::string literal(sv);
+      if (literal.find_first_of(".eE") == std::string::npos) {
+        literal.append(".0");
+      }
+      return literal;
     }
     if (res.ec == std::errc::result_out_of_range &&
         res.ptr == sv.data() + sv.size()) {
@@ -384,7 +400,12 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     return "DATE '" + Value::DateFromDays(days.Value()).AsString() + "'";
   }
   // Default: single-quoted SQL string literal (escaping quotes and backslashes
-  // because GoogleSQL interprets backslash escapes).
+  // because GoogleSQL interprets backslash escapes). PostgreSQL text cannot
+  // contain NUL bytes, and raw NUL would truncate downstream SQL text.
+  if (bytes.find('\0') != std::string::npos) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid byte sequence for encoding \"UTF8\": 0x00");
+  }
   std::string out;
   out.reserve(bytes.size() + 2);
   out.push_back('\'');
@@ -398,45 +419,57 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
   return out;
 }
 
-void AppendBinaryValue(std::string* wire_out, const Value& value) {
+Status TryAppendBinaryValue(std::string* wire_out, const Value& value) {
   if (value.IsNull()) {
     AppendUint32(wire_out, std::numeric_limits<uint32_t>::max());
-    return;
+    return Status::kSuccess;
   }
   switch (value.type) {
     case ValueType::kInt64:
+      if (value.IsUnsigned() && value.value.int_value < 0) {
+        return StatusError(
+            StatusCode::kIsInfinity,
+            "unsigned 64-bit integer exceeds PostgreSQL binary int8 range");
+      }
       AppendUint32(wire_out, 8);
       AppendUint64(wire_out, std::bit_cast<uint64_t>(value.value.int_value));
-      return;
+      return Status::kSuccess;
     case ValueType::kDouble:
       AppendUint32(wire_out, 8);
       AppendUint64(wire_out, std::bit_cast<uint64_t>(value.value.double_value));
-      return;
+      return Status::kSuccess;
     case ValueType::kDate: {
       const auto pg_days =
           static_cast<int32_t>(value.DateDays() - kPgDateEpochOffsetDays);
       AppendUint32(wire_out, 4);
       AppendUint32(wire_out, std::bit_cast<uint32_t>(pg_days));
-      return;
+      return Status::kSuccess;
     }
     case ValueType::kVarChar: {
       const std::string_view sv = value.value.varchar_value;
-      CHECK_MSG(sv.size() <= std::numeric_limits<uint32_t>::max(),
-                "PostgreSQL binary DataRow cell exceeds uint32 length");
+      if (sv.size() > std::numeric_limits<uint32_t>::max()) {
+        return StatusError(
+            StatusCode::kTooBigData,
+            "PostgreSQL binary DataRow cell exceeds uint32 length");
+      }
       AppendUint32(wire_out, static_cast<uint32_t>(sv.size()));
       wire_out->append(sv);
-      return;
+      return Status::kSuccess;
     }
     case ValueType::kNull:
     case ValueType::kArray: {
       const std::string text = value.AsString();
-      CHECK_MSG(text.size() <= std::numeric_limits<uint32_t>::max(),
-                "PostgreSQL binary DataRow cell exceeds uint32 length");
+      if (text.size() > std::numeric_limits<uint32_t>::max()) {
+        return StatusError(
+            StatusCode::kTooBigData,
+            "PostgreSQL binary DataRow cell exceeds uint32 length");
+      }
       AppendUint32(wire_out, static_cast<uint32_t>(text.size()));
       wire_out->append(text);
-      return;
+      return Status::kSuccess;
     }
   }
+  return Status::kSuccess;
 }
 
 }  // namespace
@@ -823,6 +856,12 @@ std::string AuthenticationOk() {
   return Message('R', payload);
 }
 
+std::string AuthenticationCleartextPassword() {
+  std::string payload;
+  AppendUint32(&payload, 3);
+  return Message('R', payload);
+}
+
 std::string ParameterStatus(std::string_view name, std::string_view value) {
   std::string payload;
   AppendCString(&payload, name);
@@ -1006,10 +1045,12 @@ std::string RowDescription(const std::vector<ColumnDescription>& columns,
   return Message('T', payload);
 }
 
-std::string DataRow(const Row& row,
-                    const std::vector<uint16_t>& result_formats) {
-  CHECK_MSG(row.values_.size() <= std::numeric_limits<uint16_t>::max(),
-            "too many values for PostgreSQL protocol");
+StatusOr<std::string> TryDataRow(const Row& row,
+                                 const std::vector<uint16_t>& result_formats) {
+  if (row.values_.size() > std::numeric_limits<uint16_t>::max()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "too many values for PostgreSQL protocol");
+  }
   std::string payload;
   AppendUint16(&payload, static_cast<uint16_t>(row.values_.size()));
   for (size_t i = 0; i < row.values_.size(); ++i) {
@@ -1019,21 +1060,32 @@ std::string DataRow(const Row& row,
       continue;
     }
     if (ResolveColumnFormat(result_formats, i) == 1) {
-      AppendBinaryValue(&payload, value);
+      RETURN_IF_FAIL(TryAppendBinaryValue(&payload, value));
       continue;
     }
     // PostgreSQL text values cannot contain NUL: clients read PQgetvalue as a
     // NUL-terminated C string, so an embedded NUL would silently truncate the
     // cell. Match ErrorResponse's SanitizeField policy (NUL -> space).
     const std::string text = SanitizeField(ValueText(value));
-    CHECK_MSG(text.size() <= std::numeric_limits<uint32_t>::max(),
-              "PostgreSQL DataRow cell exceeds uint32 length");
+    if (text.size() > std::numeric_limits<uint32_t>::max()) {
+      return StatusError(StatusCode::kTooBigData,
+                         "PostgreSQL DataRow cell exceeds uint32 length");
+    }
     AppendUint32(&payload, static_cast<uint32_t>(text.size()));
     payload.append(text);
   }
-  CHECK_MSG(payload.size() <= std::numeric_limits<uint32_t>::max() - 4,
-            "PostgreSQL DataRow payload exceeds uint32 length");
+  if (payload.size() > std::numeric_limits<uint32_t>::max() - 4) {
+    return StatusError(StatusCode::kTooBigData,
+                       "PostgreSQL DataRow payload exceeds uint32 length");
+  }
   return Message('D', payload);
+}
+
+std::string DataRow(const Row& row,
+                    const std::vector<uint16_t>& result_formats) {
+  StatusOr<std::string> encoded = TryDataRow(row, result_formats);
+  CHECK_MSG(encoded.HasValue(), encoded.GetStatus().GetMessage());
+  return encoded.MoveValue();
 }
 
 // Lean proof:
@@ -1057,12 +1109,30 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
   }
   for (size_t c = 0; c < col_count; ++c) {
     const ColumnVector& col = chunk.ColumnAt(c);
-    if (!col.IsNull(row_idx) && !col.IsHeterogeneous() &&
-        col.Type() == ValueType::kVarChar) {
-      if (col.StringData()[row_idx].size() >
-          static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    if (col.IsNull(row_idx)) {
+      continue;
+    }
+    const uint16_t fmt = ResolveColumnFormat(result_formats, c);
+    if (!col.IsHeterogeneous()) {
+      if (col.Type() == ValueType::kVarChar &&
+          col.StringData()[row_idx].size() >
+              static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
         return StatusError(StatusCode::kTooBigData,
                            "PostgreSQL DataRow cell exceeds uint32 length");
+      }
+      if (fmt == 1 && col.Type() == ValueType::kInt64 && col.IsUnsigned() &&
+          col.IntegerData()[row_idx] < 0) {
+        return StatusError(
+            StatusCode::kIsInfinity,
+            "unsigned 64-bit integer exceeds PostgreSQL binary int8 range");
+      }
+    } else if (fmt == 1) {
+      const Value val = col.ValueAt(row_idx);
+      if (val.type == ValueType::kInt64 && val.IsUnsigned() &&
+          val.value.int_value < 0) {
+        return StatusError(
+            StatusCode::kIsInfinity,
+            "unsigned 64-bit integer exceeds PostgreSQL binary int8 range");
       }
     }
   }
@@ -1116,7 +1186,12 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
             break;
         }
       }
-      AppendBinaryValue(wire_out, col.ValueAt(row_idx));
+      const Status bin_st =
+          TryAppendBinaryValue(wire_out, col.ValueAt(row_idx));
+      if (bin_st != Status::kSuccess) {
+        wire_out->resize(frame_start);
+        return bin_st;
+      }
       continue;
     }
     if (!col.IsHeterogeneous()) {
@@ -1297,6 +1372,14 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
     }
     switch (col.Type()) {
       case ValueType::kInt64:
+        // Unsigned 64-bit integers can exceed signed int8 (>= 2^63) and must
+        // go through AppendDataRowFromChunk's per-row range validation.
+        if (col.IsUnsigned()) {
+          all_fixed_binary = false;
+          break;
+        }
+        fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
+        break;
       case ValueType::kDouble:
         fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
         break;

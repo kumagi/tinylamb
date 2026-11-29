@@ -297,7 +297,7 @@ ARRAY<STRUCT<INT64>>[{100}]
 ==
 
 [name=call_templated_sum_with_struct_field_accesses]
-SELECT SumWithStructFieldAccesses(struct_arg) FROM UNNEST(
+SELECT TemplatedSumWithStructFieldAccesses(struct_arg) FROM UNNEST(
     ARRAY<STRUCT<struct_arg STRUCT<a STRUCT<b INT64>>>>[
       (STRUCT(STRUCT(STRUCT(10)))),
       (STRUCT(STRUCT(STRUCT(10)))),
@@ -597,7 +597,7 @@ ARRAY<STRUCT<INT64>>[known order:{20}, {24}]
 ==
 
 [required_features=MULTILEVEL_AGGREGATION,MULTILEVEL_AGGREGATION_ON_UDAS]
-[name=call_avg_times_two_over_sum__times_two_over_max_by_key]
+[name=call_avg_times_two_over_sum_times_two_over_max_by_key]
 SELECT AvgTimesTwo(SumTimesTwoOverMaxByKey(key2, value) GROUP BY key1)
 FROM UNNEST(
 ARRAY<STRUCT<key1 STRING, key2 STRING, value INT64>>[

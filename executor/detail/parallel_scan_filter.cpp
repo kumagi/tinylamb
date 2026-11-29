@@ -2025,7 +2025,8 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
             const size_t end = std::min(source.rows.size(), begin + chunk_rows);
             for (size_t i = begin; i < end; ++i) {
               const Row& row = source.rows[i];
-              if (runtime_filter != nullptr && runtime_filter->enabled()) {
+              if (runtime_filter != nullptr && runtime_filter->enabled() &&
+                  runtime_filter->column < row.Count()) {
                 const Value& key = row[runtime_filter->column];
                 if (runtime_filter->Reject(static_cast<int8_t>(key.type),
                                            key.IsNull(), key.value.int_value)) {

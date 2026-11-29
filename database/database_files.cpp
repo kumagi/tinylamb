@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <system_error>
 #include <tuple>
 #include <unordered_set>
 
@@ -27,48 +28,82 @@ void RegisterCreated(std::string_view dbname) {
   created_databases.emplace(dbname);
 }
 
+void UnregisterCreated(std::string_view dbname) {
+  const std::scoped_lock lock(created_databases_mutex);
+  created_databases.erase(std::string(dbname));
+}
+
 // Removes the WAL segment series `<wal_base>.<index>` for one database.
 // Recycling may have already removed segments at the start of the series.
-void RemoveWalSegmentFiles(const std::filesystem::path& wal_base) {
+// Retries transient directory iteration or file removal errors up to
+// `kMaxAttempts` times and returns true iff no error remained.
+bool RemoveWalSegmentFiles(const std::filesystem::path& wal_base) {
   const std::filesystem::path directory = wal_base.has_parent_path()
                                               ? wal_base.parent_path()
                                               : std::filesystem::path(".");
   const std::string prefix = wal_base.filename().string() + ".";
-  std::error_code ec;
-  std::filesystem::directory_iterator it(directory, ec);
-  if (ec) {
-    return;
-  }
-  for (const std::filesystem::directory_entry& entry : it) {
-    const std::string filename = entry.path().filename().string();
-    if (!filename.starts_with(prefix)) {
+  constexpr int kMaxAttempts = 3;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    bool attempt_ok = true;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(directory, ec);
+    if (ec) {
+      if (ec == std::errc::no_such_file_or_directory) {
+        return true;
+      }
+      LOG(WARN) << "RemoveWalSegmentFiles: directory open over " << directory
+                << " failed (attempt " << (attempt + 1) << "/" << kMaxAttempts
+                << "): " << ec.message();
       continue;
     }
-    const std::string suffix = filename.substr(prefix.size());
-    if (!suffix.empty() && std::ranges::all_of(suffix, [](char c) {
-          return c >= '0' && c <= '9';
-        })) {
-      std::error_code remove_ec;
-      std::filesystem::remove(entry.path(), remove_ec);
-      if (remove_ec) {
-        LOG(WARN) << "RemoveWalSegmentFiles: failed to remove " << entry.path()
-                  << ": " << remove_ec.message();
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+      const std::filesystem::path entry_path = it->path();
+      const std::string filename = entry_path.filename().string();
+      if (filename.starts_with(prefix)) {
+        const std::string suffix = filename.substr(prefix.size());
+        if (!suffix.empty() && std::ranges::all_of(suffix, [](char c) {
+              return c >= '0' && c <= '9';
+            })) {
+          std::error_code remove_ec;
+          std::filesystem::remove(entry_path, remove_ec);
+          if (remove_ec) {
+            LOG(WARN) << "RemoveWalSegmentFiles: failed to remove "
+                      << entry_path << ": " << remove_ec.message();
+            attempt_ok = false;
+          }
+        }
+      }
+      it.increment(ec);
+      if (ec) {
+        LOG(WARN) << "RemoveWalSegmentFiles: directory iteration over "
+                  << directory << " failed (attempt " << (attempt + 1) << "/"
+                  << kMaxAttempts << "): " << ec.message();
+        attempt_ok = false;
+        break;
       }
     }
+    if (attempt_ok) {
+      return true;
+    }
   }
+  return false;
 }
 
-void RemoveCompanionStorageFiles(const std::string& db_file_path) {
-  auto remove_if_present = [](const std::string& path) {
+bool RemoveCompanionStorageFiles(const std::string& db_file_path) {
+  auto remove_if_present = [](const std::string& path) -> bool {
     std::error_code remove_ec;
     std::filesystem::remove(path, remove_ec);
     if (remove_ec) {
       LOG(WARN) << "RemoveCompanionStorageFiles: failed to remove " << path
                 << ": " << remove_ec.message();
+      return false;
     }
+    return true;
   };
-  remove_if_present(db_file_path + ".blocks");
-  remove_if_present(db_file_path + ".lsm");
+  bool all_ok = true;
+  all_ok &= remove_if_present(db_file_path + ".blocks");
+  all_ok &= remove_if_present(db_file_path + ".lsm");
   const std::filesystem::path p(db_file_path);
   const std::filesystem::path parent =
       p.parent_path().empty() ? std::filesystem::path(".") : p.parent_path();
@@ -76,29 +111,51 @@ void RemoveCompanionStorageFiles(const std::string& db_file_path) {
   const std::string base_lsm = p.filename().string() + ".lsm.";
   const std::string exact_tlcs = p.filename().string() + ".tlcs";
   const std::string base_tlcs = exact_tlcs + ".";
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+  constexpr int kMaxAttempts = 3;
+  bool scan_ok = false;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    bool attempt_ok = true;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(parent, ec);
     if (ec) {
-      break;
+      if (ec == std::errc::no_such_file_or_directory) {
+        scan_ok = true;
+        break;
+      }
+      LOG(WARN) << "RemoveCompanionStorageFiles: directory open over " << parent
+                << " failed (attempt " << (attempt + 1) << "/" << kMaxAttempts
+                << "): " << ec.message();
+      continue;
     }
-    const std::string fname = entry.path().filename().string();
-    if (fname.starts_with(base_blocks) || fname.starts_with(base_lsm) ||
-        fname == exact_tlcs || fname.starts_with(base_tlcs)) {
-      std::error_code remove_ec;
-      std::filesystem::remove(entry.path(), remove_ec);
-      if (remove_ec) {
-        LOG(WARN) << "RemoveCompanionStorageFiles: failed to remove "
-                  << entry.path() << ": " << remove_ec.message();
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+      const std::filesystem::path entry_path = it->path();
+      const std::string fname = entry_path.filename().string();
+      if (fname.starts_with(base_blocks) || fname.starts_with(base_lsm) ||
+          fname == exact_tlcs || fname.starts_with(base_tlcs)) {
+        std::error_code remove_ec;
+        std::filesystem::remove(entry_path, remove_ec);
+        if (remove_ec) {
+          LOG(WARN) << "RemoveCompanionStorageFiles: failed to remove "
+                    << entry_path << ": " << remove_ec.message();
+          attempt_ok = false;
+        }
+      }
+      it.increment(ec);
+      if (ec) {
+        LOG(WARN) << "RemoveCompanionStorageFiles: directory iteration over "
+                  << parent << " failed (attempt " << (attempt + 1) << "/"
+                  << kMaxAttempts << "): " << ec.message();
+        attempt_ok = false;
+        break;
       }
     }
+    if (attempt_ok) {
+      scan_ok = true;
+      break;
+    }
   }
-  // A constructor or increment failure leaves ec set with the loop already
-  // at end; without this check a partial enumeration looks like a complete
-  // one and companion files silently survive cleanup.
-  if (ec) {
-    LOG(WARN) << "RemoveCompanionStorageFiles: directory iteration over "
-              << parent << " failed: " << ec.message();
-  }
+  return all_ok && scan_ok;
 }
 }  // namespace database_files
 
@@ -167,11 +224,11 @@ void Database::RemoveCreatedDatabaseFiles(
     const std::string raw_tlcs = raw_tlcs_exact + ".";
     const std::string wal_prefix = stem + ".log.";
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
-      if (ec) {
-        break;
-      }
-      const std::string fname = entry.path().filename().string();
+    std::filesystem::directory_iterator dir_it(parent, ec);
+    const std::filesystem::directory_iterator dir_end;
+    while (!ec && dir_it != dir_end) {
+      const std::filesystem::path entry_path = dir_it->path();
+      const std::string fname = entry_path.filename().string();
       const bool is_wal_seg =
           fname.starts_with(wal_prefix) && fname.size() > wal_prefix.size() &&
           std::ranges::all_of(fname.substr(wal_prefix.size()),
@@ -182,15 +239,16 @@ void Database::RemoveCreatedDatabaseFiles(
           fname.starts_with(raw_lsm) || fname == raw_tlcs_exact ||
           fname.starts_with(raw_tlcs)) {
         std::error_code remove_ec;
-        std::filesystem::remove(entry.path(), remove_ec);
+        std::filesystem::remove(entry_path, remove_ec);
         if (remove_ec) {
           LOG(WARN) << "RemoveCreatedDatabaseFiles: failed to remove "
-                    << entry.path() << ": " << remove_ec.message();
+                    << entry_path << ": " << remove_ec.message();
           all_ok = false;
         }
       }
+      dir_it.increment(ec);
     }
-    if (ec) {
+    if (ec && ec != std::errc::no_such_file_or_directory) {
       LOG(WARN) << "RemoveCreatedDatabaseFiles: directory iteration over "
                 << parent << " failed: " << ec.message();
       all_ok = false;

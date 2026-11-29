@@ -73,10 +73,11 @@ struct Constraint {
 };
 
 // Canonical FOREIGN KEY reference payload carried in
-// `Constraint(kForeign, ...).value`: "table(col1,col2)".  A bare "table"
-// (no parenthesized list) is accepted for hand-built constraints and means
-// "referenced columns unknown".  Double quotes around the table name are
-// stripped on parse.
+// `Constraint(kForeign, ...).value`: "table(col1,col2)".  Identifiers
+// containing delimiter characters ('(', ')', ',', '"') or leading/trailing
+// ASCII spaces/tabs are SQL double-quoted (with internal '"' doubled) so the
+// payload round-trips losslessly.  A bare "table" (no parenthesized list) is
+// accepted for hand-built constraints and means "referenced columns unknown".
 std::string FormatForeignKeyReference(std::string_view table,
                                       const std::vector<std::string>& columns);
 bool ParseForeignKeyReference(const Constraint& constraint, std::string* table,

@@ -327,7 +327,7 @@ STRUCT<
 ==
 
 [name=int64_update_everything_with_failed_assertion]
-UPDATE KitchenSinkValueTable SET int64_key_1 = 100 WHERE True
+UPDATE Int64ValueTable AS value SET value = 100 WHERE True
 ASSERT_ROWS_MODIFIED 100
 --
 ERROR: generic::out_of_range: ASSERT_ROWS_MODIFIED expected 100 rows modified, but found 2

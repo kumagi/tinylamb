@@ -1,10 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 // Function-level sweep over the relational expression evaluator
-// (executor/detail/expression_eval.cpp TryEvaluateFunction).  Every function
-// name dispatched there is called with realistic constant arguments through
-// relational_detail::TryEvaluate, the same entry point scan filters, sort
-// keys, join conditions, and grouped projections use.
+// (executor/detail/function_eval.cpp TryEvaluateFunction).  A broad
+// representative set of function names dispatched there is called with
+// realistic constant arguments through relational_detail::TryEvaluate, the
+// same entry point scan filters, sort keys, join conditions, and grouped
+// projections use.
 //
 // Expectation codes:
 //   1: the call must succeed

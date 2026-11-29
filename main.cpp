@@ -14,9 +14,16 @@
  * limitations under the License.
  */
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <exception>
 #include <iostream>
@@ -87,9 +94,92 @@ tinylamb::StatusOr<std::string> ReadStandardInput() {
   }
   return sql;
 }
+
+struct StdioSanitizationResult {
+  bool ok = true;
+  bool stdout_initially_closed = false;
+  bool have_stdout_identity = false;
+#ifndef _WIN32
+  dev_t stdout_dev = 0;
+  ino_t stdout_ino = 0;
+#endif
+};
+
+// If any of fd 0/1/2 is closed at startup (e.g. `tinylamb db >&-`), the next
+// open() (such as Database::Create opening `<db>.db`) would inherit that lowest
+// free descriptor and cause std::cout / std::cerr or child processes to write
+// directly into the database file. Bind closed standard descriptors to
+// /dev/null before opening any files, and snapshot stdout's (dev, ino) so we
+// can verify before emitting results that fd 1 still refers to the same target.
+StdioSanitizationResult SanitizeStandardFds() {
+  StdioSanitizationResult result;
+#ifndef _WIN32
+  for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+    if (::fcntl(fd, F_GETFD) == -1 && errno == EBADF) {
+      if (fd == STDOUT_FILENO) {
+        result.stdout_initially_closed = true;
+      }
+      const int flags = (fd == STDIN_FILENO) ? O_RDONLY : O_WRONLY;
+      int null_fd = -1;
+      do {
+        null_fd = ::open("/dev/null", flags);
+      } while (null_fd < 0 && errno == EINTR);
+      if (null_fd < 0) {
+        result.ok = false;
+        return result;
+      }
+      if (null_fd != fd) {
+        int dup_rc = -1;
+        do {
+          dup_rc = ::dup2(null_fd, fd);
+        } while (dup_rc < 0 && errno == EINTR);
+        ::close(null_fd);
+        if (dup_rc < 0) {
+          result.ok = false;
+          return result;
+        }
+      }
+    }
+  }
+  if (!result.stdout_initially_closed) {
+    struct stat st{};
+    if (::fstat(STDOUT_FILENO, &st) == 0) {
+      result.have_stdout_identity = true;
+      result.stdout_dev = st.st_dev;
+      result.stdout_ino = st.st_ino;
+    }
+  }
+#endif
+  return result;
+}
+
+bool StdoutIdentityMatches(const StdioSanitizationResult& initial) {
+#ifndef _WIN32
+  if (initial.stdout_initially_closed) {
+    return false;
+  }
+  if (!initial.have_stdout_identity) {
+    return true;
+  }
+  struct stat current{};
+  if (::fstat(STDOUT_FILENO, &current) != 0) {
+    return false;
+  }
+  return current.st_dev == initial.stdout_dev &&
+         current.st_ino == initial.stdout_ino;
+#else
+  (void)initial;
+  return true;
+#endif
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+  const StdioSanitizationResult stdio_state = SanitizeStandardFds();
+  if (!stdio_state.ok) {
+    std::cerr << "failed to sanitize closed standard file descriptors\n";
+    return 1;
+  }
   // --force: a torn/unparsable WAL tail is truncated to its intact prefix
   // instead of treating the corruption as fatal (the default).
   bool force = false;
@@ -105,8 +195,18 @@ int main(int argc, char** argv) {
     if (arg == "--force") {
       force = true;
     } else if (arg == "--help" || arg == "-h") {
+      if (stdio_state.stdout_initially_closed) {
+        std::cerr << "failed to write help output to standard output: "
+                     "standard output is closed\n";
+        return 1;
+      }
       std::cout << "usage: tinylamb [--force] <database-file> < input.sql\n"
                 << "  --force  truncate a torn WAL tail instead of failing\n";
+      std::cout.flush();
+      if (!std::cout.good()) {
+        std::cerr << "failed to write help output to standard output\n";
+        return 1;
+      }
       return 0;
     } else if (!arg.empty() && arg.front() == '-') {
       std::cerr << "unknown option: " << arg << '\n'
@@ -119,6 +219,11 @@ int main(int argc, char** argv) {
   if (args.size() != 1 || args[0].empty()) {
     std::cerr << "usage: tinylamb [--force] <database-file> < input.sql\n";
     return 2;
+  }
+  if (stdio_state.stdout_initially_closed) {
+    std::cerr << "failed to write result output to standard output: standard "
+                 "output is closed\n";
+    return 1;
   }
   // Install both handlers independently: the old `||` short-circuited, so a
   // failed SIGINT registration skipped SIGTERM entirely. Name whichever
@@ -210,7 +315,9 @@ int main(int argc, char** argv) {
       // after a write was published), so an empty diagnostic must never be
       // taken as "transient parse fork failure" -- replaying such a statement
       // can double-apply DML.
-      if (!executed.HasValue() && engine.LastErrorIsTransientParseFailure()) {
+      if (!executed.HasValue() && engine.LastErrorIsTransientParseFailure() &&
+          !engine.LastStatementType().has_value() &&
+          !engine.LastError().empty()) {
         executed = engine.Execute(context, statement);
       }
       if (!executed.HasValue()) {
@@ -265,6 +372,11 @@ int main(int argc, char** argv) {
                  "already published): "
               << commit_status << "\n";
     abort_with_diagnostic(context, "commit failure");
+    return 1;
+  }
+  if (!StdoutIdentityMatches(stdio_state)) {
+    std::cerr << "failed to write result output to standard output: standard "
+                 "output descriptor changed\n";
     return 1;
   }
   // Durability barrier passed; the buffered rows may now reach the user.

@@ -1026,8 +1026,10 @@ class Transaction final {
   // End LSN of the record that starts at prev_lsn_ (see PrevRecordEndLSN).
   std::atomic<lsn_t> prev_end_lsn_{0};
   // Start LSN of the first record this transaction ever appended (see
-  // FirstLSN). Compare-exchanged so a concurrent reader always sees the
-  // earliest value.
+  // FirstLSN). Written once in AppendLog under chain_mu_ (guarded by
+  // !has_log_) with a relaxed store before has_log_ is published with
+  // release, so a concurrent reader observing HasLog() sees the earliest
+  // value.
   std::atomic<lsn_t> first_lsn_{0};
   // D4: highest dependency commit LSN observed by this transaction (see
   // RecordDurabilityDependence).  Updated from const read paths.

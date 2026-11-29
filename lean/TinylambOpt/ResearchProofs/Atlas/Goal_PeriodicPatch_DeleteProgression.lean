@@ -22,7 +22,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.PeriodicPatch
 
 /-- `PeriodicPatch` の行集合は `striped` なレーンの `flatMap` と等しく、
     各レーンでは物理位置の削除が `deletedSum` の減算になる。
-    この一般命題は `Auto_EncodedPages_P6` で証明済みなので、それを再利用する。 -/
+    この一般命題は `EncodedPages.PeriodicPatchAlignment` で証明済みなので、それを再利用する。 -/
 theorem sound_PeriodicPatch_DeleteProgression : PeriodicPatch.DeleteProgression.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.PeriodicPatchAlignment.sound_PeriodicPatch_DeleteProgression
 

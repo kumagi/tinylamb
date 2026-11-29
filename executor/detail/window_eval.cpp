@@ -974,6 +974,12 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         if (key.IsNull()) {
           return peer_end[position];
         }
+        if (key.type == ValueType::kDouble &&
+            std::isnan(key.value.double_value)) {
+          // NaNs form one peer group: the offset bound collapses to the
+          // peer group tail, matching NULL and GoogleSQL RANGE semantics.
+          return peer_end[position];
+        }
         // ASC: last row with candidate <= key + off.  DESC: last row with
         // candidate >= key - off.
         const bool asc = window.order_by[0].ascending;
@@ -1031,6 +1037,13 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         }
         const Value& key = order_values[position][0];
         if (key.IsNull()) {
+          return peer_end[position];
+        }
+        if (key.type == ValueType::kDouble &&
+            std::isnan(key.value.double_value)) {
+          // NaNs form one peer group: the offset bound collapses to the
+          // peer group tail, matching NULL and GoogleSQL RANGE semantics
+          // (analytic_window_frames.test:2435-2449).
           return peer_end[position];
         }
         // End bound "off PRECEDING": ASC keeps candidates <= key - off,
@@ -4168,7 +4181,8 @@ static StatusOr<bool> TryComputeNthNonNullFrame(
     const WindowRuntime& runtime, std::vector<Value>* out) {
   const char* disable_env =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_NTH_NON_NULL_FRAME");
-  if (disable_env != nullptr && disable_env[0] == '1') {
+  if (disable_env != nullptr && disable_env[0] != '\0' &&
+      disable_env[0] != '0') {
     return false;
   }
   if (!window.ignore_nulls || window.where_filter ||
@@ -4583,7 +4597,8 @@ static StatusOr<bool> TryComputeRangeDistinctIndex(
     const WindowRuntime& runtime, std::vector<Value>* out) {
   const char* disable_env =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX");
-  if (disable_env != nullptr && disable_env[0] == '1') {
+  if (disable_env != nullptr && disable_env[0] != '\0' &&
+      disable_env[0] != '0') {
     return false;
   }
   if (!window.distinct || window.function != "COUNT" ||
@@ -5500,7 +5515,8 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
   // running window evaluation.
   const char* disable_halo_env =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WINDOW_HALO");
-  if ((disable_halo_env == nullptr || disable_halo_env[0] != '1') &&
+  if ((disable_halo_env == nullptr || disable_halo_env[0] == '\0' ||
+       disable_halo_env[0] == '0') &&
       allow_window_halo && !rank_bound && !input.HasSpill() &&
       statement.HasLimit() && statement.Limit() > 0 && !statement.WithTies() &&
       !statement.Qualify() && !statement.Distinct() &&

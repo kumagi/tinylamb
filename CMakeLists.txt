@@ -40,21 +40,20 @@ if(NOT TINYLAMB_GOOGLETEST_VERSION STREQUAL "1.17.0" AND
         "together with TINYLAMB_GOOGLETEST_VERSION.")
 endif()
 
-if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER OR NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
+if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER AND NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
     find_program(CCACHE_PROGRAM ccache)
     if(CCACHE_PROGRAM)
-        if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
-            set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-        endif()
-        if(NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
-            set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
-        endif()
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+        set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
     endif()
 endif()
 
 find_program(MOLD_PROGRAM mold)
 if(MOLD_PROGRAM AND NOT APPLE)
     if(NOT CMAKE_CROSSCOMPILING AND
+       NOT CMAKE_SYSROOT AND
+       CMAKE_HOST_SYSTEM_NAME STREQUAL CMAKE_SYSTEM_NAME AND
+       CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL CMAKE_SYSTEM_PROCESSOR AND
        (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR
         (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
          CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "12.1")))
@@ -71,11 +70,14 @@ if(MOLD_PROGRAM AND NOT APPLE)
     endif()
 endif()
 
-if(TINYLAMB_ENABLE_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Release")
-    message(WARNING "TINYLAMB_ENABLE_LTO=ON only takes effect in Release builds")
-endif()
-if(TINYLAMB_ENABLE_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+if(TINYLAMB_ENABLE_LTO)
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+    else()
+        message(WARNING "TINYLAMB_ENABLE_LTO=ON only takes effect in Release builds")
+    endif()
 endif()
 
 # Architecture tuning: "native" compiles for the building machine (AVX-512
@@ -88,7 +90,14 @@ set(TINYLAMB_ARCH "" CACHE STRING
     "Architecture flag: empty (portable baseline) | native | <raw -march value>")
 if(NOT TINYLAMB_ARCH STREQUAL "")
     if(TINYLAMB_ARCH STREQUAL "native")
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        if(CMAKE_CROSSCOMPILING)
+            message(FATAL_ERROR
+                "TINYLAMB_ARCH=native cannot be used when cross-compiling "
+                "(target=${CMAKE_SYSTEM_PROCESSOR}, "
+                "host=${CMAKE_HOST_SYSTEM_PROCESSOR}); leave TINYLAMB_ARCH "
+                "empty to use the toolchain's target CPU flags or specify an "
+                "explicit target architecture")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|arm.*|ARM.*)$")
             add_compile_options(-mcpu=native)
         else()
             add_compile_options(-march=native)
@@ -110,7 +119,8 @@ endif()
 # actual libFuzzer runtime is linked only by add_fuzzer_test.  GCC has no
 # fuzzer-no-link, so this applies to clang fuzz builds only.
 if(TINYLAMB_ENABLE_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    add_compile_options(-fsanitize=fuzzer-no-link,undefined,bounds)
+    add_compile_options(-fsanitize=fuzzer-no-link,undefined,bounds
+                        -fno-sanitize-recover=undefined,bounds)
     add_link_options(-fsanitize=fuzzer-no-link,undefined,bounds)
 endif()
 
@@ -188,12 +198,8 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
                 "native parser or the SQL frontend will be unavailable")
         set(TINYLAMB_ENABLE_GOOGLESQL OFF)
     elseif(EXISTS "$ENV{HOME}/.local/share/googlesql-zygote/execute_query_parse")
-        file(MAKE_DIRECTORY "${_googlesql_download_dir}")
-        file(COPY_FILE "$ENV{HOME}/.local/share/googlesql-zygote/execute_query_parse"
-             "${_googlesql_executable}")
-        file(CHMOD "${_googlesql_executable}"
-             PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
-                         GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        set(_googlesql_local_source
+            "$ENV{HOME}/.local/share/googlesql-zygote/execute_query_parse")
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         set(_googlesql_asset "execute_query_linux")
@@ -204,12 +210,8 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
         set(_googlesql_sha256
             "f0e9532a6a6285f97fc684461825fb481c07879f08dd28c25e2322d52f99ac29")
     elseif(EXISTS "$ENV{HOME}/.local/share/googlesql-zygote/execute_query.real")
-        file(MAKE_DIRECTORY "${_googlesql_download_dir}")
-        file(COPY_FILE "$ENV{HOME}/.local/share/googlesql-zygote/execute_query.real"
-             "${_googlesql_executable}")
-        file(CHMOD "${_googlesql_executable}"
-             PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
-                         GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        set(_googlesql_local_source
+            "$ENV{HOME}/.local/share/googlesql-zygote/execute_query.real")
     else()
         message(WARNING
                 "No prebuilt GoogleSQL parser is available for this platform; "
@@ -218,9 +220,31 @@ if(TINYLAMB_ENABLE_GOOGLESQL)
     endif()
 
     set(_googlesql_stamp_file "${_googlesql_download_dir}/.pin_stamp")
-    set(_googlesql_expected_stamp "${TINYLAMB_GOOGLESQL_VERSION}:${_googlesql_sha256}")
     set(_googlesql_need_fetch FALSE)
-    if(TINYLAMB_ENABLE_GOOGLESQL AND DEFINED _googlesql_asset)
+    if(TINYLAMB_ENABLE_GOOGLESQL AND DEFINED _googlesql_local_source)
+        file(SHA256 "${_googlesql_local_source}" _googlesql_local_sha256)
+        set(_googlesql_expected_stamp "local:${_googlesql_local_sha256}")
+        set(_googlesql_need_local_copy FALSE)
+        if(NOT EXISTS "${_googlesql_executable}" OR
+           NOT EXISTS "${_googlesql_stamp_file}")
+            set(_googlesql_need_local_copy TRUE)
+        else()
+            file(READ "${_googlesql_stamp_file}" _googlesql_saved_stamp)
+            string(STRIP "${_googlesql_saved_stamp}" _googlesql_saved_stamp)
+            if(NOT _googlesql_saved_stamp STREQUAL "${_googlesql_expected_stamp}")
+                set(_googlesql_need_local_copy TRUE)
+            endif()
+        endif()
+        if(_googlesql_need_local_copy)
+            file(MAKE_DIRECTORY "${_googlesql_download_dir}")
+            file(COPY_FILE "${_googlesql_local_source}" "${_googlesql_executable}")
+            file(CHMOD "${_googlesql_executable}"
+                 PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                             GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+            file(WRITE "${_googlesql_stamp_file}" "${_googlesql_expected_stamp}\n")
+        endif()
+    elseif(TINYLAMB_ENABLE_GOOGLESQL AND DEFINED _googlesql_asset)
+        set(_googlesql_expected_stamp "${TINYLAMB_GOOGLESQL_VERSION}:${_googlesql_sha256}")
         if(NOT EXISTS "${_googlesql_executable}")
             set(_googlesql_need_fetch TRUE)
         elseif(NOT EXISTS "${_googlesql_stamp_file}")
@@ -286,6 +310,7 @@ if(TINYLAMB_ENABLE_SANITIZERS)
     add_library(tinylamb_sanitizers INTERFACE)
     target_compile_options(tinylamb_sanitizers INTERFACE
             -fsanitize=address,undefined,bounds
+            -fno-sanitize-recover=undefined,bounds
             -fsanitize-address-use-after-scope
             -fno-omit-frame-pointer)
     target_link_options(tinylamb_sanitizers INTERFACE
@@ -747,6 +772,9 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24" AND
     target_link_libraries(tinylamb_core INTERFACE
             "$<LINK_GROUP:RESCAN,${TINYLAMB_LAYER_LIBS}>"
             Threads::Threads)
+    if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
+        target_link_libraries(tinylamb_core INTERFACE "${TINYLAMB_ZSTD_LIBRARY}")
+    endif()
 elseif(APPLE)
 # ld64 rescans static archives on its own and rejects --start-group.
     target_link_libraries(tinylamb_core INTERFACE
@@ -823,12 +851,10 @@ target_include_directories(tinylamb_tpcc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tinylamb_tpcc PUBLIC tinylamb::sql)
 
 
-add_library(tinylamb_test_util
-        STATIC
-        type/row.cpp)
+add_library(tinylamb_test_util INTERFACE)
 add_library(tinylamb::test_util ALIAS tinylamb_test_util)
-target_compile_features(tinylamb_test_util PUBLIC cxx_std_20)
-tinylamb_apply_options(tinylamb_test_util)
+target_compile_features(tinylamb_test_util INTERFACE cxx_std_20)
+target_link_libraries(tinylamb_test_util INTERFACE tinylamb::type)
 
 target_include_directories(
         tinylamb_core
@@ -844,7 +870,7 @@ target_include_directories(
 
 target_include_directories(
         tinylamb_test_util
-        PUBLIC
+        INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -1002,10 +1028,10 @@ target_link_libraries(sql_session_regression_refresh PRIVATE tinylamb::sql)
 include(CTest)
 if(BUILD_TESTING)
     enable_testing()
-    # Request the pinned version as a minimum: an older system GTest (e.g.
-    # 1.14, whose gtest-printers.h breaks clang 21) must fail the version
-    # check here so the FetchContent pin below is used instead.
-    find_package(GTest ${TINYLAMB_GOOGLETEST_VERSION} QUIET)
+    # Require an exact match to the pinned version so neither an older system
+    # GTest (e.g. 1.14, whose gtest-printers.h breaks clang 21) nor an
+    # unintended newer system version bypasses the SHA256-pinned FetchContent.
+    find_package(GTest ${TINYLAMB_GOOGLETEST_VERSION} EXACT QUIET)
     if(NOT GTest_FOUND)
         include(FetchContent)
         FetchContent_Declare(
@@ -1047,6 +1073,9 @@ if(BUILD_TESTING)
     tinylamb_apply_options(tinylamb_test_workspace)
     target_link_libraries(tinylamb_test_workspace PRIVATE GTest::gtest tinylamb::database)
 
+    set(TINYLAMB_GTEST_DISCOVERY_TIMEOUT 300 CACHE STRING
+        "Timeout in seconds for gtest_discover_tests")
+
     function(add_simple_test file_path)
         # All unit tests must run within 60 seconds; reject longer waits via
         # CTest's per-test TIMEOUT property.
@@ -1061,8 +1090,7 @@ if(BUILD_TESTING)
         # UNPARSED_ARGUMENTS; pass them through so a new test's source is
         # never silently dropped (which shows up only as a link error).
         add_executable(${target_name} ${file_path} ${SIMPLE_TEST_SOURCES}
-                ${SIMPLE_TEST_UNPARSED_ARGUMENTS}
-                $<TARGET_OBJECTS:tinylamb_test_workspace>)
+                ${SIMPLE_TEST_UNPARSED_ARGUMENTS})
         tinylamb_apply_options(${target_name})
         if(SIMPLE_TEST_LIBS)
             set(_test_libs ${SIMPLE_TEST_LIBS})
@@ -1071,6 +1099,7 @@ if(BUILD_TESTING)
         endif()
         target_link_libraries(${target_name}
                 PRIVATE
+                tinylamb_test_workspace
                 ${tinylamb_gtest_main}
                 ${_test_libs}
                 tinylamb::test_util
@@ -1119,7 +1148,7 @@ if(BUILD_TESTING)
         endif()
         gtest_discover_tests(${target_name}
                              ${_discovery_mode}
-                             DISCOVERY_TIMEOUT 120
+                             DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
                              PROPERTIES
                              ENVIRONMENT "${_test_env}"
                              TIMEOUT 60)
@@ -1134,8 +1163,7 @@ if(BUILD_TESTING)
             get_filename_component(target_name ${filename} NAME_WE)
         endif()
         add_executable(${target_name} ${file_path} ${SCALE_TEST_SOURCES}
-                ${SCALE_TEST_UNPARSED_ARGUMENTS}
-                $<TARGET_OBJECTS:tinylamb_test_workspace>)
+                ${SCALE_TEST_UNPARSED_ARGUMENTS})
         tinylamb_apply_options(${target_name})
         if(SCALE_TEST_LIBS)
             set(_test_libs ${SCALE_TEST_LIBS})
@@ -1144,6 +1172,7 @@ if(BUILD_TESTING)
         endif()
         target_link_libraries(${target_name}
                 PRIVATE
+                tinylamb_test_workspace
                 ${tinylamb_gtest_main}
                 ${_test_libs}
                 tinylamb::test_util
@@ -1181,7 +1210,7 @@ if(BUILD_TESTING)
         endif()
         gtest_discover_tests(${target_name}
                              ${_discovery_mode}
-                             DISCOVERY_TIMEOUT 120
+                             DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
                              PROPERTIES
                              ENVIRONMENT "${_scale_test_env}"
                              LABELS "scale"
@@ -1502,7 +1531,7 @@ function(add_fuzzer_test file_path)
 # commits and oracle checks inside assert(), and RelWithDebInfo's global
 # -DNDEBUG would silently strip them out.
     target_compile_options(${target_name} PRIVATE -g ${fuzzer_option}
-            -UNDEBUG)
+            -fno-sanitize-recover=undefined,bounds -UNDEBUG)
     target_link_options(${target_name} PRIVATE ${fuzzer_option})
 # Optional extra libraries come first so a layer that links tinylamb::core
 # itself (e.g. tinylamb::sql) does not shadow the default.
@@ -1571,14 +1600,13 @@ function(add_replay_test file_path input_mode)
     endif()
     get_filename_component(filename ${file_path} NAME)
     string(REPLACE ".cpp" "" target_name ${filename})
-    add_executable(${target_name} ${file_path}
-            $<TARGET_OBJECTS:tinylamb_test_workspace>)
+    add_executable(${target_name} ${file_path})
 # -UNDEBUG keeps the harness assertions alive; see add_fuzzer_test.
     target_compile_options(${target_name} PRIVATE -g ${fuzzer_option}
-            -UNDEBUG)
+            -fno-sanitize-recover=undefined,bounds -UNDEBUG)
     target_link_options(${target_name} PRIVATE ${fuzzer_option})
-    target_link_libraries(${target_name} PRIVATE ${tinylamb_gtest_main} ${ARGN}
-            tinylamb::core)
+    target_link_libraries(${target_name} PRIVATE tinylamb_test_workspace
+            ${tinylamb_gtest_main} ${ARGN} tinylamb::core)
     if(input_mode STREQUAL "DIRECTORY")
         set(replay_input "${CMAKE_CURRENT_BINARY_DIR}/fuzz-replay-${target_name}")
         file(MAKE_DIRECTORY "${replay_input}")
@@ -1600,11 +1628,11 @@ add_replay_test(query/googlesql_ast_fuzzer_replay.cpp DIRECTORY
 
 add_executable(postgres_session_fuzzer_replay_test
                server/postgres_session_fuzzer_replay_test.cpp
-               server/postgres_session_fuzzer.cpp
-               $<TARGET_OBJECTS:tinylamb_test_workspace>)
+               server/postgres_session_fuzzer.cpp)
 tinylamb_apply_options(postgres_session_fuzzer_replay_test)
 target_link_libraries(postgres_session_fuzzer_replay_test PRIVATE
-        ${tinylamb_gtest_main} tinylamb::postgres_server tinylamb::test_util)
+        tinylamb_test_workspace ${tinylamb_gtest_main}
+        tinylamb::postgres_server tinylamb::test_util)
 gtest_discover_tests(postgres_session_fuzzer_replay_test
         PROPERTIES TIMEOUT 60)
 endif()
@@ -1622,7 +1650,7 @@ if(BUILD_TESTING)
     set(_comparison_py_dir "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/comparison")
     set(_comparison_py_work "${CMAKE_CURRENT_BINARY_DIR}/python-comparison-tests")
     file(MAKE_DIRECTORY "${_comparison_py_work}")
-    file(GLOB _comparison_py_tests "${_comparison_py_dir}/*_test.py")
+    file(GLOB _comparison_py_tests CONFIGURE_DEPENDS "${_comparison_py_dir}/*_test.py")
     foreach(_test ${_comparison_py_tests})
       get_filename_component(_test_name "${_test}" NAME_WE)
       add_test(NAME "python_${_test_name}"

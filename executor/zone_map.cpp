@@ -319,7 +319,7 @@ void ZoneMap::AddOpaque() {
 }
 
 void ZoneMap::Merge(const ZoneMap& other) {
-  if (!other.initialized_) {
+  if (&other == this || !other.initialized_) {
     return;
   }
   initialized_ = true;

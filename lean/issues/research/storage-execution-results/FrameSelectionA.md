@@ -7,7 +7,7 @@ Proof aggregator:
 Each Goal is verified in its corresponding `Goal_FrameSelection_*.lean` module and
 audited by `lean/CheckStorageExecutionProofs.lean` without `sorry` or extra axioms.
 
-Result: **44 PROVEN, 6 REFUTED**.
+Result: **45 PROVEN, 5 REFUTED**.
 
 ## SeparatedLengths
 
@@ -65,7 +65,7 @@ Result: **44 PROVEN, 6 REFUTED**.
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.ParallelEncode.Goal` | PROVEN | Proved in `Goal_FrameSelection_PatchedOctet_ParallelEncode.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.EscapeCliff.Goal` | PROVEN | Proved in `Goal_FrameSelection_PatchedOctet_EscapeCliff.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.MandatoryCuts.Goal` | PROVEN | Proved in `Goal_FrameSelection_PatchedOctet_MandatoryCuts.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.BoundedRaw.Goal` | REFUTED | Refuted in `Goal_FrameSelection_PatchedOctet_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.BoundedRaw.Goal` | PROVEN | Proved in `Goal_FrameSelection_PatchedOctet_BoundedRaw.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.GreedyCut.Goal` | REFUTED | Refuted in `Goal_FrameSelection_PatchedOctet_GreedyCut.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.FrameSelection.PatchedOctet.EscapeCost.Goal` | PROVEN | Proved in `Goal_FrameSelection_PatchedOctet_EscapeCost.lean` (registered in `AllGoalProofs.lean`). |
 

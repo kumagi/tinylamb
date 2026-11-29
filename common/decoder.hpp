@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/exception_status.hpp"
 #include "common/status_or.hpp"
 #include "type/value_type.hpp"
 
@@ -130,16 +131,20 @@ class StringViewBuffer final : public std::streambuf {
 // outlive the call (it always does: decoding completes before Decode returns).
 template <typename T>
 StatusOr<T> Decode(std::string_view src) {
-  detail::StringViewBuffer buffer(src);
-  std::istream is(&buffer);
-  Decoder dec(is);
-  T ret;
-  dec >> ret;
-  if (!is || buffer.sgetc() != std::char_traits<char>::eof()) {
-    return StatusError(StatusCode::kCorrupt,
-                       "Decode failed: truncated or corrupt input");
+  try {
+    detail::StringViewBuffer buffer(src);
+    std::istream is(&buffer);
+    Decoder dec(is);
+    T ret;
+    dec >> ret;
+    if (!is || buffer.sgetc() != std::char_traits<char>::eof()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "Decode failed: truncated or corrupt input");
+    }
+    return ret;
+  } catch (...) {
+    return StatusFromCurrentException("Decode failed");
   }
-  return ret;
 }
 
 }  // namespace tinylamb

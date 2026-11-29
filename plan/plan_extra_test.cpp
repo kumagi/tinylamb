@@ -26,6 +26,7 @@
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/minmax_index_plan.hpp"
 #include "plan/plan.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/relational_plan.hpp"
 #include "plan/sample_plan.hpp"
@@ -497,6 +498,53 @@ TEST(PlanExtraTest, SamplePlanSaturatedChildRowCountStaysInRange) {
       ConstantValueExp(Value(static_cast<int64_t>(-1)).WithUnsigned());
   EXPECT_EQ(std::make_shared<SamplePlan>(child, reservoir_spec)->EmitRowCount(),
             saturated);
+}
+
+TEST(PlanExtraTest, RelationRenameTranslatesUnqualifiedOrderColumns) {
+  Schema src_schema("orig_table", {Column("c1", ValueType::kInt64),
+                                   Column("c2", ValueType::kInt64)});
+  Plan values = std::make_shared<ValuesPlan>(src_schema, std::vector<Row>{});
+  Plan sorted = std::make_shared<SortPlan>(
+      values,
+      std::vector<SortKey>{{ColumnValueExp(ColumnName("orig_table", "c1")),
+                            true, std::nullopt}});
+  RelationRenamePlan rename(sorted, "alias", "orig_table");
+
+  EXPECT_TRUE(
+      rename.IsOrderedBy({ColumnValueExp(ColumnName("alias", "c1"))}, {true}));
+  EXPECT_TRUE(
+      rename.IsOrderedBy({ColumnValueExp(ColumnName("", "c1"))}, {true}));
+  EXPECT_TRUE(rename.IsOrderedBy({ColumnValueExp(ColumnName("", "c1"))}, {true},
+                                 {true}));
+  EXPECT_FALSE(
+      rename.IsOrderedBy({ColumnValueExp(ColumnName("other", "c1"))}, {true}));
+  EXPECT_FALSE(
+      rename.IsOrderedBy({ColumnValueExp(ColumnName("", "c2"))}, {true}));
+}
+
+TEST(PlanExtraTest, ProjectionOrderChecksQualifierAndNullsFirstSize) {
+  Schema src_schema("", {Column(ColumnName("t1", "id"), ValueType::kInt64),
+                         Column(ColumnName("t2", "id"), ValueType::kInt64)});
+  Plan values = std::make_shared<ValuesPlan>(src_schema, std::vector<Row>{});
+  Plan sorted = std::make_shared<SortPlan>(
+      values, std::vector<SortKey>{{ColumnValueExp(ColumnName("t1", "id")),
+                                    true, std::nullopt}});
+  ProjectionPlan projected(
+      sorted,
+      std::vector<NamedExpression>{
+          NamedExpression("", ColumnValueExp(ColumnName("t1", "id"))),
+          NamedExpression("id", ColumnValueExp(ColumnName("t2", "id")))});
+
+  EXPECT_TRUE(
+      projected.IsOrderedBy({ColumnValueExp(ColumnName("t1", "id"))}, {true}));
+  EXPECT_FALSE(
+      projected.IsOrderedBy({ColumnValueExp(ColumnName("t2", "id"))}, {true}));
+  EXPECT_FALSE(
+      projected.IsOrderedBy({ColumnValueExp(ColumnName("", "id"))}, {true}));
+  EXPECT_FALSE(projected.IsOrderedBy({ColumnValueExp(ColumnName("t1", "id"))},
+                                     {true}, {true, false}));
+  EXPECT_TRUE(projected.IsOrderedBy({ColumnValueExp(ColumnName("t1", "id"))},
+                                    {true}, {true}));
 }
 
 }  // namespace tinylamb

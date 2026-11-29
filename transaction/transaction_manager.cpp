@@ -153,17 +153,32 @@ TransactionManager::~TransactionManager() {
   }
   // Registered transactions may outlive this manager (a stack Transaction
   // held across a fixture reset, an aborted query unwound after database
-  // teardown begins).  Null their manager pointers so the destructor of
-  // each such Transaction is a no-op instead of dereferencing freed
-  // memory; every still-live Transaction unregisters itself, so this map
-  // only holds live objects here.
+  // teardown begins).  Null their manager pointers and discard their finish
+  // hooks (which may hold raw pointers to the tearing-down Database/Logger)
+  // so the destructor of each such Transaction is a no-op instead of
+  // dereferencing freed memory; every still-live Transaction unregisters
+  // itself, so this map only holds live objects here.
+  std::vector<std::vector<std::shared_ptr<TransactionFinishHook>>>
+      dropped_hooks;
   {
     std::scoped_lock lk(transaction_table_lock);
     for (auto& [id, txn] : active_transactions_) {
       if (txn != nullptr) {
         txn->transaction_manager_ = nullptr;
+        std::scoped_lock hook_lk(txn->finish_hooks_mu_);
+        txn->finish_hooks_finalized_.store(true, std::memory_order_release);
+        if (!txn->finish_hooks_.empty()) {
+          dropped_hooks.push_back(std::move(txn->finish_hooks_));
+          txn->finish_hooks_.clear();
+        }
       }
     }
+  }
+  dropped_hooks.clear();
+  {
+    std::scoped_lock spill_lk(version_spill_mu_);
+    active_version_segment_.reset();
+    active_version_segment_bytes_ = 0;
   }
   for (VersionShard& shard : version_shards_) {
     std::scoped_lock lock(shard.mutex);
@@ -171,11 +186,6 @@ TransactionManager::~TransactionManager() {
       ReleaseChainPayloadBytes(chain);
     }
     shard.versions.clear();
-  }
-  {
-    std::scoped_lock spill_lk(version_spill_mu_);
-    active_version_segment_.reset();
-    active_version_segment_bytes_ = 0;
   }
   const size_t remaining_ktx =
       version_payload_kTx_charged_.exchange(0, std::memory_order_relaxed);

@@ -1168,7 +1168,7 @@ TEST_F(PageManagerTest, EvictsColdCommittedPagesToDiskAndReloadsOnAccess) {
   }
   ASSERT_SUCCESS(reader.PreCommit());
 
-  // Persist v3 checkpoint (>1 MiB payload / evicted blocks), simulate restart,
+  // Persist v4 checkpoint (>1 MiB payload / evicted blocks), simulate restart,
   // and verify reload + lazy hydration work identically.
   const lsn_t ckpt_lsn = logger_->BufferedLSN();
   ASSERT_SUCCESS(logger_->WaitForDurable(ckpt_lsn));
@@ -1853,6 +1853,48 @@ TEST(PageInitTest, ClearsStaleExclusiveOwner) {
   page.PageInit(3, PageType::kRowPage);
   EXPECT_FALSE(page.IsExclusivelyOwnedByCurrentThread());
   EXPECT_EQ(page.PageID(), 3);
+}
+
+TEST(PageInitTest, PreservesAccountingFieldsForPageManagerLedger) {
+  Page page(1, PageType::kRowPage);
+  page.accounted_bytes_ = 4096;
+  page.accounted_emergency_bytes_ = 512;
+  page.accounted_untracked_bytes_ = 128;
+
+  page.PageInit(2, PageType::kRowPage);
+
+  EXPECT_EQ(page.accounted_bytes_, 4096U);
+  EXPECT_EQ(page.accounted_emergency_bytes_, 512U);
+  EXPECT_EQ(page.accounted_untracked_bytes_, 128U);
+}
+
+TEST_F(PageManagerTest,
+       ReplaceTableChainWithColumnarStubsDoesNotLeakResidentBytes) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  auto setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  const page_id_t pid = page->PageID();
+  const std::string payload(16384, 'x');
+  ASSERT_TRUE(page->Insert(setup, payload).HasValue());
+  page.PageUnlock();
+  ASSERT_SUCCESS(setup.PreCommit());
+  const size_t before_bytes = pm_->ResidentBytes();
+  ASSERT_GT(before_bytes, sizeof(Page));
+
+  const lsn_t compact_lsn = logger_->BufferedLSN();
+  ASSERT_TRUE(
+      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn)
+          .HasValue());
+  const size_t after_first = pm_->ResidentBytes();
+  ASSERT_TRUE(
+      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn + 1)
+          .HasValue());
+  const size_t after_second = pm_->ResidentBytes();
+
+  EXPECT_LT(after_first, before_bytes);
+  EXPECT_LE(after_first, sizeof(Page) + 256U);
+  EXPECT_EQ(after_second, after_first);
 }
 
 // T10856: a positive WAL LSN with no connected durability waiter must not be

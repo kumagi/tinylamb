@@ -30,13 +30,31 @@ def main():
     records = [json.loads(s) for s in (directory / 'results.jsonl').read_text().splitlines()]
     olap = [r for r in records if r['kind'] == 'olap']
     oltp = [r for r in records if r['kind'] == 'oltp']
-    queries = [*olap_queries(10000), 'htap_reader']
-    expected_olap = {(suite, scale, q, e)
-                     for suite, scales, names in [('micro', args['sizes'], queries),
-                                                   ('tpch', [args['tpch_scale']], list(tpch_queries(args['tpch_scale'])))]
-                     for scale in scales for q in names for e in ENGINES}
-    expected_oltp = {(q, c, t, e) for q in args['oltp_workloads'] for c in args['clients']
-                     for t in range(args['trials']) for e in ENGINES}
+    queries = list(olap_queries(10000))
+    if args.get('olap_workloads'):
+        queries = [q for q in queries if q in args['olap_workloads']]
+    if args.get('htap_reader_baseline'):
+        queries.append('htap_reader')
+    expected_olap = set()
+    if not args.get('skip_olap'):
+        expected_olap.update(('micro', scale, q, e)
+                             for scale in args['sizes']
+                             for q in queries
+                             for e in ENGINES)
+    if args.get('tpch_scale'):
+        expected_olap.update(('tpch', args['tpch_scale'], q, e)
+                             for q in tpch_queries(args['tpch_scale'])
+                             for e in ENGINES)
+    expected_oltp = set()
+    if not args.get('skip_oltp'):
+        oltp_engines = args.get('oltp_engines') or ENGINES
+        oltp_cases = args.get('oltp_cases') or []
+        expected_oltp.update((q, c, t, e)
+                             for q in args['oltp_workloads']
+                             for c in args['clients']
+                             if not oltp_cases or f'{q}:{c}' in oltp_cases
+                             for t in range(args['trials'])
+                             for e in oltp_engines)
     actual_olap = [(r['suite'], r['rows'], r['workload'], r['engine']) for r in olap]
     actual_oltp = [(r['workload'], r['clients'], r['trial'], r['engine']) for r in oltp]
     if set(actual_olap) != expected_olap or len(actual_olap) != len(expected_olap):
@@ -56,21 +74,37 @@ def main():
                  report_generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     (directory / 'audit.json').write_text(json.dumps(audit, indent=2))
 
-    largest = max(args['sizes'])
+    largest = max(args['sizes']) if args.get('sizes') else 0
     def latency(q, e):
-        return next(r['median_ms'] for r in olap if r['suite'] == 'micro' and r['rows'] == largest
-                    and r['workload'] == q and r['engine'] == e)
+        vals = [r['median_ms'] for r in olap if r['suite'] == 'micro' and r['rows'] == largest
+                and r['workload'] == q and r['engine'] == e]
+        return f'{vals[0]:.3f}' if vals else '—'
     selected = ['count', 'sum', 'group_100', 'group_10000', 'distinct', 'top_100', 'join_group', 'exists', 'union_all']
-    micro_table = markdown(['処理', *[e + ' ms' for e in LABELS]],
-                           [[q, *[f'{latency(q,e):.3f}' for e in ENGINES]] for q in selected])
-    tpch_table = markdown(['製品', '22問の中央値合計 ms'],
-                          [[label, f"{sum(r['median_ms'] for r in olap if r['suite']=='tpch' and r['engine']==e):.3f}"]
-                           for e, label in zip(ENGINES, LABELS)])
-    tps_rows = []
-    for name in ['noop', 'point_read', 'range_read', 'update', 'hot_update', 'transfer', 'rollback']:
-        for clients in [1, 16]:
-            tps_rows.append([name, clients, *[f"{statistics.median(r['tps'] for r in oltp if r['workload']==name and r['clients']==clients and r['engine']==e):,.1f}" for e in ENGINES]])
-    tps_table = markdown(['処理', '接続', *[e + ' 成功TPS' for e in LABELS]], tps_rows)
+    available_micro = {r['workload'] for r in olap if r['suite'] == 'micro' and r['rows'] == largest}
+    micro_names = [q for q in selected if q in available_micro] or sorted(available_micro)
+    if micro_names:
+        micro_table = markdown(['処理', *[e + ' ms' for e in LABELS]],
+                               [[q, *[latency(q, e) for e in ENGINES]] for q in micro_names])
+    else:
+        micro_table = '（micro OLAP 未測定）'
+    if args.get('tpch_scale'):
+        tpch_table = markdown(['製品', '22問の中央値合計 ms'],
+                              [[label, f"{sum(r['median_ms'] for r in olap if r['suite']=='tpch' and r['engine']==e):.3f}"]
+                               for e, label in zip(ENGINES, LABELS)])
+    else:
+        tpch_table = '（TPC-H 未測定）'
+    def format_tps(name, clients, e):
+        vals = [r['tps'] for r in oltp if r['workload'] == name and r['clients'] == clients and r['engine'] == e]
+        return f'{statistics.median(vals):,.1f}' if vals else '—'
+    available_oltp_pairs = {(r['workload'], r['clients']) for r in oltp}
+    default_oltp_pairs = [(name, clients)
+                          for name in ['noop', 'point_read', 'range_read', 'update', 'hot_update', 'transfer', 'rollback']
+                          for clients in [1, 16]
+                          if (name, clients) in available_oltp_pairs]
+    oltp_pairs = default_oltp_pairs or sorted(available_oltp_pairs)
+    tps_rows = [[name, clients, *[format_tps(name, clients, e) for e in ENGINES]]
+                for name, clients in oltp_pairs]
+    tps_table = markdown(['処理', '接続', *[e + ' 成功TPS' for e in LABELS]], tps_rows) if tps_rows else '（OLTP 未測定）'
     relative = os.path.relpath(directory, start=a.output.parent.resolve())
     oracle = env['settings']['oracle']
     cache_start = dict(oracle['sga'])['Buffer Cache Size'] / 2**20

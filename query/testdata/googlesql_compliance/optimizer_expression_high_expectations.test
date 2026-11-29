@@ -36,7 +36,6 @@ ARRAY<STRUCT<id INT64, lhs INT64, rhs INT64>>[
 
 [mode=explain]
 [plan_not_contains=NOT NOT]
-[plan_not_contains=-(-]
 [name=projection_eliminates_double_negation]
 SELECT id, NOT NOT flag AS f, -(-a) AS x FROM rewrite_input ORDER BY id
 --

@@ -2200,6 +2200,102 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
           ++input_rows;
         }
       }
+    } else if (shift <= 18 && rows >= 16384 && numeric_inputs.size() <= 4) {
+      // Dense composite-dictionary fast path (e.g. H2O H2/H4 where id1 x id2
+      // packs into <= 18 bits = 262,144 slots): replaces the 3-pass O(rows)
+      // scatter buffers and per-row hash probes with a single L2/L3-resident
+      // direct-indexed pass and parallel disjoint-range reduction.
+      const size_t dense_domain = size_t{1} << shift;
+      const size_t num_w = numeric_inputs.size();
+      std::vector<std::vector<uint64_t>> w_cnt(workers);
+      std::vector<std::vector<uint64_t>> w_first(workers);
+      std::vector<std::vector<int64_t>> w_sum(workers);
+      std::vector<uint64_t> w_passed(workers, 0);
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+        auto& cnt = w_cnt[worker];
+        auto& fst = w_first[worker];
+        auto& sm = w_sum[worker];
+        cnt.assign(dense_domain, 0);
+        fst.assign(dense_domain, UINT64_MAX);
+        if constexpr (Numeric) {
+          sm.assign(dense_domain * num_w, 0);
+        }
+        const size_t begin =
+            ((rows / workers) * worker) + std::min(rows % workers, worker);
+        const size_t end = ((rows / workers) * (worker + 1)) +
+                           std::min(rows % workers, worker + 1);
+        uint64_t passed_local = 0;
+        if (filters.empty()) {
+          for (size_t row = begin; row < end; ++row) {
+            const uint64_t pk = packed_key(row);
+            if (cnt[pk]++ == 0) {
+              fst[pk] = row;
+            }
+            if constexpr (Numeric) {
+              for (size_t a = 0; a < num_w; ++a) {
+                sm[(pk * num_w) + a] += numeric_inputs[a][row];
+              }
+            }
+          }
+          passed_local = end - begin;
+        } else {
+          for (size_t row = begin; row < end; ++row) {
+            if (!std::ranges::all_of(filters, [&](const auto& filter) {
+                  return filter.Matches(row);
+                })) {
+              continue;
+            }
+            ++passed_local;
+            const uint64_t pk = packed_key(row);
+            if (cnt[pk]++ == 0) {
+              fst[pk] = row;
+            }
+            if constexpr (Numeric) {
+              for (size_t a = 0; a < num_w; ++a) {
+                sm[(pk * num_w) + a] += numeric_inputs[a][row];
+              }
+            }
+          }
+        }
+        w_passed[worker] = passed_local;
+      }));
+      for (const uint64_t p : w_passed) {
+        input_rows += p;
+      }
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+        const size_t k_begin = (dense_domain * worker) / workers;
+        const size_t k_end = (dense_domain * (worker + 1)) / workers;
+        auto& groups = local[worker];
+        groups.numeric_count = num_w;
+        for (size_t k = k_begin; k < k_end; ++k) {
+          uint64_t total_c = 0;
+          uint64_t min_f = UINT64_MAX;
+          for (size_t w = 0; w < workers; ++w) {
+            const uint64_t c = w_cnt[w][k];
+            if (c != 0) {
+              total_c += c;
+              if (w_first[w][k] < min_f) {
+                min_f = w_first[w][k];
+              }
+            }
+          }
+          if (total_c == 0) {
+            continue;
+          }
+          groups.values.push_back(Group{.key = static_cast<uint64_t>(k),
+                                        .count = total_c,
+                                        .first = min_f});
+          if constexpr (Numeric) {
+            for (size_t a = 0; a < num_w; ++a) {
+              int64_t s = 0;
+              for (size_t w = 0; w < workers; ++w) {
+                s += w_sum[w][(k * num_w) + a];
+              }
+              groups.sums.push_back(s);
+            }
+          }
+        }
+      }));
     } else {
       // Dictionary codes prove key equality. Partition them before building
       // groups so the same key cannot enter two worker hash tables. This

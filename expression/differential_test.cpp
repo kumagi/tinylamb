@@ -1298,9 +1298,11 @@ TEST(DifferentialTest, AuditMixedUnsignedDivisionAndModulo) {
   const Schema schema("numbers", {Column("i", ValueType::kInt64),
                                   Column("j", ValueType::kInt64)});
   DifferentialTally tally;
-  // A negative dividend over a UINT64 divisor keeps the mathematical sign; a
-  // UINT64 dividend over a negative divisor is an error on every path
-  // (project decision, 2026-11-20).  nullopt marks "must raise".
+  // For integer division/modulo (DIV, MOD, and binary %; binary / promotes to
+  // DOUBLE per GoogleSQL), a negative dividend over a UINT64 divisor keeps the
+  // mathematical sign, and a UINT64 dividend over a negative divisor is an
+  // error on every evaluation path (AST, bytecode, relational; project
+  // decision, 2026-11-20).  nullopt marks "must raise".
   for (const auto& [row, quotient, remainder] :
        std::vector<std::tuple<Row, std::optional<Value>, std::optional<Value>>>{
            {Row({Value(-5), Value(2).WithUnsigned()}), Value(-2), Value(-1)},
@@ -1429,33 +1431,38 @@ TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
   EXPECT_FALSE(in_off.has_value());
   EXPECT_FALSE(not_in_off.has_value());
 
+  struct ProbeCase {
+    Row row;
+    Value expected_in;
+  };
+  const std::vector<ProbeCase> probes{
+      {Row({Value(-10), Value(-35)}), Value(true)},
+      {Row({Value(140), Value(490)}), Value(true)},
+      {Row({Value(140), Value(999)}), Value(false)},
+      {Row({Value(4), Value(14)}), Value(true)},
+      {Row({Value(999), Value(14)}), Value()},
+      {Row({Value(), Value(14)}), Value()},
+      {Row({Value(), Value(7777)}), Value(false)},
+      {Row({Value(4), Value()}), Value()},
+  };
   DifferentialTally tally;
-  for (const Row& row : std::vector<Row>{
-           Row({Value(-10), Value(-35)}),
-           Row({Value(140), Value(490)}),
-           Row({Value(140), Value(999)}),
-           Row({Value(4), Value(14)}),
-           Row({Value(999), Value(14)}),
-           Row({Value(), Value(14)}),
-           Row({Value(), Value(7777)}),
-           Row({Value(4), Value()}),
-       }) {
-    const Attempt ast_in = EvaluateAst(in_expr, row, schema);
-    ASSERT_EQ(ast_in.kind, Attempt::Kind::kValue);
+  for (const ProbeCase& probe : probes) {
+    const Row& row = probe.row;
+    const Value expected_not_in = probe.expected_in.IsNull()
+                                      ? Value()
+                                      : Value(!probe.expected_in.Truthy());
     tally.Compare("row_in_mask", row.ToString(),
-                  {{"ast", ast_in},
+                  {{"ast", EvaluateAst(in_expr, row, schema)},
                    {"bytecode_on", EvaluateBytecode(in_on, schema, row)},
                    {"relational", EvaluateDetailPath(in_expr, row, schema)}},
-                  ast_in.value);
+                  probe.expected_in);
 
-    const Attempt ast_not_in = EvaluateAst(not_in_expr, row, schema);
-    ASSERT_EQ(ast_not_in.kind, Attempt::Kind::kValue);
     tally.Compare(
         "row_not_in_mask", row.ToString(),
-        {{"ast", ast_not_in},
+        {{"ast", EvaluateAst(not_in_expr, row, schema)},
          {"bytecode_on", EvaluateBytecode(not_in_on, schema, row)},
          {"relational", EvaluateDetailPath(not_in_expr, row, schema)}},
-        ast_not_in.value);
+        expected_not_in);
   }
   tally.Summarize("audit RowInMask multi-word and 3VL");
 }

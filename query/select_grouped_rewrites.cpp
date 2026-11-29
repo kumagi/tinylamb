@@ -1023,6 +1023,12 @@ bool SubqueryMayReferenceDimSource(  // NOLINT(misc-no-recursion)
       return true;
     }
   }
+  for (const Expression& d : q.DistinctOn()) {
+    if (ExprMayReferenceDimInsideSubquery(d, dim_alias, dim_table,
+                                          dim_schema)) {
+      return true;
+    }
+  }
   for (const auto& br : q.UnionAll()) {
     if (br != nullptr &&
         SubqueryMayReferenceDimSource(*br, dim_alias, dim_table, dim_schema)) {
@@ -5072,6 +5078,7 @@ bool PreGroupBeforeExpressionGroupBy(SelectStatement* select,
       select->Qualify() || select->Distinct() || select->HasLimit() ||
       select->Offset() != 0 || !select->DistinctOn().empty() ||
       relational_detail::HasWindowFunctions(*select) ||
+      relational_detail::StatementContainsVolatileFunction(*select) ||
       select->GroupBy().empty() || select->GroupBy().size() > 4) {
     return false;
   }

@@ -12,7 +12,7 @@ namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
 // StorageExecution Part 2: GrammarScans, OrderedFooters, PostingJoins,
-// RankedMasks, SE_* (564 files connected)
+// RankedMasks, SE_* (561 files connected)
 // Lean proofs:
 // lean/TinylambOpt/ResearchProofs/StorageExecution/Goal_GatherPlans_ObjectRanges_TwoRequests.lean
 // lean/TinylambOpt/ResearchProofs/StorageExecution/Goal_GatherPlans_QuadraticDecode_EqualLengthSplit.lean
@@ -470,9 +470,6 @@ namespace tinylamb::benchmark_rematch {
 // lean/TinylambOpt/ResearchProofs/StorageExecution/Goal_RankedMasks_SingleIsland_SpaceTest.lean
 // lean/TinylambOpt/ResearchProofs/StorageExecution/Goal_RankedMasks_SingleIsland_SplitCode.lean
 // lean/TinylambOpt/ResearchProofs/StorageExecution/Goal_RankedMasks_SingleIsland_WireLookup.lean
-// lean/TinylambOpt/ResearchProofs/StorageExecution/GrammarScansA.lean
-// lean/TinylambOpt/ResearchProofs/StorageExecution/OrderedFootersA.lean
-// lean/TinylambOpt/ResearchProofs/StorageExecution/PostingJoinsA.lean
 // lean/TinylambOpt/ResearchProofs/StorageExecution/SE_BagKernels_AdditiveProduct.lean
 // lean/TinylambOpt/ResearchProofs/StorageExecution/SE_BagKernels_CoGroup.lean
 // lean/TinylambOpt/ResearchProofs/StorageExecution/SE_BagKernels_Common.lean
@@ -597,11 +594,10 @@ namespace tinylamb::benchmark_rematch {
     return 0;
   }
   const uint64_t n = hi - lo;
-  const unsigned __int128 sum =
-      (static_cast<unsigned __int128>(n) *
-       (static_cast<unsigned __int128>(lo) + static_cast<unsigned __int128>(hi) -
-        1U)) /
-      2U;
+  const unsigned __int128 sum = (static_cast<unsigned __int128>(n) *
+                                 (static_cast<unsigned __int128>(lo) +
+                                  static_cast<unsigned __int128>(hi) - 1U)) /
+                                2U;
   return static_cast<uint64_t>(sum);
 }
 

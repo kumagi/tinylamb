@@ -57,7 +57,8 @@ class Insert : public ExecutorBase {
   Insert(Transaction& txn, Table* target, Executor src,
          InsertExecutionMode mode, bool enforce_primary_key,
          std::vector<size_t> upsert_offsets, int64_t assert_rows_modified,
-         std::vector<ForeignKeyCheck> fk_checks = {})
+         std::vector<ForeignKeyCheck> fk_checks = {},
+         std::vector<ReferencedByCheck> ref_checks = {})
       : txn_(&txn),
         target_(target),
         src_(std::move(src)),
@@ -65,7 +66,8 @@ class Insert : public ExecutorBase {
         enforce_primary_key_(enforce_primary_key),
         upsert_offsets_(std::move(upsert_offsets)),
         assert_rows_modified_(assert_rows_modified),
-        fk_checks_(std::move(fk_checks)) {}
+        fk_checks_(std::move(fk_checks)),
+        ref_checks_(std::move(ref_checks)) {}
   ~Insert() override = default;
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
@@ -83,6 +85,7 @@ class Insert : public ExecutorBase {
   std::vector<size_t> upsert_offsets_;
   int64_t assert_rows_modified_{-1};
   std::vector<ForeignKeyCheck> fk_checks_;
+  std::vector<ReferencedByCheck> ref_checks_;
   bool finished_{false};
 };
 

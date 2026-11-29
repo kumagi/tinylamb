@@ -23,7 +23,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.Boustrophedon
 /-- Brute-force check over 5625 configurations and 1800 lanes (all
     `0 < b.stride`, `n ≤ 8`, signed values in a small range) found no
     counterexample.  The proof reuses the established generic row/lane
-    aligned-product argument in `Auto_EncodedPages_E4`: the snake-order rows
+    aligned-product argument in `EncodedPages.WaveAndLaneProgressions.Boustrophedon`: the snake-order rows
     permute to the striped lanes, all of which have positive stride, so the
     term-wise product sum folds into `aligned`. -/
 theorem sound_Boustrophedon_AlignedProduct :

@@ -123,12 +123,23 @@ void EraseCaseVariants(Cache& cache, std::string_view name) {
   });
 }
 
-enum class ViewSqlTokKind : uint8_t { kWord, kQuotedIdent, kPunct };
+enum class ViewSqlTokKind : uint8_t {
+  kWord,
+  kQuotedIdent,
+  kPunct,
+  kLiteral,
+  kOp
+};
 
 struct ViewSqlTok {
   ViewSqlTokKind kind;
   std::string text;
 };
+
+bool IsIdentTok(const ViewSqlTok& tok) {
+  return tok.kind == ViewSqlTokKind::kWord ||
+         tok.kind == ViewSqlTokKind::kQuotedIdent;
+}
 
 std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
   const auto is_word_start = [](unsigned char c) {
@@ -141,6 +152,10 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
   size_t i = 0;
   while (i < sql.size()) {
     const char c = sql[i];
+    if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+      ++i;
+      continue;
+    }
     if (c == '\'') {
       ++i;
       while (i < sql.size()) {
@@ -156,6 +171,7 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
           }
         }
       }
+      toks.push_back(ViewSqlTok{ViewSqlTokKind::kLiteral, {}});
       continue;
     }
     if (c == '"' || c == '`') {
@@ -194,6 +210,45 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
       i = std::min(sql.size(), i + 2);
       continue;
     }
+    if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
+      if (c == '0' && i + 1 < sql.size() &&
+          (sql[i + 1] == 'x' || sql[i + 1] == 'X')) {
+        i += 2;
+        while (i < sql.size() &&
+               std::isxdigit(static_cast<unsigned char>(sql[i])) != 0) {
+          ++i;
+        }
+      } else {
+        while (i < sql.size() &&
+               std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+          ++i;
+        }
+        if (i < sql.size() && sql[i] == '.' && i + 1 < sql.size() &&
+            std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0) {
+          ++i;
+          while (i < sql.size() &&
+                 std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+            ++i;
+          }
+        }
+        if (i < sql.size() && (sql[i] == 'e' || sql[i] == 'E')) {
+          size_t exp = i + 1;
+          if (exp < sql.size() && (sql[exp] == '+' || sql[exp] == '-')) {
+            ++exp;
+          }
+          if (exp < sql.size() &&
+              std::isdigit(static_cast<unsigned char>(sql[exp])) != 0) {
+            i = exp;
+            while (i < sql.size() &&
+                   std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+              ++i;
+            }
+          }
+        }
+      }
+      toks.push_back(ViewSqlTok{ViewSqlTokKind::kLiteral, {}});
+      continue;
+    }
     if (is_word_start(static_cast<unsigned char>(c))) {
       const size_t start = i;
       while (i < sql.size() &&
@@ -204,11 +259,13 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
                                 std::string(sql.substr(start, i - start))});
       continue;
     }
-    if (c == ',' || c == '.' || c == '(' || c == ')' || c == ';') {
+    if (c == ',' || c == '.' || c == '(' || c == ')' || c == ';' || c == '[' ||
+        c == ']') {
       toks.push_back(ViewSqlTok{ViewSqlTokKind::kPunct, std::string(1, c)});
       ++i;
       continue;
     }
+    toks.push_back(ViewSqlTok{ViewSqlTokKind::kOp, std::string(1, c)});
     ++i;
   }
   return toks;
@@ -289,7 +346,7 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
     if (after_idx + 2 < toks.size() &&
         toks[after_idx + 1].kind == ViewSqlTokKind::kWord &&
         EqualsIgnoreCase(toks[after_idx + 1].text, "AS") &&
-        toks[after_idx + 2].kind != ViewSqlTokKind::kPunct) {
+        IsIdentTok(toks[after_idx + 2])) {
       if (record_alias) {
         table_aliases->push_back(toks[after_idx + 2].text);
       }
@@ -369,6 +426,11 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
       }
       continue;
     }
+    if (tok.kind == ViewSqlTokKind::kLiteral ||
+        tok.kind == ViewSqlTokKind::kOp) {
+      expect_table = false;
+      continue;
+    }
 
     ViewParenFrame& cur = frames[depth];
     if (cur.is_cte_col_list) {
@@ -432,8 +494,7 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
       (*is_table_pos)[i] = true;
       while (i + 2 < toks.size() &&
              toks[i + 1].kind == ViewSqlTokKind::kPunct &&
-             toks[i + 1].text == "." &&
-             toks[i + 2].kind != ViewSqlTokKind::kPunct) {
+             toks[i + 1].text == "." && IsIdentTok(toks[i + 2])) {
         qualified = true;
         i += 2;
         (*is_table_pos)[i] = true;
@@ -472,6 +533,192 @@ bool ViewSqlReferencesTable(std::string_view sql, std::string_view table_name) {
   return FindViewTableReferences(toks, table_name, &is_table_pos, &aliases);
 }
 
+bool IsSelectListTerminator(std::string_view word) {
+  static constexpr std::string_view kTerms[] = {
+      "FROM",  "WHERE",     "GROUP",  "HAVING", "ORDER",   "LIMIT",  "OFFSET",
+      "UNION", "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "VALUES", "SET",
+  };
+  for (std::string_view kw : kTerms) {
+    if (EqualsIgnoreCase(word, kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsBareAliasDisallowedKeyword(std::string_view word) {
+  static constexpr std::string_view kKeywords[] = {
+      "NULL",    "TRUE",   "FALSE", "UNKNOWN", "END",     "DISTINCT", "ALL",
+      "AS",      "ASC",    "DESC",  "NULLS",   "FIRST",   "LAST",     "AND",
+      "OR",      "NOT",    "IS",    "IN",      "BETWEEN", "LIKE",     "ILIKE",
+      "RLIKE",   "REGEXP", "CASE",  "WHEN",    "THEN",    "ELSE",     "OVER",
+      "COLLATE", "ESCAPE", "DIV",   "MOD",     "XOR",
+  };
+  for (std::string_view kw : kKeywords) {
+    if (EqualsIgnoreCase(word, kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsNonExprEndKeyword(std::string_view word) {
+  static constexpr std::string_view kKeywords[] = {
+      "SELECT",     "DISTINCT",  "ALL",      "AS",      "AND",
+      "OR",         "NOT",       "XOR",      "IS",      "IN",
+      "LIKE",       "ILIKE",     "RLIKE",    "REGEXP",  "SIMILAR",
+      "TO",         "BETWEEN",   "DIV",      "MOD",     "ESCAPE",
+      "COLLATE",    "OVER",      "AT",       "ZONE",    "SOUNDS",
+      "GLOB",       "MATCH",     "OF",       "FROM",    "CASE",
+      "WHEN",       "THEN",      "ELSE",     "DATE",    "TIME",
+      "TIMESTAMP",  "DATETIME",  "INTERVAL", "JSON",    "NUMERIC",
+      "BIGNUMERIC", "STRUCT",    "ARRAY",    "EXISTS",  "CAST",
+      "SAFE_CAST",  "EXTRACT",   "UNNEST",   "NEW",     "BY",
+      "PARTITION",  "ORDER",     "ROWS",     "RANGE",   "GROUPS",
+      "PRECEDING",  "FOLLOWING", "FILTER",   "WITHIN",  "RESPECT",
+      "IGNORE",     "NULLS",     "EXCEPT",   "REPLACE",
+  };
+  for (std::string_view kw : kKeywords) {
+    if (EqualsIgnoreCase(word, kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+enum class ViewSelectClause : uint8_t {
+  kNone,
+  kSelectList,
+  kGroupBy,
+  kHaving,
+  kQualify,
+  kOrderBy,
+};
+
+struct ViewSelectScope {
+  ViewSelectClause clause{ViewSelectClause::kNone};
+  std::vector<std::string_view> output_aliases;
+};
+
+bool IsOutputAliasResolutionClause(ViewSelectClause clause) {
+  return clause == ViewSelectClause::kGroupBy ||
+         clause == ViewSelectClause::kHaving ||
+         clause == ViewSelectClause::kQualify ||
+         clause == ViewSelectClause::kOrderBy;
+}
+
+// Marks tokens that are SELECT-list output aliases (both explicit `AS alias`
+// and bare aliases) as well as unqualified references to those output aliases
+// in GROUP BY / HAVING / QUALIFY / ORDER BY of the same SELECT scope.
+std::vector<bool> MarkSelectAliases(const std::vector<ViewSqlTok>& toks) {
+  std::vector<bool> is_alias_pos(toks.size(), false);
+  std::vector<ViewSelectScope> scopes(1);
+  for (size_t i = 0; i < toks.size(); ++i) {
+    const ViewSqlTok& tok = toks[i];
+    if (tok.kind == ViewSqlTokKind::kPunct) {
+      if (tok.text == "(") {
+        // Inside a SELECT list, parenthesized expressions (e.g. function calls
+        // or OVER (...)) start a fresh non-SELECT-list scope so arguments and
+        // window clauses are never mistaken for bare aliases or outer output
+        // aliases. In GROUP BY / HAVING / QUALIFY / ORDER BY, inherit the
+        // enclosing clause and output aliases for grouped expressions like
+        // `ORDER BY COALESCE(x, 0)`; a nested `SELECT` resets the scope below.
+        if (IsOutputAliasResolutionClause(scopes.back().clause)) {
+          scopes.push_back(scopes.back());
+        } else {
+          scopes.emplace_back();
+        }
+      } else if (tok.text == ")") {
+        if (scopes.size() > 1) {
+          scopes.pop_back();
+        }
+      } else if (tok.text == ";") {
+        scopes.back().clause = ViewSelectClause::kNone;
+        scopes.back().output_aliases.clear();
+      }
+      continue;
+    }
+    if (tok.kind == ViewSqlTokKind::kWord &&
+        EqualsIgnoreCase(tok.text, "SELECT")) {
+      scopes.back().clause = ViewSelectClause::kSelectList;
+      scopes.back().output_aliases.clear();
+      continue;
+    }
+    if (tok.kind == ViewSqlTokKind::kWord && IsSelectListTerminator(tok.text)) {
+      if ((EqualsIgnoreCase(tok.text, "GROUP") ||
+           EqualsIgnoreCase(tok.text, "ORDER")) &&
+          i + 1 < toks.size() && toks[i + 1].kind == ViewSqlTokKind::kWord &&
+          EqualsIgnoreCase(toks[i + 1].text, "BY")) {
+        scopes.back().clause = EqualsIgnoreCase(tok.text, "GROUP")
+                                   ? ViewSelectClause::kGroupBy
+                                   : ViewSelectClause::kOrderBy;
+        ++i;
+      } else if (EqualsIgnoreCase(tok.text, "HAVING")) {
+        scopes.back().clause = ViewSelectClause::kHaving;
+      } else if (EqualsIgnoreCase(tok.text, "QUALIFY")) {
+        scopes.back().clause = ViewSelectClause::kQualify;
+      } else {
+        scopes.back().clause = ViewSelectClause::kNone;
+      }
+      continue;
+    }
+    if (scopes.back().clause == ViewSelectClause::kSelectList && i > 0) {
+      if (toks[i - 1].kind == ViewSqlTokKind::kWord &&
+          EqualsIgnoreCase(toks[i - 1].text, "AS") && IsIdentTok(tok)) {
+        is_alias_pos[i] = true;
+        scopes.back().output_aliases.push_back(tok.text);
+        continue;
+      }
+      const bool can_be_alias = tok.kind == ViewSqlTokKind::kQuotedIdent ||
+                                (tok.kind == ViewSqlTokKind::kWord &&
+                                 !IsBareAliasDisallowedKeyword(tok.text));
+      if (!can_be_alias) {
+        continue;
+      }
+      const bool followed_by_item_end =
+          (i + 1 == toks.size()) ||
+          (toks[i + 1].kind == ViewSqlTokKind::kPunct &&
+           (toks[i + 1].text == "," || toks[i + 1].text == ")" ||
+            toks[i + 1].text == ";")) ||
+          (toks[i + 1].kind == ViewSqlTokKind::kWord &&
+           IsSelectListTerminator(toks[i + 1].text));
+      if (!followed_by_item_end) {
+        continue;
+      }
+      const ViewSqlTok& prev = toks[i - 1];
+      const bool prev_ends_expr = prev.kind == ViewSqlTokKind::kLiteral ||
+                                  prev.kind == ViewSqlTokKind::kQuotedIdent ||
+                                  (prev.kind == ViewSqlTokKind::kPunct &&
+                                   (prev.text == ")" || prev.text == "]")) ||
+                                  (prev.kind == ViewSqlTokKind::kWord &&
+                                   !IsNonExprEndKeyword(prev.text));
+      if (prev_ends_expr) {
+        is_alias_pos[i] = true;
+        scopes.back().output_aliases.push_back(tok.text);
+      }
+      continue;
+    }
+    if (IsOutputAliasResolutionClause(scopes.back().clause) &&
+        IsIdentTok(tok)) {
+      const bool preceded_by_dot = i > 0 &&
+                                   toks[i - 1].kind == ViewSqlTokKind::kPunct &&
+                                   toks[i - 1].text == ".";
+      const bool followed_by_dot_or_call =
+          i + 1 < toks.size() && toks[i + 1].kind == ViewSqlTokKind::kPunct &&
+          (toks[i + 1].text == "." || toks[i + 1].text == "(");
+      if (!preceded_by_dot && !followed_by_dot_or_call) {
+        for (std::string_view alias : scopes.back().output_aliases) {
+          if (EqualsIgnoreCase(tok.text, alias)) {
+            is_alias_pos[i] = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return is_alias_pos;
+}
+
 bool ViewSqlReferencesColumn(std::string_view sql, std::string_view table_name,
                              std::string_view col_name) {
   const auto toks = TokenizeViewSql(sql);
@@ -480,8 +727,9 @@ bool ViewSqlReferencesColumn(std::string_view sql, std::string_view table_name,
   if (!FindViewTableReferences(toks, table_name, &is_table_pos, &aliases)) {
     return false;
   }
+  const std::vector<bool> is_alias_pos = MarkSelectAliases(toks);
   for (size_t i = 0; i < toks.size(); ++i) {
-    if (is_table_pos[i] || toks[i].kind == ViewSqlTokKind::kPunct) {
+    if (is_table_pos[i] || is_alias_pos[i] || !IsIdentTok(toks[i])) {
       continue;
     }
     if (i > 0 && toks[i - 1].kind == ViewSqlTokKind::kWord &&
@@ -496,7 +744,7 @@ bool ViewSqlReferencesColumn(std::string_view sql, std::string_view table_name,
       continue;
     }
     if (i >= 2 && toks[i - 1].kind == ViewSqlTokKind::kPunct &&
-        toks[i - 1].text == "." && toks[i - 2].kind != ViewSqlTokKind::kPunct) {
+        toks[i - 1].text == "." && IsIdentTok(toks[i - 2])) {
       const std::string_view qual = toks[i - 2].text;
       bool qual_matches = EqualsIgnoreCase(qual, table_name);
       for (const std::string& alias : aliases) {
@@ -823,21 +1071,21 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
     }
     if (exists) {
       return StatusError(
-          StatusCode::kConflicts,
+          StatusCode::kAlreadyExists,
           "table " + std::string(schema.Name()) + " already exists");
     }
     const Status read_status = read_result.GetStatus();
     if (read_status != Status::kNotExists) {
       // A corrupt or unreadable catalog entry is not "table already
       // exists"; surface the real failure instead of a misleading
-      // kConflicts.
+      // kAlreadyExists.
       return read_status;
     }
   }
   const auto view = GetViewDefinition(ctx, schema.Name());
   if (view.HasValue()) {
     return StatusError(
-        StatusCode::kConflicts,
+        StatusCode::kAlreadyExists,
         "view " + std::string(schema.Name()) + " already exists");
   }
   if (view.GetStatus() != Status::kNotExists) {
@@ -849,7 +1097,7 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
   const auto mv = GetMaterializedViewDefinition(ctx, schema.Name());
   if (mv.HasValue()) {
     return StatusError(
-        StatusCode::kConflicts,
+        StatusCode::kAlreadyExists,
         "materialized view " + std::string(schema.Name()) + " already exists");
   }
   if (mv.GetStatus() != Status::kNotExists) {
@@ -1320,7 +1568,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   std::scoped_lock lock(catalog_mu_);
   const auto table = GetTable(ctx, name);
   if (table.HasValue()) {
-    return StatusError(StatusCode::kConflicts,
+    return StatusError(StatusCode::kAlreadyExists,
                        "table " + std::string(name) + " already exists");
   }
   if (table.GetStatus() != Status::kNotExists) {
@@ -1329,7 +1577,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   const auto matview = GetMaterializedViewDefinition(ctx, name);
   if (matview.HasValue()) {
     return StatusError(
-        StatusCode::kConflicts,
+        StatusCode::kAlreadyExists,
         "materialized view " + std::string(name) + " already exists");
   }
   if (matview.GetStatus() != Status::kNotExists) {
@@ -1339,7 +1587,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   const auto existing_view = functions_.Read(ctx.txn_, key);
   if (existing_view.HasValue()) {
     if (!replace_existing) {
-      return StatusError(StatusCode::kConflicts,
+      return StatusError(StatusCode::kAlreadyExists,
                          "view " + std::string(name) + " already exists");
     }
   } else if (existing_view.GetStatus() != Status::kNotExists) {
@@ -1469,7 +1717,7 @@ Status Database::RenameTable(TransactionContext& ctx,
                        return std::tolower(static_cast<unsigned char>(a)) ==
                               std::tolower(static_cast<unsigned char>(b));
                      })) {
-        return StatusError(StatusCode::kConflicts,
+        return StatusError(StatusCode::kAlreadyExists,
                            "table " + target + " already exists");
       }
     }
@@ -1479,7 +1727,7 @@ Status Database::RenameTable(TransactionContext& ctx,
   // during FROM resolution (ViewRegistry is consulted first).
   const auto view = GetViewDefinition(ctx, target);
   if (view.HasValue()) {
-    return StatusError(StatusCode::kConflicts,
+    return StatusError(StatusCode::kAlreadyExists,
                        "view " + target + " already exists");
   }
   if (view.GetStatus() != Status::kNotExists) {
@@ -1487,7 +1735,7 @@ Status Database::RenameTable(TransactionContext& ctx,
   }
   const auto matview = GetMaterializedViewDefinition(ctx, target);
   if (matview.HasValue()) {
-    return StatusError(StatusCode::kConflicts,
+    return StatusError(StatusCode::kAlreadyExists,
                        "materialized view " + target + " already exists");
   }
   if (matview.GetStatus() != Status::kNotExists) {
@@ -1686,7 +1934,7 @@ Status Database::RenameColumn(TransactionContext& ctx,
     }
     if (EqualsIgnoreCase(tbl.GetSchema().GetColumn(i).Name().name,
                          new_column)) {
-      return StatusError(StatusCode::kConflicts,
+      return StatusError(StatusCode::kAlreadyExists,
                          "column " + std::string(new_column) +
                              " already exists in " + canonical);
     }
@@ -2121,14 +2369,20 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
     ctx.txn_.SweepCommittedVersionChains();
     if (!ctx.txn_.HasOtherCatalogDirtyTransactions() &&
         !ctx.txn_.HasAnyPageVersionChains()) {
-      const std::vector<std::string> tables = ListTables(ctx);
-      for (const std::string& name : tables) {
-        if (ctx.txn_.HasOtherCatalogDirtyTransactions() ||
-            ctx.txn_.HasAnyPageVersionChains()) {
-          break;
+      StatusOr<std::vector<std::string>> tables_or = TryListTables(ctx);
+      if (!tables_or.HasValue()) {
+        LOG(WARN) << "WriteCheckpoint: skipping auto-compaction because "
+                     "catalog scan failed: "
+                  << tables_or.GetStatus().GetMessage();
+      } else {
+        for (const std::string& name : tables_or.Value()) {
+          if (ctx.txn_.HasOtherCatalogDirtyTransactions() ||
+              ctx.txn_.HasAnyPageVersionChains()) {
+            break;
+          }
+          // Best-effort: TryAutoCompactTable logs unexpected failures itself.
+          (void)TryAutoCompactTable(ctx, name);
         }
-        // Best-effort: TryAutoCompactTable logs unexpected failures itself.
-        (void)TryAutoCompactTable(ctx, name);
       }
     }
     RETURN_IF_FAIL(ctx.PreCommit());
@@ -2766,33 +3020,62 @@ Status Database::CompactAllTablesToTlcs() {
   return Status::kSuccess;
 }
 
-void Database::DeleteAll() {
+Status Database::TryDeleteAll() {
   if (storage_ == nullptr) {
-    return;
+    return Status::kSuccess;
   }
   EmulateCrash();
   const std::string database_name = storage_->DBName();
   const std::string log_name = storage_->LogName();
   const std::string master_record_name = storage_->MasterRecordName();
   storage_.reset();
-  std::ignore = std::remove(database_name.c_str());
-  std::ignore = std::remove((database_name + ".tmp").c_str());
-  std::ignore = std::remove((database_name + ".ckpt").c_str());
-  std::ignore = std::remove((database_name + ".ckpt.tmp").c_str());
-  database_files::RemoveCompanionStorageFiles(database_name);
+
+  auto remove_path = [](const std::string& path) -> bool {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (ec) {
+      LOG(WARN) << "Database::TryDeleteAll: failed to remove " << path << ": "
+                << ec.message();
+      return false;
+    }
+    return true;
+  };
+
+  bool all_ok = true;
+  all_ok &= remove_path(database_name);
+  all_ok &= remove_path(database_name + ".tmp");
+  all_ok &= remove_path(database_name + ".ckpt");
+  all_ok &= remove_path(database_name + ".ckpt.tmp");
+  all_ok &= database_files::RemoveCompanionStorageFiles(database_name);
+  const std::string base_name =
+      database_name.ends_with(".db")
+          ? database_name.substr(0, database_name.size() - 3)
+          : database_name;
   if (database_name.ends_with(".db")) {
-    database_files::RemoveCompanionStorageFiles(
-        database_name.substr(0, database_name.size() - 3));
+    all_ok &= database_files::RemoveCompanionStorageFiles(base_name);
   }
-  std::ignore = std::remove(log_name.c_str());
-  std::ignore = std::remove((log_name + ".meta").c_str());
-  std::ignore = std::remove((log_name + ".meta.tmp").c_str());
-  database_files::RemoveWalSegmentFiles(log_name);
+  all_ok &= remove_path(log_name);
+  all_ok &= remove_path(log_name + ".meta");
+  all_ok &= remove_path(log_name + ".meta.tmp");
+  all_ok &= database_files::RemoveWalSegmentFiles(log_name);
   // Legacy cleanup only: MasterRecordName() is the retired
   // "<db>.last_checkpoint" file, which current code no longer writes. Keep
   // deleting it so DeleteAll also clears databases created by older versions.
-  std::ignore = std::remove(master_record_name.c_str());
-  std::ignore = std::remove((master_record_name + ".tmp").c_str());
+  all_ok &= remove_path(master_record_name);
+  all_ok &= remove_path(master_record_name + ".tmp");
+
+  if (all_ok) {
+    database_files::UnregisterCreated(base_name);
+    return Status::kSuccess;
+  }
+  // Keep the database registered so process-exit cleanup gets another chance
+  // once transient filesystem errors clear.
+  database_files::RegisterCreated(base_name);
+  return StatusError(
+      StatusCode::kIOError,
+      "failed to remove one or more database files for " + database_name);
 }
+
+void Database::DeleteAll() { std::ignore = TryDeleteAll(); }
 
 }  // namespace tinylamb

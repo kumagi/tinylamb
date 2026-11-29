@@ -997,6 +997,9 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
   // ScopedDb deletes the throwaway .db/.log pair when the iteration ends.
   ScopedDb db_owner("sql_aggregate_fuzz");
   if (!db_owner) {
+    if (stats != nullptr) {
+      ++stats->skipped;
+    }
     return "";  // resource pressure: iteration skipped
   }
   Database& db = *db_owner;

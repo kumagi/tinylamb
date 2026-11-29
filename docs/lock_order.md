@@ -86,9 +86,10 @@ rule 6; the reverse acquisition remains forbidden.
   `WaitForDurable` and large sequential companion-file I/O (`<db>.blocks.*`,
   `<db>.lsm.*`).
 - **`blocks_mu_` vs companion-file / spill mutexes**:
-  `PageManager::eviction_mu_` sits outside `blocks_file_mu_` / `lsm_file_mu_` /
-  `blocks_mu_` / `trees_mu_` (`LoadFuzzyCheckpoint` acquires them in that order;
-  never acquire `eviction_mu_` while holding any of those inner locks).
+  `PageManager::eviction_mu_` sits outside `blocks_mu_` → `trees_mu_` →
+  `blocks_file_mu_` → `lsm_file_mu_` (`LoadFuzzyCheckpoint` acquires them in
+  that strict order so companion-file leaf mutexes remain innermost; never
+  acquire `eviction_mu_` while holding any of those inner locks).
   `PageManager::blocks_file_mu_`, `PageManager::lsm_file_mu_`,
   `PageManager::uncommitted_spill_store_mu_`, `SpillStore::mu_`,
   `LsmBlockCache::mu_`, `TransactionManager::write_set_spill_mu_`, and

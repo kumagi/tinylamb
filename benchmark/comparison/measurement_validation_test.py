@@ -63,3 +63,7 @@ class MeasurementValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected 3 rows, got 2'):
             validate_fixture_counts(client, 'tinylamb', {'lineitem': 3})
         client.execute.assert_called_once_with('SELECT COUNT(*) FROM lineitem')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -747,13 +747,14 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
         }
       }
       // Exception rows always compare as strings (they are the only bytes
-      // the fold materializes).
+      // the fold materializes). Count equality here so the kNe complement
+      // below subtracts matching exceptions rather than non-matching ones.
       uint64_t eq_exc = 0;
       {
         const char* q = t.exc;
         for (uint32_t e = 0; e < t.nexc; ++e) {
           const uint32_t len = ReadBE32(q);
-          if (p.Eval(std::string_view(q + 4, len))) {
+          if (std::string_view(q + 4, len) == p.needle) {
             ++eq_exc;
           }
           q += 4 + len;
@@ -877,13 +878,16 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
         }
       }
       // Exception rows always compare as strings (they are the only bytes
-      // the fold materializes).
+      // the fold materializes). For kPrefix, evaluate the prefix predicate
+      // directly; for kEq/kNe, count equality so the kNe complement below
+      // subtracts matching exceptions rather than non-matching ones.
       uint64_t eq_exc = 0;
       {
         const char* q = t.exc;
         for (uint32_t e = 0; e < t.nexc; ++e) {
           const uint32_t len = ReadBE32(q);
-          if (p.Eval(std::string_view(q + 4, len))) {
+          const std::string_view sv(q + 4, len);
+          if (prefix ? p.Eval(sv) : (sv == p.needle)) {
             ++eq_exc;
           }
           q += 4 + len;

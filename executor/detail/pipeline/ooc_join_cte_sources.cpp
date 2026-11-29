@@ -1660,6 +1660,37 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                   Schema("", {Column(depth_spec_->column, ValueType::kInt64)});
   }
   const size_t working_cols = anchor_res.schema.ColumnCount();
+  std::vector<ValueType> column_types;
+  column_types.reserve(working_cols);
+  for (size_t i = 0; i < working_cols; ++i) {
+    column_types.push_back(work_schema.GetColumn(i).Type());
+  }
+  auto adopt_column_type = [&](size_t col_idx, ValueType resolved) {
+    column_types[col_idx] = resolved;
+    std::vector<Column> cols;
+    cols.reserve(work_schema.ColumnCount());
+    for (size_t i = 0; i < work_schema.ColumnCount(); ++i) {
+      Column col = work_schema.GetColumn(i);
+      if (i == col_idx) {
+        col.SetType(resolved);
+      }
+      cols.push_back(std::move(col));
+    }
+    work_schema = Schema(work_schema.Name(), std::move(cols));
+    if (col_idx < output_schema_.ColumnCount() &&
+        output_schema_.GetColumn(col_idx).Type() == ValueType::kNull) {
+      std::vector<Column> out_cols;
+      out_cols.reserve(output_schema_.ColumnCount());
+      for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
+        Column col = output_schema_.GetColumn(i);
+        if (i == col_idx) {
+          col.SetType(resolved);
+        }
+        out_cols.push_back(std::move(col));
+      }
+      output_schema_ = Schema(output_schema_.Name(), std::move(out_cols));
+    }
+  };
 
   // Deduplication state: `WorkTableIndex` up to `seen_budget`, spilling into
   // sorted SpillSegmentId (`reached_seg`) + ExternalSorter anti-join merge.
@@ -1973,6 +2004,12 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       return;
     }
     anchor_st = [&]() -> Status {
+      for (size_t i = 0; i < column_types.size() && i < r.values_.size(); ++i) {
+        if (column_types[i] == ValueType::kNull && !r.values_[i].IsNull()) {
+          adopt_column_type(i, r.values_[i].type);
+          delta->schema = work_schema;
+        }
+      }
       if (distinct) {
         if (!spilled_seen) {
           ASSIGN_OR_RETURN(bool, accepted, accept_mem_seen(r));
@@ -2090,23 +2127,61 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                                    " columns but the working table reads " +
                                    std::to_string(working_cols));
           }
+          Row coerced;
+          coerced.values_.reserve(working_cols + (track_depth ? 1U : 0U));
+          for (size_t out_col = 0; out_col < working_cols; ++out_col) {
+            Value cell = row.values_[out_col];
+            if (!cell.IsNull()) {
+              const ValueType target_type = column_types[out_col];
+              if (target_type == ValueType::kNull) {
+                adopt_column_type(out_col, cell.type);
+                next_delta->schema = work_schema;
+              } else if (cell.type != target_type) {
+                if (target_type == ValueType::kDouble &&
+                    cell.type == ValueType::kInt64) {
+                  cell = Value(cell.IsUnsigned()
+                                   ? static_cast<double>(static_cast<uint64_t>(
+                                         cell.value.int_value))
+                                   : static_cast<double>(cell.value.int_value));
+                } else if (target_type == ValueType::kDate &&
+                           cell.type == ValueType::kVarChar) {
+                  ASSIGN_OR_RETURN(Value, date_val,
+                                   Value::TryDate(cell.value.varchar_value));
+                  cell = std::move(date_val);
+                } else if (target_type == ValueType::kVarChar &&
+                           (cell.type == ValueType::kInt64 ||
+                            cell.type == ValueType::kDouble ||
+                            cell.type == ValueType::kDate)) {
+                  cell = Value(cell.AsString());
+                } else {
+                  return StatusError(
+                      StatusCode::kInvalidArgument,
+                      "recursive CTE " + cte_name_ + " column " +
+                          work_schema.GetColumn(out_col).Name().name +
+                          " type mismatch: cannot coerce recursive term value "
+                          "to anchor type");
+                }
+              }
+            }
+            coerced.values_.push_back(std::move(cell));
+          }
           if (distinct) {
             if (!spilled_seen) {
-              ASSIGN_OR_RETURN(bool, accepted, accept_mem_seen(row));
+              ASSIGN_OR_RETURN(bool, accepted, accept_mem_seen(coerced));
               if (!accepted) {
                 return Status::kSuccess;
               }
               if (spilled_seen) {
                 RETURN_IF_FAIL(ensure_cand_sorter());
-                return cand_sorter->AddRow(row);
+                return cand_sorter->AddRow(coerced);
               }
             } else {
               RETURN_IF_FAIL(ensure_cand_sorter());
-              return cand_sorter->AddRow(row);
+              return cand_sorter->AddRow(coerced);
             }
           }
           RETURN_IF_FAIL(count_work_row());
-          Row stored = row;
+          Row stored = std::move(coerced);
           if (track_depth) {
             stored.values_.emplace_back(row_depth);
           }

@@ -276,6 +276,7 @@ struct OocHashJoinContext {
 
   // Dynamic-filter runtime state.
   size_t dynamic_filter_keys{0};
+  size_t small_build_distinct_keys{0};
   size_t actual_probe_rows{0};
   size_t join_matches{0};
   size_t dynamic_filter_probe_rows{0};

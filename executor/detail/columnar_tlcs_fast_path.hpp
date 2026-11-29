@@ -26,8 +26,9 @@
 #include "type/value.hpp"
 
 namespace tinylamb {
+class RuntimeFilterGroup;
 class TransactionContext;
-}
+}  // namespace tinylamb
 
 namespace tinylamb::relational_detail {
 
@@ -149,7 +150,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     const std::vector<Expression>& scan_predicates,
     const LSTableStore* resident_store_hint, ExecutionRuntime* runtime,
     bool publish_lstable_marker, const std::string& fold_cache_key,
-    std::chrono::steady_clock::time_point scan_begin);
+    std::chrono::steady_clock::time_point scan_begin,
+    const RuntimeFilterGroup* stream_rf = nullptr,
+    std::optional<slot_t> stream_key_col = std::nullopt);
 
 }  // namespace tinylamb::relational_detail
 

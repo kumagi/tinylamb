@@ -188,7 +188,7 @@ ERROR: generic::out_of_range: division by zero: 1 / 0
 ==
 [name=iferror_on_aggregate_expressions_error_in_both_try_and_handle_with_another_aggregate_fallback]
 [required_features=ENFORCE_CONDITIONAL_EVALUATION]
-SELECT IFERROR(SUM(A/0), SUM(A)) FROM T
+SELECT IFERROR(SUM(A/0), IFERROR(SUM(A/0), SUM(A))) FROM T
 --
 ARRAY<STRUCT<DOUBLE>>[{3}]
 ==

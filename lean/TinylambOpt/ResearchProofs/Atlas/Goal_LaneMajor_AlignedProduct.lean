@@ -23,7 +23,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.LaneMajor
 /-- Brute-force check over 82,944 small configurations (`n ≤ 3`, `parameter ≤ 2`,
     `0 < b.stride`, values in `[-2,1]`) found no counterexample. The proof
     reuses the established generic row/lane aligned-product lemma instantiated
-    for `LaneMajor.layout` in `Auto_EncodedPages_E4`. -/
+    for `LaneMajor.layout` in `EncodedPages.WaveAndLaneProgressions.LaneMajor`. -/
 theorem sound_LaneMajor_AlignedProduct :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.LaneMajor.AlignedProduct.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.WaveAndLaneProgressions.LaneMajor.LaneMajor_AlignedProduct

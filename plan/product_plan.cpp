@@ -123,8 +123,8 @@ const Column* ResolveUnqualified(const Schema& schema,
 }
 
 // Rewrites a comparison stored as `right <op> left` into the equivalent
-// `left <op'> right`, used only to render an interval probe in the
-// conventional `lower < key < upper` reading order.
+// `left <op'> right`, used to render a lookup probe in `left <op'> right`
+// (and interval `lower < key < upper`) reading order.
 BinaryOperation FlipLookupRange(BinaryOperation operation) {
   switch (operation) {
     case BinaryOperation::kLessThan:
@@ -191,7 +191,8 @@ std::string ProductPlan::LookupProbeText() const {
         continue;
       }
       text += lookup_seek_->left_columns[i].ToString() + " " +
-              std::string(tinylamb::ToString(lookup_seek_->range_operation)) +
+              std::string(tinylamb::ToString(
+                  FlipLookupRange(lookup_seek_->range_operation))) +
               " " + right;
       continue;
     }

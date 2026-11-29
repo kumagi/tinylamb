@@ -959,6 +959,23 @@ size_t HashJoin::NextBatch(DataChunk* destination, size_t max_rows) try {
   RowPosition position;
   if (pipelined_) {
     while (destination->Size() < max_rows && EmitNextMatch(&row, &position)) {
+      if (residual_predicate_) {
+        StatusOr<Value> pass =
+            residual_predicate_->TryEvaluate(row, residual_schema_);
+        if (!pass.HasValue()) {
+          destination->Reset();
+          materialize_failed_ = true;
+          materialize_error_ = pass.GetStatus();
+          FailWith(materialize_error_);
+          return 0;
+        }
+        if (pass.Value().IsNull() || !pass.Value().Truthy()) {
+          if (join_matches_ > 0) {
+            --join_matches_;
+          }
+          continue;
+        }
+      }
       destination->Append(row, position);
     }
     if (state_ && state_->spill_error != Status::kSuccess) {

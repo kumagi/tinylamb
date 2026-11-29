@@ -86,6 +86,15 @@ inline std::vector<size_t> SelectOffsetHeavyReverseTopNIndices(
   const size_t avail = total_n - offset;
   const size_t take = std::min(limit, avail);
   const size_t raw_keep = offset + take;
+  auto stable_less = [&](size_t a, size_t b) {
+    if (less_fn(a, b)) {
+      return true;
+    }
+    if (less_fn(b, a)) {
+      return false;
+    }
+    return a < b;
+  };
   if (raw_keep <= total_n / 2) {
     // Standard max-heap of size raw_keep.
     std::vector<size_t> heap;
@@ -93,19 +102,21 @@ inline std::vector<size_t> SelectOffsetHeavyReverseTopNIndices(
     for (size_t i = 0; i < total_n; ++i) {
       if (heap.size() < raw_keep) {
         heap.push_back(i);
-        std::push_heap(heap.begin(), heap.end(), less_fn);
-      } else if (less_fn(i, heap.front())) {
-        std::pop_heap(heap.begin(), heap.end(), less_fn);
+        std::push_heap(heap.begin(), heap.end(), stable_less);
+      } else if (stable_less(i, heap.front())) {
+        std::pop_heap(heap.begin(), heap.end(), stable_less);
         heap.back() = i;
-        std::push_heap(heap.begin(), heap.end(), less_fn);
+        std::push_heap(heap.begin(), heap.end(), stable_less);
       }
     }
-    std::sort_heap(heap.begin(), heap.end(), less_fn);
+    std::sort_heap(heap.begin(), heap.end(), stable_less);
     return {heap.begin() + static_cast<std::ptrdiff_t>(offset), heap.end()};
   }
   // Offset-heavy reverse Top-N: keep the largest `avail = total_n - offset`
-  // indices using an inverted comparator (min-heap on `less_fn`).
-  auto rev_less = [&](size_t a, size_t b) { return less_fn(b, a); };
+  // indices under `stable_less` using the exact inverted total order
+  // `rev_less(a, b) = stable_less(b, a)` so ties break consistently with the
+  // forward branch.
+  auto rev_less = [&](size_t a, size_t b) { return stable_less(b, a); };
   std::vector<size_t> heap;
   heap.reserve(avail);
   for (size_t i = 0; i < total_n; ++i) {

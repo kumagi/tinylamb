@@ -5,7 +5,7 @@ import TinylambOpt.ResearchProofs.Atlas.EncodedPages.RaggedStripeProgressions
 
 The CRT core and the generic row/lane permutation lemmas for these goals live
 in `TinylambOpt.ResearchProofs.Atlas.EncodedPages.RaggedStripeProgressions`
-(a self-contained module importing only the goal file).  That module proves
+(which imports the goal file and shared helper modules).  That module proves
 all three `RaggedStripe` goals; here we expose them under fully qualified
 statements so they are picked up by proof checks.
 -/

@@ -22,6 +22,7 @@
 #include "executor/join_kind.hpp"
 #include "executor/pipeline_breaker.hpp"
 #include "executor/query_memory.hpp"
+#include "expression/expression.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -150,6 +151,11 @@ class SharedBuildParallelHashJoin : public ExecutorBase,
   [[nodiscard]] size_t WorkerCount() const { return worker_count_; }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
 
+  void SetJoinResidual(Expression residual, Schema schema) {
+    residual_predicate_ = std::move(residual);
+    residual_schema_ = std::move(schema);
+  }
+
  private:
   Status EnsureMaterialized();
   Status BuildSharedHashTable();
@@ -201,6 +207,8 @@ class SharedBuildParallelHashJoin : public ExecutorBase,
   // Next() rethrows the same failure instead of reporting the half-built
   // output_ as a complete result.
   Status materialization_failure_{Status::kSuccess};
+  Expression residual_predicate_;
+  Schema residual_schema_;
   QueryMemoryCharge charge_;
 };
 

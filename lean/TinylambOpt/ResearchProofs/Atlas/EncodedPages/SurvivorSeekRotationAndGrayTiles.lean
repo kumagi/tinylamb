@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_d2141821b5
 
 /-!
 SQL scans and aggregates can use encoded page structure when positions and arithmetic
@@ -20,6 +21,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.SurvivorSeekRotationAndGrayTiles
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_d2141821b5.V1 (bezout_spec width_pos)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a.V1 (bit_mod_two first_le_of_congruence first_root_dvd gray gray_div_two gray_lt_pow_iff gray_mod_two gray_surj_pow gray_ungray gray_xor_half ungray)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_56b1667d34.V1 (filterMap_congr' filterMap_some_eq_map)
 
@@ -125,9 +127,6 @@ private theorem kth_span_filter (n s w k : Nat) (hw : 0 < w)
     simp [hnle]
     omega
 
-private theorem width_pos (c : Config) : 0 < width c := by
-  dsimp [width]
-  omega
 
 private theorem rows_deletedSpan (c : Config) :
     rows DeletedSpan.layout c =
@@ -447,32 +446,6 @@ private theorem contains_iff (a : Progression) (v : Int) :
         exact Int.emod_eq_zero_of_dvd ⟨k, hk⟩
       simp [hs, hm]
 
-private theorem bezout_spec (a b : Nat) :
-    (a.gcd b : Int) = (a : Int) * (bezout a b).1 + (b : Int) * (bezout a b).2 := by
-  induction b using Nat.strongRecOn generalizing a with
-  | ind b ih =>
-      by_cases hb : b = 0
-      · subst b
-        simp [bezout]
-      · have hmod : a % b < b := Nat.mod_lt a (Nat.pos_of_ne_zero hb)
-        have hrec := ih (a % b) hmod b
-        have hfst : (bezout a b).1 = (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        have hsnd : (bezout a b).2 =
-            (bezout b (a % b)).1 - ((a / b : Nat) : Int) * (bezout b (a % b)).2 := by
-          rw [bezout.eq_1]
-          simp [hb]
-        rw [hfst, hsnd]
-        rcases hbez : bezout b (a % b) with ⟨x, y⟩
-        simp only [hbez]
-        have hgcd : a.gcd b = b.gcd (a % b) := by
-          rw [Nat.gcd_comm a b, Nat.gcd_rec b a, Nat.gcd_comm]
-        rw [hgcd, hrec]
-        have hd : (a : Int) = (b : Int) * ((a / b : Nat) : Int) + ((a % b : Nat) : Int) := by
-          exact_mod_cast (Nat.div_add_mod a b).symm
-        rw [hd]
-        grind
 
 private theorem bezout_reduced_inverse (a b : Nat) (ha : 0 < a) (hb : 0 < b) :
     ((((a / a.gcd b : Nat) : Int) * (bezout (a / a.gcd b) (b / a.gcd b)).1) - 1) %

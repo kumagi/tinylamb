@@ -90,7 +90,7 @@ p AND q の順を入れ替えても、WHERE の通過行と観測されるエラ
 
 ブロックのどの行も現在の K 番目を改善できないと判定する辞書式境界を構成し、残りを読んだ参照 Top-N と照合する。
 
-`sorted_payload_fence` はペイロードを保つ二本の安定ソート済み run の merge と take K を比較する。確定候補が K 件以上、保持した先頭 K 件が閾値以下、残余の上界が閾値より厳密に悪いことが条件。同率保持は既存の順位定理で扱う。 [Lean モジュール](../TinylambOpt/TopNBlockFenceExplicitTerms.lean)
+`sorted_payload_fence` はペイロードを保つ二本の安定ソート済み run の merge と take K を比較する。確定候補が K 件以上、保持した先頭 K 件が閾値以下、残余の上界が閾値より厳密に悪いことが条件。同率保持は既存の順位定理で扱う。 [Lean モジュール](../TinylambOpt/TopNBlockFence.lean)
 
 ## bloom-block-intersection
 

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -37,17 +38,24 @@ void StopServer(int /*signal*/) {
 void Usage(std::ostream& output) {
   output << "usage: tinylamb_server <database-file> [--host ADDRESS] "
             "[--port PORT] [--read-workers COUNT] "
-            "[--max-connections COUNT] [--force]\n"
-         << "  --host ADDRESS          listen address (default 127.0.0.1)\n"
-         << "  --port PORT             TCP port (0..65535; 0 = OS-assigned "
-            "ephemeral)\n"
-         << "  --read-workers COUNT    reader threads (0..1024; 0 = inline on "
-            "event loop, capped at 16)\n"
-         << "  --max-connections COUNT max clients (1..65536; env "
+            "[--max-connections COUNT] [--idle-timeout SECONDS] "
+            "[--allow-unauthenticated-remote] [--force]\n"
+         << "  --host ADDRESS                 listen address (default "
+            "127.0.0.1)\n"
+         << "  --port PORT                    TCP port (0..65535; 0 = "
+            "OS-assigned ephemeral)\n"
+         << "  --read-workers COUNT           reader threads (0..1024; 0 = "
+            "inline on event loop, capped at 16)\n"
+         << "  --max-connections COUNT        max clients (1..65536; env "
             "TINYLAMB_MAX_CONNECTIONS)\n"
-         << "  --force                 truncate a torn WAL tail before opening "
-            "(destructive)\n"
-         << "  idle_timeout is 3600s (fixed; not configurable via CLI)\n";
+         << "  --idle-timeout SECONDS         disconnect idle clients after N "
+            "seconds (0 = disabled, default 3600)\n"
+         << "  --allow-unauthenticated-remote allow listening beyond loopback "
+            "without TINYLAMB_SERVER_PASSWORD\n"
+         << "  --force                        truncate a torn WAL tail before "
+            "opening (destructive)\n"
+         << "  env TINYLAMB_SERVER_PASSWORD   require password authentication "
+            "for all clients\n";
 }
 
 bool ParseUnsigned(std::string_view input, unsigned long* result) {
@@ -80,20 +88,11 @@ int main(int argc, char** argv) {
     return 0;
   }
   tinylamb::PostgresServerOptions options;
-  // Connection cap can be preset through the environment; the command line
-  // flag overrides it. Connections beyond the limit are shed on accept.
-  if (const char* env =
-          ::tinylamb::platform::GetEnv("TINYLAMB_MAX_CONNECTIONS");
-      env != nullptr && env[0] != '\0') {
-    unsigned long connections = 0;
-    // P382: the flag path validates 1..65536; the env preset must apply the
-    // same bound (a huge value silently defeats the accept-time shed).
-    if (!ParseUnsigned(env, &connections) || connections == 0 ||
-        connections > 65536) {
-      std::cerr << "invalid TINYLAMB_MAX_CONNECTIONS (expected 1..65536)\n";
-      return 2;
-    }
-    options.max_connections = static_cast<size_t>(connections);
+  bool max_connections_from_cli = false;
+  if (const char* env_password =
+          ::tinylamb::platform::GetEnv("TINYLAMB_SERVER_PASSWORD");
+      env_password != nullptr && env_password[0] != '\0') {
+    options.password = env_password;
   }
   for (int i = 2; i < argc; ++i) {
     const std::string_view argument(argv[i]);
@@ -125,6 +124,16 @@ int main(int argc, char** argv) {
         return 2;
       }
       options.max_connections = static_cast<size_t>(connections);
+      max_connections_from_cli = true;
+    } else if (argument == "--idle-timeout" && i + 1 < argc) {
+      unsigned long seconds = 0;
+      if (!ParseUnsigned(argv[++i], &seconds) || seconds > 86400UL * 30UL) {
+        std::cerr << "invalid idle timeout (expected 0..2592000 seconds)\n";
+        return 2;
+      }
+      options.idle_timeout = std::chrono::seconds(seconds);
+    } else if (argument == "--allow-unauthenticated-remote") {
+      options.allow_unauthenticated_remote = true;
     } else if (argument == "--force") {
       // Truncate a torn/unparsable WAL tail to its intact prefix instead of
       // treating the corruption as fatal (the default).
@@ -137,6 +146,23 @@ int main(int argc, char** argv) {
       std::cerr << "unknown argument: " << argument << '\n';
       Usage(std::cerr);
       return 2;
+    }
+  }
+  // Connection cap can be preset through the environment; the command line
+  // flag overrides it. Connections beyond the limit are shed on accept.
+  if (!max_connections_from_cli) {
+    if (const char* env =
+            ::tinylamb::platform::GetEnv("TINYLAMB_MAX_CONNECTIONS");
+        env != nullptr && env[0] != '\0') {
+      unsigned long connections = 0;
+      // P382: the flag path validates 1..65536; the env preset must apply the
+      // same bound (a huge value silently defeats the accept-time shed).
+      if (!ParseUnsigned(env, &connections) || connections == 0 ||
+          connections > 65536) {
+        std::cerr << "invalid TINYLAMB_MAX_CONNECTIONS (expected 1..65536)\n";
+        return 2;
+      }
+      options.max_connections = static_cast<size_t>(connections);
     }
   }
 

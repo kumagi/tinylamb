@@ -102,8 +102,9 @@ python3 scripts/check_ooc_invariants.py # must exit 0
   exit (pre-existing files are untouched; `TINYLAMB_KEEP_TEST_DATABASES=1`
   keeps the run's files for post-mortem). Benchmarks, fuzzers and servers
   outlive or outspawn that hook: sweep with
-  `python3 scripts/clean_root_artifacts.py [--dry-run]` (CI runs it after
-  ctest/tsan/fuzz jobs). Fuzz harnesses must open databases through
+  `python3 scripts/clean_root_artifacts.py [--dry-run] [--fuzz-artifacts] [--include-temp [--temp-min-age SECONDS]]`
+  (by default sweeps only the repo root; CI runs it without `--include-temp`
+  after ctest/tsan/fuzz jobs). Fuzz harnesses must open databases through
   `query/fuzz_scoped_db.hpp` (`ScopedDb`), which deletes its files per
   iteration — the disk-quota guard that keeps long sweeps from turning
   `Database::Create` failures into bogus crashes.
@@ -125,7 +126,8 @@ python3 scripts/check_ooc_invariants.py # must exit 0
   cross-check), `griffin_fuzzer_libfuzzer` (catalog-guided SQL sessions,
   AST-vs-bytecode/JIT differential), `sql_session_fuzzer_libfuzzer`
   (state-tracking sessions: a C++ row-level mirror is compared against a
-  full-table dump after every statement, across PreCommit boundaries),
+  full-table dump at sampled check steps, transaction/checkpoint boundaries,
+  and session end, across PreCommit boundaries),
   `sql_ooc_fuzzer_libfuzzer` (budget/eviction/spill-invariant oracle across
   queries and memory limits).
   Build with

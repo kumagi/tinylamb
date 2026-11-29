@@ -507,7 +507,7 @@ struct LSTableIntegerRunBounds {
               value_minimum + static_cast<int64_t>(packed[offset] >> 16)};
     }
     const uint32_t bins = coarse[offset];
-    const uint64_t low = (bins & 255) << coarse_shift;
+    const uint64_t low = static_cast<uint64_t>(bins & 255U) << coarse_shift;
     const uint64_t high = std::min<uint64_t>(
         ((static_cast<uint64_t>(bins >> 8) + 1) << coarse_shift) - 1,
         static_cast<uint64_t>(value_maximum) -

@@ -1036,15 +1036,12 @@ StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
 }  // namespace
 
 // Three-valued equality entry point for quantified comparisons
-// (__quantified__ element tests): errors collapse to -1 (unknown), which is
-// what the quantified predicate expects.  IN membership and subquery IN do
-// NOT come through here — they propagate errors via TryBinary /
-// ThreeValuedEqualsImpl directly.  Struct-shaped operands take the
-// positional JSON path; plain strings keep ordinary (never JSON-parsed)
-// equality.
-int ThreeValuedEquals(const Value& left, const Value& right) {
-  const auto compared = ThreeValuedEqualsImpl(left, right);
-  return compared.HasValue() ? compared.Value() : -1;
+// (__quantified__ element tests): propagates comparison errors (e.g.
+// collation conflicts or incomparable types) to match subquery IN/ANY/ALL.
+// Struct-shaped operands take the positional JSON path; plain strings keep
+// ordinary (never JSON-parsed) equality.
+StatusOr<int> ThreeValuedEquals(const Value& left, const Value& right) {
+  return ThreeValuedEqualsImpl(left, right);
 }
 
 StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
@@ -1864,7 +1861,8 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
           (value.Mode() == QuantifierMode::kAny ||
            value.Mode() == QuantifierMode::kAll) &&
           quantified_range_op(value.Op()) &&
-          (qrs_disable == nullptr || std::strcmp(qrs_disable, "1") != 0);
+          (qrs_disable == nullptr || qrs_disable[0] == '\0' ||
+           qrs_disable[0] == '0');
       std::optional<Value> pre_evaluated_test;
       std::optional<QuantifiedProbeSpec> quantified_spec;
       if (want_quantified_range) {
@@ -2114,15 +2112,16 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
           // exists that could turn UNKNOWN).
           saw_null = false;
           found = false;
-        } else if (ctes.empty() && uncorrelated &&
-                   context.execution_runtime() != nullptr &&
+        } else if (uncorrelated && context.execution_runtime() != nullptr &&
                    structural_members && LooksLikeStructJson(test)) {
           const void* membership_node = expression.get();
           auto [cached, inserted] =
               context.execution_runtime()
                   ->uncorrelated_membership_by_node.try_emplace(
                       membership_node);
-          if (inserted || !cached->second.struct_built) {
+          if (inserted || !cached->second.struct_built ||
+              cached->second.source_relation != relation) {
+            cached->second.source_relation = relation;
             cached->second.struct_built = true;
             cached->second.struct_hash_eligible = true;
             cached->second.struct_exact_keys.clear();
@@ -2226,19 +2225,26 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
               }
             }
           }
-        } else if (ctes.empty() && uncorrelated &&
-                   context.execution_runtime() != nullptr &&
+        } else if (uncorrelated && context.execution_runtime() != nullptr &&
                    !structural_members) {
           // Probe-side fast path: the membership build is keyed on the
-          // kQueryExp node pointer, so a repeat probe skips the fingerprint
-          // string rebuild entirely.  The node's statement outlives the
-          // runtime (retained above and owned by the executor).
+          // kQueryExp node pointer (and validated against `relation`, which
+          // uniquely identifies the cached uncorrelated result for the current
+          // CTE bindings), so a repeat probe skips the fingerprint string
+          // rebuild entirely. The node's statement outlives the runtime
+          // (retained above and owned by the executor).
           const void* membership_node = expression.get();
           auto [cached, inserted] =
               context.execution_runtime()
                   ->uncorrelated_membership_by_node.try_emplace(
                       membership_node);
-          if (inserted) {
+          if (inserted || cached->second.source_relation != relation) {
+            cached->second.values.clear();
+            cached->second.contains_null = false;
+            cached->second.uniform_domain = true;
+            cached->second.has_domain = false;
+            cached->second.domain_sample = Value();
+            cached->second.source_relation = relation;
             cached->second.values.reserve(relation->TotalRows());
             const Status iterated = row_source.ForEachRow([&](const Row& row) {
               const Value projected =

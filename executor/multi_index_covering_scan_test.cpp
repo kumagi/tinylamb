@@ -382,28 +382,40 @@ TEST_F(MultiIndexCoveringScanTest, RetainingIndexIsNotAParticipant) {
 // entries' INCLUDE payloads.  The covering read must answer the post-update
 // image, which is what the chain check and the guard exist for.
 TEST_F(MultiIndexCoveringScanTest, UpdatedRowsAreReadAtTheirNewImage) {
+  // part=50 initially has qty=(50*37)%400=250 and region=(50*53)%400=250, so
+  // it satisfies every conjunct of kRangePredicate before the UPDATE.
+  std::vector<Row> before;
+  ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
+                         std::string(kRangePredicate),
+                     &before));
+  bool found_before = false;
+  for (const Row& row : before) {
+    if (row[0].value.int_value == 50) {
+      EXPECT_EQ(row[1].value.int_value, 250);
+      EXPECT_EQ(row[2].value.int_value, 250);
+      found_before = true;
+    }
+  }
+  ASSERT_TRUE(found_before);
+
   std::vector<Row> affected;
-  ASSERT_SUCCESS(Run("UPDATE parts SET qty = 7 WHERE part = 100", &affected));
+  ASSERT_SUCCESS(Run("UPDATE parts SET qty = 7 WHERE part = 50", &affected));
   std::vector<Row> indexed;
   ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
                          std::string(kRangePredicate),
                      &indexed));
   ASSERT_SUCCESS(
-      Run("UPDATE parts_plain SET qty = 7 WHERE part = 100", &affected));
+      Run("UPDATE parts_plain SET qty = 7 WHERE part = 50", &affected));
   EXPECT_EQ(SortedText(indexed),
             SortedText(Twin("part, qty, region", kRangePredicate)));
   // The new value is the one served: qty=7 is outside the range, while the
-  // previous qty=100 was inside, so this row must now be gone from the answer.
+  // previous qty=250 was inside, so part=50 must now be gone from the answer.
   for (const Row& row : indexed) {
-    if (row[0].value.int_value == 100) {
-      EXPECT_EQ(row[1].value.int_value, 7);
-    }
+    EXPECT_NE(row[0].value.int_value, 50);
   }
   std::vector<Row> gone;
   ASSERT_SUCCESS(
-      Run("SELECT COUNT(*) FROM parts WHERE part = 100 AND qty = "
-          "100",
-          &gone));
+      Run("SELECT COUNT(*) FROM parts WHERE part = 50 AND qty = 250", &gone));
   ASSERT_EQ(gone.size(), 1U);
   EXPECT_EQ(gone[0][0].value.int_value, 0);
 }

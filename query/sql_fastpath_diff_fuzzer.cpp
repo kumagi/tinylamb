@@ -45,6 +45,7 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "query/fuzz_scoped_db.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -287,19 +288,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
   FuzzedDataProvider fdp(data, size);
 
-  const std::filesystem::path dir = std::filesystem::temp_directory_path() /
-                                    ("fastpath_diff_" + RandomString(10));
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-
-  auto db_fast_res = Database::Create((dir / "fast").string(), 1);
-  auto db_ref_res = Database::Create((dir / "ref").string(), 1);
-  if (!db_fast_res.HasValue() || !db_ref_res.HasValue()) {
-    std::filesystem::remove_all(dir, ec);
+  ScopedDb db_fast("fastpath_diff_fast");
+  ScopedDb db_ref("fastpath_diff_ref");
+  if (!db_fast || !db_ref) {
     return 0;
   }
-  auto db_fast = db_fast_res.MoveValue();
-  auto db_ref = db_ref_res.MoveValue();
   db_fast->SetSynchronousCommit(true);
   db_ref->SetSynchronousCommit(false);
 
@@ -310,9 +303,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   };
   for (const auto& ddl : ddls) {
     if (!ExecDdlOrDml(*db_fast, ddl) || !ExecDdlOrDml(*db_ref, ddl)) {
-      db_fast.reset();
-      db_ref.reset();
-      std::filesystem::remove_all(dir, ec);
       return 0;
     }
   }
@@ -361,9 +351,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
            ", " + kTags[fdp.ConsumeIntegralInRange<size_t>(0, 5)] + ")";
   });
   if (!ok_fact || !ok_dim1 || !ok_dim2) {
-    db_fast.reset();
-    db_ref.reset();
-    std::filesystem::remove_all(dir, ec);
     return 0;
   }
 
@@ -371,9 +358,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   // engage!
   if (const Status compact_st = db_fast->CompactAllTablesToTlcs();
       compact_st != Status::kSuccess) {
-    db_fast.reset();
-    db_ref.reset();
-    std::filesystem::remove_all(dir, ec);
     return 0;
   }
 
@@ -394,12 +378,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           sql.c_str(), fast_out.ok ? 1 : 0, fast_out.rows.size(),
           fast_out.err.c_str(), ref_out.ok ? 1 : 0, ref_out.rows.size(),
           ref_out.err.c_str());
+      // std::abort() skips destructors; sweep artifacts before terminating.
+      db_fast.Cleanup();
+      db_ref.Cleanup();
       std::abort();
     }
   }
 
-  db_fast.reset();
-  db_ref.reset();
-  std::filesystem::remove_all(dir, ec);
   return 0;
 }

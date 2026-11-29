@@ -54,7 +54,7 @@ graph TD
 
 1. **パターン整合**: 二項演算子が `kXor` であること。
 2. **型エラーの保存**: どちらかの項が静的に非ブール型なら、展開後の簡約で XOR の型エラーが消えるため変換を拒否します。
-3. **多重評価の安全性**: 左右の被演算子 $a$ および $b$ の双方が `SafeToReduceEvaluationCount` を満たすこと（揮発性関数 `RAND()`、集約式、および相関サブクエリを含まないこと）。
+3. **多重評価の安全性**: 左右の被演算子 $a$ および $b$ の双方が `SafeToReduceEvaluationCount` を満たすこと（揮発性関数 `RAND()`、集約式、および相関サブクエリを含まないこと。加えて active schema 下では `ExpressionCannotThrowForPlanner` を満たすこと）。
 
 なお、片側がブール定数の場合は先行して登録された `xor_boolean_identity` が先に発火するため、本 Rule が実質的に処理するのは両辺が非定数の式木となります。
 
@@ -80,6 +80,10 @@ bool SafeToReduceEvaluationCount(
   if (!expression) {
     return false;
   }
+  if (ActiveRewriteSchema() != nullptr &&
+      !ExpressionCannotThrowForPlanner(expression)) {
+    return false;
+  }
   if (expression->Type() == TypeTag::kQueryExp ||
       expression->Type() == TypeTag::kAggregateExp) {
     return false;
@@ -95,7 +99,7 @@ bool SafeToReduceEvaluationCount(
 }
 ```
 
-`SafeToReduceEvaluationCount` は、部分木全体が決定的なスカラー演算のみで構成されていることを再帰的に確認し、安全な式木のみを展開対象とします。なお、XOR は短絡評価を行わず常に両辺を評価するため、例外消去（error erasure）のリスクは存在せず、`ExpressionCannotThrow` ガードは課されません。
+`SafeToReduceEvaluationCount` は、部分木全体が決定的なスカラー演算のみで構成されていることを再帰的に確認し、さらに active schema が束縛されている経路（`ActiveRewriteSchema() != nullptr`、すなわち `ScopedActiveRewriteSchema` 下の SQL 書き換え経路）では `ExpressionCannotThrowForPlanner` を満たさない部分式（例外を送出し得るキャストや除算を含む項など）も展開対象から除外します。スキーマ未束縛の経路では例外ガードはスキップされます。
 
 ## 実装の詳細
 

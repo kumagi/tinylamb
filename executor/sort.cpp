@@ -206,8 +206,9 @@ class SortKeyEncoder {
     single_int_ = specs_.size() == 1 && specs_[0].column >= 0;
     const char* disable_packed =
         ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
-    const bool allow_packed =
-        disable_packed == nullptr || disable_packed[0] != '1';
+    const bool allow_packed = disable_packed == nullptr ||
+                              disable_packed[0] == '\0' ||
+                              disable_packed[0] == '0';
     if (!single_int_ && allow_packed && specs_.size() == 2 &&
         specs_[0].column >= 0 && specs_[1].column >= 0 &&
         !specs_[0].is_unsigned && !specs_[1].is_unsigned) {

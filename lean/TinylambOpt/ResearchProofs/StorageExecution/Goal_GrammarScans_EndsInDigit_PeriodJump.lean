@@ -2,6 +2,7 @@ import TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_94ad564269
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5d0968da97
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -18,6 +19,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_PeriodJump
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5d0968da97.V1 (samples)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_94ad564269.V1 (gs_digit_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d95ab61a50.V1 (gs_flatten_replicate_add gs_foldl_closed)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_693cc01c4e.V1 (GsClosed gs_applyT_chain gs_chain_bound gs_compile_length gs_length_expand gs_power_length gs_sum_replicate_nat)
@@ -32,11 +34,6 @@ are required to satisfy the conclusion; the remaining triples are vacuous.
 The sample phrases mix digit and non-digit bytes, empty phrases,
 concatenations and repetitions. -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [48], .lit [57], .lit [65], .lit [48, 57], .lit [57, 65, 48],
-    .cat (.lit [48]) (.lit [65]), .cat (.lit [65, 49]) (.lit [57]),
-    .rep 0 (.lit [48]), .rep 2 (.lit [57]), .rep 3 (.lit []),
-    .rep 2 (.lit [48, 65, 57]), .cat (.rep 2 (.lit [65])) (.lit [50]) ]
 
 private def checkOne (x : Rope) (q period n : Nat) : Bool :=
   if _hq : q < reader.states then

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cctype>
 #include <optional>
 #include <string>
@@ -120,7 +121,8 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
     const int left_rank = EnumRank(left);
     const int right_rank = EnumRank(right);
     if (left_rank >= 0 && right_rank >= 0) {
-      return static_cast<int>(left_rank > right_rank) - static_cast<int>(left_rank < right_rank);
+      return static_cast<int>(left_rank > right_rank) -
+             static_cast<int>(left_rank < right_rank);
     }
     if (left_rank >= 0 || right_rank >= 0) {
       // Order every string by one key function so the comparator stays a
@@ -129,10 +131,12 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
       // bytes. Mixing "rank when both are members, bytes otherwise" built
       // cycles (NEGATIVE < 0 < "TESTENUM5" < NEGATIVE), which is UB for
       // std::sort / pdqsort.
+      const int rank = std::max(left_rank, right_rank);
+      assert(rank >= 0 && rank <= 127);
       const std::array<char, 9> enum_key{
           'T', 'E', 'S',
           'T', 'E', 'N',
-          'U', 'M', static_cast<char>(std::max(left_rank, right_rank))};
+          'U', 'M', static_cast<char>(static_cast<unsigned char>(rank))};
       const std::string_view key(enum_key.data(), enum_key.size());
       const std::string_view left_key = left_rank >= 0 ? key : left;
       const std::string_view right_key = right_rank >= 0 ? key : right;
@@ -213,8 +217,9 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
 namespace {
 Collation EffectiveSortCollation(Collation key, const Value& value) {
   const Collation tag = CollationOf(value);
-  return tag != Collation::kNone ? tag :
-         key != Collation::kNone ? key : Collation::kBinary;
+  return tag != Collation::kNone   ? tag
+         : key != Collation::kNone ? key
+                                   : Collation::kBinary;
 }
 }  // namespace
 

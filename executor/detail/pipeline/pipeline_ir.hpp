@@ -297,9 +297,10 @@ struct PipelineGraph {
   // source+operators or via its `sink->Finalize()` source).
   std::vector<PipelineStage> stages;
   Schema output_schema;
-  // Optional optimizer/plan dump text rendered in Dump() before Pipeline lines.
+  // Optional optimizer/plan dump text rendered in Explain() (Dump() prints
+  // only the runtime stage tree and Pipeline metrics line).
   std::string plan_explain_text;
-  // Lazy producer for plan_explain_text: materialized on first Dump/Explain so
+  // Lazy producer for plan_explain_text: materialized on first Explain() so
   // Prepare does not serialize the plan for every grouped query.
   std::function<std::string()> plan_explain_producer;
   size_t estimated_grant_bytes{0};

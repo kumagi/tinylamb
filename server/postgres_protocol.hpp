@@ -89,6 +89,7 @@ std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,
 void DiscardQueuedReply(std::string& output, size_t sent_prefix,
                         size_t earlier_pending_bytes);
 std::string AuthenticationOk();
+std::string AuthenticationCleartextPassword();
 std::string ParameterStatus(std::string_view name, std::string_view value);
 // Appends one ParameterStatus frame directly into `output` (no temporary
 // string), so a batch of frames can be built in a single buffer.
@@ -135,6 +136,8 @@ std::string RowDescription(const std::vector<ColumnDescription>& columns,
                            const std::vector<uint16_t>& result_formats = {});
 std::string DataRow(const Row& row,
                     const std::vector<uint16_t>& result_formats = {});
+StatusOr<std::string> TryDataRow(
+    const Row& row, const std::vector<uint16_t>& result_formats = {});
 // Appends one PostgreSQL DataRow wire frame straight from columnar storage.
 // When `result_formats` selects text format (empty or 0), output is
 // byte-for-byte identical to `wire_out->append(DataRow(chunk.RowAt(row_idx)))`.

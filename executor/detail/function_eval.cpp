@@ -55,6 +55,7 @@
 
 #include "common/constants.hpp"
 #include "common/digest.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/math_utils.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/time_format.hpp"
@@ -540,33 +541,148 @@ void ExpandNumericTimeZone(std::string& format, int offset_seconds) {
   }
 }
 
-// True when `fmt` can only produce empty output through platform::FormatTime:
-// the format is empty or consists solely of zone-name directives
-// (%Z/%EZ/%OZ), which expand to nothing for the zone-less struct tm these
-// call sites pass. Every other directive or literal yields output, so a zero
-// return there means strftime itself failed (e.g. buffer too small).
-bool FormatTimeYieldsEmpty(std::string_view fmt) {
-  for (size_t i = 0; i < fmt.size();) {
-    if (fmt[i] != '%') {
-      return false;
-    }
-    if (i + 1 >= fmt.size()) {
-      return false;  // A trailing '%' survives as a literal.
-    }
-    const char spec = fmt[i + 1];
-    if (spec == 'E' || spec == 'O') {
-      if (i + 2 >= fmt.size() || fmt[i + 2] != 'Z') {
-        return false;
-      }
-      i += 3;
+// Expands "%s", "%Es", and "%Os" in `format` into decimal UTC epoch seconds so
+// strftime(3) never reinterprets the UTC-normalized `struct tm` using the
+// process's host TZ (mktime-style).
+void ExpandEpochSeconds(std::string& format, int64_t epoch_seconds) {
+  std::string expanded;
+  expanded.reserve(format.size());
+  const std::string epoch_str = std::to_string(epoch_seconds);
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%' || i + 1 >= format.size()) {
+      expanded.push_back(format[i]);
       continue;
     }
-    if (spec != 'Z') {
-      return false;
+    if (format[i + 1] == '%') {
+      expanded.append("%%");
+      ++i;
+      continue;
     }
-    i += 2;
+    size_t spec_idx = i + 1;
+    if ((format[spec_idx] == 'E' || format[spec_idx] == 'O') &&
+        spec_idx + 1 < format.size() && format[spec_idx + 1] == 's') {
+      ++spec_idx;
+    }
+    if (format[spec_idx] == 's') {
+      expanded.append(epoch_str);
+      i = spec_idx;
+      continue;
+    }
+    expanded.push_back(format[i]);
   }
-  return true;
+  format = std::move(expanded);
+}
+
+// Parses `input` per `format` into `tm`, handling "%s"/"%Es"/"%Os" as
+// timezone-independent UTC epoch seconds (via platform::GmTime) instead of
+// letting strptime/PortableStrptime interpret them through the host's local
+// timezone. When "%s" is present, it overrides all other format elements per
+// GoogleSQL and sets `*saw_epoch = true`.
+const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
+                                  struct tm* tm, bool* saw_epoch) {
+  if (saw_epoch != nullptr) {
+    *saw_epoch = false;
+  }
+  bool has_epoch = false;
+  for (const char* fp = format; *fp != '\0'; ++fp) {
+    if (*fp != '%' || fp[1] == '\0') {
+      continue;
+    }
+    if (fp[1] == '%') {
+      ++fp;
+      continue;
+    }
+    const char* spec = fp + 1;
+    if ((*spec == 'E' || *spec == 'O') && spec[1] == 's') {
+      ++spec;
+    }
+    if (*spec == 's') {
+      has_epoch = true;
+      break;
+    }
+  }
+  if (!has_epoch) {
+    return platform::ParseTime(input, format, tm);
+  }
+
+  std::string piece;
+  const char* rp = input;
+  bool parsed_epoch = false;
+  int64_t epoch_seconds = 0;
+  auto flush = [&]() -> bool {
+    if (piece.empty()) {
+      return true;
+    }
+    rp = platform::ParseTime(rp, piece.c_str(), tm);
+    piece.clear();
+    return rp != nullptr;
+  };
+  for (const char* fp = format; *fp != '\0'; ++fp) {
+    if (*fp != '%' || fp[1] == '\0') {
+      piece.push_back(*fp);
+      continue;
+    }
+    if (fp[1] == '%') {
+      piece.append("%%");
+      ++fp;
+      continue;
+    }
+    const char* spec = fp + 1;
+    if ((*spec == 'E' || *spec == 'O') && spec[1] == 's') {
+      ++spec;
+    }
+    if (*spec == 's') {
+      if (!flush()) {
+        return nullptr;
+      }
+      while (*rp != '\0' &&
+             std::isspace(static_cast<unsigned char>(*rp)) != 0) {
+        ++rp;
+      }
+      bool neg = false;
+      if (*rp == '-' || *rp == '+') {
+        neg = (*rp == '-');
+        ++rp;
+      }
+      if (*rp < '0' || *rp > '9') {
+        return nullptr;
+      }
+      uint64_t mag = 0;
+      constexpr uint64_t kMaxPos =
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      constexpr uint64_t kMaxNeg = kMaxPos + 1;
+      const uint64_t limit = neg ? kMaxNeg : kMaxPos;
+      while (*rp >= '0' && *rp <= '9') {
+        const uint64_t digit = static_cast<uint64_t>(*rp - '0');
+        if (mag > (limit - digit) / 10) {
+          return nullptr;
+        }
+        mag = (mag * 10) + digit;
+        ++rp;
+      }
+      epoch_seconds =
+          neg ? (mag == kMaxNeg ? std::numeric_limits<int64_t>::min()
+                                : -static_cast<int64_t>(mag))
+              : static_cast<int64_t>(mag);
+      parsed_epoch = true;
+      fp = spec;
+      continue;
+    }
+    piece.push_back(*fp);
+  }
+  if (!flush()) {
+    return nullptr;
+  }
+  if (parsed_epoch) {
+    platform::GmTime(epoch_seconds, tm);
+    if (tm->tm_mday == 0) {
+      return nullptr;
+    }
+    if (saw_epoch != nullptr) {
+      *saw_epoch = true;
+    }
+  }
+  return rp;
 }
 
 // Skip the two date separators before looking for a numeric UTC offset.
@@ -1065,10 +1181,29 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     const auto& interval = call.Args()[1]->AsIntervalExpression();
     const bool is_sub = name.ends_with("_sub");
-    const int64_t raw_amount = interval.Amount();
+    int64_t raw_amount = interval.Amount();
     std::string unit = std::string(interval.Unit());
     for (char& c : unit) {
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (!interval.RawAmount().empty()) {
+      const IntervalValue& iv = interval.GetIntervalValue();
+      if (unit == "year" || unit == "years" || unit == "quarter" ||
+          unit == "quarters" || unit == "month" || unit == "months") {
+        raw_amount = iv.months;
+        unit = "month";
+      } else if (unit == "week" || unit == "weeks" || unit == "day" ||
+                 unit == "days") {
+        raw_amount = iv.days;
+        unit = "day";
+      } else if (unit == "hour" || unit == "hours" || unit == "minute" ||
+                 unit == "minutes" || unit == "second" || unit == "seconds" ||
+                 unit == "millisecond" || unit == "milliseconds" ||
+                 unit == "microsecond" || unit == "microseconds" ||
+                 unit == "nanosecond" || unit == "nanoseconds") {
+        raw_amount = iv.nanos;
+        unit = "nanosecond";
+      }
     }
 
     ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(base)));
@@ -1130,11 +1265,17 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
       }
       if (is_date) {
-        std::chrono::year_month_day ymd{
-            year{ct.year}, month{static_cast<unsigned>(ct.month)},
-            std::chrono::day{static_cast<unsigned>(ct.day)}};
-        return Value::DateFromDays(
-            std::chrono::sys_days{ymd}.time_since_epoch().count());
+        if (base.type == ValueType::kDate) {
+          std::chrono::year_month_day ymd{
+              year{ct.year}, month{static_cast<unsigned>(ct.month)},
+              std::chrono::day{static_cast<unsigned>(ct.day)}};
+          return Value::DateFromDays(
+              std::chrono::sys_days{ymd}.time_since_epoch().count());
+        }
+        std::array<char, 32> buf{};
+        (void)snprintf(buf.data(), buf.size(), "%04d-%02d-%02d", ct.year,
+                       ct.month, ct.day);
+        return Value(std::string(buf.data()));
       }
       if (is_timestamp) {
         ASSIGN_OR_RETURN(int, tz_offset_sec,
@@ -1818,19 +1959,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     // state is fixed and wrong inside DST by an hour); same fix
     // CURRENT_DATETIME received under T1490.
     const time_t utc_now = time(nullptr);
+    struct tm utc_tm = {};
+    platform::GmTime(static_cast<int64_t>(utc_now), &utc_tm);
+    const CivilTime utc_ct{.year = utc_tm.tm_year + 1900,
+                           .month = utc_tm.tm_mon + 1,
+                           .day = utc_tm.tm_mday,
+                           .hour = utc_tm.tm_hour,
+                           .minute = utc_tm.tm_min,
+                           .second = utc_tm.tm_sec,
+                           .subsecond_nanos = 0};
     int tz_offset_sec = 0;
     if (arguments.size() == 1 && !arguments[0].IsNull()) {
-      struct tm utc_tm = {};
-      platform::GmTime(static_cast<int64_t>(utc_now), &utc_tm);
-      const CivilTime utc_ct{.year = utc_tm.tm_year + 1900,
-                             .month = utc_tm.tm_mon + 1,
-                             .day = utc_tm.tm_mday,
-                             .hour = utc_tm.tm_hour,
-                             .minute = utc_tm.tm_min,
-                             .second = utc_tm.tm_sec,
-                             .subsecond_nanos = 0};
       ASSIGN_OR_RETURN(int, parsed_offset,
                        (ParseTimeZoneOffset(raw_str(arguments[0]), &utc_ct,
+                                            /*at_utc=*/true)));
+      tz_offset_sec = parsed_offset;
+    } else {
+      ASSIGN_OR_RETURN(int, parsed_offset,
+                       (ParseTimeZoneOffset(GetDefaultTimeZone(), &utc_ct,
                                             /*at_utc=*/true)));
       tz_offset_sec = parsed_offset;
     }
@@ -2405,10 +2551,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     bool saw_true = false;
     bool saw_null = false;
-    // Collated LIKE rejects the '_' wildcard outright (validation error, not
-    // a per-row UNKNOWN).
+    // LIKE rejects a trailing unescaped backslash (and collated LIKE rejects
+    // the '_' wildcard) outright as a validation error, not a per-row UNKNOWN.
     if (operation == BinaryOperation::kLike ||
         operation == BinaryOperation::kNotLike) {
+      for (const Value& element : arr.ArrayElements()) {
+        if (!element.IsNull() && element.type == ValueType::kVarChar &&
+            HasTrailingUnescapedBackslash(element.value.varchar_value)) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "generic::out_of_range: LIKE pattern ends with a backslash");
+        }
+      }
       if (any_ci) {
         for (const Value& element : arr.ArrayElements()) {
           if (!element.IsNull() && element.type == ValueType::kVarChar &&
@@ -2428,7 +2582,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           operation == BinaryOperation::kNotEquals) {
         // Struct-encoded operands need positional three-valued equality;
         // raw string comparison would turn NULL fields into FALSE.
-        const int tri = ThreeValuedEquals(test_value, element);
+        ASSIGN_OR_RETURN(int, tri, ThreeValuedEquals(test_value, element));
         const bool is_null = tri < 0;
         const bool equal =
             operation == BinaryOperation::kEquals ? tri == 1 : tri == 0;
@@ -2446,13 +2600,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         }
         continue;
       }
-      Value result;
-      StatusOr<Value> cmp = TryBinary(operation, test_value, element);
-      if (!cmp.HasValue()) {
-        result = Value();
-      } else {
-        result = cmp.MoveValue();
-      }
+      ASSIGN_OR_RETURN(Value, result,
+                       TryBinary(operation, test_value, element));
       if (result.IsNull()) {
         saw_null = true;
         continue;
@@ -2841,8 +2990,28 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].type == ValueType::kArray) {
       std::vector<Value> flattened;
       std::string elem_type;
+      auto infer_elem_type = [](const Value& v) -> std::string {
+        switch (v.type) {
+          case ValueType::kInt64:
+            return v.IsUnsigned() ? "UINT64" : "INT64";
+          case ValueType::kDouble:
+            return "DOUBLE";
+          case ValueType::kVarChar:
+            return "STRING";
+          case ValueType::kDate:
+            return "DATE";
+          case ValueType::kArray:
+            return "ARRAY<" + v.ArrayElementSqlType() + ">";
+          default:
+            return "";
+        }
+      };
+      bool saw_nested_array = false;
+      std::vector<std::optional<Value>> pending;
+      pending.reserve(arguments[0].ArrayElements().size());
       for (const Value& elem : arguments[0].ArrayElements()) {
         if (elem.IsNull()) {
+          pending.emplace_back(std::nullopt);
           continue;
         }
         ASSIGN_OR_RETURN(
@@ -2851,17 +3020,32 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                           ConstantValueExp(arguments[1])})
                 ->TryEvaluate(Row(), Schema()));
         if (sub.IsNull()) {
+          pending.emplace_back(std::nullopt);
           continue;
         }
         if (sub.type == ValueType::kArray) {
+          saw_nested_array = true;
           if (elem_type.empty()) {
             elem_type = sub.ArrayElementSqlType();
           }
           for (const Value& inner : sub.ArrayElements()) {
-            flattened.push_back(inner);
+            if (elem_type.empty() && !inner.IsNull()) {
+              elem_type = infer_elem_type(inner);
+            }
+            pending.emplace_back(inner);
           }
         } else {
-          flattened.push_back(std::move(sub));
+          if (elem_type.empty()) {
+            elem_type = infer_elem_type(sub);
+          }
+          pending.emplace_back(std::move(sub));
+        }
+      }
+      for (auto& item : pending) {
+        if (item.has_value()) {
+          flattened.push_back(std::move(*item));
+        } else if (!saw_nested_array) {
+          flattened.emplace_back();
         }
       }
       return Value::Array(std::move(flattened), std::move(elem_type));
@@ -3384,20 +3568,43 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     tm.tm_hour = ct.hour;
     tm.tm_min = ct.minute;
     tm.tm_sec = ct.second;
-    platform::TimeGm(&tm);
-    std::array<char, 128> buf{};
+    const int64_t tm_epoch_sec = platform::TimeGm(&tm);
     // The civil fields are already shifted into the requested zone. Supply
     // its numeric offset explicitly because TimeGm calibrated the tm in UTC.
     ExpandNumericTimeZone(fmt, tz_offset_sec);
-    const size_t formatted =
-        platform::FormatTime(buf.data(), buf.size(), fmt.c_str(), &tm);
-    // strftime's 0 means both "expansion failed" and "legitimately empty
-    // output" (e.g. FORMAT_TIMESTAMP('', ts)); only the former is an error.
-    if (formatted == 0 && !FormatTimeYieldsEmpty(fmt)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "TIMESTAMP format produced no output: " + fmt);
+    // Expand %s/%Es/%Os arithmetically from UTC epoch seconds so strftime(3)
+    // does not reinterpret `tm` using the process's host TZ. For
+    // FORMAT_TIMESTAMP, undo the display-zone shift so %s renders the true UTC
+    // instant.
+    const int64_t epoch_sec = name_view == "format_timestamp"
+                                  ? (tm_epoch_sec - tz_offset_sec)
+                                  : tm_epoch_sec;
+    ExpandEpochSeconds(fmt, epoch_sec);
+    // strftime's 0 means both "buffer too small" and "legitimately empty
+    // output" (e.g. FORMAT_TIMESTAMP('', ts)); short-circuit empty formats,
+    // then grow the buffer up to the cap so long format strings succeed.
+    if (fmt.empty()) {
+      return Value(std::string{});
     }
-    return Value(std::string(buf.data()));
+    constexpr size_t kMaxFormatTimeBufSize = 1024 * 1024;
+    size_t buf_size = std::max<size_t>(128, fmt.size() + 64);
+    if (buf_size > kMaxFormatTimeBufSize) {
+      buf_size = kMaxFormatTimeBufSize;
+    }
+    std::vector<char> buf(buf_size);
+    while (true) {
+      const size_t formatted =
+          platform::FormatTime(buf.data(), buf.size(), fmt.c_str(), &tm);
+      if (formatted > 0) {
+        return Value(std::string(buf.data(), formatted));
+      }
+      if (buf.size() >= kMaxFormatTimeBufSize) {
+        break;
+      }
+      buf.resize(std::min(kMaxFormatTimeBufSize, buf.size() * 2));
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TIMESTAMP format produced no output: " + fmt);
   }
   if (name_view == "parse_timestamp") {
     if (arguments.size() < 2 || arguments.size() > 3) {
@@ -3441,8 +3648,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     tm.tm_year = 70;  // BigQuery: unspecified fields start at 1970-01-01.
     tm.tm_mon = 0;
     tm.tm_mday = 1;
+    bool saw_epoch = false;
     const char* parsed_end =
-        platform::ParseTime(input.c_str(), fmt.c_str(), &tm);
+        ParseTimeWithUtcEpoch(input.c_str(), fmt.c_str(), &tm, &saw_epoch);
     // Every input byte must have a matching format element; trailing garbage
     // is an error, not a silently accepted parse (matches PARSE_DATE).
     if (parsed_end == nullptr || *parsed_end != '\0') {
@@ -3456,13 +3664,36 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     ct.hour = tm.tm_hour;
     ct.minute = tm.tm_min;
     ct.second = tm.tm_sec;
+    if (ct.year < 1 || ct.year > 9999 || ct.month < 1 || ct.month > 12 ||
+        ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
+        ct.minute < 0 || ct.minute > 59 || ct.second < 0 || ct.second > 60) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIMESTAMP failed for: " + input);
+    }
+    const std::chrono::year_month_day parsed_ymd{
+        std::chrono::year{ct.year},
+        std::chrono::month{static_cast<unsigned>(ct.month)},
+        std::chrono::day{static_cast<unsigned>(ct.day)}};
+    if (!parsed_ymd.ok()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIMESTAMP failed for: " + input);
+    }
     // Resolve the zone offset AT the parsed civil time: the nullptr overload
     // assumed 2000-01-01, applying standard time to a summer DST date.
     int tz_offset_sec = 0;
     // "%z" (and the "%Ez" alias, folded above by T3929) records the input's
     // offset in tm_gmtoff: prefer it over the default/third-argument zone
     // (AST parity, GoogleSQL).
-    if (fmt.find("%z") != std::string::npos) {
+    if (saw_epoch) {
+      if (arguments.size() == 3) {
+        // Validate the explicit timezone argument even though %s denotes a
+        // timezone-independent UTC instant.
+        ASSIGN_OR_RETURN(int, parsed_zone_offset,
+                         (ParseTimeZoneOffset(raw_str(arguments[2]), &ct)));
+        (void)parsed_zone_offset;
+      }
+      tz_offset_sec = 0;
+    } else if (fmt.find("%z") != std::string::npos) {
       tz_offset_sec = static_cast<int>(platform::TmGmtoff(&tm));
     } else if (arguments.size() == 3) {
       ASSIGN_OR_RETURN(int, parsed_zone_offset,
@@ -3546,6 +3777,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       const auto& interval = call.Args()[1]->AsIntervalExpression();
       int64_t amount = interval.Amount();
       std::string unit = to_lower(std::string(interval.Unit()));
+      if (!interval.RawAmount().empty()) {
+        const IntervalValue& iv = interval.GetIntervalValue();
+        if (unit == "year" || unit == "years" || unit == "quarter" ||
+            unit == "quarters" || unit == "month" || unit == "months") {
+          amount = iv.months;
+          unit = "month";
+        } else if (unit == "week" || unit == "weeks" || unit == "day" ||
+                   unit == "days") {
+          amount = iv.days;
+          unit = "day";
+        }
+      }
       double sec_amount = 0.0;
       bool is_fractional_second = false;
       if (unit == "second" || unit == "seconds") {
@@ -3795,7 +4038,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     struct tm tm = {};
     tm.tm_year = 70;
     tm.tm_mday = 1;
-    const char* res = platform::ParseTime(val.c_str(), fmt.c_str(), &tm);
+    const char* res =
+        ParseTimeWithUtcEpoch(val.c_str(), fmt.c_str(), &tm, nullptr);
     if (res == nullptr || *res != '\0') {
       return StatusError(StatusCode::kInvalidArgument,
                          "failed to parse date: " + val);
@@ -4038,16 +4282,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     std::string s2 = raw_str(arguments[1]);
     double time_frac1 = 0.0;
     double time_frac2 = 0.0;
-    int h = 0, m = 0, s = 0;
+    int h1 = 0;
+    int min1 = 0;
+    int s1_sec = 0;
     if (s1.size() > 11 &&
         sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
-            s1.c_str() + 11, "%d:%d:%d", &h, &m, &s) >= 2) {
-      time_frac1 = (h * 3600 + m * 60 + s) / 86400.0;
+            s1.c_str() + 11, "%d:%d:%d", &h1, &min1, &s1_sec) >= 2) {
+      time_frac1 = (h1 * 3600 + min1 * 60 + s1_sec) / 86400.0;
     }
+    int h2 = 0;
+    int min2 = 0;
+    int s2_sec = 0;
     if (s2.size() > 11 &&
         sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
-            s2.c_str() + 11, "%d:%d:%d", &h, &m, &s) >= 2) {
-      time_frac2 = (h * 3600 + m * 60 + s) / 86400.0;
+            s2.c_str() + 11, "%d:%d:%d", &h2, &min2, &s2_sec) >= 2) {
+      time_frac2 = (h2 * 3600 + min2 * 60 + s2_sec) / 86400.0;
     }
 
     double day_diff = (d1 + time_frac1) - (d2 + time_frac2);
@@ -4370,10 +4619,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const StringArgView suffix(arguments[1]);
     return Value(text.view.ends_with(suffix.view));
   }
-  if (name_view == "strpos") {
+  if (name_view == "strpos" || name_view == "byte_strpos") {
     if (arguments.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "STRPOS requires 2 arguments");
+                         name_view == "byte_strpos"
+                             ? "BYTE_STRPOS requires 2 arguments"
+                             : "STRPOS requires 2 arguments");
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
@@ -4384,6 +4635,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value(int64_t{1});
     }
     size_t pos = text.view.find(needle.view);
+    if (name_view == "byte_strpos") {
+      if (pos == std::string_view::npos) {
+        return Value(int64_t{0});
+      }
+      return Value(static_cast<int64_t>(pos + 1));
+    }
     // STRPOS counts code points, so only a match starting at a code-point
     // boundary is meaningful; skip matches at UTF-8 continuation bytes.
     while (pos != std::string_view::npos && pos > 0 &&
@@ -5172,7 +5429,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     return Value(found);
   }
 
-  if (name_view == "regexp_match") {
+  if (name_view == "regexp_match" || name_view == "byte_regexp_match") {
     if (arguments.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "REGEXP_MATCH requires 2 arguments");
@@ -5183,7 +5440,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const std::string s = raw_str(arguments[0]);
     const std::string pat = raw_str(arguments[1]);
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(pat));
+      ASSIGN_OR_RETURN(std::regex, re,
+                       name_view == "byte_regexp_match"
+                           ? CompileCheckedRegex(pat)
+                           : CompileCheckedUtf8Regex(pat));
       return Value(std::regex_match(s, re));
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -5228,7 +5488,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const std::string s = raw_str(arguments[0]);
     const std::string pat = raw_str(arguments[1]);
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(pat));
+      ASSIGN_OR_RETURN(std::regex, re,
+                       name_view == "byte_regexp_extract_all"
+                           ? CompileCheckedRegex(pat)
+                           : CompileCheckedUtf8Regex(pat));
       std::vector<Value> results;
       std::sregex_iterator it(s.begin(), s.end(), re);
       std::sregex_iterator end;
@@ -5257,7 +5520,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
   }
 
-  if (name_view == "regexp_extract" || name_view == "regexp_substr") {
+  if (name_view == "regexp_extract" || name_view == "regexp_substr" ||
+      name_view == "byte_regexp_extract") {
     // T2235: REGEXP_SUBSTR is the GoogleSQL synonym of REGEXP_EXTRACT.
     if (arguments.size() < 2 || arguments.size() > 4) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -5280,14 +5544,25 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           StatusCode::kInvalidArgument,
           "REGEXP_EXTRACT position and occurrence must be positive");
     }
-    const auto offsets = utf8_offsets(s);
-    const size_t total_cps = offsets.size() - 1;
-    if (static_cast<uint64_t>(pos_arg) > total_cps + 1) {
-      return Value();
+    const bool byte_mode = (name_view == "byte_regexp_extract");
+    size_t byte_start = 0;
+    if (byte_mode) {
+      if (static_cast<uint64_t>(pos_arg) > s.size() + 1) {
+        return Value();
+      }
+      byte_start = static_cast<size_t>(pos_arg - 1);
+    } else {
+      const auto offsets = utf8_offsets(s);
+      const size_t total_cps = offsets.size() - 1;
+      if (static_cast<uint64_t>(pos_arg) > total_cps + 1) {
+        return Value();
+      }
+      byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
     }
-    const size_t byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(pat));
+      ASSIGN_OR_RETURN(
+          std::regex, re,
+          byte_mode ? CompileCheckedRegex(pat) : CompileCheckedUtf8Regex(pat));
       const char* const search_begin = s.data() + byte_start;
       const char* const search_end = s.data() + s.size();
       std::cregex_iterator it(search_begin, search_end, re);
@@ -5312,7 +5587,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
   }
 
-  if (name_view == "regexp_replace") {
+  if (name_view == "regexp_replace" || name_view == "byte_regexp_replace") {
     if (arguments.size() != 3) {
       return StatusError(StatusCode::kInvalidArgument,
                          "REGEXP_REPLACE requires 3 arguments");
@@ -5332,8 +5607,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
     }
     try {
-      ASSIGN_OR_RETURN(std::string, replaced,
-                       ReplaceCheckedRegex(views[0], views[1], views[2]));
+      const bool byte_mode = (name_view == "byte_regexp_replace");
+      ASSIGN_OR_RETURN(
+          std::string, replaced,
+          ReplaceCheckedRegex(views[0], views[1], views[2], byte_mode));
       return Value(std::move(replaced));
     } catch (...) {
       return StatusError(
@@ -5467,11 +5744,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     std::string s = raw_str(arguments[0]);
     size_t first_char = 0;
     while (first_char < s.size() &&
-           (std::isspace(static_cast<unsigned char>(s[first_char])) != 0)) {
+           (std::isalpha(static_cast<unsigned char>(s[first_char])) == 0)) {
       ++first_char;
     }
-    if (first_char >= s.size() ||
-        (std::isalpha(static_cast<unsigned char>(s[first_char])) == 0)) {
+    if (first_char >= s.size()) {
       return Value(std::string());
     }
     std::string res;
@@ -6964,7 +7240,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                          "ARRAY_IS_DISTINCT requires an array");
     }
     const auto& elements = arr.ArrayElements();
-    auto same = [](const Value& a, const Value& b) {
+    auto same = [](const Value& a, const Value& b) -> StatusOr<bool> {
       if (a.IsNull() && b.IsNull()) {
         return true;
       }
@@ -6979,16 +7255,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           std::isnan(b.value.double_value)) {
         return true;
       }
-      try {
-        StatusOr<Value> cmp = TryBinary(BinaryOperation::kEquals, a, b);
-        return cmp.HasValue() && cmp.Value().Truthy();
-      } catch (...) {
-        return false;
-      }
+      ASSIGN_OR_RETURN(Value, cmp, TryBinary(BinaryOperation::kEquals, a, b));
+      return cmp.Truthy();
     };
     for (size_t i = 0; i < elements.size(); ++i) {
       for (size_t j = i + 1; j < elements.size(); ++j) {
-        if (same(elements[i], elements[j])) {
+        ASSIGN_OR_RETURN(bool, is_same, same(elements[i], elements[j]));
+        if (is_same) {
           return Value(int64_t{0});
         }
       }
@@ -7175,22 +7448,22 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires ARRAY arguments");
     }
-    auto equals = [](const Value& left, const Value& right) {
-      try {
-        StatusOr<Value> cmp = TryBinary(BinaryOperation::kEquals, left, right);
-        return cmp.HasValue() && cmp.Value().Truthy();
-      } catch (...) {
-        return false;
-      }
+    auto equals = [](const Value& left, const Value& right) -> StatusOr<bool> {
+      ASSIGN_OR_RETURN(Value, cmp,
+                       TryBinary(BinaryOperation::kEquals, left, right));
+      return cmp.Truthy();
     };
     const auto& haystack = input.ArrayElements();
     bool matched = false;
     if (name_view == "array_includes") {
       matched = false;
       for (const Value& element : haystack) {
-        if (!element.IsNull() && equals(element, target)) {
-          matched = true;
-          break;
+        if (!element.IsNull()) {
+          ASSIGN_OR_RETURN(bool, eq, equals(element, target));
+          if (eq) {
+            matched = true;
+            break;
+          }
         }
       }
     } else {
@@ -7207,9 +7480,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         }
         bool found = false;
         for (const Value& element : haystack) {
-          if (!element.IsNull() && equals(element, wanted)) {
-            found = true;
-            break;
+          if (!element.IsNull()) {
+            ASSIGN_OR_RETURN(bool, eq, equals(element, wanted));
+            if (eq) {
+              found = true;
+              break;
+            }
           }
         }
         if (name_view == "array_includes_any") {

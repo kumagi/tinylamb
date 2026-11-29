@@ -1714,8 +1714,9 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, DOUBLE, DOUBLE>>[unknown order:
 
 [name=analytic_avg_range_preceding_following_small_and_special_order_keys_desc]
 [labels=analytic_avg_over_range_between_preceding_and_following]
-[parameters=1.79769e+308 as max_double_val,
-            cast("+inf" as double) as pos_inf]
+[parameters=-1.79769e+308 as min_double_val,
+            cast("nan" as double) as nan,
+            cast("-inf" as double) as neg_inf]
 SELECT double_val, int64_val,
        avg(int64_val) OVER (
          ORDER BY double_val DESC
@@ -1725,18 +1726,24 @@ SELECT double_val, int64_val,
          ORDER BY double_val DESC
          RANGE BETWEEN 9223372036854775807 PRECEDING AND 1 FOLLOWING
        )
-FROM (SELECT @max_double_val double_val, NULL int64_val UNION ALL
+FROM (SELECT @min_double_val double_val, NULL int64_val UNION ALL
       SELECT 1,                          1 UNION ALL
       SELECT 2,                          2 UNION ALL
       SELECT 3,                          3 UNION ALL
-      SELECT @pos_inf,                   4)
+      SELECT @nan,                       4 UNION ALL
+      SELECT @neg_inf,                   5 UNION ALL
+      SELECT @neg_inf,                   6 UNION ALL
+      SELECT NULL,                       8)
 --
 ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, DOUBLE, DOUBLE>>[unknown order:
-  {inf, 4, 4, 4},
-  {1.79769e+308, NULL, NULL, NULL},
   {3, 3, 2, 2.5},
   {2, 2, 2, 2},
-  {1, 1, 1.5, 2}
+  {1, 1, 1.5, 2},
+  {-1.79769e+308, NULL, NULL, NULL},
+  {-inf, 5, 5.5, 5.5},
+  {-inf, 6, 5.5, 5.5},
+  {nan, 4, 4, 4},
+  {NULL, 8, 8, 8}
 ]
 ==
 

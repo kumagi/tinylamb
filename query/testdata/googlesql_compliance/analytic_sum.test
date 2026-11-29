@@ -2369,7 +2369,7 @@ ARRAY<STRUCT<bool_val BOOL, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_orderby_bool_nulls_first]
+[name=analytic_sum_range_preceding_orderby_double_nulls_first]
 [labels=analytic_sum_over_range_between_preceding]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2393,7 +2393,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ==
 
 
-[name=analytic_sum_range_preceding_orderby_bool_nulls_last]
+[name=analytic_sum_range_preceding_orderby_double_nulls_last]
 [labels=analytic_sum_over_range_between_preceding]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2416,7 +2416,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_orderby_bool_nulls_first]
+[name=analytic_sum_range_following_orderby_double_nulls_first]
 [labels=analytic_sum_over_range_between_following]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2439,7 +2439,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_orderby_bool_nulls_last]
+[name=analytic_sum_range_following_orderby_double_nulls_last]
 [labels=analytic_sum_over_range_between_following]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2462,7 +2462,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_preceding_orderby_bool_nulls_last]
+[name=analytic_sum_range_preceding_preceding_orderby_double_nulls_last]
 [labels=analytic_sum_over_range_between_following]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2483,7 +2483,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_preceding_orderby_bool_nulls_first]
+[name=analytic_sum_range_preceding_preceding_orderby_double_nulls_first]
 [labels=analytic_sum_over_range_between_following]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2506,7 +2506,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_following_orderby_bool_nulls_last]
+[name=analytic_sum_range_following_following_orderby_double_nulls_last]
 [labels=analytic_sum_over_range_between_following]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2529,7 +2529,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_following_orderby_bool_nulls_first]
+[name=analytic_sum_range_following_following_orderby_double_nulls_first]
 [labels=analytic_sum_over_range_between_following]
 [required_features=ANALYTIC_FUNCTIONS,NULLS_FIRST_LAST_IN_ORDER_BY]
 SELECT double_val, int64_val,
@@ -2552,7 +2552,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_infinite_orderby_bool_nulls_last]
+[name=analytic_sum_range_preceding_infinite_orderby_double_nulls_last]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("-inf" as double) as neg_inf]
@@ -2591,7 +2591,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_preceding_infinite_orderby_bool_nulls_last]
+[name=analytic_sum_range_preceding_preceding_infinite_orderby_double_nulls_last]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("-inf" as double) as neg_inf]
@@ -2630,7 +2630,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_infinite_orderby_bool_nulls_first]
+[name=analytic_sum_range_preceding_infinite_orderby_double_nulls_first]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("inf" as double) as inf]
@@ -2669,7 +2669,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_preceding_preceding_infinite_orderby_bool_nulls_first]
+[name=analytic_sum_range_preceding_preceding_infinite_orderby_double_nulls_first]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("inf" as double) as inf]
@@ -2708,7 +2708,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_infinite_orderby_bool_nulls_last]
+[name=analytic_sum_range_following_infinite_orderby_double_nulls_last]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("inf" as double) as inf]
@@ -2747,7 +2747,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_following_infinite_orderby_bool_nulls_last]
+[name=analytic_sum_range_following_following_infinite_orderby_double_nulls_last]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("inf" as double) as inf]
@@ -2786,7 +2786,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_infinite_orderby_bool_nulls_first]
+[name=analytic_sum_range_following_infinite_orderby_double_nulls_first]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("-inf" as double) as neg_inf]
@@ -2825,7 +2825,7 @@ ARRAY<STRUCT<double_val DOUBLE, int64_val INT64, INT64>>[unknown order:
 ]
 ==
 
-[name=analytic_sum_range_following_following_infinite_orderby_bool_nulls_first]
+[name=analytic_sum_range_following_following_infinite_orderby_double_nulls_first]
 [parameters=IEEE_DIVIDE(1, 0) as offset_val,
             cast("NaN" as double) as nan,
             cast("-inf" as double) as neg_inf]

@@ -50,9 +50,11 @@ stale edge cannot fabricate a phantom cycle.
 
 - On write-intent conflict or timeout, the caller unwinds and aborts the
   transaction (or compensates the in-flight statement).
-- The 5-second wait ceiling (`TINYLAMB_WRITE_INTENT_WAIT_MS`) resets whenever
-  the intent hands over to a new holder (`check_holder_progress`), so deep
-  queues that make forward progress do not time out.
+- By default, the 5-second wait ceiling (`TINYLAMB_WRITE_INTENT_WAIT_MS`)
+  resets whenever the intent hands over to a new holder
+  (`check_holder_progress`), so deep queues that make forward progress do not
+  time out. When the A/B hatch `TINYLAMB_INTENT_NO_PROGRESS_RESET` is set
+  (any value, including `0`), the wait keeps its entry-time deadline instead.
 - Version chains and write intents are sharded across 256 `VersionShard`s by
   `(page_id * 131 + slot) % 256`.
 

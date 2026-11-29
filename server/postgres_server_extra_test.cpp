@@ -58,11 +58,27 @@ TEST(PostgresServerExtraTest, TempObjectClassifierKeepsSevenWordSpelling) {
       PostgresServer::RegistersTempObject("CREATE TEMP VIEW v AS SELECT 1"));
   EXPECT_TRUE(PostgresServer::RegistersTempObject(
       "CREATE OR REPLACE TEMP CONSTANT c AS 1"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "CREATE TEMP PROCEDURE p() BEGIN SELECT 1; END"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "CREATE OR REPLACE TEMPORARY TRIGGER trg BEFORE INSERT ON t"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "CREATE TEMP TYPE my_type AS STRUCT<x INT64>"));
 
   EXPECT_FALSE(PostgresServer::RegistersTempObject("SELECT 1"));
   EXPECT_FALSE(PostgresServer::RegistersTempObject("CREATE TABLE t(x INT64)"));
   EXPECT_FALSE(PostgresServer::RegistersTempObject(
       "CREATE OR REPLACE TABLE t(x INT64)"));
+}
+
+TEST(PostgresServerExtraTest,
+     StripLeadingCommentsTerminatesLineCommentsOnCarriageReturn) {
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "-- init\rCREATE TEMP VIEW v AS SELECT 1"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "# init\rCREATE TEMP VIEW v AS SELECT 1"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "-- line1\r# line2\rCREATE TEMP VIEW v AS SELECT 1"));
 }
 
 bool SendAll(int fd, const std::string& bytes) {

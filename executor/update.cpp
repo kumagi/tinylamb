@@ -105,7 +105,7 @@ class UpdatePreimageCache {
 }  // namespace
 
 bool Update::Execute(Row* dst, RowPosition* rp) {
-  if (finished_) {
+  if (finished_ || GetStatus() != Status::kSuccess) {
     return false;
   }
   uint64_t pull_steps = 0;

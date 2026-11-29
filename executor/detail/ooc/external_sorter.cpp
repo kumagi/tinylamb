@@ -173,7 +173,8 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
 bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
   const char* disable_env =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
-  if (disable_env != nullptr && std::strcmp(disable_env, "1") == 0) {
+  if (disable_env != nullptr && disable_env[0] != '\0' &&
+      disable_env[0] != '0') {
     return false;
   }
   const size_t n = rows->size();

@@ -210,6 +210,11 @@ IndexScanIterator::IndexScanIterator(
       begin_key.size() == index.sc_.key_.size() && begin_key == end_key;
   if (!resolve_head_) {
     iter_.EnableStableLeafCache();
+  } else {
+    // Descending LsmIndexIterator enables stable_leaf_cache_ by default;
+    // resolve-head DML scans must perform live reads so vanished keys are
+    // detected and skipped via the empty-list sentinel.
+    iter_.DisableStableLeafCache();
   }
   if (!resolve_head_ && !exact_point &&
       (index_read_lock_.HoldsLock() ||
@@ -373,11 +378,13 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
       return;
     }
     std::string value_copy;
-    std::string_view encoded_value =
-        iter_.stable_leaf_cache_
-            ? (iter_.HasCachedEntry() ? iter_.CachedValue(iter_.idx_)
-                                      : std::string_view{})
-            : std::string_view(value_copy = iter_.Value());
+    const auto read_current_value = [&]() -> std::string_view {
+      return iter_.stable_leaf_cache_
+                 ? (iter_.HasCachedEntry() ? iter_.CachedValue(iter_.idx_)
+                                           : std::string_view{})
+                 : std::string_view(value_copy = iter_.Value());
+    };
+    std::string_view encoded_value = read_current_value();
     if (iter_.GetStatus() != Status::kSuccess) {
       status_ = iter_.GetStatus();
       Clear();
@@ -406,8 +413,7 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
         Clear();
         return;
       }
-      value_copy = iter_.Value();
-      encoded_value = value_copy;
+      encoded_value = read_current_value();
       if (iter_.GetStatus() != Status::kSuccess) {
         status_ = iter_.GetStatus();
         Clear();
@@ -668,20 +674,21 @@ void IndexScanIterator::DecodeVisibleRow(std::string_view image) const {
     }
   }
   // Length-prefixed page images: decoded by offsets, never as C strings.
-  if (projection_) {
-    const auto st = current_row_.TryDeserializeProjected(
-        image.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-        table_.schema_, *projection_);
-    if (!st.HasValue()) {
-      status_ = st.GetStatus();
-      const_cast<IndexScanIterator*>(this)->Clear();
-      current_row_.Clear();
-      return;
-    }
-  } else {
-    current_row_.Deserialize(
-        image.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-        table_.schema_);
+  const auto st =
+      projection_
+          ? current_row_.TryDeserializeProjected(
+                image
+                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                table_.schema_, *projection_)
+          : current_row_.TryDeserialize(
+                image
+                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                table_.schema_);
+  if (!st.HasValue()) {
+    status_ = st.GetStatus();
+    const_cast<IndexScanIterator*>(this)->Clear();
+    current_row_.Clear();
+    return;
   }
   ++rows_decoded_;
   if (index_.RetainsDeletedEntries() &&
@@ -849,15 +856,10 @@ bool IndexScanIterator::TryReadIndexOnly(Row* dst) const {
   //    snapshot sees.  Same-key updates rewrite the entry's INCLUDE payload
   //    when they install the new committed image, so the payload is exactly
   //    that image.
-  //  * A chain appearing mid-scan belongs to a writer whose commit postdates
-  //    this snapshot: the entry's pre-write image is what the snapshot must
-  //    see, so the memoized verdict cannot serve a wrong version.
-  const page_id_t page_id = pos_.page_id;
-  if (page_id != chain_checked_page_) {
-    chain_checked_free_ = !txn_.HasPageVersionChains(page_id);
-    chain_checked_page_ = page_id;
-  }
-  if (!chain_checked_free_) {
+  // Probe the page's version-chain state live on each call rather than
+  // memoizing across entries: if a writer installs a version chain on this
+  // page mid-scan, fall back to MVCC resolution immediately.
+  if (txn_.HasPageVersionChains(pos_.page_id)) {
     return false;
   }
   // Row::IsValid() is exactly "values_ is non-empty", so a zero-column

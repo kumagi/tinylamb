@@ -199,7 +199,7 @@ TEST_F(FragmentAuditTest, NullKeyNeverSatisfiesKeyRange) {
   // hand: the key blob is the bare kNull tag and the entry holds the row.
   std::vector<std::pair<std::string, RowEntry>> mem;
   mem.reserve(rows.size());
-for (const Row& row : rows) {
+  for (const Row& row : rows) {
     mem.emplace_back(row.EncodeKeyMemcomparableFormat(schema), RowEntry(row));
   }
   const std::vector<ArtifactRef> artifacts{
@@ -394,6 +394,85 @@ TEST_F(FragmentAuditTest, EmptyStringVarcharRangeBoundIsHonored) {
           << "artifact kind " << static_cast<int>(artifact.kind);
     }
   }
+}
+
+TEST_F(FragmentAuditTest, MaterializeKeyValueDeclinesUnsupportedConjuncts) {
+  Fragment fragment;
+  fragment.conjuncts.push_back({.kind = ConjunctKind::kCompare,
+                                .col = 0,
+                                .op = CompareOp::kEq,
+                                .literal_kind = LiteralKind::kDoubleBits,
+                                .int64_literal = 0,
+                                .bytes_literal = {},
+                                .in_literals = {},
+                                .bytes_literal_hi = {}});
+
+  for (const auto& artifact : Artifacts()) {
+    auto exec = Execute(Runtime::kNative, {artifact}, fragment, schema_);
+    auto kv =
+        MaterializeKeyValue(Runtime::kNative, {artifact}, fragment, schema_, 1);
+
+    ASSERT_TRUE(exec.HasValue());
+    EXPECT_EQ(exec.Value().coverage, Coverage::kPartial);
+    EXPECT_EQ(exec.Value().residual_conjuncts, std::vector<size_t>({0}));
+    EXPECT_FALSE(kv.HasValue());
+    EXPECT_EQ(kv.GetStatus(), Status::kNotImplemented);
+  }
+}
+
+TEST_F(FragmentAuditTest,
+       QuoteClassifiesOpDictRleDictAndInterpAsCompressedScan) {
+  const Schema sc("q", {Column("k", ValueType::kInt64)});
+  Conjunct c;
+  c.kind = ConjunctKind::kCompare;
+  c.col = 0;
+  c.op = CompareOp::kEq;
+  c.int64_literal = 5;
+
+  for (const PaxChunk::Scheme scheme :
+       {PaxChunk::Scheme::kOpDict, PaxChunk::Scheme::kRleDict,
+        PaxChunk::Scheme::kInterp}) {
+    PaxChunk::Footer footer;
+    footer.row_group_count = 1;
+    footer.column_count = 1;
+    footer.row_counts = {4};
+    footer.column_offsets = {0};
+    footer.encodings = {static_cast<uint8_t>(scheme)};
+    footer.params = {1};
+    PaxChunk chunk(std::vector<char>(16, 0), std::move(footer));
+    ArtifactRef art;
+    art.kind = ArtifactRef::Kind::kChunk;
+    art.chunk = &chunk;
+    art.schema = &sc;
+
+    const std::vector<ConjunctQuote> quotes =
+        Quote(Runtime::kNative, {art}, {c});
+
+    ASSERT_EQ(quotes.size(), 1U);
+    EXPECT_EQ(quotes[0].klass, QuoteClass::kCompressedScan);
+  }
+}
+
+TEST_F(FragmentAuditTest, TopKFastPathUsesArtifactSchema) {
+  const Schema art_schema("t", {Column("s", ValueType::kVarChar)});
+  const Schema frag_schema("t", {Column("k", ValueType::kInt64)});
+  const SortedRun run = fuzz::MakeRun(
+      {Row({Value("alpha")}), Row({Value("beta")}), Row({Value("gamma")})},
+      art_schema);
+  auto built = PaxChunk::BuildFromSortedRun(run, art_schema, false);
+  ASSERT_TRUE(built.HasValue());
+  const PaxChunk chunk = std::move(built.Value());
+  ArtifactRef art;
+  art.kind = ArtifactRef::Kind::kChunk;
+  art.chunk = &chunk;
+  art.schema = &art_schema;
+  Fragment fragment;
+  fragment.top_k = TopKSpec{.col = 0, .k = 2, .descending = true};
+
+  auto result = Execute(Runtime::kNative, {art}, fragment, frag_schema);
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_TRUE(result.Value().top_k.empty());
 }
 
 }  // namespace

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -466,7 +467,7 @@ struct RangeTombstoneMark {
     const std::vector<int64_t>& xs);
 
 // RepeatedScore (AnalyticsWorkloads/UserRolesAndCommentJoins.lean:
-// sound_RepeatedScore): closed-form O(1) checked repeated addition of `v`
+// RepeatedScore_sound): closed-form O(1) checked repeated addition of `v`
 // starting at `acc` up to `reps` times; returns `(final_acc, completed_reps)`
 // where `completed_reps < reps` iff the next addition would overflow int64.
 [[nodiscard]] std::pair<int64_t, uint64_t> RepeatedScoreCheckedAdd(
@@ -519,10 +520,17 @@ struct RangeTombstoneMark {
 
 // ComplementGroups (sound_ComplementGroups): given the grand total sum over a
 // partition and the sum of the minority subset, returns the exact complement
-// group sum `grand_total - minority_sum`.
-[[nodiscard]] inline int64_t ComplementGroupSum(int64_t grand_total,
-                                                int64_t minority_sum) noexcept {
-  return grand_total - minority_sum;
+// group sum `grand_total - minority_sum`, or `std::nullopt` if the difference
+// overflows `int64_t`.
+[[nodiscard]] inline std::optional<int64_t> ComplementGroupSum(
+    int64_t grand_total, int64_t minority_sum) noexcept {
+  const __int128 diff =
+      static_cast<__int128>(grand_total) - static_cast<__int128>(minority_sum);
+  if (diff < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+      diff > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+    return std::nullopt;
+  }
+  return static_cast<int64_t>(diff);
 }
 
 // WitnessedBlockExtrema (sound_WitnessedExtrema, sound_CodeExtrema): returns

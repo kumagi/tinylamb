@@ -1037,7 +1037,10 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
 
   ScopedDb sdb("row_expr_fuzz");
   if (sdb.get() == nullptr) {
-    return "";  // resource pressure: skip the engine leg
+    if (verbose) {
+      std::cerr << "[row_expr_fuzz][skip] ScopedDb creation failed\n";
+    }
+    return report;  // resource pressure: skip engine leg, preserve prior report
   }
   Database& db = *sdb;
 
@@ -1215,8 +1218,8 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
       }
     }
 
-    auto check_dual_query = [&](const std::string& probe_sql,
-                                const char* tag) -> bool {
+    auto check_dual_query = [&](const std::string& probe_sql, const char* tag,
+                                bool expect_prepare_ok = true) -> bool {
       StatusOr<QueryResult> q0 = read_engine.Execute(read_ctx, probe_sql);
       StatusOr<QueryResult> q1 = rel_engine.Execute(read_ctx, probe_sql);
       if (!q0.HasValue() || !q1.HasValue()) {
@@ -1224,6 +1227,14 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
           report += std::string("[") + tag +
                     " PREPARE MISMATCH]\n  SQL: " + probe_sql + "\n";
           t.failure = std::string(tag) + " prepare mismatch";
+          return false;
+        }
+        if (expect_prepare_ok) {
+          report += std::string("[") + tag +
+                    " BOTH ENGINES REJECTED]\n  SQL: " + probe_sql +
+                    "\n  default=" + q0.GetStatus().GetMessage() +
+                    " relational=" + q1.GetStatus().GetMessage() + "\n";
+          t.failure = std::string(tag) + " both engines rejected";
           return false;
         }
         return true;
@@ -1317,7 +1328,8 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
     if (!check_dual_query("SELECT id FROM " + tab +
                               " WHERE 1 IN (SELECT s FROM " + tab +
                               " WHERE s IS NOT NULL) ORDER BY id;",
-                          "SUBQUERY-IN-TYPE-ERROR")) {
+                          "SUBQUERY-IN-TYPE-ERROR",
+                          /*expect_prepare_ok=*/false)) {
       return report;
     }
   }
@@ -1353,6 +1365,10 @@ std::string ReplayRowExprOracleTrace(const RowExprOracleTrace& trace,
   std::string report = RunRowExprOracleIteration(rng2, verbose, &fresh, config);
   if (fresh.matched_ids != trace.matched_ids) {
     return "tampered trace: matched_ids do not match regenerated run";
+  }
+  if (trace.engine_ran && !fresh.engine_ran) {
+    return "engine did not run on replay (recorded engine_ran=true; sql: " +
+           trace.predicate_sql + ")" + (report.empty() ? "" : "\n" + report);
   }
   if (report.empty()) {
     return "";

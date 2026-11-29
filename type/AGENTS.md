@@ -32,12 +32,16 @@ serializes through here; depends only on `common/`.
   handles qualified names (`users.id`).
 - `constraint.{hpp,cpp}` (`kNotNull/kUnique/kPrimaryKey`), `function.hpp`
   (catalog function signatures), `date.*`, `interval.*`.
-- `row_block_codec.{hpp,cpp}` — `RowBlockCodec`: self-describing arbitrary-length
-  `Row` / `RowPosition` serialization used by the executor OOC sinks
-  (`external_sorter`, `spillable_store`, `ooc_*_sink`, `chunk_codec`,
-  `recursive_partitioner`) and by `update.cpp` / `foreign_key.cpp`. `SpillStore`
-  itself stores raw byte blocks (no codec), and transaction write-set / MVCC
-  version spills write raw bytes through `SpillStore` without this codec.
+- `row_block_codec.{hpp,cpp}` — self-describing arbitrary-length `Row` / `Value`
+  serialization (`EncodeSpillValue`/`DecodeSpillValue`, `EncodeSpillRow`/
+  `DecodeSpillRow`, `EncodeRowBlock`/`DecodeRowBlock`, `WriteRowBlock`/
+  `ReadRowBlock`) used by the executor OOC sinks (`external_sorter`,
+  `spillable_store`, `ooc_*_sink`, `chunk_codec`, `recursive_partitioner`) and
+  by `update.cpp` / `foreign_key.cpp` (`RowPosition` persistence is handled
+  separately via fixed-size encoding in `executor/detail/ooc/chunk_codec.cpp`).
+  `SpillStore` itself stores raw byte blocks (no codec), and transaction
+  write-set / MVCC version spills write raw bytes through `SpillStore` without
+  this codec.
 
 ## Before reading code here
 

@@ -1,4 +1,5 @@
 import TinylambOpt.ProposedGoals.DistinctAggMergeContract
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dad8b0a17b
 
 /-!
 Proved
@@ -10,6 +11,7 @@ The reference model is defined in `TinylambOpt.ProposedGoals.DistinctAggMergeCon
 -/
 
 namespace TinylambOpt.ProposedProofs.DistinctAggMergeContract
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dad8b0a17b.V1 (addOpt_comm_apply foldl_addOpt_perm)
 
 open TinylambOpt.ProposedGoals.DistinctAggMergeContract
 
@@ -50,13 +52,7 @@ private theorem mem_foldl_dedup (x : V) : ∀ (parts : List (List V)) (acc : Lis
       rw [mem_foldl_dedup x ps (acc ++ dedup p)]
       simp [List.mem_append, or_assoc]
 
-private theorem addOpt_comm_apply (a : Option Int) (x y : V) :
-    addOpt (addOpt a x) y = addOpt (addOpt a y) x := by
-  cases a <;> cases x <;> cases y <;> simp [addOpt] <;> ac_rfl
 
-private theorem foldl_addOpt_perm {l₁ l₂ : List V} (h : l₁.Perm l₂) (a : Option Int) :
-    l₁.foldl addOpt a = l₂.foldl addOpt a :=
-  h.foldl_eq' (by intro x hx y hy z; exact addOpt_comm_apply z x y) a
 
 theorem sound : Goal := by
   intro parts

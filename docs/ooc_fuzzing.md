@@ -87,7 +87,7 @@ SIGINT/SIGTERM shutdown), so a running or interrupted campaign always reports
 recent progress; `--resume` adds to it and the buckets.
 `--max-traces N` caps the `seed-N.test` files kept per bucket (the sessions
 are still counted).  When the trace `--minimize` picked does not fail again
-on replay, the bucket gets an `UNREPRODUCED` marker (`replay holds` in
+on replay, the bucket gets an `UNREPRODUCED` marker (`unreproduced` in
 `report`) instead of a `minimized.test`: the finding depends on timing, so
 work from `seed-N.report.txt`.
 

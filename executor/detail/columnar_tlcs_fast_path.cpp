@@ -31,6 +31,7 @@
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/regex_guard.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
@@ -747,7 +748,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     const std::vector<Expression>& scan_predicates,
     const LSTableStore* resident_store_hint, ExecutionRuntime* runtime,
     bool publish_lstable_marker, const std::string& fold_cache_key,
-    std::chrono::steady_clock::time_point scan_begin) {
+    std::chrono::steady_clock::time_point scan_begin,
+    const RuntimeFilterGroup* stream_rf, std::optional<slot_t> stream_key_col) {
   static const bool dbg =
       ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr;
   auto dbg_bail = [&](const char* why) -> std::optional<Relation> {
@@ -968,6 +970,52 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
   const auto dir_begin = std::chrono::steady_clock::now();
   ASSIGN_OR_RETURN(std::vector<uint32_t>, candidate_blocks,
                    SelectCandidateBlocks(*tlcs, preds));
+  // Lean proof: lean/TinylambOpt/ResearchProofs/SF30ScalingAndJoinCliffs.lean
+  //   (SemiJoinDomainPushdownBeforeGroupBy)
+  const RuntimeFilterGroup* key_rf = nullptr;
+  if (stream_rf != nullptr && stream_key_col.has_value() && !is_group_all &&
+      key_specs.size() == 1 && key_specs[0].full_col == *stream_key_col &&
+      (key_specs[0].kind == ColKeyKind::kColInt64 ||
+       key_specs[0].kind == ColKeyKind::kColDate) &&
+      !stmt.HasLimit() && stmt.Offset() == 0) {
+    key_rf = stream_rf;
+    if (key_rf->RejectsAll()) {
+      candidate_blocks.clear();
+    } else if (!candidate_blocks.empty()) {
+      const uint32_t dg_count = tlcs->DirGroupCount();
+      const uint32_t dg_size = tlcs->DirGroupSize();
+      std::vector<std::shared_ptr<const TlcsFile::DirGroup>> rf_dgs(dg_count);
+      bool rf_dir_ok = true;
+      for (uint32_t g = 0; g < dg_count; ++g) {
+        auto grp_or = tlcs->GetDirGroup(g);
+        if (!grp_or.HasValue()) {
+          rf_dir_ok = false;
+          break;
+        }
+        rf_dgs[g] = std::move(grp_or.Value());
+      }
+      if (rf_dir_ok) {
+        std::vector<uint32_t> kept;
+        kept.reserve(candidate_blocks.size());
+        for (const uint32_t bidx : candidate_blocks) {
+          const auto& blk = rf_dgs[bidx / dg_size]->blocks[bidx % dg_size];
+          if (blk.row_count == 0) {
+            continue;
+          }
+          const auto& meta = blk.columns[*stream_key_col];
+          if (meta.encoding == TlcsColumnEncoding::kConstNull) {
+            continue;
+          }
+          if (!meta.has_null && meta.has_min_max && !meta.is_unsigned &&
+              key_rf->RejectRange(meta.min_int, meta.max_int)) {
+            continue;
+          }
+          kept.push_back(bidx);
+        }
+        candidate_blocks = std::move(kept);
+      }
+    }
+  }
   const double dir_ms = ColumnarMsSince(dir_begin);
 
   // Optional Stage 1 -> Stage 2 block survivor memo for CB-3: avoids
@@ -1599,7 +1647,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               const bool dense = (rows[0] == 0 && rows[n - 1] == n - 1);
               // Verify monotonic key order within the block while streaming.
               int64_t cur_k = kcells[rows[0]];
-              int64_t rmin = vcells[rows[0]];
+              bool cur_accepted = (key_rf == nullptr || !key_rf->Reject(cur_k));
+              int64_t rmin = cur_accepted ? vcells[rows[0]] : 0;
               int64_t rmax = rmin;
               auto flush_mm = [&](int64_t fk, int64_t lo, int64_t hi) {
                 if ((mb.shared_lo && fk == mb.min_k) ||
@@ -1615,15 +1664,22 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               if (dense) {
                 for (uint32_t r = 1; r < static_cast<uint32_t>(n); ++r) {
                   const int64_t kv = kcells[r];
-                  const int64_t vv = vcells[r];
                   if (kv == cur_k) {
-                    rmin = std::min(vv, rmin);
-                    rmax = std::max(vv, rmax);
+                    if (cur_accepted) {
+                      const int64_t vv = vcells[r];
+                      rmin = std::min(vv, rmin);
+                      rmax = std::max(vv, rmax);
+                    }
                   } else if (kv > cur_k) {
-                    flush_mm(cur_k, rmin, rmax);
+                    if (cur_accepted) {
+                      flush_mm(cur_k, rmin, rmax);
+                    }
                     cur_k = kv;
-                    rmin = vv;
-                    rmax = vv;
+                    cur_accepted = (key_rf == nullptr || !key_rf->Reject(kv));
+                    if (cur_accepted) {
+                      rmin = vcells[r];
+                      rmax = rmin;
+                    }
                   } else {
                     fallback_needed.store(true, std::memory_order_relaxed);
                     return;
@@ -1633,22 +1689,31 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 for (size_t i = 1; i < n; ++i) {
                   const uint32_t r = rows[i];
                   const int64_t kv = kcells[r];
-                  const int64_t vv = vcells[r];
                   if (kv == cur_k) {
-                    rmin = std::min(vv, rmin);
-                    rmax = std::max(vv, rmax);
+                    if (cur_accepted) {
+                      const int64_t vv = vcells[r];
+                      rmin = std::min(vv, rmin);
+                      rmax = std::max(vv, rmax);
+                    }
                   } else if (kv > cur_k) {
-                    flush_mm(cur_k, rmin, rmax);
+                    if (cur_accepted) {
+                      flush_mm(cur_k, rmin, rmax);
+                    }
                     cur_k = kv;
-                    rmin = vv;
-                    rmax = vv;
+                    cur_accepted = (key_rf == nullptr || !key_rf->Reject(kv));
+                    if (cur_accepted) {
+                      rmin = vcells[r];
+                      rmax = rmin;
+                    }
                   } else {
                     fallback_needed.store(true, std::memory_order_relaxed);
                     return;
                   }
                 }
               }
-              flush_mm(cur_k, rmin, rmax);
+              if (cur_accepted) {
+                flush_mm(cur_k, rmin, rmax);
+              }
             }
             mm_scanned.fetch_add(local_scanned, std::memory_order_relaxed);
             mm_matching.fetch_add(local_matching, std::memory_order_relaxed);
@@ -1907,6 +1972,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               QueryMemoryCharge blk_str_charge;
               PagedStringArena blk_arena(&blk_str_charge);
               int64_t cur_k = kcells[cand_rows[0]];
+              bool cur_accepted = (key_rf == nullptr || !key_rf->Reject(cur_k));
               run_aggs.clear();
               run_aggs.resize(plan_agg_specs.size());
               auto flush_run = [&](int64_t fk) -> Status {
@@ -1924,25 +1990,31 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               for (const uint32_t r : cand_rows) {
                 const int64_t kv = kcells[r];
                 if (kv != cur_k) {
-                  Status fst = flush_run(cur_k);
-                  if (fst != Status::kSuccess) {
-                    w_status[tid] = std::move(fst);
-                    return;
-                  }
-                  cur_k = kv;
-                  for (auto& st : run_aggs) {
-                    // Keep a small COUNT(DISTINCT) set allocated across runs:
-                    // a fresh one per group is one allocation per key (15M
-                    // for Q21).  A set that grew large is dropped instead,
-                    // since Clear() costs its capacity.
-                    std::unique_ptr<DistinctIntegerValues> keep =
-                        std::move(st.distinct_ints);
-                    st = RuntimeAggState{};
-                    if (keep != nullptr && keep->values.Size() <= 64) {
-                      keep->values.Clear();
-                      st.distinct_ints = std::move(keep);
+                  if (cur_accepted) {
+                    Status fst = flush_run(cur_k);
+                    if (fst != Status::kSuccess) {
+                      w_status[tid] = std::move(fst);
+                      return;
+                    }
+                    for (auto& st : run_aggs) {
+                      // Keep a small COUNT(DISTINCT) set allocated across runs:
+                      // a fresh one per group is one allocation per key (15M
+                      // for Q21).  A set that grew large is dropped instead,
+                      // since Clear() costs its capacity.
+                      std::unique_ptr<DistinctIntegerValues> keep =
+                          std::move(st.distinct_ints);
+                      st = RuntimeAggState{};
+                      if (keep != nullptr && keep->values.Size() <= 64) {
+                        keep->values.Clear();
+                        st.distinct_ints = std::move(keep);
+                      }
                     }
                   }
+                  cur_k = kv;
+                  cur_accepted = (key_rf == nullptr || !key_rf->Reject(kv));
+                }
+                if (!cur_accepted) {
+                  continue;
                 }
                 for (size_t a = 0; a < plan_agg_specs.size(); ++a) {
                   Status st = FoldRowIntoAggState(plan_agg_specs[a], col_ptrs,
@@ -1953,10 +2025,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   }
                 }
               }
-              Status last_st = flush_run(cur_k);
-              if (last_st != Status::kSuccess) {
-                w_status[tid] = std::move(last_st);
-                return;
+              if (cur_accepted) {
+                Status last_st = flush_run(cur_k);
+                if (last_st != Status::kSuccess) {
+                  w_status[tid] = std::move(last_st);
+                  return;
+                }
               }
             } else {
               QueryMemoryCharge blk_charge;
@@ -1964,6 +2038,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                                           false);
               for (const uint32_t r : cand_rows) {
                 const int64_t kv = kcells[r];
+                if (key_rf != nullptr && key_rf->Reject(kv)) {
+                  continue;
+                }
                 auto gid_or = btable.FindOrInsertNonNull(kv);
                 if (!gid_or.HasValue()) {
                   w_status[tid] = gid_or.GetStatus();

@@ -287,10 +287,16 @@ class LinearPrefixVM {
     return true;
   }
 
+  static constexpr size_t kMaxParseDepth = 64;
+
   static bool ParseSequence(std::string_view pattern, size_t& pos,
                             bool end_on_rparen, std::vector<Step>& steps,
                             uint8_t& next_capture, size_t& opt_count,
-                            bool& saw_end_anchor, bool& accept_prefix) {
+                            bool& saw_end_anchor, bool& accept_prefix,
+                            size_t depth = 0) {
+    if (depth > kMaxParseDepth) {
+      return false;
+    }
     const size_t n = pattern.size();
     while (pos < n) {
       const char c = pattern[pos];
@@ -321,7 +327,7 @@ class LinearPrefixVM {
           bool dummy_prefix = false;
           if (!ParseSequence(pattern, pos, /*end_on_rparen=*/true, inner,
                              next_capture, opt_count, dummy_anchor,
-                             dummy_prefix) ||
+                             dummy_prefix, depth + 1) ||
               pos >= n || pattern[pos] != ')') {
             return false;
           }
@@ -362,8 +368,8 @@ class LinearPrefixVM {
         bool dummy_anchor = false;
         bool dummy_prefix = false;
         if (!ParseSequence(pattern, pos, /*end_on_rparen=*/true, steps,
-                           next_capture, opt_count, dummy_anchor,
-                           dummy_prefix) ||
+                           next_capture, opt_count, dummy_anchor, dummy_prefix,
+                           depth + 1) ||
             pos >= n || pattern[pos] != ')') {
           return false;
         }
@@ -708,6 +714,7 @@ struct ReplacementProgram {
   std::optional<uint8_t> single_capture;
   uint8_t nsubmatch = 0;
   std::optional<LinearPrefixVM> prefix_vm;
+  bool has_dot = false;
 #ifdef TINYLAMB_HAVE_RE2
   std::unique_ptr<RE2> linear;
   bool anchored_both = false;
@@ -740,9 +747,11 @@ Status ApplyRewritePieces(const std::vector<RewritePiece>& pieces,
 }
 
 StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
-                                                std::string_view replacement) {
+                                                std::string_view replacement,
+                                                bool byte_mode) {
   ASSIGN_OR_RETURN(std::regex, compiled,
-                   CompileCheckedRegex(std::string(pattern)));
+                   byte_mode ? CompileCheckedRegex(std::string(pattern))
+                             : CompileCheckedUtf8Regex(std::string(pattern)));
   const size_t mark_count = compiled.mark_count();
   std::string format;
   // Each capture reference grows by one backslash and one brace; reserving
@@ -814,6 +823,7 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
       .single_capture = single_capture,
       .nsubmatch = nsubmatch,
       .prefix_vm = std::move(prefix_vm),
+      .has_dot = (pattern.find('.') != std::string_view::npos),
 #ifdef TINYLAMB_HAVE_RE2
       .linear = nullptr,
       .anchored_both = false,
@@ -843,11 +853,12 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
 }
 
 StatusOr<const ReplacementProgram*> LookupOrCompileReplacement(
-    std::string_view pattern, std::string_view replacement,
+    std::string_view pattern, std::string_view replacement, bool byte_mode,
     std::optional<ReplacementProgram>* temporary) {
   struct Entry {
     std::string pattern;
     std::string replacement;
+    bool byte_mode = false;
     ReplacementProgram program;
     size_t bytes = 0;
   };
@@ -862,12 +873,12 @@ StatusOr<const ReplacementProgram*> LookupOrCompileReplacement(
   static thread_local size_t used = 0;
   for (const auto& entry : cache) {
     if (entry && entry->pattern == pattern &&
-        entry->replacement == replacement) {
+        entry->replacement == replacement && entry->byte_mode == byte_mode) {
       return &entry->program;
     }
   }
   ASSIGN_OR_RETURN(ReplacementProgram, compiled,
-                   CompileReplacement(pattern, replacement));
+                   CompileReplacement(pattern, replacement, byte_mode));
   ++g_replacement_full_compiles;
   size_t bytes = pattern.size() + replacement.size() + compiled.format.size() +
                  (size_t{1} << 10);
@@ -898,6 +909,7 @@ StatusOr<const ReplacementProgram*> LookupOrCompileReplacement(
     auto& entry = cache[(head + count) % cache.size()].emplace(
         Entry{.pattern = std::string(pattern),
               .replacement = std::string(replacement),
+              .byte_mode = byte_mode,
               .program = std::move(compiled),
               .bytes = bytes});
     used += bytes;
@@ -931,9 +943,12 @@ struct FastRegexAstNode {
 };
 
 struct FastRegexParser {
+  static constexpr size_t kMaxNestingDepth = 64;
+
   std::string_view pat;
   size_t pos{0};
   bool aborted{false};
+  size_t depth{0};
 
   static void SetAsciiBit(std::array<uint64_t, 2>& cs, uint8_t b) noexcept {
     if (b < 64) {
@@ -1209,6 +1224,10 @@ struct FastRegexParser {
       return {};
     }
     if (c == '(') {
+      if (depth >= kMaxNestingDepth) {
+        aborted = true;
+        return {};
+      }
       ++pos;
       if (pos < pat.size() && pat[pos] == '?') {
         if (pos + 1 < pat.size() && pat[pos + 1] == ':') {
@@ -1218,7 +1237,9 @@ struct FastRegexParser {
           return {};
         }
       }
+      ++depth;
       FastRegexAstNode inner = ParseAlt();
+      --depth;
       if (aborted || pos >= pat.size() || pat[pos] != ')') {
         aborted = true;
         return {};
@@ -1715,7 +1736,8 @@ ContainsProgram BuildContainsProgram(std::string_view pattern,
       .nfa = std::nullopt,
       .stamp = 0,
   };
-  FastRegexParser parser{.pat = pattern, .pos = 0, .aborted = false};
+  FastRegexParser parser{
+      .pat = pattern, .pos = 0, .aborted = false, .depth = 0};
   FastRegexAstNode root;
   if (parser.Parse(&root)) {
     std::vector<std::string> mand = ExtractMandatoryLiterals(root);
@@ -1744,10 +1766,18 @@ bool ExecuteContainsProgram(const ContainsProgram& prog,
 
 }  // namespace
 
+StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern) {
+  if (pattern.find('.') == std::string::npos) {
+    return CompileCheckedRegex(pattern);
+  }
+  return regex_guard_detail::CompileCheckedPattern<Utf8RegexPattern>(pattern);
+}
+
 StatusOr<bool> CheckedRegexContains(std::string_view input,
                                     std::string_view pattern) try {
   if (FastRegexDisabledFlag().load(std::memory_order_relaxed)) {
-    ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(std::string(pattern)));
+    ASSIGN_OR_RETURN(std::regex, re,
+                     CompileCheckedUtf8Regex(std::string(pattern)));
     return std::regex_search(input.begin(), input.end(), re);
   }
 
@@ -1760,7 +1790,8 @@ StatusOr<bool> CheckedRegexContains(std::string_view input,
     }
   }
 
-  ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(std::string(pattern)));
+  ASSIGN_OR_RETURN(std::regex, re,
+                   CompileCheckedUtf8Regex(std::string(pattern)));
   ContainsProgram built = BuildContainsProgram(pattern, std::move(re));
   if (pattern.size() <= 4096) {
     size_t victim = 0;
@@ -1802,6 +1833,9 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
   if (return_position != 0 && return_position != 1) {
     return StatusError(StatusCode::kInvalidArgument,
                        "REGEXP_INSTR occurrence_position must be 0 or 1");
+  }
+  if (pattern.empty()) {
+    return int64_t{0};
   }
 
   // Validate repetition on the source pattern. The wildcard expansion has
@@ -1862,9 +1896,9 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
 StatusOr<std::optional<DelimitedRegexCapture>> DescribeDelimitedRegexCapture(
     std::string_view pattern, std::string_view replacement) try {
   std::optional<ReplacementProgram> temporary;
-  ASSIGN_OR_RETURN(
-      const ReplacementProgram*, program,
-      LookupOrCompileReplacement(pattern, replacement, &temporary));
+  ASSIGN_OR_RETURN(const ReplacementProgram*, program,
+                   LookupOrCompileReplacement(pattern, replacement,
+                                              /*byte_mode=*/false, &temporary));
   if (!program->prefix_vm || !program->single_capture) {
     return std::nullopt;
   }
@@ -1877,7 +1911,8 @@ StatusOr<std::optional<DelimitedRegexCapture>> DescribeDelimitedRegexCapture(
 StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
                                                    std::string_view pattern,
                                                    std::string_view replacement,
-                                                   std::string* scratch) try {
+                                                   std::string* scratch,
+                                                   bool byte_mode) try {
   if (scratch == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null scratch buffer in regular expression replacement");
@@ -1888,9 +1923,13 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
   std::optional<ReplacementProgram> temporary;
   ASSIGN_OR_RETURN(
       const ReplacementProgram*, program,
-      LookupOrCompileReplacement(pattern, replacement, &temporary));
+      LookupOrCompileReplacement(pattern, replacement, byte_mode, &temporary));
 
-  if (program->prefix_vm.has_value()) {
+  // LinearPrefixVM is byte-oriented; in STRING mode when the pattern contains
+  // '.' and the input has non-ASCII bytes, fall through to the UTF-8-dot-
+  // expanded std::regex so '.' consumes a full UTF-8 code point.
+  if (program->prefix_vm.has_value() &&
+      (byte_mode || !program->has_dot || IsAllAscii(input))) {
     std::array<std::string_view, 10> captures{};
     if (!program->prefix_vm->Match(input, captures)) {
       return input;
@@ -1904,7 +1943,12 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
   }
 
 #ifdef TINYLAMB_HAVE_RE2
-  if (program->linear) {
+  // RE2 runs in Latin1 (byte-oriented) mode; in STRING mode when the pattern
+  // contains '.' and the input has non-ASCII bytes, fall through to the
+  // UTF-8-dot-expanded std::regex so '.' consumes a full code point. In BYTES
+  // mode (byte_mode == true), '.' matches a single byte, matching RE2 Latin1.
+  if (program->linear &&
+      (byte_mode || !program->has_dot || IsAllAscii(input))) {
     const absl::string_view input_sp(input.data(), input.size());
     if (program->anchored_both) {
       std::array<absl::string_view, 10> submatches{};
@@ -1954,11 +1998,12 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
 
 StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
                                           std::string_view pattern,
-                                          std::string_view replacement) try {
+                                          std::string_view replacement,
+                                          bool byte_mode) try {
   std::string scratch;
-  ASSIGN_OR_RETURN(
-      std::string_view, view,
-      ReplaceCheckedRegexView(input, pattern, replacement, &scratch));
+  ASSIGN_OR_RETURN(std::string_view, view,
+                   ReplaceCheckedRegexView(input, pattern, replacement,
+                                           &scratch, byte_mode));
   if (!scratch.empty() && view.data() == scratch.data() &&
       view.size() == scratch.size()) {
     return scratch;

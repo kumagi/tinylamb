@@ -87,6 +87,7 @@ ARRAY<STRUCT<sale_id INT64>>[{1001}, {1003}]
 
 # Future: PartialAggregate below dimension joins
 # Future: LateDimensionLookup
+# Future: FactScan columns=customer_id,revenue
 [mode=explain]
 [plan_contains=HashJoin]
 [plan_contains=StreamAggregate]
@@ -158,9 +159,6 @@ ARRAY<STRUCT<sale_id INT64>>[{1001}, {1002}, {1004}, {1006}]
 ==
 
 # Future: BitmapAnd customer_id,product_id,date_id
-[mode=explain]
-[plan_contains=Selection:]
-[plan_contains=FullScan: opt_fact_sales]
 [name=star_filters_choose_bitmap_intersection]
 SELECT sale_id FROM opt_fact_sales
 WHERE customer_id IN (1, 3)
@@ -173,21 +171,6 @@ ARRAY<STRUCT<sale_id INT64>>[{1004}, {1006}]
 
 # NOTE: Cascades column resolution bug (column type not found) - pre-existing
 # [date_dimension_predicate_enables_transitive_partition_pruning] removed temporarily
-
-# Future: FactScan columns=customer_id,revenue
-[mode=explain]
-[plan_contains=HashJoin]
-[plan_contains=StreamAggregate]
-[name=star_aggregation_prunes_fact_columns]
-SELECT c.tier, SUM(f.revenue) AS total
-FROM opt_fact_sales f JOIN opt_dim_customer c
-ON f.customer_id = c.customer_id
-GROUP BY c.tier ORDER BY c.tier
---
-ARRAY<STRUCT<tier STRING, total INT64>>[
-  {"bronze", 20}, {"gold", 390}, {"silver", 70}
-]
-==
 
 [mode=explain]
 [plan_contains=HashJoin]

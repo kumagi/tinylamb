@@ -18,7 +18,6 @@
 // Created by kumagi on 22/05/04.
 //
 
-#include "common/platform/process.hpp"
 #include "page_storage.hpp"
 
 #include <algorithm>
@@ -37,6 +36,7 @@
 
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "recovery/log_record.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -92,7 +92,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
   auto tm =
       std::make_unique<TransactionManager>(pm.get(), logger.get(), rm.get());
   size_t checkpoint_interval = 10;
-  const char* ckpt_env = ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
+  const char* ckpt_env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
   if (ckpt_env != nullptr && ckpt_env[0] != '\0') {
     // strtoull wraps a leading '-' to ULLONG_MAX and accepts '+' and
     // leading whitespace; reject signs/space explicitly like
@@ -113,24 +114,21 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
       // CheckpointManager waits with std::chrono::seconds; durations are
       // nanoseconds internally, so cap at a value whose *1e9 stays inside
       // int64 (~9.2e9 s). The size_t-width clamp still applies on 32-bit.
-      constexpr unsigned long long kMaxCheckpointSeconds =
-          9'000'000'000ULL;
+      constexpr unsigned long long kMaxCheckpointSeconds = 9'000'000'000ULL;
       checkpoint_interval = static_cast<size_t>(std::min<unsigned long long>(
           {seconds,
-          
-              kMaxCheckpointSeconds,
-              1ULL << (sizeof(size_t) * 8 - 5)}));
+
+           kMaxCheckpointSeconds, 1ULL << (sizeof(size_t) * 8 - 5)}));
     }
   }
   std::unique_ptr<CheckpointManager> cm;
   try {
-    cm = std::make_unique<CheckpointManager>(dbname_str, tm.get(),
-                                             pm->GetPool(),
-                                             checkpoint_interval);
+    cm = std::make_unique<CheckpointManager>(
+        dbname_str, tm.get(), pm->GetPool(), checkpoint_interval);
   } catch (const std::exception& ex) {
-    return StatusError(StatusCode::kIOError,
-                       std::string("CheckpointManager init failed: ") +
-                           ex.what());
+    return StatusError(
+        StatusCode::kIOError,
+        std::string("CheckpointManager init failed: ") + ex.what());
   } catch (...) {
     return StatusError(StatusCode::kIOError, "CheckpointManager init failed");
   }
@@ -211,8 +209,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
               });
             } else {
               LOG(LogLevel::kWarn)
-                  << "recovery: cannot open TLCS file "
-                  << entry.path().string() << ": " << opened.GetStatus();
+                  << "recovery: cannot open TLCS file " << entry.path().string()
+                  << ": " << opened.GetStatus();
             }
           }
         }
@@ -266,7 +264,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
       storage->rm_->RecoveryAnchorLSN() >= wal_end &&
       !storage->rm_->RecoveryTornTailTruncated();
   if (wal_end > 0 && !snapshot_already_current &&
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EOR_CHECKPOINT") == nullptr) {
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EOR_CHECKPOINT") ==
+          nullptr) {
     const StatusOr<lsn_t> anchored = storage->cm_->WriteCheckpoint();
     if (!anchored.HasValue()) {
       LOG(WARN)
@@ -295,6 +294,9 @@ PageStorage::PageStorage(std::string_view dbname,
       cm_(std::move(cm)) {}
 
 void PageStorage::DiscardAllUpdates() {
+  // Terminal crash-emulation hook: keep cm_ stopped after DropAllPages() so
+  // the worker cannot checkpoint an empty buffer pool over `<db>.db` before
+  // the caller destroys this PageStorage and reopens via Create().
   cm_->Stop();
   pm_->GetPool()->DropAllPages();
 }

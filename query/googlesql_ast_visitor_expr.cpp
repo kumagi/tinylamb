@@ -109,17 +109,15 @@ int ParseTimeZoneOffset(std::string_view tz_str, int Y, int M, int D, int h,
       tz_str.starts_with("GMT+") || tz_str.starts_with("GMT-") ||
       tz_str[0] == '+' || tz_str[0] == '-') {
     auto parsed = TryTimeZoneOffsetAtLocalTime(
-        tz_str, Y < 1970 ? 1970 : Y, static_cast<unsigned>(M),
-        static_cast<unsigned>(D), h, m, s);
+        tz_str, Y, static_cast<unsigned>(M), static_cast<unsigned>(D), h, m, s);
     return parsed.HasValue() ? parsed.Value() : default_offset;
   }
   std::string zone_name(tz_str);
   if (zone_name == "NZ-CHAT") {
     zone_name = "Pacific/Chatham";
   }
-  int y = Y < 1970 ? 1970 : Y;
   const std::optional<int> offset = platform::TimeZoneOffsetAtLocalTime(
-      zone_name, y, static_cast<unsigned>(M), static_cast<unsigned>(D), h, m,
+      zone_name, Y, static_cast<unsigned>(M), static_cast<unsigned>(D), h, m,
       s);
   return offset.value_or(default_offset);
 }
@@ -266,17 +264,35 @@ static size_t WindowLimitFromUint64(uint64_t v) {
 // NOLINTNEXTLINE(misc-use-anonymous-namespace): shared only within this TU.
 static int64_t ParseIntervalAmount(const std::string& raw) {
   const char* s = raw.c_str();
+  auto skip_ws = [](const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' ||
+           *p == '\v') {
+      ++p;
+    }
+    return p;
+  };
   char* end = nullptr;
   errno = 0;
   const long long v = std::strtoll(s, &end, 10);
-  if (end == s || errno == ERANGE) {
+  if (end != s && errno != ERANGE && *skip_ws(end) == '\0') {
+    return static_cast<int64_t>(v);
+  }
+  // Fractional quoted INTERVAL literals (e.g. INTERVAL '1.5' DAY, '2.5' MONTH)
+  // are parsed by IntervalValue::TryParse via std::round; mirror that here so
+  // Amount() consumers (DATE_ADD / DATE_SUB) see the rounded shift instead of
+  // 0.
+  char* dend = nullptr;
+  errno = 0;
+  const double dval = std::strtod(s, &dend);
+  if (dend == s || errno == ERANGE || *skip_ws(dend) != '\0') {
     return 0;
   }
-  while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r' ||
-         *end == '\f' || *end == '\v') {
-    ++end;
+  const double rounded = std::round(dval);
+  if (!std::isfinite(rounded) || rounded >= 9223372036854775808.0 ||
+      rounded < -9223372036854775808.0) {
+    return 0;
   }
-  return *end == '\0' ? static_cast<int64_t>(v) : 0;
+  return static_cast<int64_t>(rounded);
 }
 
 namespace {
@@ -1410,6 +1426,14 @@ StatusOr<Expression> VisitFunction(
       name = "byte_regexp_instr";
     } else if (name == "regexp_extract_all") {
       name = "byte_regexp_extract_all";
+    } else if (name == "regexp_match") {
+      name = "byte_regexp_match";
+    } else if (name == "regexp_extract") {
+      name = "byte_regexp_extract";
+    } else if (name == "regexp_replace") {
+      name = "byte_regexp_replace";
+    } else if (name == "strpos") {
+      name = "byte_strpos";
     }
   }
   // BigQuery exposes the DATE parts as plain one-argument functions
@@ -4667,14 +4691,18 @@ StatusOr<Expression> VisitExpression(
       std::vector<Expression> args;
       args.reserve(fields.size() * 3);
       for (auto& f : fields) {
+        const bool is_deferred = static_cast<bool>(f.deferred);
         args.push_back(ConstantValueExp(Value(std::move(f.name))));
-        if (f.deferred) {
+        if (is_deferred) {
           args.push_back(std::move(f.deferred));
         } else {
           args.push_back(ConstantValueExp(Value(std::move(f.text))));
         }
+        // Deferred fields evaluate to typed Values at runtime (SQL NULL is
+        // already kNull, not the string "null"), so pass flag=1 to prevent
+        // __struct_json__ from turning a runtime string "null" into SQL NULL.
         args.push_back(ConstantValueExp(
-            Value(f.is_string && !f.deferred ? int64_t{1} : int64_t{0})));
+            Value(f.is_string || is_deferred ? int64_t{1} : int64_t{0})));
       }
       return FunctionCallExp("__struct_json__", std::move(args));
     }
@@ -4942,6 +4970,10 @@ StatusOr<Expression> VisitExpression(
         ASSIGN_OR_RETURN(Expression, hv152598_0, (VisitExpression(*child)));
         patterns.push_back(std::move(hv152598_0));
       }
+    }
+    if (patterns.empty()) {
+      return AstError<Expression>(
+          "GoogleSQL AST: LIKE ANY/ALL requires at least one pattern");
     }
     // NOT distributes over the quantified list by De Morgan: NOT(x LIKE ANY
     // ps) is (x NOT LIKE p1) AND (x NOT LIKE p2), and NOT(x LIKE ALL ps) is

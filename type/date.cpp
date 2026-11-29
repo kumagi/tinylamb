@@ -270,12 +270,33 @@ StatusOr<int64_t> TryAddDateIntervalDays(int64_t days, int64_t amount,
     ASSIGN_OR_RETURN(sys_days, shifted, ToSysDays(result));
     return shifted.time_since_epoch().count();
   }
+  if (unit == "week" || unit == "weeks") {
+    int64_t delta_days = 0;
+    if (__builtin_mul_overflow(amount, int64_t{7}, &delta_days)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "DATE computation out of range");
+    }
+    int64_t result = 0;
+    if (__builtin_add_overflow(days, delta_days, &result)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "DATE computation out of range");
+    }
+    ASSIGN_OR_RETURN(sys_days, shifted, ToSysDays(result));
+    return shifted.time_since_epoch().count();
+  }
   if (unit == "month" || unit == "months") {
     const year_month_day ymd{head};
     // Split so both components stay small and no intermediate overflows.
     ASSIGN_OR_RETURN(
         sys_days, shifted,
         ShiftYMDClamped(ymd, FloorDiv(amount, 12), FloorMod(amount, 12)));
+    return shifted.time_since_epoch().count();
+  }
+  if (unit == "quarter" || unit == "quarters") {
+    const year_month_day ymd{head};
+    ASSIGN_OR_RETURN(
+        sys_days, shifted,
+        ShiftYMDClamped(ymd, FloorDiv(amount, 4), FloorMod(amount, 4) * 3));
     return shifted.time_since_epoch().count();
   }
   if (unit == "year" || unit == "years") {

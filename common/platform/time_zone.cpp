@@ -36,6 +36,11 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#elif defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <vector>
 #endif
 
 namespace tinylamb::platform {
@@ -87,8 +92,9 @@ struct CfRelease {
 
 // Resolved zones live for the whole process: CFTimeZone objects are
 // immutable and thread-safe, and the set of distinct valid names is bounded
-// by the tz database. Unknown names are negative-cached to avoid repeated
-// directory scans (Linux locate_zone does its own caching).
+// by the tz database. Unknown names are negative-cached in a bounded cache
+// to avoid repeated directory scans (Linux locate_zone does its own caching)
+// without allowing arbitrary invalid SQL identifiers to grow memory unbounded.
 // APFS is case-insensitive by default, so CoreFoundation happily resolves
 // "asia/tokyo"; CoreFoundation also canonicalizes some names ("UTC" becomes
 // "GMT"). The tz database, like libstdc++'s locate_zone, is exact and
@@ -132,9 +138,13 @@ CFTimeZoneRef FindZone(std::string_view name) {
                             std::equal_to<>>
       cache;
   // Unknown names are cached too: otherwise each typo re-scans the whole
-  // zoneinfo tree (opendir + readdir + exact-case compare). Both the read
-  // below and the emplace after the exact-case check hold `mu`, so this
-  // process-wide negative cache is fully synchronized.
+  // zoneinfo tree (opendir + readdir + exact-case compare). Because keys can
+  // come from arbitrary SQL literals, cap both entry count and key length and
+  // clear on overflow so memory stays bounded. Both the read below and the
+  // emplace after the exact-case check hold `mu`, so this process-wide
+  // negative cache is fully synchronized.
+  constexpr size_t kMaxUnknownZones = 1024;
+  constexpr size_t kMaxUnknownZoneNameBytes = 128;
   static std::unordered_set<std::string, ZoneNameHash, std::equal_to<>> unknown;
   {
     std::scoped_lock lock(mu);
@@ -143,8 +153,13 @@ CFTimeZoneRef FindZone(std::string_view name) {
     if (unknown.contains(name)) return nullptr;
   }
   if (!ZoneFileExistsExactCase(name)) {
-    std::scoped_lock lock(mu);
-    unknown.emplace(name);
+    if (name.size() <= kMaxUnknownZoneNameBytes) {
+      std::scoped_lock lock(mu);
+      if (unknown.size() >= kMaxUnknownZones) {
+        unknown.clear();
+      }
+      unknown.emplace(name);
+    }
     return nullptr;
   }
   // CFStringCreateWithBytes takes a byte pointer. The cast only re-labels the
@@ -174,8 +189,9 @@ int OffsetAtUtc(CFTimeZoneRef zone, int64_t unix_seconds) {
   // `int` the public optional<int> API returns.
   const int64_t offset =
       static_cast<int64_t>(CFTimeZoneGetSecondsFromGMT(zone, at));
-  return static_cast<int>(std::clamp<int64_t>(
-      offset, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+  return static_cast<int>(std::clamp<int64_t>(offset,
+                                              std::numeric_limits<int>::min(),
+                                              std::numeric_limits<int>::max()));
 }
 
 #endif
@@ -228,6 +244,616 @@ std::optional<int> TimeZoneOffsetAtLocalTime(std::string_view name, int year,
   }
 }
 
+#elif defined(__linux__)
+
+namespace {
+
+int64_t FloorDiv(int64_t a, int64_t b) noexcept {
+  const int64_t q = a / b;
+  const int64_t r = a % b;
+  return (r != 0 && ((r < 0) != (b < 0))) ? q - 1 : q;
+}
+
+int YearFromUtcSeconds(int64_t utc_sec) noexcept {
+  const int64_t z = FloorDiv(utc_sec, 86400) + 719468;
+  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const uint64_t doe = static_cast<uint64_t>(z - (era * 146097));
+  const uint64_t yoe =
+      (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365;
+  int64_t y = static_cast<int64_t>(yoe) + (era * 400);
+  const uint64_t doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100));
+  const uint64_t mp = ((5 * doy) + 2) / 153;
+  const uint64_t m = mp < 10 ? mp + 3 : mp - 9;
+  if (m <= 2) {
+    ++y;
+  }
+  return static_cast<int>(std::clamp<int64_t>(y, -32766, 32766));
+}
+
+int64_t DaysFromCivil(int64_t y, unsigned m, unsigned d) noexcept {
+  y -= (m <= 2) ? 1 : 0;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const uint64_t yoe = static_cast<uint64_t>(y - (era * 400));
+  const uint64_t doy = (((153 * (m + (m > 2 ? -3 : 9))) + 2) / 5) + d - 1;
+  const uint64_t doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
+  return (era * 146097) + static_cast<int64_t>(doe) - 719468;
+}
+
+bool IsLeapYear(int64_t y) noexcept {
+  return (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
+}
+
+unsigned DaysInMonth(int64_t y, unsigned m) noexcept {
+  static constexpr unsigned kDays[12] = {31, 28, 31, 30, 31, 30,
+                                         31, 31, 30, 31, 30, 31};
+  if (m == 2 && IsLeapYear(y)) {
+    return 29;
+  }
+  return kDays[m - 1];
+}
+
+// 0 = Sunday .. 6 = Saturday. 1970-01-01 was Thursday (4).
+int WeekdayFromDays(int64_t days) noexcept {
+  const int64_t w = (days + 4) % 7;
+  return static_cast<int>(w < 0 ? w + 7 : w);
+}
+
+struct PosixTransitionRule {
+  enum class Kind : uint8_t { kJulianNoLeap, kJulianZeroBased, kMonthWeekDay };
+  Kind kind{Kind::kMonthWeekDay};
+  int month{1};    // 1..12 (kMonthWeekDay)
+  int week{1};     // 1..5  (kMonthWeekDay)
+  int weekday{0};  // 0..6  (kMonthWeekDay)
+  int julian{0};   // 1..365 (kJulianNoLeap) or 0..365 (kJulianZeroBased)
+  int time_sec{7200};
+};
+
+struct PosixTzRule {
+  int std_utoff{0};
+  int dst_utoff{0};
+  bool has_dst{false};
+  PosixTransitionRule start;
+  PosixTransitionRule end;
+};
+
+struct TzifZone {
+  std::vector<int64_t> transitions;
+  std::vector<uint8_t> transition_types;
+  std::vector<int> type_utoffs;
+  std::optional<PosixTzRule> posix_rule;
+};
+
+bool IsAsciiAlpha(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+
+bool SkipDesignation(std::string_view spec, size_t& pos) noexcept {
+  if (pos >= spec.size()) {
+    return false;
+  }
+  if (spec[pos] == '<') {
+    ++pos;
+    const size_t start = pos;
+    while (pos < spec.size() && spec[pos] != '>') {
+      ++pos;
+    }
+    if (pos == start || pos >= spec.size()) {
+      return false;
+    }
+    ++pos;
+    return true;
+  }
+  const size_t start = pos;
+  while (pos < spec.size() && IsAsciiAlpha(spec[pos])) {
+    ++pos;
+  }
+  return pos > start;
+}
+
+bool ParseUnsignedInt(std::string_view spec, size_t& pos, int max_digits,
+                      int& out) noexcept {
+  const size_t start = pos;
+  int value = 0;
+  while (pos < spec.size() && IsAsciiDigit(spec[pos]) &&
+         static_cast<int>(pos - start) < max_digits) {
+    value = (value * 10) + (spec[pos] - '0');
+    ++pos;
+  }
+  if (pos == start) {
+    return false;
+  }
+  out = value;
+  return true;
+}
+
+// Parses [+|-]hh[:mm[:ss]] with hours in [0, max_hours].
+bool ParsePosixOffset(std::string_view spec, size_t& pos, int max_hours,
+                      int& out_seconds) noexcept {
+  int sign = 1;
+  if (pos < spec.size() && (spec[pos] == '+' || spec[pos] == '-')) {
+    sign = (spec[pos] == '-') ? -1 : 1;
+    ++pos;
+  }
+  int hours = 0;
+  if (!ParseUnsignedInt(spec, pos, 3, hours) || hours > max_hours) {
+    return false;
+  }
+  int minutes = 0;
+  int seconds = 0;
+  if (pos < spec.size() && spec[pos] == ':') {
+    ++pos;
+    if (!ParseUnsignedInt(spec, pos, 2, minutes) || minutes > 59) {
+      return false;
+    }
+    if (pos < spec.size() && spec[pos] == ':') {
+      ++pos;
+      if (!ParseUnsignedInt(spec, pos, 2, seconds) || seconds > 59) {
+        return false;
+      }
+    }
+  }
+  out_seconds = sign * ((hours * 3600) + (minutes * 60) + seconds);
+  return true;
+}
+
+bool ParsePosixTransition(std::string_view spec, size_t& pos,
+                          PosixTransitionRule& out) noexcept {
+  if (pos >= spec.size()) {
+    return false;
+  }
+  if (spec[pos] == 'M' || spec[pos] == 'm') {
+    ++pos;
+    int m = 0;
+    int w = 0;
+    int d = 0;
+    if (!ParseUnsignedInt(spec, pos, 2, m) || m < 1 || m > 12 ||
+        pos >= spec.size() || spec[pos] != '.') {
+      return false;
+    }
+    ++pos;
+    if (!ParseUnsignedInt(spec, pos, 1, w) || w < 1 || w > 5 ||
+        pos >= spec.size() || spec[pos] != '.') {
+      return false;
+    }
+    ++pos;
+    if (!ParseUnsignedInt(spec, pos, 1, d) || d < 0 || d > 6) {
+      return false;
+    }
+    out.kind = PosixTransitionRule::Kind::kMonthWeekDay;
+    out.month = m;
+    out.week = w;
+    out.weekday = d;
+  } else if (spec[pos] == 'J' || spec[pos] == 'j') {
+    ++pos;
+    int j = 0;
+    if (!ParseUnsignedInt(spec, pos, 3, j) || j < 1 || j > 365) {
+      return false;
+    }
+    out.kind = PosixTransitionRule::Kind::kJulianNoLeap;
+    out.julian = j;
+  } else {
+    int j = 0;
+    if (!ParseUnsignedInt(spec, pos, 3, j) || j < 0 || j > 365) {
+      return false;
+    }
+    out.kind = PosixTransitionRule::Kind::kJulianZeroBased;
+    out.julian = j;
+  }
+  out.time_sec = 7200;
+  if (pos < spec.size() && spec[pos] == '/') {
+    ++pos;
+    if (!ParsePosixOffset(spec, pos, 167, out.time_sec)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<PosixTzRule> ParsePosixTz(std::string_view spec) noexcept {
+  if (spec.empty()) {
+    return std::nullopt;
+  }
+  size_t pos = 0;
+  if (!SkipDesignation(spec, pos)) {
+    return std::nullopt;
+  }
+  int std_posix_offset = 0;
+  if (!ParsePosixOffset(spec, pos, 167, std_posix_offset)) {
+    return std::nullopt;
+  }
+  PosixTzRule rule;
+  // POSIX TZ offsets are west-positive; UTC offsets are east-positive.
+  rule.std_utoff = -std_posix_offset;
+  if (pos == spec.size()) {
+    rule.has_dst = false;
+    return rule;
+  }
+  if (!SkipDesignation(spec, pos)) {
+    return std::nullopt;
+  }
+  if (pos < spec.size() && spec[pos] != ',') {
+    int dst_posix_offset = 0;
+    if (!ParsePosixOffset(spec, pos, 167, dst_posix_offset)) {
+      return std::nullopt;
+    }
+    rule.dst_utoff = -dst_posix_offset;
+  } else {
+    rule.dst_utoff = rule.std_utoff + 3600;
+  }
+  if (pos >= spec.size() || spec[pos] != ',') {
+    return std::nullopt;
+  }
+  ++pos;
+  if (!ParsePosixTransition(spec, pos, rule.start)) {
+    return std::nullopt;
+  }
+  if (pos >= spec.size() || spec[pos] != ',') {
+    return std::nullopt;
+  }
+  ++pos;
+  if (!ParsePosixTransition(spec, pos, rule.end) || pos != spec.size()) {
+    return std::nullopt;
+  }
+  rule.has_dst = true;
+  return rule;
+}
+
+int64_t TransitionUtcForYear(const PosixTransitionRule& r, int64_t year,
+                             int base_utoff) noexcept {
+  int64_t days = 0;
+  switch (r.kind) {
+    case PosixTransitionRule::Kind::kJulianNoLeap: {
+      const int day_of_year =
+          (r.julian <= 59 || !IsLeapYear(year)) ? (r.julian - 1) : r.julian;
+      days = DaysFromCivil(year, 1, 1) + day_of_year;
+      break;
+    }
+    case PosixTransitionRule::Kind::kJulianZeroBased:
+      days = DaysFromCivil(year, 1, 1) + r.julian;
+      break;
+    case PosixTransitionRule::Kind::kMonthWeekDay: {
+      const int64_t first_day =
+          DaysFromCivil(year, static_cast<unsigned>(r.month), 1);
+      const int first_wd = WeekdayFromDays(first_day);
+      const int delta = (r.weekday - first_wd + 7) % 7;
+      int dom = 1 + delta + ((r.week - 1) * 7);
+      const int dim =
+          static_cast<int>(DaysInMonth(year, static_cast<unsigned>(r.month)));
+      if (dom > dim) {
+        dom -= 7;
+      }
+      days = first_day + (dom - 1);
+      break;
+    }
+  }
+  return (days * 86400) + static_cast<int64_t>(r.time_sec) - base_utoff;
+}
+
+int EvaluatePosixTz(const PosixTzRule& rule, int64_t utc_sec) noexcept {
+  if (!rule.has_dst) {
+    return rule.std_utoff;
+  }
+  const int64_t year = YearFromUtcSeconds(utc_sec);
+  const int64_t start_cur =
+      TransitionUtcForYear(rule.start, year, rule.std_utoff);
+  const int64_t end_cur = TransitionUtcForYear(rule.end, year, rule.dst_utoff);
+  if (start_cur <= end_cur) {
+    // Northern Hemisphere (or permanent DST): DST holds in [start(y), end(y)).
+    // Check adjacent years so transitions with negative or >=24h times that
+    // cross a calendar-year boundary are still classified accurately.
+    for (int64_t y = year - 1; y <= year + 1; ++y) {
+      const int64_t s = TransitionUtcForYear(rule.start, y, rule.std_utoff);
+      const int64_t e = TransitionUtcForYear(rule.end, y, rule.dst_utoff);
+      if (utc_sec >= s && utc_sec < e) {
+        return rule.dst_utoff;
+      }
+    }
+    return rule.std_utoff;
+  }
+  // Southern Hemisphere: standard time holds in [end(y), start(y)).
+  for (int64_t y = year - 1; y <= year + 1; ++y) {
+    const int64_t e = TransitionUtcForYear(rule.end, y, rule.dst_utoff);
+    const int64_t s = TransitionUtcForYear(rule.start, y, rule.std_utoff);
+    if (utc_sec >= e && utc_sec < s) {
+      return rule.std_utoff;
+    }
+  }
+  return rule.dst_utoff;
+}
+
+uint32_t ReadBeU32(const uint8_t* p) noexcept {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+int32_t ReadBeI32(const uint8_t* p) noexcept {
+  return static_cast<int32_t>(ReadBeU32(p));
+}
+
+int64_t ReadBeI64(const uint8_t* p) noexcept {
+  const uint64_t hi = ReadBeU32(p);
+  const uint64_t lo = ReadBeU32(p + 4);
+  return static_cast<int64_t>((hi << 32) | lo);
+}
+
+struct TzifHeader {
+  uint8_t version{0};
+  uint32_t isutcnt{0};
+  uint32_t isstdcnt{0};
+  uint32_t leapcnt{0};
+  uint32_t timecnt{0};
+  uint32_t typecnt{0};
+  uint32_t charcnt{0};
+};
+
+bool ParseTzifHeader(const std::vector<uint8_t>& data, size_t offset,
+                     TzifHeader& out) noexcept {
+  if (offset > data.size() || data.size() - offset < 44) {
+    return false;
+  }
+  const uint8_t* p = data.data() + offset;
+  if (p[0] != 'T' || p[1] != 'Z' || p[2] != 'i' || p[3] != 'f') {
+    return false;
+  }
+  out.version = p[4];
+  out.isutcnt = ReadBeU32(p + 20);
+  out.isstdcnt = ReadBeU32(p + 24);
+  out.leapcnt = ReadBeU32(p + 28);
+  out.timecnt = ReadBeU32(p + 32);
+  out.typecnt = ReadBeU32(p + 36);
+  out.charcnt = ReadBeU32(p + 40);
+  return out.typecnt >= 1;
+}
+
+uint64_t TzifBodySize(const TzifHeader& h, bool wide_times) noexcept {
+  const uint64_t time_bytes = wide_times ? 8ULL : 4ULL;
+  const uint64_t leap_bytes = wide_times ? 12ULL : 8ULL;
+  return (static_cast<uint64_t>(h.timecnt) * (time_bytes + 1ULL)) +
+         (static_cast<uint64_t>(h.typecnt) * 6ULL) +
+         static_cast<uint64_t>(h.charcnt) +
+         (static_cast<uint64_t>(h.leapcnt) * leap_bytes) +
+         static_cast<uint64_t>(h.isstdcnt) + static_cast<uint64_t>(h.isutcnt);
+}
+
+std::shared_ptr<const TzifZone> ParseTzif(const std::vector<uint8_t>& data) {
+  TzifHeader h1;
+  if (!ParseTzifHeader(data, 0, h1)) {
+    return nullptr;
+  }
+  size_t block_offset = 44;
+  TzifHeader active = h1;
+  bool wide_times = false;
+  if (h1.version >= '2') {
+    const uint64_t v1_body = TzifBodySize(h1, /*wide_times=*/false);
+    if (v1_body > data.size() - 44) {
+      return nullptr;
+    }
+    const size_t h2_offset = 44 + static_cast<size_t>(v1_body);
+    if (!ParseTzifHeader(data, h2_offset, active)) {
+      return nullptr;
+    }
+    block_offset = h2_offset + 44;
+    wide_times = true;
+  }
+  const uint64_t body_size = TzifBodySize(active, wide_times);
+  if (block_offset > data.size() || body_size > data.size() - block_offset) {
+    return nullptr;
+  }
+
+  auto zone = std::make_shared<TzifZone>();
+  zone->transitions.resize(active.timecnt);
+  zone->transition_types.resize(active.timecnt);
+  zone->type_utoffs.resize(active.typecnt);
+
+  size_t cur = block_offset;
+  if (wide_times) {
+    for (uint32_t i = 0; i < active.timecnt; ++i) {
+      zone->transitions[i] = ReadBeI64(data.data() + cur);
+      cur += 8;
+    }
+  } else {
+    for (uint32_t i = 0; i < active.timecnt; ++i) {
+      zone->transitions[i] = ReadBeI32(data.data() + cur);
+      cur += 4;
+    }
+  }
+  for (uint32_t i = 0; i < active.timecnt; ++i) {
+    const uint8_t idx = data[cur++];
+    if (idx >= active.typecnt) {
+      return nullptr;
+    }
+    zone->transition_types[i] = idx;
+  }
+  for (uint32_t i = 0; i < active.typecnt; ++i) {
+    zone->type_utoffs[i] = ReadBeI32(data.data() + cur);
+    cur += 6;  // int32 utoff + uint8 isdst + uint8 desigidx
+  }
+
+  if (wide_times) {
+    const size_t footer_offset = block_offset + static_cast<size_t>(body_size);
+    if (footer_offset + 2 <= data.size() && data[footer_offset] == '\n') {
+      size_t end = footer_offset + 1;
+      while (end < data.size() && data[end] != '\n') {
+        ++end;
+      }
+      if (end < data.size() && end > footer_offset + 1) {
+        const std::string_view footer(
+            reinterpret_cast<const char*>(data.data() + footer_offset + 1),
+            end - (footer_offset + 1));
+        zone->posix_rule = ParsePosixTz(footer);
+      }
+    }
+  }
+  return zone;
+}
+
+bool IsValidZoneName(std::string_view name) noexcept {
+  if (name.empty() || name.front() == '/' || name.back() == '/') {
+    return false;
+  }
+  if (name == "localtime" || name == "posixrules" ||
+      name.starts_with("posix/") || name.starts_with("right/")) {
+    return false;
+  }
+  size_t begin = 0;
+  while (begin <= name.size()) {
+    const size_t slash = name.find('/', begin);
+    const std::string_view part = name.substr(
+        begin, slash == std::string_view::npos ? std::string_view::npos
+                                               : slash - begin);
+    if (part.empty() || part == "." || part == ".." ||
+        part.find('\0') != std::string_view::npos) {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      break;
+    }
+    begin = slash + 1;
+  }
+  return true;
+}
+
+std::shared_ptr<const TzifZone> LoadTzifZone(std::string_view name) {
+  if (!IsValidZoneName(name)) {
+    return nullptr;
+  }
+  std::string path = "/usr/share/zoneinfo/";
+  path.reserve(path.size() + name.size());
+  path.append(name);
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec) || ec) {
+    return nullptr;
+  }
+  constexpr uintmax_t kMaxTzifBytes = uintmax_t{1} << 20;
+  const uintmax_t file_size = std::filesystem::file_size(path, ec);
+  if (ec || file_size < 44 || file_size > kMaxTzifBytes) {
+    return nullptr;
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    return nullptr;
+  }
+  std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
+  in.read(reinterpret_cast<char*>(bytes.data()),
+          static_cast<std::streamsize>(bytes.size()));
+  if (!in || static_cast<size_t>(in.gcount()) != bytes.size()) {
+    return nullptr;
+  }
+  return ParseTzif(bytes);
+}
+
+std::shared_ptr<const TzifZone> FindTzifZoneCached(std::string_view name) {
+  if (!IsValidZoneName(name)) {
+    return nullptr;
+  }
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::shared_ptr<const TzifZone>,
+                            ZoneNameHash, std::equal_to<>>
+      cache;
+  // Cap the negative cache for unknown names just like the macOS branch:
+  // SQL literals can supply arbitrary syntactically valid unknown zone names,
+  // so storing them unboundedly in `cache` would leak memory over time.
+  constexpr size_t kMaxUnknownZones = 1024;
+  constexpr size_t kMaxUnknownZoneNameBytes = 128;
+  static std::unordered_set<std::string, ZoneNameHash, std::equal_to<>> unknown;
+  {
+    std::scoped_lock lock(mu);
+    const auto it = cache.find(name);
+    if (it != cache.end()) {
+      return it->second;
+    }
+    if (unknown.contains(name)) {
+      return nullptr;
+    }
+  }
+  // Never hold the cache mutex while reading/parsing TZif from disk (T2104).
+  std::shared_ptr<const TzifZone> loaded = LoadTzifZone(name);
+  if (loaded == nullptr) {
+    if (name.size() <= kMaxUnknownZoneNameBytes) {
+      std::scoped_lock lock(mu);
+      if (unknown.size() >= kMaxUnknownZones) {
+        unknown.clear();
+      }
+      unknown.emplace(std::string(name));
+    }
+    return nullptr;
+  }
+  std::scoped_lock lock(mu);
+  return cache.emplace(std::string(name), std::move(loaded)).first->second;
+}
+
+int OffsetAtUtc(const TzifZone& zone, int64_t utc_sec) noexcept {
+  if (zone.transitions.empty()) {
+    if (zone.posix_rule.has_value()) {
+      return EvaluatePosixTz(*zone.posix_rule, utc_sec);
+    }
+    return zone.type_utoffs[0];
+  }
+  if (utc_sec < zone.transitions.front()) {
+    return zone.type_utoffs[0];
+  }
+  if (utc_sec >= zone.transitions.back() && zone.posix_rule.has_value()) {
+    return EvaluatePosixTz(*zone.posix_rule, utc_sec);
+  }
+  const auto it = std::upper_bound(zone.transitions.begin(),
+                                   zone.transitions.end(), utc_sec);
+  const size_t idx = static_cast<size_t>((it - zone.transitions.begin()) - 1);
+  return zone.type_utoffs[zone.transition_types[idx]];
+}
+
+}  // namespace
+
+bool IsKnownTimeZone(std::string_view name) noexcept {
+  try {
+    return !name.empty() && FindTzifZoneCached(name) != nullptr;
+  } catch (...) {
+    return false;
+  }
+}
+
+std::optional<int> TimeZoneOffsetAtLocalTime(std::string_view name, int year,
+                                             unsigned month, unsigned day,
+                                             int hour, int minute, int second,
+                                             bool at_utc) {
+  if (name.empty()) {
+    return std::nullopt;
+  }
+  try {
+    const std::shared_ptr<const TzifZone> zone = FindTzifZoneCached(name);
+    if (zone == nullptr) {
+      return std::nullopt;
+    }
+    const std::optional<int64_t> local =
+        LocalSeconds(year, month, day, hour, minute, second);
+    if (!local.has_value()) {
+      return std::nullopt;  // T2094: invalid civil date, not a zone miss
+    }
+    if (at_utc) {
+      return OffsetAtUtc(*zone, *local);
+    }
+    // UTC offsets lie within +-1 day, so the instant `local` denotes falls in
+    // (local - 1d, local + 1d); the offsets at both ends bracket any single
+    // transition affecting it.
+    const int before = OffsetAtUtc(*zone, *local - 86400);
+    const int after = OffsetAtUtc(*zone, *local + 86400);
+    if (before == after) {
+      return before;
+    }
+    if (OffsetAtUtc(*zone, *local - before) == before) {
+      return before;  // unique in the earlier period, or ambiguous: earlier
+    }
+    if (OffsetAtUtc(*zone, *local - after) == after) {
+      return after;  // unique in the later period
+    }
+    return before;  // nonexistent (gap): offset in force before the gap
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
 #else
 
 namespace {
@@ -265,7 +891,8 @@ const std::chrono::time_zone* FindZoneCached(std::string_view name) {
   for (;;) {
     const std::string version = current_version();
     {
-      std::lock_guard<std::mutex> lock(mu);  // NOLINT(modernize-use-scoped-lock)
+      std::lock_guard<std::mutex> lock(
+          mu);  // NOLINT(modernize-use-scoped-lock)
       if (version != cached_version) {
         cache.clear();
         cached_version = version;

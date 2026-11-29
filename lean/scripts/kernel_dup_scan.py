@@ -4,12 +4,25 @@ canon type + ppExpr body for defs), subtract tracker coverage, emit payloads.
 
 Requires the lemma index: run scripts/rebuild_lemma_index.sh first.
 
-Inputs that must be regenerated when stale (see notes in lean/AGENTS.md):
-  /tmp/decls_all.json        - source decl dump with file:line
-  /tmp/pair_index_fresh.json - tracker file|name coverage index
-  /tmp/canon_issue_v2.json   - tracker canon sigs + token sets + trunc prefixes
+Coverage inputs (regenerate when stale — they only live in /tmp):
+  /tmp/decls_all.json        - python3 scripts/dump_source_decls.py . /tmp/decls_all.json
+  /tmp/pair_index_fresh.json - python3 scripts/build_tracker_coverage.py \\
+                               <issues.json> /tmp
+  /tmp/canon_issue_v2.json   - (same command)
+  where <issues.json> is `curl -sS "$TRACKER/api/issues?status=all&archived=all&limit=all"`.
 
-Output: /tmp/payloads_kernel.json (feed to /tmp/file_issues.py)
+Output: /tmp/payloads_kernel.json (feed to a POST loop against /api/issues).
+
+Coverage caveats learned the hard way:
+- tracker-side decl names may contain `?`/`!`; the extraction regexes in
+  build_tracker_coverage.py must keep them or pair coverage silently drops
+  those declarations (this caused a batch of duplicate filings once).
+- issue bodies may mix `file:line — name` locations with bare `file.lean`
+  mentions; the pair index unions both, so partially-located issues still
+  cover their bare files.
+- single-constant csigs (`theorem : X.Goal`) are matched by distinctive
+  dotted suffixes only — last-segment matching over-covers (`Goal` appears
+  in every goal issue).
 """
 import json, re, sqlite3, sys
 from pathlib import Path
@@ -40,10 +53,28 @@ def bt_of(csig):
     return c
 
 SINGLE_CONST = re.compile(r'^¬?[A-Z][\w\']*(\.[A-Za-z_][\w\']*)*$')
-def head_base(csig):
+
+def const_covered(csig, raw_toks, goal_toks):
+    """csig is a single (optionally negated) constant; check whether any
+    distinctive suffix (>=2 trailing segments) appears in issue sig tokens.
+    Last-segment-only matching over-covers: `Goal` appears in every
+    goal-issue signature."""
     if not SINGLE_CONST.match(csig.strip()):
-        return None
-    return csig.strip().lstrip('¬').strip().split('.')[-1]
+        return False
+    s = csig.strip()
+    if s.startswith('¬'):
+        s = s[1:].strip()
+    segs = s.split('.')
+    if len(segs) < 3:
+        return False
+    for k in (2, 3, 4):
+        if len(segs) >= k:
+            if '.'.join(segs[-k:]) in raw_toks:
+                return True
+    for t in goal_toks:
+        if '.' in t and (s.endswith('.' + t) or t.endswith('.' + s) or s == t):
+            return True
+    return False
 
 # ---- load coverage data ----
 pi = json.load(open('/tmp/pair_index_fresh.json'))
@@ -55,9 +86,12 @@ for k in pi:
 cov = json.load(open('/tmp/canon_issue_v2.json'))
 btoks, trunc = cov['btoks'], cov['trunc']
 tok2iss = {json.dumps(b, sort_keys=True) for b in btoks.values()}
-issue_toks = set()
-for b in btoks.values():
-    issue_toks.update(b.keys())
+raw_toks, goal_toks = set(), set()
+for csig in cov['canon_issue']:
+    for t in TOK.findall(csig):
+        raw_toks.add(t)
+        if '.' in t and (t.endswith('Goal') or '.Goal' in t):
+            goal_toks.add(t)
 trunc_ps = [tp for tp, _ in trunc if len(tp) >= 40]
 
 # ---- source decls for line numbers ----
@@ -111,8 +145,7 @@ for gkey, mem in multi.items():
         if 4 <= len(b) <= 200 and json.dumps(dict(b), sort_keys=True) in tok2iss:
             continue
         csig = mem[0][6]
-        hb = head_base(csig)
-        if hb and hb in issue_toks:
+        if const_covered(csig, raw_toks, goal_toks):
             continue
         if any(csig.startswith(tp) or tp.startswith(csig) for tp in trunc_ps):
             continue

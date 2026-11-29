@@ -409,9 +409,10 @@ bool InlineSingleUseCtes(SelectStatement* outer) {
     return false;
   }
   bool changed = false;
+  const size_t max_passes = outer->WithQueries().size();
   // One inline per pass; each pass removes a map entry, so the loop ends
-  // after at most map-size passes (chained CTEs resolve inside-out).
-  for (size_t pass = 0; pass <= outer->WithQueries().size(); ++pass) {
+  // after at most initial map-size passes (chained CTEs resolve inside-out).
+  for (size_t pass = 0; pass < max_passes; ++pass) {
     std::unordered_set<std::string> names;
     names.reserve(outer->WithQueries().size());
     for (const auto& [name, body] : outer->WithQueries()) {
@@ -1168,12 +1169,11 @@ bool CteBodyTakesRestriction(SelectStatement& body,
   std::unordered_set<std::string> group_keys;
   if (!body.GroupBy().empty()) {
     for (const Expression& key : body.GroupBy()) {
-      if (!key || ContainsQueryExpression(key)) {
+      if (!key || key->Type() != TypeTag::kColumnValue) {
         return false;
       }
-      for (const ColumnName& col : key->TouchedColumns()) {
-        group_keys.insert(LoweredStarName(col.name));
-      }
+      group_keys.insert(
+          LoweredStarName(key->AsColumnValue().GetColumnName().name));
     }
   }
   for (const NamedExpression& item : body.SelectList()) {

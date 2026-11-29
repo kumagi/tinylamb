@@ -89,7 +89,8 @@ namespace tinylamb {
 namespace {
 
 // Decode-floor hatch: narrow full scans to the required columns at the
-// iterator (TINYLAMB_SCAN_PROJECTION=1). Default OFF: narrowing only pays on
+// iterator (TINYLAMB_SCAN_PROJECTION; any set value, including 0 or empty,
+// enables). Default OFF: narrowing only pays on
 // plans that execute through Cascades cores (the bridge route) -- the
 // default relational route prunes scan columns itself -- and under plan
 // feedback the narrowed shape flipped TPC-H Q19's cross-join-shaped plan to
@@ -169,7 +170,7 @@ struct Range {
     // Without this guard the min/max narrowing below runs Value::operator<
     // (ExcShim) with a NULL bound and planning aborts with
     // "Different type cannot be compared." on e.g. `WHERE a > NULL`.
-    if (value.IsNull()) {
+    if (value.IsNull() || value.IsCaseInsensitive()) {
       return;
     }
     switch (operation) {
@@ -740,13 +741,17 @@ std::optional<std::vector<std::vector<Value>>> DisjunctiveIndexPrefixes(
         continue;
       }
       const int offset = schema.Offset(column->GetColumnName());
-      // Only a same-typed, non-NULL constant may occupy a seek-key slot:
-      // NULL encodes as a truncated prefix (over-inclusive) and a
-      // cross-typed key can never reach the entries its numeric value
-      // would equal (e.g. `u = 2.0` vs INT64 2).
+      // Only a same-typed, non-NULL, binary-collated constant may occupy a
+      // seek-key slot: NULL encodes as a truncated prefix (over-inclusive), a
+      // cross-typed key can never reach the entries its numeric value would
+      // equal (e.g. `u = 2.0` vs INT64 2), and a CI-tagged VARCHAR constant
+      // would seek on raw bytes and drop case-folded matches (e.g. 'ABC').
       if (offset >= 0 && !constant->GetValue().IsNull() &&
+          !constant->GetValue().IsCaseInsensitive() &&
           constant->GetValue().type ==
-              schema.GetColumn(static_cast<size_t>(offset)).Type()) {
+              schema.GetColumn(static_cast<size_t>(offset)).Type() &&
+          constant->GetValue().IsUnsigned() ==
+              schema.GetColumn(static_cast<size_t>(offset)).IsUnsigned()) {
         equalities.insert_or_assign(static_cast<slot_t>(offset),
                                     constant->GetValue());
       }
@@ -810,11 +815,14 @@ std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
     if (offset < 0) {
       continue;
     }
-    // Same cross-type/NULL exclusion as the conjunct collector in
+    // Same cross-type/NULL/collation exclusion as the conjunct collector in
     // ScanAlternatives: a bound that cannot encode into the index key
-    // domain must stay residual-only.
-    if (constant->GetValue().type !=
-        schema.GetColumn(static_cast<size_t>(offset)).Type()) {
+    // domain (or compares case-insensitively against a raw-byte index) must
+    // stay residual-only.
+    const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+    if (constant->GetValue().type != col.Type() ||
+        constant->GetValue().IsCaseInsensitive() ||
+        constant->GetValue().IsUnsigned() != col.IsUnsigned()) {
       continue;
     }
     result[static_cast<slot_t>(offset)].Update(binary.Op(),
@@ -945,8 +953,9 @@ std::vector<PlanAlternative> ScanAlternatives(
         if (offset < 0) {
           continue;
         }
-        const ValueType column_type =
-            schema.GetColumn(static_cast<size_t>(offset)).Type();
+        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+        const ValueType column_type = col.Type();
+        const bool column_unsigned = col.IsUnsigned();
         std::vector<Value> points;
         points.reserve(in.list_.size());
         bool indexable = true;
@@ -958,11 +967,15 @@ std::vector<PlanAlternative> ScanAlternatives(
           if (point.IsNull()) {
             continue;
           }
-          // Cross-typed constants cannot be probed through this index's
-          // key encoding: `u IN (0, 2.0)` must still match INT64 2 via
-          // numeric comparison, which a DOUBLE-encoded seek key would
-          // miss.  Leave the conjunct to the residual predicate instead.
-          if (point.type != column_type) {
+          // Cross-typed, signed/unsigned mismatched, or case-insensitive
+          // constants cannot be probed through this index's raw-byte key
+          // encoding: `u IN (0, 2.0)` must still match INT64 2 via numeric
+          // comparison, `u64 IN (1, 2)` must match UINT64 entries despite
+          // different memcomparable prefixes, and `s IN (COLLATE('abc',
+          // 'und:ci'))` must still match 'ABC'. Leave the conjunct to the
+          // residual predicate instead.
+          if (point.type != column_type || point.IsCaseInsensitive() ||
+              point.IsUnsigned() != column_unsigned) {
             indexable = false;
             break;
           }
@@ -1038,14 +1051,17 @@ std::vector<PlanAlternative> ScanAlternatives(
       if (offset < 0) {
         continue;
       }
-      // A bound whose ValueType differs from the column's cannot probe the
-      // index: the memcomparable key encoding is type-tagged, so e.g. a
-      // DOUBLE seek misses the INT64 entry that `u = 2.0` must find, and
-      // narrowing mixed-type bounds throws inside Value::operator<.  The
-      // conjunct stays in the residual predicate, which is also what the
-      // no-index plan does.
-      if (constant->GetValue().type !=
-          schema.GetColumn(static_cast<size_t>(offset)).Type()) {
+      // A bound whose ValueType differs from the column's, or a CI-tagged
+      // VARCHAR bound, cannot probe a raw-byte index: the memcomparable key
+      // encoding is type-tagged and binary-collated, so e.g. a DOUBLE seek
+      // misses the INT64 entry that `u = 2.0` must find, a CI-tagged bound
+      // misses case-folded matches like 'ABC', and narrowing mixed-type bounds
+      // throws inside Value::operator<. The conjunct stays in the residual
+      // predicate, which is also what the no-index plan does.
+      const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+      if (constant->GetValue().type != col.Type() ||
+          constant->GetValue().IsCaseInsensitive() ||
+          constant->GetValue().IsUnsigned() != col.IsUnsigned()) {
         continue;
       }
       ranges[static_cast<slot_t>(offset)].Update(
@@ -2421,7 +2437,8 @@ std::vector<PlanAlternative> JoinAlternatives(
   const std::optional<size_t> equi_rows = RowEstimate(equi_estimate);
 
   const auto with_residual = [&](Plan plan) {
-    if (residual && kind == JoinAlternativeKind::kInner) {
+    if (residual && kind == JoinAlternativeKind::kInner &&
+        !ContainsVolatileCall(residual)) {
       plan = std::make_shared<SelectionPlan>(plan, residual, plan->GetStats());
     }
     const auto rows = static_cast<double>(plan->EmitRowCount());
@@ -3811,15 +3828,25 @@ StatusOr<Plan> OptimizeMinMaxIndex(
       const Table& table = *context.tables.at(relation);
       const Schema& schema = table.GetSchema();
       const int target_slot = schema.Offset(target);
-      if (target_slot >= 0 && schema.GetColumn(static_cast<size_t>(target_slot))
-                                      .GetConstraint()
-                                      .ctype != Constraint::kNothing) {
-        const auto& column_constraint =
-            schema.GetColumn(static_cast<size_t>(target_slot)).GetConstraint();
+      if (target_slot >= 0) {
+        const Column& target_column =
+            schema.GetColumn(static_cast<size_t>(target_slot));
+        // Index keys are stored in raw memcomparable byte order, which only
+        // agrees with MIN/MAX's Value::TryLess comparator for DATE columns:
+        // - VARCHAR columns may carry per-value COLLATE('und:ci') or ENUM tags
+        //   whose comparator order differs from raw byte order.
+        // - INT64 columns may carry mixed signed/unsigned tags (encoded under
+        //   distinct memcomparable prefixes, sorting signed before unsigned).
+        // - DOUBLE columns poison both MIN and MAX on NaN, which an endpoint
+        //   scan on one end of the index cannot observe.
+        // - ARRAY columns can carry NULL elements / non-total order.
+        const bool index_order_matches_minmax =
+            target_column.Type() == ValueType::kDate;
+        const auto& column_constraint = target_column.GetConstraint();
         const bool non_null =
             column_constraint.ctype == Constraint::kNotNull ||
             column_constraint.ctype == Constraint::kPrimaryKey;
-        if (non_null) {
+        if (non_null && index_order_matches_minmax) {
           const TableStatistics& statistics = *context.statistics.at(relation);
           for (size_t index_offset = 0; index_offset < table.IndexCount();
                ++index_offset) {
@@ -5008,8 +5035,10 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           // distinct column over it (DISTINCT is planned above a projection
           // group).
           Plan scan_plan = children[0].plan;
+          const ProjectionPlan* stripped_projection = nullptr;
           if (const auto* projection =
                   dynamic_cast<const ProjectionPlan*>(scan_plan.get())) {
+            stripped_projection = projection;
             scan_plan = projection->GetSource();
           }
           const auto* index_only =
@@ -5028,6 +5057,16 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             return alternatives;
           }
           const ColumnName distinct_column = scan_schema.GetColumn(0).Name();
+          if (stripped_projection != nullptr) {
+            const auto& proj_cols = stripped_projection->Columns();
+            if (proj_cols.size() != 1 || !proj_cols[0].expression ||
+                proj_cols[0].expression->Type() != TypeTag::kColumnValue ||
+                scan_schema.Offset(
+                    proj_cols[0].expression->AsColumnValue().GetColumnName()) !=
+                    0) {
+              return alternatives;
+            }
+          }
           const Table* table = index_only->ScanSource();
           const int offset = table->GetSchema().Offset(distinct_column);
           if (offset < 0 ||
@@ -5038,11 +5077,19 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           // distinct key as the skip-scan output item.
           std::vector<NamedExpression> select_items;
           select_items.reserve(1);
-          select_items.emplace_back(distinct_column.name,
+          const std::string output_name =
+              (stripped_projection != nullptr &&
+               !stripped_projection->Columns()[0].name.empty())
+                  ? stripped_projection->Columns()[0].name
+                  : distinct_column.name;
+          select_items.emplace_back(output_name,
                                     ColumnValueExp(distinct_column));
+          const Schema output_schema = stripped_projection != nullptr
+                                           ? stripped_projection->GetSchema()
+                                           : scan_schema;
           Plan skip_scan = std::make_shared<SkipScanDistinctPlan>(
               *table, index, index_only->GetStats(), index_only->IsAscending(),
-              std::move(select_items), scan_schema);
+              std::move(select_items), output_schema);
           // IndexOnlyScan statistics are already projected: the base-table
           // slot is not a statistics offset. Include NULL as one distinct key.
           double rows = index_only->GetStats().EstimateDistinctRows({0});

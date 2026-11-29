@@ -113,26 +113,24 @@ void PushPriorVersions(SkipList& list, std::string_view key, RowEntry& fresh) {
   if (fresh.version == 0) {
     return;
   }
-  RowEntry* prev = list.Find(key);
-  if (prev == nullptr) {
-    return;
-  }
-  std::vector<RowEntry> chain;
-  // Reserve before taking ownership of the live entry. Upsert the same key
-  // without allocating once the old entry has been moved into the chain.
-  chain.reserve(
-      1 + std::min(prev->older_versions.size(), kMaxKeptVersionsPerKey - 1));
-  std::vector<RowEntry> history = std::move(prev->older_versions);
-  RowEntry stolen = std::move(*prev);
-  stolen.older_versions.clear();
-  chain.push_back(std::move(stolen));
-  for (auto& old : history) {
-    if (chain.size() >= kMaxKeptVersionsPerKey) {
-      break;  // drop the oldest retained versions
+  list.VisitMutable(key, [&](RowEntry& prev) {
+    std::vector<RowEntry> chain;
+    // Reserve before taking ownership of the live entry. Upsert the same key
+    // without allocating once the old entry has been moved into the chain.
+    chain.reserve(
+        1 + std::min(prev.older_versions.size(), kMaxKeptVersionsPerKey - 1));
+    std::vector<RowEntry> history = std::move(prev.older_versions);
+    RowEntry stolen = std::move(prev);
+    stolen.older_versions.clear();
+    chain.push_back(std::move(stolen));
+    for (auto& old : history) {
+      if (chain.size() >= kMaxKeptVersionsPerKey) {
+        break;  // drop the oldest retained versions
+      }
+      chain.push_back(std::move(old));
     }
-    chain.push_back(std::move(old));
-  }
-  fresh.older_versions = std::move(chain);
+    fresh.older_versions = std::move(chain);
+  });
 }
 }  // namespace
 
@@ -375,14 +373,14 @@ Status MemTable::Put(const Row& r, bool sync) try {
     // both the heap and the encode call chain.
     std::array<char, 9> kbuf{};
     const Value& kv = r.values_[key_idx_];
-    if (kv.type == ValueType::kVarChar) {
-      // A varchar encodes to 9 bytes PER 8-char group, so it cannot use the
-      // 9-byte stack buffer. Delegate to the general path. That path also
-      // encodes by the value's *runtime* type
-      // (Row::EncodeKeyMemcomparableFormat only uses the schema to locate the
-      // key column, then dispatches on Value::type), so this schema/value
-      // mismatch yields the identical key image on both routes -- no
-      // fast/general key-order divergence.
+    if (kv.type != ValueType::kInt64 && kv.type != ValueType::kDouble &&
+        kv.type != ValueType::kDate) {
+      // Variable-length types (VARCHAR, ARRAY) cannot use the 9-byte stack
+      // buffer. Delegate to the general path. That path also encodes by the
+      // value's *runtime* type (Row::EncodeKeyMemcomparableFormat only uses the
+      // schema to locate the key column, then dispatches on Value::type), so
+      // this schema/value mismatch yields the identical key image on both
+      // routes -- no fast/general key-order divergence.
       put_entry(r.EncodeKeyMemcomparableFormat(schema_));
     } else {
       size_t klen = 0;

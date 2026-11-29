@@ -6,7 +6,7 @@ negative (`-1` has all high bits `1`).
 
 Modeled claims
 
-- `Goal` — Two-probe biased-2x32 packed Bloom filter (`executor/detail/build_input.cpp`
+- `Goal` — Two-probe biased-2x32 packed Bloom filter (`executor/detail/ordered_join_input.cpp`
   `packed_bloom`): biasing non-negative offsets within `[0, 2^32)` avoids signed
   sign-extension bit corruption and yields exact SQL equi-join parity for any 64-bit
   hash function and bit width `1 ≤ m ≤ 20`.
@@ -75,7 +75,7 @@ def bloomJoin (lo1 lo2 : Int) (m : Nat) (h : BitVec 64 → BitVec 64)
                 if sqlKeyEq b.1 p.1 then some (b.2, p.2) else none
     | _ => []
 
-/-- Two-probe biased-2x32 packed Bloom filter (`executor/detail/build_input.cpp`
+/-- Two-probe biased-2x32 packed Bloom filter (`executor/detail/ordered_join_input.cpp`
     `packed_bloom`): biasing non-negative offsets within `[0, 2^32)` avoids
     signed sign-extension bit corruption and yields exact SQL equi-join parity
     for any 64-bit hash function and bit width `1 ≤ m ≤ 20`. -/

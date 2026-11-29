@@ -14,4 +14,4 @@
 
 ## 実装との照合先
 
-- `executor/detail/fused_grouped_join.cpp` (`mono_contiguous_rf`)
+- `executor/detail/fused_group_probe.cpp` (`mono_contiguous_rf`)

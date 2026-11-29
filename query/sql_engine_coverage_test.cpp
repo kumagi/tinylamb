@@ -532,4 +532,31 @@ TEST_F(SqlEngineCoverageTest, CaseInsensitiveGroupByCollatesEqualKeys) {
   EXPECT_EQ(rows[0][0], Value(int64_t{2}));
 }
 
+TEST_F(SqlEngineCoverageTest, DuplicateFromAliasDiffersOnlyInCaseRejected) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE p (k INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO p VALUES (1), (2);");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE q (k INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO q VALUES (7), (8);");
+
+  const StatusOr<QueryResult> join_res = engine_->Execute(
+      *context_,
+      "SELECT P.k AS x, p.k AS y FROM p AS P JOIN q AS p ON p.k = P.k");
+  const std::string join_err = engine_->LastError();
+  const StatusOr<QueryResult> cross_res = engine_->Execute(
+      *context_, "SELECT P.k AS x, p.k AS y FROM p AS P CROSS JOIN q AS p");
+  const std::string cross_err = engine_->LastError();
+  const StatusOr<QueryResult> grouped_res = engine_->Execute(
+      *context_,
+      "SELECT P.k, COUNT(*) FROM p AS P JOIN q AS p ON p.k = P.k "
+      "GROUP BY P.k");
+  const std::string grouped_err = engine_->LastError();
+
+  EXPECT_FALSE(join_res.HasValue());
+  EXPECT_NE(join_err.find("duplicate FROM relation"), std::string::npos);
+  EXPECT_FALSE(cross_res.HasValue());
+  EXPECT_NE(cross_err.find("duplicate FROM relation"), std::string::npos);
+  EXPECT_FALSE(grouped_res.HasValue());
+  EXPECT_NE(grouped_err.find("duplicate FROM relation"), std::string::npos);
+}
+
 }  // namespace tinylamb

@@ -1,10 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <sstream>
+
+#include "common/platform/process.hpp"
 
 namespace tinylamb {
 
@@ -14,7 +15,7 @@ PipelineContext::PipelineContext(TransactionContext* txn_in,
     : txn(txn_in),
       spill_store(std::move(spill_options)),
       grant(std::move(grant_in)),
-      
+
       permitted_dop(std::max<size_t>(1, dop_in)) {}
 
 size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
@@ -266,6 +267,14 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     return StatusError(StatusCode::kRuntimeError,
                        "blocking pipeline stage missing source or sink");
   }
+  struct StageCleanupGuard {
+    PipelineStage* stage;
+    ~StageCleanupGuard() {
+      stage->operators.clear();
+      stage->source.reset();
+      stage->sink.reset();
+    }
+  } cleanup_guard{stage};
   if (stage->operators.empty()) {
     if (const std::optional<uint64_t> exact_rows =
             stage->source->TryExactUnfilteredRowCount(ctx_.get());
@@ -283,9 +292,6 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
           RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
           stage_source_dumps_[stage->id] = oss.str();
         }
-        stage->operators.clear();
-        stage->source.reset();
-        stage->sink.reset();
         return Status::kSuccess;
       }
     }
@@ -604,13 +610,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
   const std::string pad(static_cast<size_t>(indent), ' ');
-  const std::string& plan_text = PlanExplainText();
-  if (!plan_text.empty()) {
-    output << plan_text;
-    if (plan_text.back() != '\n') {
-      output << '\n';
-    }
-  } else if (!graph_.stages.empty()) {
+  if (!graph_.stages.empty()) {
     std::ostringstream tree;
     RenderStageTree(graph_.stages.size() - 1, tree, indent, /*is_dump=*/true);
     output << tree.str();

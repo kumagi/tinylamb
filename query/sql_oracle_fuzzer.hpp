@@ -33,7 +33,9 @@ namespace tinylamb {
 //   (NULL treated as equal to NULL, per SQL set-op rules).
 // - Ordered oracle: ORDER BY (ASC/DESC, explicit NULLS FIRST/LAST) with
 //   LIMIT/OFFSET must produce the mirror-sorted sequence sliced the same
-//   way — the only oracle that verifies row order, sort and TopN.
+//   way (verifies row order, sort, and TopN alongside the ordinal-order
+//   oracle `ordinal_order`, which checks ORDER BY select-list ordinals with
+//   DESC, NULLS FIRST/LAST, and LIMIT/OFFSET).
 // - HAVING oracle: grouped COUNT/SUM/MIN/MAX filtered by a mirrored HAVING
 //   clause must match the groups surviving in the mirror.
 // - CTE oracle: a WITH query filtered inside and outside must equal the

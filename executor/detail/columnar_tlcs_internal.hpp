@@ -102,7 +102,12 @@ class PagedStringArena {
         break;
       }
     }
-    dict_byte_sorted_cache_.emplace_back(dict, sorted);
+    try {
+      dict_byte_sorted_cache_.emplace_back(dict, sorted);
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+      // Memoization is best-effort; skip caching on OOM rather than
+      // terminating from this noexcept helper.
+    }
     return sorted;
   }
 

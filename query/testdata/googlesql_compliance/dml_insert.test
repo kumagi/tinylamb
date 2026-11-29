@@ -1143,7 +1143,7 @@ STRUCT<
 # Insert using SELECT DISTINCT (b/117789638)
 [name=insert_using_select_distinct]
 INSERT TableDistincts (distinct_1, distinct_2, distinct_3, distinct_4)
-  SELECT x, y, y, x FROM (SELECT 35 AS x, 36 AS y);
+  SELECT DISTINCT x, y, y, x FROM (SELECT 35 AS x, 36 AS y);
 --
 STRUCT<
   num_rows_modified INT64,

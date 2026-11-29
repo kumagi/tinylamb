@@ -1,8 +1,9 @@
 import TinylambOpt.ResearchGoals.QueryRewrites.Common
 
 /-!
-Unproved optimization and execution contracts derived from the EVO-X2 SF=30
-3-database benchmark investigation (TinyLamb vs DuckDB 2.0.0 vs ClickHouse
+Optimization and execution contracts (proved in
+`TinylambOpt.ResearchProofs.SF30ScalingAndJoinCliffs`) derived from the EVO-X2
+SF=30 3-database benchmark investigation (TinyLamb vs DuckDB 2.0.0 vs ClickHouse
 26.10.2.103).
 
 Each `Goal` captures a semantic equivalence or cost/soundness invariant needed
@@ -103,10 +104,10 @@ def BilateralMultiplicityPreAggJoin.Goal : Prop :=
                         ((rightK k).map Prod.snd).sum)).sum =
       (joinedG.map (fun (_, _, vR) => vR)).sum
 
-/-- H2O H5 (`analytics_factorized_join.cpp:366`): exact integer `SUM` across
-weighted groups is associative and exact in `Int` regardless of whether partial
-sums exceed `2^53`; unlike `AVG` cast to IEEE-754 `double`, integer `SUM` does
-not need a `2^53` bailout guard. -/
+/-- H2O H5 (`executor/detail/analytics_factorized_join.cpp:353-361`, cf. `kAvg`
+at `:374-382`): exact integer `SUM` across weighted groups is associative and
+exact in `Int` even past `2^53`; unlike `AVG` cast to IEEE-754 `double`,
+integer `SUM` does not need a `2^53` bailout guard. -/
 def ExactIntSumFactorization.Goal : Prop :=
   ∀ (groups : List (Nat × Int)),
     (groups.map (fun (mult, s) => (mult : Int) * s)).sum =

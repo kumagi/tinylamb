@@ -4,7 +4,7 @@
 
 [提出型 `SqlFetchWithTies.Goal`](../../TinylambOpt/ResearchGoals/SqlFetchWithTies.lean) は行列全体を比較する。参照側は安定ソートして OFFSET を適用し、残った各行について「その行より厳密に先行する行数が k 未満」を判定する。境界キーの番兵、最適化側の比較関数、停止条件を共有しない。同率内の出力順には物理演算子の契約として安定順を採用した。
 
-[キー成分の順序](../../TinylambOpt/Research/TieWatermark.lean) と [両ページ評価器のゼロ件分岐](../../TinylambOpt/Research/IncrementalSortPage.lean) を修正した。`sql_order_component` は NULL と値、値同士の順序を全方向について証明する。`zero_sql` は [SqlFetchWithTies の提出型](../../TinylambOpt/ResearchGoals/SqlFetchWithTies.lean) に定義され、任意の OFFSET と入力で両ページ評価器を上の参照計算に接続する。IncrementalSortPage 側の対応補題は `fetch_zero` である。全件数の `Goal` は未証明。正の件数では、境界と同順位の最後の行までが上の順位条件を満たす補題と、同率内の順序も含むソートの対応が必要。分散入力の読取り・最大メモリはこの出力等価性とは別の観測である。
+[キー成分の順序](../../TinylambOpt/Research/TieWatermark.lean) と [両ページ評価器のゼロ件分岐](../../TinylambOpt/Research/IncrementalSortPage.lean) を修正した。`sql_order_component` は NULL と値、値同士の順序を全方向について証明する。`zero_sql` は [SqlFetchWithTies の提出型](../../TinylambOpt/ResearchGoals/SqlFetchWithTies.lean) に定義され、任意の OFFSET と入力で両ページ評価器を上の参照計算に接続する。IncrementalSortPage 側の対応補題は `fetch_zero` である。全件数の `Goal` は [ResearchProofs/SqlFetchWithTies.lean](../../TinylambOpt/ResearchProofs/SqlFetchWithTies.lean) の `theorem sound` で証明済みである（`k = 0` は `zero_sql`、正の件数は境界と同順位の最終行までの順位条件と同率内順序を含むソート対応を示す `conj1`/`conj2` による）。分散入力の読取り・最大メモリはこの出力等価性とは別の観測である。
 
 実装では [SortKeyOrder](../../../type/collation.hpp) が比較契約を持ち、[TopNExecutor::Materialize](../../../executor/topn.cpp) がゼロ件分岐と比較を使う。整数キーと明示的 NULL 順序が今回の対応範囲。CLI で次をトップレベルの各文として確認した。
 

@@ -1148,7 +1148,7 @@ theorem sound_ShardBoundary : Sector.ShardBoundary.Goal := fun shift startup => 
 theorem sound_LatencyCap : Sector.LatencyCap.Goal := fun shift startup => genericLatencyCap (Sector.price shift startup)
 theorem sound_TwoRequests : Sector.TwoRequests.Goal := fun shift startup => genericTwoRequests (Sector.price shift startup)
 
-/-! ── Part F: PositiveGapRule plumbing (chunk 1) ── -/
+/-! ── Part F: DistinctSectorFloor plumbing (chunk 1) ── -/
 
 /-- Consecutive pairs, defined by structural recursion. -/
 def pg_pair : List Nat → List (Nat × Nat)

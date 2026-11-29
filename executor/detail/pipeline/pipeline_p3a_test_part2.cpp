@@ -656,7 +656,7 @@ TEST(PipelineP3aTest, SpilledHashProbeRejectsMissingContext) {
   EXPECT_EQ(next.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
-TEST(PipelineP3aTest, DumpAndExplainShareLazyPlanText) {
+TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
   std::atomic<int> renders{0};
   PipelineGraph graph;
   graph.plan_explain_producer = [&] {
@@ -665,15 +665,18 @@ TEST(PipelineP3aTest, DumpAndExplainShareLazyPlanText) {
   };
   const PipelineExecutor executor(nullptr, std::move(graph));
   EXPECT_EQ(renders.load(), 0);
-  auto dump = std::async(std::launch::async, [&] {
+  auto explained_async = std::async(std::launch::async, [&] {
     std::ostringstream out;
-    executor.Dump(out, 0);
+    executor.Explain(out, 0);
     return out.str();
   });
   std::ostringstream explained;
   executor.Explain(explained, 0);
   EXPECT_EQ(explained.str(), "Lazy test plan");
-  EXPECT_TRUE(dump.get().starts_with("Lazy test plan\n"));
+  EXPECT_EQ(explained_async.get(), "Lazy test plan");
+  std::ostringstream dumped;
+  executor.Dump(dumped, 0);
+  EXPECT_FALSE(dumped.str().starts_with("Lazy test plan\n"));
   EXPECT_EQ(renders.load(), 1);
 }
 

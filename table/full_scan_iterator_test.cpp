@@ -463,6 +463,25 @@ TEST(LSTableIntegerRunsTest, CoarseRunBoundsNeverRejectMatchingRows) {
   }
 }
 
+TEST(LSTableIntegerRunsTest, CoarseValueBoundsWideShiftDoesNotTruncateOrUB) {
+  LSTableIntegerRunBounds bounds;
+  bounds.value_minimum = 0;
+  bounds.value_maximum = INT64_MAX;
+  bounds.coarse_shift = 25;
+  bounds.coarse = {static_cast<uint16_t>(255U | (255U << 8))};
+
+  const auto [lo25, hi25] = bounds.ValueBounds(0);
+  EXPECT_EQ(lo25, static_cast<int64_t>(uint64_t{255} << 25));
+  EXPECT_EQ(hi25, static_cast<int64_t>((uint64_t{256} << 25) - 1));
+
+  bounds.coarse_shift = 40;
+  bounds.coarse = {static_cast<uint16_t>(7U | (9U << 8))};
+
+  const auto [lo40, hi40] = bounds.ValueBounds(0);
+  EXPECT_EQ(lo40, static_cast<int64_t>(uint64_t{7} << 40));
+  EXPECT_EQ(hi40, static_cast<int64_t>((uint64_t{10} << 40) - 1));
+}
+
 TEST(LSTableIntegerRunsTest, RunBoundsRefuseNullWideAndUnbudgetedColumns) {
   for (int mode : {0, 1, 2}) {
     LSTableStore store;
@@ -1704,6 +1723,38 @@ TEST_F(
   EXPECT_EQ(cold.GetCachedLSTableColumn(0, cold_gen), nullptr);
   EXPECT_NE(hot.GetCachedLSTableColumn(0, hot_gen), nullptr);
   ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(FullScanIteratorTest,
+       MultiPageFullScanReleasesPageLatchBeforeNextGetPage) {
+  constexpr int64_t kRows = 100;
+  const std::string payload(2048, 'x');
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema(
+        "MultiPageLatchOrder",
+        {Column("id", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table,
+                          db_->GetTable(setup, "MultiPageLatchOrder"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value(std::string(payload))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table,
+                        db_->GetTable(reader, "MultiPageLatchOrder"));
+  int64_t seen = 0;
+  for (auto it = table.BeginFullScan(reader.txn_); it.IsValid(); ++it) {
+    ++seen;
+  }
+  ASSERT_SUCCESS(reader.PreCommit());
+
+  EXPECT_EQ(seen, kRows);
 }
 
 }  // namespace tinylamb

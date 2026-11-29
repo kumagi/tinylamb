@@ -54,8 +54,7 @@ namespace tinylamb::benchmark_rematch {
 [[nodiscard]] inline int64_t SumDefaultLaneWithPatches(
     size_t row_count, int64_t base,
     std::span<const int64_t> patch_deltas) noexcept {
-  __int128 acc =
-      static_cast<__int128>(row_count) * static_cast<__int128>(base);
+  __int128 acc = static_cast<__int128>(row_count) * static_cast<__int128>(base);
   for (const int64_t d : patch_deltas) {
     acc += static_cast<__int128>(d);
   }
@@ -231,7 +230,10 @@ struct OffsetTelescopeTotals {
 [[nodiscard]] inline bool ResolutionProductExceedsOffset(
     size_t distinct_width_count, size_t distinct_height_count,
     size_t offset) noexcept {
-  return distinct_width_count * distinct_height_count > offset;
+  if (distinct_width_count == 0 || distinct_height_count == 0) {
+    return false;
+  }
+  return distinct_width_count > offset / distinct_height_count;
 }
 
 [[nodiscard]] inline std::vector<std::pair<size_t, uint64_t>>

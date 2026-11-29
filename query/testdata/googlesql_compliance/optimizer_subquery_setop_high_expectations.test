@@ -260,7 +260,7 @@ SELECT n, kind FROM numbers_view WHERE n = 3
 ARRAY<STRUCT<n INT64, kind STRING>>[{3, "odd"}]
 ==
 
-# Single-use CTE containing join pushes outer predicate into join inputs:
+# Single-use join CTE materializes a shared cell and filters above it:
 # When an outer query filters on a CTE that contains an inner join, the
 # multi-table body lifts into a shared cell and the outer predicate applies
 # above it (no per-input pushdown through the cell boundary).
@@ -268,7 +268,7 @@ ARRAY<STRUCT<n INT64, kind STRING>>[{3, "odd"}]
 [plan_contains=ValuesExecutor]
 [plan_contains=(joined_cte.n = 2)]
 [plan_not_contains=CteOrMissingScan]
-[name=single_use_cte_join_pushes_outer_filter_into_scan]
+[name=single_use_cte_join_materializes_cell_then_filters_above]
 WITH joined_cte AS (
   SELECT o.n, o.kind, s.n AS small_n
   FROM opt_numbers o JOIN opt_small s ON o.n = s.n

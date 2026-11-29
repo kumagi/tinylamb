@@ -206,9 +206,11 @@ class DataChunk {
   [[nodiscard]] bool Empty() const { return size_ == 0; }
   [[nodiscard]] size_t ColumnCount() const { return columns_.size(); }
   [[nodiscard]] bool HasLayout(const Schema& schema) const;
-  // Like HasLayout, and also verifies the chunk was initialized with column
-  // names matching `schema` in order (case-insensitively), preventing slot
-  // aliasing when two same-typed columns are swapped or renamed.
+  // Like HasLayout, and also verifies the chunk's column names match `schema`
+  // in order (case-insensitively), preventing slot aliasing when two
+  // same-typed columns are swapped or renamed. A chunk initialized with an
+  // all-unnamed positional schema (e.g. ConstantExecutor(rows)) has no
+  // conflicting names and is accepted once HasLayout(schema) holds.
   [[nodiscard]] bool HasNamedLayout(const Schema& schema) const;
   [[nodiscard]] const ColumnVector& ColumnAt(size_t index) const {
     CHECK_MSG(index < columns_.size(), "DataChunk::ColumnAt out of range");

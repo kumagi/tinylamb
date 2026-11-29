@@ -1,6 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#include "common/platform/process.hpp"
 #include "query/sql_plan_cache_fuzzer.hpp"
 
 #include <algorithm>
@@ -12,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "common/platform/process.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -40,7 +40,8 @@ TEST(SqlPlanCacheFuzzer, SeededPhasesAgree) {
 }
 
 TEST(SqlPlanCacheFuzzer, ReplayCommittedRegressionFiles) {
-  const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_PLANCACHE_REGRESSION_DIR");
+  const char* dir =
+      ::tinylamb::platform::GetEnv("TINYLAMB_PLANCACHE_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "skipped";
   }
@@ -87,7 +88,7 @@ TEST(SqlPlanCacheFuzzer, TestFileRoundTrip) {
   trace.queries = {"SELECT u FROM t WHERE u < 5;",
                    "SELECT u, a FROM t WHERE k = 1;"};
   trace.mutations = {"UPDATE t SET a = 7 WHERE u = 1;"};
-  trace.expected = {"|0|,", "|0|,|10|,", "|1|,"};
+  trace.expected = {{"|0|,", "|1|,"}, {"|0|,|10|,"}};
 
   const std::string text =
       SerializePlanCacheTest(7, trace, "synthetic for pipeline test");
@@ -103,9 +104,17 @@ TEST(SqlPlanCacheFuzzer, TestFileRoundTrip) {
   // self-satisfying and cannot guard committed .test regressions.
   PlanCacheTrace tampered = parsed;
   ASSERT_FALSE(tampered.expected.empty());
-  tampered.expected[0] = "|99999|,";
+  ASSERT_FALSE(tampered.expected[0].empty());
+  tampered.expected[0][0] = "|99999|,";
   EXPECT_NE(ReplayPlanCacheTrace(tampered), "")
       << "tampered expectation was not detected";
+
+  // Moving a row between queries keeps the flattened bag identical, so only a
+  // per-query comparison catches cross-query misattribution.
+  PlanCacheTrace swapped = parsed;
+  swapped.expected = {{"|0|,"}, {"|0|,|10|,", "|1|,"}};
+  EXPECT_NE(ReplayPlanCacheTrace(swapped), "")
+      << "cross-query row shift was not detected";
 }
 
 }  // namespace tinylamb

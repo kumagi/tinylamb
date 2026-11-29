@@ -58,7 +58,13 @@ class Conn {
       close(fd_);
     }
   }
-  Conn(Conn&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+  Conn(Conn&& other) noexcept
+      : fd_(other.fd_),
+        peer_closed_(other.peer_closed_),
+        buf_(std::move(other.buf_)) {
+    other.fd_ = -1;
+    other.peer_closed_ = false;
+  }
   Conn& operator=(Conn&&) = delete;
   Conn(const Conn&) = delete;
   Conn& operator=(const Conn&) = delete;
@@ -84,16 +90,17 @@ class Conn {
   [[nodiscard]] bool IsPeerClosed() const noexcept { return peer_closed_; }
 
   // Read backend messages until the deadline. `stop_on_ready` returns after
-  // the first ReadyForQuery. Returns false on EOF/protocol violation; on a
-  // timeout or read error it returns whether any message was parsed.
+  // the first ReadyForQuery, preserving any already-read bytes for subsequent
+  // calls (required for pipelined replies coalesced in one read()). Returns
+  // false on EOF/protocol violation; on a timeout or read error it returns
+  // whether any message was parsed.
   bool ReadMessages(int timeout_ms, bool stop_on_ready,
                     std::vector<std::pair<char, std::string>>* out) {
-    std::string buf;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     while (true) {
-      while (buf.size() >= 5) {
-        const StatusOr<uint32_t> len = pgwire::ReadUint32(buf, 1);
+      while (buf_.size() >= 5) {
+        const StatusOr<uint32_t> len = pgwire::ReadUint32(buf_, 1);
         if (!len.HasValue()) {
           return false;  // Cannot read the message length: protocol violation.
         }
@@ -101,15 +108,18 @@ class Conn {
           return false;
         }
         const size_t total = static_cast<size_t>(len.Value()) + 1;
-        if (buf.size() < total) {
+        if (buf_.size() < total) {
           break;
         }
-        const char type = buf[0];
-        out->emplace_back(type, buf.substr(5, len.Value() - 4));
-        buf.erase(0, total);
+        const char type = buf_[0];
+        out->emplace_back(type, buf_.substr(5, len.Value() - 4));
+        buf_.erase(0, total);
         if (stop_on_ready && type == 'Z') {
           return true;
         }
+      }
+      if (peer_closed_) {
+        return false;
       }
       const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                             deadline - std::chrono::steady_clock::now())
@@ -138,7 +148,7 @@ class Conn {
         peer_closed_ = true;
         return false;  // EOF
       }
-      buf.append(chunk.data(), static_cast<size_t>(n));
+      buf_.append(chunk.data(), static_cast<size_t>(n));
     }
   }
 
@@ -147,11 +157,13 @@ class Conn {
       close(fd_);
       fd_ = -1;
     }
+    buf_.clear();
   }
 
  private:
   int fd_;
   bool peer_closed_{false};
+  std::string buf_;
 };
 
 std::string Frame(char type, std::string_view body) {
@@ -524,23 +536,23 @@ char CheckExchange(const std::vector<std::pair<char, std::string>>& msgs,
   return status == 0 ? '~' : status;
 }
 
-// Pipelining mode: fire several 'Q' messages back-to-back without waiting
-// for replies (the spec allows it; the server must queue and answer in
-// order — exactly one ReadyForQuery per query — or close the connection
-// with a framed error, never answer out of order or drop one silently).
-void TryPipelining(ByteStream& stream) {
+// Pipelining mode: fire several valid 'Q' messages back-to-back without
+// waiting for replies (the spec allows it; the server must queue and answer
+// all of them in order — exactly one ReadyForQuery per query — never drop a
+// reply or close the connection early on a valid pipeline).
+bool TryPipelining(ByteStream& stream) {
   ServerEnv* env = Env();
   const int fd = Connect(env->port);
   if (fd < 0) {
-    abort();
+    return false;
   }
   Conn conn(fd);
   if (!conn.Send(StartupMessage())) {
-    abort();
+    return false;
   }
   std::vector<std::pair<char, std::string>> reply;
   if (!conn.ReadMessages(2000, true, &reply)) {
-    abort();
+    return false;
   }
   const int count = 2 + static_cast<int>(stream.Pick(5));
   std::string batch;
@@ -553,17 +565,19 @@ void TryPipelining(ByteStream& stream) {
     batch += QueryMessage(sql);
   }
   if (!conn.Send(batch)) {
-    return;  // server closed early: only legal on a fatal frame error
+    (void)fprintf(stderr, "pipeline send failed for %d queries\n", count);
+    return false;
   }
   int z_count = 0;
   bool first_errored = false;
   for (int i = 0; i < count; ++i) {
     std::vector<std::pair<char, std::string>> exchange;
     if (!conn.ReadMessages(5000, true, &exchange)) {
-      // Connection died mid-pipeline: acceptable only if at least one
-      // reply had already arrived (an E then close is the documented
-      // fatal-frame path).
-      break;
+      (void)fprintf(stderr,
+                    "pipeline reply %d of %d truncated or timed out "
+                    "(received=%d, peer_closed=%d)\n",
+                    i, count, z_count, conn.IsPeerClosed() ? 1 : 0);
+      return false;
     }
     bool err = false;
     size_t ready = 0;
@@ -571,20 +585,17 @@ void TryPipelining(ByteStream& stream) {
     if (status == '~' || ready != 1) {
       (void)fprintf(stderr, "pipeline reply %d of %d lacks exactly one Z\n", i,
                     count);
-      __builtin_trap();
+      return false;
     }
     ++z_count;
     if (i == 0) {
       first_errored = err;
     }
   }
-  if (z_count < count) {
-    // Short read: every consumed exchange was still well-framed; the
-    // server may close after the last one it processed.  Require it at
-    // least processed something.
-    if (z_count == 0) {
-      __builtin_trap();
-    }
+  if (z_count != count) {
+    (void)fprintf(stderr, "pipeline got %d ReadyForQuery messages, want %d\n",
+                  z_count, count);
+    return false;
   }
   // State-dependent menu entries (CREATE/DROP/SELECT on pgfuzz) may fail
   // after a previous iteration dropped the table, so the guarantee only
@@ -601,13 +612,14 @@ void TryPipelining(ByteStream& stream) {
   if (first_always_ok && first_errored) {
     (void)fprintf(stderr, "always-valid statement errored: %s\n",
                   statements[0].c_str());
-    __builtin_trap();
+    return false;
   }
   conn.Close();
   if (!env->SanityCheck()) {
     (void)fprintf(stderr, "sanity failed after pipeline\n");
-    __builtin_trap();
+    return false;
   }
+  return true;
 }
 
 // Two-connection write race on one hot row: both writers UPDATE the same
@@ -835,7 +847,9 @@ bool TryPostgresSession(const uint8_t* data, size_t size, bool verbose) {
     return true;
   }
   if (stream.Pick(6) == 0) {
-    TryPipelining(stream);
+    if (!TryPipelining(stream)) {
+      return false;
+    }
     if (verbose) {
       (void)fprintf(stderr, "pipeline ok\n");
     }

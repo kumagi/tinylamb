@@ -53,6 +53,11 @@ class PageStorage {
   [[nodiscard]] std::string LogName() const;
   [[nodiscard]] std::string MasterRecordName() const;
 
+  // Terminal crash-emulation teardown: stops the background checkpoint worker
+  // and drops every in-memory page without flushing. The checkpoint worker is
+  // intentionally left stopped so it cannot write an empty snapshot over
+  // `<db>.db` or race with file deletion before this instance is destroyed.
+  // Callers must destroy this PageStorage and reopen via Create() to recover.
   void DiscardAllUpdates();
 
   friend std::ostream& operator<<(std::ostream& o, const PageStorage& ps);

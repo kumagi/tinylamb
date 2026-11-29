@@ -133,12 +133,14 @@ void Try(const uint8_t* data, size_t size, bool verbose) {
       assert(moved.HasValue() ? moved.Value() == base + k
                               : !TryFormatDateDays(base + k).HasValue());
     }
-    // WEEK is a pinned unsupported unit (value_test
-    // AddDateIntervalDays_WithUnknownUnits_ThrowsRuntimeError): the call
-    // must fail cleanly, never crash.
+    // WEEK is 7-day addition; HOUR is an unsupported DATE unit and must fail
+    // cleanly.
     for (int k = -2; k <= 2; ++k) {
       const StatusOr<int64_t> w = TryAddDateIntervalDays(base, k, "week");
-      assert(!w.HasValue());
+      assert(w.HasValue() ? w.Value() == base + (k * 7)
+                          : !TryFormatDateDays(base + (k * 7)).HasValue());
+      const StatusOr<int64_t> h = TryAddDateIntervalDays(base, k, "hour");
+      assert(!h.HasValue());
     }
     // MONTH/YEAR must be monotone in the amount (calendar clamping may
     // collapse two amounts onto one date but never reorder them).

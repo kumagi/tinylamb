@@ -15,10 +15,17 @@ bool ExecutorBase::Next(Row* dst, RowPosition* rp) {
   // pull exactly one row per call; buffer a full batch instead and serve it
   // row by row.  Mixed batch/row consumers must drain via
   // NextBatchDraining().
+  if (!ok()) {
+    row_buffer_.Reset();
+    row_buffer_pos_ = 0;
+    return false;
+  }
   if (row_buffer_pos_ >= row_buffer_.Size()) {
     row_buffer_.Reset();
     row_buffer_pos_ = 0;
-    if (NextBatch(&row_buffer_, kDefaultVectorSize) == 0) {
+    if (NextBatch(&row_buffer_, kDefaultVectorSize) == 0 || !ok()) {
+      row_buffer_.Reset();
+      row_buffer_pos_ = 0;
       return false;
     }
   }
@@ -40,6 +47,11 @@ size_t ExecutorBase::NextBatchDraining(DataChunk* destination,
   // would append behind the previous batch's tail while the caller re-read
   // the stale prefix, re-emitting the same rows.
   destination->Reset();
+  if (!ok()) {
+    row_buffer_.Reset();
+    row_buffer_pos_ = 0;
+    return 0;
+  }
   if (max_rows == 0) {
     return 0;
   }

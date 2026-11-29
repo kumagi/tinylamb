@@ -269,14 +269,19 @@ Status MergeLsmSourcesToFd(
     uint64_t* entry_count_out, bool* has_tombstones_out);
 
 // Ascending, lazy view over one LSM-Tree's visible entries inside an
-// inclusive [begin, end] key range. The implementation snapshots the tree's
-// committed memory overlays and run metadata once at open time (so later
-// writes by other transactions cannot leak into the scan), resolves
-// MVCC/transaction-local visibility up front, and then yields resolved live
-// (key, value) pairs one at a time via a heap merge across the sources.
-// Unlike PageManager::LsmScanRange — which materializes every entry in the
-// range before the first one is consumed — callers that stop early (e.g.
-// LIMIT pushdown) never pay for entries they never read.
+// inclusive [begin, end] key range. At open time, the implementation snapshots
+// the in-range slice of the bounded in-memory overlays (`committed_mem`,
+// `immutable_mem`, `memtable`) and run metadata once under the tree latch (so
+// the latch is released before Next() and later writes by other transactions
+// cannot leak into the scan), resolves MVCC/transaction-local visibility for
+// the snapshotted memtable entries up front, and then yields resolved live
+// (key, value) pairs one at a time via a heap merge across the memory
+// snapshots and lazy disk-run cursors (~32 KiB per run). Unlike
+// PageManager::LsmScanRange — which materializes every entry across all disk
+// runs and memory overlays before the first one is consumed — callers that
+// stop early (e.g. LIMIT pushdown) never read or materialize on-disk SSTable
+// blocks beyond what they consume (the bounded in-memory overlay slice is
+// still copied at open time).
 //
 // The emitted sequence is identical to draining
 // PageManager::LsmScanRange(..., ascending=true, ...) into a vector:

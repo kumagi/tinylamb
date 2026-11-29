@@ -1,5 +1,6 @@
 import Std
 import TinylambOpt.ProposedGoals.DistinctAggMergeContract
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_dad8b0a17b
 
 /-!
 Proved
@@ -14,6 +15,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.Goal_DistinctAggMergeContract
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_dad8b0a17b.V1 (addOpt_comm_apply foldl_addOpt_perm)
 
 open TinylambOpt.ProposedGoals.DistinctAggMergeContract
 
@@ -54,13 +56,7 @@ private theorem mem_foldl_dedup (x : V) : ∀ (parts : List (List V)) (acc : Lis
       rw [mem_foldl_dedup x ps (acc ++ dedup p)]
       simp [List.mem_append, or_assoc]
 
-private theorem addOpt_comm_apply (a : Option Int) (x y : V) :
-    addOpt (addOpt a x) y = addOpt (addOpt a y) x := by
-  cases a <;> cases x <;> cases y <;> simp [addOpt] <;> ac_rfl
 
-private theorem foldl_addOpt_perm {l₁ l₂ : List V} (h : l₁.Perm l₂) (a : Option Int) :
-    l₁.foldl addOpt a = l₂.foldl addOpt a :=
-  h.foldl_eq' (by intro x hx y hy z; exact addOpt_comm_apply z x y) a
 
 theorem sound_DistinctAggMergeContract :
     TinylambOpt.ProposedGoals.DistinctAggMergeContract.Goal := by

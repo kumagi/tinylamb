@@ -19,7 +19,6 @@
 //
 
 #include "database/transaction_context.hpp"
-#include "common/string_util.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -31,6 +30,7 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "database/catalog_reader.hpp"
 
 namespace tinylamb {
@@ -69,11 +69,13 @@ bool TransactionContext::LookupThreadRuntimeOverride(
 StatusOr<bool> TransactionContext::TableExists(std::string_view name) {
   {
     std::scoped_lock lock(cache_mutex_);
-    if (tables_.contains(AsciiToLower(name))) { return true;
-}
+    if (tables_.contains(AsciiToLower(name))) {
+      return true;
+    }
   }
-  if (catalog_ == nullptr) { return false;
-}
+  if (catalog_ == nullptr) {
+    return false;
+  }
   return catalog_->TableExists(*this, name);
 }
 
@@ -92,8 +94,7 @@ StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
   ASSIGN_OR_RETURN(Table, tbl, catalog_->GetTable(*this, table_name));
   auto shared = std::make_shared<Table>(std::move(tbl));
   std::scoped_lock lock(cache_mutex_);
-  auto result =
-      tables_.emplace(AsciiToLower(table_name), std::move(shared));
+  auto result = tables_.emplace(AsciiToLower(table_name), std::move(shared));
   return result.first->second;
 }
 
@@ -113,18 +114,23 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   }
   struct ThreadStatsCache {
     CatalogReader* owner{nullptr};
+    uint64_t owner_id{0};
     uint64_t epoch{0};
     uint64_t snapshot{0};
     std::unordered_map<std::string, std::shared_ptr<TableStatistics>> entries;
   };
   thread_local ThreadStatsCache cache;
+  const uint64_t owner_id = catalog_->CatalogInstanceId();
   const uint64_t epoch = catalog_->CatalogEpoch();
   const uint64_t snapshot = txn_.SnapshotTimestamp();
   // The live epoch can advance while this transaction still sees older
-  // catalog rows. Cache each read under the snapshot that produced it.
-  if (cache.owner != catalog_ || cache.epoch != epoch ||
-      cache.snapshot != snapshot) {
+  // catalog rows. Cache each read under the catalog instance identity and
+  // snapshot that produced it so address reuse across destroyed catalogs
+  // cannot serve stale entries.
+  if (cache.owner != catalog_ || cache.owner_id != owner_id ||
+      cache.epoch != epoch || cache.snapshot != snapshot) {
     cache.owner = catalog_;
+    cache.owner_id = owner_id;
     cache.epoch = epoch;
     cache.snapshot = snapshot;
     cache.entries.clear();

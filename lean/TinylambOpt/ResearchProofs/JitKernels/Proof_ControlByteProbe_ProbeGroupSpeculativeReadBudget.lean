@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_58cb7be4db
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -18,10 +19,10 @@ query key `3`: the full-group tag filter has one matching lane but the
 terminating window `untilEmpty xs = []` has none, so `1 ≤ 0` fails. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ControlByteProbe_ProbeGroupSpeculativeReadBudget
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_58cb7be4db.V1 (f)
 open TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
 
 private def xs : List Slot := [.empty, .live 0 5 1]
-private def f : Nat → Nat := fun _ => 0
 
 private theorem coh : coherent f [.empty, .live 0 5 1] := by
   intro t k v hm

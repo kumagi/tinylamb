@@ -479,6 +479,22 @@ TEST(CascadesTest, AuditUnknownRelationConjunctRemainsResidual) {
     SearchEngine search(std::move(memo), RuleSet::Default());
     search.Explore(root);
     EXPECT_FALSE(search.GetMemo().ContainsRelation({"outside"}));
+    bool found_residual = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(root).expressions) {
+      if (expr.operation != LogicalOperator::kSelection || !expr.predicate ||
+          !*expr.predicate) {
+        continue;
+      }
+      const std::string pred_str = (*expr.predicate)->ToString();
+      if (pred_str.find("outside.x") != std::string::npos &&
+          (!disjunction || pred_str.find("a.x") != std::string::npos)) {
+        found_residual = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_residual)
+        << "Residual Selection over unknown relation was dropped";
   }
 }
 
@@ -960,6 +976,7 @@ TEST(CascadesTest, HavingExtremumBoundPushdownFiresForIntAndRefusesDoubleNaN) {
                 BinaryOperation::kGreaterThan, ConstantValueExp(bound_val))});
     SearchEngine search(std::move(memo), RuleSet::Default());
     search.Explore(having_group);
+    const std::string expected_bound = bound_val.AsString();
     return std::ranges::any_of(
         search.GetMemo().Get(having_group).expressions,
         [&](const LogicalExpression& sel) {
@@ -970,11 +987,27 @@ TEST(CascadesTest, HavingExtremumBoundPushdownFiresForIntAndRefusesDoubleNaN) {
           return std::ranges::any_of(
               search.GetMemo().Get(sel.children[0]).expressions,
               [&](const LogicalExpression& agg) {
-                return agg.operation == LogicalOperator::kAggregation &&
-                       agg.children.size() == 1 &&
-                       search.GetMemo()
-                           .Get(agg.children[0])
-                           .tag.starts_with("sel-having-extremum:");
+                if (agg.operation != LogicalOperator::kAggregation ||
+                    agg.children.size() != 1) {
+                  return false;
+                }
+                const Group& pushed_group =
+                    search.GetMemo().Get(agg.children[0]);
+                if (!pushed_group.tag.starts_with("sel-having-extremum:")) {
+                  return false;
+                }
+                return std::ranges::any_of(
+                    pushed_group.expressions,
+                    [&](const LogicalExpression& pushed_sel) {
+                      if (pushed_sel.operation != LogicalOperator::kSelection ||
+                          !pushed_sel.predicate || !*pushed_sel.predicate) {
+                        return false;
+                      }
+                      const std::string pred_str =
+                          (*pushed_sel.predicate)->ToString();
+                      return pred_str.find("t1.v") != std::string::npos &&
+                             pred_str.find(expected_bound) != std::string::npos;
+                    });
               });
         });
   };
@@ -1532,10 +1565,10 @@ TEST(CascadesTest,
                                              "x", ColumnValueExp("t.x"))},
                                          .sort_ascending = {true}});
     const GroupId agg_g = memo.EnsureDerivedGroup({"t"}, "agg_nested_str");
-    const Expression nested_string_agg = BinaryExpressionExp(
-        AggregateExpressionExp(AggregationType::kStringAgg,
-                               ColumnValueExp("t.v")),
-        BinaryOperation::kEquals, ConstantValueExp(Value("abc")));
+    const Expression nested_string_agg = FunctionCallExp(
+        "coalesce", {AggregateExpressionExp(AggregationType::kStringAgg,
+                                            ColumnValueExp("t.v")),
+                     ConstantValueExp(Value(""))});
     memo.AddExpression(
         agg_g, LogicalExpression{
                    .operation = LogicalOperator::kAggregation,

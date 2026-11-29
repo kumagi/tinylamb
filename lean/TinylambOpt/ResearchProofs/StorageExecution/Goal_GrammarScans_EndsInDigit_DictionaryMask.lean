@@ -1,6 +1,9 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_1503572560
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5cea24a14c
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5d0968da97
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_4c9078e963
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +19,9 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_DictionaryMask
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_4c9078e963.V1 (ed_flatten_replicate_add)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5d0968da97.V1 (samples)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5cea24a14c.V1 (ed_compile_length ed_power_length)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0.V1 (ed_applyT_chain)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_1503572560.V1 (sampleIds)
 
@@ -29,11 +35,6 @@ out-of-range dictionary codes, the latter exercising the `getD false` path.
 The sample phrases mix digit and non-digit bytes, empty phrases,
 concatenations and repetitions. -/
 
-private def samples : List Rope :=
-  [ .lit [], .lit [48], .lit [57], .lit [65], .lit [48, 57], .lit [57, 65, 48],
-    .cat (.lit [48]) (.lit [65]), .cat (.lit [65, 49]) (.lit [57]),
-    .rep 0 (.lit [48]), .rep 2 (.lit [57]), .rep 3 (.lit []),
-    .rep 2 (.lit [48, 65, 57]), .cat (.rep 2 (.lit [65])) (.lit [50]) ]
 
 
 private def check : Bool :=
@@ -58,37 +59,9 @@ private theorem ed_foldl_closed (r : Reader) (h : EdClosed r) (s : Bytes) (q : N
   | nil => exact hq
   | cons b bs ih => exact ih (r.step q b) (h q b hq)
 
-private theorem ed_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-
-private theorem ed_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha]
-  | rep k a ih => simp [compile, ed_power_length, ih]
 
 
-private theorem ed_flatten_replicate_add (a b : Nat) (s : Bytes) :
-    (List.replicate (a + b) s).flatten =
-      (List.replicate a s).flatten ++ (List.replicate b s).flatten := by
-  induction a with
-  | zero => simp
-  | succ a ih =>
-      rw [Nat.succ_add, List.replicate_succ, List.flatten_cons, ih,
-        List.replicate_succ, List.flatten_cons]
-      simp [List.append_assoc]
+
 
 private theorem ed_power_apply_of (r : Reader) (h : EdClosed r) (x : Rope)
     (ha : ∀ q, q < r.states →

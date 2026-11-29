@@ -24,7 +24,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.SegmentedSlope
 rows of the layout (up to `split` and from `split` onwards). The generic
 lane deletion lemma shows that removing a progression of ordinals subtracts
 `deletedSum` from each lane's `partialSum`, which is precisely this goal.
-The reusable lemma chain is established in `Auto_EncodedPages_E1`. -/
+The reusable lemma chain is established in `EncodedPages.OrdinalCounterAndSlopeProgressions`. -/
 theorem sound_SegmentedSlope_DeleteProgression :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.SegmentedSlope.DeleteProgression.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.OrdinalCounterAndSlopeProgressions.sound_SegmentedSlope_DeleteProgression

@@ -645,10 +645,12 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_TRUE(execute(1, 2));
   const auto fingerprint =
       ExtractSqlTemplate("SELECT k FROM t WHERE k = 1").fingerprint;
-  ASSERT_TRUE(sessions[0].plans.contains(fingerprint));
-  ASSERT_TRUE(sessions[1].plans.contains(fingerprint));
-  const auto first = sessions[0].plans.at(fingerprint);
-  const auto second = sessions[1].plans.at(fingerprint);
+  const auto cache_key = PlanCacheKeyWithSettings(
+      fingerprint, CurrentPlanOptToggleBits(), PlanMemorySettings::Current());
+  ASSERT_TRUE(sessions[0].plans.contains(cache_key));
+  ASSERT_TRUE(sessions[1].plans.contains(cache_key));
+  const auto first = sessions[0].plans.at(cache_key);
+  const auto second = sessions[1].plans.at(cache_key);
   ASSERT_FALSE(first->parameter_slots.empty());
   ASSERT_FALSE(second->parameter_slots.empty());
   EXPECT_NE(first.get(), second.get());

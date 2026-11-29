@@ -26,7 +26,10 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `check_layering.py`, and `check_ooc_invariants.py`.
 - `clean_root_artifacts.py` — sweeps leftover `.db`/`.log`/benchmark
   artifacts (`--dry-run` supported); fuzzer crash/timeout inputs and
-  `*-repro-*.test` files are removed only with `--fuzz-artifacts`.
+  `*-repro-*.test` files are removed only with `--fuzz-artifacts`; stale
+  `tinylamb-spill-*.bin` files owned by the current user in the system temp
+  dir are removed only with `--include-temp` (minimum age controlled by
+  `--temp-min-age`, default `3600` seconds).
 - `bench_gate.py` — compares benchmark JSON/TSV against the
   `BenchmarkHistory.md` baseline section; exits 1 past threshold.
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and

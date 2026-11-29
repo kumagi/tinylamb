@@ -165,7 +165,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 
 
-/-! ## The nine theorems -/
+/-! ## The two theorems -/
 
 
 

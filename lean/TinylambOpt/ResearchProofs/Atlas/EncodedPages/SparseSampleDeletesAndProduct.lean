@@ -23,7 +23,7 @@ set_option maxRecDepth 10000
 
 The CRT core and the generic row/lane permutation lemmas for these two goals
 live in `TinylambOpt.ResearchProofs.Atlas.EncodedPages.SparseSampleProgressions`
-(a self-contained module importing only the goal file).  That module proves
+(which imports the goal file and shared helper modules).  That module proves
 all three `SparseSample` goals; here we expose the two goals assigned to this
 batch under fully qualified statements so they are picked up by proof checks.
 -/

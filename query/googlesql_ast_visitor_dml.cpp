@@ -224,9 +224,11 @@ StatusOr<Expression> RewriteGroupingSetBranch(
           is_grouping_id ? "GROUPING_ID requires at least one argument"
                          : "GROUPING requires at least one argument");
     }
-    // GROUPING_ID packs one flag per argument into a 64-bit mask.
+    // GROUPING / GROUPING_ID packs one flag per argument into a 64-bit mask.
     if (grouping_args.size() > 64) {
-      return AstError<Expression>("GROUPING_ID accepts at most 64 arguments");
+      return AstError<Expression>(
+          is_grouping_id ? "GROUPING_ID accepts at most 64 arguments"
+                         : "GROUPING accepts at most 64 arguments");
     }
     uint64_t mask = 0;
     for (size_t i = 0; i < grouping_args.size(); ++i) {
@@ -1458,6 +1460,12 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
   ASSIGN_OR_RETURN(std::string, create_engine,
                    (ValidateCreateTableOptions(root)));
   const GoogleSqlAstNode* elements = root.Child("TableElementList");
+  const GoogleSqlAstNode* query = root.Child("Query");
+  if (elements != nullptr && query != nullptr) {
+    return AstError<std::unique_ptr<Statement>>(
+        "GoogleSQL AST: CREATE TABLE with both column definitions and AS "
+        "SELECT is not supported");
+  }
   if (elements != nullptr) {
     // Fail loudly on table constraints we cannot enforce. Skipping a CHECK or
     // UNIQUE element would create a table that silently accepts rows the DDL
@@ -1786,6 +1794,14 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             fk.child_columns[0]);
       }
     }
+    std::unordered_set<std::string> seen_columns;
+    seen_columns.reserve(columns.size());
+    for (const Column& col : columns) {
+      if (!seen_columns.insert(Lower(col.Name().name)).second) {
+        return AstError<std::unique_ptr<Statement>>(
+            "GoogleSQL AST: duplicate column name " + col.Name().name);
+      }
+    }
     ASSIGN_OR_RETURN(std::string, h_tbl, (Path(*path)));
     auto statement = std::make_unique<CreateTableStatement>(
         std::move(h_tbl), std::move(columns), std::move(foreign_keys),
@@ -1796,7 +1812,6 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
     }
     return statement;
   }
-  const GoogleSqlAstNode* query = root.Child("Query");
   if (query != nullptr) {
     ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, hv214435_0,
                      (VisitQuery(*query)));

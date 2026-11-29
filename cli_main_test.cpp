@@ -145,6 +145,52 @@ class CliMainTest : public ::testing::Test {
 #endif
   }
 
+#ifndef _WIN32
+  int RunCliClosedFd(std::string_view sql, const std::string& args,
+                     int closed_fd, std::string* out, std::string* err) {
+    const std::filesystem::path exe = BinaryPath("tinylamb");
+    if (exe.empty()) {
+      *err = "cannot locate the test executable to find sibling tinylamb";
+      return -1;
+    }
+    if (!std::filesystem::exists(exe)) {
+      *err = "tinylamb executable not found next to the test binary";
+      return -1;
+    }
+    const std::filesystem::path input = dir_ / "input.sql";
+    const std::filesystem::path stdout_path = dir_ / "stdout";
+    const std::filesystem::path stderr_path = dir_ / "stderr";
+    {
+      std::ofstream in(input, std::ios::binary);
+      EXPECT_TRUE(in.is_open()) << "cannot create " << input;
+      in << sql;
+      EXPECT_TRUE(in.good()) << "cannot write " << input;
+    }
+    std::string redir = " < " + ShellQuote(input.string());
+    if (closed_fd == 1) {
+      redir += " 1>&- 2> " + ShellQuote(stderr_path.string());
+    } else {
+      redir += " > " + ShellQuote(stdout_path.string()) + " 2>&-";
+    }
+    const std::string command =
+        "/bin/sh -c " +
+        ShellQuote(ShellQuote(exe.string()) + " " + args + redir);
+    // NOLINTNEXTLINE(cert-env33-c,concurrency-mt-unsafe): synchronous child.
+    const int status = std::system(command.c_str());
+    if (closed_fd == 1) {
+      out->clear();
+      ReadFile(stderr_path, err);
+    } else {
+      ReadFile(stdout_path, out);
+      err->clear();
+    }
+    if (WIFEXITED(status)) {
+      return WEXITSTATUS(status);
+    }
+    return -1;
+  }
+#endif
+
  protected:  // NOLINT(readability-redundant-access-specifiers)
   std::filesystem::path dir_;
 
@@ -326,6 +372,70 @@ TEST_F(CliMainTest, StdoutWriteFailureExitsNonZero) {
   EXPECT_EQ(code, 1) << "stdout: " << out << " stderr: " << err;
   EXPECT_NE(err.find("failed to write result output"), std::string::npos)
       << err;
+}
+
+TEST_F(CliMainTest, ClosedStdoutFailsWithoutCorruptingDatabase) {
+#ifdef _WIN32
+  GTEST_SKIP() << "POSIX fd redirection (1>&-) is unavailable on Windows";
+#else
+  std::string out;
+  std::string err;
+  const std::string db_arg = ShellQuote((dir_ / "db").string());
+
+  const int first_code = RunCliClosedFd(
+      "CREATE TABLE t (k INT64);"
+      "INSERT INTO t VALUES (1);"
+      "SELECT k FROM t;",
+      db_arg, 1, &out, &err);
+
+  EXPECT_EQ(first_code, 1) << err;
+  EXPECT_NE(err.find("standard output is closed"), std::string::npos) << err;
+
+  const int create_code = RunCli(
+      "CREATE TABLE t (k INT64);"
+      "INSERT INTO t VALUES (1);"
+      "SELECT k FROM t;",
+      &out, &err);
+
+  ASSERT_EQ(create_code, 0) << err;
+  EXPECT_NE(out.find("[1]"), std::string::npos) << out;
+
+  const int second_code = RunCliClosedFd(
+      "INSERT INTO t VALUES (2); SELECT k FROM t;", db_arg, 1, &out, &err);
+
+  EXPECT_EQ(second_code, 1) << err;
+  EXPECT_NE(err.find("standard output is closed"), std::string::npos) << err;
+
+  const int verify_code = RunCli("SELECT k FROM t ORDER BY k;", &out, &err);
+
+  EXPECT_EQ(verify_code, 0) << err;
+  EXPECT_NE(out.find("[1]"), std::string::npos) << out;
+  EXPECT_EQ(out.find("[2]"), std::string::npos) << out;
+#endif
+}
+
+TEST_F(CliMainTest, ClosedStderrDoesNotCorruptDatabase) {
+#ifdef _WIN32
+  GTEST_SKIP() << "POSIX fd redirection (2>&-) is unavailable on Windows";
+#else
+  std::string out;
+  std::string err;
+  const std::string db_arg = ShellQuote((dir_ / "db").string());
+
+  const int code = RunCliClosedFd(
+      "CREATE TABLE t (k INT64);"
+      "INSERT INTO t VALUES (1);"
+      "SELECT k FROM t;",
+      db_arg, 2, &out, &err);
+
+  ASSERT_EQ(code, 0);
+  EXPECT_NE(out.find("[1]"), std::string::npos) << out;
+
+  const int verify_code = RunCli("SELECT k FROM t;", &out, &err);
+
+  EXPECT_EQ(verify_code, 0) << err;
+  EXPECT_NE(out.find("[1]"), std::string::npos) << out;
+#endif
 }
 
 }  // namespace

@@ -132,6 +132,7 @@ struct LsmTreeState {
   bool compacting{false};
   size_t accounted_bytes{0};
   size_t accounted_emergency_bytes{0};
+  size_t accounted_untracked_bytes{0};
   size_t committed_mem_bytes{0};
   size_t memtable_bytes{0};
   size_t immutable_mem_bytes{0};
@@ -616,6 +617,7 @@ class PageManager {
   std::map<page_id_t, std::shared_ptr<Page>> blocks_;
   EvictedPageTable evicted_pages_;
   size_t evicted_dir_emergency_bytes_{0};
+  size_t evicted_dir_untracked_bytes_{0};
   page_id_t max_page_id_{10};
   page_id_t committed_max_page_id_{10};
   BoundedFreeIdSet free_ids_;
@@ -625,18 +627,22 @@ class PageManager {
   std::deque<page_id_t> eviction_fifo_;
   std::atomic<size_t> resident_bytes_{0};
   std::atomic<size_t> resident_emergency_bytes_{0};
+  std::atomic<size_t> resident_untracked_bytes_{0};
   std::atomic<size_t> test_buffer_pool_limit_bytes_{0};
   std::atomic<size_t> evicted_page_count_{0};
   // Last row page touched by ReplayCommittedRecord: skip redundant per-record
   // evictions while consecutive WAL records mutate the same page (avoids
-  // fdatasync + full-page decode thrashing under tiny buffer pools).
+  // fdatasync + full-page decode thrashing under tiny buffer pools), bounded by
+  // same_page_replay_streak_ and a hard headroom cap so long same-page runs
+  // cannot blow past the buffer pool budget.
   page_id_t last_replay_pid_{0};
-  std::unique_ptr<SpillStore> uncommitted_spill_store_;
+  uint32_t same_page_replay_streak_{0};
+  std::shared_ptr<SpillStore> uncommitted_spill_store_;
   mutable std::mutex uncommitted_spill_store_mu_;
   std::unordered_map<page_id_t, uint64_t> uncommitted_spills_;
   std::atomic<uint64_t> uncommitted_spill_evictions_{0};
   std::atomic<uint64_t> uncommitted_spill_faults_{0};
-  [[nodiscard]] SpillStore* GetOrCreateUncommittedSpillStore();
+  [[nodiscard]] std::shared_ptr<SpillStore> GetOrCreateUncommittedSpillStore();
   void DropUncommittedSpillSegment(uint64_t seg_id) noexcept;
   struct ReclaimBridge {
     std::mutex mu;
@@ -688,6 +694,7 @@ class PageManager {
   mutable LsmBlockCache lsm_cache_;
   mutable std::atomic<size_t> total_lsm_mem_bytes_{0};
   mutable std::atomic<size_t> total_lsm_mem_emergency_bytes_{0};
+  mutable std::atomic<size_t> total_lsm_mem_untracked_bytes_{0};
 
   mutable std::mutex trees_mu_;
   mutable std::unordered_map<page_id_t, std::unique_ptr<LsmTreeState>>

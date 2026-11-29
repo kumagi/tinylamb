@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.EngineBoundaries.PlanEnvelope
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_f097bc15a9
 
 /-!
 A cached or specialized plan needs the modeled validity conditions before it can serve a
@@ -14,25 +15,20 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.EngineBoundaries.Goal_PlanEnvelope_SpillBreakpoints
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_f097bc15a9.V1 (cost_add)
 
 open TinylambOpt.ResearchGoals.EngineBoundaries.PlanEnvelope
 
-private theorem cost_add_rows (p : Plan) (lo n g : Nat) (hlo : lo ≤ n) :
-    cost p n g = cost p lo g + p.perRow * (n - lo) := by
-  unfold cost
-  have hmul : p.perRow * lo + p.perRow * (n - lo) = p.perRow * n := by
-    rw [← Nat.mul_add, Nat.add_sub_of_le hlo]
-  omega
 
 private theorem cheap_rows (p q : Plan) (l h n g : Nat) (hl : l ≤ n) (hn : n ≤ h)
     (cl : cheaper p q l g = true) (ch : cheaper p q h g = true) : cheaper p q n g := by
   unfold cheaper at cl ch ⊢
   have cl' : cost p l g ≤ cost q l g := by simpa using cl
   have ch' : cost p h g ≤ cost q h g := by simpa using ch
-  have hpn := cost_add_rows p l n g hl
-  have hqn := cost_add_rows q l n g hl
-  have hph := cost_add_rows p l h g (Nat.le_trans hl hn)
-  have hqh := cost_add_rows q l h g (Nat.le_trans hl hn)
+  have hpn := cost_add p l n g hl
+  have hqn := cost_add q l n g hl
+  have hph := cost_add p l h g (Nat.le_trans hl hn)
+  have hqh := cost_add q l h g (Nat.le_trans hl hn)
   rw [hph, hqh] at ch'
   apply decide_eq_true_eq.mpr
   rw [hpn, hqn]

@@ -283,6 +283,10 @@ StatusOr<Value> DecodeSpillValue(std::string_view* src, int max_depth) {
       elems.reserve(count < kUpfrontElementReserve ? count
                                                    : kUpfrontElementReserve);
       for (uint32_t i = 0; i < count; ++i) {
+        if (src->size() < count - i) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated array in row spill stream");
+        }
         ASSIGN_OR_RETURN(Value, elem, DecodeSpillValue(src, max_depth - 1));
         elems.push_back(std::move(elem));
       }

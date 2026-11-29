@@ -1,5 +1,6 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_03b6b3ccf8
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -15,6 +16,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_LastByte
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_03b6b3ccf8.V1 (foldl_append_step)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V3 (applyT_chain)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V2 (samples)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length getD_range)
@@ -67,11 +69,6 @@ private theorem applyT_power_zero (t : Table) (q : Nat) (hq : q < t.length) :
 
 /-! ## foldl composition -/
 
-private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
-    (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
-  induction xs generalizing q with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 private theorem replicate_add (n m : Nat) (xs : Bytes) :
     List.replicate (n + m) xs = List.replicate n xs ++ List.replicate m xs := by

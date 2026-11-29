@@ -276,13 +276,22 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
           StatusCode::kInvalidArgument,
           "SharedBuildParallelHashJoin does not support this join kind");
   }
+  if (residual_predicate_ && kind_ != JoinKind::kInner &&
+      kind_ != JoinKind::kLeftOuter) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SharedBuildParallelHashJoin only supports residual "
+                       "predicates on inner/left-outer joins");
+  }
   std::vector<std::pair<Row, RowPosition>> left_tuples;
   std::vector<std::pair<Row, RowPosition>> right_tuples;
+  QueryMemoryCharge left_drain_charge;
+  QueryMemoryCharge right_drain_charge;
   DataChunk batch;
   while (left_ && left_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
       left_tuples.emplace_back(batch.RowAt(i), batch.PositionAt(i));
-      charge_.Add(EstimateRowBytes(batch.RowAt(i)) + sizeof(RowPosition));
+      left_drain_charge.Add(EstimateRowBytes(batch.RowAt(i)) +
+                            sizeof(RowPosition));
     }
   }
   if (left_ && left_->GetStatus() != Status::kSuccess) {
@@ -291,7 +300,8 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   while (right_ && right_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
       right_tuples.emplace_back(batch.RowAt(i), batch.PositionAt(i));
-      charge_.Add(EstimateRowBytes(batch.RowAt(i)) + sizeof(RowPosition));
+      right_drain_charge.Add(EstimateRowBytes(batch.RowAt(i)) +
+                             sizeof(RowPosition));
     }
   }
   if (right_ && right_->GetStatus() != Status::kSuccess) {
@@ -317,6 +327,13 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
       build_left_ ? left_tuples : right_tuples;
   probe_tuples_ =
       build_left_ ? std::move(right_tuples) : std::move(left_tuples);
+  // Transfer only the probe side's drain charge to `charge_`. The build side's
+  // local drain charge covers `build_tuples` during insertion and releases
+  // automatically when this function returns and `build_tuples` is destroyed,
+  // avoiding double-counting once `shared_hash_table_` is charged below.
+  QueryMemoryCharge& probe_drain_charge =
+      build_left_ ? right_drain_charge : left_drain_charge;
+  charge_.Adopt(probe_drain_charge.DetachBytes());
   const std::vector<slot_t>& build_cols =
       build_left_ ? left_cols_ : right_cols_;
 
@@ -438,6 +455,7 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   };
 
   RETURN_IF_FAIL(RunParallelTasks(num_threads, build_worker));
+  charge_.Add(shared_hash_table_.EstimatedBytes());
 
   return Status::kSuccess;
 }
@@ -478,6 +496,9 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
   QueryMemoryBudget& query_budget = QueryMemoryBudget::Global();
   std::atomic<size_t> probe_bytes{0};
   std::atomic<bool> budget_exceeded{false};
+  std::mutex residual_error_mutex;
+  Status residual_error{Status::kSuccess};
+  std::atomic<bool> residual_failed{false};
   auto account_output_bytes = [&](size_t bytes) -> bool {
     if (budget_exceeded.load(std::memory_order_relaxed)) {
       return false;
@@ -500,15 +521,13 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
   auto emit_combined = [&](std::vector<std::pair<Row, RowPosition>>& out,
                            const Row& probe_row, const RowPosition& probe_rp,
                            const Row& build_row, const RowPosition& build_rp,
-                           bool build_is_left) {
+                           bool build_is_left) -> bool {
+    if (budget_exceeded.load(std::memory_order_relaxed) ||
+        residual_failed.load(std::memory_order_relaxed)) {
+      return false;
+    }
     const Row& left_row = build_is_left ? build_row : probe_row;
     const Row& right_row = build_is_left ? probe_row : build_row;
-    const size_t row_bytes = EstimateRowBytesFast(left_row) +
-                             EstimateRowBytesFast(right_row) +
-                             sizeof(RowPosition);
-    if (!account_output_bytes(row_bytes)) {
-      return;
-    }
     std::vector<Value> joined_values;
     joined_values.reserve(left_row.values_.size() + right_row.values_.size());
     for (size_t c = 0; c < left_row.values_.size(); ++c) {
@@ -517,8 +536,30 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
     for (size_t c = 0; c < right_row.values_.size(); ++c) {
       joined_values.push_back(right_row[c]);
     }
-    out.emplace_back(Row(std::move(joined_values)),
-                     build_is_left ? build_rp : probe_rp);
+    Row combined(std::move(joined_values));
+    if (residual_predicate_) {
+      StatusOr<Value> pass =
+          residual_predicate_->TryEvaluate(combined, residual_schema_);
+      if (!pass.HasValue()) {
+        std::scoped_lock lock(residual_error_mutex);
+        if (residual_error == Status::kSuccess) {
+          residual_error = pass.GetStatus();
+        }
+        residual_failed.store(true, std::memory_order_relaxed);
+        return false;
+      }
+      if (pass.Value().IsNull() || !pass.Value().Truthy()) {
+        return false;
+      }
+    }
+    const size_t row_bytes = EstimateRowBytesFast(left_row) +
+                             EstimateRowBytesFast(right_row) +
+                             sizeof(RowPosition);
+    if (!account_output_bytes(row_bytes)) {
+      return false;
+    }
+    out.emplace_back(std::move(combined), build_is_left ? build_rp : probe_rp);
+    return true;
   };
 
   auto probe_worker = [&](size_t thread_id) {
@@ -528,7 +569,8 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
     auto& out = thread_outputs[thread_id];
 
     for (size_t i = start; i < end; ++i) {
-      if (budget_exceeded.load(std::memory_order_relaxed)) {
+      if (budget_exceeded.load(std::memory_order_relaxed) ||
+          residual_failed.load(std::memory_order_relaxed)) {
         break;
       }
       const auto& probe_tuple = probe_tuples[i];
@@ -557,7 +599,8 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
       // can possibly equal an entry.
       const bool can_match = probe_int || !byte_key.empty();
 
-      // Runs the probe lookup, invoking emit per match; true if any match.
+      // Runs the probe lookup, invoking emit per match; true if any match
+      // survived the residual predicate.
       const auto lookup = [&](auto&& emit) {
         bool found = false;
         if (!can_match) {
@@ -567,23 +610,26 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           shared_hash_table_.FindIntMatches(
               int_hash, parts.data(),
               [&](const Row& m, const RowPosition& position) {
-                found = true;
-                emit(m, position);
+                if (emit(m, position)) {
+                  found = true;
+                }
               });
         } else {
           shared_hash_table_.FindMatches(
               byte_hash, byte_key,
               [&](const Row& m, const RowPosition& position) {
-                found = true;
-                emit(m, position);
+                if (emit(m, position)) {
+                  found = true;
+                }
               });
         }
         return found;
       };
       // Emits probe+build concatenated in left-then-right schema order.
-      auto emit_for = [&](const Row& build_row, const RowPosition& build_rp) {
-        emit_combined(out, probe_tuple.first, probe_tuple.second, build_row,
-                      build_rp, build_left_);
+      auto emit_for = [&](const Row& build_row,
+                          const RowPosition& build_rp) -> bool {
+        return emit_combined(out, probe_tuple.first, probe_tuple.second,
+                             build_row, build_rp, build_left_);
       };
 
       if (kind_ == JoinKind::kNullAwareAnti && build_has_null_key_) {
@@ -597,7 +643,7 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           lookup(emit_for);
           break;
         case JoinKind::kSemi:
-          if (lookup([](const Row&, const RowPosition&) {})) {
+          if (lookup([](const Row&, const RowPosition&) { return true; })) {
             if (account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
                                      sizeof(RowPosition))) {
               out.emplace_back(probe_tuple.first, probe_tuple.second);
@@ -607,7 +653,7 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
         case JoinKind::kAnti:
           // NOT EXISTS decorrelation: a NULL probe key can never match, so
           // it takes the no-match path like the nested-loop/merge joins.
-          if (!lookup([](const Row&, const RowPosition&) {})) {
+          if (!lookup([](const Row&, const RowPosition&) { return true; })) {
             if (account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
                                      sizeof(RowPosition))) {
               out.emplace_back(probe_tuple.first, probe_tuple.second);
@@ -619,7 +665,7 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           // Otherwise a NULL probe is UNKNOWN and cannot pass.
           if (build_empty_ ||
               (!probe_has_null &&
-               !lookup([](const Row&, const RowPosition&) {}))) {
+               !lookup([](const Row&, const RowPosition&) { return true; }))) {
             if (account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
                                      sizeof(RowPosition))) {
               out.emplace_back(probe_tuple.first, probe_tuple.second);
@@ -628,6 +674,10 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           break;
         case JoinKind::kLeftOuter:
           if (!lookup(emit_for)) {
+            if (budget_exceeded.load(std::memory_order_relaxed) ||
+                residual_failed.load(std::memory_order_relaxed)) {
+              break;
+            }
             if (!account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
                                       right_width_ * 32 +
                                       sizeof(RowPosition))) {
@@ -654,6 +704,9 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
   };
 
   RETURN_IF_FAIL(RunParallelTasks(num_threads, probe_worker));
+  if (residual_failed.load(std::memory_order_relaxed)) {
+    return residual_error;
+  }
   if (budget_exceeded.load(std::memory_order_relaxed)) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "parallel hash join probe exceeds query memory budget");
@@ -663,12 +716,8 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
   for (const auto& out : thread_outputs) {
     total_out += out.size();
   }
-  constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
   const size_t rows_bytes = probe_bytes.load(std::memory_order_relaxed);
-  const size_t table_bytes = shared_hash_table_.EstimatedBytes();
-  const size_t bytes =
-      table_bytes > kMaxSize - rows_bytes ? kMaxSize : rows_bytes + table_bytes;
-  charge_.Add(bytes);
+  charge_.Add(rows_bytes);
   output_.reserve(total_out);
   for (auto& out : thread_outputs) {
     for (auto& item : out) {

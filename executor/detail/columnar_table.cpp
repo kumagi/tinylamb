@@ -1271,7 +1271,9 @@ std::string_view SliceUtf8SubstringView(std::string_view s, int64_t start,
       for (size_t j = 0; j < len_u; ++j) {
         any_non_ascii |= static_cast<unsigned char>(s[j]);
       }
-      if ((any_non_ascii & 0x80U) == 0U) {
+      if ((any_non_ascii & 0x80U) == 0U &&
+          (len_u == s.size() ||
+           (static_cast<unsigned char>(s[len_u]) & 0xC0U) != 0x80U)) {
         return s.substr(0, len_u);
       }
     }

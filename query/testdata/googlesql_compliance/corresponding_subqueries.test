@@ -2,8 +2,8 @@
 # alternates:
 # - which set operation item (1st or 2nd) is a subquery.
 # - operation types for the query and subquery, e.g. UNION ALL, EXCEPT DISTINCT
-# - column match modes for the query and subquery, e.g. BY_POSITION and
-#   CORRESPONDING
+# - column match modes for the outer query, e.g. BY_POSITION and
+#   CORRESPONDING (the nested set operation is always CORRESPONDING)
 # - column orders
 
 [default required_features=CORRESPONDING]

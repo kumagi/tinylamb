@@ -9,10 +9,10 @@
 #include "query/sql_session_fuzzer.hpp"
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
+  if (argc < 3) {
     std::cerr << "usage: sql_session_regression_refresh FILE.test "
-                 "SQL_COUNT REFRESHABLE_SQL... [FILE.test SQL_COUNT "
-                 "REFRESHABLE_SQL...]\n";
+                 "SQL_COUNT [REFRESHABLE_SQL...] [FILE.test SQL_COUNT "
+                 "[REFRESHABLE_SQL...]]\n";
     return 2;
   }
 
@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     const auto parsed = std::from_chars(
         count_text.data(), count_text.data() + count_text.size(), sql_count);
     if (parsed.ec != std::errc{} ||
-        parsed.ptr != count_text.data() + count_text.size() || sql_count == 0 ||
+        parsed.ptr != count_text.data() + count_text.size() ||
         std::cmp_greater(sql_count, argc - i - 2)) {
       std::cerr << "invalid SQL count for " << path << "\n";
       return 2;

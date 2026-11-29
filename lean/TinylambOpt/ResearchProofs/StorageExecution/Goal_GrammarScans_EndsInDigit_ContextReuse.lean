@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_1c7d34f3e4
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_03b6b3ccf8
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_EndsInDigit_ContextReuse
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_03b6b3ccf8.V1 (foldl_append_step foldl_step_bounded stepBounded)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_1c7d34f3e4.V1 (power_length replicate_succ_append)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V3 (applyT_chain)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (applyT_power_zero chain_length getD_range)
@@ -73,22 +75,8 @@ private theorem compile_length (x : Rope) : (compile reader x).length = reader.s
 
 
 
-private theorem stepBounded : ∀ q b, q < reader.states → reader.step q b < reader.states := by
-  intro q b hq
-  change (decide (48 ≤ b ∧ b ≤ 57)).toNat < 2
-  by_cases h1 : 48 ≤ b <;> by_cases h2 : b ≤ 57 <;> simp [h1, h2]
 
-private theorem foldl_step_bounded (xs : Bytes) {q : Nat} (hq : q < reader.states) :
-    xs.foldl reader.step q < reader.states := by
-  induction xs generalizing q with
-  | nil => simpa
-  | cons x xs ih => exact ih (stepBounded q x hq)
 
-private theorem foldl_append_step (xs ys : Bytes) (q : Nat) :
-    (xs ++ ys).foldl reader.step q = ys.foldl reader.step (xs.foldl reader.step q) := by
-  induction xs generalizing q with
-  | nil => simp
-  | cons x xs ih => simp [ih]
 
 
 private theorem foldl_flatten_replicate_succ (n : Nat) (xs : Bytes) (q : Nat) :

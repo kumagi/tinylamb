@@ -4,7 +4,7 @@ import TinylambOpt.ResearchGoals.PairBitmapDenseRemap
 Proved
 
 - `Goal` — Exact 2D dense outer-key remap + bit-matrix
-  (`executor/detail/build_input.cpp` `pair_bits` / `pair_outer_dense`): remapping
+  (`executor/detail/ordered_join_input.cpp` `pair_bits` / `pair_outer_dense`): remapping
   sparse outer keys injectively via `eraseDups`/`findIdx?` and optionally swapping
   axes yields an exact filter with zero false positives and zero false negatives.
 

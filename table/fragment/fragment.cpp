@@ -108,12 +108,15 @@ bool SchemeHasCompressedDomainKernel(PaxChunk::Scheme s) {
     case PaxChunk::Scheme::kDictX:
     case PaxChunk::Scheme::kArith:
     case PaxChunk::Scheme::kSparse:
+    case PaxChunk::Scheme::kOpDict:
+    case PaxChunk::Scheme::kRleDict:
     case PaxChunk::Scheme::kOpRle:
     case PaxChunk::Scheme::kPBitS:
     case PaxChunk::Scheme::kRleBp:
     case PaxChunk::Scheme::kDeltaPfor:
     case PaxChunk::Scheme::kWaveletR:
     case PaxChunk::Scheme::kQpp:
+    case PaxChunk::Scheme::kInterp:
     case PaxChunk::Scheme::kBp128:
     case PaxChunk::Scheme::kRle8:
     case PaxChunk::Scheme::kRleDelta:
@@ -1989,8 +1992,10 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
       artifacts[0].chunk != nullptr &&
       artifacts[0].generation <= fragment.read_version) {
     const TopKSpec& spec = *fragment.top_k;
+    const Schema& art_sc =
+        (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
     const std::vector<TopKEntry> entries = TopKColumn(
-        *artifacts[0].chunk, spec.col, spec.k, spec.descending, &schema);
+        *artifacts[0].chunk, spec.col, spec.k, spec.descending, &art_sc);
     result.top_k = entries;
     result.output_rows = entries.size();
     result.coverage = Coverage::kFull;
@@ -2150,8 +2155,10 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
         artifacts[0].kind == ArtifactRef::Kind::kChunk &&
         artifacts[0].chunk != nullptr && fragment.conjuncts.empty() &&
         artifacts[0].generation <= fragment.read_version) {
+      const Schema& art_sc =
+          (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
       const std::vector<TopKEntry> entries = TopKColumn(
-          *artifacts[0].chunk, spec.col, spec.k, spec.descending, &schema);
+          *artifacts[0].chunk, spec.col, spec.k, spec.descending, &art_sc);
       result.top_k = entries;
       result.output_rows = entries.size();
       result.coverage = Coverage::kFull;
@@ -2210,7 +2217,7 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     return result;
   }
 
-  // The selection: the surviving rows as a bitmask over the artifact rows.
+  // The selection: count of the surviving rows.
   result.selection_count = rows.size();
   result.output_rows = rows.size();
   return result;
@@ -2235,7 +2242,9 @@ StatusOr<KeyValueRows> MaterializeKeyValue(Runtime runtime,
   std::vector<Conjunct> varchar_eval;
   for (const Conjunct& c : fragment.conjuncts) {
     if (!ConjunctSupported(runtime, schema, c)) {
-      continue;
+      return StatusError(
+          StatusCode::kNotImplemented,
+          "MaterializeKeyValue cannot apply unsupported fragment conjunct");
     }
     const bool is_varchar = c.kind == ConjunctKind::kVarcharRange ||
                             (c.kind == ConjunctKind::kCompare &&

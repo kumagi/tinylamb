@@ -627,6 +627,13 @@ std::string ApplyParameters(
 // lines into one logical line so ConsumeOptionLine can parse the block.
 std::string ReadLogicalOptionLine(std::istringstream* stream,
                                   std::string first_line) {
+  const std::string trimmed_first = Trim(first_line);
+  const std::string lower_first = ToLower(trimmed_first);
+  if ((lower_first.starts_with("[plan_contains=") ||
+       lower_first.starts_with("[plan_not_contains=")) &&
+      trimmed_first.ends_with(']')) {
+    return first_line;
+  }
   auto unbalanced = [](const std::string& text) {
     std::vector<char> delimiters;
     bool in_string = false;
@@ -1008,7 +1015,11 @@ bool IsDifferentialPrivacyCase(const GoogleSqlComplianceCase& test_case) {
   if (hay.find("anonymization") != std::string::npos) {
     return true;
   }
-  if (hay.find("anon_") != std::string::npos) {
+  // Check `anon_` only against file name and SQL text (e.g. ANON_COUNT), not
+  // test case names where `anon` means unnamed STRUCT fields
+  // (e.g. `table_struct_multiple_anon_fields`).
+  if (ToLower(test_case.file).find("anon_") != std::string::npos ||
+      ToLower(test_case.sql).find("anon_") != std::string::npos) {
     return true;
   }
   return std::ranges::any_of(

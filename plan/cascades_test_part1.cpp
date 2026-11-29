@@ -1864,11 +1864,14 @@ TEST(CascadesTest, PushLimitThroughProjectionAddsLimitBelow) {
       continue;
     }
     const Group& child = search.GetMemo().Get(expression.children[0]);
-    projected_limit = std::ranges::any_of(
-        child.expressions, [](const LogicalExpression& candidate) {
-          return candidate.operation == LogicalOperator::kLimit &&
-                 candidate.limit_count == 5;
-        });
+    if (std::ranges::any_of(
+            child.expressions, [](const LogicalExpression& candidate) {
+              return candidate.operation == LogicalOperator::kLimit &&
+                     candidate.limit_count == 5;
+            })) {
+      projected_limit = true;
+      break;
+    }
   }
   EXPECT_TRUE(projected_limit);
 }

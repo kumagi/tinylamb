@@ -810,6 +810,20 @@ TEST(PlatformTimeZoneTest, OffsetsFollowTzdbLocalInfoFirst) {
   EXPECT_EQ(offset("Australia/Lord_Howe", 2024, 4, 7, 1, 45), 11 * 3600);
 }
 
+TEST(PlatformTimeZoneTest, HistoricalOffsetsMatchCompiledTzif) {
+  // Regression for libstdc++ tzdata.zi parser mismatches against compiled
+  // TZif files under /usr/share/zoneinfo.
+  EXPECT_EQ(TimeZoneOffsetAtLocalTime("Europe/Berlin", 1945, 6, 1, 12, 0, 0),
+            10800);
+  EXPECT_EQ(TimeZoneOffsetAtLocalTime("Asia/Kolkata", 1945, 6, 1, 12, 0, 0),
+            23400);
+  EXPECT_EQ(TimeZoneOffsetAtLocalTime("Asia/Kamchatka", 2010, 6, 1, 12, 0, 0),
+            43200);
+  EXPECT_EQ(
+      TimeZoneOffsetAtLocalTime("Pacific/Auckland", 1945, 12, 31, 12, 0, 0),
+      43200);
+}
+
 TEST(PlatformSyncedStreamTest, FlushesOnDestruction) {
   std::ostringstream target;
   {

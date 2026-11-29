@@ -34,7 +34,7 @@ Lean 4 で機械検証（`sorry` ゼロ）します。
    - 対象: **Q10**, **Q35**, **Q69**, **Q16**
 5. **融合 `AntiJoin` グループ集約カーネル (`fused_antijoin_groupby_sound`)**
    - 対象: **Q78**（`(sales ⋈ date_dim) ▷ returns` の中間表マテリアライズ完全排除・`GroupedOutputSink` 直結）
-6. **`UNION DISTINCT / ALL` + `GROUP BY` 共有 CTE への選言グループキー制限貫通 (`shared_grouped_union_cte_disjunctive_pushdown_sound`) ＆ `EXCEPT / INTERSECT` サロゲートキー先行重複排除 (`eager_distinct_surrogate_keys_setop_sound`)**
+6. **`UNION DISTINCT / ALL` + `GROUP BY` 共有 CTE への選言グループキー制限貫通 (`shared_grouped_union_distinct_cte_disjunctive_pushdown_sound`) ＆ `EXCEPT / INTERSECT` サロゲートキー先行重複排除 (`eager_distinct_surrogate_keys_setop_sound`)**
    - 対象: **Q75**, **Q87**, **Q38**, **Q02**
 -/
 

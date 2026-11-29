@@ -819,11 +819,13 @@ TEST(ZoneMapTest, ReversedRangesNeverPrune) {
   EXPECT_TRUE(ordered.MayMatch(BinaryOperation::kEquals, Value(15)));
 }
 
-// T1621: one NaN row disabled zone-map pruning for the whole batch.  The
-// AST ground truth decides EVERY comparison against NaN FALSE (IEEE
-// unordered -- binary_expression.cpp), so a NaN row can never satisfy a
-// MayMatch predicate and the NaN-free envelope AddDouble maintains stays
-// sound for the entire zone.
+// T1621: one NaN row previously disabled zone-map pruning for the whole batch.
+// Under the AST ground truth (IEEE unordered -- binary_expression.cpp),
+// equality and ordered comparisons against NaN are FALSE, while `NaN != x`
+// (`kNotEquals`) is TRUE (see
+// ZoneMap_NaNWithSingleFiniteValueRetainsNotEquals). Therefore the finite
+// envelope AddDouble maintains remains sound for equality and ordered MayMatch
+// predicates, while a NaN-bearing zone stays eligible for kNotEquals.
 TEST(ZoneMapTest, NanRowsNoLongerDisableFiniteEnvelope) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   ZoneMap z;

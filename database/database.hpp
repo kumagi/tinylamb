@@ -212,9 +212,16 @@ class Database final : public CatalogReader {
       const std::shared_ptr<TableIncarnation>& state) const;
 
   // Catalog table names in ascending key order.
+  // `ListTables` is a best-effort convenience wrapper for diagnostics and
+  // tests that logs and returns `{}` on catalog scan failure; correctness-
+  // sensitive callers (e.g. FK checks, ANALYZE) must use `TryListTables`.
   std::vector<std::string> ListTables(TransactionContext& ctx);
   StatusOr<std::vector<std::string>> TryListTables(TransactionContext& ctx);
 
+  // Terminal crash-emulation hook: stops background checkpointing and drops
+  // all unflushed in-memory pages. Do not reuse this Database afterwards;
+  // destroy it and call Database::Create() to run recovery and start a fresh
+  // checkpoint worker.
   void EmulateCrash();
 
   // Forces a fuzzy checkpoint now (the automatic compaction/checkpoint worker
@@ -237,6 +244,7 @@ class Database final : public CatalogReader {
   bool AutoCompactTableForAnalyze(TransactionContext& ctx,
                                   std::string_view schema_name);
 
+  Status TryDeleteAll();
   void DeleteAll();
 
   // Monotonic catalog/statistics generation used by the SQL engine's

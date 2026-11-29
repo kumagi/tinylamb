@@ -3438,6 +3438,7 @@ struct TypedStreamColumnarKvFixture {
 void TypedStreamColumnarKvFixture::Build(Database* db, const std::string& name,
                                          const std::vector<int64_t>& ks,
                                          const std::vector<int64_t>& vs) {
+  ASSERT_EQ(ks.size(), vs.size());
   TransactionContext ctx = db->BeginContext();
   Schema schema(
       name, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});

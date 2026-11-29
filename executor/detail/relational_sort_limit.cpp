@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 
 #include <algorithm>
@@ -17,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
@@ -186,11 +186,22 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
   }
 
   std::shared_ptr<relational_detail::ChunkStringArena> heap_key_arena;
-  const auto intern_entry_strings = [&](ColTopNEntry* entry) {
+  size_t live_string_bytes = 0;
+  size_t arena_charged_bytes = 0;
+  std::vector<ColTopNEntry> heap;
+  heap.reserve(capacity);
+  const auto entry_string_bytes = [&](const ColTopNEntry& entry) -> size_t {
+    size_t total = 0;
     for (size_t k = 0; k < n_keys; ++k) {
-      if (!keys[k].program.has_value()) {
-        continue;
+      const Value& kv = entry.keys[k];
+      if (!kv.IsNull() && kv.type == ValueType::kVarChar) {
+        total += kv.value.varchar_value.size();
       }
+    }
+    return total;
+  };
+  const auto intern_entry_strings = [&](ColTopNEntry* entry) -> bool {
+    for (size_t k = 0; k < n_keys; ++k) {
       Value& kv = entry->keys[k];
       if (!kv.IsNull() && kv.type == ValueType::kVarChar) {
         if (heap_key_arena == nullptr) {
@@ -198,8 +209,39 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
               std::make_shared<relational_detail::ChunkStringArena>();
         }
         kv.value.varchar_value = heap_key_arena->Store(kv.value.varchar_value);
+        kv.owned_data.clear();
+        live_string_bytes += kv.value.varchar_value.size();
       }
     }
+    if (heap_key_arena != nullptr) {
+      const size_t compact_threshold = std::max<size_t>(
+          relational_detail::ChunkStringArena::kDefaultSlabBytes * 4,
+          live_string_bytes * 4);
+      if (heap_key_arena->allocated_bytes > compact_threshold) {
+        auto fresh = std::make_shared<relational_detail::ChunkStringArena>();
+        for (ColTopNEntry& e : heap) {
+          for (size_t k = 0; k < n_keys; ++k) {
+            Value& kv = e.keys[k];
+            if (!kv.IsNull() && kv.type == ValueType::kVarChar) {
+              kv.value.varchar_value = fresh->Store(kv.value.varchar_value);
+              kv.owned_data.clear();
+            }
+          }
+        }
+        heap_key_arena = std::move(fresh);
+      }
+      const size_t current_alloc = heap_key_arena->allocated_bytes;
+      if (current_alloc > arena_charged_bytes) {
+        if (!charge->TryAdd(current_alloc - arena_charged_bytes)) {
+          return false;
+        }
+        arena_charged_bytes = current_alloc;
+      } else if (arena_charged_bytes > current_alloc) {
+        charge->Release(arena_charged_bytes - current_alloc);
+        arena_charged_bytes = current_alloc;
+      }
+    }
+    return true;
   };
 
   auto heap_before = [&](const ColTopNEntry& a, const ColTopNEntry& b) {
@@ -212,8 +254,6 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
     return a.seq < b.seq;
   };
 
-  std::vector<ColTopNEntry> heap;
-  heap.reserve(capacity);
   std::vector<relational_detail::ColumnarColumn> eval_cols(has_programs ? n_keys
                                                                         : 0);
   std::vector<BytecodeColumnView> views;
@@ -291,7 +331,11 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
                                     .row_idx = static_cast<uint32_t>(r),
                                     .seq = seq,
                                     .keys = cand_keys});
-        intern_entry_strings(&heap.back());
+        if (!intern_entry_strings(&heap.back())) {
+          return std::optional<std::pair<
+              std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
+              std::nullopt);
+        }
         std::push_heap(heap.begin(), heap.end(), heap_before);
       } else {
         const int cmp0 =
@@ -315,11 +359,16 @@ StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
         }
         std::pop_heap(heap.begin(), heap.end(), heap_before);
         ColTopNEntry& dst = heap.back();
+        live_string_bytes -= entry_string_bytes(dst);
         dst.chunk_idx = static_cast<uint32_t>(ci);
         dst.row_idx = static_cast<uint32_t>(r);
         dst.seq = seq;
         dst.keys.assign(cand_keys.begin(), cand_keys.end());
-        intern_entry_strings(&dst);
+        if (!intern_entry_strings(&dst)) {
+          return std::optional<std::pair<
+              std::shared_ptr<relational_detail::ColumnarTable>, bool>>(
+              std::nullopt);
+        }
         std::push_heap(heap.begin(), heap.end(), heap_before);
       }
     }
@@ -597,7 +646,8 @@ StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
                                            const SelectStatement& statement,
                                            Relation* output, const Scope* outer,
                                            const CteMap& ctes) {
-  const char* disable_env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DISTINCT_ON_TOP1");
+  const char* disable_env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DISTINCT_ON_TOP1");
   if (disable_env != nullptr && disable_env[0] == '1') {
     return false;
   }
@@ -1156,7 +1206,8 @@ Status ApplyOrderBy(TransactionContext& context,
                 entries.begin(),
                 entries.begin() + static_cast<std::ptrdiff_t>(keep),
                 entries.end(), entry_precedes);
-          } else if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RADIX_SORT") == nullptr &&
+          } else if (::tinylamb::platform::GetEnv(
+                         "TINYLAMB_DISABLE_RADIX_SORT") == nullptr &&
                      n >= 1024 && exact0) {
             // Lean proof:
             // lean/TinylambOpt/ResearchProofs/StableRadix.lean

@@ -144,14 +144,14 @@ ARRAY<STRUCT<BOOL, BOOL, BOOL>>[{NULL, NULL, true}]
 ==
 
 [required_features=GENERAL_QUANTIFIED_COMPARISONS,COLLATION_SUPPORT,ANNOTATION_FRAMEWORK]
-[name=quantified_comparison_collation_le_any_for_list_rhs]
+[name=quantified_comparison_collation_le_any_for_list_lhs]
 SELECT COLLATE('a', 'und:ci') <= any ('A', 'B')
 --
 ARRAY<STRUCT<BOOL>>[{true}]
 ==
 
 [required_features=GENERAL_QUANTIFIED_COMPARISONS,COLLATION_SUPPORT,ANNOTATION_FRAMEWORK]
-[name=quantified_comparison_collation_le_any_for_list_lhs]
+[name=quantified_comparison_collation_le_any_for_list_rhs]
 SELECT 'a' <= any ('A', COLLATE('B', 'und:ci'))
 --
 ARRAY<STRUCT<BOOL>>[{true}]

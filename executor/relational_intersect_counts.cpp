@@ -25,6 +25,7 @@
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/constant_value.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
@@ -98,7 +99,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   const auto& cagg = s0->AsAggregateExpression();
   if (cagg.GetType() != AggregationType::kCount || cagg.Distinct() ||
       cagg.WhereFilter() ||
-      (cagg.Child() && cagg.Child()->Type() != TypeTag::kConstantValue &&
+      (cagg.Child() &&
+       (cagg.Child()->Type() != TypeTag::kConstantValue ||
+        cagg.Child()->AsConstantValue().GetValue().IsNull()) &&
        (cagg.Child()->Type() != TypeTag::kColumnValue ||
         cagg.Child()->AsColumnValue().GetColumnName().name != "*"))) {
     return std::optional<Relation>{};
@@ -204,6 +207,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     slot_t fact_b_slot{0};
     std::string dimA_table;
     std::string dimB_table;
+    std::string dimA_alias;
+    std::string dimB_alias;
     slot_t dimA_pk{0};
     slot_t dimA_val{0};
     slot_t dimB_pk{0};
@@ -303,6 +308,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     info.fact_tbl = btbls[*fact_i];
     info.dimA_table = AsciiToLower(br.Sources()[*dimA_i].table);
     info.dimB_table = AsciiToLower(br.Sources()[*dimB_i].table);
+    info.dimA_alias = br.Sources()[*dimA_i].alias;
+    info.dimB_alias = br.Sources()[*dimB_i].alias;
     bool b_first_set = false;
     for (size_t k = 0; k < 3; ++k) {
       if (sel_cols[k].first == *dimA_i) {
@@ -492,14 +499,15 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   const Schema dimB_schema = dimB_tbl->GetSchema();
 
   auto scan_shared_dim =
-      [&](const std::string& tbl_name, const Schema& sc,
-          std::vector<slot_t> cols,
+      [&](const std::string& tbl_name, const std::string& alias,
+          const Schema& sc, std::vector<slot_t> cols,
           const std::vector<Expression>& filters) -> StatusOr<Relation> {
     std::ranges::sort(cols);
     cols.erase(std::ranges::unique(cols).begin(), cols.end());
     SelectStatement ds;
     SelectSource src;
     src.table = tbl_name;
+    src.alias = alias;
     src.join_type = JoinType::kInner;
     ds.SetSources({std::move(src)});
     std::vector<NamedExpression> sel;
@@ -526,7 +534,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   };
 
   ASSIGN_OR_RETURN(Relation, dimA_rel,
-                   scan_shared_dim(b0.dimA_table, dimA_schema,
+                   scan_shared_dim(b0.dimA_table, b0.dimA_alias, dimA_schema,
                                    {b0.dimA_pk, b0.dimA_val}, b0.dimA_filters));
   if (dimA_rel.HasSpill()) {
     return std::optional<Relation>{};
@@ -709,7 +717,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   if (!dimB_fast) {
     ASSIGN_OR_RETURN(
         Relation, dimB_rel,
-        scan_shared_dim(b0.dimB_table, dimB_schema,
+        scan_shared_dim(b0.dimB_table, b0.dimB_alias, dimB_schema,
                         {b0.dimB_pk, b0.dimB_c1, b0.dimB_c2}, b0.dimB_filters));
     if (dimB_rel.HasSpill()) {
       return std::optional<Relation>{};

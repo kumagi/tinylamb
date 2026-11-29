@@ -1608,8 +1608,12 @@ TEST_F(QueryTest, SqlEngineExplainAnalyzeSelect) {
   TransactionContext ctx = db_->BeginContext();
   SqlEngine engine(*db_);
   ASSERT_TRUE(engine.Prepare(ctx, "CREATE TABLE t (a INT64);").HasValue());
-  ASSERT_TRUE(
-      engine.Prepare(ctx, "INSERT INTO t VALUES (1), (2), (3);").HasValue());
+  StatusOr<Executor> insert_exec =
+      engine.Prepare(ctx, "INSERT INTO t VALUES (1), (2), (3);");
+  ASSERT_TRUE(insert_exec.HasValue()) << engine.LastError();
+  Row insert_row;
+  while (insert_exec.Value()->Next(&insert_row, nullptr)) {
+  }
 
   // Act -- EXPLAIN ANALYZE a simple SELECT.
   StatusOr<Executor> prepared =
@@ -1627,7 +1631,7 @@ TEST_F(QueryTest, SqlEngineExplainAnalyzeSelect) {
 
   // Assert -- the plan embeds the runtime statistics.
   EXPECT_NE(text.find("Planning Time"), std::string::npos) << text;
-  EXPECT_NE(text.find("Actual Rows"), std::string::npos) << text;
+  EXPECT_NE(text.find("Actual Rows: 3"), std::string::npos) << text;
   EXPECT_NE(text.find("Execution Time"), std::string::npos) << text;
   EXPECT_NE(text.find("Buffer Pool"), std::string::npos) << text;
   EXPECT_EQ(tinylamb::Status::kSuccess, ctx.txn_.Abort());

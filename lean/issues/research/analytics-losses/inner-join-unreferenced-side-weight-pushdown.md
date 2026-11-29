@@ -22,5 +22,5 @@
 
 ## 実装との照合先
 
-- `executor/detail/fused_grouped_join.cpp` (Line 1017 `EqualityKeys`, Line 23055 `count_star_only` / `raw_sum_fusion`)
+- `executor/detail/fused_grouped_join.cpp` (Line 353 `EqualityKeys`, Lines 2234–2236 / 8999–9008 `count_star_only` / `raw_sum_fusion`)
 - `plan/cascades.cpp` (`eager_aggregation_over_join`)

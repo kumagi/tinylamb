@@ -41,6 +41,7 @@ void RunSeededAggregateRange(uint32_t begin_seed, uint32_t end_seed) {
   uint64_t group_queries = 0;
   uint64_t window_queries = 0;
   uint64_t primary_key_group_queries = 0;
+  uint64_t skipped = 0;
   const uint64_t count = static_cast<uint64_t>(end_seed - begin_seed);
   for (uint32_t seed = begin_seed; seed < end_seed; ++seed) {
     std::mt19937 rng(seed);
@@ -63,15 +64,17 @@ void RunSeededAggregateRange(uint32_t begin_seed, uint32_t end_seed) {
     window_queries += static_cast<uint64_t>(stats.window_queries);
     primary_key_group_queries +=
         static_cast<uint64_t>(stats.primary_key_group_queries);
+    skipped += static_cast<uint64_t>(stats.skipped);
   }
-  if (count >= 8) {
-    EXPECT_GT(group_queries, count) << "GROUP BY oracle almost never ran";
+  const uint64_t executed = count > skipped ? count - skipped : 0;
+  if (executed >= 8) {
+    EXPECT_GT(group_queries, executed) << "GROUP BY oracle almost never ran";
     EXPECT_GT(window_queries, 0U) << "window oracle never ran";
-  } else if (count > 0) {
+  } else if (executed > 0) {
     EXPECT_GT(group_queries + window_queries, 0U)
         << "aggregate/window oracle never ran";
   }
-  EXPECT_EQ(primary_key_group_queries, count);
+  EXPECT_EQ(primary_key_group_queries, executed);
 }
 
 }  // namespace

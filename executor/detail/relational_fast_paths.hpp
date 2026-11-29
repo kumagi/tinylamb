@@ -66,6 +66,10 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes);
 
+StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes);
+
 StatusOr<std::optional<Relation>> TryExecuteRebucketLeftJoinHist(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes);

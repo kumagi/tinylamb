@@ -100,11 +100,11 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
         PageRef, root_page,
         txn.GetPageManager()->AllocateNewPage(txn, PageType::kRowPage));
     root_pid = root_page->PageID();
-    indexes_.emplace_back(idx.name_, idx.key_, root_pid, idx.include_,
-                          idx.mode_);
   }
+  // Keep the new index off indexes_ until the build scan and generation check
+  // succeed so concurrent readers never observe a half-built index.
+  Index new_index(idx.name_, idx.key_, root_pid, idx.include_, idx.mode_);
   const auto undo = [&] {
-    indexes_.pop_back();
     const Status cleanup = LsmIndex(root_pid).Destroy(txn);
     if (cleanup != Status::kSuccess) {
       LOG(WARN) << "CreateIndex compensation failed: " << cleanup;
@@ -154,12 +154,12 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   while (it.IsValid()) {
     const Row row = *it;
     const bool key_has_null = std::ranges::any_of(
-        indexes_.back().sc_.key_,
+        new_index.sc_.key_,
         [&row](const slot_t key_column) { return row[key_column].IsNull(); });
-    if ((!indexes_.back().IsUnique() || key_has_null) && !streaming_multi) {
+    if ((!new_index.IsUnique() || key_has_null) && !streaming_multi) {
       std::vector<Value> include_values;
-      include_values.reserve(indexes_.back().sc_.include_.size());
-      for (const slot_t& i : indexes_.back().sc_.include_) {
+      include_values.reserve(new_index.sc_.include_.size());
+      for (const slot_t& i : new_index.sc_.include_) {
         if (i >= row.values_.size()) {
           undo();
           return StatusError(StatusCode::kInvalidArgument,
@@ -167,7 +167,7 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
         }
         include_values.push_back(row[i]);
       }
-      std::string key = indexes_.back().GenerateKey(row);
+      std::string key = new_index.GenerateKey(row);
       const size_t est_bytes = key.size() + sizeof(IndexValueType) +
                                (include_values.size() * sizeof(Value)) + 64;
       const bool within_cap =
@@ -189,7 +189,7 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
       }
       streaming_multi = true;
     }
-    Status status = IndexInsert(txn, indexes_.back(), row, it.Position());
+    Status status = IndexInsert(txn, new_index, row, it.Position());
     if (status != Status::kSuccess) {
       undo();
       return status;
@@ -212,6 +212,7 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
     return {StatusCode::kConflicts,
             "table was modified while CREATE INDEX was scanning; retry"};
   }
+  indexes_.push_back(std::move(new_index));
   // Extend the freshness bracket until PreCommit so a concurrent DML staged
   // between scan completion and DDL commit is also caught.
   txn.AddLayoutGenerationCheck(incarnation_state_, generation);
@@ -489,10 +490,7 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
         Page* dead_page = &*new_page;
         new_page.PageReleaseLatch();
         const Status destroy_status = page_manager->DestroyPage(txn, dead_page);
-        if (destroy_status != Status::kSuccess) {
-          LOG(WARN) << "failed to destroy a page after row insert failure: "
-                    << destroy_status;
-        }
+        LogCompensationFailure(txn, "insert-grow DestroyPage", destroy_status);
         page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
         return new_pos.GetStatus();
       }
@@ -706,10 +704,50 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
   // through instead of paying a second decode roundtrip.  An empty row
   // (zero columns; a real slot read never yields zero columns) means "no
   // hint" and takes the regular read below.
-  if (original_row.values_.empty()) {
+  std::string original_image;
+  if (original_row.values_.empty() ||
+      original_row.values_.size() != schema_.ColumnCount() ||
+      original_row.CheckSerializable() != Status::kSuccess) {
     StatusOr<Row> visible = Read(txn, pos);
     RETURN_IF_FAIL(contextualize(visible.GetStatus(), "before-image read"));
     original_row = visible.MoveValue();
+  } else {
+    // Verify caller-supplied before-image against the visible slot bytes so a
+    // stale hint can never drive index maintenance or physical restore with
+    // the wrong image. Matching hints still skip Row deserialization and keep
+    // |original_image| ready for compensation.
+    RETURN_IF_FAIL(txn.GetPageManager()->CheckTableTailPage(
+        txn.ID(), first_pid_, pos.page_id));
+    ASSIGN_OR_RETURN(PageRef, check_page,
+                     txn.GetPageManager()->GetPage(pos.page_id, true));
+    if (check_page.IsNull()) {
+      return contextualize(Status::kNotExists, "before-image read");
+    }
+    if (check_page->body.row_page.IsColumnarStub()) {
+      check_page.PageUnlock();
+      StatusOr<Row> visible = Read(txn, pos);
+      RETURN_IF_FAIL(contextualize(visible.GetStatus(), "before-image read"));
+      original_row = visible.MoveValue();
+    } else {
+      StatusOr<std::string_view> visible_bytes =
+          check_page->Read(txn, pos.slot);
+      RETURN_IF_FAIL(
+          contextualize(visible_bytes.GetStatus(), "before-image read"));
+      original_image.resize(original_row.Size());
+      std::ignore = original_row.Serialize(original_image.data());
+      if (visible_bytes.Value() != original_image) {
+        Row actual;
+        ASSIGN_OR_RETURN(
+            size_t, consumed,
+            actual.TryDeserialize(
+                visible_bytes.Value()
+                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                schema_));
+        (void)consumed;
+        original_row = std::move(actual);
+        original_image.assign(visible_bytes.Value());
+      }
+    }
   }
   RowPosition new_pos = pos;
   // Changed-column offsets among the columns indexes consume. Two tiny
@@ -806,7 +844,6 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
   };
   // Phase2-3: serialize the pre-update image once, on first use, instead of
   // rebuilding it for every compensation attempt.
-  std::string original_image;
   const auto restore_physical_row = [&](const RowPosition& target_pos,
                                         bool target_was_inserted) -> Status {
     if (original_image.empty()) {
@@ -1032,10 +1069,7 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
       Page* dead_page = &*new_page;
       new_page.PageReleaseLatch();
       const Status destroy_status = page_manager->DestroyPage(txn, dead_page);
-      if (destroy_status != Status::kSuccess) {
-        LOG(WARN) << "failed to destroy a page after tail insert failure: "
-                  << destroy_status;
-      }
+      LogCompensationFailure(txn, "update-grow DestroyPage", destroy_status);
       page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
       return contextualize(new_slot.GetStatus(), "new tail insert");
     }
@@ -1584,9 +1618,19 @@ Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,
   if (idx.StoresSingleValue() && !KeyHasNull(idx, original_row)) {
     RETURN_IF_FAIL(bpt.Delete(txn, key));
   } else {
-    ASSIGN_OR_RETURN(std::string, existing_data, bpt.Read(txn, key, &cursor));
-    ASSIGN_OR_RETURN(std::vector<IndexValueType>, values,
-                     Decode<std::vector<IndexValueType>>(existing_data));
+    StatusOr<std::string> existing_data = bpt.Read(txn, key, &cursor);
+    if (!existing_data.HasValue()) {
+      if (existing_data.GetStatus() == Status::kNotExists) {
+        if (hint_leaf != nullptr) {
+          *hint_leaf = cursor;
+        }
+        return Status::kSuccess;
+      }
+      return existing_data.GetStatus();
+    }
+    ASSIGN_OR_RETURN(
+        std::vector<IndexValueType>, values,
+        Decode<std::vector<IndexValueType>>(existing_data.Value()));
     std::erase_if(values,
                   [&](const IndexValueType& v) { return v.pos == pos; });
     if (values.empty()) {

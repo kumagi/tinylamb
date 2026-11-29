@@ -41,6 +41,7 @@
 #endif
 
 #include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
@@ -208,10 +209,32 @@ void FuzzExternalSorter(Cursor& c, SpillStore& spill_store) {
   uint64_t expected_xor_sum = 0;
   size_t total_input_bytes = 0;
 
+  struct EmittedSummary {
+    Value k0;
+    Value k1;
+    int64_t seq{0};
+    uint64_t fp{0};
+  };
+  const bool check_prefix_oracle = limit.has_value() || early_close;
+  std::vector<EmittedSummary> emitted_prefix;
+  if (check_prefix_oracle) {
+    const uint64_t cap =
+        limit.has_value() ? std::min<uint64_t>(row_count, *limit) : row_count;
+    emitted_prefix.reserve(early_close ? std::min<uint64_t>(cap, 17U) : cap);
+  }
+
   {
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(budget, budget);
+    if (!grant_or.HasValue()) {
+      Fail("ExternalSorter", "AcquireGrant failed unexpectedly");
+    }
+    QueryMemoryGrant grant = grant_or.MoveValue();
+
     ExternalSorter::Options opts;
     opts.spill_store = &spill_store;
     opts.memory_budget_bytes = budget;
+    opts.grant = &grant;
     opts.force_spill = force_spill;
     opts.limit = limit;
     opts.keys = {
@@ -285,25 +308,82 @@ void FuzzExternalSorter(Cursor& c, SpillStore& spill_store) {
           Fail("ExternalSorter", "output rows are not sorted");
         }
       }
-      out_xor_sum += FingerprintRow(cur);
+      const uint64_t fp = FingerprintRow(cur);
+      out_xor_sum += fp;
+      if (check_prefix_oracle) {
+        if (cur.values_.size() != 4 || cur[3].type != ValueType::kInt64) {
+          Fail("ExternalSorter", "emitted row missing synthetic seq column");
+        }
+        emitted_prefix.push_back({.k0 = cur[0],
+                                  .k1 = cur[1],
+                                  .seq = cur[3].value.int_value,
+                                  .fp = fp});
+      }
       prev = std::move(cur);
       has_prev = true;
       ++out_count;
     }
 
-    if (!early_close) {
-      const uint64_t expected_count =
-          limit.has_value() ? std::min<uint64_t>(row_count, *limit) : row_count;
-      if (out_count != expected_count) {
-        Fail("ExternalSorter", "output row count mismatch");
-      }
-      if (!limit.has_value() && out_xor_sum != expected_xor_sum) {
-        Fail("ExternalSorter", "output multiset fingerprint mismatch");
-      }
+    const uint64_t limit_cap =
+        limit.has_value() ? std::min<uint64_t>(row_count, *limit) : row_count;
+    const uint64_t expected_count =
+        early_close ? std::min<uint64_t>(limit_cap, 17U) : limit_cap;
+    if (out_count != expected_count) {
+      Fail("ExternalSorter", "output row count mismatch");
+    }
+    if (!early_close && !limit.has_value() && out_xor_sum != expected_xor_sum) {
+      Fail("ExternalSorter", "output multiset fingerprint mismatch");
     }
   }
 
   CheckPostTeardownInvariants("ExternalSorter", spill_store, heap_before);
+
+  if (check_prefix_oracle && !emitted_prefix.empty()) {
+    SortKeyOrder ord0(asc0, std::nullopt, Collation::kNone);
+    SortKeyOrder ord1(asc1, std::nullopt,
+                      ci1 ? Collation::kCaseInsensitive : Collation::kNone);
+    struct ExpectedKey {
+      Value k0;
+      Value k1;
+    };
+    std::vector<ExpectedKey> expected_keys;
+    expected_keys.reserve(row_count);
+    std::vector<uint64_t> expected_fps(row_count, 0);
+    for (uint32_t i = 0; i < row_count; ++i) {
+      Row row = MakeSyntheticRow(i, seed, skew_mode, payload_bytes);
+      expected_fps[i] = FingerprintRow(row);
+      expected_keys.push_back(
+          {.k0 = std::move(row.values_[0]), .k1 = std::move(row.values_[1])});
+    }
+    std::partial_sort(
+        expected_keys.begin(),
+        expected_keys.begin() + static_cast<ptrdiff_t>(emitted_prefix.size()),
+        expected_keys.end(), [&](const ExpectedKey& a, const ExpectedKey& b) {
+          const int c0 = ord0.Compare(a.k0, b.k0);
+          return (c0 != 0 ? c0 : ord1.Compare(a.k1, b.k1)) < 0;
+        });
+    std::vector<uint8_t> seen_seq(row_count, 0);
+    for (size_t i = 0; i < emitted_prefix.size(); ++i) {
+      const EmittedSummary& got = emitted_prefix[i];
+      if (got.seq < 0 || static_cast<uint64_t>(got.seq) >= row_count) {
+        Fail("ExternalSorter", "emitted row seq out of input range");
+      }
+      const auto seq = static_cast<size_t>(got.seq);
+      if (seen_seq[seq] != 0) {
+        Fail("ExternalSorter", "duplicate input row emitted in Top-N/prefix");
+      }
+      seen_seq[seq] = 1;
+      if (got.fp != expected_fps[seq]) {
+        Fail("ExternalSorter",
+             "emitted row content does not match original input row");
+      }
+      if (ord0.Compare(got.k0, expected_keys[i].k0) != 0 ||
+          ord1.Compare(got.k1, expected_keys[i].k1) != 0) {
+        Fail("ExternalSorter",
+             "Top-N/early-close output does not match true sorted prefix");
+      }
+    }
+  }
 }
 
 void FuzzSpillableStore(Cursor& c, SpillStore& spill_store) {
@@ -321,9 +401,17 @@ void FuzzSpillableStore(Cursor& c, SpillStore& spill_store) {
   size_t total_input_bytes = 0;
 
   {
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(budget, budget);
+    if (!grant_or.HasValue()) {
+      Fail("SpillableStore", "AcquireGrant failed unexpectedly");
+    }
+    QueryMemoryGrant grant = grant_or.MoveValue();
+
     SpillableStore::Options opts;
     opts.spill_store = &spill_store;
     opts.memory_budget_bytes = budget;
+    opts.grant = &grant;
     opts.force_spill = force_spill;
 
     SpillableStore store(opts);
@@ -397,9 +485,17 @@ void FuzzRecursivePartitioner(Cursor& c, SpillStore& spill_store) {
   size_t total_input_bytes = 0;
 
   {
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(budget, budget);
+    if (!grant_or.HasValue()) {
+      Fail("RecursivePartitioner", "AcquireGrant failed unexpectedly");
+    }
+    QueryMemoryGrant grant = grant_or.MoveValue();
+
     RecursivePartitioner::Options opts;
     opts.spill_store = &spill_store;
     opts.memory_budget_bytes = budget;
+    opts.grant = &grant;
     opts.max_depth = max_depth;
     opts.force_spill = force_spill;
 

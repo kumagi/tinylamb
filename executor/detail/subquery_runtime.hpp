@@ -679,6 +679,11 @@ struct ExecutionRuntime {
     // unsigned tag).  A mixed-domain probe (an INT64 test against a DOUBLE
     // build) must fall back to the rescan path, whose canonical `=`
     // promotion decides it; this sample records the build's domain.
+    // The cached uncorrelated Relation* from which this membership set was
+    // built. Recording it lets non-empty CTE scopes (e.g. CTE-rewritten TPC-H
+    // Q20) use the hash path safely while still rebuilding if a recursive CTE
+    // rebinds the subquery to a different cached Relation.
+    const Relation* source_relation{nullptr};
     bool uniform_domain{true};
     bool has_domain{false};
     Value domain_sample;

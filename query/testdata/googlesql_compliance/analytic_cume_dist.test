@@ -351,7 +351,7 @@ ARRAY<STRUCT<bytes_val BYTES, DOUBLE>>[unknown order:
 ==
 
 [required_features=ANALYTIC_FUNCTIONS,NUMERIC_TYPE]
-[name=cume_dist__numeric]
+[name=cume_dist_numeric]
 [parameters="99999999999999999999999999999.999999999" as max_val,
             "-99999999999999999999999999999.999999999" as min_val]
 SELECT CUME_DIST() OVER(ORDER BY numeric_val)

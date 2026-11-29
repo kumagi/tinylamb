@@ -991,9 +991,13 @@ Status SortAggregateExecutor::Build() {
 }
 
 void SortAggregateExecutor::Dump(std::ostream& o, int indent) const {
-  o << "SortAggregate (groups=" << output_rows_.size()
-    << ", input_rows=" << input_rows_
-    << ", budget=" << options_.memory_budget_bytes
+  o << "SortAggregate (";
+  const bool measured = input_rows_ > 0 || !output_rows_.empty();
+  if (measured) {
+    o << "groups=" << output_rows_.size() << ", input_rows=" << input_rows_
+      << ", ";
+  }
+  o << "budget=" << options_.memory_budget_bytes
     << "B, run_rows=" << SpillThresholdRows()
     << ", window=" << options_.merge_window_rows << ")\n";
   child_->Dump(o, indent + 2);
@@ -1107,8 +1111,13 @@ Status StreamAggregateExecutor::Build() {
 }
 
 void StreamAggregateExecutor::Dump(std::ostream& o, int indent) const {
-  o << "StreamAggregate (groups=" << output_rows_.size()
-    << ", input_rows=" << input_rows_ << ", keys=" << group_keys_.size()
+  o << "StreamAggregate (";
+  const bool measured = input_rows_ > 0 || !output_rows_.empty();
+  if (measured) {
+    o << "groups=" << output_rows_.size() << ", input_rows=" << input_rows_
+      << ", ";
+  }
+  o << "keys=" << group_keys_.size()
     << ", order=" << (order_checked_ ? "checked" : "trusted") << ")\n";
   child_->Dump(o, indent + 2);
 }

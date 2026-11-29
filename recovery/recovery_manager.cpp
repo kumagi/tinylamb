@@ -352,8 +352,15 @@ StatusOr<lsn_t> RecoveryManager::LogEndStatus() const {
     return lsn_t{0};
   }
   const uint64_t highest = scanned.Value();
-  const lsn_t base =
-      static_cast<lsn_t>(highest) * static_cast<lsn_t>(segment_size_);
+  // NOLINTNEXTLINE(modernize-use-auto) explicit type aids readability
+  const lsn_t highest_lsn = static_cast<lsn_t>(highest);
+  // NOLINTNEXTLINE(modernize-use-auto) explicit type aids readability
+  const lsn_t seg_size = static_cast<lsn_t>(segment_size_);
+  if (highest_lsn != 0 &&
+      seg_size > std::numeric_limits<lsn_t>::max() / highest_lsn) {
+    return StatusError(StatusCode::kIOError, "WAL end LSN overflows");
+  }
+  const lsn_t base = highest_lsn * seg_size;
   ASSIGN_OR_RETURN(
       size_t, size,
       Logger::SegmentLogicalSize(log_name_, highest, segment_size_,
@@ -776,11 +783,16 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
     if (pm_ != nullptr) {
       RETURN_IF_FAIL(pm_->LoadFuzzyCheckpoint(&ckpt_replay_lsn, &ckpt_loaded));
     }
+    Logger* const recovery_logger =
+        tm != nullptr && tm->logger_ != nullptr ? tm->logger_ : logger_;
     ASSIGN_OR_RETURN(lsn_t, on_disk, LogEndStatus());
     if (on_disk == 0) {
       if (checkpoint_lsn != 0 || ckpt_loaded) {
         return StatusError(StatusCode::kCorrupt,
                            "checkpoint exists but WAL is empty: " + log_name_);
+      }
+      if (recovery_logger != nullptr) {
+        recovery_logger->ConfirmRecoveryEnd(0);
       }
       return Status::kSuccess;
     }
@@ -799,6 +811,10 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       return StatusError(StatusCode::kCorrupt,
                          "checkpoint LSN points into recycled WAL");
     }
+    if (anchor_lsn > on_disk) {
+      return StatusError(StatusCode::kCorrupt,
+                         "checkpoint LSN points past available WAL");
+    }
 
     const lsn_t scan_start = std::max(anchor_lsn, log_start);
     ASSIGN_OR_RETURN(lsn_t, valid_end, ValidLogEndStatus(scan_start));
@@ -816,12 +832,10 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
                                                      std::to_string(valid_end) +
                                                      " of " + log_name_);
       }
-      Logger* truncation_logger =
-          tm != nullptr && tm->logger_ != nullptr ? tm->logger_ : logger_;
-      if (truncation_logger != nullptr) {
+      if (recovery_logger != nullptr) {
         LOG(WARN) << "Truncating torn WAL tail: " << on_disk << " -> "
                   << valid_end;
-        RETURN_IF_FAIL(truncation_logger->TruncateTo(valid_end));
+        RETURN_IF_FAIL(recovery_logger->TruncateTo(valid_end));
         {
           std::scoped_lock lock(read_fd_mutex_);
           segment_fds_.clear();
@@ -845,6 +859,10 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
             StatusCode::kCorrupt,
             "WAL tail requires truncation but no logger is available: " +
                 log_name_);
+      }
+    } else if (recovery_logger != nullptr) {
+      if (recovery_logger->ConfirmRecoveryEnd(valid_end)) {
+        recovery_torn_tail_truncated_ = true;
       }
     }
     const lsn_t filesize = std::min(on_disk, valid_end);
@@ -917,7 +935,7 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
                 log.type != LogType::kEndCheckpoint && log.owner != 0) {
               out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
             }
-            if (log.type == LogType::kCommit) {
+            if (log.type == LogType::kCommit && log.owner != 0) {
               out.committed_owners.push_back(log.owner);
             } else if (log.type == LogType::kSystemDestroyPage &&
                        pm_ != nullptr) {

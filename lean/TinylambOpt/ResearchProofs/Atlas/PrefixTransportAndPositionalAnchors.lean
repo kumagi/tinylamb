@@ -4,7 +4,7 @@ import TinylambOpt.ResearchGoals.Atlas.TextExecution
 -- The two assigned goals already have fully checked proofs in the
 -- workspace (both modules are imported by the root `TinylambOpt.lean`).
 -- Reuse those proofs here so that this batch file exposes the goals under the
--- mandated `Auto_X1` namespace without duplicating hundreds of lines.
+-- `TinylambOpt.ResearchProofs.Atlas.PrefixTransportAndPositionalAnchors` namespace without duplicating hundreds of lines.
 import TinylambOpt.ResearchProofs.Atlas.Goal_Couplings_PrefixTransport
 import TinylambOpt.ResearchProofs.Atlas.Goal_EditFilter_PositionalAnchor
 

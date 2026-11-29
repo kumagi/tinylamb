@@ -73,6 +73,7 @@ class OwnedValuePayload {
   }
   void assign(std::string_view text);
   std::string& Mutable();
+  [[nodiscard]] bool HasRetainedMutableReference() const noexcept;
   // Moves out the underlying string when uniquely owned (references == 1).
   // Shared payloads (references != 1) are never moved or released; Take()
   // returns a copy and leaves the shared payload intact.
@@ -615,10 +616,11 @@ class Value {
   // CompareWithCollation, and LessSlow/operator<) DO fold case when either
   // side carries the case-insensitive tag; explicit call sites (join keys,
   // ORDER BY, set ops via EqualUnderCollation in type/collation.cpp) resolve
-  // the same collation contract themselves. std::hash<Value> consults the tag
-  // for interval-shaped VARCHARs and folds ASCII case for case-insensitive
-  // strings so CI peers share a hash bucket; ordinary binary strings hash by
-  // bytes only. Grouping call sites still canonicalize via
+  // the same collation contract themselves. std::hash<Value> matches
+  // operator==: it consults the tag for interval-shaped VARCHARs and hashes
+  // all other VARCHARs by raw bytes regardless of collation tag so equal
+  // Values always produce the same hash. Call sites using EqualUnderCollation
+  // must fold (HashFoldedForCollation) or canonicalize via
   // CanonicalDistinctValue before hashing.
   [[nodiscard]] uint8_t Collation() const { return collation_; }
   // Reject unknown serialized tags without changing the existing value.

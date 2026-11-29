@@ -26,6 +26,7 @@
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/relation.hpp"
@@ -484,71 +485,170 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
 
   // Step 2: Parallel scan of orders with o_orderdate zone-map pruning ->
   // qualifying orders map `ord_info[o_orderkey]`.
+  // Prefer direct TLCS block streaming (avoiding multi-GiB ColumnarCache
+  // expansion on cold SF=30+ runs) when a clean backing TLCS exists.
   std::vector<slot_t> ocols{*o_pk_slot, *o_ck_slot, o_dt_slot, o_sp_slot};
   std::ranges::sort(ocols);
   ocols.erase(std::ranges::unique(ocols).begin(), ocols.end());
-  auto o_store = GetOrBuildLSTableStore(context.txn_, *tables[ord_idx], true,
-                                        &ocols, false);
-  if (!o_store || !o_store->HasColumn(*o_pk_slot) ||
-      !o_store->HasColumn(*o_ck_slot) || !o_store->HasColumn(o_dt_slot) ||
-      !o_store->HasColumn(o_sp_slot)) {
-    return std::optional<Relation>{};
+  auto o_tlcs = ResolveCleanBackingTlcs(*tables[ord_idx], context);
+  std::shared_ptr<const LSTableStore> o_store;
+  if (o_tlcs != nullptr) {
+    o_store = o_tlcs->ResidentStore();
+    if (o_store &&
+        (!o_store->HasColumn(*o_pk_slot) || !o_store->HasColumn(*o_ck_slot) ||
+         !o_store->HasColumn(o_dt_slot) || !o_store->HasColumn(o_sp_slot))) {
+      o_store.reset();
+    }
+  }
+  if (!o_store && !o_tlcs) {
+    o_store = GetOrBuildLSTableStore(context.txn_, *tables[ord_idx], true,
+                                     &ocols, false);
+    if (!o_store || !o_store->HasColumn(*o_pk_slot) ||
+        !o_store->HasColumn(*o_ck_slot) || !o_store->HasColumn(o_dt_slot) ||
+        !o_store->HasColumn(o_sp_slot)) {
+      return std::optional<Relation>{};
+    }
   }
   struct OrdInfo {
     int64_t orderdate{0};
     int64_t shipprio{0};
     uint32_t mult{0};  // 0 = absent
+    bool shipprio_null{false};
   };
   struct QualOrd {
     int64_t ok{0};
     int64_t dt{0};
     int64_t sp{0};
     uint32_t mult{0};
+    bool sp_null{false};
   };
-  const size_t ob = o_store->blocks.size();
+  const size_t ob = o_store ? o_store->blocks.size()
+                            : static_cast<size_t>(o_tlcs->BlockCount());
   const size_t ow = std::max<size_t>(1, ParallelWorkerCount(ob));
   std::vector<std::vector<QualOrd>> w_ords(ow);
-  auto scan_o = [&](size_t w) {
-    auto& out = w_ords[w];
-    for (size_t b = w; b < ob; b += ow) {
-      const LSTablePageBlock& blk = o_store->blocks[b];
-      const uint32_t nr = blk.row_count;
-      if (nr == 0) {
-        continue;
+  if (o_store) {
+    auto scan_o = [&](size_t w) {
+      auto& out = w_ords[w];
+      for (size_t b = w; b < ob; b += ow) {
+        const LSTablePageBlock& blk = o_store->blocks[b];
+        const uint32_t nr = blk.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_dt = blk.columns[o_dt_slot];
+        if (c_dt.has_min_max && c_dt.min_int > o_dt_hi) {
+          continue;
+        }
+        const auto& c_ok = blk.columns[*o_pk_slot];
+        const auto& c_ck = blk.columns[*o_ck_slot];
+        const auto& c_sp = blk.columns[o_sp_slot];
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((c_dt.has_null && c_dt.IsNull(r)) ||
+              (c_ok.has_null && c_ok.IsNull(r)) ||
+              (c_ck.has_null && c_ck.IsNull(r))) {
+            continue;
+          }
+          const int64_t dt = c_dt.IntAt(r);
+          if (dt > o_dt_hi) {
+            continue;
+          }
+          const int64_t ck = c_ck.IntAt(r);
+          if (ck < c_min || ck > c_max) {
+            continue;
+          }
+          const uint32_t cm = cust_mult[static_cast<size_t>(ck - c_min)];
+          if (cm == 0) {
+            continue;
+          }
+          const bool sp_null = c_sp.has_null && c_sp.IsNull(r);
+          out.push_back(QualOrd{.ok = c_ok.IntAt(r),
+                                .dt = dt,
+                                .sp = sp_null ? 0 : c_sp.IntAt(r),
+                                .mult = cm,
+                                .sp_null = sp_null});
+        }
       }
-      const auto& c_dt = blk.columns[o_dt_slot];
-      if (c_dt.has_min_max && c_dt.min_int > o_dt_hi) {
-        continue;
-      }
-      const auto& c_ok = blk.columns[*o_pk_slot];
-      const auto& c_ck = blk.columns[*o_ck_slot];
-      const auto& c_sp = blk.columns[o_sp_slot];
-      for (uint32_t r = 0; r < nr; ++r) {
-        if ((c_dt.has_null && c_dt.IsNull(r)) ||
-            (c_ok.has_null && c_ok.IsNull(r)) ||
-            (c_ck.has_null && c_ck.IsNull(r)) ||
-            (c_sp.has_null && c_sp.IsNull(r))) {
-          continue;
-        }
-        const int64_t dt = c_dt.IntAt(r);
-        if (dt > o_dt_hi) {
-          continue;
-        }
-        const int64_t ck = c_ck.IntAt(r);
-        if (ck < c_min || ck > c_max) {
-          continue;
-        }
-        const uint32_t cm = cust_mult[static_cast<size_t>(ck - c_min)];
-        if (cm == 0) {
-          continue;
-        }
-        out.push_back(QualOrd{
-            .ok = c_ok.IntAt(r), .dt = dt, .sp = c_sp.IntAt(r), .mult = cm});
-      }
+    };
+    if (RunParallelTasks(ow, scan_o) != Status::kSuccess) {
+      return std::optional<Relation>{};
     }
-  };
-  if (RunParallelTasks(ow, scan_o) != Status::kSuccess) {
-    return std::optional<Relation>{};
+  } else {
+    const auto find_opos = [&](slot_t s) -> size_t {
+      return static_cast<size_t>(
+          std::distance(ocols.begin(), std::ranges::find(ocols, s)));
+    };
+    const size_t pos_pk = find_opos(*o_pk_slot);
+    const size_t pos_ck = find_opos(*o_ck_slot);
+    const size_t pos_dt = find_opos(o_dt_slot);
+    const size_t pos_sp = find_opos(o_sp_slot);
+    const Schema& o_schema = schemas[ord_idx];
+    std::atomic<bool> o_decode_failed{false};
+    auto scan_o_tlcs = [&](size_t w) {
+      auto& out = w_ords[w];
+      TlcsFile::DecodedBlock decoded;
+      std::vector<uint8_t> io_scratch;
+      for (size_t b = w; b < ob; b += ow) {
+        if (o_decode_failed.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const auto bi = static_cast<uint32_t>(b);
+        int64_t dt_min = 0;
+        int64_t dt_max = 0;
+        if (o_tlcs->BlockIntBounds(bi, o_dt_slot, &dt_min, &dt_max) &&
+            dt_min > o_dt_hi) {
+          continue;
+        }
+        if (o_tlcs->DecodeBlockColumns(bi, ocols, o_schema, &decoded, true,
+                                       &io_scratch) != Status::kSuccess) {
+          o_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const uint32_t nr = decoded.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_ok = decoded.columns[pos_pk];
+        const auto& c_ck = decoded.columns[pos_ck];
+        const auto& c_dt = decoded.columns[pos_dt];
+        const auto& c_sp = decoded.columns[pos_sp];
+        if (c_ok.int_cells.size() < nr || c_ck.int_cells.size() < nr ||
+            c_dt.int_cells.size() < nr || c_sp.int_cells.size() < nr) {
+          o_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const int64_t* ok_p = c_ok.int_cells.data();
+        const int64_t* ck_p = c_ck.int_cells.data();
+        const int64_t* dt_p = c_dt.int_cells.data();
+        const int64_t* sp_p = c_sp.int_cells.data();
+        for (uint32_t r = 0; r < nr; ++r) {
+          if (c_dt.IsNull(r) || c_ok.IsNull(r) || c_ck.IsNull(r)) {
+            continue;
+          }
+          const int64_t dt = dt_p[r];
+          if (dt > o_dt_hi) {
+            continue;
+          }
+          const int64_t ck = ck_p[r];
+          if (ck < c_min || ck > c_max) {
+            continue;
+          }
+          const uint32_t cm = cust_mult[static_cast<size_t>(ck - c_min)];
+          if (cm == 0) {
+            continue;
+          }
+          const bool sp_null = c_sp.IsNull(r);
+          out.push_back(QualOrd{.ok = ok_p[r],
+                                .dt = dt,
+                                .sp = sp_null ? 0 : sp_p[r],
+                                .mult = cm,
+                                .sp_null = sp_null});
+        }
+      }
+    };
+    if (RunParallelTasks(ow, scan_o_tlcs) != Status::kSuccess ||
+        o_decode_failed.load(std::memory_order_relaxed)) {
+      return std::optional<Relation>{};
+    }
   }
   size_t tot_o = 0;
   int64_t o_min = std::numeric_limits<int64_t>::max();
@@ -634,7 +734,10 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
           // back cleanly.
           return std::optional<Relation>{};
         }
-        dst = OrdInfo{.orderdate = q.dt, .shipprio = q.sp, .mult = q.mult};
+        dst = OrdInfo{.orderdate = q.dt,
+                      .shipprio = q.sp,
+                      .mult = q.mult,
+                      .shipprio_null = q.sp_null};
       }
     }
   } else {
@@ -656,7 +759,10 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         if (!emp) {
           return std::optional<Relation>{};
         }
-        *sl = OrdInfo{.orderdate = q.dt, .shipprio = q.sp, .mult = q.mult};
+        *sl = OrdInfo{.orderdate = q.dt,
+                      .shipprio = q.sp,
+                      .mult = q.mult,
+                      .shipprio_null = q.sp_null};
       }
     }
   }
@@ -682,14 +788,26 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
 
   // Step 3: Parallel scan of lineitem exploiting contiguous l_orderkey runs
   // (`RevenueRuns_sound`) + exact boundary merge (`mergeBoundary`)!
+  // Prefer direct 2-stage TLCS block streaming (ZoneMap prune -> Stage 1
+  // {l_orderkey, l_shipdate} -> Stage 2 gather {l_extendedprice, l_discount}
+  // only for qualifying rows) when lineitem is not already resident in RAM.
   std::vector<slot_t> lcols{l_ok_slot, *l_sd_slot, l_pr_slot, l_ds_slot};
   std::ranges::sort(lcols);
   lcols.erase(std::ranges::unique(lcols).begin(), lcols.end());
-  auto l_store = GetOrBuildLSTableStore(context.txn_, *tables[line_idx], true,
-                                        &lcols, false);
-  if (!l_store || !l_store->HasColumn(l_ok_slot) ||
-      !l_store->HasColumn(*l_sd_slot) || !l_store->HasColumn(l_pr_slot) ||
-      !l_store->HasColumn(l_ds_slot)) {
+  std::shared_ptr<const TlcsFile> l_tlcs =
+      ResolveCleanBackingTlcs(*tables[line_idx], context);
+  std::shared_ptr<const LSTableStore> l_store =
+      l_tlcs ? l_tlcs->ResidentStore() : nullptr;
+  const bool l_use_tlcs =
+      (l_tlcs != nullptr && l_store == nullptr && l_tlcs->BlockCount() > 0);
+  if (!l_use_tlcs && !l_store) {
+    l_store = GetOrBuildLSTableStore(context.txn_, *tables[line_idx], true,
+                                     &lcols, false);
+  }
+  if (!l_use_tlcs &&
+      (!l_store || !l_store->HasColumn(l_ok_slot) ||
+       !l_store->HasColumn(*l_sd_slot) || !l_store->HasColumn(l_pr_slot) ||
+       !l_store->HasColumn(l_ds_slot))) {
     return std::optional<Relation>{};
   }
   const bool pr_dbl =
@@ -713,6 +831,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     uint64_t non_null{0};
     int64_t orderdate{0};
     int64_t shipprio{0};
+    bool shipprio_null{false};
   };
   const size_t K = statement.Limit();
   auto entry_better = [](const RunEntry& a,
@@ -734,7 +853,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   // Partition lineitem blocks into contiguous worker slices (not strided!) so
   // each worker sees a contiguous range of l_orderkey runs for
   // `RevenueRuns_sound` + `mergeBoundary`.
-  const size_t lb = l_store->blocks.size();
+  const size_t lb = l_use_tlcs ? l_tlcs->BlockCount() : l_store->blocks.size();
   const size_t lw = std::max<size_t>(1, ParallelWorkerCount(lb));
   struct WorkerRuns {
     bool monotonic{true};
@@ -766,76 +885,195 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     bool have_cur = false;
     RunEntry cur;
     int64_t prev_seen_ok = std::numeric_limits<int64_t>::min();
-    for (size_t b = b_begin; b < b_end; ++b) {
-      if (any_non_mono.load(std::memory_order_relaxed)) {
-        return;
+
+    auto emit_row = [&](int64_t ok, const OrdInfo* oi, bool vn, double vol) {
+      if (!have_cur) {
+        cur = RunEntry{.ok = ok,
+                       .rev = vol,
+                       .non_null = vn ? 0U : static_cast<uint64_t>(oi->mult),
+                       .orderdate = oi->orderdate,
+                       .shipprio = oi->shipprio,
+                       .shipprio_null = oi->shipprio_null};
+        have_cur = true;
+      } else if (cur.ok == ok) {
+        if (!vn) {
+          cur.rev += vol;
+          cur.non_null += oi->mult;
+        }
+      } else {
+        // Run ended: first run goes to `first_run` (may straddle left
+        // boundary); all interior runs go directly to `wr.topk`!
+        if (!wr.has_first) {
+          wr.first_run = cur;
+          wr.has_first = true;
+        } else {
+          push_topk(wr.topk, cur);
+        }
+        cur = RunEntry{.ok = ok,
+                       .rev = vol,
+                       .non_null = vn ? 0U : static_cast<uint64_t>(oi->mult),
+                       .orderdate = oi->orderdate,
+                       .shipprio = oi->shipprio,
+                       .shipprio_null = oi->shipprio_null};
       }
-      const LSTablePageBlock& blk = l_store->blocks[b];
-      const uint32_t nr = blk.row_count;
-      if (nr == 0) {
-        continue;
-      }
-      const auto& c_sd = blk.columns[*l_sd_slot];
-      if (c_sd.has_min_max && c_sd.max_int < l_sd_lo) {
-        continue;
-      }
-      const auto& c_ok = blk.columns[l_ok_slot];
-      if (c_ok.has_min_max && (c_ok.max_int < o_min || c_ok.min_int > o_max)) {
-        continue;
-      }
-      const auto& c_pr = blk.columns[l_pr_slot];
-      const auto& c_ds = blk.columns[l_ds_slot];
-      for (uint32_t r = 0; r < nr; ++r) {
-        if ((c_sd.has_null && c_sd.IsNull(r)) ||
-            (c_ok.has_null && c_ok.IsNull(r))) {
+    };
+
+    if (l_use_tlcs) {
+      const std::array<slot_t, 2> s1_cols{l_ok_slot, *l_sd_slot};
+      const std::array<slot_t, 2> s2_cols{l_pr_slot, l_ds_slot};
+      auto dbl_at_chunk = [](const TlcsFile::DecodedColumnChunk& col,
+                             uint32_t r, bool is_d) noexcept -> double {
+        const int64_t bits = col.int_cells[r];
+        if (!is_d) {
+          return static_cast<double>(bits);
+        }
+        double d = 0.0;
+        std::memcpy(&d, &bits, sizeof(d));
+        return d;
+      };
+      std::vector<uint8_t> io_scratch;
+      TlcsFile::DecodedBlock blk_s1;
+      TlcsFile::DecodedBlock blk_s2;
+      std::vector<uint32_t> hit_rows;
+      std::vector<int64_t> hit_oks;
+      std::vector<const OrdInfo*> hit_ois;
+      for (size_t b = b_begin; b < b_end; ++b) {
+        if (any_non_mono.load(std::memory_order_relaxed)) {
+          return;
+        }
+        int64_t sd_min = 0;
+        int64_t sd_max = 0;
+        if (l_tlcs->BlockIntBounds(static_cast<uint32_t>(b), *l_sd_slot,
+                                   &sd_min, &sd_max) &&
+            sd_max < l_sd_lo) {
           continue;
         }
-        const int64_t ok = c_ok.IntAt(r);
-        if (ok < prev_seen_ok) {
+        int64_t ok_min = 0;
+        int64_t ok_max = 0;
+        if (l_tlcs->BlockIntBounds(static_cast<uint32_t>(b), l_ok_slot, &ok_min,
+                                   &ok_max) &&
+            (ok_max < o_min || ok_min > o_max)) {
+          continue;
+        }
+        if (!l_tlcs
+                 ->DecodeBlockColumns(static_cast<uint32_t>(b), s1_cols,
+                                      schemas[line_idx], &blk_s1,
+                                      /*materialize_dict_ints=*/true,
+                                      &io_scratch)
+                 .ok()) {
           wr.monotonic = false;
           any_non_mono.store(true, std::memory_order_relaxed);
           return;
         }
-        prev_seen_ok = ok;
-        if (c_sd.IntAt(r) < l_sd_lo) {
+        const uint32_t nr = blk_s1.row_count;
+        if (nr == 0) {
           continue;
         }
-        const OrdInfo* oi = lookup_ord(ok);
-        if (oi == nullptr) {
+        const auto& c_ok = blk_s1.columns[0];
+        const auto& c_sd = blk_s1.columns[1];
+        hit_rows.clear();
+        hit_oks.clear();
+        hit_ois.clear();
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((c_sd.has_null && c_sd.IsNull(r)) ||
+              (c_ok.has_null && c_ok.IsNull(r))) {
+            continue;
+          }
+          const int64_t ok = c_ok.int_cells[r];
+          if (ok < prev_seen_ok) {
+            wr.monotonic = false;
+            any_non_mono.store(true, std::memory_order_relaxed);
+            return;
+          }
+          prev_seen_ok = ok;
+          if (c_sd.int_cells[r] < l_sd_lo) {
+            continue;
+          }
+          const OrdInfo* oi = lookup_ord(ok);
+          if (oi == nullptr) {
+            continue;
+          }
+          hit_rows.push_back(r);
+          hit_oks.push_back(ok);
+          hit_ois.push_back(oi);
+        }
+        if (hit_rows.empty()) {
           continue;
         }
-        const bool vn = (c_pr.has_null && c_pr.IsNull(r)) ||
-                        (c_ds.has_null && c_ds.IsNull(r));
-        const double vol = vn ? 0.0
-                              : dbl_at(c_pr, r, pr_dbl) *
-                                    (1.0 - dbl_at(c_ds, r, ds_dbl)) *
-                                    static_cast<double>(oi->mult);
-        if (!have_cur) {
-          cur = RunEntry{.ok = ok,
-                         .rev = vol,
-                         .non_null = vn ? 0U : static_cast<uint64_t>(oi->mult),
-                         .orderdate = oi->orderdate,
-                         .shipprio = oi->shipprio};
-          have_cur = true;
-        } else if (cur.ok == ok) {
-          if (!vn) {
-            cur.rev += vol;
-            cur.non_null += oi->mult;
+        const bool gathered = hit_rows.size() * 4 <= nr &&
+                              l_tlcs->TryGatherMmapFixedColumns(
+                                  static_cast<uint32_t>(b), s2_cols, hit_rows,
+                                  schemas[line_idx], &blk_s2);
+        if (!gathered && !l_tlcs
+                              ->DecodeBlockColumns(
+                                  static_cast<uint32_t>(b), s2_cols,
+                                  schemas[line_idx], &blk_s2,
+                                  /*materialize_dict_ints=*/true, &io_scratch)
+                              .ok()) {
+          wr.monotonic = false;
+          any_non_mono.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const auto& c_pr = blk_s2.columns[0];
+        const auto& c_ds = blk_s2.columns[1];
+        for (size_t i = 0; i < hit_rows.size(); ++i) {
+          const uint32_t rr = gathered ? static_cast<uint32_t>(i) : hit_rows[i];
+          const bool vn = (c_pr.has_null && c_pr.IsNull(rr)) ||
+                          (c_ds.has_null && c_ds.IsNull(rr));
+          const double vol = vn ? 0.0
+                                : dbl_at_chunk(c_pr, rr, pr_dbl) *
+                                      (1.0 - dbl_at_chunk(c_ds, rr, ds_dbl)) *
+                                      static_cast<double>(hit_ois[i]->mult);
+          emit_row(hit_oks[i], hit_ois[i], vn, vol);
+        }
+      }
+    } else {
+      for (size_t b = b_begin; b < b_end; ++b) {
+        if (any_non_mono.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const LSTablePageBlock& blk = l_store->blocks[b];
+        const uint32_t nr = blk.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_sd = blk.columns[*l_sd_slot];
+        if (c_sd.has_min_max && c_sd.max_int < l_sd_lo) {
+          continue;
+        }
+        const auto& c_ok = blk.columns[l_ok_slot];
+        if (c_ok.has_min_max &&
+            (c_ok.max_int < o_min || c_ok.min_int > o_max)) {
+          continue;
+        }
+        const auto& c_pr = blk.columns[l_pr_slot];
+        const auto& c_ds = blk.columns[l_ds_slot];
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((c_sd.has_null && c_sd.IsNull(r)) ||
+              (c_ok.has_null && c_ok.IsNull(r))) {
+            continue;
           }
-        } else {
-          // Run ended: first run goes to `first_run` (may straddle left
-          // boundary); all interior runs go directly to `wr.topk`!
-          if (!wr.has_first) {
-            wr.first_run = cur;
-            wr.has_first = true;
-          } else {
-            push_topk(wr.topk, cur);
+          const int64_t ok = c_ok.IntAt(r);
+          if (ok < prev_seen_ok) {
+            wr.monotonic = false;
+            any_non_mono.store(true, std::memory_order_relaxed);
+            return;
           }
-          cur = RunEntry{.ok = ok,
-                         .rev = vol,
-                         .non_null = vn ? 0U : static_cast<uint64_t>(oi->mult),
-                         .orderdate = oi->orderdate,
-                         .shipprio = oi->shipprio};
+          prev_seen_ok = ok;
+          if (c_sd.IntAt(r) < l_sd_lo) {
+            continue;
+          }
+          const OrdInfo* oi = lookup_ord(ok);
+          if (oi == nullptr) {
+            continue;
+          }
+          const bool vn = (c_pr.has_null && c_pr.IsNull(r)) ||
+                          (c_ds.has_null && c_ds.IsNull(r));
+          const double vol = vn ? 0.0
+                                : dbl_at(c_pr, r, pr_dbl) *
+                                      (1.0 - dbl_at(c_ds, r, ds_dbl)) *
+                                      static_cast<double>(oi->mult);
+          emit_row(ok, oi, vn, vol);
         }
       }
     }
@@ -911,7 +1149,8 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   out.rows.reserve(global_topk.size());
   for (const RunEntry& e : global_topk) {
     out.AddRow(Row({Value(e.ok), e.non_null > 0 ? Value(e.rev) : Value(),
-                    Value::DateFromDays(e.orderdate), Value(e.shipprio)}));
+                    Value::DateFromDays(e.orderdate),
+                    e.shipprio_null ? Value() : Value(e.shipprio)}));
   }
   RETURN_IF_FAIL(out.GetStatus());
   return std::optional<Relation>(std::move(out));

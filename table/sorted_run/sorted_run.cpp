@@ -89,24 +89,12 @@ std::string SortedRun::Entry::BuildKey(const std::vector<char>& blob) const {
 
 Row SortedRun::Entry::BuildRow(const std::vector<char>& blob,
                                const Schema& sc) const {
-  // A tombstone (MemTable::Sync sets row_off = key_off for deletes) has no
-  // row payload at row_offset_: deserializing there interprets the 4-byte
-  // BE key-length prefix as a row header and reads well past the entry
-  // into unrelated blob bytes. Callers must gate on IsDeleted(); the
-  // assert is stripped in Release, so refuse in code as well.
-  if (is_deleted_) {
-    return Row{};
-  }
-  if (row_offset_ >= blob.size()) {
-    return Row{};
-  }
-  // DeserializeBounded validates the column count and every varchar
-  // length prefix against the remaining bytes BEFORE touching them, so a
-  // corrupted blob throws instead of reading past the end (the unbounded
-  // Deserialize happily trusted hostile `count`/`len` fields).
+  // Delegate to BuildRowInto so tombstones, out-of-bounds offsets, and
+  // DeserializeBounded exceptions never escape this non-Status helper.
   Row r;
-  r.DeserializeBounded(blob.data() + row_offset_, blob.size() - row_offset_,
-                       sc);
+  if (!BuildRowInto(blob, sc, &r)) {
+    return Row{};
+  }
   return r;
 }
 
@@ -167,11 +155,9 @@ Status SortedRun::Lookup(std::string_view key, const Schema& sc,
   if (index_[pos].is_deleted_) {
     return Status::kDeleted;
   }
-  // BuildRow throws std::runtime_error on a corrupt blob, but this is a
-  // Status API: translate so corruption never escapes as an exception.
-  try {
-    *row_out = index_[pos].BuildRow(blob_, sc);
-  } catch (const std::exception&) {
+  // BuildRowInto translates corrupt blobs / out-of-bounds offsets to false so
+  // this Status API reports kCorruption without relying on exceptions.
+  if (!index_[pos].BuildRowInto(blob_, sc, row_out)) {
     return Status::kCorruption;
   }
   return Status::kSuccess;
@@ -204,14 +190,9 @@ Row SortedRun::Iterator::Value() const {
   // Same precondition as Key(): an empty Row can be a real decoded value, so
   // an exhausted iterator must never masquerade as one.
   CHECK_MSG(IsValid(), "SortedRun::Iterator::Value on invalid iterator");
-  // A corrupt blob makes DeserializeBounded throw; translate it at this
-  // reader boundary like SortedRun::Lookup() already does.
-  try {
-    return GetEntry().BuildRow(parent_->Blob(), *schema_);
-  } catch (const std::exception&) {
-    // No Status channel on this iterator; an empty row signals a bad entry.
-    return {};
-  }
+  // BuildRow delegates to BuildRowInto, which already translates a corrupt
+  // blob to an empty Row; no exception can cross this boundary.
+  return GetEntry().BuildRow(parent_->Blob(), *schema_);
 }
 
 std::ostream& operator<<(std::ostream& o, const SortedRun& s) {

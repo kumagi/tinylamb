@@ -87,6 +87,9 @@ PRODUCTION_FUZZERS = frozenset({
 # These top-level trees are not production sources. Generated build*/
 # directories are filtered by path component in scan_tree below.
 IGNORED_PREFIXES = ("scripts/", "docs/", ".git/")
+# Match build artifact directories (build, build-*, build_*, build.*,
+# cmake-build-*) without excluding source dirs like builder/ or buildtools/.
+BUILD_DIR_RE = re.compile(r"^(?:cmake-)?build(?:$|[-_.])")
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
 
 # Edges the target architecture bans outright (expression→database の逆転など).  They are
@@ -288,7 +291,7 @@ def scan_tree(root):
         if not path.is_file() or path.suffix not in (".hpp", ".cpp"):
             continue
         if (rel.startswith(IGNORED_PREFIXES) or "/.git/" in rel or
-                any(part.startswith("build") for part in Path(rel).parts[:-1])):
+                any(BUILD_DIR_RE.match(part) for part in Path(rel).parts[:-1])):
             continue
         sources.append(rel)
         if path.suffix == ".hpp":

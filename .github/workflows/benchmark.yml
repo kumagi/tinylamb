@@ -35,9 +35,13 @@ jobs:
           set -o pipefail
           for trial in 1 2 3; do
             rm -rf "./tpch-run/sf1-${trial}"
+            rc=0
             ./tinylamb_tpch_benchmark "./tpch-run/sf1-${trial}" \
-              --scale-factor 1 --force | tee "tpch-sf1-trial${trial}.log"
+              --scale-factor 1 --force | tee "tpch-sf1-trial${trial}.log" || rc=$?
             rm -rf "./tpch-run/sf1-${trial}"
+            if [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
           done
 
       - name: Convert median-of-3 TPCH_PROFILE output to TSV

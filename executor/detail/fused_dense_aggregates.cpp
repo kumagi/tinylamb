@@ -377,7 +377,7 @@ StatusOr<bool> DenseProfitGroups::TryRun() const {
       size_t base = 0;
       for (const auto& rch : right_arg.columnar->chunks) {
         const ColumnarColumn& rkc = rch.columns[r_key_col];
-        if (!rkc.is_uniform || rkc.has_null ||
+        if (!rkc.is_uniform || rkc.has_null || rkc.is_interval ||
             rkc.type != ValueType::kVarChar) {
           right_ok = false;
           break;
@@ -397,6 +397,7 @@ StatusOr<bool> DenseProfitGroups::TryRun() const {
       for (size_t r = 0; r < r_rows; ++r) {
         const Value& v = build_rows[r]->values_[r_key_col];
         if (v.IsNull() || v.type != ValueType::kVarChar ||
+            v.IsCaseInsensitive() || v.IsInterval() || v.Collation() != 0 ||
             !assign_rstr(r, v.AsStringView())) {
           right_ok = false;
           break;

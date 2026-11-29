@@ -259,7 +259,7 @@ SELECT
     OVER(ORDER BY elem DESC ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING),
   ARRAY_AGG(elem)
     OVER(ORDER BY elem DESC ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)
-FROM UNNEST(ARRAY<DOUBLE>[1.1, 0.0, -1.1]) elem;
+FROM UNNEST(ARRAY<DOUBLE>[1.1, 0.0, -1.1, NULL]) elem;
 --
 ARRAY<STRUCT<elem DOUBLE, ARRAY<>, ARRAY<>, ARRAY<>, ARRAY<>>>[unknown order:
   {
@@ -267,14 +267,19 @@ ARRAY<STRUCT<elem DOUBLE, ARRAY<>, ARRAY<>, ARRAY<>, ARRAY<>>>[unknown order:
     ARRAY<DOUBLE>(NULL),
     ARRAY<DOUBLE>[-1.1],
     ARRAY<DOUBLE>[unknown order:0, -1.1],
-    ARRAY<DOUBLE>[-1.1]
+    ARRAY<DOUBLE>[unknown order:-1.1, NULL]
   },
   {0,
    ARRAY<DOUBLE>(NULL),
-   ARRAY<DOUBLE>(NULL),
-   ARRAY<DOUBLE>[-1.1],
-   ARRAY<DOUBLE>(NULL)},
+   ARRAY<DOUBLE>[NULL],
+   ARRAY<DOUBLE>[unknown order:-1.1, NULL],
+   ARRAY<DOUBLE>[NULL]},
   {-1.1,
+   ARRAY<DOUBLE>(NULL),
+   ARRAY<DOUBLE>(NULL),
+   ARRAY<DOUBLE>[NULL],
+   ARRAY<DOUBLE>(NULL)},
+  {NULL,
    ARRAY<DOUBLE>(NULL),
    ARRAY<DOUBLE>(NULL),
    ARRAY<DOUBLE>(NULL),
@@ -284,35 +289,38 @@ ARRAY<STRUCT<elem DOUBLE, ARRAY<>, ARRAY<>, ARRAY<>, ARRAY<>>>[unknown order:
 [name=array_agg_with_null_STRING_analytic]
 SELECT ARRAY_AGG(elem)
   OVER(PARTITION BY LENGTH(elem) ORDER BY elem)
-FROM UNNEST(ARRAY<STRING>['aσ', 'bcπ', 'd⨝']) elem;
+FROM UNNEST(ARRAY<STRING>['aσ', 'bcπ', 'd⨝', NULL]) elem;
 --
 ARRAY<STRUCT<ARRAY<>>>[unknown order:
   {ARRAY<STRING>["aσ"]},
   {ARRAY<STRING>[unknown order:"aσ", "d⨝"]},
-  {ARRAY<STRING>["bcπ"]}
+  {ARRAY<STRING>["bcπ"]},
+  {ARRAY<STRING>[NULL]}
 ]
 ==
 [name=array_agg_with_null_BYTES_analytic]
 SELECT ARRAY_AGG(elem)
   OVER(PARTITION BY LENGTH(elem) ORDER BY elem DESC)
-FROM UNNEST(ARRAY<BYTES>[b"a", b"bc", b"A"]) elem;
+FROM UNNEST(ARRAY<BYTES>[b"a", b"bc", b"A", NULL]) elem;
 --
 ARRAY<STRUCT<ARRAY<>>>[unknown order:
   {ARRAY<BYTES>[b"a"]},
   {ARRAY<BYTES>[unknown order:b"a", b"A"]},
-  {ARRAY<BYTES>[b"bc"]}
+  {ARRAY<BYTES>[b"bc"]},
+  {ARRAY<BYTES>[NULL]}
 ]
 ==
 [name=array_agg_with_null_DATE_analytic]
 SELECT ARRAY_AGG(elem)
   OVER(PARTITION BY (elem >= DATE "2000-01-01")
      ORDER BY elem ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
-FROM UNNEST(ARRAY<DATE>["2000-01-01", "1984-08-02", "2014-09-11"]) elem;
+FROM UNNEST(ARRAY<DATE>["2000-01-01", "1984-08-02", "2014-09-11", NULL]) elem;
 --
 ARRAY<STRUCT<ARRAY<>>>[unknown order:
   {ARRAY<DATE>[1984-08-02]},
   {ARRAY<DATE>[2000-01-01]},
-  {ARRAY<DATE>[unknown order:2000-01-01, 2014-09-11]}
+  {ARRAY<DATE>[unknown order:2000-01-01, 2014-09-11]},
+  {ARRAY<DATE>[NULL]}
 ]
 ==
 [name=array_agg_with_null_TIMESTAMP_analytic]
@@ -321,7 +329,8 @@ SELECT ARRAY_AGG(elem)
      ORDER BY elem ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
 FROM UNNEST(ARRAY<TIMESTAMP>["1984-08-02 01:01:01.001001 UTC",
                              "2000-01-01 01:01:01.001001 UTC",
-                             "2014-08-11 01:01:01.001001 UTC"]) elem;
+                             "2014-08-11 01:01:01.001001 UTC",
+                             NULL]) elem;
 --
 ARRAY<STRUCT<ARRAY<>>>[unknown order:
   {ARRAY<TIMESTAMP>[unknown order:
@@ -329,20 +338,22 @@ ARRAY<STRUCT<ARRAY<>>>[unknown order:
      2014-08-11 01:01:01.001001+00
    ]},
   {ARRAY<TIMESTAMP>[2014-08-11 01:01:01.001001+00]},
-  {ARRAY<TIMESTAMP>[2000-01-01 01:01:01.001001+00]}
+  {ARRAY<TIMESTAMP>[2000-01-01 01:01:01.001001+00]},
+  {ARRAY<TIMESTAMP>[NULL]}
 ]
 ==
 [name=array_agg_with_null_enum_analytic]
 SELECT ARRAY_AGG(elem) OVER(PARTITION BY elem)
 FROM UNNEST(ARRAY<googlesql_test.TestEnum>[
-    "TESTENUM0", "TESTENUM1", "TESTENUM0", "TESTENUM2", "TESTENUM2"]) elem;
+    "TESTENUM0", "TESTENUM1", "TESTENUM0", "TESTENUM2", "TESTENUM2", NULL]) elem;
 --
 ARRAY<STRUCT<ARRAY<>>>[unknown order:
   {ARRAY<ENUM<googlesql_test.TestEnum>>[unknown order:TESTENUM0, TESTENUM0]},
   {ARRAY<ENUM<googlesql_test.TestEnum>>[unknown order:TESTENUM0, TESTENUM0]},
   {ARRAY<ENUM<googlesql_test.TestEnum>>[TESTENUM1]},
   {ARRAY<ENUM<googlesql_test.TestEnum>>[unknown order:TESTENUM2, TESTENUM2]},
-  {ARRAY<ENUM<googlesql_test.TestEnum>>[unknown order:TESTENUM2, TESTENUM2]}
+  {ARRAY<ENUM<googlesql_test.TestEnum>>[unknown order:TESTENUM2, TESTENUM2]},
+  {ARRAY<ENUM<googlesql_test.TestEnum>>[NULL]}
 ]
 ==
 [name=array_agg_with_null_proto_analytic]
@@ -382,7 +393,8 @@ FROM UNNEST(ARRAY<`googlesql_test.KitchenSinkPB`>[
     int64_key_1: 2
     int64_key_2: 102
     int_with_no_default_nullable: 10
-  ''']) elem;
+  ''',
+  NULL]) elem;
 --
 ARRAY<STRUCT<ARRAY<>>>[unknown order:
   {ARRAY<PROTO<googlesql_test.KitchenSinkPB>>[unknown order:
@@ -451,7 +463,8 @@ ARRAY<STRUCT<ARRAY<>>>[unknown order:
        int64_key_1: 3
        int64_key_2: 103
      }
-   ]}
+   ]},
+  {ARRAY<PROTO<googlesql_test.KitchenSinkPB>>[NULL]}
 ]
 ==
 [name=array_agg_with_null_STRUCT_analytic]

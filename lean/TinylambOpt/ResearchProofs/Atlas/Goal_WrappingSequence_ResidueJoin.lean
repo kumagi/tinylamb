@@ -23,7 +23,7 @@ open TinylambOpt.ResearchGoals.Atlas.EncodedPages.WrappingSequence
 /-- The cyclic layout's rows are a permutation of the points of its stripes,
     so the per-row join multiplicities add up to the sum of `joinCount` over
     the stripes.  The row/lane correspondence and the generic reduction are
-    established in `Auto_EncodedPages_E2`. -/
+    established in `EncodedPages.TailRunAndWrappingResidueJoins`. -/
 theorem sound_WrappingSequence_ResidueJoin :
     TinylambOpt.ResearchGoals.Atlas.EncodedPages.WrappingSequence.ResidueJoin.Goal := by
   exact TinylambOpt.ResearchProofs.Atlas.EncodedPages.TailRunAndWrappingResidueJoins.WrappingSequence_ResidueJoin

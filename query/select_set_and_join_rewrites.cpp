@@ -1619,7 +1619,9 @@ bool SpecializeAndPivotUnionCtes(SelectStatement* outer,
         }
         bool push_ok = disc_pos.has_value() && !dq->HasLimit() &&
                        dq->Offset() == 0 && dq->OrderBy().empty() &&
-                       !dq->Qualify() && dq->WithQueries().empty();
+                       !dq->Qualify() && !dq->HasDistinctOn() &&
+                       dq->WithQueries().empty() &&
+                       !relational_detail::HasWindowFunctions(*dq);
         for (size_t b = 0; push_ok && b < dq->UnionAll().size(); ++b) {
           const SetOperationKind kind = b < dq->SetOperationKinds().size()
                                             ? dq->SetOperationKinds()[b]
@@ -1660,9 +1662,10 @@ bool SpecializeAndPivotUnionCtes(SelectStatement* outer,
             }
           }
           for (const SelectStatement* br : branches) {
-            if (!br->GroupBy().empty() || br->Having() || br->HasLimit() ||
-                br->Offset() != 0 || br->Qualify() ||
-                !br->WithQueries().empty() ||
+            if (!br->GroupBy().empty() || br->IsGroupAll() || br->Having() ||
+                br->HasLimit() || br->Offset() != 0 || br->Qualify() ||
+                br->HasDistinctOn() || !br->WithQueries().empty() ||
+                relational_detail::HasWindowFunctions(*br) ||
                 *disc_pos >= br->SelectList().size() ||
                 !br->SelectList()[*disc_pos].expression ||
                 br->SelectList()[*disc_pos].expression->Type() !=
@@ -4959,6 +4962,9 @@ bool CollectSharedGroupedCteSitesInConsumer(  // NOLINT(misc-no-recursion)
   for (const auto& ot : consumer->OrderBy()) {
     CountNestedCteReferencesInExpression(ot.expression, name, &non_src_refs);
   }
+  for (const Expression& key : consumer->DistinctOn()) {
+    CountNestedCteReferencesInExpression(key, name, &non_src_refs);
+  }
   if (non_src_refs != 0) {
     return false;
   }
@@ -5326,13 +5332,13 @@ bool PushSharedGroupedCteKeyRestrictions(SelectStatement* outer,
                 StatusOr<relational_detail::Relation> drel_or =
                     relational_detail::ExecuteQuery(ctx, dquery, nullptr, {},
                                                     nullptr, false);
+                bool materialized_ok = true;
                 if (drel_or.HasValue() && drel_or.Value().HasColumnarOnly()) {
-                  if (drel_or.Value().EnsureRowsMaterialized() !=
-                      Status::kSuccess) {
-                    return false;
-                  }
+                  materialized_ok = drel_or.Value().EnsureRowsMaterialized() ==
+                                    Status::kSuccess;
                 }
-                if (drel_or.HasValue() && !drel_or.Value().HasSpill() &&
+                if (materialized_ok && drel_or.HasValue() &&
+                    !drel_or.Value().HasSpill() &&
                     drel_or.Value().TotalRows() > 0 &&
                     drel_or.Value().TotalRows() <= 128) {
                   std::vector<Value> extracted;

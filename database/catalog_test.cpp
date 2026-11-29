@@ -32,10 +32,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
 #include "common/encoder.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -111,7 +111,7 @@ TEST_F(CatalogTest, AuditViewIndexSurvivesReplaceDeleteAndReopen) {
     ASSERT_SUCCESS(rs_->PutViewDefinition(ctx, "Second", "SELECT 2"));
     // Same name in another case: replacing it needs the OR REPLACE flag.
     EXPECT_EQ(rs_->PutViewDefinition(ctx, "FIRST", "SELECT 3").GetCode(),
-              StatusCode::kConflicts);
+              StatusCode::kAlreadyExists);
     ASSERT_SUCCESS(rs_->PutViewDefinition(ctx, "FIRST", "SELECT 3",
                                           /*replace_existing=*/true));
     ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, names,
@@ -191,7 +191,10 @@ TEST_F(CatalogTest, CreateTableRejectsUnencodableColumnNameAndAllowsRetry) {
 TEST_F(CatalogTest, TableExistsRespectsSnapshotAndIdentifierCase) {
   auto reader = rs_->BeginReadOnlyContext();
   auto writer = rs_->BeginContext();
-  ASSERT_SUCCESS(rs_->CreateTable(writer, Schema("MixedName", {Column("id", ValueType::kInt64)})).GetStatus());
+  ASSERT_SUCCESS(
+      rs_->CreateTable(writer,
+                       Schema("MixedName", {Column("id", ValueType::kInt64)}))
+          .GetStatus());
   for (const char* name : {"MixedName", "mixedname"}) {
     ASSIGN_OR_ASSERT_FAIL(bool, own, writer.TableExists(name));
     EXPECT_TRUE(own);
@@ -270,8 +273,10 @@ TEST_F(CatalogTest, CreateDuplicateTable) {
   TransactionContext ctx = rs_->BeginContext();
   const Status status = rs_->CreateTable(ctx, schema).GetStatus();
 
-  // Assert -- duplicate creation is rejected with kConflicts
-  ASSERT_EQ(status, Status::kConflicts);
+  // Assert -- duplicate creation is rejected with kAlreadyExists (SQLSTATE
+  // 42P07 duplicate_table, not retryable 40001 serialization_failure).
+  ASSERT_EQ(status, Status::kAlreadyExists);
+  EXPECT_EQ(SqlStateForStatus(status), "42P07");
   ASSERT_SUCCESS(ctx.txn_.Abort());
 }
 
@@ -354,16 +359,18 @@ TEST_F(CatalogTest, ContextStatisticsCacheRespectsTransactionSnapshot) {
   class SnapshotCatalog final : public CatalogReader {
    public:
     [[nodiscard]] uint64_t CatalogEpoch() const noexcept override { return 1; }
-    StatusOr<Table> GetTable(TransactionContext& /*context*/, std::string_view /*name*/) override {
+    StatusOr<Table> GetTable(TransactionContext& /*context*/,
+                             std::string_view /*name*/) override {
       return Status::kNotExists;
     }
-    StatusOr<TableStatistics> GetStatistics(TransactionContext& context,
-                                            std::string_view /*name*/) override {
+    StatusOr<TableStatistics> GetStatistics(
+        TransactionContext& context, std::string_view /*name*/) override {
       TableStatistics stats(Schema{});
       stats.Assign(context.txn_.SnapshotTimestamp(), {});
       return stats;
     }
-    StatusOr<Function> GetOrAddFunction(TransactionContext& /*context*/, std::string_view /*name*/,
+    StatusOr<Function> GetOrAddFunction(TransactionContext& /*context*/,
+                                        std::string_view /*name*/,
                                         int /*argument_count*/) override {
       return Status::kNotExists;
     }
@@ -389,6 +396,57 @@ TEST_F(CatalogTest, ContextStatisticsCacheRespectsTransactionSnapshot) {
   EXPECT_EQ(newer_stats->Rows(), newer.txn_.SnapshotTimestamp());
   ASSERT_SUCCESS(newer.PreCommit());
   ASSERT_SUCCESS(older.PreCommit());
+}
+
+TEST_F(CatalogTest, ContextStatisticsCacheInvalidatesOnCatalogAddressReuse) {
+  class FixedCatalog final : public CatalogReader {
+   public:
+    explicit FixedCatalog(uint64_t rows) : rows_(rows) {}
+    [[nodiscard]] uint64_t CatalogEpoch() const noexcept override { return 1; }
+    StatusOr<Table> GetTable(TransactionContext& /*context*/,
+                             std::string_view /*name*/) override {
+      return Status::kNotExists;
+    }
+    StatusOr<TableStatistics> GetStatistics(
+        TransactionContext& /*context*/, std::string_view /*name*/) override {
+      TableStatistics stats(Schema{});
+      stats.Assign(rows_, {});
+      return stats;
+    }
+    StatusOr<Function> GetOrAddFunction(TransactionContext& /*context*/,
+                                        std::string_view /*name*/,
+                                        int /*argument_count*/) override {
+      return Status::kNotExists;
+    }
+
+   private:
+    uint64_t rows_;
+  };
+
+  std::optional<FixedCatalog> catalog;
+  catalog.emplace(111);
+  const CatalogReader* first_addr = &*catalog;
+  TransactionContext first_ctx(std::move(rs_->BeginReadOnlyContext().txn_),
+                               &*catalog);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, first_stats,
+                        first_ctx.GetStats("reused_addr_tbl"));
+  EXPECT_EQ(first_stats->Rows(), 111U);
+
+  // Recreate a new CatalogReader at the exact same address with the same epoch
+  // and read under a transaction with the exact same snapshot timestamp.
+  catalog.emplace(222);
+  ASSERT_EQ(&*catalog, first_addr);
+  TransactionContext second_ctx(std::move(rs_->BeginReadOnlyContext().txn_),
+                                &*catalog);
+  ASSERT_EQ(first_ctx.txn_.SnapshotTimestamp(),
+            second_ctx.txn_.SnapshotTimestamp());
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, second_stats,
+                        second_ctx.GetStats("reused_addr_tbl"));
+
+  EXPECT_EQ(second_stats->Rows(), 222U);
+  ASSERT_SUCCESS(second_ctx.PreCommit());
+  ASSERT_SUCCESS(first_ctx.PreCommit());
 }
 
 TEST_F(CatalogTest, BeginReadOnlyContext) {
@@ -498,7 +556,9 @@ TEST_F(CatalogTest, PageStorageIgnoresRetiredPoolCapacityEnv) {
   // TINYLAMB_PAGE_POOL_BYTES is retired: PageManager::Create discards its
   // capacity argument. A stale value in the environment must not affect
   // database creation.
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_PAGE_POOL_BYTES", "8388608", 1), 0);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_PAGE_POOL_BYTES", "8388608", 1),
+      0);
   {
     auto env_db_holder =
         Database::Create("catalog_test_env_pool-" + RandomString()).MoveValue();
@@ -513,7 +573,8 @@ TEST_F(CatalogTest, PageStorageIgnoresRetiredPoolCapacityEnv) {
   ::tinylamb::platform::UnsetEnv("TINYLAMB_PAGE_POOL_BYTES");
 
   // Arrange -- a sub-page value is equally ignored
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_PAGE_POOL_BYTES", "1000", 1), 0);
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_PAGE_POOL_BYTES", "1000", 1),
+            0);
   {
     auto small_env_db_holder =
         Database::Create("catalog_test_small_env-" + RandomString())
@@ -1249,9 +1310,9 @@ TEST_F(CatalogTest, CreateTable_IsCaseInsensitiveDuplicateCheck) {
   Schema first("MixedCase", {Column("id", ValueType::kInt64)});
   ASSERT_SUCCESS(rs_->CreateTable(ctx, first).GetStatus());
   Schema second("mixedcase", {Column("id", ValueType::kInt64)});
-  EXPECT_EQ(rs_->CreateTable(ctx, second).GetStatus(), Status::kConflicts);
+  EXPECT_EQ(rs_->CreateTable(ctx, second).GetStatus(), Status::kAlreadyExists);
   Schema third("MIXEDCASE", {Column("id", ValueType::kInt64)});
-  EXPECT_EQ(rs_->CreateTable(ctx, third).GetStatus(), Status::kConflicts);
+  EXPECT_EQ(rs_->CreateTable(ctx, third).GetStatus(), Status::kAlreadyExists);
 }
 
 TEST_F(CatalogTest, DropTableAndStats_WorkForAnyCase) {
@@ -1318,6 +1379,52 @@ TEST_F(CatalogTest, CreateIndex_FailurePropagatesFromCreateTable) {
   ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(1)})).HasValue());
   EXPECT_EQ(tbl.Insert(ctx.txn_, Row({Value(1)})).GetStatus(),
             Status::kDuplicates);
+}
+
+TEST_F(CatalogTest, RenameColumnAllowsBareSelectAliasInView) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema schema("alias_tbl",
+                {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64),
+                 Column("c", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+  ASSERT_SUCCESS(
+      rs_->PutViewDefinition(ctx, "v_bare", "SELECT k b FROM alias_tbl"));
+  ASSERT_SUCCESS(
+      rs_->PutViewDefinition(ctx, "v_expr", "SELECT k + c FROM alias_tbl"));
+
+  EXPECT_EQ(rs_->RenameColumn(ctx, "alias_tbl", "k", "k2"), Status::kConflicts);
+  EXPECT_EQ(rs_->RenameColumn(ctx, "alias_tbl", "c", "c2"), Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "alias_tbl", "b", "bb"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(CatalogTest, RenameColumnAllowsOutputAliasInOrderGroupHavingQualify) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema schema(
+      "ord_alias_tbl",
+      {Column("a", ValueType::kInt64), Column("x", ValueType::kInt64),
+       Column("w", ValueType::kInt64), Column("q", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_order_as", "SELECT a AS x FROM ord_alias_tbl ORDER BY x"));
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_group_bare",
+      "SELECT a x FROM ord_alias_tbl GROUP BY x HAVING x > 0 QUALIFY x = 1"));
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_where_ref",
+      "SELECT a AS w FROM ord_alias_tbl WHERE w > 0 ORDER BY w"));
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_qual_ref",
+      "SELECT a AS q FROM ord_alias_tbl ORDER BY ord_alias_tbl.q"));
+
+  EXPECT_EQ(rs_->RenameColumn(ctx, "ord_alias_tbl", "a", "a2"),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->RenameColumn(ctx, "ord_alias_tbl", "w", "w2"),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->RenameColumn(ctx, "ord_alias_tbl", "q", "q2"),
+            Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "ord_alias_tbl", "x", "y"));
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 }  // namespace tinylamb

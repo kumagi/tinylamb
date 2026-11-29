@@ -27,6 +27,7 @@
 #include "common/constants.hpp"
 #include "common/encoder.hpp"
 #include "common/exc_shim.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/math_utils.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
@@ -380,9 +381,20 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           if (lt != ValueType::kVarChar || rt != ValueType::kVarChar) {
             return false;
           }
+          // A LIKE pattern ending in an unescaped backslash raises an error.
+          // Only treat constant patterns without a trailing unescaped
+          // backslash as error-free so reordering cannot surface a hidden
+          // error ahead of a FALSE conjunct.
+          if (!bin.Right() || bin.Right()->Type() != TypeTag::kConstantValue) {
+            return false;
+          }
+          const Value& pat = bin.Right()->AsConstantValue().GetValue();
+          if (!pat.IsNull() &&
+              (pat.type != ValueType::kVarChar ||
+               HasTrailingUnescapedBackslash(pat.value.varchar_value))) {
+            return false;
+          }
           return IsErrorFreePredicateForOrdering(bin.Left(), schema,
-                                                 allow_volatile) &&
-                 IsErrorFreePredicateForOrdering(bin.Right(), schema,
                                                  allow_volatile);
         }
         default:
@@ -1869,8 +1881,7 @@ StatusOr<Value> TryEvalSubstrCanonical(const Value& str_v, const Value& start_v,
       (len_v != nullptr && len_v->IsNull())) {
     return Value();
   }
-  if (str_v.type != ValueType::kVarChar || str_v.IsInterval() ||
-      str_v.Collation() != 0 || start_v.type != ValueType::kInt64 ||
+  if (str_v.type != ValueType::kVarChar || start_v.type != ValueType::kInt64 ||
       (len_v != nullptr && len_v->type != ValueType::kInt64)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SUBSTR argument type mismatch");
@@ -3214,7 +3225,7 @@ FastEvalStatus ExecuteFastProgram(
     }
     const int64_t target =
         static_cast<int64_t>(*pc) + static_cast<int64_t>(offset);
-    if (target < 0 || static_cast<size_t>(target) > instructions.size()) {
+    if (target < 1 || static_cast<size_t>(target) > instructions.size()) {
       return false;
     }
     *pc = static_cast<size_t>(target) - 1;

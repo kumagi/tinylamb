@@ -234,6 +234,9 @@ class TableIncarnation {
       columnar_cache_->columns.clear();
       columnar_cache_->rejected_columns.clear();
       columnar_cache_->rejected_columns_generation = 0;
+      if (clean_page_directory_) {
+        dropped.push_back(std::move(clean_page_directory_));
+      }
       old_tlcs = std::move(backing_tlcs_store_);
     }
   }

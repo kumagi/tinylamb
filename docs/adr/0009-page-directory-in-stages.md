@@ -19,7 +19,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 段階 1 実装済み: `Evicte
 一方で、ディレクトリ自体のクラッシュ一貫性と、ディレクトリのページを読むために
 別のページの退避が要る場合の扱いは書かれていなかった。
 
-非常駐 `Page` と `RowPage` シェルは 1 ページあたり 416 B と実測されました（2026-11-17、`BenchmarkHistory.md` の P0 計測）。この値を受けて段階 1 では `PageManager::blocks_` のシェルを置き換えました。
+非常駐 `Page` と `RowPage` シェルは、決定時点の実測（2026-11-17、`BenchmarkHistory.md` の P0 計測）で 1 ページあたり 416 B でした（現行の `page/page.hpp` ビルドでは `sizeof(Page) == 448` B、`sizeof(RowPage) == 304` B。正確な値はビルド構成に依存します）。この値を受けて段階 1 では `PageManager::blocks_` のシェルを置き換えました。
 
 ## 決定
 

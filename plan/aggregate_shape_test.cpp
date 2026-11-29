@@ -240,7 +240,10 @@ Plan OrderedLeaf() {
 AggregatePayload GroupedPayload(std::vector<Expression> keys = {K()},
                                 double estimated_groups = 3.0) {
   AggregatePayload payload;
-  payload.group_keys.emplace_back("k", keys.front());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    payload.group_keys.emplace_back(
+        i == 0 ? std::string("k") : "k" + std::to_string(i), keys[i]);
+  }
   payload.aggregates = {CountStar(), SumV()};
   payload.estimated_groups = estimated_groups;
   return payload;
@@ -822,13 +825,16 @@ TEST_F(AggregateShapeTest, OnlyTheOrderedShapesPromiseAnOrder) {
     EXPECT_FALSE(plan->IsOrderedBy({K()}, ascending, nulls_last))
         << plan->ToString();
     // A prefix of the delivered order is delivered too, but only a prefix.
-    EXPECT_FALSE(plan->IsOrderedBy({K(), Name()}, {true, true}));
-    EXPECT_FALSE(plan->IsOrderedBy({Name()}, ascending));
-    // ...but not a different direction, a different key or a different
+    EXPECT_FALSE(plan->IsOrderedBy({K(), Name()}, {true, true}))
+        << plan->ToString();
+    // ...and not a different direction, a different key, or a different
     // NULL placement.
-    EXPECT_FALSE(plan->IsOrderedBy({K()}, {false}));
-    EXPECT_FALSE(plan->IsOrderedBy({Name()}, ascending));
-    EXPECT_FALSE(plan->IsOrderedBy({K()}, ascending, nulls_last));
+    EXPECT_FALSE(plan->IsOrderedBy({K()}, {false})) << plan->ToString();
+    EXPECT_FALSE(plan->IsOrderedBy({K()}, {false}, explicit_nulls_first))
+        << plan->ToString();
+    EXPECT_FALSE(plan->IsOrderedBy({Name()}, ascending)) << plan->ToString();
+    EXPECT_FALSE(plan->IsOrderedBy({Name()}, ascending, nulls_last))
+        << plan->ToString();
   }
   // A keyless payload delivers no order either: it produces one row, which is
   // not a claim any consumer needs.

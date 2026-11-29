@@ -7,7 +7,7 @@ Proof aggregator:
 Each Goal is verified in its corresponding `Goal_OrderedFooters_*.lean` module and
 audited by `lean/CheckStorageExecutionProofs.lean` without `sorry` or extra axioms.
 
-Result: **49 PROVEN, 1 REFUTED**.
+Result: **50 PROVEN, 0 REFUTED**.
 
 ## LongestHole
 
@@ -18,7 +18,7 @@ Result: **49 PROVEN, 1 REFUTED**.
 | `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.RepeatPower.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_RepeatPower.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.FrameSlice.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_FrameSlice.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.PrefixCheckpoint.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_PrefixCheckpoint.lean` (registered in `AllGoalProofs.lean`). |
-| `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.BridgeRun.Goal` | REFUTED | Refuted in `Goal_OrderedFooters_LongestHole_BridgeRun.lean` (registered in `AllGoalProofs.lean`). |
+| `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.BridgeRun.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_BridgeRun.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.AmendLeaf.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_AmendLeaf.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.RunInput.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_RunInput.lean` (registered in `AllGoalProofs.lean`). |
 | `TinylambOpt.ResearchGoals.StorageExecution.OrderedFooters.LongestHole.ReorderNeighbors.Goal` | PROVEN | Proved in `Goal_OrderedFooters_LongestHole_ReorderNeighbors.lean` (registered in `AllGoalProofs.lean`). |

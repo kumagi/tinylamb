@@ -14,9 +14,10 @@ set_option maxRecDepth 10000
 set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
 
-/-! Generic machinery for the PrefixKernels research batch.  All eight shared
-contracts are proved once for an arbitrary affine kernel; model files only
-instantiate these theorems or prove their two model-specific goals. -/
+/-! Generic machinery for the PrefixKernels research batch.  Seven of the eight
+shared contracts are proved once for an arbitrary affine kernel (the eighth,
+`FinalCheck`, is refuted per model); model files instantiate these theorems or
+prove their model-specific goals. -/
 
 namespace TinylambOpt.ResearchProofs.JitFrontiers.PrefixKernels
 

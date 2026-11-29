@@ -194,6 +194,40 @@ TINYLAMB_ORACLE_SHARD(14, 56, 60)
 TINYLAMB_ORACLE_SHARD(15, 60, 64)
 #undef TINYLAMB_ORACLE_SHARD
 
+// Default four-seed shards cannot guarantee all three ordinal shapes in a
+// single shard; run seeds until every shape is observed (capped at 16) so a
+// generator regression dropping any arm still fails the default ctest sweep.
+TEST(SqlOracleFuzzer, OrdinalOrderCoversAllThreeShapes) {
+  constexpr uint32_t kMaxSeeds = 16;
+  int ordinal_derived_ran = 0;
+  int ordinal_cte_ran = 0;
+  int ordinal_setop_ran = 0;
+
+  for (uint32_t seed = 0;
+       seed < kMaxSeeds && (ordinal_derived_ran == 0 || ordinal_cte_ran == 0 ||
+                            ordinal_setop_ran == 0);
+       ++seed) {
+    std::mt19937 rng(seed);
+    OracleTrace trace;
+    std::string report = RunOracleIteration(rng, false, nullptr, &trace);
+    ASSERT_EQ(report, "") << "seed " << seed << "\n" << report;
+    if (!trace.ordinal_order.empty()) {
+      const std::string& query = trace.ordinal_order.front();
+      if (query.find("WITH q AS") != std::string::npos) {
+        ++ordinal_cte_ran;
+      } else if (query.find(" UNION ALL ") != std::string::npos) {
+        ++ordinal_setop_ran;
+      } else {
+        ++ordinal_derived_ran;
+      }
+    }
+  }
+
+  EXPECT_GT(ordinal_derived_ran, 0);
+  EXPECT_GT(ordinal_cte_ran, 0);
+  EXPECT_GT(ordinal_setop_ran, 0);
+}
+
 // Plan feedback: across a run the bandit must observe several distinct plan
 // shapes from EXPLAIN.
 TEST(SqlOracleFuzzer, PlanFeedbackObservesPlansShard0) {

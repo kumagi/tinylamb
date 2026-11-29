@@ -40,6 +40,18 @@ inline void ReloadFastLikeDisabledFromEnv() noexcept {
                                std::memory_order_relaxed);
 }
 
+// Returns true when `pattern` ends with an unpaired escape backslash (`\`).
+// In UTF-8, 0x5C cannot appear as part of a multi-byte sequence, so counting
+// trailing backslashes is exact for both STRING and BYTES patterns.
+inline bool HasTrailingUnescapedBackslash(std::string_view pattern) noexcept {
+  size_t trailing = 0;
+  while (trailing < pattern.size() &&
+         pattern[pattern.size() - 1 - trailing] == '\\') {
+    ++trailing;
+  }
+  return (trailing % 2) == 1;
+}
+
 // Reference UTF-8 / escape-aware LIKE matcher (semantic ground truth).
 inline bool EscapedLikeMatchUtf8(std::string_view value,
                                  std::string_view pattern) {

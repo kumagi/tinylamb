@@ -1789,14 +1789,18 @@ void Le64BufferToInt64(const uint8_t* __restrict src, uint32_t n,
   }
 }
 
-void UnpackForToInt64(const TlcsFile::ColumnMeta& meta,
-                      std::span<const uint8_t> raw, uint32_t n,
-                      int64_t* __restrict dst) noexcept {
-  assert(n == 0 || dst != nullptr);
-  assert(meta.for_width == 0 ||
-         raw.size() >= static_cast<size_t>(n) * meta.for_width);
+[[nodiscard]] bool UnpackForToInt64(const TlcsFile::ColumnMeta& meta,
+                                    std::span<const uint8_t> raw, uint32_t n,
+                                    int64_t* __restrict dst) noexcept {
   if (n == 0) {
-    return;
+    return true;
+  }
+  if (dst == nullptr) {
+    return false;
+  }
+  if (meta.for_width != 0 &&
+      raw.size() < static_cast<size_t>(n) * meta.for_width) {
+    return false;
   }
   const auto base_u = static_cast<uint64_t>(meta.for_base);
   switch (meta.for_width) {
@@ -1804,32 +1808,31 @@ void UnpackForToInt64(const TlcsFile::ColumnMeta& meta,
       for (uint32_t r = 0; r < n; ++r) {
         dst[r] = meta.for_base;
       }
-      return;
+      return true;
     case 1:
       for (uint32_t r = 0; r < n; ++r) {
         dst[r] = static_cast<int64_t>(base_u + raw[r]);
       }
-      return;
+      return true;
     case 2:
       for (uint32_t r = 0; r < n; ++r) {
         uint16_t v = 0;
         std::memcpy(&v, raw.data() + (static_cast<size_t>(r) * 2), sizeof(v));
         dst[r] = static_cast<int64_t>(base_u + le16toh(v));
       }
-      return;
+      return true;
     case 4:
       for (uint32_t r = 0; r < n; ++r) {
         uint32_t v = 0;
         std::memcpy(&v, raw.data() + (static_cast<size_t>(r) * 4), sizeof(v));
         dst[r] = static_cast<int64_t>(base_u + le32toh(v));
       }
-      return;
+      return true;
     case 8:
       Le64BufferToInt64(raw.data(), n, dst);
-      return;
+      return true;
     default:
-      std::memset(dst, 0, static_cast<size_t>(n) * sizeof(int64_t));
-      return;
+      return false;
   }
 }
 
@@ -1969,10 +1972,9 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
       if (inner_fw == 0 || inner.size() == static_cast<size_t>(n) * inner_fw) {
         if (inner_fw == 8) {
           Le64BufferToInt64(inner.data(), n, dst);
-        } else {
-          UnpackForToInt64(tmp, inner, n, dst);
+          return true;
         }
-        return true;
+        return UnpackForToInt64(tmp, inner, n, dst);
       }
       return false;
     }
@@ -2368,11 +2370,16 @@ bool DecodeColumnBlockFromFile(
       }
     } else if (sm.encoding == TlcsColumnEncoding::kFor) {
       if (sm.for_width == 0) {
-        UnpackForToInt64(sm, {}, src_b.row_count, dst_ints);
+        if (!UnpackForToInt64(sm, {}, src_b.row_count, dst_ints)) {
+          return false;
+        }
       } else if (using_mmap) {
-        UnpackForToInt64(
-            sm, std::span<const uint8_t>(base + sm.data_offset, sm.data_size),
-            src_b.row_count, dst_ints);
+        if (!UnpackForToInt64(
+                sm,
+                std::span<const uint8_t>(base + sm.data_offset, sm.data_size),
+                src_b.row_count, dst_ints)) {
+          return false;
+        }
       } else {
         raw_tmp->resize(sm.data_size);
         if (sm.data_size > 0 &&
@@ -2380,7 +2387,9 @@ bool DecodeColumnBlockFromFile(
                 Status::kSuccess) {
           return false;
         }
-        UnpackForToInt64(sm, *raw_tmp, src_b.row_count, dst_ints);
+        if (!UnpackForToInt64(sm, *raw_tmp, src_b.row_count, dst_ints)) {
+          return false;
+        }
       }
     } else if (sm.encoding == TlcsColumnEncoding::kRawDouble) {
       if (using_mmap && std::endian::native == std::endian::little) {
@@ -2651,6 +2660,21 @@ TlcsFile::~TlcsFile() {
     }
     varchar_bounds_cache_.clear();
   }
+  {
+    size_t stream_freed = 0;
+    for (auto& shard : stream_cache_shards_) {
+      std::scoped_lock lk(shard.mu);
+      stream_freed += shard.bytes;
+      shard.bytes = 0;
+      shard.map.clear();
+      shard.lru.clear();
+    }
+    stream_cache_bytes_.store(0, std::memory_order_relaxed);
+    if (stream_freed > 0) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            stream_freed);
+    }
+  }
   if (fd_ >= 0) {
     platform::CloseFile(fd_);
     fd_ = -1;
@@ -2665,6 +2689,43 @@ TlcsFile::~TlcsFile() {
     }
     meta_reserved_bytes_ = 0;
   }
+}
+
+size_t TlcsFile::StreamBlockCacheLimitBytes() noexcept {
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_STREAM_CACHE") !=
+      nullptr) {
+    return 0;
+  }
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.AlwaysSpillEnabled()) {
+    return 0;
+  }
+  const size_t col_limit =
+      std::min(budget.ColumnarPoolLimit(),
+               budget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar));
+  if (col_limit == 0) {
+    return 0;
+  }
+  constexpr size_t kDefaultMaxStreamCache = size_t{4} << 30U;  // 4 GiB
+  size_t cap = std::min(col_limit / 2, kDefaultMaxStreamCache);
+  if (const char* env =
+          ::tinylamb::platform::GetEnv("TINYLAMB_TLCS_STREAM_CACHE_BYTES");
+      env != nullptr && *env != '\0') {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0') {
+      cap = std::min<size_t>(static_cast<size_t>(parsed), col_limit / 2);
+    }
+  }
+  return cap;
+}
+
+size_t TlcsFile::EstimateDecodedChunkBytes(
+    const DecodedColumnChunk& chunk) noexcept {
+  return sizeof(DecodedColumnChunk) + chunk.nulls.size() +
+         (chunk.int_cells.size() * sizeof(int64_t)) + chunk.dict_codes.size() +
+         chunk.varchar_bytes.size() +
+         (chunk.varchar_ends.size() * sizeof(uint32_t));
 }
 
 size_t TlcsFile::EvictDecodedCacheForReclaim(
@@ -2735,18 +2796,23 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
           const size_t vb = it->second.bytes;
           dir_freed += vb;
           dir_cache_bytes_ = dir_cache_bytes_ > vb ? dir_cache_bytes_ - vb : 0;
-          dropped_cached.push_back(std::move(it->second.group));
+          std::shared_ptr<const DirGroup> evicted_group =
+              std::move(it->second.group);
           dir_cache_map_.erase(it);
+          try {
+            dropped_cached.push_back(std::move(evicted_group));
+          } catch (const std::bad_alloc&) {
+            // Releasing the DirGroup inline under OOM avoids letting
+            // std::bad_alloc escape this noexcept reclaim hook.
+            evicted_group.reset();
+          }
         }
         if (freed + dir_freed < target_bytes &&
             (!eager_dir_groups_.empty() || !flat_page_to_block_.empty() ||
              !page_to_block_.empty())) {
-          dropped_eager = std::move(eager_dir_groups_);
-          dropped_flat = std::move(flat_page_to_block_);
-          dropped_map = std::move(page_to_block_);
-          eager_dir_groups_.clear();
-          flat_page_to_block_.clear();
-          page_to_block_.clear();
+          dropped_eager.swap(eager_dir_groups_);
+          dropped_flat.swap(flat_page_to_block_);
+          dropped_map.swap(page_to_block_);
           dir_freed += eager_dir_reserved_bytes_;
           eager_dir_reserved_bytes_ = 0;
         }
@@ -2760,6 +2826,44 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
                                             dir_freed);
       freed += dir_freed;
+    }
+  }
+  if (freed < target_bytes &&
+      stream_cache_bytes_.load(std::memory_order_relaxed) > 0) {
+    size_t stream_freed = 0;
+    for (auto& shard : stream_cache_shards_) {
+      if (freed + stream_freed >= target_bytes) {
+        break;
+      }
+      std::vector<std::shared_ptr<const DecodedColumnChunk>> dropped;
+      {
+        std::unique_lock<std::mutex> lk(shard.mu, std::try_to_lock);
+        if (!lk.owns_lock() || shard.bytes == 0) {
+          continue;
+        }
+        while (freed + stream_freed < target_bytes && !shard.lru.empty()) {
+          const uint64_t key = shard.lru.front();
+          shard.lru.pop_front();
+          auto it = shard.map.find(key);
+          if (it == shard.map.end()) {
+            continue;
+          }
+          const size_t vb = it->second.bytes;
+          stream_freed += vb;
+          shard.bytes = shard.bytes > vb ? shard.bytes - vb : 0;
+          stream_cache_bytes_.fetch_sub(
+              std::min(vb, stream_cache_bytes_.load(std::memory_order_relaxed)),
+              std::memory_order_relaxed);
+          dropped.push_back(std::move(it->second.chunk));
+          shard.map.erase(it);
+        }
+      }
+      dropped.clear();
+    }
+    if (stream_freed > 0) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            stream_freed);
+      freed += stream_freed;
     }
   }
   if (freed < target_bytes) {
@@ -3007,7 +3111,7 @@ bool TlcsFile::TryBuildPidIndex() const noexcept {
   return true;
 }
 
-uint32_t TlcsFile::FindBlockIndex(page_id_t pid) const noexcept {
+uint32_t TlcsFile::FindBlockIndex(page_id_t pid) const noexcept try {
   {
     std::scoped_lock lk(dir_cache_mu_);
     if (!flat_page_to_block_.empty() || !page_to_block_.empty()) {
@@ -3081,6 +3185,8 @@ uint32_t TlcsFile::FindBlockIndex(page_id_t pid) const noexcept {
     }
   }
   return LSTableStore::kInvalidBlockIndex;
+} catch (...) {
+  return LSTableStore::kInvalidBlockIndex;
 }
 
 StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx) const {
@@ -3100,7 +3206,7 @@ StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx) const {
 
 bool TlcsFile::BlockAllRowsMatchPeek(
     uint32_t block_idx,
-    const std::vector<IntegerPeekCompare>& peek_compares) const noexcept {
+    const std::vector<IntegerPeekCompare>& peek_compares) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0) {
     return false;
   }
@@ -3159,10 +3265,12 @@ bool TlcsFile::BlockAllRowsMatchPeek(
     }
   }
   return true;
+} catch (...) {
+  return false;
 }
 
 bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
-                              int64_t* max_out) const noexcept {
+                              int64_t* max_out) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0 || min_out == nullptr ||
       max_out == nullptr) {
     return false;
@@ -3189,12 +3297,14 @@ bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
   *min_out = cm.min_int;
   *max_out = cm.max_int;
   return true;
+} catch (...) {
+  return false;
 }
 
 bool TlcsFile::BlockMatchesZoneMaps(
     uint32_t block_idx, const std::vector<IntegerPeekCompare>* peek_compares,
     const RuntimeFilterGroup* runtime_filter,
-    std::optional<slot_t> runtime_filter_column) const noexcept {
+    std::optional<slot_t> runtime_filter_column) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0) {
     return false;
   }
@@ -3297,6 +3407,10 @@ bool TlcsFile::BlockMatchesZoneMaps(
       }
     }
   }
+  return true;
+} catch (...) {
+  // Conservatively treat OOM/unexpected allocation failure as non-pruned so
+  // the subsequent DecodeBlockColumns surfaces the error cleanly.
   return true;
 }
 
@@ -3906,8 +4020,8 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
       return false;
     }
     if (meta.encoding == TlcsColumnEncoding::kNarrowDict &&
-        (meta.type == ValueType::kVarChar ||
-         (meta.is_const_code && meta.data_size == 0))) {
+        !(meta.is_const_code && meta.data_size == 0) &&
+        meta.data_size != static_cast<uint64_t>(n)) {
       return false;
     }
     if (meta.has_null &&
@@ -4025,30 +4139,68 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
         break;
       }
       case TlcsColumnEncoding::kNarrowDict: {
-        if (meta.data_size != static_cast<uint64_t>(n)) {
+        const bool is_const = (meta.is_const_code && meta.data_size == 0);
+        if (!is_const && meta.data_size != static_cast<uint64_t>(n)) {
           return false;
         }
-        if (meta.type == ValueType::kDouble) {
+        if (meta.type == ValueType::kVarChar) {
+          chunk.int_cells.clear();
+          chunk.dict = &dicts_[cid];
+          chunk.dict_encoded = true;
+          chunk.dict_codes.resize(k);
+          if (is_const) {
+            std::fill(chunk.dict_codes.begin(), chunk.dict_codes.end(),
+                      static_cast<uint8_t>(meta.const_code));
+          } else {
+            uint8_t* const dc = chunk.dict_codes.data();
+            for (size_t j = 0; j < k; ++j) {
+              dc[j] = dp[rows[j]];
+            }
+          }
+        } else if (meta.type == ValueType::kDouble) {
           const auto entries = dicts_[cid].DoubleEntries();
-          for (size_t j = 0; j < k; ++j) {
-            const uint8_t code = dp[rows[j]];
-            if (code == LSTableColumnDictionary::kNullCode ||
-                code >= entries.size()) {
-              dst[j] = 0;
-            } else {
-              std::memcpy(&dst[j], &entries[code], sizeof(int64_t));
+          if (is_const) {
+            const uint8_t code = static_cast<uint8_t>(meta.const_code);
+            int64_t v = 0;
+            if (code != LSTableColumnDictionary::kNullCode &&
+                code < entries.size()) {
+              std::memcpy(&v, &entries[code], sizeof(int64_t));
+            }
+            std::fill_n(dst, k, v);
+          } else {
+            for (size_t j = 0; j < k; ++j) {
+              const uint8_t code = dp[rows[j]];
+              if (code == LSTableColumnDictionary::kNullCode ||
+                  code >= entries.size()) {
+                dst[j] = 0;
+              } else {
+                std::memcpy(&dst[j], &entries[code], sizeof(int64_t));
+              }
             }
           }
         } else {
           const auto entries = dicts_[cid].IntEntries();
-          for (size_t j = 0; j < k; ++j) {
-            const uint8_t code = dp[rows[j]];
-            dst[j] = (code == LSTableColumnDictionary::kNullCode ||
-                      code >= entries.size())
-                         ? 0
-                         : entries[code];
+          if (is_const) {
+            const uint8_t code = static_cast<uint8_t>(meta.const_code);
+            const int64_t v = (code == LSTableColumnDictionary::kNullCode ||
+                               code >= entries.size())
+                                  ? 0
+                                  : entries[code];
+            std::fill_n(dst, k, v);
+          } else {
+            for (size_t j = 0; j < k; ++j) {
+              const uint8_t code = dp[rows[j]];
+              dst[j] = (code == LSTableColumnDictionary::kNullCode ||
+                        code >= entries.size())
+                           ? 0
+                           : entries[code];
+            }
           }
         }
+        break;
+      }
+      case TlcsColumnEncoding::kConstNull: {
+        std::fill_n(dst, k, 0);
         break;
       }
       default:
@@ -4112,6 +4264,38 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
     read_projected_streams_directly = true;
   }
 
+  const size_t stream_cache_limit =
+      (materialize_dict_ints && varchar_lengths_only.empty() &&
+       varchar_rows.empty())
+          ? StreamBlockCacheLimitBytes()
+          : 0;
+  const bool use_stream_cache = stream_cache_limit > 0;
+  std::vector<uint8_t> col_cache_hit(column_ids.size(), 0);
+  if (use_stream_cache &&
+      stream_cache_bytes_.load(std::memory_order_relaxed) > 0) {
+    for (size_t i = 0; i < column_ids.size(); ++i) {
+      const slot_t cid = column_ids[i];
+      const uint64_t key = (static_cast<uint64_t>(block_idx) << 16U) |
+                           static_cast<uint64_t>(cid);
+      const size_t sidx =
+          ((static_cast<size_t>(block_idx) * 2654435761ULL) ^ cid) &
+          (kStreamCacheShards - 1);
+      StreamCacheShard& shard = stream_cache_shards_[sidx];
+      std::shared_ptr<const DecodedColumnChunk> hit;
+      {
+        std::scoped_lock lk(shard.mu);
+        auto it = shard.map.find(key);
+        if (it != shard.map.end()) {
+          hit = it->second.chunk;
+        }
+      }
+      if (hit != nullptr) {
+        out->columns[i] = *hit;
+        col_cache_hit[i] = 1;
+      }
+    }
+  }
+
   // Lean proofs:
   //   lean/TinylambOpt/QuotientFusion.lean (direct_projection_read)
   //   lean/TinylambOpt/ResearchProofs/StorageExecution/GatherPlansA.lean
@@ -4135,6 +4319,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
     std::vector<StreamSpan> spans;
     spans.reserve(column_ids.size() * 3);
     for (size_t i = 0; i < column_ids.size(); ++i) {
+      if (col_cache_hit[i] != 0) {
+        continue;
+      }
       const slot_t cid = column_ids[i];
       if (cid >= blk.columns.size()) {
         continue;  // the decode loop below reports the out-of-range column
@@ -4248,6 +4435,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
   };
 
   for (size_t i = 0; i < column_ids.size(); ++i) {
+    if (col_cache_hit[i] != 0) {
+      continue;
+    }
     const slot_t cid = column_ids[i];
     if (cid >= schema.ColumnCount() || cid >= blk.columns.size()) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4324,7 +4514,10 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         chunk.varchar_ends.clear();
         chunk.int_cells.resize(n);
         if (meta.for_width == 0) {
-          UnpackForToInt64(meta, {}, n, chunk.int_cells.data());
+          if (!UnpackForToInt64(meta, {}, n, chunk.int_cells.data())) {
+            return StatusError(StatusCode::kCorrupt,
+                               "tlcs constant FOR unpack failed");
+          }
         } else if (meta.for_width == 8) {
           RETURN_IF_FAIL(read_raw64(meta, chunk.int_cells.data()));
         } else {
@@ -4334,10 +4527,25 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
             return StatusError(StatusCode::kCorrupt,
                                "tlcs narrow FOR column size mismatch");
           }
-          raw.resize(meta.data_size);
-          RETURN_IF_FAIL(
-              read_slice(meta.data_offset, meta.data_size, raw.data()));
-          UnpackForToInt64(meta, raw, n, chunk.int_cells.data());
+          std::span<const uint8_t> enc;
+          if (have_mmap) {
+            if (meta.data_offset > file_size_ ||
+                meta.data_size > file_size_ - meta.data_offset) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "tlcs stream out of bounds");
+            }
+            enc = std::span<const uint8_t>(mmap_data + meta.data_offset,
+                                           meta.data_size);
+          } else {
+            raw.resize(meta.data_size);
+            RETURN_IF_FAIL(
+                read_slice(meta.data_offset, meta.data_size, raw.data()));
+            enc = raw;
+          }
+          if (!UnpackForToInt64(meta, enc, n, chunk.int_cells.data())) {
+            return StatusError(StatusCode::kCorrupt,
+                               "tlcs narrow FOR unpack failed");
+          }
         }
         break;
       }
@@ -4516,6 +4724,60 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       default:
         return StatusError(StatusCode::kCorrupt,
                            "tlcs unknown column encoding");
+    }
+    if (use_stream_cache) {
+      const uint64_t key = (static_cast<uint64_t>(block_idx) << 16U) |
+                           static_cast<uint64_t>(cid);
+      const size_t sidx =
+          ((static_cast<size_t>(block_idx) * 2654435761ULL) ^ cid) &
+          (kStreamCacheShards - 1);
+      const uint64_t bit_hash =
+          ((static_cast<uint64_t>(block_idx) * 11400714819323198485ULL) ^
+           (static_cast<uint64_t>(cid) * 14029467366897019727ULL)) &
+          4095ULL;
+      const size_t word_idx = static_cast<size_t>(bit_hash >> 6U);
+      const uint64_t bit_mask = uint64_t{1} << (bit_hash & 63U);
+      StreamCacheShard& shard = stream_cache_shards_[sidx];
+      bool admit = false;
+      {
+        std::scoped_lock lk(shard.mu);
+        if ((shard.seen_once[word_idx] & bit_mask) == 0) {
+          shard.seen_once[word_idx] |= bit_mask;
+        } else if (shard.map.find(key) == shard.map.end()) {
+          admit = true;
+        }
+      }
+      if (admit) {
+        const size_t cbytes = EstimateDecodedChunkBytes(chunk);
+        if (cbytes > 0 &&
+            stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes <=
+                stream_cache_limit &&
+            ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
+                                                     cbytes)) {
+          auto cached = std::make_shared<DecodedColumnChunk>(chunk);
+          bool inserted = false;
+          {
+            std::scoped_lock lk(shard.mu);
+            if (shard.map.find(key) == shard.map.end() &&
+                stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes <=
+                    stream_cache_limit) {
+              shard.lru.push_back(key);
+              auto lru_it = std::prev(shard.lru.end());
+              shard.map.emplace(key,
+                                StreamCacheEntry{.chunk = std::move(cached),
+                                                 .bytes = cbytes,
+                                                 .lru_it = lru_it});
+              shard.bytes += cbytes;
+              stream_cache_bytes_.fetch_add(cbytes, std::memory_order_relaxed);
+              inserted = true;
+            }
+          }
+          if (!inserted) {
+            ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                                  cbytes);
+          }
+        }
+      }
     }
   }
   return Status::kSuccess;
@@ -6085,14 +6347,18 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
         }
       } else if (sm.encoding == TlcsColumnEncoding::kFor) {
         if (sm.for_width == 0) {
-          UnpackForToInt64(sm, {}, n, dst_ints);
+          if (!UnpackForToInt64(sm, {}, n, dst_ints)) {
+            return false;
+          }
         } else if (using_mmap) {
           if (sm.for_width == 8) {
             Le64BufferToInt64(mmap_src, n, dst_ints);
           } else {
-            UnpackForToInt64(sm,
-                             std::span<const uint8_t>(mmap_src, sm.data_size),
-                             n, dst_ints);
+            if (!UnpackForToInt64(
+                    sm, std::span<const uint8_t>(mmap_src, sm.data_size), n,
+                    dst_ints)) {
+              return false;
+            }
           }
         } else if (sm.for_width == 8 &&
                    std::endian::native == std::endian::little) {
@@ -6106,7 +6372,9 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
           if (!read_data_span(&raw_span)) {
             return false;
           }
-          UnpackForToInt64(sm, raw_span, n, dst_ints);
+          if (!UnpackForToInt64(sm, raw_span, n, dst_ints)) {
+            return false;
+          }
         }
       } else if (sm.encoding == TlcsColumnEncoding::kRawDouble) {
         if (using_mmap && std::endian::native == std::endian::little) {

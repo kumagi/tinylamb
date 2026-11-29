@@ -720,6 +720,7 @@ class DuckDBEngine:
         self.conn.execute(f"SET threads={self.threads}")
 
     def create_table(self, table):
+        self.conn.execute(f"DROP TABLE IF EXISTS {table.name}")
         self.conn.execute(table.ddl("duckdb"))
 
     def load(self, table, csv_path):
@@ -870,6 +871,7 @@ class ClickHouseEngine:
                       query={"database": "default"})
 
     def create_table(self, table):
+        self._request(f"DROP TABLE IF EXISTS {self.database}.{table.name}")
         self._request(f"CREATE TABLE IF NOT EXISTS {self.database}.{table.ddl('clickhouse').split('IF NOT EXISTS ', 1)[1]}")
 
     def load(self, table, csv_path):
@@ -977,6 +979,7 @@ class TinylambEngine:
 
     def create_table(self, table):
         with self.conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table.name}")
             cur.execute(table.ddl("tinylamb"))
 
     def load(self, table, csv_path):

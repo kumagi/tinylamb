@@ -269,6 +269,7 @@ Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
     if (row_bytes > std::numeric_limits<size_t>::max() - staging_bytes_) {
       RETURN_IF_FAIL(FlushStagingChunk());
     }
+    size_t reserved_for_row = 0;
     if (grant_cache_.has_value()) {
       auto& grant_cache = grant_cache_.value();
       if (!grant_cache.Reserve(row_bytes)) {
@@ -288,9 +289,17 @@ Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
           return Status::kSuccess;
         }
       }
-      staging_reserved_bytes_ += row_bytes;
+      reserved_for_row = row_bytes;
     }
-    staging_chunk_.Append(row, pos);
+    try {
+      staging_chunk_.Append(row, pos);
+    } catch (...) {
+      if (reserved_for_row > 0 && grant_cache_.has_value()) {
+        grant_cache_->Release(reserved_for_row);
+      }
+      throw;
+    }
+    staging_reserved_bytes_ += reserved_for_row;
     staging_bytes_ += row_bytes;
     const size_t budget = EffectiveBudgetBytes();
     const size_t staging_cap =
@@ -357,9 +366,10 @@ Status SpillableStore::ResetCursor() {
           StatusCode::kInvalidArgument,
           "SpillStore is no longer alive; cannot rewind SpillableStore");
     }
-    reader_ = std::make_unique<SpillSegmentReader>(
+    auto next_reader = std::make_unique<SpillSegmentReader>(
         options_.spill_store, segment_id_, EffectiveIoBufferBytes());
-    RETURN_IF_FAIL(reader_->Open());
+    RETURN_IF_FAIL(next_reader->Open());
+    reader_ = std::move(next_reader);
   }
   return Status::kSuccess;
 }
@@ -446,6 +456,7 @@ void SpillableStore::Reset() noexcept {
   staging_bytes_ = 0;
   staging_reserved_bytes_ = 0;
   mem_bytes_ = 0;
+  peak_mem_bytes_ = 0;
   spilled_bytes_ = 0;
   total_rows_ = 0;
   mem_cursor_idx_ = 0;

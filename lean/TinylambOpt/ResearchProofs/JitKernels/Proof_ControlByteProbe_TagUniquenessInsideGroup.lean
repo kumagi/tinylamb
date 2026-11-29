@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_58cb7be4db
 
 set_option maxHeartbeats 0
 set_option maxRecDepth 10000
@@ -18,9 +19,9 @@ the masked window has exactly one lane, yet `probe xs 9 = none` because the
 full key `5 ≠ 9`. -/
 
 namespace TinylambOpt.ResearchProofs.JitKernels.ControlByteProbe_TagUniquenessInsideGroup
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_58cb7be4db.V1 (f)
 open TinylambOpt.ResearchGoals.JitKernels.ControlByteProbe
 
-private def f : Nat → Nat := fun _ => 0
 
 private theorem coh : coherent f [.live 0 5 7] := by
   intro t k v hm

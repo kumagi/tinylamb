@@ -1,7 +1,7 @@
 import Std
 
 /-!
-Exact integer numerator `n * ∑ x^2 - (∑ x)^2 = n^2 * Var_pop(X) * n`.
+Exact integer numerator `n * ∑ x^2 - (∑ x)^2 = n^2 * Var_pop(X)`.
 
 Exact `(numerator, denominator)` for `AVG` (`none` iff `n = 0`).
 
@@ -29,7 +29,7 @@ def sumSqVals (xs : List (Option Int)) : Int :=
 def cntVals (xs : List (Option Int)) : Nat :=
   (validValues xs).length
 
-/-- Exact integer numerator `n * ∑ x^2 - (∑ x)^2 = n^2 * Var_pop(X) * n`. -/
+/-- Exact integer numerator `n * ∑ x^2 - (∑ x)^2 = n^2 * Var_pop(X)`. -/
 def chanM2Num (xs : List (Option Int)) : Int :=
   let n : Int := Int.ofNat (cntVals xs)
   let s := sumVals xs

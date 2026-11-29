@@ -77,6 +77,38 @@ bool SendAll(SocketFd fd, const std::string& bytes) {
 
 enum class ReadStatus { kReady, kStopped, kError };
 
+bool IsKnownPgBackendMessageType(char type) {
+  switch (type) {
+    case '1':  // ParseComplete
+    case '2':  // BindComplete
+    case '3':  // CloseComplete
+    case 'A':  // NotificationResponse
+    case 'C':  // CommandComplete
+    case 'D':  // DataRow
+    case 'E':  // ErrorResponse
+    case 'G':  // CopyInResponse
+    case 'H':  // CopyOutResponse
+    case 'I':  // EmptyQueryResponse
+    case 'K':  // BackendKeyData
+    case 'N':  // NoticeResponse
+    case 'R':  // Authentication*
+    case 'S':  // ParameterStatus
+    case 'T':  // RowDescription
+    case 'V':  // FunctionCallResponse
+    case 'W':  // CopyBothResponse
+    case 'Z':  // ReadyForQuery
+    case 'c':  // CopyDone
+    case 'd':  // CopyData
+    case 'n':  // NoData
+    case 's':  // PortalSuspended
+    case 't':  // ParameterDescription
+    case 'v':  // NegotiateProtocolVersion
+      return true;
+    default:
+      return false;
+  }
+}
+
 ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
                           const std::atomic<bool>* stopping = nullptr) {
   std::string input;
@@ -113,6 +145,9 @@ ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
         break;
       }
       const char type = input[cursor];
+      if (!IsKnownPgBackendMessageType(type)) {
+        return ReadStatus::kError;
+      }
       if (type == 'E') {
         *server_error = true;
       }

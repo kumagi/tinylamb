@@ -972,7 +972,78 @@ bool TryParallelTableScan(
       }
     }
   }
-  {
+  // Avoid eagerly materializing multi-GiB uncompressed LSTableStore caches for
+  // selective scans on large clean TLCS tables (>= 1M rows) when the 2-stage
+  // streaming TLCS -> ColumnarTable fast path below can prune blocks by
+  // ZoneMap and decode only surviving rows on the fly.
+  const auto integer_peeks =
+      filter_during_scan && scan_filter != nullptr
+          ? BuildIntegerPeeks(*scan_filter, projection, table.GetSchema())
+          : std::vector<IntegerPeekCompare>{};
+  bool prefer_direct_tlcs_stream = false;
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DIRECT_TLCS_STREAM") ==
+          nullptr &&
+      columnar_output && pushed_projection == nullptr &&
+      tuple_filter == nullptr && result->rows.empty() && !result->HasSpill() &&
+      result->columnar == nullptr && Relation::HasAmpleMemoryBudget()) {
+    bool tlcs_pm_ok = true;
+    bool has_tlcs_extra_rf = false;
+    if (filter_during_scan && scan_filter != nullptr &&
+        !scan_filter->prebuilt_membership.empty()) {
+      for (const auto& pm : scan_filter->prebuilt_membership) {
+        if (pm.negated || pm.runtime_filter == nullptr ||
+            (pm.domain_type != ValueType::kInt64 &&
+             pm.domain_type != ValueType::kDate)) {
+          tlcs_pm_ok = false;
+          break;
+        }
+        has_tlcs_extra_rf = true;
+      }
+    }
+    const bool tlcs_stage1_preds_ok =
+        !filter_during_scan || scan_filter == nullptr ||
+        (!scan_filter->compile_decided_reject &&
+         !scan_filter->needs_unsigned_tagging &&
+         scan_filter->prebuilt_scalar_compare.empty() &&
+         scan_filter->residual.empty() && scan_filter->prefix_in.empty() &&
+         scan_filter->disjunctive_branches.empty() && tlcs_pm_ok &&
+         scan_filter->simple.size() == integer_peeks.size());
+    const bool tlcs_post_filter_ok =
+        !tlcs_stage1_preds_ok && filter_during_scan && scan_filter != nullptr &&
+        runtime_filter != nullptr && runtime_filter->DistinctKeys() > 0 &&
+        runtime_filter->DistinctKeys() <= 500000 &&
+        !scan_filter->compile_decided_reject &&
+        !scan_filter->needs_unsigned_tagging &&
+        scan_filter->prebuilt_scalar_compare.empty();
+    const bool tlcs_preds_ok = tlcs_stage1_preds_ok || tlcs_post_filter_ok;
+    const bool tlcs_rf_ok = runtime_filter == nullptr ||
+                            (full_key_column.has_value() &&
+                             (runtime_filter_type == ValueType::kInt64 ||
+                              runtime_filter_type == ValueType::kDate));
+    bool tlcs_schema_ok = result_schema.ColumnCount() > 0;
+    for (slot_t k = 0; k < result_schema.ColumnCount() && tlcs_schema_ok; ++k) {
+      const Column& col = result_schema.GetColumn(k);
+      const ValueType vt = col.Type();
+      if ((vt != ValueType::kInt64 && vt != ValueType::kDate &&
+           vt != ValueType::kDouble && vt != ValueType::kVarChar) ||
+          col.IsUnsigned()) {
+        tlcs_schema_ok = false;
+      }
+    }
+    const bool has_selective_filter = !integer_peeks.empty() ||
+                                      runtime_filter != nullptr ||
+                                      has_tlcs_extra_rf;
+    if (tlcs_preds_ok && tlcs_rf_ok && tlcs_schema_ok && has_selective_filter) {
+      std::shared_ptr<const TlcsFile> clean_tlcs =
+          ResolveCleanBackingTlcs(table, context);
+      if (clean_tlcs != nullptr && clean_tlcs->BlockCount() > 0 &&
+          clean_tlcs->TotalRows() >= 1000000 &&
+          clean_tlcs->ResidentStore() == nullptr) {
+        prefer_direct_tlcs_stream = true;
+      }
+    }
+  }
+  if (!prefer_direct_tlcs_stream) {
     std::vector<slot_t> needed;
     if (projection != nullptr) {
       needed = *projection;
@@ -1050,8 +1121,9 @@ bool TryParallelTableScan(
     bool zm_pruned = false;
     // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
     //   (page_zone_map_rf_prune_sound, page_zone_map_list_prune_sound)
-    if (!page_rfs.empty() && context.txn_.IsReadOnly() &&
-        !context.txn_.IsFailed() && !table.RowsRewrittenInPlace() &&
+    if (!prefer_direct_tlcs_stream && !page_rfs.empty() &&
+        context.txn_.IsReadOnly() && !context.txn_.IsFailed() &&
+        !table.RowsRewrittenInPlace() &&
         !context.txn_.HasAnyPageVersionChains()) {
       std::shared_ptr<const TablePageDirectory> dir =
           table.GetCleanPageDirectory();
@@ -1246,10 +1318,6 @@ bool TryParallelTableScan(
     proj_opt = *projection;
   }
 
-  const auto integer_peeks =
-      filter_during_scan && scan_filter != nullptr
-          ? BuildIntegerPeeks(*scan_filter, projection, table.GetSchema())
-          : std::vector<IntegerPeekCompare>{};
   if (lstable_store != nullptr &&
       std::ranges::any_of(integer_peeks, [&](const auto& compare) {
         return compare.op == BinaryOperation::kEquals &&
@@ -2367,7 +2435,7 @@ bool TryParallelTableScan(
         tlcs_extra_rfs.emplace_back(fc, pm.runtime_filter.get());
       }
     }
-    const bool tlcs_preds_ok =
+    const bool tlcs_stage1_preds_ok =
         !filter_during_scan || scan_filter == nullptr ||
         (!scan_filter->compile_decided_reject &&
          !scan_filter->needs_unsigned_tagging &&
@@ -2375,6 +2443,14 @@ bool TryParallelTableScan(
          scan_filter->residual.empty() && scan_filter->prefix_in.empty() &&
          scan_filter->disjunctive_branches.empty() && tlcs_pm_ok &&
          scan_filter->simple.size() == integer_peeks.size());
+    const bool tlcs_post_filter_ok =
+        !tlcs_stage1_preds_ok && filter_during_scan && scan_filter != nullptr &&
+        runtime_filter != nullptr && runtime_filter->DistinctKeys() > 0 &&
+        runtime_filter->DistinctKeys() <= 500000 &&
+        !scan_filter->compile_decided_reject &&
+        !scan_filter->needs_unsigned_tagging &&
+        scan_filter->prebuilt_scalar_compare.empty();
+    const bool tlcs_preds_ok = tlcs_stage1_preds_ok || tlcs_post_filter_ok;
     const bool tlcs_rf_ok = runtime_filter == nullptr ||
                             (full_key_column.has_value() &&
                              (runtime_filter_type == ValueType::kInt64 ||
@@ -2417,17 +2493,81 @@ bool TryParallelTableScan(
         for (const IntegerPeekCompare& pk : integer_peeks) {
           add_unique(stage1_cols, pk.column);
         }
+        std::vector<uint8_t> out_needed_by_filter(out_cols, 0);
+        if (tlcs_post_filter_ok && scan_filter != nullptr) {
+          bool has_any_residual = !scan_filter->residual.empty();
+          auto mark_col = [&](slot_t c) {
+            if (c < out_cols) {
+              out_needed_by_filter[c] = 1;
+            }
+          };
+          auto mark_simple = [&](const SimpleComparePredicate& sp) {
+            mark_col(sp.column);
+            if (sp.column_payload) {
+              mark_col(sp.right_column);
+            }
+          };
+          auto mark_pm = [&](const PrebuiltMembershipPredicate& pm) {
+            mark_col(pm.column);
+            if (pm.distinct_witness_minmax != nullptr) {
+              mark_col(pm.witness_column);
+            }
+            if (pm.packed_pair_col2.has_value()) {
+              mark_col(*pm.packed_pair_col2);
+            }
+          };
+          for (const auto& sp : scan_filter->simple) {
+            mark_simple(sp);
+          }
+          for (const auto& pi : scan_filter->prefix_in) {
+            mark_col(pi.column);
+          }
+          for (const auto& pm : scan_filter->prebuilt_membership) {
+            mark_pm(pm);
+          }
+          for (const auto& br : scan_filter->disjunctive_branches) {
+            if (!br.residual.empty()) {
+              has_any_residual = true;
+            }
+            for (const auto& sp : br.simple) {
+              mark_simple(sp);
+            }
+            for (const auto& pi : br.prefix_in) {
+              mark_col(pi.column);
+            }
+            for (const auto& pm : br.prebuilt_membership) {
+              mark_pm(pm);
+            }
+          }
+          if (has_any_residual) {
+            out_needed_by_filter.assign(out_cols, 1);
+          }
+        }
         std::vector<slot_t> stage2_cols;
+        std::vector<slot_t> stage3_cols;
         std::vector<int8_t> out_in_stage1(out_cols, 0);
+        std::vector<int8_t> out_stage(out_cols, 2);
         std::vector<size_t> out_stage_idx(out_cols, 0);
         for (size_t k = 0; k < out_cols; ++k) {
           const slot_t fc = proj_full_cols[k];
           auto it1 = std::ranges::find(stage1_cols, fc);
           if (it1 != stage1_cols.end()) {
             out_in_stage1[k] = 1;
+            out_stage[k] = 1;
             out_stage_idx[k] =
                 static_cast<size_t>(std::distance(stage1_cols.begin(), it1));
+          } else if (tlcs_post_filter_ok && out_needed_by_filter[k] == 0) {
+            out_stage[k] = 3;
+            auto it3 = std::ranges::find(stage3_cols, fc);
+            if (it3 == stage3_cols.end()) {
+              out_stage_idx[k] = stage3_cols.size();
+              stage3_cols.push_back(fc);
+            } else {
+              out_stage_idx[k] =
+                  static_cast<size_t>(std::distance(stage3_cols.begin(), it3));
+            }
           } else {
+            out_stage[k] = 2;
             auto it2 = std::ranges::find(stage2_cols, fc);
             if (it2 == stage2_cols.end()) {
               out_stage_idx[k] = stage2_cols.size();
@@ -2468,11 +2608,22 @@ bool TryParallelTableScan(
           }
           TlcsFile::DecodedBlock blk1;
           TlcsFile::DecodedBlock blk2;
+          TlcsFile::DecodedBlock blk3;
+          TlcsFile::DecodedBlock blk_tmp;
+          std::vector<uint8_t> stage2_col_gathered(stage2_cols.size(), 0);
+          std::vector<uint8_t> stage3_col_gathered(stage3_cols.size(), 0);
+          std::vector<slot_t> fallback_s2_cols;
+          std::vector<size_t> fallback_s2_pos;
+          std::vector<uint32_t> sel_passed_i;
+          std::vector<uint32_t> sel_passed_row;
           std::vector<uint8_t> io_scratch;
           std::vector<uint32_t> sel;
           sel.reserve(65536);
           ColumnarChunk cur_chunk;
           bool cur_init = false;
+          Row post_row(tlcs_post_filter_ok ? std::vector<Value>(out_cols)
+                                           : std::vector<Value>{});
+          ColumnLookupCache post_lookup_cache;
           auto flush_chunk = [&]() -> bool {
             if (!cur_init || cur_chunk.rows == 0) {
               return true;
@@ -2747,9 +2898,49 @@ bool TryParallelTableScan(
               }
               sel.resize(sel_n);
               if (!stage2_cols.empty()) {
+                stage2_col_gathered.assign(stage2_cols.size(), 0);
                 if (sel_n * 4 < rc) {
                   stage2_gathered = clean_tlcs->TryGatherMmapFixedColumns(
                       b, stage2_cols, sel, table.GetSchema(), &blk2);
+                  if (stage2_gathered) {
+                    stage2_col_gathered.assign(stage2_cols.size(), 1);
+                  } else if (stage2_cols.size() > 1) {
+                    // Mixed encodings (e.g. kNarrowDict/kBitPackedFor +
+                    // kXorDouble): sparse-gather each gatherable column in
+                    // O(|sel|) and full-decode only the remaining column(s).
+                    blk2.columns.resize(stage2_cols.size());
+                    fallback_s2_cols.clear();
+                    fallback_s2_pos.clear();
+                    for (size_t j = 0; j < stage2_cols.size(); ++j) {
+                      const std::array<slot_t, 1> one_col{stage2_cols[j]};
+                      if (clean_tlcs->TryGatherMmapFixedColumns(
+                              b, one_col, sel, table.GetSchema(), &blk_tmp)) {
+                        blk2.columns[j] = std::move(blk_tmp.columns[0]);
+                        stage2_col_gathered[j] = 1;
+                      } else {
+                        fallback_s2_cols.push_back(stage2_cols[j]);
+                        fallback_s2_pos.push_back(j);
+                      }
+                    }
+                    if (!fallback_s2_cols.empty()) {
+                      const Status st2 = clean_tlcs->DecodeBlockColumns(
+                          b, fallback_s2_cols, table.GetSchema(), &blk_tmp,
+                          true, &io_scratch);
+                      if (!st2.ok()) {
+                        std::scoped_lock lk(tlcs_err_mu);
+                        if (tlcs_err.ok()) {
+                          tlcs_err = st2;
+                        }
+                        abort_tlcs.store(true, std::memory_order_relaxed);
+                        return;
+                      }
+                      for (size_t fi = 0; fi < fallback_s2_pos.size(); ++fi) {
+                        blk2.columns[fallback_s2_pos[fi]] =
+                            std::move(blk_tmp.columns[fi]);
+                      }
+                    }
+                    stage2_gathered = true;  // handled per-column above
+                  }
                 }
                 if (!stage2_gathered) {
                   const Status st2 = clean_tlcs->DecodeBlockColumns(
@@ -2767,6 +2958,171 @@ bool TryParallelTableScan(
               }
             }
 
+            if (tlcs_post_filter_ok) {
+              sel_passed_i.clear();
+              sel_passed_row.clear();
+              for (size_t i = 0; i < sel.size(); ++i) {
+                for (size_t k = 0; k < out_cols; ++k) {
+                  if (out_stage[k] == 3) {
+                    continue;
+                  }
+                  const TlcsFile::DecodedColumnChunk& src =
+                      out_stage[k] == 1 ? blk1.columns[out_stage_idx[k]]
+                                        : blk2.columns[out_stage_idx[k]];
+                  const uint32_t r =
+                      (out_stage[k] == 2 &&
+                       stage2_col_gathered[out_stage_idx[k]] != 0)
+                          ? static_cast<uint32_t>(i)
+                          : sel[i];
+                  if (src.has_null && src.IsNull(r)) {
+                    post_row[k] = Value();
+                  } else {
+                    const ValueType vt = result_schema.GetColumn(k).Type();
+                    if (vt == ValueType::kInt64) {
+                      post_row[k] = Value(src.int_cells[r]);
+                    } else if (vt == ValueType::kDate) {
+                      post_row[k] = Value::DateFromDays(src.int_cells[r]);
+                    } else if (vt == ValueType::kDouble) {
+                      post_row[k] =
+                          Value(std::bit_cast<double>(src.int_cells[r]));
+                    } else if (vt == ValueType::kVarChar) {
+                      post_row[k] = Value(std::string(src.VarcharAt(r)));
+                    } else {
+                      post_row[k] = Value();
+                    }
+                  }
+                }
+                Status row_err = Status::kSuccess;
+                const bool matched = MatchScanFilter(
+                    post_row, result_schema, *scan_filter, outer, context, ctes,
+                    &row_err, &post_lookup_cache);
+                if (!row_err.ok()) {
+                  std::scoped_lock lk(tlcs_err_mu);
+                  if (tlcs_err.ok()) {
+                    tlcs_err = row_err;
+                  }
+                  abort_tlcs.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                if (matched) {
+                  sel_passed_i.push_back(static_cast<uint32_t>(i));
+                  sel_passed_row.push_back(sel[i]);
+                }
+              }
+              if (sel_passed_row.empty()) {
+                continue;
+              }
+              // Stage 3: decode/gather payload-only columns ONLY for rows
+              // that survived both Stage 1 (RF/zone-map) and Stage 2
+              // (post-filter predicates).
+              if (!stage3_cols.empty()) {
+                stage3_col_gathered.assign(stage3_cols.size(), 0);
+                bool s3_done = false;
+                if (sel_passed_row.size() * 4 < rc) {
+                  s3_done = clean_tlcs->TryGatherMmapFixedColumns(
+                      b, stage3_cols, sel_passed_row, table.GetSchema(), &blk3);
+                  if (s3_done) {
+                    stage3_col_gathered.assign(stage3_cols.size(), 1);
+                  } else if (stage3_cols.size() > 1) {
+                    blk3.columns.resize(stage3_cols.size());
+                    fallback_s2_cols.clear();
+                    fallback_s2_pos.clear();
+                    for (size_t j = 0; j < stage3_cols.size(); ++j) {
+                      const std::array<slot_t, 1> one_col{stage3_cols[j]};
+                      if (clean_tlcs->TryGatherMmapFixedColumns(
+                              b, one_col, sel_passed_row, table.GetSchema(),
+                              &blk_tmp)) {
+                        blk3.columns[j] = std::move(blk_tmp.columns[0]);
+                        stage3_col_gathered[j] = 1;
+                      } else {
+                        fallback_s2_cols.push_back(stage3_cols[j]);
+                        fallback_s2_pos.push_back(j);
+                      }
+                    }
+                    if (!fallback_s2_cols.empty()) {
+                      const Status st3 = clean_tlcs->DecodeBlockColumns(
+                          b, fallback_s2_cols, table.GetSchema(), &blk_tmp,
+                          true, &io_scratch);
+                      if (!st3.ok()) {
+                        std::scoped_lock lk(tlcs_err_mu);
+                        if (tlcs_err.ok()) {
+                          tlcs_err = st3;
+                        }
+                        abort_tlcs.store(true, std::memory_order_relaxed);
+                        return;
+                      }
+                      for (size_t fi = 0; fi < fallback_s2_pos.size(); ++fi) {
+                        blk3.columns[fallback_s2_pos[fi]] =
+                            std::move(blk_tmp.columns[fi]);
+                      }
+                    }
+                    s3_done = true;
+                  }
+                }
+                if (!s3_done) {
+                  const Status st3 = clean_tlcs->DecodeBlockColumns(
+                      b, stage3_cols, table.GetSchema(), &blk3, true,
+                      &io_scratch);
+                  if (!st3.ok()) {
+                    std::scoped_lock lk(tlcs_err_mu);
+                    if (tlcs_err.ok()) {
+                      tlcs_err = st3;
+                    }
+                    abort_tlcs.store(true, std::memory_order_relaxed);
+                    return;
+                  }
+                }
+              }
+              for (size_t j = 0; j < sel_passed_row.size(); ++j) {
+                if (!cur_init) {
+                  cur_chunk.InitFromSchema(result_schema, kColumnarChunkRows);
+                  cur_init = true;
+                }
+                for (size_t k = 0; k < out_cols; ++k) {
+                  const int8_t stg = out_stage[k];
+                  const size_t sidx = out_stage_idx[k];
+                  const TlcsFile::DecodedColumnChunk& src =
+                      stg == 1 ? blk1.columns[sidx]
+                               : (stg == 2 ? blk2.columns[sidx]
+                                           : blk3.columns[sidx]);
+                  const uint32_t r =
+                      stg == 1 ? sel_passed_row[j]
+                               : (stg == 2 ? (stage2_col_gathered[sidx] != 0
+                                                  ? sel_passed_i[j]
+                                                  : sel_passed_row[j])
+                                           : (stage3_col_gathered[sidx] != 0
+                                                  ? static_cast<uint32_t>(j)
+                                                  : sel_passed_row[j]));
+                  ColumnarColumn& dst = cur_chunk.columns[k];
+                  if (src.has_null && src.IsNull(r)) {
+                    dst.AppendNull(cur_chunk.rows);
+                  } else {
+                    if (dst.has_null) {
+                      dst.nulls.push_back(0);
+                    }
+                    if (dst.type == ValueType::kInt64 ||
+                        dst.type == ValueType::kDate) {
+                      dst.ints.push_back(src.int_cells[r]);
+                    } else if (dst.type == ValueType::kDouble) {
+                      dst.doubles.push_back(
+                          std::bit_cast<double>(src.int_cells[r]));
+                    } else if (dst.type == ValueType::kVarChar) {
+                      dst.strings.push_back(
+                          dst.EnsureLocalArena()->Store(src.VarcharAt(r)));
+                    }
+                  }
+                }
+                ++cur_chunk.rows;
+                ++t_out[w];
+                if (cur_chunk.rows >= kColumnarChunkRows) {
+                  if (!flush_chunk()) {
+                    return;
+                  }
+                }
+              }
+              continue;
+            }
+
             const size_t emit_n =
                 select_all ? static_cast<size_t>(rc) : sel.size();
             t_out[w] += emit_n;
@@ -2780,7 +3136,8 @@ bool TryParallelTableScan(
                   out_in_stage1[k] != 0 ? blk1.columns[out_stage_idx[k]]
                                         : blk2.columns[out_stage_idx[k]];
               const bool src_dense =
-                  select_all || (out_in_stage1[k] == 0 && stage2_gathered);
+                  select_all || (out_in_stage1[k] == 0 &&
+                                 stage2_col_gathered[out_stage_idx[k]] != 0);
               ColumnarColumn& dst = cur_chunk.columns[k];
               if (!src.has_null && !dst.has_null) {
                 if (dst.type == ValueType::kInt64 ||
@@ -3058,6 +3415,91 @@ bool TryParallelTableScan(
     }
     for (const LSTableExtraRf& erf : lstable_extra_rfs) {
       tighten_with_dict_rf(erf.column, erf.group);
+    }
+    // For non-dictionary integer columns with a membership RF (ExactSet /
+    // Bloom / dense bits), take a small stratified sample across up to 4
+    // blocks with a 2x safety margin so selective RFs (e.g. TPC-H Q09's 5.4%
+    // partkey filter on 180M-row lineitem) stay on the columnar sink instead
+    // of falling back to row-by-row spilling.
+    auto tighten_with_sampled_int_rf = [&](slot_t col,
+                                           const RuntimeFilterGroup* rf) {
+      if (rf == nullptr || lstable_store->blocks.empty() ||
+          lstable_store->total_rows == 0 ||
+          (!rf->has_dense_bits() && rf->ExactKeys() == nullptr &&
+           !rf->Has(RuntimeFilterKind::kBloom))) {
+        return;
+      }
+      if (col < lstable_store->dictionaries.size() &&
+          !lstable_store->dictionaries[col].IntEntries().empty()) {
+        return;
+      }
+      const size_t nblocks = lstable_store->blocks.size();
+      const size_t nsamples = std::min<size_t>(4, nblocks);
+      uint64_t tested = 0;
+      uint64_t accepted = 0;
+      bool sample_ok = true;
+      for (size_t s = 0; s < nsamples; ++s) {
+        const size_t bidx = (s * nblocks) / nsamples;
+        const LSTablePageBlock& blk = lstable_store->blocks[bidx];
+        if (blk.row_count == 0 || col >= blk.columns.size()) {
+          continue;
+        }
+        const LSTableColumnBlock& kc = blk.columns[col];
+        const bool has_raw = kc.int_cells.size() >= blk.row_count;
+        const bool has_const = !has_raw && kc.for_width == 0 &&
+                               kc.has_min_max && kc.min_int == kc.max_int &&
+                               kc.for_base == kc.min_int;
+        const bool has_for =
+            !has_raw && !has_const &&
+            (kc.for_width == 1 || kc.for_width == 2 || kc.for_width == 4) &&
+            kc.for_bytes.size() >=
+                blk.row_count * static_cast<size_t>(kc.for_width);
+        if (!has_raw && !has_const && !has_for) {
+          sample_ok = false;
+          break;
+        }
+        const size_t stride = std::max<size_t>(1, blk.row_count / 1024);
+        for (size_t r = 0; r < blk.row_count; r += stride) {
+          ++tested;
+          if (!kc.IsNull(r) && !rf->Reject(kc.IntAt(r))) {
+            ++accepted;
+          }
+        }
+      }
+      if (sample_ok && tested >= 64) {
+        const uint64_t mult = std::max<uint64_t>(1, accepted) * 2ULL;
+        const uint64_t est =
+            mult > (std::numeric_limits<uint64_t>::max() /
+                    lstable_store->total_rows)
+                ? lstable_store->total_rows
+                : std::max<uint64_t>(
+                      4096, (mult * lstable_store->total_rows) / tested);
+        estimated_scan_rows = std::min(estimated_scan_rows, est);
+      } else if (col < lstable_store->column_min_int.size() &&
+                 col < lstable_store->column_max_int.size() &&
+                 lstable_store->column_min_int[col] <
+                     lstable_store->column_max_int[col]) {
+        const uint64_t span =
+            static_cast<uint64_t>(lstable_store->column_max_int[col]) -
+            static_cast<uint64_t>(lstable_store->column_min_int[col]) + 1ULL;
+        const uint64_t keys = rf->DistinctKeys();
+        if (span > 0 && keys > 0 && keys < span / 4) {
+          const double rate = std::min(
+              1.0, ((static_cast<double>(keys) / static_cast<double>(span)) +
+                    (rf->Has(RuntimeFilterKind::kBloom) ? 0.04 : 0.0)) *
+                       2.0);
+          const auto est = std::max<uint64_t>(
+              4096, static_cast<uint64_t>(
+                        static_cast<double>(lstable_store->total_rows) * rate));
+          estimated_scan_rows = std::min(estimated_scan_rows, est);
+        }
+      }
+    };
+    if (lstable_key_column.has_value() && active_lstable_rf != nullptr) {
+      tighten_with_sampled_int_rf(*lstable_key_column, active_lstable_rf);
+    }
+    for (const LSTableExtraRf& erf : lstable_extra_rfs) {
+      tighten_with_sampled_int_rf(erf.column, erf.group);
     }
   }
   const Schema& est_schema = pushed_projection != nullptr

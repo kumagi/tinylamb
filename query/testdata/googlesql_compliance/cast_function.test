@@ -178,7 +178,7 @@ SELECT CAST(9223372036854775808 AS INT64)
 --
 ERROR: generic::out_of_range: int64 out of range: 9223372036854775808
 ==
-[name=cast_bounds_unit64_too_small]
+[name=cast_bounds_uint64_too_small]
 SELECT CAST(-1 AS uint64)
 --
 ERROR: generic::out_of_range: uint64 out of range: -1
@@ -659,7 +659,7 @@ ARRAY<STRUCT<STRING>>[{"011000010110001001100011"}]
 # Test that an error is generated when the input cannot be converted
 # to string using the given format
 [required_features=FORMAT_IN_CAST]
-[name=cast_bytes_to_string_invalid_input_for_format_ut8]
+[name=cast_bytes_to_string_invalid_input_for_format_utf8]
 SELECT CAST(b'\xe2\x28\xa1' AS STRING FORMAT 'utf8')
 --
 ERROR: generic::out_of_range: A string is not valid UTF-8.

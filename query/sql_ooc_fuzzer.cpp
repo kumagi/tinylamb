@@ -1240,10 +1240,14 @@ class OocSession {
     added.reserve(src->rows.size());
     for (auto it = src->rows.lower_bound(lo);
          it != src->rows.end() && it->first <= hi; ++it) {
-      if (dst->rows.contains(it->first + off)) {
+      if (it->first > std::numeric_limits<int64_t>::max() - off) {
+        return "malformed ins_copy op (target key overflow)\n";
+      }
+      const int64_t target_key = it->first + off;
+      if (dst->rows.contains(target_key)) {
         return "malformed ins_copy op (target key present)\n";
       }
-      added.emplace_back(it->first + off, it->second);
+      added.emplace_back(target_key, it->second);
     }
     size_t max_pad = 0;
     for (const auto& [k, r] : added) {
@@ -2812,11 +2816,12 @@ class OocSession {
   };
 
   void StartEvictThread() {
+    StopEvictThread();
     {
       std::scoped_lock lk(evict_mu_);
       evict_pm_ = ActiveContext().txn_.GetPageManager();
     }
-    evict_stop_.store(false);
+    evict_stop_.store(false, std::memory_order_release);
     evict_thread_ = std::thread([this]() {
       // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp) deterministic fuzz replay
       std::mt19937 rng(12345);

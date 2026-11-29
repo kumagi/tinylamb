@@ -77,6 +77,7 @@ Python bindingのshared-memory externハンドルに対する余分なpointer in
 - 本物のLSTable/PaxChunk・64-bit offset ABIでの所有権、可視性、予算、取消の試験。
 - macOS arm64 / Windows、ASan/TSan対応。
 - S1の二重実行ハーネス、S2のPipeline IR、S3以降の生成器は未実装。
+- （2026-11-29 追記）S2の非WASM基盤であるパイプライン低下とOOCスピル可能シンク群（`executor/pipeline_lowering.hpp`、`query/grouped_pipeline_lowering.hpp`、`executor/detail/pipeline/`）は実装済みで既定経路となっている（[`TODO.md`](../../TODO.md) の 2026-11-17 補足および [`ooca-v2.md`](../../ooca-v2.md) を参照）。WASM関連（S1のWASM二重実行ハーネスおよびS3以降のWASM実行基盤・生成器）は引き続き未実装であり、本ADRのステータス（experimental / not accepted）に変更はない。
 
 生データ（git管理外）:
 `build/benchmarks/clickbench-tenth-20261113/spike-p3-scalar/results.json`、

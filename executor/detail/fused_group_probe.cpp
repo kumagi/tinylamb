@@ -503,11 +503,14 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
                   k >= meta_ptr[nb + 1].min_k) {
                 nb = nb + 1;
               } else {
-                const auto b = static_cast<size_t>(
-                    (static_cast<__uint128_t>(static_cast<uint64_t>(k) -
-                                              static_cast<uint64_t>(grp.min_k))
-                     << PreparedDeferredPkLookup::kDirShift) /
-                    grp.span);
+                const auto b = std::min<size_t>(
+                    PreparedDeferredPkLookup::kDirBuckets - 1,
+                    static_cast<size_t>(
+                        (static_cast<__uint128_t>(
+                             static_cast<uint64_t>(k) -
+                             static_cast<uint64_t>(grp.min_k))
+                         << PreparedDeferredPkLookup::kDirShift) /
+                        grp.span));
                 const uint32_t lo = grp.bucket_lo[b];
                 const uint32_t hi =
                     std::min<uint32_t>(nb_count - 1, grp.bucket_lo[b + 1] + 1);

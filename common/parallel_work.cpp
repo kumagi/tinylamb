@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -47,6 +48,13 @@ Status Invoke(const std::function<void(size_t)>& task, size_t index) {
 }
 
 struct TaskBatch {
+  TaskBatch(const std::function<void(size_t)>& task_fn, size_t task_count)
+      : task(task_fn),
+        count(task_count),
+        remaining(task_count > 1 ? task_count - 1 : 0) {
+    assert(task_count >= 2);
+  }
+
   const std::function<void(size_t)>& task;
   size_t count;
   size_t next{1};  // guarded by the pool mutex
@@ -194,7 +202,7 @@ size_t ParallelWorkerCount(size_t tasks) {
 
 Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
   if (count > 1 && !running_parallel_task) {
-    TaskBatch batch{.task = task, .count = count, .remaining = count - 1};
+    TaskBatch batch(task, count);
     static ParallelPool pool;
     if (pool.Submit(&batch)) {
       const Status caller_error = Invoke(task, 0);

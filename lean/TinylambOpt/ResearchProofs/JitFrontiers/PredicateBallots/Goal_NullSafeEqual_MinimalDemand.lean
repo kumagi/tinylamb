@@ -5,10 +5,10 @@ import TinylambOpt.ResearchProofs.JitFrontiers.PredicateBallots.Lanes_PredicateB
 Vector predicates use lane masks to carry the SQL truth or selection state into later
 operators.
 
-Refuted by counterexample
+Proved
 
-- `NullSafeEqual.MinimalDemand` — Every requested RHS lane has two possible RHS tags
-  that change its observable result.
+- `NullSafeEqual.MinimalDemand` — Every requested RHS lane has two possible RHS tags that
+  change its observable result.
 -/
 
 set_option maxHeartbeats 0
@@ -21,16 +21,15 @@ open TinylambOpt.ResearchGoals.JitFrontiers.PredicateBallots
 open TinylambOpt.ResearchProofs.JitFrontiers.PredicateBallots.Common
 open TinylambOpt.ResearchProofs.JitFrontiers.PredicateBallots.Lanes
 
-theorem refute : ¬ NullSafeEqual.MinimalDemand.Goal := by
-  intro h
-  have hh := h (⟨1,0,1⟩ : Bits) 0
-  have hleft : (well (⟨1,0,1⟩ : Bits) → 0 < 64 → (NullSafeEqual.test.demand (⟨1,0,1⟩ : Bits)).getLsbD 0 = true) := by
-    intro hw
-    simp [well] at hw
-  have hright : ¬ ∃ u v : T, NullSafeEqual.test.scalar (lane (⟨1,0,1⟩ : Bits) 0) u ≠ NullSafeEqual.test.scalar (lane (⟨1,0,1⟩ : Bits) 0) v := by
-    rintro ⟨u,v,hne⟩
-    apply hne
-    cases u <;> cases v <;> native_decide
-  exact hright (hh.mp hleft)
+theorem sound : NullSafeEqual.MinimalDemand.Goal := by
+  apply minimalDemand_of
+  intro a ha i hi
+  have h1 := congrArg (fun w : W => w.getLsbD i) ha.1
+  have h2 := congrArg (fun w : W => w.getLsbD i) ha.2.1
+  have h3 := congrArg (fun w : W => w.getLsbD i) ha.2.2
+  simp [BitVec.getLsbD_and] at h1 h2 h3
+  simp [NullSafeEqual.test, lane, zeros_getLsbD, BitVec.getLsbD_or, BitVec.getLsbD_not, hi]
+  by_cases hy : a.yes.getLsbD i <;> by_cases hn : a.nul.getLsbD i <;> by_cases he : a.err.getLsbD i <;>
+    simp_all <;> decide
 
 end TinylambOpt.ResearchProofs.JitFrontiers.PredicateBallots.Goal_NullSafeEqual_MinimalDemand

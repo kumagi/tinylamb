@@ -140,7 +140,7 @@ StatusOr<std::shared_ptr<SelectStatement>> BindSelect(
     const SelectStatement& select, const std::vector<Value>& parameters,
     size_t* index);
 
-StatusOr<Expression> BindExpression(
+StatusOr<Expression> BindExpressionImpl(
     const Expression&
         expression,  // NOLINT(misc-no-recursion) // Recursive expression-tree
                      // binding by design; trees are parser-bounded in depth.
@@ -478,6 +478,20 @@ StatusOr<Expression> BindExpression(
       // global invariant when merging the two filling paths.
       return expression;
   }
+}
+
+StatusOr<Expression> BindExpression(
+    const Expression&
+        expression,  // NOLINT(misc-no-recursion) // Recursive expression-tree
+                     // binding by design; trees are parser-bounded in depth.
+    const std::vector<Value>& parameters, size_t* index) {
+  const size_t saved_index = *index;
+  StatusOr<Expression> result =
+      BindExpressionImpl(expression, parameters, index);
+  if (!result.HasValue()) {
+    *index = saved_index;
+  }
+  return result;
 }
 
 // Binding must consume parameters in SQL text order -- the order

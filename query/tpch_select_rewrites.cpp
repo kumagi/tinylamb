@@ -1996,6 +1996,9 @@ size_t CountTableReferencesInSelect(  // NOLINT(misc-no-recursion)
     count +=
         CountTableReferencesInExpr(item.expression, target_name, visited_defs);
   }
+  for (const Expression& d : stmt.DistinctOn()) {
+    count += CountTableReferencesInExpr(d, target_name, visited_defs);
+  }
   for (const Expression& g : stmt.GroupBy()) {
     count += CountTableReferencesInExpr(g, target_name, visited_defs);
   }
@@ -2884,7 +2887,7 @@ bool DecorrelateCorrelatedSumOneSelect(
     TransactionContext& ctx, size_t* alias_seq,
     std::unordered_set<std::string>* used_aliases) {
   if (stmt == nullptr || stmt->Sources().empty() || !stmt->WhereClause() ||
-      stmt->ForUpdate()) {
+      stmt->ForUpdate() || SelectListHasStarItem(*stmt)) {
     return false;
   }
   for (const SelectSource& s : stmt->Sources()) {
@@ -5233,7 +5236,8 @@ bool RewriteHavingGlobalSumFubini(SelectStatement* stmt,
       !stmt->WithQueries().empty() || stmt->Distinct() || stmt->HasLimit() ||
       stmt->Offset() != 0 || !stmt->UnionAll().empty() ||
       stmt->GetSetOperationTree() != nullptr || stmt->SelectList().empty() ||
-      SelectListHasStarItem(*stmt)) {
+      stmt->Qualify() != nullptr || stmt->HasDistinctOn() ||
+      stmt->ForUpdate() || SelectListHasStarItem(*stmt)) {
     return false;
   }
   std::vector<ResolvedBaseRel> rels;
@@ -5243,9 +5247,10 @@ bool RewriteHavingGlobalSumFubini(SelectStatement* stmt,
   const SelectStatement* sub = nullptr;
   FindFirstScalarSubquery(stmt->Having(), &sub);
   if (sub == nullptr || !sub->GroupBy().empty() || sub->Having() != nullptr ||
-      sub->Distinct() || sub->HasLimit() || sub->Offset() != 0 ||
-      !sub->WithQueries().empty() || !sub->UnionAll().empty() ||
-      sub->GetSetOperationTree() != nullptr || sub->SelectList().size() != 1) {
+      sub->Qualify() != nullptr || sub->HasDistinctOn() || sub->Distinct() ||
+      sub->HasLimit() || sub->Offset() != 0 || !sub->WithQueries().empty() ||
+      !sub->UnionAll().empty() || sub->GetSetOperationTree() != nullptr ||
+      sub->SelectList().size() != 1) {
     return false;
   }
   if (!SamePlainBaseSourceList(*stmt, *sub)) {
@@ -5405,7 +5410,8 @@ bool RewriteSelfJoinUniqueDimCorrelatedAgg(SelectStatement* stmt,
   if (stmt == nullptr || stmt->Sources().size() != 2 ||
       !stmt->WithQueries().empty() || stmt->WhereClause() == nullptr ||
       !stmt->GroupBy().empty() || stmt->Having() != nullptr ||
-      stmt->Distinct() || stmt->HasLimit() || stmt->Offset() != 0 ||
+      stmt->Qualify() != nullptr || stmt->Distinct() ||
+      !stmt->DistinctOn().empty() || stmt->HasLimit() || stmt->Offset() != 0 ||
       !stmt->UnionAll().empty() || stmt->GetSetOperationTree() != nullptr ||
       stmt->SelectList().empty() || SelectListHasStarItem(*stmt)) {
     return false;
@@ -5940,7 +5946,9 @@ bool RewritePushOuterSemiJoinDomainIntoInSubquery(SelectStatement* stmt,
                                                   TransactionContext& ctx) {
   if (stmt == nullptr || stmt->WhereClause() == nullptr ||
       !stmt->WithQueries().empty() || !stmt->GroupBy().empty() ||
-      stmt->Having() != nullptr || stmt->Distinct() || stmt->HasLimit() ||
+      stmt->Having() != nullptr || stmt->Qualify() != nullptr ||
+      stmt->Distinct() || stmt->HasDistinctOn() || stmt->ForUpdate() ||
+      stmt->AsStruct() || stmt->WithTies() || stmt->HasLimit() ||
       stmt->Offset() != 0 || !stmt->UnionAll().empty() ||
       stmt->GetSetOperationTree() != nullptr || stmt->SelectList().empty() ||
       SelectListHasStarItem(*stmt)) {
@@ -6871,6 +6879,7 @@ bool RewriteDistributeJoinOverUnionAll(SelectStatement* stmt,
         !br->GroupBy().empty() || br->Having() != nullptr || br->Distinct() ||
         br->HasLimit() || br->Offset() != 0 || !br->OrderBy().empty() ||
         !br->WithQueries().empty() || br->Qualify() != nullptr ||
+        (br->WhereClause() != nullptr && has_agg_or_win(br->WhereClause())) ||
         br->SelectList().size() != n_cols) {
       return changed;
     }
@@ -7497,6 +7506,8 @@ bool RewriteDistributeGroupedSumOverUnionAll(SelectStatement* root,
           !br->GroupBy().empty() || br->Having() != nullptr || br->Distinct() ||
           br->HasLimit() || br->Offset() != 0 || !br->OrderBy().empty() ||
           !br->WithQueries().empty() || br->Qualify() != nullptr ||
+          (br->WhereClause() != nullptr &&
+           has_disallowed_inner(br->WhereClause())) ||
           br->SelectList().size() != n_cols) {
         return changed;
       }

@@ -16,7 +16,7 @@ a left row that the pre-filter kept.  A naive `take K` of the left side is
 not sound: a boundary-key row with several matches is dropped.
 
 C++ checks: `executor/topn.cpp` keeps the whole equal-key run when
-`with_ties_` is set (`TopN::Consume` / the `with_ties_` branch); the caller
+`with_ties_` is set (`TopNExecutor::Materialize`, `with_ties_`); the caller
 supplies no OFFSET, an ordered left stream, the same left-only comparator on
 both sides, and no intervening filter. SQL NULL ordering for a signed INT64
 column is represented by ranks outside its value range. Adding a unique ID

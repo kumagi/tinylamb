@@ -3135,36 +3135,45 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
         if (no_nulls_in_sel) {
           const uint64_t a = ReadBE64(tr);
           const uint64_t d = ReadBE64(tr + 8);
+          const auto ischeme = static_cast<uint8_t>(tr[16]);
           const uint32_t nexc = ReadBE16(tr + 21);
           const size_t bmp_bytes = (static_cast<size_t>(rc) + 7) / 8;
-          if (nexc <= rc && tr + 23 + bmp_bytes <= treg_end &&
+          if (nexc == f.params[toff] && nexc <= rc &&
+              tr + 23 + bmp_bytes <= treg_end &&
+              (nexc == 0 || InnerSchemeOk(ischeme)) &&
               arith_model_fits_int64(a, d, rc)) {
             __int128 s = (static_cast<__int128>(static_cast<int64_t>(a)) * rc) +
                          (static_cast<__int128>(static_cast<int64_t>(d)) *
                           (static_cast<__int128>(rc) * (rc - 1) / 2));
+            bool inner_ok = true;
             if (nexc > 0) {
               std::vector<int64_t> exc(nexc, 0);
-              DecodeInnerI64All(tr + 23 + bmp_bytes,
-                                static_cast<uint8_t>(tr[16]), ReadBE32(tr + 17),
-                                nexc, treg_end, exc.data());
-              uint32_t eidx = 0;
-              for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
-                if (((static_cast<uint8_t>(tr[23 + (i >> 3)]) >>
-                      (7 - (i & 7))) &
-                     1) != 0) {
-                  continue;  // on-line row
+              if (!DecodeInnerI64All(tr + 23 + bmp_bytes, ischeme,
+                                     ReadBE32(tr + 17), nexc, treg_end,
+                                     exc.data())) {
+                inner_ok = false;
+              } else {
+                uint32_t eidx = 0;
+                for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
+                  if (((static_cast<uint8_t>(tr[23 + (i >> 3)]) >>
+                        (7 - (i & 7))) &
+                       1) != 0) {
+                    continue;  // on-line row
+                  }
+                  const uint64_t m =
+                      a + (static_cast<uint64_t>(i) * d);  // patched-out value
+                  s += static_cast<__int128>(exc[eidx]) -
+                       static_cast<__int128>(static_cast<int64_t>(m));
+                  ++eidx;
                 }
-                const uint64_t m =
-                    a + (static_cast<uint64_t>(i) * d);  // patched-out value
-                s += static_cast<__int128>(exc[eidx]) -
-                     static_cast<__int128>(static_cast<int64_t>(m));
-                ++eidx;
               }
             }
-            if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-              return ReduceResult{};
+            if (inner_ok) {
+              if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
+                return ReduceResult{};
+              }
+              continue;
             }
-            continue;
           }
         }
       }
@@ -3183,72 +3192,79 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           if (ParsePlaRegion(tr, rc, f.params[toff], treg_end, &pl)) {
             const uint32_t nexc = ReadBE16(pl.hdr + 5);
             std::vector<int64_t> exc(static_cast<size_t>(nexc), 0);
-            if (nexc > 0) {
-              DecodeInnerI64All(pl.bmp + ((static_cast<size_t>(rc) + 7) / 8),
-                                static_cast<uint8_t>(pl.hdr[0]),
-                                ReadBE32(pl.hdr + 1), nexc, treg_end,
-                                exc.data());
+            bool inner_ok = true;
+            if (nexc > 0 &&
+                !DecodeInnerI64All(pl.bmp + ((static_cast<size_t>(rc) + 7) / 8),
+                                   static_cast<uint8_t>(pl.hdr[0]),
+                                   ReadBE32(pl.hdr + 1), nexc, treg_end,
+                                   exc.data())) {
+              inner_ok = false;
             }
-            __int128 s = 0;
-            bool all_segments_fit = true;
-            for (uint32_t j = 0; j < pl.nseg; ++j) {
-              const uint32_t seg_start =
-                  j == 0 ? 0
-                         : ReadBE32(pl.segs +
-                                    (static_cast<size_t>(j - 1) * 20) + 16);
-              const uint32_t seg_end =
-                  ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) + 16);
-              const uint64_t len = seg_end - seg_start;
-              const uint64_t first =
-                  ReadBE64(pl.segs + (static_cast<size_t>(j) * 20));
-              const uint64_t d =
-                  ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8);
-              if (len > 1) {
-                const __int128 last =
-                    static_cast<__int128>(static_cast<int64_t>(first)) +
-                    (static_cast<__int128>(static_cast<int64_t>(d)) *
-                     static_cast<__int128>(len - 1));
-                if (last < std::numeric_limits<int64_t>::min() ||
-                    last > std::numeric_limits<int64_t>::max()) {
-                  all_segments_fit = false;
-                  break;
-                }
-              }
-              s += (static_cast<__int128>(static_cast<int64_t>(first)) * len) +
-                   (static_cast<__int128>(static_cast<int64_t>(d)) *
-                    (static_cast<__int128>(len) * (len - 1) / 2));
-            }
-            if (!all_segments_fit) {
-              // Model wraps int64; fall through to the generic decode.
+            if (!inner_ok) {
+              // Inner exception decode failed; fall through to generic decode.
             } else {
-              // Patch every exception: replace the model value M_i by v_i.
-              if (nexc > 0) {
-                uint32_t j = 0;
-                uint32_t start = 0;
-                uint32_t eidx = 0;
-                for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
-                  while (i >= ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) +
-                                       16)) {
-                    start =
-                        ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) + 16);
-                    ++j;
+              __int128 s = 0;
+              bool all_segments_fit = true;
+              for (uint32_t j = 0; j < pl.nseg; ++j) {
+                const uint32_t seg_start =
+                    j == 0 ? 0
+                           : ReadBE32(pl.segs +
+                                      (static_cast<size_t>(j - 1) * 20) + 16);
+                const uint32_t seg_end =
+                    ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) + 16);
+                const uint64_t len = seg_end - seg_start;
+                const uint64_t first =
+                    ReadBE64(pl.segs + (static_cast<size_t>(j) * 20));
+                const uint64_t d =
+                    ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8);
+                if (len > 1) {
+                  const __int128 last =
+                      static_cast<__int128>(static_cast<int64_t>(first)) +
+                      (static_cast<__int128>(static_cast<int64_t>(d)) *
+                       static_cast<__int128>(len - 1));
+                  if (last < std::numeric_limits<int64_t>::min() ||
+                      last > std::numeric_limits<int64_t>::max()) {
+                    all_segments_fit = false;
+                    break;
                   }
-                  if (((pl.bmp[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
-                    continue;
-                  }
-                  const uint64_t model =
-                      ReadBE64(pl.segs + (static_cast<size_t>(j) * 20)) +
-                      (static_cast<uint64_t>(i - start) *
-                       ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8));
-                  s += static_cast<__int128>(exc[eidx]) -
-                       static_cast<__int128>(static_cast<int64_t>(model));
-                  ++eidx;
                 }
+                s +=
+                    (static_cast<__int128>(static_cast<int64_t>(first)) * len) +
+                    (static_cast<__int128>(static_cast<int64_t>(d)) *
+                     (static_cast<__int128>(len) * (len - 1) / 2));
               }
-              if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-                return ReduceResult{};
+              if (!all_segments_fit) {
+                // Model wraps int64; fall through to the generic decode.
+              } else {
+                // Patch every exception: replace the model value M_i by v_i.
+                if (nexc > 0) {
+                  uint32_t j = 0;
+                  uint32_t start = 0;
+                  uint32_t eidx = 0;
+                  for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
+                    while (i >= ReadBE32(pl.segs +
+                                         (static_cast<size_t>(j) * 20) + 16)) {
+                      start = ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) +
+                                       16);
+                      ++j;
+                    }
+                    if (((pl.bmp[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
+                      continue;
+                    }
+                    const uint64_t model =
+                        ReadBE64(pl.segs + (static_cast<size_t>(j) * 20)) +
+                        (static_cast<uint64_t>(i - start) *
+                         ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8));
+                    s += static_cast<__int128>(exc[eidx]) -
+                         static_cast<__int128>(static_cast<int64_t>(model));
+                    ++eidx;
+                  }
+                }
+                if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
+                  return ReduceResult{};
+                }
+                continue;
               }
-              continue;
             }
           }
         }
@@ -3274,7 +3290,8 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           const uint32_t nexc = ReadBE16(tr + 29);
           const size_t bmp_bytes = (static_cast<size_t>(rc) + 7) / 8;
           if (m >= 2 && m <= (UINT64_C(1) << 63) && a < m && b < m && b != 0 &&
-              nexc <= rc && tr + 31 + bmp_bytes <= treg_end &&
+              nexc == f.params[toff] && nexc <= rc &&
+              tr + 31 + bmp_bytes <= treg_end &&
               (nexc == 0 || InnerSchemeOk(ischeme))) {
             __int128 s = (static_cast<__int128>(a) * rc) +
                          (static_cast<__int128>(b) * rc * (rc - 1) / 2) -
@@ -3284,30 +3301,36 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
                                           static_cast<platform::UInt128>(a),
                                           static_cast<platform::UInt128>(b),
                                           static_cast<platform::UInt128>(m))));
+            bool inner_ok = true;
             if (nexc > 0) {
               std::vector<int64_t> exc(nexc, 0);
-              DecodeInnerI64All(tr + 31 + bmp_bytes, ischeme, iparam, nexc,
-                                treg_end, exc.data());
-              uint32_t eidx = 0;
-              uint64_t cur = a;
-              for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
-                if (((static_cast<uint8_t>(tr[31 + (i >> 3)]) >>
-                      (7 - (i & 7))) &
-                     1) == 0) {
-                  s += static_cast<__int128>(exc[eidx]) -
-                       static_cast<__int128>(static_cast<int64_t>(cur));
-                  ++eidx;
-                }
-                cur += b;
-                if (cur >= m) {
-                  cur -= m;
+              if (!DecodeInnerI64All(tr + 31 + bmp_bytes, ischeme, iparam, nexc,
+                                     treg_end, exc.data())) {
+                inner_ok = false;
+              } else {
+                uint32_t eidx = 0;
+                uint64_t cur = a;
+                for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
+                  if (((static_cast<uint8_t>(tr[31 + (i >> 3)]) >>
+                        (7 - (i & 7))) &
+                       1) == 0) {
+                    s += static_cast<__int128>(exc[eidx]) -
+                         static_cast<__int128>(static_cast<int64_t>(cur));
+                    ++eidx;
+                  }
+                  cur += b;
+                  if (cur >= m) {
+                    cur -= m;
+                  }
                 }
               }
             }
-            if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-              return ReduceResult{};
+            if (inner_ok) {
+              if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
+                return ReduceResult{};
+              }
+              continue;
             }
-            continue;
           }
         }
       }
@@ -3364,36 +3387,42 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
               if (!all_lanes_fit) {
                 // Model wraps int64; fall through to the generic decode.
               } else {
+                bool inner_ok = true;
                 if (nexc > 0) {
                   std::vector<int64_t> exc(nexc, 0);
-                  DecodeInnerI64All(tr + hdr + bmp_bytes, ischeme, iparam, nexc,
-                                    treg_end, exc.data());
-                  uint32_t eidx = 0;
-                  uint32_t l = 0;
-                  uint64_t tick = 0;
-                  for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
-                    if (((static_cast<uint8_t>(tr[hdr + (i >> 3)]) >>
-                          (7 - (i & 7))) &
-                         1) == 0) {
-                      const uint64_t model =
-                          ReadBE64(tr + 1 + (static_cast<size_t>(l) * 16)) +
-                          (ReadBE64(tr + 1 + (static_cast<size_t>(l) * 16) +
-                                    8) *
-                           tick);
-                      s += static_cast<__int128>(exc[eidx]) -
-                           static_cast<__int128>(static_cast<int64_t>(model));
-                      ++eidx;
-                    }
-                    if (++l == nd) {
-                      l = 0;
-                      ++tick;
+                  if (!DecodeInnerI64All(tr + hdr + bmp_bytes, ischeme, iparam,
+                                         nexc, treg_end, exc.data())) {
+                    inner_ok = false;
+                  } else {
+                    uint32_t eidx = 0;
+                    uint32_t l = 0;
+                    uint64_t tick = 0;
+                    for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
+                      if (((static_cast<uint8_t>(tr[hdr + (i >> 3)]) >>
+                            (7 - (i & 7))) &
+                           1) == 0) {
+                        const uint64_t model =
+                            ReadBE64(tr + 1 + (static_cast<size_t>(l) * 16)) +
+                            (ReadBE64(tr + 1 + (static_cast<size_t>(l) * 16) +
+                                      8) *
+                             tick);
+                        s += static_cast<__int128>(exc[eidx]) -
+                             static_cast<__int128>(static_cast<int64_t>(model));
+                        ++eidx;
+                      }
+                      if (++l == nd) {
+                        l = 0;
+                        ++tick;
+                      }
                     }
                   }
                 }
-                if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-                  return ReduceResult{};
+                if (inner_ok) {
+                  if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
+                    return ReduceResult{};
+                  }
+                  continue;
                 }
-                continue;
               }
             }
           }
@@ -3822,13 +3851,11 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           // which fail-closes the same way.
         }
         if (ts == Scheme::kTopk) {
-          // Exact-histogram fold over the hot head. The all-selected,
-          // null-free cell answers SUM as sum(hot[c]*freq[c]) + one inner
-          // pass over the exception tail -- O(15 + nexc), no nibble reads;
-          // MIN/MAX need the exceptions too (they live outside the hot set,
-          // so hot[0]/hot[d-1] alone can bound nothing). A mixed selection
-          // or a null present walks the nibbles once, histogramming codes
-          // the selection touched and evaluating exception rows directly.
+          // Single-pass nibble-stream fold: walks the selected rows' nibbles
+          // once to histogram the actual hot-code frequencies and evaluate
+          // exception rows directly (MIN/MAX need the exceptions too, since
+          // they live outside the hot set). Does not trust the stored freq
+          // table.
           constexpr size_t kAggTopkHeader =
               2 + 2 + (15 * 8) + (15 * 2) + 1 + 4;  // 159
           const size_t nib_bytes = (static_cast<size_t>(rc) + 1) / 2;
@@ -3848,46 +3875,9 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
             // precedent). Falling through would misread the region as DICT.
             continue;
           }
-          if (sel.count == rc && SelNonNullCount(sel, tnulls, 0, rc) == rc) {
-            if (plan.op == AggOp::kSum) {
-              platform::Int128 s = 0;
-              for (uint32_t c = 0; c < d; ++c) {
-                s += static_cast<platform::Int128>(static_cast<int64_t>(
-                         ReadBE64(tr + 4 + (static_cast<size_t>(c) * 8)))) *
-                     static_cast<platform::Int128>(
-                         ReadBE16(tr + 124 + (static_cast<size_t>(c) * 2)));
-              }
-              if (nexc > 0) {
-                std::vector<int64_t> exc(nexc, 0);
-                if (!DecodeInnerI64All(tr + kAggTopkHeader + nib_bytes, ischeme,
-                                       iparam, nexc, treg_end, exc.data())) {
-                  return ReduceResult{};
-                }
-                for (int64_t v : exc) {
-                  s += v;
-                }
-              }
-              if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-                return ReduceResult{};
-              }
-            } else {
-              for (uint32_t c = 0; c < d; ++c) {
-                consider(static_cast<int64_t>(
-                    ReadBE64(tr + 4 + (static_cast<size_t>(c) * 8))));
-              }
-              if (nexc > 0) {
-                std::vector<int64_t> exc(nexc, 0);
-                if (!DecodeInnerI64All(tr + kAggTopkHeader + nib_bytes, ischeme,
-                                       iparam, nexc, treg_end, exc.data())) {
-                  return ReduceResult{};
-                }
-                for (int64_t v : exc) {
-                  consider(v);
-                }
-              }
-            }
-            continue;
-          }
+          // Always histogram the actual nibble stream rather than trusting the
+          // stored freq table: a PaxChunk constructed without ValidateWalk can
+          // carry a freq table that disagrees with the nibbles.
           {
             std::vector<int64_t> exc(nexc, 0);
             if (nexc > 0 &&
@@ -3934,7 +3924,11 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
                       zero_nonnull = true;
                     }
                   }
+                } else if (selected && !is_null) {
+                  zero_nonnull = true;
                 }
+              } else if (selected && !is_null) {
+                zero_nonnull = true;
               }
             }
             if (plan.op == AggOp::kSum) {
@@ -4850,11 +4844,11 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
         }
       }
     }
-    // HUFF-DICT decode-free path: the inline frequency table is an exact
-    // histogram, so count and filtered sum fold in closed form over the d
-    // symbols -- O(d), zero bitstream reads, zero row materialization, and
-    // no run/progression structure required. Nulls participate as raw 0
-    // exactly like the decode path below.
+    // HUFF-DICT compressed-domain path: HuffDictRegionCountSum walks the
+    // canonical Huffman bitstream once to histogram actual decoded symbols
+    // (without trusting the stored freq table) and folds count and filtered
+    // sum over the d symbols. Nulls participate as raw 0 exactly like the
+    // decode path below.
     {
       const size_t bso = (static_cast<size_t>(g) * cc) + col;
       if (static_cast<Scheme>(f.encodings[bso]) == Scheme::kHuffDict &&
@@ -4875,9 +4869,10 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
         }
       }
     }
-    // TOP-K decode-free path: the inline frequency table folds the hot head
-    // in closed form over <= 15 entries (zero nibble reads) and the
-    // exception tail folds through its inner region -- O(15 + nexc), no row
+    // TOP-K compressed-domain path: walks the nibble stream once to build an
+    // exact per-code histogram `nfreq[]` (rather than trusting the stored freq
+    // table), folds the <= 15 hot entries using `nfreq[]`, and folds the
+    // exception tail through its inner region -- O(n + nexc), no full row
     // decode, no run/progression structure required. Nulls participate as
     // raw 0 exactly like the decode path.
     {
@@ -6912,8 +6907,10 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
       exc = exc_heap.data();
     }
     if (nexc > 0) {
-      DecodeInnerI64All(region + kTopkHeader + nib_bytes, ischeme, iparam, nexc,
-                        reg_end, exc);
+      if (!DecodeInnerI64All(region + kTopkHeader + nib_bytes, ischeme, iparam,
+                             nexc, reg_end, exc)) {
+        return false;
+      }
     }
     std::array<uint8_t, 256> epass_stack{};
     std::vector<uint8_t> epass_heap;
@@ -7634,9 +7631,10 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
       exc_heap.assign(nexc, 0);
       exc = exc_heap.data();
     }
-    if (nexc > 0) {
-      DecodeInnerI64All(pl.bmp + bmp_bytes, static_cast<uint8_t>(pl.hdr[0]),
-                        ReadBE32(pl.hdr + 1), nexc, reg_end, exc);
+    if (nexc > 0 &&
+        !DecodeInnerI64All(pl.bmp + bmp_bytes, static_cast<uint8_t>(pl.hdr[0]),
+                           ReadBE32(pl.hdr + 1), nexc, reg_end, exc)) {
+      return false;
     }
     uint32_t eidx = 0;
     const auto* pl_bmp = reinterpret_cast<const uint8_t*>(pl.bmp);
@@ -7964,8 +7962,10 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     const char* vreg = region + 18;
     const char* creg = vreg + vlen;
     std::vector<int64_t> run_vals(runs, 0), run_lens(runs, 0);
-    DecodeInnerI64All(vreg, vs, vparam, runs, creg, run_vals.data());
-    DecodeInnerI64All(creg, cs, cparam, runs, reg_end, run_lens.data());
+    if (!DecodeInnerI64All(vreg, vs, vparam, runs, creg, run_vals.data()) ||
+        !DecodeInnerI64All(creg, cs, cparam, runs, reg_end, run_lens.data())) {
+      return false;
+    }
     uint64_t acc = 0;
     for (uint32_t r2 = 0; r2 < runs && acc < rc; ++r2) {
       const uint64_t next = acc + static_cast<uint64_t>(run_lens[r2]);

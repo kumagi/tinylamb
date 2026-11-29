@@ -17,6 +17,7 @@
 #include "expression/case_expression.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <ostream>
 #include <string>
 #include <unordered_set>
@@ -146,18 +147,37 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
 
 StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
                                             const Schema& schema) const {
-  return CoerceCaseBranch(
-      TryPickBranch(when_clauses_, else_clause_.get(), row, schema),
-      ResultType(schema));
+  StatusOr<Value> picked =
+      TryPickBranch(when_clauses_, else_clause_.get(), row, schema);
+  if (!picked.HasValue()) {
+    return picked;
+  }
+  tinylamb::Type result_type(TypeTag::kInvalid);
+  try {
+    result_type = ResultType(schema);
+  } catch (const std::exception& e) {
+    return StatusError(StatusCode::kInvalidArgument, e.what());
+  }
+  return CoerceCaseBranch(std::move(picked), result_type);
 }
 
 StatusOr<Value> CaseExpression::TryEvaluate(const Row* left,
                                             const Schema& left_schema,
                                             const Row* right,
                                             const Schema& right_schema) const {
-  return CoerceCaseBranch(TryPickBranch(when_clauses_, else_clause_.get(), left,
-                                        left_schema, right, right_schema),
-                          ResultType(left_schema, right_schema));
+  StatusOr<Value> picked =
+      TryPickBranch(when_clauses_, else_clause_.get(), left, left_schema, right,
+                    right_schema);
+  if (!picked.HasValue()) {
+    return picked;
+  }
+  tinylamb::Type result_type(TypeTag::kInvalid);
+  try {
+    result_type = ResultType(left_schema, right_schema);
+  } catch (const std::exception& e) {
+    return StatusError(StatusCode::kInvalidArgument, e.what());
+  }
+  return CoerceCaseBranch(std::move(picked), result_type);
 }
 
 // Context-aware form: same dispatch as the plain evaluator with the context
@@ -165,9 +185,18 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row* left,
 StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
                                             const Schema& schema,
                                             EvaluationContext& context) const {
-  return CoerceCaseBranch(
-      TryPickBranch(when_clauses_, else_clause_.get(), row, schema, context),
-      ResultType(schema));
+  StatusOr<Value> picked =
+      TryPickBranch(when_clauses_, else_clause_.get(), row, schema, context);
+  if (!picked.HasValue()) {
+    return picked;
+  }
+  tinylamb::Type result_type(TypeTag::kInvalid);
+  try {
+    result_type = ResultType(schema);
+  } catch (const std::exception& e) {
+    return StatusError(StatusCode::kInvalidArgument, e.what());
+  }
+  return CoerceCaseBranch(std::move(picked), result_type);
 }
 
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).

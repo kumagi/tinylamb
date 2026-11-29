@@ -303,20 +303,20 @@ ARRAY<STRUCT<
 [name=orderby_single_base_column_numeric_desc]
 SELECT numeric_val, int64_val, row_id FROM AllTypesNumericTable t
 WHERE row_id NOT IN (2, 3, 5, 9, 16, 17)
-ORDER BY numeric_val ASC
+ORDER BY numeric_val DESC
 --
 ARRAY<STRUCT<numeric_val NUMERIC, int64_val INT64, row_id INT64>>[unknown order:
-  {NULL, NULL, 8},
-  {-123456789.123456789, -14, 15},
-  {-1000.10101, 9, 13},
-  {-5.34, 3, 11},
+  {999.999, 16, 12},
+  {222, 23, 14},
+  {4, -4, 7},
+  {3, -3, 6},
+  {2, -2, 4},
   {1, 1, 10},
   {1, -1, 1},
-  {2, -2, 4},
-  {3, -3, 6},
-  {4, -4, 7},
-  {222, 23, 14},
-  {999.999, 16, 12}
+  {-5.34, 3, 11},
+  {-1000.10101, 9, 13},
+  {-123456789.123456789, -14, 15},
+  {NULL, NULL, 8}
 ]
 ==
 
@@ -324,36 +324,36 @@ ARRAY<STRUCT<numeric_val NUMERIC, int64_val INT64, row_id INT64>>[unknown order:
 [name=orderby_single_base_column_bignumeric_desc]
 SELECT bignumeric_val, int64_val, row_id FROM AllTypesBigNumericTable t
 WHERE row_id NOT IN (2, 3, 5, 9, 16, 17)
-ORDER BY bignumeric_val ASC
+ORDER BY bignumeric_val DESC
 --
 ARRAY<STRUCT<
         bignumeric_val BIGNUMERIC,
         int64_val INT64,
         row_id INT64
       >>
-[unknown order:{NULL, NULL, 8},
-               {
-                 -123456789.1234567890123456789,
-                 -14,
-                 15
+[unknown order:{
+                 999.9999999999999999999,
+                 16,
+                 12
                },
+               {222, 23, 14},
+               {4, -4, 7},
+               {3, -3, 6},
+               {2, -2, 4},
+               {1, 1, 10},
+               {1, -1, 1},
+               {-5.34, 3, 11},
                {
                  -1000.0000000000000000001,
                  9,
                  13
                },
-               {-5.34, 3, 11},
-               {1, 1, 10},
-               {1, -1, 1},
-               {2, -2, 4},
-               {3, -3, 6},
-               {4, -4, 7},
-               {222, 23, 14},
                {
-                 999.9999999999999999999,
-                 16,
-                 12
-               }]
+                 -123456789.1234567890123456789,
+                 -14,
+                 15
+               },
+               {NULL, NULL, 8}]
 ==
 
 [required_features=NUMERIC_TYPE]

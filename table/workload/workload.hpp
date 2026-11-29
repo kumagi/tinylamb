@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -37,18 +38,23 @@ struct ColumnWorkload {
   std::atomic<uint64_t> aggregate{0};
   std::atomic<uint64_t> point_lookup{0};
   std::atomic<uint64_t> sort_key{0};
+  static constexpr uint64_t SatAdd(uint64_t x, uint64_t y) {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return x > kMax - y ? kMax : x + y;
+  }
   [[nodiscard]] uint64_t Total() const {
-    return filter.load(std::memory_order_relaxed) +
-           aggregate.load(std::memory_order_relaxed) +
-           point_lookup.load(std::memory_order_relaxed) +
-           sort_key.load(std::memory_order_relaxed);
+    const uint64_t f = filter.load(std::memory_order_relaxed);
+    const uint64_t a = aggregate.load(std::memory_order_relaxed);
+    const uint64_t p = point_lookup.load(std::memory_order_relaxed);
+    const uint64_t s = sort_key.load(std::memory_order_relaxed);
+    return SatAdd(SatAdd(f, a), SatAdd(p, s));
   }
 };
 
 // Redshift-ATO-style observation window: records per-column access events
 // from the scan kernels and infers the AccessHint the chunk encoder should
-// use for the NEXT compaction (the compaction configuration). Thread-safe. Keyed by
-// ColumnName so observations survive ALTERs that only renumber slots.
+// use for the NEXT compaction (the compaction configuration). Thread-safe.
+// Keyed by ColumnName so observations survive ALTERs that only renumber slots.
 //
 // Lifecycle: construct one tracker per table (or per engine), pass it to
 // scan calls, then periodically ApplyTo(schema) (or merge with it) and

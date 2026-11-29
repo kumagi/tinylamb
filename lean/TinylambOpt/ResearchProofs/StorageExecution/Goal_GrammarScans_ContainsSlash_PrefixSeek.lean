@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_341a07ebd8
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +17,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_ContainsSlash_PrefixSeek
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_341a07ebd8.V1 (foldl_flatten_replicate_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a008fd33f0.V1 (ed_applyT_chain)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d8a12eec81.V1 (chain_length power_zero)
 
@@ -83,10 +85,6 @@ private theorem cs_foldl_bounded (xs : Bytes) {q : Nat} (hq : q < reader.states)
       · have hb : b ≠ 47 := by intro hb'; exact h (beq_iff_eq.mpr hb')
         simpa [reader, hb] using hq
 
-private theorem foldl_flatten_replicate_succ (r : Reader) (n : Nat) (xs : Bytes) (q : Nat) :
-    ((List.replicate (n + 1) xs).flatten).foldl r.step q =
-      ((List.replicate n xs).flatten).foldl r.step (xs.foldl r.step q) := by
-  rw [List.replicate_succ, List.flatten_cons, List.foldl_append]
 
 private theorem flatten_replicate_succ_append (k : Nat) (xs : Bytes) :
     (List.replicate (k + 1) xs).flatten = (List.replicate k xs).flatten ++ xs := by

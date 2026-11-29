@@ -360,7 +360,8 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsCombinableDistinctAndHandlesSkew) {
     std::unordered_map<int64_t, int64_t> expected_sum;
     std::unordered_map<int64_t, int64_t> expected_cnt;
     for (int i = 0; i < kRows; ++i) {
-      // 70% key = 999 (skew), 30% distinct keys 0..1799 (exceeds 64KiB).
+      // 70% key = 999 (skew), 30% distinct keys in 7..5999 (1800 keys, exceeds
+      // 64KiB).
       const int64_t k = (i % 10 < 7) ? 999 : i;
       const int64_t val = i % 50;
       input.push_back(Row({Value(k), Value(val), Value(std::string(pad))}));
@@ -560,10 +561,10 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsSharedChildMultiDistinctInO1Ram) {
   // non-distinct sibling must use the O(1)-RAM sorted skew fallback instead of
   // failing with TooBigData under a tight 16 KiB operator budget.
   const Schema in_schema("t", {Column("v", ValueType::kInt64)});
-  const Schema out_schema("out", {Column("cd", ValueType::kInt64),
-                                  Column("sd", ValueType::kInt64),
-                                  Column("ad", ValueType::kDouble),
-                                  Column("cnt", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("cd", ValueType::kInt64), Column("sd", ValueType::kInt64),
+       Column("ad", ValueType::kDouble), Column("cnt", ValueType::kInt64)});
   std::vector<Expression> aggs = {
       AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v"),
                              /*distinct=*/true),

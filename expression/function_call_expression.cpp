@@ -479,7 +479,12 @@ CivilTime ShiftCivilTimeSeconds(const CivilTime& ct, int64_t delta_seconds) {
 StatusOr<CivilTime> TryValueToCivilTime(const Value& val) {
   CivilTime ct;
   if (val.type == ValueType::kDate) {
-    std::chrono::sys_days sys_d{std::chrono::days{val.DateDays()}};
+    const int64_t days = val.DateDays();
+    if (days < kDateMinDays || days > kDateMaxDays) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "DATE value out of range");
+    }
+    std::chrono::sys_days sys_d{std::chrono::days{static_cast<int>(days)}};
     std::chrono::year_month_day ymd{sys_d};
     ct.year = int(ymd.year());
     ct.month = static_cast<int>(static_cast<unsigned>(ymd.month()));
@@ -560,39 +565,167 @@ std::string FormatTimeZoneOffset(int tz_offset_sec) {
   return std::string{buf.data()};
 }
 
-// True when `fmt` can only produce empty output through platform::FormatTime:
-// the format is empty or consists solely of zone-name directives
-// (%Z/%EZ/%OZ), which expand to nothing for the zone-less struct tm these
-// call sites pass. Every other directive or literal yields output, so a zero
-// return there means strftime itself failed (e.g. buffer too small).
-bool FormatTimeYieldsEmpty(std::string_view fmt) {
-  for (size_t i = 0; i < fmt.size();) {
-    if (fmt[i] != '%') {
-      return false;
-    }
-    if (i + 1 >= fmt.size()) {
-      return false;  // A trailing '%' survives as a literal.
-    }
-    const char spec = fmt[i + 1];
-    if (spec == 'E' || spec == 'O') {
-      if (i + 2 >= fmt.size() || fmt[i + 2] != 'Z') {
-        return false;
-      }
-      i += 3;
+// Expands "%s", "%Es", and "%Os" in `format` into decimal UTC epoch seconds so
+// strftime(3) never reinterprets the UTC-normalized `struct tm` using the
+// process's host TZ (mktime-style).
+void ExpandEpochSeconds(std::string& format, int64_t epoch_seconds) {
+  std::string expanded;
+  expanded.reserve(format.size());
+  const std::string epoch_str = std::to_string(epoch_seconds);
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%' || i + 1 >= format.size()) {
+      expanded.push_back(format[i]);
       continue;
     }
-    if (spec != 'Z') {
-      return false;
+    if (format[i + 1] == '%') {
+      expanded.append("%%");
+      ++i;
+      continue;
     }
-    i += 2;
+    size_t spec_idx = i + 1;
+    if ((format[spec_idx] == 'E' || format[spec_idx] == 'O') &&
+        spec_idx + 1 < format.size() && format[spec_idx + 1] == 's') {
+      ++spec_idx;
+    }
+    if (format[spec_idx] == 's') {
+      expanded.append(epoch_str);
+      i = spec_idx;
+      continue;
+    }
+    expanded.push_back(format[i]);
   }
-  return true;
+  format = std::move(expanded);
+}
+
+// Parses `input` per `format` into `tm`, handling "%s"/"%Es"/"%Os" as
+// timezone-independent UTC epoch seconds (via platform::GmTime) instead of
+// letting strptime/PortableStrptime interpret them through the host's local
+// timezone. When "%s" is present, it overrides all other format elements per
+// GoogleSQL and sets `*saw_epoch = true`.
+const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
+                                  struct tm* tm, bool* saw_epoch) {
+  if (saw_epoch != nullptr) {
+    *saw_epoch = false;
+  }
+  bool has_epoch = false;
+  for (const char* fp = format; *fp != '\0'; ++fp) {
+    if (*fp != '%' || fp[1] == '\0') {
+      continue;
+    }
+    if (fp[1] == '%') {
+      ++fp;
+      continue;
+    }
+    const char* spec = fp + 1;
+    if ((*spec == 'E' || *spec == 'O') && spec[1] == 's') {
+      ++spec;
+    }
+    if (*spec == 's') {
+      has_epoch = true;
+      break;
+    }
+  }
+  if (!has_epoch) {
+    return platform::ParseTime(input, format, tm);
+  }
+
+  std::string piece;
+  const char* rp = input;
+  bool parsed_epoch = false;
+  int64_t epoch_seconds = 0;
+  auto flush = [&]() -> bool {
+    if (piece.empty()) {
+      return true;
+    }
+    rp = platform::ParseTime(rp, piece.c_str(), tm);
+    piece.clear();
+    return rp != nullptr;
+  };
+  for (const char* fp = format; *fp != '\0'; ++fp) {
+    if (*fp != '%' || fp[1] == '\0') {
+      piece.push_back(*fp);
+      continue;
+    }
+    if (fp[1] == '%') {
+      piece.append("%%");
+      ++fp;
+      continue;
+    }
+    const char* spec = fp + 1;
+    if ((*spec == 'E' || *spec == 'O') && spec[1] == 's') {
+      ++spec;
+    }
+    if (*spec == 's') {
+      if (!flush()) {
+        return nullptr;
+      }
+      while (*rp != '\0' &&
+             std::isspace(static_cast<unsigned char>(*rp)) != 0) {
+        ++rp;
+      }
+      bool neg = false;
+      if (*rp == '-' || *rp == '+') {
+        neg = (*rp == '-');
+        ++rp;
+      }
+      if (*rp < '0' || *rp > '9') {
+        return nullptr;
+      }
+      uint64_t mag = 0;
+      constexpr uint64_t kMaxPos =
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      constexpr uint64_t kMaxNeg = kMaxPos + 1;
+      const uint64_t limit = neg ? kMaxNeg : kMaxPos;
+      while (*rp >= '0' && *rp <= '9') {
+        const uint64_t digit = static_cast<uint64_t>(*rp - '0');
+        if (mag > (limit - digit) / 10) {
+          return nullptr;
+        }
+        mag = (mag * 10) + digit;
+        ++rp;
+      }
+      epoch_seconds =
+          neg ? (mag == kMaxNeg ? std::numeric_limits<int64_t>::min()
+                                : -static_cast<int64_t>(mag))
+              : static_cast<int64_t>(mag);
+      parsed_epoch = true;
+      fp = spec;
+      continue;
+    }
+    piece.push_back(*fp);
+  }
+  if (!flush()) {
+    return nullptr;
+  }
+  if (parsed_epoch) {
+    platform::GmTime(epoch_seconds, tm);
+    if (tm->tm_mday == 0) {
+      return nullptr;
+    }
+    if (saw_epoch != nullptr) {
+      *saw_epoch = true;
+    }
+  }
+  return rp;
 }
 
 StatusOr<Value> AddOrSubInterval(const std::string& func_name,
                                  const Value& date,
                                  const IntervalExpression& interval) {
   int64_t amount = interval.Amount();
+  std::string_view unit = interval.Unit();
+  if (!interval.RawAmount().empty()) {
+    const IntervalValue& iv = interval.GetIntervalValue();
+    if (unit == "year" || unit == "years" || unit == "quarter" ||
+        unit == "quarters" || unit == "month" || unit == "months") {
+      amount = iv.months;
+      unit = "month";
+    } else if (unit == "week" || unit == "weeks" || unit == "day" ||
+               unit == "days") {
+      amount = iv.days;
+      unit = "day";
+    }
+  }
   if (func_name == "date_sub") {
     // Negating INT64_MIN is signed overflow (UB); unary minus rejects the
     // same literal in unary_expression.cpp.
@@ -613,8 +746,7 @@ StatusOr<Value> AddOrSubInterval(const std::string& func_name,
                    date.type == ValueType::kDate
                        ? StatusOr<int64_t>(date.DateDays())
                        : TryParseDateDays(date.value.varchar_value));
-  ASSIGN_OR_RETURN(int64_t, result,
-                   TryAddDateIntervalDays(days, amount, interval.Unit()));
+  ASSIGN_OR_RETURN(int64_t, result, TryAddDateIntervalDays(days, amount, unit));
   if (date.type == ValueType::kDate) {
     return Value::DateFromDays(result);
   }
@@ -943,7 +1075,18 @@ uint32_t UnicodeCaseCodePoint(uint32_t code_point, bool upper) {
   return static_cast<uint32_t>(converted);
 }
 
-bool UnicodeIsAlnum(uint32_t code_point) {
+bool IsDefaultInitcapDelimiter(uint32_t code_point) {
+  // GoogleSQL INITCAP default delimiters: whitespace plus the explicit
+  // punctuation set [](){}/|\<>!?"^#$&~_,.:;*%@+- (notably excluding ', =, `).
+  if (code_point < 0x80) {
+    if (std::isspace(static_cast<unsigned char>(code_point)) != 0) {
+      return true;
+    }
+    constexpr std::string_view kDefaultPunct =
+        R"([](){}/|\<>!?"^#$&~_,.:;*%@+-)";
+    return kDefaultPunct.find(static_cast<char>(code_point)) !=
+           std::string_view::npos;
+  }
   if constexpr (sizeof(wchar_t) < 4) {
     if (code_point >
         static_cast<uint32_t>(std::numeric_limits<wchar_t>::max())) {
@@ -951,7 +1094,7 @@ bool UnicodeIsAlnum(uint32_t code_point) {
     }
   }
   const auto& facet = std::use_facet<std::ctype<wchar_t>>(UnicodeLocale());
-  return facet.is(std::ctype_base::alnum, static_cast<wchar_t>(code_point));
+  return facet.is(std::ctype_base::space, static_cast<wchar_t>(code_point));
 }
 
 enum class UnicodeCaseMode { kUpper, kLower, kInitcap };
@@ -990,7 +1133,7 @@ std::string ConvertUnicodeCase(std::string_view value, UnicodeCaseMode mode,
           has_delimiters ? std::find(delimiter_code_points.begin(),
                                      delimiter_code_points.end(),
                                      code_point) != delimiter_code_points.end()
-                         : !UnicodeIsAlnum(code_point);
+                         : IsDefaultInitcapDelimiter(code_point);
       if (delimiter) {
         AppendUtf8(&result, code_point);
         new_word = true;
@@ -3024,9 +3167,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "BYTE_SUBSTR argument type mismatch");
     }
     const std::string input = raw_str(values[0]);
-    // Match SUBSTR: keep the raw bit pattern so a UINT64 start near 2^64
-    // remains a negative end-relative offset instead of saturating.
-    const int64_t start = values[1].value.int_value;
+    // Saturate large UINT64 start positions to INT64_MAX so they land past
+    // the end of the input (returning "") rather than wrapping negative,
+    // matching executor/detail/function_eval.cpp.
+    const int64_t start = to_i64(values[1], 0);
     int64_t len = 0;
     if (values.size() == 3) {
       len = to_i64(values[2], 0);
@@ -3097,10 +3241,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     return Value(static_cast<int64_t>(code_points));
   }
-  if (name_view == "strpos") {
+  if (name_view == "strpos" || name_view == "byte_strpos") {
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "STRPOS requires 2 arguments");
+                         name_view == "byte_strpos"
+                             ? "BYTE_STRPOS requires 2 arguments"
+                             : "STRPOS requires 2 arguments");
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
@@ -3111,6 +3257,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value(int64_t{1});
     }
     size_t pos = hay.find(needle);
+    if (name_view == "byte_strpos") {
+      if (pos == std::string::npos) {
+        return Value(int64_t{0});
+      }
+      return Value(static_cast<int64_t>(pos + 1));
+    }
     // STRPOS counts code points, so only a match starting at a code-point
     // boundary is meaningful; skip matches at UTF-8 continuation bytes.
     while (pos != std::string::npos && pos > 0 &&
@@ -4007,11 +4159,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     std::string s = raw_str(values[0]);
     size_t first_char = 0;
     while (first_char < s.size() &&
-           (std::isspace(static_cast<unsigned char>(s[first_char])) != 0)) {
+           (std::isalpha(static_cast<unsigned char>(s[first_char])) == 0)) {
       ++first_char;
     }
-    if (first_char >= s.size() ||
-        (std::isalpha(static_cast<unsigned char>(s[first_char])) == 0)) {
+    if (first_char >= s.size()) {
       return Value(std::string());
     }
     std::string res;
@@ -4208,7 +4359,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return Value(found);
   }
 
-  if (name_view == "regexp_match") {
+  if (name_view == "regexp_match" || name_view == "byte_regexp_match") {
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "REGEXP_MATCH requires 2 arguments");
@@ -4219,7 +4370,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const std::string pat = raw_str(values[1]);
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(pat));
+      ASSIGN_OR_RETURN(std::regex, re,
+                       name_view == "byte_regexp_match"
+                           ? CompileCheckedRegex(pat)
+                           : CompileCheckedUtf8Regex(pat));
       return Value(std::regex_match(s, re));
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4262,7 +4416,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const std::string pat = raw_str(values[1]);
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(pat));
+      ASSIGN_OR_RETURN(std::regex, re,
+                       name_view == "byte_regexp_extract_all"
+                           ? CompileCheckedRegex(pat)
+                           : CompileCheckedUtf8Regex(pat));
       std::vector<Value> results;
       std::sregex_iterator it(s.begin(), s.end(), re);
       std::sregex_iterator end;
@@ -4287,7 +4444,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
   }
 
-  if (name_view == "regexp_extract" || name_view == "regexp_substr") {
+  if (name_view == "regexp_extract" || name_view == "regexp_substr" ||
+      name_view == "byte_regexp_extract") {
     // T2235: REGEXP_SUBSTR is the GoogleSQL synonym of REGEXP_EXTRACT.
     if (values.size() < 2 || values.size() > 4) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4307,14 +4465,25 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           StatusCode::kInvalidArgument,
           "REGEXP_EXTRACT position and occurrence must be positive");
     }
-    const auto offsets = utf8_offsets(s);
-    const size_t total_cps = offsets.size() - 1;
-    if (static_cast<uint64_t>(pos_arg) > total_cps + 1) {
-      return Value();
+    const bool byte_mode = (name_view == "byte_regexp_extract");
+    size_t byte_start = 0;
+    if (byte_mode) {
+      if (static_cast<uint64_t>(pos_arg) > s.size() + 1) {
+        return Value();
+      }
+      byte_start = static_cast<size_t>(pos_arg - 1);
+    } else {
+      const auto offsets = utf8_offsets(s);
+      const size_t total_cps = offsets.size() - 1;
+      if (static_cast<uint64_t>(pos_arg) > total_cps + 1) {
+        return Value();
+      }
+      byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
     }
-    const size_t byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(pat));
+      ASSIGN_OR_RETURN(
+          std::regex, re,
+          byte_mode ? CompileCheckedRegex(pat) : CompileCheckedUtf8Regex(pat));
       // Iterate the tail in place: s.substr() used to copy the remainder
       // of the string once per row before the regex scan.
       std::sregex_iterator it(
@@ -4433,7 +4602,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     const size_t byte_start = offsets[static_cast<size_t>(pos_arg - 1)];
     try {
-      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedRegex(plain));
+      ASSIGN_OR_RETURN(std::regex, re, CompileCheckedUtf8Regex(plain));
       // Iterate the tail in place (see REGEXP_EXTRACT above).
       std::sregex_iterator it(
           s.cbegin() + static_cast<std::ptrdiff_t>(byte_start), s.cend(), re);
@@ -4466,7 +4635,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
   }
 
-  if (name_view == "regexp_replace") {
+  if (name_view == "regexp_replace" || name_view == "byte_regexp_replace") {
     if (values.size() != 3) {
       return StatusError(StatusCode::kInvalidArgument,
                          "REGEXP_REPLACE requires 3 arguments");
@@ -4485,8 +4654,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
     }
     try {
-      ASSIGN_OR_RETURN(std::string, replaced,
-                       ReplaceCheckedRegex(views[0], views[1], views[2]));
+      const bool byte_mode = (name_view == "byte_regexp_replace");
+      ASSIGN_OR_RETURN(
+          std::string, replaced,
+          ReplaceCheckedRegex(views[0], views[1], views[2], byte_mode));
       return Value(std::move(replaced));
     } catch (...) {
       return StatusError(
@@ -4723,12 +4894,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return StatusError(StatusCode::kInvalidArgument,
                        "unsupported EXTRACT part for INTERVAL");
   }
-  if (name_view == "extract_year" || name_view == "extract_month" ||
-      name_view == "extract_day") {
-    if (values.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "EXTRACT requires one argument");
-    }
+  if ((name_view == "extract_year" || name_view == "extract_month" ||
+       name_view == "extract_day") &&
+      values.size() == 1) {
     if (values[0].IsNull()) {
       return Value();
     }
@@ -4777,6 +4945,199 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       part = static_cast<unsigned>(ymd.day());
     }
     return Value(part);
+  }
+  if (name_view.starts_with("extract_")) {
+    if (values.empty() || values.size() > 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "EXTRACT requires 1 or 2 arguments");
+    }
+    if (values[0].IsNull()) {
+      return Value();
+    }
+    ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
+    if (values.size() == 2) {
+      if (values[1].IsNull()) {
+        return Value();
+      }
+      const std::string tz_str = raw_str(values[1]);
+      ASSIGN_OR_RETURN(int, tz_offset_sec,
+                       (ParseTimeZoneOffset(tz_str, &ct, /*at_utc=*/true)));
+      ct = ShiftCivilTimeSeconds(ct, tz_offset_sec);
+    }
+    if (name_view == "extract_date") {
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      return Value::DateFromDays(
+          std::chrono::sys_days{ymd}.time_since_epoch().count());
+    }
+    if (name_view == "extract_time") {
+      std::array<char, 64> buf{};
+      if (ct.subsecond_nanos != 0) {
+        if (ct.subsecond_nanos % 1000000 == 0) {
+          // NOLINTNEXTLINE(cert-err33-c)
+          (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%03ld",
+                         ct.hour, ct.minute, ct.second,
+                         static_cast<long>(ct.subsecond_nanos / 1000000));
+        } else if (ct.subsecond_nanos % 1000 == 0) {
+          // NOLINTNEXTLINE(cert-err33-c)
+          (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%06ld",
+                         ct.hour, ct.minute, ct.second,
+                         static_cast<long>(ct.subsecond_nanos / 1000));
+        } else {
+          // NOLINTNEXTLINE(cert-err33-c)
+          (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09ld",
+                         ct.hour, ct.minute, ct.second,
+                         static_cast<long>(ct.subsecond_nanos));
+        }
+      } else {
+        // NOLINTNEXTLINE(cert-err33-c)
+        (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", ct.hour,
+                       ct.minute, ct.second);
+      }
+      return Value(std::string(buf.data()));
+    }
+    if (name_view == "extract_datetime") {
+      return Value(FormatCivilTime(ct));
+    }
+    if (name_view == "extract_year") {
+      return Value(static_cast<int64_t>(ct.year));
+    }
+    if (name_view == "extract_quarter") {
+      return Value(static_cast<int64_t>(((ct.month - 1) / 3) + 1));
+    }
+    if (name_view == "extract_month") {
+      return Value(static_cast<int64_t>(ct.month));
+    }
+    if (name_view == "extract_day") {
+      return Value(static_cast<int64_t>(ct.day));
+    }
+    if (name_view == "extract_hour") {
+      return Value(static_cast<int64_t>(ct.hour));
+    }
+    if (name_view == "extract_minute") {
+      return Value(static_cast<int64_t>(ct.minute));
+    }
+    if (name_view == "extract_second") {
+      return Value(static_cast<int64_t>(ct.second));
+    }
+    if (name_view == "extract_millisecond") {
+      return Value(static_cast<int64_t>(ct.subsecond_nanos / 1000000LL));
+    }
+    if (name_view == "extract_microsecond") {
+      return Value(static_cast<int64_t>(ct.subsecond_nanos / 1000LL));
+    }
+    if (name_view == "extract_nanosecond") {
+      return Value(ct.subsecond_nanos);
+    }
+    if (name_view == "extract_week") {
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      const std::chrono::sys_days sd{ymd};
+      const std::chrono::year_month_day year_start{std::chrono::year{ct.year},
+                                                   std::chrono::month{1},
+                                                   std::chrono::day{1}};
+      const int start_wd = static_cast<int>(
+          std::chrono::weekday{std::chrono::sys_days{year_start}}.c_encoding());
+      const int yday =
+          static_cast<int>((sd - std::chrono::sys_days{year_start}).count());
+      const int first_sunday = (7 - start_wd) % 7;
+      const int week_num =
+          yday < first_sunday ? 0 : (((yday - first_sunday) / 7) + 1);
+      return Value(static_cast<int64_t>(week_num));
+    }
+    if (name_view.starts_with("extract_week(") && name_view.ends_with(')')) {
+      static const std::unordered_map<std::string_view, int> kIsoWeekdayByName =
+          {{"sunday", 7},   {"monday", 1}, {"tuesday", 2}, {"wednesday", 3},
+           {"thursday", 4}, {"friday", 5}, {"saturday", 6}};
+      const std::string_view weekday =
+          name_view.substr(sizeof("extract_week(") - 1,
+                           name_view.size() - sizeof("extract_week("));
+      const auto iso = kIsoWeekdayByName.find(weekday);
+      if (iso == kIsoWeekdayByName.end()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "unsupported EXTRACT part " + std::string(name_view));
+      }
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      const std::chrono::sys_days sd{ymd};
+      const std::chrono::year_month_day year_start{std::chrono::year{ct.year},
+                                                   std::chrono::month{1},
+                                                   std::chrono::day{1}};
+      const int jan1_iso = static_cast<int>(std::chrono::weekday{
+          std::chrono::sys_days{year_start}}.iso_encoding());
+      const int first_start = (iso->second - jan1_iso + 7) % 7;
+      const int yday =
+          static_cast<int>((sd - std::chrono::sys_days{year_start}).count());
+      const int week_num =
+          yday < first_start ? 0 : (((yday - first_start) / 7) + 1);
+      return Value(static_cast<int64_t>(week_num));
+    }
+    if (name_view == "extract_dayofweek") {
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      const int wd = static_cast<int>(
+          std::chrono::weekday{std::chrono::sys_days{ymd}}.c_encoding());
+      return Value(static_cast<int64_t>(wd + 1));
+    }
+    if (name_view == "extract_weekday") {
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      const int wd = static_cast<int>(
+          std::chrono::weekday{std::chrono::sys_days{ymd}}.iso_encoding());
+      return Value(static_cast<int64_t>(wd));
+    }
+    if (name_view == "extract_dayofyear") {
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      const std::chrono::year_month_day year_start{std::chrono::year{ct.year},
+                                                   std::chrono::month{1},
+                                                   std::chrono::day{1}};
+      const int yday = static_cast<int>((std::chrono::sys_days{ymd} -
+                                         std::chrono::sys_days{year_start})
+                                            .count()) +
+                       1;
+      return Value(static_cast<int64_t>(yday));
+    }
+    if (name_view == "extract_isoyear" || name_view == "extract_isoweek") {
+      const std::chrono::year_month_day ymd{
+          std::chrono::year{ct.year},
+          std::chrono::month{static_cast<unsigned>(ct.month)},
+          std::chrono::day{static_cast<unsigned>(ct.day)}};
+      const std::chrono::sys_days sd{ymd};
+      const int iso_wd =
+          static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+      const std::chrono::sys_days thu = sd + std::chrono::days{4 - iso_wd};
+      const std::chrono::year_month_day thu_ymd{thu};
+      const int isoyear = int(thu_ymd.year());
+      if (name_view == "extract_isoyear") {
+        return Value(static_cast<int64_t>(isoyear));
+      }
+      const std::chrono::year_month_day iso_start{std::chrono::year{isoyear},
+                                                  std::chrono::month{1},
+                                                  std::chrono::day{4}};
+      const int start_iso_wd = static_cast<int>(std::chrono::weekday{
+          std::chrono::sys_days{iso_start}}.iso_encoding());
+      const std::chrono::sys_days first_mon =
+          std::chrono::sys_days{iso_start} -
+          std::chrono::days{start_iso_wd - 1};
+      const int isoweek = (static_cast<int>((sd - first_mon).count()) / 7) + 1;
+      return Value(static_cast<int64_t>(isoweek));
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "unsupported extract field: " + std::string(name_view));
   }
   if (name_view == "current_timestamp") {
     if (!values.empty()) {
@@ -4980,18 +5341,41 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     tm.tm_hour = ct.hour;
     tm.tm_min = ct.minute;
     tm.tm_sec = ct.second;
-    platform::TimeGm(&tm);
-    std::array<char, 128> buf{};
-    // %z/%Z render from the struct (UTC here), never the host's zone.
-    const size_t formatted =
-        platform::FormatTime(buf.data(), buf.size(), fmt.c_str(), &tm);
-    // strftime's 0 means both "expansion failed" and "legitimately empty
-    // output" (e.g. FORMAT_TIMESTAMP('', ts)); only the former is an error.
-    if (formatted == 0 && !FormatTimeYieldsEmpty(fmt)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "TIMESTAMP format produced no output: " + fmt);
+    const int64_t tm_epoch_sec = platform::TimeGm(&tm);
+    // Expand %s/%Es/%Os arithmetically from UTC epoch seconds so strftime(3)
+    // does not reinterpret `tm` using the process's host TZ. For
+    // FORMAT_TIMESTAMP, undo the display-zone shift so %s renders the true UTC
+    // instant.
+    const int64_t epoch_sec = name_view == "format_timestamp"
+                                  ? (tm_epoch_sec - tz_offset_sec)
+                                  : tm_epoch_sec;
+    ExpandEpochSeconds(fmt, epoch_sec);
+    // strftime's 0 means both "buffer too small" and "legitimately empty
+    // output" (e.g. FORMAT_TIMESTAMP('', ts)); short-circuit empty formats,
+    // then grow the buffer up to the cap so long format strings succeed.
+    if (fmt.empty()) {
+      return Value(std::string{});
     }
-    return Value(std::string{buf.data()});
+    constexpr size_t kMaxFormatTimeBufSize = 1024 * 1024;
+    size_t buf_size = std::max<size_t>(128, fmt.size() + 64);
+    if (buf_size > kMaxFormatTimeBufSize) {
+      buf_size = kMaxFormatTimeBufSize;
+    }
+    std::vector<char> buf(buf_size);
+    while (true) {
+      // %z/%Z render from the struct (UTC here), never the host's zone.
+      const size_t formatted =
+          platform::FormatTime(buf.data(), buf.size(), fmt.c_str(), &tm);
+      if (formatted > 0) {
+        return Value(std::string(buf.data(), formatted));
+      }
+      if (buf.size() >= kMaxFormatTimeBufSize) {
+        break;
+      }
+      buf.resize(std::min(kMaxFormatTimeBufSize, buf.size() * 2));
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TIMESTAMP format produced no output: " + fmt);
   }
   if (name_view == "parse_timestamp") {
     if (values.size() < 2 || values.size() > 3) {
@@ -5037,8 +5421,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     tm.tm_year = 70;  // BigQuery: unspecified fields start at 1970-01-01.
     tm.tm_mon = 0;
     tm.tm_mday = 1;
+    bool saw_epoch = false;
     const char* parsed_end =
-        platform::ParseTime(input.c_str(), fmt.c_str(), &tm);
+        ParseTimeWithUtcEpoch(input.c_str(), fmt.c_str(), &tm, &saw_epoch);
     // Every input byte must have a matching format element; trailing garbage
     // is an error, not a silently accepted parse (matches PARSE_DATE).
     if (parsed_end == nullptr || *parsed_end != '\0') {
@@ -5065,11 +5450,34 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     ct.hour = tm.tm_hour;
     ct.minute = tm.tm_min;
     ct.second = tm.tm_sec;
+    if (ct.year < 1 || ct.year > 9999 || ct.month < 1 || ct.month > 12 ||
+        ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
+        ct.minute < 0 || ct.minute > 59 || ct.second < 0 || ct.second > 60) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIMESTAMP failed for: " + input);
+    }
+    const std::chrono::year_month_day parsed_ymd{
+        std::chrono::year{ct.year},
+        std::chrono::month{static_cast<unsigned>(ct.month)},
+        std::chrono::day{static_cast<unsigned>(ct.day)}};
+    if (!parsed_ymd.ok()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIMESTAMP failed for: " + input);
+    }
     // Resolve the zone offset AT the parsed civil time. Passing nullptr made
     // ParseTimeZoneOffset assume 2000-01-01, so a DST-observing zone applied
     // standard time to a summer date and UTC conversion was off by an hour.
     int tz_offset_sec = 0;
-    if (has_zone_directive) {
+    if (saw_epoch) {
+      if (values.size() == 3) {
+        // Validate the explicit timezone argument even though %s denotes a
+        // timezone-independent UTC instant.
+        ASSIGN_OR_RETURN(int, parsed_zone_offset,
+                         (ParseTimeZoneOffset(raw_str(values[2]), &ct)));
+        (void)parsed_zone_offset;
+      }
+      tz_offset_sec = 0;
+    } else if (has_zone_directive) {
       tz_offset_sec = static_cast<int>(platform::TmGmtoff(&tm));
     } else if (values.size() == 3) {
       ASSIGN_OR_RETURN(int, parsed_zone_offset,
@@ -5131,7 +5539,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     tm.tm_mon = 0;
     tm.tm_mday = 1;
     const char* parsed_end =
-        platform::ParseTime(input.c_str(), fmt.c_str(), &tm);
+        ParseTimeWithUtcEpoch(input.c_str(), fmt.c_str(), &tm, nullptr);
     // Every input byte must have a matching format element; trailing
     // garbage is an error (matches PARSE_DATE / PARSE_TIMESTAMP).
     if (parsed_end == nullptr || *parsed_end != '\0') {
@@ -5145,6 +5553,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     ct.hour = tm.tm_hour;
     ct.minute = tm.tm_min;
     ct.second = tm.tm_sec;
+    if (ct.year < 1 || ct.year > 9999 || ct.month < 1 || ct.month > 12 ||
+        ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
+        ct.minute < 0 || ct.minute > 59 || ct.second < 0 || ct.second > 60) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_DATETIME failed for: " + input);
+    }
+    const std::chrono::year_month_day parsed_ymd{
+        std::chrono::year{ct.year},
+        std::chrono::month{static_cast<unsigned>(ct.month)},
+        std::chrono::day{static_cast<unsigned>(ct.day)}};
+    if (!parsed_ymd.ok()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_DATETIME failed for: " + input);
+    }
     return Value(FormatCivilTime(ct));
   }
 
@@ -6135,6 +6557,73 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return Value::Array(std::move(elements), "TIMESTAMP");
   }
 
+  if (name_view == "error") {
+    return StatusError(StatusCode::kInvalidArgument,
+                       values.empty() || values[0].IsNull()
+                           ? std::string("ERROR: user-raised")
+                           : "generic::out_of_range: " + raw_str(values[0]));
+  }
+
+  if (name_view == "safe_convert_bytes_to_string") {
+    if (values.size() != 1) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "SAFE_CONVERT_BYTES_TO_STRING requires 1 argument");
+    }
+    if (values[0].IsNull()) {
+      return Value();
+    }
+    const std::string input = raw_str(values[0]);
+    std::string out;
+    out.reserve(input.size());
+    const std::string replacement = "\xEF\xBF\xBD";
+    for (size_t i = 0; i < input.size();) {
+      const auto lead = static_cast<unsigned char>(input[i]);
+      size_t length = 0;
+      unsigned char min_cont = 0x80;
+      unsigned char max_cont = 0xBF;
+      if (lead < 0x80) {
+        length = 1;
+      } else if (lead >= 0xC2 && lead <= 0xDF) {
+        length = 2;
+      } else if (lead >= 0xE0 && lead <= 0xEF) {
+        length = 3;
+        if (lead == 0xE0) {
+          min_cont = 0xA0;
+        }
+        if (lead == 0xED) { /* ED 9F BF is the last code point */
+          max_cont = 0x9F;
+        }
+      } else if (lead >= 0xF0 && lead <= 0xF4) {
+        length = 4;
+        if (lead == 0xF0) {
+          min_cont = 0x90;
+        }
+        if (lead == 0xF4) { /* F4 8F BF BF is U+10FFFF, the last code point */
+          max_cont = 0x8F;
+        }
+      }
+      bool valid = length > 0 && i + length <= input.size();
+      for (size_t j = 1; valid && j < length; ++j) {
+        const auto cont = static_cast<unsigned char>(input[i + j]);
+        if (cont < (j == 1 ? min_cont : 0x80) ||
+            cont > (j == 1 ? max_cont : 0xBF)) {
+          valid = false;
+        }
+      }
+      if (valid && length == 1) {
+        out.push_back(input[i]);
+        ++i;
+      } else if (valid) {
+        out.append(input, i, length);
+        i += length;
+      } else {
+        out += replacement;
+        ++i;
+      }
+    }
+    return Value(std::move(out));
+  }
+
   // SQL scalar UDFs registered by CREATE FUNCTION: evaluate the body against
   // a synthetic single-row scope holding the argument values.
   if (std::optional<SqlScalarFunction> udf = FindSqlScalarFunction(name)) {
@@ -6424,6 +6913,19 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
       }
     } catch (const std::exception&) {
     }
+    // Unsigned 64-bit integers above INT64_MAX fail stoll with out_of_range;
+    // parse pure-digit tokens as UINT64 before falling back to double, which
+    // would silently round values > 2^53.
+    if (std::ranges::all_of(
+            trimmed, [](unsigned char ch) { return ch >= '0' && ch <= '9'; })) {
+      uint64_t as_uint = 0;
+      const auto [ptr, ec] = std::from_chars(
+          trimmed.data(), trimmed.data() + trimmed.size(), as_uint);
+      if (ec == std::errc{} && ptr == trimmed.data() + trimmed.size()) {
+        *parsed = Value(static_cast<int64_t>(as_uint)).WithUnsigned();
+        return true;
+      }
+    }
     try {
       size_t consumed = 0;
       const double as_double = std::stod(token, &consumed);
@@ -6490,18 +6992,57 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
               // keeps the raw text instead of throwing through a bool API.
               elements.emplace_back(std::string(item));
             }
+          } else if (element_type == "UINT64" && !item.empty() &&
+                     std::ranges::all_of(item, [](unsigned char ch) {
+                       return ch >= '0' && ch <= '9';
+                     })) {
+            uint64_t as_uint = 0;
+            const auto [ptr, ec] = std::from_chars(
+                item.data(), item.data() + item.size(), as_uint);
+            if (ec == std::errc{} && ptr == item.data() + item.size()) {
+              elements.emplace_back(
+                  Value(static_cast<int64_t>(as_uint)).WithUnsigned());
+            } else {
+              elements.emplace_back(std::string(item));
+            }
           } else {
+            bool parsed_num = false;
             try {
               size_t consumed = 0;
               const std::string token(item);
               const int64_t integer = std::stoll(token, &consumed);
               if (consumed == item.size()) {
                 elements.emplace_back(integer);
-              } else {
-                const double real = std::stod(token, &consumed);
-                elements.emplace_back(real);
+                parsed_num = true;
               }
             } catch (const std::exception&) {
+            }
+            if (!parsed_num && !item.empty() &&
+                std::ranges::all_of(item, [](unsigned char ch) {
+                  return ch >= '0' && ch <= '9';
+                })) {
+              uint64_t as_uint = 0;
+              const auto [ptr, ec] = std::from_chars(
+                  item.data(), item.data() + item.size(), as_uint);
+              if (ec == std::errc{} && ptr == item.data() + item.size()) {
+                elements.emplace_back(
+                    Value(static_cast<int64_t>(as_uint)).WithUnsigned());
+                parsed_num = true;
+              }
+            }
+            if (!parsed_num) {
+              try {
+                size_t consumed = 0;
+                const std::string token(item);
+                const double real = std::stod(token, &consumed);
+                if (consumed == item.size()) {
+                  elements.emplace_back(real);
+                  parsed_num = true;
+                }
+              } catch (const std::exception&) {
+              }
+            }
+            if (!parsed_num) {
               elements.emplace_back(std::string(item));
             }
           }
@@ -6534,6 +7075,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
       }
       if (v.type == ValueType::kArray) {
         element_type = "ARRAY<" + v.ArrayElementSqlType() + ">";
+        return;
+      }
+      if (v.IsUnsigned()) {
+        element_type = "UINT64";
         return;
       }
       const std::string_view name = ElementSqlTypeName(v.type);
@@ -7499,20 +8044,27 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "right" || func_name_ == "lpad" || func_name_ == "rpad" ||
       func_name_ == "initcap" || func_name_ == "chr" ||
       func_name_ == "soundex" || func_name_ == "translate" ||
-      func_name_ == "regexp_extract" || func_name_ == "regexp_substr" ||
-      func_name_ == "regexp_replace" || func_name_.starts_with("json_") ||
-      func_name_ == "to_json_string") {
+      func_name_ == "regexp_extract" || func_name_ == "byte_regexp_extract" ||
+      func_name_ == "regexp_substr" || func_name_ == "regexp_replace" ||
+      func_name_ == "byte_regexp_replace" || func_name_.starts_with("json_") ||
+      func_name_ == "to_json_string" || func_name_ == "extract_time" ||
+      func_name_ == "extract_datetime" ||
+      func_name_ == "safe_convert_bytes_to_string") {
     return {TypeTag::kVarChar};
+  }
+  if (func_name_ == "extract_date") {
+    return {TypeTag::kDate};
   }
 
   if (func_name_ == "length" || func_name_ == "char_length" ||
       func_name_ == "character_length" || func_name_ == "byte_length" ||
       func_name_ == "octet_length" || func_name_ == "bit_count" ||
       func_name_ == "edit_distance" || func_name_ == "strpos" ||
-      func_name_ == "instr" || func_name_ == "starts_with" ||
-      func_name_ == "contains_substr" || func_name_ == "ends_with" ||
-      func_name_ == "ascii" || func_name_ == "unicode" ||
-      func_name_ == "regexp_contains" || func_name_ == "regexp_match" ||
+      func_name_ == "byte_strpos" || func_name_ == "instr" ||
+      func_name_ == "starts_with" || func_name_ == "contains_substr" ||
+      func_name_ == "ends_with" || func_name_ == "ascii" ||
+      func_name_ == "unicode" || func_name_ == "regexp_contains" ||
+      func_name_ == "regexp_match" || func_name_ == "byte_regexp_match" ||
       func_name_ == "regexp_instr" || func_name_ == "div" ||
       func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
       func_name_ == "is_nan" || func_name_ == "is_inf" ||
@@ -7786,20 +8338,27 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "right" || func_name_ == "lpad" || func_name_ == "rpad" ||
       func_name_ == "initcap" || func_name_ == "chr" ||
       func_name_ == "soundex" || func_name_ == "translate" ||
-      func_name_ == "regexp_extract" || func_name_ == "regexp_substr" ||
-      func_name_ == "regexp_replace" || func_name_.starts_with("json_") ||
-      func_name_ == "to_json_string") {
+      func_name_ == "regexp_extract" || func_name_ == "byte_regexp_extract" ||
+      func_name_ == "regexp_substr" || func_name_ == "regexp_replace" ||
+      func_name_ == "byte_regexp_replace" || func_name_.starts_with("json_") ||
+      func_name_ == "to_json_string" || func_name_ == "extract_time" ||
+      func_name_ == "extract_datetime" ||
+      func_name_ == "safe_convert_bytes_to_string") {
     return {TypeTag::kVarChar};
+  }
+  if (func_name_ == "extract_date") {
+    return {TypeTag::kDate};
   }
 
   if (func_name_ == "length" || func_name_ == "char_length" ||
       func_name_ == "character_length" || func_name_ == "byte_length" ||
       func_name_ == "octet_length" || func_name_ == "bit_count" ||
       func_name_ == "edit_distance" || func_name_ == "strpos" ||
-      func_name_ == "instr" || func_name_ == "starts_with" ||
-      func_name_ == "contains_substr" || func_name_ == "ends_with" ||
-      func_name_ == "ascii" || func_name_ == "unicode" ||
-      func_name_ == "regexp_contains" || func_name_ == "regexp_match" ||
+      func_name_ == "byte_strpos" || func_name_ == "instr" ||
+      func_name_ == "starts_with" || func_name_ == "contains_substr" ||
+      func_name_ == "ends_with" || func_name_ == "ascii" ||
+      func_name_ == "unicode" || func_name_ == "regexp_contains" ||
+      func_name_ == "regexp_match" || func_name_ == "byte_regexp_match" ||
       func_name_ == "regexp_instr" || func_name_ == "div" ||
       func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
       func_name_ == "is_nan" || func_name_ == "is_inf" ||

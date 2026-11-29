@@ -23,14 +23,21 @@ ops to accelerate consecutive ops inside one UPDATE.
   installs a version chain entry, so any page with uncommitted or historical
   versions takes the MVCC path). Returned rows are owned copies — valid after
   the latch is released.
-- `full_scan_iterator` also applies a **dynamic join filter**
+- `full_scan_iterator` also applies **dynamic join filters**
   (`common/runtime_filter.hpp`): `TableScanOptions::runtime_filter` +
   `runtime_filter_type` are checked against the scanned column's declared type
-  once, and the filter then answers a single `Reject(int64)` per row through
-  the pre-decode `Row::TryPeekInteger` peek — a probe row with no counterpart on
-  a join's build side never materializes a `Row`. `IteratorBase::SetRuntimeFilter`
-  installs one after construction (a full scan has already seeked, so the
-  iterator re-seeks) and is a no-op for iterators that cannot prune.
+  once, and pre-decode key extraction uses `BuildPeek`/`PeekIntegerPlanned`
+  (`Row::TryPeekInteger` is only the `kFallback` path for NULL-bitmap rows or
+  invalid plans) so a probe row with no counterpart on a join's build side
+  never materializes a `Row`. On the read-only typed-batch fast path, a dense
+  runtime filter tests `RuntimeFilterGroup::dense_bits_data()` directly via
+  `(off >> 6)` instead of calling `Reject(int64)`; alongside the primary
+  filter, up to 7 `extra_runtime_filters_` (`AddExtraRuntimeFilter`) likewise
+  test `dense_bits_data()` when `has_dense_bits()` holds and fall back to
+  `Reject(int64)` per row only for non-dense filters.
+  `IteratorBase::SetRuntimeFilter` installs one
+  after construction (a full scan has already seeked, so the iterator re-seeks)
+  and is a no-op for iterators that cannot prune.
 - `table_statistics.{hpp,cpp}` — persistent stats:
   row count + per-column NULL/non-NULL/distinct counts, 16 equi-depth
   histogram, top/bottom values, 5 MCVs. `EstimateEqual/Range/LessThan`,
@@ -82,7 +89,7 @@ ops to accelerate consecutive ops inside one UPDATE.
   do not widen it.
 - `table/* -> expression/*`: zone-map/statistics predicate evaluation. New
   predicate logic belongs in `expression/`, not here.
-- Batch-first: prefer `NextBatch(DataChunk)` paths for new scan work.
+- Batch-first: prefer `DecodeNextTypedBatch(TypedCellBatch*)` paths for new scan work.
 
 Test: `./build/table_test`, `index_test`, `full_scan_iterator_test`,
 `full_scan_mvcc_fastpath_test`, `table_statistics_test` (the layout-generation

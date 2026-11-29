@@ -97,11 +97,14 @@ def main() -> None:
                     payload = response.read()
                 tmp = dest.with_name(
                     dest.name + f".part.{os.getpid()}.{threading.get_ident()}")
+                replaced = False
                 try:
                     tmp.write_bytes(payload)
                     os.replace(tmp, dest)
+                    replaced = True
                 finally:
-                    tmp.unlink(missing_ok=True)
+                    if not replaced:
+                        tmp.unlink(missing_ok=True)
                 return name, None
             except Exception as exc:  # noqa: BLE001
                 return name, str(exc)

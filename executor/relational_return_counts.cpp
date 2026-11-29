@@ -26,6 +26,7 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/columnar_table.hpp"
+#include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
@@ -292,7 +293,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     const auto& cagg = c_expr->AsAggregateExpression();
     if (cagg.GetType() != AggregationType::kCount || cagg.Distinct() ||
         cagg.WhereFilter() ||
-        (cagg.Child() && cagg.Child()->Type() != TypeTag::kConstantValue &&
+        (cagg.Child() &&
+         (cagg.Child()->Type() != TypeTag::kConstantValue ||
+          cagg.Child()->AsConstantValue().GetValue().IsNull()) &&
          (cagg.Child()->Type() != TypeTag::kColumnValue ||
           cagg.Child()->AsColumnValue().GetColumnName().name != "*"))) {
       return std::optional<Relation>{};
@@ -1487,19 +1490,26 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
 
   // Step 4: Parallel scan of inventory with d2 zone-map pruning and
   // O(log m) threshold suffix-sum probe (ThresholdFanout_sound).
+  // Prefer direct streaming over clean backing TLCS so SF=30+ inventory tables
+  // (400M+ rows, >12 GiB uncompressed) never blow the ColumnarCache or bail out
+  // to the generic join path.
   std::vector<slot_t> inv_cols{inv_date_slot, inv_item_slot, inv_wh_slot,
                                inv_qoh_slot};
   std::ranges::sort(inv_cols);
   inv_cols.erase(std::ranges::unique(inv_cols).begin(), inv_cols.end());
-  auto inv_store =
-      GetOrBuildLSTableStore(context.txn_, *tables[*inv_idx], true, &inv_cols,
-                             /*allow_block_lazy=*/false);
-  if (!inv_store) {
-    return std::optional<Relation>{};
-  }
-  for (slot_t c : inv_cols) {
-    if (!inv_store->HasColumn(c)) {
+  auto inv_tlcs = ResolveCleanBackingTlcs(*tables[*inv_idx], context);
+  std::shared_ptr<const LSTableStore> inv_store;
+  if (!inv_tlcs) {
+    inv_store =
+        GetOrBuildLSTableStore(context.txn_, *tables[*inv_idx], true, &inv_cols,
+                               /*allow_block_lazy=*/false);
+    if (!inv_store) {
       return std::optional<Relation>{};
+    }
+    for (slot_t c : inv_cols) {
+      if (!inv_store->HasColumn(c)) {
+        return std::optional<Relation>{};
+      }
     }
   }
 
@@ -1523,7 +1533,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     }
   };
 
-  const size_t inv_blocks = inv_store->blocks.size();
+  const size_t inv_blocks = inv_tlcs
+                                ? static_cast<size_t>(inv_tlcs->BlockCount())
+                                : inv_store->blocks.size();
   const size_t inv_workers =
       std::max<size_t>(1, ParallelWorkerCount(inv_blocks));
   std::vector<std::unordered_map<TriKey, GroupCounts, TriKeyHash>>
@@ -1551,64 +1563,23 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     return live_items.Find(isk) != nullptr;
   };
 
-  auto scan_inv = [&](size_t w) {
-    auto& local_map = worker_groups[w];
-    for (size_t b = w; b < inv_blocks; b += inv_workers) {
-      const LSTablePageBlock& blk = inv_store->blocks[b];
-      const uint32_t nr = blk.row_count;
-      if (nr == 0) {
-        continue;
-      }
-      const LSTableColumnBlock& c_dt = blk.columns[inv_date_slot];
-      if (c_dt.has_min_max &&
-          (c_dt.max_int < d2_min_sk || c_dt.min_int > d2_max_sk)) {
-        continue;
-      }
-      const bool const_dt =
-          c_dt.has_min_max && !c_dt.has_null && c_dt.min_int == c_dt.max_int;
-      const int64_t const_wk = const_dt ? lookup_d2(c_dt.min_int) : kMissingInt;
-      if (const_dt && const_wk == kMissingInt) {
-        continue;
-      }
-      const LSTableColumnBlock& c_it = blk.columns[inv_item_slot];
-      if (c_it.has_min_max &&
-          (c_it.max_int < live_item_min || c_it.min_int > live_item_max)) {
-        continue;
-      }
-      const LSTableColumnBlock& c_wh = blk.columns[inv_wh_slot];
-      const LSTableColumnBlock& c_qh = blk.columns[inv_qoh_slot];
-      for (uint32_t r = 0; r < nr; ++r) {
-        if ((!const_dt && c_dt.has_null && c_dt.IsNull(r)) ||
-            (c_it.has_null && c_it.IsNull(r)) ||
-            (c_wh.has_null && c_wh.IsNull(r)) ||
-            (c_qh.has_null && c_qh.IsNull(r))) {
-          continue;
-        }
-        const int64_t wk = const_dt ? const_wk : lookup_d2(c_dt.IntAt(r));
-        if (wk == kMissingInt) {
-          continue;
-        }
-        const int64_t isk = c_it.IntAt(r);
+  auto probe_inv_row =
+      [&](int64_t wk, int64_t isk, int64_t wsk, int64_t qoh,
+          std::unordered_map<TriKey, GroupCounts, TriKeyHash>& local_map) {
         if (!is_live_item(isk)) {
-          continue;
+          return;
         }
         auto iwk = pack_pair(isk, wk);
         if (!iwk) {
-          continue;
+          return;
         }
         const ItemWeekRange* rng = iw_map.Find(*iwk);
-        if (rng == nullptr) {
-          continue;
+        if (rng == nullptr || qoh >= rng->max_qty_limit) {
+          return;
         }
-        const int64_t qoh = c_qh.IntAt(r);
-        if (qoh >= rng->max_qty_limit) {
-          continue;
-        }
-        const int64_t wsk = c_wh.IntAt(r);
         if (wh_map.Find(wsk) == nullptr) {
-          continue;
+          return;
         }
-        // Binary search for first entry with qty_limit > qoh.
         uint32_t lo = rng->begin;
         uint32_t hi = rng->end;
         while (lo < hi) {
@@ -1627,11 +1598,139 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
           gc.promo += se.suf_promo;
           gc.total += se.suf_total;
         }
+      };
+
+  std::atomic<bool> inv_decode_failed{false};
+  if (inv_tlcs) {
+    const auto find_col_pos = [&](slot_t s) -> size_t {
+      return static_cast<size_t>(
+          std::distance(inv_cols.begin(), std::ranges::find(inv_cols, s)));
+    };
+    const size_t pos_dt = find_col_pos(inv_date_slot);
+    const size_t pos_it = find_col_pos(inv_item_slot);
+    const size_t pos_wh = find_col_pos(inv_wh_slot);
+    const size_t pos_qh = find_col_pos(inv_qoh_slot);
+    const Schema& inv_schema = schemas[*inv_idx];
+    auto scan_inv_tlcs = [&](size_t w) {
+      auto& local_map = worker_groups[w];
+      TlcsFile::DecodedBlock decoded;
+      std::vector<uint8_t> io_scratch;
+      for (size_t b = w; b < inv_blocks; b += inv_workers) {
+        if (inv_decode_failed.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const auto bi = static_cast<uint32_t>(b);
+        int64_t dt_min = 0;
+        int64_t dt_max = 0;
+        if (inv_tlcs->BlockIntBounds(bi, inv_date_slot, &dt_min, &dt_max)) {
+          if (dt_max < d2_min_sk || dt_min > d2_max_sk) {
+            continue;
+          }
+          if (dt_min == dt_max && lookup_d2(dt_min) == kMissingInt) {
+            continue;
+          }
+        }
+        int64_t it_min = 0;
+        int64_t it_max = 0;
+        if (inv_tlcs->BlockIntBounds(bi, inv_item_slot, &it_min, &it_max)) {
+          if (it_max < live_item_min || it_min > live_item_max) {
+            continue;
+          }
+        }
+        if (inv_tlcs->DecodeBlockColumns(bi, inv_cols, inv_schema, &decoded,
+                                         /*materialize_dict_ints=*/true,
+                                         &io_scratch) != Status::kSuccess) {
+          inv_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const uint32_t nr = decoded.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_dt = decoded.columns[pos_dt];
+        const auto& c_it = decoded.columns[pos_it];
+        const auto& c_wh = decoded.columns[pos_wh];
+        const auto& c_qh = decoded.columns[pos_qh];
+        if (c_dt.int_cells.size() < nr || c_it.int_cells.size() < nr ||
+            c_wh.int_cells.size() < nr || c_qh.int_cells.size() < nr) {
+          inv_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const bool const_dt =
+            c_dt.has_min_max && !c_dt.has_null && c_dt.min_int == c_dt.max_int;
+        const int64_t const_wk =
+            const_dt ? lookup_d2(c_dt.min_int) : kMissingInt;
+        if (const_dt && const_wk == kMissingInt) {
+          continue;
+        }
+        const int64_t* dt_p = c_dt.int_cells.data();
+        const int64_t* it_p = c_it.int_cells.data();
+        const int64_t* wh_p = c_wh.int_cells.data();
+        const int64_t* qh_p = c_qh.int_cells.data();
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((!const_dt && c_dt.IsNull(r)) || c_it.IsNull(r) ||
+              c_wh.IsNull(r) || c_qh.IsNull(r)) {
+            continue;
+          }
+          const int64_t wk = const_dt ? const_wk : lookup_d2(dt_p[r]);
+          if (wk == kMissingInt) {
+            continue;
+          }
+          probe_inv_row(wk, it_p[r], wh_p[r], qh_p[r], local_map);
+        }
       }
+    };
+    if (RunParallelTasks(inv_workers, scan_inv_tlcs) != Status::kSuccess ||
+        inv_decode_failed.load(std::memory_order_relaxed)) {
+      return std::optional<Relation>{};
     }
-  };
-  if (RunParallelTasks(inv_workers, scan_inv) != Status::kSuccess) {
-    return std::optional<Relation>{};
+  } else {
+    auto scan_inv = [&](size_t w) {
+      auto& local_map = worker_groups[w];
+      for (size_t b = w; b < inv_blocks; b += inv_workers) {
+        const LSTablePageBlock& blk = inv_store->blocks[b];
+        const uint32_t nr = blk.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const LSTableColumnBlock& c_dt = blk.columns[inv_date_slot];
+        if (c_dt.has_min_max &&
+            (c_dt.max_int < d2_min_sk || c_dt.min_int > d2_max_sk)) {
+          continue;
+        }
+        const bool const_dt =
+            c_dt.has_min_max && !c_dt.has_null && c_dt.min_int == c_dt.max_int;
+        const int64_t const_wk =
+            const_dt ? lookup_d2(c_dt.min_int) : kMissingInt;
+        if (const_dt && const_wk == kMissingInt) {
+          continue;
+        }
+        const LSTableColumnBlock& c_it = blk.columns[inv_item_slot];
+        if (c_it.has_min_max &&
+            (c_it.max_int < live_item_min || c_it.min_int > live_item_max)) {
+          continue;
+        }
+        const LSTableColumnBlock& c_wh = blk.columns[inv_wh_slot];
+        const LSTableColumnBlock& c_qh = blk.columns[inv_qoh_slot];
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((!const_dt && c_dt.has_null && c_dt.IsNull(r)) ||
+              (c_it.has_null && c_it.IsNull(r)) ||
+              (c_wh.has_null && c_wh.IsNull(r)) ||
+              (c_qh.has_null && c_qh.IsNull(r))) {
+            continue;
+          }
+          const int64_t wk = const_dt ? const_wk : lookup_d2(c_dt.IntAt(r));
+          if (wk == kMissingInt) {
+            continue;
+          }
+          probe_inv_row(wk, c_it.IntAt(r), c_wh.IntAt(r), c_qh.IntAt(r),
+                        local_map);
+        }
+      }
+    };
+    if (RunParallelTasks(inv_workers, scan_inv) != Status::kSuccess) {
+      return std::optional<Relation>{};
+    }
   }
 
   // Step 5: Merge across workers and finalize by (i_item_desc,

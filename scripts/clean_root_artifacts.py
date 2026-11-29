@@ -12,7 +12,7 @@ spawned servers) can outlive the parent's cleanup.
 Only files matching a known artifact pattern AND ignored (or unknown) to
 git are removed, so a tracked fixture is never touched.
 
-Usage: scripts/clean_root_artifacts.py [--dry-run] [--fuzz-artifacts] [dirs...]
+Usage: scripts/clean_root_artifacts.py [--dry-run] [--fuzz-artifacts] [--include-temp] [--temp-min-age SECONDS] [dirs...]
 """
 
 import argparse
@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PATTERNS = (
@@ -88,6 +89,12 @@ def main() -> int:
     parser.add_argument("--fuzz-artifacts", action="store_true",
                         help="also remove crash/timeout inputs and "
                              "*-repro-*.test files")
+    parser.add_argument("--include-temp", action="store_true",
+                        help="also remove stale tinylamb-spill-*.bin files "
+                             "owned by the current user in the system temp dir")
+    parser.add_argument("--temp-min-age", type=float, default=3600.0,
+                        help="minimum age in seconds before --include-temp "
+                             "removes a spill file (default: 3600)")
     parser.add_argument("dirs", nargs="*", default=None,
                         help="directories to sweep (default: repo root)")
     args = parser.parse_args()
@@ -150,6 +157,16 @@ def main() -> int:
             if temp_only:
                 if not fnmatch.fnmatch(entry.name, "tinylamb-spill-*.bin"):
                     continue
+                if entry.is_symlink():
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                    continue
+                if time.time() - st.st_mtime < args.temp_min_age:
+                    continue
             elif not is_artifact(entry.name, args.fuzz_artifacts):
                 continue
             try:
@@ -179,6 +196,7 @@ def main() -> int:
             sweep_directory(Path(d))
     else:
         sweep_directory(repo_root)
+    if args.include_temp:
         temp_dir = Path(tempfile.gettempdir())
         if temp_dir.resolve() != repo_root.resolve():
             sweep_directory(temp_dir, temp_only=True)

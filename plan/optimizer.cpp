@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -43,6 +44,7 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -69,6 +71,7 @@
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
@@ -553,11 +556,30 @@ RelationRef TouchedRelations(
   return ref;
 }
 
-// Containment proof uses Value's raw-byte hash/equality. CI-tagged VARCHARs,
-// +/-0.0 and distinct NaN payloads therefore count as distinct keys: a proof
+// Containment proof uses Value's hash/equality (std::unordered_set<Value>).
+// Value::operator== canonicalizes all NaNs as equal (and compares arrays
+// elementwise with Value::operator==), whereas SQL `=` is IEEE-unordered
+// (NaN = NaN is FALSE) and NULL-propagating. Gate every key through
+// ValueMatchesItselfInEquiJoin so NULL, NaN, and arrays containing either can
+// never prove containment. For +/-0.0 both paths agree (-0.0 == +0.0); for
+// CI-tagged VARCHARs Value::operator== is stricter (exact bytes), so a proof
 // may fail conservatively (an unnecessary join survives), never wrongly
-// succeed. Keep this as a real check rather than assuming semantic equality.
+// succeed.
 using JoinKeySet = std::unordered_set<Value>;
+
+bool ValueMatchesItselfInEquiJoin(const Value& v) {
+  switch (v.type) {
+    case ValueType::kNull:
+      return false;
+    case ValueType::kDouble:
+      return !std::isnan(v.value.double_value);
+    case ValueType::kArray:
+      return std::ranges::all_of(v.ArrayElements(),
+                                 ValueMatchesItselfInEquiJoin);
+    default:
+      return true;
+  }
+}
 
 std::optional<QueryData> TryEliminateUnusedJoins(
     const QueryData& query, const std::vector<NamedExpression>& expanded_select,
@@ -789,7 +811,7 @@ std::optional<QueryData> TryEliminateUnusedJoins(
           break;
         }
         const Value& cell = (*iterator)[0];
-        if (!cell.IsNull()) {
+        if (ValueMatchesItselfInEquiJoin(cell)) {
           dim_values.insert(cell);
         }
       }
@@ -809,8 +831,9 @@ std::optional<QueryData> TryEliminateUnusedJoins(
             break;
           }
           const Value& cell = (*kept_iterator)[0];
-          if (cell.IsNull() || !dim_values.contains(cell)) {
-            // An unmatched or NULL kept key means the join filters rows;
+          if (!ValueMatchesItselfInEquiJoin(cell) ||
+              !dim_values.contains(cell)) {
+            // An unmatched, NULL, or NaN kept key means the join filters rows;
             // removal would change the result.
             proof_failed = true;
             break;
@@ -870,7 +893,7 @@ bool SnapshotContainsKeys(const Table& outer_table, int outer_offset,
         return false;
       }
       const Value& cell = (*iterator)[0];
-      if (!cell.IsNull()) {
+      if (ValueMatchesItselfInEquiJoin(cell)) {
         inner_values.insert(cell);
       }
     }
@@ -888,7 +911,7 @@ bool SnapshotContainsKeys(const Table& outer_table, int outer_offset,
         return false;
       }
       const Value& cell = (*iterator)[0];
-      if (cell.IsNull() || !inner_values.contains(cell)) {
+      if (!ValueMatchesItselfInEquiJoin(cell) || !inner_values.contains(cell)) {
         return false;
       }
     }
@@ -3445,15 +3468,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     if (!is_outer && query.limit_count_ == 0 && query.limit_offset_ == 0 &&
         tls_decorrelation_depth < kMaxDecorrelationDepth &&
         predicate->Type() != TypeTag::kConstantValue) {
-      ++tls_decorrelation_depth;
-      struct DepthGuard {
-        DepthGuard() = default;
-        DepthGuard(const DepthGuard&) = delete;
-        DepthGuard& operator=(const DepthGuard&) = delete;
-        DepthGuard(DepthGuard&&) = delete;
-        DepthGuard& operator=(DepthGuard&&) = delete;
-        ~DepthGuard() { --tls_decorrelation_depth; }
-      } guard;
       std::vector<std::pair<std::string, const Schema*>> outer_schemas;
       outer_schemas.reserve(rule_context.tables.size());
       for (const auto& [relation, table] : rule_context.tables) {
@@ -4197,16 +4211,26 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     ordering.reserve(query.order_expressions_.size());
     bool all_columns = true;
     for (const Expression& order : query.order_expressions_) {
-      if (!order || order->Type() != TypeTag::kColumnValue) {
+      const ExpressionBase* key = order.get();
+      if (order && order->Type() == TypeTag::kFunctionCallExp) {
+        const auto& fn = order->AsFunctionCallExpression();
+        if (fn.FuncName() == "collate" && fn.Args().size() == 2 &&
+            fn.Args()[0] && CollationOfExpression(order) != Collation::kNone) {
+          key = fn.Args()[0].get();
+        }
+      }
+      if (key == nullptr || key->Type() != TypeTag::kColumnValue) {
         all_columns = false;
         break;
       }
-      ordering.push_back(order->AsColumnValue().GetColumnName());
+      ordering.push_back(key->AsColumnValue().GetColumnName());
     }
     if (all_columns) {
       properties.ordering = std::move(ordering);
       properties.sort_ascending = query.order_ascending_;
       properties.sort_nulls_first = query.order_nulls_first_;
+      properties.collation = std::string(
+          CollationName(CollationOfOrdering(query.order_expressions_)));
     }
   }
   if (query.limit_count_ != 0 || query.limit_offset_ != 0) {
@@ -4299,6 +4323,23 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // Emit the decorrelated semi/anti joins around the optimized core: the
   // inner side is planned recursively (nested subqueries recurse further),
   // then the wrap keeps the outer schema, rows, and row positions.
+  struct DecorrelationDepthGuard {
+    bool active{false};
+    explicit DecorrelationDepthGuard(bool enable) : active(enable) {
+      if (active) {
+        ++tls_decorrelation_depth;
+      }
+    }
+    DecorrelationDepthGuard(const DecorrelationDepthGuard&) = delete;
+    DecorrelationDepthGuard& operator=(const DecorrelationDepthGuard&) = delete;
+    DecorrelationDepthGuard(DecorrelationDepthGuard&&) = delete;
+    DecorrelationDepthGuard& operator=(DecorrelationDepthGuard&&) = delete;
+    ~DecorrelationDepthGuard() {
+      if (active) {
+        --tls_decorrelation_depth;
+      }
+    }
+  } decorrelation_depth_guard(!decorrelations.empty());
   for (DecorrelationSpec& spec : decorrelations) {
     QueryData inner_query;
     inner_query.from_ = spec.from;

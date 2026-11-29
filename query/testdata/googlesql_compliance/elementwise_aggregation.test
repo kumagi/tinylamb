@@ -1,7 +1,7 @@
 # This file is driven by a test matrix with the following properties
 # The function is selected from (ELEMENTWISE_SUM, ELEMENTWISE_AVG)
 # The argument column is selected from one of the following types:
-# (FLOAT, DOUBLE, INT32, INT64, UINT32, UINT64, NUMERIC, BIGNUMERIC. INTERVAL)
+# (FLOAT, DOUBLE, INT32, INT64, UINT32, UINT64, NUMERIC, BIGNUMERIC, INTERVAL)
 # For NUMERIC, BIGNUMERIC, and INTERVAL we use a WITH statement to construct
 # TestTable, in order to isolate the type dependency
 # The mode of the function call is either AGGREGATE or WINDOW

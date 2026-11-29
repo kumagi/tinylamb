@@ -22,9 +22,9 @@
 #define TINYLAMB_HAS_CALLGRIND 1
 #endif
 
-#include "common/platform/process.hpp"
 #include "benchmark/tpcc_workload.hpp"
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "database/database.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
@@ -193,7 +193,20 @@ bool ParseOptions(int argc, char** argv, Options* options) {
       if (++i == argc) {
         return false;
       }
-      options->transaction_only = argv[i];
+      const std::string_view tx_name(argv[i]);
+      bool known = false;
+      for (size_t t = 0; t < tinylamb::kTpccTransactionTypeCount; ++t) {
+        if (tinylamb::ToString(static_cast<tinylamb::TpccTransactionType>(t)) ==
+            tx_name) {
+          known = true;
+          break;
+        }
+      }
+      if (!known) {
+        std::cerr << "unknown transaction type: " << tx_name << '\n';
+        return false;
+      }
+      options->transaction_only = std::string(tx_name);
       continue;
     }
     if (argument == "--deadlock-policy") {
@@ -230,9 +243,8 @@ bool ParseOptions(int argc, char** argv, Options* options) {
     }
   }
   return options->scale_factor >= 1 && options->clients >= 0 &&
-         options->clients <= kMaxClients &&
-         options->warmup_seconds >= 0 && options->measure_seconds > 0 &&
-         options->wal_sync_ms > 0;
+         options->clients <= kMaxClients && options->warmup_seconds >= 0 &&
+         options->measure_seconds > 0 && options->wal_sync_ms > 0;
 }
 
 bool VerifyTransactions(tinylamb::Database& database,
@@ -285,19 +297,6 @@ int main(int argc, char** argv) {
     Usage(std::cout, argc == 0 ? "tinylamb_tpcc_benchmark" : argv[0]);
     return 0;
   }
-  if (!options.transaction_only.empty()) {
-    bool known = false;
-    for (size_t i = 0; i < tinylamb::kTpccTransactionTypeCount; ++i) {
-      known = known || tinylamb::ToString(
-                           static_cast<tinylamb::TpccTransactionType>(i)) ==
-                           options.transaction_only;
-    }
-    if (!known) {
-      std::cerr << "unknown transaction type: " << options.transaction_only
-                << '\n';
-      return 2;
-    }
-  }
   const tinylamb::TpccScale scale =
       tinylamb::TpccScale::Official(options.scale_factor);
   if (scale.warehouses >
@@ -341,7 +340,8 @@ int main(int argc, char** argv) {
     }
     return tinylamb::Database::DeadlockPolicy::kLegacy;
   };
-  const char* deadlock_env = ::tinylamb::platform::GetEnv("TINYLAMB_DEADLOCK_POLICY");
+  const char* deadlock_env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DEADLOCK_POLICY");
   std::string deadlock_arg;
   for (int i = 2; i < argc; ++i) {
     if (std::string_view(argv[i]) == "--deadlock-policy") {
@@ -434,6 +434,20 @@ int main(int argc, char** argv) {
             << "mix=new_order:45,payment:43,order_status:4,delivery:4,"
                "stock_level:4\n";
 
+  bool has_fixed_type = false;
+  tinylamb::TpccTransactionType fixed_type =
+      tinylamb::TpccTransactionType::kNewOrder;
+  if (!options.transaction_only.empty()) {
+    for (size_t i = 0; i < tinylamb::kTpccTransactionTypeCount; ++i) {
+      const auto candidate = static_cast<tinylamb::TpccTransactionType>(i);
+      if (tinylamb::ToString(candidate) == options.transaction_only) {
+        has_fixed_type = true;
+        fixed_type = candidate;
+        break;
+      }
+    }
+  }
+
   std::vector<WorkerStats> worker_stats(static_cast<size_t>(options.clients));
   const Clock::time_point start = Clock::now() + std::chrono::milliseconds(100);
   const Clock::time_point measured_start =
@@ -452,16 +466,7 @@ int main(int argc, char** argv) {
           nurand);
       std::this_thread::sleep_until(start);
       const auto next_type = [&] {
-        if (options.transaction_only.empty()) {
-          return workload.NextTransactionType();
-        }
-        for (size_t i = 0; i < tinylamb::kTpccTransactionTypeCount; ++i) {
-          const auto candidate = static_cast<tinylamb::TpccTransactionType>(i);
-          if (tinylamb::ToString(candidate) == options.transaction_only) {
-            return candidate;
-          }
-        }
-        return tinylamb::TpccTransactionType::kCount;
+        return has_fixed_type ? fixed_type : workload.NextTransactionType();
       };
       while (Clock::now() < measured_start) {
         try {
@@ -533,7 +538,8 @@ int main(int argc, char** argv) {
   // Opt-in instruction profiling excludes database recovery, verification,
   // population and warmup.  Those phases otherwise dwarf a short OLTP run
   // under Callgrind and produce a confidently wrong optimization target.
-  const char* callgrind_flag = ::tinylamb::platform::GetEnv("TINYLAMB_CALLGRIND_MEASUREMENT");
+  const char* callgrind_flag =
+      ::tinylamb::platform::GetEnv("TINYLAMB_CALLGRIND_MEASUREMENT");
   if (callgrind_flag != nullptr && callgrind_flag[0] != '\0' &&
       std::string_view(callgrind_flag) != "0" &&
       std::string_view(callgrind_flag) != "false") {
@@ -701,10 +707,10 @@ int main(int argc, char** argv) {
   const uint64_t plan_replays = plan_counter_delta(
       tinylamb::PlanCacheStats().replays.load(std::memory_order_relaxed),
       plan_replays_before);
-  const uint64_t plan_parameter_mismatches = plan_counter_delta(
-      tinylamb::PlanCacheStats().parameter_mismatches.load(
-          std::memory_order_relaxed),
-      plan_parameter_mismatches_before);
+  const uint64_t plan_parameter_mismatches =
+      plan_counter_delta(tinylamb::PlanCacheStats().parameter_mismatches.load(
+                             std::memory_order_relaxed),
+                         plan_parameter_mismatches_before);
   std::cout << "plan_cache_hits=" << plan_hits << '\n'
             << "plan_cache_misses=" << plan_misses << '\n'
             << "plan_cache_replays=" << plan_replays << '\n'

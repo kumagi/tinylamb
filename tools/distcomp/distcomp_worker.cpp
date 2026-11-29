@@ -1,4 +1,5 @@
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 
 #include <atomic>
@@ -66,36 +67,66 @@ bool ReadFileToString(const std::string& path, std::string& out) {
   return true;
 }
 
-std::string ReadAllPipe(int fd) {
+void ReadTwoPipes(int out_fd, int err_fd, std::string* out_str,
+                  std::string* err_str) {
   // The coordinator controls which compiler runs on this worker; a wrapper
   // that loops emitting diagnostics must not be able to OOM the host. Keep a
-  // bounded prefix and drain (but do not retain) the rest of the pipe.
+  // bounded prefix and drain (but do not retain) the rest of each pipe.
   constexpr size_t kMaxCapturedBytes = size_t{8} << 20;
-  std::string out;
+  out_str->clear();
+  err_str->clear();
+
+  struct pollfd fds[2];
+  fds[0].fd = out_fd;
+  fds[0].events = POLLIN;
+  fds[0].revents = 0;
+  fds[1].fd = err_fd;
+  fds[1].events = POLLIN;
+  fds[1].revents = 0;
+
+  std::string* targets[2] = {out_str, err_str};
+  bool truncated[2] = {false, false};
+  int open_count = 2;
   char buf[16384];
-  bool truncated = false;
-  for (;;) {
-    ssize_t n = ::read(fd, buf, sizeof(buf));
-    if (n < 0) {
+
+  while (open_count > 0) {
+    const int ready = ::poll(fds, 2, -1);
+    if (ready < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if (n == 0) break;
-    const size_t count = static_cast<size_t>(n);
-    if (!truncated && out.size() + count > kMaxCapturedBytes) {
-      const size_t room = kMaxCapturedBytes - out.size();
-      if (room != 0) {
-        out.append(buf, room);
+    for (int i = 0; i < 2; ++i) {
+      if (fds[i].fd < 0) continue;
+      if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
+        continue;
       }
-      truncated = true;
-    } else if (!truncated) {
-      out.append(buf, count);
+      const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+      if (n > 0) {
+        const size_t count = static_cast<size_t>(n);
+        if (!truncated[i] && targets[i]->size() + count > kMaxCapturedBytes) {
+          const size_t room = kMaxCapturedBytes - targets[i]->size();
+          if (room != 0) {
+            targets[i]->append(buf, room);
+          }
+          truncated[i] = true;
+        } else if (!truncated[i]) {
+          targets[i]->append(buf, count);
+        }
+      } else if (n == 0 || (n < 0 && errno != EINTR)) {
+        ::close(fds[i].fd);
+        fds[i].fd = -1;
+        --open_count;
+      }
     }
   }
-  if (truncated) {
-    out.append("\n[distcomp: compiler output truncated at 8 MiB]\n");
+  for (int i = 0; i < 2; ++i) {
+    if (fds[i].fd >= 0) {
+      ::close(fds[i].fd);
+    }
+    if (truncated[i]) {
+      targets[i]->append("\n[distcomp: compiler output truncated at 8 MiB]\n");
+    }
   }
-  return out;
 }
 
 std::atomic<uint64_t> g_auth_failures{0};
@@ -272,16 +303,7 @@ void HandleClient(int client_fd, const std::string& expected_token,
 
     std::string out_str;
     std::string err_str;
-    std::thread t_out([&] {
-      out_str = ReadAllPipe(out_pipe[0]);
-      ::close(out_pipe[0]);
-    });
-    std::thread t_err([&] {
-      err_str = ReadAllPipe(err_pipe[0]);
-      ::close(err_pipe[0]);
-    });
-    t_out.join();
-    t_err.join();
+    ReadTwoPipes(out_pipe[0], err_pipe[0], &out_str, &err_str);
 
     int status = 0;
     pid_t waited;
@@ -340,18 +362,33 @@ int main(int argc, char** argv) {
   std::string expected_token = (token_env && *token_env) ? token_env : "";
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    if (arg == "--port" && i + 1 < argc) {
+    if (arg == "--port") {
+      if (i + 1 >= argc) {
+        std::cerr << "distcomp_worker: missing value for --port\n";
+        return 1;
+      }
       const char* value = argv[++i];
       if (!ParsePort(value, &port)) {
         std::cerr << "Invalid port: " << value << "\n";
         return 1;
       }
-    } else if (arg == "--bind" && i + 1 < argc) {
+    } else if (arg == "--bind") {
+      if (i + 1 >= argc) {
+        std::cerr << "distcomp_worker: missing value for --bind\n";
+        return 1;
+      }
       bind_ip = argv[++i];
-    } else if (arg == "--token" && i + 1 < argc) {
+    } else if (arg == "--token") {
+      if (i + 1 >= argc) {
+        std::cerr << "distcomp_worker: missing value for --token\n";
+        return 1;
+      }
       expected_token = argv[++i];
       // Scrub plaintext secret from /proc/<pid>/cmdline.
       std::memset(argv[i], 0, std::strlen(argv[i]));
+    } else {
+      std::cerr << "distcomp_worker: unknown argument: " << arg << "\n";
+      return 1;
     }
   }
   // Fail closed: without a shared secret this socket would let any TCP
@@ -408,11 +445,13 @@ int main(int argc, char** argv) {
 
   std::cout << "distcomp_worker listening on " << bind_ip << ":" << port
             << std::endl;
+  int exit_code = 0;
   for (;;) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
       if (errno == EINTR) continue;
       std::perror("accept");
+      exit_code = 1;
       break;
     }
     // Account for connections before authentication, including idle ones.
@@ -441,5 +480,5 @@ int main(int argc, char** argv) {
     }
   }
   ::close(srv);
-  return 0;
+  return exit_code;
 }

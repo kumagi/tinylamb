@@ -492,6 +492,8 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
   bool pk_valid = true;
 
   if (dim_rel.columnar != nullptr && !dim_rel.columnar->chunks.empty()) {
+    const int64_t max_allowed_pk =
+        Relation::HasAmpleMemoryBudget() ? 4000000LL : 1000000LL;
     int64_t max_pk = -1;
     for (const ColumnarChunk& ch : dim_rel.columnar->chunks) {
       if (ch.columns.empty()) {
@@ -505,7 +507,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
           break;
         }
         const int64_t pk = pkc.IntAt(r);
-        if (pk < 0 || pk > 1000000) {
+        if (pk < 0 || pk > max_allowed_pk) {
           pk_valid = false;
           break;
         }
@@ -545,6 +547,25 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
                             ch.columns[2].dict == shared_d2);
         }
       }
+      bool fast_str_2col = false;
+      if (!fast_dict_2col && !dim_rel.columnar->chunks.empty() &&
+          uniq_dim_slots.size() == 2 && dim_rel.schema.ColumnCount() == 3 &&
+          dim_rel.schema.GetColumn(1).GetTextDomain() ==
+              TextDomain::kUnspecified &&
+          dim_rel.schema.GetColumn(2).GetTextDomain() ==
+              TextDomain::kUnspecified) {
+        fast_str_2col = true;
+        for (const ColumnarChunk& ch : dim_rel.columnar->chunks) {
+          if (ch.columns.size() != 3 || !ch.columns[1].is_uniform ||
+              !ch.columns[2].is_uniform || ch.columns[1].is_interval ||
+              ch.columns[2].is_interval ||
+              ch.columns[1].type != ValueType::kVarChar ||
+              ch.columns[2].type != ValueType::kVarChar) {
+            fast_str_2col = false;
+            break;
+          }
+        }
+      }
       if (fast_dict_2col) {
         FlatIntKeyMap<uint32_t> code_pair_to_gid;
         code_pair_to_gid.Reserve(dim_rel.TotalRows());
@@ -568,6 +589,76 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
               *slot = next_gid++;
             }
             pk_to_gid[pk] = *slot;
+          }
+        }
+      } else if (fast_str_2col) {
+        // Zero-allocation open-addressing hash table over borrowed string_views
+        // backed by dim_rel.columnar (valid for the lifetime of this loop).
+        struct StrPairSlot {
+          uint64_t hash{0};
+          std::string_view s1;
+          std::string_view s2;
+          uint32_t gid{0};
+          uint8_t null_mask{0};
+        };
+        size_t cap = 16;
+        while (cap < dim_rel.TotalRows() * 2 + 16) {
+          cap <<= 1U;
+        }
+        std::vector<StrPairSlot> table(cap);
+        const size_t mask = cap - 1;
+        auto hash_pair = [](uint8_t nm, std::string_view a,
+                            std::string_view b) noexcept -> uint64_t {
+          uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(nm);
+          for (unsigned char ch : a) {
+            h ^= ch;
+            h *= 1099511628211ULL;
+          }
+          h ^= 0xFFULL;
+          h *= 1099511628211ULL;
+          for (unsigned char ch : b) {
+            h ^= ch;
+            h *= 1099511628211ULL;
+          }
+          h ^= h >> 33U;
+          h *= 0xff51afd7ed558ccdULL;
+          h ^= h >> 33U;
+          return h;
+        };
+        for (const ColumnarChunk& ch : dim_rel.columnar->chunks) {
+          const ColumnarColumn& pkc = ch.columns[0];
+          const ColumnarColumn& c1 = ch.columns[1];
+          const ColumnarColumn& c2 = ch.columns[2];
+          for (size_t r = 0; r < ch.rows; ++r) {
+            const auto pk = static_cast<size_t>(pkc.IntAt(r));
+            if (pk_to_gid[pk] != 0) {
+              return std::optional<Relation>{};  // duplicate PK!
+            }
+            const bool n1 = c1.IsNull(r);
+            const bool n2 = c2.IsNull(r);
+            const auto nm =
+                static_cast<uint8_t>((n1 ? 1U : 0U) | (n2 ? 2U : 0U));
+            const std::string_view s1 =
+                n1 ? std::string_view{} : c1.StringAt(r);
+            const std::string_view s2 =
+                n2 ? std::string_view{} : c2.StringAt(r);
+            const uint64_t h = hash_pair(nm, s1, s2);
+            size_t idx = static_cast<size_t>(h) & mask;
+            while (table[idx].gid != 0) {
+              if (table[idx].hash == h && table[idx].null_mask == nm &&
+                  table[idx].s1 == s1 && table[idx].s2 == s2) {
+                break;
+              }
+              idx = (idx + 1) & mask;
+            }
+            if (table[idx].gid == 0) {
+              table[idx] = StrPairSlot{.hash = h,
+                                       .s1 = s1,
+                                       .s2 = s2,
+                                       .gid = next_gid++,
+                                       .null_mask = nm};
+            }
+            pk_to_gid[pk] = table[idx].gid;
           }
         }
       } else {
@@ -597,6 +688,8 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
       }
     }
   } else {
+    const int64_t max_allowed_pk =
+        Relation::HasAmpleMemoryBudget() ? 4000000LL : 1000000LL;
     int64_t max_pk = -1;
     for (const Row& row : dim_rel.rows) {
       if (row.Size() < 1 + uniq_dim_slots.size() || row[0].IsNull() ||
@@ -604,7 +697,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
         return std::optional<Relation>{};
       }
       const int64_t pk = row[0].value.int_value;
-      if (pk < 0 || pk > 1000000) {
+      if (pk < 0 || pk > max_allowed_pk) {
         return std::optional<Relation>{};
       }
       max_pk = std::max(max_pk, pk);

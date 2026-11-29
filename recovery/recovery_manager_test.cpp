@@ -154,6 +154,7 @@ class RecoveryManagerTest : public ::testing::Test {
     RemoveLogAndSegments(prefix_ + "-inflated-length.log");
     RemoveLogAndSegments(prefix_ + "-fixed-inflated-length.log");
     RemoveLogAndSegments(prefix_ + "-small-ring.log");
+    RemoveLogAndSegments(prefix_ + "-current-footer.log");
   }
 
   std::string prefix_;
@@ -517,7 +518,8 @@ TEST(LogRecordDumpTest, RendersTypeNameAndSuppressesSentinelLocation) {
   oss.str("");
   oss << LogRecord(
       5, 6,
-      static_cast<LogType>(200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+      static_cast<LogType>(
+          200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
   EXPECT_EQ(oss.str(), "{prev:5 txn:6 type:kInvalid}");
 }
 

@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchGoals.StorageExecution.GrammarScans
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_f8d31c3343
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_58a57df3c5
+import TinylambOpt.ResearchProofs.SharedPairs.Sig_5cea24a14c
 
 /-!
 A compressed string scan uses grammar or chunk summaries to evaluate string predicates
@@ -16,6 +17,7 @@ set_option maxRecDepth 10000
 set_option linter.unusedSimpArgs false
 
 namespace TinylambOpt.ResearchProofs.StorageExecution.Goal_GrammarScans_LineBoundary_FinalPair
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_5cea24a14c.V1 (ed_compile_length ed_power_length fp_applyT_chain)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_58a57df3c5.V1 (fp_flatten_replicate_add fp_length_expand)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_f8d31c3343.V1 (fp_sum_replicate_nat)
 
@@ -154,30 +156,8 @@ private theorem fp_fold_spec (s : List Nat) :
 
 
 
-private theorem fp_power_length (n : Nat) (t : Table) :
-    (power n t).length = t.length := by
-  induction n using Nat.strongRecOn generalizing t with
-  | ind n ih =>
-      unfold power
-      split
-      · simp [List.length_range]
-      · rename_i hn
-        split
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
-        · simp only [chain, List.length_map]
-          exact ih (n / 2) (Nat.div_lt_self (by omega) (by decide)) t
 
-private theorem fp_compile_length (r : Reader) (x : Rope) :
-    (compile r x).length = r.states := by
-  induction x with
-  | lit s => simp [compile]
-  | cat a b iha ihb => simp [compile, chain, iha, ihb]
-  | rep k a ih => simp [compile, fp_power_length, ih]
 
-private theorem fp_applyT_chain (a b : Table) (q : Nat) (hq : q < a.length) :
-    applyT (chain a b) q = applyT b (applyT a q) := by
-  simp [applyT, chain, List.getElem?_map, List.getElem?_eq_getElem hq]
 
 private def fp_Closed (r : Reader) : Prop :=
   ∀ q b, q < r.states → r.step q b < r.states
@@ -201,7 +181,7 @@ private theorem fp_power_apply_of (r : Reader) (h : fp_Closed r) (x : Rope)
       split
       · rename_i hn
         subst n
-        rw [fp_compile_length]
+        rw [ed_compile_length]
         change (List.range r.states)[q]?.getD q = q
         simp [applyT, List.getElem?_range hq]
       · rename_i hn
@@ -210,7 +190,7 @@ private theorem fp_power_apply_of (r : Reader) (h : fp_Closed r) (x : Rope)
         have hm : m < n := Nat.div_lt_self (by omega) (by decide)
         have ih' := ih m hm
         have hlen : ht.length = r.states := by
-          simp [ht, fp_power_length, fp_compile_length]
+          simp [ht, ed_power_length, ed_compile_length]
         split
         · rename_i heven
           change applyT (chain ht ht) q =
@@ -261,7 +241,7 @@ private theorem fp_compile_apply (r : Reader) (h : fp_Closed r) (x : Rope) (q : 
         List.getElem?_range (by simpa using hq), Option.map_some, Option.getD_some]
       rfl
   | cat a b iha ihb =>
-      rw [compile, fp_applyT_chain _ _ q (by simpa [fp_compile_length] using hq),
+      rw [compile, fp_applyT_chain _ _ q (by simpa [ed_compile_length] using hq),
         iha q hq]
       rw [ihb _ (fp_foldl_closed r h (expand a) q hq)]
       simp [expand, List.foldl_append]

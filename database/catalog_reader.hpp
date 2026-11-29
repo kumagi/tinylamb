@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_DATABASE_CATALOG_READER_HPP
 #define TINYLAMB_DATABASE_CATALOG_READER_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <string_view>
 
@@ -18,10 +19,21 @@ class TransactionContext;
 // statistics lookup, function registration, and cache invalidation. Table
 // DDL, recovery, filesystem access, and database lifecycle live on Database.
 // This interface owns no resources.
-// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class CatalogReader {
  public:
+  CatalogReader() noexcept : instance_id_(NextInstanceId()) {}
   virtual ~CatalogReader() = default;
+  CatalogReader(const CatalogReader&) = delete;
+  CatalogReader& operator=(const CatalogReader&) = delete;
+  CatalogReader(CatalogReader&&) = delete;
+  CatalogReader& operator=(CatalogReader&&) = delete;
+
+  // Monotonic per-instance identity used to key caches alongside raw
+  // CatalogReader* pointers so address reuse across destroyed catalogs cannot
+  // serve stale entries.
+  [[nodiscard]] uint64_t CatalogInstanceId() const noexcept {
+    return instance_id_;
+  }
 
   [[nodiscard]] virtual uint64_t CatalogEpoch() const noexcept = 0;
 
@@ -29,12 +41,15 @@ class CatalogReader {
   // readers that own a schema epoch implement this; the default is a no-op.
   virtual void BumpCatalogEpoch() noexcept {}
 
-  virtual StatusOr<bool> TableExists(TransactionContext& context, std::string_view name) {
+  virtual StatusOr<bool> TableExists(TransactionContext& context,
+                                     std::string_view name) {
     const auto table = GetTable(context, name);
-    if (table.HasValue()) { return true;
-}
-    if (table.GetStatus() == Status::kNotExists) { return false;
-}
+    if (table.HasValue()) {
+      return true;
+    }
+    if (table.GetStatus() == Status::kNotExists) {
+      return false;
+    }
     return table.GetStatus();
   }
   virtual StatusOr<Table> GetTable(TransactionContext& context,
@@ -44,6 +59,14 @@ class CatalogReader {
   virtual StatusOr<Function> GetOrAddFunction(TransactionContext& context,
                                               std::string_view name,
                                               int argument_count) = 0;
+
+ private:
+  static uint64_t NextInstanceId() noexcept {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t instance_id_;
 };
 
 }  // namespace tinylamb

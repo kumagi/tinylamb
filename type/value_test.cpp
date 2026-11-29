@@ -1167,10 +1167,32 @@ TEST(DateTest,
 TEST(DateTest, AddDateIntervalDays_WithUnknownUnits_ThrowsRuntimeError) {
   int64_t base_date = ParseDateDays("2024-01-01");
 
-  EXPECT_THROW(std::ignore = AddDateIntervalDays(base_date, 1, "week"),
-               std::runtime_error);
   EXPECT_THROW(std::ignore = AddDateIntervalDays(base_date, 1, "hour"),
                std::runtime_error);
+  EXPECT_THROW(std::ignore = AddDateIntervalDays(base_date, 1, "minute"),
+               std::runtime_error);
+}
+
+TEST(DateTest, AddDateIntervalDays_SupportsWeekAndQuarter) {
+  const int64_t jan15 = ParseDateDays("2024-01-15");
+  const int64_t jan31 = ParseDateDays("2024-01-31");
+
+  EXPECT_EQ(FormatDateDays(AddDateIntervalDays(jan15, 1, "week")),
+            "2024-01-22");
+  EXPECT_EQ(FormatDateDays(AddDateIntervalDays(jan15, -2, "weeks")),
+            "2024-01-01");
+  EXPECT_EQ(FormatDateDays(AddDateIntervalDays(jan15, 1, "quarter")),
+            "2024-04-15");
+  EXPECT_EQ(FormatDateDays(AddDateIntervalDays(jan31, 1, "quarters")),
+            "2024-04-30");
+  EXPECT_EQ(FormatDateDays(AddDateIntervalDays(jan15, -1, "quarter")),
+            "2023-10-15");
+  EXPECT_FALSE(
+      TryAddDateIntervalDays(jan15, std::numeric_limits<int64_t>::max(), "week")
+          .HasValue());
+  EXPECT_FALSE(TryAddDateIntervalDays(
+                   jan15, std::numeric_limits<int64_t>::min(), "quarter")
+                   .HasValue());
 }
 
 TEST(DateTest, ParseAndArithmeticRejectUnformattableDates) {
@@ -2099,6 +2121,32 @@ TEST(ValueTest, AsInt64RejectsDateAndAsDateDaysReadsDayCount) {
   v.CopyFromStringView(source);
   source[0] = 'H';
   EXPECT_EQ(v.AsStringView(), "hello");
+}
+
+TEST(ValueTest, MoveStringReleasesOwnedPayloadWhenNoMutableReferenceTaken) {
+  Value owned(std::string(256, 'x'));
+  ASSERT_GT(owned.owned_data.RetainedHeapBytes(), 0U);
+
+  const std::string moved = owned.MoveString();
+
+  EXPECT_EQ(moved, std::string(256, 'x'));
+  EXPECT_TRUE(owned.IsNull());
+  EXPECT_EQ(owned.owned_data.RetainedHeapBytes(), 0U);
+}
+
+TEST(ValueTest, HashMatchesEqualityAcrossCollationTags) {
+  const Value plain("abc");
+  const Value ci = Value("abc").WithCollation(2);
+  const std::hash<Value> hasher;
+
+  const bool equal = (plain == ci);
+  const size_t plain_hash = hasher(plain);
+  const size_t ci_hash = hasher(ci);
+  const std::unordered_set<Value> unique_values{plain, ci};
+
+  EXPECT_TRUE(equal);
+  EXPECT_EQ(plain_hash, ci_hash);
+  EXPECT_EQ(unique_values.size(), 1U);
 }
 
 }  // namespace tinylamb

@@ -50,13 +50,31 @@ MergeAppend 経路を有効化するための条件は、親ノードの要求�
             for (const ColumnName& column : required.ordering) {
               order_expressions.push_back(ColumnValueExp(column));
             }
-            if (context.query != nullptr &&
-                context.query->order_ascending_.size() == ascending.size()) {
-              ascending = context.query->order_ascending_;
+            if (required.sort_ascending.size() == ascending.size()) {
+              ascending = required.sort_ascending;
+            } else if (context.query != nullptr &&
+                       context.query->order_ascending_.size() ==
+                           ascending.size() &&
+                       context.query->order_expressions_.size() ==
+                           order_expressions.size()) {
+              bool keys_match = true;
+              for (size_t i = 0; i < order_expressions.size(); ++i) {
+                if (!context.query->order_expressions_[i] ||
+                    context.query->order_expressions_[i]->ToString() !=
+                        order_expressions[i]->ToString()) {
+                  keys_match = false;
+                  break;
+                }
+              }
+              if (keys_match) {
+                ascending = context.query->order_ascending_;
+              }
             }
             // ...(省略: order_keys の構築)...
           }
 ```
+
+順序方向はまず `required.sort_ascending` を優先採用します。これが指定されていない場合の `context.query->order_ascending_` フォールバックは、サイズ一致だけでなく `order_expressions_.size()` の一致と全キーの `ToString()` 一致（`keys_match`）を満たすときに限って採用し、キー不一致時に query 側の昇降順方向で上書きしないようガードしています。
 
 ## 意味論的根拠と順序保存（MergeAppend）
 
@@ -64,20 +82,22 @@ MergeAppend 経路を有効化するための条件は、親ノードの要求�
 
 `MergeAppend` への特有の適応が許されるのは `kUnionAll` に限定されます。`UNION` や `EXCEPT` などの重複排除を伴う演算では、行の重複判定と排除が出力ストリームの順序構造に干渉するため単純なマージ整列が成立しません。しかし `UNION ALL` では、各入力ストリームが同一のキー順序で整序されていれば、先頭要素同士を最小値比較しながらストリーミング走査するだけで、全体のソート順序を完全に保証できます。
 
-各子プランが要求順序を満たしていない場合、本 Rule は子プランの直上に明示的に `SortPlan` を挿入します。
+各子プランが要求順序または照合順序（`SatisfiesOrderingCollation(plan, binary_order)`）を満たしていない場合、本 Rule は子プランの直上に `MakeSortPlan` で明示的にソートノードを挿入します。
 
 ```cpp
+          const cascades::PhysicalProperties binary_order{};
           for (const BestPlan& child : children) {
             Plan plan = child.plan;
             if (!order_expressions.empty() &&
-                !plan->IsOrderedBy(order_expressions, ascending)) {
+                (!cascades::SatisfiesOrderingCollation(plan, binary_order) ||
+                 !plan->IsOrderedBy(order_expressions, ascending))) {
               std::vector<SortKey> child_keys;
               child_keys.reserve(order_keys.size());
               for (const SortKey& key : order_keys) {
                 child_keys.push_back(key);
               }
-              plan = std::make_shared<SortPlan>(std::move(plan),
-                                                std::move(child_keys));
+              plan = MakeSortPlan(std::move(plan), std::move(child_keys),
+                                  child.estimated_rows);
             }
             plans.push_back(std::move(plan));
             input_rows += child.estimated_rows;

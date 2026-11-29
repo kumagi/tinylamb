@@ -31,9 +31,9 @@ namespace TinylambOpt.DfaBlockSummary
       * The state width is finite in C++ but the theorem is over Nat states,
         so it applies to any width including a 64-bit word.
 
-    C++ realization: `expression/jit.cpp` summarizes a block of bytes by a
-    compact transition/accept mask, then folds block masks left-to-right in a
-    parallel scan.  The theorems below prove the monoid laws (identity and
+    Status: standalone formal model (no in-tree C++ DFA block-summary
+    implementation yet; `common/regex_guard.cpp` currently uses a bitset
+    Thompson NFA).  The theorems below prove the monoid laws (identity and
     associativity), the homomorphism from byte-chunk concatenation to summary
     composition, and that the folded flag (plus initial-state acceptance)
     equals sequential existence search on the whole row. -/

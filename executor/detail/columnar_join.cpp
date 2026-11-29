@@ -2328,7 +2328,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     const size_t n_probe_cols = probe_schema.ColumnCount();
     layout.group_of.resize(n_probe_cols, 0);
     layout.target_cols.resize(n_probe_cols, 0);
-    for (size_t c = 0; c < n_probe_cols; ++c) {
+    for (size_t c = 0; c < n_probe_cols && c < pchunk.columns.size(); ++c) {
       const ColumnarColumn& pcol = pchunk.columns[c];
       const ChunkGatherIndex* sgi = gather_source_of(pcol);
       const ColumnarTable* stbl =
@@ -2407,8 +2407,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
         } else {
           const uint32_t bc = build_chunk_of[bid];
           const uint32_t br = build_row_of[bid];
-          if (flat && build_tbl->chunks[bc].columns[rc].encoding ==
-                          ColumnarColumn::Encoding::kGathered) {
+          if (flat && rc < build_tbl->chunks[bc].columns.size() &&
+              build_tbl->chunks[bc].columns[rc].encoding ==
+                  ColumnarColumn::Encoding::kGathered) {
             const ChunkGatherIndex* sgi =
                 build_tbl->chunks[bc].columns[rc].gather_index.get();
             const uint32_t tc = sgi->src_chunks[br];
@@ -2432,6 +2433,12 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     out_ch.columns.resize(result_schema.ColumnCount());
     auto fill_probe_side = [&](size_t dst_offset) {
       for (size_t c = 0; c < n_probe_cols; ++c) {
+        if (c >= pchunk.columns.size()) {
+          out_ch.columns[dst_offset + c].SetConstantNull(
+              probe_schema.GetColumn(c).Type(),
+              probe_schema.GetColumn(c).IsUnsigned(), false, n);
+          continue;
+        }
         const ColumnarColumn& src_col = pchunk.columns[c];
         const ValueType vt = src_col.type != ValueType::kNull
                                  ? src_col.type
@@ -3053,8 +3060,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
         for (uint32_t bid : batch_bids) {
           const uint32_t bc = build_chunk_of[bid];
           const uint32_t br = build_row_of[bid];
-          if (flat && build_tbl->chunks[bc].columns[rc].encoding ==
-                          ColumnarColumn::Encoding::kGathered) {
+          if (flat && rc < build_tbl->chunks[bc].columns.size() &&
+              build_tbl->chunks[bc].columns[rc].encoding ==
+                  ColumnarColumn::Encoding::kGathered) {
             const ChunkGatherIndex* sgi =
                 build_tbl->chunks[bc].columns[rc].gather_index.get();
             const uint32_t tc = sgi->src_chunks[br];
@@ -3169,9 +3177,11 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   // A lazy `kGathered` ColumnarTable hides wide-row fan-out (e.g. a 300-row
   // self-join with 6 KiB VARCHAR columns expanding to 30k x 12 KiB = 360 MiB)
   // behind a tiny gather index. Sample the actual output rows; if wide output
-  // rows would exceed Relation::kMaxResidentRelationBytes, stream `out_table`
-  // directly into a spilled Relation in O(1) RAM instead of discarding the
-  // computed join result or forcing a 360 MiB resident materialization.
+  // rows would exceed Relation::MaxResidentRelationBytes() (budget-dependent
+  // clamp of QueryMemoryBudget::Global().Remaining() / 2 between 64 MiB and
+  // 4 GiB, or 2 GiB when unlimited), stream `out_table` directly into a
+  // spilled Relation in O(1) RAM instead of discarding the computed join
+  // result or forcing a 360 MiB resident materialization.
   if (out_table != nullptr && out_table->total_rows > 0) {
     size_t sampled_rows = 0;
     size_t sampled_bytes = 0;
@@ -3192,8 +3202,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     }
     const size_t avg_out_row =
         sampled_rows > 0 ? (sampled_bytes / sampled_rows) : 0;
-    if (avg_out_row > 512 && avg_out_row > Relation::kMaxResidentRelationBytes /
-                                               out_table->total_rows) {
+    if (avg_out_row > 512 &&
+        avg_out_row >
+            Relation::MaxResidentRelationBytes() / out_table->total_rows) {
       Relation spilled_out = FinalizeColumnarJoinResult(
           context, result_schema, std::move(using_columns), stats_seed,
           total_comparisons, nullptr);

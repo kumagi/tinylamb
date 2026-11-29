@@ -20,5 +20,5 @@
 
 ## 実装との照合先
 
-- `executor/detail/fused_grouped_join.cpp` (Lines 7823–7827 `workers = ... ParallelWorkerCount((total_left / 16384) + 1)`)
-- `executor/detail/fused_grouped_join.cpp` (Lines 16916–17180 `JoinType::kLeft` probe loop)
+- `executor/detail/fused_grouped_join.cpp` (Lines 3635–3643 `workers = ... ParallelWorkerCount((total_left / 16384) + 1)`)
+- `executor/detail/fused_group_probe.cpp` (Lines 4017–4937 `JoinType::kLeft` probe loop)
