@@ -226,6 +226,9 @@ class RowPage {
     committed_packed_.Set(slot, image);
     committed_lsns_[slot] = lsn;
     committed_max_lsn_ = std::max(committed_max_lsn_, lsn);
+    if (slot < hole_sizes_.size()) {
+      hole_sizes_[slot] = 0;
+    }
     disk_dirty_ = true;
     ++committed_seq_;
     return true;

@@ -52,6 +52,7 @@
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "query/statement.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
@@ -3242,6 +3243,105 @@ TEST(ExpressionTest, NodeKindIsCanonicalAndTypeAliasAgrees) {
   const tinylamb::Type result_type = binary->ResultType(schema);
   EXPECT_EQ(result_type.GetType(), TypeTag::kBigInt);
   EXPECT_NE(result_type.GetType(), binary->NodeKind());
+}
+
+TEST(ExpressionTest, TimestampComparisonMatchesCastForLowercaseTAndWhitespace) {
+  auto eq_lowercase_t = TryEvaluateBinary(BinaryOperation::kEquals,
+                                          Value("2020-01-01t00:00:00+00"),
+                                          Value("2020-01-01t00:00:00Z"));
+  auto eq_trailing_space =
+      TryEvaluateBinary(BinaryOperation::kEquals, Value("2020-01-01 00:00:00 "),
+                        Value("2020-01-01 00:00:00Z"));
+  auto eq_both = TryEvaluateBinary(BinaryOperation::kEquals,
+                                   Value(" 2020-01-01t00:00:00+00 "),
+                                   Value("2020-01-01 00:00:00Z"));
+
+  EXPECT_FALSE(PlainStringComparable("2020-01-01t00:00:00Z"));
+  EXPECT_FALSE(PlainStringComparable("\t2020-01-01T00:00:00Z"));
+  EXPECT_TRUE(LooksLikeTimestampText("2020-01-01t00:00:00Z"));
+  EXPECT_TRUE(LooksLikeTimestampText(" 2020-01-01 00:00:00 "));
+  ASSERT_TRUE(eq_lowercase_t.HasValue());
+  EXPECT_EQ(eq_lowercase_t.Value(), Value(true));
+  ASSERT_TRUE(eq_trailing_space.HasValue());
+  EXPECT_EQ(eq_trailing_space.Value(), Value(true));
+  ASSERT_TRUE(eq_both.HasValue());
+  EXPECT_EQ(eq_both.Value(), Value(true));
+}
+
+TEST(ExpressionTest, CastStringToFloat64RejectsNonGoogleSqlSpellings) {
+  const Row empty_row;
+  const Schema empty_schema;
+  auto cast_float = [&](const char* s) {
+    return CastExpressionExp(ConstantValueExp(Value(s)), "FLOAT64")
+        ->TryEvaluate(empty_row, empty_schema);
+  };
+
+  auto hex_p = cast_float("0x1p2");
+  auto hex_int = cast_float("0x123");
+  auto nan_payload = cast_float("nan(foo)");
+  auto valid_sci = cast_float("1.5e-2");
+  auto valid_dot = cast_float("+.5");
+  auto valid_inf = cast_float("-infinity");
+  auto valid_nan = cast_float("NaN");
+
+  EXPECT_FALSE(hex_p.HasValue());
+  EXPECT_FALSE(hex_int.HasValue());
+  EXPECT_FALSE(nan_payload.HasValue());
+  ASSERT_TRUE(valid_sci.HasValue());
+  EXPECT_DOUBLE_EQ(valid_sci.Value().value.double_value, 0.015);
+  ASSERT_TRUE(valid_dot.HasValue());
+  EXPECT_DOUBLE_EQ(valid_dot.Value().value.double_value, 0.5);
+  ASSERT_TRUE(valid_inf.HasValue());
+  EXPECT_TRUE(std::isinf(valid_inf.Value().value.double_value));
+  ASSERT_TRUE(valid_nan.HasValue());
+  EXPECT_TRUE(std::isnan(valid_nan.Value().value.double_value));
+}
+
+TEST(ExpressionTest, CollatedLikeAllowsEscapedUnderscoreAndRejectsUnescaped) {
+  const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const Value lhs = Value("Foo_").WithCollation(ci);
+  const Value escaped_pat = Value("%foo\\_%").WithCollation(ci);
+  const Value unescaped_pat = Value("%f_o%").WithCollation(ci);
+  const Value escaped_backslash_pat = Value("%foo\\\\%").WithCollation(ci);
+  const Value escaped_backslash_then_underscore =
+      Value("%foo\\\\_%").WithCollation(ci);
+
+  auto escaped_res =
+      TryEvaluateBinary(BinaryOperation::kLike, lhs, escaped_pat);
+  auto unescaped_res =
+      TryEvaluateBinary(BinaryOperation::kLike, lhs, unescaped_pat);
+  auto backslash_res =
+      TryEvaluateBinary(BinaryOperation::kLike, lhs, escaped_backslash_pat);
+  auto backslash_underscore_res = TryEvaluateBinary(
+      BinaryOperation::kLike, lhs, escaped_backslash_then_underscore);
+
+  ASSERT_TRUE(escaped_res.HasValue());
+  EXPECT_EQ(escaped_res.Value(), Value(true));
+  EXPECT_FALSE(unescaped_res.HasValue());
+  ASSERT_TRUE(backslash_res.HasValue());
+  EXPECT_EQ(backslash_res.Value(), Value(false));
+  EXPECT_FALSE(backslash_underscore_res.HasValue());
+}
+
+TEST(ExpressionTest, LogicalNotRejectsNonBoolOperands) {
+  auto not_zero = TryEvaluateUnary(UnaryOperation::kNot, Value(int64_t{0}));
+  auto not_one = TryEvaluateUnary(UnaryOperation::kNot, Value(int64_t{1}));
+  auto not_null = TryEvaluateUnary(UnaryOperation::kNot, Value());
+  auto not_two = TryEvaluateUnary(UnaryOperation::kNot, Value(int64_t{2}));
+  auto not_neg = TryEvaluateUnary(UnaryOperation::kNot, Value(int64_t{-1}));
+  auto not_str = TryEvaluateUnary(UnaryOperation::kNot, Value("abc"));
+  auto not_dbl = TryEvaluateUnary(UnaryOperation::kNot, Value(1.5));
+
+  ASSERT_TRUE(not_zero.HasValue());
+  EXPECT_EQ(not_zero.Value(), Value(true));
+  ASSERT_TRUE(not_one.HasValue());
+  EXPECT_EQ(not_one.Value(), Value(false));
+  ASSERT_TRUE(not_null.HasValue());
+  EXPECT_TRUE(not_null.Value().IsNull());
+  EXPECT_FALSE(not_two.HasValue());
+  EXPECT_FALSE(not_neg.HasValue());
+  EXPECT_FALSE(not_str.HasValue());
+  EXPECT_FALSE(not_dbl.HasValue());
 }
 
 }  // namespace tinylamb

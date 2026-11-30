@@ -720,4 +720,42 @@ TEST(SortShapeExecutorTest, IncrementalSortRunOffsetSkipsCoveredRuns) {
   }
 }
 
+TEST(SortShapeExecutorTest, ExternalMergeMaterializedBytesMatchesBuffered) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  std::vector<Row> input;
+  for (int64_t i = 0; i < 20; ++i) {
+    input.emplace_back(std::vector<Value>{
+        Value(20 - i), Value(std::string("payload_") + std::to_string(i))});
+  }
+  const std::vector<SortExecutor::Key> keys = {
+      {.expression = ColumnValueExp("k"), .ascending = true}};
+  SortExecutor::Options buffered_opts;
+  buffered_opts.spill_mode = SortExecutor::SpillMode::kBuffered;
+  SortExecutor::Options external_opts;
+  external_opts.spill_mode = SortExecutor::SpillMode::kExternalMerge;
+  external_opts.spill_threshold_rows = 4;
+  external_opts.merge_window_rows = 2;
+
+  SortExecutor buffered(std::make_shared<PositionedRows>(input), schema, keys,
+                        /*worker_count=*/1, buffered_opts);
+  SortExecutor external(std::make_shared<PositionedRows>(input), schema, keys,
+                        /*worker_count=*/1, external_opts);
+  Row row;
+  RowPosition pos;
+  std::vector<Row> buffered_out;
+  while (buffered.Next(&row, &pos)) {
+    buffered_out.push_back(std::move(row));
+  }
+  std::vector<Row> external_out;
+  while (external.Next(&row, &pos)) {
+    external_out.push_back(std::move(row));
+  }
+
+  ASSERT_EQ(buffered.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(external.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(external_out, buffered_out);
+  EXPECT_EQ(external.MaterializedBytes(), buffered.MaterializedBytes());
+}
+
 }  // namespace tinylamb

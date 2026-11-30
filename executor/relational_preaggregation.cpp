@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/columnar_table.hpp"
+#include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
@@ -1681,20 +1683,50 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
     }
   }
 
-  std::shared_ptr<const LSTableStore> store = GetOrBuildLSTableStore(
-      context.txn_, *table, /*allow_lazy_build=*/true, &needed_cols,
-      /*allow_block_lazy=*/false);
-  if (!store || store->blocks.empty()) {
-    return std::optional<Relation>{};
+  std::shared_ptr<const TlcsFile> tlcs =
+      ResolveCleanBackingTlcs(*table, context);
+  std::shared_ptr<const LSTableStore> store =
+      tlcs ? tlcs->ResidentStore() : nullptr;
+  const bool use_tlcs_stream =
+      (tlcs != nullptr && store == nullptr && tlcs->BlockCount() > 0);
+  if (!use_tlcs_stream && !store) {
+    store = GetOrBuildLSTableStore(context.txn_, *table,
+                                   /*allow_lazy_build=*/true, &needed_cols,
+                                   /*allow_block_lazy=*/false);
   }
-  for (slot_t c : needed_cols) {
-    if (!store->HasColumn(c)) {
+  if (!use_tlcs_stream) {
+    if (!store || store->blocks.empty()) {
       return std::optional<Relation>{};
     }
+    for (slot_t c : needed_cols) {
+      if (!store->HasColumn(c)) {
+        return std::optional<Relation>{};
+      }
+    }
+  }
+  // Map full-table column slot -> dense index in `needed_cols` for TLCS stream.
+  std::vector<size_t> col_to_needed(schema.ColumnCount(),
+                                    std::numeric_limits<size_t>::max());
+  for (size_t i = 0; i < needed_cols.size(); ++i) {
+    col_to_needed[needed_cols[i]] = i;
   }
 
-  auto eval_pred_node = [](const std::vector<PredNode>& nodes, size_t idx,
-                           const LSTablePageBlock& blk, uint32_t row) -> bool {
+  auto col_int_at = [](const auto& col, uint32_t row) noexcept -> int64_t {
+    if constexpr (requires { col.IntAt(row); }) {
+      return col.IntAt(row);
+    } else {
+      return col.int_cells[row];
+    }
+  };
+  auto col_raw_ints = [](const auto& col) noexcept -> const int64_t* {
+    if constexpr (requires { col.HasRawIntCells(); }) {
+      return col.HasRawIntCells() ? col.int_cells.data() : nullptr;
+    } else {
+      return col.int_cells.data();
+    }
+  };
+  auto eval_pred_node = [&](const std::vector<PredNode>& nodes, size_t idx,
+                            const auto& get_col, uint32_t row) -> bool {
     const auto rec = [&](auto&& self, size_t n_idx) -> bool {
       const PredNode& n = nodes[n_idx];
       if (n.kind == PredNode::Kind::kAnd) {
@@ -1703,12 +1735,12 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       if (n.kind == PredNode::Kind::kOr) {
         return self(self, n.left) || self(self, n.right);
       }
-      const LSTableColumnBlock& col = blk.columns[n.col];
+      const auto& col = get_col(n.col);
       if (col.IsNull(row)) {
         return false;
       }
       if (n.type == ValueType::kInt64 && n.rhs_is_exact_int) {
-        const int64_t v = col.IntAt(row);
+        const int64_t v = col_int_at(col, row);
         switch (n.op) {
           case BinaryOperation::kEquals:
             return v == n.rhs_int;
@@ -1728,10 +1760,10 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       }
       double v = 0.0;
       if (n.type == ValueType::kDouble) {
-        const int64_t raw = col.IntAt(row);
+        const int64_t raw = col_int_at(col, row);
         std::memcpy(&v, &raw, sizeof(v));
       } else {
-        v = static_cast<double>(col.IntAt(row));
+        v = static_cast<double>(col_int_at(col, row));
       }
       switch (n.op) {
         case BinaryOperation::kEquals:
@@ -1763,7 +1795,8 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
     std::vector<std::vector<MetricState>> bucket_metrics;
   };
 
-  const size_t num_blocks = store->blocks.size();
+  const size_t num_blocks =
+      use_tlcs_stream ? tlcs->BlockCount() : store->blocks.size();
   const size_t workers = std::max<size_t>(1, ParallelWorkerCount(num_blocks));
   std::vector<WorkerState> worker_states(workers);
   for (auto& ws : worker_states) {
@@ -1823,133 +1856,171 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
     }
   }
 
+  std::atomic<bool> tlcs_decode_failed{false};
   auto scan_worker = [&](size_t w) {
     auto& my_buckets = worker_states[w].bucket_metrics;
+    std::vector<uint8_t> io_scratch;
+    TlcsFile::DecodedBlock decoded;
     for (size_t b_idx = w; b_idx < num_blocks; b_idx += workers) {
-      const LSTablePageBlock& blk = store->blocks[b_idx];
-      const uint32_t nrows = blk.row_count;
+      if (tlcs_decode_failed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      uint32_t nrows = 0;
+      if (use_tlcs_stream) {
+        if (use_dispatch) {
+          int64_t bmin = 0;
+          int64_t bmax = 0;
+          if (tlcs->BlockIntBounds(static_cast<uint32_t>(b_idx), dispatch_col,
+                                   &bmin, &bmax) &&
+              (bmax < global_lo || bmin > global_hi)) {
+            continue;
+          }
+        }
+        if (!tlcs->DecodeBlockColumns(static_cast<uint32_t>(b_idx), needed_cols,
+                                      schema, &decoded,
+                                      /*materialize_dict_ints=*/true,
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
+                 .ok()) {
+          tlcs_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        nrows = decoded.row_count;
+      } else {
+        nrows = store->blocks[b_idx].row_count;
+      }
       if (nrows == 0) {
         continue;
       }
-      const LSTableColumnBlock* disp_blk =
-          use_dispatch ? &blk.columns[dispatch_col] : nullptr;
-      if (use_dispatch && disp_blk->has_min_max &&
-          (disp_blk->max_int < global_lo || disp_blk->min_int > global_hi)) {
-        continue;
-      }
-      const int64_t* __restrict disp_raw =
-          (disp_blk != nullptr && disp_blk->HasRawIntCells())
-              ? disp_blk->int_cells.data()
-              : nullptr;
-      const bool disp_has_null = disp_blk != nullptr && disp_blk->has_null;
-      for (uint32_t r = 0; r < nrows; ++r) {
-        uint16_t cand_mask = all_buckets_mask;
-        if (use_dispatch) {
-          if (disp_has_null && disp_blk->IsNull(r)) {
-            continue;
-          }
-          const int64_t q =
-              disp_raw != nullptr ? disp_raw[r] : disp_blk->IntAt(r);
-          if (q < global_lo || q > global_hi) {
-            continue;
-          }
-          if (use_dispatch_lut) {
-            cand_mask = dispatch_lut[static_cast<size_t>(q - global_lo)];
-            if (cand_mask == 0) {
-              continue;
-            }
-          } else {
-            cand_mask = 0;
-            for (size_t bi = 0; bi < buckets.size(); ++bi) {
-              if (q >= buckets[bi].dispatch_lo &&
-                  q <= buckets[bi].dispatch_hi) {
-                cand_mask |= static_cast<uint16_t>(uint16_t{1} << bi);
-              }
-            }
-            if (cand_mask == 0) {
-              continue;
-            }
-          }
+      auto process_block = [&](const auto& get_col) {
+        const auto* disp_blk = use_dispatch ? &get_col(dispatch_col) : nullptr;
+        if (!use_tlcs_stream && use_dispatch && disp_blk->has_min_max &&
+            (disp_blk->max_int < global_lo || disp_blk->min_int > global_hi)) {
+          return;
         }
-        while (cand_mask != 0) {
-          const auto bi = static_cast<size_t>(std::countr_zero(cand_mask));
-          cand_mask &= static_cast<uint16_t>(cand_mask - 1U);
-          const BucketPlan& bp = buckets[bi];
-          bool matched = false;
-          if (all_buckets_or_double_ranges) {
-            for (const OrDoubleRange& rng : bucket_or_ranges[bi]) {
-              const LSTableColumnBlock& cblk = blk.columns[rng.col];
-              if (cblk.has_null && cblk.IsNull(r)) {
+        const int64_t* __restrict disp_raw =
+            (disp_blk != nullptr) ? col_raw_ints(*disp_blk) : nullptr;
+        const bool disp_has_null = disp_blk != nullptr && disp_blk->has_null;
+        for (uint32_t r = 0; r < nrows; ++r) {
+          uint16_t cand_mask = all_buckets_mask;
+          if (use_dispatch) {
+            if (disp_has_null && disp_blk->IsNull(r)) {
+              continue;
+            }
+            const int64_t q =
+                disp_raw != nullptr ? disp_raw[r] : col_int_at(*disp_blk, r);
+            if (q < global_lo || q > global_hi) {
+              continue;
+            }
+            if (use_dispatch_lut) {
+              cand_mask = dispatch_lut[static_cast<size_t>(q - global_lo)];
+              if (cand_mask == 0) {
                 continue;
               }
-              double v = 0.0;
-              const int64_t raw =
-                  cblk.HasRawIntCells() ? cblk.int_cells[r] : cblk.IntAt(r);
-              std::memcpy(&v, &raw, sizeof(v));
-              if (v >= rng.lo && v <= rng.hi) {
-                matched = true;
-                break;
+            } else {
+              cand_mask = 0;
+              for (size_t bi = 0; bi < buckets.size(); ++bi) {
+                if (q >= buckets[bi].dispatch_lo &&
+                    q <= buckets[bi].dispatch_hi) {
+                  cand_mask |= static_cast<uint16_t>(uint16_t{1} << bi);
+                }
+              }
+              if (cand_mask == 0) {
+                continue;
               }
             }
-          } else {
-            matched = eval_pred_node(bp.pred_nodes, bp.pred_root, blk, r);
           }
-          if (!matched) {
-            continue;
-          }
-          for (size_t m = 0; m < bp.metrics.size(); ++m) {
-            const MetricSpec& ms = bp.metrics[m];
-            const LSTableColumnBlock& mcol = blk.columns[ms.col];
-            if (mcol.IsNull(r)) {
-              continue;
-            }
-            MetricState& st = my_buckets[bi][m];
-            if (ms.col_type == ValueType::kDouble) {
-              const int64_t raw = mcol.IntAt(r);
-              double dv = 0.0;
-              std::memcpy(&dv, &raw, sizeof(dv));
-              if (ms.need_sum) {
-                st.sum += dv;
-              }
-              if (ms.need_count) {
-                ++st.count;
-              }
-              if (ms.need_distinct) {
-                const double norm =
-                    std::isnan(dv) ? std::numeric_limits<double>::quiet_NaN()
-                                   : ((dv == 0.0) ? 0.0 : dv);
-                int64_t key = 0;
-                std::memcpy(&key, &norm, sizeof(key));
-                bool emplaced = false;
-                uint8_t* slot = st.distinct_keys.TryEmplace(key, &emplaced);
-                if (emplaced) {
-                  *slot = 1;
+          while (cand_mask != 0) {
+            const auto bi = static_cast<size_t>(std::countr_zero(cand_mask));
+            cand_mask &= static_cast<uint16_t>(cand_mask - 1U);
+            const BucketPlan& bp = buckets[bi];
+            bool matched = false;
+            if (all_buckets_or_double_ranges) {
+              for (const OrDoubleRange& rng : bucket_or_ranges[bi]) {
+                const auto& cblk = get_col(rng.col);
+                if (cblk.has_null && cblk.IsNull(r)) {
+                  continue;
+                }
+                double v = 0.0;
+                const int64_t* raw_p = col_raw_ints(cblk);
+                const int64_t raw =
+                    raw_p != nullptr ? raw_p[r] : col_int_at(cblk, r);
+                std::memcpy(&v, &raw, sizeof(v));
+                if (v >= rng.lo && v <= rng.hi) {
+                  matched = true;
+                  break;
                 }
               }
             } else {
-              const int64_t iv = mcol.IntAt(r);
-              if (ms.need_sum) {
-                st.int_sum += static_cast<__int128>(iv);
-                st.sum += static_cast<double>(iv);
+              matched = eval_pred_node(bp.pred_nodes, bp.pred_root, get_col, r);
+            }
+            if (!matched) {
+              continue;
+            }
+            for (size_t m = 0; m < bp.metrics.size(); ++m) {
+              const MetricSpec& ms = bp.metrics[m];
+              const auto& mcol = get_col(ms.col);
+              if (mcol.IsNull(r)) {
+                continue;
               }
-              if (ms.need_count) {
-                ++st.count;
-              }
-              if (ms.need_distinct) {
-                bool emplaced = false;
-                uint8_t* slot = st.distinct_keys.TryEmplace(iv, &emplaced);
-                if (emplaced) {
-                  *slot = 1;
+              MetricState& st = my_buckets[bi][m];
+              if (ms.col_type == ValueType::kDouble) {
+                const int64_t raw = col_int_at(mcol, r);
+                double dv = 0.0;
+                std::memcpy(&dv, &raw, sizeof(dv));
+                if (ms.need_sum) {
+                  st.sum += dv;
+                }
+                if (ms.need_count) {
+                  ++st.count;
+                }
+                if (ms.need_distinct) {
+                  const double norm =
+                      std::isnan(dv) ? std::numeric_limits<double>::quiet_NaN()
+                                     : ((dv == 0.0) ? 0.0 : dv);
+                  int64_t key = 0;
+                  std::memcpy(&key, &norm, sizeof(key));
+                  bool emplaced = false;
+                  uint8_t* slot = st.distinct_keys.TryEmplace(key, &emplaced);
+                  if (emplaced) {
+                    *slot = 1;
+                  }
+                }
+              } else {
+                const int64_t iv = col_int_at(mcol, r);
+                if (ms.need_sum) {
+                  st.int_sum += static_cast<__int128>(iv);
+                  st.sum += static_cast<double>(iv);
+                }
+                if (ms.need_count) {
+                  ++st.count;
+                }
+                if (ms.need_distinct) {
+                  bool emplaced = false;
+                  uint8_t* slot = st.distinct_keys.TryEmplace(iv, &emplaced);
+                  if (emplaced) {
+                    *slot = 1;
+                  }
                 }
               }
             }
           }
         }
+      };
+      if (use_tlcs_stream) {
+        process_block([&](slot_t c) -> const TlcsFile::DecodedColumnChunk& {
+          return decoded.Column(col_to_needed[c]);
+        });
+      } else {
+        process_block([&](slot_t c) -> const LSTableColumnBlock& {
+          return store->blocks[b_idx].columns[c];
+        });
       }
     }
   };
 
-  if (RunParallelTasks(workers, scan_worker) != Status::kSuccess) {
+  if (RunParallelTasks(workers, scan_worker) != Status::kSuccess ||
+      tlcs_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
 

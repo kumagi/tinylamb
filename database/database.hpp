@@ -152,7 +152,7 @@ class Database final : public CatalogReader {
   // without a range-scan API.  Definitions store the defining SELECT text;
   // expansion happens at FROM-reference time (session ViewRegistry).
   static constexpr std::string_view kViewKeyPrefix = "__view\x1e";
-  static constexpr std::string_view kViewIndexKey = "__view\x1e\x01__index";
+  static constexpr std::string_view kViewIndexKey = "__view_index\x1e";
   Status PutViewDefinition(TransactionContext& ctx, std::string_view name,
                            std::string_view query_text,
                            bool replace_existing = false);

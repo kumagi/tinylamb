@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <clocale>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1032,6 +1033,35 @@ TEST(PlatformFileIoTest, UnlinkedTempFdIsCloseOnExec) {
   EXPECT_FALSE(clean_ec) << clean_ec.message();
 }
 #endif
+
+TEST(PlatformTimeFormatTest, FormatTimeIsIndependentOfAmbientLcTime) {
+  const char* prev = std::setlocale(LC_TIME, nullptr);
+  const std::string saved = prev != nullptr ? prev : "C";
+  struct LocaleRestore {
+    explicit LocaleRestore(std::string n) : name(std::move(n)) {}
+    std::string name;
+    LocaleRestore(const LocaleRestore&) = delete;
+    LocaleRestore& operator=(const LocaleRestore&) = delete;
+    LocaleRestore(LocaleRestore&&) = delete;
+    LocaleRestore& operator=(LocaleRestore&&) = delete;
+    ~LocaleRestore() { (void)std::setlocale(LC_TIME, name.c_str()); }
+  } restore{saved};
+
+  for (const char* loc : {"ja_JP.utf8", "ja_JP.UTF-8", "fr_FR.utf8",
+                          "fr_FR.UTF-8", "de_DE.utf8", "de_DE.UTF-8"}) {
+    if (std::setlocale(LC_TIME, loc) != nullptr) {
+      break;
+    }
+  }
+  struct tm tm{};
+  GmTime(0, &tm);
+  std::array<char, 64> buf{};
+
+  const size_t n = FormatTime(buf.data(), buf.size(), "%a %A %b %B %p", &tm);
+
+  ASSERT_GT(n, 0U);
+  EXPECT_EQ(std::string(buf.data(), n), "Thu Thursday Jan January AM");
+}
 
 }  // namespace
 }  // namespace tinylamb::platform

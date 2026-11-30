@@ -3890,10 +3890,44 @@ std::string SqlTypeNameForNullCast(ValueType type) {
   }
 }
 
+struct AntiJoinRightInfo {
+  std::unordered_set<std::string> relations;
+  // Relation/alias name -> base table name discovered from kScan expressions in
+  // the anti-join right subgraph.
+  std::unordered_map<std::string, std::string> relation_tables;
+  // Published output schemas discovered in the anti-join right subgraph.
+  // Empty relation name means a multi-relation schema that must match by
+  // qualified ColumnName.
+  std::vector<std::pair<std::string, Schema>> relation_schemas;
+};
+
+void CollectAntiJoinRightSubgraph(
+    const cascades::Memo& memo, cascades::GroupId group_id,
+    AntiJoinRightInfo* out, std::unordered_set<cascades::GroupId>* visited) {
+  if (!visited->insert(group_id).second || group_id >= memo.GroupCount()) {
+    return;
+  }
+  const auto& group = memo.Get(group_id);
+  const std::string single_rel =
+      group.relations.size() == 1 ? group.relations.front() : std::string();
+  for (const auto& expr : group.expressions) {
+    if (!single_rel.empty() &&
+        expr.operation == cascades::LogicalOperator::kScan &&
+        !expr.table.empty()) {
+      out->relation_tables.emplace(single_rel, expr.table);
+    }
+    if (expr.output_schema.ColumnCount() > 0) {
+      out->relation_schemas.emplace_back(single_rel, expr.output_schema);
+    }
+    for (const cascades::GroupId child : expr.children) {
+      CollectAntiJoinRightSubgraph(memo, child, out, visited);
+    }
+  }
+}
+
 void CollectAntiJoinRightRelations(
     const cascades::Memo& memo, cascades::GroupId group_id,
-    std::unordered_set<std::string>* out,
-    std::unordered_set<cascades::GroupId>* visited) {
+    AntiJoinRightInfo* out, std::unordered_set<cascades::GroupId>* visited) {
   if (!visited->insert(group_id).second || group_id >= memo.GroupCount()) {
     return;
   }
@@ -3901,8 +3935,10 @@ void CollectAntiJoinRightRelations(
     if (expr.operation == cascades::LogicalOperator::kAntiJoin &&
         expr.children.size() == 2) {
       for (const std::string& rel : memo.Get(expr.children[1]).relations) {
-        out->insert(rel);
+        out->relations.insert(rel);
       }
+      std::unordered_set<cascades::GroupId> right_visited;
+      CollectAntiJoinRightSubgraph(memo, expr.children[1], out, &right_visited);
     } else if (expr.operation == cascades::LogicalOperator::kSelection &&
                expr.children.size() == 1) {
       CollectAntiJoinRightRelations(memo, expr.children[0], out, visited);
@@ -3912,11 +3948,12 @@ void CollectAntiJoinRightRelations(
 
 // Lean proof: lean/TinylambOpt/OuterJoinToAntiJoin.lean
 // (outer_to_anti_join_aggressive)
-Expression FoldAntiJoinColumnsToNull(
-    const Expression& expr, const Schema& child_schema,
-    const std::unordered_set<std::string>& anti_right_rels,
-    const cascades::Memo& memo, const cascades::RuleContext& context,
-    bool* ok) {
+Expression FoldAntiJoinColumnsToNull(const Expression& expr,
+                                     const Schema& child_schema,
+                                     const AntiJoinRightInfo& anti_right,
+                                     const cascades::Memo& memo,
+                                     const cascades::RuleContext& context,
+                                     bool* ok) {
   if (!expr || !*ok) {
     return expr;
   }
@@ -3925,38 +3962,99 @@ Expression FoldAntiJoinColumnsToNull(
     if (col.name == "*" || child_schema.Offset(col) >= 0) {
       return expr;
     }
-    if (col.schema.empty() || !anti_right_rels.contains(col.schema)) {
+    if (col.schema.empty() || !anti_right.relations.contains(col.schema)) {
       if (child_schema.Offset(ColumnName("", col.name)) >= 0) {
         return expr;
       }
       *ok = false;
       return expr;
     }
-    ValueType col_type = ValueType::kNull;
-    // col.schema may be a query alias (e.g. `t AS a`), not a catalog name.
-    // Resolve by scanning all known schemas for a matching column name.
-    const auto& memo_schemas = memo.GetTableSchemas();
-    for (const auto& [name, schema] : memo_schemas) {
-      const int off = schema.Offset(ColumnName("", col.name));
+    const auto resolve_in_schema =
+        [&](const Schema& schema, bool allow_bare) -> std::optional<ValueType> {
+      int off = schema.Offset(col);
+      if (off < 0 && allow_bare) {
+        off = schema.Offset(ColumnName("", col.name));
+      }
       if (off >= 0) {
-        col_type = schema.GetColumn(static_cast<size_t>(off)).Type();
+        return schema.GetColumn(static_cast<size_t>(off)).Type();
+      }
+      return std::nullopt;
+    };
+    const auto& memo_schemas = memo.GetTableSchemas();
+    const auto lookup_by_name =
+        [&](const std::string& rel_name) -> std::optional<ValueType> {
+      if (const auto found = memo_schemas.find(rel_name);
+          found != memo_schemas.end()) {
+        if (const auto type = resolve_in_schema(found->second, true);
+            type.has_value()) {
+          return type;
+        }
+      }
+      if (const auto found = context.tables.find(rel_name);
+          found != context.tables.end() && found->second != nullptr) {
+        if (const auto type =
+                resolve_in_schema(found->second->GetSchema(), true);
+            type.has_value()) {
+          return type;
+        }
+      }
+      return std::nullopt;
+    };
+
+    std::optional<ValueType> resolved_type;
+    // 1. Published schemas collected directly from the anti-join right child.
+    for (const auto& [rel, schema] : anti_right.relation_schemas) {
+      if (rel == col.schema) {
+        resolved_type = resolve_in_schema(schema, true);
+      } else if (rel.empty()) {
+        resolved_type = resolve_in_schema(schema, false);
+      }
+      if (resolved_type.has_value()) {
         break;
       }
     }
-    if (col_type == ValueType::kNull) {
-      for (const auto& [name, table] : context.tables) {
-        if (!table) {
-          continue;
+    // 2. Direct relation lookup by col.schema (never scanning unrelated
+    // tables).
+    if (!resolved_type.has_value()) {
+      resolved_type = lookup_by_name(col.schema);
+    }
+    // 3. Query alias -> base table or lifted CTE schema lookup.
+    if (!resolved_type.has_value() && context.query != nullptr) {
+      if (const auto aliased = context.query->aliases_.find(col.schema);
+          aliased != context.query->aliases_.end()) {
+        resolved_type = lookup_by_name(aliased->second);
+      }
+      if (!resolved_type.has_value()) {
+        if (const auto cell =
+                context.query->lifted_ctes_.cells.find(col.schema);
+            cell != context.query->lifted_ctes_.cells.end() &&
+            cell->second != nullptr) {
+          resolved_type = resolve_in_schema(cell->second->schema, true);
         }
-        const Schema& schema = table->GetSchema();
-        const int off = schema.Offset(ColumnName("", col.name));
-        if (off >= 0) {
-          col_type = schema.GetColumn(static_cast<size_t>(off)).Type();
-          break;
+      }
+      if (!resolved_type.has_value()) {
+        if (const auto rec =
+                context.query->lifted_ctes_.recursive.find(col.schema);
+            rec != context.query->lifted_ctes_.recursive.end()) {
+          resolved_type = resolve_in_schema(rec->second.output_schema, true);
         }
       }
     }
-    const std::string type_name = SqlTypeNameForNullCast(col_type);
+    // 4. Alias -> base table mapping from kScan nodes in the anti-join right
+    // subgraph (covers memo-only callers without context.query).
+    if (!resolved_type.has_value()) {
+      if (const auto mapped = anti_right.relation_tables.find(col.schema);
+          mapped != anti_right.relation_tables.end()) {
+        resolved_type = lookup_by_name(mapped->second);
+      }
+    }
+    // Refuse to fold if the column type cannot be uniquely resolved from its
+    // own anti-join right relation.
+    if (!resolved_type.has_value()) {
+      *ok = false;
+      return expr;
+    }
+    const std::string type_name = SqlTypeNameForNullCast(*resolved_type);
     if (!type_name.empty()) {
       return std::make_shared<CastExpression>(ConstantValueExp(Value()),
                                               type_name);
@@ -3976,7 +4074,7 @@ Expression FoldAntiJoinColumnsToNull(
       return expr;
     }
     Expression folded_child = FoldAntiJoinColumnsToNull(
-        agg.Child(), child_schema, anti_right_rels, memo, context, ok);
+        agg.Child(), child_schema, anti_right, memo, context, ok);
     if (!*ok || folded_child.get() == agg.Child().get()) {
       return expr;
     }
@@ -4005,7 +4103,7 @@ Expression FoldAntiJoinColumnsToNull(
   folded_children.reserve(children.size());
   for (const Expression& child : children) {
     Expression folded = FoldAntiJoinColumnsToNull(
-        child, child_schema, anti_right_rels, memo, context, ok);
+        child, child_schema, anti_right, memo, context, ok);
     if (!*ok) {
       return expr;
     }
@@ -4315,13 +4413,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           std::vector<NamedExpression> effective_targets = logical.target_list;
           if (needs_anti_null_fold) {
-            std::unordered_set<std::string> anti_right_rels;
+            AntiJoinRightInfo anti_right;
             std::unordered_set<c::GroupId> visited;
             if (!logical.children.empty()) {
               CollectAntiJoinRightRelations(memo, logical.children[0],
-                                            &anti_right_rels, &visited);
+                                            &anti_right, &visited);
             }
-            if (anti_right_rels.empty()) {
+            if (anti_right.relations.empty()) {
               return std::vector<PlanAlternative>{};
             }
             bool ok = true;
@@ -4334,9 +4432,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                   target.name = col.ToString();
                 }
               }
-              target.expression = FoldAntiJoinColumnsToNull(
-                  target.expression, child_schema, anti_right_rels, memo,
-                  context, &ok);
+              target.expression =
+                  FoldAntiJoinColumnsToNull(target.expression, child_schema,
+                                            anti_right, memo, context, &ok);
               if (!ok) {
                 return std::vector<PlanAlternative>{};
               }
@@ -4473,17 +4571,17 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             }
           }
           if (needs_anti_null_fold) {
-            std::unordered_set<std::string> anti_right_rels;
+            AntiJoinRightInfo anti_right;
             std::unordered_set<c::GroupId> visited;
             if (!logical.children.empty()) {
               CollectAntiJoinRightRelations(memo, logical.children[0],
-                                            &anti_right_rels, &visited);
+                                            &anti_right, &visited);
             }
-            if (!anti_right_rels.empty()) {
+            if (!anti_right.relations.empty()) {
               bool ok = true;
               for (Expression& key : effective_grouping_keys) {
-                key = FoldAntiJoinColumnsToNull(
-                    key, child_schema, anti_right_rels, memo, context, &ok);
+                key = FoldAntiJoinColumnsToNull(key, child_schema, anti_right,
+                                                memo, context, &ok);
                 if (!ok) {
                   return std::vector<PlanAlternative>{};
                 }
@@ -4494,13 +4592,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                   const ColumnName& col =
                       target.expression->AsColumnValue().GetColumnName();
                   if (child_schema.Offset(col) < 0 &&
-                      anti_right_rels.contains(col.schema)) {
+                      anti_right.relations.contains(col.schema)) {
                     target.name = col.ToString();
                   }
                 }
-                target.expression = FoldAntiJoinColumnsToNull(
-                    target.expression, child_schema, anti_right_rels, memo,
-                    context, &ok);
+                target.expression =
+                    FoldAntiJoinColumnsToNull(target.expression, child_schema,
+                                              anti_right, memo, context, &ok);
                 if (!ok) {
                   return std::vector<PlanAlternative>{};
                 }

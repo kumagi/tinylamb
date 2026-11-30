@@ -134,6 +134,14 @@ std::atomic<uint64_t> g_auth_failures{0};
 void HandleClient(int client_fd, const std::string& expected_token,
                   const std::string& shm_root) {
   distcomp::TuneTcpSocket(client_fd);
+  // Bound idle unauthenticated connections so they cannot pin slots forever;
+  // cleared once the first frame authenticates.
+  struct timeval auth_timeout{};
+  auth_timeout.tv_sec = 5;
+  auth_timeout.tv_usec = 0;
+  ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &auth_timeout,
+               sizeof(auth_timeout));
+  bool authenticated = false;
   std::string req;
   while (distcomp::RecvFrame(client_fd, req)) {
     const auto* p = reinterpret_cast<const uint8_t*>(req.data());
@@ -142,19 +150,22 @@ void HandleClient(int client_fd, const std::string& expected_token,
     // The frame carries cwd/argv that are passed straight to execvp, so
     // authenticate BEFORE parsing any of it. The coordinator prepends the
     // shared secret as the first field on this TCP hop; every other caller is
-    // dropped without spawning a process, with bounded backoff to rate-limit
-    // brute-force attempts.
+    // dropped immediately without spawning a process or sleeping while holding
+    // a connection slot.
     std::string token;
     if (!distcomp::ReadStr(p, end, token) ||
         !distcomp::SecretEquals(token, expected_token)) {
       const uint64_t fails =
           g_auth_failures.fetch_add(1, std::memory_order_relaxed) + 1;
-      const uint64_t delay_ms =
-          std::min<uint64_t>(5000, 250 * std::min<uint64_t>(fails, 20));
       std::cerr << "distcomp_worker: rejecting unauthenticated request on fd "
-                << client_fd << " (backoff " << delay_ms << "ms)\n";
-      std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                << client_fd << " (auth_failures=" << fails << ")\n";
       break;
+    }
+    if (!authenticated) {
+      authenticated = true;
+      struct timeval no_timeout{};
+      ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout,
+                   sizeof(no_timeout));
     }
     g_auth_failures.store(0, std::memory_order_relaxed);
 

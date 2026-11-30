@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,6 +10,8 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Pair_9cf32c2898
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (contains_step_one)
+
 def progVal (a : Progression) (k : Nat) : Int := a.lo + (k : Int) * a.step
 
 def progMem (a : Progression) (v : Int) : Prop :=
@@ -219,33 +222,6 @@ theorem contains_iff_mem (a : Progression) (v : Int) :
         rw [beq_iff_eq]
         apply Int.emod_eq_zero_of_dvd
         exact ⟨(k : Int), Int.mul_comm _ _⟩
-
-theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  rw [contains_iff_mem]
-  unfold progMem progVal
-  simp only
-  constructor
-  · rintro ⟨k, hk, hv⟩
-    refine ⟨?_, ?_, ?_⟩
-    · omega
-    · rw [hv]
-      simp
-      exact Int.le_add_of_nonneg_right (Int.natCast_nonneg k)
-    · rw [hv]
-      simp
-      have hk' : (k : Int) < (n : Int) := by exact_mod_cast hk
-      omega
-  · rintro ⟨hn, hlo, hlt⟩
-    let k := (v - lo).toNat
-    have hnon : 0 ≤ v - lo := by omega
-    have hkcast : (k : Int) = v - lo := Int.toNat_of_nonneg hnon
-    have hklt : k < n := by
-      have h' : (k : Int) < (n : Int) := by rw [hkcast]; exact hlt
-      exact_mod_cast h'
-    refine ⟨k, hklt, ?_⟩
-    simp
-    omega
 
 theorem common_gap_dvd (a b : Progression) (v : Int)
     (ha : contains a v = true) (hb : contains b v = true) :

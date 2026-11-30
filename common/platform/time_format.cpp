@@ -19,11 +19,19 @@
 #include <array>
 #include <cctype>
 #include <climits>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
+
+#ifndef _WIN32
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+#endif
 
 #include "common/platform/os.hpp"
 #include "common/string_util.hpp"
@@ -123,6 +131,37 @@ bool LocalTime(std::time_t seconds, struct tm* out) {
 #endif
 }
 
+namespace {
+
+// Pin strftime formatting to the C/POSIX locale so SQL formatting
+// (FORMAT_TIMESTAMP / FORMAT_DATETIME / FORMAT_DATE) is independent of any
+// ambient LC_TIME set by an embedding host application.
+size_t StrftimeCLocale(char* out, size_t size, const char* format,
+                       const struct tm* tm) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+#ifdef _WIN32
+  static const _locale_t kCLocale = ::_create_locale(LC_ALL, "C");
+  if (kCLocale != nullptr) {
+    return ::_strftime_l(out, size, format, tm, kCLocale);
+  }
+#else
+  static const locale_t kCLocale =
+      ::newlocale(LC_ALL_MASK, "C", static_cast<locale_t>(0));
+  if (kCLocale != static_cast<locale_t>(0)) {
+    return ::strftime_l(out, size, format, tm, kCLocale);
+  }
+#endif
+  return std::strftime(out, size, format, tm);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+}
+
+}  // namespace
+
 #ifdef __GLIBC__
 
 const char* ParseTime(const char* input, const char* format, struct tm* tm) {
@@ -134,14 +173,7 @@ const char* ParseTime(const char* input, const char* format, struct tm* tm) {
 
 size_t FormatTime(char* out, size_t size, const char* format,
                   const struct tm* tm) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-  return std::strftime(out, size, format, tm);
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+  return StrftimeCLocale(out, size, format, tm);
 }
 
 long TmGmtoff(const struct tm* tm) noexcept { return tm->tm_gmtoff; }
@@ -661,14 +693,7 @@ size_t FormatTime(char* out, size_t size, const char* format,
     if (size > 0 && out != nullptr) out[0] = '\0';
     return 0;
   }
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-  return std::strftime(out, size, expanded.c_str(), tm);
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+  return StrftimeCLocale(out, size, expanded.c_str(), tm);
 } catch (const std::bad_alloc&) {
   if (size > 0 && out != nullptr) {
     out[0] = '\0';

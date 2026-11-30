@@ -42,7 +42,11 @@ class EvaluationContext;
 
 class TransactionContext {
  public:
-  ~TransactionContext() = default;
+  ~TransactionContext() {
+    if (!txn_.IsFinished() && txn_.IsCatalogDirty()) {
+      (void)Abort();
+    }
+  }
   TransactionContext(Transaction&& txn, CatalogReader* catalog)
       : txn_(std::move(txn)), catalog_(catalog) {}
   TransactionContext(const TransactionContext&) = delete;
@@ -99,25 +103,26 @@ class TransactionContext {
   StatusOr<std::shared_ptr<TableStatistics>> GetStats(
       std::string_view table_name);
 
-  Status PreCommit() { return txn_.PreCommit(); }
+  Status PreCommit() {
+    const bool catalog_dirty = txn_.IsCatalogDirty();
+    Status status = txn_.PreCommit();
+    if (status != Status::kSuccess) {
+      InvalidateAfterAbort(catalog_dirty);
+    }
+    return status;
+  }
   StatusOr<lsn_t> PrepareCommitForDurableReply() {
-    return txn_.PrepareCommitForDurableReply();
+    const bool catalog_dirty = txn_.IsCatalogDirty();
+    StatusOr<lsn_t> result = txn_.PrepareCommitForDurableReply();
+    if (!result.HasValue()) {
+      InvalidateAfterAbort(catalog_dirty);
+    }
+    return result;
   }
   Status Abort() {
     const bool catalog_dirty = txn_.IsCatalogDirty();
     Status status = txn_.Abort();
-    {
-      std::scoped_lock lock(cache_mutex_);
-      tables_.clear();
-      stats_.clear();
-    }
-    // T485: the rollback revives (or drops) uncommitted catalog entries,
-    // but the epoch counter never unwinds -- without the bump, a stamp
-    // taken from the transaction-local view would keep claiming that
-    // vanished state.
-    if (catalog_dirty && catalog_ != nullptr) {
-      catalog_->BumpCatalogEpoch();
-    }
+    InvalidateAfterAbort(catalog_dirty);
     return status;
   }
   // True once the underlying transaction committed or aborted.
@@ -177,6 +182,20 @@ class TransactionContext {
   std::unordered_map<std::string, std::shared_ptr<TableStatistics>> stats_;
 
  private:
+  void InvalidateAfterAbort(bool catalog_dirty) {
+    {
+      std::scoped_lock lock(cache_mutex_);
+      tables_.clear();
+      stats_.clear();
+    }
+    // T485: the rollback revives (or drops) uncommitted catalog entries,
+    // but the epoch counter never unwinds -- without the bump, a stamp
+    // taken from the transaction-local view would keep claiming that
+    // vanished state.
+    if (catalog_dirty && catalog_ != nullptr) {
+      catalog_->BumpCatalogEpoch();
+    }
+  }
   static bool LookupThreadRuntimeOverride(
       const TransactionContext* owner,
       relational_detail::ExecutionRuntime** out);

@@ -479,8 +479,18 @@ uint64_t CountLines(const fs::path& path) {
 }
 
 uint64_t ScaledRows(uint64_t sf1_rows, double scale_factor) {
-  return static_cast<uint64_t>(static_cast<long double>(sf1_rows) *
-                               scale_factor);
+  // Match DBGEN's exact scaling rules: fractional scale factors < 1.0 scale in
+  // per-mille increments (clamped to >= 1 row), while scale factors >= 1.0
+  // truncate to an integer factor.
+  if (scale_factor < 1.0) {
+    const uint64_t per_mille =
+        static_cast<uint64_t>(static_cast<int>(1000.0 * scale_factor));
+    const uint64_t scaled = (sf1_rows * per_mille) / 1000;
+    return scaled > 0 ? scaled : 1;
+  }
+  const uint64_t integer_sf =
+      static_cast<uint64_t>(static_cast<long>(scale_factor));
+  return sf1_rows * integer_sf;
 }
 
 bool ValidateGeneratedData(const Options& options,

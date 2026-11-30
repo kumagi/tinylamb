@@ -2495,10 +2495,38 @@ bool TryParallelTableScan(
         }
         std::vector<uint8_t> out_needed_by_filter(out_cols, 0);
         if (tlcs_post_filter_ok && scan_filter != nullptr) {
-          bool has_any_residual = !scan_filter->residual.empty();
+          bool unresolved_residual = false;
           auto mark_col = [&](slot_t c) {
             if (c < out_cols) {
               out_needed_by_filter[c] = 1;
+            }
+          };
+          auto mark_expr_cols = [&](const Expression& root) {
+            std::vector<const ExpressionBase*> stack;
+            if (root) {
+              stack.push_back(root.get());
+            }
+            while (!stack.empty() && !unresolved_residual) {
+              const ExpressionBase* node = stack.back();
+              stack.pop_back();
+              if (node->Type() == TypeTag::kQueryExp) {
+                unresolved_residual = true;
+                break;
+              }
+              for (const ColumnName& cn : node->TouchedColumns()) {
+                bool found = false;
+                for (size_t k = 0; k < out_cols; ++k) {
+                  if (IdentifierEquals(result_schema.GetColumn(k).Name().name,
+                                       cn.name)) {
+                    out_needed_by_filter[k] = 1;
+                    found = true;
+                  }
+                }
+                if (!found) {
+                  unresolved_residual = true;
+                  break;
+                }
+              }
             }
           };
           auto mark_simple = [&](const SimpleComparePredicate& sp) {
@@ -2525,9 +2553,12 @@ bool TryParallelTableScan(
           for (const auto& pm : scan_filter->prebuilt_membership) {
             mark_pm(pm);
           }
+          for (const auto& rex : scan_filter->residual) {
+            mark_expr_cols(rex);
+          }
           for (const auto& br : scan_filter->disjunctive_branches) {
-            if (!br.residual.empty()) {
-              has_any_residual = true;
+            for (const auto& rex : br.residual) {
+              mark_expr_cols(rex);
             }
             for (const auto& sp : br.simple) {
               mark_simple(sp);
@@ -2539,7 +2570,7 @@ bool TryParallelTableScan(
               mark_pm(pm);
             }
           }
-          if (has_any_residual) {
+          if (unresolved_residual) {
             out_needed_by_filter.assign(out_cols, 1);
           }
         }
@@ -2624,11 +2655,21 @@ bool TryParallelTableScan(
           Row post_row(tlcs_post_filter_ok ? std::vector<Value>(out_cols)
                                            : std::vector<Value>{});
           ColumnLookupCache post_lookup_cache;
+          size_t tlcs_row_bytes = 0;
+          for (size_t k = 0; k < out_cols; ++k) {
+            const ValueType vt = result_schema.GetColumn(k).Type();
+            tlcs_row_bytes +=
+                (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+                 vt == ValueType::kDouble)
+                    ? size_t{9}
+                    : size_t{32};
+          }
+          tlcs_row_bytes = std::max<size_t>(8, tlcs_row_bytes);
           auto flush_chunk = [&]() -> bool {
             if (!cur_init || cur_chunk.rows == 0) {
               return true;
             }
-            const size_t approx_bytes = cur_chunk.rows * out_cols * 16;
+            const size_t approx_bytes = cur_chunk.rows * tlcs_row_bytes;
             if (!t_charges[w].TryAdd(approx_bytes)) {
               abort_tlcs.store(true, std::memory_order_relaxed);
               return false;
@@ -2670,8 +2711,8 @@ bool TryParallelTableScan(
               // Decode all stage1 + stage2 columns directly; all rows pass.
               if (!stage1_cols.empty()) {
                 const Status st = clean_tlcs->DecodeBlockColumns(
-                    b, stage1_cols, table.GetSchema(), &blk1, true,
-                    &io_scratch);
+                    b, stage1_cols, table.GetSchema(), &blk1, true, &io_scratch,
+                    /*allow_zero_copy_cache=*/true);
                 if (!st.ok()) {
                   std::scoped_lock lk(tlcs_err_mu);
                   if (tlcs_err.ok()) {
@@ -2684,8 +2725,8 @@ bool TryParallelTableScan(
               }
               if (!stage2_cols.empty()) {
                 const Status st = clean_tlcs->DecodeBlockColumns(
-                    b, stage2_cols, table.GetSchema(), &blk2, true,
-                    &io_scratch);
+                    b, stage2_cols, table.GetSchema(), &blk2, true, &io_scratch,
+                    /*allow_zero_copy_cache=*/true);
                 if (!st.ok()) {
                   std::scoped_lock lk(tlcs_err_mu);
                   if (tlcs_err.ok()) {
@@ -2704,7 +2745,8 @@ bool TryParallelTableScan(
             } else {
               // Stage 1: decode filter columns only.
               const Status st1 = clean_tlcs->DecodeBlockColumns(
-                  b, stage1_cols, table.GetSchema(), &blk1, true, &io_scratch);
+                  b, stage1_cols, table.GetSchema(), &blk1, true, &io_scratch,
+                  /*allow_zero_copy_cache=*/true);
               if (!st1.ok()) {
                 std::scoped_lock lk(tlcs_err_mu);
                 if (tlcs_err.ok()) {
@@ -2721,7 +2763,7 @@ bool TryParallelTableScan(
               sel.resize(rc);
               size_t sel_n = 0;
               if (runtime_filter != nullptr) {
-                const auto& rf_col = blk1.columns[0];
+                const auto& rf_col = blk1.Column(0);
                 const int64_t* rf_cells = rf_col.int_cells.data();
                 if (!rf_col.has_null && rf_has_dense) {
                   const auto lo_u = static_cast<uint64_t>(rf_lo);
@@ -2757,7 +2799,7 @@ bool TryParallelTableScan(
                 const auto s1_idx = static_cast<size_t>(
                     std::distance(stage1_cols.begin(),
                                   std::ranges::find(stage1_cols, ef_col)));
-                const auto& ecol = blk1.columns[s1_idx];
+                const auto& ecol = blk1.Column(s1_idx);
                 const int64_t* ecells = ecol.int_cells.data();
                 size_t out_n = 0;
                 if (!ecol.has_null && ef_rf->has_dense_bits()) {
@@ -2799,7 +2841,7 @@ bool TryParallelTableScan(
                   const auto s1_idx = static_cast<size_t>(
                       std::distance(stage1_cols.begin(),
                                     std::ranges::find(stage1_cols, pk.column)));
-                  const auto& pcol = blk1.columns[s1_idx];
+                  const auto& pcol = blk1.Column(s1_idx);
                   const int64_t* pcells = pcol.int_cells.data();
                   const int64_t rhs = pk.constant;
                   size_t out_n = 0;
@@ -2909,6 +2951,7 @@ bool TryParallelTableScan(
                     // kXorDouble): sparse-gather each gatherable column in
                     // O(|sel|) and full-decode only the remaining column(s).
                     blk2.columns.resize(stage2_cols.size());
+                    blk2.cached_columns.assign(stage2_cols.size(), nullptr);
                     fallback_s2_cols.clear();
                     fallback_s2_pos.clear();
                     for (size_t j = 0; j < stage2_cols.size(); ++j) {
@@ -2925,7 +2968,8 @@ bool TryParallelTableScan(
                     if (!fallback_s2_cols.empty()) {
                       const Status st2 = clean_tlcs->DecodeBlockColumns(
                           b, fallback_s2_cols, table.GetSchema(), &blk_tmp,
-                          true, &io_scratch);
+                          true, &io_scratch,
+                          /*allow_zero_copy_cache=*/true);
                       if (!st2.ok()) {
                         std::scoped_lock lk(tlcs_err_mu);
                         if (tlcs_err.ok()) {
@@ -2935,8 +2979,14 @@ bool TryParallelTableScan(
                         return;
                       }
                       for (size_t fi = 0; fi < fallback_s2_pos.size(); ++fi) {
-                        blk2.columns[fallback_s2_pos[fi]] =
-                            std::move(blk_tmp.columns[fi]);
+                        const size_t pos = fallback_s2_pos[fi];
+                        if (fi < blk_tmp.cached_columns.size() &&
+                            blk_tmp.cached_columns[fi] != nullptr) {
+                          blk2.cached_columns[pos] =
+                              std::move(blk_tmp.cached_columns[fi]);
+                        } else {
+                          blk2.columns[pos] = std::move(blk_tmp.columns[fi]);
+                        }
                       }
                     }
                     stage2_gathered = true;  // handled per-column above
@@ -2945,7 +2995,7 @@ bool TryParallelTableScan(
                 if (!stage2_gathered) {
                   const Status st2 = clean_tlcs->DecodeBlockColumns(
                       b, stage2_cols, table.GetSchema(), &blk2, true,
-                      &io_scratch);
+                      &io_scratch, /*allow_zero_copy_cache=*/true);
                   if (!st2.ok()) {
                     std::scoped_lock lk(tlcs_err_mu);
                     if (tlcs_err.ok()) {
@@ -2967,8 +3017,8 @@ bool TryParallelTableScan(
                     continue;
                   }
                   const TlcsFile::DecodedColumnChunk& src =
-                      out_stage[k] == 1 ? blk1.columns[out_stage_idx[k]]
-                                        : blk2.columns[out_stage_idx[k]];
+                      out_stage[k] == 1 ? blk1.Column(out_stage_idx[k])
+                                        : blk2.Column(out_stage_idx[k]);
                   const uint32_t r =
                       (out_stage[k] == 2 &&
                        stage2_col_gathered[out_stage_idx[k]] != 0)
@@ -3025,6 +3075,7 @@ bool TryParallelTableScan(
                     stage3_col_gathered.assign(stage3_cols.size(), 1);
                   } else if (stage3_cols.size() > 1) {
                     blk3.columns.resize(stage3_cols.size());
+                    blk3.cached_columns.assign(stage3_cols.size(), nullptr);
                     fallback_s2_cols.clear();
                     fallback_s2_pos.clear();
                     for (size_t j = 0; j < stage3_cols.size(); ++j) {
@@ -3042,7 +3093,8 @@ bool TryParallelTableScan(
                     if (!fallback_s2_cols.empty()) {
                       const Status st3 = clean_tlcs->DecodeBlockColumns(
                           b, fallback_s2_cols, table.GetSchema(), &blk_tmp,
-                          true, &io_scratch);
+                          true, &io_scratch,
+                          /*allow_zero_copy_cache=*/true);
                       if (!st3.ok()) {
                         std::scoped_lock lk(tlcs_err_mu);
                         if (tlcs_err.ok()) {
@@ -3052,8 +3104,14 @@ bool TryParallelTableScan(
                         return;
                       }
                       for (size_t fi = 0; fi < fallback_s2_pos.size(); ++fi) {
-                        blk3.columns[fallback_s2_pos[fi]] =
-                            std::move(blk_tmp.columns[fi]);
+                        const size_t pos = fallback_s2_pos[fi];
+                        if (fi < blk_tmp.cached_columns.size() &&
+                            blk_tmp.cached_columns[fi] != nullptr) {
+                          blk3.cached_columns[pos] =
+                              std::move(blk_tmp.cached_columns[fi]);
+                        } else {
+                          blk3.columns[pos] = std::move(blk_tmp.columns[fi]);
+                        }
                       }
                     }
                     s3_done = true;
@@ -3062,7 +3120,7 @@ bool TryParallelTableScan(
                 if (!s3_done) {
                   const Status st3 = clean_tlcs->DecodeBlockColumns(
                       b, stage3_cols, table.GetSchema(), &blk3, true,
-                      &io_scratch);
+                      &io_scratch, /*allow_zero_copy_cache=*/true);
                   if (!st3.ok()) {
                     std::scoped_lock lk(tlcs_err_mu);
                     if (tlcs_err.ok()) {
@@ -3082,9 +3140,9 @@ bool TryParallelTableScan(
                   const int8_t stg = out_stage[k];
                   const size_t sidx = out_stage_idx[k];
                   const TlcsFile::DecodedColumnChunk& src =
-                      stg == 1 ? blk1.columns[sidx]
-                               : (stg == 2 ? blk2.columns[sidx]
-                                           : blk3.columns[sidx]);
+                      stg == 1
+                          ? blk1.Column(sidx)
+                          : (stg == 2 ? blk2.Column(sidx) : blk3.Column(sidx));
                   const uint32_t r =
                       stg == 1 ? sel_passed_row[j]
                                : (stg == 2 ? (stage2_col_gathered[sidx] != 0
@@ -3133,8 +3191,8 @@ bool TryParallelTableScan(
             const size_t prev_rows = cur_chunk.rows;
             for (size_t k = 0; k < out_cols; ++k) {
               const TlcsFile::DecodedColumnChunk& src =
-                  out_in_stage1[k] != 0 ? blk1.columns[out_stage_idx[k]]
-                                        : blk2.columns[out_stage_idx[k]];
+                  out_in_stage1[k] != 0 ? blk1.Column(out_stage_idx[k])
+                                        : blk2.Column(out_stage_idx[k]);
               const bool src_dense =
                   select_all || (out_in_stage1[k] == 0 &&
                                  stage2_col_gathered[out_stage_idx[k]] != 0);
@@ -3230,9 +3288,9 @@ bool TryParallelTableScan(
             // NOLINTNEXTLINE(cert-err33-c)
             std::fprintf(stderr,
                          "[scan-tlcs] blocks=%u out_cols=%zu stage1=%zu "
-                         "stage2=%zu ms=%.2f\n",
+                         "stage2=%zu stage3=%zu ms=%.2f\n",
                          total_blocks, out_cols, stage1_cols.size(),
-                         stage2_cols.size(), tlcs_ms);
+                         stage2_cols.size(), stage3_cols.size(), tlcs_ms);
           }
           auto merged = std::make_shared<ColumnarTable>();
           uint64_t total_seen = 0;
@@ -3507,7 +3565,9 @@ bool TryParallelTableScan(
                                  : result_schema;
   const size_t est_cols = est_schema.ColumnCount();
   size_t est_row_bytes = std::max<size_t>(64, est_cols * size_t{24});
-  if (columnar_output && lstable_store != nullptr) {
+  if (columnar_output && (lstable_store != nullptr ||
+                          (pushed_projection == nullptr &&
+                           morsel_schema_batch_ok && morsel_filter_batch_ok))) {
     size_t col_bytes = 0;
     for (size_t c = 0; c < est_cols; ++c) {
       const ValueType vt = est_schema.GetColumn(c).Type();

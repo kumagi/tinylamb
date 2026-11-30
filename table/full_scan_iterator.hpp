@@ -357,7 +357,7 @@ class FullScanIterator : public IteratorBase {
 
   const Table* table_;
   Transaction* txn_;
-  RowPosition pos_;
+  mutable RowPosition pos_;
   mutable Row current_row_;
   TableLease table_lease_;
   std::unique_ptr<PageRef> page_;

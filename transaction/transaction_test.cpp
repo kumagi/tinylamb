@@ -638,10 +638,22 @@ TEST_F(TransactionTest, DefaultTransactionRegisterVersionWriteIsNoop) {
   Transaction txn;
   const RowPosition rp(13, 2);
   // Act + Assert -- version writes without a manager are silently ignored
-  EXPECT_NO_FATAL_FAILURE(
-      txn.RegisterVersionWrite(rp, std::nullopt, std::string_view("after")));
-  EXPECT_NO_FATAL_FAILURE(
-      txn.RegisterVersionWrite(rp, std::string_view("before"), std::nullopt));
+  EXPECT_EQ(
+      txn.RegisterVersionWrite(rp, std::nullopt, std::string_view("after")),
+      Status::kSuccess);
+  EXPECT_EQ(
+      txn.RegisterVersionWrite(rp, std::string_view("before"), std::nullopt),
+      Status::kSuccess);
+}
+
+TEST_F(TransactionTest, RegisterVersionWriteWithoutIntentReturnsCorrupt) {
+  Transaction txn = tm_->Begin();
+  const RowPosition rp(13, 9);
+
+  const Status st = txn.RegisterVersionWrite(rp, std::nullopt,
+                                             std::string_view("unreserved"));
+
+  EXPECT_EQ(st, Status::kCorrupt);
 }
 
 TEST_F(TransactionTest, CancelStagedVersionReleasesPayloadAccounting) {

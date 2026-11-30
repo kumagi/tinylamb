@@ -236,6 +236,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     uint32_t row_count{0};
     std::vector<slot_t> column_ids;
     std::vector<DecodedColumnChunk> columns;
+    std::vector<std::shared_ptr<const DecodedColumnChunk>> cached_columns;
+
+    [[nodiscard]] const DecodedColumnChunk& Column(size_t i) const noexcept {
+      return (i < cached_columns.size() && cached_columns[i] != nullptr)
+                 ? *cached_columns[i]
+                 : columns[i];
+    }
   };
 
   TlcsFile() = default;
@@ -346,7 +353,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       uint32_t block_idx, std::span<const slot_t> column_ids,
       const Schema& schema, DecodedBlock* out,
       bool materialize_dict_ints = true,
-      std::vector<uint8_t>* io_scratch = nullptr) const;
+      std::vector<uint8_t>* io_scratch = nullptr,
+      bool allow_zero_copy_cache = false) const;
   // When varchar_rows is nonempty, only those row ordinals need VARCHAR
   // bytes. It must be strictly increasing. Numeric columns and null bitmaps
   // are still decoded for the full block.
@@ -356,7 +364,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       std::vector<uint8_t>* io_scratch,
       std::span<const uint8_t> varchar_lengths_only,
       bool read_projected_streams_directly = false,
-      std::span<const uint32_t> varchar_rows = {}) const;
+      std::span<const uint32_t> varchar_rows = {},
+      bool allow_zero_copy_cache = false) const;
 
   // Sparse O(|rows|) direct gather from resident mmap for fixed-width numeric
   // encodings (kFor, kRawDouble, non-varchar kNarrowDict). Returns true on

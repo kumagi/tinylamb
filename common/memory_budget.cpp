@@ -847,7 +847,34 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
     return true;
   }
   if (!tl_in_reclaim_hook) {
-    (void)InvokeReclaimHooks(bytes);
+    size_t reclaim_target = bytes;
+    const size_t soft = SoftLimit();
+    if (soft > 0) {
+      const size_t u = total_used_.load(std::memory_order_acquire);
+      const size_t protected_other = ProtectedFloorForOthers(pool);
+      const size_t avail_after_u = soft > u ? soft - u : 0;
+      const size_t overshoot =
+          (u > soft ? u - soft : 0) + (protected_other > avail_after_u
+                                           ? protected_other - avail_after_u
+                                           : 0);
+      const size_t need = overshoot > std::numeric_limits<size_t>::max() - bytes
+                              ? std::numeric_limits<size_t>::max()
+                              : overshoot + bytes;
+      reclaim_target = std::max(reclaim_target, need);
+    }
+    if (check_rss_pressure_.load(std::memory_order_acquire)) {
+      const uint64_t rss = CachedRssBytes();
+      const size_t rss_soft = RssWarnLimit();
+      if (rss_soft > 0 && rss > rss_soft) {
+        const size_t rss_over = static_cast<size_t>(rss - rss_soft);
+        const size_t need =
+            rss_over > std::numeric_limits<size_t>::max() - bytes
+                ? std::numeric_limits<size_t>::max()
+                : rss_over + bytes;
+        reclaim_target = std::max(reclaim_target, need);
+      }
+    }
+    (void)InvokeReclaimHooks(reclaim_target);
     if (TryReserve(pool, bytes, /*respect_soft_limit=*/true)) {
       return true;
     }

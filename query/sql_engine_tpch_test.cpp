@@ -48,7 +48,7 @@ constexpr std::array<std::string_view, 22> kTpchQueries = {
       avg(l_quantity) AS avg_qty, avg(l_extendedprice) AS avg_price,
       avg(l_discount) AS avg_disc, COUNT(*) AS count_order
       FROM lineitem
-      WHERE l_shipdate <= date_sub(date '1998-12-01', INTERVAL 74 day)
+      WHERE l_shipdate <= date_sub(date '1998-12-01', INTERVAL 90 day)
       GROUP BY l_returnflag, l_linestatus
       ORDER BY l_returnflag, l_linestatus;)sql",
     R"sql(SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address,
@@ -203,7 +203,7 @@ constexpr std::array<std::string_view, 22> kTpchQueries = {
       sum(l_quantity) FROM customer, orders, lineitem
       WHERE o_orderkey IN
         (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey
-         HAVING sum(l_quantity) > 230)
+         HAVING sum(l_quantity) > 300)
       AND c_custkey = o_custkey
       AND o_orderkey = l_orderkey
       GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice

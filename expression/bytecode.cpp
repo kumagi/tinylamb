@@ -2551,8 +2551,15 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
             // (Value(op == kOr)); replace the raw truthy operand so e.g.
             // `(-1 OR x)` yields TRUE, not -1.
             stack.back() = Value(instruction.opcode == BytecodeOp::kJumpIfTrue);
-            pc += static_cast<size_t>(instruction.jump_target);
-            --pc;  // the for-loop ++pc lands on the target.
+            const int64_t target =
+                static_cast<int64_t>(pc) +
+                static_cast<int64_t>(instruction.jump_target);
+            if (instruction.jump_target <= 0 || target < 1 ||
+                static_cast<size_t>(target) > instructions_.size()) {
+              return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+            }
+            pc = static_cast<size_t>(target) -
+                 1;  // for-loop ++pc lands on target.
           }
           break;
         }
@@ -2562,14 +2569,26 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
                                "bytecode stack underflow");
           }
           if (!stack.back().IsNull()) {
-            pc += static_cast<size_t>(instruction.jump_target);
-            --pc;
+            const int64_t target =
+                static_cast<int64_t>(pc) +
+                static_cast<int64_t>(instruction.jump_target);
+            if (instruction.jump_target <= 0 || target < 1 ||
+                static_cast<size_t>(target) > instructions_.size()) {
+              return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+            }
+            pc = static_cast<size_t>(target) - 1;
           }
           break;
-        case BytecodeOp::kJump:
-          pc += static_cast<size_t>(instruction.jump_target);
-          --pc;
+        case BytecodeOp::kJump: {
+          const int64_t target = static_cast<int64_t>(pc) +
+                                 static_cast<int64_t>(instruction.jump_target);
+          if (instruction.jump_target <= 0 || target < 1 ||
+              static_cast<size_t>(target) > instructions_.size()) {
+            return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+          }
+          pc = static_cast<size_t>(target) - 1;
           break;
+        }
         case BytecodeOp::kBinaryInt64:
         case BytecodeOp::kBinaryDouble:
         case BytecodeOp::kBinaryVarchar:
@@ -2850,8 +2869,13 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
           // Match the AST: a short-circuit AND/OR evaluates to a normalized
           // BOOLEAN, never the raw truthy operand value.
           stack.back() = Value(instruction.opcode == BytecodeOp::kJumpIfTrue);
-          pc += static_cast<size_t>(instruction.jump_target);
-          --pc;
+          const int64_t target = static_cast<int64_t>(pc) +
+                                 static_cast<int64_t>(instruction.jump_target);
+          if (instruction.jump_target <= 0 || target < 1 ||
+              static_cast<size_t>(target) > instructions_.size()) {
+            return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+          }
+          pc = static_cast<size_t>(target) - 1;
         }
         break;
       }
@@ -2860,14 +2884,25 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
         if (!stack.back().IsNull()) {
-          pc += static_cast<size_t>(instruction.jump_target);
-          --pc;
+          const int64_t target = static_cast<int64_t>(pc) +
+                                 static_cast<int64_t>(instruction.jump_target);
+          if (instruction.jump_target <= 0 || target < 1 ||
+              static_cast<size_t>(target) > instructions_.size()) {
+            return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+          }
+          pc = static_cast<size_t>(target) - 1;
         }
         break;
-      case BytecodeOp::kJump:
-        pc += static_cast<size_t>(instruction.jump_target);
-        --pc;
+      case BytecodeOp::kJump: {
+        const int64_t target = static_cast<int64_t>(pc) +
+                               static_cast<int64_t>(instruction.jump_target);
+        if (instruction.jump_target <= 0 || target < 1 ||
+            static_cast<size_t>(target) > instructions_.size()) {
+          return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+        }
+        pc = static_cast<size_t>(target) - 1;
         break;
+      }
       case BytecodeOp::kBinaryInt64:
       case BytecodeOp::kBinaryDouble:
       case BytecodeOp::kBinaryVarchar:
@@ -3220,7 +3255,7 @@ FastEvalStatus ExecuteFastProgram(
     return FastEvalStatus::kError;
   };
   const auto jump = [&](int32_t offset, size_t* pc) {
-    if (offset == 0) {
+    if (offset <= 0) {
       return false;
     }
     const int64_t target =
@@ -3594,6 +3629,12 @@ FastEvalStatus ExecuteFastProgram(
             continue;
           }
           case UnaryOperation::kNot:
+            // Match TryEvaluateUnary's BOOL domain: NULL and INT64 0 or 1.
+            if (!child.is_null && (child.type != ValueType::kInt64 ||
+                                   child.bits < 0 || child.bits > 1)) {
+              return push_error(StatusCode::kInvalidArgument,
+                                "NOT requires a BOOL operand");
+            }
             if (child.is_null) {
               push_null(stack);
             } else {

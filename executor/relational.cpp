@@ -1291,6 +1291,12 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     if (lex_prefix) {
       return std::move(*lex_prefix);
     }
+    ASSIGN_OR_RETURN(std::optional<Relation>, rollup_prefix,
+                     TryExecuteRollupPartitionPrefixTopK(
+                         context, statement, inherited_ctes, columnar_output));
+    if (rollup_prefix) {
+      return std::move(*rollup_prefix);
+    }
   }
   // Apply relational boundary rewrites before loading sources.  Correlated
   // invocations must keep their original scope, while top-level derived
@@ -1343,6 +1349,12 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         TryExecuteSurrogateIntersectCount(context, statement, inherited_ctes));
     if (surr_isect) {
       return std::move(*surr_isect);
+    }
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, surr_pivot,
+        TryExecuteSurrogateChannelPivot(context, statement, inherited_ctes));
+    if (surr_pivot) {
+      return std::move(*surr_pivot);
     }
     ASSIGN_OR_RETURN(std::optional<Relation>, two_pass_avg,
                      TryExecuteTwoPassGroupAvgThreshold(

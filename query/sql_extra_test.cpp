@@ -1223,4 +1223,73 @@ TEST_F(SqlUdfTest, QualifiedStarOverDerivedSource) {
   EXPECT_EQ(filtered[0][1], Value(int64_t{9}));
 }
 
+TEST_F(SqlUdfTest, PersistentCreateViewDoesNotClobberTempView) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP VIEW v_shadow AS SELECT 1 AS a");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE VIEW v_shadow AS SELECT 2 AS a");
+
+  const auto during =
+      RunSql(engine_.get(), context_.get(), "SELECT a FROM v_shadow");
+  ASSERT_EQ(during.size(), 1U);
+  EXPECT_EQ(during[0][0], Value(int64_t{1}));
+
+  RunSql(engine_.get(), context_.get(), "DROP VIEW v_shadow");
+  const auto after_drop_temp =
+      RunSql(engine_.get(), context_.get(), "SELECT a FROM v_shadow");
+  ASSERT_EQ(after_drop_temp.size(), 1U);
+  EXPECT_EQ(after_drop_temp[0][0], Value(int64_t{2}));
+}
+
+TEST_F(SqlUdfTest, HashCommentBeforeExplainAndAnalyze) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE hc_t (id INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO hc_t VALUES (1)");
+
+  const auto explained =
+      RunSql(engine_.get(), context_.get(), "# note\nEXPLAIN SELECT 1");
+  EXPECT_FALSE(explained.empty());
+
+  const auto analyzed =
+      RunSql(engine_.get(), context_.get(), "# note\nANALYZE hc_t # trailing");
+  EXPECT_FALSE(analyzed.empty());
+}
+
+TEST_F(SqlUdfTest, NestedWithShadowingNotInlinedAsOuterCte) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE cte_s (x INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO cte_s VALUES (1), (2)");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "WITH c AS (SELECT x FROM cte_s) "
+             "SELECT * FROM (WITH c AS (SELECT 10 AS x) SELECT * FROM c) d");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+}
+
+TEST_F(SqlUdfTest, DmlWhereNonFoldableSubqueryUsesRelationalEval) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dml_sq (id INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dml_sq VALUES (1, 0), (2, 0)");
+
+  RunSql(
+      engine_.get(), context_.get(),
+      "UPDATE dml_sq SET v = 4 "
+      "WHERE EXISTS (SELECT 1 FROM (SELECT 2 AS x) q WHERE q.x = dml_sq.id)");
+  const auto after_update = RunSql(engine_.get(), context_.get(),
+                                   "SELECT id, v FROM dml_sq ORDER BY id");
+  ASSERT_EQ(after_update.size(), 2U);
+  EXPECT_EQ(after_update[0][1], Value(int64_t{0}));
+  EXPECT_EQ(after_update[1][1], Value(int64_t{4}));
+
+  RunSql(
+      engine_.get(), context_.get(),
+      "DELETE FROM dml_sq "
+      "WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS x) q WHERE q.x = dml_sq.id)");
+  const auto after_delete = RunSql(engine_.get(), context_.get(),
+                                   "SELECT id, v FROM dml_sq ORDER BY id");
+  ASSERT_EQ(after_delete.size(), 1U);
+  EXPECT_EQ(after_delete[0][0], Value(int64_t{2}));
+}
+
 }  // namespace tinylamb

@@ -55,6 +55,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
@@ -1688,6 +1689,1772 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
   RETURN_IF_FAIL(finished.FinishSpill());
   RETURN_IF_FAIL(finished.GetStatus());
   return std::optional<Relation>(std::move(finished));
+}
+
+// Lean proof:
+//   lean/TinylambOpt/ResearchProofs/SurrogateKeyChannelPivotLateDim.lean
+// Multi-channel 2-year surrogate-key pivot with late dimension fetch
+// (TPC-DS Q04, Q11, Q74):
+//   WITH ch_0 AS (SELECT dim_cols, d_year, SUM(fact_expr_0) AS yt, 's' ...
+//                 FROM customer, fact_0, date_dim
+//                 WHERE c_customer_sk = fk_dim AND fk_date = d_date_sk
+//                   [AND d_year IN (y1, y2)] GROUP BY ...),
+//        ch_1 AS (...), ...
+//   SELECT dim_cols FROM ch_0 AS a0, ch_0 AS a1, ch_1 AS b0, ch_1 AS b1, ...
+//   WHERE <join_col equated across all 2*M aliases>
+//     AND <year_col = y1 / y2> AND <y1.yt > 0> AND <ratio comparisons>
+//   ORDER BY ... LIMIT K
+//
+// Verifies runtime uniqueness of (dim.pk, dim.join_col) in parallel, scans
+// fact channels smallest-first with progressive `live_sk` semi-filtering and
+// 64-shard L2-resident accumulation (streaming TLCS when not resident), then
+// late-materializes projected dim columns only for the surviving customers.
+StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes) {
+  if (::tinylamb::platform::GetEnv(
+          "TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT") != nullptr) {
+    return std::optional<Relation>{};
+  }
+  if (!ctes.empty() || statement.WithQueries().empty() ||
+      !statement.UnionAll().empty() ||
+      statement.GetSetOperationTree() != nullptr || !statement.WhereClause() ||
+      !statement.GroupBy().empty() || statement.Having() ||
+      statement.Distinct() || statement.HasDistinctOn() ||
+      statement.Offset() != 0 || statement.Qualify() || statement.WithTies() ||
+      statement.AsStruct() || statement.ForUpdate() ||
+      HasWindowFunctions(statement) || statement.SelectList().empty()) {
+    return std::optional<Relation>{};
+  }
+  const size_t n_sources = statement.Sources().size();
+  if (n_sources < 4 || (n_sources % 2) != 0 || n_sources > 8) {
+    return std::optional<Relation>{};
+  }
+  const size_t num_channels = n_sources / 2;
+
+  // Map each outer source alias to one of the M non-recursive CTEs, requiring
+  // each CTE to appear exactly twice (once per year).
+  struct OuterSite {
+    std::string alias;
+    std::string cte_name;
+    size_t channel{0};
+    std::optional<int64_t> bound_year;
+    bool has_gt_zero{false};
+  };
+  std::vector<OuterSite> sites;
+  sites.reserve(n_sources);
+  std::unordered_map<std::string, size_t> cte_to_ch;
+  std::vector<std::string> ch_cte_names;
+  std::vector<size_t> ch_ref_counts;
+  std::unordered_map<std::string, size_t> alias_to_site;
+  for (const SelectSource& src : statement.Sources()) {
+    if (src.query != nullptr || src.table.empty() || src.unnest ||
+        src.is_lateral || src.sample.has_value() ||
+        !src.using_columns.empty() || src.from_nested_join ||
+        (src.join_type != JoinType::kCross &&
+         src.join_type != JoinType::kInner)) {
+      return std::optional<Relation>{};
+    }
+    const auto cte_it = statement.WithQueries().find(src.table);
+    if (cte_it == statement.WithQueries().end() || cte_it->second == nullptr ||
+        statement.IsRecursiveWith(src.table)) {
+      return std::optional<Relation>{};
+    }
+    const std::string al =
+        AsciiToLower(src.alias.empty() ? src.table : src.alias);
+    if (alias_to_site.contains(al)) {
+      return std::optional<Relation>{};
+    }
+    size_t ch = 0;
+    if (const auto it = cte_to_ch.find(src.table); it != cte_to_ch.end()) {
+      ch = it->second;
+    } else {
+      ch = ch_cte_names.size();
+      cte_to_ch.emplace(src.table, ch);
+      ch_cte_names.push_back(src.table);
+      ch_ref_counts.push_back(0);
+    }
+    ++ch_ref_counts[ch];
+    alias_to_site.emplace(al, sites.size());
+    sites.push_back(OuterSite{.alias = al,
+                              .cte_name = src.table,
+                              .channel = ch,
+                              .bound_year = std::nullopt,
+                              .has_gt_zero = false});
+  }
+  if (ch_cte_names.size() != num_channels) {
+    return std::optional<Relation>{};
+  }
+  for (size_t cnt : ch_ref_counts) {
+    if (cnt != 2) {
+      return std::optional<Relation>{};
+    }
+  }
+
+  // Helper: evaluate a closed numeric constant expression (e.g. `2001 + 1`).
+  auto eval_const_num = [](const Expression& e,
+                           auto& self) -> std::optional<Value> {
+    if (!e) {
+      return std::nullopt;
+    }
+    if (e->Type() == TypeTag::kConstantValue) {
+      const Value& v = e->AsConstantValue().GetValue();
+      if (v.IsNull() ||
+          (v.type != ValueType::kInt64 && v.type != ValueType::kDouble)) {
+        return std::nullopt;
+      }
+      return v;
+    }
+    if (e->Type() == TypeTag::kUnaryExp) {
+      const auto& ue = e->AsUnaryExpression();
+      auto c = self(ue.Child(), self);
+      if (!c) {
+        return std::nullopt;
+      }
+      if (ue.Op() == UnaryOperation::kMinus) {
+        return c->type == ValueType::kInt64 ? Value(-c->value.int_value)
+                                            : Value(-c->value.double_value);
+      }
+      return std::nullopt;
+    }
+    if (e->Type() == TypeTag::kBinaryExp) {
+      const auto& be = e->AsBinaryExpression();
+      auto l = self(be.Left(), self);
+      auto r = self(be.Right(), self);
+      if (!l || !r) {
+        return std::nullopt;
+      }
+      const bool both_int =
+          l->type == ValueType::kInt64 && r->type == ValueType::kInt64;
+      const double ld = both_int
+                            ? static_cast<double>(l->value.int_value)
+                            : (l->type == ValueType::kInt64
+                                   ? static_cast<double>(l->value.int_value)
+                                   : l->value.double_value);
+      const double rd = both_int
+                            ? static_cast<double>(r->value.int_value)
+                            : (r->type == ValueType::kInt64
+                                   ? static_cast<double>(r->value.int_value)
+                                   : r->value.double_value);
+      switch (be.Op()) {
+        case BinaryOperation::kAdd:
+          return both_int ? Value(l->value.int_value + r->value.int_value)
+                          : Value(ld + rd);
+        case BinaryOperation::kSubtract:
+          return both_int ? Value(l->value.int_value - r->value.int_value)
+                          : Value(ld - rd);
+        case BinaryOperation::kMultiply:
+          return both_int ? Value(l->value.int_value * r->value.int_value)
+                          : Value(ld * rd);
+        case BinaryOperation::kDivide:
+          return rd != 0.0 ? std::optional<Value>(Value(ld / rd))
+                           : std::nullopt;
+        default:
+          return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  };
+  auto eval_const_int = [&](const Expression& e) -> std::optional<int64_t> {
+    auto v = eval_const_num(e, eval_const_num);
+    if (v && v->type == ValueType::kInt64) {
+      return v->value.int_value;
+    }
+    return std::nullopt;
+  };
+
+  // Arithmetic fact-expression evaluator (supports +, -, *, / over fact
+  // numeric columns and numeric constants).
+  struct FactExprOp {
+    enum class Kind : uint8_t { kCol, kConst, kAdd, kSub, kMul, kDiv };
+    Kind kind{Kind::kConst};
+    uint8_t col_idx{0};
+    bool col_is_double{false};
+    double cval{0.0};
+    int16_t left{-1};
+    int16_t right{-1};
+  };
+  struct ChannelSpec {
+    std::shared_ptr<Table> fact_tbl;
+    Schema fact_schema;
+    slot_t fk_dim{0};
+    slot_t fk_date{0};
+    std::vector<slot_t> expr_cols;
+    std::vector<FactExprOp> expr_ops;
+    int16_t expr_root{-1};
+    std::optional<std::string> tag_col_name;
+    std::optional<std::string> tag_const_val;
+    std::vector<int64_t> cte_year_filter;  // empty if unfiltered in CTE
+    std::optional<int64_t> cte_year_lo;
+    std::optional<int64_t> cte_year_hi;
+  };
+
+  std::string dim_tbl_name;
+  std::shared_ptr<Table> dim_tbl;
+  Schema dim_schema;
+  slot_t dim_pk{0};
+  std::string date_tbl_name;
+  std::shared_ptr<Table> date_tbl;
+  Schema date_schema;
+  slot_t date_pk{0};
+  slot_t date_year_slot{0};
+  std::string out_year_col;
+  std::string out_agg_col;
+  std::unordered_map<std::string, slot_t> out_dim_col_to_slot;
+  std::vector<ChannelSpec> channels(num_channels);
+
+  for (size_t ch = 0; ch < num_channels; ++ch) {
+    const SelectStatement& body = *statement.WithQueries().at(ch_cte_names[ch]);
+    if (!body.WithQueries().empty() || !body.UnionAll().empty() ||
+        body.GetSetOperationTree() != nullptr || !body.WhereClause() ||
+        body.GroupBy().empty() || body.IsGroupAll() || body.Having() ||
+        body.Distinct() || body.HasDistinctOn() || body.HasLimit() ||
+        body.Offset() != 0 || body.Qualify() || HasWindowFunctions(body) ||
+        body.Sources().size() != 3) {
+      return std::optional<Relation>{};
+    }
+    struct SrcRef {
+      std::string tbl_name;
+      std::string alias;
+      std::shared_ptr<Table> tbl;
+      Schema schema;
+    };
+    std::array<SrcRef, 3> bsrcs;
+    for (size_t i = 0; i < 3; ++i) {
+      const SelectSource& s = body.Sources()[i];
+      if (s.query != nullptr || s.table.empty() || s.unnest || s.is_lateral ||
+          s.sample.has_value() || !s.using_columns.empty() ||
+          s.from_nested_join ||
+          (s.join_type != JoinType::kCross &&
+           s.join_type != JoinType::kInner) ||
+          statement.WithQueries().contains(s.table)) {
+        return std::optional<Relation>{};
+      }
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, t, context.GetTable(s.table));
+      if (!t) {
+        return std::optional<Relation>{};
+      }
+      bsrcs[i] =
+          SrcRef{.tbl_name = AsciiToLower(s.table),
+                 .alias = AsciiToLower(s.alias.empty() ? s.table : s.alias),
+                 .tbl = std::move(t),
+                 .schema = {}};
+      bsrcs[i].schema = bsrcs[i].tbl->GetSchema();
+    }
+    auto resolve_col =
+        [&](const ColumnName& cn) -> std::optional<std::pair<size_t, slot_t>> {
+      std::optional<std::pair<size_t, slot_t>> found;
+      for (size_t i = 0; i < 3; ++i) {
+        if (!cn.schema.empty() &&
+            !IdentifierEquals(cn.schema, bsrcs[i].alias) &&
+            !IdentifierEquals(cn.schema, bsrcs[i].tbl_name)) {
+          continue;
+        }
+        for (slot_t c = 0; c < bsrcs[i].schema.ColumnCount(); ++c) {
+          if (IdentifierEquals(bsrcs[i].schema.GetColumn(c).Name().name,
+                               cn.name)) {
+            if (found.has_value()) {
+              return std::nullopt;  // ambiguous
+            }
+            found = {i, c};
+          }
+        }
+      }
+      return found;
+    };
+
+    // Identify the two join edges and optional date-year filter in CTE WHERE.
+    struct Edge {
+      size_t s0{0};
+      slot_t c0{0};
+      size_t s1{0};
+      slot_t c1{0};
+    };
+    std::vector<Edge> edges;
+    std::optional<std::pair<size_t, slot_t>> cte_yr_col;
+    std::vector<int64_t> cte_yr_vals;
+    std::optional<int64_t> cte_yr_lo;
+    std::optional<int64_t> cte_yr_hi;
+    for (const Expression& conj : SplitConjuncts(body.WhereClause())) {
+      if (!conj) {
+        return std::optional<Relation>{};
+      }
+      if (conj->Type() == TypeTag::kBinaryExp) {
+        const auto& be = conj->AsBinaryExpression();
+        if (be.Op() == BinaryOperation::kEquals && be.Left() && be.Right() &&
+            be.Left()->Type() == TypeTag::kColumnValue &&
+            be.Right()->Type() == TypeTag::kColumnValue) {
+          auto l = resolve_col(be.Left()->AsColumnValue().GetColumnName());
+          auto r = resolve_col(be.Right()->AsColumnValue().GetColumnName());
+          if (!l || !r || l->first == r->first) {
+            return std::optional<Relation>{};
+          }
+          if (bsrcs[l->first].schema.GetColumn(l->second).Type() !=
+                  ValueType::kInt64 ||
+              bsrcs[r->first].schema.GetColumn(r->second).Type() !=
+                  ValueType::kInt64) {
+            return std::optional<Relation>{};
+          }
+          edges.push_back(Edge{.s0 = l->first,
+                               .c0 = l->second,
+                               .s1 = r->first,
+                               .c1 = r->second});
+          continue;
+        }
+        if (be.Op() == BinaryOperation::kGreaterThanEquals ||
+            be.Op() == BinaryOperation::kLessThanEquals ||
+            be.Op() == BinaryOperation::kGreaterThan ||
+            be.Op() == BinaryOperation::kLessThan) {
+          std::optional<std::pair<size_t, slot_t>> cr;
+          std::optional<int64_t> cv;
+          BinaryOperation op = be.Op();
+          if (be.Left() && be.Left()->Type() == TypeTag::kColumnValue) {
+            cr = resolve_col(be.Left()->AsColumnValue().GetColumnName());
+            cv = eval_const_int(be.Right());
+          } else if (be.Right() &&
+                     be.Right()->Type() == TypeTag::kColumnValue) {
+            cr = resolve_col(be.Right()->AsColumnValue().GetColumnName());
+            cv = eval_const_int(be.Left());
+            if (op == BinaryOperation::kLessThan) {
+              op = BinaryOperation::kGreaterThan;
+            } else if (op == BinaryOperation::kLessThanEquals) {
+              op = BinaryOperation::kGreaterThanEquals;
+            } else if (op == BinaryOperation::kGreaterThan) {
+              op = BinaryOperation::kLessThan;
+            } else if (op == BinaryOperation::kGreaterThanEquals) {
+              op = BinaryOperation::kLessThanEquals;
+            }
+          }
+          if (!cr || !cv || (cte_yr_col && *cte_yr_col != *cr)) {
+            return std::optional<Relation>{};
+          }
+          cte_yr_col = cr;
+          if (op == BinaryOperation::kGreaterThanEquals) {
+            cte_yr_lo = cte_yr_lo ? std::max(*cte_yr_lo, *cv) : *cv;
+          } else if (op == BinaryOperation::kGreaterThan) {
+            cte_yr_lo = cte_yr_lo ? std::max(*cte_yr_lo, *cv + 1) : (*cv + 1);
+          } else if (op == BinaryOperation::kLessThanEquals) {
+            cte_yr_hi = cte_yr_hi ? std::min(*cte_yr_hi, *cv) : *cv;
+          } else if (op == BinaryOperation::kLessThan) {
+            cte_yr_hi = cte_yr_hi ? std::min(*cte_yr_hi, *cv - 1) : (*cv - 1);
+          }
+          continue;
+        }
+        if (be.Op() == BinaryOperation::kOr) {
+          // Disjunction of `yr_col = c_i` from Step 3b pushdown.
+          std::vector<const Expression*> stk{&conj};
+          std::optional<std::pair<size_t, slot_t>> col_ref;
+          std::vector<int64_t> vals;
+          bool ok = true;
+          while (!stk.empty() && ok) {
+            const Expression* cur = stk.back();
+            stk.pop_back();
+            if (!(*cur) || (*cur)->Type() != TypeTag::kBinaryExp) {
+              ok = false;
+              break;
+            }
+            const auto& ob = (*cur)->AsBinaryExpression();
+            if (ob.Op() == BinaryOperation::kOr) {
+              stk.push_back(&ob.Left());
+              stk.push_back(&ob.Right());
+            } else if (ob.Op() == BinaryOperation::kEquals) {
+              std::optional<std::pair<size_t, slot_t>> cr;
+              std::optional<int64_t> cv;
+              if (ob.Left() && ob.Left()->Type() == TypeTag::kColumnValue) {
+                cr = resolve_col(ob.Left()->AsColumnValue().GetColumnName());
+                cv = eval_const_int(ob.Right());
+              } else if (ob.Right() &&
+                         ob.Right()->Type() == TypeTag::kColumnValue) {
+                cr = resolve_col(ob.Right()->AsColumnValue().GetColumnName());
+                cv = eval_const_int(ob.Left());
+              }
+              if (!cr || !cv || (col_ref && *col_ref != *cr)) {
+                ok = false;
+                break;
+              }
+              col_ref = cr;
+              vals.push_back(*cv);
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok || !col_ref || vals.empty()) {
+            return std::optional<Relation>{};
+          }
+          if (cte_yr_col && *cte_yr_col != *col_ref) {
+            return std::optional<Relation>{};
+          }
+          cte_yr_col = col_ref;
+          cte_yr_vals = std::move(vals);
+          continue;
+        }
+        return std::optional<Relation>{};
+      }
+      if (conj->Type() == TypeTag::kInExp) {
+        const auto& ie = conj->AsInExpression();
+        if (!ie.child_ || ie.child_->Type() != TypeTag::kColumnValue ||
+            ie.list_.empty()) {
+          return std::optional<Relation>{};
+        }
+        auto cr = resolve_col(ie.child_->AsColumnValue().GetColumnName());
+        if (!cr) {
+          return std::optional<Relation>{};
+        }
+        std::vector<int64_t> vals;
+        for (const Expression& item : ie.list_) {
+          auto cv = eval_const_int(item);
+          if (!cv) {
+            return std::optional<Relation>{};
+          }
+          vals.push_back(*cv);
+        }
+        if (cte_yr_col && *cte_yr_col != *cr) {
+          return std::optional<Relation>{};
+        }
+        cte_yr_col = cr;
+        cte_yr_vals = std::move(vals);
+        continue;
+      }
+      return std::optional<Relation>{};
+    }
+    if (edges.size() != 2) {
+      return std::optional<Relation>{};
+    }
+    // The fact table is the hub connected to both other tables.
+    std::array<int, 3> deg{0, 0, 0};
+    for (const Edge& e : edges) {
+      ++deg[e.s0];
+      ++deg[e.s1];
+    }
+    size_t fact_si = 3;
+    for (size_t i = 0; i < 3; ++i) {
+      if (deg[i] == 2) {
+        fact_si = i;
+        break;
+      }
+    }
+    if (fact_si >= 3) {
+      return std::optional<Relation>{};
+    }
+
+    // Parse SELECT list of CTE: dim cols, year col, SUM(fact_expr), optional
+    // string tag constant.
+    std::vector<std::tuple<std::string, size_t, slot_t>> sel_col_refs;
+    std::optional<std::pair<std::string, Expression>> sum_expr;
+    std::optional<std::pair<std::string, std::string>> tag_const;
+    for (size_t idx = 0; idx < body.SelectList().size(); ++idx) {
+      const NamedExpression& ne = body.SelectList()[idx];
+      if (!ne.expression) {
+        return std::optional<Relation>{};
+      }
+      const std::string out_nm = AsciiToLower(ProjectionName(ne, idx));
+      if (ne.expression->Type() == TypeTag::kColumnValue) {
+        auto cr = resolve_col(ne.expression->AsColumnValue().GetColumnName());
+        if (!cr || cr->first == fact_si) {
+          return std::optional<Relation>{};
+        }
+        sel_col_refs.emplace_back(out_nm, cr->first, cr->second);
+      } else if (ne.expression->Type() == TypeTag::kAggregateExp) {
+        const auto& ae = ne.expression->AsAggregateExpression();
+        if (ae.GetType() != AggregationType::kSum || ae.Distinct() ||
+            ae.WhereFilter() || !ae.Child() || sum_expr.has_value()) {
+          return std::optional<Relation>{};
+        }
+        sum_expr = {out_nm, ae.Child()};
+      } else if (ne.expression->Type() == TypeTag::kConstantValue) {
+        const Value& v = ne.expression->AsConstantValue().GetValue();
+        if (v.IsNull() || v.type != ValueType::kVarChar ||
+            tag_const.has_value()) {
+          return std::optional<Relation>{};
+        }
+        tag_const.emplace(out_nm, std::string(v.value.varchar_value));
+      } else {
+        return std::optional<Relation>{};
+      }
+    }
+    if (!sum_expr.has_value()) {
+      return std::optional<Relation>{};
+    }
+
+    // Identify which of the two non-fact tables is `date_si` (has exactly 1
+    // INT64 column in SELECT/GROUP BY) and which is `dim_si`.
+    std::array<size_t, 3> ref_cnt{0, 0, 0};
+    for (const auto& [nm, si, c] : sel_col_refs) {
+      (void)nm;
+      (void)c;
+      ++ref_cnt[si];
+    }
+    size_t date_si = 3;
+    size_t dim_si = 3;
+    for (size_t i = 0; i < 3; ++i) {
+      if (i == fact_si) {
+        continue;
+      }
+      if (cte_yr_col && cte_yr_col->first == i) {
+        date_si = i;
+      }
+    }
+    if (date_si >= 3) {
+      for (size_t i = 0; i < 3; ++i) {
+        if (i == fact_si) {
+          continue;
+        }
+        if (ref_cnt[i] == 1) {
+          date_si = i;
+          break;
+        }
+      }
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      if (i != fact_si && i != date_si) {
+        dim_si = i;
+      }
+    }
+    if (date_si >= 3 || dim_si >= 3 || ref_cnt[date_si] != 1 ||
+        ref_cnt[dim_si] == 0) {
+      return std::optional<Relation>{};
+    }
+
+    // Verify GROUP BY matches exactly `sel_col_refs`.
+    if (body.GroupBy().size() != sel_col_refs.size()) {
+      return std::optional<Relation>{};
+    }
+    std::vector<std::pair<size_t, slot_t>> gb_refs;
+    for (const Expression& ge : body.GroupBy()) {
+      if (!ge || ge->Type() != TypeTag::kColumnValue) {
+        return std::optional<Relation>{};
+      }
+      auto cr = resolve_col(ge->AsColumnValue().GetColumnName());
+      if (!cr) {
+        return std::optional<Relation>{};
+      }
+      gb_refs.push_back(*cr);
+    }
+    for (const auto& [nm, si, c] : sel_col_refs) {
+      (void)nm;
+      if (std::ranges::find(gb_refs, std::make_pair(si, c)) == gb_refs.end()) {
+        return std::optional<Relation>{};
+      }
+    }
+
+    // Extract join slots from the 2 edges.
+    slot_t ch_dim_pk = 0;
+    slot_t ch_fk_dim = 0;
+    slot_t ch_date_pk = 0;
+    slot_t ch_fk_date = 0;
+    bool got_dim_edge = false;
+    bool got_date_edge = false;
+    for (const Edge& e : edges) {
+      if (e.s0 == fact_si && e.s1 == dim_si) {
+        ch_fk_dim = e.c0;
+        ch_dim_pk = e.c1;
+        got_dim_edge = true;
+      } else if (e.s1 == fact_si && e.s0 == dim_si) {
+        ch_fk_dim = e.c1;
+        ch_dim_pk = e.c0;
+        got_dim_edge = true;
+      } else if (e.s0 == fact_si && e.s1 == date_si) {
+        ch_fk_date = e.c0;
+        ch_date_pk = e.c1;
+        got_date_edge = true;
+      } else if (e.s1 == fact_si && e.s0 == date_si) {
+        ch_fk_date = e.c1;
+        ch_date_pk = e.c0;
+        got_date_edge = true;
+      }
+    }
+    if (!got_dim_edge || !got_date_edge) {
+      return std::optional<Relation>{};
+    }
+
+    std::string ch_year_out;
+    slot_t ch_year_slot = 0;
+    std::unordered_map<std::string, slot_t> ch_dim_map;
+    for (const auto& [nm, si, c] : sel_col_refs) {
+      if (si == date_si) {
+        ch_year_out = nm;
+        ch_year_slot = c;
+      } else {
+        ch_dim_map.emplace(nm, c);
+      }
+    }
+    if (bsrcs[date_si].schema.GetColumn(ch_year_slot).Type() !=
+        ValueType::kInt64) {
+      return std::optional<Relation>{};
+    }
+    if (cte_yr_col && cte_yr_col->second != ch_year_slot) {
+      return std::optional<Relation>{};
+    }
+
+    if (ch == 0) {
+      dim_tbl_name = bsrcs[dim_si].tbl_name;
+      dim_tbl = bsrcs[dim_si].tbl;
+      dim_schema = bsrcs[dim_si].schema;
+      dim_pk = ch_dim_pk;
+      date_tbl_name = bsrcs[date_si].tbl_name;
+      date_tbl = bsrcs[date_si].tbl;
+      date_schema = bsrcs[date_si].schema;
+      date_pk = ch_date_pk;
+      date_year_slot = ch_year_slot;
+      out_year_col = ch_year_out;
+      out_agg_col = sum_expr->first;
+      out_dim_col_to_slot = std::move(ch_dim_map);
+    } else {
+      if (bsrcs[dim_si].tbl_name != dim_tbl_name || ch_dim_pk != dim_pk ||
+          bsrcs[date_si].tbl_name != date_tbl_name || ch_date_pk != date_pk ||
+          ch_year_slot != date_year_slot || ch_year_out != out_year_col ||
+          sum_expr->first != out_agg_col || ch_dim_map != out_dim_col_to_slot) {
+        return std::optional<Relation>{};
+      }
+    }
+
+    // Compile the arithmetic fact expression inside `SUM(...)`.
+    ChannelSpec& cs = channels[ch];
+    cs.fact_tbl = bsrcs[fact_si].tbl;
+    cs.fact_schema = bsrcs[fact_si].schema;
+    cs.fk_dim = ch_fk_dim;
+    cs.fk_date = ch_fk_date;
+    cs.cte_year_filter = std::move(cte_yr_vals);
+    cs.cte_year_lo = cte_yr_lo;
+    cs.cte_year_hi = cte_yr_hi;
+    if (tag_const) {
+      cs.tag_col_name = tag_const->first;
+      cs.tag_const_val = tag_const->second;
+    }
+    auto compile_fact_expr = [&](const Expression& e, auto& self) -> int16_t {
+      if (!e) {
+        return -1;
+      }
+      if (e->Type() == TypeTag::kColumnValue) {
+        auto cr = resolve_col(e->AsColumnValue().GetColumnName());
+        if (!cr || cr->first != fact_si) {
+          return -1;
+        }
+        const ValueType vt = cs.fact_schema.GetColumn(cr->second).Type();
+        if (vt != ValueType::kDouble && vt != ValueType::kInt64) {
+          return -1;
+        }
+        size_t pos = 0;
+        auto it = std::ranges::find(cs.expr_cols, cr->second);
+        if (it == cs.expr_cols.end()) {
+          if (cs.expr_cols.size() >= 8) {
+            return -1;
+          }
+          pos = cs.expr_cols.size();
+          cs.expr_cols.push_back(cr->second);
+        } else {
+          pos = static_cast<size_t>(std::distance(cs.expr_cols.begin(), it));
+        }
+        const auto id = static_cast<int16_t>(cs.expr_ops.size());
+        cs.expr_ops.push_back(
+            FactExprOp{.kind = FactExprOp::Kind::kCol,
+                       .col_idx = static_cast<uint8_t>(pos),
+                       .col_is_double = (vt == ValueType::kDouble)});
+        return id;
+      }
+      if (e->Type() == TypeTag::kConstantValue) {
+        const Value& v = e->AsConstantValue().GetValue();
+        if (v.IsNull() ||
+            (v.type != ValueType::kInt64 && v.type != ValueType::kDouble)) {
+          return -1;
+        }
+        const double d = v.type == ValueType::kDouble
+                             ? v.value.double_value
+                             : static_cast<double>(v.value.int_value);
+        const auto id = static_cast<int16_t>(cs.expr_ops.size());
+        cs.expr_ops.push_back(
+            FactExprOp{.kind = FactExprOp::Kind::kConst, .cval = d});
+        return id;
+      }
+      if (e->Type() == TypeTag::kBinaryExp) {
+        const auto& be = e->AsBinaryExpression();
+        FactExprOp::Kind k = FactExprOp::Kind::kAdd;
+        switch (be.Op()) {
+          case BinaryOperation::kAdd:
+            k = FactExprOp::Kind::kAdd;
+            break;
+          case BinaryOperation::kSubtract:
+            k = FactExprOp::Kind::kSub;
+            break;
+          case BinaryOperation::kMultiply:
+            k = FactExprOp::Kind::kMul;
+            break;
+          case BinaryOperation::kDivide:
+            k = FactExprOp::Kind::kDiv;
+            break;
+          default:
+            return -1;
+        }
+        const int16_t l = self(be.Left(), self);
+        const int16_t r = self(be.Right(), self);
+        if (l < 0 || r < 0) {
+          return -1;
+        }
+        const auto id = static_cast<int16_t>(cs.expr_ops.size());
+        cs.expr_ops.push_back(FactExprOp{.kind = k, .left = l, .right = r});
+        return id;
+      }
+      return -1;
+    };
+    cs.expr_root = compile_fact_expr(sum_expr->second, compile_fact_expr);
+    if (cs.expr_root < 0 || cs.expr_cols.empty()) {
+      return std::optional<Relation>{};
+    }
+  }
+
+  // Parse outer WHERE conjuncts:
+  //   1. join_col equalities across all 2*M aliases
+  //   2. year_col = const_int
+  //   3. optional tag_col = const_str
+  //   4. year_total > 0
+  //   5. CASE WHEN y1.yt > 0 THEN (y2.yt [* c]) / y1.yt ELSE ... END > CASE ...
+  struct RatioCmp {
+    size_t lhs_ch{0};
+    double lhs_scale{1.0};
+    size_t rhs_ch{0};
+    double rhs_scale{1.0};
+    BinaryOperation op{BinaryOperation::kGreaterThan};
+  };
+  std::optional<std::string> join_col_name;
+  std::vector<size_t> uf(n_sources);
+  std::iota(uf.begin(), uf.end(), 0);
+  auto uf_find = [&](size_t x, auto& self) -> size_t {
+    return uf[x] == x ? x : (uf[x] = self(uf[x], self));
+  };
+  auto resolve_outer_col = [&](const Expression& e)
+      -> std::optional<std::pair<size_t, std::string>> {
+    if (!e || e->Type() != TypeTag::kColumnValue) {
+      return std::nullopt;
+    }
+    const ColumnName& cn = e->AsColumnValue().GetColumnName();
+    if (cn.schema.empty()) {
+      return std::nullopt;
+    }
+    const auto it = alias_to_site.find(AsciiToLower(cn.schema));
+    if (it == alias_to_site.end()) {
+      return std::nullopt;
+    }
+    return std::make_pair(it->second, AsciiToLower(cn.name));
+  };
+
+  struct RawRatioSide {
+    size_t y1_site{0};
+    size_t y2_site{0};
+    double scale{1.0};
+  };
+  auto parse_ratio_case =
+      [&](const Expression& e) -> std::optional<RawRatioSide> {
+    if (!e || e->Type() != TypeTag::kCaseExp) {
+      return std::nullopt;
+    }
+    const auto& ce = e->AsCaseExpression();
+    if (ce.when_clauses_.size() != 1) {
+      return std::nullopt;
+    }
+    // WHEN y1.yt > 0
+    const Expression& when_e = ce.when_clauses_[0].first;
+    const Expression& then_e = ce.when_clauses_[0].second;
+    if (!when_e || when_e->Type() != TypeTag::kBinaryExp || !then_e ||
+        then_e->Type() != TypeTag::kBinaryExp) {
+      return std::nullopt;
+    }
+    const auto& wb = when_e->AsBinaryExpression();
+    std::optional<std::pair<size_t, std::string>> wcol;
+    if (wb.Op() == BinaryOperation::kGreaterThan) {
+      wcol = resolve_outer_col(wb.Left());
+      auto z = eval_const_num(wb.Right(), eval_const_num);
+      if (!z || (z->type == ValueType::kInt64 ? z->value.int_value != 0
+                                              : z->value.double_value != 0.0)) {
+        return std::nullopt;
+      }
+    } else if (wb.Op() == BinaryOperation::kLessThan) {
+      wcol = resolve_outer_col(wb.Right());
+      auto z = eval_const_num(wb.Left(), eval_const_num);
+      if (!z || (z->type == ValueType::kInt64 ? z->value.int_value != 0
+                                              : z->value.double_value != 0.0)) {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
+    if (!wcol || wcol->second != out_agg_col) {
+      return std::nullopt;
+    }
+    // THEN (y2.yt [* c]) / y1.yt
+    const auto& tb = then_e->AsBinaryExpression();
+    if (tb.Op() != BinaryOperation::kDivide) {
+      return std::nullopt;
+    }
+    auto den = resolve_outer_col(tb.Right());
+    if (!den || *den != *wcol) {
+      return std::nullopt;
+    }
+    double scale = 1.0;
+    std::optional<std::pair<size_t, std::string>> num =
+        resolve_outer_col(tb.Left());
+    if (!num && tb.Left() && tb.Left()->Type() == TypeTag::kBinaryExp &&
+        tb.Left()->AsBinaryExpression().Op() == BinaryOperation::kMultiply) {
+      const auto& mb = tb.Left()->AsBinaryExpression();
+      if (auto l_col = resolve_outer_col(mb.Left())) {
+        auto r_val = eval_const_num(mb.Right(), eval_const_num);
+        if (r_val) {
+          num = l_col;
+          scale = r_val->type == ValueType::kDouble
+                      ? r_val->value.double_value
+                      : static_cast<double>(r_val->value.int_value);
+        }
+      } else if (auto r_col = resolve_outer_col(mb.Right())) {
+        auto l_val = eval_const_num(mb.Left(), eval_const_num);
+        if (l_val) {
+          num = r_col;
+          scale = l_val->type == ValueType::kDouble
+                      ? l_val->value.double_value
+                      : static_cast<double>(l_val->value.int_value);
+        }
+      }
+    }
+    if (!num || num->second != out_agg_col ||
+        sites[num->first].channel != sites[wcol->first].channel ||
+        num->first == wcol->first) {
+      return std::nullopt;
+    }
+    return RawRatioSide{
+        .y1_site = wcol->first, .y2_site = num->first, .scale = scale};
+  };
+
+  std::vector<std::tuple<RawRatioSide, RawRatioSide, BinaryOperation>>
+      raw_ratios;
+  for (const Expression& conj : SplitConjuncts(statement.WhereClause())) {
+    if (!conj || conj->Type() != TypeTag::kBinaryExp) {
+      return std::optional<Relation>{};
+    }
+    const auto& be = conj->AsBinaryExpression();
+    if (be.Op() == BinaryOperation::kEquals) {
+      auto lcol = resolve_outer_col(be.Left());
+      auto rcol = resolve_outer_col(be.Right());
+      if (lcol && rcol) {
+        if (lcol->second != rcol->second ||
+            !out_dim_col_to_slot.contains(lcol->second)) {
+          return std::optional<Relation>{};
+        }
+        if (join_col_name && *join_col_name != lcol->second) {
+          return std::optional<Relation>{};
+        }
+        join_col_name = lcol->second;
+        uf[uf_find(lcol->first, uf_find)] = uf_find(rcol->first, uf_find);
+        continue;
+      }
+      auto check_const_eq = [&](const std::pair<size_t, std::string>& col,
+                                const Expression& rhs) -> bool {
+        if (col.second == out_year_col) {
+          auto yv = eval_const_int(rhs);
+          if (!yv) {
+            return false;
+          }
+          if (sites[col.first].bound_year &&
+              *sites[col.first].bound_year != *yv) {
+            return false;
+          }
+          sites[col.first].bound_year = *yv;
+          return true;
+        }
+        const ChannelSpec& cs = channels[sites[col.first].channel];
+        if (cs.tag_col_name && col.second == *cs.tag_col_name && rhs &&
+            rhs->Type() == TypeTag::kConstantValue) {
+          const Value& v = rhs->AsConstantValue().GetValue();
+          if (!v.IsNull() && v.type == ValueType::kVarChar &&
+              v.value.varchar_value == *cs.tag_const_val) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if ((lcol && check_const_eq(*lcol, be.Right())) ||
+          (rcol && check_const_eq(*rcol, be.Left()))) {
+        continue;
+      }
+      return std::optional<Relation>{};
+    }
+    if (be.Op() == BinaryOperation::kGreaterThan ||
+        be.Op() == BinaryOperation::kLessThan) {
+      // Check `alias.year_total > 0`
+      auto lcol = resolve_outer_col(be.Left());
+      auto rcol = resolve_outer_col(be.Right());
+      if (be.Op() == BinaryOperation::kGreaterThan && lcol &&
+          lcol->second == out_agg_col) {
+        auto z = eval_const_num(be.Right(), eval_const_num);
+        if (z &&
+            (z->type == ValueType::kInt64 ? z->value.int_value == 0
+                                          : z->value.double_value == 0.0)) {
+          sites[lcol->first].has_gt_zero = true;
+          continue;
+        }
+      }
+      if (be.Op() == BinaryOperation::kLessThan && rcol &&
+          rcol->second == out_agg_col) {
+        auto z = eval_const_num(be.Left(), eval_const_num);
+        if (z &&
+            (z->type == ValueType::kInt64 ? z->value.int_value == 0
+                                          : z->value.double_value == 0.0)) {
+          sites[rcol->first].has_gt_zero = true;
+          continue;
+        }
+      }
+      // Check ratio comparison
+      auto lr = parse_ratio_case(be.Left());
+      auto rr = parse_ratio_case(be.Right());
+      if (lr && rr) {
+        raw_ratios.emplace_back(*lr, *rr, be.Op());
+        continue;
+      }
+      return std::optional<Relation>{};
+    }
+    return std::optional<Relation>{};
+  }
+  if (!join_col_name.has_value()) {
+    return std::optional<Relation>{};
+  }
+  // Verify all 2*M aliases form one connected join component on `join_col`.
+  const size_t root0 = uf_find(0, uf_find);
+  for (size_t i = 1; i < n_sources; ++i) {
+    if (uf_find(i, uf_find) != root0) {
+      return std::optional<Relation>{};
+    }
+  }
+  // Verify each channel has 2 sites with the same (y1, y2), y1 != y2, and
+  // `y1.year_total > 0`.
+  std::optional<int64_t> global_y1;
+  std::optional<int64_t> global_y2;
+  std::vector<size_t> ch_y1_site(num_channels, n_sources);
+  std::vector<size_t> ch_y2_site(num_channels, n_sources);
+  for (size_t ch = 0; ch < num_channels; ++ch) {
+    std::vector<size_t> ch_sites;
+    for (size_t i = 0; i < n_sources; ++i) {
+      if (sites[i].channel == ch) {
+        ch_sites.push_back(i);
+      }
+    }
+    if (ch_sites.size() != 2 || !sites[ch_sites[0]].bound_year ||
+        !sites[ch_sites[1]].bound_year ||
+        *sites[ch_sites[0]].bound_year == *sites[ch_sites[1]].bound_year) {
+      return std::optional<Relation>{};
+    }
+    size_t s1 = ch_sites[0];
+    size_t s2 = ch_sites[1];
+    if (*sites[s1].bound_year > *sites[s2].bound_year) {
+      std::swap(s1, s2);
+    }
+    if (!sites[s1].has_gt_zero) {
+      return std::optional<Relation>{};
+    }
+    const int64_t y1 = *sites[s1].bound_year;
+    const int64_t y2 = *sites[s2].bound_year;
+    if (!channels[ch].cte_year_filter.empty()) {
+      if (std::ranges::find(channels[ch].cte_year_filter, y1) ==
+              channels[ch].cte_year_filter.end() ||
+          std::ranges::find(channels[ch].cte_year_filter, y2) ==
+              channels[ch].cte_year_filter.end()) {
+        return std::optional<Relation>{};
+      }
+    }
+    if ((channels[ch].cte_year_lo &&
+         (y1 < *channels[ch].cte_year_lo || y2 < *channels[ch].cte_year_lo)) ||
+        (channels[ch].cte_year_hi &&
+         (y1 > *channels[ch].cte_year_hi || y2 > *channels[ch].cte_year_hi))) {
+      return std::optional<Relation>{};
+    }
+    if (!global_y1) {
+      global_y1 = y1;
+      global_y2 = y2;
+    } else if (*global_y1 != y1 || *global_y2 != y2) {
+      return std::optional<Relation>{};
+    }
+    ch_y1_site[ch] = s1;
+    ch_y2_site[ch] = s2;
+  }
+  std::vector<RatioCmp> ratios;
+  ratios.reserve(raw_ratios.size());
+  for (const auto& [lr, rr, op] : raw_ratios) {
+    const size_t lc = sites[lr.y1_site].channel;
+    const size_t rc = sites[rr.y1_site].channel;
+    if (lr.y1_site != ch_y1_site[lc] || lr.y2_site != ch_y2_site[lc] ||
+        rr.y1_site != ch_y1_site[rc] || rr.y2_site != ch_y2_site[rc]) {
+      return std::optional<Relation>{};
+    }
+    ratios.push_back(RatioCmp{.lhs_ch = lc,
+                              .lhs_scale = lr.scale,
+                              .rhs_ch = rc,
+                              .rhs_scale = rr.scale,
+                              .op = op});
+  }
+
+  // Parse outer SELECT list (must project dim_tbl columns) and ORDER BY.
+  struct ProjCol {
+    std::string out_name;
+    std::string cte_col_lc;
+    slot_t dim_slot{0};
+    ValueType type{ValueType::kNull};
+  };
+  std::vector<ProjCol> proj_cols;
+  proj_cols.reserve(statement.SelectList().size());
+  for (size_t idx = 0; idx < statement.SelectList().size(); ++idx) {
+    const NamedExpression& ne = statement.SelectList()[idx];
+    auto oc = resolve_outer_col(ne.expression);
+    if (!oc) {
+      return std::optional<Relation>{};
+    }
+    const auto dit = out_dim_col_to_slot.find(oc->second);
+    if (dit == out_dim_col_to_slot.end()) {
+      return std::optional<Relation>{};
+    }
+    proj_cols.push_back(
+        ProjCol{.out_name = ProjectionName(ne, idx),
+                .cte_col_lc = oc->second,
+                .dim_slot = dit->second,
+                .type = dim_schema.GetColumn(dit->second).Type()});
+  }
+  struct OrdSpec {
+    size_t proj_idx{0};
+    bool asc{true};
+    bool nulls_first{false};
+  };
+  std::vector<OrdSpec> ord_specs;
+  for (const auto& ob : statement.OrderBy()) {
+    if (!ob.expression) {
+      return std::optional<Relation>{};
+    }
+    const bool nf = ob.nulls_first.has_value() ? *ob.nulls_first : ob.ascending;
+    if (ob.expression->Type() == TypeTag::kConstantValue) {
+      const Value& cv = ob.expression->AsConstantValue().GetValue();
+      if (cv.IsNull() || cv.type != ValueType::kInt64 ||
+          cv.value.int_value < 1 ||
+          static_cast<size_t>(cv.value.int_value) > proj_cols.size()) {
+        return std::optional<Relation>{};
+      }
+      ord_specs.push_back(
+          OrdSpec{.proj_idx = static_cast<size_t>(cv.value.int_value - 1),
+                  .asc = ob.ascending,
+                  .nulls_first = nf});
+    } else if (ob.expression->Type() == TypeTag::kColumnValue) {
+      const ColumnName& cn = ob.expression->AsColumnValue().GetColumnName();
+      const std::string nm_lc = AsciiToLower(cn.name);
+      size_t found_p = proj_cols.size();
+      for (size_t pi = 0; pi < proj_cols.size(); ++pi) {
+        if (proj_cols[pi].cte_col_lc == nm_lc ||
+            IdentifierEquals(proj_cols[pi].out_name, cn.name)) {
+          found_p = pi;
+          break;
+        }
+      }
+      if (found_p >= proj_cols.size()) {
+        return std::optional<Relation>{};
+      }
+      ord_specs.push_back(
+          OrdSpec{.proj_idx = found_p, .asc = ob.ascending, .nulls_first = nf});
+    } else {
+      return std::optional<Relation>{};
+    }
+  }
+
+  auto make_empty_out = [&]() -> Relation {
+    Relation out(context.execution_runtime());
+    std::vector<Column> cols;
+    cols.reserve(proj_cols.size());
+    for (const ProjCol& pc : proj_cols) {
+      cols.emplace_back(pc.out_name, pc.type);
+    }
+    out.schema = Schema("", std::move(cols));
+    return out;
+  };
+  if (statement.HasLimit() && statement.Limit() == 0) {
+    return std::optional<Relation>(make_empty_out());
+  }
+
+  // Step 1: Scan `date_tbl` to build `date_to_yr` (0=none, 1=y1, 2=y2).
+  std::vector<slot_t> dcols{date_pk, date_year_slot};
+  std::ranges::sort(dcols);
+  dcols.erase(std::ranges::unique(dcols).begin(), dcols.end());
+  auto d_store =
+      GetOrBuildLSTableStore(context.txn_, *date_tbl, true, &dcols, false);
+  if (!d_store || !d_store->HasColumn(date_pk) ||
+      !d_store->HasColumn(date_year_slot)) {
+    return std::optional<Relation>{};
+  }
+  int64_t d_min = std::numeric_limits<int64_t>::max();
+  int64_t d_max = std::numeric_limits<int64_t>::min();
+  std::vector<std::pair<int64_t, uint8_t>> date_pairs;
+  for (const LSTablePageBlock& blk : d_store->blocks) {
+    const auto& c_pk = blk.columns[date_pk];
+    const auto& c_yr = blk.columns[date_year_slot];
+    for (uint32_t r = 0; r < blk.row_count; ++r) {
+      if ((c_pk.has_null && c_pk.IsNull(r)) ||
+          (c_yr.has_null && c_yr.IsNull(r))) {
+        continue;
+      }
+      const int64_t yr = c_yr.IntAt(r);
+      uint8_t tag = 0;
+      if (yr == *global_y1) {
+        tag = 1;
+      } else if (yr == *global_y2) {
+        tag = 2;
+      } else {
+        continue;
+      }
+      const int64_t dsk = c_pk.IntAt(r);
+      d_min = std::min(d_min, dsk);
+      d_max = std::max(d_max, dsk);
+      date_pairs.emplace_back(dsk, tag);
+    }
+  }
+  if (date_pairs.empty()) {
+    return std::optional<Relation>(make_empty_out());
+  }
+  const uint64_t d_span =
+      static_cast<uint64_t>(d_max) - static_cast<uint64_t>(d_min);
+  if (d_span >= 4000000ULL) {
+    return std::optional<Relation>{};
+  }
+  std::vector<uint8_t> date_to_yr(static_cast<size_t>(d_span) + 1, 0);
+  for (const auto& [dsk, tag] : date_pairs) {
+    const size_t pos = static_cast<size_t>(static_cast<uint64_t>(dsk) -
+                                           static_cast<uint64_t>(d_min));
+    if (date_to_yr[pos] != 0 && date_to_yr[pos] != tag) {
+      return std::optional<Relation>{};  // Duplicate date_sk -> fallback.
+    }
+    date_to_yr[pos] = tag;
+  }
+
+  // Step 2: Parallel 64-shard scan of `dim_tbl` to verify runtime uniqueness
+  // of both `dim_pk` and non-null `join_col`, and build `sk_to_loc`.
+  const slot_t join_col_slot = out_dim_col_to_slot.at(*join_col_name);
+  const ValueType join_col_type = dim_schema.GetColumn(join_col_slot).Type();
+  if (join_col_type != ValueType::kVarChar &&
+      join_col_type != ValueType::kInt64) {
+    return std::optional<Relation>{};
+  }
+  std::vector<slot_t> dim_need{dim_pk, join_col_slot};
+  for (const ProjCol& pc : proj_cols) {
+    dim_need.push_back(pc.dim_slot);
+  }
+  std::ranges::sort(dim_need);
+  dim_need.erase(std::ranges::unique(dim_need).begin(), dim_need.end());
+  auto dim_store =
+      GetOrBuildLSTableStore(context.txn_, *dim_tbl, true, &dim_need, false);
+  if (!dim_store || !dim_store->HasColumn(dim_pk) ||
+      !dim_store->HasColumn(join_col_slot)) {
+    return std::optional<Relation>{};
+  }
+  for (const ProjCol& pc : proj_cols) {
+    if (!dim_store->HasColumn(pc.dim_slot)) {
+      return std::optional<Relation>{};
+    }
+  }
+
+  constexpr size_t kShards = 64;
+  constexpr size_t kShardMask = kShards - 1;
+  const size_t dim_nb = dim_store->blocks.size();
+  const size_t dim_nw = std::max<size_t>(1, ParallelWorkerCount(dim_nb));
+  struct DimKeyRow {
+    int64_t pk{0};
+    uint64_t hash{0};
+    uint32_t bi{0};
+    uint32_t ri{0};
+  };
+  std::vector<std::array<std::vector<DimKeyRow>, kShards>> w_dim_shards(dim_nw);
+  std::vector<int64_t> w_sk_min(dim_nw, std::numeric_limits<int64_t>::max());
+  std::vector<int64_t> w_sk_max(dim_nw, std::numeric_limits<int64_t>::min());
+  auto scan_dim = [&](size_t w) {
+    auto& local = w_dim_shards[w];
+    int64_t lmin = std::numeric_limits<int64_t>::max();
+    int64_t lmax = std::numeric_limits<int64_t>::min();
+    for (size_t bi = w; bi < dim_nb; bi += dim_nw) {
+      const LSTablePageBlock& blk = dim_store->blocks[bi];
+      const auto& c_pk = blk.columns[dim_pk];
+      const auto& c_jk = blk.columns[join_col_slot];
+      for (uint32_t r = 0; r < blk.row_count; ++r) {
+        if ((c_pk.has_null && c_pk.IsNull(r)) ||
+            (c_jk.has_null && c_jk.IsNull(r))) {
+          continue;
+        }
+        const int64_t pk = c_pk.IntAt(r);
+        lmin = std::min(lmin, pk);
+        lmax = std::max(lmax, pk);
+        uint64_t h = 0;
+        if (join_col_type == ValueType::kVarChar) {
+          h = std::hash<std::string_view>{}(c_jk.VarcharAt(r));
+        } else {
+          const auto u = static_cast<uint64_t>(c_jk.IntAt(r));
+          h = (u ^ (u >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+          h ^= (h >> 27U);
+        }
+        local[static_cast<size_t>(h >> 32U) & kShardMask].push_back(DimKeyRow{
+            .pk = pk, .hash = h, .bi = static_cast<uint32_t>(bi), .ri = r});
+      }
+    }
+    w_sk_min[w] = lmin;
+    w_sk_max[w] = lmax;
+  };
+  if (RunParallelTasks(dim_nw, scan_dim) != Status::kSuccess) {
+    return std::optional<Relation>{};
+  }
+  int64_t sk_min = std::numeric_limits<int64_t>::max();
+  int64_t sk_max = std::numeric_limits<int64_t>::min();
+  for (size_t w = 0; w < dim_nw; ++w) {
+    sk_min = std::min(sk_min, w_sk_min[w]);
+    sk_max = std::max(sk_max, w_sk_max[w]);
+  }
+  if (sk_min > sk_max) {
+    return std::optional<Relation>(make_empty_out());
+  }
+  const uint64_t sk_span =
+      static_cast<uint64_t>(sk_max) - static_cast<uint64_t>(sk_min);
+  if (sk_span >= 20000000ULL) {
+    return std::optional<Relation>{};
+  }
+  std::vector<uint64_t> sk_to_loc(static_cast<size_t>(sk_span) + 1, 0);
+  std::atomic<bool> dim_dup{false};
+  auto check_dim_shard = [&](size_t s) {
+    size_t tot = 0;
+    for (size_t w = 0; w < dim_nw; ++w) {
+      tot += w_dim_shards[w][s].size();
+    }
+    if (tot == 0) {
+      return;
+    }
+    size_t cap = 16;
+    while (cap < (tot * 2) + 16) {
+      cap <<= 1U;
+    }
+    struct Slot {
+      uint64_t hash{0};
+      uint32_t bi{0};
+      uint32_t ri{0};
+      uint8_t used{0};
+    };
+    std::vector<Slot> ht(cap);
+    const size_t mask = cap - 1;
+    for (size_t w = 0; w < dim_nw; ++w) {
+      for (const DimKeyRow& dr : w_dim_shards[w][s]) {
+        if (dim_dup.load(std::memory_order_relaxed)) {
+          return;
+        }
+        size_t idx = static_cast<size_t>(dr.hash) & mask;
+        while (true) {
+          Slot& sl = ht[idx];
+          if (sl.used == 0) {
+            sl = Slot{.hash = dr.hash, .bi = dr.bi, .ri = dr.ri, .used = 1};
+            break;
+          }
+          if (sl.hash == dr.hash) {
+            const auto& ob = dim_store->blocks[sl.bi].columns[join_col_slot];
+            const auto& cb = dim_store->blocks[dr.bi].columns[join_col_slot];
+            const bool eq = join_col_type == ValueType::kVarChar
+                                ? (ob.VarcharAt(sl.ri) == cb.VarcharAt(dr.ri))
+                                : (ob.IntAt(sl.ri) == cb.IntAt(dr.ri));
+            if (eq) {
+              dim_dup.store(true, std::memory_order_relaxed);
+              return;
+            }
+          }
+          idx = (idx + 1) & mask;
+        }
+        const size_t pos = static_cast<size_t>(static_cast<uint64_t>(dr.pk) -
+                                               static_cast<uint64_t>(sk_min));
+        const uint64_t packed =
+            (static_cast<uint64_t>(dr.bi) << 32U) | (dr.ri + 1U);
+        std::atomic_ref<uint64_t> loc_ref(sk_to_loc[pos]);
+        uint64_t expected = 0;
+        if (!loc_ref.compare_exchange_strong(expected, packed,
+                                             std::memory_order_relaxed)) {
+          dim_dup.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    }
+  };
+  if (RunParallelTasks(kShards, check_dim_shard) != Status::kSuccess ||
+      dim_dup.load(std::memory_order_relaxed)) {
+    return std::optional<Relation>{};
+  }
+  w_dim_shards.clear();
+  w_dim_shards.shrink_to_fit();
+
+  // Step 3: Order fact channels smallest-first and execute progressive
+  // semi-filtered 64-shard L2-resident accumulation (preferring TLCS streaming
+  // with zero-copy hot-block cache when ResidentStore() is null).
+  std::vector<size_t> ch_order(num_channels);
+  std::iota(ch_order.begin(), ch_order.end(), 0);
+  std::vector<std::shared_ptr<const TlcsFile>> ch_tlcs(num_channels);
+  std::vector<std::shared_ptr<const LSTableStore>> ch_stores(num_channels);
+  std::vector<uint64_t> ch_rows(num_channels, 0);
+  for (size_t ch = 0; ch < num_channels; ++ch) {
+    ch_tlcs[ch] = ResolveCleanBackingTlcs(*channels[ch].fact_tbl, context);
+    ch_stores[ch] = ch_tlcs[ch] ? ch_tlcs[ch]->ResidentStore() : nullptr;
+    if (ch_tlcs[ch] && ch_stores[ch] == nullptr &&
+        ch_tlcs[ch]->BlockCount() > 0) {
+      ch_rows[ch] = ch_tlcs[ch]->TotalRows();
+    } else {
+      if (!ch_stores[ch]) {
+        std::vector<slot_t> fcols = channels[ch].expr_cols;
+        fcols.push_back(channels[ch].fk_dim);
+        fcols.push_back(channels[ch].fk_date);
+        std::ranges::sort(fcols);
+        fcols.erase(std::ranges::unique(fcols).begin(), fcols.end());
+        ch_stores[ch] = GetOrBuildLSTableStore(
+            context.txn_, *channels[ch].fact_tbl, true, &fcols, false);
+      }
+      if (!ch_stores[ch] || !ch_stores[ch]->HasColumn(channels[ch].fk_dim) ||
+          !ch_stores[ch]->HasColumn(channels[ch].fk_date)) {
+        return std::optional<Relation>{};
+      }
+      for (slot_t ec : channels[ch].expr_cols) {
+        if (!ch_stores[ch]->HasColumn(ec)) {
+          return std::optional<Relation>{};
+        }
+      }
+      ch_rows[ch] = ch_stores[ch]->total_rows;
+    }
+  }
+  std::ranges::sort(
+      ch_order, [&](size_t a, size_t b) { return ch_rows[a] < ch_rows[b]; });
+
+  constexpr uint32_t kNoDense = std::numeric_limits<uint32_t>::max();
+  std::vector<uint32_t> sk_to_dense(static_cast<size_t>(sk_span) + 1, kNoDense);
+  std::vector<int64_t> active_sks;
+  active_sks.reserve(dim_store->total_rows);
+  for (size_t pos = 0; pos < sk_to_loc.size(); ++pos) {
+    if (sk_to_loc[pos] != 0) {
+      sk_to_dense[pos] = static_cast<uint32_t>(active_sks.size());
+      active_sks.push_back(sk_min + static_cast<int64_t>(pos));
+    }
+  }
+  // Per-channel (y1_sum, y2_sum) aligned to `active_sks`.
+  std::vector<std::vector<double>> saved_y1(num_channels);
+  std::vector<std::vector<double>> saved_y2(num_channels);
+
+  for (size_t oi = 0; oi < num_channels; ++oi) {
+    const size_t ch = ch_order[oi];
+    const ChannelSpec& cs = channels[ch];
+    const size_t n_active = active_sks.size();
+    if (n_active == 0) {
+      return std::optional<Relation>(make_empty_out());
+    }
+    const bool use_tlcs = (ch_tlcs[ch] != nullptr && ch_stores[ch] == nullptr &&
+                           ch_tlcs[ch]->BlockCount() > 0);
+    const size_t nb =
+        use_tlcs ? ch_tlcs[ch]->BlockCount() : ch_stores[ch]->blocks.size();
+    const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
+
+    struct Tuple {
+      uint32_t dense_yr{0};  // (dense_id << 1) | (yr_tag - 1)
+      double val{0.0};
+    };
+    std::vector<std::array<std::vector<Tuple>, kShards>> w_buckets(nw);
+    std::atomic<bool> decode_err{false};
+
+    // Build deduplicated column list for TLCS decode.
+    std::vector<slot_t> t_cols;
+    t_cols.push_back(cs.fk_date);
+    t_cols.push_back(cs.fk_dim);
+    std::array<size_t, 8> expr_tpos{};
+    for (size_t ei = 0; ei < cs.expr_cols.size(); ++ei) {
+      auto it = std::ranges::find(t_cols, cs.expr_cols[ei]);
+      if (it == t_cols.end()) {
+        expr_tpos[ei] = t_cols.size();
+        t_cols.push_back(cs.expr_cols[ei]);
+      } else {
+        expr_tpos[ei] = static_cast<size_t>(std::distance(t_cols.begin(), it));
+      }
+    }
+
+    auto eval_expr_row = [&](const auto& get_cell, uint32_t r,
+                             double* out_val) noexcept -> bool {
+      std::array<double, 32> vals{};
+      const size_t nops = cs.expr_ops.size();
+      for (size_t opi = 0; opi < nops; ++opi) {
+        const FactExprOp& op = cs.expr_ops[opi];
+        switch (op.kind) {
+          case FactExprOp::Kind::kCol: {
+            double v = 0.0;
+            if (!get_cell(op.col_idx, op.col_is_double, r, &v)) {
+              return false;
+            }
+            vals[opi] = v;
+            break;
+          }
+          case FactExprOp::Kind::kConst:
+            vals[opi] = op.cval;
+            break;
+          case FactExprOp::Kind::kAdd:
+            vals[opi] = vals[op.left] + vals[op.right];
+            break;
+          case FactExprOp::Kind::kSub:
+            vals[opi] = vals[op.left] - vals[op.right];
+            break;
+          case FactExprOp::Kind::kMul:
+            vals[opi] = vals[op.left] * vals[op.right];
+            break;
+          case FactExprOp::Kind::kDiv:
+            if (vals[op.right] == 0.0) {
+              return false;
+            }
+            vals[opi] = vals[op.left] / vals[op.right];
+            break;
+        }
+      }
+      *out_val = vals[cs.expr_root];
+      return true;
+    };
+
+    auto scan_fact = [&](size_t w) {
+      auto& local = w_buckets[w];
+      if (use_tlcs) {
+        TlcsFile::DecodedBlock blk;
+        std::vector<uint8_t> io_scratch;
+        for (size_t b = w; b < nb; b += nw) {
+          if (decode_err.load(std::memory_order_relaxed)) {
+            return;
+          }
+          int64_t bmin = 0;
+          int64_t bmax = 0;
+          if (ch_tlcs[ch]->BlockIntBounds(static_cast<uint32_t>(b), cs.fk_date,
+                                          &bmin, &bmax) &&
+              (bmax < d_min || bmin > d_max)) {
+            continue;
+          }
+          if (!ch_tlcs[ch]
+                   ->DecodeBlockColumns(static_cast<uint32_t>(b), t_cols,
+                                        cs.fact_schema, &blk, true, &io_scratch,
+                                        /*allow_zero_copy_cache=*/true)
+                   .ok()) {
+            decode_err.store(true, std::memory_order_relaxed);
+            return;
+          }
+          const uint32_t nr = blk.row_count;
+          if (nr == 0) {
+            continue;
+          }
+          const auto& c_dt = blk.Column(0);
+          const auto& c_sk = blk.Column(1);
+          auto get_cell = [&](uint8_t ei, bool is_dbl, uint32_t r,
+                              double* out_v) noexcept -> bool {
+            const auto& col = blk.Column(expr_tpos[ei]);
+            if (col.has_null && col.IsNull(r)) {
+              return false;
+            }
+            const int64_t bits = col.int_cells[r];
+            if (!is_dbl) {
+              *out_v = static_cast<double>(bits);
+            } else {
+              std::memcpy(out_v, &bits, sizeof(double));
+            }
+            return true;
+          };
+          for (uint32_t r = 0; r < nr; ++r) {
+            if ((c_dt.has_null && c_dt.IsNull(r)) ||
+                (c_sk.has_null && c_sk.IsNull(r))) {
+              continue;
+            }
+            const int64_t dsk = c_dt.int_cells[r];
+            if (dsk < d_min || dsk > d_max) {
+              continue;
+            }
+            const uint8_t yr_tag = date_to_yr[static_cast<size_t>(
+                static_cast<uint64_t>(dsk) - static_cast<uint64_t>(d_min))];
+            if (yr_tag == 0) {
+              continue;
+            }
+            const int64_t sk = c_sk.int_cells[r];
+            if (sk < sk_min || sk > sk_max) {
+              continue;
+            }
+            const uint32_t did = sk_to_dense[static_cast<size_t>(
+                static_cast<uint64_t>(sk) - static_cast<uint64_t>(sk_min))];
+            if (did == kNoDense) {
+              continue;
+            }
+            double val = 0.0;
+            if (!eval_expr_row(get_cell, r, &val)) {
+              // NULL inside SUM() is ignored, but still creates the group!
+              local[did & kShardMask].push_back(Tuple{
+                  .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
+                  .val = std::numeric_limits<double>::quiet_NaN()});
+              continue;
+            }
+            local[did & kShardMask].push_back(Tuple{
+                .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
+                .val = val});
+          }
+        }
+        return;
+      }
+      const auto& st = *ch_stores[ch];
+      for (size_t b = w; b < nb; b += nw) {
+        const LSTablePageBlock& blk = st.blocks[b];
+        const uint32_t nr = blk.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_dt = blk.columns[cs.fk_date];
+        if (c_dt.has_min_max &&
+            (c_dt.max_int < d_min || c_dt.min_int > d_max)) {
+          continue;
+        }
+        const auto& c_sk = blk.columns[cs.fk_dim];
+        auto get_cell = [&](uint8_t ei, bool is_dbl, uint32_t r,
+                            double* out_v) noexcept -> bool {
+          const auto& col = blk.columns[cs.expr_cols[ei]];
+          if (col.has_null && col.IsNull(r)) {
+            return false;
+          }
+          const int64_t bits = col.IntAt(r);
+          if (!is_dbl) {
+            *out_v = static_cast<double>(bits);
+          } else {
+            std::memcpy(out_v, &bits, sizeof(double));
+          }
+          return true;
+        };
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((c_dt.has_null && c_dt.IsNull(r)) ||
+              (c_sk.has_null && c_sk.IsNull(r))) {
+            continue;
+          }
+          const int64_t dsk = c_dt.IntAt(r);
+          if (dsk < d_min || dsk > d_max) {
+            continue;
+          }
+          const uint8_t yr_tag = date_to_yr[static_cast<size_t>(
+              static_cast<uint64_t>(dsk) - static_cast<uint64_t>(d_min))];
+          if (yr_tag == 0) {
+            continue;
+          }
+          const int64_t sk = c_sk.IntAt(r);
+          if (sk < sk_min || sk > sk_max) {
+            continue;
+          }
+          const uint32_t did = sk_to_dense[static_cast<size_t>(
+              static_cast<uint64_t>(sk) - static_cast<uint64_t>(sk_min))];
+          if (did == kNoDense) {
+            continue;
+          }
+          double val = 0.0;
+          if (!eval_expr_row(get_cell, r, &val)) {
+            local[did & kShardMask].push_back(Tuple{
+                .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
+                .val = std::numeric_limits<double>::quiet_NaN()});
+            continue;
+          }
+          local[did & kShardMask].push_back(Tuple{
+              .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
+              .val = val});
+        }
+      }
+    };
+    if (RunParallelTasks(nw, scan_fact) != Status::kSuccess ||
+        decode_err.load(std::memory_order_relaxed)) {
+      return std::optional<Relation>{};
+    }
+
+    // Parallel 64-shard L2-resident accumulation.
+    std::vector<double> cur_y1(n_active, 0.0);
+    std::vector<double> cur_y2(n_active, 0.0);
+    std::vector<uint8_t> cur_y1_has(n_active, 0);
+    std::vector<uint8_t> cur_y2_has(n_active, 0);
+    std::vector<uint8_t> cur_y2_nonnull(n_active, 0);
+    auto accum_shard = [&](size_t s) {
+      for (size_t w = 0; w < nw; ++w) {
+        for (const Tuple& t : w_buckets[w][s]) {
+          const uint32_t did = t.dense_yr >> 1U;
+          const uint32_t yr = t.dense_yr & 1U;
+          const bool is_null = std::isnan(t.val);
+          if (yr == 0) {
+            if (!is_null) {
+              cur_y1[did] += t.val;
+              cur_y1_has[did] = 1;
+            }
+          } else {
+            cur_y2_has[did] = 1;
+            if (!is_null) {
+              cur_y2[did] += t.val;
+              cur_y2_nonnull[did] = 1;
+            }
+          }
+        }
+        std::vector<Tuple>{}.swap(w_buckets[w][s]);
+      }
+    };
+    if (RunParallelTasks(kShards, accum_shard) != Status::kSuccess) {
+      return std::optional<Relation>{};
+    }
+
+    // Compact `active_sks` to only customers with `y1 > 0 && has_y2` in this
+    // channel (progressive semi-filtering!).
+    std::vector<int64_t> next_sks;
+    std::vector<uint32_t> keep_old_did;
+    next_sks.reserve(n_active / 2);
+    keep_old_did.reserve(n_active / 2);
+    for (size_t did = 0; did < n_active; ++did) {
+      const int64_t sk = active_sks[did];
+      const size_t pos = static_cast<size_t>(static_cast<uint64_t>(sk) -
+                                             static_cast<uint64_t>(sk_min));
+      if (cur_y1_has[did] != 0 && cur_y1[did] > 0.0 && cur_y2_has[did] != 0) {
+        sk_to_dense[pos] = static_cast<uint32_t>(next_sks.size());
+        next_sks.push_back(sk);
+        keep_old_did.push_back(static_cast<uint32_t>(did));
+      } else {
+        sk_to_dense[pos] = kNoDense;
+      }
+    }
+    // Compact previously saved channels and store this channel's sums.
+    for (size_t prev_oi = 0; prev_oi < oi; ++prev_oi) {
+      const size_t pch = ch_order[prev_oi];
+      std::vector<double> ny1(keep_old_did.size());
+      std::vector<double> ny2(keep_old_did.size());
+      for (size_t j = 0; j < keep_old_did.size(); ++j) {
+        ny1[j] = saved_y1[pch][keep_old_did[j]];
+        ny2[j] = saved_y2[pch][keep_old_did[j]];
+      }
+      saved_y1[pch] = std::move(ny1);
+      saved_y2[pch] = std::move(ny2);
+    }
+    saved_y1[ch].resize(keep_old_did.size());
+    saved_y2[ch].resize(keep_old_did.size());
+    for (size_t j = 0; j < keep_old_did.size(); ++j) {
+      const uint32_t od = keep_old_did[j];
+      saved_y1[ch][j] = cur_y1[od];
+      saved_y2[ch][j] = cur_y2_nonnull[od] != 0
+                            ? cur_y2[od]
+                            : std::numeric_limits<double>::quiet_NaN();
+    }
+    active_sks = std::move(next_sks);
+  }
+
+  // Step 4: Apply ratio comparisons on surviving `active_sks`.
+  std::vector<int64_t> final_sks;
+  final_sks.reserve(active_sks.size());
+  for (size_t j = 0; j < active_sks.size(); ++j) {
+    bool pass = true;
+    for (const RatioCmp& rc : ratios) {
+      const double ly2 = saved_y2[rc.lhs_ch][j];
+      const double ry2 = saved_y2[rc.rhs_ch][j];
+      if (std::isnan(ly2) || std::isnan(ry2)) {
+        pass = false;
+        break;
+      }
+      const double lv = (ly2 * rc.lhs_scale) / saved_y1[rc.lhs_ch][j];
+      const double rv = (ry2 * rc.rhs_scale) / saved_y1[rc.rhs_ch][j];
+      const bool ok =
+          rc.op == BinaryOperation::kGreaterThan ? (lv > rv) : (lv < rv);
+      if (!ok) {
+        pass = false;
+        break;
+      }
+    }
+    if (pass) {
+      final_sks.push_back(active_sks[j]);
+    }
+  }
+  if (final_sks.empty()) {
+    return std::optional<Relation>(make_empty_out());
+  }
+
+  // Step 5: Late-materialize projected `dim_tbl` columns ONLY for `final_sks`,
+  // sort with ORDER BY + LIMIT K, and emit Relation.
+  struct OutRow {
+    uint32_t bi{0};
+    uint32_t ri{0};
+  };
+  std::vector<OutRow> out_rows;
+  out_rows.reserve(final_sks.size());
+  for (int64_t sk : final_sks) {
+    const uint64_t packed = sk_to_loc[static_cast<size_t>(
+        static_cast<uint64_t>(sk) - static_cast<uint64_t>(sk_min))];
+    out_rows.push_back(
+        OutRow{.bi = static_cast<uint32_t>(packed >> 32U),
+               .ri = static_cast<uint32_t>(packed & 0xFFFFFFFFULL) - 1U});
+  }
+  if (!ord_specs.empty()) {
+    auto row_less = [&](const OutRow& a, const OutRow& b) noexcept -> bool {
+      for (const OrdSpec& os : ord_specs) {
+        const ProjCol& pc = proj_cols[os.proj_idx];
+        const auto& ca = dim_store->blocks[a.bi].columns[pc.dim_slot];
+        const auto& cb = dim_store->blocks[b.bi].columns[pc.dim_slot];
+        const bool na = ca.has_null && ca.IsNull(a.ri);
+        const bool nb = cb.has_null && cb.IsNull(b.ri);
+        if (na != nb) {
+          return os.nulls_first ? na : nb;
+        }
+        if (na) {
+          continue;
+        }
+        int cmp = 0;
+        if (pc.type == ValueType::kVarChar) {
+          const std::string_view sa = ca.VarcharAt(a.ri);
+          const std::string_view sb = cb.VarcharAt(b.ri);
+          cmp = sa.compare(sb);
+        } else if (pc.type == ValueType::kInt64 ||
+                   pc.type == ValueType::kDate) {
+          const int64_t va = ca.IntAt(a.ri);
+          const int64_t vb = cb.IntAt(b.ri);
+          cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+        } else if (pc.type == ValueType::kDouble) {
+          double va = 0.0;
+          double vb = 0.0;
+          const int64_t ba = ca.IntAt(a.ri);
+          const int64_t bb = cb.IntAt(b.ri);
+          std::memcpy(&va, &ba, sizeof(double));
+          std::memcpy(&vb, &bb, sizeof(double));
+          cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+        }
+        if (cmp != 0) {
+          return os.asc ? (cmp < 0) : (cmp > 0);
+        }
+      }
+      return false;
+    };
+    if (statement.HasLimit() && statement.Limit() < out_rows.size()) {
+      std::partial_sort(
+          out_rows.begin(),
+          out_rows.begin() + static_cast<std::ptrdiff_t>(statement.Limit()),
+          out_rows.end(), row_less);
+      out_rows.resize(statement.Limit());
+    } else {
+      std::sort(out_rows.begin(), out_rows.end(), row_less);
+    }
+  } else if (statement.HasLimit() && statement.Limit() < out_rows.size()) {
+    out_rows.resize(statement.Limit());
+  }
+
+  Relation out = make_empty_out();
+  out.rows.reserve(out_rows.size());
+  for (const OutRow& r : out_rows) {
+    std::vector<Value> vals;
+    vals.reserve(proj_cols.size());
+    for (const ProjCol& pc : proj_cols) {
+      const auto& col = dim_store->blocks[r.bi].columns[pc.dim_slot];
+      if (col.has_null && col.IsNull(r.ri)) {
+        vals.emplace_back();
+      } else if (pc.type == ValueType::kVarChar) {
+        vals.emplace_back(std::string(col.VarcharAt(r.ri)));
+      } else if (pc.type == ValueType::kInt64) {
+        vals.emplace_back(col.IntAt(r.ri));
+      } else if (pc.type == ValueType::kDate) {
+        vals.push_back(Value::DateFromDays(col.IntAt(r.ri)));
+      } else if (pc.type == ValueType::kDouble) {
+        double d = 0.0;
+        const int64_t bits = col.IntAt(r.ri);
+        std::memcpy(&d, &bits, sizeof(double));
+        vals.emplace_back(d);
+      } else {
+        vals.emplace_back();
+      }
+    }
+    out.AddRow(Row(std::move(vals)));
+  }
+  RETURN_IF_FAIL(out.GetStatus());
+  return std::optional<Relation>(std::move(out));
 }
 
 }  // namespace tinylamb::relational_detail

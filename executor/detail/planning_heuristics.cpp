@@ -532,10 +532,7 @@ bool LooksLikeTimestampText(const Value& cell) {
   if (cell.IsNull() || cell.type != ValueType::kVarChar) {
     return false;
   }
-  const std::string_view text = cell.AsStringView();
-  return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-         (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
-         text[16] == ':';
+  return tinylamb::LooksLikeTimestampText(cell.AsStringView());
 }
 
 // A VARCHAR's collation can live on the value without being declared by the
@@ -561,9 +558,8 @@ StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
       const auto& values = chunk.columns[column];
       for (size_t row = 0; row < chunk.rows; ++row) {
         values.WriteValueInto(row, &cell);
-        if (!cell.IsNull() &&
-            (cell.IsCaseInsensitive() || cell.IsInterval() ||
-             LooksLikeTimestampText(cell))) {
+        if (!cell.IsNull() && (cell.IsCaseInsensitive() || cell.IsInterval() ||
+                               LooksLikeTimestampText(cell))) {
           return true;
         }
       }
@@ -1273,8 +1269,6 @@ size_t EstimateJoinRowsCached(
   return ProbeJoinEstimate(left, left_columns, entries.back());
 }
 
-
-
 namespace {
 uint64_t MixPartitionHash(uint64_t h, uint64_t salt) {
   uint64_t z = h ^ salt;
@@ -1949,6 +1943,5 @@ bool ShouldHybridJoin(const Relation& left, const Relation& right) {
   }
   return PreferHybridHashJoin(estimate);
 }
-
 
 }  // namespace tinylamb::relational_detail

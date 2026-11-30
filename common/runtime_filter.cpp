@@ -383,7 +383,7 @@ void RuntimeFilterBuilder::Observe(int64_t key) {
     lo_ = std::min(lo_, key);
     hi_ = std::max(hi_, key);
   }
-  if (overflowed_ || keys_.size() >= kMaxTrackedKeys) {
+  if (overflowed_ || keys_.size() >= max_tracked_keys_) {
     // Never truncate the key set: a filter that forgot a build key would prune
     // a probe row that does match. Fall back to the range enclosure, which is
     // still sound because lo_/hi_ cover every observed key. The key set stays
@@ -415,7 +415,7 @@ void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) {
   lo_ = has_key_ ? std::min(lo_, low) : low;
   hi_ = has_key_ ? std::max(hi_, high) : high;
   has_key_ = true;
-  if (overflowed_ || keys.size() > kMaxTrackedKeys - keys_.size()) {
+  if (overflowed_ || keys.size() > max_tracked_keys_ - keys_.size()) {
     overflowed_ = true;
     std::vector<int64_t>().swap(keys_);
     return;
@@ -497,6 +497,27 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
       return std::make_shared<const RuntimeFilterGroup>(
           std::move(parts), std::move(dense_bits), lo_, hi_);
     }
+  }
+  // Large key sets (>1M observations and above the exact-set cap): build the
+  // MinMax + Bloom filter directly in O(N) without paying O(N log N) sort +
+  // copy. Duplicate keys simply set the same Bloom bits, preserving soundness.
+  if (keys_.size() > 1000000 && keys_.size() > max_exact_keys) {
+    parts.push_back(
+        std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, keys_.size()));
+    const size_t bits = BloomRuntimeFilter::BitsForKeys(keys_.size());
+    std::vector<uint64_t> words(bits / 64, 0);
+    const size_t mask = bits - 1;
+    for (const int64_t key : keys_) {
+      for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes;
+           ++probe) {
+        const size_t bit =
+            static_cast<size_t>(BloomRuntimeFilter::Hash(key, probe)) & mask;
+        words[bit >> 6] |= uint64_t{1} << (bit & 63);
+      }
+    }
+    parts.push_back(std::make_unique<BloomRuntimeFilter>(std::move(words), bits,
+                                                         keys_.size()));
+    return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
   }
   std::vector<int64_t> distinct = keys_;
   std::ranges::sort(distinct);

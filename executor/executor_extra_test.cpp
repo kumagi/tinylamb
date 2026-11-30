@@ -41,7 +41,9 @@
 #include "executor/pdqsort.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
+#include "executor/set_operation.hpp"
 #include "executor/sort.hpp"
+#include "executor/table_sample.hpp"
 #include "executor/topn.hpp"
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -53,6 +55,7 @@
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -1758,6 +1761,144 @@ TEST(WindowEvalTest, EmptyArgsCountMatchesColumnar) {
   EXPECT_EQ(row_out[0][1], Value(int64_t{2}));
   EXPECT_EQ(row_out[0][2], Value(int64_t{2}));
   ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(WindowEvalTest, RowsFollowingInt64MaxDoesNotWrap) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("win_rows_max_" + RandomString()));
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  std::vector<Row> rows = {
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{2}), Value(int64_t{20})}),
+      Row({Value(int64_t{3}), Value(int64_t{30})}),
+  };
+  const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+  auto make_sum = [&](WindowFrameBound start, WindowFrameBound end) {
+    auto expr = std::make_shared<WindowFunctionCallExpression>();
+    expr->function = "SUM";
+    expr->args = {ColumnValueExp("x")};
+    expr->order_by = {WindowOrderTerm{.expression = ColumnValueExp("k"),
+                                      .ascending = true,
+                                      .nulls_first = std::nullopt}};
+    expr->has_frame = true;
+    expr->frame_unit = WindowFrameUnit::kRows;
+    expr->frame_start = std::move(start);
+    expr->frame_end = std::move(end);
+    return expr;
+  };
+  auto empty_following =
+      make_sum(WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
+                                .offset = ConstantValueExp(Value(max_i64))},
+               WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
+                                .offset = ConstantValueExp(Value(max_i64))});
+  auto tail_following =
+      make_sum(WindowFrameBound{.type = WindowFrameBoundType::kCurrentRow},
+               WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
+                                .offset = ConstantValueExp(Value(max_i64))});
+  relational_detail::CteMap empty_ctes;
+  std::vector<std::vector<Value>> out;
+
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      ctx, {empty_following.get(), tail_following.get()}, rows, schema, nullptr,
+      empty_ctes, &out));
+
+  ASSERT_EQ(out.size(), 2U);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_TRUE(out[0][i].IsNull()) << "row " << i;
+  }
+  EXPECT_EQ(out[1][0], Value(int64_t{60}));
+  EXPECT_EQ(out[1][1], Value(int64_t{50}));
+  EXPECT_EQ(out[1][2], Value(int64_t{30}));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(SetOperationTest, FailedMaterializeLatchesErrorAndNeverReenters) {
+  class TransientFailureExecutor : public ExecutorBase {
+   public:
+    size_t NextBatch(DataChunk* destination, size_t max_rows) override {
+      destination->Reset();
+      ++calls;
+      if (calls == 1) {
+        FailWith(StatusError(StatusCode::kIOError, "transient io failure"));
+        return 0;
+      }
+      if (max_rows > 0) {
+        destination->Append(Row({Value(int64_t{7})}), RowPosition());
+        return 1;
+      }
+      return 0;
+    }
+    void Dump(std::ostream& o, int /*indent*/) const override {
+      o << "TransientFailureExecutor";
+    }
+    size_t calls{0};
+  };
+  auto child = std::make_shared<TransientFailureExecutor>();
+  SetOperationExecutor op({child}, SetOperationKind::kUnionAll);
+  DataChunk chunk;
+
+  const size_t first = op.NextBatch(&chunk, 8);
+  const Status first_status = op.GetStatus();
+  const size_t second = op.NextBatch(&chunk, 8);
+  const Status second_status = op.GetStatus();
+
+  EXPECT_EQ(first, 0U);
+  EXPECT_EQ(first_status, Status::kIOError);
+  EXPECT_EQ(second, 0U);
+  EXPECT_EQ(chunk.Size(), 0U);
+  EXPECT_EQ(second_status, Status::kIOError);
+  EXPECT_EQ(child->calls, 1U);
+}
+
+TEST(TableSampleTest, ReservoirEarlyFailureClearsDestination) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("sample_err_" + RandomString()));
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  auto values = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{1})})});
+  TableSampleSpec bad_spec;
+  bad_spec.method = TableSampleMethod::kReservoir;
+  bad_spec.unit = TableSampleUnit::kRows;
+  bad_spec.size = ConstantValueExp(Value(int64_t{-5}));
+  TableSampleExecutor exec(ctx, values, schema, bad_spec);
+  DataChunk destination;
+  destination.Reset(schema, 4);
+  destination.Append(Row({Value(int64_t{999})}), RowPosition());
+
+  const size_t emitted = exec.NextBatch(&destination, 4);
+
+  EXPECT_EQ(emitted, 0U);
+  EXPECT_EQ(destination.Size(), 0U);
+  EXPECT_NE(exec.GetStatus(), Status::kSuccess);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(BatchNestedLoopJoinTest, HonorsStatementTimeout) {
+  const Schema left_schema("l", {Column("k", ValueType::kInt64)});
+  const Schema right_schema("r", {Column("k", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(i)});
+  }
+  auto left = std::make_shared<ValuesExecutor>(rows);
+  auto right = std::make_shared<ValuesExecutor>(rows);
+  BatchNestedLoopJoin join(left, left_schema, right, right_schema,
+                           ConstantValueExp(Value(int64_t{1})),
+                           JoinKind::kInner);
+  DataChunk chunk;
+
+  size_t emitted = 0;
+  {
+    Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+    emitted = join.NextBatch(&chunk, 64);
+  }
+
+  EXPECT_EQ(emitted, 0U);
+  EXPECT_EQ(join.GetStatus(), Status::kQueryCanceled);
 }
 
 }  // namespace tinylamb

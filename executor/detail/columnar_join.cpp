@@ -3185,6 +3185,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   if (out_table != nullptr && out_table->total_rows > 0) {
     size_t sampled_rows = 0;
     size_t sampled_bytes = 0;
+    size_t sampled_var_bytes = 0;
     Row scratch;
     for (const ColumnarChunk& ch : out_table->chunks) {
       if (ch.rows == 0) {
@@ -3194,6 +3195,13 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
       for (size_t r = 0; r < ch.rows && sampled_rows < 8; r += step) {
         ch.MaterializeRowInto(r, &scratch);
         sampled_bytes += EstimateRowBytes(scratch);
+        for (const Value& v : scratch.values_) {
+          if (v.type == ValueType::kVarChar) {
+            sampled_var_bytes += v.value.varchar_value.size();
+          } else if (v.type == ValueType::kArray) {
+            sampled_var_bytes += EstimateValueBytes(v);
+          }
+        }
         ++sampled_rows;
       }
       if (sampled_rows >= 8) {
@@ -3202,9 +3210,13 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     }
     const size_t avg_out_row =
         sampled_rows > 0 ? (sampled_bytes / sampled_rows) : 0;
-    if (avg_out_row > 512 &&
-        avg_out_row >
-            Relation::MaxResidentRelationBytes() / out_table->total_rows) {
+    const size_t avg_var_bytes =
+        sampled_rows > 0 ? (sampled_var_bytes / sampled_rows) : 0;
+    const size_t wide_row_cap =
+        std::min(Relation::kMaxResidentRelationBytes,
+                 QueryMemoryBudget::Global().Remaining());
+    if (avg_var_bytes > 512 &&
+        avg_out_row > wide_row_cap / out_table->total_rows) {
       Relation spilled_out = FinalizeColumnarJoinResult(
           context, result_schema, std::move(using_columns), stats_seed,
           total_comparisons, nullptr);

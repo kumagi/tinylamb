@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,6 +10,8 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (progVals laneVals contains_positions_self)
+
 def lmValue (c : Config) (i : Nat) : Int :=
   c.base + c.step * (i / width c : Nat) + c.bias * (i % width c : Nat)
 
@@ -17,14 +20,8 @@ def progVal (a : Progression) (k : Nat) : Int := a.lo + (k : Int) * a.step
 def progMem (a : Progression) (v : Int) : Prop :=
   ∃ k, k < a.n ∧ v = progVal a k
 
-def progVals (p : Progression) : List Int :=
-  (List.range p.n).map (fun i : Nat => p.lo + (i : Int) * p.step)
-
 def lanePoints (a : Lane) : List (Nat × Int) :=
   (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))
-
-def laneVals (a : Lane) : List Int :=
-  (List.range a.n).map (fun q : Nat => a.base + (q : Int) * a.step)
 
 def hit (b : Lane) (v : Int) : Nat :=
   (List.range b.n).countP (fun i => v == b.base + b.step * Int.ofNat i)
@@ -2199,12 +2196,6 @@ theorem sum_map_const_nat {α : Type} (l : List α) (v : Nat) :
   induction l with
   | nil => simp
   | cons x xs ih => simp [ih, Nat.succ_mul]; omega
-
-theorem positions_mem (a : Lane) (i : Nat) (hi : i < a.n) :
-    contains (positions a) (a.start + i * a.stride) = true := by
-  rw [contains_iff_mem]
-  unfold progMem progVal positions
-  exact ⟨i, hi, rfl⟩
 
 
 theorem inter_step_dvd (a : Lane) (ha : 0 < a.stride) (m : Progression)

@@ -330,6 +330,15 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       }
       return std::string(sv);
     }
+    if (res.ec == std::errc::result_out_of_range &&
+        res.ptr == sv.data() + sv.size()) {
+      const char* type_name = param_oid == 21   ? "smallint"
+                              : param_oid == 23 ? "integer"
+                                                : "bigint";
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "value \"" + bytes + "\" is out of range for type " + type_name);
+    }
   }
   if (format_code == 0 && (param_oid == 700 || param_oid == 701)) {
     std::string lower;
@@ -588,9 +597,14 @@ StatusOr<ExecuteMessage> ParseExecuteMessage(std::string_view payload) {
     return StatusError(StatusCode::kInvalidArgument,
                        "malformed PostgreSQL Execute message");
   }
-  ASSIGN_OR_RETURN(uint32_t, max_rows, ReadUint32(payload, cursor));
+  ASSIGN_OR_RETURN(uint32_t, raw_max_rows, ReadUint32(payload, cursor));
+  const auto signed_max_rows = std::bit_cast<int32_t>(raw_max_rows);
+  if (signed_max_rows < 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "negative max_rows in PostgreSQL Execute message");
+  }
   return ExecuteMessage{.portal_name = std::move(portal_name),
-                        .max_rows = max_rows};
+                        .max_rows = static_cast<uint32_t>(signed_max_rows)};
 }
 
 StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload) {
@@ -1043,6 +1057,16 @@ std::string RowDescription(const std::vector<ColumnDescription>& columns,
     AppendUint16(&payload, ResolveColumnFormat(result_formats, i));
   }
   return Message('T', payload);
+}
+
+StatusOr<std::string> TryRowDescription(
+    const std::vector<ColumnDescription>& columns,
+    const std::vector<uint16_t>& result_formats) {
+  if (columns.size() > std::numeric_limits<uint16_t>::max()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "too many columns for PostgreSQL protocol");
+  }
+  return RowDescription(columns, result_formats);
 }
 
 StatusOr<std::string> TryDataRow(const Row& row,

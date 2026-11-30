@@ -372,7 +372,12 @@ bool PlainStringComparable(std::string_view s) {
   if (s.find(' ') != std::string_view::npos) {
     return false;
   }
-  if (s.size() >= 19 && s[4] == '-' && s[7] == '-' && s[10] == 'T') {
+  if (!s.empty() && (std::isspace(static_cast<unsigned char>(s.front())) != 0 ||
+                     std::isspace(static_cast<unsigned char>(s.back())) != 0)) {
+    return false;
+  }
+  if (s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
+      (s[10] == 'T' || s[10] == 't')) {
     return false;
   }
   return !IsStructJson(s);
@@ -633,18 +638,26 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     };
     auto timestamp_instant =
         [](std::string_view text) -> std::optional<Instant> {
+      while (!text.empty() &&
+             std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1);
+      }
+      while (!text.empty() &&
+             std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1);
+      }
       if (text.size() < 19 || text[4] != '-' || text[7] != '-' ||
-          (text[10] != ' ' && text[10] != 'T')) {
+          (text[10] != ' ' && text[10] != 'T' && text[10] != 't')) {
         return std::nullopt;
       }
       int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-      // All six fields are required and rejected on mismatch.  The 'T'
+      // All six fields are required and rejected on mismatch.  The 'T'/'t'
       // separator accepted by the shape check is normalized to ' ' because
       // the format string below matches a literal space only; field ranges
       // are validated explicitly below because std::tm/TimeGm would
       // otherwise normalize impossible values into a real instant.
       std::string head(text.substr(0, 19));
-      if (head[10] == 'T') {
+      if (head[10] == 'T' || head[10] == 't') {
         head[10] = ' ';
       }
       // NOLINTNEXTLINE(cert-err34-c)
@@ -827,7 +840,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     }
     if ((folded_left->IsCaseInsensitive() ||
          folded_right->IsCaseInsensitive()) &&
-        pattern.find('_') != std::string_view::npos) {
+        HasUnescapedLikeUnderscore(pattern)) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "LIKE pattern has '_' which is not allowed when its operands have "

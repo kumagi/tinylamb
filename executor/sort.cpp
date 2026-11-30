@@ -856,7 +856,8 @@ Status SortExecutor::Materialize() {
         continue;
       }
       rows_.push_back(std::move(cursor.window->rows[cursor.window->index]));
-      output_charge.Add(EstimateRowBytes(rows_.back().first));
+      output_charge.Add(EstimateRowBytes(rows_.back().first) +
+                        sizeof(RowPosition));
       if (cursor.Advance(ordering, &encode_error)) {
         heap.push(id);
       }

@@ -2000,5 +2000,46 @@ TEST_F(ScalarFunctionSqlTest, FormatAndParseEpochSecondsIgnoreHostTz) {
   EXPECT_EQ(parse_ts_2024, Value("2024-01-02 03:04:05+00"));
 }
 
+TEST(FunctionCallTest, FormatDoubleWithIntegerSpecifiers) {
+  auto hex_lower = ExecuteFunction("format", {Value("%x"), Value(255.0)});
+  auto hex_prefixed = ExecuteFunction("format", {Value("%#x"), Value(255.0)});
+  auto hex_upper = ExecuteFunction("format", {Value("%X"), Value(255.0)});
+  auto oct = ExecuteFunction("format", {Value("%o"), Value(8.0)});
+  auto unsigned_pos = ExecuteFunction("format", {Value("%u"), Value(42.0)});
+  auto unsigned_neg = ExecuteFunction("format", {Value("%u"), Value(-1.0)});
+
+  ASSERT_TRUE(hex_lower.HasValue());
+  EXPECT_EQ(hex_lower.Value(), Value("ff"));
+  ASSERT_TRUE(hex_prefixed.HasValue());
+  EXPECT_EQ(hex_prefixed.Value(), Value("0xff"));
+  ASSERT_TRUE(hex_upper.HasValue());
+  EXPECT_EQ(hex_upper.Value(), Value("FF"));
+  ASSERT_TRUE(oct.HasValue());
+  EXPECT_EQ(oct.Value(), Value("10"));
+  ASSERT_TRUE(unsigned_pos.HasValue());
+  EXPECT_EQ(unsigned_pos.Value(), Value("42"));
+  EXPECT_FALSE(unsigned_neg.HasValue());
+}
+
+TEST(FunctionCallTest, RegexpExtractRejectsMultipleCapturingGroups) {
+  auto extract_multi = ExecuteFunction(
+      "regexp_extract", {Value("abc123"), Value("([a-z]+)([0-9]+)")});
+  auto extract_all_multi = ExecuteFunction(
+      "regexp_extract_all", {Value("abc123"), Value("([a-z]+)([0-9]+)")});
+  auto byte_extract_multi = ExecuteFunction(
+      "byte_regexp_extract", {Value("abc123"), Value("([a-z]+)([0-9]+)")});
+  auto byte_extract_all_multi = ExecuteFunction(
+      "byte_regexp_extract_all", {Value("abc123"), Value("([a-z]+)([0-9]+)")});
+  auto single_group = ExecuteFunction(
+      "regexp_extract", {Value("abc123"), Value("(?:[a-z]+)([0-9]+)")});
+
+  EXPECT_FALSE(extract_multi.HasValue());
+  EXPECT_FALSE(extract_all_multi.HasValue());
+  EXPECT_FALSE(byte_extract_multi.HasValue());
+  EXPECT_FALSE(byte_extract_all_multi.HasValue());
+  ASSERT_TRUE(single_group.HasValue());
+  EXPECT_EQ(single_group.Value(), Value("123"));
+}
+
 }  // namespace
 }  // namespace tinylamb

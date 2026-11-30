@@ -525,6 +525,9 @@ int main(int argc, char** argv) {
         if (!measured) {
           continue;
         }
+        if (after > end) {
+          break;
+        }
         auto& m = metrics[static_cast<size_t>(i)][static_cast<size_t>(t)];
         ++m.attempted;
         m.sql += r.sql_statements;

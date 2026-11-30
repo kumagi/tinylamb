@@ -14,6 +14,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | --- | --- |
 | `TINYLAMB_PAGE_POOL_BYTES` | Retired (ignored no-op): replaced by `TINYLAMB_MEMORY_LIMIT_BYTES` / `TINYLAMB_BUFFER_POOL_BYTES`. |
 | `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` | Override byte threshold above which `TlcsFile` uses paged `platform::Pread` + bounded LRU cache instead of mmap resident storage (default `min(ColumnarPoolLimit() / 2, 1 GiB)`). |
+| `TINYLAMB_DISABLE_TLCS_STREAM_CACHE` | Presence-based A/B hatch (`table/tlcs_file.cpp`, `TlcsFile::StreamBlockCacheLimitBytes`): when set to any value (including `0` or empty string), returns `0` and disables the TLCS stream block cache. |
+| `TINYLAMB_TLCS_STREAM_CACHE_BYTES` | Decimal byte cap parsed with `std::strtoull` for the TLCS stream block cache (`table/tlcs_file.cpp`, `TlcsFile::StreamBlockCacheLimitBytes`). Bounded by the active `kColumnar` pool limit (`min(ColumnarPoolLimit(), EffectivePoolMaxBytes(kColumnar))`); default is `min(col_limit, 80% of physical RAM)`. Ignored when `TINYLAMB_DISABLE_TLCS_STREAM_CACHE` is set or `AlwaysSpillEnabled()` is active (both force `0`). |
 | `TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ` | Use coalesced windows by default for paged TLCS projections. Explicit direct reads still use their requested mode. |
 | `TINYLAMB_AUTO_TLCS` | Automatic TLCS enablement (`database/database.cpp`, `AutoTlcsEnabled`): on by default when unset/empty; values `0`, `false`, `FALSE`, `off`, `OFF`, `no`, `NO` turn it off. |
 | `TINYLAMB_ANALYZE_AUTO_TLCS` | Allow `ANALYZE` to auto-compact a table to TLCS when nonempty and not starting with `0`; `TINYLAMB_AUTO_TLCS` must also be enabled. |
@@ -95,6 +97,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_SHARED_EXISTS_BUILD` | Sibling EXISTS/NOT EXISTS build sharing in the subquery runtime (each correlated EXISTS re-scans its base table when set). |
 | `TINYLAMB_SCAN_PROJECTION` | Opt-in Cascades scan-column narrowing at the iterator (any set value, including `0` or an empty string, enables projected `FullScanPlan`/scan pushdown); default keeps full-width scans because plan feedback flipped TPC-H Q19 to a slower plan. |
 | `TINYLAMB_DISABLE_TYPED_FILL` | Typed scan fill (arena publish for cache consumers); falls back to Row-shaped cache fills. |
+| `TINYLAMB_DISABLE_DIRECT_TLCS_STREAM` | Presence-based A/B hatch: disable the direct 2-stage streaming TLCS-to-`ColumnarTable` scan fast path in `executor/detail/parallel_table_scan.cpp`. |
+| `TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT` | Presence-based A/B hatch (`executor/relational_grouped_cte_joins.cpp`, `TryExecuteSurrogateChannelPivot`): when set to any value (including `0` or empty string), disables the surrogate-channel pivot fast path and falls back to generic execution. |
 
 ## Bytecode / expression
 

@@ -193,8 +193,9 @@ usually architecture- or timing-dependent (the host is aarch64) — keep its
 Filing a bucket under `query/testdata/ooc_open_findings/` and deploying again
 is what turns it from `NEW` to `known` on the host.
 
-Supervisor knobs (environment of `remote_fuzz_supervisor.sh`; the defaults
-are at the top of the script):
+Supervisor knobs (environment of `remote_fuzz_supervisor.sh`; most defaults
+are at the top of the script, with `OOC_RSS_LIMIT_MB` defaulted inline at the
+`ooc_fuzz.py` invocation):
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -205,7 +206,7 @@ are at the top of the script):
 | `TINYLAMB_FUZZ_OOC_MAX_TRACES` | 5 | `--max-traces` |
 | `TINYLAMB_FUZZ_OOC_MINIMIZE_SECONDS` | 300 | minimization budget per new bucket |
 | `TINYLAMB_FUZZ_OOC_KNOWN_DIR` | `query/testdata/ooc_open_findings` | `--known` |
-| `OOC_RSS_LIMIT_MB` | 384 | `--rss-limit-mb` per-worker RSS limit in MiB |
+| `OOC_RSS_LIMIT_MB` | 640 | `--rss-limit-mb` per-worker RSS limit in MiB (inline default `${OOC_RSS_LIMIT_MB:-640}` at the `ooc_fuzz.py` call site) |
 
 ## Trace format
 

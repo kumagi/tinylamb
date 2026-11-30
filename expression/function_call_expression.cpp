@@ -1447,8 +1447,26 @@ StatusOr<Value> FormatFunction(const std::string& name,
                  spec == 'X' || spec == 'o') {
         if (arg.IsNull()) {
           formatted_item = "NULL";
-        } else if (arg.type == ValueType::kInt64) {
-          if (!arg.IsUnsigned() && arg.value.int_value < 0 &&
+        } else if (arg.type == ValueType::kInt64 ||
+                   arg.type == ValueType::kDouble) {
+          int64_t int_val = 0;
+          bool is_unsigned = false;
+          if (arg.type == ValueType::kInt64) {
+            int_val = arg.value.int_value;
+            is_unsigned = arg.IsUnsigned();
+          } else {
+            const double d = arg.value.double_value;
+            if (!std::isfinite(d) ||
+                d < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
+                d >=
+                    -static_cast<double>(std::numeric_limits<int64_t>::min())) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "FORMAT: float argument out of range for integer specifier");
+            }
+            int_val = static_cast<int64_t>(d);
+          }
+          if (!is_unsigned && int_val < 0 &&
               (spec == 'x' || spec == 'X' || spec == 'o' || spec == 'u')) {
             return StatusError(StatusCode::kInvalidArgument,
                                "FORMAT: negative INT64 for unsigned specifier");
@@ -1457,36 +1475,25 @@ StatusOr<Value> FormatFunction(const std::string& name,
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
             snprintf(buf.data(), buf.size(), hash_flag ? "0x%lx" : "%lx",
-                     static_cast<unsigned long>(arg.value.int_value));
+                     static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'X') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
             snprintf(buf.data(), buf.size(), hash_flag ? "0X%lX" : "%lX",
-                     static_cast<unsigned long>(arg.value.int_value));
+                     static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'o') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
             snprintf(buf.data(), buf.size(), hash_flag ? "0%lo" : "%lo",
-                     static_cast<unsigned long>(arg.value.int_value));
+                     static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
-          } else if (spec == 'u' || arg.IsUnsigned()) {
-            formatted_item =
-                IntegerToString(static_cast<uint64_t>(arg.value.int_value));
+          } else if (spec == 'u' || is_unsigned) {
+            formatted_item = IntegerToString(static_cast<uint64_t>(int_val));
           } else {
-            formatted_item = IntegerToString(arg.value.int_value);
+            formatted_item = IntegerToString(int_val);
           }
-        } else if (arg.type == ValueType::kDouble) {
-          const double d = arg.value.double_value;
-          if (!std::isfinite(d) ||
-              d < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
-              d >= -static_cast<double>(std::numeric_limits<int64_t>::min())) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "FORMAT: float argument out of range for integer specifier");
-          }
-          formatted_item = IntegerToString(static_cast<int64_t>(d));
         } else {
           return StatusError(
               StatusCode::kInvalidArgument,
@@ -4420,6 +4427,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                        name_view == "byte_regexp_extract_all"
                            ? CompileCheckedRegex(pat)
                            : CompileCheckedUtf8Regex(pat));
+      if (re.mark_count() > 1) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "REGEXP_EXTRACT_ALL: regular expression contains more than 1 "
+            "capturing group");
+      }
       std::vector<Value> results;
       std::sregex_iterator it(s.begin(), s.end(), re);
       std::sregex_iterator end;
@@ -4484,6 +4497,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       ASSIGN_OR_RETURN(
           std::regex, re,
           byte_mode ? CompileCheckedRegex(pat) : CompileCheckedUtf8Regex(pat));
+      if (re.mark_count() > 1) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "REGEXP_EXTRACT: regular expression contains more than 1 "
+            "capturing group");
+      }
       // Iterate the tail in place: s.substr() used to copy the remainder
       // of the string once per row before the regex scan.
       std::sregex_iterator it(

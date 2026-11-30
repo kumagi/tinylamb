@@ -179,6 +179,11 @@ class SpillStore {
   SpillSegmentId next_segment_id_{1};
   uint32_t next_block_index_{0};
   uint64_t active_blocks_{0};
+  // Blocks that could not be pushed back onto `free_blocks_` on OOM during
+  // noexcept cleanup. They remain unreferenced by any segment, still occupy
+  // temp-file space until the store becomes empty and truncates, and count
+  // toward the temp-space limit alongside `active_blocks_`.
+  uint64_t leaked_blocks_{0};
   std::vector<uint32_t> free_blocks_;
   std::unordered_map<SpillSegmentId, SegmentState> segments_;
 

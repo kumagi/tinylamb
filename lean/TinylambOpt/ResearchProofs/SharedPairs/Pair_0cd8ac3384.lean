@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,16 +10,12 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Pair_0cd8ac3384
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (progVals laneVals)
+
 def progVal (a : Progression) (k : Nat) : Int := a.lo + (k : Int) * a.step
 
 def progMem (a : Progression) (v : Int) : Prop :=
   ∃ k, k < a.n ∧ v = progVal a k
-
-def progVals (p : Progression) : List Int :=
-  (List.range p.n).map (fun i : Nat => p.lo + (i : Int) * p.step)
-
-def laneVals (a : Lane) : List Int :=
-  (List.range a.n).map (fun j : Nat => a.base + (j : Int) * a.step)
 
 def lanePoints (a : Lane) : List (Nat × Int) :=
   (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))

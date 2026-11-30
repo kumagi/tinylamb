@@ -24,6 +24,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -584,6 +585,38 @@ TEST(CheckpointManagerNullTest, WriteCheckpointWithoutLoggerReturnsError) {
   const auto result = manager.WriteCheckpoint();
   ASSERT_FALSE(result.HasValue());
   EXPECT_EQ(result.GetStatus(), Status::kInvalidArgument);
+}
+
+TEST(CheckpointManagerRecycleValidatorTest,
+     WriteCheckpointHandlesThrowingRecycleBoundaryValidator) {
+  const std::string prefix = "ckpt_throw_validator-" + RandomString();
+  auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  auto logger = Logger::Create(prefix + ".log", 4096, 1, 4096).MoveValue();
+  auto rm = std::make_unique<RecoveryManager>(prefix + ".log", pm->GetPool(),
+                                              logger->SegmentSize());
+  rm->SetLogger(logger.get());
+  auto tm =
+      std::make_unique<TransactionManager>(pm.get(), logger.get(), rm.get());
+  auto cm =
+      std::make_unique<CheckpointManager>(prefix, tm.get(), pm->GetPool(), 0);
+  logger->SetRecycleBoundaryValidator(
+      [](lsn_t) -> bool { throw std::bad_alloc(); });
+  for (int i = 0; i < 16; ++i) {
+    Transaction t = tm->Begin();
+    const RowPosition rp(5, static_cast<slot_t>(i));
+    ASSERT_TRUE(t.AddWriteSet(rp, "old"));
+    ASSERT_SUCCESS(
+        t.UpdateLog(5, static_cast<slot_t>(i), "old", std::string(400, 'v'))
+            .GetStatus());
+    ASSERT_SUCCESS(t.RegisterVersionWrite(rp, "old", "new"));
+    ASSERT_SUCCESS(t.PreCommit());
+  }
+
+  const auto result = cm->WriteCheckpoint();
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_GT(result.Value(), 4096U);
+  EXPECT_EQ(logger->LowestRetainedLSN(), 0U);
 }
 
 }  // namespace

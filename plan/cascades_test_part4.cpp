@@ -270,6 +270,36 @@ TEST(CascadesTest, MemorySpillCostModel) {
   EXPECT_GT(spill_hash, 0.0);
 }
 
+TEST(CascadesTest, MemorySpillCostNonFiniteGuard) {
+  MemoryBudget budget;
+  budget.max_memory_bytes = 1024.0 * 1024.0;
+  budget.row_size_bytes = 128.0;
+  budget.io_spill_cost_multiplier = 3.0;
+  const double nan_val = std::numeric_limits<double>::quiet_NaN();
+  const double inf_val = std::numeric_limits<double>::infinity();
+
+  const double nan_rows_cost =
+      EstimateMemorySpillCost(OperatorCostKind::kSort, nan_val, budget);
+  const double inf_rows_cost =
+      EstimateMemorySpillCost(OperatorCostKind::kHashJoin, inf_val, budget);
+  MemoryBudget zero_budget = budget;
+  zero_budget.max_memory_bytes = 0.0;
+  const double zero_budget_cost =
+      EstimateMemorySpillCost(OperatorCostKind::kSort, 100.0, zero_budget);
+  MemoryBudget inf_budget = budget;
+  inf_budget.max_memory_bytes = inf_val;
+  const double inf_budget_cost =
+      EstimateMemorySpillCost(OperatorCostKind::kSort, 100.0, inf_budget);
+
+  EXPECT_TRUE(std::isfinite(nan_rows_cost));
+  EXPECT_GT(nan_rows_cost, 0.0);
+  EXPECT_TRUE(std::isfinite(inf_rows_cost));
+  EXPECT_GT(inf_rows_cost, 0.0);
+  EXPECT_TRUE(std::isfinite(zero_budget_cost));
+  EXPECT_GT(zero_budget_cost, 0.0);
+  EXPECT_DOUBLE_EQ(inf_budget_cost, 0.0);
+}
+
 TEST(CascadesTest, AggregateUnionTranspose) {
   Memo memo;
   (void)memo.Build({"t1", "t2"});

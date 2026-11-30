@@ -1487,4 +1487,47 @@ TEST_F(TableStatisticsTest, UnmeasuredColumnStaysNeutralNeverEmpty) {
   }
 }
 
+TEST_F(TableStatisticsTest, FilterPreservesNullSkewForNullPredicates) {
+  auto ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, table,
+      db_->CreateTable(ctx, Schema("skew", {Column("a", ValueType::kInt64)})));
+  for (int i = 0; i < 80; ++i) {
+    ASSERT_SUCCESS(table.Insert(ctx.txn_, Row({Value()})).GetStatus());
+  }
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_SUCCESS(
+        table.Insert(ctx.txn_, Row({Value(int64_t{i})})).GetStatus());
+  }
+  TableStatistics stats(table.GetSchema());
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+  const Schema& schema = table.GetSchema();
+  const Expression is_null =
+      UnaryExpressionExp(ColumnValueExp("skew.a"), UnaryOperation::kIsNull);
+  const Expression is_not_null =
+      UnaryExpressionExp(ColumnValueExp("skew.a"), UnaryOperation::kIsNotNull);
+  const Expression both =
+      BinaryExpressionExp(is_null, BinaryOperation::kAnd, is_not_null);
+
+  const TableStatistics only_nulls = stats.Filter(schema, is_null);
+  const TableStatistics only_non_nulls = stats.Filter(schema, is_not_null);
+  const TableStatistics impossible = stats.Filter(schema, both);
+
+  EXPECT_EQ(only_nulls.Rows(), 80U);
+  EXPECT_EQ(only_nulls.Column(0).NullCount(), 80U);
+  EXPECT_EQ(only_nulls.Column(0).NonNullCount(), 0U);
+  EXPECT_DOUBLE_EQ(only_nulls.EstimateSelectivity(schema, is_null), 1.0);
+  EXPECT_DOUBLE_EQ(only_nulls.EstimateSelectivity(schema, is_not_null), 0.0);
+
+  EXPECT_EQ(only_non_nulls.Rows(), 20U);
+  EXPECT_EQ(only_non_nulls.Column(0).NullCount(), 0U);
+  EXPECT_EQ(only_non_nulls.Column(0).NonNullCount(), 20U);
+  EXPECT_DOUBLE_EQ(only_non_nulls.EstimateSelectivity(schema, is_not_null),
+                   1.0);
+  EXPECT_DOUBLE_EQ(only_non_nulls.EstimateSelectivity(schema, is_null), 0.0);
+
+  EXPECT_EQ(impossible.Rows(), 0U);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

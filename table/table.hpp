@@ -304,7 +304,8 @@ class Table {
       int64_t minimum, size_t span, bool cached_pages_only) const;
   [[nodiscard]] Status CheckRowConstraints(const Row& row) const;
   Status LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
-                               PageRef& successor) const;
+                               PageRef& successor,
+                               bool best_effort = false) const;
   [[nodiscard]] StatusOr<Row> ReadLatest(Transaction& txn,
                                          RowPosition pos) const;
   [[nodiscard]] StatusOr<Row> ReadFromStub(Transaction& txn,

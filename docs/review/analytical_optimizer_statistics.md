@@ -83,7 +83,7 @@ hash・sort・aggregate には、読み出す圧縮バイトとメモリに保�
 
 ## 比較に使うクエリと判定方法
 
-表は 2026-11-27 JST、SF10、seed 20261123、8 スレッド、ウォームアップ 1 回、計時 3 回の中央値（ms）。Tinylamb は Extended Query の binary 転送、DuckDB は組み込み API。各行の回答照合は一致した。Simple Query を使った別測定でも下記の大小関係は同じ。時間差には計画・転送も含まれる。[主測定の SQL・結果](../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261127/analytics/results.jsonl)・[設定](../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261127/analytics/environment.json)・[再測定](../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261127/analytics-rerun/results.jsonl)
+表は 2026-11-27 JST、SF10、seed 20261123、8 スレッド、ウォームアップ 1 回、計時 3 回の中央値（ms）。Tinylamb は Extended Query の binary 転送、DuckDB は組み込み API。各行の回答照合は一致した。Simple Query を使った別測定でも下記の大小関係は同じ。時間差には計画・転送も含まれる。[主測定の SQL・結果](testdata/analytical_optimizer_statistics/analytics/results.jsonl)・[設定](testdata/analytical_optimizer_statistics/analytics/environment.json)・[再測定](testdata/analytical_optimizer_statistics/analytics-rerun/results.jsonl)
 
 | クエリ | Tinylamb | DuckDB | 最初に確認する量 |
 | --- | ---: | ---: | --- |

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,16 +10,12 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Sig_d2141821b5
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (progVals laneVals contains_positions_self)
+
 def progVal (a : Progression) (k : Nat) : Int := a.lo + (k : Int) * a.step
 
 def progMem (a : Progression) (v : Int) : Prop :=
   ∃ k, k < a.n ∧ v = progVal a k
-
-def progVals (p : Progression) : List Int :=
-  (List.range p.n).map (fun i : Nat => p.lo + (i : Int) * p.step)
-
-def laneVals (a : Lane) : List Int :=
-  (List.range a.n).map (fun q : Nat => a.base + (q : Int) * a.step)
 
 def lanePoints (a : Lane) : List (Nat × Int) :=
   (List.range a.n).map (fun q : Nat => (a.start + q * a.stride, a.base + (q : Int) * a.step))
@@ -233,11 +230,6 @@ theorem positions_progVal (a : Lane) (k : Nat) :
     progVal (positions a) k = a.start + k * a.stride := by
   unfold progVal positions
   rfl
-
-theorem contains_positions_self (a : Lane) (k : Nat) (hk : k < a.n) :
-    contains (positions a) (a.start + k * a.stride) = true := by
-  rw [← positions_progVal]
-  exact contains_progVal_self (positions a) k (by simpa [positions] using hk)
 
 theorem width_pos (c : Config) : 0 < width c := by dsimp [width]; omega
 

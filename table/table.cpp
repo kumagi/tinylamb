@@ -262,14 +262,17 @@ Status Table::CheckRowConstraints(const Row& row) const {
 }
 
 Status Table::LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
-                                    PageRef& successor) const {
+                                    PageRef& successor,
+                                    bool best_effort) const {
   PageManager* const page_manager = txn.GetPageManager();
   const page_id_t successor_pid = successor->PageID();
   Status reserved = page_manager->LinkReservedTableTail(
       txn.ID(), first_pid_, predecessor_pid, successor_pid);
   if (reserved != Status::kSuccess) {
     successor.PageUnlock();
-    txn.MarkFailed();
+    if (!best_effort) {
+      txn.MarkFailed();
+    }
     return reserved;
   }
   Status previous = successor->SetPrevPage(txn, predecessor_pid);
@@ -526,31 +529,44 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
   const page_id_t prealloc_predecessor = should_prealloc ? ref->PageID() : 0;
   ref.PageUnlock();
   if (should_prealloc) {
+    // Preallocating the next tail page is a best-effort hotspot-spread
+    // optimization after the heap insert has already succeeded. Never fail the
+    // insert or poison the transaction on non-fatal reservation/allocation/link
+    // errors; only propagate if the underlying operation already fatally marked
+    // the transaction failed (e.g. a WAL write failure).
     const Status claim = page_manager->TryReserveTableTail(
         txn.ID(), first_pid_, prealloc_predecessor);
-    if (claim != Status::kSuccess && claim != Status::kConflicts) {
-      LOG(ERROR) << "failed to reserve table tail: " << claim;
-      txn.MarkFailed();
-      return claim;
-    }
-    if (claim == Status::kSuccess) {
+    if (claim != Status::kSuccess) {
+      if (claim != Status::kConflicts) {
+        LOG(WARN) << "best-effort tail preallocation reservation failed: "
+                  << claim;
+      }
+    } else {
       StatusOr<PageRef> successor_result =
           page_manager->AllocateNewPage(txn, PageType::kRowPage);
       if (!successor_result.HasValue()) {
-        LOG(ERROR) << "failed to allocate new tail page: "
-                   << successor_result.GetStatus();
-        txn.MarkFailed();
         page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
-        return successor_result.GetStatus();
-      }
-      PageRef successor = successor_result.MoveValue();
-      const Status link_status =
-          LinkReservedTableTail(txn, prealloc_predecessor, successor);
-      if (link_status != Status::kSuccess) {
-        // Same cleanup as the grow-from-scratch path: a failed link must not
-        // strand the preallocated tail reservation until abort.
-        page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
-        return link_status;
+        if (txn.IsFailed()) {
+          LOG(ERROR) << "failed to allocate new tail page: "
+                     << successor_result.GetStatus();
+          return successor_result.GetStatus();
+        }
+        LOG(WARN) << "best-effort tail preallocation skipped: "
+                  << successor_result.GetStatus();
+      } else {
+        PageRef successor = successor_result.MoveValue();
+        const Status link_status = LinkReservedTableTail(
+            txn, prealloc_predecessor, successor, /*best_effort=*/true);
+        if (link_status != Status::kSuccess) {
+          // Same cleanup as the grow-from-scratch path: a failed link must not
+          // strand the preallocated tail reservation until abort.
+          page_manager->CancelTableTailReservation(txn.ID(), first_pid_);
+          if (txn.IsFailed()) {
+            return link_status;
+          }
+          LOG(WARN) << "best-effort tail preallocation link skipped: "
+                    << link_status;
+        }
       }
     }
   }
@@ -870,15 +886,14 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
     }
     written.Value()->SetPageLSN(compensation_end.Value());
     written.Value()->SetRecLSN(txn.PrevLSN());
-    try {
-      txn.RegisterVersionWrite(
-          target_pos,
-          target_was_inserted ? std::optional<std::string_view>(std::nullopt)
-                              : std::optional<std::string_view>(original_image),
-          original_image);
-    } catch (...) {
+    const Status reg_status = txn.RegisterVersionWrite(
+        target_pos,
+        target_was_inserted ? std::optional<std::string_view>(std::nullopt)
+                            : std::optional<std::string_view>(original_image),
+        original_image);
+    if (reg_status != Status::kSuccess) {
       txn.MarkFailed();
-      return Status::kRuntimeError;
+      return reg_status;
     }
     return Status::kSuccess;
   };
@@ -1231,13 +1246,11 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
     // restart.
     std::string image(original_row.Size(), '\0');
     original_row.Serialize(image.data());
-    // RegisterVersionWrite is not noexcept (it may allocate the version
-    // arena); keep exceptions inside this Status boundary like Update does.
-    try {
-      txn.RegisterVersionWrite(pos, image, std::nullopt);
-    } catch (...) {
+    const Status reg_status =
+        txn.RegisterVersionWrite(pos, image, std::nullopt);
+    if (reg_status != Status::kSuccess) {
       txn.MarkFailed();
-      return Status::kRuntimeError;
+      return reg_status;
     }
     return Status::kSuccess;
   }
@@ -1465,6 +1478,9 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
     if (ins == Status::kDuplicates) {
       StatusOr<std::string> existing_value = bpt.Read(txn, key, &cursor);
       if (!existing_value.HasValue()) {
+        if (existing_value.GetStatus() != Status::kNotExists) {
+          return existing_value.GetStatus();
+        }
         RETURN_IF_FAIL(bpt.Insert(txn, key, Encode(val), &cursor));
       } else {
         std::string_view existing_data = existing_value.Value();

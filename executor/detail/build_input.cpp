@@ -2180,7 +2180,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       return it->second;
     }
     CachedDriverFilter& entry = it->second;
-    RuntimeFilterBuilder builder;
+    RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
     builder.Reserve(relations[drel].TotalRows());
     if (relations[drel].FinishSpill() != Status::kSuccess) {
       return entry;
@@ -7781,26 +7781,59 @@ run_zero_payload_first:
         FilterRelation(context, &result, join_residual, outer, ctes));
   }
   if (!pinned_stores.empty()) {
-    // VARCHAR cells produced from these stores are views. Keep the stores
-    // alive for the rest of the query instead of copying every string onto
-    // the result rows. A missing runtime cannot hold the stores, so that
-    // path still materializes owned bytes before the locals die.
-    if (auto* runtime = context.execution_runtime()) {
-      runtime->retained_scan_stores.reserve(
-          runtime->retained_scan_stores.size() + pinned_stores.size());
-      for (auto& store : pinned_stores) {
-        runtime->retained_scan_stores.emplace_back(std::move(store));
+    // VARCHAR cells produced from these stores are views. Keep only stores
+    // that actually loaded VARCHAR/non-scalar columns (and only when `result`
+    // can still reference string views) so scalar-only fact scans (e.g.
+    // multi-CTE TPC-DS Q14) drop back to use_count()==1 and remain evictable
+    // under memory pressure.
+    const auto store_needs_retain = [](const LSTableStore* store) -> bool {
+      if (store == nullptr || !store->lstable_schema.has_value() ||
+          store->lstable_schema->ColumnCount() == 0) {
+        return true;
       }
-    } else {
-      if (result.HasColumnarOnly()) {
-        RETURN_IF_FAIL(result.EnsureRowsMaterialized());
+      const size_t ncols = store->lstable_schema->ColumnCount();
+      for (size_t c = 0; c < ncols; ++c) {
+        if (!store->HasColumn(static_cast<slot_t>(c))) {
+          continue;
+        }
+        const ValueType vt = store->lstable_schema->GetColumn(c).Type();
+        if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+            vt != ValueType::kDouble) {
+          return true;
+        }
       }
-      for (Row& r : result.rows) {
-        for (Value& v : r.values_) {
-          if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
-              !v.value.varchar_value.empty()) {
-            v.owned_data.assign(v.value.varchar_value);
-            v.value.varchar_value = v.owned_data;
+      return false;
+    };
+    bool result_may_have_varchar = result.TotalRows() > 0;
+    if (result_may_have_varchar && result.uniform_cell_types) {
+      result_may_have_varchar = false;
+      for (size_t c = 0; c < result.schema.ColumnCount(); ++c) {
+        const ValueType vt = result.schema.GetColumn(c).Type();
+        if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+            vt != ValueType::kDouble) {
+          result_may_have_varchar = true;
+          break;
+        }
+      }
+    }
+    if (result_may_have_varchar) {
+      if (auto* runtime = context.execution_runtime()) {
+        for (auto& store : pinned_stores) {
+          if (store_needs_retain(store.get())) {
+            runtime->retained_scan_stores.emplace_back(std::move(store));
+          }
+        }
+      } else {
+        if (result.HasColumnarOnly()) {
+          RETURN_IF_FAIL(result.EnsureRowsMaterialized());
+        }
+        for (Row& r : result.rows) {
+          for (Value& v : r.values_) {
+            if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
+                !v.value.varchar_value.empty()) {
+              v.owned_data.assign(v.value.varchar_value);
+              v.value.varchar_value = v.owned_data;
+            }
           }
         }
       }

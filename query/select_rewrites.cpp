@@ -116,74 +116,22 @@ bool ContainsQueryExpression(const Expression& expression) {
 // is recomputed with the visitor's own locality rule).
 namespace select_rewrite_detail {
 namespace {
-void CountCteReferencesInExpression(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const std::unordered_set<std::string>& names,
-    std::unordered_map<std::string, size_t>* counts);
-}  // namespace
-
-void CountCteReferencesInStatement(  // NOLINT(misc-no-recursion)
+void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
     const SelectStatement& statement,
     const std::unordered_set<std::string>& names,
-    std::unordered_map<std::string, size_t>* counts) {
-  for (const SelectSource& source : statement.Sources()) {
-    if (!source.table.empty() && names.contains(source.table)) {
-      (*counts)[source.table]++;
-    }
-    if (source.query != nullptr) {
-      CountCteReferencesInStatement(*source.query, names, counts);
-    }
-    CountCteReferencesInExpression(source.join_condition, names, counts);
-    CountCteReferencesInExpression(source.unnest, names, counts);
-  }
-  CountCteReferencesInExpression(statement.WhereClause(), names, counts);
-  for (const NamedExpression& item : statement.SelectList()) {
-    CountCteReferencesInExpression(item.expression, names, counts);
-  }
-  for (const Expression& expression : statement.DistinctOn()) {
-    CountCteReferencesInExpression(expression, names, counts);
-  }
-  for (const Expression& expression : statement.GroupBy()) {
-    CountCteReferencesInExpression(expression, names, counts);
-  }
-  CountCteReferencesInExpression(statement.Having(), names, counts);
-  CountCteReferencesInExpression(statement.Qualify(), names, counts);
-  for (const auto& term : statement.OrderBy()) {
-    CountCteReferencesInExpression(term.expression, names, counts);
-  }
-  for (const auto& branch : statement.UnionAll()) {
-    if (branch != nullptr) {
-      CountCteReferencesInStatement(*branch, names, counts);
-    }
-  }
-  if (const auto& tree = statement.GetSetOperationTree(); tree != nullptr) {
-    if (tree->first != nullptr) {
-      CountCteReferencesInStatement(*tree->first, names, counts);
-    }
-    for (const auto& branch : tree->branches) {
-      if (branch != nullptr) {
-        CountCteReferencesInStatement(*branch, names, counts);
-      }
-    }
-  }
-  for (const auto& [name, body] : statement.WithQueries()) {
-    (void)name;
-    if (body != nullptr) {
-      CountCteReferencesInStatement(*body, names, counts);
-    }
-  }
-}
+    std::unordered_map<std::string, size_t>* counts, bool is_root);
 
-namespace {
 void CountCteReferencesInExpression(  // NOLINT(misc-no-recursion)
     const Expression& expression, const std::unordered_set<std::string>& names,
     std::unordered_map<std::string, size_t>* counts) {
-  if (!expression) {
+  if (!expression || names.empty()) {
     return;
   }
   if (expression->Type() == TypeTag::kQueryExp) {
     const QueryExpression& query = expression->AsQueryExpression();
     if (query.Query() != nullptr) {
-      CountCteReferencesInStatement(*query.Query(), names, counts);
+      CountCteReferencesInStatementImpl(*query.Query(), names, counts,
+                                        /*is_root=*/false);
     }
     CountCteReferencesInExpression(query.Test(), names, counts);
     return;
@@ -192,7 +140,103 @@ void CountCteReferencesInExpression(  // NOLINT(misc-no-recursion)
     CountCteReferencesInExpression(child, names, counts);
   }
 }
+
+void CountCteReferencesInStatementImpl(  // NOLINT(misc-no-recursion)
+    const SelectStatement& statement,
+    const std::unordered_set<std::string>& names,
+    std::unordered_map<std::string, size_t>* counts, bool is_root) {
+  if (names.empty()) {
+    return;
+  }
+  std::unordered_set<std::string> unshadowed;
+  const std::unordered_set<std::string>* active_names = &names;
+  const bool has_nested_with = !is_root && !statement.WithQueries().empty();
+  if (has_nested_with) {
+    for (const std::string& candidate : names) {
+      if (!statement.WithQueries().contains(candidate)) {
+        unshadowed.insert(candidate);
+      }
+    }
+    active_names = &unshadowed;
+  }
+  if (!active_names->empty()) {
+    for (const SelectSource& source : statement.Sources()) {
+      if (!source.table.empty() && active_names->contains(source.table)) {
+        (*counts)[source.table]++;
+      }
+      if (source.query != nullptr) {
+        CountCteReferencesInStatementImpl(*source.query, *active_names, counts,
+                                          /*is_root=*/false);
+      }
+      CountCteReferencesInExpression(source.join_condition, *active_names,
+                                     counts);
+      CountCteReferencesInExpression(source.unnest, *active_names, counts);
+    }
+    CountCteReferencesInExpression(statement.WhereClause(), *active_names,
+                                   counts);
+    for (const NamedExpression& item : statement.SelectList()) {
+      CountCteReferencesInExpression(item.expression, *active_names, counts);
+    }
+    for (const Expression& expression : statement.DistinctOn()) {
+      CountCteReferencesInExpression(expression, *active_names, counts);
+    }
+    for (const Expression& expression : statement.GroupBy()) {
+      CountCteReferencesInExpression(expression, *active_names, counts);
+    }
+    CountCteReferencesInExpression(statement.Having(), *active_names, counts);
+    CountCteReferencesInExpression(statement.Qualify(), *active_names, counts);
+    for (const auto& term : statement.OrderBy()) {
+      CountCteReferencesInExpression(term.expression, *active_names, counts);
+    }
+    for (const auto& branch : statement.UnionAll()) {
+      if (branch != nullptr) {
+        CountCteReferencesInStatementImpl(*branch, *active_names, counts,
+                                          /*is_root=*/false);
+      }
+    }
+    if (const auto& tree = statement.GetSetOperationTree(); tree != nullptr) {
+      if (tree->first != nullptr) {
+        CountCteReferencesInStatementImpl(*tree->first, *active_names, counts,
+                                          /*is_root=*/false);
+      }
+      for (const auto& branch : tree->branches) {
+        if (branch != nullptr) {
+          CountCteReferencesInStatementImpl(*branch, *active_names, counts,
+                                            /*is_root=*/false);
+        }
+      }
+    }
+  }
+  for (const auto& [entry, body] : statement.WithQueries()) {
+    if (body == nullptr) {
+      continue;
+    }
+    if (has_nested_with) {
+      // A non-recursive nested CTE is not visible inside its own definition, so
+      // a self-named reference inside its body still resolves to an outer CTE.
+      if (!statement.IsRecursiveWith(entry) && names.contains(entry)) {
+        std::unordered_set<std::string> body_names = unshadowed;
+        body_names.insert(entry);
+        CountCteReferencesInStatementImpl(*body, body_names, counts,
+                                          /*is_root=*/false);
+      } else if (!unshadowed.empty()) {
+        CountCteReferencesInStatementImpl(*body, unshadowed, counts,
+                                          /*is_root=*/false);
+      }
+    } else {
+      CountCteReferencesInStatementImpl(*body, names, counts,
+                                        /*is_root=*/false);
+    }
+  }
+}
 }  // namespace
+
+void CountCteReferencesInStatement(  // NOLINT(misc-no-recursion)
+    const SelectStatement& statement,
+    const std::unordered_set<std::string>& names,
+    std::unordered_map<std::string, size_t>* counts) {
+  CountCteReferencesInStatementImpl(statement, names, counts, /*is_root=*/true);
+}
 
 // Finds the single FROM source naming `name`. Sources inside sibling CTE
 // bodies are reported through `in_map_body`: inlining there only churns the
@@ -210,9 +254,18 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
   int matches = 0;
   // Whether the visit is currently inside a map-owned CTE body (as opposed
   // to the main statement tree or an already-inlined derived source).
-  const std::function<void(SelectStatement*, bool)> visit =
-      [&](SelectStatement* current, bool in_map) {
+  const std::function<void(SelectStatement*, bool, bool)> visit =
+      [&](SelectStatement* current, bool in_map, bool is_root) {
         if (current == nullptr) {
+          return;
+        }
+        if (!is_root && current->WithQueries().contains(name)) {
+          // A nested WITH entry of the same name shadows the outer CTE across
+          // this query and its sibling CTEs. Only a non-recursive nested entry
+          // can still see the outer CTE inside its own defining body.
+          if (!current->IsRecursiveWith(name)) {
+            visit(current->WithQueries().at(name).get(), true, false);
+          }
           return;
         }
         for (SelectSource& source :
@@ -223,7 +276,7 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
             ++matches;
           }
           if (source.query != nullptr) {
-            visit(source.query.get(), in_map);
+            visit(source.query.get(), in_map, false);
           }
         }
         const auto visit_expression = [&](const Expression& expression) {
@@ -240,8 +293,8 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
             if (current_expr->Type() == TypeTag::kQueryExp) {
               const QueryExpression& query = current_expr->AsQueryExpression();
               if (query.Query() != nullptr) {
-                visit(const_cast<SelectStatement*>(query.Query().get()),
-                      in_map);
+                visit(const_cast<SelectStatement*>(query.Query().get()), in_map,
+                      false);
               }
             }
             for (const Expression& child : ExpressionChildren(current_expr)) {
@@ -267,23 +320,23 @@ CteReferenceSite FindSingleCteReference(  // NOLINT(misc-no-recursion)
           visit_expression(term.expression);
         }
         for (const auto& branch : current->UnionAll()) {
-          visit(branch.get(), in_map);
+          visit(branch.get(), in_map, false);
         }
         if (const auto& tree = current->GetSetOperationTree();
             tree != nullptr) {
-          visit(tree->first.get(), in_map);
+          visit(tree->first.get(), in_map, false);
           for (const auto& branch : tree->branches) {
-            visit(branch.get(), in_map);
+            visit(branch.get(), in_map, false);
           }
         }
         for (const auto& [entry, body] : current->WithQueries()) {
           (void)entry;
           // Bodies owned by a WITH map (at any depth) count as map bodies;
           // the top-level statement itself does not.
-          visit(body.get(), true);
+          visit(body.get(), true, false);
         }
       };
-  visit(statement, false);
+  visit(statement, false, true);
   if (matches != 1) {
     return CteReferenceSite{};
   }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -65,7 +66,8 @@ TEST(SortedDistinctRunsTest, FailedAbsorbPreservesBothInputs) {
   // Failed Absorb preserves the rvalue input so the test can verify retry.
   EXPECT_FALSE(left.Absorb(std::move(right)).ok());
   left.SetFailNextMergeForTest(false);
-  // NOLINTNEXTLINE(bugprone-use-after-move): failed Absorb preserves this input.
+  // NOLINTNEXTLINE(bugprone-use-after-move): failed Absorb preserves this
+  // input.
   ASSERT_SUCCESS(left.Absorb(std::move(right)));
   std::vector<uint64_t> actual;
   ASSERT_SUCCESS(left.ForEach([&](uint64_t v) { actual.push_back(v); }));
@@ -111,5 +113,20 @@ TEST(SortedDistinctRunsTest, CallbackExceptionsBecomeStatus) {
   std::vector<uint64_t> actual;
   ASSERT_SUCCESS(runs.ForEach([&](uint64_t v) { actual.push_back(v); }));
   EXPECT_EQ(actual, (std::vector<uint64_t>{1}));
+}
+
+TEST(SortedDistinctRunsTest,
+     CallbackBadAllocBecomesMemoryLimitAndPreservesRuns) {
+  SortedDistinctRuns runs;
+  ASSERT_SUCCESS(runs.Add(std::array<uint64_t, 2>{1, 3}));
+  ASSERT_SUCCESS(runs.Add(std::array<uint64_t, 2>{2, 4}));
+
+  const Status status = runs.ForEach([](uint64_t) { throw std::bad_alloc(); });
+
+  EXPECT_EQ(status, StatusCode::kMemoryLimitExceeded);
+  EXPECT_FALSE(runs.Empty());
+  std::vector<uint64_t> actual;
+  ASSERT_SUCCESS(runs.ForEach([&](uint64_t v) { actual.push_back(v); }));
+  EXPECT_EQ(actual, (std::vector<uint64_t>{1, 2, 3, 4}));
 }
 }  // namespace tinylamb

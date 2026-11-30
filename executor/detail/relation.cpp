@@ -169,6 +169,68 @@ Status Relation::EnsureRowsMaterializedChecked() {
   if (!HasColumnarOnly()) {
     return spill_error_;
   }
+  // Sample expanded row bytes before allocating a full std::vector<Row>. A
+  // compact gathered ColumnarTable can expand into hundreds of MiB of wide
+  // strings; if the expanded rows would exceed the resident cap (or the 64 MiB
+  // wide-row floor when avg_row > 512), stream directly into a SpillFile in
+  // O(1) RAM instead of materializing all rows first and spilling afterward.
+  size_t sampled_rows = 0;
+  size_t sampled_bytes = 0;
+  Row scratch;
+  for (const ColumnarChunk& ch : columnar->chunks) {
+    if (ch.rows == 0) {
+      continue;
+    }
+    const size_t step = std::max<size_t>(1, ch.rows / 4);
+    for (size_t r = 0; r < ch.rows && sampled_rows < 8; r += step) {
+      ch.MaterializeRowInto(r, &scratch);
+      sampled_bytes += EstimateRowBytes(scratch) + sizeof(RowPosition);
+      ++sampled_rows;
+    }
+    if (sampled_rows >= 8) {
+      break;
+    }
+  }
+  const size_t avg_row = sampled_rows > 0 ? (sampled_bytes / sampled_rows) : 0;
+  const size_t budget_cap =
+      avg_row > 512 ? kMaxResidentRelationBytes : MaxResidentRelationBytes();
+  const size_t effective_cap =
+      std::min(budget_cap, QueryMemoryBudget::Global().Remaining());
+  if (avg_row > 0 && columnar->total_rows > effective_cap / avg_row) {
+    NoteRelationSpill(runtime_);
+    auto direct_spill = std::make_shared<SpillFile>();
+    size_t written = 0;
+    for (const ColumnarChunk& ch : columnar->chunks) {
+      for (size_t r = 0; r < ch.rows; ++r) {
+        ch.MaterializeRowInto(r, &scratch);
+        const Status append_st = direct_spill->Append(scratch);
+        if (append_st != Status::kSuccess) {
+          if (spill_error_ == Status::kSuccess) {
+            spill_error_ = append_st;
+          }
+          // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial
+          return append_st;
+        }
+        ++written;
+      }
+    }
+    const Status finish_st = direct_spill->FinishWriting();
+    if (finish_st != Status::kSuccess) {
+      if (spill_error_ == Status::kSuccess) {
+        spill_error_ = finish_st;
+      }
+      // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial
+      return finish_st;
+    }
+    uniform_cell_types = false;
+    peak_intermediate_rows = std::max(peak_intermediate_rows, written);
+    columnar.reset();
+    ReleaseCharge();
+    spill = std::move(direct_spill);
+    spilled_rows_ += written;
+    spill_tail_ = std::make_shared<SpillFile>();
+    return Status::kSuccess;
+  }
   bool uniform_ok = false;
   const Status st =
       MaterializeColumnarTableToRows(*columnar, schema, &rows, &uniform_ok);

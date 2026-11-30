@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <new>
 #include <utility>
 
 #include "common/memory_budget.hpp"
@@ -219,13 +220,9 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
 
 Status SortedDistinctRuns::ForEach(
     const std::function<void(uint64_t)>& consume) {
-  // The merged run is the only copy once levels_ has been cleared. Keep it
-  // in a scope that survives the catch blocks so every failure path -- I/O
-  // error or an exception thrown by `consume` -- can hand it back. T4182
-  // fixed the Rewind/Next paths; a throwing callback used to be caught after
-  // `final` was destroyed, leaving an empty run set and losing the distinct
-  // values permanently on retry.
-  std::optional<Run> final;
+  // Keep ownership of the merged run inside `levels_[0]` throughout iteration
+  // so every failure path -- I/O error, `consume` throwing, or `bad_alloc` --
+  // preserves the distinct values without allocating on the error path.
   Status status = Status::kSuccess;
   try {
     // Keep every input owned by levels_ until all merges succeed. A failed
@@ -250,18 +247,22 @@ Status SortedDistinctRuns::ForEach(
       ASSIGN_OR_RETURN(Run, merged, Merge(*left, level.value()));
       merged_run = std::move(merged);
     }
-    if (merged_run) {
-      final = std::move(merged_run);
-    } else if (first_level < levels_.size()) {
-      final = std::move(levels_[first_level]);
-    }
-    levels_.clear();
-    if (!final) {
+    if (!merged_run && first_level == levels_.size()) {
+      levels_.clear();
       return Status::kSuccess;
     }
-    status = Rewind(final->file.get());
+    // `levels_` has at least one element here (either `merged_run` merged two
+    // of them or `first_level < levels_.size()`). Moving the single surviving
+    // run into `levels_[0]` and shrinking via `resize(1)` never allocates and
+    // keeps ownership in `levels_` until iteration completes cleanly.
+    std::optional<Run> final =
+        merged_run ? std::move(merged_run) : std::move(levels_[first_level]);
+    levels_.resize(1);
+    levels_[0] = std::move(final);
+    status = Rewind(levels_[0]->file.get());
     if (status == Status::kSuccess) {
-      Reader reader{.file = final->file.get(), .remaining = final->count};
+      Reader reader{.file = levels_[0]->file.get(),
+                    .remaining = levels_[0]->count};
       std::optional<uint64_t> previous;
       for (;;) {
         StatusOr<std::optional<uint64_t>> next = reader.Next();
@@ -279,14 +280,17 @@ Status SortedDistinctRuns::ForEach(
         }
       }
     }
+  } catch (const std::bad_alloc&) {
+    status = StatusError(StatusCode::kMemoryLimitExceeded,
+                         "distinct iteration out of memory");
   } catch (const std::exception& error) {
     status = StatusError(StatusCode::kRuntimeError, error.what());
   } catch (...) {
     status =
         StatusError(StatusCode::kRuntimeError, "distinct iteration failed");
   }
-  if (status != Status::kSuccess && final) {
-    levels_.push_back(std::move(final));
+  if (status == Status::kSuccess) {
+    levels_.clear();
   }
   return status;
 }

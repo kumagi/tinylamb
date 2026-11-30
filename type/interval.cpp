@@ -34,6 +34,84 @@ namespace {
 constexpr double kInt64MinAsDouble = -9223372036854775808.0;  // -2^63 exact
 constexpr double kInt64MaxExclusive = 9223372036854775808.0;  // 2^63
 
+// Locale-independent numeric parsers using std::from_chars so INTERVAL
+// literals always use '.' as the decimal separator regardless of LC_NUMERIC.
+bool ParseLocaleIndependentInt64(std::string_view sv, int64_t* out) {
+  if (sv.empty()) {
+    return false;
+  }
+  const char* begin = sv.data();
+  const char* const end = begin + sv.size();
+  if (*begin == '+') {
+    ++begin;
+    if (begin == end || *begin == '-') {
+      return false;
+    }
+  }
+  int64_t value = 0;
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc() || ptr != end) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool ParseLocaleIndependentDouble(std::string_view sv, double* out) {
+  if (sv.empty()) {
+    return false;
+  }
+  const char* begin = sv.data();
+  const char* const end = begin + sv.size();
+  if (*begin == '+') {
+    ++begin;
+    if (begin == end || *begin == '-') {
+      return false;
+    }
+  }
+  double value = 0.0;
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc() || ptr != end) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool ParseHmsComponent(std::string_view sv, int64_t* hours, int64_t* minutes,
+                       double* seconds) {
+  const size_t c1 = sv.find(':');
+  if (c1 == std::string_view::npos) {
+    return false;
+  }
+  const size_t c2 = sv.find(':', c1 + 1);
+  if (c2 == std::string_view::npos ||
+      sv.find(':', c2 + 1) != std::string_view::npos) {
+    return false;
+  }
+  return ParseLocaleIndependentInt64(sv.substr(0, c1), hours) &&
+         ParseLocaleIndependentInt64(sv.substr(c1 + 1, c2 - c1 - 1), minutes) &&
+         ParseLocaleIndependentDouble(sv.substr(c2 + 1), seconds);
+}
+
+bool ParseTwoFieldTimeComponent(std::string_view sv, bool minute_to_second,
+                                int64_t* hours, int64_t* minutes,
+                                double* seconds) {
+  const size_t c1 = sv.find(':');
+  if (c1 == std::string_view::npos ||
+      sv.find(':', c1 + 1) != std::string_view::npos) {
+    return false;
+  }
+  if (minute_to_second) {
+    *hours = 0;
+    return ParseLocaleIndependentInt64(sv.substr(0, c1), minutes) &&
+           ParseLocaleIndependentDouble(sv.substr(c1 + 1), seconds);
+  }
+  *seconds = 0.0;
+  return ParseLocaleIndependentInt64(sv.substr(0, c1), hours) &&
+         ParseLocaleIndependentInt64(sv.substr(c1 + 1), minutes);
+}
+
 // Index of a unit name inside a composite "X to Y" range (0=year ..
 // 5=second), or -1. A single trailing 's' is stripped for the plural
 // spelling, then the name must match EXACTLY: a prefix match would let
@@ -520,14 +598,10 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
              std::cmp_equal(digits + sign, end - begin);
     }();
     if (!integral) {
-      // Validate the WHOLE token: std::stod(s) accepts trailing garbage
-      // ("3abc" -> 3) and throws on a non-numeric token, which used to be
-      // swallowed as 0. A malformed amount must be an error, never a value.
-      char* parse_end = nullptr;
-      errno = 0;
-      const double dval = std::strtod(s.c_str(), &parse_end);
-      if (parse_end == s.c_str() || parse_end != s.c_str() + s.size() ||
-          errno == ERANGE) {
+      // Validate the WHOLE token with locale-independent std::from_chars so
+      // trailing garbage is rejected and LC_NUMERIC cannot swap '.' for ','.
+      double dval = 0.0;
+      if (!ParseLocaleIndependentDouble(s, &dval)) {
         return fail("invalid INTERVAL amount: " + s);
       }
       const auto to_int64 = [&](double v) -> int64_t {
@@ -651,19 +725,12 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
           int64_t th = 0, tm = 0;
           double ts = 0.0;
           // The sign belongs to the whole H:M:S component: "-0:30:00" is
-          // minus thirty minutes, but sscanf reads "-0" as plain 0. Strip it
-          // and apply it below, as the generic composite branch does.
+          // minus thirty minutes. Strip it and apply it below, as the generic
+          // composite branch does.
           const bool negative = !p.empty() && p.front() == '-';
-          const std::string magnitude = negative ? p.substr(1) : p;
-          // sscanf returns 3 even with trailing garbage; %n records the
-          // consumed length so a partially parsed time component is rejected.
-          int consumed = 0;
-          // NOLINTNEXTLINE(cert-err34-c)
-          const int converted =
-              sscanf(magnitude.c_str(),  // NOLINT(cert-err34-c)
-                     "%" SCNd64 ":%" SCNd64 ":%lf%n", &th, &tm, &ts, &consumed);
-          if (converted != 3 || consumed <= 0 ||
-              static_cast<size_t>(consumed) != magnitude.size()) {
+          const std::string_view magnitude =
+              negative ? std::string_view(p).substr(1) : std::string_view(p);
+          if (!ParseHmsComponent(magnitude, &th, &tm, &ts)) {
             ok = false;
             break;
           }
@@ -804,33 +871,13 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       }
       int64_t th = 0, tm = 0;
       double ts = 0.0;
-      // sscanf returns a short count on partial input ("1:2" yields 2) and
-      // happily stops before trailing garbage; %n records the consumed
-      // length so a partially parsed time component is rejected instead of
-      // silently becoming a shorter interval (same contract as the
-      // unit-range arm above). %n is not reached on a short conversion, so
-      // the two-field H:M spelling gets its own pass.
-      int consumed = 0;
-      const int converted = sscanf(
-          time_part.c_str(),  // NOLINT(cert-err34-c): checked count and %n.
-          "%" SCNd64 ":%" SCNd64 ":%lf%n", &th, &tm, &ts, &consumed);
-      bool time_ok = converted == 3 && consumed > 0 &&
-                     static_cast<size_t>(consumed) == time_part.size();
+      bool time_ok = ParseHmsComponent(time_part, &th, &tm, &ts);
       if (!time_ok && allow_two_field_time) {
-        int consumed_hm = 0;
         int64_t hm_th = 0;
         int64_t hm_tm = 0;
         double ms_seconds = 0.0;
-        const int converted_hm =
-            minute_to_second
-                ? sscanf(time_part.c_str(), "%" SCNd64 ":%lf%n",
-                         &hm_tm,  // NOLINT(cert-err34-c): checked count and %n.
-                         &ms_seconds, &consumed_hm)
-                : sscanf(time_part.c_str(), "%" SCNd64 ":%" SCNd64 "%n",
-                         &hm_th,  // NOLINT(cert-err34-c): checked count and %n.
-                         &hm_tm, &consumed_hm);
-        if (converted_hm == 2 && consumed_hm > 0 &&
-            static_cast<size_t>(consumed_hm) == time_part.size()) {
+        if (ParseTwoFieldTimeComponent(time_part, minute_to_second, &hm_th,
+                                       &hm_tm, &ms_seconds)) {
           th = hm_th;
           tm = hm_tm;
           ts = ms_seconds;

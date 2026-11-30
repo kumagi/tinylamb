@@ -416,6 +416,9 @@ class TransactionManager {
   // Allows full-table scans on read-mostly / freshly-loaded tables to skip
   // per-page version-chain probes in O(shards) instead of O(pages).
   [[nodiscard]] bool HasAnyPageVersionChains() const noexcept {
+    if (fail_stop_.load(std::memory_order_acquire)) {
+      return true;
+    }
     return std::ranges::any_of(page_chain_counts_, [](const auto& count) {
       return count.load(std::memory_order_acquire) != 0;
     });
@@ -530,9 +533,9 @@ class TransactionManager {
   // kCommitted store precedes AllocatePendingCommit/PublishCommit, and a
   // snapshot that could see the commit acquired stable_timestamp_ after it.
   [[nodiscard]] bool IsRunningUncommitted(txn_id_t id) const;
-  void RegisterVersionWrite(Transaction& txn, const RowPosition& rp,
-                            std::optional<std::string_view> before,
-                            std::optional<std::string_view> after);
+  Status RegisterVersionWrite(Transaction& txn, const RowPosition& rp,
+                              std::optional<std::string_view> before,
+                              std::optional<std::string_view> after);
   // True when the committed chain at |rp| still serves a live row under
   // |txn|'s snapshot.  Insert slot-reuse consults this: reusing a position
   // whose pre-delete image is still snapshot-visible would mask that row
@@ -974,7 +977,7 @@ class TransactionManager {
       const std::shared_ptr<const SpilledVersionSegment>& segment,
       uint64_t offset, uint32_t length, uint32_t crc32);
   void ReleaseChainPayloadBytes(const VersionChain& chain) noexcept;
-  void MaybeSpillColdVersionPayloads();
+  void MaybeSpillColdVersionPayloads() noexcept;
   void SpillColdVersionPayloadsLockedSweep();
   void ResetActiveVersionSegmentIfIdle() noexcept;
 

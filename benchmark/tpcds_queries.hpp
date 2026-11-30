@@ -2183,7 +2183,7 @@ inline constexpr std::string_view kQ77Sql = R"sql(WITH ss AS
   (SELECT
     s_store_sk,
     sum(sr_return_amt) AS returns,
-    sum(sr_return_amt) AS profit_loss
+    sum(sr_net_loss) AS profit_loss
   FROM store_returns, date_dim, store
   WHERE sr_returned_date_sk = d_date_sk
     AND d_date BETWEEN cast('2000-08-03' AS DATE) AND
@@ -2274,15 +2274,13 @@ LIMIT 100)sql";
 // backtick aliases renamed to identifiers).
 // ---------------------------------------------------------------------------
 
-// q25: sr_net_loss -> sr_return_amt (the fixture store_returns carries no
-// net-loss column; q77 set the precedent of substituting the return amount).
 inline constexpr std::string_view kQ25Sql = R"sql(SELECT
   i_item_id,
   i_item_desc,
   s_store_id,
   s_store_name,
   MAX(ss_net_profit) AS store_sales_profit,
-  MAX(sr_return_amt) AS store_returns_loss,
+  MAX(sr_net_loss) AS store_returns_loss,
   MAX(cs_net_profit) AS catalog_sales_profit
 FROM store_sales,
      store_returns,
@@ -2508,7 +2506,7 @@ inline constexpr std::string_view kQ5Sql = R"sql(WITH ssr AS
               0 AS sales_price,
               0 AS profit,
               sr_return_amt AS return_amt,
-              sr_return_amt AS net_loss
+              sr_net_loss AS net_loss
        FROM store_returns) salesreturns,
       date_dim,
       store
@@ -3267,14 +3265,12 @@ LIMIT 100)sql";
 
 // q80: per-channel sales/returns rollup with the TV-promotion filter, over
 // the 30-day window ending 2000-08-26 (web_site / catalog_page keys from
-// the wave-4 fixture columns).  store_returns carries no net-loss column,
-// so the profit subtraction reads COALESCE(sr_return_amt, 0) (q25/q77
-// precedent).
+// the wave-4 fixture columns).
 inline constexpr std::string_view kQ80Sql = R"sql(WITH ssr AS
 (SELECT s_store_id AS store_id,
         SUM(ss_ext_sales_price) AS sales,
         SUM(COALESCE(sr_return_amt, 0)) AS returns1,
-        SUM(ss_net_profit - COALESCE(sr_return_amt, 0)) AS profit
+        SUM(ss_net_profit - COALESCE(sr_net_loss, 0)) AS profit
  FROM store_sales
  LEFT OUTER JOIN store_returns
    ON (ss_item_sk = sr_item_sk AND ss_ticket_number = sr_ticket_number),

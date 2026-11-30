@@ -300,15 +300,30 @@ bool IsTableAliasStopWord(std::string_view word) {
   return false;
 }
 
+bool IsSelectListTerminator(std::string_view word);
+
 struct ViewCteEntry {
   std::string name;
   bool references_table{false};
+  bool forwards_wildcard{false};
+};
+
+struct ViewQueryBlock {
+  size_t parent{0};
+  bool has_target{false};
+  bool has_wildcard{false};
+  std::vector<std::string> target_aliases;
 };
 
 struct ViewParenFrame {
   bool in_from{false};
+  bool in_select_list{false};
   bool is_from_subquery{false};
+  bool is_lateral{false};
   bool matched_table{false};
+  bool forwards_wildcard{false};
+  size_t block_id{0};
+  size_t parent_block_id{0};
   bool with_recursive{false};
   bool expect_cte_name{false};
   bool waiting_cte_as{false};
@@ -323,12 +338,29 @@ struct ViewParenFrame {
 bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
                              std::string_view table_name,
                              std::vector<bool>* is_table_pos,
-                             std::vector<std::string>* table_aliases) {
+                             std::vector<ViewQueryBlock>* blocks_out,
+                             std::vector<size_t>* token_block_out) {
   is_table_pos->assign(toks.size(), false);
+  std::vector<ViewQueryBlock> local_blocks(1);
+  std::vector<size_t> local_token_block(toks.size(), 0);
+  auto& blocks = blocks_out != nullptr ? *blocks_out : local_blocks;
+  auto& token_block =
+      token_block_out != nullptr ? *token_block_out : local_token_block;
+  blocks.assign(1, ViewQueryBlock{});
+  token_block.assign(toks.size(), 0);
+
   bool matched = false;
   std::vector<ViewParenFrame> frames(1);
   size_t depth = 0;
   bool expect_table = false;
+  bool saw_lateral = false;
+
+  const auto finalize_block = [&](ViewParenFrame& frame) {
+    if (frame.block_id != 0 && blocks[frame.block_id].has_target &&
+        blocks[frame.block_id].has_wildcard) {
+      frame.forwards_wildcard = true;
+    }
+  };
 
   const auto find_cte = [&](size_t max_depth,
                             std::string_view name) -> const ViewCteEntry* {
@@ -342,21 +374,22 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
     return nullptr;
   };
 
-  const auto collect_alias = [&](size_t after_idx, bool record_alias) {
+  const auto collect_alias = [&](size_t after_idx, bool record_alias,
+                                 size_t target_block) {
     if (after_idx + 2 < toks.size() &&
         toks[after_idx + 1].kind == ViewSqlTokKind::kWord &&
         EqualsIgnoreCase(toks[after_idx + 1].text, "AS") &&
         IsIdentTok(toks[after_idx + 2])) {
-      if (record_alias) {
-        table_aliases->push_back(toks[after_idx + 2].text);
+      if (record_alias && target_block != 0) {
+        blocks[target_block].target_aliases.push_back(toks[after_idx + 2].text);
       }
       (*is_table_pos)[after_idx + 2] = true;
     } else if (after_idx + 1 < toks.size() &&
                (toks[after_idx + 1].kind == ViewSqlTokKind::kQuotedIdent ||
                 (toks[after_idx + 1].kind == ViewSqlTokKind::kWord &&
                  !IsTableAliasStopWord(toks[after_idx + 1].text)))) {
-      if (record_alias) {
-        table_aliases->push_back(toks[after_idx + 1].text);
+      if (record_alias && target_block != 0) {
+        blocks[target_block].target_aliases.push_back(toks[after_idx + 1].text);
       }
       (*is_table_pos)[after_idx + 1] = true;
     }
@@ -364,31 +397,39 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
 
   for (size_t i = 0; i < toks.size(); ++i) {
     const ViewSqlTok& tok = toks[i];
+    token_block[i] = frames[depth].block_id;
     if (tok.kind == ViewSqlTokKind::kPunct) {
       if (tok.text == "(") {
         ViewParenFrame& parent = frames[depth];
         ViewParenFrame child;
+        child.block_id = parent.block_id;
+        child.parent_block_id = parent.block_id;
         if (parent.waiting_cte_body) {
           parent.waiting_cte_body = false;
           child.is_cte_body = true;
           if (parent.with_recursive && !parent.pending_cte_name.empty()) {
             parent.ctes.push_back(ViewCteEntry{.name = parent.pending_cte_name,
-                                               .references_table = false});
+                                               .references_table = false,
+                                               .forwards_wildcard = false});
           }
         } else if (parent.waiting_cte_as) {
           child.is_cte_col_list = true;
         } else if (expect_table) {
           child.is_from_subquery = true;
+          child.is_lateral = saw_lateral;
         }
         expect_table = false;
+        saw_lateral = false;
         frames.push_back(std::move(child));
         ++depth;
       } else if (tok.text == ")") {
         expect_table = false;
+        saw_lateral = false;
         if (depth > 0) {
           ViewParenFrame closed = std::move(frames.back());
           frames.pop_back();
           --depth;
+          finalize_block(closed);
           ViewParenFrame& parent = frames[depth];
           if (closed.is_cte_body) {
             if (!parent.pending_cte_name.empty()) {
@@ -396,10 +437,12 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
                   EqualsIgnoreCase(parent.ctes.back().name,
                                    parent.pending_cte_name)) {
                 parent.ctes.back().references_table = closed.matched_table;
+                parent.ctes.back().forwards_wildcard = closed.forwards_wildcard;
               } else {
-                parent.ctes.push_back(
-                    ViewCteEntry{.name = parent.pending_cte_name,
-                                 .references_table = closed.matched_table});
+                parent.ctes.push_back(ViewCteEntry{
+                    .name = parent.pending_cte_name,
+                    .references_table = closed.matched_table,
+                    .forwards_wildcard = closed.forwards_wildcard});
               }
               parent.pending_cte_name.clear();
             }
@@ -409,7 +452,10 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
               parent.matched_table = true;
             }
             if (closed.is_from_subquery) {
-              collect_alias(i, closed.matched_table);
+              if (closed.forwards_wildcard && parent.block_id != 0) {
+                blocks[parent.block_id].has_target = true;
+              }
+              collect_alias(i, closed.forwards_wildcard, parent.block_id);
             }
           }
         }
@@ -419,16 +465,33 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
           frames[depth].expect_cte_name = true;
         } else if (frames[depth].in_from) {
           expect_table = true;
+          saw_lateral = false;
         }
       } else if (tok.text == ";") {
+        finalize_block(frames[depth]);
         frames[depth] = ViewParenFrame{};
         expect_table = false;
+        saw_lateral = false;
       }
       continue;
     }
     if (tok.kind == ViewSqlTokKind::kLiteral ||
         tok.kind == ViewSqlTokKind::kOp) {
+      if (tok.kind == ViewSqlTokKind::kOp && tok.text == "*" &&
+          frames[depth].in_select_list && frames[depth].block_id != 0) {
+        const bool is_wildcard =
+            i > 0 && ((toks[i - 1].kind == ViewSqlTokKind::kPunct &&
+                       (toks[i - 1].text == "," || toks[i - 1].text == ".")) ||
+                      (toks[i - 1].kind == ViewSqlTokKind::kWord &&
+                       (EqualsIgnoreCase(toks[i - 1].text, "SELECT") ||
+                        EqualsIgnoreCase(toks[i - 1].text, "DISTINCT") ||
+                        EqualsIgnoreCase(toks[i - 1].text, "ALL"))));
+        if (is_wildcard) {
+          blocks[frames[depth].block_id].has_wildcard = true;
+        }
+      }
       expect_table = false;
+      saw_lateral = false;
       continue;
     }
 
@@ -472,22 +535,50 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
       continue;
     }
     if (tok.kind == ViewSqlTokKind::kWord &&
+        EqualsIgnoreCase(tok.text, "SELECT")) {
+      finalize_block(cur);
+      const size_t parent_id =
+          (cur.is_cte_body || (cur.is_from_subquery && !cur.is_lateral))
+              ? 0
+              : cur.parent_block_id;
+      const size_t new_block_id = blocks.size();
+      blocks.push_back(ViewQueryBlock{.parent = parent_id});
+      cur.block_id = new_block_id;
+      cur.in_select_list = true;
+      cur.in_from = false;
+      expect_table = false;
+      saw_lateral = false;
+      token_block[i] = new_block_id;
+      continue;
+    }
+    if (cur.in_select_list && tok.kind == ViewSqlTokKind::kWord &&
+        IsSelectListTerminator(tok.text)) {
+      cur.in_select_list = false;
+    }
+    if (tok.kind == ViewSqlTokKind::kWord &&
         EqualsIgnoreCase(tok.text, "FROM")) {
       cur.in_from = true;
       expect_table = true;
+      saw_lateral = false;
       continue;
     }
     if (tok.kind == ViewSqlTokKind::kWord &&
         EqualsIgnoreCase(tok.text, "JOIN")) {
       cur.in_from = true;
       expect_table = true;
+      saw_lateral = false;
       continue;
     }
     if (expect_table) {
       if (tok.kind == ViewSqlTokKind::kWord &&
-          (EqualsIgnoreCase(tok.text, "UNNEST") ||
-           EqualsIgnoreCase(tok.text, "LATERAL"))) {
+          EqualsIgnoreCase(tok.text, "LATERAL")) {
+        saw_lateral = true;
+        continue;
+      }
+      if (tok.kind == ViewSqlTokKind::kWord &&
+          EqualsIgnoreCase(tok.text, "UNNEST")) {
         expect_table = false;
+        saw_lateral = false;
         continue;
       }
       bool qualified = false;
@@ -498,29 +589,41 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
         qualified = true;
         i += 2;
         (*is_table_pos)[i] = true;
+        token_block[i] = cur.block_id;
       }
       const ViewCteEntry* cte =
           qualified ? nullptr : find_cte(depth, toks[i].text);
       if (cte != nullptr) {
         if (cte->references_table) {
           cur.matched_table = true;
-          table_aliases->push_back(toks[i].text);
-          collect_alias(i, /*record_alias=*/true);
+        }
+        if (cte->forwards_wildcard) {
+          if (cur.block_id != 0) {
+            blocks[cur.block_id].has_target = true;
+            blocks[cur.block_id].target_aliases.push_back(toks[i].text);
+          }
+          collect_alias(i, /*record_alias=*/true, cur.block_id);
         } else {
-          collect_alias(i, /*record_alias=*/false);
+          collect_alias(i, /*record_alias=*/false, cur.block_id);
         }
       } else if (EqualsIgnoreCase(toks[i].text, table_name)) {
         matched = true;
         cur.matched_table = true;
-        collect_alias(i, /*record_alias=*/true);
+        if (cur.block_id != 0) {
+          blocks[cur.block_id].has_target = true;
+          blocks[cur.block_id].target_aliases.push_back(toks[i].text);
+        }
+        collect_alias(i, /*record_alias=*/true, cur.block_id);
       }
       expect_table = false;
+      saw_lateral = false;
       continue;
     }
     if (cur.in_from && tok.kind == ViewSqlTokKind::kWord &&
         IsFromClauseTerminator(tok.text)) {
       cur.in_from = false;
       expect_table = false;
+      saw_lateral = false;
     }
   }
   return matched;
@@ -529,8 +632,8 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
 bool ViewSqlReferencesTable(std::string_view sql, std::string_view table_name) {
   const auto toks = TokenizeViewSql(sql);
   std::vector<bool> is_table_pos;
-  std::vector<std::string> aliases;
-  return FindViewTableReferences(toks, table_name, &is_table_pos, &aliases);
+  return FindViewTableReferences(toks, table_name, &is_table_pos, nullptr,
+                                 nullptr);
 }
 
 bool IsSelectListTerminator(std::string_view word) {
@@ -719,15 +822,50 @@ std::vector<bool> MarkSelectAliases(const std::vector<ViewSqlTok>& toks) {
   return is_alias_pos;
 }
 
+bool IsTypeConstructorKeyword(std::string_view word) {
+  static constexpr std::string_view kKeywords[] = {
+      "DATE", "TIME",    "TIMESTAMP",  "DATETIME", "INTERVAL",
+      "JSON", "NUMERIC", "BIGNUMERIC", "RANGE",
+  };
+  for (std::string_view kw : kKeywords) {
+    if (EqualsIgnoreCase(word, kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ViewSqlReferencesColumn(std::string_view sql, std::string_view table_name,
                              std::string_view col_name) {
   const auto toks = TokenizeViewSql(sql);
   std::vector<bool> is_table_pos;
-  std::vector<std::string> aliases;
-  if (!FindViewTableReferences(toks, table_name, &is_table_pos, &aliases)) {
+  std::vector<ViewQueryBlock> blocks;
+  std::vector<size_t> token_block;
+  if (!FindViewTableReferences(toks, table_name, &is_table_pos, &blocks,
+                               &token_block)) {
     return false;
   }
   const std::vector<bool> is_alias_pos = MarkSelectAliases(toks);
+  const auto block_has_target = [&](size_t block_id) {
+    for (size_t b = block_id; b != 0 && b < blocks.size();
+         b = blocks[b].parent) {
+      if (blocks[b].has_target) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto block_has_qualifier = [&](size_t block_id, std::string_view qual) {
+    for (size_t b = block_id; b != 0 && b < blocks.size();
+         b = blocks[b].parent) {
+      for (const std::string& alias : blocks[b].target_aliases) {
+        if (EqualsIgnoreCase(qual, alias)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   for (size_t i = 0; i < toks.size(); ++i) {
     if (is_table_pos[i] || is_alias_pos[i] || !IsIdentTok(toks[i])) {
       continue;
@@ -737,25 +875,28 @@ bool ViewSqlReferencesColumn(std::string_view sql, std::string_view table_name,
       continue;
     }
     if (i + 1 < toks.size() && toks[i + 1].kind == ViewSqlTokKind::kPunct &&
-        toks[i + 1].text == ".") {
+        (toks[i + 1].text == "." || toks[i + 1].text == "(")) {
+      continue;
+    }
+    if (toks[i].kind == ViewSqlTokKind::kWord && i + 1 < toks.size() &&
+        toks[i + 1].kind == ViewSqlTokKind::kLiteral &&
+        IsTypeConstructorKeyword(toks[i].text)) {
       continue;
     }
     if (!EqualsIgnoreCase(toks[i].text, col_name)) {
       continue;
     }
+    const size_t block_id = token_block[i];
     if (i >= 2 && toks[i - 1].kind == ViewSqlTokKind::kPunct &&
         toks[i - 1].text == "." && IsIdentTok(toks[i - 2])) {
       const std::string_view qual = toks[i - 2].text;
-      bool qual_matches = EqualsIgnoreCase(qual, table_name);
-      for (const std::string& alias : aliases) {
-        if (EqualsIgnoreCase(qual, alias)) {
-          qual_matches = true;
-          break;
-        }
-      }
-      if (!qual_matches) {
+      if (!block_has_qualifier(block_id, qual)) {
         continue;
       }
+      return true;
+    }
+    if (!block_has_target(block_id)) {
+      continue;
     }
     return true;
   }
@@ -1549,14 +1690,23 @@ std::string EncodeViewIndex(const std::vector<std::string>& names) {
 }
 
 Status WriteViewIndex(BPlusTree& functions, TransactionContext& ctx,
-                      const std::vector<std::string>& names) {
+                      const std::vector<std::string>& names,
+                      std::optional<std::string_view> previous_record) {
   Status deleted =
       functions.Delete(ctx.txn_, std::string(Database::kViewIndexKey));
   if (deleted != Status::kSuccess && deleted != Status::kNotExists) {
     return deleted;
   }
-  return functions.Insert(ctx.txn_, std::string(Database::kViewIndexKey),
-                          EncodeViewIndex(names));
+  Status inserted = functions.Insert(
+      ctx.txn_, std::string(Database::kViewIndexKey), EncodeViewIndex(names));
+  if (inserted != Status::kSuccess) {
+    if (previous_record.has_value()) {
+      (void)functions.Insert(ctx.txn_, std::string(Database::kViewIndexKey),
+                             std::string(*previous_record));
+    }
+    return inserted;
+  }
+  return Status::kSuccess;
 }
 
 }  // namespace
@@ -1600,32 +1750,66 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   std::vector<std::string> names;
   StatusOr<std::string> index =
       functions_.Read(ctx.txn_, std::string(kViewIndexKey));
+  std::optional<std::string_view> previous_index;
   if (index.HasValue()) {
+    previous_index = index.Value();
     ASSIGN_OR_RETURN(std::vector<std::string>, decoded,
                      DecodeViewIndex(index.Value()));
     names = std::move(decoded);
   } else if (index.GetStatus() != Status::kNotExists) {
     return index.GetStatus();
   }
+  // Update the view name index before mutating the definition key so an index
+  // write failure (e.g. kNoSpace) cannot leave a half-applied definition in
+  // the transaction's write set.
+  const bool index_changed = std::ranges::find(names, lowered) == names.end();
+  if (index_changed) {
+    names.push_back(lowered);
+    Status stored = WriteViewIndex(functions_, ctx, names, previous_index);
+    if (stored != Status::kSuccess) {
+      ctx.txn_.MarkCatalogDirty();
+      BumpSchemaEpoch();
+      return stored;
+    }
+  }
   Status existing = functions_.Delete(ctx.txn_, key);
   if (existing != Status::kSuccess && existing != Status::kNotExists) {
+    if (index_changed) {
+      if (previous_index.has_value()) {
+        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
+                                std::string(*previous_index));
+      } else {
+        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+      }
+      ctx.txn_.MarkCatalogDirty();
+      BumpSchemaEpoch();
+    }
     return existing;
   }
   Status inserted = functions_.Insert(ctx.txn_, key, std::string(query_text));
   if (inserted != Status::kSuccess) {
-    return inserted;
-  }
-  if (std::ranges::find(names, lowered) == names.end()) {
-    names.push_back(std::move(lowered));
-  }
-  Status stored = WriteViewIndex(functions_, ctx, names);
-  if (stored == Status::kSuccess) {
-    // T485: the buffered catalog write is visible to this txn only until
-    // commit; an Abort must invalidate caches stamped from it.
+    if (existing_view.HasValue()) {
+      (void)functions_.Insert(ctx.txn_, key, existing_view.Value());
+    }
+    if (index_changed) {
+      if (previous_index.has_value()) {
+        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
+                                std::string(*previous_index));
+      } else {
+        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+      }
+    }
     ctx.txn_.MarkCatalogDirty();
     BumpSchemaEpoch();
+    return inserted;
   }
-  return stored;
+  // T485: the buffered catalog write is visible to this txn only until
+  // commit; an Abort must invalidate caches stamped from it.
+  ctx.txn_.MarkCatalogDirty();
+  BumpSchemaEpoch();
+  return Status::kSuccess;
 }
 
 StatusOr<std::string> Database::GetViewDefinition(TransactionContext& ctx,
@@ -1654,26 +1838,40 @@ Status Database::DeleteViewDefinition(TransactionContext& ctx,
     return index.GetStatus();
   }
   std::vector<std::string> names;
+  std::optional<std::string_view> previous_index;
   if (index.HasValue()) {
+    previous_index = index.Value();
     ASSIGN_OR_RETURN(std::vector<std::string>, decoded,
                      DecodeViewIndex(index.Value()));
     names = std::move(decoded);
   }
+  const size_t erased = std::erase(names, lowered);
+  if (erased > 0) {
+    Status stored = WriteViewIndex(functions_, ctx, names, previous_index);
+    if (stored != Status::kSuccess) {
+      ctx.txn_.MarkCatalogDirty();
+      BumpSchemaEpoch();
+      return stored;
+    }
+  }
   Status deleted = functions_.Delete(ctx.txn_, ViewKey(name));
   if (deleted != Status::kSuccess && deleted != Status::kNotExists) {
+    if (erased > 0 && previous_index.has_value()) {
+      (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+      (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
+                              std::string(*previous_index));
+    }
+    ctx.txn_.MarkCatalogDirty();
+    BumpSchemaEpoch();
     return deleted;
   }
-  std::erase(names, lowered);
-  Status stored = WriteViewIndex(functions_, ctx, names);
-  if (stored == Status::kSuccess) {
-    // T485: the buffered catalog write is visible to this txn only until
-    // commit; an Abort must invalidate caches stamped from it.
-    ctx.txn_.MarkCatalogDirty();
-    // A dropped view changes what SELECTs against its name resolve to;
-    // cached plans must not keep the old expansion.
-    BumpSchemaEpoch();
-  }
-  return stored;
+  // T485: the buffered catalog write is visible to this txn only until
+  // commit; an Abort must invalidate caches stamped from it.
+  ctx.txn_.MarkCatalogDirty();
+  // A dropped view changes what SELECTs against its name resolve to;
+  // cached plans must not keep the old expansion.
+  BumpSchemaEpoch();
+  return Status::kSuccess;
 }
 
 StatusOr<std::vector<std::string>> Database::ListViewDefinitions(

@@ -1246,6 +1246,22 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
       (probe_rel.TotalRows() > 16000000 && fusion->group_keys.size() > 1)) {
     return std::optional<Relation>{};
   }
+  // Reserve working memory for the collapsed build table before materializing
+  // it; fall back to the general path when the query memory budget is tight.
+  std::shared_ptr<QueryMemoryCharge> build_charge;
+  if (build_rel.TotalRows() > 0) {
+    const size_t per_build_key_bytes =
+        64 + (fusion->aggregates.size() * sizeof(AggSlotState));
+    size_t build_est_bytes = 0;
+    if (__builtin_mul_overflow(build_rel.TotalRows(), per_build_key_bytes,
+                               &build_est_bytes)) {
+      return std::optional<Relation>{};
+    }
+    build_charge = TryReserveQueryMemory(build_est_bytes);
+    if (!build_charge) {
+      return std::optional<Relation>{};
+    }
+  }
   const auto probe_key_col =
       static_cast<slot_t>(probe_is_left ? eq.left : eq.right);
   const auto build_key_col =
@@ -1401,6 +1417,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
   bool use_dense_int = false;
   int64_t dense_min = 0;
   std::vector<uint32_t> dense_slots;
+  std::shared_ptr<QueryMemoryCharge> dense_slots_charge;
   FlatIntKeyMap<uint32_t> int_key_to_slot;
   bool use_pack7_str = (key_type == ValueType::kVarChar);
   const uint32_t max_page_url_id =
@@ -1472,10 +1489,26 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
       const uint64_t span =
           static_cast<uint64_t>(bmax) - static_cast<uint64_t>(bmin) + 1ULL;
       if (span > 0 && span <= kMaxDenseKeySpan) {
+        const size_t dense_slot_bytes =
+            static_cast<size_t>(span) * sizeof(uint32_t);
+        dense_slots_charge = TryReserveQueryMemory(dense_slot_bytes);
+        if (!dense_slots_charge) {
+          return std::optional<Relation>{};
+        }
         use_dense_int = true;
         dense_min = bmin;
         dense_slots.assign(static_cast<size_t>(span), kAbsentSlot);
         if (build_workers > 1 && all_build_aggs_direct) {
+          const size_t per_worker_dense_bytes =
+              static_cast<size_t>(span) *
+              (sizeof(uint64_t) + (n_build_aggs * sizeof(AggSlotState)));
+          size_t blocals_bytes = 0;
+          std::shared_ptr<QueryMemoryCharge> blocals_charge;
+          if (__builtin_mul_overflow(build_workers, per_worker_dense_bytes,
+                                     &blocals_bytes) ||
+              !(blocals_charge = TryReserveQueryMemory(blocals_bytes))) {
+            return std::optional<Relation>{};
+          }
           struct alignas(64) BuildLocal {
             std::vector<uint64_t> cnt;
             std::vector<AggSlotState> aggs;
@@ -1884,14 +1917,23 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     std::vector<AggSlotState> flat_group_aggs;
     std::vector<Value> null_or_scalar_key;
     uint64_t matched_comparisons{0};
+    QueryMemoryCharge charge;
+    size_t charged_groups{0};
     bool invalid{false};
     Status error{Status::kSuccess};
   };
+  const size_t per_worker_group_bytes =
+      96 + (n_gkeys * sizeof(Value)) + (n_aggs * sizeof(AggSlotState));
   std::vector<WorkerLocal> locals(workers);
   for (WorkerLocal& wl : locals) {
     if (n_gkeys == 0) {
       wl.scalar_aggs.resize(n_aggs);
     } else if (single_int_group_key) {
+      const size_t direct_bytes =
+          static_cast<size_t>(kDirectGroupKeyLimit) * sizeof(uint32_t);
+      if (!wl.charge.TryAdd(direct_bytes)) {
+        return std::optional<Relation>{};
+      }
       wl.direct_gid.assign(static_cast<size_t>(kDirectGroupKeyLimit),
                            kAbsentSlot);
     }
@@ -2087,6 +2129,20 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                          (static_cast<size_t>(it->second) * n_aggs);
             }
 
+            if (wl.group_keys.size() > wl.charged_groups) {
+              const size_t new_groups =
+                  wl.group_keys.size() - wl.charged_groups;
+              const size_t batch = std::max<size_t>(new_groups, 64);
+              size_t batch_bytes = 0;
+              if (__builtin_mul_overflow(batch, per_worker_group_bytes,
+                                         &batch_bytes) ||
+                  !wl.charge.TryAdd(batch_bytes)) {
+                wl.invalid = true;
+                return false;
+              }
+              wl.charged_groups += batch;
+            }
+
             // For non-direct probe agg expressions, ensure combined_scratch.
             if (has_non_direct_probe_agg) {
               ensure_combined();
@@ -2186,6 +2242,11 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
       final_group_aggs.push_back(std::move(merged_scalar));
     }
   } else {
+    QueryMemoryCharge merge_charge;
+    size_t charged_global_groups = 0;
+    const size_t per_global_group_bytes =
+        128 + ((left_width + right_width) * sizeof(Value)) +
+        (n_aggs * sizeof(AggSlotState));
     std::unordered_map<std::string, size_t> global_groups;
     for (const WorkerLocal& wl : locals) {
       for (size_t gi = 0; gi < wl.group_keys.size(); ++gi) {
@@ -2193,6 +2254,16 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         auto [it, inserted] =
             global_groups.emplace(std::move(enc), final_rep_rows.size());
         if (inserted) {
+          if (final_rep_rows.size() + 1 > charged_global_groups) {
+            constexpr size_t kBatch = 64;
+            size_t batch_bytes = 0;
+            if (__builtin_mul_overflow(kBatch, per_global_group_bytes,
+                                       &batch_bytes) ||
+                !merge_charge.TryAdd(batch_bytes)) {
+              return std::optional<Relation>{};
+            }
+            charged_global_groups += kBatch;
+          }
           Row rep(std::vector<Value>(left_width + right_width));
           for (size_t k = 0; k < n_gkeys; ++k) {
             if (direct_group_probe_cols[k].has_value()) {

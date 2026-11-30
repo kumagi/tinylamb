@@ -1641,12 +1641,35 @@ lsn_t Logger::RecycleUpTo(lsn_t floor) {
     // retained start, so it must begin a record. A record straddling the
     // (index, index+1) boundary keeps its head in segment (index); while it
     // lives, segment (index) cannot be removed.
-    if (recycle_boundary_validator_ &&
-        !recycle_boundary_validator_(static_cast<lsn_t>(index + 1) *
-                                     static_cast<lsn_t>(segment_size_))) {
+    if (recycle_boundary_validator_) {
+      bool boundary_ok = false;
+      try {
+        boundary_ok = recycle_boundary_validator_(
+            static_cast<lsn_t>(index + 1) * static_cast<lsn_t>(segment_size_));
+      } catch (const std::exception& ex) {
+        LOG(WARN) << "WAL recycle boundary validation failed at segment "
+                  << (index + 1) << ": " << ex.what();
+        break;
+      } catch (...) {
+        LOG(WARN) << "WAL recycle boundary validation failed at segment "
+                  << (index + 1);
+        break;
+      }
+      if (!boundary_ok) {
+        break;
+      }
+    }
+    std::filesystem::path path;
+    try {
+      path = SegmentPath(base_path_, index);
+    } catch (const std::exception& ex) {
+      LOG(WARN) << "Failed to build WAL segment path for index " << index
+                << ": " << ex.what();
+      break;
+    } catch (...) {
+      LOG(WARN) << "Failed to build WAL segment path for index " << index;
       break;
     }
-    const std::filesystem::path path = SegmentPath(base_path_, index);
     std::error_code stat_ec;
     const bool segment_exists = std::filesystem::exists(path, stat_ec);
     if (stat_ec) {

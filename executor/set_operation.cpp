@@ -835,12 +835,16 @@ Status SetOperationExecutor::Materialize() {
 size_t SetOperationExecutor::NextBatch(DataChunk* destination,
                                        size_t max_rows) {
   destination->Reset();
-  if (max_rows == 0) {
+  if (max_rows == 0 || !ok()) {
     return 0;
   }
   if (!materialized_) {
+    materialized_ = true;
     Status st = Materialize();
     if (st != Status::kSuccess) {
+      output_.clear();
+      output_offset_ = 0;
+      spill_sources_.clear();
       FailWith(st);
       return 0;
     }

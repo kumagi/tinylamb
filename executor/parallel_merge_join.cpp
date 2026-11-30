@@ -474,11 +474,40 @@ void ParallelMergeJoin::EnsureMaterialized() {
   output_.clear();
   output_offset_ = 0;
 
+  QueryMemoryCharge input_charge;
+  const auto release_inputs = [&]() {
+    left_rows_.clear();
+    left_rows_.shrink_to_fit();
+    right_rows_.clear();
+    right_rows_.shrink_to_fit();
+    input_charge.ReleaseAll();
+  };
+  const auto charge_batch = [&](const DataChunk& chunk) -> bool {
+    size_t batch_bytes = 0;
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      const size_t row_bytes = EstimateRowBytesFast(chunk.RowAt(i)) +
+                               sizeof(std::pair<Row, RowPosition>);
+      if (__builtin_add_overflow(batch_bytes, row_bytes, &batch_bytes)) {
+        return false;
+      }
+    }
+    return input_charge.TryAdd(batch_bytes);
+  };
+
   DataChunk batch;
   while (left_ && left_->NextBatch(&batch) != 0) {
     if (const Status st = Transaction::CheckThreadStatementTimeout();
         st != Status::kSuccess) {
+      release_inputs();
       FailWith(st);
+      materialized_ = true;
+      return;
+    }
+    if (!charge_batch(batch)) {
+      release_inputs();
+      FailWith(
+          StatusError(StatusCode::kMemoryLimitExceeded,
+                      "ParallelMergeJoin input exceeds query memory budget"));
       materialized_ = true;
       return;
     }
@@ -491,7 +520,16 @@ void ParallelMergeJoin::EnsureMaterialized() {
   while (right_ && right_->NextBatch(&batch) != 0) {
     if (const Status st = Transaction::CheckThreadStatementTimeout();
         st != Status::kSuccess) {
+      release_inputs();
       FailWith(st);
+      materialized_ = true;
+      return;
+    }
+    if (!charge_batch(batch)) {
+      release_inputs();
+      FailWith(
+          StatusError(StatusCode::kMemoryLimitExceeded,
+                      "ParallelMergeJoin input exceeds query memory budget"));
       materialized_ = true;
       return;
     }
@@ -517,6 +555,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
        right_width_ == 0) ||
       (preserve_right && !right_rows_.empty() && left_rows_.empty() &&
        left_width_ == 0)) {
+    release_inputs();
     residual_error_ = StatusError(StatusCode::kInvalidArgument,
                                   "outer join requires the empty input width");
     materialized_ = true;
@@ -530,6 +569,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
   const bool left_failed = left_ != nullptr && FailWithChildOf(*left_);
   const bool right_failed = right_ != nullptr && FailWithChildOf(*right_);
   if (left_failed || right_failed) {
+    release_inputs();
     materialized_ = true;
     return;
   }
@@ -538,6 +578,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
   // subsequent NextBatch() surfaces the sticky error instead of re-draining.
   ComputeSteeringPartitions();
   ExecuteParallelMerge();
+  release_inputs();
   materialized_ = true;
 }
 

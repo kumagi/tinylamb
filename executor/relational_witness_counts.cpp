@@ -542,7 +542,7 @@ StatusOr<std::optional<Relation>> TryExecuteRetireWitnessExists(
       stride_pow2 ? static_cast<unsigned>(std::countr_zero(ok_stride)) : 0U;
   const uint64_t stride_mask = ok_stride - 1ULL;
   const uint64_t ok_scaled_diff = ok_diff / ok_stride;
-  const bool use_bitset = (ok_scaled_diff < 256000000ULL);
+  const bool use_bitset = (ok_scaled_diff < 1024000000ULL);
   const uint64_t ok_span = use_bitset ? (ok_scaled_diff + 1ULL) : 0ULL;
   auto key_to_slot = [&](int64_t key, size_t* out_slot) noexcept -> bool {
     const uint64_t d =
@@ -2094,7 +2094,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
                  ->DecodeBlockColumns(static_cast<uint32_t>(b), o_cols,
                                       base_schemas[*o_idx], &blk,
                                       /*materialize_dict_ints=*/true,
-                                      &io_scratch)
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
                  .ok()) {
           o_decode_failed.store(true, std::memory_order_relaxed);
           return;
@@ -2103,8 +2104,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         if (nr == 0) {
           continue;
         }
-        const auto& c_pk = blk.columns[0];
-        const auto& c_st = blk.columns[1];
+        const auto& c_pk = blk.Column(0);
+        const auto& c_st = blk.Column(1);
         for (uint32_t r = 0; r < nr; ++r) {
           if ((c_pk.has_null && c_pk.IsNull(r)) ||
               (c_st.has_null && c_st.IsNull(r))) {
@@ -2202,7 +2203,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
     *out_slot = static_cast<size_t>(d / o_stride);
     return true;
   };
-  const bool use_bitset = (o_scaled_span != 0 && o_scaled_span <= 256000000ULL);
+  const bool use_bitset =
+      (o_scaled_span != 0 && o_scaled_span <= 1024000000ULL);
   std::vector<uint64_t> o_bits;
   FlatIntKeyMap<uint8_t> o_map;
   if (use_bitset) {
@@ -2444,7 +2446,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
                  ->DecodeBlockColumns(static_cast<uint32_t>(b), f_cols,
                                       base_schemas[*f_idx], &blk,
                                       /*materialize_dict_ints=*/true,
-                                      &io_scratch)
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
                  .ok()) {
           ws.monotonic = false;
           any_non_mono.store(true, std::memory_order_relaxed);
@@ -2453,8 +2456,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         if (blk.row_count == 0) {
           continue;
         }
-        if (!process_block(blk.columns[0], blk.columns[1], blk.columns[2],
-                           blk.columns[3], blk.row_count, chunk_int)) {
+        if (!process_block(blk.Column(0), blk.Column(1), blk.Column(2),
+                           blk.Column(3), blk.row_count, chunk_int)) {
           return;
         }
       }
@@ -2576,13 +2579,13 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       return false;
     });
   }
-  size_t begin_idx = std::min(statement.Offset(), out_rows.size());
-  size_t end_idx = out_rows.size();
-  if (statement.HasLimit()) {
-    end_idx = std::min(end_idx, begin_idx + statement.Limit());
-  }
+  const size_t begin_idx = std::min(statement.Offset(), out_rows.size());
+  const size_t remaining = out_rows.size() - begin_idx;
+  const size_t take =
+      statement.HasLimit() ? std::min(remaining, statement.Limit()) : remaining;
+  const size_t end_idx = begin_idx + take;
   Relation out = make_empty();
-  out.rows.reserve(end_idx - begin_idx);
+  out.rows.reserve(take);
   for (size_t i = begin_idx; i < end_idx; ++i) {
     const OutRow& r = out_rows[i];
     Value name_val = (grp_is_null[r.grp] != 0)

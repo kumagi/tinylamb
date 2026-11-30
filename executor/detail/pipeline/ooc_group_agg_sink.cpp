@@ -1238,14 +1238,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       // rows until the whole fold finished double-charged the peak: raw
       // bytes (up to budget_bytes_) plus the fully grown agg_table_.
       for (Row& row : raw_rows_) {
+        const size_t rb = EstimateRowMemoryBytes(row);
         Row key;
         RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
         ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(std::move(key)));
         RETURN_IF_FAIL(agg_table_->Accumulate(gid, row));
         row = Row();
+        if (grant_cache_.has_value()) {
+          grant_cache_->Release(rb);
+        }
+        mem_bytes_ = mem_bytes_ > rb ? mem_bytes_ - rb : 0;
       }
       raw_rows_.clear();
       std::vector<Row>().swap(raw_rows_);
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+      }
     }
     if (group_keys_.empty() && agg_table_->empty()) {
       RETURN_IF_FAIL(agg_table_->FindOrCreate(Row{}).GetStatus());

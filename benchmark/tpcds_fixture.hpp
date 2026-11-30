@@ -147,7 +147,7 @@ inline std::vector<std::string_view> Ddl() {
       "sr_addr_sk INT64, sr_store_sk INT64, sr_ticket_number INT64, "
       "sr_return_quantity INT64, sr_return_amt DOUBLE, sr_fee DOUBLE, "
       "sr_refunded_cash DOUBLE, sr_net_paid DOUBLE, sr_net_paid_inc_tax "
-      "DOUBLE, sr_reason_sk INT64);",
+      "DOUBLE, sr_reason_sk INT64, sr_net_loss DOUBLE);",
       "CREATE TABLE catalog_sales (cs_sold_date_sk INT64, cs_item_sk INT64, "
       "cs_bill_customer_sk INT64, cs_bill_cdemo_sk INT64, cs_bill_hdemo_sk "
       "INT64, cs_bill_addr_sk INT64, cs_warehouse_sk INT64, cs_promo_sk "
@@ -692,7 +692,8 @@ inline GeneratedData Generate(int64_t scale) {
         Value(sale[19].value.double_value),        // sr_refunded_cash
         Value(sale[19].value.double_value),        // sr_net_paid
         Value(sale[19].value.double_value + 1.0),  // sr_net_paid_inc_tax
-        Value(rng.Int(1, static_cast<int64_t>(kReasons.size())))});
+        Value(rng.Int(1, static_cast<int64_t>(kReasons.size()))),
+        Value(sale[14].value.double_value * 0.1)});  // sr_net_loss
   }
 
   for (int64_t i = 1; i <= config.CatalogSalesRows(); ++i) {

@@ -85,8 +85,18 @@ StatusOr<Value> TryEvaluateUnary(UnaryOperation operation, const Value& child) {
                                     operation == UnaryOperation::kIsNotFalse;
       return Value(truthy_following ? child.Truthy() : !child.Truthy());
     }
-    case UnaryOperation::kNot:
+    case UnaryOperation::kNot: {
+      // Logical NOT is a three-valued-logic operator over BOOL, matching
+      // IS [NOT] TRUE/FALSE above: NULL and INT64 0/1 are accepted while
+      // non-INT64 values and INT64 values outside {0, 1} are rejected.
+      if (!child.IsNull() &&
+          (child.type != ValueType::kInt64 || child.value.int_value < 0 ||
+           child.value.int_value > 1)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "NOT requires a BOOL operand");
+      }
       return child.IsNull() ? Value() : Value(!child.Truthy());
+    }
     case UnaryOperation::kMinus:
       if (child.IsNull()) {
         return Value();

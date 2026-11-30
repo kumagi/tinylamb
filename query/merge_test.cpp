@@ -573,4 +573,25 @@ TEST_F(MergeTest, MatchedConditionRejectsMultipleSatisfiedSourceRows) {
   EXPECT_EQ(CellText(rows[0], 1), "0");
 }
 
+TEST_F(MergeTest, MergeUpdateSetDefaultUsesDeclaredDefaultOrNull) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE mt_def (id INT64, v INT64 DEFAULT 7, w INT64);");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ms_def (id INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO mt_def VALUES (1, 100, 200);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ms_def VALUES (1);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO mt_def AS m USING ms_def AS q ON m.id = q.id "
+         "WHEN MATCHED THEN UPDATE SET v = DEFAULT, w = DEFAULT;");
+
+  const std::vector<Row> rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT id, v, w FROM mt_def ORDER BY id;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(CellText(rows[0], 0), "1");
+  EXPECT_EQ(CellText(rows[0], 1), "7");
+  EXPECT_TRUE(rows[0][2].IsNull());
+}
+
 }  // namespace tinylamb

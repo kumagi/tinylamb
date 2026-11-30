@@ -6589,38 +6589,22 @@ bool RewriteDisjunctiveLeftJoinCteKeyDomain(SelectStatement* stmt,
     }
     sub->SetSources(std::move(srcs));
     sub->SetSelectList({
-        NamedExpression("k0", ColumnValueExp(inf.key_cols[0])),
-        NamedExpression("k1", ColumnValueExp(inf.key_cols[1])),
+        NamedExpression("__lj_k0", ColumnValueExp(inf.key_cols[0])),
+        NamedExpression("__lj_k1", ColumnValueExp(inf.key_cols[1])),
     });
-    if (!inf.dim_const_preds.empty()) {
-      sub->SetWhereClause(CombineAndConjuncts(inf.dim_const_preds));
-    }
+    std::vector<Expression> preds = inf.dim_const_preds;
+    preds.push_back(UnaryExpressionExp(ColumnValueExp(inf.key_cols[0]),
+                                       UnaryOperation::kIsNotNull));
+    preds.push_back(UnaryExpressionExp(ColumnValueExp(inf.key_cols[1]),
+                                       UnaryOperation::kIsNotNull));
+    sub->SetWhereClause(CombineAndConjuncts(preds));
     return sub;
   };
 
-  auto s_sub = make_key_sub(info_l);
+  auto active_cte = make_key_sub(info_l);
   auto o_sub = make_key_sub(info_r1);
   o_sub->AddUnionAll(make_key_sub(info_r2));
-
-  auto active_cte = std::make_shared<SelectStatement>();
-  active_cte->SetDistinct(true);
-  active_cte->SetSelectList({
-      NamedExpression("__lj_k0", ColumnValueExp(ColumnName("__lj_s", "k0"))),
-      NamedExpression("__lj_k1", ColumnValueExp(ColumnName("__lj_s", "k1"))),
-  });
-  active_cte->SetSources({
-      SelectSource("", "__lj_s", std::move(s_sub), JoinType::kCross, nullptr),
-      SelectSource(
-          "", "__lj_o", std::move(o_sub), JoinType::kInner,
-          BinaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp(ColumnName("__lj_s", "k0")),
-                                  BinaryOperation::kEquals,
-                                  ColumnValueExp(ColumnName("__lj_o", "k0"))),
-              BinaryOperation::kAnd,
-              BinaryExpressionExp(ColumnValueExp(ColumnName("__lj_s", "k1")),
-                                  BinaryOperation::kEquals,
-                                  ColumnValueExp(ColumnName("__lj_o", "k1"))))),
-  });
+  active_cte->AddSetOperation(SetOperationKind::kIntersect, std::move(o_sub));
 
   auto rewrite_cte_body = [&](SelectStatement* body, const CteFactInfo& inf) {
     std::vector<SelectSource> new_srcs;
