@@ -137,6 +137,8 @@ class IndexScanIterator : public IteratorBase {
   friend class Table;
   friend class IndexScan;
   friend class IndexOnlyScan;
+  friend class
+      IndexScanIteratorTest_DistinctKeysModeFastPathDoesNotDuplicateSingleEntry_Test;
   // Skip the remainder of this encoded key's value list. The covering scan
   // calls this only after finding a visible representative for a key-only
   // DISTINCT consumer; invisible candidates must still advance row by row.

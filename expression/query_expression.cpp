@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/status_or.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/evaluation_context.hpp"
@@ -51,8 +52,7 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
       any_ci) {
     for (const Value& candidate : candidates) {
       if (!candidate.IsNull() && candidate.type == ValueType::kVarChar &&
-          std::string_view(candidate.value.varchar_value).find('_') !=
-              std::string_view::npos) {
+          HasUnescapedLikeUnderscore(candidate.value.varchar_value)) {
         return StatusError(
             StatusCode::kInvalidArgument,
             "LIKE pattern has '_' which is not allowed when its operands "

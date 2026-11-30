@@ -328,12 +328,14 @@ size_t TableSampleExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   }
   const Status initialized = Initialize();
   if (initialized != Status::kSuccess) {
+    destination->Reset(output_schema_, max_rows);
     FailWith(initialized);
     return 0;
   }
   if (spec_.method == TableSampleMethod::kReservoir) {
     const Status materialized = MaterializeReservoir();
     if (materialized != Status::kSuccess) {
+      destination->Reset(output_schema_, max_rows);
       FailWith(materialized);
       return 0;
     }

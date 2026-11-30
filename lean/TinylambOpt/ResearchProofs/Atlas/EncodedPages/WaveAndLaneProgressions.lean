@@ -24,7 +24,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.WaveAndLaneProgressions
-open TinylambOpt.ResearchProofs.SharedPairs.Sig_08e8c6db9b.V1 (bezout_spec choose2_succ common_gap_dvd common_pos_value contains_bounds contains_const_iff contains_dvd contains_iff_mem contains_of_step_zero contains_step_one contains_values_lane deleted_at_most_one inter_step_dvd inter_step_dvd_second inter_step_pos_both intersection_const_left_n intersection_step_pos lanePoints mem_of_bounds_dvd mem_progList partialSum_eq_sum partialSum_succ positions_mem progList progMem progVal span_contains_iff squares_succ sum_affine sum_product_affine sum_squares_eq tri_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Sig_08e8c6db9b.V1 (bezout_spec choose2_succ common_gap_dvd common_pos_value contains_bounds contains_const_iff contains_dvd contains_iff_mem contains_of_step_zero contains_step_one contains_values_lane deleted_at_most_one inter_step_dvd inter_step_dvd_second inter_step_pos_both intersection_const_left_n intersection_step_pos lanePoints mem_of_bounds_dvd mem_progList partialSum_eq_sum partialSum_succ contains_positions_self progList progMem progVal span_contains_iff squares_succ sum_affine sum_product_affine sum_squares_eq tri_succ)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_b6ee835c98.V1 (ceilDiv_eq countP_between_eq_sub countP_eq_sum decide_eq_of_iff filterMap_congr' filterMap_some_eq_map filter_congr_bool filter_map_indices first_le_of_congruence first_root_dvd list_sum_perm list_sum_perm_nat map_pair_filter nodup_filter' nodup_map_of_injective nodup_of_length_le_one nodup_pairs_range pairwise_range_rel perm_length pos_lt_iff range_filterMap_all range_filter_beq reduced_coprime residue_count_eq_zero_of_ge residue_lt_of_count sum_filter_compl sum_filter_const_int sum_ite_nat sum_map_add_int sum_map_add_nat sum_map_const_int sum_map_ite_zero sum_map_le_nat sum_map_mul_nat sum_map_sub sum_map_sub_nat sum_map_zero_nat sum_natCast_eq sum_range_const_nat sum_range_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
@@ -1068,7 +1068,7 @@ private theorem lane_delete (a : Lane) (ha : 0 < a.stride) (m : Progression) :
     have hi_mem : contains m (a.start + i * a.stride) = true := (List.mem_filter.mp hiMemL).2
     have hiI : contains I (a.start + i * a.stride) = true :=
       (intersection_contains (positions a) m (a.start + i * a.stride)).mpr
-        ⟨positions_mem a i (List.mem_range.mp (List.mem_filter.mp hiMemL).1), hi_mem⟩
+        ⟨contains_positions_self a i (List.mem_range.mp (List.mem_filter.mp hiMemL).1), hi_mem⟩
     have hIlo : I.lo = a.start + i * a.stride := by
       have hmI := (contains_iff_mem I (a.start + i * a.stride)).mp hiI
       rcases hmI with ⟨k, hk, hvk⟩
@@ -1156,7 +1156,7 @@ private theorem lane_delete (a : Lane) (ha : 0 < a.stride) (m : Progression) :
         rcases List.mem_filter.mp hiF with ⟨hi, hmpos⟩
         have hiI : contains I (a.start + i * a.stride) = true :=
           (intersection_contains (positions a) m (a.start + i * a.stride)).mpr
-            ⟨positions_mem a i (List.mem_range.mp hi), hmpos⟩
+            ⟨contains_positions_self a i (List.mem_range.mp hi), hmpos⟩
         rcases (contains_iff_mem I (a.start + i * a.stride)).mp hiI with ⟨k, hk, hkv⟩
         have hdivI : (progVal I k - a.start) / (a.stride : Int) = (i : Int) := by
           rw [← hkv]
@@ -1403,7 +1403,7 @@ private theorem common_indices (a b : Lane) (ha : 0 < a.stride) (hb : 0 < b.stri
     rcases hi with ⟨hiRange, hmpos⟩
     have hiI : contains I (a.start + i * a.stride) = true :=
       (intersection_contains (positions a) (positions b) (a.start + i * a.stride)).mpr
-        ⟨positions_mem a i (List.mem_range.mp hiRange), hmpos⟩
+        ⟨contains_positions_self a i (List.mem_range.mp hiRange), hmpos⟩
     rcases (contains_iff_mem I (a.start + i * a.stride)).mp hiI with ⟨k, hk, hvk⟩
     apply List.mem_map.mpr
     refine ⟨k, List.mem_range.mpr hk, ?_⟩

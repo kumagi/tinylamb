@@ -786,4 +786,55 @@ TEST(PostgresProtocolTest, BindSqlParametersIntegralFloatPreservesFloat64Type) {
   EXPECT_EQ(bound.Value(), "SELECT 1.0, 0.0, -5.0, 3.25, 1e2");
 }
 
+TEST(PostgresProtocolTest, ParseExecuteMessageRejectsNegativeMaxRows) {
+  std::string neg_one;
+  neg_one.push_back('\0');
+  AppendUint32(&neg_one, 0xFFFFFFFFU);
+  std::string neg_min;
+  neg_min.push_back('\0');
+  AppendUint32(&neg_min, 0x80000000U);
+  std::string valid;
+  valid.push_back('\0');
+  AppendUint32(&valid, 42U);
+
+  const auto res_neg_one = ParseExecuteMessage(neg_one);
+  const auto res_neg_min = ParseExecuteMessage(neg_min);
+  const auto res_valid = ParseExecuteMessage(valid);
+
+  EXPECT_FALSE(res_neg_one.HasValue());
+  EXPECT_FALSE(res_neg_min.HasValue());
+  ASSERT_TRUE(res_valid.HasValue());
+  EXPECT_EQ(res_valid.Value().max_rows, 42U);
+}
+
+TEST(PostgresProtocolTest, BindSqlParametersRejectsOutOfRangeTextIntegers) {
+  const auto big_pos =
+      BindSqlParameters("SELECT $1", {20}, {0}, {"9223372036854775808"});
+  const auto big_neg =
+      BindSqlParameters("SELECT $1", {20}, {0}, {"-9223372036854775809"});
+  const auto int4_huge =
+      BindSqlParameters("SELECT $1", {23}, {0}, {"99999999999999999999"});
+  const auto int2_huge =
+      BindSqlParameters("SELECT $1", {21}, {0}, {"99999999999999999999"});
+  const auto valid_max =
+      BindSqlParameters("SELECT $1", {20}, {0}, {"9223372036854775807"});
+
+  EXPECT_FALSE(big_pos.HasValue());
+  EXPECT_FALSE(big_neg.HasValue());
+  EXPECT_FALSE(int4_huge.HasValue());
+  EXPECT_FALSE(int2_huge.HasValue());
+  ASSERT_TRUE(valid_max.HasValue());
+  EXPECT_EQ(valid_max.Value(), "SELECT 9223372036854775807");
+}
+
+TEST(PostgresProtocolTest, TryRowDescriptionRejectsColumnCountAboveUint16Max) {
+  std::vector<ColumnDescription> too_many(
+      static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1);
+
+  const StatusOr<std::string> res = TryRowDescription(too_many);
+
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
 }  // namespace tinylamb::pgwire

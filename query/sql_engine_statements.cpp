@@ -7,6 +7,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,6 +36,7 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/foreign_key.hpp"
+#include "executor/full_scan.hpp"
 #include "executor/insert.hpp"
 #include "executor/relational.hpp"
 #include "executor/update.hpp"
@@ -545,7 +547,7 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
              std::isspace(static_cast<unsigned char>(value.front()))) {
         value.remove_prefix(1);
       }
-      if (value.starts_with("--")) {
+      if (value.starts_with("--") || value.starts_with("#")) {
         const size_t nl = value.find_first_of("\r\n");
         if (nl == std::string_view::npos) {
           return std::string_view{};
@@ -584,9 +586,10 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
       // A comment begins a new token just like whitespace or ';', so
       // EXPLAIN/*c*/ANALYZE and EXPLAIN/**/SELECT stay recognisable.
       const bool comment_boundary =
-          keyword.size() + 1 < input->size() &&
-          ((next == '/' && (*input)[keyword.size() + 1] == '*') ||
-           (next == '-' && (*input)[keyword.size() + 1] == '-'));
+          next == '#' ||
+          (keyword.size() + 1 < input->size() &&
+           ((next == '/' && (*input)[keyword.size() + 1] == '*') ||
+            (next == '-' && (*input)[keyword.size() + 1] == '-')));
       if (!std::isspace(next) && next != ';' && !comment_boundary) {
         return false;
       }
@@ -646,7 +649,7 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
              std::isspace(static_cast<unsigned char>(value.front()))) {
         value.remove_prefix(1);
       }
-      if (value.starts_with("--")) {
+      if (value.starts_with("--") || value.starts_with("#")) {
         const size_t nl = value.find_first_of("\r\n");
         if (nl == std::string_view::npos) {
           return std::string_view{};
@@ -684,9 +687,9 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
       bool in_backtick = false;
       bool in_block = false;
       size_t line_comment = std::string_view::npos;
-      for (size_t i = 0; i + 1 < value.size(); ++i) {
+      for (size_t i = 0; i < value.size(); ++i) {
         const char c = value[i];
-        const char next = value[i + 1];
+        const char next = i + 1 < value.size() ? value[i + 1] : '\0';
         if (in_block) {
           if (c == '*' && next == '/') {
             in_block = false;
@@ -714,7 +717,7 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
         } else if (c == '/' && next == '*') {
           in_block = true;
           ++i;
-        } else if (c == '-' && next == '-') {
+        } else if ((c == '-' && next == '-') || c == '#') {
           const size_t comment_start = i;
           // The rest of this line is comment text; skip it.
           while (i + 1 < value.size() && value[i + 1] != '\n' &&
@@ -725,9 +728,9 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
           // following line) can be removed from the suffix; a mid-statement
           // line comment followed by another line (e.g. `ANALYZE t -- note\n,
           // u`) is skipped in place by `trim` during token scanning.
-          // Outside quoted identifiers and block comments, `--` opens a SQL
-          // line comment regardless of the preceding token (e.g. `ANALYZE
-          // t;--c`).
+          // Outside quoted identifiers and block comments, `--` and `#` open a
+          // SQL line comment regardless of the preceding token (e.g. `ANALYZE
+          // t;--c` or `ANALYZE t;#c`).
           if (i + 1 >= value.size()) {
             line_comment = comment_start;
           }
@@ -768,9 +771,10 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
       // A comment begins a new token just like whitespace or ';', so
       // ANALYZE/*c*/TABLE and ANALYZE/**/t stay recognisable.
       const bool comment_boundary =
-          keyword.size() + 1 < input->size() &&
-          ((next == '/' && (*input)[keyword.size() + 1] == '*') ||
-           (next == '-' && (*input)[keyword.size() + 1] == '-'));
+          next == '#' ||
+          (keyword.size() + 1 < input->size() &&
+           ((next == '/' && (*input)[keyword.size() + 1] == '*') ||
+            (next == '-' && (*input)[keyword.size() + 1] == '-')));
       if (!std::isspace(next) && next != ';' && !comment_boundary) {
         return false;
       }
@@ -939,7 +943,12 @@ std::optional<Executor> ServeCompiledInsert(TransactionContext& ctx,
       }
       if (expected == ValueType::kDate &&
           evaluated[i].type == ValueType::kVarChar) {
-        evaluated[i] = Value::Date(evaluated[i].value.varchar_value);
+        StatusOr<Value> parsed =
+            Value::TryDate(evaluated[i].value.varchar_value);
+        if (!parsed.HasValue()) {
+          return std::nullopt;
+        }
+        evaluated[i] = parsed.MoveValue();
         continue;
       }
       return std::nullopt;  // Legacy path reports the precise error.
@@ -2081,6 +2090,16 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
         return Status(Status::kNotExists,
                       "MERGE UPDATE SET target not found: " + column.name);
       }
+      if (expression && expression->Type() == TypeTag::kFunctionCallExp &&
+          expression->AsFunctionCallExpression().FuncName() ==
+              "__column_default") {
+        const Column& col = schema.GetColumn(static_cast<slot_t>(target_index));
+        updated.values_[static_cast<size_t>(target_index)] =
+            col.GetConstraint().ctype == Constraint::kDefault
+                ? col.GetConstraint().value
+                : Value();
+        continue;
+      }
       ASSIGN_OR_RETURN(
           Value, value,
           (relational_detail::TryEvaluate(expression, scope, nullptr, ctx,
@@ -2353,8 +2372,12 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
     for (const RowPosition& position : pending_deletes) {
       if (const Status status = table->Delete(ctx.txn_, position);
           status != Status::kSuccess) {
-        return Status(Status::kConflicts, "MERGE DELETE failed on table " +
-                                              std::string(schema.Name()));
+        std::string message =
+            "MERGE DELETE failed on table " + std::string(schema.Name());
+        if (!status.GetMessage().empty()) {
+          message += ": " + status.GetMessage();
+        }
+        return Status(status.GetCode(), std::move(message));
       }
       ++modified;
     }
@@ -2570,8 +2593,13 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
     if (const StatusOr<RowPosition> new_position =
             table->Update(ctx.txn_, position, updated);
         !new_position.HasValue()) {
-      return Status(Status::kConflicts, "MERGE UPDATE failed on table " +
-                                            std::string(schema.Name()));
+      const Status& status = new_position.GetStatus();
+      std::string message =
+          "MERGE UPDATE failed on table " + std::string(schema.Name());
+      if (!status.GetMessage().empty()) {
+        message += ": " + status.GetMessage();
+      }
+      return Status(status.GetCode(), std::move(message));
     }
     ++modified;
   }
@@ -3265,7 +3293,15 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
         continue;
       }
       if (expected == ValueType::kDate && row[i].type == ValueType::kVarChar) {
-        row[i] = Value::Date(row[i].value.varchar_value);
+        StatusOr<Value> parsed = Value::TryDate(row[i].value.varchar_value);
+        if (!parsed.HasValue()) {
+          last_error_ = "invalid DATE value for column " + col.Name().name;
+          if (!parsed.GetStatus().GetMessage().empty()) {
+            last_error_ += ": " + parsed.GetStatus().GetMessage();
+          }
+          return Status(Status::kInvalidArgument, last_error_);
+        }
+        row[i] = parsed.MoveValue();
         continue;
       }
       last_error_ = "INSERT type mismatch for column " + col.Name().name;
@@ -3377,6 +3413,138 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
       CompliancePrimaryKeyMode(), upsert_offsets, insert.AssertRowsModified(),
       std::move(fk_checks), std::move(ref_checks)));
 }
+
+namespace {
+
+bool ExprContainsQuery(  // NOLINT(misc-no-recursion)
+    const Expression& expression) {
+  if (!expression) {
+    return false;
+  }
+  if (expression->Type() == TypeTag::kQueryExp) {
+    return true;
+  }
+  for (const Expression& child : ExpressionChildren(expression)) {
+    if (ExprContainsQuery(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Schema BuildDmlAliasSchema(const Schema& base, std::string_view alias) {
+  std::vector<Column> cols;
+  cols.reserve(base.ColumnCount());
+  for (size_t i = 0; i < base.ColumnCount(); ++i) {
+    const Column& c = base.GetColumn(i);
+    cols.emplace_back(ColumnName(std::string(alias), c.Name().name), c.Type(),
+                      c.GetConstraint());
+  }
+  return Schema(alias, std::move(cols));
+}
+
+// Locking DML source executor that evaluates predicates and projections through
+// `relational_detail::TryEvaluate` when a non-foldable `QueryExpression`
+// (e.g. a correlated EXISTS over a derived table or a non-singleton scalar
+// subquery) remains after `DecorateDmlWhere`.
+class RelationalDmlSourceExecutor : public ExecutorBase {
+ public:
+  RelationalDmlSourceExecutor(TransactionContext& ctx,
+                              std::shared_ptr<Table> table,
+                              std::string_view relation_alias,
+                              Expression where_clause,
+                              std::vector<NamedExpression> projection,
+                              bool wait_for_write_intent)
+      : ctx_(ctx),
+        table_(std::move(table)),
+        scan_(std::make_shared<FullScan>(
+            ctx.txn_, *table_, std::numeric_limits<size_t>::max(),
+            /*lock_rows=*/true, wait_for_write_intent)),
+        has_alias_(
+            !relation_alias.empty() &&
+            !IdentifierEquals(relation_alias, table_->GetSchema().Name())),
+        alias_schema_(has_alias_ ? BuildDmlAliasSchema(table_->GetSchema(),
+                                                       relation_alias)
+                                 : Schema()),
+        where_clause_(std::move(where_clause)),
+        projection_(std::move(projection)) {}
+
+  size_t NextBatch(DataChunk* destination, size_t max_rows) override {
+    destination->Reset();
+    if (!ok() || max_rows == 0) {
+      return 0;
+    }
+    while (destination->Size() < max_rows) {
+      if (input_index_ >= input_chunk_.Size()) {
+        input_index_ = 0;
+        if (scan_->NextBatch(&input_chunk_, max_rows) == 0) {
+          if (scan_->GetStatus() != Status::kSuccess) {
+            FailWith(scan_->GetStatus());
+          }
+          break;
+        }
+      }
+      const Row row = input_chunk_.RowAt(input_index_);
+      const RowPosition pos = input_chunk_.PositionAt(input_index_);
+      ++input_index_;
+      const relational_detail::Scope base_scope{
+          .row = &row, .schema = &table_->GetSchema(), .outer = nullptr};
+      const relational_detail::Scope alias_scope{
+          .row = &row, .schema = &alias_schema_, .outer = &base_scope};
+      const relational_detail::Scope& scope =
+          has_alias_ ? alias_scope : base_scope;
+      if (where_clause_) {
+        StatusOr<Value> match = relational_detail::TryEvaluate(
+            where_clause_, scope, nullptr, ctx_, relational_detail::CteMap{});
+        if (!match.HasValue()) {
+          FailWith(match.GetStatus());
+          destination->Reset();
+          return 0;
+        }
+        if (!relational_detail::Truthy(match.Value())) {
+          continue;
+        }
+      }
+      if (projection_.empty()) {
+        destination->Append(row, pos);
+      } else {
+        std::vector<Value> projected;
+        projected.reserve(projection_.size());
+        for (const NamedExpression& entry : projection_) {
+          StatusOr<Value> val =
+              relational_detail::TryEvaluate(entry.expression, scope, nullptr,
+                                             ctx_, relational_detail::CteMap{});
+          if (!val.HasValue()) {
+            FailWith(val.GetStatus());
+            destination->Reset();
+            return 0;
+          }
+          projected.push_back(val.MoveValue());
+        }
+        destination->Append(Row(std::move(projected)), pos);
+      }
+    }
+    return destination->Size();
+  }
+
+  void Dump(std::ostream& o, int indent) const override {
+    o << std::string(indent, ' ') << "RelationalDmlSource("
+      << table_->GetSchema().Name() << ")\n";
+  }
+
+ private:
+  TransactionContext& ctx_;
+  std::shared_ptr<Table> table_;
+  std::shared_ptr<FullScan> scan_;
+  bool has_alias_{false};
+  Schema alias_schema_;
+  Expression where_clause_;
+  std::vector<NamedExpression> projection_;
+  DataChunk input_chunk_;
+  size_t input_index_{0};
+};
+
+}  // namespace
 
 StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
                                             UpdateStatement& update) {
@@ -3751,16 +3919,51 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
       entry.expression = std::move(current);
     }
   }
+  Expression decorated_where = where_clause;
+  if (decorated_where) {
+    ASSIGN_OR_RETURN(Expression, folded_where,
+                     DecorateDmlWhere(ctx, decorated_where));
+    decorated_where = std::move(folded_where);
+  }
+  bool has_remaining_subquery = ExprContainsQuery(decorated_where);
+  if (!has_remaining_subquery) {
+    for (const NamedExpression& entry : output) {
+      if (ExprContainsQuery(entry.expression)) {
+        has_remaining_subquery = true;
+        break;
+      }
+    }
+  }
+  // Compliance primary-key mode: UPDATEs assigning the first column must
+  // keep the emulated key unique and duplicate-free.
+  bool update_touches_primary_key = false;
+  if (CompliancePrimaryKeyMode()) {
+    for (const auto& [target, expression] : update.SetClause()) {
+      if (schema.Offset(ColumnName(target.name)) == 0) {
+        update_touches_primary_key = true;
+        break;
+      }
+    }
+  }
+  ASSIGN_OR_RETURN(std::vector<ForeignKeyCheck>, fk_checks,
+                   (ResolveForeignKeyChecks(ctx, *table)));
+  ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
+                   (ResolveReferencedByChecks(database_, ctx, *table)));
+  if (has_remaining_subquery) {
+    Executor source_exec(std::make_shared<RelationalDmlSourceExecutor>(
+        ctx, table, update.Alias(), std::move(decorated_where),
+        std::move(output), /*wait_for_write_intent=*/true));
+    return Executor(std::make_shared<Update>(
+        ctx.txn_, table.get(), std::move(source_exec),
+        update.AssertRowsModified(), update_touches_primary_key,
+        std::move(fk_checks), std::move(ref_checks)));
+  }
   QueryData query;
   query.from_ = {update.TableName()};
-  query.where_ = where_clause ? where_clause : ConstantValueExp(Value(true));
+  query.where_ =
+      decorated_where ? decorated_where : ConstantValueExp(Value(true));
   query.select_ = std::move(output);
   query.require_row_position_ = true;
-  if (where_clause) {
-    ASSIGN_OR_RETURN(Expression, decorated_where,
-                     DecorateDmlWhere(ctx, where_clause));
-    query.where_ = decorated_where;
-  }
   RETURN_IF_FAIL(query.Rewrite(ctx));
   ASSIGN_OR_RETURN(Plan, plan, Optimizer::Optimize(query, ctx));
   std::vector<Expression> parameter_slots;
@@ -3779,21 +3982,6 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
         plan_cache_parameters_, CompiledPlan::Kind::kUpdate, plan, table,
         database_, ctx, std::move(parameter_slots));
   }
-  // Compliance primary-key mode: UPDATEs assigning the first column must
-  // keep the emulated key unique and duplicate-free.
-  bool update_touches_primary_key = false;
-  if (CompliancePrimaryKeyMode()) {
-    for (const auto& [target, expression] : update.SetClause()) {
-      if (schema.Offset(ColumnName(target.name)) == 0) {
-        update_touches_primary_key = true;
-        break;
-      }
-    }
-  }
-  ASSIGN_OR_RETURN(std::vector<ForeignKeyCheck>, fk_checks,
-                   (ResolveForeignKeyChecks(ctx, *table)));
-  ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
-                   (ResolveReferencedByChecks(database_, ctx, *table)));
   Executor executor(std::make_shared<Update>(
       ctx.txn_, table.get(), plan->EmitExecutor(ctx),
       update.AssertRowsModified(), update_touches_primary_key,
@@ -3947,11 +4135,24 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
   // retries. UPDATE keeps the waiting default because its conflicts
   // land on short-lived holders (single-row district/customer
   // updates), not on multi-statement delivery transactions.
-  if (where_clause) {
-    ASSIGN_OR_RETURN(Expression, decorated_where,
-                     DecorateDmlWhere(ctx, where_clause));
-    query.where_ = decorated_where;
+  Expression decorated_where = where_clause;
+  if (decorated_where) {
+    ASSIGN_OR_RETURN(Expression, folded_where,
+                     DecorateDmlWhere(ctx, decorated_where));
+    decorated_where = std::move(folded_where);
   }
+  ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
+                   (ResolveReferencedByChecks(database_, ctx, *table)));
+  if (ExprContainsQuery(decorated_where)) {
+    Executor source_exec(std::make_shared<RelationalDmlSourceExecutor>(
+        ctx, table, remove.Alias(), std::move(decorated_where),
+        std::vector<NamedExpression>{}, /*wait_for_write_intent=*/false));
+    return Executor(std::make_shared<DeleteExecutor>(
+        ctx.txn_, *table, std::move(source_exec), remove.AssertRowsModified(),
+        std::move(ref_checks)));
+  }
+  query.where_ =
+      decorated_where ? decorated_where : ConstantValueExp(Value(true));
   RETURN_IF_FAIL(query.Rewrite(ctx));
   ASSIGN_OR_RETURN(Plan, plan, Optimizer::Optimize(query, ctx));
   std::vector<Expression> parameter_slots;
@@ -3966,8 +4167,6 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
         plan_cache_parameters_, CompiledPlan::Kind::kDelete, plan, table,
         database_, ctx, std::move(parameter_slots));
   }
-  ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
-                   (ResolveReferencedByChecks(database_, ctx, *table)));
   Executor executor(std::make_shared<DeleteExecutor>(
       ctx.txn_, *table, plan->EmitExecutor(ctx), remove.AssertRowsModified(),
       std::move(ref_checks)));
@@ -4270,7 +4469,16 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
       last_error_ = "view " + create.ViewName() + " already exists";
     }
     RETURN_IF_FAIL(stored);
-    RegisterViewDefinition(create.ViewName(), *query_node, create.QueryText());
+    // Preserve session-local TEMP view shadowing (mirrors
+    // EnsureViewsRegistered): persisting a same-named catalog view must not
+    // clobber the active TEMP entry in this session.
+    const std::string lowered_name = AsciiToLower(create.ViewName());
+    const auto& registry = ViewRegistry();
+    const auto existing = registry.find(lowered_name);
+    if (existing == registry.end() || !existing->second.is_temp) {
+      RegisterViewDefinition(create.ViewName(), *query_node,
+                             create.QueryText());
+    }
     database_->BumpSchemaEpoch();
   } else {
     // CREATE TEMP VIEW is session-scoped only; never persist it into the

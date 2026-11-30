@@ -30,7 +30,8 @@ TEST(ExprSimplifyOracle, SeededIterationsPreserveSemantics) {
     EXPECT_TRUE(generated.sql.empty() == false);
     EXPECT_TRUE(generated.sexpr.empty() == false);
     EXPECT_EQ(CheckSimplifyEquivalence(generated.expr), "")
-        << "seed=" << seed << " " << generated.sql << "\nsexpr: " << generated.sexpr;
+        << "seed=" << seed << " " << generated.sql
+        << "\nsexpr: " << generated.sexpr;
     ++ran;
   }
   EXPECT_EQ(ran, kIterations);
@@ -252,17 +253,17 @@ TEST(ExprSimplifyOracle, BooleanConnectivesPreserveTypeAndValueOnNonBooleans) {
   EXPECT_EQ(rewritten_val_dbl.type, ValueType::kInt64);
   EXPECT_EQ(rewritten_val_dbl.value.int_value, 1);
 
-  // 3. Double negation: NOT NOT 2.5 evaluates to 1 (kInt64), NOT 2.5 (kDouble).
+  // 3. Double negation: NOT NOT 2.5 rejects non-BOOL operands and must not be
+  // simplified to 2.5 (kDouble).
   Expression not_not_dbl = UnaryExpressionExp(
       UnaryExpressionExp(dbl_expr, UnaryOperation::kNot), UnaryOperation::kNot);
-  Value original_not_not_dbl = not_not_dbl->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(original_not_not_dbl.type, ValueType::kInt64);
-  EXPECT_EQ(original_not_not_dbl.value.int_value, 1);
+  StatusOr<Value> original_not_not_dbl =
+      not_not_dbl->TryEvaluate(empty_row, empty_schema);
+  EXPECT_FALSE(original_not_not_dbl.HasValue());
   Expression rewritten_not_not_dbl = rewriter.Rewrite(not_not_dbl);
-  Value rewritten_val_not_not_dbl =
-      rewritten_not_not_dbl->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(rewritten_val_not_not_dbl.type, ValueType::kInt64);
-  EXPECT_EQ(rewritten_val_not_not_dbl.value.int_value, 1);
+  StatusOr<Value> rewritten_val_not_not_dbl =
+      rewritten_not_not_dbl->TryEvaluate(empty_row, empty_schema);
+  EXPECT_FALSE(rewritten_val_not_not_dbl.HasValue());
 
   // 4. Non-boolean Integer: 2 AND 2 evaluates to 1 (kInt64), NOT 2 (kInt64).
   Expression two_expr = ConstantValueExp(Value(int64_t{2}));

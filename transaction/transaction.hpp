@@ -485,9 +485,9 @@ class Transaction final {
     }
     return transaction_manager_->WaitForRowWriteIntent(*this, rp);
   }
-  void RegisterVersionWrite(const RowPosition& rp,
-                            std::optional<std::string_view> before,
-                            std::optional<std::string_view> after);
+  Status RegisterVersionWrite(const RowPosition& rp,
+                              std::optional<std::string_view> before,
+                              std::optional<std::string_view> after);
   bool CancelStagedVersion(const RowPosition& rp);
   void MarkFailed() noexcept { failed_.store(true, std::memory_order_release); }
   [[nodiscard]] bool IsFailed() const noexcept {

@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -572,7 +573,12 @@ RecoveryManager::LogReadResult RecoveryManager::ReadLogDetailed(
     return {.status = LogReadStatus::kCorrupt};
   }
 
-  std::string buffer(total_len, '\0');
+  std::string buffer;
+  try {
+    buffer.assign(total_len, '\0');
+  } catch (const std::bad_alloc&) {
+    return {.status = LogReadStatus::kUnavailable};
+  }
   const ReadAtResult read = ReadAtDetailed(lsn, buffer.data(), total_len);
   if (read.status == ReadAtStatus::kUnavailable) {
     return {.status = LogReadStatus::kUnavailable};
@@ -587,7 +593,12 @@ RecoveryManager::LogReadResult RecoveryManager::ReadLogDetailed(
   }
   // Deserialize returns 0 for a corrupt body; a short or overlong decode must
   // not leave a partially populated LogRecord for the replay passes.
-  const size_t consumed = dst->Deserialize(buffer.data(), buffer.size());
+  size_t consumed = 0;
+  try {
+    consumed = dst->Deserialize(buffer.data(), buffer.size());
+  } catch (const std::bad_alloc&) {
+    return {.status = LogReadStatus::kUnavailable};
+  }
   if (consumed == 0 || consumed != total_len) {
     return {.status = LogReadStatus::kCorrupt};
   }
@@ -1087,10 +1098,22 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       LogRecord log;
       while (offset < filesize) {
         const LogReadResult read = ReadLogDetailed(offset, &log);
+        if (read.status == LogReadStatus::kUnavailable) {
+          return StatusError(StatusCode::kIOError, "WAL read failed at LSN " +
+                                                       std::to_string(offset));
+        }
         if (read.status != LogReadStatus::kComplete) {
-          if (const auto next = PreRollPaddingEnd(offset); next.has_value()) {
+          bool missing_successor = false;
+          if (const auto next = PreRollPaddingEnd(offset, &missing_successor);
+              next.has_value()) {
             offset = *next;
             continue;
+          }
+          if (missing_successor) {
+            return StatusError(
+                StatusCode::kIOError,
+                "missing WAL segment after pre-roll padding at LSN " +
+                    std::to_string(offset));
           }
           return StatusError(
               StatusCode::kCorrupt,

@@ -4382,8 +4382,9 @@ TEST(PostgresServerTest, SetTransactionModeSwapClosesSuspendedPortals) {
     ASSERT_TRUE(SendAll(client, frame('E', exec_rest) + frame('S', {})));
     const std::string after_ro_reply = ReadUntilReady(client);
 
-    EXPECT_NE(after_ro_reply.find("34000"), std::string::npos)
+    EXPECT_NE(after_ro_reply.find("SELECT 2"), std::string::npos)
         << after_ro_reply;
+    EXPECT_EQ(after_ro_reply.back(), 'T') << after_ro_reply;
 
     ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
     ASSERT_EQ(ReadUntilReady(client).back(), 'I');
@@ -4428,8 +4429,8 @@ TEST(PostgresServerTest, SetTransactionModeSwapClosesSuspendedPortals) {
     ASSERT_TRUE(SendAll(client, frame('P', set_parse) + frame('B', set_bind) +
                                     frame('E', set_exec) + frame('S', {})));
     const std::string set_rw_reply = ReadUntilReady(client);
-    ASSERT_NE(set_rw_reply.find("SET"), std::string::npos) << set_rw_reply;
-    ASSERT_EQ(set_rw_reply.back(), 'T') << set_rw_reply;
+    ASSERT_NE(set_rw_reply.find("25001"), std::string::npos) << set_rw_reply;
+    ASSERT_EQ(set_rw_reply.back(), 'E') << set_rw_reply;
 
     std::string exec_rw_rest;
     exec_rw_rest.append("p_rw", 5);
@@ -4437,7 +4438,7 @@ TEST(PostgresServerTest, SetTransactionModeSwapClosesSuspendedPortals) {
     ASSERT_TRUE(SendAll(client, frame('E', exec_rw_rest) + frame('S', {})));
     const std::string after_rw_reply = ReadUntilReady(client);
 
-    EXPECT_NE(after_rw_reply.find("34000"), std::string::npos)
+    EXPECT_NE(after_rw_reply.find("25P02"), std::string::npos)
         << after_rw_reply;
 
     close(client);

@@ -1923,5 +1923,78 @@ TEST(PageManagerDurableWaiterTest,
   std::ignore = std::remove((prefix + ".db").c_str());
 }
 
+TEST(PageManagerReplayLinkTest,
+     ReplayCommittedSetRowPageLinksPersistsAcrossFuzzyCheckpoint) {
+  const std::string prefix = "pm_replay_links-" + RandomString();
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    ASSERT_TRUE(pm != nullptr);
+    pm->SetDurableWaiter([](lsn_t) { return Status::kSuccess; });
+
+    ASSERT_SUCCESS(pm->ReplayCommittedRecord(
+        100, LogRecord::SetRowPageNextLogRecord(0, 1, 5, 6, 0)));
+    ASSERT_SUCCESS(pm->ReplayCommittedRecord(
+        101, LogRecord::SetRowPagePrevLogRecord(0, 1, 6, 5, 0)));
+    ASSERT_SUCCESS(pm->WriteFuzzyCheckpoint(101));
+    pm.reset();
+
+    auto reloaded = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    ASSERT_TRUE(reloaded != nullptr);
+    lsn_t loaded_lsn = 0;
+    ASSERT_SUCCESS(reloaded->LoadFuzzyCheckpoint(&loaded_lsn));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p5, reloaded->GetPage(5));
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p6, reloaded->GetPage(6));
+
+    EXPECT_EQ(p5->body.row_page.next_page_id_, 6U);
+    EXPECT_EQ(p5->body.row_page.committed_next_page_id_, 6U);
+    EXPECT_EQ(p6->body.row_page.prev_page_id_, 5U);
+    EXPECT_EQ(p6->body.row_page.committed_prev_page_id_, 5U);
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+}
+
+TEST(RowPageReservationTest, UpdateRowNoSpaceDoesNotMutateSlotTable) {
+  RowPage rp;
+  rp.Initialize();
+  const slot_t initial_max = rp.RowMax();
+  const bin_size_t initial_free = rp.FreeSize();
+
+  const Status st =
+      rp.UpdateRow(5, std::string(RowPage::kBlockBudgetBytes, 'x'));
+
+  EXPECT_EQ(st, Status::kNoSpace);
+  EXPECT_EQ(rp.RowMax(), initial_max);
+  EXPECT_EQ(rp.FreeSize(), initial_free);
+}
+
+TEST(RowPageReservationTest, RepeatedUpdateAndDeletePreserveShrinkReservation) {
+  RowPage rp;
+  rp.Initialize();
+  ASSIGN_OR_ASSERT_FAIL(slot_t, slot, rp.InsertRow(std::string(100, 'a')));
+
+  ASSERT_SUCCESS(rp.UpdateRow(slot, std::string(50, 'b')));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 50U);
+
+  ASSERT_SUCCESS(rp.UpdateRow(slot, std::string(40, 'c')));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 60U);
+
+  ASSERT_SUCCESS(rp.UpdateRow(slot, std::string(70, 'd')));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 30U);
+
+  rp.DeleteRow(slot);
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 100U);
+
+  rp.RestoreLiveSlot(slot, std::string(70, 'd'));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 30U);
+
+  rp.RestoreLiveSlot(slot, std::string(100, 'a'));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 0U);
+
+  ASSERT_SUCCESS(rp.UpdateRow(slot, std::string(40, 'e')));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 60U);
+  EXPECT_TRUE(rp.ApplyCommittedSlot(slot, std::string(40, 'e'), 10));
+  EXPECT_EQ(rp.HoleReservationForTest(slot), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

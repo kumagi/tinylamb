@@ -2690,6 +2690,7 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
     }
   }
   if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id, cols)) {
+    pos_.page_id = ~0ULL;
     current_row_.Clear();
     stub_row_materialized_ = true;
     return;

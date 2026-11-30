@@ -134,6 +134,9 @@ std::string ParameterDescription(const std::vector<uint32_t>& param_oids);
 // 1=binary).
 std::string RowDescription(const std::vector<ColumnDescription>& columns,
                            const std::vector<uint16_t>& result_formats = {});
+StatusOr<std::string> TryRowDescription(
+    const std::vector<ColumnDescription>& columns,
+    const std::vector<uint16_t>& result_formats = {});
 std::string DataRow(const Row& row,
                     const std::vector<uint16_t>& result_formats = {});
 StatusOr<std::string> TryDataRow(

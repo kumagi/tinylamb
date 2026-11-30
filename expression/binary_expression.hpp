@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_BINARY_EXPRESSION_HPP
 #define TINYLAMB_BINARY_EXPRESSION_HPP
 
+#include <cctype>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -45,9 +46,17 @@ class EvaluationContext;
 
 // Cheap shape check before attempting timestamp comparison on string operands.
 [[nodiscard]] inline bool LooksLikeTimestampText(std::string_view text) {
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+    text.remove_suffix(1);
+  }
   return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-         (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
-         text[16] == ':';
+         (text[10] == ' ' || text[10] == 'T' || text[10] == 't') &&
+         text[13] == ':' && text[16] == ':';
 }
 
 // Lowercases ASCII letters; the fold applied by case-insensitive collation

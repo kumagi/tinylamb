@@ -5861,8 +5861,47 @@ bool PushDistinctSurrogateKeysImpl(  // NOLINT(misc-no-recursion)
       changed |= PushDistinctSurrogateKeysImpl(body.get(), ctx, visited);
     }
   }
+  // Do not rewrite `SELECT COUNT(*) FROM (... INTERSECT/EXCEPT ...)` into
+  // `__tpcds_sk_pre`: `TryExecuteSurrogateIntersectCount`
+  // (`executor/relational_intersect_counts.cpp`) executes that exact 3-table
+  // set-op shape directly with zero-join packed-uint64 bitsets.
+  const bool is_surrogate_intersect_count = [&]() -> bool {
+    if (!stmt->WithQueries().empty() || !stmt->UnionAll().empty() ||
+        stmt->GetSetOperationTree() != nullptr || stmt->WhereClause() ||
+        !stmt->GroupBy().empty() || stmt->Having() || stmt->Distinct() ||
+        stmt->HasDistinctOn() || stmt->Offset() != 0 ||
+        stmt->SelectList().size() != 1 || stmt->Sources().size() != 1) {
+      return false;
+    }
+    const Expression& s0 = stmt->SelectList()[0].expression;
+    if (!s0 || s0->Type() != TypeTag::kAggregateExp) {
+      return false;
+    }
+    const auto& agg = s0->AsAggregateExpression();
+    if (agg.GetType() != AggregationType::kCount || agg.Distinct() ||
+        agg.WhereFilter()) {
+      return false;
+    }
+    const SelectSource& src0 = stmt->Sources()[0];
+    if (!src0.query || src0.is_lateral) {
+      return false;
+    }
+    const SelectStatement& d = *src0.query;
+    auto has_intersect_or_except = [](const std::vector<SetOperationKind>& ks) {
+      return !ks.empty() && std::ranges::all_of(ks, [](SetOperationKind k) {
+        return k == SetOperationKind::kIntersect ||
+               k == SetOperationKind::kExcept;
+      });
+    };
+    if (const auto& t = d.GetSetOperationTree();
+        t != nullptr && has_intersect_or_except(t->kinds)) {
+      return true;
+    }
+    return has_intersect_or_except(d.SetOperationKinds());
+  }();
   for (const SelectSource& src : stmt->Sources()) {
-    if (src.query != nullptr && !src.is_lateral) {
+    if (src.query != nullptr && !src.is_lateral &&
+        !is_surrogate_intersect_count) {
       changed |= PushDistinctSurrogateKeysImpl(src.query.get(), ctx, visited);
     }
   }

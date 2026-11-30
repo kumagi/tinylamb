@@ -507,7 +507,11 @@ int main(int argc, char** argv) {
             tinylamb::SqlEngine::ThreadExecutionCount() - sql_before;
         result.sql_statements =
             std::max<uint64_t>(result.sql_statements, sql_invocations);
-        const auto elapsed = Clock::now() - before;
+        const Clock::time_point after = Clock::now();
+        if (after > measured_end) {
+          break;
+        }
+        const auto elapsed = after - before;
         TypeStats& stats = worker_stats[static_cast<size_t>(worker)]
                                .types[static_cast<size_t>(type)];
         ++stats.attempted;

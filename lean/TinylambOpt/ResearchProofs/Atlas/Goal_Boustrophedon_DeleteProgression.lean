@@ -24,7 +24,7 @@ namespace TinylambOpt.ResearchProofs.Atlas.Goal_Boustrophedon_DeleteProgression
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_9cf32c2898.V1 (contains_step_one)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_cfd2504762.V1 (period_dvd_delta)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V2 (intersection_step_pos nodup_map_of_injective pos_lt_iff sum_map_zero_nat sum_range_const_nat)
-open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V1 (bezout_reduced_inverse bezout_spec ceilDiv_eq choose2_succ common_gap_dvd common_pos_value contains_bounds contains_const_iff contains_dvd contains_iff_mem contains_of_step_zero contains_values_lane countP_between_eq_sub countP_eq_sum countP_lane_values decide_eq_of_iff deleted_at_most_one filterMap_congr' filterMap_some_eq_map filter_congr_bool filter_map_indices first_le_of_congruence first_root_dvd inter_step_dvd intersection_const_left_n lanePoints laneValues_perm list_sum_perm list_sum_perm_nat map_pair_filter mem_of_bounds_dvd mem_progList nodup_filter' nodup_of_length_le_one nodup_pairs_range pairwise_range_rel partialSum_eq_sum partialSum_succ perm_length positions_mem progList progList_nodup progMem progVal range_filterMap_all range_filter_beq reduced_coprime residue_count_eq_zero_of_ge residue_lt_of_count root_dvd span_contains_iff squares_succ stripedLanes_nodup stripedRowsPerm sum_affine sum_filter_compl sum_filter_const_int sum_ite_nat sum_map_add_int sum_map_add_nat sum_map_const_int sum_map_ite_zero sum_map_le_nat sum_map_mul_left_nat sum_map_sub sum_map_sub_nat sum_natCast_eq sum_range_succ sum_squares_eq tri_succ)
+open TinylambOpt.ResearchProofs.SharedPairs.Pair_70d38c3a59.V1 (bezout_reduced_inverse bezout_spec ceilDiv_eq choose2_succ common_gap_dvd common_pos_value contains_bounds contains_const_iff contains_dvd contains_iff_mem contains_of_step_zero contains_values_lane countP_between_eq_sub countP_eq_sum countP_lane_values decide_eq_of_iff deleted_at_most_one filterMap_congr' filterMap_some_eq_map filter_congr_bool filter_map_indices first_le_of_congruence first_root_dvd inter_step_dvd intersection_const_left_n lanePoints laneValues_perm list_sum_perm list_sum_perm_nat map_pair_filter mem_of_bounds_dvd mem_progList nodup_filter' nodup_of_length_le_one nodup_pairs_range pairwise_range_rel partialSum_eq_sum partialSum_succ perm_length contains_positions_self progList progList_nodup progMem progVal range_filterMap_all range_filter_beq reduced_coprime residue_count_eq_zero_of_ge residue_lt_of_count root_dvd span_contains_iff squares_succ stripedLanes_nodup stripedRowsPerm sum_affine sum_filter_compl sum_filter_const_int sum_ite_nat sum_map_add_int sum_map_add_nat sum_map_const_int sum_map_ite_zero sum_map_le_nat sum_map_mul_left_nat sum_map_sub sum_map_sub_nat sum_natCast_eq sum_range_succ sum_squares_eq tri_succ)
 
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages.Boustrophedon
@@ -697,7 +697,7 @@ private theorem lane_delete (a : Lane) (ha : 0 < a.stride) (m : Progression) :
     have hi_mem : contains m (a.start + i * a.stride) = true := (List.mem_filter.mp hiMemL).2
     have hiI : contains I (a.start + i * a.stride) = true :=
       (intersection_contains (positions a) m (a.start + i * a.stride)).mpr
-        ⟨positions_mem a i (List.mem_range.mp (List.mem_filter.mp hiMemL).1), hi_mem⟩
+        ⟨contains_positions_self a i (List.mem_range.mp (List.mem_filter.mp hiMemL).1), hi_mem⟩
     have hIlo : I.lo = a.start + i * a.stride := by
       have hmI := (contains_iff_mem I (a.start + i * a.stride)).mp hiI
       rcases hmI with ⟨k, hk, hvk⟩
@@ -785,7 +785,7 @@ private theorem lane_delete (a : Lane) (ha : 0 < a.stride) (m : Progression) :
         rcases List.mem_filter.mp hiF with ⟨hi, hmpos⟩
         have hiI : contains I (a.start + i * a.stride) = true :=
           (intersection_contains (positions a) m (a.start + i * a.stride)).mpr
-            ⟨positions_mem a i (List.mem_range.mp hi), hmpos⟩
+            ⟨contains_positions_self a i (List.mem_range.mp hi), hmpos⟩
         rcases (contains_iff_mem I (a.start + i * a.stride)).mp hiI with ⟨k, hk, hkv⟩
         have hdivI : (progVal I k - a.start) / (a.stride : Int) = (i : Int) := by
           rw [← hkv]

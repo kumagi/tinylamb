@@ -31,6 +31,7 @@
 #include <thread>
 
 #include "common/constants.hpp"
+#include "common/exception_status.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "page/page_manager.hpp"
@@ -316,8 +317,12 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
   // pm_ was checked non-null above; no need to test it again here.
   RETURN_IF_FAIL(pm_->WriteFuzzyCheckpoint(replay_start_lsn));
 
-  tm_->logger_->AdviseOldBytesDurable(replay_start_lsn);
-  tm_->logger_->RecycleUpTo(replay_start_lsn);
+  try {
+    tm_->logger_->AdviseOldBytesDurable(replay_start_lsn);
+    tm_->logger_->RecycleUpTo(replay_start_lsn);
+  } catch (...) {
+    return StatusFromCurrentException("WAL recycle failed after checkpoint");
+  }
 
   const lsn_t lowest_retained = tm_->logger_->LowestRetainedLSN();
   const lsn_t durable_lsn = tm_->logger_->DurableLSN();

@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_d2141821b5
 
@@ -19,6 +20,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.GrayTilePowerOfTwoAndResidueJoin
+open TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (contains_step_one)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_d2141821b5.V1 (bezout_spec contains_bounds contains_dvd contains_iff_mem contains_iff_progVals contains_positions_self contains_progVal_self intersection_step_pos lanePoints laneVals mem_lanePoints mem_of_bounds_dvd positions_progVal progMem progVal progVal_inj_of_pos progVals squares_succ sum_squares_eq width_pos)
 open TinylambOpt.ResearchProofs.SharedPairs.Sig_a8d2b8481a.V1 (bit_mod_two ceilDiv_eq countP_eq_sum_nat count_eq_one_of_nodup_mem decide_eq_of_iff div_eq_one_of_bounds filterMap_congr' filterMap_some_eq_map filter_or_singleton_stats first_le_of_congruence first_root_dvd gray grayCode gray_div_two gray_lt_pow_iff gray_mod_two gray_surj_pow gray_ungray gray_xor_half int_lcm_dvd list_sum_perm mod_step_count nodup_map_of_injective perm_length perm_of_nodup_mem perm_sum_nat pos_lt_iff range_filterMap_all range_filter_mod_eq reduced_coprime reverse_range_perm stripedValue stripedValue_residue striped_sum striped_sum_partition succ_div_step succ_mod_step sum_filter_compl sum_map_add_int sum_map_const_int sum_map_ite_zero sum_map_mul_int sum_map_sub sum_map_zero sum_nat_mul_indicator sum_range_succ sum_update ungray)
 
@@ -246,16 +248,6 @@ private theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
     contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
   simp [contains, lastVal]
   omega
-
-private theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  unfold contains lastVal
-  simp
-  by_cases hn : 0 < n
-  · have hncast : ((n - 1 : Nat) : Int) = (n : Int) - 1 := by omega
-    rw [hncast]
-    omega
-  · simp [hn]
 
 
 

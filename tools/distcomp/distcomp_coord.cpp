@@ -16,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -27,6 +28,8 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+bool IsClientAlive(int ufd);
 
 // std::stoi throws on malformed input and wraps values outside the target
 // range. Command-line parsing must fail closed with a diagnostic instead.
@@ -154,10 +157,16 @@ class Coordinator {
 
   // Acquire a numbered slot, preferring the machine that is proportionally
   // less busy. Local slots get stable ids so the timeline viewer can render
-  // one row per core on each machine.
-  SlotAssign AcquireSlot() {
+  // one row per core on each machine. Returns std::nullopt without consuming
+  // a slot if client_fd disconnects while queued.
+  std::optional<SlotAssign> AcquireSlot(int client_fd = -1) {
     std::unique_lock lk(mu_);
     for (;;) {
+      if (client_fd >= 0 && !IsClientAlive(client_fd)) {
+        // Forward any wakeup that may have targeted this now-dead waiter.
+        cv_any_.notify_one();
+        return std::nullopt;
+      }
       // Balance proportionally between local and remote capacity. Widen to
       // 64-bit before multiplying so large --local-jobs/--remote-jobs values
       // cannot overflow signed int (undefined behavior).
@@ -168,38 +177,50 @@ class Coordinator {
         if (idx >= 0) {
           remote_slots_[static_cast<size_t>(idx)].busy = true;
           ++remote_active_;
-          return {false, idx};
+          return SlotAssign{false, idx};
         }
       }
       int lidx = FindFreeLocalLocked();
       if (lidx >= 0) {
         local_busy_[static_cast<size_t>(lidx)] = true;
         ++local_active_;
-        return {true, lidx};
+        return SlotAssign{true, lidx};
       }
       int idx = FindFreeRemoteLocked();
       if (idx >= 0) {
         remote_slots_[static_cast<size_t>(idx)].busy = true;
         ++remote_active_;
-        return {false, idx};
+        return SlotAssign{false, idx};
       }
-      cv_any_.wait(lk);
+      if (client_fd >= 0) {
+        cv_any_.wait_for(lk, std::chrono::milliseconds(200));
+      } else {
+        cv_any_.wait(lk);
+      }
     }
   }
 
-  int AcquireLocalSlot() {
+  int AcquireLocalSlot(int client_fd = -1) {
     if (local_cap_ <= 0) {
       return -1;
     }
     std::unique_lock lk(mu_);
     for (;;) {
+      if (client_fd >= 0 && !IsClientAlive(client_fd)) {
+        cv_local_.notify_one();
+        return -1;
+      }
       int lidx = FindFreeLocalLocked();
       if (lidx >= 0) {
         local_busy_[static_cast<size_t>(lidx)] = true;
         ++local_active_;
         return lidx;
       }
-      cv_local_.wait(lk);
+      if (client_fd >= 0) {
+        cv_local_.wait_for(lk, std::chrono::milliseconds(200));
+      } else {
+        cv_local_.wait(lk);
+      }
     }
   }
 
@@ -481,9 +502,19 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     return;
   }
 
-  Coordinator::SlotAssign slot = coord.AcquireSlot();
+  std::optional<Coordinator::SlotAssign> maybe_slot = coord.AcquireSlot(ufd);
+  if (!maybe_slot.has_value()) {
+    ::close(ufd);
+    return;
+  }
+  Coordinator::SlotAssign slot = *maybe_slot;
   const int64_t t_acq_us = NowUs();
   if (slot.local) {
+    if (!IsClientAlive(ufd)) {
+      coord.ReleaseLocal(slot.idx);
+      ::close(ufd);
+      return;
+    }
     std::string resp;
     resp.push_back(0);  // 0 = run locally (slot held until client closes ufd!)
     distcomp::SendFrame(ufd, resp);
@@ -493,6 +524,11 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     coord.ReleaseLocal(slot.idx);
     trace("compile", "local", slot.idx, t_acq_us, t_end_us, 0, 0, o_path,
           nullptr);
+    ::close(ufd);
+    return;
+  }
+  if (!IsClientAlive(ufd)) {
+    coord.ReleaseRemote(slot.idx, coord.GetRemoteFd(slot.idx));
     ::close(ufd);
     return;
   }
@@ -568,8 +604,16 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
 
   auto fallback_local = [&](const char* note, int exit_code_trace,
                             int64_t o_bytes_trace, const std::string& out_tr) {
-    int lidx = coord.AcquireLocalSlot();
+    if (!IsClientAlive(ufd)) {
+      ::close(ufd);
+      return;
+    }
+    int lidx = coord.AcquireLocalSlot(ufd);
     if (lidx < 0) {
+      if (!IsClientAlive(ufd)) {
+        ::close(ufd);
+        return;
+      }
       const int64_t t_now = NowUs();
       trace("compile", "remote", slot.idx, t_acq_us, t_now, 1, o_bytes_trace,
             out_tr, note);

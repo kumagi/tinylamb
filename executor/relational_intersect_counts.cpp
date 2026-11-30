@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,7 +26,6 @@
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "expression/constant_value.hpp"
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
@@ -39,6 +39,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
@@ -633,6 +634,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     return h ^ (h >> 33);
   };
 
+  std::vector<uint32_t> dimB_arr;
   bool dimB_fast = false;
   if (b0.dimB_filters.empty()) {
     std::vector<slot_t> bcols{b0.dimB_pk, b0.dimB_c1, b0.dimB_c2};
@@ -643,11 +645,62 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
         st && st->HasColumn(b0.dimB_pk) && st->HasColumn(b0.dimB_c1) &&
         st->HasColumn(b0.dimB_c2)) {
       dimB_fast = true;
-      // Zero-allocation open-addressed intern table referencing (blk, row)
-      // directly inside `st`.
-      size_t cap = 16;
-      while (cap < (st->total_rows * 2) + 16) {
-        cap <<= 1U;
+      // 64-shard parallel interning of dimB (c_last_name, c_first_name) into
+      // dense `dimB_arr` (when key span < 20M) or `dimB_map`, keeping every
+      // shard's open-addressed table L2-cache-resident (~256 KB on SF=30).
+      constexpr size_t kDimShards = 64;
+      constexpr size_t kDimMask = kDimShards - 1;
+      const size_t nb = st->blocks.size();
+      const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
+      struct PendingDimRow {
+        int64_t pk{0};
+        uint64_t hash{0};
+        uint32_t bi{0};
+        uint32_t ri{0};
+      };
+      std::vector<std::array<std::vector<PendingDimRow>, kDimShards>> w_part(
+          nw);
+      std::vector<int64_t> w_min(nw, std::numeric_limits<int64_t>::max());
+      std::vector<int64_t> w_max(nw, std::numeric_limits<int64_t>::min());
+      auto hash_dimB = [&](size_t w) {
+        auto& local = w_part[w];
+        int64_t lmin = std::numeric_limits<int64_t>::max();
+        int64_t lmax = std::numeric_limits<int64_t>::min();
+        for (size_t bi = w; bi < nb; bi += nw) {
+          const LSTablePageBlock& blk = st->blocks[bi];
+          const auto& c_pk = blk.columns[b0.dimB_pk];
+          const auto& c_1 = blk.columns[b0.dimB_c1];
+          const auto& c_2 = blk.columns[b0.dimB_c2];
+          for (uint32_t r = 0; r < blk.row_count; ++r) {
+            if (c_pk.has_null && c_pk.IsNull(r)) {
+              continue;
+            }
+            const int64_t pk = c_pk.IntAt(r);
+            lmin = std::min(lmin, pk);
+            lmax = std::max(lmax, pk);
+            const bool n1 = c_1.has_null && c_1.IsNull(r);
+            const bool n2 = c_2.has_null && c_2.IsNull(r);
+            const std::string_view sv1 =
+                n1 ? std::string_view{} : c_1.VarcharAt(r);
+            const std::string_view sv2 =
+                n2 ? std::string_view{} : c_2.VarcharAt(r);
+            const uint64_t h = hash_pair(n1, sv1, n2, sv2);
+            local[static_cast<size_t>(h >> 32U) & kDimMask].push_back(
+                PendingDimRow{.pk = pk,
+                              .hash = h,
+                              .bi = static_cast<uint32_t>(bi),
+                              .ri = r});
+          }
+        }
+        w_min[w] = lmin;
+        w_max[w] = lmax;
+      };
+      if (RunParallelTasks(nw, hash_dimB) != Status::kSuccess) {
+        return std::optional<Relation>{};
+      }
+      for (size_t w = 0; w < nw; ++w) {
+        dB_min = std::min(dB_min, w_min[w]);
+        dB_max = std::max(dB_max, w_max[w]);
       }
       struct InternSlot {
         uint64_t hash{0};
@@ -655,61 +708,120 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
         uint32_t ri{0};
         uint32_t id{0};
       };
-      std::vector<InternSlot> table(cap);
-      const size_t mask = cap - 1;
-      dimB_map.Reserve(st->total_rows);
-      for (size_t bi = 0; bi < st->blocks.size(); ++bi) {
-        const LSTablePageBlock& blk = st->blocks[bi];
-        const auto& c_pk = blk.columns[b0.dimB_pk];
-        const auto& c_1 = blk.columns[b0.dimB_c1];
-        const auto& c_2 = blk.columns[b0.dimB_c2];
-        for (uint32_t r = 0; r < blk.row_count; ++r) {
-          if (c_pk.has_null && c_pk.IsNull(r)) {
-            continue;
-          }
-          const bool n1 = c_1.has_null && c_1.IsNull(r);
-          const bool n2 = c_2.has_null && c_2.IsNull(r);
-          const std::string_view sv1 =
-              n1 ? std::string_view{} : c_1.VarcharAt(r);
-          const std::string_view sv2 =
-              n2 ? std::string_view{} : c_2.VarcharAt(r);
-          const uint64_t h = hash_pair(n1, sv1, n2, sv2);
-          size_t idx = static_cast<size_t>(h) & mask;
-          uint32_t nid = 0;
-          while (true) {
-            InternSlot& sl = table[idx];
-            if (sl.id == 0) {
-              nid = next_name_id++;
-              sl = InternSlot{.hash = h,
-                              .bi = static_cast<uint32_t>(bi),
-                              .ri = r,
-                              .id = nid};
-              break;
-            }
-            if (sl.hash == h) {
-              const LSTablePageBlock& ob = st->blocks[sl.bi];
-              const auto& oc1 = ob.columns[b0.dimB_c1];
-              const auto& oc2 = ob.columns[b0.dimB_c2];
-              const bool on1 = oc1.has_null && oc1.IsNull(sl.ri);
-              const bool on2 = oc2.has_null && oc2.IsNull(sl.ri);
-              if (on1 == n1 && on2 == n2 &&
-                  (n1 || oc1.VarcharAt(sl.ri) == sv1) &&
-                  (n2 || oc2.VarcharAt(sl.ri) == sv2)) {
-                nid = sl.id;
+      struct ResolvedDimRow {
+        int64_t pk{0};
+        uint32_t local_id{0};
+      };
+      std::array<std::vector<ResolvedDimRow>, kDimShards> shard_rows;
+      std::array<uint32_t, kDimShards> shard_unique{};
+      auto intern_shard = [&](size_t s) {
+        size_t tot = 0;
+        for (size_t w = 0; w < nw; ++w) {
+          tot += w_part[w][s].size();
+        }
+        if (tot == 0) {
+          return;
+        }
+        size_t cap = 16;
+        while (cap < (tot * 2) + 16) {
+          cap <<= 1U;
+        }
+        std::vector<InternSlot> table(cap);
+        const size_t mask = cap - 1;
+        auto& out = shard_rows[s];
+        out.reserve(tot);
+        uint32_t local_next = 0;
+        for (size_t w = 0; w < nw; ++w) {
+          for (const PendingDimRow& row : w_part[w][s]) {
+            const LSTablePageBlock& blk = st->blocks[row.bi];
+            const auto& c_1 = blk.columns[b0.dimB_c1];
+            const auto& c_2 = blk.columns[b0.dimB_c2];
+            const bool n1 = c_1.has_null && c_1.IsNull(row.ri);
+            const bool n2 = c_2.has_null && c_2.IsNull(row.ri);
+            const std::string_view sv1 =
+                n1 ? std::string_view{} : c_1.VarcharAt(row.ri);
+            const std::string_view sv2 =
+                n2 ? std::string_view{} : c_2.VarcharAt(row.ri);
+            size_t idx = static_cast<size_t>(row.hash) & mask;
+            uint32_t lid = 0;
+            while (true) {
+              InternSlot& sl = table[idx];
+              if (sl.id == 0) {
+                lid = ++local_next;
+                sl = InternSlot{
+                    .hash = row.hash, .bi = row.bi, .ri = row.ri, .id = lid};
                 break;
               }
+              if (sl.hash == row.hash) {
+                const LSTablePageBlock& ob = st->blocks[sl.bi];
+                const auto& oc1 = ob.columns[b0.dimB_c1];
+                const auto& oc2 = ob.columns[b0.dimB_c2];
+                const bool on1 = oc1.has_null && oc1.IsNull(sl.ri);
+                const bool on2 = oc2.has_null && oc2.IsNull(sl.ri);
+                if (on1 == n1 && on2 == n2 &&
+                    (n1 || oc1.VarcharAt(sl.ri) == sv1) &&
+                    (n2 || oc2.VarcharAt(sl.ri) == sv2)) {
+                  lid = sl.id;
+                  break;
+                }
+              }
+              idx = (idx + 1) & mask;
             }
-            idx = (idx + 1) & mask;
+            out.push_back(ResolvedDimRow{.pk = row.pk, .local_id = lid});
           }
-          const int64_t pk = c_pk.IntAt(r);
-          bool pemp = false;
-          uint32_t* psl = dimB_map.TryEmplace(pk, &pemp);
-          if (!pemp && *psl != nid) {
+        }
+        shard_unique[s] = local_next;
+      };
+      if (RunParallelTasks(kDimShards, intern_shard) != Status::kSuccess) {
+        return std::optional<Relation>{};
+      }
+      std::array<uint32_t, kDimShards> shard_base{};
+      size_t total_dim_rows = 0;
+      for (size_t s = 0; s < kDimShards; ++s) {
+        shard_base[s] = next_name_id - 1;
+        next_name_id += shard_unique[s];
+        total_dim_rows += shard_rows[s].size();
+      }
+      if (total_dim_rows > 0) {
+        const uint64_t span =
+            static_cast<uint64_t>(dB_max) - static_cast<uint64_t>(dB_min);
+        if (span < 20000000ULL) {
+          dimB_arr.assign(static_cast<size_t>(span) + 1, 0);
+          std::atomic<bool> pk_conflict{false};
+          auto fill_arr = [&](size_t s) {
+            const uint32_t base = shard_base[s];
+            for (const ResolvedDimRow& rr : shard_rows[s]) {
+              const uint32_t nid = base + rr.local_id;
+              const size_t pos = static_cast<size_t>(
+                  static_cast<uint64_t>(rr.pk) - static_cast<uint64_t>(dB_min));
+              std::atomic_ref<uint32_t> slot(dimB_arr[pos]);
+              uint32_t expected = 0;
+              if (!slot.compare_exchange_strong(expected, nid,
+                                                std::memory_order_relaxed) &&
+                  expected != nid) {
+                pk_conflict.store(true, std::memory_order_relaxed);
+                return;
+              }
+            }
+          };
+          if (RunParallelTasks(kDimShards, fill_arr) != Status::kSuccess ||
+              pk_conflict.load(std::memory_order_relaxed)) {
             return std::optional<Relation>{};
           }
-          *psl = nid;
-          dB_min = std::min(dB_min, pk);
-          dB_max = std::max(dB_max, pk);
+        } else {
+          dimB_map.Reserve(total_dim_rows);
+          for (size_t s = 0; s < kDimShards; ++s) {
+            const uint32_t base = shard_base[s];
+            for (const ResolvedDimRow& rr : shard_rows[s]) {
+              const uint32_t nid = base + rr.local_id;
+              bool pemp = false;
+              uint32_t* psl = dimB_map.TryEmplace(rr.pk, &pemp);
+              if (!pemp && *psl != nid) {
+                return std::optional<Relation>{};
+              }
+              *psl = nid;
+            }
+          }
         }
       }
     }
@@ -770,19 +882,20 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       dB_max = std::max(dB_max, pk.value.int_value);
     }
   }
-  if (dimB_map.Size() == 0) {
+  if (dimB_arr.empty() && dimB_map.Size() == 0) {
     ASSIGN_OR_RETURN(Relation, z, make_count_result(0));
     return std::optional<Relation>(std::move(z));
   }
-  std::vector<uint32_t> dimB_arr;
-  const uint64_t dB_span =
-      static_cast<uint64_t>(dB_max) - static_cast<uint64_t>(dB_min);
-  if (dB_span < 20000000ULL) {
-    dimB_arr.assign(static_cast<size_t>(dB_span) + 1, 0);
-    dimB_map.ForEach([&](int64_t k, uint32_t id) {
-      dimB_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
-                                   static_cast<uint64_t>(dB_min))] = id;
-    });
+  if (dimB_arr.empty()) {
+    const uint64_t dB_span =
+        static_cast<uint64_t>(dB_max) - static_cast<uint64_t>(dB_min);
+    if (dB_span < 20000000ULL) {
+      dimB_arr.assign(static_cast<size_t>(dB_span) + 1, 0);
+      dimB_map.ForEach([&](int64_t k, uint32_t id) {
+        dimB_arr[static_cast<size_t>(static_cast<uint64_t>(k) -
+                                     static_cast<uint64_t>(dB_min))] = id;
+      });
+    }
   }
   auto lookup_dimB = [&](int64_t k) noexcept -> uint32_t {
     if (k < dB_min || k > dB_max) {
@@ -825,9 +938,14 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     return static_cast<int64_t>((static_cast<uint64_t>(nid) << 32) | did);
   };
 
-  // Seed set from order[0].
-  FlatIntKeyMap<uint8_t> cur_set;
+  // 64-shard parallel hash sets partitioned by `nid & 63` so each shard stays
+  // L2-cache-resident (~22K keys on SF=30 Q87) and all build/probe/intersect/
+  // except phases scale linearly across cores with zero single-threaded merges.
+  constexpr size_t kShards = 64;
+  constexpr size_t kShardMask = kShards - 1;
+  std::vector<FlatIntKeyMap<uint8_t>> cur_shards(kShards);
   std::vector<uint8_t> live_names(next_name_id, 0);
+  std::atomic<size_t> total_cur_size{0};
   {
     const size_t bi0 = order[0];
     const auto& st = *fact_stores[bi0];
@@ -835,9 +953,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     const slot_t fb = binfo[bi0].fact_b_slot;
     const size_t nb = st.blocks.size();
     const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
-    std::vector<std::vector<int64_t>> wkeys(nw);
+    std::vector<std::array<std::vector<int64_t>, kShards>> w_shards(nw);
     auto scan0 = [&](size_t w) {
-      auto& out = wkeys[w];
+      auto& local = w_shards[w];
       for (size_t b = w; b < nb; b += nw) {
         const LSTablePageBlock& blk = st.blocks[b];
         const uint32_t nr = blk.row_count;
@@ -862,35 +980,47 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
           if (nid == 0) {
             continue;
           }
-          out.push_back(pack_key(nid, did));
+          local[nid & kShardMask].push_back(pack_key(nid, did));
         }
       }
     };
     if (RunParallelTasks(nw, scan0) != Status::kSuccess) {
       return std::optional<Relation>{};
     }
-    size_t tot = 0;
-    for (const auto& v : wkeys) {
-      tot += v.size();
-    }
-    cur_set.Reserve(std::min<size_t>(tot, 1U << 22));
-    for (const auto& v : wkeys) {
-      for (int64_t k : v) {
-        bool emp = false;
-        uint8_t* sl = cur_set.TryEmplace(k, &emp);
-        if (emp) {
-          *sl = 1;
-          live_names[static_cast<uint32_t>(static_cast<uint64_t>(k) >> 32)] = 1;
+    auto build_shard = [&](size_t s) {
+      size_t tot = 0;
+      for (size_t w = 0; w < nw; ++w) {
+        tot += w_shards[w][s].size();
+      }
+      if (tot == 0) {
+        return;
+      }
+      FlatIntKeyMap<uint8_t>& map = cur_shards[s];
+      map.Reserve(std::min<size_t>(tot, 1U << 18));
+      for (size_t w = 0; w < nw; ++w) {
+        for (int64_t k : w_shards[w][s]) {
+          bool emp = false;
+          uint8_t* sl = map.TryEmplace(k, &emp);
+          if (emp) {
+            *sl = 1;
+            // Disjoint `nid & kShardMask == s` per shard -> race-free write.
+            live_names[static_cast<uint32_t>(static_cast<uint64_t>(k) >> 32)] =
+                1;
+          }
         }
       }
+      total_cur_size.fetch_add(map.Size(), std::memory_order_relaxed);
+    };
+    if (RunParallelTasks(kShards, build_shard) != Status::kSuccess) {
+      return std::optional<Relation>{};
     }
   }
-  if (cur_set.Size() == 0) {
+  if (total_cur_size.load(std::memory_order_relaxed) == 0) {
     ASSIGN_OR_RETURN(Relation, z, make_count_result(0));
     return std::optional<Relation>(std::move(z));
   }
 
-  // Probe subsequent branches.
+  // Probe subsequent branches in parallel across all 64 L2-resident shards.
   for (size_t oi = 1; oi < order.size(); ++oi) {
     const size_t bi = order[oi];
     const auto& st = *fact_stores[bi];
@@ -898,9 +1028,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     const slot_t fb = binfo[bi].fact_b_slot;
     const size_t nb = st.blocks.size();
     const size_t nw = std::max<size_t>(1, ParallelWorkerCount(nb));
-    std::vector<std::vector<int64_t>> whits(nw);
+    std::vector<std::array<std::vector<int64_t>, kShards>> w_hit_shards(nw);
     auto scan_probe = [&](size_t w) {
-      auto& hits = whits[w];
+      auto& local = w_hit_shards[w];
       for (size_t b = w; b < nb; b += nw) {
         const LSTablePageBlock& blk = st.blocks[b];
         const uint32_t nr = blk.row_count;
@@ -926,8 +1056,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
             continue;
           }
           const int64_t k = pack_key(nid, did);
-          if (const uint8_t* p = cur_set.Find(k); p && *p != 0) {
-            hits.push_back(k);
+          const size_t s = nid & kShardMask;
+          if (const uint8_t* p = cur_shards[s].Find(k); p && *p != 0) {
+            local[s].push_back(k);
           }
         }
       }
@@ -936,47 +1067,87 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       return std::optional<Relation>{};
     }
     if (is_intersect) {
-      FlatIntKeyMap<uint8_t> next_set;
+      std::vector<FlatIntKeyMap<uint8_t>> next_shards(kShards);
       std::vector<uint8_t> next_live(next_name_id, 0);
-      for (const auto& hits : whits) {
-        for (int64_t k : hits) {
-          bool emp = false;
-          uint8_t* sl = next_set.TryEmplace(k, &emp);
-          if (emp) {
-            *sl = 1;
-            next_live[static_cast<uint32_t>(static_cast<uint64_t>(k) >> 32)] =
-                1;
+      std::atomic<size_t> next_total{0};
+      auto merge_intersect = [&](size_t s) {
+        size_t tot = 0;
+        for (size_t w = 0; w < nw; ++w) {
+          tot += w_hit_shards[w][s].size();
+        }
+        if (tot == 0) {
+          return;
+        }
+        FlatIntKeyMap<uint8_t>& nmap = next_shards[s];
+        nmap.Reserve(std::min<size_t>(tot, cur_shards[s].Size()));
+        for (size_t w = 0; w < nw; ++w) {
+          for (int64_t k : w_hit_shards[w][s]) {
+            bool emp = false;
+            uint8_t* sl = nmap.TryEmplace(k, &emp);
+            if (emp) {
+              *sl = 1;
+              next_live[static_cast<uint32_t>(static_cast<uint64_t>(k) >> 32)] =
+                  1;
+            }
           }
         }
+        next_total.fetch_add(nmap.Size(), std::memory_order_relaxed);
+      };
+      if (RunParallelTasks(kShards, merge_intersect) != Status::kSuccess) {
+        return std::optional<Relation>{};
       }
-      cur_set = std::move(next_set);
+      cur_shards = std::move(next_shards);
       live_names = std::move(next_live);
-      if (cur_set.Size() == 0) {
+      if (next_total.load(std::memory_order_relaxed) == 0) {
         ASSIGN_OR_RETURN(Relation, z, make_count_result(0));
         return std::optional<Relation>(std::move(z));
       }
     } else {
-      for (const auto& hits : whits) {
-        for (int64_t k : hits) {
-          if (const uint8_t* p = cur_set.Find(k)) {
-            *const_cast<uint8_t*>(p) = 0;
+      auto merge_except = [&](size_t s) {
+        FlatIntKeyMap<uint8_t>& map = cur_shards[s];
+        if (map.Size() == 0) {
+          return;
+        }
+        for (size_t w = 0; w < nw; ++w) {
+          for (int64_t k : w_hit_shards[w][s]) {
+            if (const uint8_t* p = map.Find(k)) {
+              *const_cast<uint8_t*>(p) = 0;
+            }
           }
         }
+      };
+      if (RunParallelTasks(kShards, merge_except) != Status::kSuccess) {
+        return std::optional<Relation>{};
       }
     }
   }
 
-  int64_t final_cnt = 0;
+  std::atomic<int64_t> final_cnt{0};
   if (is_intersect) {
-    final_cnt = static_cast<int64_t>(cur_set.Size());
+    int64_t sum = 0;
+    for (size_t s = 0; s < kShards; ++s) {
+      sum += static_cast<int64_t>(cur_shards[s].Size());
+    }
+    final_cnt.store(sum, std::memory_order_relaxed);
   } else {
-    cur_set.ForEach([&](int64_t, uint8_t v) {
-      if (v != 0) {
-        ++final_cnt;
+    auto count_shard = [&](size_t s) {
+      int64_t local = 0;
+      cur_shards[s].ForEach([&](int64_t, uint8_t v) {
+        if (v != 0) {
+          ++local;
+        }
+      });
+      if (local != 0) {
+        final_cnt.fetch_add(local, std::memory_order_relaxed);
       }
-    });
+    };
+    if (RunParallelTasks(kShards, count_shard) != Status::kSuccess) {
+      return std::optional<Relation>{};
+    }
   }
-  ASSIGN_OR_RETURN(Relation, res, make_count_result(final_cnt));
+  ASSIGN_OR_RETURN(
+      Relation, res,
+      make_count_result(final_cnt.load(std::memory_order_relaxed)));
   return std::optional<Relation>(std::move(res));
 }
 

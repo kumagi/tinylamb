@@ -3932,6 +3932,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     plan_cache_fingerprint_.clear();
     plan_cache_parameters_.clear();
   }
+  if (SplitScalarAvgOverUnionAll(select.get())) {
+    dml_fold_applied_ = true;
+    plan_cache_fingerprint_.clear();
+    plan_cache_parameters_.clear();
+  }
   // A CTE that stays shared cannot take one consumer's filter, but it can
   // take the disjunction of every consumer's restriction: that keeps every
   // row any reference can emit and drops the rest before the cell is

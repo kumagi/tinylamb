@@ -1,6 +1,7 @@
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_d1c951eaaf
 import TinylambOpt.ResearchProofs.SharedPairs.Pair_6950b35695
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_0b1144790e
 import TinylambOpt.ResearchProofs.SharedPairs.Sig_a848407afc
 import TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1
@@ -20,6 +21,7 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 10000
 
 namespace TinylambOpt.ResearchProofs.Atlas.EncodedPages.LaneMajorResidueJoin
+open TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (contains_step_one)
 open TinylambOpt.ResearchProofs.SharedPairs.GlobalPure_1.V1 (sum_map_add_int)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_d1c951eaaf.V1 (range_filter_eq_out range_filter_eq_singleton range_filter_mod_eq range_filter_mod_singleton residue_count_succ sum_congr_int sum_ite_filter)
 open TinylambOpt.ResearchProofs.SharedPairs.Pair_6950b35695.V1 (decide_eq_of_iff div_eq_one_of_bounds filterMap_congr' filterMap_some_eq_map filter_congr_bool hit list_sum_perm map_congr mod_step_count range_filterMap_all rows_range_map succ_div_step sum_map_mul_int sum_range_const_nat sum_range_ite_count)
@@ -104,16 +106,6 @@ private theorem partialSum_eq_sum (a : Lane) (k : Nat) :
 
 
 
-
-private theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  unfold contains lastVal
-  simp
-  by_cases hn : 0 < n
-  · have hncast : ((n - 1 : Nat) : Int) = (n : Int) - 1 := by omega
-    rw [hncast]
-    omega
-  · simp [hn]
 
 
 

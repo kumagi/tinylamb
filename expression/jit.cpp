@@ -2771,12 +2771,13 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
         SsaLane out_lane{};
         llvm::Value* truthy = builder.CreateICmpNE(
             child.bits, const_cast<llvm::Value*>(i64_zero));
-        // AST rejects a non-BOOL INT64 for IS [NOT] TRUE/FALSE. Mirror that
-        // domain check so a JIT filter cannot silently turn 2 into TRUE.
+        // AST rejects a non-BOOL INT64 for IS [NOT] TRUE/FALSE and NOT. Mirror
+        // that domain check so a JIT filter cannot silently turn 2 into TRUE.
         const bool bool_test = inst.unary == UnaryOperation::kIsTrue ||
                                inst.unary == UnaryOperation::kIsNotTrue ||
                                inst.unary == UnaryOperation::kIsFalse ||
-                               inst.unary == UnaryOperation::kIsNotFalse;
+                               inst.unary == UnaryOperation::kIsNotFalse ||
+                               inst.unary == UnaryOperation::kNot;
         llvm::Value* is_bool = builder.CreateICmpULE(
             child.bits, const_cast<llvm::Value*>(i64_one));
         llvm::Value* bool_truthy = builder.CreateAnd(truthy, is_bool);
@@ -2822,7 +2823,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
             break;
           case UnaryOperation::kNot:
             out_lane = {
-                .bits = builder.CreateZExt(builder.CreateNot(truthy), i64),
+                .bits = builder.CreateZExt(builder.CreateNot(bool_truthy), i64),
                 .is_null = child.is_null};
             break;
           case UnaryOperation::kBitwiseNot:

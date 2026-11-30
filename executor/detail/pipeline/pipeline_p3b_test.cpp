@@ -636,5 +636,42 @@ TEST(PipelineP3bTest, OocGroupAggSingleDistinctSkewStripsAndStaysExact) {
   }
 }
 
+TEST(PipelineP3bTest, OocGroupAggSinkNonCombinableFinalizeReleasesGrant) {
+  TestKnobsGuard knobs(16ULL << 20);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  Schema schema("input", {Column("k", ValueType::kInt64),
+                          Column("v", ValueType::kVarChar)});
+  Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("a", ValueType::kArray)});
+  auto aggregate = std::make_shared<AggregateExpression>(
+      AggregationType::kArrayAgg, ColumnValueExp("v"), false);
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")}, {aggregate.get()},
+                       out_schema);
+  ASSERT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+  DataChunk chunk;
+  for (int64_t i = 0; i < 16; ++i) {
+    chunk.Append(Row({Value(i % 4), Value(std::string(4096, 'a'))}));
+  }
+
+  ASSERT_EQ(sink.Consume(&ctx, 0, chunk), Status::kSuccess);
+  EXPECT_GT(ctx.grant.UsedBytes(), 0U);
+  auto source = sink.Finalize(&ctx);
+
+  ASSERT_TRUE(source.HasValue()) << source.GetStatus();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  ASSERT_EQ(source.Value()->Open(&ctx), Status::kSuccess);
+  size_t total_rows = 0;
+  DataChunk out;
+  for (;;) {
+    auto next = source.Value()->NextBatch(&ctx, &out);
+    ASSERT_TRUE(next.HasValue()) << next.GetStatus();
+    if (!next.Value()) {
+      break;
+    }
+    total_rows += out.Size();
+  }
+  EXPECT_EQ(total_rows, 4U);
+}
+
 }  // namespace
 }  // namespace tinylamb

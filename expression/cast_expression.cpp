@@ -1603,6 +1603,51 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           if (s == "-inf" || s == "-infinity") {
             return finish_double(-std::numeric_limits<double>::infinity());
           }
+          // Validate GoogleSQL decimal float grammar before calling strtod so
+          // C-specific spellings like hex floats ("0x1p2", "0x123") and NaN
+          // payloads ("nan(foo)") are rejected.
+          auto is_valid_decimal_float = [](std::string_view text) {
+            size_t pos = 0;
+            if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+              ++pos;
+            }
+            bool has_digits = false;
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+              has_digits = true;
+              ++pos;
+            }
+            if (pos < text.size() && text[pos] == '.') {
+              ++pos;
+              while (pos < text.size() && text[pos] >= '0' &&
+                     text[pos] <= '9') {
+                has_digits = true;
+                ++pos;
+              }
+            }
+            if (!has_digits) {
+              return false;
+            }
+            if (pos < text.size() && text[pos] == 'e') {
+              ++pos;
+              if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+                ++pos;
+              }
+              bool has_exp_digits = false;
+              while (pos < text.size() && text[pos] >= '0' &&
+                     text[pos] <= '9') {
+                has_exp_digits = true;
+                ++pos;
+              }
+              if (!has_exp_digits) {
+                return false;
+              }
+            }
+            return pos == text.size();
+          };
+          if (!is_valid_decimal_float(s)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "invalid float string: " + s);
+          }
           char* end = nullptr;
           errno = 0;
           const double parsed = std::strtod(s.c_str(), &end);

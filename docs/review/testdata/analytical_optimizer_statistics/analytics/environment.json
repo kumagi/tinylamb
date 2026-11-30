@@ -1,0 +1,147 @@
+{
+  "tool": "analytics_bench.py",
+  "generated_at": "2026-11-26T17:42:39.016892+00:00",
+  "scale": 10.0,
+  "seed": 20261123,
+  "threads": 8,
+  "warmup": 1,
+  "repeats": 3,
+  "timeout": 60.0,
+  "engines": [
+    "tinylamb",
+    "duckdb",
+    "clickhouse"
+  ],
+  "available": [
+    "clickhouse",
+    "duckdb",
+    "tinylamb"
+  ],
+  "unavailable": {},
+  "versions": {
+    "tinylamb": "postgres-protocol/extended-binary",
+    "duckdb": "2.0.0",
+    "clickhouse": "26.10.2.103"
+  },
+  "families": [
+    "job",
+    "stats_ceb",
+    "h2o",
+    "ldbc_snb",
+    "bigbench"
+  ],
+  "family_titles": {
+    "job": "JOB (join order)",
+    "stats_ceb": "STATS-CEB (cardinality)",
+    "h2o": "H2O db-benchmark",
+    "ldbc_snb": "LDBC SNB (BI)",
+    "bigbench": "AMPLab / TPCx-BB"
+  },
+  "family_queries": {
+    "job": [
+      "J1",
+      "J2",
+      "J3",
+      "J4",
+      "J5"
+    ],
+    "stats_ceb": [
+      "C1",
+      "C2",
+      "C3",
+      "C4",
+      "C5"
+    ],
+    "h2o": [
+      "H1",
+      "H2",
+      "H3",
+      "H4",
+      "H5",
+      "H6"
+    ],
+    "ldbc_snb": [
+      "L1",
+      "L2",
+      "L3",
+      "L4",
+      "L5"
+    ],
+    "bigbench": [
+      "B1",
+      "B2",
+      "B3",
+      "B4",
+      "B5"
+    ]
+  },
+  "dataset": {
+    "bigbench": {
+      "origin": "scan + text + star pipelines",
+      "sha256": "510eada837825858e43456dff10aedb8eeb784f2edb053b9fbfad98e593c99b7",
+      "tables": {
+        "customer": 60000,
+        "item": 20000,
+        "rankings": 200000,
+        "store": 1000,
+        "store_sales": 1800000,
+        "uservisits": 1500000
+      }
+    },
+    "h2o": {
+      "origin": "GROUP BY / JOIN kernels, skewed keys",
+      "sha256": "4abc8ed65717e213ff40a895e528f8bbb891e431d6bebb9770191ffbd55816b8",
+      "tables": {
+        "x": 2000000,
+        "y": 1200000
+      }
+    },
+    "job": {
+      "origin": "IMDb-like, correlated filters",
+      "sha256": "4b6a42b426c30818ead6e284b0ecadc9c3e22afd793ba86444850305c903848d",
+      "tables": {
+        "aka_title": 200000,
+        "cast_info": 2000000,
+        "company_name": 80000,
+        "company_type": 3,
+        "info_type": 4,
+        "keyword": 20000,
+        "kind_type": 5,
+        "movie_companies": 1200000,
+        "movie_info": 1200000,
+        "movie_info_idx": 600000,
+        "movie_keyword": 1000000,
+        "name": 200000,
+        "title": 600000
+      }
+    },
+    "ldbc_snb": {
+      "origin": "multi-hop self joins, degree skew",
+      "sha256": "c5ea2205b6b3e5b1c7b0eb761f4cc1d815296e4559f3ffd1c1f19419f0fbf650",
+      "tables": {
+        "forum": 30000,
+        "forum_member": 300000,
+        "message": 600000,
+        "person": 80000,
+        "person_knows": 400000,
+        "person_likes": 500000,
+        "place": 2000
+      }
+    },
+    "stats_ceb": {
+      "origin": "StackExchange-like, star+chain+FK-FK",
+      "sha256": "918e6e6368fa11668007de3a571a60443f3c0f697f701c2663c42157883b0721",
+      "tables": {
+        "badges": 200000,
+        "comments": 800000,
+        "links": 120000,
+        "postlinks": 150000,
+        "posts": 400000,
+        "tags": 10000,
+        "users": 50000,
+        "votes": 700000
+      }
+    }
+  },
+  "git_head": "cdd83d91bce7cfdf5a06d941f81d0881d06aa4ef"
+}

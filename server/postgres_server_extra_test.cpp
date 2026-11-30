@@ -31,6 +31,7 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "gtest/gtest.h"
+#include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
 #include "server/postgres_protocol.hpp"
@@ -1713,6 +1714,413 @@ TEST(PostgresServerExtraTest, ShedConnectionReceivesTooManyConnectionsFatal) {
   EXPECT_NE(wire.find("too many connections"), std::string::npos);
   close(second);
   close(first);
+}
+
+TEST(PostgresServerExtraTest,
+     StreamedSelectWithDeferredDurabilityCompletesCleanly) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_server_extra_test-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  options.read_worker_threads = 2;
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread([&] { server.Run(&error); });
+  StopGuard guard(&server);
+
+  const int fd = ConnectClient(server.BoundPort());
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(
+      SendAll(fd, QueryMessage("CREATE TABLE s (k INT64, pad VARCHAR(256))")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+
+  const std::string payload(200, 'x');
+  std::string values_sql = "INSERT INTO s VALUES ";
+  for (int i = 0; i < 600; ++i) {
+    if (i > 0) {
+      values_sql += ", ";
+    }
+    values_sql += "(" + std::to_string(i) + ", '" + payload + "')";
+  }
+  ASSERT_TRUE(SendAll(fd, QueryMessage(values_sql)));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+
+  ASSERT_TRUE(
+      SendAll(fd, QueryMessage("INSERT INTO s VALUES (600, '" + payload +
+                               "'); SELECT k, pad FROM s ORDER BY k")));
+  const std::string block_reply = ReadUntilReady(fd);
+  EXPECT_EQ(ReadyForQueryStatus(block_reply), 'I');
+  EXPECT_NE(block_reply.find("SELECT 601"), std::string::npos);
+
+  ASSERT_TRUE(SendAll(
+      fd,
+      QueryMessage("SELECT k, pad FROM s ORDER BY k; SELECT COUNT(*) FROM s")));
+  const std::string read_reply = ReadUntilReady(fd);
+  EXPECT_EQ(ReadyForQueryStatus(read_reply), 'I');
+  EXPECT_NE(read_reply.find("SELECT 601"), std::string::npos);
+  EXPECT_NE(read_reply.find("SELECT 1"), std::string::npos);
+
+  // Extended Query bounded (PortalSuspended) and unbounded streaming Execute
+  // with deferred durability offload (#38036).
+  auto frame = [](char tag, const std::string& body) {
+    std::string out;
+    out.push_back(tag);
+    pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+    out += body;
+    return out;
+  };
+  std::string parse_body;
+  parse_body.append("q_stream", 9);
+  const std::string q_sql = "SELECT k, pad FROM s ORDER BY k";
+  parse_body.append(q_sql.c_str(), q_sql.size() + 1);
+  pgwire::AppendUint16(&parse_body, 0);
+
+  std::string bind_bounded;
+  bind_bounded.append("p_bounded", 10);
+  bind_bounded.append("q_stream", 9);
+  pgwire::AppendUint16(&bind_bounded, 0);
+  pgwire::AppendUint16(&bind_bounded, 0);
+  pgwire::AppendUint16(&bind_bounded, 0);
+
+  std::string exec_ten;
+  exec_ten.append("p_bounded", 10);
+  pgwire::AppendUint32(&exec_ten, 10);
+
+  std::string exec_rest;
+  exec_rest.append("p_bounded", 10);
+  pgwire::AppendUint32(&exec_rest, 0);
+
+  ASSERT_TRUE(SendAll(fd, frame('P', parse_body) + frame('B', bind_bounded) +
+                              frame('E', exec_ten) + frame('S', {})));
+  const std::string bounded_reply = ReadUntilReady(fd);
+  EXPECT_EQ(ReadyForQueryStatus(bounded_reply), 'I');
+  EXPECT_NE(bounded_reply.find('s'), std::string::npos);
+
+  ASSERT_TRUE(SendAll(fd, frame('E', exec_rest) + frame('S', {})));
+  const std::string unbounded_reply = ReadUntilReady(fd);
+  EXPECT_EQ(ReadyForQueryStatus(unbounded_reply), 'I');
+  EXPECT_NE(unbounded_reply.find("SELECT 601"), std::string::npos);
+
+  close(fd);
+}
+
+TEST(PostgresServerExtraTest,
+     DuplicateNamedStatementAndPortalReturn42P05And42P03) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_server_extra_test-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread([&] { server.Run(&error); });
+  StopGuard guard(&server);
+
+  const int fd = ConnectClient(server.BoundPort());
+  ASSERT_GE(fd, 0);
+
+  auto frame = [](char tag, const std::string& body) {
+    std::string out;
+    out.push_back(tag);
+    pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+    out += body;
+    return out;
+  };
+  auto parse_msg = [&](const std::string& name, const std::string& sql) {
+    std::string body;
+    body.append(name.c_str(), name.size() + 1);
+    body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&body, 0);
+    return frame('P', body);
+  };
+  auto bind_msg = [&](const std::string& portal, const std::string& stmt) {
+    std::string body;
+    body.append(portal.c_str(), portal.size() + 1);
+    body.append(stmt.c_str(), stmt.size() + 1);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    return frame('B', body);
+  };
+
+  ASSERT_TRUE(SendAll(fd, parse_msg("s1", "SELECT 1") + frame('S', {})));
+  const std::string first_parse = ReadUntilReady(fd);
+  ASSERT_EQ(first_parse.find("ERROR"), std::string::npos) << first_parse;
+
+  ASSERT_TRUE(SendAll(fd, parse_msg("s1", "SELECT 2") + frame('S', {})));
+  const std::string dup_parse = ReadUntilReady(fd);
+  EXPECT_NE(dup_parse.find("42P05"), std::string::npos) << dup_parse;
+
+  ASSERT_TRUE(SendAll(fd, bind_msg("p1", "s1") + frame('S', {})));
+  const std::string first_bind = ReadUntilReady(fd);
+  ASSERT_EQ(first_bind.find("ERROR"), std::string::npos) << first_bind;
+
+  ASSERT_TRUE(SendAll(fd, bind_msg("p1", "s1") + frame('S', {})));
+  const std::string dup_bind = ReadUntilReady(fd);
+  EXPECT_NE(dup_bind.find("42P03"), std::string::npos) << dup_bind;
+
+  ASSERT_TRUE(SendAll(fd, parse_msg("", "SELECT 1") +
+                              parse_msg("", "SELECT 2") + bind_msg("", "") +
+                              bind_msg("", "") + frame('S', {})));
+  const std::string unnamed_redef = ReadUntilReady(fd);
+  EXPECT_EQ(unnamed_redef.find("ERROR"), std::string::npos) << unnamed_redef;
+
+  close(fd);
+}
+
+TEST(PostgresServerExtraTest,
+     SetTransactionAccessModeSnapshotAndSyntaxValidation) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_server_extra_test-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread([&] { server.Run(&error); });
+  StopGuard guard(&server);
+
+  const int c1 = ConnectClient(server.BoundPort());
+  const int c2 = ConnectClient(server.BoundPort());
+  ASSERT_GE(c1, 0);
+  ASSERT_GE(c2, 0);
+
+  ASSERT_TRUE(SendAll(c1, QueryMessage("CREATE TABLE t (k INT64);")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
+
+  // #38014: BEGIN and SET TRANSACTION reject arbitrary trailing tokens.
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN READ ONYL;")));
+  const std::string bad_begin = ReadUntilReady(c1);
+  EXPECT_NE(bad_begin.find("42601"), std::string::npos) << bad_begin;
+  EXPECT_EQ(ReadyForQueryStatus(bad_begin), 'I');
+
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SET TRANSACTION garbage;")));
+  const std::string bad_set = ReadUntilReady(c1);
+  EXPECT_NE(bad_set.find("42601"), std::string::npos) << bad_set;
+  EXPECT_EQ(ReadyForQueryStatus(bad_set), 'E');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("ROLLBACK;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
+
+  // #38012: RO -> RW after a query is rejected with 25001; before any query
+  // it is allowed.
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN READ ONLY;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SELECT COUNT(*) FROM t;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SET TRANSACTION READ WRITE;")));
+  const std::string ro_to_rw_after_query = ReadUntilReady(c1);
+  EXPECT_NE(ro_to_rw_after_query.find("25001"), std::string::npos)
+      << ro_to_rw_after_query;
+  EXPECT_EQ(ReadyForQueryStatus(ro_to_rw_after_query), 'E');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("ROLLBACK;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
+
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN READ ONLY;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SET TRANSACTION READ WRITE;")));
+  const std::string ro_to_rw_before_query = ReadUntilReady(c1);
+  EXPECT_EQ(ro_to_rw_before_query.find("ERROR"), std::string::npos)
+      << ro_to_rw_before_query;
+  ASSERT_TRUE(SendAll(c1, QueryMessage("INSERT INTO t VALUES (1); COMMIT;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
+
+  // #38013: RW -> RO preserves the existing snapshot and is allowed after
+  // writes.
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SELECT COUNT(*) FROM t;")));
+  const std::string snap_before = ReadUntilReady(c1);
+  ASSERT_NE(snap_before.find('1'), std::string::npos) << snap_before;
+
+  ASSERT_TRUE(SendAll(c2, QueryMessage("INSERT INTO t VALUES (2);")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c2)), 'I');
+
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SET TRANSACTION READ ONLY;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SELECT COUNT(*) FROM t;")));
+  const std::string snap_after = ReadUntilReady(c1);
+  EXPECT_EQ(snap_after.find("ERROR"), std::string::npos) << snap_after;
+  EXPECT_NE(snap_after.find('1'), std::string::npos) << snap_after;
+  EXPECT_EQ(snap_after.find('2'), std::string::npos) << snap_after;
+  ASSERT_TRUE(SendAll(c1, QueryMessage("COMMIT;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
+
+  // RW -> RO after writes succeeds, blocks further writes, and commits prior
+  // writes.
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("INSERT INTO t VALUES (3);")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("SET TRANSACTION READ ONLY;")));
+  const std::string rw_to_ro_after_write = ReadUntilReady(c1);
+  EXPECT_EQ(rw_to_ro_after_write.find("ERROR"), std::string::npos)
+      << rw_to_ro_after_write;
+  EXPECT_EQ(ReadyForQueryStatus(rw_to_ro_after_write), 'T');
+  ASSERT_TRUE(SendAll(c1, QueryMessage("COMMIT;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
+
+  ASSERT_TRUE(SendAll(c2, QueryMessage("SELECT COUNT(*) FROM t;")));
+  const std::string final_count = ReadUntilReady(c2);
+  EXPECT_NE(final_count.find('3'), std::string::npos) << final_count;
+
+  close(c2);
+  close(c1);
+}
+
+TEST(PostgresServerExtraTest, PartialPrespecifiedOidsDescribeAndBindAllParams) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_server_extra_test-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread([&] { server.Run(&error); });
+  StopGuard guard(&server);
+
+  const int fd = ConnectClient(server.BoundPort());
+  ASSERT_GE(fd, 0);
+
+  auto frame = [](char tag, const std::string& body) {
+    std::string out;
+    out.push_back(tag);
+    pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+    out += body;
+    return out;
+  };
+
+  std::string parse_body;
+  parse_body.append("s_partial", 10);
+  const std::string sql = "SELECT $1, $2";
+  parse_body.append(sql.c_str(), sql.size() + 1);
+  pgwire::AppendUint16(&parse_body, 1);
+  pgwire::AppendUint32(&parse_body, 20);  // INT8 only for $1; $2 unspecified.
+
+  std::string desc_body;
+  desc_body.push_back('S');
+  desc_body.append("s_partial", 10);
+
+  std::string bind_body;
+  bind_body.append("p_partial", 10);
+  bind_body.append("s_partial", 10);
+  pgwire::AppendUint16(&bind_body, 0);
+  pgwire::AppendUint16(&bind_body, 2);
+  pgwire::AppendUint32(&bind_body, 2);
+  bind_body.append("42");
+  pgwire::AppendUint32(&bind_body, 2);
+  bind_body.append("hi");
+  pgwire::AppendUint16(&bind_body, 0);
+
+  std::string exec_body;
+  exec_body.append("p_partial", 10);
+  pgwire::AppendUint32(&exec_body, 0);
+
+  ASSERT_TRUE(SendAll(fd, frame('P', parse_body) + frame('D', desc_body) +
+                              frame('B', bind_body) + frame('E', exec_body) +
+                              frame('S', {})));
+  const std::string reply = ReadUntilReady(fd);
+
+  EXPECT_EQ(reply.find("ERROR"), std::string::npos) << reply;
+  EXPECT_NE(reply.find("42"), std::string::npos) << reply;
+  EXPECT_NE(reply.find("hi"), std::string::npos) << reply;
+  EXPECT_NE(reply.find("SELECT 1"), std::string::npos) << reply;
+
+  close(fd);
+}
+
+TEST(PostgresServerExtraTest,
+     MalformedPasswordMessageReturns08P01WithoutAuthLockout) {
+  const std::string path = "postgres_server_extra_test-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  options.password = "secret";
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread([&] { server.Run(&error); });
+  StopGuard guard(&server);
+
+  auto open_to_auth = [&]() -> int {
+    const int fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+    if (fd < 0) {
+      return -1;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(server.BoundPort());
+    if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1 ||
+        connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
+            0 ||
+        !SendAll(fd, StartupMessage())) {
+      close(fd);
+      return -1;
+    }
+    // Drain AuthenticationCleartextPassword ('R' + len 8 + auth type 3).
+    std::string challenge;
+    char buf[64];  // NOLINT(modernize-avoid-c-arrays)
+    while (challenge.size() < 9) {
+      const ssize_t got = recv(fd, buf, sizeof(buf), 0);
+      if (got <= 0) {
+        close(fd);
+        return -1;
+      }
+      challenge.append(buf, static_cast<size_t>(got));
+    }
+    return fd;
+  };
+  auto read_all_until_eof = [](int fd) {
+    std::string out;
+    char buf[256];  // NOLINT(modernize-avoid-c-arrays)
+    while (true) {
+      const ssize_t got = recv(fd, buf, sizeof(buf), 0);
+      if (got <= 0) {
+        break;
+      }
+      out.append(buf, static_cast<size_t>(got));
+    }
+    return out;
+  };
+
+  // Send several malformed frames (wrong type byte + missing NUL terminator);
+  // each must return FATAL 08P01 and must not accumulate auth failures.
+  for (int i = 0; i < 6; ++i) {
+    const int fd = open_to_auth();
+    ASSERT_GE(fd, 0);
+    std::string bad;
+    bad.push_back(i % 2 == 0 ? 'Q' : 'p');
+    pgwire::AppendUint32(&bad, 7);
+    bad.append("abc");  // Missing trailing NUL when type == 'p'.
+    ASSERT_TRUE(SendAll(fd, bad));
+    const std::string wire = read_all_until_eof(fd);
+    close(fd);
+    EXPECT_NE(wire.find("FATAL"), std::string::npos) << wire;
+    EXPECT_NE(wire.find("08P01"), std::string::npos) << wire;
+    EXPECT_EQ(wire.find("28P01"), std::string::npos) << wire;
+  }
+
+  // A valid password immediately afterwards must succeed (not locked out).
+  const int good_fd = open_to_auth();
+  ASSERT_GE(good_fd, 0);
+  std::string good_pw;
+  good_pw.push_back('p');
+  pgwire::AppendUint32(&good_pw, 4 + 7);
+  good_pw.append("secret", 7);
+  ASSERT_TRUE(SendAll(good_fd, good_pw));
+  const std::string ready = ReadUntilReady(good_fd);
+  EXPECT_EQ(ready.find("ERROR"), std::string::npos) << ready;
+  EXPECT_EQ(ReadyForQueryStatus(ready), 'I');
+  close(good_fd);
 }
 
 }  // namespace tinylamb

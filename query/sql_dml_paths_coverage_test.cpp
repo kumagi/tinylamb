@@ -233,4 +233,48 @@ TEST_F(SqlDmlPathsCoverageTest, NestedArrayInsertSelectSeesOuterRowScope) {
              {Row({Value(20)})});
 }
 
+TEST_F(SqlDmlPathsCoverageTest,
+       InsertInvalidDateLiteralReturnsInvalidArgument) {
+  Query("CREATE TABLE dt (k INT64, d DATE)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  SqlEngine engine(*database_);
+
+  {
+    auto ctx = database_->BeginContext();
+    StatusOr<QueryResult> res =
+        engine.Execute(ctx, "INSERT INTO dt VALUES (1, 'not-a-date')");
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus(), Status::kInvalidArgument);
+    EXPECT_NE(engine.LastError().find("d"), std::string::npos)
+        << engine.LastError();
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+
+  {
+    auto ctx = database_->BeginContext();
+    StatusOr<QueryResult> valid =
+        engine.Execute(ctx, "INSERT INTO dt VALUES (1, '2026-01-15')");
+    ASSERT_TRUE(valid.HasValue()) << engine.LastError();
+    QueryResult drained = valid.MoveValue();
+    drained.Drain();
+    ASSERT_EQ(drained.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    auto ctx = database_->BeginContext();
+    StatusOr<QueryResult> cached_invalid =
+        engine.Execute(ctx, "INSERT INTO dt VALUES (2, '2026-13-45')");
+    EXPECT_FALSE(cached_invalid.HasValue());
+    EXPECT_EQ(cached_invalid.GetStatus(), Status::kInvalidArgument);
+    EXPECT_NE(engine.LastError().find("d"), std::string::npos)
+        << engine.LastError();
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  ExpectRows("SELECT k, d FROM dt",
+             {Row({Value(1), Value::Date("2026-01-15")})});
+}
+
 }  // namespace tinylamb

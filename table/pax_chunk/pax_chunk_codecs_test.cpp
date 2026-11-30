@@ -2141,5 +2141,24 @@ TEST(PaxChunkCodecsTest,
   EXPECT_EQ(rows, 2U);
 }
 
+TEST(PaxChunkCodecsTest, OpDictValidatesVarcharDictTilingInt64Width) {
+  const Schema schema("opdict_str", {Column("s", ValueType::kVarChar)});
+  std::vector<Row> rows;
+  rows.reserve(160);
+  for (const char* text : {"aa", "abbbbb", "accc", "acdd"}) {
+    for (int i = 0; i < 40; ++i) {
+      rows.emplace_back(std::vector<Value>{Value(std::string(text))});
+    }
+  }
+  const auto run = fuzz::MakeRun(rows, schema, 1);
+
+  const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
+  ASSERT_TRUE(built.HasValue()) << built.GetStatus();
+  const auto roundtrip = PaxChunk::Deserialize(built.Value().Data());
+
+  ASSERT_TRUE(roundtrip.HasValue()) << roundtrip.GetStatus();
+  EXPECT_EQ(roundtrip.Value().TotalRowCount(), 160U);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -22,6 +22,7 @@
 #include "expression/expression.hpp"
 #include "expression/rewrite.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -217,10 +218,24 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
   charge_.ReleaseAll();
   output_offset_ = 0;
 
+  const auto check_timeout = [&]() -> bool {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      output_.clear();
+      charge_.ReleaseAll();
+      FailWith(st);
+      return false;
+    }
+    return true;
+  };
+
   // Materialize right side rows
   std::vector<std::pair<Row, RowPosition>> right_rows;
   DataChunk batch;
   while (right_ && right_->NextBatch(&batch) != 0) {
+    if (!check_timeout()) {
+      return;
+    }
     // No reserve: reserve(size()+batch) fills capacity exactly, forcing a
     // full reallocation+copy of every materialized Row on the next batch.
     // push_back's geometric growth is already amortized.
@@ -257,9 +272,15 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
   size_t left_batch_idx = 0;
 
   while (!left_exhausted) {
+    if (!check_timeout()) {
+      return;
+    }
     left_block.clear();
     while (left_block.size() < block_size_ && left_) {
       if (left_batch_idx >= left_batch.Size()) {
+        if (!check_timeout()) {
+          return;
+        }
         left_batch_idx = 0;
         if (left_->NextBatch(&left_batch, block_size_ - left_block.size()) ==
             0) {
@@ -283,10 +304,14 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     }
 
     std::vector<size_t> left_match_counts(left_block.size(), 0);
+    size_t pair_evals = 0;
 
     for (size_t r = 0; r < right_rows.size(); ++r) {
       const auto& r_item = right_rows[r];
       for (size_t i = 0; i < left_block.size(); ++i) {
+        if ((++pair_evals & 1023U) == 0 && !check_timeout()) {
+          return;
+        }
         const auto matches =
             EvaluatePredicate(left_block[i].first, r_item.first);
         if (!matches.HasValue()) {
@@ -345,6 +370,9 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
   if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
     const Row null_left(std::vector<Value>(left_schema_.ColumnCount()));
     for (size_t r = 0; r < right_rows.size(); ++r) {
+      if ((r & 1023U) == 0 && !check_timeout()) {
+        return;
+      }
       if (!right_matched[r]) {
         if (!append_output(null_left + right_rows[r].first,
                            right_rows[r].second)) {

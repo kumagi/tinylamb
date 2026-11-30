@@ -205,13 +205,17 @@ bool RunDdl(tinylamb::Database& database, std::string_view sql,
       engine.Execute(context, sql);
   if (!result.HasValue()) {
     *error = engine.LastError();
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return false;
   }
   result.Value().Drain();
   if (result.Value().GetStatus() != tinylamb::Status::kSuccess) {
     *error = result.Value().GetStatus().GetMessage();
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return false;
   }
   if (context.PreCommit() != tinylamb::Status::kSuccess) {
@@ -228,7 +232,9 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
   tinylamb::StatusOr<tinylamb::Table> found = database.GetTable(context, table);
   if (!found.HasValue()) {
     *error = "cannot open table " + std::string(table);
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return false;
   }
   tinylamb::Table destination = std::move(found.Value());
@@ -238,7 +244,10 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
     if (!inserted.HasValue()) {
       *error = "insert failed for " + std::string(table) + ": " +
                inserted.GetStatus().GetMessage();
-      static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+      static_cast<void>(
+          context
+              .Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                          // rollback preserves the primary error.
       return false;
     }
     if (++in_transaction == options.batch_rows) {
@@ -251,7 +260,10 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
           database.GetTable(context, table);
       if (!reopened.HasValue()) {
         *error = "cannot reopen table " + std::string(table);
-        static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+        static_cast<void>(
+            context
+                .Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                            // rollback preserves the primary error.
         return false;
       }
       destination = std::move(reopened.Value());
@@ -273,13 +285,17 @@ bool AnalyzeAllTables(tinylamb::Database& database, std::string* error) {
       engine.Execute(context, "ANALYZE;");
   if (!result.HasValue()) {
     *error = engine.LastError().empty() ? "ANALYZE failed" : engine.LastError();
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return false;
   }
   result.Value().Drain();
   if (result.Value().GetStatus() != tinylamb::Status::kSuccess) {
     *error = result.Value().GetStatus().GetMessage();
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return false;
   }
   if (context.PreCommit() != tinylamb::Status::kSuccess) {
@@ -342,7 +358,9 @@ QueryProfile RunQuery(tinylamb::Database& database, std::string_view name,
   if (!result.HasValue()) {
     profile.error = engine.LastError();
     tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return profile;
   }
   try {
@@ -352,7 +370,9 @@ QueryProfile RunQuery(tinylamb::Database& database, std::string_view name,
     // recorded as a query error, not allowed to terminate the run.
     profile.error = std::string(name) + ": " + exception.what();
     tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return profile;
   }
   profile.milliseconds =
@@ -360,7 +380,9 @@ QueryProfile RunQuery(tinylamb::Database& database, std::string_view name,
   if (result.Value().GetStatus() != tinylamb::Status::kSuccess) {
     profile.error = result.Value().GetStatus().GetMessage();
     tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-    static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort rollback preserves the primary error.
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
     return profile;
   }
   // prepare_ns covers SqlEngine::Prepare. Set operations execute every
@@ -449,14 +471,12 @@ int main(int argc, char** argv) {
     bool any_ok = false;
     bool any_failed = false;
     std::string first_error;
-    std::string first_plan;
+    const bool capture_plan = options.dump_plan || options.audit;
     for (int64_t run = 0; run < options.runs; ++run) {
-      QueryProfile profile =
-          RunQuery(*db, query.name, query.sql,
-                   (options.dump_plan || options.audit) && run == 0);
-      if ((options.dump_plan || options.audit) && run == 0) {
-        first_plan = profile.plan;
-      }
+      // Dump() runs after timing is stopped in RunQuery(), so capturing the
+      // plan on every trial does not perturb timings and guarantees best.plan
+      // matches the winning run.
+      QueryProfile profile = RunQuery(*db, query.name, query.sql, capture_plan);
       if (!profile.error.empty()) {
         any_failed = true;
         if (first_error.empty()) {
@@ -479,9 +499,6 @@ int main(int argc, char** argv) {
       std::cerr << "warning: " << query.name
                 << " had a failed trial; reporting the best successful run"
                 << " (" << first_error << ")\n";
-    }
-    if (best.plan.empty()) {
-      best.plan = std::move(first_plan);
     }
     total_ms += best.milliseconds;
     const double exec_ms =

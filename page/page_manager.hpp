@@ -510,6 +510,7 @@ class PageManager {
   void MaybeEvictIfOverBudget(size_t target_bytes);
   size_t TryEvictForReclaim(size_t bytes_needed) noexcept;
   Status EvictBatch(size_t target_bytes, bool try_locks_only = false);
+  StatusOr<page_id_t> AllocateNextPageIdLocked();
   Status WaitForDurableLSN(lsn_t lsn);
   // WAL-before-data for committed images. A commit is reflected into page /
   // LSM committed state before its kCommit is durable, and committed slot

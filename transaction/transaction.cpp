@@ -1124,29 +1124,62 @@ StatusOr<std::string_view> Transaction::ReadVersion(
     // InvalidatePageVersions) must not cache a pre-invalidation value. Park
     // the served string in the retired pool directly so the returned view
     // stays valid without polluting shard.entries.
-    shard.retired_bytes += served->size();
-    shard.retired.push_back(std::make_unique<std::string>(std::move(*served)));
+    try {
+      const size_t served_bytes = served->size();
+      auto boxed = std::make_unique<std::string>(std::move(*served));
+      shard.retired.push_back(std::move(boxed));
+      shard.retired_bytes += served_bytes;
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "version read cache retired-pool allocation failed");
+    }
     trim_retired();
     return std::string_view(*shard.retired.back());
   }
   const uint64_t epoch = epoch_before;
+  const size_t new_bytes = served->size();
+  std::unique_ptr<std::string> replacement;
+  try {
+    replacement = std::make_unique<std::string>(std::move(*served));
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "version read cache entry allocation failed");
+  }
   // Retire the previously cached string for this key (if any): a caller may
-  // still hold a view into it from an earlier read of the same row.
-  auto existing = shard.entries.find(rp);
-  if (existing != shard.entries.end()) {
-    const size_t old_bytes = existing->second.value->size();
+  // still hold a view into it from an earlier read of the same row. Allocate
+  // the retired-deque slot BEFORE moving out existing->second.value so a
+  // bad_alloc never leaves a null pointer in shard.entries or drifts counters.
+  auto iter = shard.entries.find(rp);
+  if (iter != shard.entries.end()) {
+    try {
+      shard.retired.emplace_back(nullptr);
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "version read cache retired-pool allocation failed");
+    }
+    const size_t old_bytes = iter->second.value->size();
+    shard.retired.back() = std::move(iter->second.value);
+    iter->second.value = std::move(replacement);
+    iter->second.epoch = epoch;
     shard.entries_bytes =
         shard.entries_bytes > old_bytes ? shard.entries_bytes - old_bytes : 0;
     shard.retired_bytes += old_bytes;
-    shard.retired.push_back(std::move(existing->second.value));
+    shard.entries_bytes += new_bytes;
+  } else {
+    try {
+      auto [inserted_iter, inserted] =
+          shard.entries.emplace(rp, VersionCacheEntry{
+                                        .epoch = epoch,
+                                        .value = std::move(replacement),
+                                    });
+      (void)inserted;
+      iter = inserted_iter;
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "version read cache map insertion failed");
+    }
+    shard.entries_bytes += new_bytes;
   }
-  const size_t new_bytes = served->size();
-  auto [iter, inserted] = shard.entries.insert_or_assign(
-      rp, VersionCacheEntry{
-              .epoch = epoch,
-              .value = std::make_unique<std::string>(std::move(*served)),
-          });
-  shard.entries_bytes += new_bytes;
   while (shard.entries.size() > kMaxVersionReadCache ||
          (shard.entries.size() > 1 &&
           shard.entries_bytes > kMaxVersionReadCacheBytes)) {
@@ -1156,24 +1189,30 @@ StatusOr<std::string_view> Transaction::ReadVersion(
     if (victim == iter) {
       ++victim;
     }
+    try {
+      shard.retired.emplace_back(nullptr);
+    } catch (const std::bad_alloc&) {
+      // iter is already safely installed; stop evicting rather than throwing.
+      break;
+    }
     const size_t victim_bytes = victim->second.value->size();
+    shard.retired.back() = std::move(victim->second.value);
     shard.entries_bytes = shard.entries_bytes > victim_bytes
                               ? shard.entries_bytes - victim_bytes
                               : 0;
     shard.retired_bytes += victim_bytes;
-    shard.retired.push_back(std::move(victim->second.value));
     shard.entries.erase(victim);
   }
   trim_retired();
   return std::string_view(*iter->second.value);
 }
 
-void Transaction::RegisterVersionWrite(const RowPosition& rp,
-                                       std::optional<std::string_view> before,
-                                       std::optional<std::string_view> after) {
+Status Transaction::RegisterVersionWrite(
+    const RowPosition& rp, std::optional<std::string_view> before,
+    std::optional<std::string_view> after) {
   std::scoped_lock state_guard(*read_state_mutex_);
   if (transaction_manager_ == nullptr) {
-    return;
+    return Status::kSuccess;
   }
   // Invalidate every shard's cached entries for this generation: any worker
   // under this transaction that reads after the new version registers must
@@ -1181,7 +1220,7 @@ void Transaction::RegisterVersionWrite(const RowPosition& rp,
   // older epoch are simply skipped; they are never freed out from under
   // their readers.
   write_epoch_.fetch_add(1, std::memory_order_release);
-  transaction_manager_->RegisterVersionWrite(*this, rp, before, after);
+  return transaction_manager_->RegisterVersionWrite(*this, rp, before, after);
   // Only read-only transactions populate their thread-local cache, and this
   // write path cannot be one; the epoch bump above invalidates every shard.
 }
@@ -1294,10 +1333,19 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
   }
   DebugSetPhase("wal-append");
   const UnwindGuard clear_phase([&] { DebugSetPhase(nullptr); });
-  LogRecord record = lr;
-  record.prev_lsn = prev_lsn_.load(std::memory_order_relaxed);
-  serialization_scratch_.clear();
-  record.SerializeTo(serialization_scratch_);
+  LogRecord record;
+  try {
+    record = lr;
+    record.prev_lsn = prev_lsn_.load(std::memory_order_relaxed);
+    serialization_scratch_.clear();
+    record.SerializeTo(serialization_scratch_);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory preparing WAL log record");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "WAL log record exceeds maximum size");
+  }
   const size_t rec_bytes = serialization_scratch_.size();
   RETURN_IF_FAIL(transaction_manager_->logger_->CheckAppendSize(rec_bytes));
   // Reserve the serialized record before advancing the WAL. A transaction

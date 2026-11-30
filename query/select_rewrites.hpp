@@ -420,6 +420,7 @@ bool PreAggregateSurrogateKeyBeforeRollup(SelectStatement* outer,
 // `m >= 2` into a single branch `SUM(expr) * m` (Snowflake BI / PBench).
 // Lean: CloudBI/NestedBI.lean (sound_FlattenSum, sound_BranchHistogram).
 bool FoldNestedSumUnionAllBranches(SelectStatement* select);
+bool SplitScalarAvgOverUnionAll(SelectStatement* select);
 
 }  // namespace tinylamb
 

@@ -482,17 +482,17 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
       switch (unary.Op()) {
         case UnaryOperation::kIsNull:
         case UnaryOperation::kIsNotNull:
-        case UnaryOperation::kNot:
           return SchemaBoundExprType{.type = ValueType::kInt64};
+        case UnaryOperation::kNot:
         case UnaryOperation::kIsTrue:
         case UnaryOperation::kIsNotTrue:
         case UnaryOperation::kIsFalse:
         case UnaryOperation::kIsNotFalse:
-          // T3698: TryEvaluateUnary rejects any INT64 outside {0, 1} with
-          // "IS TRUE/FALSE requires a BOOL operand". Because the engine
-          // carries BOOL as kInt64 without a distinct schema ValueType, only a
-          // NULL operand (or a constant already evaluated above) is statically
-          // guaranteed not to throw.
+          // T3698 / #38076: TryEvaluateUnary rejects any INT64 outside {0, 1}
+          // (and any non-INT64) for NOT and IS [NOT] TRUE/FALSE. Because the
+          // engine carries BOOL as kInt64 without a distinct schema ValueType,
+          // only a NULL operand (or a constant already evaluated above) is
+          // statically guaranteed not to throw.
           if (ct->type == ValueType::kNull) {
             return SchemaBoundExprType{.type = ValueType::kInt64};
           }
@@ -865,10 +865,9 @@ bool ExpressionCannotThrow(const Expression& expression) {  // NOLINT
       switch (unary.Op()) {
         case UnaryOperation::kIsNull:
         case UnaryOperation::kIsNotNull:
-        case UnaryOperation::kNot:
           return ExpressionCannotThrow(unary.Child());
         default:
-          return false;  // IS TRUE family, unary minus
+          return false;  // NOT, IS TRUE family, unary minus, bitwise not
       }
     }
     case TypeTag::kInExp: {
@@ -1727,11 +1726,19 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               operation != BinaryOperation::kOr) {
             return Expression{};
           }
+          const Expression& left = bindings.at("left");
+          const Expression& right = bindings.at("right");
+          // Pushing NOT onto statically non-BOOL operands of AND/OR would
+          // introduce "NOT requires a BOOL operand" errors not present in the
+          // original expression.
+          if (StaticallyNonBoolean(left) || StaticallyNonBoolean(right)) {
+            return Expression{};
+          }
           return BinaryExpressionExp(
-              UnaryExpressionExp(bindings.at("left"), UnaryOperation::kNot),
+              UnaryExpressionExp(left, UnaryOperation::kNot),
               operation == BinaryOperation::kAnd ? BinaryOperation::kOr
                                                  : BinaryOperation::kAnd,
-              UnaryExpressionExp(bindings.at("right"), UnaryOperation::kNot));
+              UnaryExpressionExp(right, UnaryOperation::kNot));
         }));
     // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
     //   (case_and_if_pushdown_rules_sound)

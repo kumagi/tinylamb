@@ -1427,4 +1427,89 @@ TEST_F(CatalogTest, RenameColumnAllowsOutputAliasInOrderGroupHavingQualify) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(CatalogTest, RenameColumnAllowsFunctionNameAndTypeConstructorInView) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema schema("fn_kw_tbl", {Column("max", ValueType::kInt64),
+                              Column("date", ValueType::kInt64),
+                              Column("a", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_fn_kw", "SELECT MAX(a), DATE '2026-01-01' FROM fn_kw_tbl"));
+
+  EXPECT_EQ(rs_->RenameColumn(ctx, "fn_kw_tbl", "a", "a2"), Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "fn_kw_tbl", "max", "m"));
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "fn_kw_tbl", "date", "d"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(CatalogTest, RenameColumnScopesSetOperationBranchesInView) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema t_schema("setop_t", {Column("x", ValueType::kInt64),
+                              Column("a", ValueType::kInt64)});
+  Schema u_schema("setop_u", {Column("x", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, t_schema).GetStatus());
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, u_schema).GetStatus());
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_setop", "SELECT a FROM setop_t UNION ALL SELECT x FROM setop_u"));
+
+  EXPECT_EQ(rs_->RenameColumn(ctx, "setop_t", "a", "a2"), Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "setop_t", "x", "y"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(CatalogTest, RenameColumnAllowsDerivedTableOutputAliasInView) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema schema("drv_alias_tbl", {Column("x", ValueType::kInt64),
+                                  Column("b", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_drv_alias",
+      "SELECT d.x FROM (SELECT b AS x FROM drv_alias_tbl) AS d"));
+
+  EXPECT_EQ(rs_->RenameColumn(ctx, "drv_alias_tbl", "b", "b2"),
+            Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "drv_alias_tbl", "x", "y"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(CatalogTest, ViewNameDoesNotCollideWithViewIndexKey) {
+  TransactionContext ctx = rs_->BeginContext();
+  const std::string tricky_name("\x01__index", 8);
+  ASSERT_SUCCESS(rs_->PutViewDefinition(ctx, tricky_name, "SELECT 1 AS a"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext reader = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::string, def,
+                        rs_->GetViewDefinition(reader, tricky_name));
+  EXPECT_EQ(def, "SELECT 1 AS a");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, names,
+                        rs_->ListViewDefinitions(reader));
+  EXPECT_NE(std::ranges::find(names, tricky_name), names.end());
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(CatalogTest, ImplicitAbortViaPreCommitClearsThreadStatsCache) {
+  TransactionContext setup = rs_->BeginContext();
+  Schema schema("stats_abort_tbl", {Column("id", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(setup, schema).GetStatus());
+  ASSERT_SUCCESS(rs_->RefreshStatistics(setup, "stats_abort_tbl"));
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext writer = rs_->BeginContext();
+  TableStatistics fake = TableStatistics(schema).ScaleToRows(999999);
+  ASSERT_SUCCESS(rs_->UpdateStatistics(writer, "stats_abort_tbl", fake));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, during,
+                        writer.GetStats("stats_abort_tbl"));
+  EXPECT_EQ(during->Rows(), 999999U);
+
+  writer.txn_.MarkFailed();
+  EXPECT_NE(writer.PreCommit(), Status::kSuccess);
+
+  TransactionContext after = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, post,
+                        after.GetStats("stats_abort_tbl"));
+  EXPECT_EQ(post->Rows(), 0U);
+  ASSERT_SUCCESS(after.PreCommit());
+}
+
 }  // namespace tinylamb

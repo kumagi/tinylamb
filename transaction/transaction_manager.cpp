@@ -499,9 +499,22 @@ void TransactionManager::GcWorkerLoop() {
     }
     mvcc::GcSweepWakeupFence next_fence;
     bool next_fence_valid = false;
-    GarbageCollectVersions(&next_fence, &next_fence_valid);
-    last_fence = next_fence;
-    has_fence = next_fence_valid;
+    try {
+      GarbageCollectVersions(&next_fence, &next_fence_valid);
+      last_fence = next_fence;
+      has_fence = next_fence_valid;
+    } catch (const std::exception& ex) {
+      LOG(WARN) << "GcWorkerLoop: GarbageCollectVersions failed: " << ex.what();
+      has_fence = false;
+      retained_versions = true;
+      continue;
+    } catch (...) {
+      LOG(WARN) << "GcWorkerLoop: GarbageCollectVersions failed with unknown "
+                   "exception";
+      has_fence = false;
+      retained_versions = true;
+      continue;
+    }
     retained_versions =
         std::ranges::any_of(page_chain_counts_, [](const auto& count) {
           return count.load(std::memory_order_relaxed) != 0;
@@ -695,6 +708,11 @@ Status TransactionManager::PreCommit(Transaction& txn,
     }
     if (append_failed) {
       release_layout_guards();
+      // Announce unwind and remove wait-for edges BEFORE physical undo,
+      // mirroring Abort() so waiters holding page latches needed by undo
+      // wake up immediately instead of riding the escape-hatch timeout.
+      txn.MarkAbortStarted();
+      RemoveWaitForEdgesOf(txn.ID());
       // Same exception discipline as Abort(): the undo replay can throw
       // (e.g. std::bad_alloc while restoring an image), and PreCommit's
       // callers only understand a Status. Finish the cleanup regardless.
@@ -707,7 +725,6 @@ Status TransactionManager::PreCommit(Transaction& txn,
           fail_stop_.store(true, std::memory_order_release);
         }
       }
-      RemoveWaitForEdgesOf(txn.ID());
       try {
         AbortVersions(txn);
       } catch (...) {  // NOLINT(bugprone-empty-catch)
@@ -906,6 +923,19 @@ Status TransactionManager::Abort(Transaction& txn) {
     // hatch while holding a page latch this undo walk needs.
     txn.MarkAbortStarted();
     RemoveWaitForEdgesOf(txn.ID());
+    if (!txn.IsReadOnly()) {
+      try {
+        ApplyTransactionAbortRecords(txn);
+      } catch (const std::exception& error) {
+        LOG(ERROR) << "ApplyTransactionAbortRecords threw in fail-stop for "
+                      "transaction "
+                   << txn.ID() << ": " << error.what();
+      } catch (...) {
+        LOG(ERROR) << "ApplyTransactionAbortRecords threw in fail-stop for "
+                      "transaction "
+                   << txn.ID();
+      }
+    }
     try {
       AbortVersions(txn);
     } catch (const std::exception& error) {
@@ -2262,6 +2292,11 @@ bool TransactionManager::HasVersionChain(const RowPosition& rp) const {
 }
 
 bool TransactionManager::HasPageVersionChains(page_id_t pid) const {
+  if (fail_stop_.load(std::memory_order_acquire)) {
+    // When fail-stopped, physical pages may contain un-undone dirty bytes;
+    // disable read-only physical fast paths so readers stay on MVCC paths.
+    return true;
+  }
   const size_t chain_shard_index = PageChainShardIndex(pid);
   if (page_chain_counts_[chain_shard_index].load(std::memory_order_acquire) ==
       0) {
@@ -2395,19 +2430,35 @@ bool TransactionManager::IsAborting(txn_id_t id) const {
          found->second->IsAbortStarted();
 }
 
-void TransactionManager::RegisterVersionWrite(
+Status TransactionManager::RegisterVersionWrite(
     Transaction& txn, const RowPosition& rp,
     std::optional<std::string_view> before,
     std::optional<std::string_view> after) {
-  std::optional<std::string> before_copy =
-      before ? std::optional<std::string>(std::string(*before)) : std::nullopt;
-  std::optional<std::string> after_copy =
-      after ? std::optional<std::string>(std::string(*after)) : std::nullopt;
+  std::optional<std::string> before_copy;
+  std::optional<std::string> after_copy;
+  try {
+    if (before) {
+      before_copy.emplace(*before);
+    }
+    if (after) {
+      after_copy.emplace(*after);
+    }
+  } catch (...) {
+    return StatusFromCurrentException(
+        "failed to allocate MVCC version payload");
+  }
   bool should_spill = false;
   {
     VersionShard& shard = version_shards_[VersionShardIndex(rp)];
     std::scoped_lock lock(shard.mutex);
-    VersionChain& chain = GetOrCreateVersionChain(shard, rp);
+    VersionChain* chain_ptr = nullptr;
+    try {
+      chain_ptr = &GetOrCreateVersionChain(shard, rp);
+    } catch (...) {
+      return StatusFromCurrentException(
+          "failed to allocate MVCC version chain");
+    }
+    VersionChain& chain = *chain_ptr;
     if (chain.committed.empty()) {
       CommittedVersion base;
       base.begin_ts = 0;
@@ -2417,24 +2468,27 @@ void TransactionManager::RegisterVersionWrite(
         chain.committed.push_back(std::move(base));
       } catch (...) {
         AssignInlinePayload(&base.payload, std::nullopt);
-        fail_stop_.store(true, std::memory_order_release);
-        return;
+        return StatusFromCurrentException(
+            "failed to append MVCC base committed version");
       }
     }
     // AddWriteSet reserves the pending slot before the physical image changes.
     // Reaching this function without that reservation is an invariant breach.
     if (!chain.pending.has_value()) {
       LOG(ERROR) << "RegisterVersionWrite without reserved write intent";
-      // This function returns void, so fail closed instead of relying on an
-      // assert() that disappears in NDEBUG builds: continuing without the
-      // reservation would let a later publication skip AcquireWriteIntent.
+      // Fail closed instead of relying on an assert() that disappears in
+      // NDEBUG builds: continuing without the reservation would let a later
+      // publication skip AcquireWriteIntent.
       fail_stop_.store(true, std::memory_order_release);
-      return;
+      return SafeStatusError(
+          StatusCode::kCorrupt,
+          "RegisterVersionWrite without reserved write intent");
     }
     if (chain.pending->owner != txn.ID()) {
       LOG(ERROR) << "RegisterVersionWrite intent owner mismatch";
       fail_stop_.store(true, std::memory_order_release);
-      return;
+      return SafeStatusError(StatusCode::kCorrupt,
+                             "RegisterVersionWrite intent owner mismatch");
     }
     AssignInlinePayload(&chain.pending->payload, std::move(after_copy));
     chain.pending->staged = true;
@@ -2445,6 +2499,7 @@ void TransactionManager::RegisterVersionWrite(
   if (should_spill) {
     MaybeSpillColdVersionPayloads();
   }
+  return Status::kSuccess;
 }
 
 void TransactionManager::MarkPendingIndexMutation(page_id_t index_root) {
@@ -3240,7 +3295,7 @@ void TransactionManager::ResetActiveVersionSegmentIfIdle() noexcept {
   active_version_segment_bytes_ = 0;
 }
 
-void TransactionManager::MaybeSpillColdVersionPayloads() {
+void TransactionManager::MaybeSpillColdVersionPayloads() noexcept {
   if (version_payload_resident_bytes_.load(std::memory_order_relaxed) <=
       EffectiveVersionSpillThresholdBytes()) {
     return;
@@ -3257,7 +3312,19 @@ void TransactionManager::MaybeSpillColdVersionPayloads() {
     ~Guard() { flag.store(false, std::memory_order_release); }
     std::atomic<bool>& flag;
   } guard{version_spill_running_};
-  SpillColdVersionPayloadsLockedSweep();
+  try {
+    SpillColdVersionPayloadsLockedSweep();
+  } catch (const std::exception& ex) {
+    // Best-effort memory relief: inline payloads remain intact in the version
+    // chains, so a spill allocation/I/O exception must never terminate the GC
+    // thread, fail-stop an already-published commit, or escape a Status
+    // boundary.
+    LOG(WARN) << "MaybeSpillColdVersionPayloads skipped after exception: "
+              << ex.what();
+  } catch (...) {
+    LOG(WARN) << "MaybeSpillColdVersionPayloads skipped after unknown "
+                 "exception";
+  }
 }
 
 void TransactionManager::SpillColdVersionPayloadsLockedSweep() {
@@ -3506,34 +3573,40 @@ bool TransactionManager::HoldsWriteIntent(const Transaction& txn,
 
 bool TransactionManager::ReadWalRecordAt(lsn_t lsn, LogRecord* dst,
                                          size_t* bytes_read_out) const {
-  if (logger_ != nullptr) {
-    std::array<char, 8> hdr{};
-    if (logger_->TryCopyBuffered(lsn, hdr.data(), hdr.size())) {
-      uint16_t magic = 0;
-      uint16_t version = 0;
-      uint32_t total_len = 0;
-      std::memcpy(&magic, hdr.data(), sizeof(magic));
-      std::memcpy(&version, hdr.data() + 2, sizeof(version));
-      std::memcpy(&total_len, hdr.data() + 4, sizeof(total_len));
-      if (magic == LogRecord::kLogRecordMagic &&
-          version == LogRecord::kCurrentVersion && total_len >= 30 &&
-          total_len <= Logger::kMaxRecordSize) {
-        std::string buf(total_len, '\0');
-        if (logger_->TryCopyBuffered(lsn, buf.data(), total_len) &&
-            dst->Deserialize(buf.data(), total_len) == total_len) {
-          if (bytes_read_out != nullptr) {
-            *bytes_read_out = total_len;
+  try {
+    if (logger_ != nullptr) {
+      std::array<char, 8> hdr{};
+      if (logger_->TryCopyBuffered(lsn, hdr.data(), hdr.size())) {
+        uint16_t magic = 0;
+        uint16_t version = 0;
+        uint32_t total_len = 0;
+        std::memcpy(&magic, hdr.data(), sizeof(magic));
+        std::memcpy(&version, hdr.data() + 2, sizeof(version));
+        std::memcpy(&total_len, hdr.data() + 4, sizeof(total_len));
+        if (magic == LogRecord::kLogRecordMagic &&
+            version == LogRecord::kCurrentVersion && total_len >= 30 &&
+            total_len <= Logger::kMaxRecordSize) {
+          std::string buf(total_len, '\0');
+          if (logger_->TryCopyBuffered(lsn, buf.data(), total_len) &&
+              dst->Deserialize(buf.data(), total_len) == total_len) {
+            if (bytes_read_out != nullptr) {
+              *bytes_read_out = total_len;
+            }
+            return true;
           }
-          return true;
         }
       }
     }
-  }
-  if (recovery_ != nullptr && recovery_->ReadLog(lsn, dst)) {
-    if (bytes_read_out != nullptr) {
-      *bytes_read_out = dst->Size();
+    if (recovery_ != nullptr && recovery_->ReadLog(lsn, dst)) {
+      if (bytes_read_out != nullptr) {
+        *bytes_read_out = dst->Size();
+      }
+      return true;
     }
-    return true;
+  } catch (const std::bad_alloc&) {
+    return false;
+  } catch (const std::exception&) {
+    return false;
   }
   return false;
 }
@@ -3595,46 +3668,52 @@ bool TransactionManager::WalkWalRecordsForward(
     txn_id_t owner, lsn_t first_lsn, lsn_t end_lsn,
     const std::function<void(lsn_t, LogRecord&)>& on_record,
     const char* caller_name) const {
-  lsn_t cur = first_lsn;
-  LogRecord record;
-  while (cur < end_lsn) {
-    lsn_t next_cur = 0;
-    size_t bytes_read = 0;
-    if (ReadWalRecordAt(cur, &record, &bytes_read)) {
-      next_cur = cur + static_cast<lsn_t>(bytes_read);
-      RecordWalRereadBytes(bytes_read);
-      if (record.owner == owner) {
-        on_record(cur, record);
-      }
-    } else if (recovery_ != nullptr) {
-      const auto step =
-          recovery_->ReadWalRecordForward(cur, &record, &next_cur);
-      if (step == RecoveryManager::WalScanStep::kRecord) {
-        RecordWalRereadBytes(record.Size());
+  try {
+    lsn_t cur = first_lsn;
+    LogRecord record;
+    while (cur < end_lsn) {
+      lsn_t next_cur = 0;
+      size_t bytes_read = 0;
+      if (ReadWalRecordAt(cur, &record, &bytes_read)) {
+        next_cur = cur + static_cast<lsn_t>(bytes_read);
+        RecordWalRereadBytes(bytes_read);
         if (record.owner == owner) {
           on_record(cur, record);
         }
-      } else if (step != RecoveryManager::WalScanStep::kPaddingSkip) {
-        // T4225: name corruption explicitly so operators can locate and
-        // retire the damaged segment instead of guessing from a generic
-        // walk failure.
-        LOG(ERROR) << caller_name
-                   << (step == RecoveryManager::WalScanStep::kCorrupt
-                           ? " hit corrupt WAL record"
-                           : " failed")
-                   << " at LSN " << cur << " (end=" << end_lsn << ") for txn "
-                   << owner;
+      } else if (recovery_ != nullptr) {
+        const auto step =
+            recovery_->ReadWalRecordForward(cur, &record, &next_cur);
+        if (step == RecoveryManager::WalScanStep::kRecord) {
+          RecordWalRereadBytes(record.Size());
+          if (record.owner == owner) {
+            on_record(cur, record);
+          }
+        } else if (step != RecoveryManager::WalScanStep::kPaddingSkip) {
+          // T4225: name corruption explicitly so operators can locate and
+          // retire the damaged segment instead of guessing from a generic
+          // walk failure.
+          LOG(ERROR) << caller_name
+                     << (step == RecoveryManager::WalScanStep::kCorrupt
+                             ? " hit corrupt WAL record"
+                             : " failed")
+                     << " at LSN " << cur << " (end=" << end_lsn << ") for txn "
+                     << owner;
+          return false;
+        }
+      } else {
         return false;
       }
-    } else {
-      return false;
+      if (next_cur <= cur) {
+        return false;
+      }
+      cur = next_cur;
     }
-    if (next_cur <= cur) {
-      return false;
-    }
-    cur = next_cur;
+    return true;
+  } catch (const std::bad_alloc&) {
+    return false;
+  } catch (const std::exception&) {
+    return false;
   }
-  return true;
 }
 
 Status TransactionManager::ApplyTransactionCommitRecords(Transaction& txn,

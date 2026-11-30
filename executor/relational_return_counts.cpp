@@ -1206,15 +1206,31 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                               fdim_filters[1].fact_col};
   std::ranges::sort(cs_cols);
   cs_cols.erase(std::ranges::unique(cs_cols).begin(), cs_cols.end());
-  auto cs_store = GetOrBuildLSTableStore(context.txn_, *tables[*fact_idx], true,
-                                         &cs_cols, /*allow_block_lazy=*/false);
-  if (!cs_store || cs_store->blocks.empty()) {
-    return std::optional<Relation>{};
+  std::shared_ptr<const TlcsFile> cs_tlcs =
+      ResolveCleanBackingTlcs(*tables[*fact_idx], context);
+  std::shared_ptr<const LSTableStore> cs_store =
+      cs_tlcs ? cs_tlcs->ResidentStore() : nullptr;
+  const bool cs_use_tlcs =
+      (cs_tlcs != nullptr && cs_store == nullptr && cs_tlcs->BlockCount() > 0);
+  if (!cs_use_tlcs && !cs_store) {
+    cs_store = GetOrBuildLSTableStore(context.txn_, *tables[*fact_idx], true,
+                                      &cs_cols, /*allow_block_lazy=*/false);
   }
-  for (slot_t c : cs_cols) {
-    if (!cs_store->HasColumn(c)) {
+  if (!cs_use_tlcs) {
+    if (!cs_store || cs_store->blocks.empty()) {
       return std::optional<Relation>{};
     }
+    for (slot_t c : cs_cols) {
+      if (!cs_store->HasColumn(c)) {
+        return std::optional<Relation>{};
+      }
+    }
+  }
+  const Schema& cs_schema = tables[*fact_idx]->GetSchema();
+  std::vector<size_t> cs_col_pos(cs_schema.ColumnCount(),
+                                 std::numeric_limits<size_t>::max());
+  for (size_t i = 0; i < cs_cols.size(); ++i) {
+    cs_col_pos[cs_cols[i]] = i;
   }
 
   struct LiveSale {
@@ -1226,88 +1242,135 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     int64_t ret_k2{0};
     int64_t ret_mult{1};
   };
-  const size_t cs_blocks = cs_store->blocks.size();
+  const size_t cs_blocks =
+      cs_use_tlcs ? cs_tlcs->BlockCount() : cs_store->blocks.size();
   const size_t cs_workers = std::max<size_t>(1, ParallelWorkerCount(cs_blocks));
   std::vector<std::vector<LiveSale>> worker_sales(cs_workers);
   std::atomic<bool> qty_overflow{false};
+  std::atomic<bool> cs_decode_failed{false};
+  auto col_int_at = [](const auto& col, uint32_t row) noexcept -> int64_t {
+    if constexpr (requires { col.IntAt(row); }) {
+      return col.IntAt(row);
+    } else {
+      return col.int_cells[row];
+    }
+  };
   auto scan_cs = [&](size_t w) {
     auto& out_vec = worker_sales[w];
+    std::vector<uint8_t> io_scratch;
+    TlcsFile::DecodedBlock decoded;
     for (size_t b = w; b < cs_blocks; b += cs_workers) {
-      const LSTablePageBlock& blk = cs_store->blocks[b];
-      const uint32_t nr = blk.row_count;
+      if (qty_overflow.load(std::memory_order_relaxed) ||
+          cs_decode_failed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      uint32_t nr = 0;
+      if (cs_use_tlcs) {
+        int64_t bmin = 0;
+        int64_t bmax = 0;
+        if (cs_tlcs->BlockIntBounds(static_cast<uint32_t>(b), fact_d1_slot,
+                                    &bmin, &bmax) &&
+            (bmax < d1_min_sk || bmin > d1_max_sk)) {
+          continue;
+        }
+        if (!cs_tlcs
+                 ->DecodeBlockColumns(
+                     static_cast<uint32_t>(b), cs_cols, cs_schema, &decoded,
+                     /*materialize_dict_ints=*/true, &io_scratch,
+                     /*allow_zero_copy_cache=*/true)
+                 .ok()) {
+          cs_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        nr = decoded.row_count;
+      } else {
+        nr = cs_store->blocks[b].row_count;
+      }
       if (nr == 0) {
         continue;
       }
-      const LSTableColumnBlock& c_d1 = blk.columns[fact_d1_slot];
-      if (c_d1.has_min_max &&
-          (c_d1.max_int < d1_min_sk || c_d1.min_int > d1_max_sk)) {
-        continue;
-      }
-      const LSTableColumnBlock& c_d3 = blk.columns[fact_d3_slot];
-      const LSTableColumnBlock& c_it = blk.columns[fact_item_slot];
-      const LSTableColumnBlock& c_qt = blk.columns[fact_qty_slot];
-      const LSTableColumnBlock& c_pr = blk.columns[fact_promo_slot];
-      const LSTableColumnBlock& c_r1 = blk.columns[fact_ret_k1_slot];
-      const LSTableColumnBlock& c_r2 = blk.columns[fact_ret_k2_slot];
-      const LSTableColumnBlock& c_f0 = blk.columns[fdim_filters[0].fact_col];
-      const LSTableColumnBlock& c_f1 = blk.columns[fdim_filters[1].fact_col];
-      for (uint32_t r = 0; r < nr; ++r) {
-        if ((c_d1.has_null && c_d1.IsNull(r)) ||
-            (c_d3.has_null && c_d3.IsNull(r)) ||
-            (c_it.has_null && c_it.IsNull(r)) ||
-            (c_qt.has_null && c_qt.IsNull(r)) ||
-            (c_f0.has_null && c_f0.IsNull(r)) ||
-            (c_f1.has_null && c_f1.IsNull(r))) {
-          continue;
-        }
-        const D1Info* d1i = lookup_d1(c_d1.IntAt(r));
-        if (d1i == nullptr) {
-          continue;
-        }
-        if (!fdim_filters[0].Match(c_f0.IntAt(r)) ||
-            !fdim_filters[1].Match(c_f1.IntAt(r))) {
-          continue;
-        }
-        const int64_t d3dt = lookup_d3(c_d3.IntAt(r));
-        if (d3dt == kMissingInt || d3dt <= d1i->date_val + date_delta_days) {
-          continue;
-        }
-        const int64_t isk = c_it.IntAt(r);
-        if (item_map.Find(isk) == nullptr) {
-          continue;
-        }
-        int64_t pc = 0;
-        if (!(c_pr.has_null && c_pr.IsNull(r))) {
-          if (const int64_t* p = promo_cnt.Find(c_pr.IntAt(r))) {
-            pc = *p;
-          }
-        }
-        const bool r1_null = c_r1.has_null && c_r1.IsNull(r);
-        const bool r2_null = c_r2.has_null && c_r2.IsNull(r);
-        const __int128 scaled = static_cast<__int128>(c_qt.IntAt(r)) *
-                                static_cast<__int128>(qty_scale);
-        if (scaled <
-                static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
-            scaled >
-                static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
-          qty_overflow.store(true, std::memory_order_relaxed);
+      auto process_cs = [&](const auto& get_col) {
+        const auto& c_d1 = get_col(fact_d1_slot);
+        if (!cs_use_tlcs && c_d1.has_min_max &&
+            (c_d1.max_int < d1_min_sk || c_d1.min_int > d1_max_sk)) {
           return;
         }
-        LiveSale ls;
-        ls.item_sk = isk;
-        ls.week_seq = d1i->week_seq;
-        ls.qty_limit = static_cast<int64_t>(scaled);
-        ls.promo_cnt_val = pc;
-        ls.ret_k1 =
-            r1_null ? std::numeric_limits<int64_t>::min() : c_r1.IntAt(r);
-        ls.ret_k2 =
-            r2_null ? std::numeric_limits<int64_t>::min() : c_r2.IntAt(r);
-        out_vec.push_back(ls);
+        const auto& c_d3 = get_col(fact_d3_slot);
+        const auto& c_it = get_col(fact_item_slot);
+        const auto& c_qt = get_col(fact_qty_slot);
+        const auto& c_pr = get_col(fact_promo_slot);
+        const auto& c_r1 = get_col(fact_ret_k1_slot);
+        const auto& c_r2 = get_col(fact_ret_k2_slot);
+        const auto& c_f0 = get_col(fdim_filters[0].fact_col);
+        const auto& c_f1 = get_col(fdim_filters[1].fact_col);
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((c_d1.has_null && c_d1.IsNull(r)) ||
+              (c_d3.has_null && c_d3.IsNull(r)) ||
+              (c_it.has_null && c_it.IsNull(r)) ||
+              (c_qt.has_null && c_qt.IsNull(r)) ||
+              (c_f0.has_null && c_f0.IsNull(r)) ||
+              (c_f1.has_null && c_f1.IsNull(r))) {
+            continue;
+          }
+          const D1Info* d1i = lookup_d1(col_int_at(c_d1, r));
+          if (d1i == nullptr) {
+            continue;
+          }
+          if (!fdim_filters[0].Match(col_int_at(c_f0, r)) ||
+              !fdim_filters[1].Match(col_int_at(c_f1, r))) {
+            continue;
+          }
+          const int64_t d3dt = lookup_d3(col_int_at(c_d3, r));
+          if (d3dt == kMissingInt || d3dt <= d1i->date_val + date_delta_days) {
+            continue;
+          }
+          const int64_t isk = col_int_at(c_it, r);
+          if (item_map.Find(isk) == nullptr) {
+            continue;
+          }
+          int64_t pc = 0;
+          if (!(c_pr.has_null && c_pr.IsNull(r))) {
+            if (const int64_t* p = promo_cnt.Find(col_int_at(c_pr, r))) {
+              pc = *p;
+            }
+          }
+          const bool r1_null = c_r1.has_null && c_r1.IsNull(r);
+          const bool r2_null = c_r2.has_null && c_r2.IsNull(r);
+          const __int128 scaled = static_cast<__int128>(col_int_at(c_qt, r)) *
+                                  static_cast<__int128>(qty_scale);
+          if (scaled <
+                  static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+              scaled >
+                  static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+            qty_overflow.store(true, std::memory_order_relaxed);
+            return;
+          }
+          LiveSale ls;
+          ls.item_sk = isk;
+          ls.week_seq = d1i->week_seq;
+          ls.qty_limit = static_cast<int64_t>(scaled);
+          ls.promo_cnt_val = pc;
+          ls.ret_k1 = r1_null ? std::numeric_limits<int64_t>::min()
+                              : col_int_at(c_r1, r);
+          ls.ret_k2 = r2_null ? std::numeric_limits<int64_t>::min()
+                              : col_int_at(c_r2, r);
+          out_vec.push_back(ls);
+        }
+      };
+      if (cs_use_tlcs) {
+        process_cs([&](slot_t c) -> const TlcsFile::DecodedColumnChunk& {
+          return decoded.Column(cs_col_pos[c]);
+        });
+      } else {
+        process_cs([&](slot_t c) -> const LSTableColumnBlock& {
+          return cs_store->blocks[b].columns[c];
+        });
       }
     }
   };
   if (RunParallelTasks(cs_workers, scan_cs) != Status::kSuccess ||
-      qty_overflow.load(std::memory_order_relaxed)) {
+      qty_overflow.load(std::memory_order_relaxed) ||
+      cs_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
 
@@ -1379,34 +1442,80 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     std::vector<slot_t> ret_cols{ret_k1_slot, ret_k2_slot};
     std::ranges::sort(ret_cols);
     ret_cols.erase(std::ranges::unique(ret_cols).begin(), ret_cols.end());
-    auto ret_store =
-        GetOrBuildLSTableStore(context.txn_, *tables[*ret_idx], true, &ret_cols,
-                               /*allow_block_lazy=*/false);
-    if (!ret_store) {
+    std::shared_ptr<const TlcsFile> ret_tlcs =
+        ResolveCleanBackingTlcs(*tables[*ret_idx], context);
+    std::shared_ptr<const LSTableStore> ret_store =
+        ret_tlcs ? ret_tlcs->ResidentStore() : nullptr;
+    const bool ret_use_tlcs = (ret_tlcs != nullptr && ret_store == nullptr &&
+                               ret_tlcs->BlockCount() > 0);
+    if (!ret_use_tlcs && !ret_store) {
+      ret_store = GetOrBuildLSTableStore(context.txn_, *tables[*ret_idx], true,
+                                         &ret_cols, /*allow_block_lazy=*/false);
+    }
+    if (!ret_use_tlcs && !ret_store) {
       return std::optional<Relation>{};
     }
-    const size_t r_blocks = ret_store->blocks.size();
+    const Schema& ret_schema = tables[*ret_idx]->GetSchema();
+    const size_t ret_k1_pos = static_cast<size_t>(std::distance(
+        ret_cols.begin(), std::ranges::find(ret_cols, ret_k1_slot)));
+    const size_t ret_k2_pos = static_cast<size_t>(std::distance(
+        ret_cols.begin(), std::ranges::find(ret_cols, ret_k2_slot)));
+    const size_t r_blocks =
+        ret_use_tlcs ? ret_tlcs->BlockCount() : ret_store->blocks.size();
     const size_t r_workers = std::max<size_t>(1, ParallelWorkerCount(r_blocks));
     std::vector<std::vector<int64_t>> worker_hits(r_workers);
+    std::atomic<bool> ret_decode_failed{false};
     auto scan_ret = [&](size_t w) {
       auto& hits = worker_hits[w];
+      std::vector<uint8_t> io_scratch;
+      TlcsFile::DecodedBlock decoded;
       for (size_t b = w; b < r_blocks; b += r_workers) {
-        const LSTablePageBlock& blk = ret_store->blocks[b];
-        const uint32_t nr = blk.row_count;
-        const LSTableColumnBlock& c1 = blk.columns[ret_k1_slot];
-        const LSTableColumnBlock& c2 = blk.columns[ret_k2_slot];
-        for (uint32_t r = 0; r < nr; ++r) {
-          if ((c1.has_null && c1.IsNull(r)) || (c2.has_null && c2.IsNull(r))) {
-            continue;
+        if (ret_decode_failed.load(std::memory_order_relaxed)) {
+          return;
+        }
+        if (ret_use_tlcs) {
+          if (!ret_tlcs
+                   ->DecodeBlockColumns(
+                       static_cast<uint32_t>(b), ret_cols, ret_schema, &decoded,
+                       /*materialize_dict_ints=*/true, &io_scratch,
+                       /*allow_zero_copy_cache=*/true)
+                   .ok()) {
+            ret_decode_failed.store(true, std::memory_order_relaxed);
+            return;
           }
-          auto pk = pack_pair(c1.IntAt(r), c2.IntAt(r));
-          if (pk && ret_counts.Find(*pk) != nullptr) {
-            hits.push_back(*pk);
+          const uint32_t nr = decoded.row_count;
+          const auto& c1 = decoded.Column(ret_k1_pos);
+          const auto& c2 = decoded.Column(ret_k2_pos);
+          for (uint32_t r = 0; r < nr; ++r) {
+            if ((c1.has_null && c1.IsNull(r)) ||
+                (c2.has_null && c2.IsNull(r))) {
+              continue;
+            }
+            auto pk = pack_pair(c1.int_cells[r], c2.int_cells[r]);
+            if (pk && ret_counts.Find(*pk) != nullptr) {
+              hits.push_back(*pk);
+            }
+          }
+        } else {
+          const LSTablePageBlock& blk = ret_store->blocks[b];
+          const uint32_t nr = blk.row_count;
+          const LSTableColumnBlock& c1 = blk.columns[ret_k1_slot];
+          const LSTableColumnBlock& c2 = blk.columns[ret_k2_slot];
+          for (uint32_t r = 0; r < nr; ++r) {
+            if ((c1.has_null && c1.IsNull(r)) ||
+                (c2.has_null && c2.IsNull(r))) {
+              continue;
+            }
+            auto pk = pack_pair(c1.IntAt(r), c2.IntAt(r));
+            if (pk && ret_counts.Find(*pk) != nullptr) {
+              hits.push_back(*pk);
+            }
           }
         }
       }
     };
-    if (RunParallelTasks(r_workers, scan_ret) != Status::kSuccess) {
+    if (RunParallelTasks(r_workers, scan_ret) != Status::kSuccess ||
+        ret_decode_failed.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
     }
     for (const auto& hits : worker_hits) {

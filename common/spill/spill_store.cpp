@@ -108,6 +108,7 @@ SpillStore::~SpillStore() {
   segments_.clear();
   free_blocks_.clear();
   active_blocks_ = 0;
+  leaked_blocks_ = 0;
   current_active_bytes_ = 0;
   if (fd_ >= 0) {
     // Best-effort close on an unlinked temp file; a destructor has no caller
@@ -144,21 +145,24 @@ void SpillStore::ReturnBlocksLocked(
   if (blocks.empty()) {
     return;
   }
+  size_t returned_to_free = 0;
   for (const uint32_t blk : blocks) {
     // Callers (DropSegment/Clear and Append's rollback) are noexcept cleanup
     // paths: an escaping std::bad_alloc would terminate the process.  If the
-    // free list cannot grow, leak the remaining physical blocks from the reuse
-    // pool instead; the accounting below still drops every returned block so
-    // the temp-space limit stays honest.
+    // free list cannot grow, record the remaining physical blocks in
+    // `leaked_blocks_` so the temp-space limit stays honest until the store
+    // drains and truncates.
     try {
       free_blocks_.push_back(blk);
+      ++returned_to_free;
     } catch (const std::bad_alloc&) {
       break;
     }
   }
+  leaked_blocks_ += blocks.size() - returned_to_free;
   active_blocks_ =
       active_blocks_ > blocks.size() ? active_blocks_ - blocks.size() : 0;
-  current_active_bytes_ = active_blocks_ * kBlockSize;
+  current_active_bytes_ = (active_blocks_ + leaked_blocks_) * kBlockSize;
 }
 
 void SpillStore::MaybeTruncateWhenEmptyLocked() noexcept {
@@ -169,6 +173,8 @@ void SpillStore::MaybeTruncateWhenEmptyLocked() noexcept {
     return;  // keep the stale byte accounting; the file is still non-empty
   }
   free_blocks_.clear();
+  leaked_blocks_ = 0;
+  current_active_bytes_ = 0;
   next_block_index_ = 0;
   physical_file_bytes_ = 0;
 }
@@ -281,8 +287,9 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     const size_t limit_bytes = EffectiveTempLimitBytes();
     if (limit_bytes > 0) {
       const uint64_t limit_blocks = limit_bytes / kBlockSize;
-      if (active_blocks_ > limit_blocks ||
-          needed_blocks > limit_blocks - active_blocks_) {
+      const uint64_t accounted_blocks = active_blocks_ + leaked_blocks_;
+      if (accounted_blocks > limit_blocks ||
+          needed_blocks > limit_blocks - accounted_blocks) {
         return StatusError(StatusCode::kNoSpace,
                            "spill store temporary space limit exceeded");
       }
@@ -333,7 +340,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
       }
     }
     active_blocks_ += needed_blocks;
-    current_active_bytes_ = active_blocks_ * kBlockSize;
+    current_active_bytes_ = (active_blocks_ + leaked_blocks_) * kBlockSize;
     peak_active_bytes_ = std::max(peak_active_bytes_, current_active_bytes_);
     seg.write_in_progress = true;
     ++active_writes_total_;
@@ -659,8 +666,8 @@ void SpillStore::ReleaseSegmentPageCache(SpillSegmentId id,
     if (fd_ < 0) {
       return;
     }
-    auto it = segments_.find(id);
-    if (it == segments_.end() || it->second.pending_drop) {
+    auto it = self.segments_.find(id);
+    if (it == self.segments_.end() || it->second.pending_drop) {
       return;
     }
     SegmentState& seg = it->second;

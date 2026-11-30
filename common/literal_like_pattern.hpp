@@ -52,6 +52,25 @@ inline bool HasTrailingUnescapedBackslash(std::string_view pattern) noexcept {
   return (trailing % 2) == 1;
 }
 
+// Returns true when `pattern` contains an unescaped `_` wildcard.
+// Matches EscapedLikeMatchUtf8's escape rule: a `\` escapes the immediately
+// following byte, so `\_` is a literal underscore whereas `\\_` has an
+// unescaped `_` wildcard.
+inline bool HasUnescapedLikeUnderscore(std::string_view pattern) noexcept {
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == '\\') {
+      if (i + 1 < pattern.size()) {
+        ++i;
+      }
+      continue;
+    }
+    if (pattern[i] == '_') {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Reference UTF-8 / escape-aware LIKE matcher (semantic ground truth).
 inline bool EscapedLikeMatchUtf8(std::string_view value,
                                  std::string_view pattern) {

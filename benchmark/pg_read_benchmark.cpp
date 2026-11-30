@@ -329,6 +329,7 @@ int main(int argc, char** argv) {
           return;
         }
         while (!stopping.load()) {
+          const bool started_in_window = measuring.load();
           bool server_error = false;
           if (!SendAll(fd, query_message)) {
             errors.fetch_add(1);
@@ -343,7 +344,7 @@ int main(int argc, char** argv) {
             errors.fetch_add(1);
             break;
           }
-          if (measuring.load()) {
+          if (started_in_window && measuring.load()) {
             completed.fetch_add(1);
           }
         }

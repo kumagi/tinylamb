@@ -7499,12 +7499,12 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           // Footer does not carry per-column types, so a kOpDict cell can hold
           // either an int64 dictionary (prm x 8B BE, strictly ascending) or a
           // varchar dictionary (prm x [len u32 BE][bytes], strictly ascending).
-          // Test both layouts independently without short-circuiting:
-          // - if only one tiles [dict_off, dict_end), require that layout's
-          //   entries to be strictly ascending;
-          // - if both tile (e.g. prm 4-byte strings == prm * 8B), require both
-          //   interpretations to be strictly ascending so an unsorted varchar
-          //   dict cannot slip past under an accidental int64 ordering.
+          // Test both layouts independently without short-circuiting, and
+          // accept when at least one layout both tiles [dict_off, dict_end)
+          // and is strictly ascending under that layout. Requiring BOTH when
+          // both tile (e.g. ascending varchar strings whose lengths average 4
+          // bytes so total bytes == prm * 8) falsely rejects valid varchar
+          // dictionaries whose accidental 8B BE int64 reading is unsorted.
           const bool i64_tiles = (dict_end - dict_off == prm * 8);
           bool i64_sorted = i64_tiles;
           if (i64_tiles) {
@@ -7549,9 +7549,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
               str_sorted = false;
             }
           }
-          const bool dict_ok = (i64_tiles || str_tiles) &&
-                               (!i64_tiles || i64_sorted) &&
-                               (!str_tiles || str_sorted);
+          const bool dict_ok =
+              (i64_tiles && i64_sorted) || (str_tiles && str_sorted);
           if (!dict_ok) {
             trace(101, prm);
             return w;

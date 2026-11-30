@@ -2566,8 +2566,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       if (any_ci) {
         for (const Value& element : arr.ArrayElements()) {
           if (!element.IsNull() && element.type == ValueType::kVarChar &&
-              std::string_view(element.value.varchar_value).find('_') !=
-                  std::string_view::npos) {
+              HasUnescapedLikeUnderscore(element.value.varchar_value)) {
             return StatusError(
                 StatusCode::kInvalidArgument,
                 "LIKE pattern has '_' which is not allowed when its operands "
@@ -5492,6 +5491,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                        name_view == "byte_regexp_extract_all"
                            ? CompileCheckedRegex(pat)
                            : CompileCheckedUtf8Regex(pat));
+      if (re.mark_count() > 1) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "REGEXP_EXTRACT_ALL: regular expression contains more than 1 "
+            "capturing group");
+      }
       std::vector<Value> results;
       std::sregex_iterator it(s.begin(), s.end(), re);
       std::sregex_iterator end;
@@ -5563,6 +5568,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       ASSIGN_OR_RETURN(
           std::regex, re,
           byte_mode ? CompileCheckedRegex(pat) : CompileCheckedUtf8Regex(pat));
+      if (re.mark_count() > 1) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "REGEXP_EXTRACT: regular expression contains more than 1 "
+            "capturing group");
+      }
       const char* const search_begin = s.data() + byte_start;
       const char* const search_end = s.data() + s.size();
       std::cregex_iterator it(search_begin, search_end, re);

@@ -27,6 +27,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
@@ -1519,26 +1520,13 @@ size_t Value::DecodeMemcomparableFormatBounded(const char* src, size_t avail) {
       "Value::DecodeMemcomparableFormatBounded");
 }
 
-StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
-  // A StatusOr API must not leave its output half-written on failure. Several
-  // branches set type/collation before decoding the payload; snapshot the
-  // value and restore it unless a successful return marks the decode committed.
-  const Value saved = *this;
-  bool committed = false;
-  struct
-      RestoreOnFailure {  // NOLINT(cppcoreguidelines-special-member-functions):
-                          // scope-owned cleanup.
-    Value& target;
-    const Value& saved;
-    const bool& committed;
-    ~RestoreOnFailure() {
-      if (!committed) {
-        target = saved;
-      }
-    }
-  } restore{.target = *this, .saved = saved, .committed = committed};
-  const auto publish = [&committed](size_t bytes) -> StatusOr<size_t> {
-    committed = true;
+StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
+  // Decode into a local Value and commit via noexcept move-assignment only on
+  // success so failures (including bad_alloc) never leave `*this` half-written
+  // and never allocate inside a destructor.
+  Value decoded;
+  const auto publish = [this, &decoded](size_t bytes) -> StatusOr<size_t> {
+    *this = std::move(decoded);
     return bytes;
   };
 
@@ -1549,19 +1537,18 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
                        "corrupt memcomparable value: empty buffer");
   }
   const auto prefix = static_cast<uint8_t>(*cursor++);
-  collation_ = 0;
+  decoded.collation_ = 0;
   switch (prefix) {
     case static_cast<uint8_t>(ValueType::kNull):
       // Mirror of the 1-byte NULL encoding above: an index key carrying a
       // NULL component decodes back to a NULL value consuming exactly one
       // byte (key-only reads never dereference `value` further).
-      *this = Value();
       return publish(1);
     case static_cast<uint8_t>(ValueType::kInt64): {
-      type = ValueType::kInt64;
-      ASSIGN_OR_RETURN(
-          size_t, len,
-          DecodeMemcomparableFormatInteger(cursor, end, &value.int_value));
+      decoded.type = ValueType::kInt64;
+      ASSIGN_OR_RETURN(size_t, len,
+                       DecodeMemcomparableFormatInteger(
+                           cursor, end, &decoded.value.int_value));
       return publish(len + 1);
     }
     case kMemcomparableInterval: {
@@ -1573,41 +1560,41 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
         cursor += consumed;
       }
       ASSIGN_OR_RETURN(std::string, text, interval.TryToString());
-      *this = Value(std::move(text)).WithInterval();
+      decoded = Value(std::move(text)).WithInterval();
       return publish(static_cast<size_t>(cursor - src.data()));
     }
     case kMemcomparableUint64: {
-      type = ValueType::kInt64;
-      collation_ = 3;
+      decoded.type = ValueType::kInt64;
+      decoded.collation_ = 3;
       if (static_cast<size_t>(end - cursor) < sizeof(uint64_t)) {
         return StatusError(StatusCode::kCorrupt,
                            "corrupt memcomparable uint64: truncated");
       }
       uint64_t loaded = 0;
       ::memcpy(&loaded, cursor, sizeof(loaded));
-      value.int_value = static_cast<int64_t>(be64toh(loaded));
+      decoded.value.int_value = static_cast<int64_t>(be64toh(loaded));
       return publish(sizeof(uint64_t) + 1);
     }
     case static_cast<uint8_t>(ValueType::kDate): {
-      type = ValueType::kDate;
-      ASSIGN_OR_RETURN(
-          size_t, len,
-          DecodeMemcomparableFormatInteger(cursor, end, &value.int_value));
+      decoded.type = ValueType::kDate;
+      ASSIGN_OR_RETURN(size_t, len,
+                       DecodeMemcomparableFormatInteger(
+                           cursor, end, &decoded.value.int_value));
       return publish(len + 1);
     }
     case static_cast<uint8_t>(ValueType::kVarChar): {
-      type = ValueType::kVarChar;
-      ASSIGN_OR_RETURN(
-          size_t, len,
-          DecodeMemcomparableFormatVarchar(cursor, end, &owned_data.Mutable()));
-      value.varchar_value = owned_data;
+      decoded.type = ValueType::kVarChar;
+      ASSIGN_OR_RETURN(size_t, len,
+                       DecodeMemcomparableFormatVarchar(
+                           cursor, end, &decoded.owned_data.Mutable()));
+      decoded.value.varchar_value = decoded.owned_data;
       return publish(len + 1);
     }
     case static_cast<uint8_t>(ValueType::kDouble): {
-      type = ValueType::kDouble;
-      ASSIGN_OR_RETURN(
-          size_t, len,
-          DecodeMemcomparableFormatDouble(cursor, end, &value.double_value));
+      decoded.type = ValueType::kDouble;
+      ASSIGN_OR_RETURN(size_t, len,
+                       DecodeMemcomparableFormatDouble(
+                           cursor, end, &decoded.value.double_value));
       return publish(len + 1);
     }
     case static_cast<uint8_t>(ValueType::kArray): {
@@ -1625,7 +1612,7 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
         DepthGuard() { ++memcmp_decode_depth; }
         ~DepthGuard() { --memcmp_decode_depth; }
       } guard;
-      type = ValueType::kArray;
+      decoded.type = ValueType::kArray;
       const char* p = cursor;
       uint32_t be = 0;
       if (static_cast<size_t>(end - p) < sizeof(be)) {
@@ -1695,15 +1682,18 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) {
         p += advanced;
         elements.push_back(std::move(element));
       }
-      owned_data.SetArray(std::make_unique<ArrayPayload>());
-      owned_data.Array()->element_sql_type = std::move(sql_type);
-      owned_data.Array()->elements = std::move(elements);
+      decoded.owned_data.SetArray(std::make_unique<ArrayPayload>());
+      decoded.owned_data.Array()->element_sql_type = std::move(sql_type);
+      decoded.owned_data.Array()->elements = std::move(elements);
       return publish(static_cast<size_t>(p - cursor) + 1);
     }
     default:
       break;
   }
   return StatusError(StatusCode::kCorrupt, "broken data");
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "out of memory decoding memcomparable value");
 }
 
 bool Value::LessSlow(const Value& rhs) const {

@@ -399,6 +399,9 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
     while (encoded_value.size() == sizeof(uint64_t) &&
            encoded_value ==
                std::string_view(kEmptyList.data(), kEmptyList.size())) {
+      if (CheckTimeoutOnStep()) {
+        return;
+      }
       if (ascending_ && !step_backward) {
         ++iter_;
       } else {
@@ -455,11 +458,11 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward) {
               !txn_.HasPageVersionChains(first_val.pos.page_id)) {
             value_list_.resize(1);
             value_list_[0] = first_val;
-            // operator++ pre-increments value_offset_ before calling
-            // UpdateIteratorState(); use the "unpositioned" sentinel so the
-            // common tail below positions this one-element list at 0 instead
-            // of stepping straight past it on the next ++.
-            value_offset_ = -1;
+            // This fast path returns early (skipping the common tail below), so
+            // position the one-element list directly at 0. That way the next
+            // operator++ increments value_offset_ to 1 == value_list_.size()
+            // and advances to the next key instead of re-emitting element 0.
+            value_offset_ = 0;
             pos_ = first_val.pos;
             include_.Clear();
             ++value_lists_decoded_;

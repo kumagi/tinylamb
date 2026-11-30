@@ -29,6 +29,7 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/columnar_table.hpp"
+#include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
@@ -1103,7 +1104,7 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     }
     const uint64_t part_diff = static_cast<uint64_t>(part_mult.max_k) -
                                static_cast<uint64_t>(part_mult.min_k);
-    if (part_diff < 20000000) {
+    if (part_diff < 64000000) {
       part_mult.arr.assign(static_cast<size_t>(part_diff) + 1, 0);
       part_mult.map.ForEach([&](int64_t k, uint32_t m) {
         part_mult
@@ -1117,18 +1118,29 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   // Step 5: Parallel scan of lineitem rejecting 99%+ rows on
   // part_mult[l_partkey] first, accumulating exact (num, den) weighted totals
   // per l_orderkey (MarketShareWeights_sound).
+  // Prefer direct 2-stage TLCS streaming when lineitem is not already resident.
   std::vector<slot_t> lcols{fact_part_slot, fact_sup_slot, fact_ord_slot,
                             fact_price_slot, fact_disc_slot};
   std::ranges::sort(lcols);
   lcols.erase(std::ranges::unique(lcols).begin(), lcols.end());
-  auto l_store = GetOrBuildLSTableStore(context.txn_, *tables[fact_idx], true,
-                                        &lcols, /*allow_block_lazy=*/false);
-  if (!l_store || l_store->blocks.empty()) {
-    return std::optional<Relation>{};
+  std::shared_ptr<const TlcsFile> l_tlcs =
+      ResolveCleanBackingTlcs(*tables[fact_idx], context);
+  std::shared_ptr<const LSTableStore> l_store =
+      l_tlcs ? l_tlcs->ResidentStore() : nullptr;
+  const bool l_use_tlcs =
+      (l_tlcs != nullptr && l_store == nullptr && l_tlcs->BlockCount() > 0);
+  if (!l_use_tlcs && !l_store) {
+    l_store = GetOrBuildLSTableStore(context.txn_, *tables[fact_idx], true,
+                                     &lcols, /*allow_block_lazy=*/false);
   }
-  for (slot_t c : lcols) {
-    if (!l_store->HasColumn(c)) {
+  if (!l_use_tlcs) {
+    if (!l_store || l_store->blocks.empty()) {
       return std::optional<Relation>{};
+    }
+    for (slot_t c : lcols) {
+      if (!l_store->HasColumn(c)) {
+        return std::optional<Relation>{};
+      }
     }
   }
   const Column& price_col = schemas[fact_idx].GetColumn(fact_price_slot);
@@ -1143,9 +1155,14 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   }
   const bool price_is_dbl = price_col.Type() == ValueType::kDouble;
   const bool disc_is_dbl = disc_col.Type() == ValueType::kDouble;
-  auto double_at = [](const LSTableColumnBlock& col, uint32_t r,
+  auto double_at = [](const auto& col, uint32_t r,
                       bool is_dbl) noexcept -> double {
-    const int64_t bits = col.IntAt(r);
+    int64_t bits = 0;
+    if constexpr (requires { col.IntAt(r); }) {
+      bits = col.IntAt(r);
+    } else {
+      bits = col.int_cells[r];
+    }
     if (!is_dbl) {
       return static_cast<double>(bits);
     }
@@ -1164,12 +1181,120 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
     int64_t orderkey{0};
     ShareTotals tot;
   };
-  const size_t l_blocks = l_store->blocks.size();
+  const size_t l_blocks =
+      l_use_tlcs ? l_tlcs->BlockCount() : l_store->blocks.size();
   const size_t l_workers = std::max<size_t>(1, ParallelWorkerCount(l_blocks));
   std::vector<std::vector<OrderContrib>> worker_lines(l_workers);
+  std::atomic<bool> l_decode_failed{false};
+  std::vector<slot_t> l_stage2_cols{fact_sup_slot, fact_ord_slot,
+                                    fact_price_slot, fact_disc_slot};
+  std::ranges::sort(l_stage2_cols);
+  l_stage2_cols.erase(std::ranges::unique(l_stage2_cols).begin(),
+                      l_stage2_cols.end());
+  const auto l_s2_pos = [&](slot_t c) -> size_t {
+    return static_cast<size_t>(std::distance(
+        l_stage2_cols.begin(), std::ranges::find(l_stage2_cols, c)));
+  };
+  const size_t l_sup_pos = l_s2_pos(fact_sup_slot);
+  const size_t l_ord_pos = l_s2_pos(fact_ord_slot);
+  const size_t l_prc_pos = l_s2_pos(fact_price_slot);
+  const size_t l_dsc_pos = l_s2_pos(fact_disc_slot);
   auto scan_l = [&](size_t w) {
     auto& out_vec = worker_lines[w];
+    std::vector<uint8_t> io_scratch;
+    TlcsFile::DecodedBlock blk_s1;
+    TlcsFile::DecodedBlock blk_s2;
+    std::vector<uint32_t> hit_rows;
+    std::vector<uint32_t> hit_pm;
     for (size_t b = w; b < l_blocks; b += l_workers) {
+      if (l_decode_failed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (l_use_tlcs) {
+        int64_t pmin = 0;
+        int64_t pmax = 0;
+        if (l_tlcs->BlockIntBounds(static_cast<uint32_t>(b), fact_part_slot,
+                                   &pmin, &pmax) &&
+            (pmax < part_mult.min_k || pmin > part_mult.max_k)) {
+          continue;
+        }
+        const std::array<slot_t, 1> s1_cols{fact_part_slot};
+        if (!l_tlcs
+                 ->DecodeBlockColumns(static_cast<uint32_t>(b), s1_cols,
+                                      schemas[fact_idx], &blk_s1,
+                                      /*materialize_dict_ints=*/true,
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
+                 .ok()) {
+          l_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const uint32_t nr = blk_s1.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_pk = blk_s1.Column(0);
+        hit_rows.clear();
+        hit_pm.clear();
+        const int64_t* pk_p = c_pk.int_cells.data();
+        for (uint32_t r = 0; r < nr; ++r) {
+          if (c_pk.has_null && c_pk.IsNull(r)) {
+            continue;
+          }
+          const uint32_t pm = part_mult.Get(pk_p[r]);
+          if (pm != 0) {
+            hit_rows.push_back(r);
+            hit_pm.push_back(pm);
+          }
+        }
+        if (hit_rows.empty()) {
+          continue;
+        }
+        if (!l_tlcs
+                 ->DecodeBlockColumns(static_cast<uint32_t>(b), l_stage2_cols,
+                                      schemas[fact_idx], &blk_s2,
+                                      /*materialize_dict_ints=*/true,
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
+                 .ok()) {
+          l_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const auto& c_sk = blk_s2.Column(l_sup_pos);
+        const auto& c_ok = blk_s2.Column(l_ord_pos);
+        const auto& c_pr = blk_s2.Column(l_prc_pos);
+        const auto& c_ds = blk_s2.Column(l_dsc_pos);
+        for (size_t hi = 0; hi < hit_rows.size(); ++hi) {
+          const uint32_t r = hit_rows[hi];
+          const uint32_t pm = hit_pm[hi];
+          if ((c_sk.has_null && c_sk.IsNull(r)) ||
+              (c_ok.has_null && c_ok.IsNull(r))) {
+            continue;
+          }
+          const N2Mult sw = sup_w.Get(c_sk.int_cells[r]);
+          if (sw.all == 0) {
+            continue;
+          }
+          const bool v_null = (c_pr.has_null && c_pr.IsNull(r)) ||
+                              (c_ds.has_null && c_ds.IsNull(r));
+          ShareTotals st;
+          const uint64_t w_all = static_cast<uint64_t>(pm) * sw.all;
+          const uint64_t w_ch = static_cast<uint64_t>(pm) * sw.chosen;
+          if (v_null) {
+            st.num_cnt = w_all - w_ch;
+          } else {
+            const double vol = double_at(c_pr, r, price_is_dbl) *
+                               (1.0 - double_at(c_ds, r, disc_is_dbl));
+            st.num_sum = static_cast<double>(w_ch) * vol;
+            st.den_sum = static_cast<double>(w_all) * vol;
+            st.num_cnt = w_all;
+            st.den_cnt = w_all;
+          }
+          out_vec.push_back(
+              OrderContrib{.orderkey = c_ok.int_cells[r], .tot = st});
+        }
+        continue;
+      }
       const LSTablePageBlock& blk = l_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -1219,7 +1344,8 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       }
     }
   };
-  if (RunParallelTasks(l_workers, scan_l) != Status::kSuccess) {
+  if (RunParallelTasks(l_workers, scan_l) != Status::kSuccess ||
+      l_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
 
@@ -1256,23 +1382,109 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   std::vector<slot_t> ocols{ord_pk_slot, ord_cust_slot, ord_date_slot};
   std::ranges::sort(ocols);
   ocols.erase(std::ranges::unique(ocols).begin(), ocols.end());
-  auto o_store = GetOrBuildLSTableStore(context.txn_, *tables[ord_idx], true,
-                                        &ocols, /*allow_block_lazy=*/false);
-  if (!o_store || o_store->blocks.empty()) {
-    return std::optional<Relation>{};
+  std::shared_ptr<const TlcsFile> o_tlcs =
+      ResolveCleanBackingTlcs(*tables[ord_idx], context);
+  std::shared_ptr<const LSTableStore> o_store =
+      o_tlcs ? o_tlcs->ResidentStore() : nullptr;
+  const bool o_use_tlcs =
+      (o_tlcs != nullptr && o_store == nullptr && o_tlcs->BlockCount() > 0);
+  if (!o_use_tlcs && !o_store) {
+    o_store = GetOrBuildLSTableStore(context.txn_, *tables[ord_idx], true,
+                                     &ocols, /*allow_block_lazy=*/false);
   }
-  for (slot_t c : ocols) {
-    if (!o_store->HasColumn(c)) {
+  if (!o_use_tlcs) {
+    if (!o_store || o_store->blocks.empty()) {
       return std::optional<Relation>{};
     }
+    for (slot_t c : ocols) {
+      if (!o_store->HasColumn(c)) {
+        return std::optional<Relation>{};
+      }
+    }
   }
+  const auto o_pos = [&](slot_t c) -> size_t {
+    return static_cast<size_t>(
+        std::distance(ocols.begin(), std::ranges::find(ocols, c)));
+  };
+  const size_t o_pk_pos = o_pos(ord_pk_slot);
+  const size_t o_ck_pos = o_pos(ord_cust_slot);
+  const size_t o_dt_pos = o_pos(ord_date_slot);
 
-  const size_t o_blocks = o_store->blocks.size();
+  const size_t o_blocks =
+      o_use_tlcs ? o_tlcs->BlockCount() : o_store->blocks.size();
   const size_t o_workers = std::max<size_t>(1, ParallelWorkerCount(o_blocks));
   std::vector<std::map<int64_t, ShareTotals>> worker_years(o_workers);
+  std::atomic<bool> o_decode_failed{false};
   auto scan_o = [&](size_t w) {
     auto& ym = worker_years[w];
+    std::vector<uint8_t> io_scratch;
+    TlcsFile::DecodedBlock decoded;
     for (size_t b = w; b < o_blocks; b += o_workers) {
+      if (o_decode_failed.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (o_use_tlcs) {
+        int64_t dmin = 0;
+        int64_t dmax = 0;
+        if (o_tlcs->BlockIntBounds(static_cast<uint32_t>(b), ord_date_slot,
+                                   &dmin, &dmax) &&
+            (dmax < ord_date_lo || dmin > ord_date_hi)) {
+          continue;
+        }
+        int64_t omin = 0;
+        int64_t omax = 0;
+        if (o_tlcs->BlockIntBounds(static_cast<uint32_t>(b), ord_pk_slot, &omin,
+                                   &omax) &&
+            (omax < ord_min_k || omin > ord_max_k)) {
+          continue;
+        }
+        if (!o_tlcs
+                 ->DecodeBlockColumns(static_cast<uint32_t>(b), ocols,
+                                      schemas[ord_idx], &decoded,
+                                      /*materialize_dict_ints=*/true,
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
+                 .ok()) {
+          o_decode_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const uint32_t nr = decoded.row_count;
+        if (nr == 0) {
+          continue;
+        }
+        const auto& c_ok = decoded.Column(o_pk_pos);
+        const auto& c_ck = decoded.Column(o_ck_pos);
+        const auto& c_dt = decoded.Column(o_dt_pos);
+        for (uint32_t r = 0; r < nr; ++r) {
+          if ((c_ok.has_null && c_ok.IsNull(r)) ||
+              (c_ck.has_null && c_ck.IsNull(r)) ||
+              (c_dt.has_null && c_dt.IsNull(r))) {
+            continue;
+          }
+          const int64_t dt = c_dt.int_cells[r];
+          if (dt < ord_date_lo || dt > ord_date_hi) {
+            continue;
+          }
+          const uint32_t cm = cust_mult.Get(c_ck.int_cells[r]);
+          if (cm == 0) {
+            continue;
+          }
+          const ShareTotals* oa = order_agg.Find(c_ok.int_cells[r]);
+          if (oa == nullptr) {
+            continue;
+          }
+          const std::chrono::year_month_day ymd{
+              std::chrono::sys_days{std::chrono::days{static_cast<int>(dt)}}};
+          const auto yr = static_cast<int64_t>(static_cast<int>(ymd.year()));
+          ShareTotals& dst = ym[yr];
+          const auto cm_d = static_cast<double>(cm);
+          dst.num_sum += cm_d * oa->num_sum;
+          dst.den_sum += cm_d * oa->den_sum;
+          dst.num_cnt += static_cast<uint64_t>(cm) * oa->num_cnt;
+          dst.den_cnt += static_cast<uint64_t>(cm) * oa->den_cnt;
+        }
+        continue;
+      }
       const LSTablePageBlock& blk = o_store->blocks[b];
       const uint32_t nr = blk.row_count;
       if (nr == 0) {
@@ -1319,7 +1531,8 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       }
     }
   };
-  if (RunParallelTasks(o_workers, scan_o) != Status::kSuccess) {
+  if (RunParallelTasks(o_workers, scan_o) != Status::kSuccess ||
+      o_decode_failed.load(std::memory_order_relaxed)) {
     return std::optional<Relation>{};
   }
 

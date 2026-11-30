@@ -323,17 +323,19 @@ StatusOr<Relation> BuildOrderedJoinInput(
       std::shared_ptr<QueryMemoryCharge> filter_charge;
       if (other_rows > 4096) {
         const size_t tracked =
-            std::min(other_rows, RuntimeFilterBuilder::kMaxTrackedKeys);
+            std::min(other_rows, RuntimeFilterBuilder::kMaxJoinTrackedKeys);
         // Retain the reservation through this BuildInput. It covers
         // the temporary keys and the largest persistent filter shape;
         // a failed reservation only declines this optional reduction.
-        filter_charge = TryReserveQueryMemory(
-            (tracked * 64) + (RuntimeFilterGroup::kMaxDenseSpan / 8) + 8);
+        const size_t per_key_bytes = tracked > 1000000 ? 12 : 64;
+        filter_charge =
+            TryReserveQueryMemory((tracked * per_key_bytes) +
+                                  (RuntimeFilterGroup::kMaxDenseSpan / 8) + 8);
         if (!filter_charge) {
           return false;
         }
       }
-      RuntimeFilterBuilder builder;
+      RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
       builder.Reserve(other_rows);
       if (relations[other].HasColumnarOnly()) {
         for (const ColumnarChunk& chunk : relations[other].columnar->chunks) {

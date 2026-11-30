@@ -482,18 +482,19 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           const int64_t off = rows_offset(bound);
           // A start bound reaching past the partition start clamps to it;
           // emptiness is decided by lo > hi afterwards.
-          return static_cast<int64_t>(position) - off >= 0
-                     ? std::optional<size_t>(position -
-                                             static_cast<size_t>(off))
-                     : std::optional<size_t>(size_t{0});
+          const auto uoff = static_cast<size_t>(off);
+          return uoff <= position ? std::optional<size_t>(position - uoff)
+                                  : std::optional<size_t>(size_t{0});
         }
         case WindowFrameBoundType::kOffsetFollowing: {
           const int64_t off = rows_offset(bound);
           // A start bound past the partition end leaves an empty frame.
-          if (position + static_cast<size_t>(off) > m - 1) {
+          const size_t max_forward = (m - 1) - position;
+          const auto uoff = static_cast<size_t>(off);
+          if (uoff > max_forward) {
             return std::nullopt;
           }
-          return position + static_cast<size_t>(off);
+          return position + uoff;
         }
         case WindowFrameBoundType::kUnboundedFollowing:
           return m - 1;
@@ -509,17 +510,16 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           return position;
         case WindowFrameBoundType::kOffsetFollowing: {
           const int64_t off = rows_offset(bound);
-          return position + static_cast<size_t>(off) <= m - 1
-                     ? std::optional<size_t>(position +
-                                             static_cast<size_t>(off))
-                     : std::optional<size_t>(m - 1);
+          const size_t max_forward = (m - 1) - position;
+          const auto uoff = static_cast<size_t>(off);
+          return uoff <= max_forward ? std::optional<size_t>(position + uoff)
+                                     : std::optional<size_t>(m - 1);
         }
         case WindowFrameBoundType::kOffsetPreceding: {
           const int64_t off = rows_offset(bound);
-          return static_cast<int64_t>(position) - off >= 0
-                     ? std::optional<size_t>(position -
-                                             static_cast<size_t>(off))
-                     : std::nullopt;
+          const auto uoff = static_cast<size_t>(off);
+          return uoff <= position ? std::optional<size_t>(position - uoff)
+                                  : std::nullopt;
         }
         case WindowFrameBoundType::kUnboundedPreceding:
           return size_t{0};

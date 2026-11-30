@@ -13,6 +13,7 @@
 
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/relation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
@@ -358,6 +359,50 @@ TEST(ColumnarTableTest, EstimatedBytesDeduplicatesMoreThanFourGatherIndices) {
   EXPECT_EQ(twelve_distinct_gi_chunk.EstimatedBytes() -
                 single_gi_chunk.EstimatedBytes(),
             5 * gi_bytes);
+}
+
+TEST(ColumnarTableTest, EnsureRowsMaterializedStreamsWideGatheredTableToSpill) {
+  constexpr size_t kWideBytes = 16384;
+  constexpr size_t kFanOutRows = 5000;
+  Schema schema("t", {Column("pad", ValueType::kVarChar)});
+  auto base = std::make_shared<ColumnarTable>();
+  {
+    ColumnarChunk ch;
+    ch.InitFromSchema(schema);
+    ch.AppendRow(Row({Value(std::string(kWideBytes, 'z'))}));
+    base->AppendChunk(std::move(ch));
+  }
+  auto gi = std::make_shared<ChunkGatherIndex>();
+  gi->source_table = base;
+  gi->src_chunks.assign(kFanOutRows, 0);
+  gi->src_rows.assign(kFanOutRows, 0);
+
+  auto gathered = std::make_shared<ColumnarTable>();
+  ColumnarChunk out_ch;
+  out_ch.rows = kFanOutRows;
+  out_ch.columns.resize(1);
+  out_ch.columns[0].SetGathered(gi, 0, ValueType::kVarChar, false, false, true,
+                                false);
+  gathered->AppendChunk(std::move(out_ch));
+
+  relational_detail::Relation rel;
+  rel.schema = schema;
+  rel.SetColumnarTable(std::move(gathered), true);
+
+  ASSERT_EQ(rel.EnsureRowsMaterializedChecked(), Status::kSuccess);
+
+  EXPECT_TRUE(rel.HasSpill());
+  EXPECT_TRUE(rel.rows.empty());
+  EXPECT_EQ(rel.spilled_rows_, kFanOutRows);
+  size_t seen = 0;
+  ASSERT_EQ(rel.ForEachRow([&](const Row& row) {
+    if (seen == 0 || seen + 1 == kFanOutRows) {
+      EXPECT_EQ(row[0].value.varchar_value.size(), kWideBytes);
+    }
+    ++seen;
+  }),
+            Status::kSuccess);
+  EXPECT_EQ(seen, kFanOutRows);
 }
 
 }  // namespace

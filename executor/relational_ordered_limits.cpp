@@ -1112,4 +1112,605 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
   return std::optional<Relation>{};
 }
 
+// Partition-banded prefix evaluation for top-level ORDER BY <P>, ... LIMIT K
+// over a window-partitioned-by-<P> derived table over a ROLLUP (UNION ALL of
+// grouping sets) where <P> is a low-cardinality column (<= 256 distinct values)
+// of a small base dimension table D (e.g. TPC-DS Q67: ORDER BY i_category ...
+// LIMIT 100 over RANK() OVER (PARTITION BY i_category ...) over
+// GROUP BY ROLLUP(i_category, ...)).
+//
+// Soundness: every window in dw2 is partitioned by <P>, so bands with distinct
+// values of <P> are completely independent; the NULL band includes both
+// `<P> IS NULL` rows from keyed branches and the grand-total branch `GROUP BY
+// ()` (which projects NULL for <P>). Evaluating bands in exact ORDER BY <P>
+// order and stopping once `collected >= LIMIT + OFFSET` avoids materializing
+// all ROLLUP partitions in RAM at once.
+StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& inherited_ctes, bool /*columnar_output*/) {
+  static const bool disabled =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ROLLUP_PREFIX_TOPK") !=
+      nullptr;
+  thread_local int rollup_prefix_depth = 0;
+  const bool debug_rp =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_ROLLUP_PREFIX") != nullptr;
+  auto bail = [&](const char* tag) -> std::optional<Relation> {
+    if (debug_rp) {
+      std::fprintf(stderr, "[rollup-prefix] bail=%s\n", tag);
+    }
+    return std::optional<Relation>{};
+  };
+  if (disabled || rollup_prefix_depth > 0) {
+    return std::optional<Relation>{};
+  }
+  if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
+      statement.GetSetOperationTree() != nullptr ||
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      statement.Having() || statement.Distinct() || statement.HasDistinctOn() ||
+      statement.WithTies() || statement.AsStruct() || statement.ForUpdate() ||
+      statement.Sources().size() != 1 ||
+      StatementContainsVolatileFunction(statement) ||
+      ContainsQuery(statement.WhereClause()) ||
+      ContainsParameterSlot(statement.WhereClause())) {
+    return bail("outer_shape");
+  }
+  const bool has_prefix_limit =
+      statement.HasLimit() && statement.Limit() > 0 &&
+      statement.Limit() <= 4096 && statement.Offset() <= 1024 &&
+      !statement.OrderBy().empty() && statement.OrderBy()[0].expression &&
+      statement.OrderBy()[0].expression->Type() == TypeTag::kColumnValue;
+  if (statement.HasLimit() && !has_prefix_limit) {
+    return bail("limit_shape");
+  }
+  // Support both 1-hop (flattened `statement` holds windows + Qualify directly
+  // over `dw1`) and 2-hop (`statement -> dw2 (windows) -> dw1`).
+  const bool one_hop = HasWindowFunctions(statement);
+  const SelectStatement* win_stmt = nullptr;
+  const SelectStatement* dw1_ptr = nullptr;
+  if (one_hop) {
+    win_stmt = &statement;
+    const SelectSource& s0 = statement.Sources()[0];
+    if (!s0.query || s0.unnest || s0.is_lateral || s0.sample ||
+        !s0.using_columns.empty() || s0.from_nested_join || s0.join_condition) {
+      return bail("1hop_s0");
+    }
+    dw1_ptr = s0.query.get();
+  } else {
+    if (statement.Qualify()) {
+      return bail("2hop_qualify");
+    }
+    const SelectSource& dw2_src = statement.Sources()[0];
+    if (!dw2_src.query || dw2_src.unnest || dw2_src.is_lateral ||
+        dw2_src.sample || !dw2_src.using_columns.empty() ||
+        dw2_src.from_nested_join || dw2_src.join_condition) {
+      return bail("2hop_dw2_src");
+    }
+    const SelectStatement& dw2_ref = *dw2_src.query;
+    if (!dw2_ref.WithQueries().empty() || !dw2_ref.UnionAll().empty() ||
+        dw2_ref.GetSetOperationTree() != nullptr ||
+        !dw2_ref.GroupBy().empty() || dw2_ref.IsGroupAll() ||
+        dw2_ref.Having() || dw2_ref.Distinct() || dw2_ref.HasDistinctOn() ||
+        dw2_ref.HasLimit() || dw2_ref.Offset() != 0 || dw2_ref.WithTies() ||
+        dw2_ref.Sources().size() != 1 || !HasWindowFunctions(dw2_ref) ||
+        StatementContainsVolatileFunction(dw2_ref) ||
+        ContainsQuery(dw2_ref.WhereClause()) ||
+        ContainsParameterSlot(dw2_ref.WhereClause())) {
+      return bail("2hop_dw2_shape");
+    }
+    const SelectSource& dw1_src = dw2_ref.Sources()[0];
+    if (!dw1_src.query || dw1_src.unnest || dw1_src.is_lateral ||
+        dw1_src.sample || !dw1_src.using_columns.empty() ||
+        dw1_src.from_nested_join || dw1_src.join_condition) {
+      return bail("2hop_dw1_src");
+    }
+    win_stmt = &dw2_ref;
+    dw1_ptr = dw1_src.query.get();
+  }
+  const SelectStatement& dw2 = *win_stmt;
+  // Determine the partition column name in `dw1`:
+  // - If `has_prefix_limit`, map `OrderBy()[0]` through `dw2`'s SELECT list.
+  // - Otherwise (e.g. TopN sits above RelationalExecutor), require a WHERE or
+  //   QUALIFY filter (like `rk <= 100`) and take the first PARTITION BY column
+  //   from the window function in `dw2`.
+  std::string dw1_key_name;
+  if (has_prefix_limit) {
+    const std::string ord0_name =
+        statement.OrderBy()[0].expression->AsColumnValue().GetColumnName().name;
+    if (ord0_name.empty() || ord0_name == "*") {
+      return bail("ord0_name");
+    }
+    for (size_t i = 0; i < dw2.SelectList().size(); ++i) {
+      if (IdentifierEquals(ProjectionName(dw2.SelectList()[i], i), ord0_name)) {
+        const Expression& e = dw2.SelectList()[i].expression;
+        if (!e || e->Type() != TypeTag::kColumnValue) {
+          return bail("dw2_key_expr");
+        }
+        dw1_key_name = e->AsColumnValue().GetColumnName().name;
+        break;
+      }
+    }
+  } else {
+    if (!statement.WhereClause() && !dw2.Qualify()) {
+      return bail("no_filter_no_limit");
+    }
+    auto find_first_part_col = [&](const Expression& root) -> std::string {
+      std::string found;
+      auto walk = [&](auto& self, const Expression& e) -> void {
+        if (!e || !found.empty()) {
+          return;
+        }
+        if (e->Type() == TypeTag::kWindowFunctionExp) {
+          const auto& wf = e->AsWindowFunctionCallExpression();
+          if (!wf.partition_by.empty() && wf.partition_by[0] &&
+              wf.partition_by[0]->Type() == TypeTag::kColumnValue) {
+            found = wf.partition_by[0]->AsColumnValue().GetColumnName().name;
+            return;
+          }
+        }
+        for (const Expression& ch : ExpressionChildren(e)) {
+          self(self, ch);
+        }
+      };
+      walk(walk, root);
+      return found;
+    };
+    for (const NamedExpression& it : dw2.SelectList()) {
+      dw1_key_name = find_first_part_col(it.expression);
+      if (!dw1_key_name.empty()) {
+        break;
+      }
+    }
+  }
+  if (dw1_key_name.empty() || dw1_key_name == "*") {
+    return bail("dw1_key_name");
+  }
+  // Verify every window in win_stmt is partitioned by dw1_key_name.
+  auto check_win_part = [&](const Expression& root) -> bool {
+    if (!root) {
+      return true;
+    }
+    auto walk = [&](auto& self, const Expression& e) -> bool {
+      if (!e) {
+        return true;
+      }
+      if (e->Type() == TypeTag::kQueryExp) {
+        return false;
+      }
+      if (e->Type() == TypeTag::kWindowFunctionExp) {
+        const auto& wf = e->AsWindowFunctionCallExpression();
+        const bool ok =
+            std::ranges::any_of(wf.partition_by, [&](const Expression& pe) {
+              return pe && pe->Type() == TypeTag::kColumnValue &&
+                     IdentifierEquals(pe->AsColumnValue().GetColumnName().name,
+                                      dw1_key_name);
+            });
+        if (!ok) {
+          return false;
+        }
+      }
+      for (const Expression& ch : ExpressionChildren(e)) {
+        if (!self(self, ch)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    return walk(walk, root);
+  };
+  for (const NamedExpression& it : dw2.SelectList()) {
+    if (!check_win_part(it.expression)) {
+      return bail("L1302");
+    }
+  }
+  if (!check_win_part(dw2.Qualify()) || !check_win_part(dw2.WhereClause())) {
+    return bail("L1306");
+  }
+
+  const SelectStatement& dw1 = *dw1_ptr;
+  if (!dw1.WithQueries().empty() || dw1.UnionAll().size() < 2 ||
+      dw1.GetSetOperationTree() != nullptr || dw1.HasLimit() ||
+      dw1.Offset() != 0 || !dw1.OrderBy().empty() || dw1.Distinct() ||
+      dw1.HasDistinctOn() || dw1.Having() || dw1.Qualify() ||
+      HasWindowFunctions(dw1) || StatementContainsVolatileFunction(dw1)) {
+    return bail("dw1_shape");
+  }
+  if (dw1.SetOperationKinds().size() != dw1.UnionAll().size() ||
+      !std::ranges::all_of(dw1.SetOperationKinds(), [](SetOperationKind k) {
+        return k == SetOperationKind::kUnionAll;
+      })) {
+    return bail("L1321");
+  }
+
+  // Collect all branches of dw1: head + UnionAll().
+  std::vector<const SelectStatement*> branches;
+  branches.reserve(1 + dw1.UnionAll().size());
+  branches.push_back(&dw1);
+  for (const auto& b : dw1.UnionAll()) {
+    if (!b || !b->WithQueries().empty() || b->Having() || b->Qualify() ||
+        b->HasLimit() || b->Offset() != 0 || !b->OrderBy().empty() ||
+        b->Distinct() || b->HasDistinctOn() || HasWindowFunctions(*b) ||
+        StatementContainsVolatileFunction(*b)) {
+      return bail("L1333");
+    }
+    branches.push_back(b.get());
+  }
+
+  // Locate output column index of dw1_key_name in branch 0 and verify it is a
+  // simple column reference to a base dimension table D.
+  std::optional<size_t> key_out_idx;
+  ColumnName base_key_col;
+  for (size_t i = 0; i < dw1.SelectList().size(); ++i) {
+    if (IdentifierEquals(ProjectionName(dw1.SelectList()[i], i),
+                         dw1_key_name)) {
+      const Expression& e = dw1.SelectList()[i].expression;
+      if (!e || e->Type() != TypeTag::kColumnValue) {
+        return bail("L1347");
+      }
+      key_out_idx = i;
+      base_key_col = e->AsColumnValue().GetColumnName();
+      break;
+    }
+  }
+  if (!key_out_idx || base_key_col.name.empty()) {
+    return bail("L1355");
+  }
+
+  // Sources in branch 0 must be inner/cross joins; the dimension table owning
+  // `base_key_col` must be a base table, while other sources may be base
+  // tables or pre-aggregated derived subqueries (e.g. from
+  // PreAggregateSurrogateKeyBeforeRollup).
+  const auto& b0_sources = dw1.Sources();
+  if (b0_sources.size() < 2) {
+    return bail("L1364");
+  }
+  std::optional<size_t> dim_src_idx;
+  std::shared_ptr<Table> dim_table;
+  slot_t dim_col_slot = 0;
+  for (size_t i = 0; i < b0_sources.size(); ++i) {
+    const SelectSource& s = b0_sources[i];
+    if (s.unnest || s.is_lateral || s.sample || !s.using_columns.empty() ||
+        s.from_nested_join ||
+        (i > 0 && s.join_type != JoinType::kInner &&
+         s.join_type != JoinType::kCross)) {
+      return bail("L1375");
+    }
+    if (s.query != nullptr) {
+      // Ensure derived source does not also expose `base_key_col` ambiguously.
+      for (size_t c = 0; c < s.query->SelectList().size(); ++c) {
+        if (IdentifierEquals(ProjectionName(s.query->SelectList()[c], c),
+                             base_key_col.name)) {
+          return bail("L1382");
+        }
+      }
+      continue;
+    }
+    if (s.table.empty() || inherited_ctes.contains(AsciiToLower(s.table))) {
+      return bail("L1388");
+    }
+    auto tbl_or = context.GetTable(s.table);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return bail("L1392");
+    }
+    const Schema& sc = tbl_or.Value()->GetSchema();
+    for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
+      if (IdentifierEquals(sc.GetColumn(c).Name().name, base_key_col.name)) {
+        if (dim_src_idx.has_value()) {
+          return bail("L1398");  // Ambiguous column name.
+        }
+        dim_src_idx = i;
+        dim_table = tbl_or.Value();
+        dim_col_slot = c;
+      }
+    }
+  }
+  if (!dim_src_idx || !dim_table) {
+    return bail("dim_src");
+  }
+  const ValueType dim_col_type =
+      dim_table->GetSchema().GetColumn(dim_col_slot).Type();
+  if (dim_col_type != ValueType::kVarChar &&
+      dim_col_type != ValueType::kInt64) {
+    return bail("L1413");
+  }
+  if (dim_table->GetSchema().GetColumn(dim_col_slot).IsUnsigned()) {
+    return bail("L1416");
+  }
+  // Only activate when the underlying fact table is large (>= 5M rows) so
+  // small queries stay on the fast in-memory path without extra round-trips.
+  auto est_table_rows = [&](const std::string& tname) -> size_t {
+    auto st = context.GetStats(tname);
+    if (st.HasValue() && st.Value() && st.Value()->Rows() > 0) {
+      return st.Value()->Rows();
+    }
+    auto tbl = context.GetTable(tname);
+    if (tbl.HasValue() && tbl.Value()) {
+      return tbl.Value()->BackingColumnarRowCount();
+    }
+    return 0;
+  };
+  size_t max_table_rows = 0;
+  std::function<void(const SelectStatement&)> scan_max_rows =
+      [&](const SelectStatement& q) {
+        for (const SelectSource& s : q.Sources()) {
+          if (s.query != nullptr) {
+            scan_max_rows(*s.query);
+          } else if (!s.table.empty()) {
+            max_table_rows = std::max(max_table_rows, est_table_rows(s.table));
+          }
+        }
+      };
+  scan_max_rows(dw1);
+  if (max_table_rows < 5000000) {
+    return bail("max_rows");
+  }
+  if (est_table_rows(b0_sources[*dim_src_idx].table) > 2000000) {
+    return bail("dim_rows");
+  }
+
+  // Classify every branch as either:
+  //  - keyed: groups by base_key_col and projects base_key_col at *key_out_idx
+  //  - grand_total: empty GroupBy() and projects NULL (or CAST(NULL AS T)) at
+  //    *key_out_idx
+  auto is_null_const = [](Expression e) -> bool {
+    while (e && e->Type() == TypeTag::kCastExp) {
+      e = e->AsCastExpression().Child();
+    }
+    return e && e->Type() == TypeTag::kConstantValue &&
+           e->AsConstantValue().GetValue().IsNull();
+  };
+  std::vector<size_t> keyed_branches;
+  std::vector<size_t> grand_total_branches;
+  for (size_t bi = 0; bi < branches.size(); ++bi) {
+    const SelectStatement& br = *branches[bi];
+    if (*key_out_idx >= br.SelectList().size()) {
+      return bail("L1466");
+    }
+    const Expression& ke = br.SelectList()[*key_out_idx].expression;
+    if (!ke) {
+      return bail("L1470");
+    }
+    if (is_null_const(ke)) {
+      grand_total_branches.push_back(bi);
+    } else if (ke->Type() == TypeTag::kColumnValue &&
+               IdentifierEquals(ke->AsColumnValue().GetColumnName().name,
+                                base_key_col.name)) {
+      const bool in_gby =
+          std::ranges::any_of(br.GroupBy(), [&](const Expression& g) {
+            return g && g->Type() == TypeTag::kColumnValue &&
+                   IdentifierEquals(g->AsColumnValue().GetColumnName().name,
+                                    base_key_col.name);
+          });
+      if (!in_gby) {
+        return bail("L1484");
+      }
+      keyed_branches.push_back(bi);
+    } else {
+      if (debug_rp) {
+        std::fprintf(stderr, "[rollup-prefix] L1488 bi=%zu ke=%s gby=%zu\n", bi,
+                     ke->ToString().c_str(), br.GroupBy().size());
+      }
+      return bail("L1488");
+    }
+  }
+  if (keyed_branches.empty()) {
+    return bail("L1492");
+  }
+
+  // Scan the single column `dim_col_slot` of D to collect distinct non-NULL
+  // values (require <= 256 distinct values).
+  std::vector<slot_t> dim_proj{dim_col_slot};
+  ASSIGN_OR_RETURN(Relation, dim_rel,
+                   (LoadSource(context, b0_sources[*dim_src_idx], nullptr,
+                               inherited_ctes, &dim_proj)));
+  std::vector<Value> distinct_vals;
+  std::unordered_set<std::string> seen_str;
+  std::unordered_set<int64_t> seen_int;
+  bool dim_has_null = false;
+  bool too_many_distinct = false;
+  auto observe_dim_val = [&](const Value& v) {
+    if (too_many_distinct) {
+      return;
+    }
+    if (v.IsNull()) {
+      dim_has_null = true;
+      return;
+    }
+    if (dim_col_type == ValueType::kVarChar && v.type == ValueType::kVarChar) {
+      if (seen_str.emplace(v.value.varchar_value).second) {
+        if (seen_str.size() > 256) {
+          too_many_distinct = true;
+          return;
+        }
+        distinct_vals.push_back(v);
+      }
+    } else if (dim_col_type == ValueType::kInt64 &&
+               v.type == ValueType::kInt64) {
+      if (seen_int.insert(v.value.int_value).second) {
+        if (seen_int.size() > 256) {
+          too_many_distinct = true;
+          return;
+        }
+        distinct_vals.push_back(v);
+      }
+    }
+  };
+  RETURN_IF_FAIL(dim_rel.ForEachRow([&](const Row& row) {
+    if (row.Count() > 0) {
+      observe_dim_val(row[0]);
+    }
+  }));
+  if (too_many_distinct || distinct_vals.size() < 2) {
+    return bail("distinct");
+  }
+
+  // Sort distinct non-NULL values in exact ORDER BY <P> direction (or ASC when
+  // no top-level ORDER BY / LIMIT is present).
+  const bool asc = has_prefix_limit ? statement.OrderBy()[0].ascending : true;
+  std::ranges::sort(distinct_vals, [&](const Value& a, const Value& b) {
+    if (dim_col_type == ValueType::kVarChar) {
+      return asc ? (a.value.varchar_value < b.value.varchar_value)
+                 : (a.value.varchar_value > b.value.varchar_value);
+    }
+    return asc ? (a.value.int_value < b.value.int_value)
+               : (a.value.int_value > b.value.int_value);
+  });
+
+  const bool nulls_first =
+      has_prefix_limit ? statement.OrderBy()[0].nulls_first.value_or(asc)
+                       : true;
+  const bool need_null_band = dim_has_null || !grand_total_branches.empty();
+  struct Band {
+    bool is_null{false};
+    Value val;
+  };
+  std::vector<Band> bands;
+  bands.reserve(distinct_vals.size() + 1);
+  if (need_null_band && nulls_first) {
+    bands.push_back(Band{.is_null = true, .val = Value()});
+  }
+  for (Value& v : distinct_vals) {
+    bands.push_back(Band{.is_null = false, .val = std::move(v)});
+  }
+  if (need_null_band && !nulls_first) {
+    bands.push_back(Band{.is_null = true, .val = Value()});
+  }
+
+  const size_t want_rows = has_prefix_limit
+                               ? (statement.Limit() + statement.Offset())
+                               : std::numeric_limits<size_t>::max();
+  if (debug_rp) {
+    std::fprintf(stderr,
+                 "[rollup-prefix] fired bands=%zu want=%zu one_hop=%d "
+                 "keyed=%zu grand=%zu\n",
+                 bands.size(), want_rows, one_hop ? 1 : 0,
+                 keyed_branches.size(), grand_total_branches.size());
+  }
+  ++rollup_prefix_depth;
+  struct DepthReset {
+    int* p;
+    ~DepthReset() { --(*p); }
+  } reset{&rollup_prefix_depth};
+
+  Relation combined(context.execution_runtime());
+  bool have_schema = false;
+  for (const Band& band : bands) {
+    if (combined.rows.size() >= want_rows) {
+      break;
+    }
+    auto make_band_pred = [&]() -> Expression {
+      Expression col_e = ColumnValueExp(base_key_col);
+      if (band.is_null) {
+        return std::make_shared<UnaryExpression>(std::move(col_e),
+                                                 UnaryOperation::kIsNull);
+      }
+      return BinaryExpressionExp(std::move(col_e), BinaryOperation::kEquals,
+                                 ConstantValueExp(band.val));
+    };
+
+    // Build narrowed dw1 containing only branches relevant to this band.
+    // For the NULL band, keyed branches (0..N-2) carry `AND <P> IS NULL` while
+    // grand-total branches (GROUP BY ()) must NOT be filtered by `<P> IS NULL`.
+    // Keep all keyed branches in their own uniform-WHERE UNION ALL subquery
+    // when combined with grand-total branches so `TryCompactGroupingSets` still
+    // shares a single scan across all keyed ROLLUP levels!
+    std::vector<std::shared_ptr<SelectStatement>> keyed_band_branches;
+    for (size_t bi : keyed_branches) {
+      auto copy = std::make_shared<SelectStatement>(*branches[bi]);
+      copy->ClearUnionAll();
+      std::vector<Expression> wc;
+      if (copy->WhereClause()) {
+        wc = SplitConjuncts(copy->WhereClause());
+      }
+      wc.push_back(make_band_pred());
+      copy->SetWhereClause(CombineConjuncts(wc));
+      keyed_band_branches.push_back(std::move(copy));
+    }
+    if (keyed_band_branches.empty() &&
+        (!band.is_null || grand_total_branches.empty())) {
+      continue;
+    }
+    std::shared_ptr<SelectStatement> new_dw1;
+    if (band.is_null && !grand_total_branches.empty()) {
+      auto keyed_union = keyed_band_branches[0];
+      for (size_t i = 1; i < keyed_band_branches.size(); ++i) {
+        keyed_union->AddUnionAll(std::move(keyed_band_branches[i]));
+      }
+      auto wrap = std::make_shared<SelectStatement>();
+      SelectSource wsrc;
+      wsrc.query = std::move(keyed_union);
+      wsrc.alias = "__rp_null_keyed";
+      wrap->SetSources({std::move(wsrc)});
+      wrap->SetSelectList(
+          {NamedExpression{"*", ColumnValueExp(ColumnName("", "*"))}});
+      for (size_t bi : grand_total_branches) {
+        auto copy = std::make_shared<SelectStatement>(*branches[bi]);
+        copy->ClearUnionAll();
+        wrap->AddUnionAll(std::move(copy));
+      }
+      new_dw1 = std::move(wrap);
+    } else {
+      new_dw1 = keyed_band_branches[0];
+      for (size_t i = 1; i < keyed_band_branches.size(); ++i) {
+        new_dw1->AddUnionAll(std::move(keyed_band_branches[i]));
+      }
+    }
+
+    SelectStatement narrowed(statement);
+    if (has_prefix_limit) {
+      narrowed.SetLimit(want_rows - combined.rows.size());
+      narrowed.SetOffset(0);
+    }
+    if (one_hop) {
+      std::vector<SelectSource> s1 = narrowed.Sources();
+      s1[0].query = std::move(new_dw1);
+      narrowed.SetSources(std::move(s1));
+    } else {
+      auto new_dw2 = std::make_shared<SelectStatement>(dw2);
+      {
+        std::vector<SelectSource> s2 = new_dw2->Sources();
+        s2[0].query = std::move(new_dw1);
+        new_dw2->SetSources(std::move(s2));
+      }
+      std::vector<SelectSource> s1 = narrowed.Sources();
+      s1[0].query = std::move(new_dw2);
+      narrowed.SetSources(std::move(s1));
+    }
+
+    ASSIGN_OR_RETURN(Relation, part_rel,
+                     ExecuteQuery(context, narrowed, nullptr, inherited_ctes,
+                                  nullptr, /*columnar_output=*/false));
+    RETURN_IF_FAIL(part_rel.GetStatus());
+    RETURN_IF_FAIL(part_rel.EnsureRowsMaterialized());
+    if (!have_schema) {
+      combined.schema = part_rel.schema;
+      have_schema = true;
+    }
+    for (Row& r : part_rel.rows) {
+      combined.rows.push_back(std::move(r));
+      if (combined.rows.size() >= want_rows) {
+        break;
+      }
+    }
+  }
+
+  if (!have_schema) {
+    return bail("L1693");
+  }
+  if (has_prefix_limit) {
+    if (statement.Offset() > 0) {
+      if (combined.rows.size() > statement.Offset()) {
+        combined.rows.erase(combined.rows.begin(),
+                            combined.rows.begin() + static_cast<std::ptrdiff_t>(
+                                                        statement.Offset()));
+      } else {
+        combined.rows.clear();
+      }
+    }
+    if (combined.rows.size() > statement.Limit()) {
+      combined.rows.resize(statement.Limit());
+    }
+  }
+  return std::optional<Relation>(std::move(combined));
+}
+
 }  // namespace tinylamb::relational_detail

@@ -382,14 +382,20 @@ class RuntimeFilterBuilder {
   // range+membership pair; 4096 keys is ~64 KiB (16 B/key including the hash
   // table), already more than the probe scan saves in a typical plan.
   static constexpr size_t kMaxExactKeys = 4096;
-  // Hard cap on retained keys (2M keys ~ 15.3 MiB). Beyond it only the running
-  // [lo, hi] enclosure survives.
+  // Hard cap on retained keys (2M keys ~ 15.3 MiB) by default; large-scale
+  // join drivers can opt into up to kMaxJoinTrackedKeys (16M keys) with O(N)
+  // Bloom construction. Beyond the cap only the running [lo, hi] enclosure
+  // survives.
   static constexpr size_t kMaxTrackedKeys = 2000000;
+  static constexpr size_t kMaxJoinTrackedKeys = 16000000;
+
+  explicit RuntimeFilterBuilder(size_t max_tracked_keys = kMaxTrackedKeys)
+      : max_tracked_keys_(max_tracked_keys) {}
 
   void Observe(int64_t key);
   void Observe(std::span<const int64_t> keys);
   void Reserve(size_t count) {
-    keys_.reserve(std::min(count, kMaxTrackedKeys));
+    keys_.reserve(std::min(count, max_tracked_keys_));
   }
   // A build row whose join key is NULL. NULLs never join, so they only matter
   // as "the build side is not all-NULL"; the filter itself stays NULL-free.
@@ -413,6 +419,7 @@ class RuntimeFilterBuilder {
       const std::vector<int64_t>& keys, size_t max_exact_keys = kMaxExactKeys);
 
  private:
+  size_t max_tracked_keys_{kMaxTrackedKeys};
   std::vector<int64_t> keys_;
   size_t observations_{0};
   bool saw_null_{false};

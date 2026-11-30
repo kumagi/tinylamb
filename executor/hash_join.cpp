@@ -2183,27 +2183,19 @@ Status HashJoin::SetupBothSpilled() {
             JoinPartitionPair(left_part.Value(), right_part.Value(),
                               &s.part_outputs[p]);
           }
-        } catch (const std::exception& ex) {
-          std::scoped_lock lock(error_mutex);
-          if (error == Status::kSuccess) {
-            error = StatusError(StatusCode::kRuntimeError, ex.what());
-          }
         } catch (...) {
           std::scoped_lock lock(error_mutex);
           if (error == Status::kSuccess) {
-            error = StatusError(StatusCode::kRuntimeError,
-                                "parallel spill worker failed");
+            error = StatusFromCurrentException("parallel spill worker failed");
           }
         }
       });
-    } catch (const std::exception& ex) {
-      std::scoped_lock lock(error_mutex);
-      error = StatusError(StatusCode::kRuntimeError, ex.what());
-      break;
     } catch (...) {
       std::scoped_lock lock(error_mutex);
-      error = StatusError(StatusCode::kRuntimeError,
-                          "failed to start parallel spill worker");
+      if (error == Status::kSuccess) {
+        error =
+            StatusFromCurrentException("failed to start parallel spill worker");
+      }
       break;
     }
   }

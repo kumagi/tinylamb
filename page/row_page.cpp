@@ -132,13 +132,20 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
       release_acquired_hole();
       return inserted.GetStatus();
     }
-    txn.RegisterVersionWrite(RowPosition(page_id, inserted.Value()),
-                             std::nullopt, record);
+    const RowPosition inserted_pos(page_id, inserted.Value());
+    const Status reg_status =
+        txn.RegisterVersionWrite(inserted_pos, std::nullopt, record);
+    if (reg_status != Status::kSuccess) {
+      RestoreLiveSlot(inserted.Value(), {});
+      (void)txn.CancelStagedVersion(inserted_pos);
+      txn.MarkFailed();
+      return reg_status;
+    }
     const Status append =
         txn.InsertLog(page_id, inserted.Value(), record).GetStatus();
     if (append != Status::kSuccess) {
       RestoreLiveSlot(inserted.Value(), {});
-      (void)txn.CancelStagedVersion(RowPosition(page_id, inserted.Value()));
+      (void)txn.CancelStagedVersion(inserted_pos);
       txn.MarkFailed();
       return append;
     }
@@ -157,7 +164,13 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
     txn.ReleaseWriteIntent(pos);
     return inserted.GetStatus();
   }
-  txn.RegisterVersionWrite(pos, std::nullopt, record);
+  const Status reg_status = txn.RegisterVersionWrite(pos, std::nullopt, record);
+  if (reg_status != Status::kSuccess) {
+    RestoreLiveSlot(inserted.Value(), {});
+    (void)txn.CancelStagedVersion(pos);
+    txn.MarkFailed();
+    return reg_status;
+  }
   const Status append =
       txn.InsertLog(page_id, inserted.Value(), record).GetStatus();
   if (append != Status::kSuccess) {
@@ -237,7 +250,23 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
     return Status::kConflicts;
   }
   RETURN_IF_FAIL(UpdateRow(pos.slot, record));
-  txn.RegisterVersionWrite(pos, prev_row, record);
+  const Status reg_status = txn.RegisterVersionWrite(pos, prev_row, record);
+  if (reg_status != Status::kSuccess) {
+    const Status rollback = UpdateRow(pos.slot, prev_row);
+    const bool cancel_ok = txn.CancelStagedVersion(pos);
+    txn.MarkFailed();
+    if (rollback != Status::kSuccess) {
+      // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial for
+      // this type
+      return rollback;
+    }
+    if (!cancel_ok) {
+      return StatusError(
+          StatusCode::kCorrupt,
+          "failed to cancel staged MVCC version on register error");
+    }
+    return reg_status;
+  }
   Status append = txn.UpdateLog(page_id, slot, record, prev_row).GetStatus();
   if (append != Status::kSuccess) {
     // Report a rollback failure rather than hiding it: otherwise the page
@@ -246,7 +275,8 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
     const bool cancel_ok = txn.CancelStagedVersion(pos);
     txn.MarkFailed();
     if (rollback != Status::kSuccess) {
-      // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial for this type
+      // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial for
+      // this type
       return rollback;
     }
     if (!cancel_ok) {
@@ -278,23 +308,27 @@ StatusOr<lsn_t> RowPage::RestorePhysicalUpdate(page_id_t page_id,
 }
 
 Status RowPage::UpdateRow(slot_t slot, std::string_view record) {
-  EnsureLiveMutable();
-  const size_t new_slots = (slot >= live_packed_.size())
-                               ? static_cast<size_t>(slot) + 1 -
-                                     live_packed_.size()
-                               : 0;
-  // Charge the new end-offset entries too (InsertRowAt does); a corrupt WAL
-  // slot must not push the page past its slot-count or byte budget.
-  if (slot >= kMaxSlotsPerBlock ||
-      new_slots * kSlotEntryBytes > FreeSize()) {
+  if (slot >= kMaxSlotsPerBlock) {
     return Status::kNoSpace;
   }
+  const PackedSlots& cur_live = LivePacked();
+  const size_t new_slots = (slot >= cur_live.size())
+                               ? static_cast<size_t>(slot) + 1 - cur_live.size()
+                               : 0;
+  const size_t prev_size =
+      slot < cur_live.size() ? cur_live.View(slot).size() : 0;
+  const size_t slot_overhead = new_slots * kSlotEntryBytes;
+  const size_t data_growth =
+      record.size() > prev_size ? record.size() - prev_size : 0;
+  const size_t free_bytes = FreeSize();
+  // Charge both new end-offset entries and payload growth before mutating
+  // live_packed_ so a kNoSpace failure leaves the page unchanged.
+  if (slot_overhead > free_bytes || data_growth > free_bytes - slot_overhead) {
+    return Status::kNoSpace;
+  }
+  EnsureLiveMutable();
   if (slot >= live_packed_.size()) {
     live_packed_.ResizeSlots(static_cast<size_t>(slot) + 1);
-  }
-  const size_t prev_size = live_packed_.View(slot).size();
-  if (record.size() > prev_size && FreeSize() < record.size() - prev_size) {
-    return Status::kNoSpace;
   }
   if (live_packed_.EmptySlot(slot) && !record.empty()) {
     ++row_count_;
@@ -304,13 +338,14 @@ Status RowPage::UpdateRow(slot_t slot, std::string_view record) {
     --row_count_;
   }
   live_packed_.Set(slot, record);
-  // P666: a shrink frees bytes that this txn's abort-restore may reclaim;
-  // reserve the delta exactly like DeleteRow reserves a full hole, so
-  // foreign Inserts keep the restore head-room and the unchecked
-  // RestoreLiveSlot cannot push the page past kBlockBudgetBytes.  A growth
-  // consumes any prior reservation, so it resets to 0.
+  // Keep the undo-restore reservation monotonic across repeated updates by the
+  // same transaction (current_size + hole_sizes_[slot] >= max_undo_image_size)
+  // so an intermediate shrink or partial growth never releases headroom still
+  // needed if the transaction aborts and replays its full undo chain.
+  const size_t prev_hole = slot < hole_sizes_.size() ? hole_sizes_[slot] : 0;
+  const size_t max_undo_size = prev_size + prev_hole;
   const size_t shrink_reservation =
-      record.size() < prev_size ? prev_size - record.size() : 0;
+      record.size() < max_undo_size ? max_undo_size - record.size() : 0;
   if (shrink_reservation != 0 && slot >= hole_sizes_.size()) {
     hole_sizes_.resize(live_packed_.size(), 0);
   }
@@ -335,7 +370,13 @@ Status RowPage::Delete(page_id_t page_id, Transaction& txn, slot_t slot) {
   if (head.Value() != previous) {
     return Status::kConflicts;
   }
-  txn.RegisterVersionWrite(pos, previous, std::nullopt);
+  const Status reg_status =
+      txn.RegisterVersionWrite(pos, previous, std::nullopt);
+  if (reg_status != Status::kSuccess) {
+    (void)txn.CancelStagedVersion(pos);
+    txn.MarkFailed();
+    return reg_status;
+  }
   Status append = txn.DeleteLog(page_id, slot, previous).GetStatus();
   if (append != Status::kSuccess) {
     (void)txn.CancelStagedVersion(pos);
@@ -350,10 +391,11 @@ void RowPage::DeleteRow(slot_t slot) {
   EnsureLiveMutable();
   const size_t old_len = live_packed_.View(slot).size();
   if (old_len > 0) {
+    const size_t prev_hole = slot < hole_sizes_.size() ? hole_sizes_[slot] : 0;
     if (hole_sizes_.size() < live_packed_.size()) {
       hole_sizes_.resize(live_packed_.size(), 0);
     }
-    hole_sizes_[slot] = old_len;
+    hole_sizes_[slot] = old_len + prev_hole;
     live_packed_.Set(slot, {});
     --row_count_;
   }
@@ -361,6 +403,8 @@ void RowPage::DeleteRow(slot_t slot) {
 
 void RowPage::RestoreLiveSlot(slot_t slot, std::string_view image) {
   EnsureLiveMutable();
+  const size_t prev_size = live_packed_.View(slot).size();
+  const size_t prev_hole = slot < hole_sizes_.size() ? hole_sizes_[slot] : 0;
   const bool occupied = !live_packed_.EmptySlot(slot);
   live_packed_.Set(slot, image);
   if (!occupied && !image.empty()) {
@@ -371,10 +415,15 @@ void RowPage::RestoreLiveSlot(slot_t slot, std::string_view image) {
     }
   }
   if (slot < hole_sizes_.size()) {
-    hole_sizes_[slot] = 0;
+    if (image.empty() || prev_hole == 0) {
+      hole_sizes_[slot] = 0;
+    } else {
+      const size_t max_undo_size = prev_size + prev_hole;
+      hole_sizes_[slot] =
+          image.size() < max_undo_size ? max_undo_size - image.size() : 0;
+    }
   }
 }
-
 
 Status RowPage::SetNextPage(page_id_t page_id, Transaction& txn,
                             page_id_t next) {
@@ -403,8 +452,8 @@ Status RowPage::SetPrevPage(page_id_t page_id, Transaction& txn,
 void RowPage::Dump(std::ostream& o, int indent) const {
   o << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
     << "[RowCount: " << row_count_ << " PrevPage: " << prev_page_id_
-    << " NextPage: " << next_page_id_ << " ColumnarRows: "
-    << columnar_row_count_ << " Evicted: " << evicted_
+    << " NextPage: " << next_page_id_
+    << " ColumnarRows: " << columnar_row_count_ << " Evicted: " << evicted_
     << " DiskOffset: " << disk_offset_ << " DiskLength: " << disk_length_
     << "]";
 }

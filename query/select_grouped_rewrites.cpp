@@ -6275,4 +6275,182 @@ bool FoldNestedSumUnionAllBranches(SelectStatement* select) {
   return true;
 }
 
+// Split `SELECT AVG(expr) AS alias FROM (B_0 UNION ALL ... UNION ALL B_k) [sq]`
+// into per-branch `SELECT SUM(CAST(expr_i AS FLOAT64)) AS __ua_sum,
+// COUNT(expr_i) AS __ua_cnt` followed by
+// `SELECT SUM(__ua_sum) / CASE WHEN SUM(__ua_cnt) = 0 THEN NULL ELSE
+// CAST(SUM(__ua_cnt) AS FLOAT64) END`.
+// Avoids materializing hundreds of millions of UNION ALL rows just to compute
+// a single scalar AVG (e.g. TPC-DS Q14 `avg_sales` CTE: 302M rows -> 3 rows).
+bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
+  if (select == nullptr) {
+    return false;
+  }
+  bool changed = false;
+  for (const auto& [cte_name, cte_query] : select->WithQueries()) {
+    (void)cte_name;
+    if (cte_query) {
+      changed |= SplitScalarAvgOverUnionAll(cte_query.get());
+    }
+  }
+  for (const auto& src : select->Sources()) {
+    if (src.query) {
+      changed |= SplitScalarAvgOverUnionAll(src.query.get());
+    }
+  }
+  for (const auto& br : select->UnionAll()) {
+    if (br) {
+      changed |= SplitScalarAvgOverUnionAll(br.get());
+    }
+  }
+
+  if (select->Sources().size() != 1 || !select->UnionAll().empty() ||
+      select->GetSetOperationTree() != nullptr || select->WhereClause() ||
+      !select->GroupBy().empty() || select->Having() || select->Qualify() ||
+      select->Distinct() || select->HasDistinctOn() || select->HasLimit() ||
+      select->Offset() != 0 || !select->OrderBy().empty() ||
+      select->SelectList().size() != 1 ||
+      relational_detail::HasWindowFunctions(*select)) {
+    return changed;
+  }
+  const SelectSource& top_src = select->Sources()[0];
+  if (!top_src.query || top_src.is_lateral || top_src.unnest ||
+      top_src.sample.has_value()) {
+    return changed;
+  }
+  const NamedExpression& out_item = select->SelectList()[0];
+  if (!out_item.expression ||
+      out_item.expression->Type() != TypeTag::kAggregateExp) {
+    return changed;
+  }
+  const auto& agg = out_item.expression->AsAggregateExpression();
+  if (agg.GetType() != AggregationType::kAvg || agg.Distinct() ||
+      agg.WhereFilter() != nullptr ||
+      agg.Having() != AggregateHavingModifier::kNone ||
+      !agg.InnerOrderBy().empty() || agg.SecondaryArg() != nullptr ||
+      !agg.ExtraArgs().empty() || !agg.TrailingArgs().empty() ||
+      agg.Child() == nullptr || agg.NeedsGroupContext() ||
+      agg.HasInnerGroupBy()) {
+    return changed;
+  }
+  // Ensure the AVG argument contains no subqueries, aggregates, or volatiles.
+  const Expression& avg_arg = agg.Child();
+  if (relational_detail::ContainsQuery(avg_arg) ||
+      relational_detail::ContainsAggregate(avg_arg) ||
+      ContainsParameterSlot(avg_arg)) {
+    return changed;
+  }
+
+  const SelectStatement& u_stmt = *top_src.query;
+  std::vector<std::shared_ptr<SelectStatement>> branches;
+  if (!ExtractPureUnionAllBranches(u_stmt, &branches) || branches.size() < 2) {
+    return changed;
+  }
+  const size_t arity = branches[0]->SelectList().size();
+  if (arity == 0 || SelectListHasStarOrModifiers(*branches[0])) {
+    return changed;
+  }
+  std::vector<std::string> col_names;
+  col_names.reserve(arity);
+  std::unordered_set<std::string> seen_cols;
+  for (size_t c = 0; c < arity; ++c) {
+    std::string nm = ExplicitOrColumnOutputName(branches[0]->SelectList()[c]);
+    if (nm.empty() || !seen_cols.insert(LoweredStarName(nm)).second) {
+      return changed;
+    }
+    col_names.push_back(std::move(nm));
+  }
+  for (const auto& br : branches) {
+    if (!br || br->SelectList().size() != arity ||
+        SelectListHasStarOrModifiers(*br) || !br->GroupBy().empty() ||
+        br->IsGroupAll() || br->Having() || br->Qualify() || br->Distinct() ||
+        br->HasDistinctOn() || br->HasLimit() || br->Offset() != 0 ||
+        !br->WithQueries().empty() ||
+        relational_detail::HasWindowFunctions(*br)) {
+      return changed;
+    }
+  }
+
+  // Rewrite each branch `B_i` into `SELECT SUM(CAST(expr_i AS FLOAT64)) AS
+  // __ua_sum, COUNT(expr_i) AS __ua_cnt FROM ...`.
+  std::vector<std::shared_ptr<SelectStatement>> new_branches;
+  new_branches.reserve(branches.size());
+  for (const auto& br : branches) {
+    std::unordered_map<std::string, Expression> col_map;
+    col_map.reserve(arity);
+    for (size_t c = 0; c < arity; ++c) {
+      col_map.emplace(LoweredStarName(col_names[c]),
+                      br->SelectList()[c].expression);
+    }
+    bool ok = true;
+    std::function<Expression(const Expression&)> subst =
+        [&](const Expression& e) -> Expression {
+      if (!e || !ok) {
+        return e;
+      }
+      if (e->Type() == TypeTag::kColumnValue) {
+        const ColumnName& cn = e->AsColumnValue().GetColumnName();
+        auto it = col_map.find(LoweredStarName(cn.name));
+        if (it == col_map.end() || !it->second) {
+          ok = false;
+          return e;
+        }
+        return it->second;
+      }
+      std::vector<Expression> children = ExpressionChildren(e);
+      if (children.empty()) {
+        return e;
+      }
+      for (Expression& ch : children) {
+        ch = subst(ch);
+      }
+      return WithExpressionChildren(e, std::move(children));
+    };
+    Expression expr_i = subst(avg_arg);
+    if (!ok || !expr_i) {
+      return changed;
+    }
+    auto sum_agg =
+        std::make_shared<AggregateExpression>(AggregationType::kSum, expr_i);
+    auto cnt_agg =
+        std::make_shared<AggregateExpression>(AggregationType::kCount, expr_i);
+    auto new_br = std::make_shared<SelectStatement>(*br);
+    new_br->ClearUnionAll();
+    std::vector<NamedExpression> br_sel;
+    br_sel.push_back(NamedExpression{"__ua_sum", std::move(sum_agg)});
+    br_sel.push_back(NamedExpression{"__ua_cnt", std::move(cnt_agg)});
+    new_br->SetSelectList(std::move(br_sel));
+    new_branches.push_back(std::move(new_br));
+  }
+
+  auto folded = new_branches[0];
+  for (size_t i = 1; i < new_branches.size(); ++i) {
+    folded->AddUnionAll(std::move(new_branches[i]));
+  }
+  std::vector<SelectSource> new_sources = select->Sources();
+  new_sources[0].query = std::move(folded);
+  select->SetSources(std::move(new_sources));
+
+  // Outer: CAST(SUM(__ua_sum) AS FLOAT64) / CASE WHEN SUM(__ua_cnt) = 0 THEN
+  // NULL ELSE CAST(SUM(__ua_cnt) AS FLOAT64) END
+  auto outer_sum = std::make_shared<CastExpression>(
+      std::make_shared<AggregateExpression>(
+          AggregationType::kSum, ColumnValueExp(ColumnName("", "__ua_sum"))),
+      "FLOAT64");
+  auto outer_cnt = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp(ColumnName("", "__ua_cnt")));
+  auto cnt_is_zero = BinaryExpressionExp(outer_cnt, BinaryOperation::kEquals,
+                                         ConstantValueExp(Value(int64_t{0})));
+  std::vector<std::pair<Expression, Expression>> whens;
+  whens.emplace_back(std::move(cnt_is_zero), ConstantValueExp(Value()));
+  auto denom = std::make_shared<CaseExpression>(
+      std::move(whens), std::make_shared<CastExpression>(outer_cnt, "FLOAT64"));
+  auto ratio = BinaryExpressionExp(std::move(outer_sum),
+                                   BinaryOperation::kDivide, std::move(denom));
+  std::vector<NamedExpression> outer_sel;
+  outer_sel.push_back(NamedExpression{out_item.name, std::move(ratio)});
+  select->SetSelectList(std::move(outer_sel));
+  return true;
+}
+
 }  // namespace tinylamb

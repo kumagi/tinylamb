@@ -1311,11 +1311,16 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     size_t byte_pos = bit_pos >> 3U;
     auto bit_off = static_cast<unsigned>(bit_pos & 7U);
     uint64_t q = 0;
-    if (bit_off + bw <= 64U && byte_pos + 8U <= payload_size) {
-      uint64_t word = 0;
-      std::memcpy(&word, payload + byte_pos, sizeof(word));
-      q = (word >> bit_off) & value_mask;
-    } else {
+    bool unpacked = false;
+    if constexpr (std::endian::native == std::endian::little) {
+      if (bit_off + bw <= 64U && byte_pos + 8U <= payload_size) {
+        uint64_t word = 0;
+        std::memcpy(&word, payload + byte_pos, sizeof(word));
+        q = (word >> bit_off) & value_mask;
+        unpacked = true;
+      }
+    }
+    if (!unpacked) {
       unsigned filled = 0;
       while (filled < bw) {
         if (byte_pos >= payload_size) {

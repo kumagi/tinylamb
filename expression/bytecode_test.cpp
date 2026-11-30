@@ -27,9 +27,9 @@ namespace tinylamb {
 
 TEST(BytecodeTest, IsTrueAndFalseRejectNonBooleanIntegerValues) {
   const Schema schema("input", {Column("x", ValueType::kInt64)});
-  for (const auto op :
-       {UnaryOperation::kIsTrue, UnaryOperation::kIsNotTrue,
-        UnaryOperation::kIsFalse, UnaryOperation::kIsNotFalse}) {
+  for (const auto op : {UnaryOperation::kIsTrue, UnaryOperation::kIsNotTrue,
+                        UnaryOperation::kIsFalse, UnaryOperation::kIsNotFalse,
+                        UnaryOperation::kNot}) {
     const auto expression = UnaryExpressionExp(ColumnValueExp("x"), op);
     const auto program = BytecodeCompiler::Compile(expression, schema);
     if (!program.has_value()) {
@@ -1814,6 +1814,48 @@ TEST(BytecodeTest, CaseDoublePromotionFallsBackOnMixedTypeBranch) {
   EXPECT_FALSE(compiled.has_value());
   ASSIGN_OR_ASSERT_FAIL(Value, ast_val, outer->TryEvaluate(row, schema));
   EXPECT_EQ(ast_val, Value("qqqq"));
+}
+
+TEST(BytecodeTest, RejectsOutOfBoundsAndNonPositiveJumpTargets) {
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  const Row row({Value(int64_t{1})});
+  DataChunk batch(schema);
+  batch.Append(row);
+
+  for (const int32_t bad_offset : {int32_t{-1}, int32_t{0}, int32_t{100}}) {
+    for (const BytecodeOp op :
+         {BytecodeOp::kJump, BytecodeOp::kJumpIfTrue, BytecodeOp::kJumpIfFalse,
+          BytecodeOp::kJumpIfNotNull}) {
+      BytecodeProgram program;
+      uint16_t const_idx = 0;
+      if (op == BytecodeOp::kJumpIfFalse) {
+        ASSERT_TRUE(program.AddConstant(Value(int64_t{0}), &const_idx));
+        program.AddInstruction(
+            {.opcode = BytecodeOp::kLoadConstant, .operand = const_idx});
+      } else if (op != BytecodeOp::kJump) {
+        ASSERT_TRUE(program.AddConstant(Value(int64_t{1}), &const_idx));
+        program.AddInstruction(
+            {.opcode = BytecodeOp::kLoadConstant, .operand = const_idx});
+      }
+      const size_t jump_idx = program.Size();
+      program.AddInstruction({.opcode = op});
+      ASSERT_TRUE(program.SetJumpTarget(jump_idx, bad_offset));
+      uint16_t tail_idx = 0;
+      ASSERT_TRUE(program.AddConstant(Value(int64_t{42}), &tail_idx));
+      program.AddInstruction(
+          {.opcode = BytecodeOp::kLoadConstant, .operand = tail_idx});
+
+      const auto row_res = program.TryEvaluateRow(row);
+      const auto batch_res = program.TryEvaluateBatch(batch);
+
+      EXPECT_FALSE(row_res.HasValue())
+          << "op=" << static_cast<int>(op) << " offset=" << bad_offset;
+      EXPECT_EQ(row_res.GetStatus(), Status::kCorrupt);
+      EXPECT_FALSE(batch_res.HasValue())
+          << "op=" << static_cast<int>(op) << " offset=" << bad_offset;
+      EXPECT_EQ(batch_res.GetStatus(), Status::kCorrupt);
+    }
+  }
 }
 
 }  // namespace tinylamb

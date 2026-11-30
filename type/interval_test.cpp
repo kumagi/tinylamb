@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <clocale>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -468,6 +469,42 @@ TEST(IntervalTest, AuditQualifiedTimeRejectsOverflow) {
   auto valid = IntervalValue::TryParse("1:2:3.000000001", "hour to second");
   ASSERT_TRUE(valid.HasValue());
   EXPECT_EQ(valid.Value().nanos, 3723000000001LL);
+}
+
+TEST(IntervalTest, FractionalLiteralsIgnoreAmbientLcNumeric) {
+  const char* prev = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string saved = prev != nullptr ? prev : "C";
+  struct LocaleRestore {
+    explicit LocaleRestore(std::string n) : name(std::move(n)) {}
+    std::string name;
+    LocaleRestore(const LocaleRestore&) = delete;
+    LocaleRestore& operator=(const LocaleRestore&) = delete;
+    LocaleRestore(LocaleRestore&&) = delete;
+    LocaleRestore& operator=(LocaleRestore&&) = delete;
+    ~LocaleRestore() { (void)std::setlocale(LC_NUMERIC, name.c_str()); }
+  } restore{saved};
+
+  for (const char* loc :
+       {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8"}) {
+    if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+      break;
+    }
+  }
+
+  const auto day = IntervalValue::TryParse("1.5", "day");
+  const auto hms = IntervalValue::TryParse("0:0:1.5", "hour to second");
+  const auto ms = IntervalValue::TryParse("1:2.5", "minute to second");
+  const auto comma_day = IntervalValue::TryParse("1,5", "day");
+  const auto comma_hms = IntervalValue::TryParse("0:0:1,5", "hour to second");
+
+  ASSERT_TRUE(day.HasValue()) << day.GetStatus();
+  EXPECT_EQ(day.Value().days, 2);
+  ASSERT_TRUE(hms.HasValue()) << hms.GetStatus();
+  EXPECT_EQ(hms.Value().nanos, 1500000000LL);
+  ASSERT_TRUE(ms.HasValue()) << ms.GetStatus();
+  EXPECT_EQ(ms.Value().nanos, 62500000000LL);
+  EXPECT_FALSE(comma_day.HasValue());
+  EXPECT_FALSE(comma_hms.HasValue());
 }
 
 }  // namespace tinylamb

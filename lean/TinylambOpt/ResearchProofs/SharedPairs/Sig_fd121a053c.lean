@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,6 +10,8 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Sig_fd121a053c
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (contains_step_one)
+
 theorem choose2_succ (k : Nat) :
     TinylambOpt.ResearchGoals.PairAggregates.choose2 (k + 1) =
       TinylambOpt.ResearchGoals.PairAggregates.choose2 k + k := by
@@ -51,16 +54,6 @@ theorem contains_const_iff (lo : Int) (n : Nat) (v : Int) :
     contains ⟨lo, 0, n⟩ v = true ↔ 0 < n ∧ v = lo := by
   simp [contains, lastVal]
   omega
-
-theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  unfold contains lastVal
-  simp
-  by_cases hn : 0 < n
-  · have hncast : ((n - 1 : Nat) : Int) = (n : Int) - 1 := by omega
-    rw [hncast]
-    omega
-  · simp [hn]
 
 end V1
 

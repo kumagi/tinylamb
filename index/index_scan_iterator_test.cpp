@@ -1390,4 +1390,36 @@ TEST_F(IndexScanIteratorTest, AuditPointLookupKeepsSnapshotIndexValue) {
   ASSERT_EQ(writer.Abort(), Status::kSuccess);
 }
 
+TEST_F(IndexScanIteratorTest,
+       DistinctKeysModeFastPathDoesNotDuplicateSingleEntry) {
+  const std::string table_name = "distinct_fastpath_" + RandomString();
+  auto writer = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, created,
+      db_->CreateTable(writer,
+                       Schema(table_name, {Column("k", ValueType::kInt64)})));
+  for (int64_t k : {10, 20, 30}) {
+    ASSERT_SUCCESS(created.Insert(writer.txn_, Row({Value(k)})).GetStatus());
+  }
+  ASSERT_SUCCESS(
+      db_->CreateIndex(writer, table_name,
+                       IndexSchema("nu_idx", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              reader.GetTable(table_name));
+  IndexScanIterator scan(*table, table->GetIndex(0), reader.txn_,
+                         /*low=*/Value(), /*high=*/Value(),
+                         /*ascending=*/true);
+  scan.SetDistinctKeysMode(true);
+  std::vector<int64_t> seen;
+  for (; scan.IsValid(); ++scan) {
+    seen.push_back((*scan)[0].AsInt64());
+  }
+
+  ASSERT_EQ(scan.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(seen, (std::vector<int64_t>{10, 20, 30}));
+}
+
 }  // namespace tinylamb

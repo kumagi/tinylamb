@@ -18,6 +18,10 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& inherited_ctes, bool columnar_output);
 
+StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& inherited_ctes, bool columnar_output);
+
 StatusOr<std::optional<Relation>> TryExecuteColumnarNullMaskScalarCounts(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& inherited_ctes);
@@ -51,6 +55,10 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
     const CteMap& ctes);
 
 StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes);
+
+StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes);
 

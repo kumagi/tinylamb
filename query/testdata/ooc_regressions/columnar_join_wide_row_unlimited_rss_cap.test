@@ -1,0 +1,7 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1795953368741938
+-- profile: pool=0 columnar=0 opmem=0 spill=0 temp=0 route=0
+-- failure: oom / rss_limit_exceeded / session :: child RSS 659.0 MiB exceeded --rss-limit-mb=640 MiB | wide-row self-join with unlimited opmem
+create t0 14 8247 3185
+ins_bulk t0 1 465 146
+q ord=0 heavy=0 take=-1 nv=1 vs=611151790 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, LENGTH(a.pad) AS c3 FROM (SELECT * FROM t0 WHERE k BETWEEN 15 AND 503) a JOIN (SELECT * FROM t0 WHERE k BETWEEN 90 AND 578) b ON a.t = b.t

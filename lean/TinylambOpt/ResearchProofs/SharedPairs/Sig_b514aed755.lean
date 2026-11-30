@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,6 +10,8 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Sig_b514aed755
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (contains_step_one)
+
 theorem list_sum_perm {l₁ l₂ : List Int} (p : l₁.Perm l₂) : l₁.sum = l₂.sum := by
   induction p with
   | nil => rfl
@@ -100,16 +103,6 @@ theorem partialSum_eq_sum (a : Lane) (k : Nat) :
       rw [partialSum_succ, ih]
       rw [List.range_succ, List.map_append, List.sum_append]
       simp
-
-theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  unfold contains lastVal
-  simp
-  by_cases hn : 0 < n
-  · have hncast : ((n - 1 : Nat) : Int) = (n : Int) - 1 := by omega
-    rw [hncast]
-    omega
-  · simp [hn]
 
 theorem mul_div_gcd_eq_lcm (a b : Nat) (ha : 0 < a) :
     a * (b / a.gcd b) = Nat.lcm a b := by

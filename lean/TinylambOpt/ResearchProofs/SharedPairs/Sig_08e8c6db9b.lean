@@ -1,4 +1,5 @@
 import TinylambOpt.ResearchGoals.Atlas.EncodedPages
+import TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages
 
 set_option maxHeartbeats 400000
 set_option maxRecDepth 20000
@@ -9,6 +10,8 @@ namespace TinylambOpt.ResearchProofs.SharedPairs.Sig_08e8c6db9b
 open TinylambOpt.ResearchGoals.Atlas.EncodedPages
 
 namespace V1
+export TinylambOpt.ResearchProofs.Atlas.Common_EncodedPages (contains_positions_self contains_step_one)
+
 def lanePoints (a : Lane) : List (Nat × Int) :=
   (List.range a.n).map (fun i : Nat => (a.start + i * a.stride, a.base + (i : Int) * a.step))
 
@@ -328,33 +331,6 @@ theorem common_gap_dvd (a b : Progression) (v : Int)
   rw [← heq]
   exact Int.dvd_sub h2 h1
 
-theorem contains_step_one (lo : Int) (n : Nat) (v : Int) :
-    contains ⟨lo, 1, n⟩ v = true ↔ 0 < n ∧ lo ≤ v ∧ v - lo < (n : Int) := by
-  rw [contains_iff_mem]
-  unfold progMem progVal
-  simp only
-  constructor
-  · rintro ⟨k, hk, hv⟩
-    refine ⟨?_, ?_, ?_⟩
-    · omega
-    · rw [hv]
-      simp
-      exact Int.le_add_of_nonneg_right (Int.natCast_nonneg k)
-    · rw [hv]
-      simp
-      have hk' : (k : Int) < (n : Int) := by exact_mod_cast hk
-      omega
-  · rintro ⟨hn, hlo, hlt⟩
-    let k := (v - lo).toNat
-    have hnon : 0 ≤ v - lo := by omega
-    have hkcast : (k : Int) = v - lo := Int.toNat_of_nonneg hnon
-    have hklt : k < n := by
-      have h' : (k : Int) < (n : Int) := by rw [hkcast]; exact hlt
-      exact_mod_cast h'
-    refine ⟨k, hklt, ?_⟩
-    simp
-    omega
-
 theorem contains_of_step_zero (a : Progression) (ha : a.step = 0) (v : Int) :
     contains a v = true ↔ 0 < a.n ∧ v = a.lo := by
   rcases a with ⟨lo, st, n⟩
@@ -442,12 +418,6 @@ theorem intersection_const_left_n (a b : Progression) (ha : a.step = 0)
     simp [intersection, hbn, hc]
   · unfold intersection
     simp [Nat.ne_of_gt hanp, hbn, ha]
-
-theorem positions_mem (a : Lane) (i : Nat) (hi : i < a.n) :
-    contains (positions a) (a.start + i * a.stride) = true := by
-  rw [contains_iff_mem]
-  unfold progMem progVal positions
-  exact ⟨i, hi, rfl⟩
 
 theorem inter_step_dvd (a : Lane) (ha : 0 < a.stride) (m : Progression)
     (hm : 0 < m.step) (hpos : 0 < (intersection (positions a) m).n) :

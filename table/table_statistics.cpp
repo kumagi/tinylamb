@@ -1408,13 +1408,190 @@ TableStatistics TableStatistics::TransformBy(int column_index,
   return result;
 }
 
+namespace {
+
+enum class NullConstraint : uint8_t {
+  kNone,
+  kMustBeNull,
+  kMustBeNonNull,
+  kContradiction,
+};
+
+void MergeNullConstraint(NullConstraint* dst, NullConstraint incoming) {
+  if (incoming == NullConstraint::kNone ||
+      *dst == NullConstraint::kContradiction) {
+    return;
+  }
+  if (*dst == NullConstraint::kNone) {
+    *dst = incoming;
+    return;
+  }
+  if (*dst != incoming) {
+    *dst = NullConstraint::kContradiction;
+  }
+}
+
+bool IsStrictNullRejectingComparison(BinaryOperation op) {
+  switch (op) {
+    case BinaryOperation::kEquals:
+    case BinaryOperation::kNotEquals:
+    case BinaryOperation::kLessThan:
+    case BinaryOperation::kLessThanEquals:
+    case BinaryOperation::kGreaterThan:
+    case BinaryOperation::kGreaterThanEquals:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+void CollectNullConstraints(const TableStatistics& table, const Schema& schema,
+                            const Expression& predicate,
+                            std::vector<NullConstraint>* out) {
+  if (!predicate) {
+    return;
+  }
+  if (predicate->Type() == TypeTag::kUnaryExp) {
+    const auto& unary = predicate->AsUnaryExpression();
+    if (unary.Op() == UnaryOperation::kIsNull ||
+        unary.Op() == UnaryOperation::kIsNotNull) {
+      if (unary.Child() && unary.Child()->Type() == TypeTag::kColumnValue) {
+        const int offset = ResolveStatsColumn(
+            table, schema, unary.Child()->AsColumnValue().GetColumnName());
+        if (offset >= 0 && static_cast<size_t>(offset) < out->size()) {
+          MergeNullConstraint(&(*out)[static_cast<size_t>(offset)],
+                              unary.Op() == UnaryOperation::kIsNull
+                                  ? NullConstraint::kMustBeNull
+                                  : NullConstraint::kMustBeNonNull);
+        }
+      }
+      return;
+    }
+    if (unary.Op() == UnaryOperation::kNot && unary.Child() &&
+        unary.Child()->Type() == TypeTag::kUnaryExp) {
+      const auto& inner = unary.Child()->AsUnaryExpression();
+      if ((inner.Op() == UnaryOperation::kIsNull ||
+           inner.Op() == UnaryOperation::kIsNotNull) &&
+          inner.Child() && inner.Child()->Type() == TypeTag::kColumnValue) {
+        const int offset = ResolveStatsColumn(
+            table, schema, inner.Child()->AsColumnValue().GetColumnName());
+        if (offset >= 0 && static_cast<size_t>(offset) < out->size()) {
+          MergeNullConstraint(&(*out)[static_cast<size_t>(offset)],
+                              inner.Op() == UnaryOperation::kIsNull
+                                  ? NullConstraint::kMustBeNonNull
+                                  : NullConstraint::kMustBeNull);
+        }
+      }
+    }
+    return;
+  }
+  if (predicate->Type() == TypeTag::kInExp) {
+    const auto& in = predicate->AsInExpression();
+    if (in.child_ && in.child_->Type() == TypeTag::kColumnValue) {
+      const int offset = ResolveStatsColumn(
+          table, schema, in.child_->AsColumnValue().GetColumnName());
+      if (offset >= 0 && static_cast<size_t>(offset) < out->size()) {
+        MergeNullConstraint(&(*out)[static_cast<size_t>(offset)],
+                            NullConstraint::kMustBeNonNull);
+      }
+    }
+    return;
+  }
+  if (predicate->Type() != TypeTag::kBinaryExp) {
+    return;
+  }
+  const auto& binary = predicate->AsBinaryExpression();
+  if (binary.Op() == BinaryOperation::kAnd) {
+    CollectNullConstraints(table, schema, binary.Left(), out);
+    CollectNullConstraints(table, schema, binary.Right(), out);
+    return;
+  }
+  if (IsStrictNullRejectingComparison(binary.Op())) {
+    if (binary.Left() && binary.Left()->Type() == TypeTag::kColumnValue) {
+      const int offset = ResolveStatsColumn(
+          table, schema, binary.Left()->AsColumnValue().GetColumnName());
+      if (offset >= 0 && static_cast<size_t>(offset) < out->size()) {
+        MergeNullConstraint(&(*out)[static_cast<size_t>(offset)],
+                            NullConstraint::kMustBeNonNull);
+      }
+    }
+    if (binary.Right() && binary.Right()->Type() == TypeTag::kColumnValue) {
+      const int offset = ResolveStatsColumn(
+          table, schema, binary.Right()->AsColumnValue().GetColumnName());
+      if (offset >= 0 && static_cast<size_t>(offset) < out->size()) {
+        MergeNullConstraint(&(*out)[static_cast<size_t>(offset)],
+                            NullConstraint::kMustBeNonNull);
+      }
+    }
+  }
+}
+
+}  // namespace
+
 TableStatistics TableStatistics::Filter(const Schema& schema,
                                         const Expression& predicate) const {
   TableStatistics result(*this);
-  const double multiplier = EstimateSelectivity(schema, predicate);
+  std::vector<NullConstraint> null_constraints(stats_->size(),
+                                               NullConstraint::kNone);
+  CollectNullConstraints(*this, schema, predicate, &null_constraints);
+  const bool has_contradiction = std::any_of(
+      null_constraints.begin(), null_constraints.end(),
+      [](NullConstraint c) { return c == NullConstraint::kContradiction; });
+  const double multiplier =
+      has_contradiction ? 0.0 : EstimateSelectivity(schema, predicate);
   result.row_count_ = ScaleCount(row_count_, multiplier);
-  for (ColumnStats& stats : result.MutableColumns()) {
-    stats *= multiplier;
+  auto& mutable_cols = result.MutableColumns();
+  for (size_t i = 0; i < mutable_cols.size(); ++i) {
+    ColumnStats& stats = mutable_cols[i];
+    const ColumnStats& orig = (*stats_)[i];
+    switch (null_constraints[i]) {
+      case NullConstraint::kNone:
+        stats *= multiplier;
+        break;
+      case NullConstraint::kContradiction:
+        stats *= 0.0;
+        stats.histogram_.clear();
+        stats.lowest_values_.clear();
+        stats.highest_values_.clear();
+        stats.most_common_values_.clear();
+        break;
+      case NullConstraint::kMustBeNull:
+        // Every surviving row is NULL in this column.
+        stats.non_null_count_ = 0;
+        stats.null_count_ = result.row_count_;
+        stats.distinct_count_ = 0;
+        stats.histogram_.clear();
+        stats.lowest_values_.clear();
+        stats.highest_values_.clear();
+        stats.most_common_values_.clear();
+        break;
+      case NullConstraint::kMustBeNonNull:
+        // Every surviving row is non-NULL in this column; renormalize the
+        // non-NULL distribution directly instead of shrinking it by the
+        // table-wide selectivity (which would leave ghost NULL mass behind).
+        if (orig.Unmeasured()) {
+          stats *= multiplier;
+        } else if (orig.non_null_count_ == 0 || result.row_count_ == 0) {
+          stats.non_null_count_ = 0;
+          stats.null_count_ = 0;
+          stats.distinct_count_ = 0;
+          stats.histogram_.clear();
+          stats.lowest_values_.clear();
+          stats.highest_values_.clear();
+          stats.most_common_values_.clear();
+        } else {
+          const double non_null_scale =
+              std::min(1.0, static_cast<double>(result.row_count_) /
+                                static_cast<double>(orig.non_null_count_));
+          stats *= non_null_scale;
+          stats.non_null_count_ = result.row_count_;
+          stats.null_count_ = 0;
+          stats.distinct_count_ =
+              std::min(stats.distinct_count_, stats.non_null_count_);
+        }
+        break;
+    }
   }
   // The estimate is a projection of this table, not the table itself: a
   // clustering claim must be re-derived from a fresh measurement.

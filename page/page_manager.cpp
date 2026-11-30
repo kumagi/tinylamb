@@ -2323,7 +2323,9 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
       size_t clean_evicted_bytes = 0;
       bool any_committed_io = false;
 
-      for (const page_id_t pid : batch_pids) {
+      size_t batch_idx = 0;
+      for (; batch_idx < batch_pids.size(); ++batch_idx) {
+        const page_id_t pid = batch_pids[batch_idx];
         std::unique_lock<std::mutex> lk(blocks_mu_, std::defer_lock);
         if (try_locks_only) {
           if (!lk.try_lock()) {
@@ -2411,38 +2413,55 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
         dirty_items.push_back(std::move(cand));
       }
 
-      if (!retry_later.empty()) {
+      auto requeue_page_locked = [&](Page& p) {
+        std::shared_lock<std::shared_mutex> plk(*p.Latch(), std::try_to_lock);
+        if (plk.owns_lock()) {
+          NotePageTouchedLocked(p);
+        } else if (!p.in_eviction_queue_) {
+          // Avoid losing the page from the eviction queue when its page latch
+          // is contended; EvictBatch re-validates type/evicted/stub on pop.
+          p.in_eviction_queue_ = true;
+          eviction_fifo_.push_back(p.PageID());
+        }
+      };
+
+      if (!retry_later.empty() || batch_idx < batch_pids.size()) {
         std::unique_lock<std::mutex> lk(blocks_mu_, std::defer_lock);
-        if (try_locks_only) {
-          if (lk.try_lock()) {
-            for (const auto& sp : retry_later) {
-              if (blocks_.contains(sp->PageID())) {
-                std::shared_lock<std::shared_mutex> plk(*sp->Latch(),
-                                                        std::try_to_lock);
-                if (plk.owns_lock()) {
-                  NotePageTouchedLocked(*sp);
-                }
-              }
+        const bool locked = try_locks_only ? lk.try_lock() : (lk.lock(), true);
+        if (locked) {
+          for (const auto& sp : retry_later) {
+            if (auto it = blocks_.find(sp->PageID());
+                it != blocks_.end() && it->second.get() == sp.get()) {
+              requeue_page_locked(*sp);
             }
           }
-        } else {
-          lk.lock();
-          for (const auto& sp : retry_later) {
-            if (blocks_.contains(sp->PageID())) {
-              std::shared_lock<std::shared_mutex> plk(*sp->Latch(),
-                                                      std::try_to_lock);
-              if (plk.owns_lock()) {
-                NotePageTouchedLocked(*sp);
-              }
+          for (size_t i = batch_idx; i < batch_pids.size(); ++i) {
+            if (auto it = blocks_.find(batch_pids[i]);
+                it != blocks_.end() && it->second != nullptr) {
+              requeue_page_locked(*it->second);
             }
           }
         }
       }
 
       if (!dirty_items.empty()) {
+        auto requeue_dirty_items = [&] {
+          std::scoped_lock lk(blocks_mu_);
+          for (const DirtyCandidate& item : dirty_items) {
+            if (auto it = blocks_.find(item.pid);
+                it != blocks_.end() && it->second != nullptr) {
+              requeue_page_locked(*it->second);
+            }
+          }
+        };
+
         if (any_committed_io) {
-          RETURN_IF_FAIL(WaitForDurableLSN(
-              std::max(max_batch_lsn, ReflectedCommitDurableTarget())));
+          Status wait_st = WaitForDurableLSN(
+              std::max(max_batch_lsn, ReflectedCommitDurableTarget()));
+          if (wait_st != Status::kSuccess) {
+            requeue_dirty_items();
+            return wait_st;
+          }
         }
         for (DirtyCandidate& item : dirty_items) {
           if (!item.has_uncommitted) {
@@ -2474,6 +2493,7 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
               item.uncommitted_seg_id = kInvalidSpillSegmentId;
             }
           }
+          requeue_dirty_items();
         };
 
         uint64_t write_base = 0;
@@ -2880,7 +2900,8 @@ StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
       free_ids_.Insert(skipped);
     }
     if (pid == 0) {
-      pid = ++max_page_id_;
+      ASSIGN_OR_RETURN(page_id_t, fresh_pid, AllocateNextPageIdLocked());
+      pid = fresh_pid;
     }
     auto& slot = blocks_[pid];
     if (slot == nullptr) {
@@ -2994,12 +3015,27 @@ Status PageManager::DestroyPage(Transaction& txn, Page* target) {
   return Status::kSuccess;
 }
 
+StatusOr<page_id_t> PageManager::AllocateNextPageIdLocked() {
+  if (max_page_id_ == std::numeric_limits<page_id_t>::max()) {
+    return StatusError(StatusCode::kNoSpace, "page ID space exhausted");
+  }
+  const page_id_t next = ++max_page_id_;
+  if (next == 0 || next == kMetaPageId) {
+    return StatusError(StatusCode::kNoSpace, "page ID space exhausted");
+  }
+  return next;
+}
+
 std::vector<page_id_t> PageManager::ReserveFreshPageIds(size_t count) {
   std::vector<page_id_t> out;
   out.reserve(count);
   std::scoped_lock lk(blocks_mu_);
   for (size_t i = 0; i < count; ++i) {
-    out.push_back(++max_page_id_);
+    StatusOr<page_id_t> next_or = AllocateNextPageIdLocked();
+    if (!next_or.HasValue()) {
+      break;
+    }
+    out.push_back(next_or.Value());
   }
   // Do not advance committed_max_page_id_ here: the compaction requesting
   // these IDs may fail before installing stubs.
@@ -3098,7 +3134,14 @@ PageManager::ReplaceTableChainWithColumnarStubs(
         pid = 0;
       }
       if (pid == 0) {
-        pid = ++max_page_id_;
+        StatusOr<page_id_t> fresh_or = AllocateNextPageIdLocked();
+        if (!fresh_or.HasValue()) {
+          for (page_id_t skipped : skipped_free_ids) {
+            free_ids_.Insert(skipped);
+          }
+          return fresh_or.GetStatus();
+        }
+        pid = fresh_or.Value();
       }
       pids.push_back(pid);
     }
@@ -3976,6 +4019,8 @@ Status PageManager::ApplyTransactionCommitRecord(
             rp.disk_dirty_ = true;
             ++rp.committed_seq_;
             page->SetPageLSN(std::max(page->PageLSN(), rec_lsn));
+            AccountPageMemoryLocked(*page);
+            NotePageTouchedLocked(*page);
             break;
           }
           if (const EvictedPageDesc* found = evicted_pages_.Find(r.pid)) {
@@ -5187,6 +5232,10 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
     page_id_t prev_pid{0};
     page_id_t next_pid{0};
     lsn_t link_lsn{0};
+    bool has_src_desc{false};
+    EvictedPageDesc src_desc{};
+    bool has_src_seq{false};
+    uint64_t src_seq{0};
   };
 
   page_id_t page_cursor = 0;
@@ -5202,10 +5251,19 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   lsn_t streamed_dirty_lsn = 0;
   bool streamed_dirty_write = false;
   // Disk-backed records written into this checkpoint already carry their
-  // new block-file offsets. Accumulate those fixups while writing so the
-  // committed checkpoint does not have to re-read and re-parse the whole
-  // .db file just to rediscover the (pid, offset, length) triples.
-  std::vector<std::tuple<page_id_t, uint64_t, uint32_t>> checkpoint_disk_fixups;
+  // new block-file offsets plus the source descriptor/committed_seq identity
+  // they were copied from, so fixup never overwrites a newer image evicted or
+  // updated concurrently before the generation swap.
+  struct CheckpointDiskFixup {
+    page_id_t pid{0};
+    uint64_t new_offset{0};
+    uint32_t new_length{0};
+    bool has_src_desc{false};
+    EvictedPageDesc src_desc{};
+    bool has_src_seq{false};
+    uint64_t src_seq{0};
+  };
+  std::vector<CheckpointDiskFixup> checkpoint_disk_fixups;
 
   while (write_status == Status::kSuccess) {
     batch.clear();
@@ -5356,6 +5414,8 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
               .pid = item.pid,
               .disk_length = item.ev_desc.disk_length,
               .disk_offset = new_off,
+              .has_src_desc = true,
+              .src_desc = item.ev_desc,
           });
           if (compacted_io_buf.size() >= kEvictionBatchTargetBytes) {
             write_status = flush_compacted_buf();
@@ -5449,6 +5509,12 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
                     .pid = item.pid,
                     .disk_length = dlen,
                     .disk_offset = new_off,
+                    .has_src_desc = true,
+                    .src_desc = EvictedPageDesc{.disk_offset = doff,
+                                                .disk_length = dlen,
+                                                .file_gen = fgen},
+                    .has_src_seq = true,
+                    .src_seq = rp.committed_seq_,
                 });
                 continue;
               }
@@ -5465,6 +5531,8 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
               .pid = item.pid,
               .disk_length = rlen,
               .disk_offset = compacted_write_off + rel,
+              .has_src_seq = true,
+              .src_seq = rp.committed_seq_,
           });
         } else if (!item.is_evicted && use_disk_blocks) {
           const bool needs_write =
@@ -5534,6 +5602,8 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
                 .pid = item.pid,
                 .disk_length = item.ev_desc.disk_length,
                 .disk_offset = new_off,
+                .has_src_desc = true,
+                .src_desc = item.ev_desc,
             });
           } else {
             write_status = copy_evicted_to_target_gen(item.pid, item.ev_desc);
@@ -5632,8 +5702,15 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           writer.AppendU32(static_cast<uint32_t>(out_records.size()));
       for (const PendingBlockWrite& rec : out_records) {
         if (use_disk_blocks && !rec.is_stub) {
-          checkpoint_disk_fixups.emplace_back(rec.pid, rec.disk_offset,
-                                              rec.disk_length);
+          checkpoint_disk_fixups.push_back(CheckpointDiskFixup{
+              .pid = rec.pid,
+              .new_offset = rec.disk_offset,
+              .new_length = rec.disk_length,
+              .has_src_desc = rec.has_src_desc,
+              .src_desc = rec.src_desc,
+              .has_src_seq = rec.has_src_seq,
+              .src_seq = rec.src_seq,
+          });
         }
         if (write_status != Status::kSuccess) {
           break;
@@ -5664,39 +5741,31 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           }
         } else {
           std::shared_ptr<Page> page;
+          std::optional<EvictedPageDesc> ev_desc;
           {
             std::scoped_lock lk(blocks_mu_);
-            auto it = blocks_.find(rec.pid);
-            if (it != blocks_.end() && it->second != nullptr) {
+            if (auto it = blocks_.find(rec.pid);
+                it != blocks_.end() && it->second != nullptr) {
               page = it->second;
+            } else if (const EvictedPageDesc* found =
+                           evicted_pages_.Find(rec.pid)) {
+              ev_desc = *found;
             }
           }
-          if (page == nullptr) {
+          if (page == nullptr && ev_desc.has_value()) {
             // Classification saw this page live; a concurrent EvictBatch may
             // have evicted it before emit (blocks_.erase). Fault it back in
             // and emit the resident committed image. blocks_mu_ must not be
             // held here: EnsureEvictedPageResident takes it itself.
-            // Capture the live descriptor (and re-check for a completed
-            // fault-in) instead of passing an empty one: the helper's
-            // kCorrupt check would reject an empty desc before it can
-            // refresh it from evicted_pages_, dropping the page's rows.
-            std::optional<EvictedPageDesc> ev_desc;
-            {
-              std::scoped_lock lk(blocks_mu_);
-              if (auto it = blocks_.find(rec.pid);
-                  it != blocks_.end() && it->second != nullptr) {
-                page = it->second;
-              } else if (const EvictedPageDesc* found =
-                             evicted_pages_.Find(rec.pid)) {
-                ev_desc = *found;
-              }
-            }
-            if (page == nullptr) {
-              auto p_or = EnsureEvictedPageResident(
-                  rec.pid, ev_desc.value_or(EvictedPageDesc{}));
-              if (p_or.HasValue()) {
-                page = p_or.MoveValue();
-              }
+            // Only kNotExists is benign (concurrently destroyed); any real
+            // I/O, corruption, or memory error must fail the checkpoint rather
+            // than silently persisting a zero-slot inline page image.
+            auto p_or = EnsureEvictedPageResident(rec.pid, *ev_desc);
+            if (p_or.HasValue()) {
+              page = p_or.MoveValue();
+            } else if (p_or.GetStatus() != Status::kNotExists) {
+              write_status = p_or.GetStatus();
+              break;
             }
           }
           inline_page.clear();
@@ -6004,6 +6073,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       // Every (pid, offset, length) was already known there, so the old
       // full-file re-read/re-parse of <db>.db is neither needed nor wanted:
       // it added checkpoint latency and evicted the just-warmed page cache.
+      std::unordered_set<uint64_t> pinned_resident_gens;
       {
         constexpr size_t kFixupBatchSize = 256;
         for (size_t start = 0; start < checkpoint_disk_fixups.size();
@@ -6012,22 +6082,45 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
               std::min(start + kFixupBatchSize, checkpoint_disk_fixups.size());
           std::scoped_lock lk(blocks_mu_);
           for (size_t i = start; i < end; ++i) {
-            const auto& [pid, doff, dlen] = checkpoint_disk_fixups[i];
-            if (const EvictedPageDesc* cur = evicted_pages_.Find(pid);
-                cur != nullptr && cur->file_gen < target_blocks_gen) {
-              evicted_pages_.Set(
-                  pid, EvictedPageDesc{.disk_offset = doff,
-                                       .disk_length = dlen,
-                                       .file_gen = static_cast<uint32_t>(
-                                           target_blocks_gen)});
-            } else if (auto it = blocks_.find(pid);
+            const CheckpointDiskFixup& fixup = checkpoint_disk_fixups[i];
+            if (const EvictedPageDesc* cur = evicted_pages_.Find(fixup.pid);
+                cur != nullptr) {
+              // Only rewrite the descriptor when it still matches the exact
+              // source image that was copied into target_blocks_gen; a newer
+              // eviction into an older generation stays untouched and keeps
+              // its generation pinned below.
+              if (fixup.has_src_desc &&
+                  cur->file_gen == fixup.src_desc.file_gen &&
+                  cur->disk_offset == fixup.src_desc.disk_offset &&
+                  cur->disk_length == fixup.src_desc.disk_length) {
+                evicted_pages_.Set(
+                    fixup.pid,
+                    EvictedPageDesc{
+                        .disk_offset = fixup.new_offset,
+                        .disk_length = fixup.new_length,
+                        .file_gen = static_cast<uint32_t>(target_blocks_gen)});
+              }
+            } else if (auto it = blocks_.find(fixup.pid);
                        it != blocks_.end() && it->second != nullptr) {
               RowPage& rp = it->second->body.row_page;
-              if (!rp.evicted_ && !rp.disk_dirty_ &&
-                  rp.disk_file_gen_ < target_blocks_gen) {
-                rp.disk_offset_ = doff;
-                rp.disk_length_ = dlen;
-                rp.disk_file_gen_ = static_cast<uint32_t>(target_blocks_gen);
+              if (!rp.evicted_ && rp.committed_allocated_) {
+                const bool seq_matches =
+                    fixup.has_src_seq && rp.committed_seq_ == fixup.src_seq;
+                const bool desc_matches =
+                    fixup.has_src_desc && !rp.disk_dirty_ &&
+                    rp.disk_file_gen_ == fixup.src_desc.file_gen &&
+                    rp.disk_offset_ == fixup.src_desc.disk_offset &&
+                    rp.disk_length_ == fixup.src_desc.disk_length;
+                if (seq_matches || desc_matches) {
+                  rp.disk_offset_ = fixup.new_offset;
+                  rp.disk_length_ = fixup.new_length;
+                  rp.disk_file_gen_ = static_cast<uint32_t>(target_blocks_gen);
+                  rp.disk_dirty_ = false;
+                } else if (!rp.disk_dirty_ &&
+                           rp.disk_offset_ != RowPage::kInvalidDiskOffset &&
+                           rp.disk_file_gen_ != target_blocks_gen) {
+                  pinned_resident_gens.insert(rp.disk_file_gen_);
+                }
               }
             }
           }
@@ -6035,9 +6128,11 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       }
       if (dir_sync_rc == 0) {
         // Any page evicted to an older generation after the checkpoint scan
-        // passed its pid is not in checkpoint_disk_fixups; keep its generation
-        // live until a subsequent checkpoint compacts it.
-        std::unordered_set<uint64_t> pinned_gens;
+        // passed its pid is not in checkpoint_disk_fixups (or skipped fixup
+        // because a newer image superseded it); keep its generation live until
+        // a subsequent checkpoint compacts it.
+        std::unordered_set<uint64_t> pinned_gens =
+            std::move(pinned_resident_gens);
         {
           page_id_t ev_cursor = 0;
           std::vector<std::pair<page_id_t, EvictedPageDesc>> ev_chunk;
@@ -6218,6 +6313,9 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   free_ids_.Clear();
   max_committed_txn_id_.store(persisted_max_txn, std::memory_order_release);
   unpersisted_committed_ops_.store(0, std::memory_order_relaxed);
+  if (max_pid == std::numeric_limits<page_id_t>::max()) {
+    return Status::kCorrupt;
+  }
   max_page_id_ = std::max<page_id_t>(10, max_pid);
   committed_max_page_id_ = max_page_id_;
 
@@ -6249,7 +6347,8 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     for (uint32_t ci = 0; ci < chunk_count; ++ci) {
       page_id_t pid = 0;
       uint32_t tag = 0;
-      if (!reader.ReadU64(&pid) || !reader.ReadU32(&tag)) {
+      if (!reader.ReadU64(&pid) || !reader.ReadU32(&tag) ||
+          pid == kMetaPageId || pid == std::numeric_limits<page_id_t>::max()) {
         return Status::kCorrupt;
       }
       if ((tag & kColumnarStubSlotTag) != 0) {
@@ -6624,12 +6723,16 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
           continue;
         }
         max_page_id_ = std::max(max_page_id_, r.pid);
+        committed_max_page_id_ = std::max(committed_max_page_id_, r.pid);
+        free_ids_.Erase(r.pid);
         auto& page = blocks_[r.pid];
         if (page == nullptr) {
           page = std::make_shared<Page>(r.pid, PageType::kRowPage);
+          page->body.row_page.committed_allocated_ = true;
         }
         RowPage& rp = page->body.row_page;
         if (lsn >= rp.committed_link_lsn_) {
+          rp.committed_allocated_ = true;
           rp.next_page_id_ = r.redo_pid;
           rp.committed_next_page_id_ = r.redo_pid;
           rp.committed_link_lsn_ = lsn;
@@ -6660,12 +6763,16 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
           continue;
         }
         max_page_id_ = std::max(max_page_id_, r.pid);
+        committed_max_page_id_ = std::max(committed_max_page_id_, r.pid);
+        free_ids_.Erase(r.pid);
         auto& page = blocks_[r.pid];
         if (page == nullptr) {
           page = std::make_shared<Page>(r.pid, PageType::kRowPage);
+          page->body.row_page.committed_allocated_ = true;
         }
         RowPage& rp = page->body.row_page;
         if (lsn >= rp.committed_link_lsn_) {
+          rp.committed_allocated_ = true;
           rp.prev_page_id_ = r.redo_pid;
           rp.committed_prev_page_id_ = r.redo_pid;
           rp.committed_link_lsn_ = lsn;

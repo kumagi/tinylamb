@@ -1018,7 +1018,31 @@ double EstimateEquijoinSelectivity(
 
 double EstimateMemorySpillCost(OperatorCostKind kind, double input_rows,
                                const MemoryBudget& budget) {
+  constexpr double kConservativeNonFiniteSpillPenalty = 1e18;
+  if (!std::isfinite(input_rows)) {
+    return kConservativeNonFiniteSpillPenalty;
+  }
+  if (input_rows <= 0.0) {
+    return 0.0;
+  }
+  if (!std::isfinite(budget.row_size_bytes) ||
+      !std::isfinite(budget.io_spill_cost_multiplier)) {
+    return kConservativeNonFiniteSpillPenalty;
+  }
+  if (budget.row_size_bytes <= 0.0 || budget.io_spill_cost_multiplier <= 0.0) {
+    return 0.0;
+  }
+  if (!std::isfinite(budget.max_memory_bytes)) {
+    return budget.max_memory_bytes > 0.0 ? 0.0
+                                         : kConservativeNonFiniteSpillPenalty;
+  }
+  if (budget.max_memory_bytes <= 0.0) {
+    return kConservativeNonFiniteSpillPenalty;
+  }
   const double data_bytes = input_rows * budget.row_size_bytes;
+  if (!std::isfinite(data_bytes)) {
+    return kConservativeNonFiniteSpillPenalty;
+  }
   if (data_bytes <= budget.max_memory_bytes) {
     return 0.0;
   }
@@ -1035,7 +1059,9 @@ double EstimateMemorySpillCost(OperatorCostKind kind, double input_rows,
   } else if (kind == OperatorCostKind::kHashJoin) {
     multiplier *= 1.5;
   }
-  return input_rows * (excess_ratio - 1.0) * multiplier;
+  const double spill_cost = input_rows * (excess_ratio - 1.0) * multiplier;
+  return std::isfinite(spill_cost) ? spill_cost
+                                   : kConservativeNonFiniteSpillPenalty;
 }
 
 const RuleContext& RuleContext::Empty() {
@@ -1830,6 +1856,9 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
       // Branch-and-bound: every alternative adds a non-negative local cost
       // (plus a non-negative sort penalty below), so an expression whose
       // children alone already reach the incumbent cannot improve it.
+      if (!std::isfinite(child_cost)) {
+        continue;
+      }
       if (best && child_cost > best_score) {
         continue;
       }
@@ -1837,7 +1866,7 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
       try {
         for (PlanAlternative alternative : implement(
                  group, memo_, expression, children, properties, context)) {
-          if (!alternative.plan) {
+          if (!alternative.plan || !std::isfinite(alternative.local_cost)) {
             continue;
           }
           AttachPlanExplainInfo(alternative, properties, context);
@@ -1852,8 +1881,13 @@ SearchEngine::OptimizeGroup(  // NOLINT(misc-no-recursion) // Cascades
                                               properties.sort_nulls_first) ||
                !SatisfiesOrderingCollation(alternative.plan, properties))) {
             // The enforcer sorts this alternative's output.
-            const double rows = std::max(0.0, alternative.estimated_rows);
+            const double rows = std::isfinite(alternative.estimated_rows)
+                                    ? std::max(0.0, alternative.estimated_rows)
+                                    : 0.0;
             score += rows * std::log2(std::max(2.0, rows));
+          }
+          if (!std::isfinite(cost) || !std::isfinite(score)) {
+            continue;
           }
           if (!best || score < best_score ||
               (score == best_score &&

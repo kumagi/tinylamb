@@ -669,7 +669,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
   const uint64_t o_span = o_span_overflow ? 0 : (o_diff + 1);
   const bool dense_ord =
       (o_span != 0 && o_span <= 500000 && o_span <= tot_o * 4);
-  if (!dense_ord && tot_o > 8000000) {
+  if (!dense_ord && tot_o > 32000000) {
     // Extremely large sparse order set: defer cleanly to canonical join.
     return std::optional<Relation>{};
   }
@@ -744,7 +744,7 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     ord_map.Reserve(tot_o);
     // Strided dense bitset pre-filter
     // (SF30ScalingAndJoinCliffs::StridedDenseBitsetSound).
-    if (o_scaled_span != 0 && o_scaled_span <= 256000000ULL) {
+    if (o_scaled_span != 0 && o_scaled_span <= 1024000000ULL) {
       ord_bits.assign(static_cast<size_t>((o_scaled_span + 63) >> 6), 0);
     }
     for (const auto& v : w_ords) {
@@ -959,7 +959,8 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
                  ->DecodeBlockColumns(static_cast<uint32_t>(b), s1_cols,
                                       schemas[line_idx], &blk_s1,
                                       /*materialize_dict_ints=*/true,
-                                      &io_scratch)
+                                      &io_scratch,
+                                      /*allow_zero_copy_cache=*/true)
                  .ok()) {
           wr.monotonic = false;
           any_non_mono.store(true, std::memory_order_relaxed);
@@ -969,8 +970,8 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
         if (nr == 0) {
           continue;
         }
-        const auto& c_ok = blk_s1.columns[0];
-        const auto& c_sd = blk_s1.columns[1];
+        const auto& c_ok = blk_s1.Column(0);
+        const auto& c_sd = blk_s1.Column(1);
         hit_rows.clear();
         hit_oks.clear();
         hit_ois.clear();
@@ -1004,18 +1005,19 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
                               l_tlcs->TryGatherMmapFixedColumns(
                                   static_cast<uint32_t>(b), s2_cols, hit_rows,
                                   schemas[line_idx], &blk_s2);
-        if (!gathered && !l_tlcs
-                              ->DecodeBlockColumns(
-                                  static_cast<uint32_t>(b), s2_cols,
-                                  schemas[line_idx], &blk_s2,
-                                  /*materialize_dict_ints=*/true, &io_scratch)
-                              .ok()) {
+        if (!gathered &&
+            !l_tlcs
+                 ->DecodeBlockColumns(
+                     static_cast<uint32_t>(b), s2_cols, schemas[line_idx],
+                     &blk_s2, /*materialize_dict_ints=*/true, &io_scratch,
+                     /*allow_zero_copy_cache=*/true)
+                 .ok()) {
           wr.monotonic = false;
           any_non_mono.store(true, std::memory_order_relaxed);
           return;
         }
-        const auto& c_pr = blk_s2.columns[0];
-        const auto& c_ds = blk_s2.columns[1];
+        const auto& c_pr = blk_s2.Column(0);
+        const auto& c_ds = blk_s2.Column(1);
         for (size_t i = 0; i < hit_rows.size(); ++i) {
           const uint32_t rr = gathered ? static_cast<uint32_t>(i) : hit_rows[i];
           const bool vn = (c_pr.has_null && c_pr.IsNull(rr)) ||
