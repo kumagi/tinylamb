@@ -1088,6 +1088,7 @@ bool TryParallelTableScan(
   std::vector<Table::ScanMorsel> morsels;
   constexpr size_t kMaxParallelScanWorkers = 16;
   size_t workers = 1;
+  bool zm_pruned = false;
   size_t lstable_blocks_per_morsel = 8;
   if (lstable_store != nullptr) {
     lstable_blocks_per_morsel =
@@ -1107,7 +1108,7 @@ bool TryParallelTableScan(
       workers = std::max<size_t>(1, workers);
     }
   } else {
-    if (row_workers <= 1) {
+    if (!prefer_direct_tlcs_stream && row_workers <= 1) {
       return false;
     }
     Status morsel_status = Status::kSuccess;
@@ -1118,7 +1119,6 @@ bool TryParallelTableScan(
       }
       return false;
     }
-    bool zm_pruned = false;
     // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
     //   (page_zone_map_rf_prune_sound, page_zone_map_list_prune_sound)
     if (!prefer_direct_tlcs_stream && !page_rfs.empty() &&
@@ -1269,7 +1269,8 @@ bool TryParallelTableScan(
         {kMaxParallelScanWorkers,
          QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
          std::max<size_t>(1, morsels.size()), row_workers});
-    if (!zm_pruned && (workers <= 1 || morsels.size() < 8)) {
+    if (!prefer_direct_tlcs_stream && !zm_pruned &&
+        (workers <= 1 || morsels.size() < 8)) {
       return false;
     }
     workers = std::max<size_t>(1, workers);
@@ -3324,6 +3325,10 @@ bool TryParallelTableScan(
         // to the standard spillable morsel scan below.
       }
     }
+  }
+  if (lstable_store == nullptr && !zm_pruned &&
+      (row_workers <= 1 || workers <= 1 || morsels.size() < 8)) {
+    return false;
   }
   std::optional<slot_t> lstable_key_column = full_key_column;
   // Reuse physical key runs for sparse probes of sorted immutable columns.

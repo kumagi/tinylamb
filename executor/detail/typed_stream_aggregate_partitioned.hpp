@@ -65,6 +65,13 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
     const PartitionedColumnarAggRequest& req,
     const KeyProjectionMap* precomputed_km = nullptr);
 
+// Wrapper around `TryRunQuotientBucketHeavyHittersTopK` that builds the
+// `KeyProjectionMap` when invoked directly from `columnar_tlcs_fast_path.cpp`
+// for medium-sized (`>= 16` blocks) `GROUP BY ... ORDER BY COUNT(*) DESC
+// LIMIT K` queries (e.g. ClickBench SF=1 / SF=10 Q19/Q34/Q35/Q37).
+StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopKRequest(
+    const PartitionedColumnarAggRequest& req);
+
 }  // namespace tinylamb::relational_detail
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_TYPED_STREAM_AGGREGATE_PARTITIONED_HPP
