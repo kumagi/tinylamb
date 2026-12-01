@@ -848,7 +848,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         any_computed_key = true;
         if (ks.kind == ColKeyKind::kRegexReplaceVarChar) {
           any_regex_key = true;
-          if (tlcs->BlockCount() >= 128) {
+          if (tlcs->BlockCount() >= 8) {
             auto capture = DescribeDelimitedRegexCapture(ks.regex_pattern,
                                                          ks.regex_replacement);
             if (capture.HasValue() && capture.Value()) {
@@ -2313,6 +2313,16 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       return TryRunPartitionedColumnarTlcsAggregate(part_req);
     }
     if (!is_group_all && !plan_any_distinct) {
+      if (!plan_order.empty() && stmt.HasLimit() && plan_having.empty() &&
+          preds.contains_prechecks.empty() && plan_agg_specs.size() == 1 &&
+          plan_agg_specs[0].kind == ColAggKind::kCountStar &&
+          candidate_blocks.size() >= 8) {
+        ASSIGN_OR_RETURN(std::optional<Relation>, hh_res,
+                         TryRunQuotientBucketHeavyHittersTopKRequest(part_req));
+        if (hh_res) {
+          return hh_res;
+        }
+      }
       if (key_specs.size() == 2) {
         ASSIGN_OR_RETURN(std::optional<Relation>, two_key_res,
                          TryRunDirectTwoKeyBoundedIntAggregate(part_req));
@@ -4298,7 +4308,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
   const bool try_certified_capture =
       markov_having_bounded && key_specs.size() == 1 &&
       key_specs[0].regex_capture_jit && tlcs->TotalRows() <= UINT32_MAX &&
-      min_having_count <= UINT32_MAX && candidate_blocks.size() >= 128 &&
+      min_having_count <= UINT32_MAX && candidate_blocks.size() >= 8 &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_CAPTURE_HAVING") ==
           nullptr &&
       std::ranges::all_of(agg_specs, [&](const ColAggSpec& agg) {
@@ -4461,7 +4471,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     }
     // For large COUNT-first groups, deferring the numeric payload avoids
     // using the larger aggregate state for every hash-table entry.
-    if (!late_has_heavy && candidate_blocks.size() >= 512 &&
+    if (!late_has_heavy && candidate_blocks.size() >= 16 &&
         early_aggs.size() == 1 &&
         early_aggs[0].kind == ColAggKind::kCountStar && late_aggs.size() >= 2) {
       late_has_heavy = true;

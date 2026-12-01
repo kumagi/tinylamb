@@ -6003,6 +6003,104 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
+  bool use_dense_left_int_direct_gid = false;
+  size_t dense_left_int_col = 0;
+  int64_t dense_left_int_min = 0;
+  uint64_t dense_left_int_span = 0;
+  std::shared_ptr<QueryMemoryCharge> dense_left_int_charge;
+  if (!use_dense_split_direct_gid && !use_direct_gid_agg &&
+      def_group_cell_probe && deferred_left_probe != nullptr &&
+      deferred_left_probe->store != nullptr && int_group_key &&
+      !layout.use_split_key_gid && !layout.packed_2x32_group_key &&
+      all_direct_group_keys && key_programs.size() == 1 &&
+      key_shapes[0].direct_column >= 0 &&
+      static_cast<size_t>(key_shapes[0].direct_column) < left_width &&
+      static_cast<size_t>(key_shapes[0].direct_column) <
+          deferred_left_probe->projection.size() &&
+      def_pk_groups.empty() && join_type == JoinType::kInner &&
+      !fusion->aggregates.empty() && raw_aggregates.raw_sum_fusion &&
+      !raw_aggregates.raw_count_fusion && result.using_columns == nullptr &&
+      fusion->topn_limit == 0 && !fusion->rollup_count_distribution &&
+      (int_group_type == ValueType::kInt64 ||
+       int_group_type == ValueType::kDate)) {
+    const size_t key_proj_col =
+        static_cast<size_t>(key_shapes[0].direct_column);
+    const slot_t key_full_col = deferred_left_probe->projection[key_proj_col];
+    const LSTableStore& store = *deferred_left_probe->store;
+    const Column& lcol = left.schema.GetColumn(key_proj_col);
+    const std::function<bool(const Expression&)> expr_only_key_or_agg =
+        [&](const Expression& expr) -> bool {
+      if (!expr || ContainsParameterSlot(expr)) {
+        return false;
+      }
+      if (expr->Type() == TypeTag::kConstantValue) {
+        return true;
+      }
+      if (expr->Type() == TypeTag::kAggregateExp) {
+        return std::ranges::find(fusion->aggregates,
+                                 &expr->AsAggregateExpression()) !=
+               fusion->aggregates.end();
+      }
+      if (expr->Type() == TypeTag::kColumnValue) {
+        const auto col_off = LocalColumnOffset(
+            result.schema, expr->AsColumnValue().GetColumnName());
+        return col_off.has_value() && *col_off == key_proj_col;
+      }
+      if (expr->Type() == TypeTag::kUnaryExp) {
+        return expr_only_key_or_agg(expr->AsUnaryExpression().Child());
+      }
+      if (expr->Type() == TypeTag::kBinaryExp) {
+        const auto& bin = expr->AsBinaryExpression();
+        return expr_only_key_or_agg(bin.Left()) &&
+               expr_only_key_or_agg(bin.Right());
+      }
+      return false;
+    };
+    const bool refs_ok =
+        std::ranges::all_of(fusion->select_items, expr_only_key_or_agg) &&
+        (!fusion->having || expr_only_key_or_agg(fusion->having));
+    if (refs_ok && !lcol.IsUnsigned() && store.HasColumn(key_full_col) &&
+        key_full_col < store.column_min_int.size() &&
+        key_full_col < store.column_max_int.size()) {
+      const int64_t min_k = store.column_min_int[key_full_col];
+      const int64_t max_k = store.column_max_int[key_full_col];
+      if (min_k <= max_k) {
+        const uint64_t span =
+            (static_cast<uint64_t>(max_k) - static_cast<uint64_t>(min_k)) +
+            1ULL;
+        if (span > 0 && span <= 262144ULL) {
+          const uint64_t dom = span + 1ULL;
+          const bool want_packed =
+              agg_count == 1 &&
+              (raw_aggregates.slot_agg_kinds[0] == RawAggKind::kSumDouble ||
+               raw_aggregates.slot_agg_kinds[0] == RawAggKind::kAvgDouble);
+          const size_t per_group_bytes =
+              want_packed
+                  ? sizeof(DirectDoubleCell)
+                  : (1 +
+                     (agg_count *
+                      (8 + 1 + (has_double_raw_agg ? 8 : 0) +
+                       (has_int_raw_agg ? 8 : 0) +
+                       (has_stat_raw_agg ? 2 * sizeof(platform::ExtendedFloat)
+                                         : 0))));
+          const size_t bytes = workers * static_cast<size_t>(dom) *
+                               std::max<size_t>(per_group_bytes, 16);
+          if (bytes <= (size_t{192} << 20)) {
+            dense_left_int_charge = TryReserveQueryMemory(bytes);
+          }
+          if (dense_left_int_charge) {
+            use_dense_left_int_direct_gid = true;
+            use_packed_double_cells = want_packed;
+            dense_left_int_col = key_proj_col;
+            dense_left_int_min = min_k;
+            dense_left_int_span = span;
+            RETURN_IF_FAIL(init_direct_gid_workers(
+                workers, static_cast<size_t>(dom), use_packed_double_cells));
+          }
+        }
+      }
+    }
+  }
   JitDenseSplitPlan jit_dense_split;
   if (!use_dense_split_direct_gid && !use_direct_gid_agg &&
       def_group_cell_probe && layout.use_split_key_gid &&
@@ -6456,10 +6554,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       (!small_build_packed_2x32 || bounded_packed_radix) &&
       raw_aggregates.raw_sum_fusion && !use_preassigned_build_groups &&
       !use_direct_gid_agg && !use_dense_split_direct_gid &&
-      !jit_dense_split.active && !ordered_sum_charge && !scalar_fact_charge &&
-      !compact_counts && !raw_aggregates.has_count_distinct &&
-      residual_programs.empty() && all_direct_group_keys &&
-      !fusion->group_keys.empty() && !fusion->having &&
+      !use_dense_left_int_direct_gid && !jit_dense_split.active &&
+      !ordered_sum_charge && !scalar_fact_charge && !compact_counts &&
+      !raw_aggregates.has_count_distinct && residual_programs.empty() &&
+      all_direct_group_keys && !fusion->group_keys.empty() && !fusion->having &&
       !fusion->post_having_active && fusion->topn_limit == 0 &&
       !fusion->rollup_count_distribution && left_cell_agg_ready &&
       agg_count >= 1 && join_type == JoinType::kInner &&
@@ -7394,6 +7492,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               .def_compact_split_probe = def_compact_split_probe,
               .def_group_cell_probe = def_group_cell_probe,
               .use_dense_split_direct_gid = use_dense_split_direct_gid,
+              .use_dense_left_int_direct_gid = use_dense_left_int_direct_gid,
+              .dense_left_int_col = dense_left_int_col,
+              .dense_left_int_min = dense_left_int_min,
+              .dense_left_int_span = dense_left_int_span,
               .use_packed_double_cells = use_packed_double_cells,
               .use_radix_agg = use_radix_agg,
               .radix_tuple_is_int = radix_tuple_is_int,
@@ -7981,9 +8083,13 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
     fusion->post_having_applied = true;
   }
-  if (use_direct_gid_agg || use_dense_split_direct_gid) {
+  if (use_direct_gid_agg || use_dense_split_direct_gid ||
+      use_dense_left_int_direct_gid) {
     const size_t gid_domain =
-        use_dense_split_direct_gid ? dense_split_domain : pre_group_count;
+        use_dense_left_int_direct_gid
+            ? static_cast<size_t>(dense_left_int_span + 1ULL)
+            : (use_dense_split_direct_gid ? dense_split_domain
+                                          : pre_group_count);
     const size_t dw_count = direct_gid_workers.size();
     const auto merge_gid_range = [&](size_t begin, size_t end,
                                      FusedRawArena& arena,
@@ -8017,28 +8123,41 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             continue;
           }
           FusedGroup grp;
-          auto tmp_gid = static_cast<uint32_t>(gid);
-          uint64_t packed_u64 = 0;
-          for (size_t idx = dense_pk_group_indices.size(); idx > 0; --idx) {
-            const size_t gi = dense_pk_group_indices[idx - 1];
-            const uint32_t card = def_pk_groups[gi].subgid_count;
-            const uint32_t psg = tmp_gid % card;
-            tmp_gid /= card;
-            packed_u64 |= static_cast<uint64_t>(psg)
-                          << def_pk_groups[gi].subgid_shift;
+          if (use_dense_left_int_direct_gid) {
+            grp.key.values_.resize(1);
+            if (gid < dense_left_int_span) {
+              const int64_t k = dense_left_int_min + static_cast<int64_t>(gid);
+              grp.key.values_[0] = (int_group_type == ValueType::kDate)
+                                       ? Value::DateFromDays(k)
+                                       : Value(k);
+            }
+            grp.rep_left = nullptr;
+            grp.rep_right_idx =
+                layout.right_row_count > 0 ? 0U : kInvalidRightIdx;
+          } else {
+            auto tmp_gid = static_cast<uint32_t>(gid);
+            uint64_t packed_u64 = 0;
+            for (size_t idx = dense_pk_group_indices.size(); idx > 0; --idx) {
+              const size_t gi = dense_pk_group_indices[idx - 1];
+              const uint32_t card = def_pk_groups[gi].subgid_count;
+              const uint32_t psg = tmp_gid % card;
+              tmp_gid /= card;
+              packed_u64 |= static_cast<uint64_t>(psg)
+                            << def_pk_groups[gi].subgid_shift;
+            }
+            const uint32_t r_subgid = tmp_gid;
+            if (layout.split_uses_right_subgid) {
+              packed_u64 |= static_cast<uint64_t>(r_subgid)
+                            << layout.split_right_shift;
+            }
+            grp.key_hash = packed_u64;
+            grp.has_key_hash = true;
+            grp.rep_left = nullptr;
+            grp.rep_right_idx =
+                layout.split_uses_right_subgid
+                    ? layout.split_right_rep_ptr[r_subgid]
+                    : (layout.right_row_count > 0 ? 0U : kInvalidRightIdx);
           }
-          const uint32_t r_subgid = tmp_gid;
-          if (layout.split_uses_right_subgid) {
-            packed_u64 |= static_cast<uint64_t>(r_subgid)
-                          << layout.split_right_shift;
-          }
-          grp.key_hash = packed_u64;
-          grp.has_key_hash = true;
-          grp.rep_left = nullptr;
-          grp.rep_right_idx =
-              layout.split_uses_right_subgid
-                  ? layout.split_right_rep_ptr[r_subgid]
-                  : (layout.right_row_count > 0 ? 0U : kInvalidRightIdx);
           arena.Initialize(grp, raw_aggregates.raw_slot_count);
           grp.RawDoubles()[0] = sum;
           grp.RawCounts()[0] = static_cast<int64_t>(total_cnt);
@@ -8059,7 +8178,18 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           continue;
         }
         FusedGroup grp;
-        if (use_dense_split_direct_gid) {
+        if (use_dense_left_int_direct_gid) {
+          grp.key.values_.resize(1);
+          if (gid < dense_left_int_span) {
+            const int64_t k = dense_left_int_min + static_cast<int64_t>(gid);
+            grp.key.values_[0] = (int_group_type == ValueType::kDate)
+                                     ? Value::DateFromDays(k)
+                                     : Value(k);
+          }
+          grp.rep_left = nullptr;
+          grp.rep_right_idx =
+              layout.right_row_count > 0 ? 0U : kInvalidRightIdx;
+        } else if (use_dense_split_direct_gid) {
           auto tmp_gid = static_cast<uint32_t>(gid);
           uint64_t packed_u64 = 0;
           for (size_t idx = dense_pk_group_indices.size(); idx > 0; --idx) {

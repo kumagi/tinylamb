@@ -3186,8 +3186,11 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       }
       if (bmin <= bmax) {
         span = static_cast<uint64_t>(bmax) - static_cast<uint64_t>(bmin) + 1ULL;
+        const size_t dense_cap = Relation::HasAmpleMemoryBudget()
+                                     ? (16ULL * 1024ULL * 1024ULL)
+                                     : (4ULL * 1024ULL * 1024ULL);
         const size_t max_dense_span = std::min<size_t>(
-            4ULL * 1024ULL * 1024ULL,
+            dense_cap,
             std::max<size_t>(kMaxDenseKeySpan, rel.TotalRows() * 4ULL));
         if (span > 0 && span <= max_dense_span) {
           sum.use_dense = true;
@@ -3449,8 +3452,11 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     // `posts p` in STATS-CEB C3). Stores (row_count, agg_count, sum/pos/neg) in
     // one cache-line-sized POD slot per key — zero indirect slot table, zero
     // Value destructor overhead.
+    const size_t dense_agg_cap = Relation::HasAmpleMemoryBudget()
+                                     ? (8ULL * 1024ULL * 1024ULL)
+                                     : (2ULL * 1024ULL * 1024ULL);
     if (sum.use_dense && n_owned == 1 && children.empty() &&
-        rel.HasColumnarOnly() && span <= 2ULL * 1024ULL * 1024ULL) {
+        rel.HasColumnarOnly() && span <= dense_agg_cap) {
       const size_t ai = sum.owned_aggs[0];
       if (agg_kinds[ai] == SimpleAggKind::kSum ||
           agg_kinds[ai] == SimpleAggKind::kAvg) {

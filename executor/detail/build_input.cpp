@@ -1905,6 +1905,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         [&](size_t other) { return loaded[other] && selective[other]; });
     const bool awaits_smaller_selective_neighbour =
         (local_predicates[index].empty() ||
+         !post_load_exists_predicates[index].empty() ||
          (is_large_fact(index) && estimated_rows[index] >= 5000000)) &&
         std::ranges::any_of(filter_neighbours[index], [&](size_t other) {
           if (loaded[other] ||
@@ -1913,7 +1914,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
               estimated_rows[other] >= estimated_rows[index]) {
             return false;
           }
-          if (!local_predicates[index].empty()) {
+          if (!local_predicates[index].empty() &&
+              post_load_exists_predicates[index].empty()) {
             // When the fact itself has local predicates (e.g. TPC-DS Q48
             // store_sales), preload genuinely small filtered dimensions
             // (<= 500k rows, e.g. customer_address 250k) so the fact receives
@@ -1921,6 +1923,13 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             // customer_demographics (1.92M) that benefit from the fact's RF.
             return estimated_rows[other] <= 500000 &&
                    estimated_rows[other] * 4 < estimated_rows[index];
+          }
+          if (!post_load_exists_predicates[index].empty()) {
+            // Correlated EXISTS probes are far more expensive than scanning
+            // smaller selective dimensions (and an empty dimension annihilates
+            // the entire join via EmptyBuildShortCircuit, e.g. TPC-DS SF=0.1
+            // Q16). Wait for every smaller selective neighbour first.
+            return true;
           }
           const bool other_has_sel = std::ranges::any_of(
               filter_neighbours[other],
@@ -1983,7 +1992,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
     if (((selective[index] && has_selective_neighbour) ||
          small_domain_filtered[index] != 0) &&
-        estimated_rows[index] <= 500000) {
+        estimated_rows[index] <= 500000 &&
+        !awaits_smaller_selective_neighbour) {
       return -1;
     }
     if ((selective[index] || has_selective_neighbour) &&
@@ -3049,8 +3059,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       if (!base_sources[i] || loaded[i] || deferred_derived[i] ||
           projections[i].empty() || statement.Sources()[i].sample.has_value() ||
           !post_load_exists_predicates[i].empty() ||
+          local_predicates[i].empty() ||
           InputTupleFilter(statement, fusion, i) != nullptr ||
-          estimated_rows[i] > 200000) {
+          estimated_rows[i] > 16384) {
         continue;
       }
       const std::string& tbl_name = statement.Sources()[i].table;
@@ -3072,8 +3083,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             statement.Sources()[j].table != tbl_name ||
             statement.Sources()[j].sample.has_value() ||
             !post_load_exists_predicates[j].empty() ||
+            local_predicates[j].empty() ||
             InputTupleFilter(statement, fusion, j) != nullptr ||
-            estimated_rows[j] > 200000) {
+            estimated_rows[j] > 16384) {
           continue;
         }
         if (context.execution_runtime() != nullptr) {
@@ -6831,12 +6843,20 @@ run_zero_payload_first:
         });
     bool all_small_enough = true;
     size_t max_active_rows = 0;
+    const size_t deferred_row_cap =
+        (non_absorbed_count >= 4 && fusion->group_keys.size() <= 3 &&
+         fusion->aggregates.size() <= 3 && !fusion->having &&
+         !fusion->post_having_active)
+            ? size_t{8000000}
+            : size_t{4000000};
     for (size_t i = 0; i < relations.size(); ++i) {
       if (i < absorbed.size() && absorbed[i] == 0U) {
-        const size_t r = (deferred_probe_rel == i) ? estimated_rows[i]
-                                                   : relations[i].TotalRows();
+        const bool is_deferred = (deferred_probe_rel == i);
+        const size_t r =
+            is_deferred ? estimated_rows[i] : relations[i].TotalRows();
         max_active_rows = std::max(max_active_rows, r);
-        if (r > 4000000) {
+        const size_t cap = is_deferred ? deferred_row_cap : size_t{64000000};
+        if (r > cap) {
           all_small_enough = false;
           break;
         }

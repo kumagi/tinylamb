@@ -504,7 +504,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
       req.order_bindings[0].binding.kind != OutputSlotBinding::Kind::kAgg ||
       req.order_bindings[0].binding.index != 0 ||
       req.order_bindings[0].order.Ascending() ||
-      req.candidate_blocks.size() < 16) {
+      req.candidate_blocks.size() < 8) {
     return std::optional<Relation>{};
   }
   if (req.stmt.Offset() >
@@ -536,7 +536,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
       });
   const bool try_duplicate_sieve =
       numeric_pair && req.order_bindings.size() == 1 &&
-      req.candidate_blocks.size() >= 512 &&
+      req.candidate_blocks.size() >= 16 &&
       std::ranges::none_of(req.emit_bindings,
                            [](const auto& item) {
                              return item.kind ==
@@ -582,7 +582,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
   }
   const bool try_numeric_quotient =
       numeric_pair && !near_unique && req.order_bindings.size() == 1 &&
-      req.candidate_blocks.size() >= 512 &&
+      req.candidate_blocks.size() >= 16 &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_QUOTIENT_FUSION") ==
           nullptr;
   if (!any_varchar_key && !single_raw_int_key && !near_unique &&
@@ -590,7 +590,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
     return std::optional<Relation>{};
   }
 
-  const size_t bucket_bits = (req.candidate_blocks.size() < 128) ? 16U : 20U;
+  const size_t bucket_bits = (req.candidate_blocks.size() < 128) ? 18U : 20U;
   const size_t num_buckets = size_t{1} << bucket_bits;
   const size_t bucket_mask = num_buckets - 1;
   static constexpr size_t kHeavyBuckets = 2048;

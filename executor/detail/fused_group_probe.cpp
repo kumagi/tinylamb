@@ -945,20 +945,39 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
         if (!source.def_pk_groups.empty() && !resolve_def_pk_groups(r, false)) {
           return Status::kSuccess;
         }
-        if (deferred.use_dense_split_direct_gid) {
-          const uint32_t r_subgid = !layout.split_uses_right_subgid
-                                        ? 0U
-                                        : layout.split_right_subgid_ptr[r_idx];
-          if (r_subgid == std::numeric_limits<uint32_t>::max()) [[unlikely]] {
-            return Status::kSuccess;
-          }
-          uint32_t gid = r_subgid;
-          for (const size_t gi : deferred.dense_pk_group_indices) {
-            const uint32_t psg = local.cur_pk_subgids[gi];
-            if (psg == std::numeric_limits<uint32_t>::max()) [[unlikely]] {
+        if (deferred.use_dense_split_direct_gid ||
+            deferred.use_dense_left_int_direct_gid) {
+          uint32_t gid = 0;
+          if (deferred.use_dense_left_int_direct_gid) {
+            const size_t kc = deferred.dense_left_int_col;
+            if (proj_has_null[kc] != 0 && proj_cols[kc]->IsNull(r))
+                [[unlikely]] {
+              gid = static_cast<uint32_t>(deferred.dense_left_int_span);
+            } else {
+              const uint64_t off =
+                  static_cast<uint64_t>(proj_int_ptrs[kc][r]) -
+                  static_cast<uint64_t>(deferred.dense_left_int_min);
+              if (off >= deferred.dense_left_int_span) [[unlikely]] {
+                return Status::kSuccess;
+              }
+              gid = static_cast<uint32_t>(off);
+            }
+          } else {
+            const uint32_t r_subgid =
+                !layout.split_uses_right_subgid
+                    ? 0U
+                    : layout.split_right_subgid_ptr[r_idx];
+            if (r_subgid == std::numeric_limits<uint32_t>::max()) [[unlikely]] {
               return Status::kSuccess;
             }
-            gid = (gid * source.def_pk_groups[gi].subgid_count) + psg;
+            gid = r_subgid;
+            for (const size_t gi : deferred.dense_pk_group_indices) {
+              const uint32_t psg = local.cur_pk_subgids[gi];
+              if (psg == std::numeric_limits<uint32_t>::max()) [[unlikely]] {
+                return Status::kSuccess;
+              }
+              gid = (gid * source.def_pk_groups[gi].subgid_count) + psg;
+            }
           }
           ++local.comparisons;
           DirectGidWorker& dw = direct.direct_gid_workers[w];

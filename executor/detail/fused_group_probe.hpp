@@ -247,6 +247,10 @@ struct FusedProbeDeferred {
   bool def_compact_split_probe{false};
   bool def_group_cell_probe{false};
   bool use_dense_split_direct_gid{false};
+  bool use_dense_left_int_direct_gid{false};
+  size_t dense_left_int_col{0};
+  int64_t dense_left_int_min{0};
+  uint64_t dense_left_int_span{0};
   bool use_packed_double_cells{false};
   bool use_radix_agg{false};
   bool radix_tuple_is_int{false};

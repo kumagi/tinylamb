@@ -5666,6 +5666,24 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
       merge_begin, "single-varchar-local-dict", &surv_charges);
 }
 
+StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopKRequest(
+    const PartitionedColumnarAggRequest& req) {
+  if (req.candidate_blocks.size() < 8 || req.key_specs.empty() ||
+      !req.stmt.HasLimit() || req.stmt.Limit() == 0 ||
+      req.order_bindings.empty() || !req.positional_having.empty() ||
+      req.any_scalar_distinct || req.agg_specs.size() != 1 ||
+      req.agg_specs[0].kind != ColAggKind::kCountStar) {
+    return std::optional<Relation>{};
+  }
+  ASSIGN_OR_RETURN(
+      KeyProjectionMap, km,
+      BuildKeyProjectionMap(*req.tlcs, req.candidate_blocks, req.key_specs));
+  if (km.phys_specs.empty()) {
+    return std::optional<Relation>{};
+  }
+  return TryRunQuotientBucketHeavyHittersTopK(req, km);
+}
+
 StatusOr<std::optional<Relation>> TryRunPartitionedColumnarTlcsAggregate(
     const PartitionedColumnarAggRequest& req) {
   if (req.candidate_blocks.empty() || req.key_specs.empty() ||
@@ -5689,6 +5707,23 @@ StatusOr<std::optional<Relation>> TryRunPartitionedColumnarTlcsAggregate(
       return two_key_res;
     }
   }
+
+  // CB-7: Quotient hash-bucket upper-bound exact heavy-hitter pruning
+  // (`ClickBench Q13, Q15, Q17, Q19, Q34, Q35, Q37, Q38`). Run BEFORE
+  // `TryRunSingleVarCharLocalDictAggregate` so high-cardinality VARCHAR
+  // `ORDER BY COUNT(*) DESC LIMIT K` avoids materializing every group key.
+  if (!req.order_bindings.empty() && req.stmt.HasLimit() &&
+      req.positional_having.empty() && !req.any_scalar_distinct &&
+      req.agg_specs.size() == 1 &&
+      req.agg_specs[0].kind == ColAggKind::kCountStar &&
+      req.candidate_blocks.size() >= 8) {
+    ASSIGN_OR_RETURN(std::optional<Relation>, hh_res,
+                     TryRunQuotientBucketHeavyHittersTopK(req, km));
+    if (hh_res.has_value()) {
+      return hh_res;
+    }
+  }
+
   if (req.key_specs.size() == 1 &&
       req.key_specs[0].kind == ColKeyKind::kColVarChar) {
     ASSIGN_OR_RETURN(std::optional<Relation>, local_dict_res,
@@ -5706,20 +5741,6 @@ StatusOr<std::optional<Relation>> TryRunPartitionedColumnarTlcsAggregate(
                      TryRunKeyFiberUnorderedLimitAggregate(req, km));
     if (fiber_res.has_value()) {
       return fiber_res;
-    }
-  }
-
-  // CB-7: Quotient hash-bucket upper-bound exact heavy-hitter pruning
-  // (`ClickBench Q13, Q15, Q17, Q19, Q34, Q35, Q37, Q38`).
-  if (!req.order_bindings.empty() && req.stmt.HasLimit() &&
-      req.positional_having.empty() && !req.any_scalar_distinct &&
-      req.agg_specs.size() == 1 &&
-      req.agg_specs[0].kind == ColAggKind::kCountStar &&
-      req.candidate_blocks.size() >= 16) {
-    ASSIGN_OR_RETURN(std::optional<Relation>, hh_res,
-                     TryRunQuotientBucketHeavyHittersTopK(req, km));
-    if (hh_res.has_value()) {
-      return hh_res;
     }
   }
 
