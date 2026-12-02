@@ -21,6 +21,7 @@
 #include "common/query_parallelism.hpp"
 #include "database/database.hpp"
 #include "query/sql_engine.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
 #include "table/table.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
@@ -383,6 +384,7 @@ int main(int argc, char** argv) {
       Check(db.WriteCheckpoint().GetStatus());
       std::cerr << "compacted " << argv[3] << '\n';
     } else if (compacting_all) {
+      ResetPaxNativeSchemeHistogram();
       std::vector<std::string> tables;
       {
         auto ctx = db.BeginContext();
@@ -399,6 +401,14 @@ int main(int argc, char** argv) {
         const double sec = std::chrono::duration<double>(t1 - t0).count();
         std::cerr << "compacted " << table << " in " << sec << "s\n";
       }
+      const auto hist = GetPaxNativeSchemeHistogram();
+      std::cerr << "PAX_SCHEMES:";
+      for (size_t s = 0; s < hist.size(); ++s) {
+        if (hist[s] > 0) {
+          std::cerr << ' ' << s << '=' << hist[s];
+        }
+      }
+      std::cerr << '\n';
       Check(db.CompactAllTablesToTlcs());
       Ddl(db, "ANALYZE");
       Check(db.WriteCheckpoint().GetStatus());

@@ -7000,9 +7000,143 @@ run_zero_payload_first:
           const size_t large_i = s1_smaller ? e.s2 : e.s1;
           const size_t n_small = s1_smaller ? n1 : n2;
           const size_t n_large = s1_smaller ? n2 : n1;
-          if (n_small > 200000 || n_large < 64 || n_small * 2 > n_large ||
+          if (n_small > 200000 || n_large < 64 || n_small * 16 > n_large ||
               (relations[large_i].columnar && n_large > 500000)) {
             continue;
+          }
+          // Columnar flat open-addressed pair-key semi-join fast path (avoids
+          // materializing tens of thousands of Row objects + vector<int64_t>
+          // heap nodes, e.g. TPC-H Q5 orders <-> lineitem on (orderkey,
+          // nationkey)).
+          if (e.cols.size() == 2 && relations[small_i].HasColumnarOnly() &&
+              relations[large_i].HasColumnarOnly() &&
+              !relations[small_i].HasSpill() &&
+              !relations[large_i].HasSpill()) {
+            const slot_t sc0 = s1_smaller ? e.cols[0].first : e.cols[0].second;
+            const slot_t sc1 = s1_smaller ? e.cols[1].first : e.cols[1].second;
+            const slot_t lc0 = s1_smaller ? e.cols[0].second : e.cols[0].first;
+            const slot_t lc1 = s1_smaller ? e.cols[1].second : e.cols[1].first;
+            const auto& small_tbl = *relations[small_i].columnar;
+            const auto& large_tbl = *relations[large_i].columnar;
+            const size_t ncols = relations[large_i].schema.ColumnCount();
+            bool types_ok = true;
+            for (const auto& ch : large_tbl.chunks) {
+              if (ch.rows == 0) continue;
+              if (ch.columns.size() != ncols) {
+                types_ok = false;
+                break;
+              }
+              for (size_t c = 0; c < ncols; ++c) {
+                const auto vt = ch.columns[c].type;
+                if (!ch.columns[c].is_uniform ||
+                    (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+                     vt != ValueType::kDouble && vt != ValueType::kVarChar)) {
+                  types_ok = false;
+                  break;
+                }
+              }
+              if (!types_ok) break;
+            }
+            if (types_ok) {
+              struct PairSlot {
+                int64_t k0{0};
+                int64_t k1{0};
+                uint8_t occ{0};
+              };
+              size_t cap = 64;
+              while (cap < n_small * 2) cap <<= 1U;
+              const size_t mask = cap - 1;
+              std::vector<PairSlot> ht(cap);
+              auto hash_pair = [](int64_t a, int64_t b) noexcept -> size_t {
+                uint64_t h = static_cast<uint64_t>(a) * 0x9e3779b97f4a7c15ULL;
+                h ^= static_cast<uint64_t>(b) * 0xbf58476d1ce4e5b9ULL;
+                h ^= h >> 30U;
+                h *= 0x94d049bb133111ebULL;
+                return static_cast<size_t>(h ^ (h >> 31U));
+              };
+              for (const auto& ch : small_tbl.chunks) {
+                if (ch.rows == 0) continue;
+                const auto& c0 = ch.columns[sc0];
+                const auto& c1 = ch.columns[sc1];
+                for (size_t r = 0; r < ch.rows; ++r) {
+                  if (c0.IsNull(r) || c1.IsNull(r)) continue;
+                  const int64_t k0 = c0.IntAt(r);
+                  const int64_t k1 = c1.IntAt(r);
+                  size_t slot = hash_pair(k0, k1) & mask;
+                  while (ht[slot].occ != 0) {
+                    if (ht[slot].k0 == k0 && ht[slot].k1 == k1) break;
+                    slot = (slot + 1) & mask;
+                  }
+                  if (ht[slot].occ == 0) {
+                    ht[slot] = PairSlot{.k0 = k0, .k1 = k1, .occ = 1};
+                  }
+                }
+              }
+              auto out_tbl = std::make_shared<ColumnarTable>();
+              for (const auto& ch : large_tbl.chunks) {
+                if (ch.rows == 0) continue;
+                const auto& c0 = ch.columns[lc0];
+                const auto& c1 = ch.columns[lc1];
+                std::vector<uint32_t> sel;
+                for (size_t r = 0; r < ch.rows; ++r) {
+                  if (c0.IsNull(r) || c1.IsNull(r)) continue;
+                  const int64_t k0 = c0.IntAt(r);
+                  const int64_t k1 = c1.IntAt(r);
+                  size_t slot = hash_pair(k0, k1) & mask;
+                  while (ht[slot].occ != 0) {
+                    if (ht[slot].k0 == k0 && ht[slot].k1 == k1) {
+                      sel.push_back(static_cast<uint32_t>(r));
+                      break;
+                    }
+                    slot = (slot + 1) & mask;
+                  }
+                }
+                if (sel.empty()) continue;
+                ColumnarChunk out_ch;
+                out_ch.rows = sel.size();
+                out_ch.columns.resize(ncols);
+                for (size_t c = 0; c < ncols; ++c) {
+                  const auto& src = ch.columns[c];
+                  auto& dst = out_ch.columns[c];
+                  dst.type = src.type;
+                  dst.is_uniform = true;
+                  dst.is_unsigned = src.is_unsigned;
+                  dst.encoding = ColumnarColumn::Encoding::kFlat;
+                  dst.has_null = false;
+                  ChunkStringArena* arena = (src.type == ValueType::kVarChar)
+                                                ? dst.EnsureLocalArena()
+                                                : nullptr;
+                  if (src.type == ValueType::kInt64 ||
+                      src.type == ValueType::kDate) {
+                    dst.ints.reserve(sel.size());
+                  } else if (src.type == ValueType::kDouble) {
+                    dst.doubles.reserve(sel.size());
+                  } else if (src.type == ValueType::kVarChar) {
+                    dst.strings.reserve(sel.size());
+                  }
+                  for (size_t out_r = 0; out_r < sel.size(); ++out_r) {
+                    const uint32_t sr = sel[out_r];
+                    if (src.IsNull(sr)) {
+                      dst.AppendNull(out_r);
+                    } else if (src.type == ValueType::kInt64 ||
+                               src.type == ValueType::kDate) {
+                      dst.AppendInt(src.IntAt(sr));
+                    } else if (src.type == ValueType::kDouble) {
+                      dst.AppendDouble(src.DoubleAt(sr));
+                    } else {
+                      dst.AppendString(arena->Store(src.StringAt(sr)));
+                    }
+                  }
+                }
+                out_tbl->AppendChunk(std::move(out_ch));
+              }
+              const bool reduced = out_tbl->total_rows < n_large;
+              relations[large_i].SetColumnarTable(std::move(out_tbl), false);
+              if (reduced) {
+                any_reduced = true;
+              }
+              continue;
+            }
           }
           RETURN_IF_FAIL(relations[small_i].EnsureRowsMaterialized());
           RETURN_IF_FAIL(relations[large_i].EnsureRowsMaterialized());

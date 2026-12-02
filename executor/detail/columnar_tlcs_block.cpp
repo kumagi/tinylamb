@@ -755,10 +755,13 @@ StatusOr<bool> DecodeAndFilterBlock(
           // (e.g. `SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%'`):
           // `cand_rows` is already exact and `blk1a` never needs expansion.
           const bool pure_single_contains =
-              preds.compares.size() == 1 && preds.inlists.empty() &&
-              preds.nulls.empty() && preds.derived_compares.empty() &&
-              sched.stage1b_cols.empty() && sched.stage1c_cols.empty() &&
-              sched.stage2_cols.empty() && sched.cond_cols.empty();
+              !sched.stage1a_used_downstream && preds.compares.size() == 1 &&
+              preds.compares[0].string_match ==
+                  TypedFilterCompare::StringMatchKind::kContains &&
+              preds.inlists.empty() && preds.nulls.empty() &&
+              preds.derived_compares.empty() && sched.stage1b_cols.empty() &&
+              sched.stage1c_cols.empty() && sched.stage2_cols.empty() &&
+              sched.cond_cols.empty();
           if (pure_single_contains) {
             return true;
           }

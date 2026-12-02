@@ -5021,6 +5021,80 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
     return score_a < score_b;
   });
 
+  // Pre-index small dimension-side group keys into dense integer codes so
+  // multi-million-row fact scans (e.g. TPC-DS DS_INV 11.7M rows, DS_CS_AGG,
+  // DS_WS_AGG) accumulate directly into a flat per-worker array with zero
+  // per-row string allocation, Value copying, or hash-table probing.
+  bool use_dense_dim_groups = (n_gkeys > 0 && !const_group_key.has_value());
+  std::vector<size_t> gk_dim_idx(n_gkeys, 0);
+  std::vector<size_t> gk_cards(n_gkeys, 0);
+  std::vector<std::vector<uint32_t>> gk_dim_codes(n_gkeys);
+  std::vector<std::vector<Value>> gk_unique_vals(n_gkeys);
+  size_t dense_total_groups = 1;
+  if (use_dense_dim_groups) {
+    constexpr size_t kMaxDenseDimGroups = 65536;
+    for (size_t k = 0; k < n_gkeys; ++k) {
+      if (gk_sources[k].ar == fact_ar) {
+        use_dense_dim_groups = false;
+        break;
+      }
+      const auto dit = ar_to_dim_idx.find(gk_sources[k].ar);
+      if (dit == ar_to_dim_idx.end()) {
+        use_dense_dim_groups = false;
+        break;
+      }
+      const size_t di = dit->second;
+      const DimLink& dlk = dims[di];
+      if (dlk.existence_only || dlk.flat_int_aggs_only) {
+        use_dense_dim_groups = false;
+        break;
+      }
+      gk_dim_idx[k] = di;
+      const size_t nrows = dlk.dim_rows.size();
+      gk_dim_codes[k].resize(nrows, 0);
+      std::unordered_map<std::string, uint32_t> val_to_code;
+      val_to_code.reserve(std::min<size_t>(nrows, 1024));
+      std::vector<Value> single(1);
+      for (size_t r = 0; r < nrows; ++r) {
+        const Value& v = dlk.dim_rows[r][gk_sources[k].col];
+        if (v.IsCaseInsensitive() || v.IsInterval()) {
+          use_dense_dim_groups = false;
+          break;
+        }
+        single[0] = v;
+        std::string enc = EncodeKeyTuple(single);
+        auto [it, ins] = val_to_code.emplace(
+            std::move(enc), static_cast<uint32_t>(gk_unique_vals[k].size()));
+        if (ins) {
+          Value owned = v;
+          if (owned.type == ValueType::kVarChar && owned.owned_data.empty() &&
+              !owned.value.varchar_value.empty()) {
+            owned.owned_data.assign(owned.value.varchar_value);
+            owned.value.varchar_value = owned.owned_data;
+          }
+          gk_unique_vals[k].push_back(std::move(owned));
+        }
+        gk_dim_codes[k][r] = it->second;
+      }
+      if (!use_dense_dim_groups) {
+        break;
+      }
+      const size_t card = gk_unique_vals[k].size();
+      if (card == 0 || card > kMaxDenseDimGroups / dense_total_groups) {
+        use_dense_dim_groups = false;
+        break;
+      }
+      gk_cards[k] = card;
+      dense_total_groups *= card;
+    }
+  }
+  std::vector<size_t> agg_dim_idx(n_aggs, 0);
+  for (size_t ai = 0; ai < n_aggs; ++ai) {
+    if (!fusion->count_star[ai] && agg_sources[ai].ar != fact_ar) {
+      agg_dim_idx[ai] = ar_to_dim_idx[agg_sources[ai].ar];
+    }
+  }
+
   // Parallel scan of `fact_rel` with O(1) dense dim lookups.
   const size_t total_fact = fact_rel.TotalRows();
   const size_t workers =
@@ -5029,6 +5103,8 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
   struct WorkerLocal {
     bool has_scalar{false};
     std::vector<AggSlotState> scalar_aggs;
+    std::vector<uint8_t> dense_present;
+    std::vector<AggSlotState> dense_aggs;
     std::unordered_map<std::string, uint32_t> str_map;
     std::vector<std::vector<Value>> group_keys;
     std::vector<std::vector<AggSlotState>> group_aggs;
@@ -5039,123 +5115,407 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
   for (auto& wl : locals) {
     if (n_gkeys == 0 || const_group_key.has_value()) {
       wl.scalar_aggs.resize(n_aggs);
+    } else if (use_dense_dim_groups) {
+      wl.dense_present.assign(dense_total_groups, 0);
+      wl.dense_aggs.resize(dense_total_groups * n_aggs);
     }
   }
 
-  RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
-      fact_rel, workers, [&](size_t w, auto&& iter_fn) {
-        WorkerLocal& wl = locals[w];
-        std::vector<uint32_t> dim_ridx(n_dims);
-        std::vector<Value> gk_vals(n_gkeys);
-        iter_fn([&](const ColumnarChunk* chunk, const Row* fr,
-                    size_t ri) -> bool {
-          for (const size_t di : probe_order) {
-            const DimLink& dlk = dims[di];
-            int64_t fk = 0;
-            if (!ReadIntKeyFromEntry(chunk, fr, ri, dlk.fact_col, dlk.key_type,
-                                     &fk, &wl.invalid)) {
-              return !wl.invalid;
-            }
-            const uint64_t off =
-                static_cast<uint64_t>(fk) - static_cast<uint64_t>(dlk.min_pk);
-            if (off >= dlk.span) return true;
-            if (dlk.existence_only) {
-              if (((dlk.dense_exists_bits[off >> 6U] >> (off & 63U)) & 1ULL) ==
-                  0ULL) {
-                return true;
-              }
-            } else {
-              const uint32_t ridx = dlk.dense_row_idx[off];
-              if (ridx == kAbsentSlot) return true;
-              dim_ridx[di] = ridx;
-            }
+  // Fast chunk-level raw-pointer path for 2-dim star-schema grouped aggregates
+  // (e.g. TPC-DS DS_INV 11.7M rows, DS_CS_AGG, DS_WS_AGG): composes
+  // (dim_pk -> group_code) into a single flat LUT per dim and hoists raw
+  // column pointers once per chunk, eliminating per-row callbacks and
+  // per-row encoding/aggregate dispatch.
+  bool ran_fast_2dim_chunk = false;
+  if (fact_rel.HasColumnarOnly() && use_dense_dim_groups && n_dims == 2 &&
+      n_gkeys == 2 && n_aggs >= 1 && n_aggs <= 2 &&
+      gk_dim_idx[0] != gk_dim_idx[1] && !dims[0].existence_only &&
+      !dims[1].existence_only) {
+    bool aggs_fast_ok = true;
+    std::array<bool, 2> agg_is_dbl{false, false};
+    for (size_t ai = 0; ai < n_aggs; ++ai) {
+      if (fusion->count_star[ai]) continue;
+      if (agg_sources[ai].ar != fact_ar) {
+        aggs_fast_ok = false;
+        break;
+      }
+      const SimpleAggKind ak = agg_kinds[ai];
+      if (ak != SimpleAggKind::kSum && ak != SimpleAggKind::kAvg &&
+          ak != SimpleAggKind::kCount) {
+        aggs_fast_ok = false;
+        break;
+      }
+      const Column& ac = fact_rel.schema.GetColumn(agg_sources[ai].col);
+      if (ac.IsUnsigned() ||
+          (ac.Type() != ValueType::kInt64 && ac.Type() != ValueType::kDouble)) {
+        aggs_fast_ok = false;
+        break;
+      }
+      agg_is_dbl[ai] = (ac.Type() == ValueType::kDouble);
+    }
+    const auto& fchunks = fact_rel.columnar->chunks;
+    if (aggs_fast_ok && !fchunks.empty()) {
+      const size_t d0 = gk_dim_idx[0];
+      const size_t d1 = gk_dim_idx[1];
+      const slot_t fc0 = dims[d0].fact_col;
+      const slot_t fc1 = dims[d1].fact_col;
+      bool all_flat = true;
+      for (const ColumnarChunk& ch : fchunks) {
+        if (ch.rows == 0) continue;
+        const auto& c0 = ch.columns[fc0];
+        const auto& c1 = ch.columns[fc1];
+        if (c0.encoding != ColumnarColumn::Encoding::kFlat || !c0.is_uniform ||
+            c0.is_unsigned ||
+            (c0.type != ValueType::kInt64 && c0.type != ValueType::kDate) ||
+            c1.encoding != ColumnarColumn::Encoding::kFlat || !c1.is_uniform ||
+            c1.is_unsigned ||
+            (c1.type != ValueType::kInt64 && c1.type != ValueType::kDate)) {
+          all_flat = false;
+          break;
+        }
+        for (size_t ai = 0; ai < n_aggs; ++ai) {
+          if (fusion->count_star[ai]) continue;
+          const auto& ac = ch.columns[agg_sources[ai].col];
+          if (ac.encoding != ColumnarColumn::Encoding::kFlat ||
+              !ac.is_uniform || ac.is_unsigned ||
+              ac.type !=
+                  (agg_is_dbl[ai] ? ValueType::kDouble : ValueType::kInt64)) {
+            all_flat = false;
+            break;
           }
-          wl.comparisons += 1;
-
-          auto read_cell_into = [&](const ColSource& cs, Value* out) {
-            if (cs.ar == fact_ar) {
-              ReadColValueOrRow(chunk, fr, ri, cs.col, out);
-              return;
-            }
-            const size_t di = ar_to_dim_idx[cs.ar];
-            *out = dims[di].dim_rows[dim_ridx[di]][cs.col];
-          };
-
-          std::vector<AggSlotState>* dst = nullptr;
-          if (n_gkeys == 0 || const_group_key.has_value()) {
-            wl.has_scalar = true;
-            dst = &wl.scalar_aggs;
-          } else {
-            for (size_t k = 0; k < n_gkeys; ++k) {
-              read_cell_into(gk_sources[k], &gk_vals[k]);
-              if (gk_vals[k].IsCaseInsensitive() || gk_vals[k].IsInterval()) {
-                wl.invalid = true;
-                return false;
-              }
-            }
-            std::string enc = EncodeKeyTuple(gk_vals);
-            auto [it, ins] = wl.str_map.emplace(
-                std::move(enc), static_cast<uint32_t>(wl.group_aggs.size()));
-            if (ins) {
-              std::vector<Value> owned = gk_vals;
-              for (Value& v : owned) {
-                if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
-                    !v.value.varchar_value.empty()) {
-                  v.owned_data.assign(v.value.varchar_value);
-                  v.value.varchar_value = v.owned_data;
-                }
-              }
-              wl.group_keys.push_back(std::move(owned));
-              wl.group_aggs.emplace_back(n_aggs);
-            }
-            dst = &wl.group_aggs[it->second];
+        }
+        if (!all_flat) break;
+      }
+      if (all_flat) {
+        ran_fast_2dim_chunk = true;
+        const size_t card1 = gk_cards[1];
+        std::vector<uint32_t> lut0(dims[d0].dense_row_idx.size(), kAbsentSlot);
+        for (size_t i = 0; i < lut0.size(); ++i) {
+          const uint32_t ri = dims[d0].dense_row_idx[i];
+          if (ri != kAbsentSlot) {
+            lut0[i] = static_cast<uint32_t>(gk_dim_codes[0][ri] * card1);
           }
-
-          Value agg_tmp;
+        }
+        std::vector<uint32_t> lut1(dims[d1].dense_row_idx.size(), kAbsentSlot);
+        for (size_t i = 0; i < lut1.size(); ++i) {
+          const uint32_t ri = dims[d1].dense_row_idx[i];
+          if (ri != kAbsentSlot) {
+            lut1[i] = gk_dim_codes[1][ri];
+          }
+        }
+        const uint64_t min0_u = static_cast<uint64_t>(dims[d0].min_pk);
+        const uint64_t span0 = dims[d0].span;
+        const uint64_t min1_u = static_cast<uint64_t>(dims[d1].min_pk);
+        const uint64_t span1 = dims[d1].span;
+        const uint32_t* __restrict p_lut0 = lut0.data();
+        const uint32_t* __restrict p_lut1 = lut1.data();
+        const size_t nchunks = fchunks.size();
+        const size_t cworkers = std::min<size_t>(workers, nchunks);
+        RETURN_IF_FAIL(RunParallelTasks(cworkers, [&](size_t w) -> Status {
+          WorkerLocal& wl = locals[w];
+          const size_t c_begin = (nchunks * w) / cworkers;
+          const size_t c_end = (nchunks * (w + 1)) / cworkers;
+          uint8_t* __restrict seen = wl.dense_present.data();
+          std::array<std::vector<uint64_t>, 2> w_cnt;
+          std::array<std::vector<__int128>, 2> w_sum_i;
+          std::array<std::vector<__int128>, 2> w_pos_i;
+          std::array<std::vector<__int128>, 2> w_neg_i;
+          std::array<std::vector<double>, 2> w_sum_d;
           for (size_t ai = 0; ai < n_aggs; ++ai) {
-            if (fusion->count_star[ai]) {
-              ++(*dst)[ai].count;
-            } else if (agg_sources[ai].ar == fact_ar) {
-              if (!AddEntryCellWithWeight(&(*dst)[ai], agg_kinds[ai], chunk, fr,
-                                          ri, agg_sources[ai].col, 1)) {
-                wl.invalid = true;
-                return false;
-              }
-            } else if (agg_flat_col_idx[ai] >= 0) {
-              const size_t di = ar_to_dim_idx[agg_sources[ai].ar];
-              const DimFlatIntCol& fc =
-                  dims[di]
-                      .flat_int_cols[static_cast<size_t>(agg_flat_col_idx[ai])];
-              const uint32_t ridx = dim_ridx[di];
-              if (fc.is_null[ridx] == 0U) {
-                AggSlotState& st = (*dst)[ai];
-                if (agg_kinds[ai] == SimpleAggKind::kCount) {
-                  ++st.count;
-                } else {
-                  if (st.numeric_mode == 0) {
-                    st.numeric_mode = 1;
-                  }
-                  const int64_t iv = fc.vals[ridx];
-                  st.sum_i128 += iv;
-                  if (iv > 0) {
-                    st.pos_i128 += iv;
-                  } else if (iv < 0) {
-                    st.neg_i128 += iv;
-                  }
-                  ++st.count;
-                }
-              }
-            } else {
-              read_cell_into(agg_sources[ai], &agg_tmp);
-              if (!AddValueWithWeight(&(*dst)[ai], agg_kinds[ai], agg_tmp, 1)) {
-                wl.invalid = true;
-                return false;
+            w_cnt[ai].assign(dense_total_groups, 0);
+            if (!fusion->count_star[ai] &&
+                agg_kinds[ai] != SimpleAggKind::kCount) {
+              if (agg_is_dbl[ai]) {
+                w_sum_d[ai].assign(dense_total_groups, 0.0);
+              } else {
+                w_sum_i[ai].assign(dense_total_groups, 0);
+                w_pos_i[ai].assign(dense_total_groups, 0);
+                w_neg_i[ai].assign(dense_total_groups, 0);
               }
             }
           }
-          return true;
-        });
-      }));
+          uint64_t cmps = 0;
+          for (size_t ci = c_begin; ci < c_end; ++ci) {
+            const ColumnarChunk& ch = fchunks[ci];
+            const size_t nr = ch.rows;
+            if (nr == 0) continue;
+            const auto& col0 = ch.columns[fc0];
+            const auto& col1 = ch.columns[fc1];
+            const int64_t* __restrict fk0 = col0.ints.data();
+            const uint8_t* __restrict fn0 =
+                col0.has_null ? col0.nulls.data() : nullptr;
+            const int64_t* __restrict fk1 = col1.ints.data();
+            const uint8_t* __restrict fn1 =
+                col1.has_null ? col1.nulls.data() : nullptr;
+
+            // Ultra-fast specialized loop for 1 INT64 SUM/AVG (e.g. DS_INV).
+            if (n_aggs == 1 && !fusion->count_star[0] && !agg_is_dbl[0] &&
+                (agg_kinds[0] == SimpleAggKind::kSum ||
+                 agg_kinds[0] == SimpleAggKind::kAvg)) {
+              const auto& acol = ch.columns[agg_sources[0].col];
+              const int64_t* __restrict av = acol.ints.data();
+              const uint8_t* __restrict an =
+                  acol.has_null ? acol.nulls.data() : nullptr;
+              uint64_t* __restrict cnt0 = w_cnt[0].data();
+              __int128* __restrict sum0 = w_sum_i[0].data();
+              __int128* __restrict pos0 = w_pos_i[0].data();
+              __int128* __restrict neg0 = w_neg_i[0].data();
+              if (fn0 == nullptr && fn1 == nullptr && an == nullptr) {
+                for (size_t r = 0; r < nr; ++r) {
+                  const uint64_t o0 = static_cast<uint64_t>(fk0[r]) - min0_u;
+                  if (o0 >= span0) continue;
+                  const uint32_t g0 = p_lut0[o0];
+                  if (g0 == kAbsentSlot) continue;
+                  const uint64_t o1 = static_cast<uint64_t>(fk1[r]) - min1_u;
+                  if (o1 >= span1) continue;
+                  const uint32_t g1 = p_lut1[o1];
+                  if (g1 == kAbsentSlot) continue;
+                  const uint32_t gid = g0 + g1;
+                  ++cmps;
+                  seen[gid] = 1;
+                  const int64_t v = av[r];
+                  sum0[gid] += v;
+                  if (v > 0) {
+                    pos0[gid] += v;
+                  } else if (v < 0) {
+                    neg0[gid] += v;
+                  }
+                  ++cnt0[gid];
+                }
+              } else {
+                for (size_t r = 0; r < nr; ++r) {
+                  if ((fn0 != nullptr && fn0[r] != 0U) ||
+                      (fn1 != nullptr && fn1[r] != 0U)) {
+                    continue;
+                  }
+                  const uint64_t o0 = static_cast<uint64_t>(fk0[r]) - min0_u;
+                  if (o0 >= span0) continue;
+                  const uint32_t g0 = p_lut0[o0];
+                  if (g0 == kAbsentSlot) continue;
+                  const uint64_t o1 = static_cast<uint64_t>(fk1[r]) - min1_u;
+                  if (o1 >= span1) continue;
+                  const uint32_t g1 = p_lut1[o1];
+                  if (g1 == kAbsentSlot) continue;
+                  const uint32_t gid = g0 + g1;
+                  ++cmps;
+                  seen[gid] = 1;
+                  if (an == nullptr || an[r] == 0U) {
+                    const int64_t v = av[r];
+                    sum0[gid] += v;
+                    if (v > 0) {
+                      pos0[gid] += v;
+                    } else if (v < 0) {
+                      neg0[gid] += v;
+                    }
+                    ++cnt0[gid];
+                  }
+                }
+              }
+              continue;
+            }
+
+            std::array<const int64_t*, 2> ai_ptr{nullptr, nullptr};
+            std::array<const double*, 2> ad_ptr{nullptr, nullptr};
+            std::array<const uint8_t*, 2> an_ptr{nullptr, nullptr};
+            for (size_t ai = 0; ai < n_aggs; ++ai) {
+              if (fusion->count_star[ai]) continue;
+              const auto& acol = ch.columns[agg_sources[ai].col];
+              if (agg_is_dbl[ai]) {
+                ad_ptr[ai] = acol.doubles.data();
+              } else {
+                ai_ptr[ai] = acol.ints.data();
+              }
+              an_ptr[ai] = acol.has_null ? acol.nulls.data() : nullptr;
+            }
+            for (size_t r = 0; r < nr; ++r) {
+              if ((fn0 != nullptr && fn0[r] != 0U) ||
+                  (fn1 != nullptr && fn1[r] != 0U)) {
+                continue;
+              }
+              const uint64_t o0 = static_cast<uint64_t>(fk0[r]) - min0_u;
+              if (o0 >= span0) continue;
+              const uint32_t g0 = p_lut0[o0];
+              if (g0 == kAbsentSlot) continue;
+              const uint64_t o1 = static_cast<uint64_t>(fk1[r]) - min1_u;
+              if (o1 >= span1) continue;
+              const uint32_t g1 = p_lut1[o1];
+              if (g1 == kAbsentSlot) continue;
+              const uint32_t gid = g0 + g1;
+              ++cmps;
+              seen[gid] = 1;
+              for (size_t ai = 0; ai < n_aggs; ++ai) {
+                if (fusion->count_star[ai]) {
+                  ++w_cnt[ai][gid];
+                } else if (an_ptr[ai] == nullptr || an_ptr[ai][r] == 0U) {
+                  ++w_cnt[ai][gid];
+                  if (agg_kinds[ai] != SimpleAggKind::kCount) {
+                    if (agg_is_dbl[ai]) {
+                      w_sum_d[ai][gid] += ad_ptr[ai][r];
+                    } else {
+                      const int64_t v = ai_ptr[ai][r];
+                      w_sum_i[ai][gid] += v;
+                      if (v > 0) {
+                        w_pos_i[ai][gid] += v;
+                      } else if (v < 0) {
+                        w_neg_i[ai][gid] += v;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          wl.comparisons = cmps;
+          for (size_t gid = 0; gid < dense_total_groups; ++gid) {
+            if (seen[gid] == 0U) continue;
+            AggSlotState* dst = wl.dense_aggs.data() + (gid * n_aggs);
+            for (size_t ai = 0; ai < n_aggs; ++ai) {
+              dst[ai].count = w_cnt[ai][gid];
+              if (!fusion->count_star[ai] &&
+                  agg_kinds[ai] != SimpleAggKind::kCount &&
+                  w_cnt[ai][gid] > 0) {
+                if (agg_is_dbl[ai]) {
+                  dst[ai].numeric_mode = 2;
+                  dst[ai].sum_dbl = w_sum_d[ai][gid];
+                } else {
+                  dst[ai].numeric_mode = 1;
+                  dst[ai].sum_i128 = w_sum_i[ai][gid];
+                  dst[ai].pos_i128 = w_pos_i[ai][gid];
+                  dst[ai].neg_i128 = w_neg_i[ai][gid];
+                }
+              }
+            }
+          }
+          return Status::kSuccess;
+        }));
+      }
+    }
+  }
+
+  if (!ran_fast_2dim_chunk) {
+    RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
+        fact_rel, workers, [&](size_t w, auto&& iter_fn) {
+          WorkerLocal& wl = locals[w];
+          std::vector<uint32_t> dim_ridx(n_dims);
+          std::vector<Value> gk_vals(use_dense_dim_groups ? 0 : n_gkeys);
+          iter_fn([&](const ColumnarChunk* chunk, const Row* fr,
+                      size_t ri) -> bool {
+            for (const size_t di : probe_order) {
+              const DimLink& dlk = dims[di];
+              int64_t fk = 0;
+              if (!ReadIntKeyFromEntry(chunk, fr, ri, dlk.fact_col,
+                                       dlk.key_type, &fk, &wl.invalid)) {
+                return !wl.invalid;
+              }
+              const uint64_t off =
+                  static_cast<uint64_t>(fk) - static_cast<uint64_t>(dlk.min_pk);
+              if (off >= dlk.span) return true;
+              if (dlk.existence_only) {
+                if (((dlk.dense_exists_bits[off >> 6U] >> (off & 63U)) &
+                     1ULL) == 0ULL) {
+                  return true;
+                }
+              } else {
+                const uint32_t ridx = dlk.dense_row_idx[off];
+                if (ridx == kAbsentSlot) return true;
+                dim_ridx[di] = ridx;
+              }
+            }
+            wl.comparisons += 1;
+
+            auto read_cell_into = [&](const ColSource& cs, Value* out) {
+              if (cs.ar == fact_ar) {
+                ReadColValueOrRow(chunk, fr, ri, cs.col, out);
+                return;
+              }
+              const size_t di = ar_to_dim_idx[cs.ar];
+              *out = dims[di].dim_rows[dim_ridx[di]][cs.col];
+            };
+
+            AggSlotState* dst = nullptr;
+            if (n_gkeys == 0 || const_group_key.has_value()) {
+              wl.has_scalar = true;
+              dst = wl.scalar_aggs.data();
+            } else if (use_dense_dim_groups) {
+              size_t gid = 0;
+              for (size_t k = 0; k < n_gkeys; ++k) {
+                gid = (gid * gk_cards[k]) +
+                      gk_dim_codes[k][dim_ridx[gk_dim_idx[k]]];
+              }
+              wl.dense_present[gid] = 1;
+              dst = wl.dense_aggs.data() + (gid * n_aggs);
+            } else {
+              for (size_t k = 0; k < n_gkeys; ++k) {
+                read_cell_into(gk_sources[k], &gk_vals[k]);
+                if (gk_vals[k].IsCaseInsensitive() || gk_vals[k].IsInterval()) {
+                  wl.invalid = true;
+                  return false;
+                }
+              }
+              std::string enc = EncodeKeyTuple(gk_vals);
+              auto [it, ins] = wl.str_map.emplace(
+                  std::move(enc), static_cast<uint32_t>(wl.group_aggs.size()));
+              if (ins) {
+                std::vector<Value> owned = gk_vals;
+                for (Value& v : owned) {
+                  if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
+                      !v.value.varchar_value.empty()) {
+                    v.owned_data.assign(v.value.varchar_value);
+                    v.value.varchar_value = v.owned_data;
+                  }
+                }
+                wl.group_keys.push_back(std::move(owned));
+                wl.group_aggs.emplace_back(n_aggs);
+              }
+              dst = wl.group_aggs[it->second].data();
+            }
+
+            Value agg_tmp;
+            for (size_t ai = 0; ai < n_aggs; ++ai) {
+              if (fusion->count_star[ai]) {
+                ++dst[ai].count;
+              } else if (agg_sources[ai].ar == fact_ar) {
+                if (!AddEntryCellWithWeight(&dst[ai], agg_kinds[ai], chunk, fr,
+                                            ri, agg_sources[ai].col, 1)) {
+                  wl.invalid = true;
+                  return false;
+                }
+              } else if (agg_flat_col_idx[ai] >= 0) {
+                const size_t di = agg_dim_idx[ai];
+                const DimFlatIntCol& fc =
+                    dims[di].flat_int_cols[static_cast<size_t>(
+                        agg_flat_col_idx[ai])];
+                const uint32_t ridx = dim_ridx[di];
+                if (fc.is_null[ridx] == 0U) {
+                  AggSlotState& st = dst[ai];
+                  if (agg_kinds[ai] == SimpleAggKind::kCount) {
+                    ++st.count;
+                  } else {
+                    if (st.numeric_mode == 0) {
+                      st.numeric_mode = 1;
+                    }
+                    const int64_t iv = fc.vals[ridx];
+                    st.sum_i128 += iv;
+                    if (iv > 0) {
+                      st.pos_i128 += iv;
+                    } else if (iv < 0) {
+                      st.neg_i128 += iv;
+                    }
+                    ++st.count;
+                  }
+                }
+              } else {
+                read_cell_into(agg_sources[ai], &agg_tmp);
+                if (!AddValueWithWeight(&dst[ai], agg_kinds[ai], agg_tmp, 1)) {
+                  wl.invalid = true;
+                  return false;
+                }
+              }
+            }
+            return true;
+          });
+        }));
+  }
 
   uint64_t total_comparisons = 0;
   for (const auto& wl : locals) {
@@ -5188,6 +5548,38 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
             *const_group_key;
         EnsureOwnedStringValues(&rep);
       }
+      final_rep_rows.push_back(std::move(rep));
+      final_group_aggs.push_back(std::move(merged));
+    }
+  } else if (use_dense_dim_groups) {
+    for (size_t gid = 0; gid < dense_total_groups; ++gid) {
+      bool any = false;
+      std::vector<AggSlotState> merged(n_aggs);
+      for (const auto& wl : locals) {
+        if (wl.dense_present[gid] == 0U) {
+          continue;
+        }
+        any = true;
+        const AggSlotState* src = wl.dense_aggs.data() + (gid * n_aggs);
+        for (size_t ai = 0; ai < n_aggs; ++ai) {
+          if (!MergeAggSlot(&merged[ai], src[ai], agg_kinds[ai], 1)) {
+            return std::optional<Relation>{};
+          }
+        }
+      }
+      if (!any) {
+        continue;
+      }
+      Row rep(std::vector<Value>(full_active_schema.ColumnCount()));
+      size_t rem = gid;
+      for (size_t k = n_gkeys; k > 0; --k) {
+        const size_t ki = k - 1;
+        const size_t code = rem % gk_cards[ki];
+        rem /= gk_cards[ki];
+        rep.values_[ar_schema_offset[gk_sources[ki].ar] + gk_sources[ki].col] =
+            gk_unique_vals[ki][code];
+      }
+      EnsureOwnedStringValues(&rep);
       final_rep_rows.push_back(std::move(rep));
       final_group_aggs.push_back(std::move(merged));
     }

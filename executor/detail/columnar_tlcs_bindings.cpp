@@ -798,6 +798,12 @@ ColumnarStageSchedule BuildColumnarStageSchedule(
       }
     }
   }
+  for (const slot_t c : sched.stage1a_cols) {
+    if (c < payload_needed.size() && payload_needed[c] != 0U) {
+      sched.stage1a_used_downstream = true;
+      break;
+    }
+  }
   return sched;
 }
 

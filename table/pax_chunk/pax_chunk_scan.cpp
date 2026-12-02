@@ -4830,6 +4830,41 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
   return Status::kNotExists;
 }
 
+Value PaxChunk::ReadVarcharCellRg(slot_t col, uint32_t g,
+                                  uint32_t local) const {
+  if (g >= footer_.row_group_count || col >= footer_.column_count ||
+      g >= footer_.row_counts.size() || local >= footer_.row_counts[g]) {
+    return Value();
+  }
+  const uint32_t rc = footer_.row_counts[g];
+  const size_t off_idx = (static_cast<size_t>(g) * footer_.column_count) + col;
+  if (off_idx >= footer_.column_offsets.size() ||
+      off_idx >= footer_.encodings.size() || off_idx >= footer_.params.size() ||
+      data_.size() <= static_cast<size_t>(footer_.footer_size) + 4) {
+    return Value();
+  }
+  if (footer_.null_present &&
+      CellIsNull(footer_, g, static_cast<uint32_t>(col), local)) {
+    return Value();
+  }
+  const size_t data_end = data_.size() - footer_.footer_size - 4;
+  const size_t off = footer_.column_offsets[off_idx];
+  if (off > data_end) {
+    return Value();
+  }
+  const char* region = data_.data() + off;
+  const char* region_end =
+      (off_idx + 1 < footer_.column_offsets.size() &&
+       footer_.column_offsets[off_idx + 1] > off &&
+       footer_.column_offsets[off_idx + 1] <= data_end)
+          ? data_.data() + footer_.column_offsets[off_idx + 1]
+          : data_.data() + data_end;
+  const auto s = static_cast<Scheme>(footer_.encodings[off_idx]);
+  const uint32_t prm = footer_.params[off_idx];
+  const FsstDecodeView fsst_view = FsstViewAt(off_idx);
+  return VarcharRegionAt(region, s, prm, rc, local, region_end, &fsst_view);
+}
+
 namespace {
 // Windowed lower-bound search over global rows [lo, hi] through the
 // type-checked row reader. Sets *pos to the first row whose key column is >=

@@ -103,14 +103,21 @@ void FinalizePredicateMetadata(const TlcsFile& tlcs, const Schema& table_schema,
         }
         if (cmp.constant_payload && cmp.string_payload &&
             cmp.op == BinaryOperation::kLike &&
-            cmp.string_match ==
-                TypedFilterCompare::StringMatchKind::kContains &&
-            !cmp.string_constant.empty()) {
+            ((cmp.string_match ==
+                  TypedFilterCompare::StringMatchKind::kContains &&
+              !cmp.string_constant.empty()) ||
+             (cmp.string_match ==
+                  TypedFilterCompare::StringMatchKind::kLikePattern &&
+              !cmp.string_constant2.empty()))) {
+          const std::string& needle =
+              cmp.string_match == TypedFilterCompare::StringMatchKind::kContains
+                  ? cmp.string_constant
+                  : cmp.string_constant2;
           set->contains_prechecks.push_back({
               .full_col = cmp.left,
-              .needle = cmp.string_constant,
+              .needle = needle,
               .kernel = tlcs.BlockCount() >= 128
-                            ? JitLiteralSearch::Compile(cmp.string_constant)
+                            ? JitLiteralSearch::Compile(needle)
                             : std::nullopt,
           });
         }
@@ -1495,6 +1502,13 @@ bool CompilePredicatesFromExpressions(
     const Expression predicate = allow_parameter_slots
                                      ? UnwrapBoundParameterSlots(raw_predicate)
                                      : raw_predicate;
+    if (predicate->TouchedColumns().empty()) {
+      auto folded = predicate->TryEvaluate(Row(), Schema());
+      if (folded.HasValue() && !folded.Value().IsNull() &&
+          folded.Value().Truthy()) {
+        continue;
+      }
+    }
     if (predicate->Type() == TypeTag::kInExp) {
       const InExpression& membership = predicate->AsInExpression();
       if (membership.list_.empty() || membership.list_.size() > 64 ||
@@ -1864,7 +1878,10 @@ bool MayTlcsBlockMatch(const TlcsFile::BlockDirEntry& blk,
             cmp.string_constant.empty() && meta.data_size == 0) {
           return false;
         }
-        if (cmp.op == BinaryOperation::kLike && !cmp.string_constant.empty() &&
+        if (cmp.op == BinaryOperation::kLike &&
+            cmp.string_match !=
+                TypedFilterCompare::StringMatchKind::kLikePattern &&
+            !cmp.string_constant.empty() &&
             meta.data_size < cmp.string_constant.size()) {
           return false;
         }
@@ -2813,9 +2830,12 @@ bool TryJitContainsRows(
         rows->clear();
         return true;
       }
-      const bool only_literal = preds.compares.size() == 1 &&
-                                preds.nulls.empty() && preds.inlists.empty() &&
-                                preds.derived_compares.empty();
+      const bool only_literal =
+          preds.compares.size() == 1 &&
+          preds.compares[0].string_match ==
+              TypedFilterCompare::StringMatchKind::kContains &&
+          preds.nulls.empty() && preds.inlists.empty() &&
+          preds.derived_compares.empty();
       const uint8_t* __restrict codes = chunk->dict_codes.data();
       if (refine) {
         size_t write = 0;
@@ -2888,9 +2908,12 @@ bool TryJitContainsRows(
     }
     size_t read = 0;
     size_t write = 0;
-    const bool only_literal = preds.compares.size() == 1 &&
-                              preds.nulls.empty() && preds.inlists.empty() &&
-                              preds.derived_compares.empty();
+    const bool only_literal =
+        preds.compares.size() == 1 &&
+        preds.compares[0].string_match ==
+            TypedFilterCompare::StringMatchKind::kContains &&
+        preds.nulls.empty() && preds.inlists.empty() &&
+        preds.derived_compares.empty();
     auto row_end = ends.begin();
     while (match < bytes.size()) {
       row_end = std::upper_bound(row_end, ends.end(), match);

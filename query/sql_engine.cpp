@@ -3843,11 +3843,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       plan_cache_fingerprint_.clear();
       plan_cache_parameters_.clear();
     }
-    if (RewriteCteArgmaxSubqueryToTopTies(select.get(), ctx)) {
-      dml_fold_applied_ = true;
-      plan_cache_fingerprint_.clear();
-      plan_cache_parameters_.clear();
-    }
+    (void)RewriteCteArgmaxSubqueryToTopTies(select.get(), ctx);
     if (RewriteHavingGlobalSumFubini(select.get(), ctx)) {
       dml_fold_applied_ = true;
       plan_cache_fingerprint_.clear();

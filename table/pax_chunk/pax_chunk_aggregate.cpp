@@ -1003,41 +1003,21 @@ double PaxChunk::SchemeDecodeCost(Scheme s) {
   return SchemeDecodeCostInternal(s);
 }
 
-void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
-  // Public entry with a hand-buildable footer: validate indices before any
-  // pointer arithmetic (previously an unchecked g/col indexed five parallel
-  // arrays and dereferenced an arbitrary data_ offset).
-  if (col >= footer_.column_count || g >= footer_.row_group_count ||
-      static_cast<size_t>(g) >= footer_.row_counts.size()) {
-    throw std::out_of_range("DecodeInt64ColumnRg: group/column out of range");
-  }
-  const uint32_t off_idx = (g * footer_.column_count) + col;
-  if (static_cast<size_t>(off_idx) >= footer_.column_offsets.size() ||
-      static_cast<size_t>(off_idx) >= footer_.encodings.size() ||
-      static_cast<size_t>(off_idx) >= footer_.params.size()) {
-    throw std::out_of_range("DecodeInt64ColumnRg: footer arrays misaligned");
-  }
-  const uint16_t rc = footer_.row_counts[g];
+namespace pax_detail {
+void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
+                           uint32_t prm, uint32_t rc, int64_t* out) {
   if (rc == 0) {
-    return;  // every scheme below writes out[0] unconditionally
+    return;
   }
-  // Offset-VALUE validation: the array checks above only prove the entry
-  // exists; a hostile value (e.g. 0xFFFFFFFF) must not form the pointer.
-  const char* region = RegionStartAt(footer_, g, col, data_, 0);
-  if (region == nullptr) {
-    throw std::out_of_range("DecodeInt64ColumnRg: hostile column offset");
-  }
-  const auto s = static_cast<Scheme>(footer_.encodings[off_idx]);
-  const uint32_t prm = footer_.params[off_idx];
   if (s == Scheme::kRleDelta) {
-    const char* rle_delta_end = RegionEndAt(footer_, g, col, data_);
+    const char* rle_delta_end = region_end;
     if (!DecodeRleDeltaAll(region, rc, prm, rle_delta_end, out)) {
       std::fill(out, out + rc, 0);
     }
     return;
   }
   if (s == Scheme::kRle8) {
-    const char* rle8_end = RegionEndAt(footer_, g, col, data_);
+    const char* rle8_end = region_end;
     if (!DecodeRle8All(region, rc, prm, rle8_end, out)) {
       std::fill(out, out + rc, 0);
     }
@@ -1048,7 +1028,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   // hand-built footer must not turn that into an OOB sweep. Take the fast
   // path only when the extent provably fits inside the region; otherwise
   // fall through to the generic loop below.
-  const char* simd_end = RegionEndAt(footer_, g, col, data_);
+  const char* simd_end = region_end;
   if (s == Scheme::kForBp && prm >= 1 && prm <= 8 && simd_end != nullptr &&
       region + 8 + (static_cast<size_t>(rc) * prm) <= simd_end) {
     UnpackForBaAvx2(reinterpret_cast<const unsigned char*>(region), rc, prm,
@@ -1088,7 +1068,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   }
 #endif
   if (s == Scheme::kRle && prm <= rc) {
-    const char* rle_end = RegionEndAt(footer_, g, col, data_);
+    const char* rle_end = region_end;
     if (rle_end != nullptr && rle_end >= region) {
       const auto available = static_cast<size_t>(rle_end - region);
       if (available >= 4 && prm <= (available - 4) / 12 &&
@@ -1102,7 +1082,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // Single-pass O(n) decode. XOR deltas are independent and packed MSB-first
     // at fixed width `prm`; extract them from a 64-bit read window instead of
     // the per-bit UnpackBitAt loop (the previous O(n^2) hot path).
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     if (reg_end == nullptr || region + 8 > reg_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1138,7 +1118,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // tz(6)
     // + value(mw) fields are read from a 64-bit window in one shot, replacing
     // the byte-by-byte BitReader::get1 loop.
-    const char* gor_end = RegionEndAt(footer_, g, col, data_);
+    const char* gor_end = region_end;
     if (gor_end == nullptr || region + 8 > gor_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1176,7 +1156,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // [exp u8][backend u8][nexc u16][exc 10B x nexc][inner region]. Mantissa
     // values decode through the backend's bulk path, then exception
     // positions patch their rows with the stored full values.
-    const char* alp_end = RegionEndAt(footer_, g, col, data_);
+    const char* alp_end = region_end;
     if (alp_end == nullptr || region + 4 > alp_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1312,7 +1292,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // 64-bit word window.
     const uint32_t C = kDeltaCheckpointEvery;
     const uint32_t cks = (rc + C - 1) / C;
-    const char* dfp_end = RegionEndAt(footer_, g, col, data_);
+    const char* dfp_end = region_end;
     // Header + checkpoint table before any read (mirrors Int64RegionAt).
     if (dfp_end == nullptr || region + 8 > dfp_end ||
         region + 8 + (static_cast<size_t>(cks) * 8) > dfp_end) {
@@ -1347,7 +1327,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // Bit-packed dictionary codes (width cw, MSB-first). Unpack them from a
     // 64-bit window instead of UnpackBitAt per element. kOpDict shares the
     // byte layout (sorted dict, rank codes) and therefore the bulk path.
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     if (reg_end == nullptr || region + 2 > reg_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1384,7 +1364,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   }
   if (s == Scheme::kBitWeave) {
     // Byte-aligned base + w-bit bit-packed offsets (MSB-first).
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     if (reg_end == nullptr || region + 9 > reg_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1410,7 +1390,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   }
   if (s == Scheme::kEliasFano) {
     // Low bits are packed `l`-wide (MSB-first); high bits via SelectBit.
-    const char* ef_end = RegionEndAt(footer_, g, col, data_);
+    const char* ef_end = region_end;
     if (ef_end == nullptr || region + 17 > ef_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1492,7 +1472,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   if (s == Scheme::kDeltaFor || s == Scheme::kDeltaBitweave) {
     // Checkpointed deltas with a running sum: read the checkpoint base once per
     // block and accumulate deltas in order (O(n) instead of O(n*C)).
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     if (reg_end == nullptr || reg_end - region < 2 || rc == 0) {
       std::fill(out, out + rc, 0);
       return;
@@ -1565,7 +1545,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // O(n*W) full scan via per-level cumulative popcount (rank) tables.
     // The generic per-element path costs O(n^2*W) because PopcountBits(bmp, p)
     // scans up to p bytes for each (level, index).
-    const char* wv_end = RegionEndAt(footer_, g, col, data_);
+    const char* wv_end = region_end;
     // Clamp the width byte and bound the W-bitmap extent (mirrors the
     // scalar decoder: a hostile W walked W bitmaps past the region). The
     // header extent gate also covers the min/W reads below.
@@ -1669,7 +1649,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     return;
   }
   if (s == Scheme::kPBitS) {
-    const char* pbits_end = RegionEndAt(footer_, g, col, data_);
+    const char* pbits_end = region_end;
     PBitSRegion p;
     if (pbits_end == nullptr ||
         !ParsePBitSRegion(region, rc, prm, pbits_end, &p)) {
@@ -1682,7 +1662,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   if (s == Scheme::kPfor) {
     // Bulk PFOR decode: narrow packed scan from a word window, then scatter
     // the (sorted, tiny) exception list over the output.
-    const char* exc_end = RegionEndAt(footer_, g, col, data_);
+    const char* exc_end = region_end;
     // Header extent before any read: a degenerate region used to have its
     // first 11 bytes read from the footer/adjacent memory.
     if (exc_end == nullptr || region + 11 > exc_end) {
@@ -1729,7 +1709,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // Single-pass Rice decode: checkpoints seed (value, delta), then one
     // zigzag dd per row. Bounded by the region end (hostile streams stop
     // at QMAX per value and at the region end overall).
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     if (reg_end == nullptr || region + 2 > reg_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1781,7 +1761,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   }
   if (s == Scheme::kDeltaVarint) {
     // Single-pass LEB128 delta decode from the block-0 base value.
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     // Header extent ([ncp u16][base u64]) before any read.
     if (reg_end == nullptr || region + 10 > reg_end) {
       std::fill(out, out + rc, 0);
@@ -1835,7 +1815,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
   }
   if (s == Scheme::kChimp) {
     // Single-pass Chimp decode (mirrors the Gorilla bulk path).
-    const char* reg_end = RegionEndAt(footer_, g, col, data_);
+    const char* reg_end = region_end;
     if (reg_end == nullptr || region + 8 > reg_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1877,7 +1857,7 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     // Single-pass run-table expansion (the per-row Int64RegionAt walk is
     // O(runs) per row). Clamped codes and rows past the run walk decode as
     // raw 0, matching the scalar arm. kOpRle shares the byte layout.
-    const char* rd_end = RegionEndAt(footer_, g, col, data_);
+    const char* rd_end = region_end;
     if (rd_end == nullptr || region + 2 > rd_end) {
       std::fill(out, out + rc, 0);
       return;
@@ -1922,13 +1902,180 @@ void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
     std::fill(out + row, out + rc, 0);
     return;
   }
-  const char* reg_end = RegionEndAt(footer_, g, col, data_);
+  const char* const rd_end = region_end;
+  if (rd_end != nullptr) {
+    if (s == Scheme::kConst && region + 8 <= rd_end) {
+      const auto v = static_cast<int64_t>(ReadBE64(region));
+      std::fill(out, out + rc, v);
+      return;
+    }
+    if (s == Scheme::kRleBp) {
+      RleBpRegion p;
+      if (ParseRleBpRegion(region, rc, prm, rd_end, &p)) {
+        uint32_t row = 0;
+        for (uint32_t run = 0; run < p.runs && row < rc; ++run) {
+          const int64_t val = RleBpValueAt(p, run);
+          const uint64_t len = RleBpLengthAt(p, run);
+          const uint64_t next = static_cast<uint64_t>(row) + len;
+          const uint32_t end = (next > rc) ? rc : static_cast<uint32_t>(next);
+          std::fill(out + row, out + end, val);
+          row = end;
+        }
+        std::fill(out + row, out + rc, 0);
+        return;
+      }
+    }
+    if (s == Scheme::kRleDelta) {
+      if (DecodeRleDeltaAll(region, rc, prm, rd_end, out)) {
+        return;
+      }
+    }
+    if (s == Scheme::kFastPfor) {
+      FastPforRegion p;
+      if (ParseFastPforRegion(region, rc, prm, rd_end, &p)) {
+        DecodeFastPforAll(p, out);
+        return;
+      }
+    }
+    if (s == Scheme::kDeltaFastPfor) {
+      DeltaFastPforRegion p;
+      if (ParseDeltaFastPforRegion(region, rc, prm, rd_end, &p)) {
+        DecodeDeltaFastPforAll(p, out);
+        return;
+      }
+    }
+    if (s == Scheme::kD2Pfor) {
+      D2PforRegion p;
+      if (ParseD2PforRegion(region, rc, prm, rd_end, &p)) {
+        DecodeD2PforAll(p, out);
+        return;
+      }
+    }
+    if (s == Scheme::kInterp) {
+      InterpRegion p;
+      if (ParseInterpRegion(region, rc, prm, rd_end, &p)) {
+        DecodeInterpAll(p, out);
+        return;
+      }
+    }
+    if (s == Scheme::kFreq) {
+      // [top i64 BE][inner_scheme u8][inner_param u32 BE][nexc u16 BE]
+      // [bitmap ceil(rc/8) B MSB-first][inner region of nexc exceptions].
+      if (region + 15 <= rd_end) {
+        const auto top = static_cast<int64_t>(ReadBE64(region));
+        const auto ischeme = static_cast<uint8_t>(region[8]);
+        const uint32_t iparam = ReadBE32(region + 9);
+        const uint32_t nexc = ReadBE16(region + 13);
+        const size_t bmp_bytes = (static_cast<size_t>(rc) + 7U) / 8U;
+        if (region + 15 + bmp_bytes <= rd_end &&
+            nexc <= PaxChunk::kRowGroupSize &&
+            (nexc == 0 || InnerSchemeOk(ischeme))) {
+          const auto* bmp = reinterpret_cast<const uint8_t*>(region + 15);
+          if (nexc == 0) {
+            for (uint32_t i = 0; i < rc; ++i) {
+              const uint8_t bit = (bmp[i >> 3] >> (7 - (i & 7))) & 1U;
+              out[i] = bit != 0 ? top : 0;
+            }
+            return;
+          }
+          std::array<int64_t, PaxChunk::kRowGroupSize> excs{};
+          DecodeInt64RegionFast(region + 15 + bmp_bytes, rd_end,
+                                static_cast<Scheme>(ischeme), iparam, nexc,
+                                excs.data());
+          uint32_t epos = 0;
+          for (uint32_t i = 0; i < rc; ++i) {
+            const uint8_t bit = (bmp[i >> 3] >> (7 - (i & 7))) & 1U;
+            if (bit != 0) {
+              out[i] = top;
+            } else {
+              out[i] = epos < nexc ? excs[epos++] : 0;
+            }
+          }
+          return;
+        }
+      }
+    }
+    if (s == Scheme::kArith) {
+      // [a i64 BE][d i64 BE][ischeme u8][iparam u32 BE][nexc u16 BE]
+      // [bitmap ceil(rc/8) B MSB-first][inner region of nexc exceptions].
+      if (region + 23 <= rd_end) {
+        const uint64_t a = ReadBE64(region);
+        const uint64_t d = ReadBE64(region + 8);
+        const auto ischeme = static_cast<uint8_t>(region[16]);
+        const uint32_t iparam = ReadBE32(region + 17);
+        const uint32_t nexc = ReadBE16(region + 21);
+        const size_t bmp_bytes = (static_cast<size_t>(rc) + 7U) / 8U;
+        if (nexc == prm && region + 23 + bmp_bytes <= rd_end &&
+            nexc <= PaxChunk::kRowGroupSize &&
+            (nexc == 0 || InnerSchemeOk(ischeme))) {
+          const auto* bmp = reinterpret_cast<const uint8_t*>(region + 23);
+          if (nexc == 0) {
+            uint64_t cur = a;
+            for (uint32_t i = 0; i < rc; ++i) {
+              const uint8_t bit = (bmp[i >> 3] >> (7 - (i & 7))) & 1U;
+              out[i] = bit != 0 ? static_cast<int64_t>(cur) : 0;
+              cur += d;
+            }
+            return;
+          }
+          std::array<int64_t, PaxChunk::kRowGroupSize> excs{};
+          DecodeInt64RegionFast(region + 23 + bmp_bytes, rd_end,
+                                static_cast<Scheme>(ischeme), iparam, nexc,
+                                excs.data());
+          uint32_t epos = 0;
+          uint64_t cur = a;
+          for (uint32_t i = 0; i < rc; ++i) {
+            const uint8_t bit = (bmp[i >> 3] >> (7 - (i & 7))) & 1U;
+            if (bit != 0) {
+              out[i] = static_cast<int64_t>(cur);
+            } else {
+              out[i] = epos < nexc ? excs[epos++] : 0;
+            }
+            cur += d;
+          }
+          return;
+        }
+      }
+    }
+  }
+  const char* reg_end = region_end;
   if (DecodeCascadeI64All(region, s, prm, rc, reg_end, out)) {
     return;
   }
   for (uint32_t i = 0; i < rc; ++i) {
     out[i] = Int64RegionAt(region, s, prm, rc, i, reg_end);
   }
+}
+}  // namespace pax_detail
+
+void PaxChunk::DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const {
+  // Public entry with a hand-buildable footer: validate indices before any
+  // pointer arithmetic (previously an unchecked g/col indexed five parallel
+  // arrays and dereferenced an arbitrary data_ offset).
+  if (col >= footer_.column_count || g >= footer_.row_group_count ||
+      static_cast<size_t>(g) >= footer_.row_counts.size()) {
+    throw std::out_of_range("DecodeInt64ColumnRg: group/column out of range");
+  }
+  const uint32_t off_idx = (g * footer_.column_count) + col;
+  if (static_cast<size_t>(off_idx) >= footer_.column_offsets.size() ||
+      static_cast<size_t>(off_idx) >= footer_.encodings.size() ||
+      static_cast<size_t>(off_idx) >= footer_.params.size()) {
+    throw std::out_of_range("DecodeInt64ColumnRg: footer arrays misaligned");
+  }
+  const uint16_t rc = footer_.row_counts[g];
+  if (rc == 0) {
+    return;  // every scheme below writes out[0] unconditionally
+  }
+  // Offset-VALUE validation: the array checks above only prove the entry
+  // exists; a hostile value (e.g. 0xFFFFFFFF) must not form the pointer.
+  const char* region = RegionStartAt(footer_, g, col, data_, 0);
+  if (region == nullptr) {
+    throw std::out_of_range("DecodeInt64ColumnRg: hostile column offset");
+  }
+  const auto s = static_cast<Scheme>(footer_.encodings[off_idx]);
+  const uint32_t prm = footer_.params[off_idx];
+  pax_detail::DecodeInt64RegionFast(region, RegionEndAt(footer_, g, col, data_),
+                                    s, prm, rc, out);
 }
 
 bool ByteSliceColumnSum(const PaxChunk& chunk, slot_t col, uint32_t g,

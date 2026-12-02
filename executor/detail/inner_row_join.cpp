@@ -145,8 +145,88 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
         QueryMemoryBudget::Global().CanReserve(right.TotalRows() * 128)) {
       RETURN_IF_FAIL(right.EnsureRowsMaterialized());
     }
-    Row combined_scratch{std::vector<Value>{}};
-    if (!right.HasSpill()) {
+    if (!left.HasSpill() && !right.HasSpill() &&
+        compiled_residuals.has_value() && !compiled_residuals->empty() &&
+        left.TotalRows() >= 64 &&
+        left.TotalRows() * right.TotalRows() >= 65536 &&
+        QueryMemoryBudget::Global().CanReserve(left.TotalRows() * 128)) {
+      if (left.HasColumnarOnly()) {
+        RETURN_IF_FAIL(left.EnsureRowsMaterialized());
+      }
+      if (right.HasColumnarOnly()) {
+        RETURN_IF_FAIL(right.EnsureRowsMaterialized());
+      }
+      const size_t nleft = left.rows.size();
+      const size_t nw = std::min<size_t>(
+          {size_t{8},
+           QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+           std::max<size_t>(size_t{1}, nleft / 32)});
+      if (nw > 1) {
+        struct NljWorker {
+          std::vector<Row> rows;
+          size_t comparisons{0};
+          Status error{Status::kSuccess};
+        };
+        std::vector<NljWorker> workers(nw);
+        const auto& programs = *compiled_residuals;
+        const auto& lrows = left.rows;
+        const auto& rrows = right.rows;
+        RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) -> Status {
+          NljWorker& wl = workers[w];
+          const size_t lo = (nleft * w) / nw;
+          const size_t hi = (nleft * (w + 1)) / nw;
+          Row scratch{std::vector<Value>{}};
+          for (size_t li = lo; li < hi; ++li) {
+            const Row& lrow = lrows[li];
+            for (const Row& rrow : rrows) {
+              ++wl.comparisons;
+              ConcatRowsInto(&scratch, lrow, rrow);
+              bool ok = true;
+              for (const BytecodeProgram& prog : programs) {
+                auto val_or = prog.TryEvaluateRow(scratch);
+                if (!val_or.HasValue()) {
+                  wl.error = val_or.GetStatus();
+                  return Status::kSuccess;
+                }
+                if (!val_or.Value().Truthy()) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) {
+                wl.rows.emplace_back(scratch);
+              }
+            }
+          }
+          return Status::kSuccess;
+        }));
+        for (auto& wl : workers) {
+          result.join_comparisons += wl.comparisons;
+          if (wl.error != Status::kSuccess &&
+              residual_error == Status::kSuccess) {
+            residual_error = wl.error;
+          }
+          for (Row& row : wl.rows) {
+            result.AddRow(std::move(row));
+          }
+        }
+      } else {
+        Row combined_scratch{std::vector<Value>{}};
+        RETURN_IF_FAIL(left.ForEachRow([&](const Row& left_row) {
+          const Status st = right.ForEachRow([&](const Row& right_row) {
+            ++result.join_comparisons;
+            ConcatRowsInto(&combined_scratch, left_row, right_row);
+            if (matches(combined_scratch)) {
+              result.AddRow(Row(combined_scratch));
+            }
+          });
+          if (st != Status::kSuccess && residual_error == Status::kSuccess) {
+            residual_error = st;
+          }
+        }));
+      }
+    } else if (!right.HasSpill()) {
+      Row combined_scratch{std::vector<Value>{}};
       RETURN_IF_FAIL(left.ForEachRow([&](const Row& left_row) {
         const Status st = right.ForEachRow([&](const Row& right_row) {
           ++result.join_comparisons;
@@ -160,6 +240,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
         }
       }));
     } else {
+      Row combined_scratch{std::vector<Value>{}};
       // A spilled inner would otherwise be re-read from disk once per
       // outer row.  Stream it once in budget-bounded chunks and re-scan
       // the outer per chunk (block nested loop).

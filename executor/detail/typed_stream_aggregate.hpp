@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -47,6 +48,7 @@ struct TypedFilterCompare {
     kSuffix,
     kContains,
     kContainsTwo,
+    kLikePattern,
   };
   slot_t left{0};
   slot_t right{0};
@@ -88,6 +90,13 @@ inline bool MatchTypedStringCompare(
       matched = pos != std::string_view::npos &&
                 value.find(compare.string_constant2, pos + literal.size()) !=
                     std::string_view::npos;
+      break;
+    }
+    case TypedFilterCompare::StringMatchKind::kLikePattern: {
+      const std::string_view anchor = compare.string_constant2;
+      matched =
+          (anchor.empty() || value.find(anchor) != std::string_view::npos) &&
+          EscapedLikeMatch(value, literal);
       break;
     }
   }

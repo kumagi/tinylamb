@@ -358,6 +358,16 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
             bounded_fast_result->rows.size());
       return std::move(*bounded_fast_result);
     }
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, pax_q1_result,
+        TryRunPaxCompressedJitGroupedQ1(
+            *direct_lstable_store, plan, stmt, having_expr, fast_proj_to_full,
+            fast_proj_types, fast_proj_unsigned, qualified_schema, table_schema,
+            runtime, publish_lstable_marker, fold_cache_key, scan_begin));
+    if (pax_q1_result) {
+      phase("lstable-pax-jit-q1", early_workers, pax_q1_result->rows.size());
+      return std::move(*pax_q1_result);
+    }
   }
   if (!tried_columnar_tlcs && cached_relation == nullptr && !fill_cache &&
       stream_runtime_filter == nullptr &&

@@ -817,6 +817,591 @@ StatusOr<Relation> Project(TransactionContext& context,
       const SelectStatement& compact_arg =
           folded_having_statement ? *folded_having_statement
                                   : (compact_stmt ? *compact_stmt : statement);
+
+      // Parallel monotonic-key streaming aggregator for sorted single-INT64
+      // GROUP BY over ColumnarTable (e.g. TPC-H Q21 lineitem GROUP BY
+      // l_orderkey HAVING COUNT(DISTINCT l_suppkey) > 1 / = 1). Zero hash
+      // tables, zero per-group unordered_set heap allocations, outputs a flat
+      // ColumnarTable directly.
+      if (input.HasColumnarOnly() && !input.HasSpill() &&
+          input.TotalRows() >= 16384 && compact_arg.GroupBy().size() == 1 &&
+          !compact_arg.Distinct() && compact_arg.DistinctOn().empty() &&
+          !compact_arg.HasLimit() && compact_arg.Offset() == 0 &&
+          !compact_arg.Qualify() && hidden_columns == 0 &&
+          !aggregate_expressions.empty() && aggregate_expressions.size() <= 4 &&
+          !compact_arg.SelectList().empty() &&
+          compact_arg.GroupBy()[0] != nullptr &&
+          compact_arg.GroupBy()[0]->Type() == TypeTag::kColumnValue) {
+        const auto key_off = LocalColumnOffset(
+            input.schema,
+            compact_arg.GroupBy()[0]->AsColumnValue().GetColumnName());
+        if (key_off.has_value()) {
+          const slot_t mono_key_slot = *key_off;
+          const Column& kcol = input.schema.GetColumn(mono_key_slot);
+          const ValueType mono_key_type = kcol.Type();
+          bool mono_ok =
+              ((mono_key_type == ValueType::kInt64 && !kcol.IsUnsigned()) ||
+               mono_key_type == ValueType::kDate);
+
+          enum class MonoAggKind : uint8_t {
+            kCountStar,
+            kCountVal,
+            kCountDistinctInt,
+            kMinInt,
+            kMaxInt,
+          };
+          struct MonoAggSpec {
+            MonoAggKind kind{MonoAggKind::kCountStar};
+            slot_t child_col{0};
+            ValueType out_type{ValueType::kInt64};
+          };
+          std::vector<MonoAggSpec> mspecs(aggregate_expressions.size());
+          for (size_t a = 0; mono_ok && a < aggregate_expressions.size(); ++a) {
+            const AggregateExpression* ae = aggregate_expressions[a];
+            if (ae->WhereFilter() ||
+                ae->Having() != AggregateHavingModifier::kNone ||
+                !ae->InnerOrderBy().empty() || ae->SecondaryArg() ||
+                !ae->ExtraArgs().empty() || ae->NeedsGroupContext() ||
+                !ae->TrailingArgs().empty()) {
+              mono_ok = false;
+              break;
+            }
+            if (IsCountStar(*ae)) {
+              mspecs[a] = {.kind = MonoAggKind::kCountStar,
+                           .child_col = 0,
+                           .out_type = ValueType::kInt64};
+              continue;
+            }
+            if (!ae->Child() || ae->Child()->Type() != TypeTag::kColumnValue) {
+              mono_ok = false;
+              break;
+            }
+            const auto coff = LocalColumnOffset(
+                input.schema, ae->Child()->AsColumnValue().GetColumnName());
+            if (!coff.has_value()) {
+              mono_ok = false;
+              break;
+            }
+            const Column& ccol = input.schema.GetColumn(*coff);
+            if (!((ccol.Type() == ValueType::kInt64 && !ccol.IsUnsigned()) ||
+                  ccol.Type() == ValueType::kDate)) {
+              mono_ok = false;
+              break;
+            }
+            if (ae->GetType() == AggregationType::kCount) {
+              mspecs[a] = {.kind = ae->Distinct()
+                                       ? MonoAggKind::kCountDistinctInt
+                                       : MonoAggKind::kCountVal,
+                           .child_col = static_cast<slot_t>(*coff),
+                           .out_type = ValueType::kInt64};
+            } else if (ae->GetType() == AggregationType::kMin &&
+                       !ae->Distinct()) {
+              mspecs[a] = {.kind = MonoAggKind::kMinInt,
+                           .child_col = static_cast<slot_t>(*coff),
+                           .out_type = ccol.Type()};
+            } else if (ae->GetType() == AggregationType::kMax &&
+                       !ae->Distinct()) {
+              mspecs[a] = {.kind = MonoAggKind::kMaxInt,
+                           .child_col = static_cast<slot_t>(*coff),
+                           .out_type = ccol.Type()};
+            } else {
+              mono_ok = false;
+              break;
+            }
+          }
+
+          auto match_agg_idx = [&](const Expression& e) -> int {
+            if (e == nullptr || e->Type() != TypeTag::kAggregateExp) {
+              return -1;
+            }
+            for (size_t a = 0; a < aggregate_expressions.size(); ++a) {
+              if (e.get() == aggregate_expressions[a] ||
+                  e->ToString() == aggregate_expressions[a]->ToString()) {
+                return static_cast<int>(a);
+              }
+            }
+            return -1;
+          };
+
+          std::vector<int> sel_src;
+          sel_src.reserve(compact_arg.SelectList().size());
+          for (size_t s = 0; mono_ok && s < compact_arg.SelectList().size();
+               ++s) {
+            const Expression& e = compact_arg.SelectList()[s].expression;
+            if (e == nullptr) {
+              mono_ok = false;
+              break;
+            }
+            if (e->Type() == TypeTag::kColumnValue) {
+              const auto off = LocalColumnOffset(
+                  input.schema, e->AsColumnValue().GetColumnName());
+              if (!off || *off != mono_key_slot) {
+                mono_ok = false;
+                break;
+              }
+              sel_src.push_back(-1);
+            } else {
+              const int ai = match_agg_idx(e);
+              if (ai < 0) {
+                mono_ok = false;
+                break;
+              }
+              sel_src.push_back(ai);
+            }
+          }
+
+          struct HavingCond {
+            int lhs_agg{-1};
+            int rhs_agg{-1};
+            BinaryOperation op{BinaryOperation::kEquals};
+            int64_t rhs_val{0};
+          };
+          std::vector<HavingCond> hconds;
+          if (mono_ok && compact_arg.Having() != nullptr) {
+            std::vector<Expression> hstack{compact_arg.Having()};
+            while (!hstack.empty() && mono_ok) {
+              Expression cur = hstack.back();
+              hstack.pop_back();
+              if (cur == nullptr || cur->Type() != TypeTag::kBinaryExp) {
+                mono_ok = false;
+                break;
+              }
+              const auto& be = cur->AsBinaryExpression();
+              if (be.Op() == BinaryOperation::kAnd) {
+                hstack.push_back(be.Right());
+                hstack.push_back(be.Left());
+                continue;
+              }
+              BinaryOperation op = be.Op();
+              if (op != BinaryOperation::kEquals &&
+                  op != BinaryOperation::kNotEquals &&
+                  op != BinaryOperation::kLessThan &&
+                  op != BinaryOperation::kLessThanEquals &&
+                  op != BinaryOperation::kGreaterThan &&
+                  op != BinaryOperation::kGreaterThanEquals) {
+                mono_ok = false;
+                break;
+              }
+              const int al = match_agg_idx(be.Left());
+              const int ar = match_agg_idx(be.Right());
+              if (al >= 0 && ar >= 0) {
+                hconds.push_back(
+                    {.lhs_agg = al, .rhs_agg = ar, .op = op, .rhs_val = 0});
+              } else if (al >= 0 &&
+                         be.Right()->Type() == TypeTag::kConstantValue &&
+                         be.Right()->AsConstantValue().GetValue().type ==
+                             ValueType::kInt64) {
+                hconds.push_back({.lhs_agg = al,
+                                  .rhs_agg = -1,
+                                  .op = op,
+                                  .rhs_val = be.Right()
+                                                 ->AsConstantValue()
+                                                 .GetValue()
+                                                 .value.int_value});
+              } else if (ar >= 0 &&
+                         be.Left()->Type() == TypeTag::kConstantValue &&
+                         be.Left()->AsConstantValue().GetValue().type ==
+                             ValueType::kInt64) {
+                switch (op) {
+                  case BinaryOperation::kLessThan:
+                    op = BinaryOperation::kGreaterThan;
+                    break;
+                  case BinaryOperation::kLessThanEquals:
+                    op = BinaryOperation::kGreaterThanEquals;
+                    break;
+                  case BinaryOperation::kGreaterThan:
+                    op = BinaryOperation::kLessThan;
+                    break;
+                  case BinaryOperation::kGreaterThanEquals:
+                    op = BinaryOperation::kLessThanEquals;
+                    break;
+                  default:
+                    break;
+                }
+                hconds.push_back({.lhs_agg = ar,
+                                  .rhs_agg = -1,
+                                  .op = op,
+                                  .rhs_val = be.Left()
+                                                 ->AsConstantValue()
+                                                 .GetValue()
+                                                 .value.int_value});
+              } else {
+                mono_ok = false;
+                break;
+              }
+            }
+          }
+
+          const auto& chunks = input.columnar->chunks;
+          if (mono_ok) {
+            bool have_prev = false;
+            int64_t prev_last = 0;
+            for (const auto& ch : chunks) {
+              if (ch.rows == 0) continue;
+              const auto& kc = ch.columns[mono_key_slot];
+              if (!kc.is_uniform || kc.has_null) {
+                mono_ok = false;
+                break;
+              }
+              const int64_t fk = kc.IntAt(0);
+              const int64_t lk = kc.IntAt(ch.rows - 1);
+              if (lk < fk || (have_prev && fk < prev_last)) {
+                mono_ok = false;
+                break;
+              }
+              prev_last = lk;
+              have_prev = true;
+            }
+          }
+
+          if (mono_ok && !chunks.empty()) {
+            struct MonoSlot {
+              int64_t val{0};
+              uint64_t cnt{0};
+              std::array<int64_t, 8> seen{};
+              uint8_t nseen{0};
+              std::unique_ptr<std::unordered_set<int64_t>> overflow;
+
+              void Reset(MonoAggKind kind) {
+                cnt = 0;
+                nseen = 0;
+                overflow.reset();
+                val = (kind == MonoAggKind::kMinInt)
+                          ? std::numeric_limits<int64_t>::max()
+                      : (kind == MonoAggKind::kMaxInt)
+                          ? std::numeric_limits<int64_t>::min()
+                          : 0;
+              }
+              void Add(MonoAggKind kind, int64_t v) {
+                switch (kind) {
+                  case MonoAggKind::kCountStar:
+                  case MonoAggKind::kCountVal:
+                    ++cnt;
+                    break;
+                  case MonoAggKind::kMinInt:
+                    if (cnt == 0 || v < val) val = v;
+                    ++cnt;
+                    break;
+                  case MonoAggKind::kMaxInt:
+                    if (cnt == 0 || v > val) val = v;
+                    ++cnt;
+                    break;
+                  case MonoAggKind::kCountDistinctInt:
+                    for (uint8_t i = 0; i < nseen; ++i) {
+                      if (seen[i] == v) return;
+                    }
+                    if (nseen < 8) {
+                      seen[nseen++] = v;
+                      return;
+                    }
+                    if (!overflow) {
+                      overflow =
+                          std::make_unique<std::unordered_set<int64_t>>();
+                      overflow->reserve(16);
+                    }
+                    overflow->insert(v);
+                    break;
+                }
+              }
+              void MergeFrom(MonoAggKind kind, const MonoSlot& o) {
+                switch (kind) {
+                  case MonoAggKind::kCountStar:
+                  case MonoAggKind::kCountVal:
+                    cnt += o.cnt;
+                    break;
+                  case MonoAggKind::kMinInt:
+                    if (o.cnt > 0 && (cnt == 0 || o.val < val)) val = o.val;
+                    cnt += o.cnt;
+                    break;
+                  case MonoAggKind::kMaxInt:
+                    if (o.cnt > 0 && (cnt == 0 || o.val > val)) val = o.val;
+                    cnt += o.cnt;
+                    break;
+                  case MonoAggKind::kCountDistinctInt:
+                    for (uint8_t i = 0; i < o.nseen; ++i) {
+                      Add(kind, o.seen[i]);
+                    }
+                    if (o.overflow) {
+                      for (int64_t x : *o.overflow) Add(kind, x);
+                    }
+                    break;
+                }
+              }
+              [[nodiscard]] std::pair<int64_t, bool> Finalize(
+                  MonoAggKind kind) const {
+                switch (kind) {
+                  case MonoAggKind::kCountStar:
+                  case MonoAggKind::kCountVal:
+                    return {static_cast<int64_t>(cnt), false};
+                  case MonoAggKind::kMinInt:
+                  case MonoAggKind::kMaxInt:
+                    return {val, cnt == 0};
+                  case MonoAggKind::kCountDistinctInt:
+                    return {static_cast<int64_t>(
+                                nseen + (overflow ? overflow->size() : 0)),
+                            false};
+                }
+                return {0, true};
+              }
+            };
+
+            struct OpenGroup {
+              bool active{false};
+              int64_t key{0};
+              std::array<MonoSlot, 4> slots{};
+            };
+            const size_t nagg = mspecs.size();
+            const size_t nsel = sel_src.size();
+
+            auto eval_having = [&](const std::array<MonoSlot, 4>& slots) {
+              for (const HavingCond& hc : hconds) {
+                const auto [v, is_null] =
+                    slots[hc.lhs_agg].Finalize(mspecs[hc.lhs_agg].kind);
+                if (is_null) return false;
+                int64_t rhs = hc.rhs_val;
+                if (hc.rhs_agg >= 0) {
+                  const auto [rv, rnull] =
+                      slots[hc.rhs_agg].Finalize(mspecs[hc.rhs_agg].kind);
+                  if (rnull) return false;
+                  rhs = rv;
+                }
+                bool pass = false;
+                switch (hc.op) {
+                  case BinaryOperation::kEquals:
+                    pass = (v == rhs);
+                    break;
+                  case BinaryOperation::kNotEquals:
+                    pass = (v != rhs);
+                    break;
+                  case BinaryOperation::kLessThan:
+                    pass = (v < rhs);
+                    break;
+                  case BinaryOperation::kLessThanEquals:
+                    pass = (v <= rhs);
+                    break;
+                  case BinaryOperation::kGreaterThan:
+                    pass = (v > rhs);
+                    break;
+                  case BinaryOperation::kGreaterThanEquals:
+                    pass = (v >= rhs);
+                    break;
+                  default:
+                    pass = false;
+                    break;
+                }
+                if (!pass) return false;
+              }
+              return true;
+            };
+
+            struct MonoWorker {
+              OpenGroup first;
+              OpenGroup last;
+              std::vector<std::vector<int64_t>> out_ints;
+              std::vector<std::vector<uint8_t>> out_nulls;
+              size_t out_rows{0};
+              size_t formed_groups{0};
+              size_t seen_rows{0};
+            };
+            const size_t nchunks = chunks.size();
+            const size_t mw = std::max<size_t>(
+                1, std::min<size_t>({size_t{16},
+                                     QueryParallelWorkerLimit(
+                                         std::thread::hardware_concurrency()),
+                                     nchunks}));
+            std::vector<MonoWorker> mworkers(mw);
+            std::atomic<bool> abort_mono{false};
+
+            auto emit_to_worker = [&](MonoWorker& mw_out, int64_t k,
+                                      const std::array<MonoSlot, 4>& slots) {
+              ++mw_out.formed_groups;
+              if (!eval_having(slots)) return;
+              for (size_t s = 0; s < nsel; ++s) {
+                if (sel_src[s] < 0) {
+                  mw_out.out_ints[s].push_back(k);
+                  mw_out.out_nulls[s].push_back(0);
+                } else {
+                  const auto [v, is_null] =
+                      slots[sel_src[s]].Finalize(mspecs[sel_src[s]].kind);
+                  mw_out.out_ints[s].push_back(v);
+                  mw_out.out_nulls[s].push_back(is_null ? 1 : 0);
+                }
+              }
+              ++mw_out.out_rows;
+            };
+
+            auto run_mono = [&](size_t wid) {
+              const size_t cb = (wid * nchunks) / mw;
+              const size_t ce = ((wid + 1) * nchunks) / mw;
+              auto& out = mworkers[wid];
+              out.out_ints.resize(nsel);
+              out.out_nulls.resize(nsel);
+
+              OpenGroup cur;
+              bool captured_first = false;
+              for (size_t ci = cb; ci < ce; ++ci) {
+                if (abort_mono.load(std::memory_order_relaxed)) return;
+                const auto& ch = chunks[ci];
+                if (ch.rows == 0) continue;
+                const auto& kc = ch.columns[mono_key_slot];
+                out.seen_rows += ch.rows;
+                for (size_t r = 0; r < ch.rows; ++r) {
+                  const int64_t k = kc.IntAt(r);
+                  if (!cur.active) {
+                    cur.active = true;
+                    cur.key = k;
+                    for (size_t a = 0; a < nagg; ++a) {
+                      cur.slots[a].Reset(mspecs[a].kind);
+                    }
+                  } else if (k != cur.key) {
+                    if (k < cur.key) {
+                      abort_mono.store(true, std::memory_order_relaxed);
+                      return;
+                    }
+                    if (!captured_first) {
+                      out.first = std::move(cur);
+                      captured_first = true;
+                    } else {
+                      emit_to_worker(out, cur.key, cur.slots);
+                    }
+                    cur.active = true;
+                    cur.key = k;
+                    for (size_t a = 0; a < nagg; ++a) {
+                      cur.slots[a].Reset(mspecs[a].kind);
+                    }
+                  }
+                  for (size_t a = 0; a < nagg; ++a) {
+                    if (mspecs[a].kind == MonoAggKind::kCountStar) {
+                      cur.slots[a].Add(MonoAggKind::kCountStar, 0);
+                    } else {
+                      const auto& vc = ch.columns[mspecs[a].child_col];
+                      if (!vc.IsNull(r)) {
+                        cur.slots[a].Add(mspecs[a].kind, vc.IntAt(r));
+                      }
+                    }
+                  }
+                }
+              }
+              if (cur.active) {
+                if (!captured_first) {
+                  out.first = std::move(cur);
+                } else {
+                  out.last = std::move(cur);
+                }
+              }
+            };
+
+            if (mw == 1) {
+              run_mono(0);
+            } else {
+              (void)RunParallelTasks(mw, run_mono);
+            }
+
+            if (!abort_mono.load(std::memory_order_relaxed)) {
+              MonoWorker boundary_out;
+              boundary_out.out_ints.resize(nsel);
+              boundary_out.out_nulls.resize(nsel);
+              OpenGroup carry;
+              auto push_open = [&](OpenGroup& og) {
+                if (!og.active) return;
+                if (!carry.active) {
+                  carry = std::move(og);
+                  return;
+                }
+                if (carry.key == og.key) {
+                  for (size_t a = 0; a < nagg; ++a) {
+                    carry.slots[a].MergeFrom(mspecs[a].kind, og.slots[a]);
+                  }
+                  og.active = false;
+                  return;
+                }
+                emit_to_worker(boundary_out, carry.key, carry.slots);
+                carry = std::move(og);
+              };
+              for (size_t wid = 0; wid < mw; ++wid) {
+                push_open(mworkers[wid].first);
+                if (mworkers[wid].out_rows > 0 && carry.active) {
+                  emit_to_worker(boundary_out, carry.key, carry.slots);
+                  carry.active = false;
+                }
+                push_open(mworkers[wid].last);
+              }
+              if (carry.active) {
+                emit_to_worker(boundary_out, carry.key, carry.slots);
+              }
+
+              std::vector<Column> out_cols_schema;
+              out_cols_schema.reserve(nsel);
+              for (size_t s = 0; s < nsel; ++s) {
+                out_cols_schema.push_back(ProjectionExpressionColumn(
+                    ProjectionName(compact_arg.SelectList()[s], s),
+                    compact_arg.SelectList()[s].expression, input.schema));
+              }
+
+              auto out_tbl = std::make_shared<ColumnarTable>();
+              auto append_worker_chunk = [&](MonoWorker& src) {
+                if (src.out_rows == 0) return;
+                ColumnarChunk ch;
+                ch.rows = src.out_rows;
+                ch.columns.resize(nsel);
+                for (size_t s = 0; s < nsel; ++s) {
+                  auto& dst = ch.columns[s];
+                  dst.type = (sel_src[s] < 0) ? mono_key_type
+                                              : mspecs[sel_src[s]].out_type;
+                  dst.is_uniform = true;
+                  dst.is_unsigned = false;
+                  dst.encoding = ColumnarColumn::Encoding::kFlat;
+                  dst.ints = std::move(src.out_ints[s]);
+                  bool any_null = false;
+                  for (uint8_t nf : src.out_nulls[s]) {
+                    if (nf != 0) {
+                      any_null = true;
+                      break;
+                    }
+                  }
+                  dst.has_null = any_null;
+                  if (any_null) {
+                    dst.nulls = std::move(src.out_nulls[s]);
+                  }
+                }
+                out_tbl->AppendChunk(std::move(ch));
+              };
+
+              size_t total_seen = 0;
+              size_t total_groups = boundary_out.formed_groups;
+              for (size_t wid = 0; wid < mw; ++wid) {
+                total_seen += mworkers[wid].seen_rows;
+                total_groups += mworkers[wid].formed_groups;
+                append_worker_chunk(mworkers[wid]);
+              }
+              append_worker_chunk(boundary_out);
+
+              Relation mono_out(context.execution_runtime());
+              CopyExecutionStats(&mono_out, input);
+              mono_out.schema = Schema("", std::move(out_cols_schema));
+              const size_t out_n = out_tbl->total_rows;
+              mono_out.SetColumnarTable(std::move(out_tbl), false);
+              mono_out.peak_intermediate_rows =
+                  std::max(mono_out.peak_intermediate_rows, out_n);
+              if (context.execution_runtime() != nullptr) {
+                context.execution_runtime()->aggregate_input_rows += total_seen;
+                context.execution_runtime()->aggregate_groups += total_groups;
+                context.execution_runtime()->aggregate_updates += total_seen;
+              }
+              if (!has_order_by) {
+                return mono_out;
+              }
+              if (mono_out.schema.ColumnCount() ==
+                  statement.SelectList().size()) {
+                RETURN_IF_FAIL(
+                    ApplyOrderBy(context, *sort_stmt, &mono_out, outer, ctes));
+                return mono_out;
+              }
+            }
+          }
+        }
+      }
+
       ASSIGN_OR_RETURN(std::optional<Relation>, compact,
                        TryCompactRelationAggregate(context, compact_arg, input,
                                                    aggregate_expressions));
@@ -1213,6 +1798,11 @@ StatusOr<Relation> Project(TransactionContext& context,
               single_int_type = kcol.Type();
             }
           }
+          // Parallel monotonic-key streaming aggregator for sorted single-INT64
+          // GROUP BY over ColumnarTable (e.g. TPC-H Q21 lineitem GROUP BY
+          // l_orderkey HAVING COUNT(DISTINCT l_suppkey) > 1 / = 1). Zero hash
+          // tables, zero per-group unordered_set heap allocations, outputs a
+          // flat ColumnarTable directly.
           GroupKeyMap offsets;
           FlatIntKeyMap<size_t> int_merge_offsets;
           const size_t chunk_rows = 8192;
