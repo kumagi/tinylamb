@@ -43,6 +43,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/jit.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
@@ -1438,6 +1439,132 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     }
   }
 
+  struct FastResidualCoalesceIntEq {
+    bool active{false};
+    slot_t probe_col{0};
+    slot_t build_col{0};
+    bool probe_has_coalesce{false};
+    int64_t probe_default{0};
+    bool build_has_coalesce{false};
+    int64_t build_default{0};
+    std::vector<int64_t> build_vals;
+    std::vector<uint8_t> build_valid;
+  } fast_res_coalesce_eq;
+  if (!fast_res_scaled_cmp.active && active_residuals.size() == 1 &&
+      compiled_residuals.has_value() &&
+      compiled_residuals->size() == residual.size()) {
+    size_t active_pi = 0;
+    for (size_t pi = 0; pi < residual.size(); ++pi) {
+      if (&(*compiled_residuals)[pi] == active_residuals[0]) {
+        active_pi = pi;
+        break;
+      }
+    }
+    const Expression& r_expr = residual[active_pi];
+    if (r_expr && r_expr->Type() == TypeTag::kBinaryExp &&
+        r_expr->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
+      const auto& bin = r_expr->AsBinaryExpression();
+      struct CoalesceRef {
+        bool on_probe{false};
+        slot_t col{0};
+        bool has_coalesce{false};
+        int64_t default_val{0};
+      };
+      auto extract_coalesce_col = [&](const Expression& e,
+                                      CoalesceRef* out) -> bool {
+        if (!e) return false;
+        Expression col_e = e;
+        bool has_c = false;
+        int64_t def_v = 0;
+        if (e->Type() == TypeTag::kFunctionCallExp) {
+          const auto& fc = e->AsFunctionCallExpression();
+          const std::string& fn = fc.FuncName();
+          const bool is_coalesce =
+              (fn.size() == 8 &&
+               (fn == "COALESCE" || fn == "coalesce" || fn == "Coalesce")) ||
+              (fn.size() == 6 && (fn == "IFNULL" || fn == "ifnull"));
+          if (!is_coalesce || fc.Args().size() != 2 || !fc.Args()[0] ||
+              !fc.Args()[1] || !fc.Args()[1]->TouchedColumns().empty()) {
+            return false;
+          }
+          auto folded = fc.Args()[1]->TryEvaluate(Row(), Schema());
+          if (!folded.HasValue() || folded.Value().IsNull() ||
+              folded.Value().IsUnsigned() ||
+              folded.Value().type != ValueType::kInt64) {
+            return false;
+          }
+          col_e = fc.Args()[0];
+          has_c = true;
+          def_v = folded.Value().value.int_value;
+        }
+        if (!col_e || col_e->Type() != TypeTag::kColumnValue) {
+          return false;
+        }
+        const int off =
+            result_schema.Offset(col_e->AsColumnValue().GetColumnName());
+        if (off < 0) return false;
+        const auto uoff = static_cast<size_t>(off);
+        const bool on_left = uoff < left_width;
+        const bool on_probe = flip ? !on_left : on_left;
+        const auto col =
+            static_cast<slot_t>(on_left ? uoff : uoff - left_width);
+        const Column& cmeta =
+            (on_probe ? probe_schema : build_schema).GetColumn(col);
+        if (cmeta.IsUnsigned() || (cmeta.Type() != ValueType::kInt64 &&
+                                   cmeta.Type() != ValueType::kDate)) {
+          return false;
+        }
+        *out = {.on_probe = on_probe,
+                .col = col,
+                .has_coalesce = has_c,
+                .default_val = def_v};
+        return true;
+      };
+      CoalesceRef ca{};
+      CoalesceRef cb{};
+      if (extract_coalesce_col(bin.Left(), &ca) &&
+          extract_coalesce_col(bin.Right(), &cb) &&
+          ca.on_probe != cb.on_probe) {
+        const CoalesceRef& pr_ref = ca.on_probe ? ca : cb;
+        const CoalesceRef& bd_ref = ca.on_probe ? cb : ca;
+        const ColumnarColSummary& pp = probe_plan[pr_ref.col];
+        const ColumnarColSummary& bp = build_plan[bd_ref.col];
+        if (pp.all_uniform && bp.all_uniform && !pp.common_unsigned &&
+            !bp.common_unsigned &&
+            (pp.all_null || pp.common_type == ValueType::kInt64 ||
+             pp.common_type == ValueType::kDate) &&
+            (bp.all_null || bp.common_type == ValueType::kInt64 ||
+             bp.common_type == ValueType::kDate) &&
+            (pp.all_null || bp.all_null || pp.common_type == bp.common_type)) {
+          fast_res_coalesce_eq.active = true;
+          fast_res_coalesce_eq.probe_col = pr_ref.col;
+          fast_res_coalesce_eq.build_col = bd_ref.col;
+          fast_res_coalesce_eq.probe_has_coalesce = pr_ref.has_coalesce;
+          fast_res_coalesce_eq.probe_default = pr_ref.default_val;
+          fast_res_coalesce_eq.build_has_coalesce = bd_ref.has_coalesce;
+          fast_res_coalesce_eq.build_default = bd_ref.default_val;
+          fast_res_coalesce_eq.build_vals.resize(n_build, 0);
+          fast_res_coalesce_eq.build_valid.resize(n_build, 0);
+          uint32_t bid_acc = 0;
+          for (const ColumnarChunk& bch : build_tbl->chunks) {
+            const ColumnarColumn& bcol = bch.columns[bd_ref.col];
+            for (uint32_t br = 0; br < bch.rows; ++br) {
+              int64_t bv = 0;
+              if (bcol.TryReadNonNullInt(br, &bv)) {
+                fast_res_coalesce_eq.build_vals[bid_acc] = bv;
+                fast_res_coalesce_eq.build_valid[bid_acc] = 1;
+              } else if (bd_ref.has_coalesce) {
+                fast_res_coalesce_eq.build_vals[bid_acc] = bd_ref.default_val;
+                fast_res_coalesce_eq.build_valid[bid_acc] = 1;
+              }
+              ++bid_acc;
+            }
+          }
+        }
+      }
+    }
+  }
+
   std::vector<uint32_t> build_chunk_of(n_build);
   std::vector<uint32_t> build_row_of(n_build);
   std::vector<uint32_t> chunk_base_bid(build_tbl->chunks.size(), 0);
@@ -2489,7 +2616,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     WorkerOutput& wout = worker_outputs[wid];
     SrcIntLeafCache probe_leaf_cache;
     Row scratch_row;
-    if (has_active_residuals && !fast_res_scaled_cmp.active) {
+    if (has_active_residuals && !fast_res_scaled_cmp.active &&
+        !fast_res_coalesce_eq.active) {
       scratch_row.values_.resize(result_schema.ColumnCount());
     }
     Value key_scratch;
@@ -2592,6 +2720,44 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
                     break;
                 }
                 if (!accepted) {
+                  continue;
+                }
+                matched = true;
+                if (want_build_nulls &&
+                    __atomic_load_n(&shared_build_matched[bid],
+                                    __ATOMIC_RELAXED) == 0) {
+                  __atomic_store_n(&shared_build_matched[bid], uint8_t{1},
+                                   __ATOMIC_RELAXED);
+                }
+                match_p_rows.push_back(pr);
+                match_b_ids.push_back(bid);
+                if (match_p_rows.size() >= kColumnarChunkRows) {
+                  flush_matches();
+                }
+              }
+            } else {
+              for (uint32_t bid = head; bid != kColumnarEmptyBucket;
+                   bid = next_in_bucket[bid]) {
+                ++wout.comparisons;
+              }
+            }
+          } else if (fast_res_coalesce_eq.active) {
+            int64_t pv = 0;
+            bool pv_ok = pchunk.columns[fast_res_coalesce_eq.probe_col]
+                             .TryReadNonNullInt(pr, &pv);
+            if (!pv_ok && fast_res_coalesce_eq.probe_has_coalesce) {
+              pv = fast_res_coalesce_eq.probe_default;
+              pv_ok = true;
+            }
+            if (pv_ok) {
+              const int64_t* __restrict bvals =
+                  fast_res_coalesce_eq.build_vals.data();
+              const uint8_t* __restrict bvalids =
+                  fast_res_coalesce_eq.build_valid.data();
+              for (uint32_t bid = head; bid != kColumnarEmptyBucket;
+                   bid = next_in_bucket[bid]) {
+                ++wout.comparisons;
+                if (bvalids[bid] == 0U || bvals[bid] != pv) {
                   continue;
                 }
                 matched = true;

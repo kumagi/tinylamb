@@ -51,6 +51,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/pax_jit.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -1083,6 +1084,694 @@ bool TryParallelTableScan(
   // A proof over another scan image cannot justify pruning this scan.
   if (tuple_filter != nullptr && tuple_filter->store != lstable_store) {
     tuple_filter = nullptr;
+  }
+
+  // Compressed-domain PaxChunk LLVM ORC JIT prefilter for selective scans with
+  // OR-of-AND disjunctive filters (e.g. TPC-H Q19's 3-branch lineitem filter).
+  // Extracts predicates provably implied by EVERY disjunctive branch (superset
+  // filter: zero false negatives), runs PaxCompressedJit::FilterRowIndices in
+  // parallel over compressed OpDict/BitWeave/ALP encodings, and materializes +
+  // re-verifies MatchScanFilter only on the surviving rows.
+  if (PaxCompressedJit::IsAvailable() &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") == nullptr &&
+      lstable_store != nullptr && filter_during_scan &&
+      scan_filter != nullptr && !scan_filter->compile_decided_reject &&
+      !scan_filter->needs_unsigned_tagging && !scan_filter->residual.empty() &&
+      pushed_projection == nullptr && tuple_filter == nullptr &&
+      result->rows.empty() && !result->HasSpill() &&
+      result->columnar == nullptr) {
+    uint64_t min_rows = 4096;
+    if (const char* env_min =
+            ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
+      min_rows = static_cast<uint64_t>(std::strtoull(env_min, nullptr, 10));
+    }
+    if (lstable_store->total_rows >= min_rows) {
+      const auto& tschema = table.GetSchema();
+      auto to_pax_col = [&](slot_t proj_c) -> std::optional<slot_t> {
+        const slot_t full_c =
+            (projection != nullptr && proj_c < projection->size())
+                ? (*projection)[proj_c]
+                : proj_c;
+        if (full_c >= tschema.ColumnCount() ||
+            tschema.GetColumn(full_c).IsUnsigned() ||
+            !lstable_store->HasColumn(full_c) ||
+            (full_c < lstable_store->column_has_null.size() &&
+             lstable_store->column_has_null[full_c] != 0)) {
+          return std::nullopt;
+        }
+        return static_cast<slot_t>(full_c + 1);
+      };
+
+      std::vector<PaxIntRangePred> int_preds;
+      std::vector<PaxDoubleRangePred> dbl_preds;
+      std::vector<PaxVarcharInPred> str_preds;
+
+      // 1) Extract top-level conjunctive predicates.
+      for (const auto& sp : scan_filter->simple) {
+        if (sp.column_payload || sp.constant.IsNull()) continue;
+        const auto pcol = to_pax_col(sp.column);
+        if (!pcol) continue;
+        if (sp.plain_string_payload && sp.op == BinaryOperation::kEquals &&
+            sp.constant.type == ValueType::kVarChar &&
+            !sp.constant.IsCaseInsensitive()) {
+          str_preds.push_back(
+              {.col = *pcol,
+               .values = {std::string(sp.constant.value.varchar_value)}});
+        }
+      }
+      for (const auto& pm : scan_filter->prebuilt_membership) {
+        if (pm.negated || pm.string_values == nullptr ||
+            pm.string_values->empty()) {
+          continue;
+        }
+        const auto pcol = to_pax_col(pm.column);
+        if (!pcol) continue;
+        std::vector<std::string> vals(pm.string_values->begin(),
+                                      pm.string_values->end());
+        str_preds.push_back({.col = *pcol, .values = std::move(vals)});
+      }
+
+      // 2) Extract disjunctive-branch common superset constraints:
+      //    a column constrained in EVERY branch yields the union of allowed
+      //    string sets or bounding interval [min_lo, max_hi].
+      const auto& branches = scan_filter->disjunctive_branches;
+      const size_t nb = branches.size();
+      std::unordered_map<slot_t,
+                         std::pair<size_t, std::unordered_set<std::string>>>
+          branch_str_union;
+      struct DblEnv {
+        size_t lo_cnt{0};
+        size_t hi_cnt{0};
+        double min_lo{std::numeric_limits<double>::infinity()};
+        double max_hi{-std::numeric_limits<double>::infinity()};
+      };
+      std::unordered_map<slot_t, DblEnv> branch_dbl_env;
+      for (const auto& br : branches) {
+        std::unordered_map<slot_t, std::unordered_set<std::string>> local_str;
+        std::unordered_map<
+            slot_t, std::pair<std::optional<double>, std::optional<double>>>
+            local_dbl;
+        for (const auto& sp : br.simple) {
+          if (sp.column_payload || sp.constant.IsNull()) continue;
+          const auto pcol = to_pax_col(sp.column);
+          if (!pcol) continue;
+          if (sp.plain_string_payload && sp.op == BinaryOperation::kEquals &&
+              sp.constant.type == ValueType::kVarChar &&
+              !sp.constant.IsCaseInsensitive()) {
+            local_str[*pcol].insert(
+                std::string(sp.constant.value.varchar_value));
+          } else if (sp.double_payload) {
+            auto& ld = local_dbl[*pcol];
+            const double v = sp.double_constant;
+            if (sp.op == BinaryOperation::kGreaterThan ||
+                sp.op == BinaryOperation::kGreaterThanEquals ||
+                sp.op == BinaryOperation::kEquals) {
+              ld.first = ld.first ? std::max(*ld.first, v) : v;
+            }
+            if (sp.op == BinaryOperation::kLessThan ||
+                sp.op == BinaryOperation::kLessThanEquals ||
+                sp.op == BinaryOperation::kEquals) {
+              ld.second = ld.second ? std::min(*ld.second, v) : v;
+            }
+          }
+        }
+        for (const auto& pm : br.prebuilt_membership) {
+          if (pm.negated || pm.string_values == nullptr ||
+              pm.string_values->empty()) {
+            continue;
+          }
+          const auto pcol = to_pax_col(pm.column);
+          if (!pcol) continue;
+          auto& s = local_str[*pcol];
+          s.insert(pm.string_values->begin(), pm.string_values->end());
+        }
+        for (auto& [pcol, s] : local_str) {
+          auto& u = branch_str_union[pcol];
+          ++u.first;
+          u.second.insert(s.begin(), s.end());
+        }
+        for (auto& [pcol, ld] : local_dbl) {
+          auto& env = branch_dbl_env[pcol];
+          if (ld.first) {
+            ++env.lo_cnt;
+            env.min_lo = std::min(env.min_lo, *ld.first);
+          }
+          if (ld.second) {
+            ++env.hi_cnt;
+            env.max_hi = std::max(env.max_hi, *ld.second);
+          }
+        }
+      }
+      for (const auto& [pcol, u] : branch_str_union) {
+        if (u.first == nb && !u.second.empty() && u.second.size() <= 32) {
+          str_preds.push_back({.col = pcol,
+                               .values = std::vector<std::string>(
+                                   u.second.begin(), u.second.end())});
+        }
+      }
+      for (const auto& [pcol, env] : branch_dbl_env) {
+        if (env.lo_cnt == nb || env.hi_cnt == nb) {
+          PaxDoubleRangePred dp{.col = pcol};
+          if (env.lo_cnt == nb) {
+            dp.has_lo = true;
+            dp.lo_inclusive = true;
+            dp.lo = env.min_lo;
+          }
+          if (env.hi_cnt == nb) {
+            dp.has_hi = true;
+            dp.hi_inclusive = true;
+            dp.hi = env.max_hi;
+          }
+          dbl_preds.push_back(dp);
+        }
+      }
+
+      // 3) Extract superset constraints from residual AST predicates (including
+      //    OR-of-AND trees such as TPC-H Q19's 3-branch lineitem/part filters).
+      if (!scan_filter->residual.empty()) {
+        auto resolve_ast_col = [&](const Expression& expr)
+            -> std::optional<std::pair<slot_t, ValueType>> {
+          if (expr == nullptr || expr->NodeKind() != TypeTag::kColumnValue) {
+            return std::nullopt;
+          }
+          const auto& cv = static_cast<const ColumnValue&>(*expr);
+          const int idx = result_schema.Offset(cv.GetColumnName());
+          if (idx < 0) return std::nullopt;
+          const auto pcol = to_pax_col(static_cast<slot_t>(idx));
+          if (!pcol) return std::nullopt;
+          const slot_t full_c = *pcol - 1;
+          return std::make_pair(*pcol, tschema.GetColumn(full_c).Type());
+        };
+        auto is_byte_eq_string = [](std::string_view s) {
+          if (PlainStringComparable(s)) return true;
+          if (s.empty() ||
+              std::isspace(static_cast<unsigned char>(s.front())) != 0 ||
+              std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+            return false;
+          }
+          if (s.front() == '{' || s.front() == '[') return false;
+          for (const unsigned char ch : s) {
+            if (std::isdigit(ch) != 0) return false;
+          }
+          return true;
+        };
+        auto eval_const = [](const Expression& expr) -> std::optional<Value> {
+          if (expr == nullptr) return std::nullopt;
+          if (expr->NodeKind() == TypeTag::kConstantValue) {
+            const Value& v =
+                static_cast<const ConstantValue&>(*expr).GetValue();
+            if (v.IsNull()) return std::nullopt;
+            return v;
+          }
+          if (!expr->TouchedColumns().empty()) return std::nullopt;
+          auto val_or = expr->TryEvaluate(Row{}, Schema{});
+          if (!val_or.HasValue() || val_or.Value().IsNull()) {
+            return std::nullopt;
+          }
+          return val_or.MoveValue();
+        };
+        std::function<void(const Expression&, BinaryOperation,
+                           std::vector<Expression>&)>
+            flatten_op = [&](const Expression& e, BinaryOperation op,
+                             std::vector<Expression>& out) {
+              if (e == nullptr) return;
+              if (e->NodeKind() == TypeTag::kBinaryExp) {
+                const auto& be = static_cast<const BinaryExpression&>(*e);
+                if (be.Op() == op) {
+                  flatten_op(be.Left(), op, out);
+                  flatten_op(be.Right(), op, out);
+                  return;
+                }
+              }
+              out.push_back(e);
+            };
+
+        for (const Expression& res_expr : scan_filter->residual) {
+          std::vector<Expression> conjuncts;
+          flatten_op(res_expr, BinaryOperation::kAnd, conjuncts);
+          for (const Expression& conj : conjuncts) {
+            std::vector<Expression> or_branches;
+            flatten_op(conj, BinaryOperation::kOr, or_branches);
+            if (or_branches.empty() || or_branches.size() > 16) continue;
+
+            const size_t rnb = or_branches.size();
+            std::unordered_map<
+                slot_t, std::pair<size_t, std::unordered_set<std::string>>>
+                r_str_union;
+            std::unordered_map<slot_t, DblEnv> r_dbl_env;
+            struct IntEnv {
+              size_t lo_cnt{0};
+              size_t hi_cnt{0};
+              int64_t min_lo{std::numeric_limits<int64_t>::max()};
+              int64_t max_hi{std::numeric_limits<int64_t>::min()};
+            };
+            std::unordered_map<slot_t, IntEnv> r_int_env;
+
+            for (const Expression& br_expr : or_branches) {
+              std::vector<Expression> atoms;
+              flatten_op(br_expr, BinaryOperation::kAnd, atoms);
+              std::unordered_map<slot_t, std::unordered_set<std::string>>
+                  local_str;
+              std::unordered_map<slot_t, std::pair<std::optional<double>,
+                                                   std::optional<double>>>
+                  local_dbl;
+              std::unordered_map<slot_t, std::pair<std::optional<int64_t>,
+                                                   std::optional<int64_t>>>
+                  local_int;
+
+              for (const Expression& atom : atoms) {
+                if (atom == nullptr) continue;
+                if (atom->NodeKind() == TypeTag::kInExp) {
+                  const auto& in_e = static_cast<const InExpression&>(*atom);
+                  const auto col_info = resolve_ast_col(in_e.child_);
+                  if (!col_info || col_info->second != ValueType::kVarChar ||
+                      in_e.list_.empty() || in_e.list_.size() > 32) {
+                    continue;
+                  }
+                  std::unordered_set<std::string> vals;
+                  bool all_plain = true;
+                  for (const Expression& item : in_e.list_) {
+                    auto cv = eval_const(item);
+                    if (!cv || cv->type != ValueType::kVarChar ||
+                        cv->IsCaseInsensitive() ||
+                        !is_byte_eq_string(cv->value.varchar_value)) {
+                      all_plain = false;
+                      break;
+                    }
+                    vals.emplace(cv->value.varchar_value);
+                  }
+                  if (all_plain && !vals.empty()) {
+                    auto it = local_str.find(col_info->first);
+                    if (it == local_str.end() ||
+                        vals.size() < it->second.size()) {
+                      local_str[col_info->first] = std::move(vals);
+                    }
+                  }
+                } else if (atom->NodeKind() == TypeTag::kBinaryExp) {
+                  const auto& be = static_cast<const BinaryExpression&>(*atom);
+                  BinaryOperation op = be.Op();
+                  auto col_info = resolve_ast_col(be.Left());
+                  std::optional<Value> cval;
+                  if (col_info) {
+                    cval = eval_const(be.Right());
+                  } else if ((col_info = resolve_ast_col(be.Right()))) {
+                    cval = eval_const(be.Left());
+                    switch (op) {
+                      case BinaryOperation::kLessThan:
+                        op = BinaryOperation::kGreaterThan;
+                        break;
+                      case BinaryOperation::kLessThanEquals:
+                        op = BinaryOperation::kGreaterThanEquals;
+                        break;
+                      case BinaryOperation::kGreaterThan:
+                        op = BinaryOperation::kLessThan;
+                        break;
+                      case BinaryOperation::kGreaterThanEquals:
+                        op = BinaryOperation::kLessThanEquals;
+                        break;
+                      default:
+                        break;
+                    }
+                  }
+                  if (!col_info || !cval) continue;
+                  const slot_t pcol = col_info->first;
+                  const ValueType vt = col_info->second;
+                  if (vt == ValueType::kVarChar &&
+                      op == BinaryOperation::kEquals &&
+                      cval->type == ValueType::kVarChar &&
+                      !cval->IsCaseInsensitive() &&
+                      is_byte_eq_string(cval->value.varchar_value)) {
+                    std::unordered_set<std::string> s;
+                    s.emplace(cval->value.varchar_value);
+                    local_str[pcol] = std::move(s);
+                  } else if (vt == ValueType::kDouble &&
+                             (cval->type == ValueType::kDouble ||
+                              cval->type == ValueType::kInt64)) {
+                    const double dv =
+                        (cval->type == ValueType::kDouble)
+                            ? cval->value.double_value
+                            : static_cast<double>(cval->value.int_value);
+                    if (std::isnan(dv)) continue;
+                    auto& ld = local_dbl[pcol];
+                    if (op == BinaryOperation::kGreaterThan ||
+                        op == BinaryOperation::kGreaterThanEquals ||
+                        op == BinaryOperation::kEquals) {
+                      ld.first = ld.first ? std::max(*ld.first, dv) : dv;
+                    }
+                    if (op == BinaryOperation::kLessThan ||
+                        op == BinaryOperation::kLessThanEquals ||
+                        op == BinaryOperation::kEquals) {
+                      ld.second = ld.second ? std::min(*ld.second, dv) : dv;
+                    }
+                  } else if ((vt == ValueType::kInt64 ||
+                              vt == ValueType::kDate) &&
+                             (cval->type == ValueType::kInt64 ||
+                              cval->type == ValueType::kDate)) {
+                    const int64_t iv = cval->value.int_value;
+                    auto& li = local_int[pcol];
+                    if (op == BinaryOperation::kGreaterThan ||
+                        op == BinaryOperation::kGreaterThanEquals ||
+                        op == BinaryOperation::kEquals) {
+                      li.first = li.first ? std::max(*li.first, iv) : iv;
+                    }
+                    if (op == BinaryOperation::kLessThan ||
+                        op == BinaryOperation::kLessThanEquals ||
+                        op == BinaryOperation::kEquals) {
+                      li.second = li.second ? std::min(*li.second, iv) : iv;
+                    }
+                  }
+                }
+              }
+
+              for (auto& [pcol, s] : local_str) {
+                auto& u = r_str_union[pcol];
+                ++u.first;
+                u.second.insert(s.begin(), s.end());
+              }
+              for (auto& [pcol, ld] : local_dbl) {
+                auto& env = r_dbl_env[pcol];
+                if (ld.first) {
+                  ++env.lo_cnt;
+                  env.min_lo = std::min(env.min_lo, *ld.first);
+                }
+                if (ld.second) {
+                  ++env.hi_cnt;
+                  env.max_hi = std::max(env.max_hi, *ld.second);
+                }
+              }
+              for (auto& [pcol, li] : local_int) {
+                auto& env = r_int_env[pcol];
+                if (li.first) {
+                  ++env.lo_cnt;
+                  env.min_lo = std::min(env.min_lo, *li.first);
+                }
+                if (li.second) {
+                  ++env.hi_cnt;
+                  env.max_hi = std::max(env.max_hi, *li.second);
+                }
+              }
+            }
+
+            for (const auto& [pcol, u] : r_str_union) {
+              if (u.first == rnb && !u.second.empty() &&
+                  u.second.size() <= 32) {
+                str_preds.push_back({.col = pcol,
+                                     .values = std::vector<std::string>(
+                                         u.second.begin(), u.second.end())});
+              }
+            }
+            for (const auto& [pcol, env] : r_dbl_env) {
+              if (env.lo_cnt == rnb || env.hi_cnt == rnb) {
+                PaxDoubleRangePred dp{.col = pcol};
+                if (env.lo_cnt == rnb) {
+                  dp.has_lo = true;
+                  dp.lo_inclusive = true;
+                  dp.lo = env.min_lo;
+                }
+                if (env.hi_cnt == rnb) {
+                  dp.has_hi = true;
+                  dp.hi_inclusive = true;
+                  dp.hi = env.max_hi;
+                }
+                dbl_preds.push_back(dp);
+              }
+            }
+            for (const auto& [pcol, env] : r_int_env) {
+              if (env.lo_cnt == rnb || env.hi_cnt == rnb) {
+                PaxIntRangePred ip{.col = pcol};
+                if (env.lo_cnt == rnb) {
+                  ip.has_lo = true;
+                  ip.lo_inclusive = true;
+                  ip.lo = env.min_lo;
+                }
+                if (env.hi_cnt == rnb) {
+                  ip.has_hi = true;
+                  ip.hi_inclusive = true;
+                  ip.hi = env.max_hi;
+                }
+                int_preds.push_back(ip);
+              }
+            }
+          }
+        }
+      }
+
+      if (!str_preds.empty() || !dbl_preds.empty() || !int_preds.empty()) {
+        const auto pax_t0 = std::chrono::steady_clock::now();
+        int threads = static_cast<int>(std::min<size_t>(
+            QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 8));
+        if (const char* env_t =
+                ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
+          threads = std::max(1, std::atoi(env_t));
+        }
+
+        // Prefer zero-copy direct execution on `.tlcs` mmap `pax_native_bytes`
+        // or in-memory `pax_native` blocks without rebuilding a `PaxChunk`.
+        std::optional<PaxJitFilterRowsResult> filtered_opt;
+        if (!lstable_store->blocks.empty()) {
+          std::vector<slot_t> needed_pcols;
+          needed_pcols.reserve(int_preds.size() + dbl_preds.size() +
+                               str_preds.size());
+          for (const auto& p : int_preds) needed_pcols.push_back(p.col);
+          for (const auto& p : dbl_preds) needed_pcols.push_back(p.col);
+          for (const auto& p : str_preds) needed_pcols.push_back(p.col);
+          std::sort(needed_pcols.begin(), needed_pcols.end());
+          needed_pcols.erase(
+              std::unique(needed_pcols.begin(), needed_pcols.end()),
+              needed_pcols.end());
+
+          const size_t nblocks = lstable_store->blocks.size();
+          const size_t stride = tschema.ColumnCount() + 1;
+          bool all_native = !needed_pcols.empty();
+          std::vector<uint32_t> block_rows(nblocks, 0);
+          std::vector<PaxNativeColBlockRef> grid_cols;
+          if (all_native) {
+            grid_cols.resize(nblocks * stride);
+            for (size_t bi = 0; bi < nblocks && all_native; ++bi) {
+              const auto& blk = lstable_store->blocks[bi];
+              block_rows[bi] = blk.row_count;
+              if (blk.row_count == 0) continue;
+              for (const slot_t pcol : needed_pcols) {
+                if (pcol == 0) {
+                  all_native = false;
+                  break;
+                }
+                const size_t full_c = static_cast<size_t>(pcol - 1);
+                if (!blk.columns.Contains(full_c)) {
+                  all_native = false;
+                  break;
+                }
+                const auto& col = blk.columns[full_c];
+                if (col.has_null || (col.pax_native_bytes.empty() &&
+                                     col.pax_native == nullptr)) {
+                  all_native = false;
+                  break;
+                }
+                auto& ref = grid_cols[bi * stride + pcol];
+                ref.raw_bytes = col.pax_native_bytes;
+                ref.owned_block = col.pax_native.get();
+                ref.has_null = col.has_null;
+                ref.has_min_max = col.has_min_max;
+                ref.has_double_min_max = col.has_double_min_max && !col.has_nan;
+                ref.min_int = col.min_int;
+                ref.max_int = col.max_int;
+                ref.min_double = col.min_double;
+                ref.max_double = col.max_double;
+              }
+            }
+          }
+          if (all_native) {
+            PaxNativeGrid grid{
+                .block_count = static_cast<uint32_t>(nblocks),
+                .col_count = static_cast<uint32_t>(stride),
+                .block_rows = block_rows.data(),
+                .cols = grid_cols.data(),
+            };
+            filtered_opt = PaxCompressedJit::FilterRowIndicesNativeGrid(
+                grid, int_preds, dbl_preds, str_preds, threads);
+          }
+        }
+        if (!filtered_opt) {
+          if (auto pax = lstable_store->GetOrBuildFullPaxChunk(tschema)) {
+            filtered_opt = PaxCompressedJit::FilterRowIndices(
+                *pax, int_preds, dbl_preds, str_preds, threads);
+          }
+        }
+        if (filtered_opt) {
+          const auto& filtered = *filtered_opt;
+          const auto pax_t1 = std::chrono::steady_clock::now();
+          const size_t nsurv = filtered.row_indices.size();
+          if (nsurv * 4 <= lstable_store->total_rows) {
+            const size_t ncols = result_schema.ColumnCount();
+            std::vector<slot_t> proj_to_full(ncols);
+            for (size_t c = 0; c < ncols; ++c) {
+              proj_to_full[c] =
+                  (projection != nullptr && c < projection->size())
+                      ? (*projection)[c]
+                      : static_cast<slot_t>(c);
+            }
+            std::vector<slot_t> needed_cols = proj_to_full;
+            if (active_lstable_rf != nullptr && full_key_column.has_value()) {
+              needed_cols.push_back(*full_key_column);
+            }
+            std::sort(needed_cols.begin(), needed_cols.end());
+            needed_cols.erase(
+                std::unique(needed_cols.begin(), needed_cols.end()),
+                needed_cols.end());
+
+            std::vector<uint64_t> block_starts(lstable_store->blocks.size() + 1,
+                                               0);
+            for (size_t b = 0; b < lstable_store->blocks.size(); ++b) {
+              block_starts[b + 1] =
+                  block_starts[b] + lstable_store->blocks[b].row_count;
+            }
+
+            const size_t nmat_workers =
+                (threads > 1 && nsurv >= 256)
+                    ? std::min<size_t>(static_cast<size_t>(threads),
+                                       (nsurv + 255) / 256)
+                    : 1;
+            std::vector<std::vector<Row>> shard_rows(nmat_workers);
+            std::vector<Status> shard_err(nmat_workers, Status::kSuccess);
+
+            auto mat_worker = [&](size_t wid) {
+              const size_t begin = (wid * nsurv) / nmat_workers;
+              const size_t end = ((wid + 1) * nsurv) / nmat_workers;
+              if (begin >= end) return;
+              auto& out_rows = shard_rows[wid];
+              out_rows.reserve(end - begin);
+              LSTableStore::LazyBlockScratch scratch;
+              const uint32_t first_gi = filtered.row_indices[begin];
+              auto it =
+                  std::upper_bound(block_starts.begin(), block_starts.end(),
+                                   static_cast<uint64_t>(first_gi));
+              size_t bi =
+                  (it == block_starts.begin())
+                      ? 0
+                      : static_cast<size_t>((it - block_starts.begin()) - 1);
+              const LSTablePageBlock* cur_blk = nullptr;
+              size_t cur_blk_idx = std::numeric_limits<size_t>::max();
+              ColumnLookupCache lookup_cache;
+              std::vector<Value> row_vals;
+              row_vals.reserve(ncols);
+              Status filter_status = Status::kSuccess;
+
+              for (size_t idx = begin; idx < end; ++idx) {
+                const uint32_t gi = filtered.row_indices[idx];
+                while (bi < lstable_store->blocks.size() &&
+                       gi >= block_starts[bi + 1]) {
+                  ++bi;
+                }
+                if (bi >= lstable_store->blocks.size()) break;
+                if (cur_blk_idx != bi) {
+                  cur_blk = lstable_store->is_block_lazy
+                                ? lstable_store->MaterializeBlockView(
+                                      bi, &scratch, needed_cols)
+                                : &lstable_store->blocks[bi];
+                  cur_blk_idx = bi;
+                }
+                if (cur_blk == nullptr) continue;
+                const uint32_t lr =
+                    static_cast<uint32_t>(gi - block_starts[bi]);
+                if (active_lstable_rf != nullptr &&
+                    full_key_column.has_value()) {
+                  const auto& kcol = cur_blk->columns[*full_key_column];
+                  if (kcol.IsNull(lr) ||
+                      active_lstable_rf->Reject(kcol.IntAt(lr))) {
+                    continue;
+                  }
+                }
+                row_vals.clear();
+                for (size_t c = 0; c < ncols; ++c) {
+                  const auto& cb = cur_blk->columns[proj_to_full[c]];
+                  if (cb.IsNull(lr)) {
+                    row_vals.emplace_back();
+                    continue;
+                  }
+                  switch (result_schema.GetColumn(c).Type()) {
+                    case ValueType::kInt64:
+                      row_vals.emplace_back(cb.IntAt(lr));
+                      break;
+                    case ValueType::kDate:
+                      row_vals.push_back(Value::DateFromDays(cb.IntAt(lr)));
+                      break;
+                    case ValueType::kDouble: {
+                      const int64_t bits = cb.IntAt(lr);
+                      double d = 0.0;
+                      std::memcpy(&d, &bits, sizeof(d));
+                      row_vals.emplace_back(d);
+                      break;
+                    }
+                    case ValueType::kVarChar:
+                      row_vals.emplace_back(std::string(cb.VarcharAt(lr)));
+                      break;
+                    default:
+                      row_vals.emplace_back();
+                      break;
+                  }
+                }
+                Row row(row_vals);
+                if (MatchScanFilter(row, result_schema, *scan_filter, outer,
+                                    context, ctes, &filter_status,
+                                    &lookup_cache)) {
+                  out_rows.push_back(std::move(row));
+                } else if (filter_status != Status::kSuccess) {
+                  shard_err[wid] = filter_status;
+                  return;
+                }
+              }
+            };
+
+            if (nmat_workers == 1) {
+              mat_worker(0);
+            } else {
+              (void)RunParallelTasks(nmat_workers, mat_worker);
+            }
+
+            for (size_t w = 0; w < nmat_workers; ++w) {
+              if (shard_err[w] != Status::kSuccess) {
+                if (error != nullptr) *error = shard_err[w];
+                return true;
+              }
+            }
+            size_t total_out = 0;
+            for (const auto& sr : shard_rows) total_out += sr.size();
+            result->schema = result_schema;
+            result->rows.reserve(total_out);
+            for (auto& sr : shard_rows) {
+              for (auto& r : sr) {
+                result->AddRow(std::move(r));
+              }
+            }
+            if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
+                nullptr) {
+              const double jit_ms =
+                  std::chrono::duration<double, std::milli>(pax_t1 - pax_t0)
+                      .count();
+              const double mat_ms =
+                  std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - pax_t1)
+                      .count();
+              // NOLINTNEXTLINE(cert-err33-c)
+              std::fprintf(
+                  stderr,
+                  "[pax-jit-scan] rows=%llu surv=%zu out=%zu "
+                  "jit_ms=%.3f mat_ms=%.3f str=%zu dbl=%zu int=%zu\n",
+                  static_cast<unsigned long long>(lstable_store->total_rows),
+                  nsurv, result->rows.size(), jit_ms, mat_ms, str_preds.size(),
+                  dbl_preds.size(), int_preds.size());
+            }
+            if (context.execution_runtime() != nullptr) {
+              context.execution_runtime()->scan_rows +=
+                  lstable_store->total_rows;
+              context.execution_runtime()->scan_output_rows +=
+                  result->rows.size();
+            }
+            return true;
+          }
+        }
+      }
+    }
   }
 
   std::vector<Table::ScanMorsel> morsels;

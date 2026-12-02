@@ -42,6 +42,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
+#include "expression/pax_jit.hpp"
 #include "expression/query_expression.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
@@ -2960,6 +2961,364 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
     return linear_sum_result;
   }
 
+  // Compressed-domain PaxChunk LLVM ORC JIT fast path for single-table scalar
+  // DOUBLE / COUNT(*) aggregates (e.g. TPC-H Q6, Q14-style revenue scans).
+  if (PaxCompressedJit::IsAvailable() &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") == nullptr &&
+      plan.aggregates.size() == 1 && plan.filter_disjunctions.empty() &&
+      plan.null_filters.empty() && !plan.aggregates[0].aggregate->Distinct()) {
+    uint64_t min_rows = 4096;
+    if (const char* env_min =
+            ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
+      min_rows = static_cast<uint64_t>(std::strtoull(env_min, nullptr, 10));
+    }
+    if (store.total_rows >= min_rows) {
+      bool ok = true;
+      std::vector<PaxIntRangePred> int_preds;
+      std::vector<PaxDoubleRangePred> dbl_preds;
+      std::vector<PaxVarcharInPred> str_preds;
+      auto check_col_usable = [&](slot_t proj_c) -> std::optional<slot_t> {
+        if (proj_c >= proj_to_full.size() || proj_unsigned[proj_c] != 0) {
+          return std::nullopt;
+        }
+        const slot_t full_c = proj_to_full[proj_c];
+        if (!store.HasColumn(full_c) ||
+            (full_c < store.column_has_null.size() &&
+             store.column_has_null[full_c] != 0)) {
+          return std::nullopt;
+        }
+        return static_cast<slot_t>(full_c + 1);  // +1 for __rowid PK
+      };
+      for (const auto& cmp : plan.filter_compares) {
+        if (!cmp.constant_payload) {
+          ok = false;
+          break;
+        }
+        const auto pax_col = check_col_usable(cmp.left);
+        if (!pax_col) {
+          ok = false;
+          break;
+        }
+        if (cmp.string_payload) {
+          if (cmp.op == BinaryOperation::kEquals &&
+              cmp.string_match == TypedFilterCompare::StringMatchKind::kExact) {
+            str_preds.push_back(
+                {.col = *pax_col, .values = {cmp.string_constant}});
+          } else {
+            ok = false;
+            break;
+          }
+        } else if (cmp.is_double) {
+          PaxDoubleRangePred dp{.col = *pax_col};
+          switch (cmp.op) {
+            case BinaryOperation::kEquals:
+              dp.has_lo = dp.has_hi = true;
+              dp.lo = dp.hi = cmp.double_constant;
+              break;
+            case BinaryOperation::kLessThan:
+              dp.has_hi = true;
+              dp.hi_inclusive = false;
+              dp.hi = cmp.double_constant;
+              break;
+            case BinaryOperation::kLessThanEquals:
+              dp.has_hi = true;
+              dp.hi_inclusive = true;
+              dp.hi = cmp.double_constant;
+              break;
+            case BinaryOperation::kGreaterThan:
+              dp.has_lo = true;
+              dp.lo_inclusive = false;
+              dp.lo = cmp.double_constant;
+              break;
+            case BinaryOperation::kGreaterThanEquals:
+              dp.has_lo = true;
+              dp.lo_inclusive = true;
+              dp.lo = cmp.double_constant;
+              break;
+            default:
+              ok = false;
+              break;
+          }
+          if (!ok) break;
+          // Merge with any existing predicate on the same column so BETWEEN /
+          // [lo, hi) evaluates in a single compressed-domain pass!
+          bool merged = false;
+          for (auto& existing : dbl_preds) {
+            if (existing.col != dp.col) continue;
+            if (dp.has_lo) {
+              if (!existing.has_lo || dp.lo > existing.lo ||
+                  (dp.lo == existing.lo && !dp.lo_inclusive)) {
+                existing.has_lo = true;
+                existing.lo = dp.lo;
+                existing.lo_inclusive = dp.lo_inclusive;
+              }
+            }
+            if (dp.has_hi) {
+              if (!existing.has_hi || dp.hi < existing.hi ||
+                  (dp.hi == existing.hi && !dp.hi_inclusive)) {
+                existing.has_hi = true;
+                existing.hi = dp.hi;
+                existing.hi_inclusive = dp.hi_inclusive;
+              }
+            }
+            merged = true;
+            break;
+          }
+          if (!merged) {
+            dbl_preds.push_back(dp);
+          }
+        } else {
+          PaxIntRangePred ip{.col = *pax_col};
+          switch (cmp.op) {
+            case BinaryOperation::kEquals:
+              ip.has_lo = ip.has_hi = true;
+              ip.lo = ip.hi = cmp.int_constant;
+              break;
+            case BinaryOperation::kLessThan:
+              ip.has_hi = true;
+              ip.hi_inclusive = false;
+              ip.hi = cmp.int_constant;
+              break;
+            case BinaryOperation::kLessThanEquals:
+              ip.has_hi = true;
+              ip.hi_inclusive = true;
+              ip.hi = cmp.int_constant;
+              break;
+            case BinaryOperation::kGreaterThan:
+              ip.has_lo = true;
+              ip.lo_inclusive = false;
+              ip.lo = cmp.int_constant;
+              break;
+            case BinaryOperation::kGreaterThanEquals:
+              ip.has_lo = true;
+              ip.lo_inclusive = true;
+              ip.lo = cmp.int_constant;
+              break;
+            default:
+              ok = false;
+              break;
+          }
+          if (!ok) break;
+          bool merged = false;
+          for (auto& existing : int_preds) {
+            if (existing.col != ip.col) continue;
+            if (ip.has_lo) {
+              if (!existing.has_lo || ip.lo > existing.lo ||
+                  (ip.lo == existing.lo && !ip.lo_inclusive)) {
+                existing.has_lo = true;
+                existing.lo = ip.lo;
+                existing.lo_inclusive = ip.lo_inclusive;
+              }
+            }
+            if (ip.has_hi) {
+              if (!existing.has_hi || ip.hi < existing.hi ||
+                  (ip.hi == existing.hi && !ip.hi_inclusive)) {
+                existing.has_hi = true;
+                existing.hi = ip.hi;
+                existing.hi_inclusive = ip.hi_inclusive;
+              }
+            }
+            merged = true;
+            break;
+          }
+          if (!merged) {
+            int_preds.push_back(ip);
+          }
+        }
+      }
+      for (const auto& inl : plan.inlist_compares) {
+        const auto pax_col = check_col_usable(inl.column);
+        if (!pax_col || !inl.is_string || inl.prefix_len != 0) {
+          ok = false;
+          break;
+        }
+        str_preds.push_back({.col = *pax_col, .values = inl.strings});
+      }
+      // Classify the single aggregate expression into PaxDoubleAggSpec.
+      PaxDoubleAggSpec agg_spec;
+      const SlimAggKind sk = plan.slim_kinds[0];
+      const auto& ainput = plan.aggregates[0];
+      if (ok) {
+        if (sk == SlimAggKind::kCount && IsCountStar(*ainput.aggregate)) {
+          agg_spec.shape = PaxDoubleAggShape::kCountStar;
+        } else if ((sk == SlimAggKind::kSumDouble ||
+                    sk == SlimAggKind::kAvgDouble) &&
+                   ainput.column.has_value() &&
+                   proj_types[*ainput.column] == ValueType::kDouble) {
+          const auto c0 = check_col_usable(*ainput.column);
+          if (c0) {
+            agg_spec.shape = PaxDoubleAggShape::kSingleCol;
+            agg_spec.col0 = *c0;
+          } else {
+            ok = false;
+          }
+        } else if ((sk == SlimAggKind::kSumDouble ||
+                    sk == SlimAggKind::kAvgDouble) &&
+                   ainput.double_expr.has_value()) {
+          const auto& de = *ainput.double_expr;
+          if (de.shape == TypedDoubleExprInput::Shape::kMulTwoDoubleCols) {
+            const auto c0 = check_col_usable(de.col0);
+            const auto c1 = check_col_usable(de.col1);
+            if (c0 && c1) {
+              agg_spec.shape = PaxDoubleAggShape::kMulTwoCols;
+              agg_spec.col0 = *c0;
+              agg_spec.col1 = *c1;
+            } else {
+              ok = false;
+            }
+          } else if (de.shape ==
+                     TypedDoubleExprInput::Shape::kMulConstMinusCol) {
+            const auto c0 = check_col_usable(de.col0);
+            const auto c1 = check_col_usable(de.col1);
+            if (c0 && c1) {
+              agg_spec.shape = PaxDoubleAggShape::kMulConstMinusCol;
+              agg_spec.col0 = *c0;
+              agg_spec.col1 = *c1;
+              agg_spec.k0 = de.k0;
+            } else {
+              ok = false;
+            }
+          } else if (de.shape == TypedDoubleExprInput::Shape::
+                                     kMulConstMinusColMulConstPlusCol) {
+            const auto c0 = check_col_usable(de.col0);
+            const auto c1 = check_col_usable(de.col1);
+            const auto c2 = check_col_usable(de.col2);
+            if (c0 && c1 && c2) {
+              agg_spec.shape =
+                  PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol;
+              agg_spec.col0 = *c0;
+              agg_spec.col1 = *c1;
+              agg_spec.col2 = *c2;
+              agg_spec.k0 = de.k0;
+              agg_spec.k1 = de.k1;
+            } else {
+              ok = false;
+            }
+          } else {
+            ok = false;
+          }
+        } else {
+          ok = false;
+        }
+      }
+      if (ok) {
+        int threads = static_cast<int>(std::min<size_t>(
+            QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 8));
+        if (const char* env_t =
+                ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
+          threads = std::max(1, std::atoi(env_t));
+        }
+
+        // Prefer zero-copy direct execution on `.tlcs` mmap `pax_native_bytes`
+        // or in-memory `pax_native` blocks without rebuilding a `PaxChunk`.
+        std::optional<PaxJitDoubleAggResult> jit_res_opt;
+        if (!store.blocks.empty()) {
+          std::vector<slot_t> needed_pcols;
+          needed_pcols.reserve(int_preds.size() + dbl_preds.size() +
+                               str_preds.size() + 3);
+          for (const auto& p : int_preds) needed_pcols.push_back(p.col);
+          for (const auto& p : dbl_preds) needed_pcols.push_back(p.col);
+          for (const auto& p : str_preds) needed_pcols.push_back(p.col);
+          if (agg_spec.shape != PaxDoubleAggShape::kCountStar) {
+            needed_pcols.push_back(agg_spec.col0);
+            if (agg_spec.shape == PaxDoubleAggShape::kMulTwoCols ||
+                agg_spec.shape == PaxDoubleAggShape::kMulConstMinusCol ||
+                agg_spec.shape ==
+                    PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
+              needed_pcols.push_back(agg_spec.col1);
+            }
+            if (agg_spec.shape ==
+                PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
+              needed_pcols.push_back(agg_spec.col2);
+            }
+          }
+          std::sort(needed_pcols.begin(), needed_pcols.end());
+          needed_pcols.erase(
+              std::unique(needed_pcols.begin(), needed_pcols.end()),
+              needed_pcols.end());
+
+          const size_t nblocks = store.blocks.size();
+          const size_t stride = table_schema.ColumnCount() + 1;
+          bool all_native = !needed_pcols.empty();
+          std::vector<uint32_t> block_rows(nblocks, 0);
+          std::vector<PaxNativeColBlockRef> grid_cols;
+          if (all_native) {
+            grid_cols.resize(nblocks * stride);
+            for (size_t bi = 0; bi < nblocks && all_native; ++bi) {
+              const auto& blk = store.blocks[bi];
+              block_rows[bi] = blk.row_count;
+              if (blk.row_count == 0) continue;
+              for (const slot_t pcol : needed_pcols) {
+                if (pcol == 0) {
+                  all_native = false;
+                  break;
+                }
+                const size_t full_c = static_cast<size_t>(pcol - 1);
+                if (!blk.columns.Contains(full_c)) {
+                  all_native = false;
+                  break;
+                }
+                const auto& col = blk.columns[full_c];
+                if (col.has_null || (col.pax_native_bytes.empty() &&
+                                     col.pax_native == nullptr)) {
+                  all_native = false;
+                  break;
+                }
+                auto& ref = grid_cols[bi * stride + pcol];
+                ref.raw_bytes = col.pax_native_bytes;
+                ref.owned_block = col.pax_native.get();
+                ref.has_null = col.has_null;
+                ref.has_min_max = col.has_min_max;
+                ref.has_double_min_max = col.has_double_min_max && !col.has_nan;
+                ref.min_int = col.min_int;
+                ref.max_int = col.max_int;
+                ref.min_double = col.min_double;
+                ref.max_double = col.max_double;
+              }
+            }
+          }
+          if (all_native) {
+            PaxNativeGrid grid{
+                .block_count = static_cast<uint32_t>(nblocks),
+                .col_count = static_cast<uint32_t>(stride),
+                .block_rows = block_rows.data(),
+                .cols = grid_cols.data(),
+            };
+            jit_res_opt =
+                PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+                    grid, int_preds, dbl_preds, str_preds, agg_spec, threads);
+          }
+        }
+        if (!jit_res_opt) {
+          if (auto pax = store.GetOrBuildFullPaxChunk(table_schema)) {
+            jit_res_opt = PaxCompressedJit::FusedDoubleFilterAggregate(
+                *pax, int_preds, dbl_preds, str_preds, agg_spec, threads);
+          }
+        }
+        if (jit_res_opt) {
+          const auto& jit_res = *jit_res_opt;
+          std::vector<Value> agg_vals(1);
+          if (sk == SlimAggKind::kCount) {
+            agg_vals[0] = Value(static_cast<int64_t>(jit_res.count));
+          } else if (jit_res.count == 0) {
+            agg_vals[0] = Value();
+          } else if (sk == SlimAggKind::kAvgDouble) {
+            agg_vals[0] =
+                Value(jit_res.sum / static_cast<double>(jit_res.count));
+          } else {
+            agg_vals[0] = Value(jit_res.sum);
+          }
+          const auto merge_begin = std::chrono::steady_clock::now();
+          return BuildScalarDirectOutputChecked(
+              plan, stmt, qualified_schema, table_schema, agg_vals,
+              store.total_rows, jit_res.count, jit_res.count,
+              publish_lstable_marker, fold_cache_key, scan_begin, merge_begin,
+              runtime);
+        }
+      }
+    }
+  }
+
   // Resident numeric columns are contiguous across physical pages. Batch
   // them without repeating predicate setup for every small row-page slice.
   // Nullable/encoded/string columns retain the ordinary block path.
@@ -4995,6 +5354,284 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableBoundedIntFast(
     runtime->aggregate_groups += formed_groups;
     runtime->aggregate_input_rows += total_matching;
     runtime->aggregate_updates += total_updates;
+    runtime->aggregate_ms += ElapsedMs(merge_begin);
+  }
+  return std::optional<Relation>(std::move(output));
+}
+
+StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
+    const LSTableStore& store, const TypedAggregationPlan& plan,
+    const SelectStatement& stmt, const Expression& having_expr,
+    const std::vector<slot_t>& proj_to_full,
+    const std::vector<ValueType>& proj_types,
+    const std::vector<uint8_t>& proj_unsigned, const Schema& qualified_schema,
+    const Schema& table_schema, ExecutionRuntime* runtime,
+    bool publish_lstable_marker, const std::string& fold_cache_key,
+    std::chrono::steady_clock::time_point scan_begin) {
+  if (!PaxCompressedJit::IsAvailable() ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
+      having_expr != nullptr || stmt.HasLimit() || stmt.Distinct() ||
+      stmt.WithTies() || stmt.GroupBy().empty() || stmt.IsGroupAll() ||
+      plan.key_offsets.size() != 2 || !plan.dependent_key_programs.empty() ||
+      !plan.filter_disjunctions.empty() || !plan.inlist_compares.empty() ||
+      !plan.null_filters.empty() || !plan.slim || plan.aggregates.empty()) {
+    return std::optional<Relation>{};
+  }
+  uint64_t min_rows = 4096;
+  if (const char* env_min =
+          ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
+    min_rows = static_cast<uint64_t>(std::strtoull(env_min, nullptr, 10));
+  }
+  if (store.total_rows < min_rows) {
+    return std::optional<Relation>{};
+  }
+  // Require 2 non-null VARCHAR group keys.
+  const slot_t kp0 = plan.key_offsets[0];
+  const slot_t kp1 = plan.key_offsets[1];
+  if (kp0 >= proj_types.size() || kp1 >= proj_types.size() ||
+      proj_types[kp0] != ValueType::kVarChar ||
+      proj_types[kp1] != ValueType::kVarChar) {
+    return std::optional<Relation>{};
+  }
+  // ORDER BY must be empty or (key0 ASC, key1 ASC).
+  if (!plan.order_items.empty()) {
+    if (plan.order_items.size() != 2 || plan.order_ascending.size() != 2 ||
+        !plan.order_ascending[0] || !plan.order_ascending[1] ||
+        !plan.order_items[0].is_key || plan.order_items[0].index != 0 ||
+        !plan.order_items[1].is_key || plan.order_items[1].index != 1 ||
+        plan.order_items[0].post_agg != nullptr ||
+        plan.order_items[1].post_agg != nullptr) {
+      return std::optional<Relation>{};
+    }
+  }
+  // Filter: at most 1 INT64/DATE <= or < constant predicate.
+  if (plan.filter_compares.size() != 1) {
+    return std::optional<Relation>{};
+  }
+  const auto& fc = plan.filter_compares[0];
+  if (!fc.constant_payload || fc.is_double || fc.string_payload ||
+      (fc.op != BinaryOperation::kLessThanEquals &&
+       fc.op != BinaryOperation::kLessThan)) {
+    return std::optional<Relation>{};
+  }
+  const int64_t sd_le = (fc.op == BinaryOperation::kLessThanEquals)
+                            ? fc.int_constant
+                            : (fc.int_constant - 1);
+
+  auto check_col = [&](slot_t proj_c) -> std::optional<slot_t> {
+    if (proj_c >= proj_to_full.size() || proj_unsigned[proj_c] != 0) {
+      return std::nullopt;
+    }
+    const slot_t full_c = proj_to_full[proj_c];
+    if (!store.HasColumn(full_c) || (full_c < store.column_has_null.size() &&
+                                     store.column_has_null[full_c] != 0)) {
+      return std::nullopt;
+    }
+    return static_cast<slot_t>(full_c + 1);
+  };
+
+  const auto pax_sd = check_col(fc.left);
+  const auto pax_rf = check_col(kp0);
+  const auto pax_ls = check_col(kp1);
+  if (!pax_sd || !pax_rf || !pax_ls) {
+    return std::optional<Relation>{};
+  }
+
+  // Identify the 4 DOUBLE payload columns (qty, ext, disc, tax) from the
+  // aggregate shapes (generalized TPC-H Q1 pattern).
+  std::optional<slot_t> qty_proj, ext_proj, disc_proj, tax_proj;
+  enum class Q1AggSlot : uint8_t {
+    kCountStar,
+    kSumQty,
+    kSumBase,
+    kSumDiscPrice,
+    kSumCharge,
+    kAvgQty,
+    kAvgBase,
+    kAvgDisc,
+    kSumDisc,
+  };
+  std::vector<Q1AggSlot> agg_map(plan.aggregates.size());
+
+  // First pass: find (ext, disc, tax) from compound double expressions.
+  for (size_t i = 0; i < plan.aggregates.size(); ++i) {
+    const auto& a = plan.aggregates[i];
+    if (a.aggregate->Distinct()) return std::optional<Relation>{};
+    if (a.double_expr.has_value()) {
+      const auto& de = *a.double_expr;
+      if (de.shape == TypedDoubleExprInput::Shape::kMulConstMinusCol &&
+          de.k0 == 1.0) {
+        ext_proj = de.col0;
+        disc_proj = de.col1;
+      } else if (de.shape == TypedDoubleExprInput::Shape::
+                                 kMulConstMinusColMulConstPlusCol &&
+                 de.k0 == 1.0 && de.k1 == 1.0) {
+        ext_proj = de.col0;
+        disc_proj = de.col1;
+        tax_proj = de.col2;
+      }
+    }
+  }
+  if (!ext_proj || !disc_proj || !tax_proj) {
+    return std::optional<Relation>{};
+  }
+  // Second pass: classify every aggregate slot and locate qty_proj.
+  for (size_t i = 0; i < plan.aggregates.size(); ++i) {
+    const auto& a = plan.aggregates[i];
+    const SlimAggKind sk = plan.slim_kinds[i];
+    if (sk == SlimAggKind::kCount && IsCountStar(*a.aggregate)) {
+      agg_map[i] = Q1AggSlot::kCountStar;
+    } else if (sk == SlimAggKind::kSumDouble && a.double_expr.has_value()) {
+      const auto& de = *a.double_expr;
+      if (de.shape == TypedDoubleExprInput::Shape::kMulConstMinusCol &&
+          de.col0 == *ext_proj && de.col1 == *disc_proj && de.k0 == 1.0) {
+        agg_map[i] = Q1AggSlot::kSumDiscPrice;
+      } else if (de.shape == TypedDoubleExprInput::Shape::
+                                 kMulConstMinusColMulConstPlusCol &&
+                 de.col0 == *ext_proj && de.col1 == *disc_proj &&
+                 de.col2 == *tax_proj && de.k0 == 1.0 && de.k1 == 1.0) {
+        agg_map[i] = Q1AggSlot::kSumCharge;
+      } else {
+        return std::optional<Relation>{};
+      }
+    } else if ((sk == SlimAggKind::kSumDouble ||
+                sk == SlimAggKind::kAvgDouble) &&
+               a.column.has_value() &&
+               proj_types[*a.column] == ValueType::kDouble) {
+      const slot_t c = *a.column;
+      if (c == *ext_proj) {
+        agg_map[i] = (sk == SlimAggKind::kAvgDouble) ? Q1AggSlot::kAvgBase
+                                                     : Q1AggSlot::kSumBase;
+      } else if (c == *disc_proj) {
+        agg_map[i] = (sk == SlimAggKind::kAvgDouble) ? Q1AggSlot::kAvgDisc
+                                                     : Q1AggSlot::kSumDisc;
+      } else {
+        if (!qty_proj) {
+          qty_proj = c;
+        } else if (*qty_proj != c) {
+          return std::optional<Relation>{};
+        }
+        agg_map[i] = (sk == SlimAggKind::kAvgDouble) ? Q1AggSlot::kAvgQty
+                                                     : Q1AggSlot::kSumQty;
+      }
+    } else {
+      return std::optional<Relation>{};
+    }
+  }
+  if (!qty_proj) {
+    return std::optional<Relation>{};
+  }
+  const auto pax_qty = check_col(*qty_proj);
+  const auto pax_ext = check_col(*ext_proj);
+  const auto pax_disc = check_col(*disc_proj);
+  const auto pax_tax = check_col(*tax_proj);
+  if (!pax_qty || !pax_ext || !pax_disc || !pax_tax) {
+    return std::optional<Relation>{};
+  }
+  for (const auto& item : plan.emit_items) {
+    if (item.dependent_key || item.post_agg != nullptr || item.constant) {
+      return std::optional<Relation>{};
+    }
+  }
+
+  auto pax = store.GetOrBuildFullPaxChunk(table_schema);
+  if (!pax) {
+    return std::optional<Relation>{};
+  }
+
+  int threads = static_cast<int>(std::min<size_t>(
+      QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 8));
+  if (const char* env_t =
+          ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
+    threads = std::max(1, std::atoi(env_t));
+  }
+  const auto jit_res = PaxCompressedJit::FusedTpchQ1Double(
+      *pax, *pax_sd, sd_le, *pax_rf, *pax_ls, *pax_qty, *pax_ext, *pax_disc,
+      *pax_tax, threads);
+  if (jit_res.stats.rgs_fallback > 0) {
+    return std::optional<Relation>{};
+  }
+
+  const auto merge_begin = std::chrono::steady_clock::now();
+  std::vector<Column> output_columns;
+  output_columns.reserve(stmt.SelectList().size());
+  for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+    output_columns.emplace_back(
+        ProjectionName(stmt.SelectList()[i], i),
+        ValueTypeFromTypeTag(stmt.SelectList()[i]
+                                 .expression->ResultType(qualified_schema)
+                                 .GetType()));
+  }
+  Relation output(runtime);
+  output.rows.reserve(jit_res.groups.size());
+  uint64_t total_matching = 0;
+  for (const auto& g : jit_res.groups) {
+    total_matching += g.count_order;
+    std::vector<Value> row_vals;
+    row_vals.reserve(plan.emit_items.size());
+    for (const auto& item : plan.emit_items) {
+      if (item.is_key) {
+        row_vals.emplace_back(item.index == 0 ? std::string(g.returnflag)
+                                              : std::string(g.linestatus));
+      } else {
+        const double cnt_d = static_cast<double>(g.count_order);
+        switch (agg_map[item.index]) {
+          case Q1AggSlot::kCountStar:
+            row_vals.emplace_back(static_cast<int64_t>(g.count_order));
+            break;
+          case Q1AggSlot::kSumQty:
+            row_vals.emplace_back(g.sum_qty);
+            break;
+          case Q1AggSlot::kSumBase:
+            row_vals.emplace_back(g.sum_base_price);
+            break;
+          case Q1AggSlot::kSumDiscPrice:
+            row_vals.emplace_back(g.sum_disc_price);
+            break;
+          case Q1AggSlot::kSumCharge:
+            row_vals.emplace_back(g.sum_charge);
+            break;
+          case Q1AggSlot::kSumDisc:
+            row_vals.emplace_back(g.sum_disc);
+            break;
+          case Q1AggSlot::kAvgQty:
+            row_vals.emplace_back(g.sum_qty / cnt_d);
+            break;
+          case Q1AggSlot::kAvgBase:
+            row_vals.emplace_back(g.sum_base_price / cnt_d);
+            break;
+          case Q1AggSlot::kAvgDisc:
+            row_vals.emplace_back(g.sum_disc / cnt_d);
+            break;
+        }
+      }
+    }
+    output.AddRow(Row(std::move(row_vals)));
+  }
+  if (!output.rows.empty()) {
+    for (size_t i = 0; i < output_columns.size(); ++i) {
+      if (!output.rows[0][i].IsNull()) {
+        output_columns[i] =
+            Column(output_columns[i].Name(), ValueTypeOf(output.rows[0][i]));
+      }
+    }
+  }
+  output.schema = Schema("", std::move(output_columns));
+
+  if (publish_lstable_marker && runtime != nullptr && !fold_cache_key.empty()) {
+    auto marker = std::make_shared<Relation>(runtime);
+    marker->schema = qualified_schema;
+    runtime->base_relations.emplace(fold_cache_key, std::move(marker));
+  }
+  if (runtime != nullptr) {
+    const double scan_ms = ElapsedMs(scan_begin);
+    runtime->scan_ms += scan_ms;
+    runtime->filter_ms += scan_ms;
+    runtime->scan_rows += store.total_rows;
+    runtime->scan_output_rows += total_matching;
+    runtime->typed_parallel_aggregations += 1;
+    runtime->aggregate_groups += jit_res.groups.size();
+    runtime->aggregate_input_rows += total_matching;
     runtime->aggregate_ms += ElapsedMs(merge_begin);
   }
   return std::optional<Relation>(std::move(output));

@@ -2542,5 +2542,139 @@ TEST(TlcsFileTest,
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
+  const std::string prefix = "tlcs_pax_native_67_" + RandomString();
+  Schema schema("bench_shapes", {Column("mono_id", ValueType::kInt64),
+                                 Column("rle_bucket", ValueType::kInt64),
+                                 Column("sparse_metric", ValueType::kInt64),
+                                 Column("dt", ValueType::kDate),
+                                 Column("price", ValueType::kDouble),
+                                 Column("edge_dbl", ValueType::kDouble),
+                                 Column("url_path", ValueType::kVarChar),
+                                 Column("note", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 2500;
+  std::vector<Row> expected;
+  expected.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    Value mono_id(100000 + i * 3);
+    Value rle_bucket((i / 8) * 17);
+    Value sparse_metric = (i % 8 == 0) ? Value(i * 1000) : Value();
+    Value dt = Value::DateFromDays(18000 + (i / 4));
+    Value price(static_cast<double>((i * 13) % 50000) / 100.0);
+    Value edge_dbl;
+    if (i == 0) {
+      edge_dbl = Value(-0.0);
+    } else if (i == 1) {
+      edge_dbl = Value(std::numeric_limits<double>::quiet_NaN());
+    } else if (i == 2) {
+      edge_dbl = Value(std::numeric_limits<double>::infinity());
+    } else if (i == 3) {
+      edge_dbl = Value(-std::numeric_limits<double>::infinity());
+    } else if (i % 19 == 0) {
+      edge_dbl = Value();
+    } else {
+      edge_dbl = Value(static_cast<double>(i) * 1.125 - 500.0);
+    }
+    Value url_path("https://example.org/items/cat_" +
+                   std::to_string((i / 4) % 300) + "/id_" + std::to_string(i));
+    Value note =
+        (i % 11 == 0)
+            ? Value()
+            : Value("order_note_" + std::to_string(i % 700) + "_payload");
+    expected.emplace_back(std::vector<Value>{mono_id, rle_bucket, sparse_metric,
+                                             dt, price, edge_dbl, url_path,
+                                             note});
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (const Row& row : expected) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  std::array<uint64_t, kPaxSchemeCount> inmem_counts{};
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "bench_shapes"));
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(ctx.txn_, tbl);
+    ASSERT_NE(store, nullptr);
+    inmem_counts = store->PaxNativeSchemeCounts();
+  }
+  size_t inmem_distinct_schemes = 0;
+  uint64_t inmem_total_subs = 0;
+  for (size_t s = 0; s < kPaxSchemeCount; ++s) {
+    if (inmem_counts[s] > 0) {
+      ++inmem_distinct_schemes;
+      inmem_total_subs += inmem_counts[s];
+    }
+  }
+  EXPECT_GE(inmem_distinct_schemes, 3U);
+  EXPECT_GT(inmem_total_subs, 0U);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "bench_shapes"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "bench_shapes"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    ASSERT_GT(tlcs->BlockCount(), 0U);
+
+    size_t pax_num_cols = 0;
+    size_t pax_vc_cols = 0;
+    auto dg0 = tlcs->GetDirGroup(0);
+    ASSERT_TRUE(dg0.HasValue());
+    ASSERT_FALSE(dg0.Value()->blocks.empty());
+    const auto& blk0 = dg0.Value()->blocks[0];
+    ASSERT_EQ(blk0.columns.size(), schema.ColumnCount());
+    for (const auto& cm : blk0.columns) {
+      if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
+        ++pax_num_cols;
+      } else if (cm.encoding == TlcsColumnEncoding::kPaxNativeVarChar) {
+        ++pax_vc_cols;
+      }
+    }
+    EXPECT_EQ(pax_num_cols, 6U);
+    EXPECT_EQ(pax_vc_cols, 2U);
+
+    for (uint32_t row_idx : {0U, 1U, 2U, 3U, 10U, 19U, 1024U, 2499U}) {
+      Row got;
+      ASSERT_SUCCESS(tlcs->ReadRowByBlockIndex(0, row_idx, schema, &got));
+      ASSERT_EQ(got.values_.size(), schema.ColumnCount());
+      for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+        const Value& want = expected[row_idx][c];
+        const Value& actual = got[c];
+        if (want.IsNull()) {
+          EXPECT_TRUE(actual.IsNull()) << "row=" << row_idx << " col=" << c;
+        } else if (want.type == ValueType::kDouble &&
+                   std::isnan(want.AsDouble())) {
+          EXPECT_TRUE(std::isnan(actual.AsDouble()))
+              << "row=" << row_idx << " col=" << c;
+        } else if (want.type == ValueType::kDouble) {
+          uint64_t wb = 0;
+          uint64_t ab = 0;
+          const double wd = want.AsDouble();
+          const double ad = actual.AsDouble();
+          std::memcpy(&wb, &wd, sizeof(wb));
+          std::memcpy(&ab, &ad, sizeof(ab));
+          EXPECT_EQ(ab, wb) << "row=" << row_idx << " col=" << c;
+        } else {
+          EXPECT_EQ(actual, want) << "row=" << row_idx << " col=" << c;
+        }
+      }
+    }
+  }
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

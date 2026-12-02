@@ -515,6 +515,7 @@ struct ColumnarStageSchedule {
   // conditional_key_disjoint_partition_sound).
   std::vector<slot_t> cond_cols;
   std::vector<std::vector<TypedFilterCompare>> cond_guards;
+  bool stage1a_used_downstream{false};
 };
 
 struct BlockDecodeScratch {

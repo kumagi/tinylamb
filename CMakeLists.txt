@@ -568,6 +568,7 @@ tinylamb_add_layer(tinylamb_expression
 
         expression/bytecode.cpp
         expression/jit.cpp
+        expression/pax_jit.cpp
         expression/column_value.cpp
         expression/expression.cpp
         expression/named_expression.cpp
@@ -1261,6 +1262,7 @@ add_simple_test(expression/differential_test.cpp)
 add_simple_test(expression/rewrite_test.cpp)
 add_simple_test(expression/bytecode_test.cpp)
 add_simple_test(expression/jit_test.cpp)
+add_simple_test(expression/pax_jit_test.cpp)
 add_simple_test(expression/parameter_slot_test.cpp)
 # Issue #33: expression_fuzzer differential replay corpus (see
 # expression/expression_fuzzer.hpp; its regression directory is included

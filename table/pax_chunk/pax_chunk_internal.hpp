@@ -1894,6 +1894,8 @@ bool DecodeInnerI64All(const char* r, uint8_t scheme, uint32_t param,
                        uint32_t cnt, const char* end, int64_t* out);
 bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
                          uint32_t n, const char* region_end, int64_t* out);
+void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
+                           uint32_t prm, uint32_t rc, int64_t* out);
 const char* RegionStartAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
                           const std::vector<char>& data, size_t need_bytes);
 uint64_t SelPopcountRange(const PaxSelectionVector& sel, uint32_t start,

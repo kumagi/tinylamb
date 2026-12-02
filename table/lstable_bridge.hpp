@@ -244,6 +244,12 @@ struct LSTableColumnBlock {
   // BlockBloomMayContain() is currently always true. Store-level integer
   // membership bloom is a different structure and does not back this field.
   std::span<const uint64_t> block_bloom{};
+  // LSTable-native 67-scheme adaptive PAX representation for this block.
+  // `pax_native` holds owned blocks for in-memory stores; `pax_native_bytes`
+  // holds a zero-copy mmap slice of serialized `kPaxNative*` bytes for `.tlcs`.
+  std::shared_ptr<const PaxNativeBlock> pax_native;
+  std::span<const uint8_t> pax_native_bytes{};
+  PaxChunk::Scheme pax_scheme{PaxChunk::Scheme::kPlain};
 
   // Owned vectors back stores built in memory; persistent `.tlcs` stores
   // leave them empty and expose zero-copy views instead. Readers must go
@@ -764,6 +770,13 @@ struct LSTableStore {
   [[nodiscard]] StatusOr<ExecResult> ExecuteFragment(
       const Fragment& fragment, Runtime runtime = Runtime::kNative) const;
 
+  // Lazily builds and caches a full-table PaxChunk covering all `total_rows`
+  // for the columns loaded in this store (unloaded columns are stored as
+  // zero-cost kConst placeholders so column indices stay `table_col + 1`).
+  // Safe under the store's immutable snapshot / layout_generation.
+  [[nodiscard]] std::shared_ptr<const PaxChunk> GetOrBuildFullPaxChunk(
+      const Schema& table_schema) const;
+
   [[nodiscard]] const LSTablePageBlock* FindBlock(
       page_id_t pid) const noexcept {
     if (pid < flat_page_to_block.size()) {
@@ -787,10 +800,18 @@ struct LSTableStore {
     return !membership || !membership->Reject(value);
   }
 
+  // Returns counts of LSTable-native PaxChunk::Scheme sub-regions across all
+  // materialized blocks in this store.
+  [[nodiscard]] std::array<uint64_t, kPaxSchemeCount> PaxNativeSchemeCounts()
+      const noexcept;
+
  private:
   mutable std::mutex integer_runs_mutex_;
   mutable std::shared_ptr<const LSTableIntegerRuns> integer_runs_;
   mutable std::shared_ptr<const LSTableIntegerRunBounds> integer_run_bounds_;
+  mutable std::mutex full_pax_mutex_;
+  mutable std::atomic<bool> full_pax_ready_{false};
+  mutable std::shared_ptr<const PaxChunk> full_pax_chunk_;
 };
 
 [[nodiscard]] std::shared_ptr<const LSTableStore> BuildLSTableStore(

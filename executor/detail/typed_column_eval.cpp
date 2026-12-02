@@ -245,8 +245,33 @@ std::optional<TypedFilterCompare> TryCompileTypedFilterCompare(
     if (trailing) {
       literal.remove_suffix(1);
     }
-    if (literal.find_first_of("_\\") != std::string_view::npos) {
+    if (literal.find('\\') != std::string_view::npos) {
       return std::nullopt;
+    }
+    if (literal.find('_') != std::string_view::npos) {
+      // Support SQL LIKE patterns containing '_' (e.g. '%cat_1%') without
+      // backslash escapes, extracting the longest literal anchor substring
+      // for fast SIMD pre-filtering.
+      const std::string_view full_pat = pattern.value.varchar_value;
+      std::string_view best_anchor;
+      size_t run_start = 0;
+      for (size_t i = 0; i <= full_pat.size(); ++i) {
+        if (i == full_pat.size() || full_pat[i] == '%' || full_pat[i] == '_') {
+          if (i - run_start > best_anchor.size()) {
+            best_anchor = full_pat.substr(run_start, i - run_start);
+          }
+          run_start = i + 1;
+        }
+      }
+      return TypedFilterCompare{
+          .left = static_cast<slot_t>(*offset),
+          .op = binary.Op(),
+          .constant_payload = true,
+          .string_payload = true,
+          .string_constant = std::string(full_pat),
+          .string_constant2 = std::string(best_anchor),
+          .string_match = TypedFilterCompare::StringMatchKind::kLikePattern,
+      };
     }
     const size_t mid_pct = literal.find('%');
     if (mid_pct != std::string_view::npos) {
@@ -1221,6 +1246,15 @@ TypedAggregationPlan PlanTypedAggregation(
     if (ContainsQuery(predicate)) {
       return plan;
     }
+    if (!ContainsVolatileCall(predicate) && !ContainsParameterSlot(predicate) &&
+        predicate->TouchedColumns().empty()) {
+      auto folded = predicate->TryEvaluate(Row(), Schema());
+      if (folded.HasValue() && !folded.Value().IsNull() &&
+          folded.Value().Truthy()) {
+        // Drop tautological WHERE conjuncts such as `1 = 1` or `TRUE`.
+        continue;
+      }
+    }
     bool peeled = false;
     if (peel_allowed && !const_peek_disabled &&
         predicate->Type() == TypeTag::kInExp) {
@@ -1935,9 +1969,9 @@ std::optional<ExactIntegerGroupingSets> PlanExactIntegerGroupingSets(
       if (e->Type() == TypeTag::kQueryExp) {
         return false;
       }
-      return std::ranges::any_of(ExpressionChildren(e), [&](const Expression& sub) {
-        return self(self, sub);
-      });
+      return std::ranges::any_of(
+          ExpressionChildren(e),
+          [&](const Expression& sub) { return self(self, sub); });
     };
     return !has_win(has_win, ch);
   };

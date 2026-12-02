@@ -369,12 +369,18 @@ bool Like(std::string_view value, std::string_view pattern) {
 }  // namespace
 
 bool PlainStringComparable(std::string_view s) {
-  if (s.find(' ') != std::string_view::npos) {
-    return false;
-  }
   if (!s.empty() && (std::isspace(static_cast<unsigned char>(s.front())) != 0 ||
                      std::isspace(static_cast<unsigned char>(s.back())) != 0)) {
     return false;
+  }
+  if (s.find(' ') != std::string_view::npos) {
+    // Only interval-shaped text (leading digit / sign) or timestamp-shaped
+    // text (YYYY-MM-DD ...) can coerce on comparison; ordinary multi-word
+    // strings such as "Center Fielder" compare purely by bytes.
+    const unsigned char c0 = static_cast<unsigned char>(s.front());
+    if (std::isdigit(c0) != 0 || c0 == '-' || c0 == '+') {
+      return false;
+    }
   }
   if (s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
       (s[10] == 'T' || s[10] == 't')) {

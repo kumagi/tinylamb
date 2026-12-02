@@ -1881,6 +1881,8 @@ class PaxChunk final {
   // otherwise. Throws std::out_of_range for an out-of-range group/column
   // (hand-built footers); empty groups (rc == 0) decode to zero rows.
   void DecodeInt64ColumnRg(slot_t col, uint32_t g, int64_t* out) const;
+  [[nodiscard]] Value ReadVarcharCellRg(slot_t col, uint32_t g,
+                                        uint32_t local) const;
 
   // The encoder's per-scheme linear decode cost, normalized to PLAIN = 1.0
   // (the unit the comparison contract defines as "compare one PLAIN int64
@@ -2498,6 +2500,106 @@ struct PaxSelectionVector {
 PaxSelectionVector BuildSelectionVector(const PaxChunk& chunk,
                                         const std::vector<Predicate>& preds,
                                         uint32_t g, bool all_inside = false);
+
+// Block-level LSTable-native 67-scheme adaptive column encoding/decoding.
+// Splits arbitrary-sized column blocks into <= PaxChunk::kRowGroupSize (1024)
+// sub-regions and invokes PaxChunk's full adaptive codec selector (all 67
+// PaxChunk::Scheme codecs for INT64/DATE, DOUBLE, and VARCHAR). Used by both
+// persistent `.tlcs` files (`TlcsColumnEncoding::kPaxNative*`) and in-memory
+// `LSTableStore` blocks.
+struct PaxNativeSubRegion {
+  PaxChunk::Scheme scheme{PaxChunk::Scheme::kPlain};
+  uint32_t param{0};
+  uint32_t row_count{0};
+  std::vector<char> bytes;
+};
+
+struct PaxNativeBlock {
+  ValueType type{ValueType::kNull};
+  uint32_t total_rows{0};
+  std::vector<PaxNativeSubRegion> subs;
+
+  [[nodiscard]] size_t EncodedBytes() const noexcept {
+    size_t total = 0;
+    for (const auto& s : subs) {
+      total += s.bytes.size();
+    }
+    return total;
+  }
+
+  [[nodiscard]] PaxChunk::Scheme DominantScheme() const noexcept {
+    return subs.empty() ? PaxChunk::Scheme::kPlain : subs.front().scheme;
+  }
+};
+
+inline constexpr size_t kPaxSchemeCount =
+    static_cast<size_t>(PaxChunk::Scheme::kDeltaFastPfor) + 1;
+
+// Per-column sampled adaptive scheme cache (BtrBlocks-style): block 0 and every
+// kProbeInterval sub-regions run full 67-scheme adaptive selection;
+// intermediate sub-regions try the column's winning scheme directly (1 codec
+// instead of ~45), falling back to full adaptive selection if infeasible or if
+// size regresses.
+struct PaxColumnSchemeHint {
+  bool valid{false};
+  PaxChunk::Scheme scheme{PaxChunk::Scheme::kPlain};
+  uint32_t blocks_since_probe{0};
+};
+
+[[nodiscard]] PaxNativeBlock EncodePaxNativeNumericBlock(
+    ValueType type, bool is_unsigned, std::span<const int64_t> values,
+    std::span<const uint8_t> nulls, PaxColumnSchemeHint* hint = nullptr);
+
+[[nodiscard]] PaxNativeBlock EncodePaxNativeVarcharBlock(
+    std::span<const uint8_t> bytes, std::span<const uint32_t> ends,
+    std::span<const uint8_t> nulls, uint32_t n,
+    PaxColumnSchemeHint* hint = nullptr);
+
+[[nodiscard]] bool SerializePaxNativeBlock(const PaxNativeBlock& block,
+                                           std::vector<uint8_t>* out);
+
+[[nodiscard]] bool DeserializePaxNativeBlock(std::span<const uint8_t> raw,
+                                             PaxNativeBlock* out);
+
+[[nodiscard]] bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,
+                                               uint32_t expected_rows,
+                                               int64_t* dst);
+
+[[nodiscard]] bool DecodePaxNativeNumericBytes(std::span<const uint8_t> raw,
+                                               uint32_t expected_rows,
+                                               int64_t* dst);
+
+[[nodiscard]] bool DecodePaxNativeVarcharBlock(const PaxNativeBlock& block,
+                                               const uint8_t* nulls,
+                                               uint32_t expected_rows,
+                                               std::vector<uint8_t>* bytes_out,
+                                               std::vector<uint32_t>* ends_out,
+                                               bool lengths_only = false);
+
+[[nodiscard]] bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
+                                               const uint8_t* nulls,
+                                               uint32_t expected_rows,
+                                               std::vector<uint8_t>* bytes_out,
+                                               std::vector<uint32_t>* ends_out,
+                                               bool lengths_only = false);
+
+// Direct single-subregion decoders used by PaxCompressedJit for universal
+// 68-scheme compressed-domain execution (both PaxChunk and PaxNativeBlock).
+[[nodiscard]] bool DecodePaxSubRegionNumeric(const char* region,
+                                             size_t region_len,
+                                             PaxChunk::Scheme scheme,
+                                             uint32_t param, uint32_t n,
+                                             int64_t* dst);
+
+[[nodiscard]] bool MatchPaxSubRegionVarcharIn(
+    const char* region, size_t region_len, PaxChunk::Scheme scheme,
+    uint32_t param, uint32_t n, const std::string* needles, size_t num_needles,
+    bool and_mode, uint64_t* mask_words, uint32_t* alive_out);
+
+[[nodiscard]] std::array<uint64_t, kPaxSchemeCount>
+GetPaxNativeSchemeHistogram() noexcept;
+
+void ResetPaxNativeSchemeHistogram() noexcept;
 
 }  // namespace tinylamb
 

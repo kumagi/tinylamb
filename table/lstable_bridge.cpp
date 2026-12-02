@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1101,6 +1102,186 @@ StatusOr<ExecResult> LSTableStore::ExecuteFragment(const Fragment& fragment,
   return Execute(runtime, artifacts, fragment, *lstable_schema);
 }
 
+std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
+    const Schema& table_schema) const {
+  if (full_pax_ready_.load(std::memory_order_acquire)) {
+    return full_pax_chunk_;
+  }
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr) {
+    return nullptr;
+  }
+  if (pax_chunk != nullptr && pax_chunk->TotalRowCount() == total_rows &&
+      loaded_columns.empty() && !has_unsigned_column) {
+    return pax_chunk;
+  }
+  uint64_t max_full_pax_rows = 10000000;
+  if (const char* env_max =
+          ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MAX_ROWS")) {
+    max_full_pax_rows =
+        static_cast<uint64_t>(std::strtoull(env_max, nullptr, 10));
+  }
+  if (total_rows == 0 || total_rows > max_full_pax_rows ||
+      has_unsigned_column) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lk(full_pax_mutex_);
+  if (full_pax_ready_.load(std::memory_order_relaxed)) {
+    return full_pax_chunk_;
+  }
+  const slot_t col_count = static_cast<slot_t>(table_schema.ColumnCount());
+  if (col_count == 0) {
+    full_pax_ready_.store(true, std::memory_order_release);
+    return nullptr;
+  }
+  // Build LSTable schema: col 0 is __rowid (PK), col c+1 mirrors table col c
+  // (unloaded columns use kInt64 placeholder filled with 0 -> kConst).
+  std::vector<Column> lst_cols;
+  lst_cols.reserve(static_cast<size_t>(col_count) + 1);
+  lst_cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
+                        Constraint(Constraint::kPrimaryKey));
+  for (slot_t c = 0; c < col_count; ++c) {
+    const Column& col = table_schema.GetColumn(c);
+    if (col.IsUnsigned()) {
+      full_pax_ready_.store(true, std::memory_order_release);
+      return nullptr;
+    }
+    if (!HasColumn(c)) {
+      lst_cols.emplace_back(ColumnName(std::string(col.Name().name)),
+                            ValueType::kInt64);
+      continue;
+    }
+    ValueType vt = ValueType::kNull;
+    switch (col.Type()) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+        vt = ValueType::kInt64;
+        break;
+      case ValueType::kDouble:
+        vt = ValueType::kDouble;
+        break;
+      case ValueType::kVarChar:
+        vt = ValueType::kVarChar;
+        break;
+      default:
+        full_pax_ready_.store(true, std::memory_order_release);
+        return nullptr;
+    }
+    lst_cols.emplace_back(ColumnName(std::string(col.Name().name)), vt);
+  }
+  const Schema lst_schema(std::string(table_schema.Name()), std::move(lst_cols),
+                          0, 1);
+
+  try {
+    std::vector<char> blob;
+    blob.reserve(static_cast<size_t>(total_rows) * 32);
+    std::vector<SortedRun::Entry> index;
+    index.reserve(static_cast<size_t>(total_rows));
+    std::vector<Value> vals;
+    vals.reserve(static_cast<size_t>(col_count) + 1);
+    std::vector<char> row_buf;
+    std::vector<slot_t> needed_cols;
+    for (slot_t c = 0; c < col_count; ++c) {
+      if (HasColumn(c)) {
+        needed_cols.push_back(c);
+      }
+    }
+    LazyBlockScratch scratch;
+    int64_t row_id = 0;
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+      const LSTablePageBlock* blk =
+          is_block_lazy ? MaterializeBlockView(bi, &scratch, needed_cols)
+                        : &blocks[bi];
+      if (blk == nullptr) {
+        full_pax_ready_.store(true, std::memory_order_release);
+        return nullptr;
+      }
+      for (uint32_t r = 0; r < blk->row_count; ++r) {
+        vals.clear();
+        vals.emplace_back(row_id++);
+        for (slot_t c = 0; c < col_count; ++c) {
+          if (!HasColumn(c) || !blk->columns.Contains(c)) {
+            vals.emplace_back(int64_t{0});
+            continue;
+          }
+          const LSTableColumnBlock& cb = blk->columns[c];
+          if (cb.IsNull(r)) {
+            vals.emplace_back();
+            continue;
+          }
+          switch (cb.type) {
+            case ValueType::kInt64:
+            case ValueType::kDate:
+              vals.emplace_back(cb.IntAt(r));
+              break;
+            case ValueType::kDouble: {
+              const int64_t bits = cb.IntAt(r);
+              double d = 0.0;
+              std::memcpy(&d, &bits, sizeof(d));
+              vals.emplace_back(d);
+              break;
+            }
+            case ValueType::kVarChar:
+              vals.emplace_back(std::string(cb.VarcharAt(r)));
+              break;
+            default:
+              vals.emplace_back();
+              break;
+          }
+        }
+        Row row(vals);
+        const std::string key = row.EncodeKeyMemcomparableFormat(lst_schema);
+        const auto key_off = static_cast<uint32_t>(blob.size());
+        const uint32_t be_len = htobe32(static_cast<uint32_t>(key.size()));
+        const size_t old_sz = blob.size();
+        blob.resize(old_sz + sizeof(be_len) + key.size());
+        std::memcpy(blob.data() + old_sz, &be_len, sizeof(be_len));
+        std::memcpy(blob.data() + old_sz + sizeof(be_len), key.data(),
+                    key.size());
+        const auto row_off = static_cast<uint32_t>(blob.size());
+        row_buf.resize(row.Size());
+        row.Serialize(row_buf.data());
+        blob.insert(blob.end(), row_buf.begin(), row_buf.end());
+        index.emplace_back(key_off, row_off, false);
+      }
+    }
+    if (static_cast<uint64_t>(row_id) == total_rows) {
+      SortedRun run(std::move(blob), std::move(index),
+                    layout_generation.load(std::memory_order_relaxed));
+      auto chunk = PaxChunk::BuildFromSortedRun(run, lst_schema, false);
+      if (chunk.HasValue()) {
+        full_pax_chunk_ = std::make_shared<const PaxChunk>(chunk.MoveValue());
+      }
+    }
+  } catch (...) {
+    full_pax_chunk_.reset();
+  }
+  full_pax_ready_.store(true, std::memory_order_release);
+  return full_pax_chunk_;
+}
+
+std::array<uint64_t, kPaxSchemeCount> LSTableStore::PaxNativeSchemeCounts()
+    const noexcept {
+  std::array<uint64_t, kPaxSchemeCount> counts{};
+  for (const LSTablePageBlock& blk : blocks) {
+    const size_t col_count = blk.columns.size();
+    for (size_t c = 0; c < col_count; ++c) {
+      if (!blk.columns.Contains(c)) {
+        continue;
+      }
+      const LSTableColumnBlock& col = blk.columns[c];
+      if (col.pax_native != nullptr) {
+        for (const PaxNativeSubRegion& sub : col.pax_native->subs) {
+          const auto idx = static_cast<size_t>(sub.scheme);
+          if (idx < kPaxSchemeCount) {
+            ++counts[idx];
+          }
+        }
+      }
+    }
+  }
+  return counts;
+}
+
 // NOLINTNEXTLINE(misc-use-anonymous-namespace): bridge helper is file-local.
 static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     Transaction& txn, const Table& table, const std::vector<slot_t>* projection,
@@ -2149,6 +2330,128 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     }
   }
 
+  // Populate LSTable-native 67-scheme adaptive PAX blocks for every loaded
+  // column in the in-memory store (respecting the kColumnar memory budget).
+  {
+    const char* disable_env =
+        platform::GetEnv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING");
+    const bool use_pax_native =
+        (disable_env == nullptr || std::strcmp(disable_env, "0") == 0);
+    if (use_pax_native && !store->blocks.empty()) {
+      std::vector<slot_t> active_cols;
+      active_cols.reserve(col_count);
+      for (slot_t c = 0; c < col_count; ++c) {
+        if (store->HasColumn(c)) {
+          active_cols.push_back(c);
+        }
+      }
+      const size_t num_blocks = store->blocks.size();
+      std::vector<std::vector<std::shared_ptr<const PaxNativeBlock>>>
+          encoded_by_col(active_cols.size());
+      std::atomic<size_t> total_pax_bytes{0};
+
+      auto encode_one_col = [&](size_t idx) {
+        const slot_t c = active_cols[idx];
+        auto& col_blocks = encoded_by_col[idx];
+        col_blocks.resize(num_blocks);
+        std::vector<uint8_t> tmp_bytes;
+        std::vector<uint32_t> tmp_ends;
+        PaxColumnSchemeHint pax_hint;
+        size_t col_bytes = 0;
+        for (size_t bi = 0; bi < num_blocks; ++bi) {
+          const LSTablePageBlock& blk = store->blocks[bi];
+          const uint32_t n = blk.row_count;
+          if (n == 0 || !blk.columns.Contains(c)) {
+            continue;
+          }
+          const LSTableColumnBlock& col = blk.columns[c];
+          const auto nulls = col.Nulls();
+          PaxNativeBlock pax_blk;
+          if (col.type == ValueType::kVarChar) {
+            const auto vb = col.VarcharBytes();
+            const auto ve = col.VarcharEnds();
+            if (ve.size() == n) {
+              pax_blk =
+                  EncodePaxNativeVarcharBlock(vb, ve, nulls, n, &pax_hint);
+            } else {
+              tmp_bytes.clear();
+              tmp_ends.resize(n);
+              for (uint32_t r = 0; r < n; ++r) {
+                if (!col.IsNull(r)) {
+                  const std::string_view sv = col.VarcharAt(r);
+                  if (!sv.empty()) {
+                    const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
+                    tmp_bytes.insert(tmp_bytes.end(), p, p + sv.size());
+                  }
+                }
+                tmp_ends[r] = static_cast<uint32_t>(tmp_bytes.size());
+              }
+              pax_blk = EncodePaxNativeVarcharBlock(tmp_bytes, tmp_ends, nulls,
+                                                    n, &pax_hint);
+            }
+          } else if (col.int_cells.size() == n) {
+            pax_blk = EncodePaxNativeNumericBlock(
+                col.type, col.is_unsigned, col.int_cells, nulls, &pax_hint);
+          } else {
+            continue;
+          }
+          col_bytes += pax_blk.EncodedBytes();
+          col_blocks[bi] =
+              std::make_shared<const PaxNativeBlock>(std::move(pax_blk));
+        }
+        total_pax_bytes.fetch_add(col_bytes, std::memory_order_relaxed);
+      };
+
+      const size_t max_threads =
+          (store->total_rows >= 4096 && active_cols.size() >= 2)
+              ? std::min<size_t>(
+                    active_cols.size(),
+                    std::max<size_t>(1, std::thread::hardware_concurrency()))
+              : 1;
+      if (max_threads <= 1) {
+        for (size_t idx = 0; idx < active_cols.size(); ++idx) {
+          encode_one_col(idx);
+        }
+      } else {
+        std::atomic<size_t> next_idx{0};
+        std::vector<std::thread> workers;
+        workers.reserve(max_threads);
+        for (size_t t = 0; t < max_threads; ++t) {
+          workers.emplace_back([&]() {
+            while (true) {
+              const size_t idx =
+                  next_idx.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= active_cols.size()) {
+                break;
+              }
+              encode_one_col(idx);
+            }
+          });
+        }
+        for (auto& w : workers) {
+          w.join();
+        }
+      }
+
+      const size_t charge_bytes =
+          total_pax_bytes.load(std::memory_order_relaxed);
+      if (charge_bytes == 0 ||
+          store->memory_charge->TryAddWithReclaim(charge_bytes)) {
+        for (size_t idx = 0; idx < active_cols.size(); ++idx) {
+          const slot_t c = active_cols[idx];
+          for (size_t bi = 0; bi < num_blocks; ++bi) {
+            if (encoded_by_col[idx][bi] != nullptr &&
+                store->blocks[bi].columns.Contains(c)) {
+              LSTableColumnBlock& col = store->blocks[bi].columns[c];
+              col.pax_scheme = encoded_by_col[idx][bi]->DominantScheme();
+              col.pax_native = std::move(encoded_by_col[idx][bi]);
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Also build a PaxChunk for up to one row group (1024 rows) so
   // native PaxChunk metadata / codecs are materialized on the store.
   try {
@@ -2303,6 +2606,9 @@ void CopyColumnBlockView(const LSTableColumnBlock& src,
   dst->varchar_bytes_view = src.VarcharBytes();
   dst->varchar_ends_view = src.VarcharEnds();
   dst->block_bloom = src.block_bloom;
+  dst->pax_native = src.pax_native;
+  dst->pax_native_bytes = src.pax_native_bytes;
+  dst->pax_scheme = src.pax_scheme;
 }
 
 }  // namespace

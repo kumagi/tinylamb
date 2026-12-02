@@ -70,6 +70,10 @@ enum class TlcsColumnEncoding : uint8_t {
   kZstdVarChar = 10,
   // Lean: Compression/Container.lean (CRC32C-verified Zstd numeric frame).
   kZstdNumeric = 11,
+  // LSTable-native 67-scheme adaptive PAX block (INT64/DATE/DOUBLE).
+  kPaxNativeNumeric = 12,
+  // LSTable-native 67-scheme adaptive PAX block (VARCHAR).
+  kPaxNativeVarChar = 13,
 };
 
 enum class TlcsDictKind : uint8_t {

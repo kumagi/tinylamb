@@ -3679,13 +3679,24 @@ bool RewriteCteArgmaxSubqueryToTopTies(SelectStatement* outer,
     wrapped.SetLimit(1);
     wrapped.SetWithTies(true);
 
-    *cte_body = std::move(wrapped);
+    // Inline the now single-use wrapped argmax query directly as a derived
+    // table source and remove the CTE so the statement hits the plan cache
+    // instead of re-materializing the CTE during every Prepare().
+    auto wrapped_ptr = std::make_shared<SelectStatement>(std::move(wrapped));
+    std::vector<SelectSource> new_sources = outer->Sources();
+    new_sources[*outer_cte_src_idx].table.clear();
+    new_sources[*outer_cte_src_idx].alias = outer_cte_qual;
+    new_sources[*outer_cte_src_idx].query = std::move(wrapped_ptr);
+    outer->SetSources(std::move(new_sources));
+    outer->RemoveWithQuery(cte_name);
+
     const Expression outer_val_expr =
         ColumnValueExp(ColumnName(outer_cte_qual, matched_val_col));
     conjs[*matched_conj_idx] = BinaryExpressionExp(
         outer_val_expr, BinaryOperation::kEquals, outer_val_expr);
     outer->SetWhereClause(CombineAndConjuncts(conjs));
     any_rewritten = true;
+    break;
   }
 
   return any_rewritten;

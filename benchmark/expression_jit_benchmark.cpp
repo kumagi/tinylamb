@@ -1,744 +1,1134 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <map>
 #include <optional>
-#include <random>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
-#include "executor/data_chunk.hpp"
-#include "executor/detail/pipeline/ooc_sinks.hpp"
-#include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
-#include "expression/case_expression.hpp"
-#include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
-#include "expression/function_call_expression.hpp"
-#include "expression/in_expression.hpp"
-#include "expression/jit.hpp"
-#include "expression/unary_expression.hpp"
+#include "common/platform/endian.hpp"
+#include "expression/pax_jit.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
+#include "table/sorted_run/sorted_run.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
+#include "type/constraint.hpp"
+#include "type/row.hpp"
 #include "type/schema.hpp"
-
-// Separate calls with identical buffers and observation for AOT and JIT.
-// In particular, neither implementation updates a volatile sink per row.
-extern "C" [[gnu::noinline]] void NativeFilter(const int64_t* __restrict input,
-                                               uint8_t* __restrict output,
-                                               size_t size, int64_t constant) {
-  for (size_t i = 0; i < size; ++i) {
-    output[i] = static_cast<uint8_t>(input[i] > constant);
-  }
-}
-extern "C" [[gnu::noinline]] void NativeProject(const int64_t* __restrict input,
-                                                int64_t* __restrict output,
-                                                size_t size, int64_t mul,
-                                                int64_t add) {
-  for (size_t i = 0; i < size; ++i) {
-    output[i] = (input[i] * mul) + add;
-  }
-}
-extern "C" [[gnu::noinline]] int64_t NativeSum(const int64_t* input,
-                                               size_t size) {
-  int64_t sum = 0;
-  for (size_t i = 0; i < size; ++i) {
-    sum += input[i];
-  }
-  return sum;
-}
-
-// Pipeline diagnostic: identical filter -> projection -> SUM semantics,
-// either three whole-array passes or one fused loop. Inputs below are bounded
-// so the unchecked kernels cannot overflow, including intermediate sums.
-extern "C" [[gnu::noinline]] int64_t NativeMaskedSum(
-    const int64_t* __restrict input, const uint8_t* __restrict mask,
-    size_t size) {
-  int64_t total = 0;
-  for (size_t i = 0; i < size; ++i) {
-    total += mask[i] != 0 ? input[i] : 0;
-  }
-  return total;
-}
-extern "C" [[gnu::noinline]] int64_t NativeFusedFilterProjectSum(
-    const int64_t* input, size_t size, int64_t threshold, int64_t multiplier,
-    int64_t addend) {
-  int64_t total = 0;
-  for (size_t i = 0; i < size; ++i) {
-    total += input[i] > threshold ? (input[i] * multiplier) + addend : 0;
-  }
-  return total;
-}
+#include "type/value.hpp"
+#include "type/value_type.hpp"
 
 namespace {
 
-template <class Fn>
-double Measure(Fn fn, size_t repetitions, uint64_t& checksum) {
-  std::vector<double> samples;
-  samples.reserve(8);
-  for (size_t sample = 0; sample < 8; ++sample) {
-    const auto begin = std::chrono::steady_clock::now();
-    uint64_t observed = 0;
-    for (size_t repeat = 0; repeat < repetitions; ++repeat) {
-      // Prevent AOT from hoisting repeated reads of the unchanged input.
-      asm volatile("" ::: "memory");
-      observed += static_cast<uint64_t>(fn());
-    }
-    const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - begin)
-                          .count();
-    checksum += observed;
-    if (sample != 0) {
-      samples.push_back(ms / static_cast<double>(repetitions));
-    }
+using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
+using tinylamb::AggPlan;
+using tinylamb::AggTerm;
+using tinylamb::Column;
+using tinylamb::ColumnName;
+using tinylamb::Constraint;
+using tinylamb::PaxChunk;
+using tinylamb::PaxCompressedJit;
+using tinylamb::PaxIntRangePred;
+using tinylamb::PaxJitQ1Group;
+using tinylamb::PaxVarcharInPred;
+using tinylamb::Predicate;
+using tinylamb::Row;
+using tinylamb::ScanOp;
+using tinylamb::Schema;
+using tinylamb::slot_t;
+using tinylamb::SortedRun;
+using tinylamb::StrScanOp;
+using tinylamb::Value;
+using tinylamb::ValueType;
+
+const char* SchemeName(PaxChunk::Scheme s) {
+  switch (s) {
+    case PaxChunk::Scheme::kPlain:
+      return "Plain";
+    case PaxChunk::Scheme::kConst:
+      return "Const";
+    case PaxChunk::Scheme::kRle:
+      return "Rle";
+    case PaxChunk::Scheme::kForBp:
+      return "ForBp";
+    case PaxChunk::Scheme::kDict:
+      return "Dict";
+    case PaxChunk::Scheme::kDeltaFp:
+      return "DeltaFp";
+    case PaxChunk::Scheme::kBitmap:
+      return "Bitmap";
+    case PaxChunk::Scheme::kXorFor:
+      return "XorFor";
+    case PaxChunk::Scheme::kBitWeave:
+      return "BitWeave";
+    case PaxChunk::Scheme::kEliasFano:
+      return "EliasFano";
+    case PaxChunk::Scheme::kWavelet:
+      return "Wavelet";
+    case PaxChunk::Scheme::kDeltaFor:
+      return "DeltaFor";
+    case PaxChunk::Scheme::kDeltaBitweave:
+      return "DeltaBitweave";
+    case PaxChunk::Scheme::kByteSlice:
+      return "ByteSlice";
+    case PaxChunk::Scheme::kGorilla:
+      return "Gorilla";
+    case PaxChunk::Scheme::kFsst:
+      return "Fsst";
+    case PaxChunk::Scheme::kPfor:
+      return "Pfor";
+    case PaxChunk::Scheme::kDdRice:
+      return "DdRice";
+    case PaxChunk::Scheme::kChimp:
+      return "Chimp";
+    case PaxChunk::Scheme::kDeltaVarint:
+      return "DeltaVarint";
+    case PaxChunk::Scheme::kAlp:
+      return "Alp";
+    case PaxChunk::Scheme::kFrontCode:
+      return "FrontCode";
+    case PaxChunk::Scheme::kOpDict:
+      return "OpDict";
+    case PaxChunk::Scheme::kRleDict:
+      return "RleDict";
+    case PaxChunk::Scheme::kFreq:
+      return "Freq";
+    case PaxChunk::Scheme::kRleX:
+      return "RleX";
+    case PaxChunk::Scheme::kDictX:
+      return "DictX";
+    case PaxChunk::Scheme::kArith:
+      return "Arith";
+    case PaxChunk::Scheme::kSparse:
+      return "Sparse";
+    case PaxChunk::Scheme::kAnsFor:
+      return "AnsFor";
+    case PaxChunk::Scheme::kOpRle:
+      return "OpRle";
+    case PaxChunk::Scheme::kXorForC:
+      return "XorForC";
+    case PaxChunk::Scheme::kGorillaC:
+      return "GorillaC";
+    case PaxChunk::Scheme::kChimpC:
+      return "ChimpC";
+    case PaxChunk::Scheme::kPBitS:
+      return "PBitS";
+    case PaxChunk::Scheme::kInterp:
+      return "Interp";
+    case PaxChunk::Scheme::kRleBp:
+      return "RleBp";
+    case PaxChunk::Scheme::kDeltaPfor:
+      return "DeltaPfor";
+    case PaxChunk::Scheme::kWaveletR:
+      return "WaveletR";
+    case PaxChunk::Scheme::kQpp:
+      return "Qpp";
+    case PaxChunk::Scheme::kBp128:
+      return "Bp128";
+    case PaxChunk::Scheme::kRle8:
+      return "Rle8";
+    case PaxChunk::Scheme::kRleDelta:
+      return "RleDelta";
+    case PaxChunk::Scheme::kChimp128:
+      return "Chimp128";
+    case PaxChunk::Scheme::kAlpRdTans:
+      return "AlpRdTans";
+    case PaxChunk::Scheme::kPatas:
+      return "Patas";
+    case PaxChunk::Scheme::kWah:
+      return "Wah";
+    case PaxChunk::Scheme::kPla:
+      return "Pla";
+    case PaxChunk::Scheme::kSimple8b:
+      return "Simple8b";
+    case PaxChunk::Scheme::kRleIdx:
+      return "RleIdx";
+    case PaxChunk::Scheme::kStreamVByte:
+      return "StreamVByte";
+    case PaxChunk::Scheme::kHuffDict:
+      return "HuffDict";
+    case PaxChunk::Scheme::kD2Pfor:
+      return "D2Pfor";
+    case PaxChunk::Scheme::kSimdFor:
+      return "SimdFor";
+    case PaxChunk::Scheme::kDeltaSimd:
+      return "DeltaSimd";
+    case PaxChunk::Scheme::kS4:
+      return "S4";
+    case PaxChunk::Scheme::kTopk:
+      return "Topk";
+    case PaxChunk::Scheme::kSfor:
+      return "Sfor";
+    case PaxChunk::Scheme::kMod:
+      return "Mod";
+    case PaxChunk::Scheme::kTileDict:
+      return "TileDict";
+    case PaxChunk::Scheme::kExpFor:
+      return "ExpFor";
+    case PaxChunk::Scheme::kSortDict:
+      return "SortDict";
+    case PaxChunk::Scheme::kLane:
+      return "Lane";
+    case PaxChunk::Scheme::kPostings:
+      return "Postings";
+    case PaxChunk::Scheme::kTemplate:
+      return "Template";
+    case PaxChunk::Scheme::kDStream:
+      return "DStream";
+    case PaxChunk::Scheme::kFastPfor:
+      return "FastPfor";
+    case PaxChunk::Scheme::kDeltaFastPfor:
+      return "DeltaFastPfor";
   }
-  std::sort(samples.begin(), samples.end());
-  return samples[samples.size() / 2];
+  return "Unknown";
 }
 
-struct SumResult {
-  int64_t total{0};
-  uint64_t selected{0};
-  bool operator==(const SumResult&) const = default;
+enum class FieldKind : uint8_t { kInteger, kScaled2, kString, kDate };
 
-  [[nodiscard]] uint64_t Checksum() const {
-    return static_cast<uint64_t>(total) ^ selected;
-  }
+struct ColSpec {
+  const char* name;
+  FieldKind kind;
+  bool is_pk{false};
 };
 
-[[gnu::noinline]] SumResult ReduceSelected(const int64_t* __restrict values,
-                                           const uint8_t* __restrict mask,
-                                           size_t count) {
-  SumResult result;
-  for (size_t i = 0; i < count; ++i) {
-    result.total += mask[i] != 0 ? values[i] : 0;
-    result.selected += mask[i];
-  }
-  return result;
+struct TableSpec {
+  const char* name;
+  std::vector<ColSpec> cols;
+};
+
+int64_t ParseInt64(std::string_view sv) {
+  int64_t v = 0;
+  std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  return v;
 }
 
-[[gnu::noinline]] size_t CompactSelected(const int64_t* __restrict values,
-                                         const uint8_t* __restrict mask,
-                                         int64_t* __restrict compact,
-                                         size_t count) {
-  size_t kept = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (mask[i] != 0) {
-      compact[kept++] = values[i];
+int64_t ParseScaled2(std::string_view sv) {
+  bool neg = false;
+  if (!sv.empty() && sv.front() == '-') {
+    neg = true;
+    sv.remove_prefix(1);
+  }
+  int64_t whole = 0;
+  int64_t frac = 0;
+  const size_t dot = sv.find('.');
+  if (dot == std::string_view::npos) {
+    std::from_chars(sv.data(), sv.data() + sv.size(), whole);
+  } else {
+    std::from_chars(sv.data(), sv.data() + dot, whole);
+    std::string_view f = sv.substr(dot + 1);
+    if (f.size() == 1) {
+      frac = (f[0] - '0') * 10;
+    } else if (f.size() >= 2) {
+      frac = (f[0] - '0') * 10 + (f[1] - '0');
     }
   }
-  return kept;
+  const int64_t res = whole * 100 + frac;
+  return neg ? -res : res;
 }
 
-int BenchmarkFusion() {
-  using tinylamb::BinaryOperation;
-  using tinylamb::JitInt64Kernels;
-  constexpr auto kOp = BinaryOperation::kGreaterThan;
-  auto filter = JitInt64Kernels::CompileFilter(kOp);
-  auto project = JitInt64Kernels::CompileProjection();
-  auto sum = JitInt64Kernels::CompileSum();
-  auto masked = JitInt64Kernels::CompileFilterProjectSum(kOp);
-  auto sparse = JitInt64Kernels::CompileFilterProjectSum(kOp, true);
-  if (!filter || !project || !sum || !masked || !sparse) {
-    std::cerr << "llvm_jit=unavailable\n";
-    return 1;
-  }
-  std::cerr << "compile_ms masked=" << masked->CompileMilliseconds()
-            << " conditional=" << sparse->CompileMilliseconds() << '\n';
-  std::cout
-      << "pattern,rows,actual_selectivity,split_dense_ms,split_compact_ms,"
-         "split_tiled_ms,fused_masked_ms,fused_conditional_ms\n";
-  uint64_t checksum = 0;
-  for (size_t size : {size_t{1024}, size_t{1048576}, size_t{10000000}}) {
-    std::vector<int64_t> values(size), keys(size), projected(size),
-        compact(size);
-    std::vector<uint8_t> mask(size);
-    uint64_t random = 0x3617a99bac3fefULL;
-    for (auto& v : values) {
-      random ^= random << 13;
-      random ^= random >> 7;
-      random ^= random << 17;
-      v = static_cast<int64_t>(random % 1000001) - 500000;
+int64_t ParseDateDays(std::string_view sv) {
+  return Value::Date(sv).value.int_value;
+}
+
+Schema BuildSchema(const TableSpec& spec) {
+  std::vector<Column> cols;
+  cols.reserve(spec.cols.size());
+  uint16_t pk = 0;
+  for (size_t i = 0; i < spec.cols.size(); ++i) {
+    const ValueType vt = spec.cols[i].kind == FieldKind::kString
+                             ? ValueType::kVarChar
+                             : ValueType::kInt64;
+    if (spec.cols[i].is_pk) {
+      pk = static_cast<uint16_t>(i);
+      cols.emplace_back(ColumnName(spec.cols[i].name), vt,
+                        Constraint(Constraint::kPrimaryKey));
+    } else {
+      cols.emplace_back(ColumnName(spec.cols[i].name), vt);
     }
-    constexpr int64_t kMul = 3;
-    constexpr int64_t kAdd = 7;
-    for (bool clustered : {false, true}) {
-      for (int64_t percent : {0, 1, 10, 50, 100}) {
-        const int64_t threshold = 99 - percent;
-        size_t prefix = (size * static_cast<size_t>(percent)) / 100;
-        for (size_t i = 0; i < size; ++i) {
-          random ^= random << 13;
-          random ^= random >> 7;
-          random ^= random << 17;
-          keys[i] = clustered ? (i < prefix ? 99 : 0)
-                              : static_cast<int64_t>(random % 100);
+  }
+  return Schema(spec.name, std::move(cols), pk, 1);
+}
+
+struct LoadedTable {
+  std::string name;
+  Schema schema;
+  PaxChunk chunk;
+  size_t raw_bytes{0};
+  double encode_ms{0.0};
+  bool from_cache{false};
+  // Uncompressed columnar copy for raw-array baseline comparison.
+  std::vector<std::vector<int64_t>> raw_ints;
+  std::vector<std::vector<std::string>> raw_strs;
+};
+
+LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
+                               const fs::path& cache_dir, bool rebuild) {
+  Schema sc = BuildSchema(spec);
+  std::ifstream ifs(tbl_path);
+  if (!ifs) {
+    throw std::runtime_error("cannot open " + tbl_path.string());
+  }
+
+  LoadedTable out;
+  out.name = spec.name;
+  out.schema = sc;
+  out.raw_ints.resize(spec.cols.size());
+  out.raw_strs.resize(spec.cols.size());
+
+  const fs::path cache_file = cache_dir / (std::string(spec.name) + ".pax");
+  const bool use_cache = !rebuild && fs::is_regular_file(cache_file);
+
+  std::vector<char> blob;
+  std::vector<SortedRun::Entry> index;
+  std::vector<Value> vals;
+  vals.reserve(spec.cols.size());
+  std::vector<char> row_buf;
+  if (!use_cache) {
+    blob.reserve(64 * 1024 * 1024);
+  }
+
+  std::string line;
+  size_t raw_bytes = 0;
+  while (std::getline(ifs, line)) {
+    if (line.empty()) continue;
+    if (!use_cache) vals.clear();
+    size_t pos = 0;
+    for (size_t c = 0; c < spec.cols.size(); ++c) {
+      const size_t sep = line.find('|', pos);
+      const std::string_view field =
+          sep == std::string_view::npos
+              ? std::string_view(line).substr(pos)
+              : std::string_view(line).substr(pos, sep - pos);
+      pos = sep == std::string_view::npos ? line.size() : sep + 1;
+      switch (spec.cols[c].kind) {
+        case FieldKind::kInteger: {
+          const int64_t v = ParseInt64(field);
+          out.raw_ints[c].push_back(v);
+          if (!use_cache) vals.emplace_back(v);
+          raw_bytes += 8;
+          break;
         }
-        const auto split_dense = [&] {
-          filter->Filter(keys.data(), mask.data(), size, threshold);
-          project->Project(values.data(), projected.data(), size, kMul, kAdd);
-          return ReduceSelected(projected.data(), mask.data(), size);
-        };
-        const auto split_compact = [&] {
-          filter->Filter(keys.data(), mask.data(), size, threshold);
-          const size_t kept =
-              CompactSelected(values.data(), mask.data(), compact.data(), size);
-          project->Project(compact.data(), projected.data(), kept, kMul, kAdd);
-          return SumResult{.total = sum->Sum(projected.data(), kept),
-                           .selected = kept};
-        };
-        const auto split_tiled = [&] {
-          SumResult result;
-          for (size_t offset = 0; offset < size; offset += 1024) {
-            const size_t count = std::min<size_t>(1024, size - offset);
-            filter->Filter(keys.data() + offset, mask.data(), count, threshold);
-            project->Project(values.data() + offset, projected.data(), count,
-                             kMul, kAdd);
-            const auto tile =
-                ReduceSelected(projected.data(), mask.data(), count);
-            result.total += tile.total;
-            result.selected += tile.selected;
-          }
-          return result;
-        };
-        const auto fused = [&](const JitInt64Kernels& kernel) {
-          SumResult result;
-          result.total = kernel.FilterProjectSum(keys.data(), values.data(),
-                                                 size, threshold, kMul, kAdd, 0,
-                                                 &result.selected);
-          return result;
-        };
-        SumResult expected;
-        for (size_t i = 0; i < size; ++i) {
-          if (keys[i] > threshold) {
-            expected.total += (values[i] * kMul) + kAdd;
-            ++expected.selected;
-          }
+        case FieldKind::kScaled2: {
+          const int64_t v = ParseScaled2(field);
+          out.raw_ints[c].push_back(v);
+          if (!use_cache) vals.emplace_back(v);
+          raw_bytes += 8;
+          break;
         }
-        if (split_dense() != expected || split_compact() != expected ||
-            split_tiled() != expected || fused(*masked) != expected ||
-            fused(*sparse) != expected) {
-          std::cerr << "fused SUM mismatch\n";
-          return 3;
+        case FieldKind::kDate: {
+          const int64_t v = ParseDateDays(field);
+          out.raw_ints[c].push_back(v);
+          if (!use_cache) vals.emplace_back(v);
+          raw_bytes += 8;
+          break;
         }
-        const size_t repeats = std::max<size_t>(3, 4000000 / size);
-        const double dense_ms = Measure(
-            [&] { return split_dense().Checksum(); }, repeats, checksum);
-        const double compact_ms = Measure(
-            [&] { return split_compact().Checksum(); }, repeats, checksum);
-        const double tiled_ms = Measure(
-            [&] { return split_tiled().Checksum(); }, repeats, checksum);
-        const double masked_ms = Measure(
-            [&] { return fused(*masked).Checksum(); }, repeats, checksum);
-        const double sparse_ms = Measure(
-            [&] { return fused(*sparse).Checksum(); }, repeats, checksum);
-        std::cout << (clustered ? "clustered" : "shuffled") << ',' << size
-                  << ','
-                  << static_cast<double>(expected.selected) /
-                         static_cast<double>(size)
-                  << ',' << dense_ms << ',' << compact_ms << ',' << tiled_ms
-                  << ',' << masked_ms << ',' << sparse_ms << '\n';
+        case FieldKind::kString: {
+          std::string s(field);
+          out.raw_strs[c].push_back(s);
+          if (!use_cache) vals.emplace_back(std::move(s));
+          raw_bytes += 4 + field.size();
+          break;
+        }
       }
     }
+    if (!use_cache) {
+      Row row(vals);
+      const std::string key = row.EncodeKeyMemcomparableFormat(sc);
+      const auto key_off = static_cast<uint32_t>(blob.size());
+      const uint32_t be_len = htobe32(static_cast<uint32_t>(key.size()));
+      const size_t old_sz = blob.size();
+      blob.resize(old_sz + sizeof(be_len) + key.size());
+      std::memcpy(blob.data() + old_sz, &be_len, sizeof(be_len));
+      std::memcpy(blob.data() + old_sz + sizeof(be_len), key.data(),
+                  key.size());
+
+      const auto row_off = static_cast<uint32_t>(blob.size());
+      row_buf.resize(row.Size());
+      row.Serialize(row_buf.data());
+      blob.insert(blob.end(), row_buf.begin(), row_buf.end());
+      index.emplace_back(key_off, row_off, false);
+    }
   }
-  std::cerr << "checksum=" << checksum << '\n';
-  return 0;
+  out.raw_bytes = raw_bytes;
+
+  if (use_cache) {
+    const auto t0 = Clock::now();
+    std::ifstream cf(cache_file, std::ios::binary | std::ios::ate);
+    const auto sz = cf.tellg();
+    cf.seekg(0);
+    std::vector<char> bytes(static_cast<size_t>(sz));
+    cf.read(bytes.data(), sz);
+    auto chunk_or = PaxChunk::Deserialize(std::move(bytes));
+    if (!chunk_or.HasValue()) {
+      throw std::runtime_error("PaxChunk::Deserialize failed for " +
+                               cache_file.string());
+    }
+    out.chunk = chunk_or.MoveValue();
+    out.encode_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    out.from_cache = true;
+    return out;
+  }
+
+  SortedRun run(std::move(blob), std::move(index), 1);
+  const auto t0 = Clock::now();
+  auto chunk_or = PaxChunk::BuildFromSortedRun(run, sc, false);
+  out.encode_ms =
+      std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  if (!chunk_or.HasValue()) {
+    throw std::runtime_error("PaxChunk::BuildFromSortedRun failed for " +
+                             std::string(spec.name) + ": " +
+                             chunk_or.GetStatus().GetMessage());
+  }
+  out.chunk = chunk_or.MoveValue();
+
+  std::error_code ec;
+  fs::create_directories(cache_dir, ec);
+  std::ofstream cf(cache_file, std::ios::binary | std::ios::trunc);
+  if (cf) {
+    const auto& bytes = out.chunk.Data();
+    cf.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+  return out;
 }
 
-int BenchmarkHashProbe() {
-  using tinylamb::BinaryOperation;
-  using tinylamb::FilteredHashProbe;
-  using tinylamb::JitInt64Kernels;
-  using tinylamb::JoinHashIndex;
-  constexpr auto kOp = BinaryOperation::kGreaterThan;
-  const auto direct = JitInt64Kernels::CompileFilterHashProbe(kOp);
-  const auto filter = JitInt64Kernels::CompileFilter(kOp);
-  if (!direct || !filter) {
-    std::cerr << "llvm_jit=unavailable\n";
-    return 1;
+template <class Fn>
+double MeasureMedianMs(Fn fn, size_t reps, uint64_t& sink) {
+  constexpr size_t kSamples = 7;
+  std::vector<double> times;
+  times.reserve(kSamples);
+  // Warmup (also compiles/caches JIT kernels before timing steady-state).
+  sink += static_cast<uint64_t>(fn());
+  for (size_t s = 0; s < kSamples; ++s) {
+    const auto t0 = Clock::now();
+    uint64_t acc = 0;
+    for (size_t r = 0; r < reps; ++r) {
+      asm volatile("" ::: "memory");
+      acc += static_cast<uint64_t>(fn());
+    }
+    const double ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - t0).count() /
+        static_cast<double>(reps);
+    sink += acc;
+    times.push_back(ms);
   }
-  std::cerr << "compile_ms direct=" << direct->CompileMilliseconds()
-            << " compact=" << filter->CompileMilliseconds() << '\n';
-  constexpr size_t kRows = 1 << 20;
-  constexpr size_t kBatch = 1024;
-  std::mt19937_64 random(0x99ab);  // NOLINT(cert-msc32-c,cert-msc51-cpp):
-                                   // reproducible benchmark input
-  std::vector<int64_t> keys(kRows);
-  std::vector<int64_t> predicates(kRows);
-  uint64_t checksum = 0;
-  std::cout
-      << "build_keys,slot_mib,pattern,selectivity,matches,scalar_ms,"
-         "direct_ms,compact_ms,adaptive_ms,direct_batches,compact_batches\n";
-  for (size_t build_size :
-       {size_t{256}, size_t{32768}, size_t{1} << 20, size_t{1} << 22}) {
-    JoinHashIndex index;
-    index.Init(JoinHashIndex::KeyMode::kInt64, build_size);
-    for (size_t i = 0; i < build_size; ++i) {
-      const int64_t key =
-          static_cast<int64_t>(i) - static_cast<int64_t>(build_size / 2);
-      index.Insert(JoinHashIndex::HashInt64(key), key, {}, i);
+  std::sort(times.begin(), times.end());
+  return times[times.size() / 2];
+}
+
+// Uncompressed AOT baselines (noinline so the compiler cannot fold across
+// calls).
+[[gnu::noinline]] std::pair<uint64_t, __int128> RawRangeFilterSum(
+    const int64_t* col, size_t n, int64_t lo, int64_t hi) {
+  uint64_t cnt = 0;
+  __int128 sum = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const int64_t v = col[i];
+    if (v >= lo && v <= hi) {
+      ++cnt;
+      sum += v;
     }
-    for (int64_t& key : keys) {
-      key = static_cast<int64_t>(random() % (build_size * 2)) -
-            static_cast<int64_t>(build_size);
+  }
+  return {cnt, sum};
+}
+
+[[gnu::noinline]] std::pair<uint64_t, __int128> RawTpchQ6(
+    const int64_t* shipdate, const int64_t* discount, const int64_t* quantity,
+    const int64_t* extprice, size_t n, int64_t d_lo, int64_t d_hi,
+    int64_t disc_lo, int64_t disc_hi, int64_t qty_lt) {
+  uint64_t cnt = 0;
+  __int128 sum = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (shipdate[i] >= d_lo && shipdate[i] < d_hi && discount[i] >= disc_lo &&
+        discount[i] <= disc_hi && quantity[i] < qty_lt) {
+      ++cnt;
+      sum += static_cast<__int128>(extprice[i]) * discount[i];
     }
-    for (bool clustered : {false, true}) {
-      for (size_t pct : {1U, 5U, 10U, 25U, 50U, 100U}) {
-        for (size_t i = 0; i < kRows; ++i) {
-          const size_t bucket =
-              clustered ? (i % 4096) * 100 / 4096 : random() % 100;
-          predicates[i] = static_cast<int64_t>(bucket < pct);
-        }
-        size_t expected_matches = 0;
-        const auto scalar = [&] {
-          uint64_t result = 0;
-          size_t matches = 0;
-          for (size_t i = 0; i < kRows; ++i) {
-            if (predicates[i] == 0) {
-              continue;
-            }
-            const size_t head =
-                index.Find(JoinHashIndex::HashInt64(keys[i]), keys[i], {});
-            if (head != JoinHashIndex::kNil) {
-              result = (result * 33) + head + i;
-              ++matches;
-            }
-          }
-          expected_matches = matches;
-          return result;
-        };
-        const uint64_t expected = scalar();
-        FilteredHashProbe cursor;
-        size_t direct_batches = 0;
-        const auto probe = [&](std::optional<FilteredHashProbe::Mode> fixed) {
-          using Mode = FilteredHashProbe::Mode;
-          direct_batches = 0;
-          uint64_t result = 0;
-          for (size_t base = 0; base < kRows; base += kBatch) {
-            const Mode mode =
-                fixed ? *fixed
-                      : FilteredHashProbe::ChooseMode(
-                            index, predicates.data() + base, kBatch, kOp, 0);
-            direct_batches += mode == Mode::kDirect;
-            cursor.Start(mode, mode == Mode::kDirect ? *direct : *filter, index,
-                         predicates.data() + base, keys.data() + base, kBatch,
-                         0);
-            for (;;) {
-              size_t row = 0;
-              size_t accepted = 0;
-              const size_t head = cursor.Next(&row, &accepted);
-              if (head == JoinHashIndex::kNil) {
-                break;
-              }
-              result = (result * 33) + head + base + row;
-            }
-          }
-          return result;
-        };
-        const auto fused = [&] {
-          return probe(FilteredHashProbe::Mode::kDirect);
-        };
-        const auto compact = [&] {
-          return probe(FilteredHashProbe::Mode::kCompact);
-        };
-        const auto adaptive = [&] { return probe(std::nullopt); };
-        if (expected != fused() || expected != compact() ||
-            expected != adaptive()) {
-          std::cerr << "hash probe result mismatch\n";
-          return 1;
-        }
-        const double scalar_ms = Measure(scalar, 1, checksum);
-        const double direct_ms = Measure(fused, 1, checksum);
-        const double compact_ms = Measure(compact, 1, checksum);
-        const double adaptive_ms = Measure(adaptive, 1, checksum);
-        const size_t adaptive_direct_batches = direct_batches;
-        const size_t adaptive_compact_batches =
-            (kRows / kBatch) - direct_batches;
-        const size_t slots = index.ViewInt64Slots().mask + 1;
-        std::cout << build_size << ','
-                  << static_cast<double>(slots * 16) / (1 << 20) << ','
-                  << (clustered ? "clustered" : "shuffled") << ',' << pct << ','
-                  << expected_matches << ',' << scalar_ms << ',' << direct_ms
-                  << ',' << compact_ms << ',' << adaptive_ms << ','
-                  << adaptive_direct_batches << ',' << adaptive_compact_batches
-                  << '\n';
+  }
+  return {cnt, sum};
+}
+
+[[gnu::noinline]] std::pair<uint64_t, __int128> RawTpchQ14Scan(
+    const int64_t* shipdate, const int64_t* discount, const int64_t* extprice,
+    size_t n, int64_t d_lo, int64_t d_hi) {
+  uint64_t cnt = 0;
+  __int128 sum = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (shipdate[i] >= d_lo && shipdate[i] < d_hi) {
+      ++cnt;
+      sum += static_cast<__int128>(extprice[i]) * (100 - discount[i]);
+    }
+  }
+  return {cnt, sum};
+}
+
+[[gnu::noinline]] std::pair<uint64_t, __int128> RawTpchQ12Scan(
+    const std::string* shipmode, const int64_t* receiptdate,
+    const int64_t* extprice, size_t n, int64_t d_lo, int64_t d_hi) {
+  uint64_t cnt = 0;
+  __int128 sum = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (receiptdate[i] >= d_lo && receiptdate[i] < d_hi &&
+        (shipmode[i] == "MAIL" || shipmode[i] == "SHIP")) {
+      ++cnt;
+      sum += extprice[i];
+    }
+  }
+  return {cnt, sum};
+}
+
+[[gnu::noinline]] std::map<std::pair<std::string, std::string>, PaxJitQ1Group>
+RawTpchQ1(const int64_t* shipdate, const std::string* rf, const std::string* ls,
+          const int64_t* qty, const int64_t* ext, const int64_t* disc,
+          const int64_t* tax, size_t n, int64_t sd_le) {
+  std::map<std::pair<std::string, std::string>, PaxJitQ1Group> groups;
+  for (size_t i = 0; i < n; ++i) {
+    if (shipdate[i] > sd_le) continue;
+    auto& g = groups[{rf[i], ls[i]}];
+    if (g.count_order == 0) {
+      g.returnflag = rf[i];
+      g.linestatus = ls[i];
+    }
+    const __int128 q = qty[i];
+    const __int128 e = ext[i];
+    const __int128 d = disc[i];
+    const __int128 t = tax[i];
+    const __int128 dp = e * (100 - d);
+    g.sum_qty += q;
+    g.sum_base_price += e;
+    g.sum_disc_price += dp;
+    g.sum_charge += dp * (100 + t);
+    g.sum_disc += d;
+    ++g.count_order;
+  }
+  return groups;
+}
+
+[[gnu::noinline]] std::map<std::pair<std::string, std::string>, PaxJitQ1Group>
+AotPaxTpchQ1(const PaxChunk& chunk, const Schema& sc, int64_t sd_le) {
+  std::map<std::pair<std::string, std::string>, PaxJitQ1Group> groups;
+  const auto& f = chunk.GetFooter();
+  std::vector<int64_t> sd, qty, ext, disc, tax;
+  for (uint32_t g = 0; g < f.row_group_count; ++g) {
+    const uint32_t n = f.row_counts[g];
+    if (n == 0) continue;
+    sd.resize(n);
+    qty.resize(n);
+    ext.resize(n);
+    disc.resize(n);
+    tax.resize(n);
+    chunk.DecodeInt64ColumnRg(10, g, sd.data());
+    chunk.DecodeInt64ColumnRg(4, g, qty.data());
+    chunk.DecodeInt64ColumnRg(5, g, ext.data());
+    chunk.DecodeInt64ColumnRg(6, g, disc.data());
+    chunk.DecodeInt64ColumnRg(7, g, tax.data());
+    const size_t base_row = static_cast<size_t>(g) * PaxChunk::kRowGroupSize;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (sd[i] > sd_le) continue;
+      auto rf_v = chunk.ReadColumnValue(base_row + i, 8, sc).MoveValue();
+      auto ls_v = chunk.ReadColumnValue(base_row + i, 9, sc).MoveValue();
+      std::string rf_s(rf_v.value.varchar_value);
+      std::string ls_s(ls_v.value.varchar_value);
+      auto& dst = groups[{rf_s, ls_s}];
+      if (dst.count_order == 0) {
+        dst.returnflag = rf_s;
+        dst.linestatus = ls_s;
       }
+      const __int128 q = qty[i];
+      const __int128 e = ext[i];
+      const __int128 d = disc[i];
+      const __int128 t = tax[i];
+      const __int128 dp = e * (100 - d);
+      dst.sum_qty += q;
+      dst.sum_base_price += e;
+      dst.sum_disc_price += dp;
+      dst.sum_charge += dp * (100 + t);
+      dst.sum_disc += d;
+      ++dst.count_order;
     }
   }
-  std::cerr << "checksum=" << checksum << '\n';
-  return 0;
+  return groups;
+}
+
+void PrintBenchRow(std::string_view name, std::string_view schemes, size_t rows,
+                   uint64_t hits, double raw_ms, double aot_ms, double jit_ms,
+                   double compile_ms, const tinylamb::PaxJitStats& st) {
+  const double vs_raw = raw_ms / std::max(1e-6, jit_ms);
+  const double vs_aot = aot_ms / std::max(1e-6, jit_ms);
+  const double mrows_s =
+      (static_cast<double>(rows) / 1e6) / (std::max(1e-6, jit_ms) / 1e3);
+  std::cout << std::left << std::setw(26) << name << " | " << std::setw(24)
+            << schemes << " | " << std::right << std::setw(7) << hits << " | "
+            << std::fixed << std::setprecision(3) << std::setw(7) << raw_ms
+            << " | " << std::setw(7) << aot_ms << " | " << std::setw(7)
+            << jit_ms << " | " << std::setprecision(2) << std::setw(5) << vs_raw
+            << "x | " << std::setw(5) << vs_aot << "x | "
+            << std::setprecision(1) << std::setw(7) << mrows_s << " | "
+            << std::setprecision(2) << std::setw(6) << compile_ms << " | "
+            << st.rgs_jit_executed << "/" << st.rgs_pruned_empty << "/"
+            << st.rgs_pruned_full << "/" << st.rgs_fallback << "\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 2 && std::string_view(argv[1]) == "--fusion") {
-    return BenchmarkFusion();
+  fs::path data_dir = "/tmp/tpch-cold-sf01-bench/src/tpch.db.tpch-data";
+  fs::path cache_dir = "/tmp/tpch-sf01-pax-cache";
+  bool rebuild = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--rebuild") {
+      rebuild = true;
+    } else if (arg == "--cache-dir" && i + 1 < argc) {
+      cache_dir = argv[++i];
+    } else if (arg == "--data-dir" && i + 1 < argc) {
+      data_dir = argv[++i];
+    } else if (arg[0] != '-') {
+      data_dir = arg;
+    }
   }
-  if (argc == 2 && std::string_view(argv[1]) == "--hash-probe") {
-    return BenchmarkHashProbe();
-  }
-  if (argc > 1) {
-    std::cerr << "usage: " << argv[0] << " [--fusion|--hash-probe]\n";
-    return 2;
-  }
-  using tinylamb::JitInt64Kernels;
-  auto filter =
-      JitInt64Kernels::CompileFilter(tinylamb::BinaryOperation::kGreaterThan);
-  auto project = JitInt64Kernels::CompileProjection();
-  auto sum = JitInt64Kernels::CompileSum();
-  auto fused_sum = JitInt64Kernels::CompileFilterProjectSum(
-      tinylamb::BinaryOperation::kGreaterThan);
-  if (!filter || !project || !sum || !fused_sum) {
-    std::cerr << "llvm_jit=unavailable\n";
+
+  if (!PaxCompressedJit::IsAvailable()) {
+    std::cerr << "LLVM ORC JIT is not enabled in this build.\n";
     return 1;
   }
-  std::cout << "kernel,rows,aot_ms,jit_ms,compile_ms\n";
-  uint64_t checksum = 0;
-  for (const size_t size : {size_t{63}, size_t{1023}, size_t{16384},
-                            size_t{1048576}, size_t{10000000}}) {
-    std::vector<int64_t> input(size), expected(size), actual(size);
-    std::vector<uint8_t> mask(size), expected_mask(size);
-    uint64_t random = 0x123456789abcdefULL;
-    for (auto& value : input) {
-      random ^= random << 13;
-      random ^= random >> 7;
-      random ^= random << 17;
-      value = static_cast<int64_t>(random % 1000001) - 500000;
+
+  const std::vector<TableSpec> specs = {
+      {"region",
+       {{"r_regionkey", FieldKind::kInteger, true},
+        {"r_name", FieldKind::kString},
+        {"r_comment", FieldKind::kString}}},
+      {"nation",
+       {{"n_nationkey", FieldKind::kInteger, true},
+        {"n_name", FieldKind::kString},
+        {"n_regionkey", FieldKind::kInteger},
+        {"n_comment", FieldKind::kString}}},
+      {"supplier",
+       {{"s_suppkey", FieldKind::kInteger, true},
+        {"s_name", FieldKind::kString},
+        {"s_address", FieldKind::kString},
+        {"s_nationkey", FieldKind::kInteger},
+        {"s_phone", FieldKind::kString},
+        {"s_acctbal", FieldKind::kScaled2},
+        {"s_comment", FieldKind::kString}}},
+      {"customer",
+       {{"c_custkey", FieldKind::kInteger, true},
+        {"c_name", FieldKind::kString},
+        {"c_address", FieldKind::kString},
+        {"c_nationkey", FieldKind::kInteger},
+        {"c_phone", FieldKind::kString},
+        {"c_acctbal", FieldKind::kScaled2},
+        {"c_mktsegment", FieldKind::kString},
+        {"c_comment", FieldKind::kString}}},
+      {"part",
+       {{"p_partkey", FieldKind::kInteger, true},
+        {"p_name", FieldKind::kString},
+        {"p_mfgr", FieldKind::kString},
+        {"p_brand", FieldKind::kString},
+        {"p_type", FieldKind::kString},
+        {"p_size", FieldKind::kInteger},
+        {"p_container", FieldKind::kString},
+        {"p_retailprice", FieldKind::kScaled2},
+        {"p_comment", FieldKind::kString}}},
+      {"partsupp",
+       {{"ps_partkey", FieldKind::kInteger, true},
+        {"ps_suppkey", FieldKind::kInteger},
+        {"ps_availqty", FieldKind::kInteger},
+        {"ps_supplycost", FieldKind::kScaled2},
+        {"ps_comment", FieldKind::kString}}},
+      {"orders",
+       {{"o_orderkey", FieldKind::kInteger, true},
+        {"o_custkey", FieldKind::kInteger},
+        {"o_orderstatus", FieldKind::kString},
+        {"o_totalprice", FieldKind::kScaled2},
+        {"o_orderdate", FieldKind::kDate},
+        {"o_orderpriority", FieldKind::kString},
+        {"o_clerk", FieldKind::kString},
+        {"o_shippriority", FieldKind::kInteger},
+        {"o_comment", FieldKind::kString}}},
+      {"lineitem",
+       {{"l_orderkey", FieldKind::kInteger, true},
+        {"l_partkey", FieldKind::kInteger},
+        {"l_suppkey", FieldKind::kInteger},
+        {"l_linenumber", FieldKind::kInteger},
+        {"l_quantity", FieldKind::kScaled2},
+        {"l_extendedprice", FieldKind::kScaled2},
+        {"l_discount", FieldKind::kScaled2},
+        {"l_tax", FieldKind::kScaled2},
+        {"l_returnflag", FieldKind::kString},
+        {"l_linestatus", FieldKind::kString},
+        {"l_shipdate", FieldKind::kDate},
+        {"l_commitdate", FieldKind::kDate},
+        {"l_receiptdate", FieldKind::kDate},
+        {"l_shipinstruct", FieldKind::kString},
+        {"l_shipmode", FieldKind::kString},
+        {"l_comment", FieldKind::kString}}},
+  };
+
+  std::unordered_map<std::string, LoadedTable> tables;
+  size_t total_raw = 0;
+  size_t total_enc = 0;
+  std::map<PaxChunk::Scheme, size_t> global_schemes;
+
+  std::cout << "=== TPC-H SF=0.1 LSTable (PaxChunk) Adaptive Encoding ===\n";
+  for (const auto& spec : specs) {
+    auto tbl = LoadAndEncodeTable(data_dir / (std::string(spec.name) + ".tbl"),
+                                  spec, cache_dir, rebuild);
+    const auto& f = tbl.chunk.GetFooter();
+    const size_t enc_bytes = tbl.chunk.UncompressedRegionSize();
+    total_raw += tbl.raw_bytes;
+    total_enc += enc_bytes;
+    for (size_t i = 0; i < f.encodings.size(); ++i) {
+      global_schemes[static_cast<PaxChunk::Scheme>(f.encodings[i])]++;
     }
-    NativeFilter(input.data(), expected_mask.data(), size, 12345);
-    filter->Filter(input.data(), mask.data(), size, 12345);
-    NativeProject(input.data(), expected.data(), size, 3, 7);
-    project->Project(input.data(), actual.data(), size, 3, 7);
-    if (expected_mask != mask || expected != actual ||
-        NativeSum(input.data(), size) != sum->Sum(input.data(), size)) {
-      std::cerr << "kernel result mismatch\n";
-      return 2;
-    }
-    const size_t repetitions = std::max<size_t>(4, 20000000 / size);
-    const double native_filter = Measure(
-        [&] {
-          NativeFilter(input.data(), mask.data(), size, 12345);
-          return mask.back();
-        },
-        repetitions, checksum);
-    const double jit_filter = Measure(
-        [&] {
-          filter->Filter(input.data(), mask.data(), size, 12345);
-          return mask.back();
-        },
-        repetitions, checksum);
-    const double native_project = Measure(
-        [&] {
-          NativeProject(input.data(), actual.data(), size, 3, 7);
-          return actual.back();
-        },
-        repetitions, checksum);
-    const double jit_project = Measure(
-        [&] {
-          project->Project(input.data(), actual.data(), size, 3, 7);
-          return actual.back();
-        },
-        repetitions, checksum);
-    const double native_sum = Measure(
-        [&] { return NativeSum(input.data(), size); }, repetitions, checksum);
-    const double jit_sum = Measure([&] { return sum->Sum(input.data(), size); },
-                                   repetitions, checksum);
-    const int64_t pipeline_expected =
-        NativeFusedFilterProjectSum(input.data(), size, 12345, 3, 7);
-    if (NativeMaskedSum(actual.data(), mask.data(), size) !=
-        pipeline_expected) {
-      std::cerr << "pipeline result mismatch\n";
-      return 3;
-    }
-    const double native_split = Measure(
-        [&] {
-          NativeFilter(input.data(), mask.data(), size, 12345);
-          NativeProject(input.data(), actual.data(), size, 3, 7);
-          return NativeMaskedSum(actual.data(), mask.data(), size);
-        },
-        repetitions, checksum);
-    const double jit_split = Measure(
-        [&] {
-          filter->Filter(input.data(), mask.data(), size, 12345);
-          project->Project(input.data(), actual.data(), size, 3, 7);
-          return NativeMaskedSum(actual.data(), mask.data(), size);
-        },
-        repetitions, checksum);
-    const double native_fused = Measure(
-        [&] {
-          return NativeFusedFilterProjectSum(input.data(), size, 12345, 3, 7);
-        },
-        repetitions, checksum);
-    uint64_t selected = 0;
-    if (fused_sum->FilterProjectSum(input.data(), input.data(), size, 12345, 3,
-                                    7, 0, &selected) != pipeline_expected) {
-      std::cerr << "fused pipeline result mismatch\n";
-      return 3;
-    }
-    const double jit_fused = Measure(
-        [&] {
-          return fused_sum->FilterProjectSum(input.data(), input.data(), size,
-                                             12345, 3, 7, 0, &selected);
-        },
-        repetitions, checksum);
-    std::cout << "pipeline_split," << size << ',' << native_split << ','
-              << jit_split << ','
-              << filter->CompileMilliseconds() + project->CompileMilliseconds()
-              << '\n'
-              << "pipeline_fused," << size << ',' << native_fused << ','
-              << jit_fused << ',' << fused_sum->CompileMilliseconds() << '\n';
-    std::cout << "filter," << size << ',' << native_filter << ',' << jit_filter
-              << ',' << filter->CompileMilliseconds() << '\n'
-              << "project," << size << ',' << native_project << ','
-              << jit_project << ',' << project->CompileMilliseconds() << '\n'
-              << "sum," << size << ',' << native_sum << ',' << jit_sum << ','
-              << sum->CompileMilliseconds() << '\n';
+    std::cout << std::left << std::setw(10) << tbl.name
+              << " rows=" << std::right << std::setw(7)
+              << tbl.chunk.TotalRowCount() << " rgs=" << std::setw(3)
+              << f.row_group_count << " raw=" << std::fixed
+              << std::setprecision(1) << std::setw(7)
+              << (static_cast<double>(tbl.raw_bytes) / 1024.0) << " KiB"
+              << " enc=" << std::setw(7)
+              << (static_cast<double>(enc_bytes) / 1024.0) << " KiB"
+              << " ratio=" << std::setprecision(2)
+              << (static_cast<double>(tbl.raw_bytes) /
+                  std::max<size_t>(1, enc_bytes))
+              << "x (" << (tbl.from_cache ? "cached " : "encoded ")
+              << std::setprecision(1) << tbl.encode_ms << " ms)\n";
+    tables.emplace(tbl.name, std::move(tbl));
   }
+  std::cout << "TOTAL      raw=" << std::fixed << std::setprecision(2)
+            << (static_cast<double>(total_raw) / (1024.0 * 1024.0)) << " MiB"
+            << " enc=" << (static_cast<double>(total_enc) / (1024.0 * 1024.0))
+            << " MiB ratio="
+            << (static_cast<double>(total_raw) / std::max<size_t>(1, total_enc))
+            << "x\n\n";
 
-  // ==========================================================================
-  // Proof-Backed Branchless Bytecode JIT Benchmark (Compound 3VL + CASE + NULL)
-  // ==========================================================================
+  std::cout << "Selected schemes across all 8 tables: ";
+  bool first = true;
+  for (const auto& [s, cnt] : global_schemes) {
+    if (!first) std::cout << ", ";
+    first = false;
+    std::cout << SchemeName(s) << "=" << cnt;
+  }
+  std::cout << "\n\n";
+
+  const auto& li = tables.at("lineitem");
+  const auto& ord = tables.at("orders");
+  const auto& part = tables.at("part");
+  uint64_t sink = 0;
+
+  std::cout
+      << "=== Compressed-Domain LLVM ORC JIT Benchmark (TPC-H SF=0.1) ===\n"
+      << "Query / Scan               | Compressed Schemes       |    Hits |  "
+         "Raw ms |  AOT ms |  JIT ms | vsRaw  | vsAOT  | Mrows/s | CompMs | "
+         "RG(jit/emp/ful/fb)\n"
+      << "---------------------------+--------------------------+---------+----"
+         "-----+---------+---------+--------+--------+---------+--------+------"
+         "------------\n";
+
+  // 1) TPC-H Q6: lineitem (600,572 rows)
   {
-    using namespace tinylamb;
-    const Schema schema("bench", {Column("qty", ValueType::kInt64),
-                                  Column("price", ValueType::kInt64),
-                                  Column("discount", ValueType::kInt64),
-                                  Column("brand", ValueType::kInt64)});
-
-    // 1) Compound 3VL WHERE filter (TPC-H Q19-like with NULLs + IN + COALESCE):
-    //    (qty >= 10 AND qty <= 30 AND brand IN (12, 23, 34))
-    //    OR (discount IS NULL AND price > 500)
-    const Expression compound_filter = BinaryExpressionExp(
-        BinaryExpressionExp(
-            BinaryExpressionExp(
-                BinaryExpressionExp(ColumnValueExp("qty"),
-                                    BinaryOperation::kGreaterThanEquals,
-                                    ConstantValueExp(Value(int64_t{10}))),
-                BinaryOperation::kAnd,
-                BinaryExpressionExp(ColumnValueExp("qty"),
-                                    BinaryOperation::kLessThanEquals,
-                                    ConstantValueExp(Value(int64_t{30})))),
-            BinaryOperation::kAnd,
-            InExpressionExp(ColumnValueExp("brand"),
-                            {ConstantValueExp(Value(int64_t{12})),
-                             ConstantValueExp(Value(int64_t{23})),
-                             ConstantValueExp(Value(int64_t{34}))})),
-        BinaryOperation::kOr,
-        BinaryExpressionExp(
-            UnaryExpressionExp(ColumnValueExp("discount"),
-                               UnaryOperation::kIsNull),
-            BinaryOperation::kAnd,
-            BinaryExpressionExp(ColumnValueExp("price"),
-                                BinaryOperation::kGreaterThan,
-                                ConstantValueExp(Value(int64_t{500})))));
-
-    // 2) Multi-branch Searched CASE + COALESCE + ABS + Multiplication:
-    //    CASE
-    //      WHEN qty > 20 THEN price * (100 - COALESCE(discount, 0))
-    //      WHEN qty > 0  THEN price * 100 - ABS(COALESCE(discount, 0))
-    //      ELSE 0
-    //    END
-    const Expression coalesce_disc = FunctionCallExp(
-        "coalesce",
-        {ColumnValueExp("discount"), ConstantValueExp(Value(int64_t{0}))});
-    const Expression case_pricing = CaseExpressionExp(
-        {{BinaryExpressionExp(ColumnValueExp("qty"),
-                              BinaryOperation::kGreaterThan,
-                              ConstantValueExp(Value(int64_t{20}))),
-          BinaryExpressionExp(
-              ColumnValueExp("price"), BinaryOperation::kMultiply,
-              BinaryExpressionExp(ConstantValueExp(Value(int64_t{100})),
-                                  BinaryOperation::kSubtract, coalesce_disc))},
-         {BinaryExpressionExp(ColumnValueExp("qty"),
-                              BinaryOperation::kGreaterThan,
-                              ConstantValueExp(Value(int64_t{0}))),
-          BinaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp("price"),
-                                  BinaryOperation::kMultiply,
-                                  ConstantValueExp(Value(int64_t{100}))),
-              BinaryOperation::kSubtract,
-              FunctionCallExp("abs", {coalesce_disc}))}},
-        ConstantValueExp(Value(int64_t{0})));
-
-    const auto bc_filter = BytecodeCompiler::Compile(
-        compound_filter, schema, BytecodeCompiler::Context::kFilter);
-    const auto bc_case = BytecodeCompiler::Compile(
-        case_pricing, schema, BytecodeCompiler::Context::kValue);
-    const auto jit_filter_prog =
-        bc_filter ? JitBranchlessProgram::Compile(*bc_filter, schema)
-                  : std::nullopt;
-    const auto jit_case_prog =
-        bc_case ? JitBranchlessProgram::Compile(*bc_case, schema)
-                : std::nullopt;
-    if (!jit_filter_prog || !jit_case_prog) {
-      std::cerr << "branchless_jit=unavailable\n";
-      return 4;
-    }
-
-    constexpr size_t kBatch = 1024;
-    constexpr size_t kNumBatches = 1024;  // 1,048,576 rows total (1024 chunks)
-    DataChunk chunk(schema, kBatch);
-    std::vector<int64_t> c_qty(kBatch), c_price(kBatch), c_disc(kBatch),
-        c_brand(kBatch);
-    std::vector<uint8_t> n_disc(kBatch);
-    uint64_t rng = 0x9e3779b97f4a7c15ULL;
-    for (size_t i = 0; i < kBatch; ++i) {
-      rng ^= rng << 13;
-      rng ^= rng >> 7;
-      rng ^= rng << 17;
-      c_qty[i] = static_cast<int64_t>(rng % 50) - 5;
-      c_price[i] = static_cast<int64_t>((rng >> 8) % 1000) + 100;
-      c_disc[i] = static_cast<int64_t>((rng >> 20) % 30) - 5;
-      c_brand[i] = static_cast<int64_t>((rng >> 32) % 40);
-      n_disc[i] = ((i % 8) == 0) ? 1 : 0;
-      chunk.Append(Row({Value(c_qty[i]), Value(c_price[i]),
-                        (n_disc[i] != 0U) ? Value() : Value(c_disc[i]),
-                        Value(c_brand[i])}));
-    }
-
-    auto make_inputs = [&](const JitBranchlessProgram& prog, bool with_bounds) {
-      std::vector<JitColumnInput> out;
-      out.reserve(prog.ReferencedColumns().size());
-      for (uint16_t col : prog.ReferencedColumns()) {
-        if (col == 0) {
-          out.push_back({.values = c_qty.data(),
-                         .has_nulls = false,
-                         .has_bounds = with_bounds,
-                         .min_value = -5,
-                         .max_value = 45});
-        } else if (col == 1) {
-          out.push_back({.values = c_price.data(),
-                         .has_nulls = false,
-                         .has_bounds = with_bounds,
-                         .min_value = 100,
-                         .max_value = 1100});
-        } else if (col == 2) {
-          out.push_back({.values = c_disc.data(),
-                         .nulls = n_disc.data(),
-                         .has_nulls = true,
-                         .has_bounds = with_bounds,
-                         .min_value = -5,
-                         .max_value = 25});
-        } else {
-          out.push_back({.values = c_brand.data(),
-                         .has_nulls = false,
-                         .has_bounds = with_bounds,
-                         .min_value = 0,
-                         .max_value = 40});
-        }
-      }
-      return out;
+    const int64_t d_lo = ParseDateDays("1994-01-01");
+    const int64_t d_hi = ParseDateDays("1995-01-01");
+    const int64_t disc_lo = 5;    // 0.05
+    const int64_t disc_hi = 7;    // 0.07
+    const int64_t qty_lt = 2400;  // 24.00
+    const std::vector<PaxIntRangePred> jit_preds = {
+        {.col = 10,
+         .has_lo = true,
+         .lo = d_lo,
+         .has_hi = true,
+         .hi_inclusive = false,
+         .hi = d_hi},
+        {.col = 6,
+         .has_lo = true,
+         .lo = disc_lo,
+         .has_hi = true,
+         .hi = disc_hi},
+        {.col = 4,
+         .has_lo = false,
+         .has_hi = true,
+         .hi_inclusive = false,
+         .hi = qty_lt},
+    };
+    const std::vector<AggTerm> terms = {{.coeff = 1, .cols = {5, 6}}};
+    const AggPlan aot_plan{
+        .preds = {{10, ScanOp::kGe, d_lo},
+                  {10, ScanOp::kLt, d_hi},
+                  {6, ScanOp::kGe, disc_lo},
+                  {6, ScanOp::kLe, disc_hi},
+                  {4, ScanOp::kLt, qty_lt}},
+        .terms = terms,
     };
 
-    const auto filter_inputs = make_inputs(*jit_filter_prog, true);
-    const auto case_inputs_checked = make_inputs(*jit_case_prog, false);
-    const auto case_inputs_zonemap = make_inputs(*jit_case_prog, true);
-
-    std::vector<uint8_t> keep_out(kBatch, 0);
-    std::vector<int64_t> val_out(kBatch, 0);
-    std::vector<uint8_t> nul_out(kBatch, 0);
-    bool any_null = false;
-    bool used_unchecked = false;
-
-    const ColumnVector ref_filter = bc_filter->EvaluateBatch(chunk);
-    const ColumnVector ref_case = bc_case->EvaluateBatch(chunk);
-    if (ref_filter.IntegerData().size() != kBatch ||
-        ref_case.IntegerData().size() != kBatch) {
-      std::cerr << "bytecode benchmark expected a full integer batch\n";
-      return 5;
-    }
-    if (!jit_filter_prog->Filter(filter_inputs, kBatch, keep_out.data()) ||
-        !jit_case_prog->Evaluate(case_inputs_zonemap, kBatch, val_out.data(),
-                                 nul_out.data(), &any_null, &used_unchecked) ||
-        !used_unchecked) {
-      std::cerr << "branchless jit verification failed\n";
-      return 5;
-    }
-    for (size_t i = 0; i < kBatch; ++i) {
-      const bool exp_keep =
-          !ref_filter.IsNull(i) && ref_filter.ValueAt(i).Truthy();
-      if ((keep_out[i] != 0) != exp_keep) {
-        std::cerr << "compound filter mismatch at " << i << "\n";
-        return 6;
-      }
-      const Value got = (nul_out[i] != 0U) ? Value() : Value(val_out[i]);
-      if (got != ref_case.ValueAt(i)) {
-        std::cerr << "case pricing mismatch at " << i << "\n";
-        return 7;
-      }
+    const auto [raw_cnt, raw_sum] = RawTpchQ6(
+        li.raw_ints[10].data(), li.raw_ints[6].data(), li.raw_ints[4].data(),
+        li.raw_ints[5].data(), li.chunk.TotalRowCount(), d_lo, d_hi, disc_lo,
+        disc_hi, qty_lt);
+    const auto aot_res =
+        PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1, &li.schema)
+            .MoveValue();
+    const auto jit_first =
+        PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {}, terms);
+    if (raw_cnt != aot_res.count || raw_sum != aot_res.sum ||
+        raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
+      std::cerr << "TPC-H Q6 MISMATCH! raw=" << raw_cnt
+                << " aot=" << aot_res.count << " jit=" << jit_first.count
+                << "\n";
+      return 2;
     }
 
-    const double vm_filter_ms = Measure(
+    const double raw_ms = MeasureMedianMs(
         [&] {
-          uint64_t acc = 0;
-          for (size_t b = 0; b < kNumBatches; ++b) {
-            ColumnVector col = bc_filter->EvaluateBatch(chunk);
-            acc += static_cast<uint64_t>(col.IntegerData().back());
-          }
-          return acc;
+          return RawTpchQ6(li.raw_ints[10].data(), li.raw_ints[6].data(),
+                           li.raw_ints[4].data(), li.raw_ints[5].data(),
+                           li.chunk.TotalRowCount(), d_lo, d_hi, disc_lo,
+                           disc_hi, qty_lt)
+              .second;
         },
-        1, checksum);
-    const double jit_compound_filter_ms = Measure(
+        10, sink);
+    const double aot_ms = MeasureMedianMs(
         [&] {
-          uint64_t acc = 0;
-          for (size_t b = 0; b < kNumBatches; ++b) {
-            (void)jit_filter_prog->Filter(filter_inputs, kBatch,
-                                          keep_out.data());
-            acc += keep_out.back();
-          }
-          return acc;
+          return PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1,
+                                         &li.schema)
+              .MoveValue()
+              .sum;
         },
-        4, checksum);
-
-    const double vm_case_ms = Measure(
+        5, sink);
+    const double jit_ms = MeasureMedianMs(
         [&] {
-          uint64_t acc = 0;
-          for (size_t b = 0; b < kNumBatches; ++b) {
-            ColumnVector col = bc_case->EvaluateBatch(chunk);
-            acc += static_cast<uint64_t>(col.IntegerData().back());
-          }
-          return acc;
+          return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {},
+                                                        terms)
+              .sum;
         },
-        1, checksum);
-    const double jit_case_checked_ms = Measure(
-        [&] {
-          uint64_t acc = 0;
-          for (size_t b = 0; b < kNumBatches; ++b) {
-            (void)jit_case_prog->Evaluate(case_inputs_checked, kBatch,
-                                          val_out.data(), nul_out.data(),
-                                          &any_null);
-            acc += static_cast<uint64_t>(val_out.back());
-          }
-          return acc;
-        },
-        4, checksum);
-    const double jit_case_zonemap_ms = Measure(
-        [&] {
-          uint64_t acc = 0;
-          for (size_t b = 0; b < kNumBatches; ++b) {
-            (void)jit_case_prog->Evaluate(case_inputs_zonemap, kBatch,
-                                          val_out.data(), nul_out.data(),
-                                          &any_null);
-            acc += static_cast<uint64_t>(val_out.back());
-          }
-          return acc;
-        },
-        4, checksum);
-
-    const size_t total_rows = kBatch * kNumBatches;
-    std::cout << "\n# Proof-Backed Branchless Bytecode JIT (rows=" << total_rows
-              << ", nullable=true)\n"
-              << "compound_3vl_filter_vm_vs_jit," << total_rows << ','
-              << vm_filter_ms << ',' << jit_compound_filter_ms << ','
-              << jit_filter_prog->CompileMilliseconds() << '\n'
-              << "case_coalesce_pricing_vm_vs_checked_jit," << total_rows << ','
-              << vm_case_ms << ',' << jit_case_checked_ms << ','
-              << jit_case_prog->CompileMilliseconds() << '\n'
-              << "case_coalesce_pricing_vm_vs_zonemap_simd_jit," << total_rows
-              << ',' << vm_case_ms << ',' << jit_case_zonemap_ms << ','
-              << jit_case_prog->CompileMilliseconds() << '\n';
+        10, sink);
+    PrintBenchRow("TPC-H Q6 (Revenue)", "BW+BW+Dict -> ForBp*BW",
+                  li.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
+                  jit_first.stats.compile_ms, jit_first.stats);
   }
-  std::cerr << "checksum=" << checksum << '\n';
+
+  // 2) TPC-H Q1: lineitem (600,572 rows, GROUP BY 2 OpDict VARCHAR + 6 aggs)
+  {
+    const int64_t sd_le = ParseDateDays("1998-09-02");
+    const auto raw_q1 = RawTpchQ1(
+        li.raw_ints[10].data(), li.raw_strs[8].data(), li.raw_strs[9].data(),
+        li.raw_ints[4].data(), li.raw_ints[5].data(), li.raw_ints[6].data(),
+        li.raw_ints[7].data(), li.chunk.TotalRowCount(), sd_le);
+    const auto aot_q1 = AotPaxTpchQ1(li.chunk, li.schema, sd_le);
+    const auto jit_first =
+        PaxCompressedJit::FusedTpchQ1(li.chunk, 10, sd_le, 8, 9, 4, 5, 6, 7);
+    if (jit_first.groups.size() != raw_q1.size() ||
+        aot_q1.size() != raw_q1.size()) {
+      std::cerr << "TPC-H Q1 group count mismatch!\n";
+      return 2;
+    }
+    uint64_t total_hits = 0;
+    for (const auto& g : jit_first.groups) {
+      const auto& exp = raw_q1.at({g.returnflag, g.linestatus});
+      const auto& aot = aot_q1.at({g.returnflag, g.linestatus});
+      if (g.count_order != exp.count_order || g.sum_qty != exp.sum_qty ||
+          g.sum_base_price != exp.sum_base_price ||
+          g.sum_disc_price != exp.sum_disc_price ||
+          g.sum_charge != exp.sum_charge || g.sum_disc != exp.sum_disc ||
+          aot.sum_charge != exp.sum_charge) {
+        std::cerr << "TPC-H Q1 value mismatch for (" << g.returnflag << ","
+                  << g.linestatus << ")\n";
+        return 2;
+      }
+      total_hits += g.count_order;
+    }
+
+    const double raw_ms = MeasureMedianMs(
+        [&] {
+          auto m =
+              RawTpchQ1(li.raw_ints[10].data(), li.raw_strs[8].data(),
+                        li.raw_strs[9].data(), li.raw_ints[4].data(),
+                        li.raw_ints[5].data(), li.raw_ints[6].data(),
+                        li.raw_ints[7].data(), li.chunk.TotalRowCount(), sd_le);
+          return m.begin()->second.count_order;
+        },
+        3, sink);
+    const double aot_ms = MeasureMedianMs(
+        [&] {
+          return AotPaxTpchQ1(li.chunk, li.schema, sd_le)
+              .begin()
+              ->second.count_order;
+        },
+        2, sink);
+    const double jit_ms = MeasureMedianMs(
+        [&] {
+          return PaxCompressedJit::FusedTpchQ1(li.chunk, 10, sd_le, 8, 9, 4, 5,
+                                               6, 7)
+              .groups.front()
+              .count_order;
+        },
+        5, sink);
+    PrintBenchRow("TPC-H Q1 (Pricing GrpBy)", "BW+OpDict*2+Dict+ForBp",
+                  li.chunk.TotalRowCount(), total_hits, raw_ms, aot_ms, jit_ms,
+                  jit_first.stats.compile_ms, jit_first.stats);
+  }
+
+  // 3) TPC-H Q14-scan: 1-month date range + 2-term monomial SUM
+  {
+    const int64_t d_lo = ParseDateDays("1995-09-01");
+    const int64_t d_hi = ParseDateDays("1995-10-01");
+    const std::vector<PaxIntRangePred> jit_preds = {
+        {.col = 10,
+         .has_lo = true,
+         .lo = d_lo,
+         .has_hi = true,
+         .hi_inclusive = false,
+         .hi = d_hi},
+    };
+    const std::vector<AggTerm> terms = {
+        {.coeff = 100, .cols = {5}},
+        {.coeff = -1, .cols = {5, 6}},
+    };
+    const AggPlan aot_plan{
+        .preds = {{10, ScanOp::kGe, d_lo}, {10, ScanOp::kLt, d_hi}},
+        .terms = terms,
+    };
+
+    const auto [raw_cnt, raw_sum] = RawTpchQ14Scan(
+        li.raw_ints[10].data(), li.raw_ints[6].data(), li.raw_ints[5].data(),
+        li.chunk.TotalRowCount(), d_lo, d_hi);
+    const auto aot_res =
+        PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1, &li.schema)
+            .MoveValue();
+    const auto jit_first =
+        PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {}, terms);
+    if (raw_cnt != aot_res.count || raw_sum != aot_res.sum ||
+        raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
+      std::cerr << "TPC-H Q14-scan MISMATCH!\n";
+      return 2;
+    }
+
+    const double raw_ms = MeasureMedianMs(
+        [&] {
+          return RawTpchQ14Scan(li.raw_ints[10].data(), li.raw_ints[6].data(),
+                                li.raw_ints[5].data(), li.chunk.TotalRowCount(),
+                                d_lo, d_hi)
+              .second;
+        },
+        10, sink);
+    const double aot_ms = MeasureMedianMs(
+        [&] {
+          return PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1,
+                                         &li.schema)
+              .MoveValue()
+              .sum;
+        },
+        5, sink);
+    const double jit_ms = MeasureMedianMs(
+        [&] {
+          return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {},
+                                                        terms)
+              .sum;
+        },
+        10, sink);
+    PrintBenchRow("TPC-H Q14-scan (Promo)", "BW -> ForBp*(100-BW)",
+                  li.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
+                  jit_first.stats.compile_ms, jit_first.stats);
+  }
+
+  // 4) TPC-H Q12-scan: OpDict VARCHAR IN ('MAIL','SHIP') + BitWeave date ->
+  // ForBp SUM
+  {
+    const int64_t d_lo = ParseDateDays("1994-01-01");
+    const int64_t d_hi = ParseDateDays("1995-01-01");
+    const std::vector<PaxIntRangePred> jit_preds = {
+        {.col = 12,
+         .has_lo = true,
+         .lo = d_lo,
+         .has_hi = true,
+         .hi_inclusive = false,
+         .hi = d_hi},
+    };
+    const std::vector<PaxVarcharInPred> str_preds = {
+        {.col = 14, .values = {"MAIL", "SHIP"}},
+    };
+    const std::vector<AggTerm> terms = {{.coeff = 1, .cols = {5}}};
+
+    const auto [raw_cnt, raw_sum] = RawTpchQ12Scan(
+        li.raw_strs[14].data(), li.raw_ints[12].data(), li.raw_ints[5].data(),
+        li.chunk.TotalRowCount(), d_lo, d_hi);
+    const auto jit_first = PaxCompressedJit::FusedFilterAggregate(
+        li.chunk, jit_preds, str_preds, terms);
+    if (raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
+      std::cerr << "TPC-H Q12-scan MISMATCH! raw=" << raw_cnt
+                << " jit=" << jit_first.count << "\n";
+      return 2;
+    }
+
+    const double raw_ms = MeasureMedianMs(
+        [&] {
+          return RawTpchQ12Scan(li.raw_strs[14].data(), li.raw_ints[12].data(),
+                                li.raw_ints[5].data(), li.chunk.TotalRowCount(),
+                                d_lo, d_hi)
+              .second;
+        },
+        10, sink);
+    // AOT baseline using VarcharFilterSelection + DecodeInt64ColumnRg
+    auto run_aot_q12 = [&]() -> __int128 {
+      auto sv1 = tinylamb::VarcharFilterSelection(li.chunk, 14, StrScanOp::kEq,
+                                                  "MAIL", &li.schema);
+      auto sv2 = tinylamb::VarcharFilterSelection(li.chunk, 14, StrScanOp::kEq,
+                                                  "SHIP", &li.schema);
+      __int128 sum = 0;
+      const auto& f = li.chunk.GetFooter();
+      std::vector<int64_t> rd, ext;
+      for (uint32_t g = 0; g < f.row_group_count; ++g) {
+        const uint32_t n = f.row_counts[g];
+        rd.resize(n);
+        ext.resize(n);
+        li.chunk.DecodeInt64ColumnRg(12, g, rd.data());
+        li.chunk.DecodeInt64ColumnRg(5, g, ext.data());
+        const size_t base = static_cast<size_t>(g) * PaxChunk::kRowGroupSize;
+        for (uint32_t i = 0; i < n; ++i) {
+          const size_t gi = base + i;
+          const bool sm =
+              (((sv1.bits[gi >> 6] | sv2.bits[gi >> 6]) >> (gi & 63)) & 1ULL) !=
+              0;
+          if (sm && rd[i] >= d_lo && rd[i] < d_hi) {
+            sum += ext[i];
+          }
+        }
+      }
+      return sum;
+    };
+    const double aot_ms = MeasureMedianMs(run_aot_q12, 3, sink);
+    const double jit_ms = MeasureMedianMs(
+        [&] {
+          return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds,
+                                                        str_preds, terms)
+              .sum;
+        },
+        10, sink);
+    PrintBenchRow("TPC-H Q12-scan (Shipmode)", "OpDict(str)+BW -> ForBp",
+                  li.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
+                  jit_first.stats.compile_ms, jit_first.stats);
+  }
+
+  // 5) Single-column encoding-specific scans across TPC-H SF=0.1
+  auto run_col_bench = [&](std::string_view label, std::string_view scheme_str,
+                           const LoadedTable& tbl, slot_t col, int64_t lo,
+                           int64_t hi) {
+    const PaxIntRangePred pred{.col = col,
+                               .has_lo = true,
+                               .lo_inclusive = true,
+                               .lo = lo,
+                               .has_hi = true,
+                               .hi_inclusive = true,
+                               .hi = hi};
+    const AggPlan aot_plan{
+        .preds = {{col, ScanOp::kGe, lo}, {col, ScanOp::kLe, hi}},
+        .terms = {{.coeff = 1, .cols = {col}}},
+    };
+    const auto [raw_cnt, raw_sum] = RawRangeFilterSum(
+        tbl.raw_ints[col].data(), tbl.chunk.TotalRowCount(), lo, hi);
+    const auto aot_res =
+        PaxChunk::ScanAggregate(tbl.chunk, aot_plan, false, 0, 1, &tbl.schema)
+            .MoveValue();
+    const auto jit_first =
+        PaxCompressedJit::FilterCountSumColumn(tbl.chunk, pred);
+    if (raw_cnt != aot_res.count || raw_sum != aot_res.sum ||
+        raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
+      std::cerr << label << " MISMATCH! raw=(" << raw_cnt << ") jit=("
+                << jit_first.count << ")\n";
+      std::exit(2);
+    }
+    const size_t reps = tbl.chunk.TotalRowCount() >= 100000 ? 15 : 40;
+    const double raw_ms = MeasureMedianMs(
+        [&] {
+          return RawRangeFilterSum(tbl.raw_ints[col].data(),
+                                   tbl.chunk.TotalRowCount(), lo, hi)
+              .second;
+        },
+        reps, sink);
+    const double aot_ms = MeasureMedianMs(
+        [&] {
+          return PaxChunk::ScanAggregate(tbl.chunk, aot_plan, false, 0, 1,
+                                         &tbl.schema)
+              .MoveValue()
+              .sum;
+        },
+        std::max<size_t>(3, reps / 3), sink);
+    const double jit_ms = MeasureMedianMs(
+        [&] {
+          return PaxCompressedJit::FilterCountSumColumn(tbl.chunk, pred).sum;
+        },
+        reps, sink);
+    PrintBenchRow(label, scheme_str, tbl.chunk.TotalRowCount(), raw_cnt, raw_ms,
+                  aot_ms, jit_ms, jit_first.stats.compile_ms, jit_first.stats);
+  };
+
+  run_col_bench("lineitem.l_orderkey", "EliasFano", li, 0, 100000, 199999);
+  run_col_bench("lineitem.l_extendedprice", "ForBp (3B/4B)", li, 5, 5000000,
+                std::numeric_limits<int64_t>::max());
+  run_col_bench("lineitem.l_quantity", "Dict (6-bit)", li, 4,
+                std::numeric_limits<int64_t>::min(), 2399);
+  run_col_bench("orders.o_orderkey", "Lane (8-lane)", ord, 0, 100000, 299999);
+  run_col_bench("orders.o_totalprice", "BitWeave", ord, 3, 20000000,
+                std::numeric_limits<int64_t>::max());
+  run_col_bench("orders.o_shippriority", "Const", ord, 7, 0, 0);
+  run_col_bench("part.p_partkey", "Arith (a+i*d)", part, 0, 5000, 14999);
+
+  // 6) VARCHAR OpDict equality count on orders.o_orderpriority
+  {
+    const PaxVarcharInPred pred{.col = 5, .values = {"1-URGENT"}};
+    uint64_t raw_cnt = 0;
+    for (const auto& s : ord.raw_strs[5]) {
+      if (s == "1-URGENT") ++raw_cnt;
+    }
+    const uint64_t aot_cnt = tinylamb::VarcharFilterCount(
+        ord.chunk, 5, StrScanOp::kEq, "1-URGENT", &ord.schema);
+    const auto jit_first =
+        PaxCompressedJit::FilterCountVarcharIn(ord.chunk, pred);
+    if (raw_cnt != aot_cnt || raw_cnt != jit_first.count) {
+      std::cerr << "orders.o_orderpriority MISMATCH!\n";
+      return 2;
+    }
+    const double raw_ms = MeasureMedianMs(
+        [&] {
+          uint64_t c = 0;
+          for (const auto& s : ord.raw_strs[5]) {
+            c += (s == "1-URGENT");
+          }
+          return c;
+        },
+        15, sink);
+    const double aot_ms = MeasureMedianMs(
+        [&] {
+          return tinylamb::VarcharFilterCount(ord.chunk, 5, StrScanOp::kEq,
+                                              "1-URGENT", &ord.schema);
+        },
+        15, sink);
+    const double jit_ms = MeasureMedianMs(
+        [&] {
+          return PaxCompressedJit::FilterCountVarcharIn(ord.chunk, pred).count;
+        },
+        15, sink);
+    PrintBenchRow("orders.o_orderpriority", "OpDict (VARCHAR)",
+                  ord.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
+                  jit_first.stats.compile_ms, jit_first.stats);
+  }
+
+  std::cerr << "checksum=" << sink << "\n";
+  return 0;
 }
