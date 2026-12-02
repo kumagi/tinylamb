@@ -865,10 +865,1173 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     }
   }
 
-  // Scalar COUNT(DISTINCT) over large tables is already handled optimally by
-  // TryRunParallelScalarCountDistinct / sharded path.
+  // Direct parallel TLCS scalar COUNT(DISTINCT int64/date) using a bounded
+  // dense bitset when zone-map min/max spans <= 8M values (<= 1 MiB/worker),
+  // eliminating full-table row materialization on ClickBench Q04.
   if (is_group_all && any_scalar_distinct) {
+    if (preds.Empty() && stream_rf == nullptr && having_expr == nullptr &&
+        !stmt.HasLimit() && stmt.Offset() == 0 && stmt.OrderBy().empty() &&
+        agg_specs.size() == 1 && stmt.SelectList().size() == 1 &&
+        (agg_specs[0].kind == ColAggKind::kCountDistinctInt64 ||
+         agg_specs[0].kind == ColAggKind::kCountDistinctDate) &&
+        stmt.SelectList()[0].expression &&
+        stmt.SelectList()[0].expression->Type() == TypeTag::kAggregateExp &&
+        &stmt.SelectList()[0].expression->AsAggregateExpression() ==
+            agg_specs[0].expr) {
+      const slot_t full_col = agg_specs[0].full_col;
+      const uint32_t nblocks = tlcs->BlockCount();
+      const uint32_t dg_count = tlcs->DirGroupCount();
+      const uint32_t dg_size = tlcs->DirGroupSize();
+      bool stats_ok = true;
+      bool any_non_null = false;
+      int64_t global_min = std::numeric_limits<int64_t>::max();
+      int64_t global_max = std::numeric_limits<int64_t>::min();
+      std::vector<uint32_t> non_null_blocks;
+      non_null_blocks.reserve(nblocks);
+      for (uint32_t g = 0; g < dg_count && stats_ok; ++g) {
+        auto grp_or = tlcs->GetDirGroup(g);
+        if (!grp_or.HasValue()) {
+          stats_ok = false;
+          break;
+        }
+        const auto& grp = *grp_or.Value();
+        for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
+          const uint32_t bidx = g * dg_size + bi;
+          if (bidx >= nblocks) break;
+          const auto& blk = grp.blocks[bi];
+          if (blk.row_count == 0) continue;
+          const auto& cm = blk.columns[full_col];
+          if (cm.encoding == TlcsColumnEncoding::kConstNull) continue;
+          if (!cm.has_min_max || cm.is_unsigned) {
+            stats_ok = false;
+            break;
+          }
+          any_non_null = true;
+          global_min = std::min(global_min, cm.min_int);
+          global_max = std::max(global_max, cm.max_int);
+          non_null_blocks.push_back(bidx);
+        }
+      }
+      const uint64_t span =
+          (stats_ok && any_non_null && global_max >= global_min)
+              ? (static_cast<uint64_t>(global_max) -
+                 static_cast<uint64_t>(global_min) + 1ULL)
+              : 0ULL;
+      if (stats_ok && (!any_non_null || span <= 8ULL * 1024ULL * 1024ULL)) {
+        int64_t distinct_cnt = 0;
+        if (any_non_null && !non_null_blocks.empty()) {
+          const size_t n_words = static_cast<size_t>((span + 63ULL) >> 6U);
+          const size_t n_workers = std::max<size_t>(
+              1, std::min<size_t>({QueryParallelWorkerLimit(
+                                       std::thread::hardware_concurrency()),
+                                   non_null_blocks.size(), size_t{16}}));
+          std::vector<std::vector<uint64_t>> worker_bits(n_workers);
+          std::vector<Status> worker_st(n_workers, Status::kSuccess);
+          std::atomic<size_t> next_idx{0};
+          const std::vector<slot_t> read_cols{full_col};
+          RETURN_IF_FAIL(RunParallelTasks(n_workers, [&](size_t tid) {
+            auto& bits = worker_bits[tid];
+            bits.assign(n_words, 0ULL);
+            BlockDecodeScratch decode_scratch;
+            while (true) {
+              const size_t idx =
+                  next_idx.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= non_null_blocks.size()) break;
+              const uint32_t bidx = non_null_blocks[idx];
+              Status dst = tlcs->DecodeBlockColumnsWithOptions(
+                  bidx, read_cols, table_schema, &decode_scratch.blk1b, true,
+                  &decode_scratch.io1b, {});
+              if (dst != Status::kSuccess) {
+                worker_st[tid] = std::move(dst);
+                return;
+              }
+              const auto& col_dec = decode_scratch.blk1b.columns[0];
+              const size_t nrows = col_dec.int_cells.size();
+              const int64_t* vals = col_dec.int_cells.data();
+              if (!col_dec.has_null || col_dec.nulls.empty()) {
+                for (size_t r = 0; r < nrows; ++r) {
+                  const uint64_t off = static_cast<uint64_t>(vals[r]) -
+                                       static_cast<uint64_t>(global_min);
+                  bits[off >> 6U] |= (1ULL << (off & 63U));
+                }
+              } else {
+                const uint8_t* nls = col_dec.nulls.data();
+                for (size_t r = 0; r < nrows; ++r) {
+                  if (nls[r] == 0U) {
+                    const uint64_t off = static_cast<uint64_t>(vals[r]) -
+                                         static_cast<uint64_t>(global_min);
+                    bits[off >> 6U] |= (1ULL << (off & 63U));
+                  }
+                }
+              }
+            }
+          }));
+          for (const Status& st : worker_st) {
+            if (st != Status::kSuccess) return st;
+          }
+          auto& merged = worker_bits[0];
+          for (size_t w = 1; w < n_workers; ++w) {
+            const auto& wb = worker_bits[w];
+            for (size_t wi = 0; wi < n_words; ++wi) {
+              merged[wi] |= wb[wi];
+            }
+          }
+          uint64_t pop = 0;
+          for (size_t wi = 0; wi < n_words; ++wi) {
+            pop += static_cast<uint64_t>(std::popcount(merged[wi]));
+          }
+          distinct_cnt = static_cast<int64_t>(pop);
+        }
+        Relation out(runtime);
+        std::vector<Column> out_cols;
+        out_cols.emplace_back(ProjectionName(stmt.SelectList()[0], 0),
+                              ValueType::kInt64);
+        out.schema = Schema("", std::move(out_cols));
+        out.rows.emplace_back(std::vector<Value>{Value(distinct_cnt)});
+        return std::optional<Relation>(std::move(out));
+      }
+    }
     return dbg_bail("scalar count(distinct)");
+  }
+
+  // Direct parallel TLCS grouped COUNT(DISTINCT int64/date) over a bounded
+  // dense integer group key (<= 512 keys) and bounded integer distinct domain
+  // (total bitset <= 64 MiB), e.g. ClickBench CB_Q08 (`GROUP BY RegionID,
+  // COUNT(DISTINCT UserID) ORDER BY u DESC LIMIT 10`). Uses a shared lock-free
+  // test-before-atomic-OR bitset to avoid 240 MiB shard spill/rescan.
+  if (!is_group_all && any_scalar_distinct && preds.Empty() &&
+      stream_rf == nullptr && having_expr == nullptr && key_specs.size() == 1 &&
+      (key_specs[0].kind == ColKeyKind::kColInt64 ||
+       key_specs[0].kind == ColKeyKind::kColDate) &&
+      agg_specs.size() == 1 &&
+      (agg_specs[0].kind == ColAggKind::kCountDistinctInt64 ||
+       agg_specs[0].kind == ColAggKind::kCountDistinctDate) &&
+      stmt.SelectList().size() <= 4) {
+    // Verify all SELECT and ORDER BY items bind directly to key 0 or agg 0.
+    std::vector<int> sel_bind(stmt.SelectList().size(), -1);
+    bool binds_ok = true;
+    for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+      const Expression& se = stmt.SelectList()[i].expression;
+      if (!se) {
+        binds_ok = false;
+        break;
+      }
+      if (se->Type() == TypeTag::kAggregateExp &&
+          &se->AsAggregateExpression() == agg_specs[0].expr) {
+        sel_bind[i] = 1;
+      } else if (se->Type() == TypeTag::kColumnValue) {
+        auto off = LocalColumnOffset(qualified_schema,
+                                     se->AsColumnValue().GetColumnName());
+        if (off.has_value() && *off < projection.size() &&
+            projection[*off] == key_specs[0].full_col) {
+          sel_bind[i] = 0;
+        } else {
+          binds_ok = false;
+          break;
+        }
+      } else {
+        binds_ok = false;
+        break;
+      }
+    }
+    struct DenseOrdItem {
+      int bind{0};  // 0 = key, 1 = agg
+      bool desc{false};
+    };
+    std::vector<DenseOrdItem> ord_items;
+    if (binds_ok) {
+      ord_items.reserve(stmt.OrderBy().size());
+      for (const auto& oi : stmt.OrderBy()) {
+        if (!oi.expression) {
+          binds_ok = false;
+          break;
+        }
+        int b = -1;
+        if (oi.expression->Type() == TypeTag::kAggregateExp &&
+            &oi.expression->AsAggregateExpression() == agg_specs[0].expr) {
+          b = 1;
+        } else if (oi.expression->Type() == TypeTag::kColumnValue) {
+          const auto& cn = oi.expression->AsColumnValue().GetColumnName();
+          auto off = LocalColumnOffset(qualified_schema, cn);
+          if (off.has_value() && *off < projection.size() &&
+              projection[*off] == key_specs[0].full_col) {
+            b = 0;
+          } else if (cn.schema.empty()) {
+            for (size_t si = 0; si < stmt.SelectList().size(); ++si) {
+              if (ProjectionName(stmt.SelectList()[si], si) == cn.name) {
+                b = sel_bind[si];
+                break;
+              }
+            }
+          }
+        }
+        if (b < 0) {
+          binds_ok = false;
+          break;
+        }
+        ord_items.push_back(DenseOrdItem{b, !oi.ascending});
+      }
+    }
+    if (binds_ok) {
+      const slot_t key_col = key_specs[0].full_col;
+      const slot_t dist_col = agg_specs[0].full_col;
+      const uint32_t nblocks = tlcs->BlockCount();
+      const uint32_t dg_count = tlcs->DirGroupCount();
+      const uint32_t dg_size = tlcs->DirGroupSize();
+      bool stats_ok = true;
+      bool any_rows = false;
+      bool any_dist_non_null = false;
+      int64_t k_min = std::numeric_limits<int64_t>::max();
+      int64_t k_max = std::numeric_limits<int64_t>::min();
+      int64_t d_min = std::numeric_limits<int64_t>::max();
+      int64_t d_max = std::numeric_limits<int64_t>::min();
+      std::vector<uint32_t> active_blocks;
+      active_blocks.reserve(nblocks);
+      for (uint32_t g = 0; g < dg_count && stats_ok; ++g) {
+        auto grp_or = tlcs->GetDirGroup(g);
+        if (!grp_or.HasValue()) {
+          stats_ok = false;
+          break;
+        }
+        const auto& grp = *grp_or.Value();
+        for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
+          const uint32_t bidx = g * dg_size + bi;
+          if (bidx >= nblocks) break;
+          const auto& blk = grp.blocks[bi];
+          if (blk.row_count == 0) continue;
+          const auto& km = blk.columns[key_col];
+          const auto& dm = blk.columns[dist_col];
+          if (km.has_null || km.encoding == TlcsColumnEncoding::kConstNull ||
+              !km.has_min_max || km.is_unsigned) {
+            stats_ok = false;
+            break;
+          }
+          any_rows = true;
+          k_min = std::min(k_min, km.min_int);
+          k_max = std::max(k_max, km.max_int);
+          if (dm.encoding != TlcsColumnEncoding::kConstNull) {
+            if (!dm.has_min_max || dm.is_unsigned) {
+              stats_ok = false;
+              break;
+            }
+            any_dist_non_null = true;
+            d_min = std::min(d_min, dm.min_int);
+            d_max = std::max(d_max, dm.max_int);
+          }
+          active_blocks.push_back(bidx);
+        }
+      }
+      const uint64_t k_span = (stats_ok && any_rows && k_max >= k_min)
+                                  ? (static_cast<uint64_t>(k_max) -
+                                     static_cast<uint64_t>(k_min) + 1ULL)
+                                  : 0ULL;
+      const uint64_t d_span = (stats_ok && any_dist_non_null && d_max >= d_min)
+                                  ? (static_cast<uint64_t>(d_max) -
+                                     static_cast<uint64_t>(d_min) + 1ULL)
+                                  : 0ULL;
+      const size_t n_words =
+          d_span > 0 ? static_cast<size_t>((d_span + 63ULL) >> 6U) : 0;
+      const uint64_t total_bytes =
+          static_cast<uint64_t>(k_span) * static_cast<uint64_t>(n_words) * 8ULL;
+      if (stats_ok && any_rows && k_span <= 512ULL &&
+          d_span <= 8ULL * 1024ULL * 1024ULL &&
+          total_bytes <= 64ULL * 1024ULL * 1024ULL) {
+        QueryMemoryCharge bitset_charge;
+        if (total_bytes == 0 ||
+            bitset_charge.TryAdd(static_cast<size_t>(total_bytes))) {
+          std::vector<uint64_t> shared_bits(
+              static_cast<size_t>(k_span) * n_words, 0ULL);
+          const size_t n_workers = std::max<size_t>(
+              1, std::min<size_t>({QueryParallelWorkerLimit(
+                                       std::thread::hardware_concurrency()),
+                                   active_blocks.size(), size_t{16}}));
+          std::vector<std::vector<uint8_t>> worker_seen(
+              n_workers, std::vector<uint8_t>(static_cast<size_t>(k_span), 0U));
+          std::vector<Status> worker_st(n_workers, Status::kSuccess);
+          std::atomic<size_t> next_idx{0};
+          const bool same_col = (key_col == dist_col);
+          const std::vector<slot_t> read_cols =
+              same_col ? std::vector<slot_t>{key_col}
+                       : std::vector<slot_t>{key_col, dist_col};
+          RETURN_IF_FAIL(RunParallelTasks(n_workers, [&](size_t tid) {
+            auto& seen = worker_seen[tid];
+            uint64_t* bits_p = shared_bits.data();
+            BlockDecodeScratch decode_scratch;
+            while (true) {
+              const size_t idx =
+                  next_idx.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= active_blocks.size()) break;
+              const uint32_t bidx = active_blocks[idx];
+              Status dst = tlcs->DecodeBlockColumnsWithOptions(
+                  bidx, read_cols, table_schema, &decode_scratch.blk1b, true,
+                  &decode_scratch.io1b, {});
+              if (dst != Status::kSuccess) {
+                worker_st[tid] = std::move(dst);
+                return;
+              }
+              const auto& kc = decode_scratch.blk1b.columns[0];
+              const auto& dc = decode_scratch.blk1b.columns[same_col ? 0 : 1];
+              const size_t nrows = kc.int_cells.size();
+              const int64_t* kvals = kc.int_cells.data();
+              const int64_t* dvals = dc.int_cells.data();
+              if (n_words == 0) {
+                for (size_t r = 0; r < nrows; ++r) {
+                  const size_t koff =
+                      static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
+                                          static_cast<uint64_t>(k_min));
+                  seen[koff] = 1U;
+                }
+              } else if (!dc.has_null || dc.nulls.empty()) {
+                for (size_t r = 0; r < nrows; ++r) {
+                  const size_t koff =
+                      static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
+                                          static_cast<uint64_t>(k_min));
+                  seen[koff] = 1U;
+                  const uint64_t doff = static_cast<uint64_t>(dvals[r]) -
+                                        static_cast<uint64_t>(d_min);
+                  uint64_t* wp = bits_p + (koff * n_words) + (doff >> 6U);
+                  const uint64_t bit = 1ULL << (doff & 63U);
+                  if ((__atomic_load_n(wp, __ATOMIC_RELAXED) & bit) == 0ULL) {
+                    __atomic_fetch_or(wp, bit, __ATOMIC_RELAXED);
+                  }
+                }
+              } else {
+                const uint8_t* dn = dc.nulls.data();
+                for (size_t r = 0; r < nrows; ++r) {
+                  const size_t koff =
+                      static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
+                                          static_cast<uint64_t>(k_min));
+                  seen[koff] = 1U;
+                  if (dn[r] == 0U) {
+                    const uint64_t doff = static_cast<uint64_t>(dvals[r]) -
+                                          static_cast<uint64_t>(d_min);
+                    uint64_t* wp = bits_p + (koff * n_words) + (doff >> 6U);
+                    const uint64_t bit = 1ULL << (doff & 63U);
+                    if ((__atomic_load_n(wp, __ATOMIC_RELAXED) & bit) == 0ULL) {
+                      __atomic_fetch_or(wp, bit, __ATOMIC_RELAXED);
+                    }
+                  }
+                }
+              }
+            }
+          }));
+          for (const Status& st : worker_st) {
+            if (st != Status::kSuccess) return st;
+          }
+          std::vector<size_t> present_koffs;
+          present_koffs.reserve(static_cast<size_t>(k_span));
+          for (size_t k = 0; k < static_cast<size_t>(k_span); ++k) {
+            bool any_w = false;
+            for (size_t w = 0; w < n_workers; ++w) {
+              if (worker_seen[w][k] != 0U) {
+                any_w = true;
+                break;
+              }
+            }
+            if (any_w) present_koffs.push_back(k);
+          }
+          struct GroupOut {
+            int64_t key{0};
+            int64_t cnt{0};
+          };
+          std::vector<GroupOut> groups(present_koffs.size());
+          if (!present_koffs.empty()) {
+            const size_t pworkers = std::min(n_workers, present_koffs.size());
+            RETURN_IF_FAIL(RunParallelTasks(pworkers, [&](size_t tid) {
+              const size_t b = (present_koffs.size() * tid) / pworkers;
+              const size_t e = (present_koffs.size() * (tid + 1)) / pworkers;
+              for (size_t gi = b; gi < e; ++gi) {
+                const size_t koff = present_koffs[gi];
+                uint64_t pop = 0;
+                if (n_words > 0) {
+                  const uint64_t* wp = shared_bits.data() + (koff * n_words);
+                  for (size_t wi = 0; wi < n_words; ++wi) {
+                    pop += static_cast<uint64_t>(std::popcount(wp[wi]));
+                  }
+                }
+                groups[gi] = GroupOut{k_min + static_cast<int64_t>(koff),
+                                      static_cast<int64_t>(pop)};
+              }
+            }));
+          }
+          if (!ord_items.empty()) {
+            std::sort(groups.begin(), groups.end(),
+                      [&](const GroupOut& a, const GroupOut& b) {
+                        for (const DenseOrdItem& oi : ord_items) {
+                          const int64_t va = (oi.bind == 0) ? a.key : a.cnt;
+                          const int64_t vb = (oi.bind == 0) ? b.key : b.cnt;
+                          if (va != vb) {
+                            return oi.desc ? (va > vb) : (va < vb);
+                          }
+                        }
+                        return false;
+                      });
+          }
+          const size_t start_off =
+              std::min<size_t>(groups.size(), stmt.Offset());
+          const size_t end_off =
+              stmt.HasLimit()
+                  ? std::min<size_t>(groups.size(), start_off + stmt.Limit())
+                  : groups.size();
+          Relation out(runtime);
+          std::vector<Column> out_cols;
+          out_cols.reserve(stmt.SelectList().size());
+          const ValueType key_vt = key_specs[0].kind == ColKeyKind::kColDate
+                                       ? ValueType::kDate
+                                       : ValueType::kInt64;
+          for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+            out_cols.emplace_back(
+                ProjectionName(stmt.SelectList()[i], i),
+                sel_bind[i] == 0 ? key_vt : ValueType::kInt64);
+          }
+          out.schema = Schema("", std::move(out_cols));
+          out.rows.reserve(end_off - start_off);
+          for (size_t gi = start_off; gi < end_off; ++gi) {
+            std::vector<Value> rvals;
+            rvals.reserve(stmt.SelectList().size());
+            for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+              if (sel_bind[i] == 0) {
+                rvals.push_back(key_vt == ValueType::kDate
+                                    ? Value::DateFromDays(groups[gi].key)
+                                    : Value(groups[gi].key));
+              } else {
+                rvals.emplace_back(groups[gi].cnt);
+              }
+            }
+            out.rows.emplace_back(std::move(rvals));
+          }
+          return std::optional<Relation>(std::move(out));
+        }
+      }
+    }
+  }
+
+  // Direct parallel TLCS grouped COUNT(DISTINCT int64/date) over a global
+  // narrow dictionary VarChar key (<= 255 codes) with optional `key <> const`
+  // filter (e.g. ClickBench CB_Q10 `MobilePhoneModel <> ''`).
+  if (!is_group_all && any_scalar_distinct && stream_rf == nullptr &&
+      having_expr == nullptr && key_specs.size() == 1 &&
+      key_specs[0].kind == ColKeyKind::kColVarChar && agg_specs.size() == 1 &&
+      (agg_specs[0].kind == ColAggKind::kCountDistinctInt64 ||
+       agg_specs[0].kind == ColAggKind::kCountDistinctDate) &&
+      preds.inlists.empty() && preds.nulls.empty() &&
+      preds.derived_compares.empty() && preds.compares.size() <= 1 &&
+      stmt.SelectList().size() <= 4 &&
+      tlcs->DictionaryKind(key_specs[0].full_col) ==
+          TlcsDictKind::kCompleteNarrow) {
+    const slot_t key_col = key_specs[0].full_col;
+    const slot_t dist_col = agg_specs[0].full_col;
+    bool pred_ok = preds.compares.empty();
+    std::string excl_str;
+    bool has_excl = false;
+    if (preds.compares.size() == 1) {
+      const auto& cmp = preds.compares[0];
+      if (cmp.left == key_col && cmp.op == BinaryOperation::kNotEquals &&
+          cmp.constant_payload && cmp.string_payload) {
+        pred_ok = true;
+        has_excl = true;
+        excl_str = cmp.string_constant;
+      }
+    }
+    const LSTableColumnDictionary& gdict = tlcs->Dictionary(key_col);
+    const size_t nd = gdict.StringEntryCount();
+    if (pred_ok && gdict.active && nd > 0 && nd <= 255) {
+      std::vector<int> sel_bind(stmt.SelectList().size(), -1);
+      bool binds_ok = true;
+      for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+        const Expression& se = stmt.SelectList()[i].expression;
+        if (!se) {
+          binds_ok = false;
+          break;
+        }
+        if (se->Type() == TypeTag::kAggregateExp &&
+            &se->AsAggregateExpression() == agg_specs[0].expr) {
+          sel_bind[i] = 1;
+        } else if (se->Type() == TypeTag::kColumnValue) {
+          auto off = LocalColumnOffset(qualified_schema,
+                                       se->AsColumnValue().GetColumnName());
+          if (off.has_value() && *off < projection.size() &&
+              projection[*off] == key_col) {
+            sel_bind[i] = 0;
+          } else {
+            binds_ok = false;
+            break;
+          }
+        } else {
+          binds_ok = false;
+          break;
+        }
+      }
+      struct DictOrdItem {
+        int bind{0};
+        bool desc{false};
+      };
+      std::vector<DictOrdItem> ord_items;
+      if (binds_ok) {
+        ord_items.reserve(stmt.OrderBy().size());
+        for (const auto& oi : stmt.OrderBy()) {
+          if (!oi.expression) {
+            binds_ok = false;
+            break;
+          }
+          int b = -1;
+          if (oi.expression->Type() == TypeTag::kAggregateExp &&
+              &oi.expression->AsAggregateExpression() == agg_specs[0].expr) {
+            b = 1;
+          } else if (oi.expression->Type() == TypeTag::kColumnValue) {
+            const auto& cn = oi.expression->AsColumnValue().GetColumnName();
+            auto off = LocalColumnOffset(qualified_schema, cn);
+            if (off.has_value() && *off < projection.size() &&
+                projection[*off] == key_col) {
+              b = 0;
+            } else if (cn.schema.empty()) {
+              for (size_t si = 0; si < stmt.SelectList().size(); ++si) {
+                if (ProjectionName(stmt.SelectList()[si], si) == cn.name) {
+                  b = sel_bind[si];
+                  break;
+                }
+              }
+            }
+          }
+          if (b < 0) {
+            binds_ok = false;
+            break;
+          }
+          ord_items.push_back(DictOrdItem{b, !oi.ascending});
+        }
+      }
+      if (binds_ok) {
+        std::array<uint8_t, 256> allowed{};
+        for (size_t c = 0; c < nd; ++c) {
+          allowed[c] =
+              (!has_excl || gdict.StringEntryAt(c) != excl_str) ? 1U : 0U;
+        }
+        const uint32_t nblocks = tlcs->BlockCount();
+        const uint32_t dg_count = tlcs->DirGroupCount();
+        const uint32_t dg_size = tlcs->DirGroupSize();
+        bool stats_ok = true;
+        bool any_dist_non_null = false;
+        int64_t d_min = std::numeric_limits<int64_t>::max();
+        int64_t d_max = std::numeric_limits<int64_t>::min();
+        std::vector<uint32_t> active_blocks;
+        active_blocks.reserve(nblocks);
+        for (uint32_t g = 0; g < dg_count && stats_ok; ++g) {
+          auto grp_or = tlcs->GetDirGroup(g);
+          if (!grp_or.HasValue()) {
+            stats_ok = false;
+            break;
+          }
+          const auto& grp = *grp_or.Value();
+          for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
+            const uint32_t bidx = g * dg_size + bi;
+            if (bidx >= nblocks) break;
+            const auto& blk = grp.blocks[bi];
+            if (blk.row_count == 0) continue;
+            const auto& km = blk.columns[key_col];
+            const auto& dm = blk.columns[dist_col];
+            if (km.encoding == TlcsColumnEncoding::kConstNull) {
+              if (has_excl) continue;
+              stats_ok = false;
+              break;
+            }
+            if (km.has_null && !has_excl) {
+              stats_ok = false;
+              break;
+            }
+            if (dm.encoding != TlcsColumnEncoding::kConstNull) {
+              if (!dm.has_min_max || dm.is_unsigned) {
+                stats_ok = false;
+                break;
+              }
+              any_dist_non_null = true;
+              d_min = std::min(d_min, dm.min_int);
+              d_max = std::max(d_max, dm.max_int);
+            }
+            active_blocks.push_back(bidx);
+          }
+        }
+        const uint64_t d_span =
+            (stats_ok && any_dist_non_null && d_max >= d_min)
+                ? (static_cast<uint64_t>(d_max) - static_cast<uint64_t>(d_min) +
+                   1ULL)
+                : 0ULL;
+        const size_t n_words =
+            d_span > 0 ? static_cast<size_t>((d_span + 63ULL) >> 6U) : 0;
+        const uint64_t total_bytes =
+            static_cast<uint64_t>(nd) * static_cast<uint64_t>(n_words) * 8ULL;
+        if (stats_ok && !active_blocks.empty() &&
+            d_span <= 8ULL * 1024ULL * 1024ULL &&
+            total_bytes <= 64ULL * 1024ULL * 1024ULL) {
+          QueryMemoryCharge bitset_charge;
+          if (total_bytes == 0 ||
+              bitset_charge.TryAdd(static_cast<size_t>(total_bytes))) {
+            std::vector<uint64_t> shared_bits(nd * n_words, 0ULL);
+            const size_t n_workers = std::max<size_t>(
+                1, std::min<size_t>({QueryParallelWorkerLimit(
+                                         std::thread::hardware_concurrency()),
+                                     active_blocks.size(), size_t{16}}));
+            std::vector<std::array<uint8_t, 256>> worker_seen(n_workers);
+            for (auto& ws : worker_seen) ws.fill(0U);
+            std::vector<Status> worker_st(n_workers, Status::kSuccess);
+            std::atomic<bool> dict_bail{false};
+            std::atomic<size_t> next_idx{0};
+            const std::vector<slot_t> read_cols{key_col, dist_col};
+            RETURN_IF_FAIL(RunParallelTasks(n_workers, [&](size_t tid) {
+              auto& seen = worker_seen[tid];
+              uint64_t* bits_p = shared_bits.data();
+              BlockDecodeScratch decode_scratch;
+              while (!dict_bail.load(std::memory_order_relaxed)) {
+                const size_t idx =
+                    next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= active_blocks.size()) break;
+                const uint32_t bidx = active_blocks[idx];
+                Status dst = tlcs->DecodeBlockColumnsWithOptions(
+                    bidx, read_cols, table_schema, &decode_scratch.blk1b, true,
+                    &decode_scratch.io1b, {});
+                if (dst != Status::kSuccess) {
+                  worker_st[tid] = std::move(dst);
+                  return;
+                }
+                const auto& kc = decode_scratch.blk1b.columns[0];
+                const auto& dc = decode_scratch.blk1b.columns[1];
+                if (!kc.dict_encoded || kc.dict != &gdict ||
+                    kc.dict_codes.size() != dc.int_cells.size()) {
+                  dict_bail.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                const size_t nrows = kc.dict_codes.size();
+                const uint8_t* codes = kc.dict_codes.data();
+                const uint8_t* kn = (kc.has_null && !kc.nulls.empty())
+                                        ? kc.nulls.data()
+                                        : nullptr;
+                const int64_t* dvals = dc.int_cells.data();
+                const uint8_t* dn = (dc.has_null && !dc.nulls.empty())
+                                        ? dc.nulls.data()
+                                        : nullptr;
+                for (size_t r = 0; r < nrows; ++r) {
+                  if (kn != nullptr && kn[r] != 0U) continue;
+                  const uint8_t c = codes[r];
+                  if (c >= nd || allowed[c] == 0U) continue;
+                  seen[c] = 1U;
+                  if (n_words > 0 && (dn == nullptr || dn[r] == 0U)) {
+                    const uint64_t doff = static_cast<uint64_t>(dvals[r]) -
+                                          static_cast<uint64_t>(d_min);
+                    uint64_t* wp = bits_p + (static_cast<size_t>(c) * n_words) +
+                                   (doff >> 6U);
+                    const uint64_t bit = 1ULL << (doff & 63U);
+                    if ((__atomic_load_n(wp, __ATOMIC_RELAXED) & bit) == 0ULL) {
+                      __atomic_fetch_or(wp, bit, __ATOMIC_RELAXED);
+                    }
+                  }
+                }
+              }
+            }));
+            for (const Status& st : worker_st) {
+              if (st != Status::kSuccess) return st;
+            }
+            if (!dict_bail.load(std::memory_order_acquire)) {
+              struct DictGroupOut {
+                std::string_view key;
+                int64_t cnt{0};
+              };
+              std::vector<DictGroupOut> groups;
+              groups.reserve(nd);
+              for (size_t c = 0; c < nd; ++c) {
+                bool any_w = false;
+                for (size_t w = 0; w < n_workers; ++w) {
+                  if (worker_seen[w][c] != 0U) {
+                    any_w = true;
+                    break;
+                  }
+                }
+                if (!any_w) continue;
+                uint64_t pop = 0;
+                if (n_words > 0) {
+                  const uint64_t* wp = shared_bits.data() + (c * n_words);
+                  for (size_t wi = 0; wi < n_words; ++wi) {
+                    pop += static_cast<uint64_t>(std::popcount(wp[wi]));
+                  }
+                }
+                groups.push_back(DictGroupOut{gdict.StringEntryAt(c),
+                                              static_cast<int64_t>(pop)});
+              }
+              if (!ord_items.empty()) {
+                std::sort(
+                    groups.begin(), groups.end(),
+                    [&](const DictGroupOut& a, const DictGroupOut& b) {
+                      for (const DictOrdItem& oi : ord_items) {
+                        if (oi.bind == 0) {
+                          if (a.key != b.key) {
+                            return oi.desc ? (a.key > b.key) : (a.key < b.key);
+                          }
+                        } else {
+                          if (a.cnt != b.cnt) {
+                            return oi.desc ? (a.cnt > b.cnt) : (a.cnt < b.cnt);
+                          }
+                        }
+                      }
+                      return false;
+                    });
+              }
+              const size_t start_off =
+                  std::min<size_t>(groups.size(), stmt.Offset());
+              const size_t end_off =
+                  stmt.HasLimit() ? std::min<size_t>(groups.size(),
+                                                     start_off + stmt.Limit())
+                                  : groups.size();
+              Relation out(runtime);
+              std::vector<Column> out_cols;
+              out_cols.reserve(stmt.SelectList().size());
+              for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+                out_cols.emplace_back(
+                    ProjectionName(stmt.SelectList()[i], i),
+                    sel_bind[i] == 0 ? ValueType::kVarChar : ValueType::kInt64);
+              }
+              out.schema = Schema("", std::move(out_cols));
+              out.rows.reserve(end_off - start_off);
+              for (size_t gi = start_off; gi < end_off; ++gi) {
+                std::vector<Value> rvals;
+                rvals.reserve(stmt.SelectList().size());
+                for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+                  if (sel_bind[i] == 0) {
+                    rvals.emplace_back(std::string(groups[gi].key));
+                  } else {
+                    rvals.emplace_back(groups[gi].cnt);
+                  }
+                }
+                out.rows.emplace_back(std::move(rvals));
+              }
+              return std::optional<Relation>(std::move(out));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Direct parallel TLCS dense-int-key (`k_span <= 4096`) + SUM/AVG(double) /
+  // COUNT(*) with optional `int_col = const` filter (e.g. ClickBench CB_Q13
+  // `SELECT CounterID, SUM(Revenue), AVG(LatencyMs) FROM hits WHERE GoodEvent
+  // = 1 GROUP BY CounterID ORDER BY rev DESC LIMIT 20`). Skips decoding the
+  // filter column on 100%-true blocks and accumulates into L2-resident flat
+  // arrays without hash probes or per-row virtual/switch dispatch.
+  if (!is_group_all && !any_scalar_distinct && stream_rf == nullptr &&
+      having_expr == nullptr && key_specs.size() == 1 &&
+      (key_specs[0].kind == ColKeyKind::kColInt64 ||
+       key_specs[0].kind == ColKeyKind::kColDate) &&
+      !agg_specs.empty() && agg_specs.size() <= 4 && preds.inlists.empty() &&
+      preds.nulls.empty() && preds.derived_compares.empty() &&
+      preds.compares.size() <= 1 && stmt.SelectList().size() <= 6) {
+    bool aggs_ok = true;
+    for (const ColAggSpec& as : agg_specs) {
+      if (as.kind != ColAggKind::kSumDouble &&
+          as.kind != ColAggKind::kAvgDouble &&
+          as.kind != ColAggKind::kCountStar) {
+        aggs_ok = false;
+        break;
+      }
+    }
+    bool pred_ok = preds.compares.empty();
+    bool has_eq_pred = false;
+    slot_t flt_col = 0;
+    int64_t flt_val = 0;
+    if (preds.compares.size() == 1) {
+      const auto& cmp = preds.compares[0];
+      if (cmp.op == BinaryOperation::kEquals && cmp.constant_payload &&
+          !cmp.string_payload && !cmp.is_double) {
+        pred_ok = true;
+        has_eq_pred = true;
+        flt_col = cmp.left;
+        flt_val = cmp.int_constant;
+      }
+    }
+    if (aggs_ok && pred_ok) {
+      const slot_t key_col = key_specs[0].full_col;
+      const size_t naggs = agg_specs.size();
+      // bind: 0 = key, 1 + a = agg a
+      std::vector<int> sel_bind(stmt.SelectList().size(), -1);
+      bool binds_ok = true;
+      for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+        const Expression& se = stmt.SelectList()[i].expression;
+        if (!se) {
+          binds_ok = false;
+          break;
+        }
+        if (se->Type() == TypeTag::kAggregateExp) {
+          const auto* ap = &se->AsAggregateExpression();
+          int found = -1;
+          for (size_t a = 0; a < naggs; ++a) {
+            if (agg_specs[a].expr == ap) {
+              found = static_cast<int>(a + 1);
+              break;
+            }
+          }
+          if (found < 0) {
+            binds_ok = false;
+            break;
+          }
+          sel_bind[i] = found;
+        } else if (se->Type() == TypeTag::kColumnValue) {
+          auto off = LocalColumnOffset(qualified_schema,
+                                       se->AsColumnValue().GetColumnName());
+          if (off.has_value() && *off < projection.size() &&
+              projection[*off] == key_col) {
+            sel_bind[i] = 0;
+          } else {
+            binds_ok = false;
+            break;
+          }
+        } else {
+          binds_ok = false;
+          break;
+        }
+      }
+      struct DenseDblOrd {
+        int bind{0};
+        bool desc{false};
+      };
+      std::vector<DenseDblOrd> ord_items;
+      if (binds_ok) {
+        ord_items.reserve(stmt.OrderBy().size());
+        for (const auto& oi : stmt.OrderBy()) {
+          if (!oi.expression) {
+            binds_ok = false;
+            break;
+          }
+          int b = -1;
+          if (oi.expression->Type() == TypeTag::kAggregateExp) {
+            const auto* ap = &oi.expression->AsAggregateExpression();
+            for (size_t a = 0; a < naggs; ++a) {
+              if (agg_specs[a].expr == ap) {
+                b = static_cast<int>(a + 1);
+                break;
+              }
+            }
+          } else if (oi.expression->Type() == TypeTag::kColumnValue) {
+            const auto& cn = oi.expression->AsColumnValue().GetColumnName();
+            auto off = LocalColumnOffset(qualified_schema, cn);
+            if (off.has_value() && *off < projection.size() &&
+                projection[*off] == key_col) {
+              b = 0;
+            } else if (cn.schema.empty()) {
+              for (size_t si = 0; si < stmt.SelectList().size(); ++si) {
+                if (ProjectionName(stmt.SelectList()[si], si) == cn.name) {
+                  b = sel_bind[si];
+                  break;
+                }
+              }
+            }
+          }
+          if (b < 0) {
+            binds_ok = false;
+            break;
+          }
+          ord_items.push_back(DenseDblOrd{b, !oi.ascending});
+        }
+      }
+      if (binds_ok) {
+        const uint32_t nblocks = tlcs->BlockCount();
+        const uint32_t dg_count = tlcs->DirGroupCount();
+        const uint32_t dg_size = tlcs->DirGroupSize();
+        bool stats_ok = true;
+        int64_t k_min = std::numeric_limits<int64_t>::max();
+        int64_t k_max = std::numeric_limits<int64_t>::min();
+        struct BlkTask {
+          uint32_t bidx{0};
+          bool all_pass{true};
+        };
+        std::vector<BlkTask> tasks;
+        tasks.reserve(nblocks);
+        for (uint32_t g = 0; g < dg_count && stats_ok; ++g) {
+          auto grp_or = tlcs->GetDirGroup(g);
+          if (!grp_or.HasValue()) {
+            stats_ok = false;
+            break;
+          }
+          const auto& grp = *grp_or.Value();
+          for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
+            const uint32_t bidx = g * dg_size + bi;
+            if (bidx >= nblocks) break;
+            const auto& blk = grp.blocks[bi];
+            if (blk.row_count == 0) continue;
+            bool blk_all_pass = true;
+            if (has_eq_pred) {
+              const auto& fm = blk.columns[flt_col];
+              if (fm.encoding == TlcsColumnEncoding::kConstNull) continue;
+              if (fm.has_min_max && !fm.is_unsigned) {
+                if (flt_val < fm.min_int || flt_val > fm.max_int) continue;
+                blk_all_pass = (!fm.has_null && fm.min_int == flt_val &&
+                                fm.max_int == flt_val);
+              } else {
+                blk_all_pass = false;
+              }
+            }
+            const auto& km = blk.columns[key_col];
+            if (km.has_null || km.encoding == TlcsColumnEncoding::kConstNull ||
+                !km.has_min_max || km.is_unsigned) {
+              stats_ok = false;
+              break;
+            }
+            k_min = std::min(k_min, km.min_int);
+            k_max = std::max(k_max, km.max_int);
+            tasks.push_back(BlkTask{bidx, blk_all_pass});
+          }
+        }
+        const uint64_t k_span = (stats_ok && !tasks.empty() && k_max >= k_min)
+                                    ? (static_cast<uint64_t>(k_max) -
+                                       static_cast<uint64_t>(k_min) + 1ULL)
+                                    : 0ULL;
+        if (stats_ok && k_span > 0 && k_span <= 4096ULL) {
+          const size_t ks = static_cast<size_t>(k_span);
+          const size_t n_workers = std::max<size_t>(
+              1, std::min<size_t>({QueryParallelWorkerLimit(
+                                       std::thread::hardware_concurrency()),
+                                   tasks.size(), size_t{16}}));
+          struct WorkerDenseAgg {
+            std::vector<uint8_t> seen;
+            std::array<std::vector<double>, 4> sums;
+            std::array<std::vector<int64_t>, 4> cnts;
+          };
+          std::vector<WorkerDenseAgg> wagg(n_workers);
+          std::vector<Status> worker_st(n_workers, Status::kSuccess);
+          std::atomic<size_t> next_t{0};
+
+          // Build deduplicated column read lists (all-pass vs filtered).
+          std::vector<slot_t> cols_all{key_col};
+          std::array<size_t, 4> agg_col_pos{0, 0, 0, 0};
+          for (size_t a = 0; a < naggs; ++a) {
+            if (agg_specs[a].kind == ColAggKind::kCountStar) continue;
+            const slot_t ac = agg_specs[a].full_col;
+            auto it = std::ranges::find(cols_all, ac);
+            if (it == cols_all.end()) {
+              agg_col_pos[a] = cols_all.size();
+              cols_all.push_back(ac);
+            } else {
+              agg_col_pos[a] = static_cast<size_t>(it - cols_all.begin());
+            }
+          }
+          std::vector<slot_t> cols_flt = cols_all;
+          size_t flt_pos = 0;
+          if (has_eq_pred) {
+            auto it = std::ranges::find(cols_flt, flt_col);
+            if (it == cols_flt.end()) {
+              flt_pos = cols_flt.size();
+              cols_flt.push_back(flt_col);
+            } else {
+              flt_pos = static_cast<size_t>(it - cols_flt.begin());
+            }
+          }
+
+          RETURN_IF_FAIL(RunParallelTasks(n_workers, [&](size_t tid) {
+            auto& wa = wagg[tid];
+            wa.seen.assign(ks, 0U);
+            for (size_t a = 0; a < naggs; ++a) {
+              wa.sums[a].assign(ks, 0.0);
+              wa.cnts[a].assign(ks, 0);
+            }
+            BlockDecodeScratch decode_scratch;
+            while (true) {
+              const size_t ti = next_t.fetch_add(1, std::memory_order_relaxed);
+              if (ti >= tasks.size()) break;
+              const BlkTask& t = tasks[ti];
+              const auto& rcols = t.all_pass ? cols_all : cols_flt;
+              Status dst = tlcs->DecodeBlockColumnsWithOptions(
+                  t.bidx, rcols, table_schema, &decode_scratch.blk1b, true,
+                  &decode_scratch.io1b, {});
+              if (dst != Status::kSuccess) {
+                worker_st[tid] = std::move(dst);
+                return;
+              }
+              const auto& kc = decode_scratch.blk1b.columns[0];
+              const size_t nrows = kc.int_cells.size();
+              const int64_t* kvals = kc.int_cells.data();
+              uint8_t* seen = wa.seen.data();
+              if (t.all_pass) {
+                // Fast specialization for 2 non-null double aggs (CB_Q13).
+                if (naggs == 2 && agg_specs[0].kind != ColAggKind::kCountStar &&
+                    agg_specs[1].kind != ColAggKind::kCountStar &&
+                    (!decode_scratch.blk1b.columns[agg_col_pos[0]].has_null ||
+                     decode_scratch.blk1b.columns[agg_col_pos[0]]
+                         .nulls.empty()) &&
+                    (!decode_scratch.blk1b.columns[agg_col_pos[1]].has_null ||
+                     decode_scratch.blk1b.columns[agg_col_pos[1]]
+                         .nulls.empty())) {
+                  const int64_t* a0 =
+                      decode_scratch.blk1b.columns[agg_col_pos[0]]
+                          .int_cells.data();
+                  const int64_t* a1 =
+                      decode_scratch.blk1b.columns[agg_col_pos[1]]
+                          .int_cells.data();
+                  double* s0 = wa.sums[0].data();
+                  int64_t* c0 = wa.cnts[0].data();
+                  double* s1 = wa.sums[1].data();
+                  int64_t* c1 = wa.cnts[1].data();
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const size_t koff =
+                        static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
+                                            static_cast<uint64_t>(k_min));
+                    seen[koff] = 1U;
+                    s0[koff] += std::bit_cast<double>(a0[r]);
+                    ++c0[koff];
+                    s1[koff] += std::bit_cast<double>(a1[r]);
+                    ++c1[koff];
+                  }
+                } else {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const size_t koff =
+                        static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
+                                            static_cast<uint64_t>(k_min));
+                    seen[koff] = 1U;
+                    for (size_t a = 0; a < naggs; ++a) {
+                      if (agg_specs[a].kind == ColAggKind::kCountStar) {
+                        ++wa.cnts[a][koff];
+                      } else {
+                        const auto& ac =
+                            decode_scratch.blk1b.columns[agg_col_pos[a]];
+                        if (!ac.has_null || ac.nulls.empty() ||
+                            ac.nulls[r] == 0U) {
+                          wa.sums[a][koff] +=
+                              std::bit_cast<double>(ac.int_cells[r]);
+                          ++wa.cnts[a][koff];
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                const auto& fc = decode_scratch.blk1b.columns[flt_pos];
+                const int64_t* fvals = fc.int_cells.data();
+                const uint8_t* fn = (fc.has_null && !fc.nulls.empty())
+                                        ? fc.nulls.data()
+                                        : nullptr;
+                for (size_t r = 0; r < nrows; ++r) {
+                  if ((fn != nullptr && fn[r] != 0U) || fvals[r] != flt_val) {
+                    continue;
+                  }
+                  const size_t koff =
+                      static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
+                                          static_cast<uint64_t>(k_min));
+                  seen[koff] = 1U;
+                  for (size_t a = 0; a < naggs; ++a) {
+                    if (agg_specs[a].kind == ColAggKind::kCountStar) {
+                      ++wa.cnts[a][koff];
+                    } else {
+                      const auto& ac =
+                          decode_scratch.blk1b.columns[agg_col_pos[a]];
+                      if (!ac.has_null || ac.nulls.empty() ||
+                          ac.nulls[r] == 0U) {
+                        wa.sums[a][koff] +=
+                            std::bit_cast<double>(ac.int_cells[r]);
+                        ++wa.cnts[a][koff];
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }));
+          for (const Status& st : worker_st) {
+            if (st != Status::kSuccess) return st;
+          }
+          struct DenseDblRow {
+            int64_t key{0};
+            std::array<Value, 4> agg_vals;
+          };
+          std::vector<DenseDblRow> rows;
+          rows.reserve(ks);
+          for (size_t k = 0; k < ks; ++k) {
+            bool any_w = false;
+            for (size_t w = 0; w < n_workers; ++w) {
+              if (wagg[w].seen[k] != 0U) {
+                any_w = true;
+                break;
+              }
+            }
+            if (!any_w) continue;
+            DenseDblRow row;
+            row.key = k_min + static_cast<int64_t>(k);
+            for (size_t a = 0; a < naggs; ++a) {
+              double s = 0.0;
+              int64_t c = 0;
+              for (size_t w = 0; w < n_workers; ++w) {
+                s += wagg[w].sums[a][k];
+                c += wagg[w].cnts[a][k];
+              }
+              if (agg_specs[a].kind == ColAggKind::kCountStar) {
+                row.agg_vals[a] = Value(c);
+              } else if (c == 0) {
+                row.agg_vals[a] = Value();
+              } else if (agg_specs[a].kind == ColAggKind::kAvgDouble) {
+                row.agg_vals[a] = Value(s / static_cast<double>(c));
+              } else {
+                row.agg_vals[a] = Value(s);
+              }
+            }
+            rows.push_back(std::move(row));
+          }
+          if (!ord_items.empty()) {
+            std::sort(rows.begin(), rows.end(),
+                      [&](const DenseDblRow& a, const DenseDblRow& b) {
+                        for (const DenseDblOrd& oi : ord_items) {
+                          if (oi.bind == 0) {
+                            if (a.key != b.key) {
+                              return oi.desc ? (a.key > b.key)
+                                             : (a.key < b.key);
+                            }
+                          } else {
+                            const Value& va = a.agg_vals[oi.bind - 1];
+                            const Value& vb = b.agg_vals[oi.bind - 1];
+                            if (va.IsNull() != vb.IsNull()) {
+                              return oi.desc ? !va.IsNull() : va.IsNull();
+                            }
+                            if (!va.IsNull() && va != vb) {
+                              return oi.desc ? (va > vb) : (va < vb);
+                            }
+                          }
+                        }
+                        return false;
+                      });
+          }
+          const size_t start_off = std::min<size_t>(rows.size(), stmt.Offset());
+          const size_t end_off =
+              stmt.HasLimit()
+                  ? std::min<size_t>(rows.size(), start_off + stmt.Limit())
+                  : rows.size();
+          Relation out(runtime);
+          std::vector<Column> out_cols;
+          out_cols.reserve(stmt.SelectList().size());
+          const ValueType key_vt = key_specs[0].kind == ColKeyKind::kColDate
+                                       ? ValueType::kDate
+                                       : ValueType::kInt64;
+          for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+            ValueType vt = key_vt;
+            if (sel_bind[i] > 0) {
+              vt = agg_specs[sel_bind[i] - 1].kind == ColAggKind::kCountStar
+                       ? ValueType::kInt64
+                       : ValueType::kDouble;
+            }
+            out_cols.emplace_back(ProjectionName(stmt.SelectList()[i], i), vt);
+          }
+          out.schema = Schema("", std::move(out_cols));
+          out.rows.reserve(end_off - start_off);
+          for (size_t gi = start_off; gi < end_off; ++gi) {
+            std::vector<Value> rvals;
+            rvals.reserve(stmt.SelectList().size());
+            for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+              if (sel_bind[i] == 0) {
+                rvals.push_back(key_vt == ValueType::kDate
+                                    ? Value::DateFromDays(rows[gi].key)
+                                    : Value(rows[gi].key));
+              } else {
+                rvals.push_back(rows[gi].agg_vals[sel_bind[i] - 1]);
+              }
+            }
+            out.rows.emplace_back(std::move(rvals));
+          }
+          return std::optional<Relation>(std::move(out));
+        }
+      }
+    }
   }
 
   // Compile PositionalHaving.
@@ -2309,6 +3472,23 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         .dir_ms = dir_ms,
         .any_scalar_distinct = plan_any_distinct,
     };
+    if (!is_group_all && !plan_any_distinct && key_specs.size() == 2 &&
+        key_specs[0].kind == ColKeyKind::kColVarChar &&
+        key_specs[1].kind == ColKeyKind::kColVarChar) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, tpl_res,
+                       TryRunTwoKeyTemplateDoubleAggregate(part_req));
+      if (tpl_res) {
+        return tpl_res;
+      }
+    }
+    if (!is_group_all && !plan_any_distinct && key_specs.size() == 1 &&
+        key_specs[0].kind == ColKeyKind::kColVarChar) {
+      ASSIGN_OR_RETURN(std::optional<Relation>, tpl1_res,
+                       TryRunSingleKeyTemplateAggregate(part_req));
+      if (tpl1_res) {
+        return tpl1_res;
+      }
+    }
     if (force_partitioned) {
       return TryRunPartitionedColumnarTlcsAggregate(part_req);
     }
@@ -4885,6 +6065,59 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             const size_t int_dist_la =
                 sharded_int_distinct ? int_dist_late_idxs[0] : SIZE_MAX;
 
+            // Dense shared atomic bitset for two-stage top-N `COUNT(DISTINCT
+            // int64/date)` when `n_win <= 64` and total bitset <= 32 MiB (e.g.
+            // ClickBench CB_Q09 with 10 winners -> ~1.9 MiB in L3!).
+            bool use_dense_win_bitset = false;
+            int64_t dense_d_min = std::numeric_limits<int64_t>::max();
+            size_t dense_d_words = 0;
+            QueryMemoryCharge dense_d_charge;
+            std::vector<uint64_t> dense_win_bits;
+            if (sharded_int_distinct && n_win > 0 && n_win <= 64 &&
+                (late_aggs[int_dist_la].kind ==
+                     ColAggKind::kCountDistinctInt64 ||
+                 late_aggs[int_dist_la].kind ==
+                     ColAggKind::kCountDistinctDate)) {
+              const slot_t dcol = late_aggs[int_dist_la].full_col;
+              const uint32_t dg_sz_p2 = tlcs->DirGroupSize();
+              bool d_ok = true;
+              bool d_any = false;
+              int64_t d_max = std::numeric_limits<int64_t>::min();
+              for (const uint32_t bidx : p2_blocks) {
+                auto grp_or = tlcs->GetDirGroup(bidx / dg_sz_p2);
+                if (!grp_or.HasValue()) {
+                  d_ok = false;
+                  break;
+                }
+                const auto& cm =
+                    grp_or.Value()->blocks[bidx % dg_sz_p2].columns[dcol];
+                if (cm.encoding == TlcsColumnEncoding::kConstNull) continue;
+                if (!cm.has_min_max || cm.is_unsigned) {
+                  d_ok = false;
+                  break;
+                }
+                d_any = true;
+                dense_d_min = std::min(dense_d_min, cm.min_int);
+                d_max = std::max(d_max, cm.max_int);
+              }
+              if (d_ok && d_any && d_max >= dense_d_min) {
+                const uint64_t d_span = static_cast<uint64_t>(d_max) -
+                                        static_cast<uint64_t>(dense_d_min) +
+                                        1ULL;
+                if (d_span <= 8ULL * 1024ULL * 1024ULL) {
+                  const size_t nw = static_cast<size_t>((d_span + 63ULL) >> 6U);
+                  const uint64_t tot_b = static_cast<uint64_t>(n_win) *
+                                         static_cast<uint64_t>(nw) * 8ULL;
+                  if (tot_b <= 32ULL * 1024ULL * 1024ULL &&
+                      dense_d_charge.TryAdd(static_cast<size_t>(tot_b))) {
+                    dense_d_words = nw;
+                    dense_win_bits.assign(n_win * nw, 0ULL);
+                    use_dense_win_bitset = true;
+                  }
+                }
+              }
+            }
+
             const size_t p2_workers = std::max<size_t>(
                 1, std::min<size_t>({QueryParallelWorkerLimit(
                                          std::thread::hardware_concurrency()),
@@ -4896,7 +6129,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               int64_t dv{0};
             };
             std::vector<std::vector<std::vector<WinDistPair>>> dist_shards(
-                sharded_int_distinct ? kDistShards : 0);
+                (sharded_int_distinct && !use_dense_win_bitset) ? kDistShards
+                                                                : 0);
             for (auto& ds : dist_shards) {
               ds.resize(p2_workers);
             }
@@ -5335,6 +6569,19 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                         continue;
                       }
                       int64_t dv = dch->int_cells[r];
+                      if (use_dense_win_bitset) {
+                        const uint64_t doff =
+                            static_cast<uint64_t>(dv) -
+                            static_cast<uint64_t>(dense_d_min);
+                        uint64_t* wp = dense_win_bits.data() +
+                                       (w * dense_d_words) + (doff >> 6U);
+                        const uint64_t bit = 1ULL << (doff & 63U);
+                        if ((__atomic_load_n(wp, __ATOMIC_RELAXED) & bit) ==
+                            0ULL) {
+                          __atomic_fetch_or(wp, bit, __ATOMIC_RELAXED);
+                        }
+                        continue;
+                      }
                       if (ds.kind == ColAggKind::kCountDistinctDouble) {
                         const auto d = std::bit_cast<double>(dv);
                         if (d == 0.0) {
@@ -5425,7 +6672,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               }
 
               std::vector<uint64_t> sharded_dist_counts(n_win, 0);
-              if (!merge_mem_exceeded && sharded_int_distinct) {
+              if (!merge_mem_exceeded && sharded_int_distinct &&
+                  use_dense_win_bitset) {
+                for (size_t w = 0; w < n_win; ++w) {
+                  uint64_t pop = 0;
+                  const uint64_t* wp =
+                      dense_win_bits.data() + (w * dense_d_words);
+                  for (size_t wi = 0; wi < dense_d_words; ++wi) {
+                    pop += static_cast<uint64_t>(std::popcount(wp[wi]));
+                  }
+                  sharded_dist_counts[w] = pop;
+                }
+              } else if (!merge_mem_exceeded && sharded_int_distinct) {
                 const size_t dworkers = std::min(p2_workers, kDistShards);
                 std::vector<std::vector<uint64_t>> thread_dcounts(
                     dworkers, std::vector<uint64_t>(n_win, 0));

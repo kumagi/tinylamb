@@ -706,6 +706,20 @@ struct ExecutionRuntime {
   // fingerprint-key string rebuild entirely (Q18 pays it per outer row).
   std::unordered_map<const void*, UncorrelatedMembership>
       uncorrelated_membership_by_node;
+  // Direct-filled `FlatIntSet` membership cache for uncorrelated INT64/DATE
+  // `IN`/`NOT IN` subqueries (keyed by `&statement` + `RuntimeId()`). Prevents
+  // rebuilding the same `FlatIntSet` twice in one query (e.g. scan-level +
+  // post-join filter compilation on Iceberg `NOT IN`).
+  struct DirectIntMembershipEntry {
+    uint64_t runtime_id{0};
+    std::shared_ptr<void> values;
+    bool contains_null{false};
+    bool has_domain{false};
+    ValueType domain_type{ValueType::kNull};
+    bool domain_unsigned{false};
+  };
+  std::unordered_map<const SelectStatement*, DirectIntMembershipEntry>
+      direct_int_membership_by_stmt;
   // Projected scalar results of uncorrelated scalar subqueries, keyed by the
   // kQueryExp node pointer (same liveness contract as the membership map).
   // A scalar subquery re-enters the evaluator once per outer row (Q22:

@@ -1972,6 +1972,39 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         return f_has_sel && effective_load_rows(f) * 2.0 < dim_eff;
       });
     };
+    // For 3..6-table (2..5-dim + 1-fact) fused grouped star queries where one
+    // large base fact (>= 65536 rows) dominates the other small dimensions
+    // (<= 250k unfiltered or <= 2.5M filtered, and <= fact / 4), always load
+    // the small dimensions BEFORE the fact table so
+    // `TrySmallDimStarDirectTlcsAggregate` can run a zero-materialization
+    // 1-pass compressed-domain LLVM JIT aggregate directly over the fact's
+    // `.tlcs` file (even when the fact has local predicates like DS_INV or when
+    // dimensions lack explicit PRIMARY KEY constraints like DS_Q07).
+    if (fusion != nullptr && fusion->eligible && !fusion->fired &&
+        !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
+        relations.size() >= 3 && relations.size() <= 6 && base_sources[index] &&
+        !deferred_derived[index] && estimated_rows[index] >= 65536 &&
+        estimated_rows[index] != std::numeric_limits<size_t>::max()) {
+      bool all_others_small_dim = true;
+      bool any_other_unloaded = false;
+      for (size_t other : load_order) {
+        if (other == index) continue;
+        const size_t dim_cap =
+            local_predicates[other].empty() ? 250000U : 2500000U;
+        if (!base_sources[other] || deferred_derived[other] ||
+            estimated_rows[other] > dim_cap ||
+            estimated_rows[other] * 4 > estimated_rows[index]) {
+          all_others_small_dim = false;
+          break;
+        }
+        if (!loaded[other]) {
+          any_other_unloaded = true;
+        }
+      }
+      if (all_others_small_dim && any_other_unloaded) {
+        return 3;
+      }
+    }
     if (is_large_fact(index) && local_predicates[index].empty() &&
         std::ranges::any_of(load_order, [&](size_t other) {
           return !loaded[other] && preload_dimension(other) &&
@@ -4946,6 +4979,69 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
     const ScanTupleFilter* tuple_filter =
         InputTupleFilter(statement, fusion, idx);
+
+    // Zero-materialization compressed-domain 1-pass star-join + grouped
+    // aggregate directly over a clean backing `TlcsFile` for 3..6-table
+    // (2..5-dim + 1-fact) star queries BEFORE creating a `deferred_probe` or
+    // scanning/decoding the fact table.
+    if (fusion != nullptr && fusion->eligible && !fusion->fired &&
+        !deferred_probe_rel.has_value() && !has_nested_join &&
+        !has_ordered_join && tuple_filter == nullptr &&
+        (plain_inner_sources || all_inner_equi_sources) && !selects_star &&
+        *where_fully_applied && outer == nullptr && ctes.empty() &&
+        base_sources[idx] && !deferred_derived[idx] &&
+        !ReusesBaseRelation(context, statement.Sources()[idx]) &&
+        post_load_exists_predicates[idx].empty() &&
+        !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
+        !fusion->rollup_count_distribution && !fusion->anti_unmatched_only) {
+      bool all_others_loaded = true;
+      size_t active_cnt = 0;
+      for (size_t r = 0; r < relations.size(); ++r) {
+        if (r < absorbed.size() && absorbed[r] != 0U) continue;
+        ++active_cnt;
+        if (r != idx && !loaded[r]) {
+          all_others_loaded = false;
+          break;
+        }
+      }
+      if (all_others_loaded && active_cnt >= 3 && active_cnt <= 6) {
+        bool residual_all_binary_equi =
+            std::ranges::all_of(join_residual, [&](const Expression& expr) {
+              return std::ranges::any_of(
+                  predicates, [&](const PredicateInfo& p) {
+                    return p.resolved && !p.contains_query &&
+                           p.sources.size() == 2 &&
+                           IsColumnEqualityPredicate(p.expression) &&
+                           p.expression->AsBinaryExpression().Op() ==
+                               BinaryOperation::kEquals &&
+                           p.expression == expr;
+                  });
+            });
+        if (residual_all_binary_equi) {
+          StatusOr<std::shared_ptr<Table>> b_table =
+              context.GetTable(statement.Sources()[idx].table);
+          if (b_table.HasValue()) {
+            std::shared_ptr<const TlcsFile> clean_tlcs =
+                ResolveCleanBackingTlcs(*b_table.Value(), context);
+            if (clean_tlcs != nullptr && clean_tlcs->BlockCount() > 0 &&
+                clean_tlcs->TotalRows() >= 65536) {
+              ASSIGN_OR_RETURN(std::optional<Relation>, direct_tlcs_star,
+                               (TrySmallDimStarDirectTlcsAggregate(
+                                   context, *b_table.Value(), clean_tlcs, idx,
+                                   *load_preds_ptr, relations, absorbed,
+                                   predicates, outer, ctes, fusion)));
+              if (direct_tlcs_star.has_value()) {
+                if (pushed_projection_applied != nullptr) {
+                  *pushed_projection_applied = false;
+                }
+                return std::move(*direct_tlcs_star);
+              }
+            }
+          }
+        }
+      }
+    }
+
     if (tuple_filter == nullptr && !deferred_probe_rel.has_value() &&
         post_load_exists_predicates[idx].empty() &&
         (is_large_fact(idx) || load_preds_ptr->empty()) && fusion != nullptr &&
@@ -5129,6 +5225,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         }
       }
     }
+
     // Fused grouping consumes columnar join inputs even when its final output
     // is row-oriented. Keep base scans in that representation as well.
     const bool fusion_columnar = fusion != nullptr && fusion->eligible &&

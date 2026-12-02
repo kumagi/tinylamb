@@ -41,6 +41,15 @@ struct PaxIntRangePred {
   int64_t hi{0};
 };
 
+// Dense bitset membership predicate (e.g. join RuntimeFilterGroup):
+// value `v` matches iff `(uint64_t)(v - lo) < span` and bit `v - lo` is set
+// in `bits`.
+struct PaxDenseBitsetPred {
+  int64_t lo{0};
+  uint64_t span{0};
+  const uint64_t* bits{nullptr};
+};
+
 // Equality / IN-list predicate on a VARCHAR column (evaluated in the
 // compressed OpDict/Dict code domain with zero string decoding per row).
 struct PaxVarcharInPred {
@@ -271,6 +280,228 @@ class PaxCompressedJit {
       const PaxNativeGrid& grid, std::span<const PaxIntRangePred> int_preds,
       std::span<const PaxDoubleRangePred> dbl_preds,
       std::span<const PaxVarcharInPred> str_preds, int threads = 1);
+
+  // Direct compressed-domain evaluation over a single serialized
+  // `kPaxNativeNumeric` block (e.g. `.tlcs` mmap bytes), writing/ANDing the
+  // per-row bitmask into `mask_words` (`(row_count + 63) / 64` words) without
+  // full column decompression. Returns false only if `raw_bytes` is malformed.
+  [[nodiscard]] static bool FilterDenseBitsetNativeBlock(
+      std::span<const uint8_t> raw_bytes, uint32_t row_count,
+      const PaxDenseBitsetPred& pred, bool and_mode, uint64_t* mask_words,
+      uint32_t* alive_out, PaxJitStats* stats = nullptr);
+
+  [[nodiscard]] static bool FilterRangeNativeBlock(
+      std::span<const uint8_t> raw_bytes, uint32_t row_count,
+      const PaxIntRangePred& pred, bool and_mode, uint64_t* mask_words,
+      uint32_t* alive_out, PaxJitStats* stats = nullptr);
+
+  // Zero-copy reference to a single compressed numeric column block
+  // (`kPaxNativeNumeric`, `kFor`, or `kNarrowDict`) for compressed-domain
+  // star-join + grouped aggregation without full-table materialization.
+  struct CompressedColRef {
+    enum class Kind : uint8_t { kPaxNative = 0, kFor = 1, kNarrowDict = 2 };
+    Kind kind{Kind::kPaxNative};
+    std::span<const uint8_t> raw_bytes;
+    std::span<const uint8_t> nulls_bytes;
+    const int64_t* dict_entries{nullptr};
+    size_t dict_size{0};
+    int64_t for_base{0};
+    uint8_t for_width{0};
+    uint8_t const_code{0};
+    bool is_const_code{false};
+    bool has_null{false};
+  };
+
+  struct Star2DimAggSpec {
+    static constexpr uint32_t kAbsentSlot = 0xFFFFFFFFU;
+    static constexpr size_t kMaxAggs = 4;
+    static constexpr size_t kMaxExtraDims = 3;
+
+    struct ExtraDimRef {
+      CompressedColRef fk;
+      int64_t min_pk{0};
+      uint64_t span{0};
+      // Exactly one of `lut` (when dimension contributes group keys) or
+      // `bits` (semi-filter-only dimension, 1 bit/PK) is non-null.
+      const uint32_t* lut{nullptr};
+      const uint64_t* bits{nullptr};
+    };
+
+    // Dimension 0: `lut0[fk0 - min0]` holds pre-scaled group offset or
+    // kAbsentSlot; or if `lut0 == nullptr`, `bits0` is a dense bitset (hit ->
+    // group offset 0).
+    CompressedColRef fk0;
+    int64_t min0{0};
+    uint64_t span0{0};
+    const uint32_t* lut0{nullptr};
+    const uint64_t* bits0{nullptr};
+    // Dimension 1: `lut1` or `bits1`.
+    CompressedColRef fk1;
+    int64_t min1{0};
+    uint64_t span1{0};
+    const uint32_t* lut1{nullptr};
+    const uint64_t* bits1{nullptr};
+    // Optional extra dimensions (2..4, total up to 5 dims = 6-table star).
+    uint32_t num_extra_dims{0};
+    std::array<ExtraDimRef, kMaxExtraDims> extra_dims{};
+    // Optional local closed-range predicate on an INT64 column.
+    bool has_local_range{false};
+    bool local_range_same_as_agg0{false};
+    CompressedColRef local_range_col;
+    int64_t local_lo{0};
+    int64_t local_hi{0};
+    // 1..4 aggregates: 0=COUNT(*), 1=COUNT(col), 2=SUM/AVG(INT64),
+    // 3=SUM/AVG(DOUBLE).
+    uint32_t num_aggs{0};
+    std::array<uint8_t, kMaxAggs> agg_kind{0, 0, 0, 0};
+    std::array<CompressedColRef, kMaxAggs> agg_cols{};
+    uint32_t dense_groups{0};
+  };
+
+  struct Star2DimAggState {
+    __extension__ using Int128 = __int128;
+    uint8_t* seen{nullptr};
+    std::array<uint64_t*, Star2DimAggSpec::kMaxAggs> cnt{};
+    std::array<Int128*, Star2DimAggSpec::kMaxAggs> sum_i{};
+    std::array<Int128*, Star2DimAggSpec::kMaxAggs> pos_i{};
+    std::array<Int128*, Star2DimAggSpec::kMaxAggs> neg_i{};
+    std::array<double*, Star2DimAggSpec::kMaxAggs> sum_d{};
+    uint64_t matched_rows{0};
+  };
+
+  // Fuses 2..5-dim dense LUT/bitset star-join + optional local INT64 range
+  // filter + 1..4 COUNT/SUM/AVG (including ALP compressed-mantissa DOUBLE)
+  // directly over compressed TLCS column blocks. Returns false if non-finite
+  // DOUBLE or malformed input requires fallback.
+  [[nodiscard]] static bool FusedStar2DimAggBlock(uint32_t row_count,
+                                                  const Star2DimAggSpec& spec,
+                                                  Star2DimAggState* state);
+
+  // Precomputed bit-parallel Shift-And automaton for compressed-domain
+  // substring / LIKE `%...%` search (literals + optional `_` single-char
+  // wildcards, 1 <= len <= 63) directly over `kPaxNativeVarChar` blocks
+  // (`kDStream`, `kDict`, `kOpDict`, `kConst`).
+  struct CompiledContainsDfa {
+    std::string pattern;
+    uint32_t len{0};
+    bool has_wildcard{false};
+    uint64_t win_bit{0};
+    // `char_mask[byte]` has bit `i` set iff `pattern[i] == byte` or
+    // (`has_wildcard && pattern[i] == '_'`).
+    std::array<uint64_t, 256> char_mask{};
+
+    // Compiles a plain substring (`allow_underscore_wildcard=false`) or an
+    // unescaped LIKE body from `%body%` (`allow_underscore_wildcard=true`,
+    // rejecting patterns containing `%` or `\`).
+    [[nodiscard]] static std::optional<CompiledContainsDfa> Compile(
+        std::string_view body, bool allow_underscore_wildcard = false);
+  };
+
+  using VarCharGroupEmitFn = void (*)(void* ctx, std::string_view key,
+                                      uint64_t count);
+
+  // Evaluates `WHERE col LIKE '%needle%'` + `GROUP BY col, COUNT(*)` directly
+  // on a `kPaxNativeVarChar` block without decompressing non-matching rows.
+  // Returns false if an unsupported scheme or malformed block requires
+  // fallback.
+  [[nodiscard]] static bool GroupedVarCharContainsCountBlock(
+      std::span<const uint8_t> raw_bytes, std::span<const uint8_t> nulls_bytes,
+      bool has_null, uint32_t row_count, const CompiledContainsDfa& dfa,
+      void* emit_ctx, VarCharGroupEmitFn emit_fn);
+
+  // Peeks the `PaxChunk::Scheme` of the first sub-region in a serialized
+  // `kPaxNativeNumeric` / `kPaxNativeVarChar` block (returns `kPlain` if empty
+  // or malformed).
+  [[nodiscard]] static PaxChunk::Scheme PeekFirstSubRegionScheme(
+      std::span<const uint8_t> raw_bytes, uint32_t row_count);
+
+  // Spec & state for compressed-domain 2-key grouped DOUBLE SUM/AVG where:
+  //   - Key 0 is a low-cardinality VARCHAR column (`kNarrowDict` or
+  //     `kPaxNativeVarChar` with `kDict`/`kOpDict`/`kDictX`/`kConst`)
+  //   - Key 1 is a `kPaxNativeVarChar` `kTemplate` (scheme 64) column with 1
+  //     fixed-width digit plane (`nseg == 1`, `nexc == 0`, `width <= 4`)
+  //   - Optional closed-range INT64/DATE filter (`kArith` O(1) slice or
+  //     general compressed fallback)
+  //   - Aggregate is `SUM(DOUBLE)` / `AVG(DOUBLE)` (`kAlp` compressed-mantissa
+  //     integer accumulation directly into dense `gid = k0 * sym_span + k1`!)
+  struct TemplateTwoKeyAggSpec {
+    // Key 0: either `kNarrowDict` (`k0_is_pax_native == false`) or
+    // `kPaxNativeVarChar` (`k0_is_pax_native == true`).
+    std::span<const uint8_t> k0_bytes;
+    std::span<const uint8_t> k0_nulls;
+    uint8_t k0_const_code{0};
+    bool k0_is_const{false};
+    bool k0_is_pax_native{false};
+    bool k0_has_null{false};
+    uint32_t k0_dict_size{0};
+    // Key 1: kPaxNativeVarChar (`kTemplate`, 1 digit segment).
+    std::span<const uint8_t> k1_bytes;
+    std::span<const uint8_t> k1_nulls;
+    bool k1_has_null{false};
+    // Optional INT64/DATE closed-range filter.
+    bool has_filter{false};
+    CompressedColRef filter_col;
+    int64_t filter_lo{0};
+    int64_t filter_hi{0};
+    // DOUBLE aggregate column (`kPaxNativeNumeric`, e.g. `kAlp`).
+    CompressedColRef agg_col;
+  };
+
+  struct TemplateTwoKeyAggState {
+    bool skeleton_initialized{false};
+    std::string lit0;
+    std::string lit1;
+    uint32_t width{0};
+    uint32_t sym_span{0};  // 10^width (<= 10000)
+    uint32_t dict0_size{0};
+    std::vector<std::string> dict0_strings;
+    std::vector<uint64_t> cnt;
+    std::vector<double> sum_d;
+    uint64_t matched_rows{0};
+  };
+
+  [[nodiscard]] static bool FusedTemplateTwoKeyDoubleAggBlock(
+      uint32_t row_count, const TemplateTwoKeyAggSpec& spec,
+      TemplateTwoKeyAggState* state);
+
+  // Spec & state for compressed-domain single-key grouped aggregation where:
+  //   - Key 0 is a `kPaxNativeVarChar` `kTemplate` (scheme 64) column with 1
+  //     digit plane (`nseg == 1`, `nexc == 0`, fixed width `1..6` or variable
+  //     width `width == 0`, integer values in `0..262143`).
+  //   - Optional INT64/DATE closed-range filter.
+  //   - Aggregate is `COUNT(*)`, `SUM(INT64)`, `SUM(DOUBLE)`, or `AVG(DOUBLE)`.
+  struct TemplateSingleKeyAggSpec {
+    enum class AggKind : uint8_t {
+      kCountStar = 0,
+      kSumInt64 = 1,
+      kSumDouble = 2,
+      kAvgDouble = 3,
+    };
+    std::span<const uint8_t> k0_bytes;
+    std::span<const uint8_t> k0_nulls;
+    bool k0_has_null{false};
+    bool has_filter{false};
+    CompressedColRef filter_col;
+    int64_t filter_lo{0};
+    int64_t filter_hi{0};
+    AggKind agg_kind{AggKind::kCountStar};
+    CompressedColRef agg_col;
+  };
+
+  struct TemplateSingleKeyAggState {
+    bool skeleton_initialized{false};
+    std::string lit0;
+    std::string lit1;
+    uint32_t width{0};
+    std::vector<uint64_t> cnt;
+    std::vector<int64_t> sum_i64;
+    std::vector<double> sum_d;
+    uint64_t matched_rows{0};
+  };
+
+  [[nodiscard]] static bool FusedTemplateSingleKeyAggBlock(
+      uint32_t row_count, const TemplateSingleKeyAggSpec& spec,
+      TemplateSingleKeyAggState* state);
 };
 
 }  // namespace tinylamb

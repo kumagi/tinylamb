@@ -1405,6 +1405,18 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       return std::move(*posting_band_agg);
     }
     ASSIGN_OR_RETURN(
+        std::optional<Relation>, weighted_sum,
+        TryExecuteFactLeftJoinWeightedSum(context, statement, inherited_ctes));
+    if (weighted_sum) {
+      return std::move(*weighted_sum);
+    }
+    ASSIGN_OR_RETURN(std::optional<Relation>, mem_scalar_agg,
+                     TryExecuteSingleTableMembershipScalarAgg(
+                         context, statement, inherited_ctes));
+    if (mem_scalar_agg) {
+      return std::move(*mem_scalar_agg);
+    }
+    ASSIGN_OR_RETURN(
         std::optional<Relation>, pushed,
         TryPushGroupedCteJoins(context, statement, inherited_ctes));
     if (pushed) {

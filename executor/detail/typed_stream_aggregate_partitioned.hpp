@@ -58,6 +58,17 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
     const PartitionedColumnarAggRequest& req,
     const KeyProjectionMap* precomputed_km = nullptr);
 
+// Compressed-domain 2-key VARCHAR (`kNarrowDict` / `kPaxNativeVarChar` x
+// `kTemplate` scheme 64) grouped DOUBLE SUM/AVG with optional `kArith` range
+// filter and `kAlp` mantissa accumulation (e.g. CostBench COST_Q4).
+StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
+    const PartitionedColumnarAggRequest& req);
+
+// Compressed-domain single-key VARCHAR (`kTemplate` scheme 64, 1 digit plane)
+// grouped COUNT(*)/SUM(INT64)/SUM(DOUBLE)/AVG(DOUBLE) (e.g. BigBench B1).
+StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
+    const PartitionedColumnarAggRequest& req);
+
 // Lean proof:
 // lean/TinylambOpt/ResearchProofs/MultiBlockLocalDictTwoStageAggregate.lean
 // (sound)

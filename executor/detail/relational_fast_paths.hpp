@@ -86,6 +86,22 @@ StatusOr<std::optional<Relation>> TryExecuteContiguousRevenueRuns(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes);
 
+// Fact LEFT/INNER JOIN small unique-key dim with scalar `SUM(fact.v *
+// f(fact.k, dim.*))`: pre-evaluates `f(k, dim[k])` once per bounded key `k`
+// and runs a parallel zero-materialization scan over `fact`'s `LSTableStore`
+// (e.g. PBench PB_4).
+StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes);
+
+// Single-table scalar `COUNT(*)` / `SUM(int64)` with `IN` / `NOT IN`
+// `PrebuiltMembershipPredicate`s: runs parallel zero-materialization scan over
+// `LSTableStore` directly against `FlatIntSet` dense bitsets (e.g. Iceberg
+// ICE_2 / ICE_3 after JoinElimination).
+StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes);
+
 size_t FlattenableProjectionDepth(const SelectStatement& statement);
 
 StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
