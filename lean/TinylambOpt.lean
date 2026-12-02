@@ -1346,6 +1346,14 @@ import TinylambOpt.ProposedGoals.BenchmarkRematch.AnalyticsAndCloudBI
 import TinylambOpt.ResearchGoals.SF30ScalingAndJoinCliffs
 import TinylambOpt.ResearchProofs.SF30ScalingAndJoinCliffs
 
+-- PaxChunk / LSTable 67-encoding compression, null-bitmap, and branchless JIT goals.
+import TinylambOpt.ResearchGoals.PaxChunk
+import TinylambOpt.ResearchProofs.PaxChunk.NullAndMaskSemantics
+import TinylambOpt.ResearchProofs.PaxChunk.FixedWidthBranchless
+import TinylambOpt.ResearchProofs.PaxChunk.DictionaryAndLutLowering
+import TinylambOpt.ResearchProofs.PaxChunk.ExceptionPatchTwoPass
+import TinylambOpt.ResearchProofs.PaxChunk.FloatBitOrderAndJoinProbe
+
 /-!
 This module exposes the project’s formal models, proofs, and counterexamples. SQL
 rewrite and execution claims enter the project build through these imports.
