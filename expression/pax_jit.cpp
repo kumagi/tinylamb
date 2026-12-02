@@ -22,6 +22,8 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
+#include "table/pax_chunk/pax_chunk_internal.hpp"
+#include "table/tlcs_compression.hpp"
 
 #ifdef TINYLAMB_HAS_LLVM
 #pragma GCC diagnostic push
@@ -50,33 +52,10 @@ namespace tinylamb {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-inline uint16_t ReadBE16(const char* p) noexcept {
-  uint16_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return be16toh(v);
-}
-
-inline uint32_t ReadBE32(const char* p) noexcept {
-  uint32_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return be32toh(v);
-}
-
-inline uint64_t ReadBE64(const char* p) noexcept {
-  uint64_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return be64toh(v);
-}
-
-inline int BitsNeeded(uint64_t maxv) noexcept {
-  int w = 0;
-  while (maxv != 0) {
-    ++w;
-    maxv >>= 1;
-  }
-  return w;
-}
+using pax_detail::BitsNeeded;
+using pax_detail::ReadBE16;
+using pax_detail::ReadBE32;
+using pax_detail::ReadBE64;
 
 // Normalized closed interval [lo, hi] in signed int64 space.
 struct ClosedRange {
@@ -2810,6 +2789,839 @@ ForBpMaskFn GetForBpMaskKernel(uint32_t bpv, bool and_mode,
         owner->fn_ptr = sym->toPtr<void*>();
         return owner;
       }));
+}
+
+using BitWeaveDenseBitsetFn = uint32_t (*)(
+    const uint8_t* payload, uint32_t n, uint32_t safe_n, uint64_t base_minus_lo,
+    uint64_t span, const uint64_t* rf_bits, uint64_t* mask_words);
+
+using ForBpDenseBitsetFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
+                                        uint64_t base_minus_lo, uint64_t span,
+                                        const uint64_t* rf_bits,
+                                        uint64_t* mask_words);
+
+using PlainDenseBitsetFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
+                                        uint64_t lo_u, uint64_t span,
+                                        const uint64_t* rf_bits,
+                                        uint64_t* mask_words);
+
+using BitWeaveLutLookupFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
+                                         uint32_t safe_n,
+                                         uint64_t base_minus_min, uint64_t span,
+                                         const uint32_t* lut, uint32_t* out_g);
+
+BitWeaveLutLookupFn GetBitWeaveLutLookupKernel(uint32_t w, double* compile_ms) {
+  const uint64_t key = 0x2200ULL | static_cast<uint64_t>(w);
+  static thread_local std::unordered_map<uint64_t, BitWeaveLutLookupFn>
+      tl_cache;
+  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
+    return it->second;
+  }
+  auto fn_out = reinterpret_cast<BitWeaveLutLookupFn>(
+      LookupUniversalKernelCached(key, compile_ms, [w]() {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = std::make_unique<llvm::Module>("pax_bw_lut", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i32, {ptr_ty, i32, i32, i64, i64, ptr_ty, ptr_ty}, false);
+        auto* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "bw_lut", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
+        fn->addParamAttr(5, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(6, llvm::Attribute::NoAlias);
+
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+        auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+        auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+        auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+
+        b.SetInsertPoint(entry);
+        auto* arg_pay = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_bm = fn->getArg(3);
+        auto* arg_span = fn->getArg(4);
+        auto* arg_lut = fn->getArg(5);
+        auto* arg_out = fn->getArg(6);
+        auto* fast_lim = b.CreateSelect(b.CreateICmpULT(arg_safe_n, arg_n),
+                                        arg_safe_n, arg_n);
+        b.CreateBr(fast_hdr);
+
+        auto emit_lut_step = [&](llvm::Value* row, llvm::Value* u,
+                                 llvm::Value* alive_in) -> llvm::Value* {
+          auto* off = b.CreateAdd(u, arg_bm);
+          auto* in_rng = b.CreateICmpULT(off, arg_span);
+          auto* safe_off = b.CreateSelect(in_rng, off, b.getInt64(0));
+          auto* g_raw =
+              b.CreateLoad(i32, b.CreateInBoundsGEP(i32, arg_lut, safe_off));
+          auto* g = b.CreateSelect(in_rng, g_raw, b.getInt32(0xFFFFFFFFU));
+          b.CreateStore(g, b.CreateInBoundsGEP(i32, arg_out, row));
+          auto* hit = b.CreateICmpNE(g, b.getInt32(0xFFFFFFFFU));
+          return b.CreateAdd(alive_in, b.CreateZExt(hit, i32));
+        };
+
+        b.SetInsertPoint(fast_hdr);
+        auto* fi = b.CreatePHI(i64, 2);
+        auto* falive = b.CreatePHI(i32, 2);
+        fi->addIncoming(b.getInt64(0), entry);
+        falive->addIncoming(b.getInt32(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(fi, fast_lim), fast_body, tail_hdr);
+
+        b.SetInsertPoint(fast_body);
+        auto* fu = EmitFastUnpackMsb(b, mod.get(), arg_pay, fi, w);
+        auto* fnext_alive = emit_lut_step(fi, fu, falive);
+        fi->addIncoming(b.CreateAdd(fi, b.getInt64(1)), fast_body);
+        falive->addIncoming(fnext_alive, fast_body);
+        b.CreateBr(fast_hdr);
+
+        b.SetInsertPoint(tail_hdr);
+        auto* ti = b.CreatePHI(i64, 2);
+        auto* talive = b.CreatePHI(i32, 2);
+        ti->addIncoming(fast_lim, fast_hdr);
+        talive->addIncoming(falive, fast_hdr);
+        b.CreateCondBr(b.CreateICmpULT(ti, arg_n), tail_body, exit_bb);
+
+        b.SetInsertPoint(tail_body);
+        auto* tu = EmitSafeUnpackMsb(b, arg_pay, ti, w);
+        auto* tnext_alive = emit_lut_step(ti, tu, talive);
+        auto* tlatch = b.GetInsertBlock();
+        ti->addIncoming(b.CreateAdd(ti, b.getInt64(1)), tlatch);
+        talive->addIncoming(tnext_alive, tlatch);
+        b.CreateBr(tail_hdr);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateRet(talive);
+
+        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
+        if (!jit) return std::shared_ptr<KernelOwner>();
+        auto sym = jit->lookup("bw_lut");
+        if (!sym) {
+          llvm::consumeError(sym.takeError());
+          return std::shared_ptr<KernelOwner>();
+        }
+        auto owner = std::make_shared<KernelOwner>();
+        owner->jit = std::move(jit);
+        owner->fn_ptr = sym->toPtr<void*>();
+        return owner;
+      }));
+  if (fn_out != nullptr) tl_cache.emplace(key, fn_out);
+  return fn_out;
+}
+
+using BitWeaveRangeCollectFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
+                                            uint32_t safe_n, int64_t base,
+                                            uint64_t u_lo, uint64_t u_span,
+                                            const uint8_t* nulls_sub,
+                                            uint32_t* out_rows,
+                                            int64_t* out_vals);
+
+// Branchless LLVM ORC JIT kernel for `kBitWeave` local closed-range filter +
+// value collect (e.g. TPC-DS DS_INV `inv_quantity_on_hand BETWEEN 100 AND 500`,
+// ~40% selectivity where branching causes massive branch mispredictions).
+// Callers must size `out_rows` and `out_vals` to at least `n + 1` elements.
+BitWeaveRangeCollectFn GetBitWeaveRangeCollectKernel(uint32_t w, bool nullable,
+                                                     double* compile_ms) {
+  const uint64_t key =
+      0x2400ULL | (static_cast<uint64_t>(w) << 1) | (nullable ? 1ULL : 0ULL);
+  static thread_local std::unordered_map<uint64_t, BitWeaveRangeCollectFn>
+      tl_cache;
+  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
+    return it->second;
+  }
+  auto fn_out = reinterpret_cast<BitWeaveRangeCollectFn>(
+      LookupUniversalKernelCached(key, compile_ms, [w, nullable]() {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = std::make_unique<llvm::Module>("pax_bw_rng_collect", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        auto* i8 = b.getInt8Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i32, {ptr_ty, i32, i32, i64, i64, i64, ptr_ty, ptr_ty, ptr_ty},
+            false);
+        auto* fn =
+            llvm::Function::Create(fn_ty, llvm::Function::ExternalLinkage,
+                                   "bw_rng_collect", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(7, llvm::Attribute::NoAlias);
+        fn->addParamAttr(8, llvm::Attribute::NoAlias);
+
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+        auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+        auto* tail_hdr = llvm::BasicBlock::Create(*ctx, "tail.hdr", fn);
+        auto* tail_body = llvm::BasicBlock::Create(*ctx, "tail.body", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+
+        b.SetInsertPoint(entry);
+        auto* arg_pay = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_base = fn->getArg(3);
+        auto* arg_ulo = fn->getArg(4);
+        auto* arg_uspan = fn->getArg(5);
+        auto* arg_nulls = fn->getArg(6);
+        auto* arg_rows = fn->getArg(7);
+        auto* arg_vals = fn->getArg(8);
+        auto* fast_lim = b.CreateSelect(b.CreateICmpULT(arg_safe_n, arg_n),
+                                        arg_safe_n, arg_n);
+        b.CreateBr(fast_hdr);
+
+        auto emit_step = [&](llvm::Value* row, llvm::Value* u,
+                             llvm::Value* cnt_in) -> llvm::Value* {
+          auto* in_rng = b.CreateICmpULE(b.CreateSub(u, arg_ulo), arg_uspan);
+          llvm::Value* hit = in_rng;
+          if (nullable) {
+            auto* nb =
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, arg_nulls, row));
+            hit = b.CreateAnd(in_rng, b.CreateICmpEQ(nb, b.getInt8(0)));
+          }
+          // Branchless speculative store + conditional count increment!
+          auto* cnt64 = b.CreateZExt(cnt_in, i64);
+          b.CreateStore(b.CreateTrunc(row, i32),
+                        b.CreateInBoundsGEP(i32, arg_rows, cnt64));
+          b.CreateStore(b.CreateAdd(arg_base, u),
+                        b.CreateInBoundsGEP(i64, arg_vals, cnt64));
+          return b.CreateAdd(cnt_in, b.CreateZExt(hit, i32));
+        };
+
+        b.SetInsertPoint(fast_hdr);
+        auto* fi = b.CreatePHI(i64, 2);
+        auto* fcnt = b.CreatePHI(i32, 2);
+        fi->addIncoming(b.getInt64(0), entry);
+        fcnt->addIncoming(b.getInt32(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(fi, fast_lim), fast_body, tail_hdr);
+
+        b.SetInsertPoint(fast_body);
+        auto* fu = EmitFastUnpackMsb(b, mod.get(), arg_pay, fi, w);
+        auto* fcnt_next = emit_step(fi, fu, fcnt);
+        fi->addIncoming(b.CreateAdd(fi, b.getInt64(1)), fast_body);
+        fcnt->addIncoming(fcnt_next, fast_body);
+        b.CreateBr(fast_hdr);
+
+        b.SetInsertPoint(tail_hdr);
+        auto* ti = b.CreatePHI(i64, 2);
+        auto* tcnt = b.CreatePHI(i32, 2);
+        ti->addIncoming(fast_lim, fast_hdr);
+        tcnt->addIncoming(fcnt, fast_hdr);
+        b.CreateCondBr(b.CreateICmpULT(ti, arg_n), tail_body, exit_bb);
+
+        b.SetInsertPoint(tail_body);
+        auto* tu = EmitSafeUnpackMsb(b, arg_pay, ti, w);
+        auto* tcnt_next = emit_step(ti, tu, tcnt);
+        auto* tlatch = b.GetInsertBlock();
+        ti->addIncoming(b.CreateAdd(ti, b.getInt64(1)), tlatch);
+        tcnt->addIncoming(tcnt_next, tlatch);
+        b.CreateBr(tail_hdr);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateRet(tcnt);
+
+        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
+        if (!jit) return std::shared_ptr<KernelOwner>();
+        auto sym = jit->lookup("bw_rng_collect");
+        if (!sym) {
+          llvm::consumeError(sym.takeError());
+          return std::shared_ptr<KernelOwner>();
+        }
+        auto owner = std::make_shared<KernelOwner>();
+        owner->jit = std::move(jit);
+        owner->fn_ptr = sym->toPtr<void*>();
+        return owner;
+      }));
+  if (fn_out != nullptr) tl_cache.emplace(key, fn_out);
+  return fn_out;
+}
+
+using BitWeaveAlpAggFn = void (*)(const uint8_t* payload, uint32_t safe_n,
+                                  int64_t base, const uint32_t* hit_rows,
+                                  const uint32_t* hit_gids, uint32_t nhit,
+                                  const uint8_t* nulls_sub, int64_t* alp_m_sum,
+                                  uint8_t* alp_mark, uint32_t* alp_touched,
+                                  uint32_t* touched_cnt, uint64_t* cnt_p);
+
+// LLVM ORC JIT kernel for ALP DOUBLE compressed-domain mantissa accumulation
+// (kAlp with kBitWeave backend, nexc == 0): unpacks `w`-bit mantissas directly
+// into integer `alp_m_sum[gid]` with zero double conversion per row.
+BitWeaveAlpAggFn GetBitWeaveAlpMantissaAggKernel(uint32_t w, bool nullable,
+                                                 double* compile_ms) {
+  const uint64_t key =
+      0x2300ULL | (static_cast<uint64_t>(w) << 1) | (nullable ? 1ULL : 0ULL);
+  static thread_local std::unordered_map<uint64_t, BitWeaveAlpAggFn> tl_cache;
+  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
+    return it->second;
+  }
+  auto fn_out = reinterpret_cast<BitWeaveAlpAggFn>(
+      LookupUniversalKernelCached(key, compile_ms, [w, nullable]() {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = std::make_unique<llvm::Module>("pax_bw_alp_agg", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        auto* void_ty = b.getVoidTy();
+        auto* i8 = b.getInt8Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            void_ty,
+            {ptr_ty, i32, i64, ptr_ty, ptr_ty, i32, ptr_ty, ptr_ty, ptr_ty,
+             ptr_ty, ptr_ty, ptr_ty},
+            false);
+        auto* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "bw_alp_agg", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(3, llvm::Attribute::NoAlias);
+        fn->addParamAttr(3, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(4, llvm::Attribute::NoAlias);
+        fn->addParamAttr(4, llvm::Attribute::ReadOnly);
+
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop.hdr", fn);
+        auto* null_chk =
+            nullable ? llvm::BasicBlock::Create(*ctx, "null.chk", fn) : nullptr;
+        auto* row_disp = llvm::BasicBlock::Create(*ctx, "row.disp", fn);
+        auto* row_fast = llvm::BasicBlock::Create(*ctx, "row.fast", fn);
+        auto* row_safe = llvm::BasicBlock::Create(*ctx, "row.safe", fn);
+        auto* row_acc = llvm::BasicBlock::Create(*ctx, "row.acc", fn);
+        auto* mark_new = llvm::BasicBlock::Create(*ctx, "mark.new", fn);
+        auto* loop_next = llvm::BasicBlock::Create(*ctx, "loop.next", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+
+        b.SetInsertPoint(entry);
+        auto* arg_pay = fn->getArg(0);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_base = fn->getArg(2);
+        auto* arg_rows = fn->getArg(3);
+        auto* arg_gids = fn->getArg(4);
+        auto* arg_nhit = b.CreateZExt(fn->getArg(5), i64);
+        auto* arg_nulls = fn->getArg(6);
+        auto* arg_msum = fn->getArg(7);
+        auto* arg_mark = fn->getArg(8);
+        auto* arg_touched = fn->getArg(9);
+        auto* arg_tcnt = fn->getArg(10);
+        auto* arg_cnt = fn->getArg(11);
+        auto* init_tc = b.CreateLoad(i32, arg_tcnt);
+        b.CreateBr(loop_hdr);
+
+        b.SetInsertPoint(loop_hdr);
+        auto* ji = b.CreatePHI(i64, 2);
+        auto* tc = b.CreatePHI(i32, 2);
+        ji->addIncoming(b.getInt64(0), entry);
+        tc->addIncoming(init_tc, entry);
+        b.CreateCondBr(b.CreateICmpULT(ji, arg_nhit),
+                       nullable ? null_chk : row_disp, exit_bb);
+
+        llvm::Value* r64 = nullptr;
+        if (nullable) {
+          b.SetInsertPoint(null_chk);
+          r64 = b.CreateZExt(
+              b.CreateLoad(i32, b.CreateInBoundsGEP(i32, arg_rows, ji)), i64);
+          auto* nb = b.CreateLoad(i8, b.CreateInBoundsGEP(i8, arg_nulls, r64));
+          b.CreateCondBr(b.CreateICmpNE(nb, b.getInt8(0)), loop_next, row_disp);
+        }
+
+        b.SetInsertPoint(row_disp);
+        if (!nullable) {
+          r64 = b.CreateZExt(
+              b.CreateLoad(i32, b.CreateInBoundsGEP(i32, arg_rows, ji)), i64);
+        }
+        b.CreateCondBr(b.CreateICmpULT(r64, arg_safe_n), row_fast, row_safe);
+
+        b.SetInsertPoint(row_fast);
+        auto* uf = EmitFastUnpackMsb(b, mod.get(), arg_pay, r64, w);
+        b.CreateBr(row_acc);
+
+        b.SetInsertPoint(row_safe);
+        auto* us = EmitSafeUnpackMsb(b, arg_pay, r64, w);
+        auto* safe_latch = b.GetInsertBlock();
+        b.CreateBr(row_acc);
+
+        b.SetInsertPoint(row_acc);
+        auto* uval = b.CreatePHI(i64, 2);
+        uval->addIncoming(uf, row_fast);
+        uval->addIncoming(us, safe_latch);
+        auto* mval = b.CreateAdd(arg_base, uval);
+        auto* gid32 = b.CreateLoad(i32, b.CreateInBoundsGEP(i32, arg_gids, ji));
+        auto* gid64 = b.CreateZExt(gid32, i64);
+        auto* mp = b.CreateInBoundsGEP(i64, arg_msum, gid64);
+        b.CreateStore(b.CreateAdd(b.CreateLoad(i64, mp), mval), mp);
+        auto* cp = b.CreateInBoundsGEP(i64, arg_cnt, gid64);
+        b.CreateStore(b.CreateAdd(b.CreateLoad(i64, cp), b.getInt64(1)), cp);
+        auto* mkp = b.CreateInBoundsGEP(i8, arg_mark, gid64);
+        auto* mkv = b.CreateLoad(i8, mkp);
+        b.CreateCondBr(b.CreateICmpEQ(mkv, b.getInt8(0)), mark_new, loop_next);
+
+        b.SetInsertPoint(mark_new);
+        b.CreateStore(b.getInt8(1), mkp);
+        b.CreateStore(gid32, b.CreateInBoundsGEP(i32, arg_touched,
+                                                 b.CreateZExt(tc, i64)));
+        auto* tc_inc = b.CreateAdd(tc, b.getInt32(1));
+        b.CreateBr(loop_next);
+
+        b.SetInsertPoint(loop_next);
+        auto* tc_next = b.CreatePHI(i32, nullable ? 3 : 2);
+        if (nullable) {
+          tc_next->addIncoming(tc, null_chk);
+        }
+        tc_next->addIncoming(tc, row_acc);
+        tc_next->addIncoming(tc_inc, mark_new);
+        ji->addIncoming(b.CreateAdd(ji, b.getInt64(1)), loop_next);
+        tc->addIncoming(tc_next, loop_next);
+        b.CreateBr(loop_hdr);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateStore(tc, arg_tcnt);
+        b.CreateRetVoid();
+
+        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
+        if (!jit) return std::shared_ptr<KernelOwner>();
+        auto sym = jit->lookup("bw_alp_agg");
+        if (!sym) {
+          llvm::consumeError(sym.takeError());
+          return std::shared_ptr<KernelOwner>();
+        }
+        auto owner = std::make_shared<KernelOwner>();
+        owner->jit = std::move(jit);
+        owner->fn_ptr = sym->toPtr<void*>();
+        return owner;
+      }));
+  if (fn_out != nullptr) tl_cache.emplace(key, fn_out);
+  return fn_out;
+}
+
+// Emits branchless `off < span && ((rf_bits[off >> 6] >> (off & 63)) & 1) !=
+// 0`. Since callers only invoke this when `span > 0`, `rf_bits[0]` is always
+// valid, so clamping `widx` to 0 via `select` (CMOV) avoids out-of-bounds loads
+// while eliminating every branch misprediction inside the 64-row JIT inner
+// loop.
+llvm::Value* EmitDenseBitsetHit(llvm::IRBuilder<>& b,
+                                llvm::LLVMContext& /*ctx*/,
+                                llvm::Function* /*fn*/, llvm::Value* off,
+                                llvm::Value* span, llvm::Value* rf_bits,
+                                const char* /*tag*/) {
+  auto* i64 = b.getInt64Ty();
+  llvm::Value* in_range = b.CreateICmpULT(off, span);
+  llvm::Value* widx = b.CreateLShr(off, b.getInt64(6));
+  llvm::Value* safe_widx = b.CreateSelect(in_range, widx, b.getInt64(0));
+  llvm::Value* wptr = b.CreateInBoundsGEP(i64, rf_bits, safe_widx);
+  llvm::Value* rfw = b.CreateLoad(i64, wptr);
+  llvm::Value* bidx = b.CreateAnd(off, b.getInt64(63));
+  llvm::Value* bit = b.CreateAnd(b.CreateLShr(rfw, bidx), b.getInt64(1));
+  llvm::Value* bit_set = b.CreateICmpNE(bit, b.getInt64(0));
+  return b.CreateAnd(in_range, bit_set);
+}
+
+BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
+                                                   double* compile_ms) {
+  const uint64_t key =
+      0x2000ULL | (static_cast<uint64_t>(w) << 1) | (and_mode ? 1ULL : 0ULL);
+  static thread_local std::unordered_map<uint64_t, BitWeaveDenseBitsetFn>
+      tl_cache;
+  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
+    return it->second;
+  }
+  auto fn_out = reinterpret_cast<BitWeaveDenseBitsetFn>(
+      LookupUniversalKernelCached(key, compile_ms, [w, and_mode]() {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = std::make_unique<llvm::Module>("pax_bw_rf_mask", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* fn_ty = llvm::FunctionType::get(
+            i32, {ptr_ty, i32, i32, i64, i64, ptr_ty, ptr_ty}, false);
+        auto* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "bw_rf_mask", mod.get());
+        fn->addParamAttr(0, llvm::Attribute::NoAlias);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(5, llvm::Attribute::NoAlias);
+        fn->addParamAttr(5, llvm::Attribute::ReadOnly);
+        fn->addParamAttr(6, llvm::Attribute::NoAlias);
+
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
+        auto* word_check = llvm::BasicBlock::Create(*ctx, "word.check", fn);
+        auto* word_store = llvm::BasicBlock::Create(*ctx, "word.store", fn);
+        auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+
+        b.SetInsertPoint(entry);
+        auto* arg_payload = fn->getArg(0);
+        auto* arg_n = b.CreateZExt(fn->getArg(1), i64);
+        auto* arg_safe_n = b.CreateZExt(fn->getArg(2), i64);
+        auto* arg_bmlo = fn->getArg(3);
+        auto* arg_span = fn->getArg(4);
+        auto* arg_rf = fn->getArg(5);
+        auto* arg_mask = fn->getArg(6);
+        auto* ctpop64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
+        auto* nwords =
+            b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+        b.CreateBr(word_hdr);
+
+        b.SetInsertPoint(word_hdr);
+        auto* wi = b.CreatePHI(i64, 2);
+        auto* total_alive = b.CreatePHI(i64, 2);
+        wi->addIncoming(b.getInt64(0), entry);
+        total_alive->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_check, exit_bb);
+
+        b.SetInsertPoint(word_check);
+        auto* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
+        auto* row_base = b.CreateShl(wi, b.getInt64(6));
+
+        llvm::Value* final_word = nullptr;
+        llvm::BasicBlock* store_pred = nullptr;
+
+        if (and_mode) {
+          // Sparse AND path: skip zero words entirely; otherwise unpack ONLY
+          // set bits via cttz!
+          auto* cttz64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          auto* old_word = b.CreateLoad(i64, wptr);
+          auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "sbit.hdr", fn);
+          auto* bit_fast = llvm::BasicBlock::Create(*ctx, "sbit.fast", fn);
+          auto* bit_safe = llvm::BasicBlock::Create(*ctx, "sbit.safe", fn);
+          auto* bit_eval = llvm::BasicBlock::Create(*ctx, "sbit.eval", fn);
+          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
+                         bit_hdr);
+
+          b.SetInsertPoint(bit_hdr);
+          auto* rem_w = b.CreatePHI(i64, 2);
+          auto* acc_w = b.CreatePHI(i64, 2);
+          rem_w->addIncoming(old_word, word_check);
+          acc_w->addIncoming(b.getInt64(0), word_check);
+          auto* bi = b.CreateCall(cttz64, {rem_w, b.getInt1(true)});
+          auto* row = b.CreateAdd(row_base, bi);
+          b.CreateCondBr(b.CreateICmpULT(row, arg_safe_n), bit_fast, bit_safe);
+
+          b.SetInsertPoint(bit_fast);
+          auto* uf = EmitFastUnpackMsb(b, mod.get(), arg_payload, row, w);
+          b.CreateBr(bit_eval);
+
+          b.SetInsertPoint(bit_safe);
+          auto* us = EmitSafeUnpackMsb(b, arg_payload, row, w);
+          auto* safe_latch = b.GetInsertBlock();
+          b.CreateBr(bit_eval);
+
+          b.SetInsertPoint(bit_eval);
+          auto* uval = b.CreatePHI(i64, 2);
+          uval->addIncoming(uf, bit_fast);
+          uval->addIncoming(us, safe_latch);
+          auto* off = b.CreateAdd(uval, arg_bmlo);
+          auto* hit =
+              EmitDenseBitsetHit(b, *ctx, fn, off, arg_span, arg_rf, "sbw");
+          auto* set_bit = b.CreateShl(b.CreateZExt(hit, i64), bi);
+          auto* next_acc = b.CreateOr(acc_w, set_bit);
+          auto* next_rem =
+              b.CreateAnd(rem_w, b.CreateSub(rem_w, b.getInt64(1)));
+          auto* eval_latch = b.GetInsertBlock();
+          rem_w->addIncoming(next_rem, eval_latch);
+          acc_w->addIncoming(next_acc, eval_latch);
+          b.CreateCondBr(b.CreateICmpNE(next_rem, b.getInt64(0)), bit_hdr,
+                         word_store);
+          final_word = next_acc;
+          store_pred = eval_latch;
+        } else {
+          auto* rem = b.CreateSub(arg_n, row_base);
+          auto* wlen = b.CreateSelect(b.CreateICmpULT(rem, b.getInt64(64)), rem,
+                                      b.getInt64(64));
+          auto* word_end = b.CreateAdd(row_base, b.getInt64(64));
+          auto* is_fast = b.CreateAnd(b.CreateICmpULE(word_end, arg_safe_n),
+                                      b.CreateICmpULE(word_end, arg_n));
+          auto* fast_hdr = llvm::BasicBlock::Create(*ctx, "fast.hdr", fn);
+          auto* fast_body = llvm::BasicBlock::Create(*ctx, "fast.body", fn);
+          auto* slow_hdr = llvm::BasicBlock::Create(*ctx, "slow.hdr", fn);
+          auto* slow_disp = llvm::BasicBlock::Create(*ctx, "slow.disp", fn);
+          auto* slow_fast = llvm::BasicBlock::Create(*ctx, "slow.fast", fn);
+          auto* slow_safe = llvm::BasicBlock::Create(*ctx, "slow.safe", fn);
+          auto* slow_eval = llvm::BasicBlock::Create(*ctx, "slow.eval", fn);
+          b.CreateCondBr(is_fast, fast_hdr, slow_hdr);
+
+          b.SetInsertPoint(fast_hdr);
+          auto* fbi = b.CreatePHI(i64, 2);
+          auto* facc = b.CreatePHI(i64, 2);
+          fbi->addIncoming(b.getInt64(0), word_check);
+          facc->addIncoming(b.getInt64(0), word_check);
+          b.CreateCondBr(b.CreateICmpULT(fbi, b.getInt64(64)), fast_body,
+                         word_store);
+
+          b.SetInsertPoint(fast_body);
+          auto* frow = b.CreateAdd(row_base, fbi);
+          auto* fu = EmitFastUnpackMsb(b, mod.get(), arg_payload, frow, w);
+          auto* foff = b.CreateAdd(fu, arg_bmlo);
+          auto* fhit =
+              EmitDenseBitsetHit(b, *ctx, fn, foff, arg_span, arg_rf, "fbw");
+          auto* fbit = b.CreateShl(b.CreateZExt(fhit, i64), fbi);
+          auto* flatch = b.GetInsertBlock();
+          fbi->addIncoming(b.CreateAdd(fbi, b.getInt64(1)), flatch);
+          facc->addIncoming(b.CreateOr(facc, fbit), flatch);
+          b.CreateBr(fast_hdr);
+
+          b.SetInsertPoint(slow_hdr);
+          auto* sbi = b.CreatePHI(i64, 2);
+          auto* sacc = b.CreatePHI(i64, 2);
+          sbi->addIncoming(b.getInt64(0), word_check);
+          sacc->addIncoming(b.getInt64(0), word_check);
+          auto* srow = b.CreateAdd(row_base, sbi);
+          b.CreateCondBr(b.CreateICmpULT(sbi, wlen), slow_disp, word_store);
+
+          b.SetInsertPoint(slow_disp);
+          b.CreateCondBr(b.CreateICmpULT(srow, arg_safe_n), slow_fast,
+                         slow_safe);
+
+          b.SetInsertPoint(slow_fast);
+          auto* suf = EmitFastUnpackMsb(b, mod.get(), arg_payload, srow, w);
+          b.CreateBr(slow_eval);
+
+          b.SetInsertPoint(slow_safe);
+          auto* sus = EmitSafeUnpackMsb(b, arg_payload, srow, w);
+          auto* ss_latch = b.GetInsertBlock();
+          b.CreateBr(slow_eval);
+
+          b.SetInsertPoint(slow_eval);
+          auto* su = b.CreatePHI(i64, 2);
+          su->addIncoming(suf, slow_fast);
+          su->addIncoming(sus, ss_latch);
+          auto* soff = b.CreateAdd(su, arg_bmlo);
+          auto* shit =
+              EmitDenseBitsetHit(b, *ctx, fn, soff, arg_span, arg_rf, "nbw");
+          auto* sbit = b.CreateShl(b.CreateZExt(shit, i64), sbi);
+          auto* slatch = b.GetInsertBlock();
+          sbi->addIncoming(b.CreateAdd(sbi, b.getInt64(1)), slatch);
+          sacc->addIncoming(b.CreateOr(sacc, sbit), slatch);
+          b.CreateBr(slow_hdr);
+
+          b.SetInsertPoint(word_store);
+          auto* merged_w = b.CreatePHI(i64, 2);
+          merged_w->addIncoming(facc, fast_hdr);
+          merged_w->addIncoming(sacc, slow_hdr);
+          final_word = merged_w;
+        }
+
+        if (and_mode) {
+          b.SetInsertPoint(word_store);
+          (void)store_pred;
+        }
+        b.CreateStore(final_word, wptr);
+        auto* pop = b.CreateCall(ctpop64, {final_word});
+        b.CreateBr(word_next);
+
+        b.SetInsertPoint(word_next);
+        auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
+        if (and_mode) {
+          add_alive->addIncoming(b.getInt64(0), word_check);
+        }
+        add_alive->addIncoming(pop, word_store);
+        wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+        total_alive->addIncoming(b.CreateAdd(total_alive, add_alive),
+                                 word_next);
+        b.CreateBr(word_hdr);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateRet(b.CreateTrunc(total_alive, i32));
+
+        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
+        if (!jit) return std::shared_ptr<KernelOwner>();
+        auto sym = jit->lookup("bw_rf_mask");
+        if (!sym) {
+          llvm::consumeError(sym.takeError());
+          return std::shared_ptr<KernelOwner>();
+        }
+        auto owner = std::make_shared<KernelOwner>();
+        owner->jit = std::move(jit);
+        owner->fn_ptr = sym->toPtr<void*>();
+        return owner;
+      }));
+  if (fn_out != nullptr) tl_cache.emplace(key, fn_out);
+  return fn_out;
+}
+
+ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
+                                             double* compile_ms) {
+  const uint64_t key =
+      0x2100ULL | (static_cast<uint64_t>(bpv) << 1) | (and_mode ? 1ULL : 0ULL);
+  static thread_local std::unordered_map<uint64_t, ForBpDenseBitsetFn> tl_cache;
+  if (auto it = tl_cache.find(key); it != tl_cache.end()) {
+    return it->second;
+  }
+  auto fn_out = reinterpret_cast<ForBpDenseBitsetFn>(
+      LookupUniversalKernelCached(key, compile_ms, [bpv, and_mode]() {
+        auto ctx = std::make_unique<llvm::LLVMContext>();
+        auto mod = std::make_unique<llvm::Module>("pax_forbp_rf_mask", *ctx);
+        llvm::IRBuilder<> b(*ctx);
+        auto* i8 = b.getInt8Ty();
+        auto* i16 = b.getInt16Ty();
+        auto* i32 = b.getInt32Ty();
+        auto* i64 = b.getInt64Ty();
+        auto* ptr_ty = llvm::PointerType::getUnqual(*ctx);
+        auto* fn_ty = llvm::FunctionType::get(
+            i32, {ptr_ty, i32, i64, i64, ptr_ty, ptr_ty}, false);
+        auto* fn = llvm::Function::Create(
+            fn_ty, llvm::Function::ExternalLinkage, "forbp_rf_mask", mod.get());
+        auto* pay_p = fn->getArg(0);
+        auto* arg_n_raw = fn->getArg(1);
+        auto* arg_bmlo = fn->getArg(2);
+        auto* arg_span = fn->getArg(3);
+        auto* arg_rf = fn->getArg(4);
+        auto* arg_mask = fn->getArg(5);
+
+        auto load_forbp = [&](llvm::Value* r_idx) -> llvm::Value* {
+          if (bpv == 1) {
+            return b.CreateZExt(
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, pay_p, r_idx)), i64);
+          }
+          if (bpv == 2) {
+            auto* p = b.CreateInBoundsGEP(i8, pay_p,
+                                          b.CreateMul(r_idx, b.getInt64(2)));
+            return b.CreateZExt(b.CreateAlignedLoad(i16, p, llvm::Align(1)),
+                                i64);
+          }
+          if (bpv == 3) {
+            auto* p = b.CreateInBoundsGEP(i8, pay_p,
+                                          b.CreateMul(r_idx, b.getInt64(3)));
+            auto* b0 = b.CreateZExt(b.CreateLoad(i8, p), i64);
+            auto* b1 = b.CreateZExt(
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, p, b.getInt64(1))),
+                i64);
+            auto* b2 = b.CreateZExt(
+                b.CreateLoad(i8, b.CreateInBoundsGEP(i8, p, b.getInt64(2))),
+                i64);
+            return b.CreateOr(
+                b0, b.CreateOr(b.CreateShl(b1, 8), b.CreateShl(b2, 16)));
+          }
+          if (bpv == 4) {
+            auto* p = b.CreateInBoundsGEP(i8, pay_p,
+                                          b.CreateMul(r_idx, b.getInt64(4)));
+            return b.CreateZExt(b.CreateAlignedLoad(i32, p, llvm::Align(1)),
+                                i64);
+          }
+          auto* p =
+              b.CreateInBoundsGEP(i8, pay_p, b.CreateMul(r_idx, b.getInt64(8)));
+          return b.CreateAlignedLoad(i64, p, llvm::Align(1));
+        };
+
+        auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
+        auto* word_hdr = llvm::BasicBlock::Create(*ctx, "word.hdr", fn);
+        auto* word_check = llvm::BasicBlock::Create(*ctx, "word.check", fn);
+        auto* word_store = llvm::BasicBlock::Create(*ctx, "word.store", fn);
+        auto* word_next = llvm::BasicBlock::Create(*ctx, "word.next", fn);
+        auto* exit_bb = llvm::BasicBlock::Create(*ctx, "exit", fn);
+
+        b.SetInsertPoint(entry);
+        auto* arg_n = b.CreateZExt(arg_n_raw, i64);
+        auto* ctpop64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
+        auto* nwords =
+            b.CreateLShr(b.CreateAdd(arg_n, b.getInt64(63)), b.getInt64(6));
+        b.CreateBr(word_hdr);
+
+        b.SetInsertPoint(word_hdr);
+        auto* wi = b.CreatePHI(i64, 2);
+        auto* total_alive = b.CreatePHI(i64, 2);
+        wi->addIncoming(b.getInt64(0), entry);
+        total_alive->addIncoming(b.getInt64(0), entry);
+        b.CreateCondBr(b.CreateICmpULT(wi, nwords), word_check, exit_bb);
+
+        b.SetInsertPoint(word_check);
+        auto* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
+        auto* row_base = b.CreateShl(wi, b.getInt64(6));
+        llvm::Value* final_word = nullptr;
+
+        if (and_mode) {
+          auto* cttz64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
+          auto* old_word = b.CreateLoad(i64, wptr);
+          auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "fbit.hdr", fn);
+          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
+                         bit_hdr);
+
+          b.SetInsertPoint(bit_hdr);
+          auto* rem_w = b.CreatePHI(i64, 2);
+          auto* acc_w = b.CreatePHI(i64, 2);
+          rem_w->addIncoming(old_word, word_check);
+          acc_w->addIncoming(b.getInt64(0), word_check);
+          auto* bi = b.CreateCall(cttz64, {rem_w, b.getInt1(true)});
+          auto* row = b.CreateAdd(row_base, bi);
+          auto* u = load_forbp(row);
+          auto* off = b.CreateAdd(u, arg_bmlo);
+          auto* hit =
+              EmitDenseBitsetHit(b, *ctx, fn, off, arg_span, arg_rf, "sfbp");
+          auto* next_acc =
+              b.CreateOr(acc_w, b.CreateShl(b.CreateZExt(hit, i64), bi));
+          auto* next_rem =
+              b.CreateAnd(rem_w, b.CreateSub(rem_w, b.getInt64(1)));
+          auto* latch = b.GetInsertBlock();
+          rem_w->addIncoming(next_rem, latch);
+          acc_w->addIncoming(next_acc, latch);
+          b.CreateCondBr(b.CreateICmpNE(next_rem, b.getInt64(0)), bit_hdr,
+                         word_store);
+          final_word = next_acc;
+        } else {
+          auto* rem = b.CreateSub(arg_n, row_base);
+          auto* wlen = b.CreateSelect(b.CreateICmpULT(rem, b.getInt64(64)), rem,
+                                      b.getInt64(64));
+          auto* bloop = llvm::BasicBlock::Create(*ctx, "bloop", fn);
+          b.CreateBr(bloop);
+
+          b.SetInsertPoint(bloop);
+          auto* bi = b.CreatePHI(i64, 2);
+          auto* acc_w = b.CreatePHI(i64, 2);
+          bi->addIncoming(b.getInt64(0), word_check);
+          acc_w->addIncoming(b.getInt64(0), word_check);
+          auto* row = b.CreateAdd(row_base, bi);
+          auto* u = load_forbp(row);
+          auto* off = b.CreateAdd(u, arg_bmlo);
+          auto* hit =
+              EmitDenseBitsetHit(b, *ctx, fn, off, arg_span, arg_rf, "nfbp");
+          auto* next_acc =
+              b.CreateOr(acc_w, b.CreateShl(b.CreateZExt(hit, i64), bi));
+          auto* next_bi = b.CreateAdd(bi, b.getInt64(1));
+          auto* latch = b.GetInsertBlock();
+          bi->addIncoming(next_bi, latch);
+          acc_w->addIncoming(next_acc, latch);
+          b.CreateCondBr(b.CreateICmpULT(next_bi, wlen), bloop, word_store);
+          final_word = next_acc;
+        }
+
+        b.SetInsertPoint(word_store);
+        b.CreateStore(final_word, wptr);
+        auto* pop = b.CreateCall(ctpop64, {final_word});
+        b.CreateBr(word_next);
+
+        b.SetInsertPoint(word_next);
+        auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
+        if (and_mode) {
+          add_alive->addIncoming(b.getInt64(0), word_check);
+        }
+        add_alive->addIncoming(pop, word_store);
+        wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
+        total_alive->addIncoming(b.CreateAdd(total_alive, add_alive),
+                                 word_next);
+        b.CreateBr(word_hdr);
+
+        b.SetInsertPoint(exit_bb);
+        b.CreateRet(b.CreateTrunc(total_alive, i32));
+
+        auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
+        if (!jit) return std::shared_ptr<KernelOwner>();
+        auto sym = jit->lookup("forbp_rf_mask");
+        if (!sym) {
+          llvm::consumeError(sym.takeError());
+          return std::shared_ptr<KernelOwner>();
+        }
+        auto owner = std::make_shared<KernelOwner>();
+        owner->jit = std::move(jit);
+        owner->fn_ptr = sym->toPtr<void*>();
+        return owner;
+      }));
+  if (fn_out != nullptr) tl_cache.emplace(key, fn_out);
+  return fn_out;
 }
 
 RleFilterSumFn GetRleFilterSumKernel(double* compile_ms) {
@@ -8259,6 +9071,4058 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
     res.row_indices.insert(res.row_indices.end(), w.rows.begin(), w.rows.end());
   }
   return res;
+}
+
+namespace {
+
+inline bool MatchDenseBitsetValue(int64_t v,
+                                  const PaxDenseBitsetPred& pred) noexcept {
+  const uint64_t off =
+      static_cast<uint64_t>(v) - static_cast<uint64_t>(pred.lo);
+  return off < pred.span &&
+         ((pred.bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
+}
+
+// Fast word-granularity bit-range set / clear on `mask_words` for [start, end).
+inline void FillMaskRange(uint64_t* mask_words, uint32_t start,
+                          uint32_t end) noexcept {
+  if (start >= end) return;
+  uint32_t w0 = start >> 6;
+  const uint32_t w1 = (end - 1) >> 6;
+  const uint64_t lo_m = ~uint64_t{0} << (start & 63);
+  const uint32_t end_bit = end & 63;
+  const uint64_t hi_m =
+      (end_bit == 0) ? ~uint64_t{0} : ((uint64_t{1} << end_bit) - 1ULL);
+  if (w0 == w1) {
+    mask_words[w0] |= (lo_m & hi_m);
+    return;
+  }
+  mask_words[w0] |= lo_m;
+  for (uint32_t w = w0 + 1; w < w1; ++w) {
+    mask_words[w] = ~uint64_t{0};
+  }
+  mask_words[w1] |= hi_m;
+}
+
+inline void ClearMaskRange(uint64_t* mask_words, uint32_t start,
+                           uint32_t end) noexcept {
+  if (start >= end) return;
+  uint32_t w0 = start >> 6;
+  const uint32_t w1 = (end - 1) >> 6;
+  const uint64_t lo_m = ~uint64_t{0} << (start & 63);
+  const uint32_t end_bit = end & 63;
+  const uint64_t hi_m =
+      (end_bit == 0) ? ~uint64_t{0} : ((uint64_t{1} << end_bit) - 1ULL);
+  if (w0 == w1) {
+    mask_words[w0] &= ~(lo_m & hi_m);
+    return;
+  }
+  mask_words[w0] &= ~lo_m;
+  for (uint32_t w = w0 + 1; w < w1; ++w) {
+    mask_words[w] = 0;
+  }
+  mask_words[w1] &= ~hi_m;
+}
+
+inline bool AnyBitSetInRange(const uint64_t* mask_words, uint32_t start,
+                             uint32_t end) noexcept {
+  if (start >= end) return false;
+  uint32_t w0 = start >> 6;
+  const uint32_t w1 = (end - 1) >> 6;
+  const uint64_t lo_m = ~uint64_t{0} << (start & 63);
+  const uint32_t end_bit = end & 63;
+  const uint64_t hi_m =
+      (end_bit == 0) ? ~uint64_t{0} : ((uint64_t{1} << end_bit) - 1ULL);
+  if (w0 == w1) {
+    return (mask_words[w0] & (lo_m & hi_m)) != 0;
+  }
+  if ((mask_words[w0] & lo_m) != 0) return true;
+  for (uint32_t w = w0 + 1; w < w1; ++w) {
+    if (mask_words[w] != 0) return true;
+  }
+  return (mask_words[w1] & hi_m) != 0;
+}
+
+inline uint32_t CountMaskAlive(const uint64_t* mask_words,
+                               uint32_t nwords) noexcept {
+  uint32_t alive = 0;
+  for (uint32_t wi = 0; wi < nwords; ++wi) {
+    alive += static_cast<uint32_t>(std::popcount(mask_words[wi]));
+  }
+  return alive;
+}
+
+// Evaluates any scalar predicate `pred_fn(int64_t) -> bool` directly in the
+// compressed domain for TPC-DS's non-bitpacked structured schemes:
+// kRleBp (16.8%), kFreq (11.1%), kArith (2.9%), kLane (2.2%), kRleDelta (4.0%),
+// kBitmap. Returns true if handled (writing/ANDing `mask_words` and setting
+// `*alive_out`), false to fall back.
+template <typename PredFn>
+bool TryFilterStructuredSubRegion(const RegionSlice& reg, uint32_t n,
+                                  bool and_mode, uint64_t* mask_words,
+                                  uint32_t* alive_out, PredFn&& pred_fn,
+                                  PaxJitStats* st) {
+  const uint32_t nwords = (n + 63) / 64;
+  if (reg.scheme == PaxChunk::Scheme::kRleBp) {
+    pax_detail::RleBpRegion rle;
+    if (!pax_detail::ParseRleBpRegion(reg.begin, n, reg.param, reg.end, &rle)) {
+      return false;
+    }
+    if (!and_mode) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    }
+    uint32_t cur = 0;
+    for (uint32_t run = 0; run < rle.runs; ++run) {
+      const uint32_t len = pax_detail::RleBpLengthAt(rle, run);
+      const uint32_t next = cur + len;
+      if (and_mode) {
+        if (AnyBitSetInRange(mask_words, cur, next)) {
+          if (!pred_fn(pax_detail::RleBpValueAt(rle, run))) {
+            ClearMaskRange(mask_words, cur, next);
+          }
+        }
+      } else {
+        if (pred_fn(pax_detail::RleBpValueAt(rle, run))) {
+          FillMaskRange(mask_words, cur, next);
+        }
+      }
+      cur = next;
+    }
+    ++st->rgs_jit_executed;
+    *alive_out = CountMaskAlive(mask_words, nwords);
+    return true;
+  }
+
+  if (reg.scheme == PaxChunk::Scheme::kRleDelta) {
+    pax_detail::RleDeltaRegion rled;
+    if (!pax_detail::ParseRleDeltaRegion(reg.begin, n, reg.param, reg.end,
+                                         &rled)) {
+      return false;
+    }
+    if (!and_mode) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    }
+    uint32_t cur = 0;
+    for (uint32_t run = 0; run < rled.run_count; ++run) {
+      const auto& rn = rled.runs[run];
+      const uint32_t next = cur + rn.length;
+      if (and_mode) {
+        if (AnyBitSetInRange(mask_words, cur, next)) {
+          if (!pred_fn(rn.value)) {
+            ClearMaskRange(mask_words, cur, next);
+          }
+        }
+      } else {
+        if (pred_fn(rn.value)) {
+          FillMaskRange(mask_words, cur, next);
+        }
+      }
+      cur = next;
+    }
+    ++st->rgs_jit_executed;
+    *alive_out = CountMaskAlive(mask_words, nwords);
+    return true;
+  }
+
+  if (reg.scheme == PaxChunk::Scheme::kFreq && reg.Size() >= 15) {
+    const auto top = static_cast<int64_t>(ReadBE64(reg.begin));
+    const auto ischeme = static_cast<uint8_t>(reg.begin[8]);
+    const uint32_t iparam = ReadBE32(reg.begin + 9);
+    const uint32_t nexc = ReadBE16(reg.begin + 13);
+    const size_t bmp_bytes = (static_cast<size_t>(n) + 7) / 8;
+    if (reg.Size() < 15 + bmp_bytes || nexc > n) {
+      return false;
+    }
+    const bool top_ok = pred_fn(top);
+    const auto* bmp = reinterpret_cast<const uint8_t*>(reg.begin + 15);
+    std::array<int64_t, PaxChunk::kRowGroupSize> exc_vals{};
+    if (nexc > 0) {
+      const char* inner = reg.begin + 15 + bmp_bytes;
+      if (!DecodePaxSubRegionNumeric(inner,
+                                     static_cast<size_t>(reg.end - inner),
+                                     static_cast<PaxChunk::Scheme>(ischeme),
+                                     iparam, nexc, exc_vals.data())) {
+        return false;
+      }
+    }
+    uint32_t eidx = 0;
+    uint32_t alive = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t rbase = wi * 64;
+      const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+      // Fast path when all 64 bits are on-model (common for kFreq):
+      if (wlen == 64) {
+        uint64_t bmp_w = 0;
+        std::memcpy(&bmp_w, bmp + wi * 8, 8);
+        if (bmp_w == ~uint64_t{0}) {
+          uint64_t out_w = top_ok ? ~uint64_t{0} : uint64_t{0};
+          if (and_mode) out_w &= mask_words[wi];
+          mask_words[wi] = out_w;
+          alive += static_cast<uint32_t>(std::popcount(out_w));
+          continue;
+        }
+      }
+      uint64_t wmask = 0;
+      for (uint32_t bi = 0; bi < wlen; ++bi) {
+        const uint32_t r = rbase + bi;
+        const bool is_top = ((bmp[r >> 3] >> (7 - (r & 7))) & 1U) != 0U;
+        bool ok = false;
+        if (is_top) {
+          ok = top_ok;
+        } else {
+          ok = (eidx < nexc) && pred_fn(exc_vals[eidx]);
+          ++eidx;
+        }
+        if (ok) {
+          wmask |= (uint64_t{1} << bi);
+        }
+      }
+      if (and_mode) wmask &= mask_words[wi];
+      mask_words[wi] = wmask;
+      alive += static_cast<uint32_t>(std::popcount(wmask));
+    }
+    ++st->rgs_jit_executed;
+    *alive_out = alive;
+    return true;
+  }
+
+  if (reg.scheme == PaxChunk::Scheme::kArith && reg.Size() >= 23) {
+    const uint64_t a = ReadBE64(reg.begin);
+    const uint64_t d = ReadBE64(reg.begin + 8);
+    const auto ischeme = static_cast<uint8_t>(reg.begin[16]);
+    const uint32_t iparam = ReadBE32(reg.begin + 17);
+    const uint32_t nexc = ReadBE16(reg.begin + 21);
+    const size_t bmp_bytes = (static_cast<size_t>(n) + 7) / 8;
+    if (reg.Size() < 23 + bmp_bytes || nexc != reg.param || nexc > n) {
+      return false;
+    }
+    const auto* bmp = reinterpret_cast<const uint8_t*>(reg.begin + 23);
+    std::array<int64_t, PaxChunk::kRowGroupSize> exc_vals{};
+    if (nexc > 0) {
+      const char* inner = reg.begin + 23 + bmp_bytes;
+      if (!DecodePaxSubRegionNumeric(inner,
+                                     static_cast<size_t>(reg.end - inner),
+                                     static_cast<PaxChunk::Scheme>(ischeme),
+                                     iparam, nexc, exc_vals.data())) {
+        return false;
+      }
+    }
+    uint32_t eidx = 0;
+    uint32_t alive = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t rbase = wi * 64;
+      const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+      const uint64_t prev_w = and_mode ? mask_words[wi] : ~uint64_t{0};
+      if (and_mode && prev_w == 0) {
+        // Still advance eidx for any clear bitmap bits in this word.
+        if (nexc > 0) {
+          for (uint32_t bi = 0; bi < wlen; ++bi) {
+            const uint32_t r = rbase + bi;
+            if (((bmp[r >> 3] >> (7 - (r & 7))) & 1U) == 0U) ++eidx;
+          }
+        }
+        continue;
+      }
+      uint64_t wmask = 0;
+      uint64_t cur_v = a + static_cast<uint64_t>(rbase) * d;
+      for (uint32_t bi = 0; bi < wlen; ++bi, cur_v += d) {
+        const uint32_t r = rbase + bi;
+        const bool on_model = ((bmp[r >> 3] >> (7 - (r & 7))) & 1U) != 0U;
+        int64_t val = 0;
+        if (on_model) {
+          val = static_cast<int64_t>(cur_v);
+        } else {
+          val = (eidx < nexc) ? exc_vals[eidx] : 0;
+          ++eidx;
+        }
+        if (((prev_w >> bi) & 1ULL) != 0 && pred_fn(val)) {
+          wmask |= (uint64_t{1} << bi);
+        }
+      }
+      mask_words[wi] = wmask;
+      alive += static_cast<uint32_t>(std::popcount(wmask));
+    }
+    ++st->rgs_jit_executed;
+    *alive_out = alive;
+    return true;
+  }
+
+  if (reg.scheme == PaxChunk::Scheme::kLane) {
+    pax_detail::LaneRegion lr;
+    if (!pax_detail::ParseLaneRegion(reg.begin, n, reg.param, reg.end, &lr)) {
+      return false;
+    }
+    const size_t bmp_bytes = (static_cast<size_t>(n) + 7) / 8;
+    std::array<int64_t, PaxChunk::kRowGroupSize> exc_vals{};
+    if (lr.nexc > 0) {
+      const char* inner = lr.bmp + bmp_bytes;
+      if (!DecodePaxSubRegionNumeric(inner,
+                                     static_cast<size_t>(reg.end - inner),
+                                     static_cast<PaxChunk::Scheme>(lr.ischeme),
+                                     lr.iparam, lr.nexc, exc_vals.data())) {
+        return false;
+      }
+    }
+    const auto* bmp = reinterpret_cast<const uint8_t*>(lr.bmp);
+    uint32_t eidx = 0;
+    uint32_t alive = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t rbase = wi * 64;
+      const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+      const uint64_t prev_w = and_mode ? mask_words[wi] : ~uint64_t{0};
+      if (and_mode && prev_w == 0) {
+        if (lr.nexc > 0) {
+          for (uint32_t bi = 0; bi < wlen; ++bi) {
+            const uint32_t r = rbase + bi;
+            if (((bmp[r >> 3] >> (7 - (r & 7))) & 1U) == 0U) ++eidx;
+          }
+        }
+        continue;
+      }
+      uint64_t wmask = 0;
+      for (uint32_t bi = 0; bi < wlen; ++bi) {
+        const uint32_t r = rbase + bi;
+        const bool on_model = ((bmp[r >> 3] >> (7 - (r & 7))) & 1U) != 0U;
+        int64_t val = 0;
+        if (on_model) {
+          val = pax_detail::LaneValueAt(lr, r);
+        } else {
+          val = (eidx < lr.nexc) ? exc_vals[eidx] : 0;
+          ++eidx;
+        }
+        if (((prev_w >> bi) & 1ULL) != 0 && pred_fn(val)) {
+          wmask |= (uint64_t{1} << bi);
+        }
+      }
+      mask_words[wi] = wmask;
+      alive += static_cast<uint32_t>(std::popcount(wmask));
+    }
+    ++st->rgs_jit_executed;
+    *alive_out = alive;
+    return true;
+  }
+
+  return false;
+}
+
+uint32_t FilterDenseBitsetSlice(const RegionSlice& reg, uint32_t n,
+                                const PaxDenseBitsetPred& pred, bool and_mode,
+                                uint64_t* mask_words, PaxJitStats* st) {
+  const uint32_t nwords = (n + 63) / 64;
+  if (n == 0 || pred.span == 0 || pred.bits == nullptr) {
+    std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    ++st->rgs_pruned_empty;
+    return 0;
+  }
+  if (reg.scheme == PaxChunk::Scheme::kConst && reg.Size() >= 8) {
+    const auto v = static_cast<int64_t>(ReadBE64(reg.begin));
+    if (!MatchDenseBitsetValue(v, pred)) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      ++st->rgs_pruned_empty;
+      return 0;
+    }
+    ++st->rgs_jit_executed;
+    if (!and_mode) {
+      for (uint32_t wi = 0; wi < nwords; ++wi) {
+        const uint32_t rem = n - wi * 64;
+        mask_words[wi] = (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
+      }
+      return n;
+    }
+    return CountMaskAlive(mask_words, nwords);
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (reg.scheme == PaxChunk::Scheme::kBitWeave && reg.Size() >= 9) {
+    const auto base = static_cast<int64_t>(ReadBE64(reg.begin));
+    const uint32_t w = static_cast<uint8_t>(reg.begin[8]);
+    if (w >= 1 && w <= 56) {
+      if (auto fn =
+              GetBitWeaveDenseBitsetKernel(w, and_mode, &st->compile_ms)) {
+        const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
+        const uint64_t base_minus_lo =
+            static_cast<uint64_t>(base) - static_cast<uint64_t>(pred.lo);
+        ++st->rgs_jit_executed;
+        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
+                  base_minus_lo, pred.span, pred.bits, mask_words);
+      }
+    }
+  }
+  if (reg.scheme == PaxChunk::Scheme::kForBp &&
+      (reg.param == 1 || reg.param == 2 || reg.param == 3 || reg.param == 4 ||
+       reg.param == 8) &&
+      reg.Size() >= 8 + static_cast<size_t>(n) * reg.param) {
+    const auto base = static_cast<int64_t>(ReadBE64(reg.begin));
+    if (auto fn =
+            GetForBpDenseBitsetKernel(reg.param, and_mode, &st->compile_ms)) {
+      const uint64_t base_minus_lo =
+          static_cast<uint64_t>(base) - static_cast<uint64_t>(pred.lo);
+      ++st->rgs_jit_executed;
+      return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n,
+                base_minus_lo, pred.span, pred.bits, mask_words);
+    }
+  }
+  if (reg.scheme == PaxChunk::Scheme::kDict ||
+      reg.scheme == PaxChunk::Scheme::kOpDict) {
+    const auto pd = ParseIntDict(reg);
+    if (pd.valid && pd.ncodes > 0 && pd.ncodes <= 64 && pd.cw >= 1 &&
+        pd.cw <= 56) {
+      uint64_t pass_mask = 0;
+      for (uint16_t c = 0; c < pd.ncodes; ++c) {
+        const auto v = static_cast<int64_t>(ReadBE64(pd.dict_be64 + c * 8));
+        if (MatchDenseBitsetValue(v, pred)) {
+          pass_mask |= (uint64_t{1} << c);
+        }
+      }
+      if (pass_mask == 0) {
+        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        ++st->rgs_pruned_empty;
+        return 0;
+      }
+      if (auto fn = GetDict64MaskKernel(pd.cw, and_mode, &st->compile_ms)) {
+        const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
+        ++st->rgs_jit_executed;
+        return fn(pd.codes, n, safe_n, pass_mask, mask_words);
+      }
+    }
+  }
+#endif
+  if (reg.scheme == PaxChunk::Scheme::kPlain &&
+      reg.Size() >= static_cast<size_t>(n) * 8) {
+    ++st->rgs_jit_executed;
+    uint32_t alive = 0;
+    const auto lo_u = static_cast<uint64_t>(pred.lo);
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t rbase = wi * 64;
+      const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+      uint64_t wmask = 0;
+      if (and_mode) {
+        uint64_t prev = mask_words[wi];
+        if (prev == 0) continue;
+        while (prev != 0) {
+          const uint32_t bi = static_cast<uint32_t>(std::countr_zero(prev));
+          prev &= prev - 1;
+          const auto v = static_cast<int64_t>(
+              ReadBE64(reg.begin + static_cast<size_t>(rbase + bi) * 8));
+          const uint64_t off = static_cast<uint64_t>(v) - lo_u;
+          if (off < pred.span &&
+              ((pred.bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0) {
+            wmask |= (uint64_t{1} << bi);
+          }
+        }
+      } else {
+        for (uint32_t bi = 0; bi < wlen; ++bi) {
+          const auto v = static_cast<int64_t>(
+              ReadBE64(reg.begin + static_cast<size_t>(rbase + bi) * 8));
+          const uint64_t off = static_cast<uint64_t>(v) - lo_u;
+          if (off < pred.span &&
+              ((pred.bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0) {
+            wmask |= (uint64_t{1} << bi);
+          }
+        }
+      }
+      mask_words[wi] = wmask;
+      alive += static_cast<uint32_t>(std::popcount(wmask));
+    }
+    return alive;
+  }
+  uint32_t structured_alive = 0;
+  if (TryFilterStructuredSubRegion(
+          reg, n, and_mode, mask_words, &structured_alive,
+          [&](int64_t v) noexcept { return MatchDenseBitsetValue(v, pred); },
+          st)) {
+    return structured_alive;
+  }
+  // Universal fallback: decode single sub-region (<= 2048 rows) on stack.
+  std::array<int64_t, PaxChunk::kRowGroupSize> vals{};
+  if (!DecodePaxSubRegionNumeric(reg.begin, reg.Size(), reg.scheme, reg.param,
+                                 n, vals.data())) {
+    std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    return 0;
+  }
+  ++st->rgs_fallback;
+  uint32_t alive = 0;
+  const auto lo_u = static_cast<uint64_t>(pred.lo);
+  for (uint32_t wi = 0; wi < nwords; ++wi) {
+    const uint32_t rbase = wi * 64;
+    const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+    uint64_t prev_w = and_mode ? mask_words[wi] : ~uint64_t{0};
+    if (and_mode && prev_w == 0) continue;
+    uint64_t wmask = 0;
+    if (and_mode) {
+      while (prev_w != 0) {
+        const uint32_t bi = static_cast<uint32_t>(std::countr_zero(prev_w));
+        prev_w &= prev_w - 1;
+        const uint64_t off = static_cast<uint64_t>(vals[rbase + bi]) - lo_u;
+        if (off < pred.span &&
+            ((pred.bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0) {
+          wmask |= (uint64_t{1} << bi);
+        }
+      }
+    } else {
+      for (uint32_t bi = 0; bi < wlen; ++bi) {
+        const uint64_t off = static_cast<uint64_t>(vals[rbase + bi]) - lo_u;
+        if (off < pred.span &&
+            ((pred.bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0) {
+          wmask |= (uint64_t{1} << bi);
+        }
+      }
+    }
+    mask_words[wi] = wmask;
+    alive += static_cast<uint32_t>(std::popcount(wmask));
+  }
+  return alive;
+}
+
+// Zero-allocation parser for serialized `kPaxNativeNumeric` sub-regions into a
+// caller-provided stack array (falls back to `overflow` only if sub_count >
+// 32).
+bool ParseRawSubRegionsZeroAlloc(std::span<const uint8_t> raw,
+                                 uint32_t expected_rows,
+                                 std::array<RegionSlice, 32>* stack_out,
+                                 std::vector<RegionSlice>* overflow_out,
+                                 uint32_t* count_out) {
+  if (raw.size() < 8 || raw[0] != 1U) {
+    return false;
+  }
+  uint16_t sub_count = 0;
+  uint32_t total_rows = 0;
+  std::memcpy(&sub_count, raw.data() + 2, sizeof(sub_count));
+  std::memcpy(&total_rows, raw.data() + 4, sizeof(total_rows));
+  sub_count = le16toh(sub_count);
+  total_rows = le32toh(total_rows);
+  if (total_rows != expected_rows) {
+    return false;
+  }
+  RegionSlice* dst = stack_out->data();
+  if (sub_count > stack_out->size()) {
+    overflow_out->resize(sub_count);
+    dst = overflow_out->data();
+  }
+  size_t pos = 8;
+  uint64_t sum_rows = 0;
+  for (uint16_t s = 0; s < sub_count; ++s) {
+    if (pos + 13 > raw.size()) {
+      return false;
+    }
+    const uint8_t scheme_raw = raw[pos];
+    uint32_t param = 0;
+    uint32_t rc = 0;
+    uint32_t blen = 0;
+    std::memcpy(&param, raw.data() + pos + 1, 4);
+    std::memcpy(&rc, raw.data() + pos + 5, 4);
+    std::memcpy(&blen, raw.data() + pos + 9, 4);
+    param = le32toh(param);
+    rc = le32toh(rc);
+    blen = le32toh(blen);
+    pos += 13;
+    if (scheme_raw >= kPaxSchemeCount || rc > PaxChunk::kRowGroupSize ||
+        blen > raw.size() - pos) {
+      return false;
+    }
+    RegionSlice& sl = dst[s];
+    sl.begin = reinterpret_cast<const char*>(raw.data() + pos);
+    sl.end = sl.begin + blen;
+    sl.scheme = static_cast<PaxChunk::Scheme>(scheme_raw);
+    sl.param = param;
+    sl.rows = rc;
+    pos += blen;
+    sum_rows += rc;
+  }
+  if (pos != raw.size() || sum_rows != expected_rows) {
+    return false;
+  }
+  *count_out = sub_count;
+  return true;
+}
+
+}  // namespace
+
+bool PaxCompressedJit::FilterDenseBitsetNativeBlock(
+    std::span<const uint8_t> raw_bytes, uint32_t row_count,
+    const PaxDenseBitsetPred& pred, bool and_mode, uint64_t* mask_words,
+    uint32_t* alive_out, PaxJitStats* stats) {
+  if (mask_words == nullptr || alive_out == nullptr) {
+    return false;
+  }
+  if (row_count == 0) {
+    *alive_out = 0;
+    return true;
+  }
+  PaxJitStats local_stats;
+  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
+  std::array<RegionSlice, 32> stack_subs;
+  std::vector<RegionSlice> overflow_subs;
+  uint32_t sub_count = 0;
+  if (!ParseRawSubRegionsZeroAlloc(raw_bytes, row_count, &stack_subs,
+                                   &overflow_subs, &sub_count)) {
+    return false;
+  }
+  const RegionSlice* subs =
+      sub_count <= stack_subs.size() ? stack_subs.data() : overflow_subs.data();
+  uint32_t total_alive = 0;
+  uint32_t row_base = 0;
+  for (uint32_t si = 0; si < sub_count; ++si) {
+    const RegionSlice& reg = subs[si];
+    const uint32_t n = reg.rows;
+    if ((row_base & 63U) != 0U) {
+      // Non-64-aligned sub-region boundary (only possible for last or
+      // synthetic split): evaluate into aligned scratch and merge.
+      std::array<uint64_t, (PaxChunk::kRowGroupSize + 63) / 64> tmp_m{};
+      if (and_mode) {
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t g = row_base + i;
+          if (((mask_words[g >> 6] >> (g & 63)) & 1ULL) != 0) {
+            tmp_m[i >> 6] |= (1ULL << (i & 63));
+          }
+        }
+      }
+      const uint32_t sub_alive =
+          FilterDenseBitsetSlice(reg, n, pred, and_mode, tmp_m.data(), st);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t g = row_base + i;
+        const bool bit = ((tmp_m[i >> 6] >> (i & 63)) & 1ULL) != 0;
+        if (bit) {
+          mask_words[g >> 6] |= (1ULL << (g & 63));
+        } else {
+          mask_words[g >> 6] &= ~(1ULL << (g & 63));
+        }
+      }
+      total_alive += sub_alive;
+      row_base += n;
+      continue;
+    }
+    uint64_t* sub_mask = mask_words + (row_base >> 6);
+    const uint32_t sub_nw = (n + 63) / 64;
+    if (and_mode) {
+      bool any_alive = false;
+      for (uint32_t wi = 0; wi < sub_nw; ++wi) {
+        if (sub_mask[wi] != 0) {
+          any_alive = true;
+          break;
+        }
+      }
+      if (!any_alive) {
+        ++st->rgs_pruned_empty;
+        row_base += n;
+        continue;
+      }
+    }
+    total_alive += FilterDenseBitsetSlice(reg, n, pred, and_mode, sub_mask, st);
+    row_base += n;
+  }
+  *alive_out = total_alive;
+  return true;
+}
+
+bool PaxCompressedJit::FilterRangeNativeBlock(
+    std::span<const uint8_t> raw_bytes, uint32_t row_count,
+    const PaxIntRangePred& pred, bool and_mode, uint64_t* mask_words,
+    uint32_t* alive_out, PaxJitStats* stats) {
+  if (mask_words == nullptr || alive_out == nullptr) {
+    return false;
+  }
+  if (row_count == 0) {
+    *alive_out = 0;
+    return true;
+  }
+  PaxJitStats local_stats;
+  PaxJitStats* st = (stats != nullptr) ? stats : &local_stats;
+  const ClosedRange r = NormalizeRange(pred);
+  const uint32_t total_nw = (row_count + 63) / 64;
+  if (r.empty) {
+    std::memset(mask_words, 0, total_nw * sizeof(uint64_t));
+    *alive_out = 0;
+    return true;
+  }
+  std::array<RegionSlice, 32> stack_subs;
+  std::vector<RegionSlice> overflow_subs;
+  uint32_t sub_count = 0;
+  if (!ParseRawSubRegionsZeroAlloc(raw_bytes, row_count, &stack_subs,
+                                   &overflow_subs, &sub_count)) {
+    return false;
+  }
+  const RegionSlice* subs =
+      sub_count <= stack_subs.size() ? stack_subs.data() : overflow_subs.data();
+  uint32_t total_alive = 0;
+  uint32_t row_base = 0;
+  for (uint32_t si = 0; si < sub_count; ++si) {
+    const RegionSlice& reg = subs[si];
+    const uint32_t n = reg.rows;
+    auto eval_slice = [&](uint64_t* dst_mask) -> uint32_t {
+      uint32_t s_alive = 0;
+      if (TryFilterStructuredSubRegion(
+              reg, n, and_mode, dst_mask, &s_alive,
+              [&](int64_t v) noexcept { return v >= r.lo && v <= r.hi; }, st)) {
+        return s_alive;
+      }
+      return FilterMaskIntSlice(reg, r, and_mode, dst_mask, st);
+    };
+    if ((row_base & 63U) != 0U) {
+      std::array<uint64_t, (PaxChunk::kRowGroupSize + 63) / 64> tmp_m{};
+      if (and_mode) {
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t g = row_base + i;
+          if (((mask_words[g >> 6] >> (g & 63)) & 1ULL) != 0) {
+            tmp_m[i >> 6] |= (1ULL << (i & 63));
+          }
+        }
+      }
+      const uint32_t sub_alive = eval_slice(tmp_m.data());
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t g = row_base + i;
+        if (((tmp_m[i >> 6] >> (i & 63)) & 1ULL) != 0) {
+          mask_words[g >> 6] |= (1ULL << (g & 63));
+        } else {
+          mask_words[g >> 6] &= ~(1ULL << (g & 63));
+        }
+      }
+      total_alive += sub_alive;
+      row_base += n;
+      continue;
+    }
+    uint64_t* sub_mask = mask_words + (row_base >> 6);
+    const uint32_t sub_nw = (n + 63) / 64;
+    if (and_mode) {
+      bool any_alive = false;
+      for (uint32_t wi = 0; wi < sub_nw; ++wi) {
+        if (sub_mask[wi] != 0) {
+          any_alive = true;
+          break;
+        }
+      }
+      if (!any_alive) {
+        ++st->rgs_pruned_empty;
+        row_base += n;
+        continue;
+      }
+    }
+    total_alive += eval_slice(sub_mask);
+    row_base += n;
+  }
+  *alive_out = total_alive;
+  return true;
+}
+
+namespace {
+
+inline bool ExpandColNullsIfNeeded(const PaxCompressedJit::CompressedColRef& c,
+                                   uint32_t n, std::vector<uint8_t>* buf,
+                                   const uint8_t** out_ptr) {
+  if (!c.has_null) {
+    *out_ptr = nullptr;
+    return true;
+  }
+  if (c.nulls_bytes.size() == n) {
+    *out_ptr = c.nulls_bytes.data();
+    return true;
+  }
+  buf->resize(n);
+  if (!tlcs_compression::DecodeCompactNulls(c.nulls_bytes, n, buf)) {
+    return false;
+  }
+  *out_ptr = buf->data();
+  return true;
+}
+
+inline int64_t LoadForValue(const uint8_t* dp, uint8_t width, uint64_t base_u,
+                            uint32_t r) noexcept {
+  if (width == 0) return static_cast<int64_t>(base_u);
+  if (width == 1) return static_cast<int64_t>(base_u + dp[r]);
+  if (width == 2) {
+    uint16_t d = 0;
+    std::memcpy(&d, dp + static_cast<size_t>(r) * 2U, 2U);
+    return static_cast<int64_t>(base_u + le16toh(d));
+  }
+  if (width == 4) {
+    uint32_t d = 0;
+    std::memcpy(&d, dp + static_cast<size_t>(r) * 4U, 4U);
+    return static_cast<int64_t>(base_u + le32toh(d));
+  }
+  uint64_t d = 0;
+  std::memcpy(&d, dp + static_cast<size_t>(r) * 8U, 8U);
+  return static_cast<int64_t>(le64toh(d));
+}
+
+inline uint32_t LookupLutVal(int64_t v, uint64_t min_u, uint64_t span,
+                             const uint32_t* lut) noexcept {
+  const uint64_t off = static_cast<uint64_t>(v) - min_u;
+  return (off < span) ? lut[off]
+                      : PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
+}
+
+inline uint32_t LookupDimSlot(int64_t v, uint64_t min_u, uint64_t span,
+                              const uint32_t* lut,
+                              const uint64_t* bits) noexcept {
+  const uint64_t off = static_cast<uint64_t>(v) - min_u;
+  if (off >= span) {
+    return PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
+  }
+  if (lut != nullptr) {
+    return lut[off];
+  }
+  return ((bits[off >> 6] >> (off & 63U)) & 1ULL) != 0ULL
+             ? 0U
+             : PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
+}
+
+// Helper to resolve a column's value for a single row `r` inside a sub-region
+// `[row_base, row_base + sub_n)` without full decompression.
+struct ColSubCursor {
+  const PaxCompressedJit::CompressedColRef* col{nullptr};
+  const uint8_t* nulls{nullptr};
+  std::array<RegionSlice, 32> stack_subs{};
+  std::vector<RegionSlice> overflow_subs;
+  const RegionSlice* subs{nullptr};
+  uint32_t sub_count{0};
+  uint32_t cur_si{0};
+  uint32_t cur_row_base{0};
+
+  bool Init(const PaxCompressedJit::CompressedColRef* c, uint32_t total_rows,
+            std::vector<uint8_t>* null_buf) {
+    col = c;
+    if (!ExpandColNullsIfNeeded(*c, total_rows, null_buf, &nulls)) {
+      return false;
+    }
+    if (c->kind == PaxCompressedJit::CompressedColRef::Kind::kPaxNative) {
+      if (!ParseRawSubRegionsZeroAlloc(c->raw_bytes, total_rows, &stack_subs,
+                                       &overflow_subs, &sub_count)) {
+        return false;
+      }
+      subs = sub_count <= stack_subs.size() ? stack_subs.data()
+                                            : overflow_subs.data();
+    } else if (c->kind == PaxCompressedJit::CompressedColRef::Kind::kFor) {
+      if (c->for_width != 0 &&
+          c->raw_bytes.size() !=
+              static_cast<size_t>(total_rows) * c->for_width) {
+        return false;
+      }
+    } else {
+      if (!c->is_const_code && c->raw_bytes.size() != total_rows) {
+        return false;
+      }
+      if (c->dict_entries == nullptr) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Finds the sub-region covering `global_row` (advancing monotonically).
+  const RegionSlice* FindSub(uint32_t global_row,
+                             uint32_t* local_row_out) noexcept {
+    while (cur_si < sub_count &&
+           cur_row_base + subs[cur_si].rows <= global_row) {
+      cur_row_base += subs[cur_si].rows;
+      ++cur_si;
+    }
+    if (cur_si >= sub_count) return nullptr;
+    *local_row_out = global_row - cur_row_base;
+    return &subs[cur_si];
+  }
+
+  // Evaluates `lut[val - min_u]` for `sub_n` rows starting at `row_base` into
+  // `out_g[0..sub_n)` using compressed-domain JIT / structured schemes.
+  // Returns number of rows with `out_g[i] != kAbsentSlot`.
+  uint32_t EvalLutSlice(
+      uint32_t row_base, uint32_t sub_n, uint64_t min_u, uint64_t span,
+      const uint32_t* lut, uint32_t* out_g,
+      std::array<int64_t, PaxChunk::kRowGroupSize>* tmp_vals) {
+    constexpr uint32_t kAbsent = PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
+    if (span == 0 || lut == nullptr) {
+      std::fill_n(out_g, sub_n, kAbsent);
+      return 0;
+    }
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kFor) {
+      const uint64_t base_u = static_cast<uint64_t>(col->for_base);
+      const uint8_t* dp = col->raw_bytes.data();
+      if (col->for_width == 0) {
+        const uint32_t g = LookupLutVal(col->for_base, min_u, span, lut);
+        if (g == kAbsent) {
+          std::fill_n(out_g, sub_n, kAbsent);
+          return 0;
+        }
+        if (nulls == nullptr) {
+          std::fill_n(out_g, sub_n, g);
+          return sub_n;
+        }
+        uint32_t alive = 0;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (nulls[row_base + i] == 0U) {
+            out_g[i] = g;
+            ++alive;
+          } else {
+            out_g[i] = kAbsent;
+          }
+        }
+        return alive;
+      }
+      uint32_t alive = 0;
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        const uint32_t r = row_base + i;
+        if (nulls != nullptr && nulls[r] != 0U) {
+          out_g[i] = kAbsent;
+          continue;
+        }
+        const int64_t v = LoadForValue(dp, col->for_width, base_u, r);
+        const uint32_t g = LookupLutVal(v, min_u, span, lut);
+        out_g[i] = g;
+        alive += static_cast<uint32_t>(g != kAbsent);
+      }
+      return alive;
+    }
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kNarrowDict) {
+      if (col->is_const_code && col->raw_bytes.empty()) {
+        const uint32_t g =
+            (col->const_code < col->dict_size)
+                ? LookupLutVal(col->dict_entries[col->const_code], min_u, span,
+                               lut)
+                : kAbsent;
+        if (g == kAbsent) {
+          std::fill_n(out_g, sub_n, kAbsent);
+          return 0;
+        }
+        if (nulls == nullptr) {
+          std::fill_n(out_g, sub_n, g);
+          return sub_n;
+        }
+        uint32_t alive = 0;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (nulls[row_base + i] == 0U) {
+            out_g[i] = g;
+            ++alive;
+          } else {
+            out_g[i] = kAbsent;
+          }
+        }
+        return alive;
+      }
+      std::array<uint32_t, 256> code_lut;
+      code_lut.fill(kAbsent);
+      const size_t nent = std::min<size_t>(col->dict_size, 255);
+      for (size_t c = 0; c < nent; ++c) {
+        code_lut[c] = LookupLutVal(col->dict_entries[c], min_u, span, lut);
+      }
+      const uint8_t* dp = col->raw_bytes.data() + row_base;
+      uint32_t alive = 0;
+      if (nulls == nullptr) {
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          const uint32_t g = code_lut[dp[i]];
+          out_g[i] = g;
+          alive += static_cast<uint32_t>(g != kAbsent);
+        }
+      } else {
+        const uint8_t* np = nulls + row_base;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          const uint32_t g = (np[i] == 0U) ? code_lut[dp[i]] : kAbsent;
+          out_g[i] = g;
+          alive += static_cast<uint32_t>(g != kAbsent);
+        }
+      }
+      return alive;
+    }
+
+    // kPaxNative: check if sub-region aligns exactly with [row_base,
+    // row_base+sub_n).
+    uint32_t lrow = 0;
+    const RegionSlice* reg = FindSub(row_base, &lrow);
+    if (reg != nullptr && lrow == 0 && reg->rows == sub_n) {
+      if (reg->scheme == PaxChunk::Scheme::kConst && reg->Size() >= 8) {
+        const auto v = static_cast<int64_t>(ReadBE64(reg->begin));
+        const uint32_t g = LookupLutVal(v, min_u, span, lut);
+        if (g == kAbsent) {
+          std::fill_n(out_g, sub_n, kAbsent);
+          return 0;
+        }
+        if (nulls == nullptr) {
+          std::fill_n(out_g, sub_n, g);
+          return sub_n;
+        }
+        uint32_t alive = 0;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          out_g[i] = (nulls[row_base + i] == 0U) ? g : kAbsent;
+          alive += static_cast<uint32_t>(out_g[i] != kAbsent);
+        }
+        return alive;
+      }
+      if (reg->scheme == PaxChunk::Scheme::kRleBp) {
+        pax_detail::RleBpRegion rle;
+        if (pax_detail::ParseRleBpRegion(reg->begin, sub_n, reg->param,
+                                         reg->end, &rle)) {
+          uint32_t cur = 0;
+          uint32_t alive = 0;
+          for (uint32_t run = 0; run < rle.runs; ++run) {
+            const uint32_t len = pax_detail::RleBpLengthAt(rle, run);
+            const uint32_t g = LookupLutVal(pax_detail::RleBpValueAt(rle, run),
+                                            min_u, span, lut);
+            if (g == kAbsent || nulls == nullptr) {
+              std::fill_n(out_g + cur, len, g);
+              if (g != kAbsent) alive += len;
+            } else {
+              for (uint32_t k = 0; k < len; ++k) {
+                const bool ok = (nulls[row_base + cur + k] == 0U);
+                out_g[cur + k] = ok ? g : kAbsent;
+                alive += static_cast<uint32_t>(ok);
+              }
+            }
+            cur += len;
+          }
+          return alive;
+        }
+      }
+#ifdef TINYLAMB_HAS_LLVM
+      if (reg->scheme == PaxChunk::Scheme::kBitWeave && reg->Size() >= 9) {
+        const auto base = static_cast<int64_t>(ReadBE64(reg->begin));
+        const uint32_t w = static_cast<uint8_t>(reg->begin[8]);
+        if (w >= 1 && w <= 56) {
+          if (auto fn = GetBitWeaveLutLookupKernel(w, nullptr)) {
+            const uint32_t safe_n =
+                SafeBitUnpackCount(reg->Size() - 9, sub_n, w);
+            uint32_t alive = fn(
+                reinterpret_cast<const uint8_t*>(reg->begin + 9), sub_n, safe_n,
+                static_cast<uint64_t>(base) - min_u, span, lut, out_g);
+            if (nulls != nullptr && alive > 0) {
+              alive = 0;
+              const uint8_t* np = nulls + row_base;
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                if (np[i] != 0U) out_g[i] = kAbsent;
+                alive += static_cast<uint32_t>(out_g[i] != kAbsent);
+              }
+            }
+            return alive;
+          }
+        }
+      }
+#endif
+      // Lean: ExceptionPatchTwoPass.lean (TwoPassPatchEquivPerRow):
+      // kArith 2-pass branchless affine model LUT lookup + exception patch.
+      if (reg->scheme == PaxChunk::Scheme::kArith && reg->Size() >= 23) {
+        const uint64_t a = ReadBE64(reg->begin);
+        const uint64_t d = ReadBE64(reg->begin + 8);
+        const auto ischeme = static_cast<uint8_t>(reg->begin[16]);
+        const uint32_t iparam = ReadBE32(reg->begin + 17);
+        const uint32_t nexc = ReadBE16(reg->begin + 21);
+        const size_t bmp_bytes = (static_cast<size_t>(sub_n) + 7) / 8;
+        if (reg->Size() >= 23 + bmp_bytes && nexc == reg->param &&
+            nexc <= sub_n) {
+          uint64_t cur_v = a;
+          for (uint32_t i = 0; i < sub_n; ++i, cur_v += d) {
+            out_g[i] =
+                LookupLutVal(static_cast<int64_t>(cur_v), min_u, span, lut);
+          }
+          bool exc_ok = true;
+          if (nexc > 0) {
+            const char* inner = reg->begin + 23 + bmp_bytes;
+            if (!DecodePaxSubRegionNumeric(
+                    inner, static_cast<size_t>(reg->end - inner),
+                    static_cast<PaxChunk::Scheme>(ischeme), iparam, nexc,
+                    tmp_vals->data())) {
+              exc_ok = false;
+            } else {
+              const auto* bmp =
+                  reinterpret_cast<const uint8_t*>(reg->begin + 23);
+              uint32_t eidx = 0;
+              for (uint32_t i = 0; i < sub_n && eidx < nexc; ++i) {
+                if (((bmp[i >> 3] >> (7 - (i & 7))) & 1U) == 0U) {
+                  out_g[i] =
+                      LookupLutVal((*tmp_vals)[eidx++], min_u, span, lut);
+                }
+              }
+            }
+          }
+          if (exc_ok) {
+            uint32_t alive = 0;
+            if (nulls == nullptr) {
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                alive += static_cast<uint32_t>(out_g[i] != kAbsent);
+              }
+            } else {
+              const uint8_t* np = nulls + row_base;
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                if (np[i] != 0U) out_g[i] = kAbsent;
+                alive += static_cast<uint32_t>(out_g[i] != kAbsent);
+              }
+            }
+            return alive;
+          }
+        }
+      }
+      // Lean: ExceptionPatchTwoPass.lean (TwoPassPatchEquivPerRow) +
+      // Tier2StructuralFusion.lean (kLane): 2-pass lane model LUT lookup.
+      if (reg->scheme == PaxChunk::Scheme::kLane) {
+        pax_detail::LaneRegion lr;
+        if (pax_detail::ParseLaneRegion(reg->begin, sub_n, reg->param, reg->end,
+                                        &lr) &&
+            lr.nd > 0 && lr.nd <= 64) {
+          std::array<uint64_t, 64> lcur{};
+          std::array<uint64_t, 64> lstep{};
+          for (uint32_t k = 0; k < lr.nd; ++k) {
+            lcur[k] = ReadBE64(lr.base + static_cast<size_t>(k) * 16U);
+            lstep[k] = ReadBE64(lr.base + static_cast<size_t>(k) * 16U + 8U);
+          }
+          uint32_t lane = 0;
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            out_g[i] = LookupLutVal(static_cast<int64_t>(lcur[lane]), min_u,
+                                    span, lut);
+            lcur[lane] += lstep[lane];
+            if (++lane == lr.nd) lane = 0;
+          }
+          bool exc_ok = true;
+          if (lr.nexc > 0) {
+            const size_t bmp_bytes = (static_cast<size_t>(sub_n) + 7) / 8;
+            const char* inner = lr.bmp + bmp_bytes;
+            if (!DecodePaxSubRegionNumeric(
+                    inner, static_cast<size_t>(reg->end - inner),
+                    static_cast<PaxChunk::Scheme>(lr.ischeme), lr.iparam,
+                    lr.nexc, tmp_vals->data())) {
+              exc_ok = false;
+            } else {
+              const auto* bmp = reinterpret_cast<const uint8_t*>(lr.bmp);
+              uint32_t eidx = 0;
+              for (uint32_t i = 0; i < sub_n && eidx < lr.nexc; ++i) {
+                if (((bmp[i >> 3] >> (7 - (i & 7))) & 1U) == 0U) {
+                  out_g[i] =
+                      LookupLutVal((*tmp_vals)[eidx++], min_u, span, lut);
+                }
+              }
+            }
+          }
+          if (exc_ok) {
+            uint32_t alive = 0;
+            if (nulls == nullptr) {
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                alive += static_cast<uint32_t>(out_g[i] != kAbsent);
+              }
+            } else {
+              const uint8_t* np = nulls + row_base;
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                if (np[i] != 0U) out_g[i] = kAbsent;
+                alive += static_cast<uint32_t>(out_g[i] != kAbsent);
+              }
+            }
+            return alive;
+          }
+        }
+      }
+      // Other 67-scheme sub-region: decode single <=2048-row sub-region on
+      // stack.
+      if (DecodePaxSubRegionNumeric(reg->begin, reg->Size(), reg->scheme,
+                                    reg->param, sub_n, tmp_vals->data())) {
+        uint32_t alive = 0;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (nulls != nullptr && nulls[row_base + i] != 0U) {
+            out_g[i] = kAbsent;
+            continue;
+          }
+          const uint32_t g = LookupLutVal((*tmp_vals)[i], min_u, span, lut);
+          out_g[i] = g;
+          alive += static_cast<uint32_t>(g != kAbsent);
+        }
+        return alive;
+      }
+    }
+    // Unaligned sub-region boundary fallback: point-read each row.
+    uint32_t alive = 0;
+    for (uint32_t i = 0; i < sub_n; ++i) {
+      const uint32_t r = row_base + i;
+      if (nulls != nullptr && nulls[r] != 0U) {
+        out_g[i] = kAbsent;
+        continue;
+      }
+      uint32_t lr = 0;
+      const RegionSlice* sr = FindSub(r, &lr);
+      if (sr == nullptr) {
+        out_g[i] = kAbsent;
+        continue;
+      }
+      const int64_t v = pax_detail::Int64RegionAt(
+          sr->begin, sr->scheme, sr->param, sr->rows, lr, sr->end);
+      const uint32_t g = LookupLutVal(v, min_u, span, lut);
+      out_g[i] = g;
+      alive += static_cast<uint32_t>(g != kAbsent);
+    }
+    return alive;
+  }
+
+  // Sparse point-read of `row_indices[0..m)` (global row indices within the
+  // current sub-region) without decoding unhit rows.
+  bool GatherSubValues(uint32_t row_base, uint32_t sub_n,
+                       const uint32_t* local_rows, uint32_t m,
+                       int64_t* out_vals,
+                       std::array<int64_t, PaxChunk::kRowGroupSize>* tmp_vals) {
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kFor) {
+      const uint64_t base_u = static_cast<uint64_t>(col->for_base);
+      const uint8_t* dp = col->raw_bytes.data();
+      for (uint32_t j = 0; j < m; ++j) {
+        out_vals[j] =
+            LoadForValue(dp, col->for_width, base_u, row_base + local_rows[j]);
+      }
+      return true;
+    }
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kNarrowDict) {
+      if (col->is_const_code && col->raw_bytes.empty()) {
+        const int64_t v = (col->const_code < col->dict_size)
+                              ? col->dict_entries[col->const_code]
+                              : 0;
+        std::fill_n(out_vals, m, v);
+        return true;
+      }
+      const uint8_t* dp = col->raw_bytes.data() + row_base;
+      for (uint32_t j = 0; j < m; ++j) {
+        const uint8_t c = dp[local_rows[j]];
+        out_vals[j] = (c < col->dict_size) ? col->dict_entries[c] : 0;
+      }
+      return true;
+    }
+    uint32_t lrow = 0;
+    const RegionSlice* reg = FindSub(row_base, &lrow);
+    if (reg != nullptr && lrow == 0 && reg->rows == sub_n) {
+      auto is_fast_ra = [](PaxChunk::Scheme sc) noexcept {
+        switch (sc) {
+          case PaxChunk::Scheme::kPlain:
+          case PaxChunk::Scheme::kConst:
+          case PaxChunk::Scheme::kForBp:
+          case PaxChunk::Scheme::kBitWeave:
+          case PaxChunk::Scheme::kDict:
+          case PaxChunk::Scheme::kOpDict:
+          case PaxChunk::Scheme::kAlp:
+          case PaxChunk::Scheme::kArith:
+          case PaxChunk::Scheme::kLane:
+          case PaxChunk::Scheme::kMod:
+          case PaxChunk::Scheme::kBitmap:
+          case PaxChunk::Scheme::kPfor:
+          case PaxChunk::Scheme::kRleIdx:
+          case PaxChunk::Scheme::kTopk:
+          case PaxChunk::Scheme::kPla:
+            return true;
+          default:
+            return false;
+        }
+      };
+      if (m * 4 < sub_n && is_fast_ra(reg->scheme)) {
+        for (uint32_t j = 0; j < m; ++j) {
+          out_vals[j] =
+              pax_detail::Int64RegionAt(reg->begin, reg->scheme, reg->param,
+                                        sub_n, local_rows[j], reg->end);
+        }
+        return true;
+      }
+      if (!DecodePaxSubRegionNumeric(reg->begin, reg->Size(), reg->scheme,
+                                     reg->param, sub_n, tmp_vals->data())) {
+        return false;
+      }
+      for (uint32_t j = 0; j < m; ++j) {
+        out_vals[j] = (*tmp_vals)[local_rows[j]];
+      }
+      return true;
+    }
+    for (uint32_t j = 0; j < m; ++j) {
+      uint32_t lr = 0;
+      const RegionSlice* sr = FindSub(row_base + local_rows[j], &lr);
+      if (sr == nullptr) return false;
+      out_vals[j] = pax_detail::Int64RegionAt(sr->begin, sr->scheme, sr->param,
+                                              sr->rows, lr, sr->end);
+    }
+    return true;
+  }
+
+  // Evaluates either a dense `lut` (when `lut != nullptr`) or a compact
+  // semi-filter bitset `bits` (when `lut == nullptr && bits != nullptr`,
+  // writing `0` for hit and `kAbsentSlot` for miss).
+  uint32_t EvalDimSlice(
+      uint32_t row_base, uint32_t sub_n, uint64_t min_u, uint64_t span,
+      const uint32_t* lut, const uint64_t* bits, uint32_t* out_g,
+      std::array<int64_t, PaxChunk::kRowGroupSize>* tmp_vals) {
+    if (lut != nullptr) {
+      return EvalLutSlice(row_base, sub_n, min_u, span, lut, out_g, tmp_vals);
+    }
+    constexpr uint32_t kAbsent = PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
+    if (span == 0 || bits == nullptr) {
+      std::fill_n(out_g, sub_n, kAbsent);
+      return 0;
+    }
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kPaxNative) {
+      uint32_t lrow = 0;
+      const RegionSlice* reg = FindSub(row_base, &lrow);
+      if (reg != nullptr && lrow == 0 && reg->rows == sub_n) {
+        if (reg->scheme == PaxChunk::Scheme::kConst && reg->Size() >= 8) {
+          const auto cv = static_cast<int64_t>(ReadBE64(reg->begin));
+          const uint32_t g = LookupDimSlot(cv, min_u, span, nullptr, bits);
+          if (g == kAbsent) {
+            std::fill_n(out_g, sub_n, kAbsent);
+            return 0;
+          }
+          if (nulls == nullptr) {
+            std::fill_n(out_g, sub_n, 0U);
+            return sub_n;
+          }
+          uint32_t alive = 0;
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            const bool ok = nulls[row_base + i] == 0U;
+            out_g[i] = ok ? 0U : kAbsent;
+            alive += static_cast<uint32_t>(ok);
+          }
+          return alive;
+        }
+        if (reg->scheme == PaxChunk::Scheme::kRleBp) {
+          pax_detail::RleBpRegion rle;
+          if (pax_detail::ParseRleBpRegion(reg->begin, sub_n, reg->param,
+                                           reg->end, &rle)) {
+            uint32_t pos = 0;
+            uint32_t alive = 0;
+            for (uint32_t run = 0; run < rle.runs && pos < sub_n; ++run) {
+              const uint32_t rlen = pax_detail::RleBpLengthAt(rle, run);
+              const int64_t v = pax_detail::RleBpValueAt(rle, run);
+              const uint32_t take = std::min<uint32_t>(rlen, sub_n - pos);
+              const uint32_t g = LookupDimSlot(v, min_u, span, nullptr, bits);
+              if (g == kAbsent) {
+                std::fill_n(out_g + pos, take, kAbsent);
+              } else if (nulls == nullptr) {
+                std::fill_n(out_g + pos, take, 0U);
+                alive += take;
+              } else {
+                for (uint32_t k = 0; k < take; ++k) {
+                  const bool ok = nulls[row_base + pos + k] == 0U;
+                  out_g[pos + k] = ok ? 0U : kAbsent;
+                  alive += static_cast<uint32_t>(ok);
+                }
+              }
+              pos += take;
+            }
+            if (pos < sub_n) {
+              std::fill_n(out_g + pos, sub_n - pos, kAbsent);
+            }
+            return alive;
+          }
+        }
+#ifdef TINYLAMB_HAS_LLVM
+        if (reg->scheme == PaxChunk::Scheme::kBitWeave && reg->Size() >= 9) {
+          const auto base = static_cast<int64_t>(ReadBE64(reg->begin));
+          const uint32_t w = static_cast<uint8_t>(reg->begin[8]);
+          if (w >= 1 && w <= 56 &&
+              reg->Size() - 9 >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+            if (auto fn = GetBitWeaveDenseBitsetKernel(w, false, nullptr)) {
+              const uint32_t safe_n =
+                  SafeBitUnpackCount(reg->Size() - 9, sub_n, w);
+              std::array<uint64_t, PaxChunk::kRowGroupSize / 64> words{};
+              const uint32_t hits =
+                  fn(reinterpret_cast<const uint8_t*>(reg->begin + 9), sub_n,
+                     safe_n, static_cast<uint64_t>(base) - min_u, span, bits,
+                     words.data());
+              if (hits == 0) {
+                return 0;
+              }
+              std::fill_n(out_g, sub_n, kAbsent);
+              uint32_t alive = 0;
+              const uint32_t nwords = (sub_n + 63U) / 64U;
+              for (uint32_t wi = 0; wi < nwords; ++wi) {
+                uint64_t m = words[wi];
+                while (m != 0ULL) {
+                  const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
+                  const uint32_t i = wi * 64U + b;
+                  if (i < sub_n &&
+                      (nulls == nullptr || nulls[row_base + i] == 0U)) {
+                    out_g[i] = 0U;
+                    ++alive;
+                  }
+                  m &= (m - 1ULL);
+                }
+              }
+              return alive;
+            }
+          }
+        }
+#endif
+        if (DecodePaxSubRegionNumeric(reg->begin, reg->Size(), reg->scheme,
+                                      reg->param, sub_n, tmp_vals->data())) {
+          uint32_t alive = 0;
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            if (nulls != nullptr && nulls[row_base + i] != 0U) {
+              out_g[i] = kAbsent;
+              continue;
+            }
+            const uint32_t g =
+                LookupDimSlot((*tmp_vals)[i], min_u, span, nullptr, bits);
+            out_g[i] = g;
+            alive += static_cast<uint32_t>(g != kAbsent);
+          }
+          return alive;
+        }
+      }
+    }
+    // General fallback (kFor, kNarrowDict, or unaligned sub-region).
+    uint32_t alive = 0;
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kFor) {
+      const uint64_t base_u = static_cast<uint64_t>(col->for_base);
+      const uint8_t* dp = col->raw_bytes.data();
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        const uint32_t r = row_base + i;
+        if (nulls != nullptr && nulls[r] != 0U) {
+          out_g[i] = kAbsent;
+          continue;
+        }
+        const int64_t v = LoadForValue(dp, col->for_width, base_u, r);
+        const uint32_t g = LookupDimSlot(v, min_u, span, nullptr, bits);
+        out_g[i] = g;
+        alive += static_cast<uint32_t>(g != kAbsent);
+      }
+      return alive;
+    }
+    if (col->kind == PaxCompressedJit::CompressedColRef::Kind::kNarrowDict) {
+      if (col->is_const_code && col->raw_bytes.empty()) {
+        const uint32_t g =
+            (col->const_code < col->dict_size)
+                ? LookupDimSlot(col->dict_entries[col->const_code], min_u, span,
+                                nullptr, bits)
+                : kAbsent;
+        if (g == kAbsent) {
+          std::fill_n(out_g, sub_n, kAbsent);
+          return 0;
+        }
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          const bool ok = nulls == nullptr || nulls[row_base + i] == 0U;
+          out_g[i] = ok ? 0U : kAbsent;
+          alive += static_cast<uint32_t>(ok);
+        }
+        return alive;
+      }
+      const uint8_t* dp = col->raw_bytes.data() + row_base;
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        if (nulls != nullptr && nulls[row_base + i] != 0U) {
+          out_g[i] = kAbsent;
+          continue;
+        }
+        const uint8_t c = dp[i];
+        const uint32_t g = (c < col->dict_size)
+                               ? LookupDimSlot(col->dict_entries[c], min_u,
+                                               span, nullptr, bits)
+                               : kAbsent;
+        out_g[i] = g;
+        alive += static_cast<uint32_t>(g != kAbsent);
+      }
+      return alive;
+    }
+    for (uint32_t i = 0; i < sub_n; ++i) {
+      const uint32_t r = row_base + i;
+      if (nulls != nullptr && nulls[r] != 0U) {
+        out_g[i] = kAbsent;
+        continue;
+      }
+      uint32_t lr = 0;
+      const RegionSlice* sr = FindSub(r, &lr);
+      if (sr == nullptr) {
+        out_g[i] = kAbsent;
+        continue;
+      }
+      const int64_t v = pax_detail::Int64RegionAt(
+          sr->begin, sr->scheme, sr->param, sr->rows, lr, sr->end);
+      const uint32_t g = LookupDimSlot(v, min_u, span, nullptr, bits);
+      out_g[i] = g;
+      alive += static_cast<uint32_t>(g != kAbsent);
+    }
+    return alive;
+  }
+
+  // Fast direct-to-row-indices bitset filter when fk0 already matched 100% of
+  // rows in the sub-region (`bits0 != nullptr && alive0 == sub_n`). Avoids
+  // filling and scanning a 2048-element `sub_g1` array when selectivity is low
+  // (e.g. DS_Q07 `ss_cdemo_sk` 1.4% selectivity -> ~29 hits/sub-region).
+  // Returns -1 if not handled (caller falls back to EvalDimSlice).
+  int32_t TryEvalBitsetDirectToRows(uint32_t row_base, uint32_t sub_n,
+                                    uint64_t min_u, uint64_t span,
+                                    const uint64_t* bits, uint32_t* out_rows) {
+#ifdef TINYLAMB_HAS_LLVM
+    if (col->kind != PaxCompressedJit::CompressedColRef::Kind::kPaxNative ||
+        span == 0 || bits == nullptr) {
+      return -1;
+    }
+    uint32_t lrow = 0;
+    const RegionSlice* reg = FindSub(row_base, &lrow);
+    if (reg == nullptr || lrow != 0 || reg->rows != sub_n ||
+        reg->scheme != PaxChunk::Scheme::kBitWeave || reg->Size() < 9) {
+      return -1;
+    }
+    const auto base = static_cast<int64_t>(ReadBE64(reg->begin));
+    const uint32_t w = static_cast<uint8_t>(reg->begin[8]);
+    if (w < 1 || w > 56 ||
+        reg->Size() - 9 < (static_cast<size_t>(sub_n) * w + 7) / 8) {
+      return -1;
+    }
+    auto fn = GetBitWeaveDenseBitsetKernel(w, false, nullptr);
+    if (!fn) {
+      return -1;
+    }
+    const uint32_t safe_n = SafeBitUnpackCount(reg->Size() - 9, sub_n, w);
+    std::array<uint64_t, PaxChunk::kRowGroupSize / 64> words{};
+    const uint32_t hits =
+        fn(reinterpret_cast<const uint8_t*>(reg->begin + 9), sub_n, safe_n,
+           static_cast<uint64_t>(base) - min_u, span, bits, words.data());
+    if (hits == 0) {
+      return 0;
+    }
+    uint32_t nhit = 0;
+    const uint32_t nwords = (sub_n + 63U) / 64U;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      uint64_t m = words[wi];
+      while (m != 0ULL) {
+        const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
+        const uint32_t i = wi * 64U + b;
+        if (i < sub_n && (nulls == nullptr || nulls[row_base + i] == 0U)) {
+          out_rows[nhit++] = i;
+        }
+        m &= (m - 1ULL);
+      }
+    }
+    return static_cast<int32_t>(nhit);
+#else
+    (void)row_base;
+    (void)sub_n;
+    (void)min_u;
+    (void)span;
+    (void)bits;
+    (void)out_rows;
+    return -1;
+#endif
+  }
+};
+
+}  // namespace
+
+bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
+                                             const Star2DimAggSpec& spec,
+                                             Star2DimAggState* state) {
+  if (state == nullptr || spec.num_aggs == 0 ||
+      spec.num_aggs > Star2DimAggSpec::kMaxAggs ||
+      spec.num_extra_dims > Star2DimAggSpec::kMaxExtraDims ||
+      spec.dense_groups == 0 ||
+      (spec.lut0 == nullptr && spec.bits0 == nullptr) ||
+      (spec.lut1 == nullptr && spec.bits1 == nullptr)) {
+    return false;
+  }
+  for (uint32_t e = 0; e < spec.num_extra_dims; ++e) {
+    if (spec.extra_dims[e].lut == nullptr &&
+        spec.extra_dims[e].bits == nullptr) {
+      return false;
+    }
+  }
+  if (row_count == 0) {
+    return true;
+  }
+  constexpr uint32_t kAbsent = Star2DimAggSpec::kAbsentSlot;
+  const auto min0_u = static_cast<uint64_t>(spec.min0);
+  const auto min1_u = static_cast<uint64_t>(spec.min1);
+
+  // Ultra-fast zero-buffer 1-pass path for DS_INV-shaped queries:
+  // 1 INT64 SUM/AVG where local range filter is on the same kFor agg0 column
+  // and both FKs are kFor/kNarrowDict (zero intermediate arrays!).
+  if (spec.num_extra_dims == 0 && spec.lut0 != nullptr &&
+      spec.lut1 != nullptr && spec.has_local_range &&
+      spec.local_range_same_as_agg0 && spec.num_aggs == 1 &&
+      spec.agg_kind[0] == 2 &&
+      spec.agg_cols[0].kind == CompressedColRef::Kind::kFor &&
+      spec.agg_cols[0].for_width == 2 &&
+      spec.fk0.kind != CompressedColRef::Kind::kPaxNative &&
+      spec.fk1.kind != CompressedColRef::Kind::kPaxNative &&
+      !spec.fk0.has_null && !spec.fk1.has_null && !spec.agg_cols[0].has_null) {
+    if (spec.agg_cols[0].raw_bytes.size() ==
+        static_cast<size_t>(row_count) * 2U) {
+      const auto* ap =
+          reinterpret_cast<const uint16_t*>(spec.agg_cols[0].raw_bytes.data());
+      const uint64_t a_base = static_cast<uint64_t>(spec.agg_cols[0].for_base);
+      const uint64_t lo_u = static_cast<uint64_t>(spec.local_lo);
+      const uint64_t rspan = static_cast<uint64_t>(spec.local_hi) - lo_u;
+      const uint64_t abmlo = a_base - lo_u;
+      // Pre-map narrow-dict codes to LUT values for O(1) lookup.
+      std::array<uint32_t, 256> nd0{};
+      std::array<uint32_t, 256> nd1{};
+      if (spec.fk0.kind == CompressedColRef::Kind::kNarrowDict) {
+        if (spec.fk0.dict_entries == nullptr) return false;
+        nd0.fill(kAbsent);
+        const size_t nent = std::min<size_t>(spec.fk0.dict_size, 255);
+        for (size_t c = 0; c < nent; ++c) {
+          nd0[c] = LookupLutVal(spec.fk0.dict_entries[c], min0_u, spec.span0,
+                                spec.lut0);
+        }
+      }
+      if (spec.fk1.kind == CompressedColRef::Kind::kNarrowDict) {
+        if (spec.fk1.dict_entries == nullptr) return false;
+        nd1.fill(kAbsent);
+        const size_t nent = std::min<size_t>(spec.fk1.dict_size, 255);
+        for (size_t c = 0; c < nent; ++c) {
+          nd1[c] = LookupLutVal(spec.fk1.dict_entries[c], min1_u, spec.span1,
+                                spec.lut1);
+        }
+      }
+      const uint8_t* p0 = spec.fk0.raw_bytes.data();
+      const uint8_t* p1 = spec.fk1.raw_bytes.data();
+      const uint64_t b0 = static_cast<uint64_t>(spec.fk0.for_base);
+      const uint64_t b1 = static_cast<uint64_t>(spec.fk1.for_base);
+      const bool fk0_nd =
+          (spec.fk0.kind == CompressedColRef::Kind::kNarrowDict);
+      const bool fk1_nd =
+          (spec.fk1.kind == CompressedColRef::Kind::kNarrowDict);
+      uint8_t* __restrict seen = state->seen;
+      uint64_t* __restrict cnt0 = state->cnt[0];
+      __int128* __restrict sum0 = state->sum_i[0];
+      __int128* __restrict pos0 = state->pos_i[0];
+      __int128* __restrict neg0 = state->neg_i[0];
+      uint64_t matched = 0;
+      for (uint32_t r = 0; r < row_count; ++r) {
+        const uint64_t raw = ap[r];
+        if (raw + abmlo > rspan) continue;
+        const uint32_t g0 =
+            fk0_nd ? (spec.fk0.is_const_code ? nd0[spec.fk0.const_code]
+                                             : nd0[p0[r]])
+                   : LookupLutVal(LoadForValue(p0, spec.fk0.for_width, b0, r),
+                                  min0_u, spec.span0, spec.lut0);
+        if (g0 == kAbsent) continue;
+        const uint32_t g1 =
+            fk1_nd ? (spec.fk1.is_const_code ? nd1[spec.fk1.const_code]
+                                             : nd1[p1[r]])
+                   : LookupLutVal(LoadForValue(p1, spec.fk1.for_width, b1, r),
+                                  min1_u, spec.span1, spec.lut1);
+        if (g1 == kAbsent) continue;
+        const uint32_t gid = g0 + g1;
+        ++matched;
+        seen[gid] = 1;
+        const int64_t v = static_cast<int64_t>(a_base + raw);
+        sum0[gid] += v;
+        if (v > 0) {
+          pos0[gid] += v;
+        } else if (v < 0) {
+          neg0[gid] += v;
+        }
+        ++cnt0[gid];
+      }
+      state->matched_rows += matched;
+      return true;
+    }
+  }
+
+  // General compressed-domain 2048-row sub-region lockstep path:
+  // Supports ALL 67 schemes + kFor + kNarrowDict + ALP compressed-mantissa
+  // DOUBLE aggregation with zero full-table materialization.
+  std::vector<uint8_t> nb_fk0, nb_fk1, nb_loc;
+  std::array<std::vector<uint8_t>, Star2DimAggSpec::kMaxExtraDims> nb_ex;
+  std::array<std::vector<uint8_t>, Star2DimAggSpec::kMaxAggs> nb_agg;
+  ColSubCursor c_fk0, c_fk1, c_loc;
+  std::array<ColSubCursor, Star2DimAggSpec::kMaxExtraDims> c_ex;
+  std::array<ColSubCursor, Star2DimAggSpec::kMaxAggs> c_agg;
+  if (!c_fk0.Init(&spec.fk0, row_count, &nb_fk0) ||
+      !c_fk1.Init(&spec.fk1, row_count, &nb_fk1)) {
+    return false;
+  }
+  for (uint32_t e = 0; e < spec.num_extra_dims; ++e) {
+    if (!c_ex[e].Init(&spec.extra_dims[e].fk, row_count, &nb_ex[e])) {
+      return false;
+    }
+  }
+  if (spec.has_local_range && !spec.local_range_same_as_agg0) {
+    if (!c_loc.Init(&spec.local_range_col, row_count, &nb_loc)) {
+      return false;
+    }
+  }
+  for (uint32_t ai = 0; ai < spec.num_aggs; ++ai) {
+    if (spec.agg_kind[ai] != 0 &&
+        !c_agg[ai].Init(&spec.agg_cols[ai], row_count, &nb_agg[ai])) {
+      return false;
+    }
+  }
+
+  std::array<uint32_t, PaxChunk::kRowGroupSize> sub_g0{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize> sub_g1{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize + 1> hit_rows{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize> hit_gids{};
+  std::array<int64_t, PaxChunk::kRowGroupSize + 1> sub_vals{};
+  std::array<int64_t, PaxChunk::kRowGroupSize> tmp_vals{};
+  std::vector<int64_t> alp_m_sum;
+  std::vector<uint32_t> alp_touched;
+  std::vector<uint8_t> alp_mark;
+  if (spec.dense_groups <= 4096) {
+    alp_m_sum.assign(spec.dense_groups, 0);
+    alp_mark.assign(spec.dense_groups, 0);
+    alp_touched.resize(spec.dense_groups);
+  }
+
+  // Local-range-first fast path for DS_INV at SF=1 & SF=10 (all encodings:
+  // kBitWeave via branchless LLVM ORC JIT, kFor, or any 67-scheme). Filters
+  // ~60% of rows BEFORE touching fk0/fk1, then evaluates fk0/fk1 (with
+  // zero-payload kArith and division-free magic-multiply kLane!) only on the
+  // surviving ~40%.
+  if (spec.num_extra_dims == 0 && spec.lut0 != nullptr &&
+      spec.lut1 != nullptr && spec.has_local_range &&
+      spec.local_range_same_as_agg0 && spec.num_aggs == 1 &&
+      spec.agg_kind[0] == 2) {
+    const uint64_t lo_u = static_cast<uint64_t>(spec.local_lo);
+    const uint64_t rspan = static_cast<uint64_t>(spec.local_hi) - lo_u;
+    const ClosedRange closed_rng{.lo = spec.local_lo,
+                                 .hi = spec.local_hi,
+                                 .empty = (spec.local_lo > spec.local_hi)};
+    if (closed_rng.empty) {
+      return true;
+    }
+    const uint8_t* a_nulls = c_agg[0].nulls;
+    uint8_t* __restrict seen = state->seen;
+    uint64_t* __restrict cnt0 = state->cnt[0];
+    __int128* __restrict sum0 = state->sum_i[0];
+    __int128* __restrict pos0 = state->pos_i[0];
+    __int128* __restrict neg0 = state->neg_i[0];
+
+    std::array<int64_t, PaxChunk::kRowGroupSize> fk0_vals{};
+    std::array<int64_t, PaxChunk::kRowGroupSize> fk1_vals{};
+    for (uint32_t row_base = 0; row_base < row_count;
+         row_base += PaxChunk::kRowGroupSize) {
+      const uint32_t sub_n =
+          std::min<uint32_t>(PaxChunk::kRowGroupSize, row_count - row_base);
+      uint32_t nhit = 0;
+      bool collected = false;
+      if (spec.agg_cols[0].kind == CompressedColRef::Kind::kPaxNative) {
+        uint32_t lr = 0;
+        const RegionSlice* reg = c_agg[0].FindSub(row_base, &lr);
+        if (reg != nullptr && lr == 0 && reg->rows == sub_n) {
+#ifdef TINYLAMB_HAS_LLVM
+          if (reg->scheme == PaxChunk::Scheme::kBitWeave && reg->Size() >= 9) {
+            const auto base = static_cast<int64_t>(ReadBE64(reg->begin));
+            const uint32_t w = static_cast<uint8_t>(reg->begin[8]);
+            if (w >= 1 && w <= 56) {
+              const uint64_t max_off = (uint64_t{1} << w) - 1ULL;
+              uint64_t u_lo = 0, u_hi = 0;
+              const int proj =
+                  ProjectRangeToOffset(closed_rng, base, max_off, &u_lo, &u_hi);
+              if (proj == 0) {
+                continue;  // Sub-region completely outside range!
+              }
+              if (auto fn = GetBitWeaveRangeCollectKernel(w, a_nulls != nullptr,
+                                                          nullptr)) {
+                const uint32_t safe_n =
+                    SafeBitUnpackCount(reg->Size() - 9, sub_n, w);
+                nhit = fn(reinterpret_cast<const uint8_t*>(reg->begin + 9),
+                          sub_n, safe_n, base, u_lo, u_hi - u_lo,
+                          a_nulls != nullptr ? (a_nulls + row_base) : nullptr,
+                          hit_rows.data(), sub_vals.data());
+                collected = true;
+              }
+            }
+          }
+#endif
+          if (!collected) {
+            if (!DecodePaxSubRegionNumeric(reg->begin, reg->Size(), reg->scheme,
+                                           reg->param, sub_n,
+                                           tmp_vals.data())) {
+              return false;
+            }
+            if (a_nulls == nullptr) {
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                const int64_t v = tmp_vals[i];
+                const bool ok = (static_cast<uint64_t>(v) - lo_u <= rspan);
+                hit_rows[nhit] = i;
+                sub_vals[nhit] = v;
+                nhit += static_cast<uint32_t>(ok);
+              }
+            } else {
+              const uint8_t* np = a_nulls + row_base;
+              for (uint32_t i = 0; i < sub_n; ++i) {
+                const int64_t v = tmp_vals[i];
+                const bool ok =
+                    (np[i] == 0U) && (static_cast<uint64_t>(v) - lo_u <= rspan);
+                hit_rows[nhit] = i;
+                sub_vals[nhit] = v;
+                nhit += static_cast<uint32_t>(ok);
+              }
+            }
+            collected = true;
+          }
+        }
+      } else if (spec.agg_cols[0].kind == CompressedColRef::Kind::kFor &&
+                 spec.agg_cols[0].for_width == 2 &&
+                 spec.agg_cols[0].raw_bytes.size() ==
+                     static_cast<size_t>(row_count) * 2U) {
+        const auto* ap = reinterpret_cast<const uint16_t*>(
+            spec.agg_cols[0].raw_bytes.data());
+        const uint64_t a_base =
+            static_cast<uint64_t>(spec.agg_cols[0].for_base);
+        const uint64_t abmlo = a_base - lo_u;
+        if (a_nulls == nullptr) {
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            const uint64_t raw = ap[row_base + i];
+            const bool ok = (raw + abmlo <= rspan);
+            hit_rows[nhit] = i;
+            sub_vals[nhit] = static_cast<int64_t>(a_base + raw);
+            nhit += static_cast<uint32_t>(ok);
+          }
+        } else {
+          const uint8_t* np = a_nulls + row_base;
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            const uint64_t raw = ap[row_base + i];
+            const bool ok = (np[i] == 0U) && (raw + abmlo <= rspan);
+            hit_rows[nhit] = i;
+            sub_vals[nhit] = static_cast<int64_t>(a_base + raw);
+            nhit += static_cast<uint32_t>(ok);
+          }
+        }
+        collected = true;
+      }
+      if (!collected) {
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          hit_rows[i] = i;
+        }
+        if (!c_agg[0].GatherSubValues(row_base, sub_n, hit_rows.data(), sub_n,
+                                      tmp_vals.data(), &fk0_vals)) {
+          return false;
+        }
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          const int64_t v = tmp_vals[i];
+          const bool ok = (a_nulls == nullptr || a_nulls[row_base + i] == 0U) &&
+                          (static_cast<uint64_t>(v) - lo_u <= rspan);
+          hit_rows[nhit] = i;
+          sub_vals[nhit] = v;
+          nhit += static_cast<uint32_t>(ok);
+        }
+      }
+      if (nhit == 0) continue;
+
+      // Gather fk0 & fk1 ONLY for the ~40% surviving rows (with zero-payload
+      // kArith, division-free magic-multiply kLane, and 2-pointer kRleBp!).
+      auto gather_fk_fast = [&](ColSubCursor& fc, int64_t* dst) -> bool {
+        if (fc.col->kind == CompressedColRef::Kind::kPaxNative) {
+          uint32_t lr = 0;
+          const RegionSlice* reg = fc.FindSub(row_base, &lr);
+          if (reg != nullptr && lr == 0 && reg->rows == sub_n) {
+            if (reg->scheme == PaxChunk::Scheme::kConst && reg->Size() >= 8) {
+              const auto v = static_cast<int64_t>(ReadBE64(reg->begin));
+              std::fill_n(dst, nhit, v);
+              return true;
+            }
+            if (reg->scheme == PaxChunk::Scheme::kRleBp) {
+              pax_detail::RleBpRegion rle;
+              if (pax_detail::ParseRleBpRegion(reg->begin, sub_n, reg->param,
+                                               reg->end, &rle)) {
+                uint32_t cur_row = 0;
+                uint32_t j = 0;
+                for (uint32_t run = 0; run < rle.runs && j < nhit; ++run) {
+                  const uint32_t len = pax_detail::RleBpLengthAt(rle, run);
+                  const uint32_t run_end = cur_row + len;
+                  if (hit_rows[j] < run_end) {
+                    const int64_t v = pax_detail::RleBpValueAt(rle, run);
+                    while (j < nhit && hit_rows[j] < run_end) {
+                      dst[j++] = v;
+                    }
+                  }
+                  cur_row = run_end;
+                }
+                if (j == nhit) return true;
+              }
+            }
+            if (reg->scheme == PaxChunk::Scheme::kArith && reg->Size() >= 23 &&
+                reg->param == 0) {
+              const uint64_t a = ReadBE64(reg->begin);
+              const uint64_t d = ReadBE64(reg->begin + 8);
+              for (uint32_t j = 0; j < nhit; ++j) {
+                dst[j] = static_cast<int64_t>(
+                    a + static_cast<uint64_t>(hit_rows[j]) * d);
+              }
+              return true;
+            }
+            if (reg->scheme == PaxChunk::Scheme::kLane) {
+              pax_detail::LaneRegion lr_reg;
+              if (pax_detail::ParseLaneRegion(reg->begin, sub_n, reg->param,
+                                              reg->end, &lr_reg) &&
+                  lr_reg.nexc == 0 && lr_reg.nd > 0 && lr_reg.nd <= 64) {
+                std::array<uint64_t, 64> lb{};
+                std::array<uint64_t, 64> ls{};
+                for (uint32_t k = 0; k < lr_reg.nd; ++k) {
+                  lb[k] = ReadBE64(lr_reg.base + static_cast<size_t>(k) * 16U);
+                  ls[k] =
+                      ReadBE64(lr_reg.base + static_cast<size_t>(k) * 16U + 8U);
+                }
+                const uint32_t nd = lr_reg.nd;
+                // Division-free exact quotient/remainder for r < 2048, nd
+                // <= 64.
+                const uint64_t recip =
+                    ((uint64_t{1} << 32) + static_cast<uint64_t>(nd) - 1ULL) /
+                    static_cast<uint64_t>(nd);
+                for (uint32_t j = 0; j < nhit; ++j) {
+                  const uint32_t r = hit_rows[j];
+                  const uint32_t q = static_cast<uint32_t>(
+                      (static_cast<uint64_t>(r) * recip) >> 32);
+                  const uint32_t ln = r - q * nd;
+                  dst[j] = static_cast<int64_t>(
+                      lb[ln] + static_cast<uint64_t>(q) * ls[ln]);
+                }
+                return true;
+              }
+            }
+          }
+        }
+        return fc.GatherSubValues(row_base, sub_n, hit_rows.data(), nhit, dst,
+                                  &tmp_vals);
+      };
+      if (!gather_fk_fast(c_fk0, fk0_vals.data()) ||
+          !gather_fk_fast(c_fk1, fk1_vals.data())) {
+        return false;
+      }
+      uint64_t sub_matched = 0;
+      for (uint32_t j = 0; j < nhit; ++j) {
+        const uint32_t r = row_base + hit_rows[j];
+        if ((c_fk0.nulls != nullptr && c_fk0.nulls[r] != 0U) ||
+            (c_fk1.nulls != nullptr && c_fk1.nulls[r] != 0U)) {
+          continue;
+        }
+        const uint32_t g0 =
+            LookupLutVal(fk0_vals[j], min0_u, spec.span0, spec.lut0);
+        if (g0 == kAbsent) continue;
+        const uint32_t g1 =
+            LookupLutVal(fk1_vals[j], min1_u, spec.span1, spec.lut1);
+        if (g1 == kAbsent) continue;
+        const uint32_t gid = g0 + g1;
+        ++sub_matched;
+        seen[gid] = 1;
+        const int64_t v = sub_vals[j];
+        sum0[gid] += v;
+        if (v > 0) {
+          pos0[gid] += v;
+        } else if (v < 0) {
+          neg0[gid] += v;
+        }
+        ++cnt0[gid];
+      }
+      state->matched_rows += sub_matched;
+    }
+    return true;
+  }
+
+  for (uint32_t row_base = 0; row_base < row_count;
+       row_base += PaxChunk::kRowGroupSize) {
+    const uint32_t sub_n =
+        std::min<uint32_t>(PaxChunk::kRowGroupSize, row_count - row_base);
+    // 1. Evaluate fk0 in compressed domain (kRleBp skips entire runs,
+    // kBitWeave runs LLVM ORC JIT LUT or dense-bitset kernel).
+    const uint32_t alive0 =
+        c_fk0.EvalDimSlice(row_base, sub_n, min0_u, spec.span0, spec.lut0,
+                           spec.bits0, sub_g0.data(), &tmp_vals);
+    if (alive0 == 0) {
+      continue;  // Pruned! Never touch fk1, extra dims, or agg columns.
+    }
+
+    // 2. Evaluate fk1 and combine gid = g0 + g1.
+    uint32_t nhit = 0;
+    int32_t direct_fk1_hits = -1;
+    if (spec.lut0 == nullptr && alive0 == sub_n && spec.lut1 == nullptr &&
+        spec.bits1 != nullptr) {
+      direct_fk1_hits = c_fk1.TryEvalBitsetDirectToRows(
+          row_base, sub_n, min1_u, spec.span1, spec.bits1, hit_rows.data());
+    }
+    if (direct_fk1_hits >= 0) {
+      nhit = static_cast<uint32_t>(direct_fk1_hits);
+      std::fill_n(hit_gids.data(), nhit, 0U);
+    } else if (alive0 * 4 < sub_n) {
+      uint32_t n0 = 0;
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        if (sub_g0[i] != kAbsent) {
+          hit_rows[n0++] = i;
+        }
+      }
+      if (!c_fk1.GatherSubValues(row_base, sub_n, hit_rows.data(), n0,
+                                 sub_vals.data(), &tmp_vals)) {
+        return false;
+      }
+      for (uint32_t j = 0; j < n0; ++j) {
+        const uint32_t i = hit_rows[j];
+        if (c_fk1.nulls != nullptr && c_fk1.nulls[row_base + i] != 0U) {
+          continue;
+        }
+        const uint32_t g1 = LookupDimSlot(sub_vals[j], min1_u, spec.span1,
+                                          spec.lut1, spec.bits1);
+        if (g1 == kAbsent) continue;
+        hit_rows[nhit] = i;
+        hit_gids[nhit] = sub_g0[i] + g1;
+        ++nhit;
+      }
+    } else {
+      const uint32_t alive1 =
+          c_fk1.EvalDimSlice(row_base, sub_n, min1_u, spec.span1, spec.lut1,
+                             spec.bits1, sub_g1.data(), &tmp_vals);
+      if (alive1 == 0) {
+        continue;
+      }
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        const uint32_t g0 = sub_g0[i];
+        const uint32_t g1 = sub_g1[i];
+        if (g0 != kAbsent && g1 != kAbsent) {
+          hit_rows[nhit] = i;
+          hit_gids[nhit] = g0 + g1;
+          ++nhit;
+        }
+      }
+    }
+    if (nhit == 0) {
+      continue;
+    }
+
+    // 2b. Optional extra dimensions (dims 2..4) via compressed-domain sparse
+    // gather on only the surviving `hit_rows[0..nhit)`.
+    for (uint32_t e = 0; e < spec.num_extra_dims && nhit > 0; ++e) {
+      const auto& ed = spec.extra_dims[e];
+      const uint64_t em_u = static_cast<uint64_t>(ed.min_pk);
+      if (!c_ex[e].GatherSubValues(row_base, sub_n, hit_rows.data(), nhit,
+                                   sub_vals.data(), &tmp_vals)) {
+        return false;
+      }
+      uint32_t out_n = 0;
+      for (uint32_t j = 0; j < nhit; ++j) {
+        const uint32_t i = hit_rows[j];
+        if (c_ex[e].nulls != nullptr && c_ex[e].nulls[row_base + i] != 0U) {
+          continue;
+        }
+        const uint32_t ge =
+            LookupDimSlot(sub_vals[j], em_u, ed.span, ed.lut, ed.bits);
+        if (ge == kAbsent) continue;
+        hit_rows[out_n] = i;
+        hit_gids[out_n] = hit_gids[j] + ge;
+        ++out_n;
+      }
+      nhit = out_n;
+    }
+    if (nhit == 0) {
+      continue;
+    }
+
+    // 3. Optional local closed-range filter.
+    bool agg0_already_loaded = false;
+    if (spec.has_local_range) {
+      ColSubCursor& lc = spec.local_range_same_as_agg0 ? c_agg[0] : c_loc;
+      if (!lc.GatherSubValues(row_base, sub_n, hit_rows.data(), nhit,
+                              sub_vals.data(), &tmp_vals)) {
+        return false;
+      }
+      uint32_t out_n = 0;
+      for (uint32_t j = 0; j < nhit; ++j) {
+        const uint32_t i = hit_rows[j];
+        if (lc.nulls != nullptr && lc.nulls[row_base + i] != 0U) continue;
+        const int64_t v = sub_vals[j];
+        if (v < spec.local_lo || v > spec.local_hi) continue;
+        hit_rows[out_n] = i;
+        hit_gids[out_n] = hit_gids[j];
+        sub_vals[out_n] = v;
+        ++out_n;
+      }
+      nhit = out_n;
+      if (nhit == 0) {
+        continue;
+      }
+      if (spec.local_range_same_as_agg0) {
+        agg0_already_loaded = true;
+      }
+    }
+
+    state->matched_rows += nhit;
+    uint8_t* __restrict seen = state->seen;
+    for (uint32_t j = 0; j < nhit; ++j) {
+      seen[hit_gids[j]] = 1;
+    }
+
+    // 4. Accumulate aggregates (with ALP compressed-mantissa integer fast
+    // path).
+    for (uint32_t ai = 0; ai < spec.num_aggs; ++ai) {
+      const uint8_t kind = spec.agg_kind[ai];
+      uint64_t* __restrict cnt_p = state->cnt[ai];
+      if (kind == 0) {  // COUNT(*)
+        for (uint32_t j = 0; j < nhit; ++j) {
+          ++cnt_p[hit_gids[j]];
+        }
+        continue;
+      }
+      ColSubCursor& ac = c_agg[ai];
+      // ALP compressed-domain integer mantissa accumulation for DOUBLE SUM/AVG!
+      if (kind == 3 && !alp_m_sum.empty() &&
+          ac.col->kind == CompressedColRef::Kind::kPaxNative) {
+        uint32_t lr = 0;
+        const RegionSlice* reg = ac.FindSub(row_base, &lr);
+        if (reg != nullptr && lr == 0 && reg->rows == sub_n &&
+            reg->scheme == PaxChunk::Scheme::kAlp && reg->Size() >= 4) {
+          const int exp = static_cast<uint8_t>(reg->begin[0]);
+          const auto backend = static_cast<PaxChunk::Scheme>(
+              static_cast<uint8_t>(reg->begin[1]));
+          const uint32_t nexc = ReadBE16(reg->begin + 2);
+          if (exp <= 18 && nexc == 0 &&
+              backend == PaxChunk::Scheme::kBitWeave && reg->Size() >= 13) {
+            const char* inner = reg->begin + 4;
+            const auto base = static_cast<int64_t>(ReadBE64(inner));
+            const uint32_t w = static_cast<uint8_t>(inner[8]);
+            const uint8_t* pay = reinterpret_cast<const uint8_t*>(inner + 9);
+            const size_t pay_bytes =
+                static_cast<size_t>(reg->end - (inner + 9));
+            if (w >= 1 && w <= 56 &&
+                pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+              const uint32_t safe_n = SafeBitUnpackCount(pay_bytes, sub_n, w);
+              uint32_t touched_n = 0;
+#ifdef TINYLAMB_HAS_LLVM
+              if (auto alp_fn = GetBitWeaveAlpMantissaAggKernel(
+                      w, ac.nulls != nullptr, nullptr)) {
+                alp_fn(pay, safe_n, base, hit_rows.data(), hit_gids.data(),
+                       nhit,
+                       ac.nulls != nullptr ? (ac.nulls + row_base) : nullptr,
+                       alp_m_sum.data(), alp_mark.data(), alp_touched.data(),
+                       &touched_n, cnt_p);
+              } else
+#endif
+              {
+                const uint64_t mask = (uint64_t{1} << w) - 1ULL;
+                for (uint32_t j = 0; j < nhit; ++j) {
+                  const uint32_t r = hit_rows[j];
+                  if (ac.nulls != nullptr && ac.nulls[row_base + r] != 0U) {
+                    continue;
+                  }
+                  uint64_t u = 0;
+                  const uint64_t bit_pos = static_cast<uint64_t>(r) * w;
+                  const size_t byte_off = static_cast<size_t>(bit_pos >> 3);
+                  const uint32_t bit_off = static_cast<uint32_t>(bit_pos & 7);
+                  if (r < safe_n) {
+                    uint64_t word = 0;
+                    std::memcpy(&word, pay + byte_off, 8);
+                    word = be64toh(word);
+                    u = (word >> (64U - bit_off - w)) & mask;
+                  } else {
+                    uint64_t acc = 0;
+                    const uint32_t total_bits = bit_off + w;
+                    const size_t nb = (total_bits + 7) / 8;
+                    for (size_t bi = 0; bi < nb; ++bi) {
+                      acc = (acc << 8) | pay[byte_off + bi];
+                    }
+                    u = (acc >> (nb * 8 - total_bits)) & mask;
+                  }
+                  const int64_t m = base + static_cast<int64_t>(u);
+                  const uint32_t gid = hit_gids[j];
+                  if (alp_mark[gid] == 0U) {
+                    alp_mark[gid] = 1U;
+                    alp_touched[touched_n++] = gid;
+                  }
+                  alp_m_sum[gid] += m;
+                  ++cnt_p[gid];
+                }
+              }
+              const double inv_scale = 1.0 / pax_detail::AlpFactorOf(exp);
+              double* __restrict sum_dp = state->sum_d[ai];
+              for (uint32_t ti = 0; ti < touched_n; ++ti) {
+                const uint32_t gid = alp_touched[ti];
+                sum_dp[gid] += static_cast<double>(alp_m_sum[gid]) * inv_scale;
+                alp_m_sum[gid] = 0;
+                alp_mark[gid] = 0U;
+                if (!std::isfinite(sum_dp[gid])) {
+                  return false;
+                }
+              }
+              continue;
+            }
+          }
+        }
+      }
+
+      if (kind == 1) {  // COUNT(col)
+        if (ac.nulls == nullptr) {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            ++cnt_p[hit_gids[j]];
+          }
+        } else {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            if (ac.nulls[row_base + hit_rows[j]] == 0U) {
+              ++cnt_p[hit_gids[j]];
+            }
+          }
+        }
+        continue;
+      }
+
+      if (!(ai == 0 && agg0_already_loaded)) {
+        if (!ac.GatherSubValues(row_base, sub_n, hit_rows.data(), nhit,
+                                sub_vals.data(), &tmp_vals)) {
+          return false;
+        }
+      }
+      if (kind == 2) {  // SUM/AVG(INT64)
+        __int128* __restrict sum_p = state->sum_i[ai];
+        __int128* __restrict pos_p = state->pos_i[ai];
+        __int128* __restrict neg_p = state->neg_i[ai];
+        for (uint32_t j = 0; j < nhit; ++j) {
+          if (ac.nulls != nullptr && ac.nulls[row_base + hit_rows[j]] != 0U) {
+            continue;
+          }
+          const uint32_t gid = hit_gids[j];
+          const int64_t v = sub_vals[j];
+          sum_p[gid] += v;
+          if (v > 0) {
+            pos_p[gid] += v;
+          } else if (v < 0) {
+            neg_p[gid] += v;
+          }
+          ++cnt_p[gid];
+        }
+      } else {  // SUM/AVG(DOUBLE)
+        double* __restrict sum_dp = state->sum_d[ai];
+        for (uint32_t j = 0; j < nhit; ++j) {
+          if (ac.nulls != nullptr && ac.nulls[row_base + hit_rows[j]] != 0U) {
+            continue;
+          }
+          double dv = 0.0;
+          std::memcpy(&dv, &sub_vals[j], sizeof(double));
+          if (!std::isfinite(dv)) {
+            return false;
+          }
+          const uint32_t gid = hit_gids[j];
+          sum_dp[gid] += dv;
+          if (!std::isfinite(sum_dp[gid])) {
+            return false;
+          }
+          ++cnt_p[gid];
+        }
+      }
+    }
+  }
+  return true;
+}
+
+std::optional<PaxCompressedJit::CompiledContainsDfa>
+PaxCompressedJit::CompiledContainsDfa::Compile(std::string_view body,
+                                               bool allow_underscore_wildcard) {
+  if (body.empty() || body.size() > 63) {
+    return std::nullopt;
+  }
+  CompiledContainsDfa dfa;
+  dfa.pattern.assign(body);
+  dfa.len = static_cast<uint32_t>(body.size());
+  dfa.win_bit = uint64_t{1} << (dfa.len - 1U);
+  dfa.char_mask.fill(0ULL);
+  for (uint32_t i = 0; i < dfa.len; ++i) {
+    const char ch = body[i];
+    const uint64_t bit = uint64_t{1} << i;
+    if (allow_underscore_wildcard) {
+      if (ch == '%' || ch == '\\') {
+        return std::nullopt;
+      }
+      if (ch == '_') {
+        dfa.has_wildcard = true;
+        for (uint32_t b = 0; b < 256; ++b) {
+          dfa.char_mask[b] |= bit;
+        }
+        continue;
+      }
+    }
+    dfa.char_mask[static_cast<uint8_t>(ch)] |= bit;
+  }
+  return dfa;
+}
+
+bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
+    std::span<const uint8_t> raw_bytes, std::span<const uint8_t> nulls_bytes,
+    bool has_null, uint32_t row_count, const CompiledContainsDfa& dfa,
+    void* emit_ctx, VarCharGroupEmitFn emit_fn) {
+  if (row_count == 0) {
+    return true;
+  }
+  if (dfa.len == 0 || dfa.len > 63 || emit_fn == nullptr) {
+    return false;
+  }
+
+  std::vector<uint8_t> null_buf;
+  const uint8_t* nulls = nullptr;
+  if (has_null) {
+    if (nulls_bytes.empty()) {
+      return false;
+    }
+    if (!tlcs_compression::DecodeCompactNulls(nulls_bytes, row_count,
+                                              &null_buf)) {
+      return false;
+    }
+    nulls = null_buf.data();
+  }
+
+  std::array<RegionSlice, 32> stack_subs{};
+  std::vector<RegionSlice> overflow_subs;
+  uint32_t sub_count = 0;
+  if (!ParseRawSubRegionsZeroAlloc(raw_bytes, row_count, &stack_subs,
+                                   &overflow_subs, &sub_count)) {
+    return false;
+  }
+  const RegionSlice* subs =
+      sub_count <= stack_subs.size() ? stack_subs.data() : overflow_subs.data();
+
+  const uint32_t L = dfa.len;
+  const uint64_t win_bit = dfa.win_bit;
+  const uint64_t* __restrict cmask = dfa.char_mask.data();
+  const char* pat_ptr = dfa.pattern.data();
+  auto contains_plain = [&](const char* s, size_t n) noexcept -> bool {
+    if (n < L) return false;
+    if (!dfa.has_wildcard) {
+      return ::memmem(s, n, pat_ptr, L) != nullptr;
+    }
+    uint64_t st = 0;
+    for (size_t i = 0; i < n; ++i) {
+      st = ((st << 1) | 1ULL) & cmask[static_cast<uint8_t>(s[i])];
+      if ((st & win_bit) != 0ULL) return true;
+    }
+    return false;
+  };
+
+  // Per-symbol lifted Shift-And transition for `kDStream`:
+  //   hit  = self_hit || ((state & hit_in) != 0)
+  //   next = ((state << slen) & and_m) | or_m
+  struct DStreamSymOp {
+    uint64_t and_m{0};
+    uint64_t or_m{0};
+    uint64_t hit_in{0};
+    uint8_t slen{0};
+    uint8_t self_hit{0};
+  };
+  std::array<DStreamSymOp, 256> sym_ops{};
+  std::string expand_buf;
+  expand_buf.reserve(512);
+  uint32_t row_base = 0;
+
+  for (uint32_t si = 0; si < sub_count; ++si) {
+    const RegionSlice& reg = subs[si];
+    const uint32_t sub_n = reg.rows;
+    const uint8_t* sub_nulls = nulls != nullptr ? (nulls + row_base) : nullptr;
+
+    if (reg.scheme == PaxChunk::Scheme::kDStream) {
+      pax_detail::DStreamRegion ds;
+      if (!pax_detail::ParseDStreamRegion(reg.begin, sub_n, reg.param, reg.end,
+                                          &ds)) {
+        return false;
+      }
+      // Lift Shift-And automaton to each symbol in `ds.sym[0..ds.nsym-1]`.
+      for (uint32_t c = 1; c <= ds.nsym; ++c) {
+        const char* sp_sym = ds.sym[c - 1];
+        const uint32_t slen = ds.sym_len[c - 1];
+        uint64_t a = ~0ULL;
+        uint64_t b = 0ULL;
+        uint64_t hit_in = 0ULL;
+        uint8_t self_hit = 0U;
+        for (uint32_t step = 1; step <= slen; ++step) {
+          const uint64_t m = cmask[static_cast<uint8_t>(sp_sym[step - 1])];
+          a = (a << 1) & m;
+          b = ((b << 1) | 1ULL) & m;
+          if ((b & win_bit) != 0ULL) {
+            self_hit = 1U;
+          }
+          if ((a & win_bit) != 0ULL && step < L) {
+            hit_in |= (uint64_t{1} << (L - 1U - step));
+          }
+        }
+        sym_ops[c] = DStreamSymOp{
+            .and_m = a,
+            .or_m = b,
+            .hit_in = hit_in,
+            .slen = static_cast<uint8_t>(slen),
+            .self_hit = self_hit,
+        };
+      }
+      const char* sp = ds.stream;
+      const char* const send = ds.stream + ds.stream_len;
+      const char* ep = ds.exc;
+      const bool no_exc = (ds.nexc == 0);
+
+      auto expand_and_emit = [&](const char* codes, uint32_t clen) -> bool {
+        expand_buf.clear();
+        for (uint32_t k = 0; k < clen; ++k) {
+          const uint32_t c = static_cast<uint8_t>(codes[k]);
+          if (c != 0) {
+            expand_buf.append(ds.sym[c - 1], ds.sym_len[c - 1]);
+          } else {
+            if (k + 1 >= clen) return false;
+            expand_buf.push_back(codes[++k]);
+          }
+        }
+        emit_fn(emit_ctx, std::string_view(expand_buf), 1ULL);
+        return true;
+      };
+
+      // Fast path: compile the reachable Shift-And bitmasks into a tiny
+      // stack-resident DFA (`dfa_tbl[state][sym_code]`, zero heap
+      // allocations!). When there are no `0x00` raw-byte escapes, scan 4 rows
+      // interleaved with zero branches; when `0x00` escapes exist, use
+      // `dfa_raw[state][byte]` so non-escape codes still execute a single L1
+      // table lookup.
+      bool ran_dfa = false;
+      if (no_exc) {
+        const bool no_zero =
+            (ds.stream_len == 0 ||
+             std::memchr(ds.stream, 0, ds.stream_len) == nullptr);
+        constexpr uint32_t kMaxDfaStates = 14;
+        constexpr uint8_t kAcceptSt = 14U;
+        constexpr uint8_t kInvalidSt = 15U;
+        uint64_t state_masks[kMaxDfaStates];
+        uint32_t num_states = 1;
+        state_masks[0] = 0ULL;
+        const uint64_t valid_mask =
+            (L == 64U) ? ~0ULL : ((uint64_t{1} << L) - 1ULL);
+        bool dfa_ok = true;
+        uint8_t dfa_tbl[16 * 256];
+        uint8_t dfa_raw[16 * 256];
+        auto intern_state = [&](uint64_t nxt) -> uint8_t {
+          for (uint32_t q = 0; q < num_states; ++q) {
+            if (state_masks[q] == nxt) {
+              return static_cast<uint8_t>(q);
+            }
+          }
+          if (num_states >= kMaxDfaStates) {
+            dfa_ok = false;
+            return kInvalidSt;
+          }
+          state_masks[num_states] = nxt;
+          return static_cast<uint8_t>(num_states++);
+        };
+        for (uint32_t s = 0; s < num_states && dfa_ok; ++s) {
+          const uint64_t st_mask = state_masks[s];
+          uint8_t* row = dfa_tbl + (s * 256U);
+          std::memset(row, kInvalidSt, 256);
+          for (uint32_t c = 1; c <= ds.nsym; ++c) {
+            const DStreamSymOp& op = sym_ops[c];
+            if (op.self_hit != 0U || (st_mask & op.hit_in) != 0ULL) {
+              row[c] = kAcceptSt;
+              continue;
+            }
+            const uint64_t nxt =
+                (op.slen >= L)
+                    ? (op.or_m & valid_mask)
+                    : ((((st_mask << op.slen) & op.and_m) | op.or_m) &
+                       valid_mask);
+            row[c] = intern_state(nxt);
+            if (!dfa_ok) break;
+          }
+          if (!no_zero && dfa_ok) {
+            uint8_t* rrow = dfa_raw + (s * 256U);
+            for (uint32_t b = 0; b < 256; ++b) {
+              const uint64_t nxt =
+                  (((st_mask << 1) | 1ULL) & cmask[b]) & valid_mask;
+              if ((nxt & win_bit) != 0ULL) {
+                rrow[b] = kAcceptSt;
+              } else {
+                rrow[b] = intern_state(nxt);
+                if (!dfa_ok) break;
+              }
+            }
+          }
+        }
+        if (dfa_ok) {
+          uint8_t* acc_row = dfa_tbl + (static_cast<size_t>(kAcceptSt) * 256U);
+          std::memset(acc_row, kInvalidSt, 256);
+          std::memset(acc_row + 1, kAcceptSt, ds.nsym);
+          std::memset(dfa_tbl + (static_cast<size_t>(kInvalidSt) * 256U),
+                      kInvalidSt, 256);
+          const uint8_t* dfa_p = dfa_tbl;
+
+          if (no_zero) {
+            uint32_t i = 0;
+            for (; i + 4U <= sub_n; i += 4U) {
+              if (sp >= send) return false;
+              const uint32_t l0 = static_cast<uint8_t>(*sp++);
+              if (static_cast<size_t>(send - sp) < l0) return false;
+              const char* p0 = sp;
+              sp += l0;
+              if (sp >= send) return false;
+              const uint32_t l1 = static_cast<uint8_t>(*sp++);
+              if (static_cast<size_t>(send - sp) < l1) return false;
+              const char* p1 = sp;
+              sp += l1;
+              if (sp >= send) return false;
+              const uint32_t l2 = static_cast<uint8_t>(*sp++);
+              if (static_cast<size_t>(send - sp) < l2) return false;
+              const char* p2 = sp;
+              sp += l2;
+              if (sp >= send) return false;
+              const uint32_t l3 = static_cast<uint8_t>(*sp++);
+              if (static_cast<size_t>(send - sp) < l3) return false;
+              const char* p3 = sp;
+              sp += l3;
+
+              const uint32_t min_l = std::min({l0, l1, l2, l3});
+              uint32_t s0 = 0U, s1 = 0U, s2 = 0U, s3 = 0U;
+              for (uint32_t k = 0; k < min_l; ++k) {
+                s0 = dfa_p[(s0 << 8U) | static_cast<uint8_t>(p0[k])];
+                s1 = dfa_p[(s1 << 8U) | static_cast<uint8_t>(p1[k])];
+                s2 = dfa_p[(s2 << 8U) | static_cast<uint8_t>(p2[k])];
+                s3 = dfa_p[(s3 << 8U) | static_cast<uint8_t>(p3[k])];
+              }
+              for (uint32_t k = min_l; k < l0; ++k) {
+                s0 = dfa_p[(s0 << 8U) | static_cast<uint8_t>(p0[k])];
+              }
+              for (uint32_t k = min_l; k < l1; ++k) {
+                s1 = dfa_p[(s1 << 8U) | static_cast<uint8_t>(p1[k])];
+              }
+              for (uint32_t k = min_l; k < l2; ++k) {
+                s2 = dfa_p[(s2 << 8U) | static_cast<uint8_t>(p2[k])];
+              }
+              for (uint32_t k = min_l; k < l3; ++k) {
+                s3 = dfa_p[(s3 << 8U) | static_cast<uint8_t>(p3[k])];
+              }
+              if (s0 >= kAcceptSt || s1 >= kAcceptSt || s2 >= kAcceptSt ||
+                  s3 >= kAcceptSt) {
+                if (s0 == kInvalidSt || s1 == kInvalidSt || s2 == kInvalidSt ||
+                    s3 == kInvalidSt) {
+                  return false;
+                }
+                if (s0 == kAcceptSt &&
+                    (sub_nulls == nullptr || sub_nulls[i] == 0U)) {
+                  if (!expand_and_emit(p0, l0)) return false;
+                }
+                if (s1 == kAcceptSt &&
+                    (sub_nulls == nullptr || sub_nulls[i + 1U] == 0U)) {
+                  if (!expand_and_emit(p1, l1)) return false;
+                }
+                if (s2 == kAcceptSt &&
+                    (sub_nulls == nullptr || sub_nulls[i + 2U] == 0U)) {
+                  if (!expand_and_emit(p2, l2)) return false;
+                }
+                if (s3 == kAcceptSt &&
+                    (sub_nulls == nullptr || sub_nulls[i + 3U] == 0U)) {
+                  if (!expand_and_emit(p3, l3)) return false;
+                }
+              }
+            }
+            for (; i < sub_n; ++i) {
+              if (sp >= send) return false;
+              const uint32_t l0 = static_cast<uint8_t>(*sp++);
+              if (static_cast<size_t>(send - sp) < l0) return false;
+              const char* p0 = sp;
+              sp += l0;
+              uint32_t s0 = 0U;
+              for (uint32_t k = 0; k < l0; ++k) {
+                s0 = dfa_p[(s0 << 8U) | static_cast<uint8_t>(p0[k])];
+              }
+              if (s0 == kInvalidSt) return false;
+              if (s0 == kAcceptSt &&
+                  (sub_nulls == nullptr || sub_nulls[i] == 0U)) {
+                if (!expand_and_emit(p0, l0)) return false;
+              }
+            }
+          } else {
+            std::memset(dfa_raw + (static_cast<size_t>(kAcceptSt) * 256U),
+                        kAcceptSt, 256);
+            std::memset(dfa_raw + (static_cast<size_t>(kInvalidSt) * 256U),
+                        kInvalidSt, 256);
+            const uint8_t* raw_p = dfa_raw;
+            for (uint32_t i = 0; i < sub_n; ++i) {
+              if (sp >= send) return false;
+              const uint32_t l0 = static_cast<uint8_t>(*sp++);
+              if (static_cast<size_t>(send - sp) < l0) return false;
+              const char* p0 = sp;
+              sp += l0;
+              if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
+              uint32_t s0 = 0U;
+              for (uint32_t k = 0; k < l0; ++k) {
+                const uint32_t c = static_cast<uint8_t>(p0[k]);
+                if (c != 0U) {
+                  s0 = dfa_p[(s0 << 8U) | c];
+                } else {
+                  if (k + 1U >= l0) return false;
+                  s0 = raw_p[(s0 << 8U) | static_cast<uint8_t>(p0[++k])];
+                }
+              }
+              if (s0 == kInvalidSt) return false;
+              if (s0 == kAcceptSt) {
+                if (!expand_and_emit(p0, l0)) return false;
+              }
+            }
+          }
+          ran_dfa = true;
+        }
+      }
+
+      if (!ran_dfa) {
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          const bool conforms =
+              no_exc || (((ds.bmp[i >> 3] >> (7U - (i & 7U))) & 1U) != 0U);
+          if (!conforms) {
+            if (static_cast<size_t>(reg.end - ep) < 4) return false;
+            const uint32_t elen = ReadBE32(ep);
+            const char* estr = ep + 4;
+            ep += 4 + elen;
+            if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
+            if (contains_plain(estr, elen)) {
+              emit_fn(emit_ctx, std::string_view(estr, elen), 1ULL);
+            }
+            continue;
+          }
+          if (sp >= send) return false;
+          const uint32_t clen = static_cast<uint8_t>(*sp++);
+          if (static_cast<size_t>(send - sp) < clen) return false;
+          const char* codes = sp;
+          sp += clen;
+          if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
+
+          uint64_t st = 0ULL;
+          bool matched = false;
+          for (uint32_t k = 0; k < clen; ++k) {
+            const uint32_t c = static_cast<uint8_t>(codes[k]);
+            if (c != 0) {
+              if (c > ds.nsym) return false;
+              const DStreamSymOp& op = sym_ops[c];
+              if (op.self_hit != 0U || (st & op.hit_in) != 0ULL) {
+                matched = true;
+                break;
+              }
+              st = ((st << op.slen) & op.and_m) | op.or_m;
+            } else {
+              if (k + 1 >= clen) return false;
+              const uint8_t raw_b = static_cast<uint8_t>(codes[++k]);
+              st = ((st << 1) | 1ULL) & cmask[raw_b];
+              if ((st & win_bit) != 0ULL) {
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (!matched) {
+            continue;
+          }
+          if (!expand_and_emit(codes, clen)) return false;
+        }
+      }
+    } else if (reg.scheme == PaxChunk::Scheme::kTemplate) {
+      pax_detail::TemplateRegion tr;
+      if (!pax_detail::ParseTemplateRegion(reg.begin, sub_n, reg.param, reg.end,
+                                           &tr) ||
+          tr.nseg == 0 || tr.nseg > 4 || tr.nexc != 0) {
+        return false;
+      }
+      const uint32_t nseg = tr.nseg;
+      std::array<std::vector<int64_t>, 4> seg_vals;
+      for (uint32_t s = 0; s < nseg; ++s) {
+        seg_vals[s].resize(sub_n);
+        if (!pax_detail::DecodeInnerI64All(
+                tr.seg[s], static_cast<uint8_t>(tr.seg_scheme[s]),
+                tr.seg_param[s], sub_n, tr.seg_end[s], seg_vals[s].data())) {
+          return false;
+        }
+      }
+
+      const uint64_t valid_mask =
+          (L == 64U) ? ~0ULL : ((uint64_t{1} << L) - 1ULL);
+      auto build_str_op = [&](const char* str, uint32_t slen) -> DStreamSymOp {
+        uint64_t a = valid_mask;
+        uint64_t b = 0ULL;
+        uint64_t hit_in = 0ULL;
+        uint8_t self_hit = 0U;
+        for (uint32_t step = 1; step <= slen; ++step) {
+          const uint64_t m = cmask[static_cast<uint8_t>(str[step - 1])];
+          a = ((a << 1) & m) & valid_mask;
+          b = (((b << 1) | 1ULL) & m) & valid_mask;
+          if ((b & win_bit) != 0ULL) {
+            self_hit = 1U;
+          }
+          if ((a & win_bit) != 0ULL && step < L) {
+            hit_in |= (uint64_t{1} << (L - 1U - step));
+          }
+        }
+        return DStreamSymOp{
+            .and_m = (slen >= L) ? 0ULL : a,
+            .or_m = b,
+            .hit_in = hit_in,
+            .slen = static_cast<uint8_t>(std::min<uint32_t>(slen, 63U)),
+            .self_hit = self_hit,
+        };
+      };
+
+      DStreamSymOp lit_ops[5];
+      bool any_lit_self_hit = false;
+      for (uint32_t s = 0; s <= nseg; ++s) {
+        lit_ops[s] = build_str_op(tr.lit[s], tr.lit_len[s]);
+        if (lit_ops[s].self_hit != 0U) {
+          any_lit_self_hit = true;
+        }
+      }
+
+      // Precompute Shift-And transitions for unpadded small integers 0..99.
+      DStreamSymOp dec_ops[100];
+      for (uint32_t v = 0; v < 100; ++v) {
+        char db[4];
+        uint32_t dl = 0;
+        if (v < 10U) {
+          db[0] = static_cast<char>('0' + v);
+          dl = 1U;
+        } else {
+          db[0] = static_cast<char>('0' + (v / 10U));
+          db[1] = static_cast<char>('0' + (v % 10U));
+          dl = 2U;
+        }
+        dec_ops[v] = build_str_op(db, dl);
+      }
+
+      auto format_int = [](int64_t val, uint8_t width, char* buf) -> uint32_t {
+        uint64_t uv = 0;
+        bool neg = false;
+        if (val < 0) {
+          neg = true;
+          uv = static_cast<uint64_t>(-(val + 1)) + 1ULL;
+        } else {
+          uv = static_cast<uint64_t>(val);
+        }
+        char tmp[24];
+        uint32_t len = 0;
+        do {
+          tmp[len++] = static_cast<char>('0' + (uv % 10ULL));
+          uv /= 10ULL;
+        } while (uv != 0ULL);
+        while (len < width) {
+          tmp[len++] = '0';
+        }
+        uint32_t out_len = 0;
+        if (neg) {
+          buf[out_len++] = '-';
+        }
+        while (len > 0) {
+          buf[out_len++] = tmp[--len];
+        }
+        return out_len;
+      };
+
+      struct TplCacheSlot {
+        int64_t v[4]{0, 0, 0, 0};
+        uint32_t cnt{0};
+      };
+      constexpr uint32_t kTplCacheSize = 4096;
+      constexpr uint32_t kTplCacheMask = kTplCacheSize - 1U;
+      std::vector<TplCacheSlot> tpl_cache(kTplCacheSize);
+
+      auto flush_tpl_slot = [&](const TplCacheSlot& sl) {
+        expand_buf.clear();
+        char db[24];
+        for (uint32_t s = 0; s < nseg; ++s) {
+          if (tr.lit_len[s] > 0) {
+            expand_buf.append(tr.lit[s], tr.lit_len[s]);
+          }
+          const uint32_t dl = format_int(sl.v[s], tr.widths[s], db);
+          expand_buf.append(db, dl);
+        }
+        if (tr.lit_len[nseg] > 0) {
+          expand_buf.append(tr.lit[nseg], tr.lit_len[nseg]);
+        }
+        emit_fn(emit_ctx, std::string_view(expand_buf),
+                static_cast<uint64_t>(sl.cnt));
+      };
+
+      const uint64_t st0 = lit_ops[0].or_m;
+      const int64_t* s0p = seg_vals[0].data();
+      const int64_t* s1p = nseg > 1 ? seg_vals[1].data() : nullptr;
+      const int64_t* s2p = nseg > 2 ? seg_vals[2].data() : nullptr;
+      const int64_t* s3p = nseg > 3 ? seg_vals[3].data() : nullptr;
+
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
+        int64_t cur[4] = {s0p[i], s1p != nullptr ? s1p[i] : 0,
+                          s2p != nullptr ? s2p[i] : 0,
+                          s3p != nullptr ? s3p[i] : 0};
+        bool matched = any_lit_self_hit;
+        if (!matched) {
+          uint64_t st = st0;
+          for (uint32_t s = 0; s < nseg; ++s) {
+            const int64_t v = cur[s];
+            if (tr.widths[s] == 0U && v >= 0 && v < 100) {
+              const DStreamSymOp& dop = dec_ops[static_cast<uint32_t>(v)];
+              if (dop.self_hit != 0U || (st & dop.hit_in) != 0ULL) {
+                matched = true;
+                break;
+              }
+              st = ((st << dop.slen) & dop.and_m) | dop.or_m;
+            } else {
+              char db[24];
+              const uint32_t dl = format_int(v, tr.widths[s], db);
+              for (uint32_t d = 0; d < dl; ++d) {
+                st = ((st << 1) | 1ULL) & cmask[static_cast<uint8_t>(db[d])];
+                if ((st & win_bit) != 0ULL) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (matched) break;
+            }
+            const DStreamSymOp& lop = lit_ops[s + 1];
+            if ((st & lop.hit_in) != 0ULL) {
+              matched = true;
+              break;
+            }
+            st = ((st << lop.slen) & lop.and_m) | lop.or_m;
+          }
+        }
+        if (!matched) continue;
+
+        uint64_t h = static_cast<uint64_t>(cur[0]) * 0x9e3779b97f4a7c15ULL;
+        if (nseg > 1) {
+          h = (h ^ static_cast<uint64_t>(cur[1])) * 0xBF58476D1CE4E5B9ULL;
+        }
+        if (nseg > 2) {
+          h = (h ^ static_cast<uint64_t>(cur[2])) * 0x94D049BB133111EBULL;
+        }
+        if (nseg > 3) {
+          h = (h ^ static_cast<uint64_t>(cur[3])) * 0x9e3779b97f4a7c15ULL;
+        }
+        h ^= (h >> 32);
+        TplCacheSlot& sl = tpl_cache[static_cast<uint32_t>(h) & kTplCacheMask];
+        if (sl.cnt != 0U && sl.v[0] == cur[0] && sl.v[1] == cur[1] &&
+            sl.v[2] == cur[2] && sl.v[3] == cur[3]) {
+          ++sl.cnt;
+          continue;
+        }
+        if (sl.cnt != 0U) {
+          flush_tpl_slot(sl);
+        }
+        sl.v[0] = cur[0];
+        sl.v[1] = cur[1];
+        sl.v[2] = cur[2];
+        sl.v[3] = cur[3];
+        sl.cnt = 1U;
+      }
+      for (const TplCacheSlot& sl : tpl_cache) {
+        if (sl.cnt != 0U) {
+          flush_tpl_slot(sl);
+        }
+      }
+    } else if (reg.scheme == PaxChunk::Scheme::kDictX) {
+      if (reg.Size() < 12) return false;
+      const uint16_t d = ReadBE16(reg.begin);
+      const auto ce_scheme = static_cast<uint8_t>(reg.begin[2]);
+      const uint32_t ce_param = ReadBE32(reg.begin + 3);
+      const uint32_t ce_len = ReadBE32(reg.begin + 7);
+      if (d == 0 || static_cast<size_t>(11U) + ce_len + 1U > reg.Size()) {
+        return false;
+      }
+      const char* ce_begin = reg.begin + 11;
+      const char* ce_end = ce_begin + ce_len;
+      const auto pool_scheme = static_cast<uint8_t>(*ce_end);
+      const char* pool = ce_end + 1;
+
+      std::vector<int64_t> codes_i64(sub_n);
+      if (!pax_detail::DecodeInnerI64All(ce_begin, ce_scheme, ce_param, sub_n,
+                                         ce_end, codes_i64.data())) {
+        return false;
+      }
+      std::vector<uint64_t> counts(d, 0ULL);
+      if (sub_nulls == nullptr) {
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          const int64_t c = codes_i64[i];
+          if (c < 0 || static_cast<uint64_t>(c) >= d) return false;
+          ++counts[static_cast<uint32_t>(c)];
+        }
+      } else {
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (sub_nulls[i] != 0U) continue;
+          const int64_t c = codes_i64[i];
+          if (c < 0 || static_cast<uint64_t>(c) >= d) return false;
+          ++counts[static_cast<uint32_t>(c)];
+        }
+      }
+
+      if (pool_scheme == 0U) {
+        const char* dp = pool;
+        for (uint16_t c = 0; c < d; ++c) {
+          if (dp + 4 > reg.end) return false;
+          const uint32_t slen = ReadBE32(dp);
+          dp += 4;
+          if (dp + slen > reg.end) return false;
+          if (counts[c] != 0ULL && contains_plain(dp, slen)) {
+            emit_fn(emit_ctx, std::string_view(dp, slen), counts[c]);
+          }
+          dp += slen;
+        }
+      } else if (pool_scheme == static_cast<uint8_t>(PaxChunk::Scheme::kFsst)) {
+        if (pool + 6 > reg.end) return false;
+        const uint16_t nsym = ReadBE16(pool);
+        if (nsym > 255) return false;
+        const uint32_t tsl = ReadBE32(pool + 2);
+        const char* sp = pool + 6;
+        std::string_view fsst_sym[256];
+        for (uint16_t s = 0; s < nsym; ++s) {
+          if (sp + 1 > reg.end) return false;
+          const uint8_t sl = static_cast<uint8_t>(*sp++);
+          if (sp + sl > reg.end) return false;
+          fsst_sym[s] = std::string_view(sp, sl);
+          sp += sl;
+        }
+        const char* otable = sp;
+        if (otable + (static_cast<size_t>(d) * 4U) > reg.end) return false;
+        const char* fstream = otable + (static_cast<size_t>(d) * 4U);
+        if (fstream + tsl > reg.end) return false;
+        for (uint16_t c = 0; c < d; ++c) {
+          if (counts[c] == 0ULL) continue;
+          const uint32_t code_off =
+              ReadBE32(otable + (static_cast<size_t>(c) * 4U));
+          const uint32_t next_off =
+              (static_cast<uint32_t>(c) + 1U < d)
+                  ? ReadBE32(otable + ((static_cast<size_t>(c) + 1U) * 4U))
+                  : tsl;
+          if (code_off > next_off || next_off > tsl) return false;
+          expand_buf.clear();
+          const auto* cp = reinterpret_cast<const uint8_t*>(fstream + code_off);
+          const auto* cend =
+              reinterpret_cast<const uint8_t*>(fstream + next_off);
+          while (cp < cend) {
+            const uint8_t fc = *cp++;
+            if (fc == 0U) {
+              if (cp >= cend) return false;
+              expand_buf.push_back(static_cast<char>(*cp++));
+            } else if (fc <= nsym) {
+              expand_buf.append(fsst_sym[fc - 1U]);
+            } else {
+              return false;
+            }
+          }
+          if (contains_plain(expand_buf.data(), expand_buf.size())) {
+            emit_fn(emit_ctx, std::string_view(expand_buf), counts[c]);
+          }
+        }
+      } else {
+        return false;
+      }
+    } else if (reg.scheme == PaxChunk::Scheme::kFsst) {
+      if (reg.Size() < 6) return false;
+      const uint16_t nsym = ReadBE16(reg.begin);
+      if (nsym > 255) return false;
+      const uint32_t tsl = ReadBE32(reg.begin + 2);
+      const char* sp = reg.begin + 6;
+      std::string_view fsst_sym[256];
+      for (uint16_t s = 0; s < nsym; ++s) {
+        if (sp + 1 > reg.end) return false;
+        const uint8_t sl = static_cast<uint8_t>(*sp++);
+        if (sp + sl > reg.end) return false;
+        fsst_sym[s] = std::string_view(sp, sl);
+        sp += sl;
+      }
+      const char* otable = sp;
+      if (otable + (static_cast<size_t>(sub_n) * 4U) > reg.end) return false;
+      const char* fstream = otable + (static_cast<size_t>(sub_n) * 4U);
+      if (fstream + tsl > reg.end) return false;
+      const uint64_t valid_mask =
+          (L == 64U) ? ~0ULL : ((uint64_t{1} << L) - 1ULL);
+      for (uint32_t c = 1; c <= nsym; ++c) {
+        const std::string_view sv = fsst_sym[c - 1];
+        const uint32_t slen = static_cast<uint32_t>(sv.size());
+        uint64_t a = valid_mask;
+        uint64_t b = 0ULL;
+        uint64_t hit_in = 0ULL;
+        uint8_t self_hit = 0U;
+        for (uint32_t step = 1; step <= slen; ++step) {
+          const uint64_t m = cmask[static_cast<uint8_t>(sv[step - 1])];
+          a = ((a << 1) & m) & valid_mask;
+          b = (((b << 1) | 1ULL) & m) & valid_mask;
+          if ((b & win_bit) != 0ULL) self_hit = 1U;
+          if ((a & win_bit) != 0ULL && step < L) {
+            hit_in |= (uint64_t{1} << (L - 1U - step));
+          }
+        }
+        sym_ops[c] = DStreamSymOp{
+            .and_m = (slen >= L) ? 0ULL : a,
+            .or_m = b,
+            .hit_in = hit_in,
+            .slen = static_cast<uint8_t>(std::min<uint32_t>(slen, 63U)),
+            .self_hit = self_hit,
+        };
+      }
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
+        const uint32_t code_off =
+            ReadBE32(otable + (static_cast<size_t>(i) * 4U));
+        const uint32_t next_off =
+            (i + 1U < sub_n)
+                ? ReadBE32(otable + ((static_cast<size_t>(i) + 1U) * 4U))
+                : tsl;
+        if (code_off > next_off || next_off > tsl) return false;
+        const auto* cp = reinterpret_cast<const uint8_t*>(fstream + code_off);
+        const auto* cend = reinterpret_cast<const uint8_t*>(fstream + next_off);
+        uint64_t st = 0ULL;
+        bool matched = false;
+        const auto* p = cp;
+        while (p < cend) {
+          const uint8_t fc = *p++;
+          if (fc != 0U) {
+            if (fc > nsym) return false;
+            const DStreamSymOp& op = sym_ops[fc];
+            if (op.self_hit != 0U || (st & op.hit_in) != 0ULL) {
+              matched = true;
+              break;
+            }
+            st = ((st << op.slen) & op.and_m) | op.or_m;
+          } else {
+            if (p >= cend) return false;
+            st = ((st << 1) | 1ULL) & cmask[*p++];
+            if ((st & win_bit) != 0ULL) {
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) continue;
+        expand_buf.clear();
+        p = cp;
+        while (p < cend) {
+          const uint8_t fc = *p++;
+          if (fc == 0U) {
+            if (p >= cend) return false;
+            expand_buf.push_back(static_cast<char>(*p++));
+          } else {
+            expand_buf.append(fsst_sym[fc - 1U]);
+          }
+        }
+        emit_fn(emit_ctx, std::string_view(expand_buf), 1ULL);
+      }
+    } else if (reg.scheme == PaxChunk::Scheme::kConst) {
+      if (reg.Size() < 4) return false;
+      const uint32_t clen = ReadBE32(reg.begin);
+      if (reg.Size() - 4 < clen) return false;
+      const char* cstr = reg.begin + 4;
+      if (contains_plain(cstr, clen)) {
+        uint64_t cnt = 0;
+        if (sub_nulls == nullptr) {
+          cnt = sub_n;
+        } else {
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            cnt += static_cast<uint64_t>(sub_nulls[i] == 0U);
+          }
+        }
+        if (cnt > 0) {
+          emit_fn(emit_ctx, std::string_view(cstr, clen), cnt);
+        }
+      }
+    } else if (reg.scheme == PaxChunk::Scheme::kDict ||
+               reg.scheme == PaxChunk::Scheme::kOpDict) {
+      // Dictionary-encoded varchar: test `needle` ONCE per unique dictionary
+      // entry, then count matching codes in L1 without touching strings!
+      const ParsedVarcharDict vd = ParseVarcharDict(reg);
+      if (!vd.valid || vd.ncodes == 0 || vd.ncodes > 4096) return false;
+      std::vector<uint8_t> match(vd.ncodes, 0U);
+      uint32_t matched_entries = 0;
+      for (uint32_t c = 0; c < vd.ncodes; ++c) {
+        if (contains_plain(vd.entries[c].data(), vd.entries[c].size())) {
+          match[c] = 1U;
+          ++matched_entries;
+        }
+      }
+      if (matched_entries > 0) {
+        std::vector<uint32_t> code_cnt(vd.ncodes, 0U);
+        const char* cp = reinterpret_cast<const char*>(vd.codes);
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
+          const uint32_t c =
+              vd.cw == 0 ? 0U
+                         : static_cast<uint32_t>(pax_detail::UnpackBitAt(
+                               cp, static_cast<uint64_t>(i) * vd.cw, vd.cw));
+          if (c < vd.ncodes && match[c] != 0U) ++code_cnt[c];
+        }
+        for (uint32_t c = 0; c < vd.ncodes; ++c) {
+          if (code_cnt[c] > 0) {
+            emit_fn(emit_ctx, vd.entries[c], code_cnt[c]);
+          }
+        }
+      }
+    } else {
+      return false;
+    }
+
+    row_base += sub_n;
+  }
+  return true;
+}
+
+PaxChunk::Scheme PaxCompressedJit::PeekFirstSubRegionScheme(
+    std::span<const uint8_t> raw_bytes, uint32_t row_count) {
+  if (row_count == 0 || raw_bytes.empty()) {
+    return PaxChunk::Scheme::kPlain;
+  }
+  std::array<RegionSlice, 32> stack{};
+  std::vector<RegionSlice> overflow;
+  uint32_t sc = 0;
+  if (!ParseRawSubRegionsZeroAlloc(raw_bytes, row_count, &stack, &overflow,
+                                   &sc) ||
+      sc == 0) {
+    return PaxChunk::Scheme::kPlain;
+  }
+  return sc <= stack.size() ? stack[0].scheme : overflow[0].scheme;
+}
+
+bool PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
+    uint32_t row_count, const TemplateTwoKeyAggSpec& spec,
+    TemplateTwoKeyAggState* state) {
+  if (state == nullptr || spec.k0_has_null || spec.k1_has_null) {
+    return false;
+  }
+  if (!spec.k0_is_pax_native &&
+      (spec.k0_dict_size == 0 || spec.k0_dict_size > 256)) {
+    return false;
+  }
+  if (row_count == 0) {
+    return true;
+  }
+  if (!spec.k0_is_pax_native && !spec.k0_is_const &&
+      spec.k0_bytes.size() < row_count) {
+    return false;
+  }
+
+  std::array<RegionSlice, 32> k1_stack{};
+  std::vector<RegionSlice> k1_overflow;
+  uint32_t k1_sc = 0;
+  if (!ParseRawSubRegionsZeroAlloc(spec.k1_bytes, row_count, &k1_stack,
+                                   &k1_overflow, &k1_sc)) {
+    return false;
+  }
+  const RegionSlice* k1_subs =
+      k1_sc <= k1_stack.size() ? k1_stack.data() : k1_overflow.data();
+
+  std::array<RegionSlice, 32> k0_stack{};
+  std::vector<RegionSlice> k0_overflow;
+  uint32_t k0_sc = 0;
+  const RegionSlice* k0_subs = nullptr;
+  if (spec.k0_is_pax_native) {
+    if (!ParseRawSubRegionsZeroAlloc(spec.k0_bytes, row_count, &k0_stack,
+                                     &k0_overflow, &k0_sc) ||
+        k0_sc != k1_sc) {
+      return false;
+    }
+    k0_subs = k0_sc <= k0_stack.size() ? k0_stack.data() : k0_overflow.data();
+  }
+
+  std::vector<uint8_t> nb_flt, nb_agg;
+  ColSubCursor c_flt, c_agg;
+  if (spec.has_filter && !c_flt.Init(&spec.filter_col, row_count, &nb_flt)) {
+    return false;
+  }
+  if (!c_agg.Init(&spec.agg_col, row_count, &nb_agg)) {
+    return false;
+  }
+
+  // Verify filter range is non-empty.
+  if (spec.has_filter && spec.filter_lo > spec.filter_hi) {
+    return true;
+  }
+
+  std::array<int64_t, PaxChunk::kRowGroupSize> seg_vals{};
+  std::array<int64_t, PaxChunk::kRowGroupSize> k0_codes_buf{};
+  std::array<int64_t, PaxChunk::kRowGroupSize> tmp_vals{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize> hit_rows{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize> hit_gids{};
+  std::vector<int64_t> alp_m_sum;
+  std::vector<uint32_t> alp_touched;
+  std::vector<uint8_t> alp_mark;
+  std::array<uint16_t, 256> k0_local_to_global{};
+  const uint8_t* k0_ptr = spec.k0_bytes.data();
+
+  auto map_local_dict0 =
+      [&](std::span<const std::string_view> local_entries) -> bool {
+    if (local_entries.empty() || local_entries.size() > 256) {
+      return false;
+    }
+    const size_t old_d0 = state->dict0_strings.size();
+    for (size_t lc = 0; lc < local_entries.size(); ++lc) {
+      const std::string_view sv = local_entries[lc];
+      uint32_t gc = static_cast<uint32_t>(state->dict0_strings.size());
+      for (uint32_t i = 0; i < state->dict0_strings.size(); ++i) {
+        if (state->dict0_strings[i] == sv) {
+          gc = i;
+          break;
+        }
+      }
+      if (gc == state->dict0_strings.size()) {
+        if (state->dict0_strings.size() >= 256) {
+          return false;
+        }
+        const size_t new_slots = (state->dict0_strings.size() + 1U) *
+                                 static_cast<size_t>(state->sym_span);
+        if (new_slots > 65536) {
+          return false;
+        }
+        state->dict0_strings.emplace_back(sv);
+      }
+      k0_local_to_global[lc] = static_cast<uint16_t>(gc);
+    }
+    if (state->dict0_strings.size() != old_d0) {
+      state->dict0_size = static_cast<uint32_t>(state->dict0_strings.size());
+      const size_t total_slots = static_cast<size_t>(state->dict0_size) *
+                                 static_cast<size_t>(state->sym_span);
+      state->cnt.resize(total_slots, 0ULL);
+      state->sum_d.resize(total_slots, 0.0);
+      if (total_slots <= 65536) {
+        alp_m_sum.resize(total_slots, 0);
+        alp_mark.resize(total_slots, 0U);
+        alp_touched.resize(total_slots);
+      }
+    }
+    return true;
+  };
+
+  uint32_t row_base = 0;
+  for (uint32_t si = 0; si < k1_sc; ++si) {
+    const RegionSlice& k1_reg = k1_subs[si];
+    const uint32_t sub_n = k1_reg.rows;
+    if (k1_reg.scheme != PaxChunk::Scheme::kTemplate) {
+      return false;
+    }
+    if (spec.k0_is_pax_native && k0_subs[si].rows != sub_n) {
+      return false;
+    }
+
+    // 1. Optional INT64/DATE closed-range filter (O(1) slice on `kArith`!).
+    uint32_t nhit = 0;
+    bool contiguous_range = false;
+    uint32_t r_lo = 0;
+    uint32_t r_hi = sub_n;
+    if (!spec.has_filter) {
+      contiguous_range = true;
+      nhit = sub_n;
+    } else {
+      bool handled_fast = false;
+      if (spec.filter_col.kind == CompressedColRef::Kind::kPaxNative &&
+          c_flt.nulls == nullptr) {
+        uint32_t lr = 0;
+        const RegionSlice* freg = c_flt.FindSub(row_base, &lr);
+        if (freg != nullptr && lr == 0 && freg->rows == sub_n &&
+            freg->scheme == PaxChunk::Scheme::kArith && freg->param == 0 &&
+            freg->Size() >= 23) {
+          const auto a = static_cast<int64_t>(ReadBE64(freg->begin));
+          const auto d = static_cast<int64_t>(ReadBE64(freg->begin + 8));
+          const uint32_t nexc = ReadBE16(freg->begin + 21);
+          if (nexc == 0 && d > 0) {
+            // Monotone ascending `v[i] = a + i * d`: exact O(1) slice!
+            const __int128 last_v =
+                static_cast<__int128>(a) +
+                static_cast<__int128>(sub_n - 1U) * static_cast<__int128>(d);
+            if (last_v < spec.filter_lo || a > spec.filter_hi) {
+              row_base += sub_n;
+              continue;  // Entire sub-region skipped in O(1)!
+            }
+            const __int128 lo_num = static_cast<__int128>(spec.filter_lo) - a;
+            r_lo = (lo_num <= 0) ? 0U
+                                 : static_cast<uint32_t>((lo_num + d - 1) / d);
+            const __int128 hi_num = static_cast<__int128>(spec.filter_hi) - a;
+            r_hi = (hi_num < 0)
+                       ? 0U
+                       : std::min<uint32_t>(
+                             sub_n, static_cast<uint32_t>((hi_num / d) + 1));
+            if (r_lo >= r_hi) {
+              row_base += sub_n;
+              continue;
+            }
+            contiguous_range = true;
+            nhit = r_hi - r_lo;
+            handled_fast = true;
+          }
+        }
+      }
+      if (!handled_fast) {
+        // General fallback: decode filter sub-region values.
+        for (uint32_t i = 0; i < sub_n; ++i) hit_rows[i] = i;
+        if (!c_flt.GatherSubValues(row_base, sub_n, hit_rows.data(), sub_n,
+                                   tmp_vals.data(), &seg_vals)) {
+          return false;
+        }
+        nhit = 0;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (c_flt.nulls != nullptr && c_flt.nulls[row_base + i] != 0U) {
+            continue;
+          }
+          const int64_t v = tmp_vals[i];
+          if (v >= spec.filter_lo && v <= spec.filter_hi) {
+            hit_rows[nhit++] = i;
+          }
+        }
+        if (nhit == 0) {
+          row_base += sub_n;
+          continue;
+        }
+      }
+    }
+
+    // 2. Parse `kTemplate` (scheme 64): must be 1 digit plane, 0 exceptions,
+    // width 1..4, matching skeleton across all sub-regions.
+    pax_detail::TemplateRegion tr;
+    if (!pax_detail::ParseTemplateRegion(k1_reg.begin, sub_n, k1_reg.param,
+                                         k1_reg.end, &tr) ||
+        tr.nseg != 1 || tr.nexc != 0 || tr.widths[0] == 0 || tr.widths[0] > 4) {
+      return false;
+    }
+    const std::string_view cur_lit0(tr.lit[0], tr.lit_len[0]);
+    const std::string_view cur_lit1(tr.lit[1], tr.lit_len[1]);
+    if (!state->skeleton_initialized) {
+      uint32_t span = 1;
+      for (uint32_t w = 0; w < tr.widths[0]; ++w) span *= 10U;
+      state->lit0.assign(cur_lit0);
+      state->lit1.assign(cur_lit1);
+      state->width = tr.widths[0];
+      state->sym_span = span;
+      if (!spec.k0_is_pax_native) {
+        const size_t total_slots =
+            static_cast<size_t>(spec.k0_dict_size) * static_cast<size_t>(span);
+        if (total_slots == 0 || total_slots > 65536) {
+          return false;
+        }
+        state->dict0_size = spec.k0_dict_size;
+        state->cnt.assign(total_slots, 0ULL);
+        state->sum_d.assign(total_slots, 0.0);
+      }
+      state->skeleton_initialized = true;
+    } else if (tr.widths[0] != state->width || cur_lit0 != state->lit0 ||
+               cur_lit1 != state->lit1) {
+      return false;
+    }
+    if (alp_m_sum.empty() && !state->cnt.empty() &&
+        state->cnt.size() <= 65536) {
+      alp_m_sum.assign(state->cnt.size(), 0);
+      alp_mark.assign(state->cnt.size(), 0);
+      alp_touched.resize(state->cnt.size());
+    }
+
+    // Decode the single integer digit plane directly (zero string formatting!).
+    if (!pax_detail::DecodeInnerI64All(
+            tr.seg[0], static_cast<uint8_t>(tr.seg_scheme[0]), tr.seg_param[0],
+            sub_n, tr.seg_end[0], seg_vals.data())) {
+      return false;
+    }
+
+    const uint32_t sym_span = state->sym_span;
+    if (!spec.k0_is_pax_native) {
+      const uint32_t dict0_sz = spec.k0_dict_size;
+      if (contiguous_range) {
+        for (uint32_t j = 0; j < nhit; ++j) {
+          const uint32_t i = r_lo + j;
+          const uint32_t c0 =
+              spec.k0_is_const ? spec.k0_const_code : k0_ptr[row_base + i];
+          const int64_t v1 = seg_vals[i];
+          if (c0 >= dict0_sz || v1 < 0 ||
+              static_cast<uint64_t>(v1) >= sym_span) {
+            return false;
+          }
+          hit_rows[j] = i;
+          hit_gids[j] = c0 * sym_span + static_cast<uint32_t>(v1);
+        }
+      } else {
+        for (uint32_t j = 0; j < nhit; ++j) {
+          const uint32_t i = hit_rows[j];
+          const uint32_t c0 =
+              spec.k0_is_const ? spec.k0_const_code : k0_ptr[row_base + i];
+          const int64_t v1 = seg_vals[i];
+          if (c0 >= dict0_sz || v1 < 0 ||
+              static_cast<uint64_t>(v1) >= sym_span) {
+            return false;
+          }
+          hit_gids[j] = c0 * sym_span + static_cast<uint32_t>(v1);
+        }
+      }
+    } else {
+      // Key 0 is `kPaxNativeVarChar`: extract local small dictionary & map
+      // codes directly in L1 without touching strings per row!
+      const RegionSlice& k0_reg = k0_subs[si];
+      if (k0_reg.scheme == PaxChunk::Scheme::kConst) {
+        if (k0_reg.Size() < 4) return false;
+        const uint32_t slen = ReadBE32(k0_reg.begin);
+        if (4U + slen > k0_reg.Size()) return false;
+        const std::string_view sv(k0_reg.begin + 4, slen);
+        if (!map_local_dict0(std::span<const std::string_view>(&sv, 1))) {
+          return false;
+        }
+        const uint32_t base_gid =
+            static_cast<uint32_t>(k0_local_to_global[0]) * sym_span;
+        if (contiguous_range) {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            const uint32_t i = r_lo + j;
+            const int64_t v1 = seg_vals[i];
+            if (v1 < 0 || static_cast<uint64_t>(v1) >= sym_span) return false;
+            hit_rows[j] = i;
+            hit_gids[j] = base_gid + static_cast<uint32_t>(v1);
+          }
+        } else {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            const int64_t v1 = seg_vals[hit_rows[j]];
+            if (v1 < 0 || static_cast<uint64_t>(v1) >= sym_span) return false;
+            hit_gids[j] = base_gid + static_cast<uint32_t>(v1);
+          }
+        }
+      } else if (k0_reg.scheme == PaxChunk::Scheme::kDict ||
+                 k0_reg.scheme == PaxChunk::Scheme::kOpDict) {
+        const ParsedVarcharDict vd = ParseVarcharDict(k0_reg);
+        if (!vd.valid || !map_local_dict0(vd.entries)) {
+          return false;
+        }
+        const char* cp = reinterpret_cast<const char*>(vd.codes);
+        if (contiguous_range) {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            const uint32_t i = r_lo + j;
+            const uint32_t lc =
+                vd.cw == 0 ? 0U
+                           : static_cast<uint32_t>(pax_detail::UnpackBitAt(
+                                 cp, static_cast<uint64_t>(i) * vd.cw, vd.cw));
+            const int64_t v1 = seg_vals[i];
+            if (lc >= vd.ncodes || v1 < 0 ||
+                static_cast<uint64_t>(v1) >= sym_span) {
+              return false;
+            }
+            hit_rows[j] = i;
+            hit_gids[j] =
+                static_cast<uint32_t>(k0_local_to_global[lc]) * sym_span +
+                static_cast<uint32_t>(v1);
+          }
+        } else {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            const uint32_t i = hit_rows[j];
+            const uint32_t lc =
+                vd.cw == 0 ? 0U
+                           : static_cast<uint32_t>(pax_detail::UnpackBitAt(
+                                 cp, static_cast<uint64_t>(i) * vd.cw, vd.cw));
+            const int64_t v1 = seg_vals[i];
+            if (lc >= vd.ncodes || v1 < 0 ||
+                static_cast<uint64_t>(v1) >= sym_span) {
+              return false;
+            }
+            hit_gids[j] =
+                static_cast<uint32_t>(k0_local_to_global[lc]) * sym_span +
+                static_cast<uint32_t>(v1);
+          }
+        }
+      } else if (k0_reg.scheme == PaxChunk::Scheme::kDictX) {
+        if (k0_reg.Size() < 12) return false;
+        const uint16_t ncodes = ReadBE16(k0_reg.begin);
+        const auto ce_scheme = static_cast<uint8_t>(k0_reg.begin[2]);
+        const uint32_t ce_param = ReadBE32(k0_reg.begin + 3);
+        const uint32_t ce_len = ReadBE32(k0_reg.begin + 7);
+        if (ncodes == 0 || ncodes > 256 ||
+            static_cast<size_t>(11U) + ce_len + 1U > k0_reg.Size()) {
+          return false;
+        }
+        const char* ce_begin = k0_reg.begin + 11;
+        const char* ce_end = ce_begin + ce_len;
+        const auto pool_scheme = static_cast<uint8_t>(*ce_end);
+        if (pool_scheme != 0U) {
+          return false;
+        }
+        std::array<std::string_view, 256> local_entries{};
+        const char* dp = ce_end + 1;
+        for (uint16_t c = 0; c < ncodes; ++c) {
+          if (dp + 4 > k0_reg.end) return false;
+          const uint32_t slen = ReadBE32(dp);
+          dp += 4;
+          if (dp + slen > k0_reg.end) return false;
+          local_entries[c] = std::string_view(dp, slen);
+          dp += slen;
+        }
+        if (!map_local_dict0(std::span<const std::string_view>(
+                local_entries.data(), ncodes))) {
+          return false;
+        }
+        if (!pax_detail::DecodeInnerI64All(ce_begin, ce_scheme, ce_param, sub_n,
+                                           ce_end, k0_codes_buf.data())) {
+          return false;
+        }
+        if (contiguous_range) {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            const uint32_t i = r_lo + j;
+            const int64_t lc = k0_codes_buf[i];
+            const int64_t v1 = seg_vals[i];
+            if (lc < 0 || static_cast<uint64_t>(lc) >= ncodes || v1 < 0 ||
+                static_cast<uint64_t>(v1) >= sym_span) {
+              return false;
+            }
+            hit_rows[j] = i;
+            hit_gids[j] =
+                static_cast<uint32_t>(k0_local_to_global[lc]) * sym_span +
+                static_cast<uint32_t>(v1);
+          }
+        } else {
+          for (uint32_t j = 0; j < nhit; ++j) {
+            const uint32_t i = hit_rows[j];
+            const int64_t lc = k0_codes_buf[i];
+            const int64_t v1 = seg_vals[i];
+            if (lc < 0 || static_cast<uint64_t>(lc) >= ncodes || v1 < 0 ||
+                static_cast<uint64_t>(v1) >= sym_span) {
+              return false;
+            }
+            hit_gids[j] =
+                static_cast<uint32_t>(k0_local_to_global[lc]) * sym_span +
+                static_cast<uint32_t>(v1);
+          }
+        }
+      } else {
+        return false;
+      }
+    }
+    state->matched_rows += nhit;
+
+    // 3. Accumulate DOUBLE aggregate (`kAlp` compressed-mantissa LLVM JIT fast
+    // path, with general fallback).
+    bool agg_done = false;
+    uint64_t* __restrict cnt_p = state->cnt.data();
+    double* __restrict sum_dp = state->sum_d.data();
+    if (!alp_m_sum.empty() &&
+        spec.agg_col.kind == CompressedColRef::Kind::kPaxNative) {
+      uint32_t lr = 0;
+      const RegionSlice* areg = c_agg.FindSub(row_base, &lr);
+      if (areg != nullptr && lr == 0 && areg->rows == sub_n &&
+          areg->scheme == PaxChunk::Scheme::kAlp && areg->Size() >= 4) {
+        const int exp = static_cast<uint8_t>(areg->begin[0]);
+        const auto backend =
+            static_cast<PaxChunk::Scheme>(static_cast<uint8_t>(areg->begin[1]));
+        const uint32_t nexc = ReadBE16(areg->begin + 2);
+        if (exp <= 18 && nexc == 0 && backend == PaxChunk::Scheme::kBitWeave &&
+            areg->Size() >= 13) {
+          const char* inner = areg->begin + 4;
+          const auto base = static_cast<int64_t>(ReadBE64(inner));
+          const uint32_t w = static_cast<uint8_t>(inner[8]);
+          const uint8_t* pay = reinterpret_cast<const uint8_t*>(inner + 9);
+          const size_t pay_bytes = static_cast<size_t>(areg->end - (inner + 9));
+          if (w >= 1 && w <= 56 &&
+              pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+            const uint32_t safe_n = SafeBitUnpackCount(pay_bytes, sub_n, w);
+            uint32_t touched_n = 0;
+#ifdef TINYLAMB_HAS_LLVM
+            if (auto alp_fn = GetBitWeaveAlpMantissaAggKernel(
+                    w, c_agg.nulls != nullptr, nullptr)) {
+              alp_fn(
+                  pay, safe_n, base, hit_rows.data(), hit_gids.data(), nhit,
+                  c_agg.nulls != nullptr ? (c_agg.nulls + row_base) : nullptr,
+                  alp_m_sum.data(), alp_mark.data(), alp_touched.data(),
+                  &touched_n, cnt_p);
+              agg_done = true;
+            }
+#endif
+            if (agg_done) {
+              const double inv_scale = 1.0 / pax_detail::AlpFactorOf(exp);
+              for (uint32_t ti = 0; ti < touched_n; ++ti) {
+                const uint32_t gid = alp_touched[ti];
+                sum_dp[gid] += static_cast<double>(alp_m_sum[gid]) * inv_scale;
+                alp_m_sum[gid] = 0;
+                alp_mark[gid] = 0U;
+                if (!std::isfinite(sum_dp[gid])) {
+                  return false;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!agg_done) {
+      if (!c_agg.GatherSubValues(row_base, sub_n, hit_rows.data(), nhit,
+                                 tmp_vals.data(), &seg_vals)) {
+        return false;
+      }
+      for (uint32_t j = 0; j < nhit; ++j) {
+        if (c_agg.nulls != nullptr &&
+            c_agg.nulls[row_base + hit_rows[j]] != 0U) {
+          continue;
+        }
+        double dv = 0.0;
+        std::memcpy(&dv, &tmp_vals[j], sizeof(double));
+        if (!std::isfinite(dv)) {
+          return false;
+        }
+        const uint32_t gid = hit_gids[j];
+        sum_dp[gid] += dv;
+        if (!std::isfinite(sum_dp[gid])) {
+          return false;
+        }
+        ++cnt_p[gid];
+      }
+    }
+
+    row_base += sub_n;
+  }
+  return true;
+}
+
+bool PaxCompressedJit::FusedTemplateSingleKeyAggBlock(
+    uint32_t row_count, const TemplateSingleKeyAggSpec& spec,
+    TemplateSingleKeyAggState* state) {
+  constexpr uint32_t kMaxDenseSlots = 2097152U;
+  if (state == nullptr || spec.k0_has_null) {
+    return false;
+  }
+  if (spec.agg_kind != TemplateSingleKeyAggSpec::AggKind::kCountStar &&
+      spec.agg_col.has_null) {
+    return false;
+  }
+  if (row_count == 0) {
+    return true;
+  }
+  if (spec.has_filter && spec.filter_lo > spec.filter_hi) {
+    return true;
+  }
+
+  std::array<RegionSlice, 32> k0_stack{};
+  std::vector<RegionSlice> k0_overflow;
+  uint32_t k0_sc = 0;
+  if (!ParseRawSubRegionsZeroAlloc(spec.k0_bytes, row_count, &k0_stack,
+                                   &k0_overflow, &k0_sc)) {
+    return false;
+  }
+  const RegionSlice* k0_subs =
+      k0_sc <= k0_stack.size() ? k0_stack.data() : k0_overflow.data();
+
+  std::vector<uint8_t> nb_flt, nb_agg;
+  ColSubCursor c_flt, c_agg;
+  if (spec.has_filter && !c_flt.Init(&spec.filter_col, row_count, &nb_flt)) {
+    return false;
+  }
+  if (spec.agg_kind != TemplateSingleKeyAggSpec::AggKind::kCountStar &&
+      !c_agg.Init(&spec.agg_col, row_count, &nb_agg)) {
+    return false;
+  }
+
+  std::array<int64_t, PaxChunk::kRowGroupSize> seg_vals{};
+  std::array<int64_t, PaxChunk::kRowGroupSize> agg_scratch{};
+  std::array<int64_t, PaxChunk::kRowGroupSize> tmp_vals{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize> hit_rows{};
+  std::array<uint32_t, PaxChunk::kRowGroupSize> hit_gids{};
+  std::vector<int64_t> alp_m_sum;
+  std::vector<uint32_t> alp_touched;
+  std::vector<uint8_t> alp_mark;
+
+  const bool is_double_agg =
+      (spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kSumDouble ||
+       spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kAvgDouble);
+
+  uint32_t row_base = 0;
+  for (uint32_t si = 0; si < k0_sc; ++si) {
+    const RegionSlice& k0_reg = k0_subs[si];
+    const uint32_t sub_n = k0_reg.rows;
+    if (k0_reg.scheme != PaxChunk::Scheme::kTemplate &&
+        k0_reg.scheme != PaxChunk::Scheme::kDStream) {
+      return false;
+    }
+
+    uint32_t nhit = 0;
+    bool contiguous_range = false;
+    uint32_t r_lo = 0;
+    uint32_t r_hi = sub_n;
+    if (!spec.has_filter) {
+      contiguous_range = true;
+      nhit = sub_n;
+    } else {
+      bool handled_fast = false;
+      if (spec.filter_col.kind == CompressedColRef::Kind::kPaxNative &&
+          c_flt.nulls == nullptr) {
+        uint32_t lr = 0;
+        const RegionSlice* freg = c_flt.FindSub(row_base, &lr);
+        if (freg != nullptr && lr == 0 && freg->rows == sub_n &&
+            freg->scheme == PaxChunk::Scheme::kArith && freg->param == 0 &&
+            freg->Size() >= 23) {
+          const auto a = static_cast<int64_t>(ReadBE64(freg->begin));
+          const auto d = static_cast<int64_t>(ReadBE64(freg->begin + 8));
+          const uint32_t nexc = ReadBE16(freg->begin + 21);
+          if (nexc == 0 && d > 0) {
+            const __int128 last_v =
+                static_cast<__int128>(a) +
+                static_cast<__int128>(sub_n - 1U) * static_cast<__int128>(d);
+            if (last_v < spec.filter_lo || a > spec.filter_hi) {
+              row_base += sub_n;
+              continue;
+            }
+            const __int128 lo_num = static_cast<__int128>(spec.filter_lo) - a;
+            r_lo = (lo_num <= 0) ? 0U
+                                 : static_cast<uint32_t>((lo_num + d - 1) / d);
+            const __int128 hi_num = static_cast<__int128>(spec.filter_hi) - a;
+            r_hi = (hi_num < 0)
+                       ? 0U
+                       : std::min<uint32_t>(
+                             sub_n, static_cast<uint32_t>((hi_num / d) + 1));
+            if (r_lo >= r_hi) {
+              row_base += sub_n;
+              continue;
+            }
+            contiguous_range = true;
+            nhit = r_hi - r_lo;
+            handled_fast = true;
+          }
+        }
+      }
+      if (!handled_fast) {
+        for (uint32_t i = 0; i < sub_n; ++i) hit_rows[i] = i;
+        if (!c_flt.GatherSubValues(row_base, sub_n, hit_rows.data(), sub_n,
+                                   tmp_vals.data(), &agg_scratch)) {
+          return false;
+        }
+        nhit = 0;
+        for (uint32_t i = 0; i < sub_n; ++i) {
+          if (c_flt.nulls != nullptr && c_flt.nulls[row_base + i] != 0U) {
+            continue;
+          }
+          const int64_t v = tmp_vals[i];
+          if (v >= spec.filter_lo && v <= spec.filter_hi) {
+            hit_rows[nhit++] = i;
+          }
+        }
+        if (nhit == 0) {
+          row_base += sub_n;
+          continue;
+        }
+      }
+    }
+
+    if (k0_reg.scheme == PaxChunk::Scheme::kTemplate) {
+      pax_detail::TemplateRegion tr;
+      if (!pax_detail::ParseTemplateRegion(k0_reg.begin, sub_n, k0_reg.param,
+                                           k0_reg.end, &tr) ||
+          tr.nseg != 1 || tr.nexc != 0 || tr.widths[0] > 6) {
+        return false;
+      }
+      const std::string_view cur_lit0(tr.lit[0], tr.lit_len[0]);
+      const std::string_view cur_lit1(tr.lit[1], tr.lit_len[1]);
+      if (!state->skeleton_initialized) {
+        state->lit0.assign(cur_lit0);
+        state->lit1.assign(cur_lit1);
+        state->width = tr.widths[0];
+        state->skeleton_initialized = true;
+      } else if (tr.widths[0] != state->width || cur_lit0 != state->lit0 ||
+                 cur_lit1 != state->lit1) {
+        return false;
+      }
+
+      if (!pax_detail::DecodeInnerI64All(
+              tr.seg[0], static_cast<uint8_t>(tr.seg_scheme[0]),
+              tr.seg_param[0], sub_n, tr.seg_end[0], seg_vals.data())) {
+        return false;
+      }
+    } else {
+      // `kDStream` (scheme 65): lift prefix + decimal digit parsing directly
+      // onto the 1-byte symbol table so `"page-5972"` maps straight to `5972`
+      // without materializing strings!
+      pax_detail::DStreamRegion ds;
+      if (!pax_detail::ParseDStreamRegion(k0_reg.begin, sub_n, k0_reg.param,
+                                          k0_reg.end, &ds) ||
+          ds.nsym == 0) {
+        return false;
+      }
+      const char* sp = ds.stream;
+      const char* const send = ds.stream + ds.stream_len;
+      const char* ep = ds.exc;
+      const bool no_exc = (ds.nexc == 0);
+      if (!state->skeleton_initialized) {
+        // Peek row 0 to discover canonical `<lit0><digits>` skeleton.
+        std::string row0;
+        const bool r0_conforms = no_exc || ((ds.bmp[0] >> 7U) & 1U) != 0U;
+        if (!r0_conforms) {
+          if (static_cast<size_t>(k0_reg.end - ep) < 4) return false;
+          const uint32_t elen = ReadBE32(ep);
+          if (static_cast<size_t>(k0_reg.end - (ep + 4)) < elen) return false;
+          row0.assign(ep + 4, elen);
+        } else {
+          if (sp >= send) return false;
+          const uint32_t clen = static_cast<uint8_t>(*sp);
+          if (static_cast<size_t>(send - (sp + 1)) < clen) return false;
+          const char* codes0 = sp + 1;
+          for (uint32_t k = 0; k < clen; ++k) {
+            const uint8_t c = static_cast<uint8_t>(codes0[k]);
+            if (c != 0) {
+              if (c > ds.nsym) return false;
+              row0.append(ds.sym[c - 1], ds.sym_len[c - 1]);
+            } else {
+              if (k + 1 >= clen) return false;
+              row0.push_back(codes0[++k]);
+            }
+          }
+        }
+        size_t cut = row0.size();
+        while (cut > 0 && row0[cut - 1] >= '0' && row0[cut - 1] <= '9') {
+          --cut;
+        }
+        if (cut == 0 || cut == row0.size()) {
+          return false;
+        }
+        state->lit0.assign(row0.data(), cut);
+        state->lit1.clear();
+        state->width = 0;
+        state->skeleton_initialized = true;
+      } else if (state->width != 0 || !state->lit1.empty() ||
+                 state->lit0.empty()) {
+        return false;
+      }
+
+      const std::string_view lit0(state->lit0);
+      // Classify each symbol 1..ds.nsym once per sub-region.
+      enum SymKind : uint8_t { kOther = 0, kDigits = 1, kPrefDigits = 2 };
+      std::array<uint8_t, 256> sym_kind{};
+      std::array<uint32_t, 256> sym_val{};
+      std::array<uint32_t, 256> sym_pow10{};
+      std::array<uint8_t, 256> sym_dlen{};
+      std::array<char, 256> sym_first_d{};
+      for (uint32_t c = 1; c <= ds.nsym; ++c) {
+        const std::string_view sv(ds.sym[c - 1], ds.sym_len[c - 1]);
+        if (sv.empty()) continue;
+        auto parse_all_digits = [&](std::string_view dsv, uint32_t* out_v,
+                                    uint32_t* out_p10) -> bool {
+          if (dsv.size() > 7) return false;
+          uint32_t v = 0;
+          uint32_t p10 = 1;
+          for (char ch : dsv) {
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10U + static_cast<uint32_t>(ch - '0');
+            p10 *= 10U;
+          }
+          *out_v = v;
+          *out_p10 = p10;
+          return true;
+        };
+        uint32_t v = 0;
+        uint32_t p10 = 1;
+        if (sv.size() >= lit0.size() &&
+            std::memcmp(sv.data(), lit0.data(), lit0.size()) == 0) {
+          const std::string_view rem = sv.substr(lit0.size());
+          if (rem.empty()) {
+            sym_kind[c] = kPrefDigits;
+            sym_val[c] = 0;
+            sym_pow10[c] = 1;
+            sym_dlen[c] = 0;
+            sym_first_d[c] = 0;
+          } else if (parse_all_digits(rem, &v, &p10)) {
+            sym_kind[c] = kPrefDigits;
+            sym_val[c] = v;
+            sym_pow10[c] = p10;
+            sym_dlen[c] = static_cast<uint8_t>(rem.size());
+            sym_first_d[c] = rem[0];
+          }
+        } else if (parse_all_digits(sv, &v, &p10)) {
+          sym_kind[c] = kDigits;
+          sym_val[c] = v;
+          sym_pow10[c] = p10;
+          sym_dlen[c] = static_cast<uint8_t>(sv.size());
+          sym_first_d[c] = sv[0];
+        }
+      }
+
+      for (uint32_t i = 0; i < sub_n; ++i) {
+        const bool conforms =
+            no_exc || (((ds.bmp[i >> 3] >> (7U - (i & 7U))) & 1U) != 0U);
+        if (!conforms) {
+          if (static_cast<size_t>(k0_reg.end - ep) < 4) return false;
+          const uint32_t elen = ReadBE32(ep);
+          const char* estr = ep + 4;
+          if (static_cast<size_t>(k0_reg.end - estr) < elen) return false;
+          ep += 4 + elen;
+          if (elen <= lit0.size() ||
+              std::memcmp(estr, lit0.data(), lit0.size()) != 0) {
+            return false;
+          }
+          const char* dp = estr + lit0.size();
+          const size_t dlen = elen - lit0.size();
+          if (dlen > 7 || (dlen > 1 && dp[0] == '0')) return false;
+          uint64_t val = 0;
+          for (size_t di = 0; di < dlen; ++di) {
+            if (dp[di] < '0' || dp[di] > '9') return false;
+            val = val * 10ULL + static_cast<uint64_t>(dp[di] - '0');
+          }
+          if (val >= kMaxDenseSlots) return false;
+          seg_vals[i] = static_cast<int64_t>(val);
+          continue;
+        }
+        if (sp >= send) return false;
+        const uint32_t clen = static_cast<uint8_t>(*sp++);
+        if (clen == 0 || static_cast<size_t>(send - sp) < clen) return false;
+        const char* codes = sp;
+        sp += clen;
+
+        uint64_t val = 0;
+        uint32_t dlen = 0;
+        char first_d = 0;
+        uint32_t k = 0;
+        const uint8_t c0 = static_cast<uint8_t>(codes[0]);
+        if (c0 != 0 && c0 <= ds.nsym && sym_kind[c0] == kPrefDigits) {
+          val = sym_val[c0];
+          dlen = sym_dlen[c0];
+          first_d = sym_first_d[c0];
+          k = 1;
+        } else {
+          // Match `lit0` across multiple symbols / raw escape bytes.
+          size_t matched = 0;
+          while (matched < lit0.size()) {
+            if (k >= clen) return false;
+            const uint8_t c = static_cast<uint8_t>(codes[k++]);
+            if (c != 0) {
+              if (c > ds.nsym) return false;
+              const std::string_view sv(ds.sym[c - 1], ds.sym_len[c - 1]);
+              const size_t need = lit0.size() - matched;
+              if (sv.size() <= need) {
+                if (std::memcmp(sv.data(), lit0.data() + matched, sv.size()) !=
+                    0) {
+                  return false;
+                }
+                matched += sv.size();
+              } else {
+                if (std::memcmp(sv.data(), lit0.data() + matched, need) != 0) {
+                  return false;
+                }
+                matched = lit0.size();
+                const std::string_view rem = sv.substr(need);
+                for (char ch : rem) {
+                  if (ch < '0' || ch > '9') return false;
+                  if (dlen == 0) first_d = ch;
+                  val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+                  ++dlen;
+                }
+              }
+            } else {
+              if (k >= clen) return false;
+              const char ch = codes[k++];
+              if (ch != lit0[matched]) return false;
+              ++matched;
+            }
+          }
+        }
+        while (k < clen) {
+          const uint8_t c = static_cast<uint8_t>(codes[k++]);
+          if (c != 0) {
+            if (c > ds.nsym || sym_kind[c] != kDigits) return false;
+            if (dlen == 0) first_d = sym_first_d[c];
+            val = val * static_cast<uint64_t>(sym_pow10[c]) +
+                  static_cast<uint64_t>(sym_val[c]);
+            dlen += sym_dlen[c];
+          } else {
+            if (k >= clen) return false;
+            const char ch = codes[k++];
+            if (ch < '0' || ch > '9') return false;
+            if (dlen == 0) first_d = ch;
+            val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+            ++dlen;
+          }
+          if (val >= kMaxDenseSlots) return false;
+        }
+        if (dlen == 0 || (first_d == '0' && dlen > 1) ||
+            val >= kMaxDenseSlots) {
+          return false;
+        }
+        seg_vals[i] = static_cast<int64_t>(val);
+      }
+    }
+
+    uint32_t sub_max_v = 0;
+    if (contiguous_range) {
+      for (uint32_t j = 0; j < nhit; ++j) {
+        const uint32_t i = r_lo + j;
+        const int64_t v = seg_vals[i];
+        if (v < 0 || static_cast<uint64_t>(v) >= kMaxDenseSlots) {
+          return false;
+        }
+        const auto vu = static_cast<uint32_t>(v);
+        if (vu > sub_max_v) sub_max_v = vu;
+        hit_rows[j] = i;
+        hit_gids[j] = vu;
+      }
+    } else {
+      for (uint32_t j = 0; j < nhit; ++j) {
+        const int64_t v = seg_vals[hit_rows[j]];
+        if (v < 0 || static_cast<uint64_t>(v) >= kMaxDenseSlots) {
+          return false;
+        }
+        const auto vu = static_cast<uint32_t>(v);
+        if (vu > sub_max_v) sub_max_v = vu;
+        hit_gids[j] = vu;
+      }
+    }
+    if (static_cast<size_t>(sub_max_v) + 1U > state->cnt.size()) {
+      const size_t new_sz = static_cast<size_t>(sub_max_v) + 1U;
+      state->cnt.resize(new_sz, 0ULL);
+      if (spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kSumInt64) {
+        state->sum_i64.resize(new_sz, 0LL);
+      } else if (is_double_agg) {
+        state->sum_d.resize(new_sz, 0.0);
+        if (new_sz <= 65536) {
+          alp_m_sum.resize(new_sz, 0);
+          alp_mark.resize(new_sz, 0U);
+          alp_touched.resize(new_sz);
+        } else {
+          alp_m_sum.clear();
+          alp_mark.clear();
+          alp_touched.clear();
+        }
+      }
+    }
+    state->matched_rows += nhit;
+
+    uint64_t* __restrict cnt_p = state->cnt.data();
+    if (spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kCountStar) {
+      for (uint32_t j = 0; j < nhit; ++j) {
+        ++cnt_p[hit_gids[j]];
+      }
+    } else if (spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kSumInt64) {
+      if (!c_agg.GatherSubValues(row_base, sub_n, hit_rows.data(), nhit,
+                                 tmp_vals.data(), &agg_scratch)) {
+        return false;
+      }
+      int64_t* __restrict sum_ip = state->sum_i64.data();
+      for (uint32_t j = 0; j < nhit; ++j) {
+        const uint32_t gid = hit_gids[j];
+        if (__builtin_add_overflow(sum_ip[gid], tmp_vals[j], &sum_ip[gid])) {
+          return false;
+        }
+        ++cnt_p[gid];
+      }
+    } else {
+      bool agg_done = false;
+      double* __restrict sum_dp = state->sum_d.data();
+      if (!alp_m_sum.empty() &&
+          spec.agg_col.kind == CompressedColRef::Kind::kPaxNative) {
+        uint32_t lr = 0;
+        const RegionSlice* areg = c_agg.FindSub(row_base, &lr);
+        if (areg != nullptr && lr == 0 && areg->rows == sub_n &&
+            areg->scheme == PaxChunk::Scheme::kAlp && areg->Size() >= 4) {
+          const int exp = static_cast<uint8_t>(areg->begin[0]);
+          const auto backend = static_cast<PaxChunk::Scheme>(
+              static_cast<uint8_t>(areg->begin[1]));
+          const uint32_t nexc = ReadBE16(areg->begin + 2);
+          if (exp <= 18 && nexc == 0 &&
+              backend == PaxChunk::Scheme::kBitWeave && areg->Size() >= 13) {
+            const char* inner = areg->begin + 4;
+            const auto base = static_cast<int64_t>(ReadBE64(inner));
+            const uint32_t w = static_cast<uint8_t>(inner[8]);
+            const uint8_t* pay = reinterpret_cast<const uint8_t*>(inner + 9);
+            const size_t pay_bytes =
+                static_cast<size_t>(areg->end - (inner + 9));
+            if (w >= 1 && w <= 56 &&
+                pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+              const uint32_t safe_n = SafeBitUnpackCount(pay_bytes, sub_n, w);
+              uint32_t touched_n = 0;
+#ifdef TINYLAMB_HAS_LLVM
+              if (auto alp_fn =
+                      GetBitWeaveAlpMantissaAggKernel(w, false, nullptr)) {
+                alp_fn(pay, safe_n, base, hit_rows.data(), hit_gids.data(),
+                       nhit, nullptr, alp_m_sum.data(), alp_mark.data(),
+                       alp_touched.data(), &touched_n, cnt_p);
+                agg_done = true;
+              }
+#endif
+              if (agg_done) {
+                const double inv_scale = 1.0 / pax_detail::AlpFactorOf(exp);
+                for (uint32_t ti = 0; ti < touched_n; ++ti) {
+                  const uint32_t gid = alp_touched[ti];
+                  sum_dp[gid] +=
+                      static_cast<double>(alp_m_sum[gid]) * inv_scale;
+                  alp_m_sum[gid] = 0;
+                  alp_mark[gid] = 0U;
+                  if (!std::isfinite(sum_dp[gid])) {
+                    return false;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!agg_done) {
+        if (!c_agg.GatherSubValues(row_base, sub_n, hit_rows.data(), nhit,
+                                   tmp_vals.data(), &agg_scratch)) {
+          return false;
+        }
+        for (uint32_t j = 0; j < nhit; ++j) {
+          double dv = 0.0;
+          std::memcpy(&dv, &tmp_vals[j], sizeof(double));
+          if (!std::isfinite(dv)) {
+            return false;
+          }
+          const uint32_t gid = hit_gids[j];
+          sum_dp[gid] += dv;
+          if (!std::isfinite(sum_dp[gid])) {
+            return false;
+          }
+          ++cnt_p[gid];
+        }
+      }
+    }
+
+    row_base += sub_n;
+  }
+  return true;
 }
 
 }  // namespace tinylamb

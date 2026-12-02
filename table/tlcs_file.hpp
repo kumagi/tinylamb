@@ -380,8 +380,46 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   //   (gather_decode_commutes)
   [[nodiscard]] bool TryGatherMmapFixedColumns(
       uint32_t block_idx, std::span<const slot_t> column_ids,
-      std::span<const uint32_t> rows, const Schema& schema,
-      DecodedBlock* out) const;
+      std::span<const uint32_t> rows, const Schema& schema, DecodedBlock* out,
+      std::vector<uint8_t>* io_scratch = nullptr) const;
+
+  // Zero-copy mmap (or scratch-backed Pread for >64 MiB paged files) view over
+  // a `kPaxNativeNumeric` or `kFor` column block so `PaxCompressedJit` can
+  // evaluate predicates directly on compressed bytes without full column
+  // decoding.
+  struct MmapPaxNativeColumn {
+    std::shared_ptr<const platform::MemoryMap> mmap_pin;
+    std::span<const uint8_t> raw_bytes;
+    std::span<const uint8_t> nulls_bytes;
+    const LSTableColumnDictionary* dict{nullptr};
+    uint32_t row_count{0};
+    ValueType type{ValueType::kNull};
+    TlcsColumnEncoding encoding{TlcsColumnEncoding::kPaxNativeNumeric};
+    int64_t for_base{0};
+    uint8_t for_width{0};
+    uint8_t const_code{0};
+    bool is_const_code{false};
+    bool is_unsigned{false};
+    bool has_null{false};
+  };
+
+  struct DirGroup;
+
+  // Per-worker lockless read context caching the pinned read-only mmap and
+  // current DirGroup across consecutive blocks (eliminates per-block
+  // `resident_mu_` / `dir_cache_mu_` mutex contention across parallel workers).
+  struct MmapReadContext {
+    std::shared_ptr<const platform::MemoryMap> mmap_pin;
+    std::shared_ptr<const DirGroup> cached_dg;
+    uint32_t cached_dg_idx{std::numeric_limits<uint32_t>::max()};
+    bool mmap_checked{false};
+  };
+
+  [[nodiscard]] bool TryGetMmapPaxNativeColumn(
+      uint32_t block_idx, slot_t col_id, MmapPaxNativeColumn* out,
+      std::vector<uint8_t>* data_scratch = nullptr,
+      std::vector<uint8_t>* nulls_scratch = nullptr,
+      MmapReadContext* read_ctx = nullptr) const;
 
   // Evaluates `col contains needle` directly over a compressed VARCHAR block
   // (`kVarCharFrontDict` or `kZstdVarChar` wrapping FrontDict/plain) without

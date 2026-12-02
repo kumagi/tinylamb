@@ -2569,6 +2569,17 @@ struct PaxColumnSchemeHint {
                                                uint32_t expected_rows,
                                                int64_t* dst);
 
+// Sparse O(|rows|) compressed-domain gather over serialized `kPaxNativeNumeric`
+// bytes for sorted ascending row indices `rows`. Skips unhit sub-regions
+// without reading their payload and uses O(1) random access for random-access
+// schemes (kAlp, kBitWeave, kForBp, kDict, kOpDict, kConst, kArith, kLane,
+// kRleBp, kPlain, etc.), falling back to single-subregion decode only for dense
+// hits or sequential-only schemes.
+[[nodiscard]] bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
+                                               uint32_t expected_rows,
+                                               std::span<const uint32_t> rows,
+                                               int64_t* dst);
+
 [[nodiscard]] bool DecodePaxNativeVarcharBlock(const PaxNativeBlock& block,
                                                const uint8_t* nulls,
                                                uint32_t expected_rows,

@@ -28,6 +28,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -1606,6 +1607,801 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
           out_vals.emplace_back(item.dbl_sum_acc);
         }
         break;
+    }
+  }
+  out.schema = Schema("", std::move(out_cols));
+  out.AddRow(Row(std::move(out_vals)));
+  RETURN_IF_FAIL(out.GetStatus());
+  return std::optional<Relation>(std::move(out));
+}
+
+StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes) {
+  if (statement.Sources().size() != 2 || statement.WhereClause() != nullptr ||
+      !statement.GroupBy().empty() || statement.Having() != nullptr ||
+      statement.Qualify() != nullptr || statement.Distinct() ||
+      !statement.OrderBy().empty() || statement.HasLimit() ||
+      statement.Offset() != 0 || !statement.WithQueries().empty() ||
+      !statement.UnionAll().empty() ||
+      statement.GetSetOperationTree() != nullptr ||
+      statement.SelectList().size() != 1) {
+    return std::optional<Relation>{};
+  }
+  const SelectSource& src0 = statement.Sources()[0];
+  const SelectSource& src1 = statement.Sources()[1];
+  if (src0.query != nullptr || src0.unnest || src0.sample ||
+      ctes.contains(src0.table) || src1.unnest || src1.sample ||
+      (src1.join_type != JoinType::kLeft &&
+       src1.join_type != JoinType::kInner) ||
+      src1.join_condition == nullptr) {
+    return std::optional<Relation>{};
+  }
+  const bool is_left = (src1.join_type == JoinType::kLeft);
+
+  const Expression& sel_expr = statement.SelectList()[0].expression;
+  if (!sel_expr || sel_expr->Type() != TypeTag::kAggregateExp) {
+    return std::optional<Relation>{};
+  }
+  const auto& agg = sel_expr->AsAggregateExpression();
+  if (agg.GetType() != AggregationType::kSum || agg.Distinct() ||
+      agg.WhereFilter() != nullptr ||
+      agg.Having() != AggregateHavingModifier::kNone ||
+      agg.Child() == nullptr || agg.Child()->Type() != TypeTag::kBinaryExp ||
+      agg.Child()->AsBinaryExpression().Op() != BinaryOperation::kMultiply) {
+    return std::optional<Relation>{};
+  }
+
+  StatusOr<std::shared_ptr<Table>> fact_tbl = context.GetTable(src0.table);
+  if (!fact_tbl.HasValue() || fact_tbl.Value() == nullptr) {
+    return std::optional<Relation>{};
+  }
+  const std::string q0 = src0.alias.empty() ? src0.table : src0.alias;
+  const Schema s0 = q0.empty()
+                        ? fact_tbl.Value()->GetSchema()
+                        : QualifySchema(fact_tbl.Value()->GetSchema(), q0);
+
+  // Materialize the small right-side dimension (base table or derived query).
+  Relation owned_dim;
+  const Relation* dim_rel = nullptr;
+  if (src1.query != nullptr) {
+    if (context.execution_runtime() == nullptr) {
+      return std::optional<Relation>{};
+    }
+    context.execution_runtime()->retained_statements.push_back(src1.query);
+    dim_rel = ExecuteCachedUncorrelated(context, *src1.query, ctes, false);
+    if (dim_rel == nullptr || dim_rel->TotalRows() > 65536) {
+      return std::optional<Relation>{};
+    }
+  } else {
+    if (ctes.contains(src1.table)) {
+      return std::optional<Relation>{};
+    }
+    StatusOr<std::shared_ptr<Table>> dtbl = context.GetTable(src1.table);
+    if (!dtbl.HasValue() || dtbl.Value() == nullptr) {
+      return std::optional<Relation>{};
+    }
+    StatusOr<std::shared_ptr<TableStatistics>> dst =
+        context.GetStats(src1.table);
+    if (dst.HasValue() && dst.Value() != nullptr &&
+        dst.Value()->Rows() > 65536) {
+      return std::optional<Relation>{};
+    }
+    owned_dim.schema = dtbl.Value()->GetSchema();
+    Iterator it = dtbl.Value()->BeginFullScan(context.txn_);
+    while (it.IsValid()) {
+      if (owned_dim.TotalRows() >= 65536) return std::optional<Relation>{};
+      owned_dim.AddRow(*it);
+      ++it;
+    }
+    RETURN_IF_FAIL(it.GetStatus());
+    dim_rel = &owned_dim;
+  }
+  const std::string q1 = src1.alias.empty() ? src1.table : src1.alias;
+  const Schema s1 =
+      q1.empty() ? dim_rel->schema : QualifySchema(dim_rel->schema, q1);
+
+  auto find_col = [](const Schema& sc,
+                     const ColumnName& cn) -> std::optional<slot_t> {
+    const int off = sc.Offset(cn);
+    if (off >= 0) return static_cast<slot_t>(off);
+    if (!cn.schema.empty()) return std::nullopt;
+    int found = -1;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      if (sc.GetColumn(i).Name().name == cn.name) {
+        if (found >= 0) return std::nullopt;
+        found = static_cast<int>(i);
+      }
+    }
+    return found >= 0 ? std::optional<slot_t>(static_cast<slot_t>(found))
+                      : std::nullopt;
+  };
+
+  // Parse `join_condition` as single equality `fact.k = dim.k`.
+  if (src1.join_condition->Type() != TypeTag::kBinaryExp ||
+      src1.join_condition->AsBinaryExpression().Op() !=
+          BinaryOperation::kEquals) {
+    return std::optional<Relation>{};
+  }
+  const Expression& jl = src1.join_condition->AsBinaryExpression().Left();
+  const Expression& jr = src1.join_condition->AsBinaryExpression().Right();
+  if (!jl || !jr || jl->Type() != TypeTag::kColumnValue ||
+      jr->Type() != TypeTag::kColumnValue) {
+    return std::optional<Relation>{};
+  }
+  slot_t fk_slot = 0, dk_slot = 0;
+  {
+    auto l0 = find_col(s0, jl->AsColumnValue().GetColumnName());
+    auto r1 = find_col(s1, jr->AsColumnValue().GetColumnName());
+    auto r0 = find_col(s0, jr->AsColumnValue().GetColumnName());
+    auto l1 = find_col(s1, jl->AsColumnValue().GetColumnName());
+    if (l0 && r1 && !l1 && !r0) {
+      fk_slot = *l0;
+      dk_slot = *r1;
+    } else if (r0 && l1 && !l0 && !r1) {
+      fk_slot = *r0;
+      dk_slot = *l1;
+    } else {
+      return std::optional<Relation>{};
+    }
+  }
+  const Column& fk_col = s0.GetColumn(fk_slot);
+  const Column& dk_col = s1.GetColumn(dk_slot);
+  if (fk_col.IsUnsigned() || dk_col.IsUnsigned() ||
+      fk_col.Type() != dk_col.Type() ||
+      (fk_col.Type() != ValueType::kInt64 &&
+       fk_col.Type() != ValueType::kDate)) {
+    return std::optional<Relation>{};
+  }
+
+  // Match `agg.Child()` as `fact.v * weight_expr(fact.k, dim.*)`.
+  const auto& mul = agg.Child()->AsBinaryExpression();
+  slot_t fv_slot = 0;
+  Expression weight_expr;
+  auto match_fact_val = [&](const Expression& e) -> std::optional<slot_t> {
+    if (!e || e->Type() != TypeTag::kColumnValue) return std::nullopt;
+    const auto sl0 = find_col(s0, e->AsColumnValue().GetColumnName());
+    const auto sl1 = find_col(s1, e->AsColumnValue().GetColumnName());
+    if (!sl0 || sl1) return std::nullopt;
+    const Column& cm = s0.GetColumn(*sl0);
+    if (cm.IsUnsigned() || cm.Type() != ValueType::kInt64) return std::nullopt;
+    return sl0;
+  };
+  if (auto vl = match_fact_val(mul.Left())) {
+    fv_slot = *vl;
+    weight_expr = mul.Right();
+  } else if (auto vr = match_fact_val(mul.Right())) {
+    fv_slot = *vr;
+    weight_expr = mul.Left();
+  } else {
+    return std::optional<Relation>{};
+  }
+  if (!weight_expr) return std::optional<Relation>{};
+
+  // Verify `weight_expr` touches ONLY `fact.k` and columns of `dim` (no
+  // `fact.v` or other fact columns, and no subqueries).
+  for (const ColumnName& cn : weight_expr->TouchedColumns()) {
+    const auto sl0 = find_col(s0, cn);
+    const auto sl1 = find_col(s1, cn);
+    if (sl0 && !sl1) {
+      if (*sl0 != fk_slot) return std::optional<Relation>{};
+    } else if (!sl1) {
+      return std::optional<Relation>{};
+    }
+  }
+
+  // Load `fact` LSTableStore for `{fk_slot, fv_slot}` and verify bounded key
+  // span `<= 65536`.
+  std::vector<slot_t> needed{fk_slot};
+  if (fv_slot != fk_slot) needed.push_back(fv_slot);
+  auto fact_store =
+      GetOrBuildLSTableStore(context.txn_, *fact_tbl.Value(), true, &needed);
+  if (fact_store == nullptr ||
+      fact_store->layout_generation != fact_tbl.Value()->LayoutGeneration() ||
+      fact_store->first_pid != fact_tbl.Value()->FirstPageId() ||
+      fact_store->total_rows < 4096 || fact_store->blocks.empty() ||
+      fk_slot >= fact_store->column_min_int.size()) {
+    return std::optional<Relation>{};
+  }
+  if (fact_store->uncommitted_owner_txn != 0) {
+    if (fact_store->uncommitted_owner_txn != context.txn_.ID()) {
+      return std::optional<Relation>{};
+    }
+  } else if (!context.txn_.IsReadOnly() && !context.txn_.WriteSetEmpty()) {
+    return std::optional<Relation>{};
+  } else if (context.txn_.HasAnyPageVersionChains()) {
+    for (const page_id_t pid : fact_store->page_ids) {
+      if (context.txn_.HasPageVersionChains(pid)) {
+        return std::optional<Relation>{};
+      }
+    }
+  }
+  const int64_t min_k = fact_store->column_min_int[fk_slot];
+  const int64_t max_k = fact_store->column_max_int[fk_slot];
+  const __int128 k_span =
+      static_cast<__int128>(max_k) - static_cast<__int128>(min_k) + 1;
+  if (k_span <= 0 || k_span > 65536) {
+    return std::optional<Relation>{};
+  }
+  const size_t span_sz = static_cast<size_t>(k_span);
+
+  // Index `dim_rel` by unique `dk_slot` (bail if duplicate non-null key!).
+  std::unordered_map<int64_t, Row> dim_by_k;
+  dim_by_k.reserve(dim_rel->TotalRows() * 2 + 16);
+  bool dim_ok = true;
+  const Status dst_st = dim_rel->ForEachRow([&](const Row& r) {
+    if (!dim_ok || dk_slot >= r.values_.size()) {
+      dim_ok = false;
+      return;
+    }
+    const Value& kv = r.values_[dk_slot];
+    if (kv.IsNull()) return;
+    if (kv.IsUnsigned() || kv.type != dk_col.Type()) {
+      dim_ok = false;
+      return;
+    }
+    auto [it, inserted] = dim_by_k.emplace(kv.value.int_value, r);
+    if (!inserted) {
+      dim_ok = false;
+    }
+  });
+  if (dst_st != Status::kSuccess || !dim_ok) {
+    return std::optional<Relation>{};
+  }
+
+  // Build combined schema (`s0` + `s1`) and pre-evaluate `weight_expr` ONCE
+  // per `k` in `[min_k, max_k]`.
+  std::vector<Column> comb_cols;
+  comb_cols.reserve(s0.ColumnCount() + s1.ColumnCount());
+  for (size_t i = 0; i < s0.ColumnCount(); ++i) {
+    comb_cols.push_back(s0.GetColumn(i));
+  }
+  for (size_t i = 0; i < s1.ColumnCount(); ++i) {
+    comb_cols.push_back(s1.GetColumn(i));
+  }
+  const Schema comb_schema("", std::move(comb_cols));
+  const size_t n0 = s0.ColumnCount();
+  const size_t n1 = s1.ColumnCount();
+
+  std::vector<int64_t> weights(span_sz, 0);
+  std::vector<uint8_t> weight_present(span_sz, 0U);
+  Row probe_row{std::vector<Value>(n0 + n1)};
+  Scope scope{.row = &probe_row, .schema = &comb_schema, .outer = nullptr};
+
+  for (size_t ki = 0; ki < span_sz; ++ki) {
+    const int64_t k = min_k + static_cast<int64_t>(ki);
+    const auto dit = dim_by_k.find(k);
+    if (dit == dim_by_k.end()) {
+      if (!is_left) continue;
+      for (size_t j = 0; j < n1; ++j) probe_row.values_[n0 + j] = Value();
+    } else {
+      for (size_t j = 0; j < n1; ++j) {
+        probe_row.values_[n0 + j] = dit->second.values_[j];
+      }
+    }
+    probe_row.values_[fk_slot] = Value(k);
+    auto wv = TryEvaluate(weight_expr, scope, nullptr, context, ctes);
+    if (!wv.HasValue()) return std::optional<Relation>{};
+    if (wv.Value().IsNull()) continue;
+    if (wv.Value().IsUnsigned() || wv.Value().type != ValueType::kInt64) {
+      return std::optional<Relation>{};
+    }
+    weights[ki] = wv.Value().value.int_value;
+    weight_present[ki] = 1U;
+  }
+
+  int64_t null_k_weight = 0;
+  bool null_k_present = false;
+  if (is_left) {
+    probe_row.values_[fk_slot] = Value();
+    for (size_t j = 0; j < n1; ++j) probe_row.values_[n0 + j] = Value();
+    auto wv = TryEvaluate(weight_expr, scope, nullptr, context, ctes);
+    if (!wv.HasValue()) return std::optional<Relation>{};
+    if (!wv.Value().IsNull()) {
+      if (wv.Value().IsUnsigned() || wv.Value().type != ValueType::kInt64) {
+        return std::optional<Relation>{};
+      }
+      null_k_weight = wv.Value().value.int_value;
+      null_k_present = true;
+    }
+  }
+
+  // Parallel zero-materialization scan over `fact_store->blocks`!
+  const size_t nblocks = fact_store->blocks.size();
+  const size_t nworkers = std::max<size_t>(
+      1, std::min<size_t>(
+             {nblocks,
+              QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+              size_t{16}}));
+  std::vector<__int128> w_sum(nworkers, 0);
+  std::vector<char> w_any(nworkers, 0);
+  std::atomic<bool> w_err{false};
+
+  auto run_w = [&](size_t w) {
+    const size_t b_begin = (nblocks * w) / nworkers;
+    const size_t b_end = (nblocks * (w + 1)) / nworkers;
+    __int128 lsum = 0;
+    bool lany = false;
+    const int64_t* __restrict wp = weights.data();
+    const uint8_t* __restrict wpres = weight_present.data();
+    for (size_t bi = b_begin; bi < b_end; ++bi) {
+      if (w_err.load(std::memory_order_relaxed)) return;
+      const LSTablePageBlock& blk = fact_store->blocks[bi];
+      const uint32_t rn = blk.row_count;
+      const auto& kcb = blk.columns[fk_slot];
+      const auto& vcb = blk.columns[fv_slot];
+      if (kcb.int_cells.size() < rn || vcb.int_cells.size() < rn) {
+        w_err.store(true, std::memory_order_relaxed);
+        return;
+      }
+      const int64_t* __restrict kp = kcb.int_cells.data();
+      const int64_t* __restrict vp = vcb.int_cells.data();
+      if (!kcb.has_null && !vcb.has_null) {
+        for (uint32_t r = 0; r < rn; ++r) {
+          const auto ki = static_cast<size_t>(kp[r] - min_k);
+          if (wpres[ki] != 0U) {
+            const int64_t wt = wp[ki];
+            if (wt != 0) {
+              lsum += static_cast<__int128>(vp[r]) * static_cast<__int128>(wt);
+            }
+            lany = true;
+          }
+        }
+      } else {
+        for (uint32_t r = 0; r < rn; ++r) {
+          if (vcb.has_null && vcb.IsNull(r)) continue;
+          if (kcb.has_null && kcb.IsNull(r)) {
+            if (null_k_present) {
+              lsum += static_cast<__int128>(vp[r]) *
+                      static_cast<__int128>(null_k_weight);
+              lany = true;
+            }
+            continue;
+          }
+          const auto ki = static_cast<size_t>(kp[r] - min_k);
+          if (wpres[ki] != 0U) {
+            const int64_t wt = wp[ki];
+            if (wt != 0) {
+              lsum += static_cast<__int128>(vp[r]) * static_cast<__int128>(wt);
+            }
+            lany = true;
+          }
+        }
+      }
+    }
+    w_sum[w] = lsum;
+    w_any[w] = lany ? 1 : 0;
+  };
+
+  if (nworkers == 1) {
+    run_w(0);
+  } else {
+    std::vector<std::jthread> threads;
+    threads.reserve(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      threads.emplace_back([&, w] { run_w(w); });
+    }
+  }
+  if (w_err.load(std::memory_order_relaxed)) {
+    return std::optional<Relation>{};
+  }
+
+  __int128 total_sum = 0;
+  bool any_val = false;
+  for (size_t w = 0; w < nworkers; ++w) {
+    if (w_any[w] != 0) {
+      total_sum += w_sum[w];
+      any_val = true;
+    }
+  }
+  constexpr __int128 kMinI64 = std::numeric_limits<int64_t>::min();
+  constexpr __int128 kMaxI64 = std::numeric_limits<int64_t>::max();
+  if (any_val && (total_sum < kMinI64 || total_sum > kMaxI64)) {
+    return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
+  }
+
+  Relation out;
+  std::vector<Column> out_cols;
+  out_cols.emplace_back(ProjectionName(statement.SelectList()[0], 0),
+                        ValueType::kInt64);
+  std::vector<Value> out_vals;
+  if (any_val) {
+    out_vals.emplace_back(static_cast<int64_t>(total_sum));
+  } else {
+    out_vals.emplace_back();
+  }
+  out.schema = Schema("", std::move(out_cols));
+  out.AddRow(Row(std::move(out_vals)));
+  RETURN_IF_FAIL(out.GetStatus());
+  return std::optional<Relation>(std::move(out));
+}
+
+StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
+    TransactionContext& context, const SelectStatement& statement,
+    const CteMap& ctes) {
+  if (statement.Sources().size() != 1 || statement.WhereClause() == nullptr ||
+      !statement.GroupBy().empty() || statement.Having() != nullptr ||
+      statement.Qualify() != nullptr || statement.Distinct() ||
+      !statement.OrderBy().empty() || statement.HasLimit() ||
+      statement.Offset() != 0 || !statement.WithQueries().empty() ||
+      !statement.UnionAll().empty() ||
+      statement.GetSetOperationTree() != nullptr ||
+      statement.SelectList().empty() || statement.SelectList().size() > 4) {
+    return std::optional<Relation>{};
+  }
+  const SelectSource& src = statement.Sources()[0];
+  if (src.query != nullptr || src.unnest || src.sample ||
+      ctes.contains(src.table)) {
+    return std::optional<Relation>{};
+  }
+
+  // Only fire when WHERE has at least one `kQueryExp` (otherwise the regular
+  // TLCS scalar aggregate already handles it).
+  const std::vector<Expression> conjs = SplitConjuncts(statement.WhereClause());
+  bool has_query_exp = false;
+  for (const Expression& c : conjs) {
+    if (c && c->Type() == TypeTag::kQueryExp) {
+      has_query_exp = true;
+      break;
+    }
+  }
+  if (!has_query_exp) {
+    return std::optional<Relation>{};
+  }
+
+  StatusOr<std::shared_ptr<Table>> tbl_or = context.GetTable(src.table);
+  if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
+    return std::optional<Relation>{};
+  }
+  const std::string qual = src.alias.empty() ? src.table : src.alias;
+  const Schema table_schema =
+      qual.empty() ? tbl_or.Value()->GetSchema()
+                   : QualifySchema(tbl_or.Value()->GetSchema(), qual);
+
+  // Parse SELECT list: only COUNT(*) or SUM(non-unsigned int64 col).
+  struct AggSpec {
+    bool is_count_star{false};
+    slot_t col{0};
+  };
+  std::vector<AggSpec> aggs;
+  aggs.reserve(statement.SelectList().size());
+  for (const auto& item : statement.SelectList()) {
+    if (!item.expression || item.expression->Type() != TypeTag::kAggregateExp) {
+      return std::optional<Relation>{};
+    }
+    const auto& agg = item.expression->AsAggregateExpression();
+    if (agg.Distinct() || agg.WhereFilter() != nullptr ||
+        agg.Having() != AggregateHavingModifier::kNone) {
+      return std::optional<Relation>{};
+    }
+    if (agg.GetType() == AggregationType::kCount &&
+        (agg.Child() == nullptr ||
+         (agg.Child()->Type() == TypeTag::kColumnValue &&
+          agg.Child()->AsColumnValue().GetColumnName().name == "*"))) {
+      aggs.push_back(AggSpec{true, 0});
+    } else if (agg.GetType() == AggregationType::kSum &&
+               agg.Child() != nullptr &&
+               agg.Child()->Type() == TypeTag::kColumnValue) {
+      const ColumnName& cn = agg.Child()->AsColumnValue().GetColumnName();
+      int off = table_schema.Offset(cn);
+      if (off < 0 && cn.schema.empty()) {
+        for (size_t i = 0; i < table_schema.ColumnCount(); ++i) {
+          if (table_schema.GetColumn(i).Name().name == cn.name) {
+            off = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (off < 0) return std::optional<Relation>{};
+      const Column& cm = table_schema.GetColumn(static_cast<size_t>(off));
+      if (cm.IsUnsigned() || cm.Type() != ValueType::kInt64) {
+        return std::optional<Relation>{};
+      }
+      aggs.push_back(AggSpec{false, static_cast<slot_t>(off)});
+    } else {
+      return std::optional<Relation>{};
+    }
+  }
+
+  FilterCompileEnv env{
+      .context = &context,
+      .outer = nullptr,
+      .ctes = &ctes,
+      .input_rows = 0,
+  };
+  const CompiledScanFilter compiled =
+      CompileScanFilter(conjs, table_schema, &env);
+  if (!compiled.residual.empty() || !compiled.prefix_in.empty() ||
+      !compiled.prebuilt_scalar_compare.empty() ||
+      !compiled.disjunctive_branches.empty() ||
+      compiled.prebuilt_membership.empty()) {
+    return std::optional<Relation>{};
+  }
+  for (const auto& sc : compiled.simple) {
+    const Column& lc = table_schema.GetColumn(sc.column);
+    if (lc.IsUnsigned() ||
+        (lc.Type() != ValueType::kInt64 && lc.Type() != ValueType::kDate)) {
+      return std::optional<Relation>{};
+    }
+    if (sc.column_payload) {
+      const Column& rc = table_schema.GetColumn(sc.right_column);
+      if (rc.IsUnsigned() || rc.Type() != lc.Type()) {
+        return std::optional<Relation>{};
+      }
+    } else if (!sc.int_payload || sc.constant.IsNull() ||
+               sc.constant.IsUnsigned()) {
+      return std::optional<Relation>{};
+    }
+  }
+  bool always_reject = compiled.compile_decided_reject;
+  for (const auto& mp : compiled.prebuilt_membership) {
+    const Column& mc = table_schema.GetColumn(mp.column);
+    if (mc.IsUnsigned() ||
+        (mc.Type() != ValueType::kInt64 && mc.Type() != ValueType::kDate) ||
+        mp.values == nullptr) {
+      return std::optional<Relation>{};
+    }
+    if (mp.negated && mp.contains_null) {
+      always_reject = true;
+    }
+    if (!mp.negated && mp.values->Empty()) {
+      always_reject = true;
+    }
+  }
+
+  std::vector<slot_t> needed;
+  auto add_need = [&](slot_t sl) {
+    if (std::ranges::find(needed, sl) == needed.end()) needed.push_back(sl);
+  };
+  for (const auto& a : aggs) {
+    if (!a.is_count_star) add_need(a.col);
+  }
+  for (const auto& sc : compiled.simple) {
+    add_need(sc.column);
+    if (sc.column_payload) add_need(sc.right_column);
+  }
+  for (const auto& mp : compiled.prebuilt_membership) {
+    add_need(mp.column);
+  }
+
+  auto store =
+      GetOrBuildLSTableStore(context.txn_, *tbl_or.Value(), true, &needed);
+  if (store == nullptr ||
+      store->layout_generation != tbl_or.Value()->LayoutGeneration() ||
+      store->first_pid != tbl_or.Value()->FirstPageId()) {
+    return std::optional<Relation>{};
+  }
+  if (store->uncommitted_owner_txn != 0) {
+    if (store->uncommitted_owner_txn != context.txn_.ID()) {
+      return std::optional<Relation>{};
+    }
+  } else if (!context.txn_.IsReadOnly() && !context.txn_.WriteSetEmpty()) {
+    return std::optional<Relation>{};
+  } else if (context.txn_.HasAnyPageVersionChains()) {
+    for (const page_id_t pid : store->page_ids) {
+      if (context.txn_.HasPageVersionChains(pid)) {
+        return std::optional<Relation>{};
+      }
+    }
+  }
+
+  const size_t naggs = aggs.size();
+  std::vector<int64_t> total_cnt(naggs, 0);
+  std::vector<__int128> total_sum(naggs, 0);
+  std::vector<bool> total_any(naggs, false);
+
+  if (!always_reject && !store->blocks.empty()) {
+    const size_t nblocks = store->blocks.size();
+    const size_t nworkers = std::max<size_t>(
+        1, std::min<size_t>(
+               {nblocks,
+                QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+                size_t{16}}));
+    std::vector<std::array<int64_t, 4>> w_cnt(nworkers);
+    std::vector<std::array<__int128, 4>> w_sum(nworkers);
+    std::vector<std::array<char, 4>> w_any(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      w_cnt[w].fill(0);
+      w_sum[w].fill(0);
+      w_any[w].fill(0);
+    }
+    std::atomic<bool> w_err{false};
+
+    auto cmp_i64 = [](BinaryOperation op, int64_t a,
+                      int64_t b) noexcept -> bool {
+      switch (op) {
+        case BinaryOperation::kEquals:
+          return a == b;
+        case BinaryOperation::kNotEquals:
+          return a != b;
+        case BinaryOperation::kLessThan:
+          return a < b;
+        case BinaryOperation::kLessThanEquals:
+          return a <= b;
+        case BinaryOperation::kGreaterThan:
+          return a > b;
+        case BinaryOperation::kGreaterThanEquals:
+          return a >= b;
+        default:
+          return false;
+      }
+    };
+
+    auto run_w = [&](size_t w) {
+      const size_t b_begin = (nblocks * w) / nworkers;
+      const size_t b_end = (nblocks * (w + 1)) / nworkers;
+      std::array<int64_t, 4> lcnt{};
+      std::array<__int128, 4> lsum{};
+      std::array<char, 4> lany{};
+
+      for (size_t bi = b_begin; bi < b_end; ++bi) {
+        if (w_err.load(std::memory_order_relaxed)) return;
+        const LSTablePageBlock& blk = store->blocks[bi];
+        const uint32_t rn = blk.row_count;
+        for (slot_t sl : needed) {
+          if (blk.columns[sl].int_cells.size() < rn) {
+            w_err.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        // Fast path: single NOT IN dense bitset + no nulls on membership col!
+        const bool fast_single_notin =
+            (compiled.prebuilt_membership.size() == 1 &&
+             compiled.prebuilt_membership[0].negated &&
+             !compiled.prebuilt_membership[0].contains_null &&
+             !compiled.prebuilt_membership[0].values->Empty() &&
+             compiled.prebuilt_membership[0].values->IsDenseMode() &&
+             !blk.columns[compiled.prebuilt_membership[0].column].has_null);
+        if (fast_single_notin && compiled.simple.size() <= 2) {
+          const auto& mp0 = compiled.prebuilt_membership[0];
+          const auto& mset = *mp0.values;
+          const int64_t* __restrict mp_cells =
+              blk.columns[mp0.column].int_cells.data();
+          bool simple_no_null = true;
+          for (const auto& sc : compiled.simple) {
+            if (blk.columns[sc.column].has_null ||
+                (sc.column_payload && blk.columns[sc.right_column].has_null)) {
+              simple_no_null = false;
+              break;
+            }
+          }
+          if (simple_no_null) {
+            for (uint32_t r = 0; r < rn; ++r) {
+              bool pass = true;
+              for (const auto& sc : compiled.simple) {
+                const int64_t lv = blk.columns[sc.column].int_cells[r];
+                const int64_t rv =
+                    sc.column_payload
+                        ? blk.columns[sc.right_column].int_cells[r]
+                        : sc.int_constant;
+                if (!cmp_i64(sc.op, lv, rv)) {
+                  pass = false;
+                  break;
+                }
+              }
+              if (!pass) continue;
+              if (mset.Contains(mp_cells[r])) continue;
+              for (size_t ai = 0; ai < naggs; ++ai) {
+                if (aggs[ai].is_count_star) {
+                  ++lcnt[ai];
+                } else {
+                  const auto& acb = blk.columns[aggs[ai].col];
+                  if (!acb.has_null || !acb.IsNull(r)) {
+                    lsum[ai] += acb.int_cells[r];
+                    lany[ai] = 1;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+        }
+
+        // General loop over all simple compares + membership predicates.
+        for (uint32_t r = 0; r < rn; ++r) {
+          bool pass = true;
+          for (const auto& sc : compiled.simple) {
+            const auto& lcb = blk.columns[sc.column];
+            if (lcb.has_null && lcb.IsNull(r)) {
+              pass = false;
+              break;
+            }
+            int64_t rv = sc.int_constant;
+            if (sc.column_payload) {
+              const auto& rcb = blk.columns[sc.right_column];
+              if (rcb.has_null && rcb.IsNull(r)) {
+                pass = false;
+                break;
+              }
+              rv = rcb.int_cells[r];
+            }
+            if (!cmp_i64(sc.op, lcb.int_cells[r], rv)) {
+              pass = false;
+              break;
+            }
+          }
+          if (!pass) continue;
+          for (const auto& mp : compiled.prebuilt_membership) {
+            const auto& mcb = blk.columns[mp.column];
+            if (mp.negated) {
+              if (mp.values->Empty() && !mp.contains_null) continue;
+              if (mcb.has_null && mcb.IsNull(r)) {
+                pass = false;
+                break;
+              }
+              if (mp.values->Contains(mcb.int_cells[r])) {
+                pass = false;
+                break;
+              }
+            } else {
+              if (mcb.has_null && mcb.IsNull(r)) {
+                pass = false;
+                break;
+              }
+              if (!mp.values->Contains(mcb.int_cells[r])) {
+                pass = false;
+                break;
+              }
+            }
+          }
+          if (!pass) continue;
+          for (size_t ai = 0; ai < naggs; ++ai) {
+            if (aggs[ai].is_count_star) {
+              ++lcnt[ai];
+            } else {
+              const auto& acb = blk.columns[aggs[ai].col];
+              if (!acb.has_null || !acb.IsNull(r)) {
+                lsum[ai] += acb.int_cells[r];
+                lany[ai] = 1;
+              }
+            }
+          }
+        }
+      }
+      w_cnt[w] = lcnt;
+      w_sum[w] = lsum;
+      w_any[w] = lany;
+    };
+
+    if (nworkers == 1) {
+      run_w(0);
+    } else {
+      std::vector<std::jthread> threads;
+      threads.reserve(nworkers);
+      for (size_t w = 0; w < nworkers; ++w) {
+        threads.emplace_back([&, w] { run_w(w); });
+      }
+    }
+    if (w_err.load(std::memory_order_relaxed)) {
+      return std::optional<Relation>{};
+    }
+    for (size_t w = 0; w < nworkers; ++w) {
+      for (size_t ai = 0; ai < naggs; ++ai) {
+        total_cnt[ai] += w_cnt[w][ai];
+        total_sum[ai] += w_sum[w][ai];
+        if (w_any[w][ai] != 0) total_any[ai] = true;
+      }
+    }
+  }
+
+  constexpr __int128 kMinI64 = std::numeric_limits<int64_t>::min();
+  constexpr __int128 kMaxI64 = std::numeric_limits<int64_t>::max();
+  Relation out;
+  std::vector<Column> out_cols;
+  std::vector<Value> out_vals;
+  out_cols.reserve(naggs);
+  out_vals.reserve(naggs);
+  for (size_t ai = 0; ai < naggs; ++ai) {
+    out_cols.emplace_back(ProjectionName(statement.SelectList()[ai], ai),
+                          ValueType::kInt64);
+    if (aggs[ai].is_count_star) {
+      out_vals.emplace_back(total_cnt[ai]);
+    } else if (!total_any[ai]) {
+      out_vals.emplace_back();
+    } else if (total_sum[ai] < kMinI64 || total_sum[ai] > kMaxI64) {
+      return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
+    } else {
+      out_vals.emplace_back(static_cast<int64_t>(total_sum[ai]));
     }
   }
   out.schema = Schema("", std::move(out_cols));

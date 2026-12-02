@@ -4066,11 +4066,10 @@ Status TlcsFile::DecodeBlockColumns(uint32_t block_idx,
 
 // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
 //   (gather_decode_commutes)
-bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
-                                         std::span<const slot_t> column_ids,
-                                         std::span<const uint32_t> rows,
-                                         const Schema& schema,
-                                         DecodedBlock* out) const {
+bool TlcsFile::TryGatherMmapFixedColumns(
+    uint32_t block_idx, std::span<const slot_t> column_ids,
+    std::span<const uint32_t> rows, const Schema& schema, DecodedBlock* out,
+    std::vector<uint8_t>* io_scratch) const {
   if constexpr (std::endian::native != std::endian::little) {
     return false;
   }
@@ -4083,10 +4082,14 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
     std::scoped_lock lk(resident_mu_);
     mmap_copy = resident_mmap_;
   }
-  if (mmap_copy == nullptr || !mmap_copy->IsValid()) {
+  if (mmap_copy == nullptr) {
+    mmap_copy = EnsureResidentMmap();
+  }
+  const bool use_mmap = (mmap_copy != nullptr && mmap_copy->IsValid());
+  if (!use_mmap && (fd_ < 0 || io_scratch == nullptr)) {
     return false;
   }
-  const uint8_t* const mmap_data = mmap_copy->Data();
+  const uint8_t* const mmap_data = use_mmap ? mmap_copy->Data() : nullptr;
   StatusOr<std::shared_ptr<const DirGroup>> grp_or =
       GetDirGroup(block_idx / dir_group_size_);
   if (!grp_or.HasValue()) {
@@ -4115,7 +4118,8 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
     if (meta.encoding == TlcsColumnEncoding::kVarChar ||
         IsCompressedVarCharEncoding(meta.encoding) ||
         (IsCompressedNumericEncoding(meta.encoding) &&
-         meta.encoding != TlcsColumnEncoding::kBitPackedFor)) {
+         meta.encoding != TlcsColumnEncoding::kBitPackedFor &&
+         meta.encoding != TlcsColumnEncoding::kPaxNativeNumeric)) {
       return false;
     }
     if (meta.encoding == TlcsColumnEncoding::kNarrowDict &&
@@ -4157,7 +4161,17 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
     chunk.varchar_ends.clear();
 
     if (meta.has_null) {
-      const uint8_t* const np = mmap_data + meta.nulls_offset;
+      const uint8_t* np = nullptr;
+      if (use_mmap) {
+        np = mmap_data + meta.nulls_offset;
+      } else {
+        io_scratch->resize(meta.nulls_size);
+        if (PreadAllFd(fd_, io_scratch->data(), meta.nulls_size,
+                       meta.nulls_offset) != Status::kSuccess) {
+          return false;
+        }
+        np = io_scratch->data();
+      }
       chunk.nulls.resize(k);
       if (meta.nulls_size == static_cast<uint64_t>(n)) {
         uint8_t* const dnp = chunk.nulls.data();
@@ -4175,7 +4189,17 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
 
     chunk.int_cells.resize(k);
     int64_t* const dst = chunk.int_cells.data();
-    const uint8_t* const dp = mmap_data + meta.data_offset;
+    const uint8_t* dp = nullptr;
+    if (use_mmap) {
+      dp = mmap_data + meta.data_offset;
+    } else if (meta.data_size > 0) {
+      io_scratch->resize(meta.data_size);
+      if (PreadAllFd(fd_, io_scratch->data(), meta.data_size,
+                     meta.data_offset) != Status::kSuccess) {
+        return false;
+      }
+      dp = io_scratch->data();
+    }
     switch (meta.encoding) {
       case TlcsColumnEncoding::kRawDouble: {
         if (meta.data_size != static_cast<uint64_t>(n) * sizeof(int64_t)) {
@@ -4238,6 +4262,13 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
         if (!tlcs_compression::GatherBitPackedFor(
                 std::span<const uint8_t>(dp, meta.data_size), n, meta.for_base,
                 rows, dst)) {
+          return false;
+        }
+        break;
+      }
+      case TlcsColumnEncoding::kPaxNativeNumeric: {
+        if (!GatherPaxNativeNumericBytes(
+                std::span<const uint8_t>(dp, meta.data_size), n, rows, dst)) {
           return false;
         }
         break;
@@ -4311,6 +4342,156 @@ bool TlcsFile::TryGatherMmapFixedColumns(uint32_t block_idx,
         return false;
     }
   }
+  return true;
+}
+
+bool TlcsFile::TryGetMmapPaxNativeColumn(uint32_t block_idx, slot_t col_id,
+                                         MmapPaxNativeColumn* out,
+                                         std::vector<uint8_t>* data_scratch,
+                                         std::vector<uint8_t>* nulls_scratch,
+                                         MmapReadContext* read_ctx) const {
+  if constexpr (std::endian::native != std::endian::little) {
+    return false;
+  }
+  if (block_idx >= block_count_ || dir_group_size_ == 0 || out == nullptr) {
+    return false;
+  }
+  decltype(resident_mmap_) local_mmap_copy;
+  const platform::MemoryMap* mmap_ptr = nullptr;
+  if (read_ctx != nullptr) {
+    if (!read_ctx->mmap_checked) {
+      read_ctx->mmap_pin = EnsureResidentMmap();
+      read_ctx->mmap_checked = true;
+    }
+    if (read_ctx->mmap_pin != nullptr && read_ctx->mmap_pin->IsValid()) {
+      mmap_ptr = read_ctx->mmap_pin.get();
+    }
+  } else {
+    {
+      std::scoped_lock lk(resident_mu_);
+      local_mmap_copy = resident_mmap_;
+    }
+    if (local_mmap_copy == nullptr) {
+      local_mmap_copy = EnsureResidentMmap();
+    }
+    if (local_mmap_copy != nullptr && local_mmap_copy->IsValid()) {
+      mmap_ptr = local_mmap_copy.get();
+    }
+  }
+  const bool use_mmap = (mmap_ptr != nullptr);
+  if (!use_mmap && (fd_ < 0 || data_scratch == nullptr)) {
+    return false;
+  }
+  const uint8_t* const mmap_data = use_mmap ? mmap_ptr->Data() : nullptr;
+  const uint32_t dg_idx = block_idx / dir_group_size_;
+  std::shared_ptr<const DirGroup> local_dg;
+  const DirGroup* grp_ptr = nullptr;
+  if (read_ctx != nullptr) {
+    if (read_ctx->cached_dg_idx != dg_idx || read_ctx->cached_dg == nullptr) {
+      StatusOr<std::shared_ptr<const DirGroup>> grp_or = GetDirGroup(dg_idx);
+      if (!grp_or.HasValue()) {
+        return false;
+      }
+      read_ctx->cached_dg = grp_or.MoveValue();
+      read_ctx->cached_dg_idx = dg_idx;
+    }
+    grp_ptr = read_ctx->cached_dg.get();
+  } else {
+    StatusOr<std::shared_ptr<const DirGroup>> grp_or = GetDirGroup(dg_idx);
+    if (!grp_or.HasValue()) {
+      return false;
+    }
+    local_dg = grp_or.MoveValue();
+    grp_ptr = local_dg.get();
+  }
+  const uint32_t lidx = block_idx % dir_group_size_;
+  if (lidx >= grp_ptr->blocks.size()) {
+    return false;
+  }
+  const auto& blk = grp_ptr->blocks[lidx];
+  if (col_id >= blk.columns.size()) {
+    return false;
+  }
+  const ColumnMeta& meta = blk.columns[col_id];
+  if (meta.encoding != TlcsColumnEncoding::kPaxNativeNumeric &&
+      meta.encoding != TlcsColumnEncoding::kPaxNativeVarChar &&
+      meta.encoding != TlcsColumnEncoding::kFor &&
+      meta.encoding != TlcsColumnEncoding::kNarrowDict) {
+    return false;
+  }
+  if (meta.encoding == TlcsColumnEncoding::kNarrowDict) {
+    if (col_id >= dicts_.size() || meta.type == ValueType::kDouble) {
+      return false;
+    }
+    if (meta.type == ValueType::kVarChar) {
+      if (dicts_[col_id].StringEntryCount() == 0) {
+        return false;
+      }
+    } else if (dicts_[col_id].IntEntries().empty()) {
+      return false;
+    }
+  }
+  if (meta.data_offset > file_size_ ||
+      meta.data_size > file_size_ - meta.data_offset) {
+    return false;
+  }
+  if (meta.has_null &&
+      (meta.nulls_size == 0 ||
+       meta.nulls_size > static_cast<uint64_t>(blk.row_count) ||
+       meta.nulls_offset > file_size_ ||
+       meta.nulls_size > file_size_ - meta.nulls_offset)) {
+    return false;
+  }
+  if (use_mmap) {
+    if (read_ctx == nullptr) {
+      out->mmap_pin = std::move(local_mmap_copy);
+    }
+    out->raw_bytes =
+        std::span<const uint8_t>(mmap_data + meta.data_offset, meta.data_size);
+    out->nulls_bytes = meta.has_null
+                           ? std::span<const uint8_t>(
+                                 mmap_data + meta.nulls_offset, meta.nulls_size)
+                           : std::span<const uint8_t>{};
+  } else {
+    out->mmap_pin.reset();
+    if (meta.data_size > 0) {
+      data_scratch->resize(meta.data_size);
+      if (PreadAllFd(fd_, data_scratch->data(), meta.data_size,
+                     meta.data_offset) != Status::kSuccess) {
+        return false;
+      }
+      out->raw_bytes =
+          std::span<const uint8_t>(data_scratch->data(), meta.data_size);
+    } else {
+      out->raw_bytes = {};
+    }
+    if (meta.has_null) {
+      if (nulls_scratch == nullptr) {
+        return false;
+      }
+      nulls_scratch->resize(meta.nulls_size);
+      if (PreadAllFd(fd_, nulls_scratch->data(), meta.nulls_size,
+                     meta.nulls_offset) != Status::kSuccess) {
+        return false;
+      }
+      out->nulls_bytes =
+          std::span<const uint8_t>(nulls_scratch->data(), meta.nulls_size);
+    } else {
+      out->nulls_bytes = {};
+    }
+  }
+  out->row_count = blk.row_count;
+  out->type = meta.type;
+  out->encoding = meta.encoding;
+  out->dict = (meta.encoding == TlcsColumnEncoding::kNarrowDict)
+                  ? &dicts_[col_id]
+                  : nullptr;
+  out->for_base = meta.for_base;
+  out->for_width = meta.for_width;
+  out->const_code = static_cast<uint8_t>(meta.const_code);
+  out->is_const_code = meta.is_const_code;
+  out->is_unsigned = meta.is_unsigned;
+  out->has_null = meta.has_null;
   return true;
 }
 
@@ -5589,7 +5770,7 @@ std::shared_ptr<const platform::MemoryMap> TlcsFile::EnsureResidentMmap()
       env_override
           ? mmap_cap
           : (budget.Limit() == 0
-                 ? kEagerResidentFileBytes
+                 ? mmap_cap
                  : std::min<uint64_t>(
                        kEagerResidentFileBytes,
                        std::max<uint64_t>(mmap_cap, budget.Limit() / 2)));
@@ -7445,7 +7626,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       env_override
           ? mmap_cap
           : (budget.Limit() == 0
-                 ? kEagerResidentFileBytes
+                 ? mmap_cap
                  : std::min<uint64_t>(
                        kEagerResidentFileBytes,
                        std::max<uint64_t>(mmap_cap, budget.Limit() / 2)));

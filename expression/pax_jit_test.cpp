@@ -616,5 +616,500 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
   }
 }
 
+TEST(PaxCompressedJitTest, DenseBitsetAndRangeAndSparseGatherNativeBlock) {
+  if (!PaxCompressedJit::IsAvailable()) {
+    GTEST_SKIP() << "LLVM ORC JIT not available";
+  }
+  constexpr uint32_t kN = 4096;  // 2 sub-regions
+  std::vector<int64_t> vals(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    vals[i] = 2450815 + static_cast<int64_t>((i / 17) % 180);
+  }
+  constexpr int64_t kLo = 2450820;
+  constexpr uint64_t kSpan = 160;
+  std::array<uint64_t, 3> rf_bits{0, 0, 0};
+  for (uint64_t off = 0; off < kSpan; ++off) {
+    if ((off % 5) == 0 || (off % 11) == 0) {
+      rf_bits[off >> 6] |= (uint64_t{1} << (off & 63));
+    }
+  }
+  const PaxDenseBitsetPred rf_pred{
+      .lo = kLo, .span = kSpan, .bits = rf_bits.data()};
+  const PaxIntRangePred rng_pred{.col = 0,
+                                 .has_lo = true,
+                                 .lo_inclusive = true,
+                                 .lo = 2450850,
+                                 .has_hi = true,
+                                 .hi_inclusive = true,
+                                 .hi = 2450940};
+
+  constexpr uint32_t kWords = (kN + 63) / 64;
+  std::array<uint64_t, kWords> exp_rf{};
+  std::array<uint64_t, kWords> exp_both{};
+  uint32_t exp_rf_cnt = 0;
+  uint32_t exp_both_cnt = 0;
+  std::vector<uint32_t> sparse_rows;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint64_t off =
+        static_cast<uint64_t>(vals[i]) - static_cast<uint64_t>(kLo);
+    const bool hit_rf =
+        off < kSpan && ((rf_bits[off >> 6] >> (off & 63)) & 1ULL) != 0;
+    const bool hit_rng = vals[i] >= rng_pred.lo && vals[i] <= rng_pred.hi;
+    if (hit_rf) {
+      exp_rf[i >> 6] |= (1ULL << (i & 63));
+      ++exp_rf_cnt;
+    }
+    if (hit_rf && hit_rng) {
+      exp_both[i >> 6] |= (1ULL << (i & 63));
+      ++exp_both_cnt;
+      if ((i % 3) == 0) {
+        sparse_rows.push_back(i);
+      }
+    }
+  }
+
+  for (const char* name : {"BITWEAVE", "FOR_BP", "RLE_BP", "FREQ", "ARITH",
+                           "LANE", "RLE_DELTA", "PLAIN"}) {
+    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << "scheme=" << name;
+
+    std::array<uint64_t, kWords> mask{};
+    uint32_t alive = 0;
+    PaxJitStats st;
+    ASSERT_TRUE(PaxCompressedJit::FilterDenseBitsetNativeBlock(
+        raw, kN, rf_pred, false, mask.data(), &alive, &st))
+        << "scheme=" << name;
+    EXPECT_EQ(alive, exp_rf_cnt) << "scheme=" << name;
+    EXPECT_EQ(mask, exp_rf) << "scheme=" << name;
+    EXPECT_EQ(st.rgs_fallback, 0U) << "scheme=" << name;
+
+    uint32_t alive2 = 0;
+    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
+        raw, kN, rng_pred, true, mask.data(), &alive2, &st))
+        << "scheme=" << name;
+    EXPECT_EQ(alive2, exp_both_cnt) << "scheme=" << name;
+    EXPECT_EQ(mask, exp_both) << "scheme=" << name;
+    EXPECT_EQ(st.rgs_fallback, 0U) << "scheme=" << name;
+
+    // Also verify AND-mode DenseBitset after Range.
+    std::array<uint64_t, kWords> mask_rev{};
+    uint32_t alive_r1 = 0;
+    uint32_t alive_r2 = 0;
+    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
+        raw, kN, rng_pred, false, mask_rev.data(), &alive_r1))
+        << "scheme=" << name;
+    ASSERT_TRUE(PaxCompressedJit::FilterDenseBitsetNativeBlock(
+        raw, kN, rf_pred, true, mask_rev.data(), &alive_r2))
+        << "scheme=" << name;
+    EXPECT_EQ(alive_r2, exp_both_cnt) << "scheme=" << name;
+    EXPECT_EQ(mask_rev, exp_both) << "scheme=" << name;
+
+    // Verify sparse compressed-domain gather parity.
+    std::vector<int64_t> gathered(sparse_rows.size(), 0);
+    ASSERT_TRUE(
+        GatherPaxNativeNumericBytes(raw, kN, sparse_rows, gathered.data()))
+        << "scheme=" << name;
+    for (size_t j = 0; j < sparse_rows.size(); ++j) {
+      EXPECT_EQ(gathered[j], vals[sparse_rows[j]])
+          << "scheme=" << name << " j=" << j;
+    }
+  }
+
+  // Also verify ALP DOUBLE sparse gather parity (39.1% of TPC-DS blocks).
+  std::vector<int64_t> dbl_bits(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const double d = static_cast<double>(100 + (i % 5000)) * 0.01;
+    std::memcpy(&dbl_bits[i], &d, sizeof(double));
+  }
+  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  const PaxNativeBlock alp_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  std::vector<uint8_t> alp_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(alp_blk, &alp_raw));
+  std::vector<int64_t> alp_gathered(sparse_rows.size(), 0);
+  ASSERT_TRUE(GatherPaxNativeNumericBytes(alp_raw, kN, sparse_rows,
+                                          alp_gathered.data()));
+  for (size_t j = 0; j < sparse_rows.size(); ++j) {
+    EXPECT_EQ(alp_gathered[j], dbl_bits[sparse_rows[j]]) << "ALP j=" << j;
+  }
+}
+
+TEST(PaxCompressedJitTest, FusedStar4Dim4AggMatchesScalar) {
+  if (!PaxCompressedJit::IsAvailable()) {
+    GTEST_SKIP() << "LLVM ORC JIT unavailable";
+  }
+
+  constexpr uint32_t kN = 8192;
+  constexpr uint32_t kGroups = 64;
+  std::vector<int64_t> fk0(kN), fk1(kN), fk2(kN), fk3(kN);
+  std::vector<int64_t> agg_i(kN), agg_d1(kN), agg_d2(kN), agg_d3(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    fk0[i] = 2451545 + static_cast<int64_t>(i / 128);  // sorted RLE-friendly
+    fk1[i] = 1 + static_cast<int64_t>((i * 2654435761U) % 20000);
+    fk2[i] = 1 + static_cast<int64_t>(i % 500);
+    fk3[i] = 1 + static_cast<int64_t>((i * 37) % 1000);
+    agg_i[i] = 1 + static_cast<int64_t>(i % 100);
+    const double d1 = static_cast<double>(100 + (i % 5000)) * 0.01;
+    const double d2 = static_cast<double>(50 + (i % 3000)) * 0.01;
+    const double d3 = static_cast<double>(25 + (i % 2000)) * 0.01;
+    std::memcpy(&agg_d1[i], &d1, sizeof(double));
+    std::memcpy(&agg_d2[i], &d2, sizeof(double));
+    std::memcpy(&agg_d3[i], &d3, sizeof(double));
+  }
+
+  auto encode_col = [&](const char* scheme, ValueType vt,
+                        const std::vector<int64_t>& vals) {
+    setenv("TINYLAMB_FORCE_SCHEME", scheme, 1);
+    PaxNativeBlock blk = EncodePaxNativeNumericBlock(vt, false, vals, {});
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    std::vector<uint8_t> raw;
+    EXPECT_TRUE(SerializePaxNativeBlock(blk, &raw));
+    return raw;
+  };
+  const std::vector<uint8_t> raw_fk0 =
+      encode_col("RLE_BP", ValueType::kInt64, fk0);
+  const std::vector<uint8_t> raw_fk1 =
+      encode_col("BITWEAVE", ValueType::kInt64, fk1);
+  const std::vector<uint8_t> raw_fk2 =
+      encode_col("BITWEAVE", ValueType::kInt64, fk2);
+  const std::vector<uint8_t> raw_fk3 =
+      encode_col("BITWEAVE", ValueType::kInt64, fk3);
+  const std::vector<uint8_t> raw_a0 =
+      encode_col("BITWEAVE", ValueType::kInt64, agg_i);
+  const std::vector<uint8_t> raw_a1 =
+      encode_col("ALP", ValueType::kDouble, agg_d1);
+  const std::vector<uint8_t> raw_a2 =
+      encode_col("ALP", ValueType::kDouble, agg_d2);
+  const std::vector<uint8_t> raw_a3 =
+      encode_col("ALP", ValueType::kDouble, agg_d3);
+
+  constexpr int64_t kMin0 = 2451545;
+  constexpr uint64_t kSpan0 = 64;
+  std::vector<uint64_t> bits0((kSpan0 + 63) / 64, 0ULL);
+  for (uint64_t o = 0; o < kSpan0; o += 3) bits0[o >> 6] |= 1ULL << (o & 63);
+
+  constexpr int64_t kMin1 = 1;
+  constexpr uint64_t kSpan1 = 20000;
+  std::vector<uint64_t> bits1((kSpan1 + 63) / 64, 0ULL);
+  for (uint64_t o = 0; o < kSpan1; o += 7) bits1[o >> 6] |= 1ULL << (o & 63);
+
+  constexpr int64_t kMin2 = 1;
+  constexpr uint64_t kSpan2 = 500;
+  std::vector<uint64_t> bits2((kSpan2 + 63) / 64, 0ULL);
+  for (uint64_t o = 0; o < kSpan2; o += 2) bits2[o >> 6] |= 1ULL << (o & 63);
+
+  constexpr int64_t kMin3 = 1;
+  constexpr uint64_t kSpan3 = 1000;
+  std::vector<uint32_t> lut3(kSpan3,
+                             PaxCompressedJit::Star2DimAggSpec::kAbsentSlot);
+  for (uint64_t o = 0; o < kSpan3; ++o) {
+    lut3[o] = static_cast<uint32_t>(o % kGroups);
+  }
+
+  auto make_ref = [](const std::vector<uint8_t>& raw) {
+    PaxCompressedJit::CompressedColRef r;
+    r.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+    r.raw_bytes = raw;
+    return r;
+  };
+  PaxCompressedJit::Star2DimAggSpec spec;
+  spec.fk0 = make_ref(raw_fk0);
+  spec.min0 = kMin0;
+  spec.span0 = kSpan0;
+  spec.bits0 = bits0.data();
+  spec.fk1 = make_ref(raw_fk1);
+  spec.min1 = kMin1;
+  spec.span1 = kSpan1;
+  spec.bits1 = bits1.data();
+  spec.num_extra_dims = 2;
+  spec.extra_dims[0] = {make_ref(raw_fk2), kMin2, kSpan2, nullptr,
+                        bits2.data()};
+  spec.extra_dims[1] = {make_ref(raw_fk3), kMin3, kSpan3, lut3.data(), nullptr};
+  spec.num_aggs = 4;
+  spec.agg_kind = {2, 3, 3, 3};
+  spec.agg_cols = {make_ref(raw_a0), make_ref(raw_a1), make_ref(raw_a2),
+                   make_ref(raw_a3)};
+  spec.dense_groups = kGroups;
+
+  std::vector<uint8_t> seen(kGroups, 0);
+  std::array<std::vector<uint64_t>, 4> cnt;
+  std::vector<__int128> sum_i(kGroups, 0), pos_i(kGroups, 0), neg_i(kGroups, 0);
+  std::array<std::vector<double>, 4> sum_d;
+  PaxCompressedJit::Star2DimAggState st;
+  st.seen = seen.data();
+  for (size_t a = 0; a < 4; ++a) {
+    cnt[a].assign(kGroups, 0);
+    st.cnt[a] = cnt[a].data();
+    if (a == 0) {
+      st.sum_i[a] = sum_i.data();
+      st.pos_i[a] = pos_i.data();
+      st.neg_i[a] = neg_i.data();
+    } else {
+      sum_d[a].assign(kGroups, 0.0);
+      st.sum_d[a] = sum_d[a].data();
+    }
+  }
+
+  ASSERT_TRUE(PaxCompressedJit::FusedStar2DimAggBlock(kN, spec, &st));
+
+  std::vector<uint64_t> exp_cnt(kGroups, 0);
+  std::vector<int64_t> exp_si(kGroups, 0);
+  std::array<std::vector<double>, 3> exp_sd;
+  for (auto& v : exp_sd) v.assign(kGroups, 0.0);
+  uint64_t exp_matched = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint64_t o0 = static_cast<uint64_t>(fk0[i] - kMin0);
+    const uint64_t o1 = static_cast<uint64_t>(fk1[i] - kMin1);
+    const uint64_t o2 = static_cast<uint64_t>(fk2[i] - kMin2);
+    const uint64_t o3 = static_cast<uint64_t>(fk3[i] - kMin3);
+    if (o0 >= kSpan0 || ((bits0[o0 >> 6] >> (o0 & 63)) & 1ULL) == 0ULL)
+      continue;
+    if (o1 >= kSpan1 || ((bits1[o1 >> 6] >> (o1 & 63)) & 1ULL) == 0ULL)
+      continue;
+    if (o2 >= kSpan2 || ((bits2[o2 >> 6] >> (o2 & 63)) & 1ULL) == 0ULL)
+      continue;
+    if (o3 >= kSpan3) continue;
+    const uint32_t g = lut3[o3];
+    ++exp_matched;
+    ++exp_cnt[g];
+    exp_si[g] += agg_i[i];
+    double d1 = 0.0, d2 = 0.0, d3 = 0.0;
+    std::memcpy(&d1, &agg_d1[i], sizeof(double));
+    std::memcpy(&d2, &agg_d2[i], sizeof(double));
+    std::memcpy(&d3, &agg_d3[i], sizeof(double));
+    exp_sd[0][g] += d1;
+    exp_sd[1][g] += d2;
+    exp_sd[2][g] += d3;
+  }
+  EXPECT_EQ(st.matched_rows, exp_matched);
+  EXPECT_GT(exp_matched, 0ULL);
+  for (uint32_t g = 0; g < kGroups; ++g) {
+    EXPECT_EQ(seen[g], exp_cnt[g] > 0 ? 1U : 0U) << "g=" << g;
+    EXPECT_EQ(cnt[0][g], exp_cnt[g]) << "g=" << g;
+    EXPECT_EQ(static_cast<int64_t>(sum_i[g]), exp_si[g]) << "g=" << g;
+    for (size_t k = 0; k < 3; ++k) {
+      EXPECT_EQ(cnt[k + 1][g], exp_cnt[g]) << "g=" << g << " k=" << k;
+      EXPECT_NEAR(sum_d[k + 1][g], exp_sd[k][g], 1e-6)
+          << "g=" << g << " k=" << k;
+    }
+  }
+}
+
+TEST(PaxCompressedJitTest, GroupedVarCharContainsCountDStreamAndDict) {
+  constexpr uint32_t kN = 4096;
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> ends;
+  ends.reserve(kN);
+  std::unordered_map<std::string, uint64_t> exp;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const std::string s =
+        "https://shop.example.org/cat_" + std::to_string(i % 60) + "/item_" +
+        std::to_string(i % 500) + "?ref=s" + std::to_string(i % 15);
+    bytes.insert(bytes.end(), s.begin(), s.end());
+    ends.push_back(static_cast<uint32_t>(bytes.size()));
+    if (s.find("cat_1") != std::string::npos) {
+      ++exp[s];
+    }
+  }
+  const PaxNativeBlock blk = EncodePaxNativeVarcharBlock(bytes, ends, {}, kN);
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
+  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1");
+  ASSERT_TRUE(dfa.has_value());
+
+  std::unordered_map<std::string, uint64_t> got;
+  auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
+    auto* m = static_cast<std::unordered_map<std::string, uint64_t>*>(ctx);
+    (*m)[std::string(key)] += cnt;
+  };
+  ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
+      raw, {}, false, kN, *dfa, &got, emit_cb));
+
+  EXPECT_EQ(got, exp);
+  EXPECT_GT(got.size(), 0U);
+
+  auto dfa_wc = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1", true);
+  ASSERT_TRUE(dfa_wc.has_value());
+  std::unordered_map<std::string, uint64_t> got_wc;
+  ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
+      raw, {}, false, kN, *dfa_wc, &got_wc, emit_cb));
+  EXPECT_EQ(got_wc, exp);
+}
+
+TEST(PaxCompressedJitTest, FusedTemplateTwoKeyDoubleAggMatchesScalar) {
+  constexpr uint32_t kN = 4096;
+  constexpr uint32_t kDict0 = 5;
+  std::vector<uint8_t> k0_codes(kN);
+  std::vector<uint8_t> k1_bytes;
+  std::vector<uint32_t> k1_ends;
+  k1_ends.reserve(kN);
+  std::vector<int64_t> seq_vals(kN);
+  std::vector<int64_t> bid_bits(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    k0_codes[i] = static_cast<uint8_t>(i % kDict0);
+    const uint32_t sym_id = (i * 7) % 200;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "SYM_%03u", sym_id);
+    const std::string_view sv(buf);
+    k1_bytes.insert(k1_bytes.end(), sv.begin(), sv.end());
+    k1_ends.push_back(static_cast<uint32_t>(k1_bytes.size()));
+    seq_vals[i] = 100000 + static_cast<int64_t>(i);
+    const double d = static_cast<double>(10000 + (i % 5000)) * 0.01;
+    std::memcpy(&bid_bits[i], &d, sizeof(double));
+  }
+
+  const PaxNativeBlock k1_blk =
+      EncodePaxNativeVarcharBlock(k1_bytes, k1_ends, {}, kN);
+  std::vector<uint8_t> k1_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(k1_blk, &k1_raw));
+
+  setenv("TINYLAMB_FORCE_SCHEME", "ARITH", 1);
+  const PaxNativeBlock seq_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, seq_vals, {});
+  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  const PaxNativeBlock bid_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, bid_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  std::vector<uint8_t> seq_raw, bid_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(seq_blk, &seq_raw));
+  ASSERT_TRUE(SerializePaxNativeBlock(bid_blk, &bid_raw));
+
+  PaxCompressedJit::TemplateTwoKeyAggSpec spec;
+  spec.k0_bytes = k0_codes;
+  spec.k0_dict_size = kDict0;
+  spec.k1_bytes = k1_raw;
+  spec.has_filter = true;
+  spec.filter_col.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  spec.filter_col.raw_bytes = seq_raw;
+  spec.filter_lo = 100500;
+  spec.filter_hi = 103499;
+  spec.agg_col.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  spec.agg_col.raw_bytes = bid_raw;
+
+  PaxCompressedJit::TemplateTwoKeyAggState st;
+  ASSERT_TRUE(
+      PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(kN, spec, &st));
+
+  ASSERT_TRUE(st.skeleton_initialized);
+  EXPECT_EQ(st.lit0, "SYM_");
+  EXPECT_EQ(st.lit1, "");
+  EXPECT_EQ(st.width, 3U);
+  EXPECT_EQ(st.matched_rows, 3000ULL);
+  std::vector<uint64_t> exp_cnt(kDict0 * 1000, 0);
+  std::vector<double> exp_sum(kDict0 * 1000, 0.0);
+  for (uint32_t i = 0; i < kN; ++i) {
+    if (seq_vals[i] < 100500 || seq_vals[i] > 103499) continue;
+    const size_t gid =
+        static_cast<size_t>(k0_codes[i]) * 1000 + ((i * 7) % 200);
+    double d = 0.0;
+    std::memcpy(&d, &bid_bits[i], sizeof(double));
+    ++exp_cnt[gid];
+    exp_sum[gid] += d;
+  }
+  for (size_t g = 0; g < exp_cnt.size(); ++g) {
+    EXPECT_EQ(st.cnt[g], exp_cnt[g]) << "g=" << g;
+    EXPECT_NEAR(st.sum_d[g], exp_sum[g], 1e-6) << "g=" << g;
+  }
+
+  // Also test Key 0 encoded as `kPaxNativeVarChar` (as in 67-native TLCS).
+  const char* kVenues[kDict0] = {"NYSE", "NASDAQ", "BATS", "IEX", "ARCA"};
+  std::vector<uint8_t> k0_str_bytes;
+  std::vector<uint32_t> k0_str_ends;
+  k0_str_ends.reserve(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const std::string_view sv(kVenues[k0_codes[i]]);
+    k0_str_bytes.insert(k0_str_bytes.end(), sv.begin(), sv.end());
+    k0_str_ends.push_back(static_cast<uint32_t>(k0_str_bytes.size()));
+  }
+  const PaxNativeBlock k0_blk =
+      EncodePaxNativeVarcharBlock(k0_str_bytes, k0_str_ends, {}, kN);
+  std::vector<uint8_t> k0_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(k0_blk, &k0_raw));
+  EXPECT_EQ(PaxCompressedJit::PeekFirstSubRegionScheme(k1_raw, kN),
+            PaxChunk::Scheme::kTemplate);
+
+  PaxCompressedJit::TemplateTwoKeyAggSpec spec_native = spec;
+  spec_native.k0_bytes = k0_raw;
+  spec_native.k0_is_pax_native = true;
+  spec_native.k0_dict_size = 0;
+  PaxCompressedJit::TemplateTwoKeyAggState st_native;
+  ASSERT_TRUE(PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
+      kN, spec_native, &st_native));
+
+  ASSERT_EQ(st_native.dict0_strings.size(), kDict0);
+  EXPECT_EQ(st_native.matched_rows, 3000ULL);
+  for (size_t c0 = 0; c0 < st_native.dict0_strings.size(); ++c0) {
+    size_t orig_c0 = kDict0;
+    for (size_t k = 0; k < kDict0; ++k) {
+      if (st_native.dict0_strings[c0] == kVenues[k]) orig_c0 = k;
+    }
+    ASSERT_LT(orig_c0, kDict0);
+    for (size_t v1 = 0; v1 < 1000; ++v1) {
+      const size_t got_g = c0 * 1000 + v1;
+      const size_t exp_g = orig_c0 * 1000 + v1;
+      EXPECT_EQ(st_native.cnt[got_g], exp_cnt[exp_g]);
+      EXPECT_NEAR(st_native.sum_d[got_g], exp_sum[exp_g], 1e-6);
+    }
+  }
+}
+
+TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAggMatchesScalar) {
+  constexpr uint32_t kN = 4096;
+  std::vector<uint8_t> k0_bytes;
+  std::vector<uint32_t> k0_ends;
+  k0_ends.reserve(kN);
+  std::vector<int64_t> rev_vals(kN);
+  std::vector<uint64_t> exp_cnt(2001, 0);
+  std::vector<int64_t> exp_sum(2001, 0);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint32_t pid = 1U + ((i * 13U) % 2000U);
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "page-%u", pid);
+    const std::string_view sv(buf);
+    k0_bytes.insert(k0_bytes.end(), sv.begin(), sv.end());
+    k0_ends.push_back(static_cast<uint32_t>(k0_bytes.size()));
+    rev_vals[i] = static_cast<int64_t>(10 + (i % 500));
+    ++exp_cnt[pid];
+    exp_sum[pid] += rev_vals[i];
+  }
+
+  const PaxNativeBlock k0_blk =
+      EncodePaxNativeVarcharBlock(k0_bytes, k0_ends, {}, kN);
+  const PaxNativeBlock rev_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, rev_vals, {});
+  std::vector<uint8_t> k0_raw, rev_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(k0_blk, &k0_raw));
+  ASSERT_TRUE(SerializePaxNativeBlock(rev_blk, &rev_raw));
+  const auto k0_scheme = PaxCompressedJit::PeekFirstSubRegionScheme(k0_raw, kN);
+  ASSERT_TRUE(k0_scheme == PaxChunk::Scheme::kTemplate ||
+              k0_scheme == PaxChunk::Scheme::kDStream);
+
+  PaxCompressedJit::TemplateSingleKeyAggSpec spec;
+  spec.k0_bytes = k0_raw;
+  spec.agg_kind =
+      PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kSumInt64;
+  spec.agg_col.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  spec.agg_col.raw_bytes = rev_raw;
+
+  PaxCompressedJit::TemplateSingleKeyAggState st;
+  ASSERT_TRUE(PaxCompressedJit::FusedTemplateSingleKeyAggBlock(kN, spec, &st));
+
+  ASSERT_TRUE(st.skeleton_initialized);
+  EXPECT_EQ(st.lit0, "page-");
+  EXPECT_EQ(st.lit1, "");
+  EXPECT_EQ(st.width, 0U);
+  EXPECT_EQ(st.matched_rows, kN);
+  ASSERT_EQ(st.cnt.size(), 2001U);
+  for (size_t pid = 0; pid <= 2000; ++pid) {
+    EXPECT_EQ(st.cnt[pid], exp_cnt[pid]) << "pid=" << pid;
+    EXPECT_EQ(st.sum_i64[pid], exp_sum[pid]) << "pid=" << pid;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

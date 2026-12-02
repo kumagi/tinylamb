@@ -62,6 +62,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_compression.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/column_name.hpp"
 #include "type/date.hpp"
@@ -3304,6 +3305,11 @@ bool TryParallelTableScan(
         std::vector<ColumnarTable> t_columnar(tworkers);
         std::vector<uint64_t> t_seen(tworkers, 0);
         std::vector<uint64_t> t_out(tworkers, 0);
+        std::vector<uint64_t> t_jit_blks(tworkers, 0);
+        std::vector<uint64_t> t_fb_blks(tworkers, 0);
+        std::vector<uint64_t> t_s1_gath(tworkers, 0);
+        std::vector<uint64_t> t_s2_gath(tworkers, 0);
+        std::vector<PaxJitStats> t_jit_stats(tworkers);
         std::vector<QueryMemoryCharge> t_charges(tworkers);
         std::atomic<bool> abort_tlcs{false};
         std::mutex tlcs_err_mu;
@@ -3318,6 +3324,107 @@ bool TryParallelTableScan(
                          : 0ULL;
         const uint64_t* rf_bits =
             rf_has_dense ? runtime_filter->dense_bits_data() : nullptr;
+
+        // Precompute whether Stage 1 can execute directly in the compressed
+        // domain via PaxCompressedJit (zero full-column decode before filter).
+        bool any_stage1_in_output = false;
+        for (size_t k = 0; k < out_cols; ++k) {
+          if (out_in_stage1[k] != 0) {
+            any_stage1_in_output = true;
+            break;
+          }
+        }
+        bool stage1_pax_jit_eligible =
+            PaxCompressedJit::IsAvailable() && !stage1_cols.empty() &&
+            (runtime_filter == nullptr || rf_has_dense);
+        if (stage1_pax_jit_eligible) {
+          for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
+            (void)ef_col;
+            if (ef_rf == nullptr || !ef_rf->has_dense_bits()) {
+              stage1_pax_jit_eligible = false;
+              break;
+            }
+          }
+        }
+        // Merge integer_peeks per column into one closed/half-open
+        // PaxIntRangePred so BETWEEN (lo + hi) runs in a single compressed
+        // pass.
+        std::vector<PaxIntRangePred> merged_peek_preds;
+        std::vector<size_t> merged_peek_s1_idx;
+        if (stage1_pax_jit_eligible && !integer_peeks.empty()) {
+          for (const IntegerPeekCompare& pk : integer_peeks) {
+            if (pk.op != BinaryOperation::kEquals &&
+                pk.op != BinaryOperation::kLessThan &&
+                pk.op != BinaryOperation::kLessThanEquals &&
+                pk.op != BinaryOperation::kGreaterThan &&
+                pk.op != BinaryOperation::kGreaterThanEquals) {
+              stage1_pax_jit_eligible = false;
+              break;
+            }
+            const auto s1_idx = static_cast<size_t>(
+                std::distance(stage1_cols.begin(),
+                              std::ranges::find(stage1_cols, pk.column)));
+            size_t pi = merged_peek_s1_idx.size();
+            for (size_t i = 0; i < merged_peek_s1_idx.size(); ++i) {
+              if (merged_peek_s1_idx[i] == s1_idx) {
+                pi = i;
+                break;
+              }
+            }
+            if (pi == merged_peek_s1_idx.size()) {
+              PaxIntRangePred np;
+              np.col = pk.column;
+              merged_peek_preds.push_back(np);
+              merged_peek_s1_idx.push_back(s1_idx);
+            }
+            PaxIntRangePred& mp = merged_peek_preds[pi];
+            auto tighten_lo = [&](int64_t v, bool inc) {
+              if (!mp.has_lo || v > mp.lo ||
+                  (v == mp.lo && !inc && mp.lo_inclusive)) {
+                mp.has_lo = true;
+                mp.lo = v;
+                mp.lo_inclusive = inc;
+              }
+            };
+            auto tighten_hi = [&](int64_t v, bool inc) {
+              if (!mp.has_hi || v < mp.hi ||
+                  (v == mp.hi && !inc && mp.hi_inclusive)) {
+                mp.has_hi = true;
+                mp.hi = v;
+                mp.hi_inclusive = inc;
+              }
+            };
+            switch (pk.op) {
+              case BinaryOperation::kEquals:
+                tighten_lo(pk.constant, true);
+                tighten_hi(pk.constant, true);
+                break;
+              case BinaryOperation::kGreaterThan:
+                tighten_lo(pk.constant, false);
+                break;
+              case BinaryOperation::kGreaterThanEquals:
+                tighten_lo(pk.constant, true);
+                break;
+              case BinaryOperation::kLessThan:
+                tighten_hi(pk.constant, false);
+                break;
+              case BinaryOperation::kLessThanEquals:
+                tighten_hi(pk.constant, true);
+                break;
+              default:
+                break;
+            }
+          }
+        }
+        std::vector<size_t> extra_rf_s1_idx;
+        if (stage1_pax_jit_eligible) {
+          extra_rf_s1_idx.reserve(tlcs_extra_rfs.size());
+          for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
+            (void)ef_rf;
+            extra_rf_s1_idx.push_back(static_cast<size_t>(std::distance(
+                stage1_cols.begin(), std::ranges::find(stage1_cols, ef_col))));
+          }
+        }
 
         auto tlcs_worker = [&](size_t w) {
           const auto b_begin = static_cast<uint32_t>(
@@ -3340,6 +3447,14 @@ bool TryParallelTableScan(
           std::vector<uint8_t> io_scratch;
           std::vector<uint32_t> sel;
           sel.reserve(65536);
+          std::vector<uint64_t> pax_mask_words;
+          std::vector<TlcsFile::MmapPaxNativeColumn> s1_pax_cols(
+              stage1_cols.size());
+          std::vector<std::vector<uint8_t>> s1_data_scratch(stage1_cols.size());
+          std::vector<std::vector<uint8_t>> s1_nulls_scratch(
+              stage1_cols.size());
+          std::vector<uint8_t> pax_null_buf;
+          TlcsFile::MmapReadContext s1_read_ctx;
           ColumnarChunk cur_chunk;
           bool cur_init = false;
           Row post_row(tlcs_post_filter_ok ? std::vector<Value>(out_cols)
@@ -3395,6 +3510,7 @@ bool TryParallelTableScan(
                 clean_tlcs->BlockAllRowsMatchPeek(b, integer_peeks);
             uint32_t rc = 0;
             bool select_all = false;
+            bool stage1_gathered = false;
             bool stage2_gathered = false;
             if (runtime_filter == nullptr && tlcs_extra_rfs.empty() &&
                 all_match_peek) {
@@ -3433,188 +3549,684 @@ bool TryParallelTableScan(
               }
               select_all = true;
             } else {
-              // Stage 1: decode filter columns only.
-              const Status st1 = clean_tlcs->DecodeBlockColumns(
-                  b, stage1_cols, table.GetSchema(), &blk1, true, &io_scratch,
-                  /*allow_zero_copy_cache=*/true);
-              if (!st1.ok()) {
-                std::scoped_lock lk(tlcs_err_mu);
-                if (tlcs_err.ok()) {
-                  tlcs_err = st1;
+              // Stage 1: try direct compressed-domain LLVM JIT over mmap/paged
+              // `kPaxNativeNumeric` and `kFor` bytes (zero full-column
+              // decompression).
+              bool stage1_pax_done = false;
+              if (stage1_pax_jit_eligible) {
+                auto eval_for_dense =
+                    [](const TlcsFile::MmapPaxNativeColumn& mc,
+                       const PaxDenseBitsetPred& pred, bool and_mode,
+                       uint64_t* mask_words, uint32_t* alive_out) -> bool {
+                  const uint32_t n = mc.row_count;
+                  const uint32_t nw = (n + 63) / 64;
+                  const auto base_u = static_cast<uint64_t>(mc.for_base);
+                  const auto lo_u = static_cast<uint64_t>(pred.lo);
+                  auto hit_v = [&](int64_t v) noexcept -> bool {
+                    const uint64_t off = static_cast<uint64_t>(v) - lo_u;
+                    return off < pred.span &&
+                           ((pred.bits[off >> 6] >> (off & 63)) &
+                            uint64_t{1}) != 0;
+                  };
+                  if (mc.for_width == 0) {
+                    if (!hit_v(mc.for_base)) {
+                      std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                      *alive_out = 0;
+                      return true;
+                    }
+                    if (!and_mode) {
+                      for (uint32_t wi = 0; wi < nw; ++wi) {
+                        const uint32_t rem = n - wi * 64;
+                        mask_words[wi] =
+                            (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
+                      }
+                      *alive_out = n;
+                      return true;
+                    }
+                    uint32_t al = 0;
+                    for (uint32_t wi = 0; wi < nw; ++wi) {
+                      al +=
+                          static_cast<uint32_t>(std::popcount(mask_words[wi]));
+                    }
+                    *alive_out = al;
+                    return true;
+                  }
+                  const uint8_t* dp = mc.raw_bytes.data();
+                  if (mc.raw_bytes.size() !=
+                      static_cast<size_t>(n) * mc.for_width) {
+                    return false;
+                  }
+                  // Width-specialized tight dense-bitset loop.
+                  auto run_dense_typed = [&]<typename T>() -> uint32_t {
+                    if (pred.span == 0 || pred.bits == nullptr) {
+                      std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                      return 0;
+                    }
+                    const uint64_t bmlo = base_u - lo_u;
+                    const auto* tp = reinterpret_cast<const T*>(dp);
+                    uint32_t al = 0;
+                    for (uint32_t wi = 0; wi < nw; ++wi) {
+                      const uint32_t rbase = wi * 64;
+                      const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+                      uint64_t wmask = 0;
+                      if (and_mode) {
+                        uint64_t prev = mask_words[wi];
+                        if (prev == 0) continue;
+                        while (prev != 0) {
+                          const uint32_t bi =
+                              static_cast<uint32_t>(std::countr_zero(prev));
+                          prev &= prev - 1;
+                          const uint64_t off =
+                              (sizeof(T) == 8
+                                   ? (static_cast<uint64_t>(tp[rbase + bi]) -
+                                      lo_u)
+                                   : (static_cast<uint64_t>(tp[rbase + bi]) +
+                                      bmlo));
+                          const uint64_t safe_wi =
+                              off < pred.span ? (off >> 6) : 0ULL;
+                          const bool hit =
+                              off < pred.span &&
+                              ((pred.bits[safe_wi] >> (off & 63)) & 1ULL) != 0;
+                          wmask |= static_cast<uint64_t>(hit) << bi;
+                        }
+                      } else {
+                        for (uint32_t bi = 0; bi < wlen; ++bi) {
+                          const uint64_t off =
+                              (sizeof(T) == 8
+                                   ? (static_cast<uint64_t>(tp[rbase + bi]) -
+                                      lo_u)
+                                   : (static_cast<uint64_t>(tp[rbase + bi]) +
+                                      bmlo));
+                          const uint64_t safe_wi =
+                              off < pred.span ? (off >> 6) : 0ULL;
+                          const bool hit =
+                              off < pred.span &&
+                              ((pred.bits[safe_wi] >> (off & 63)) & 1ULL) != 0;
+                          wmask |= static_cast<uint64_t>(hit) << bi;
+                        }
+                      }
+                      mask_words[wi] = wmask;
+                      al += static_cast<uint32_t>(std::popcount(wmask));
+                    }
+                    return al;
+                  };
+                  if (mc.for_width == 1) {
+                    *alive_out = run_dense_typed.template operator()<uint8_t>();
+                  } else if (mc.for_width == 2) {
+                    *alive_out =
+                        run_dense_typed.template operator()<uint16_t>();
+                  } else if (mc.for_width == 4) {
+                    *alive_out =
+                        run_dense_typed.template operator()<uint32_t>();
+                  } else if (mc.for_width == 8) {
+                    *alive_out =
+                        run_dense_typed.template operator()<uint64_t>();
+                  } else {
+                    return false;
+                  }
+                  return true;
+                };
+                auto eval_for_range =
+                    [](const TlcsFile::MmapPaxNativeColumn& mc,
+                       const PaxIntRangePred& pred, bool and_mode,
+                       uint64_t* mask_words, uint32_t* alive_out) -> bool {
+                  const uint32_t n = mc.row_count;
+                  const uint32_t nw = (n + 63) / 64;
+                  const auto base_u = static_cast<uint64_t>(mc.for_base);
+                  auto hit_v = [&](int64_t v) noexcept -> bool {
+                    if (pred.has_lo &&
+                        (pred.lo_inclusive ? (v < pred.lo) : (v <= pred.lo))) {
+                      return false;
+                    }
+                    if (pred.has_hi &&
+                        (pred.hi_inclusive ? (v > pred.hi) : (v >= pred.hi))) {
+                      return false;
+                    }
+                    return true;
+                  };
+                  if (mc.for_width == 0) {
+                    if (!hit_v(mc.for_base)) {
+                      std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                      *alive_out = 0;
+                      return true;
+                    }
+                    if (!and_mode) {
+                      for (uint32_t wi = 0; wi < nw; ++wi) {
+                        const uint32_t rem = n - wi * 64;
+                        mask_words[wi] =
+                            (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
+                      }
+                      *alive_out = n;
+                      return true;
+                    }
+                    uint32_t al = 0;
+                    for (uint32_t wi = 0; wi < nw; ++wi) {
+                      al +=
+                          static_cast<uint32_t>(std::popcount(mask_words[wi]));
+                    }
+                    *alive_out = al;
+                    return true;
+                  }
+                  const uint8_t* dp = mc.raw_bytes.data();
+                  if (mc.raw_bytes.size() !=
+                      static_cast<size_t>(n) * mc.for_width) {
+                    return false;
+                  }
+                  // Width-specialized tight loop (no per-row switch/branches).
+                  auto run_range_typed = [&]<typename T>() -> uint32_t {
+                    int64_t lo = std::numeric_limits<int64_t>::min();
+                    int64_t hi = std::numeric_limits<int64_t>::max();
+                    if (pred.has_lo) {
+                      if (!pred.lo_inclusive &&
+                          pred.lo == std::numeric_limits<int64_t>::max()) {
+                        std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                        return 0;
+                      }
+                      lo = pred.lo_inclusive ? pred.lo : (pred.lo + 1);
+                    }
+                    if (pred.has_hi) {
+                      if (!pred.hi_inclusive &&
+                          pred.hi == std::numeric_limits<int64_t>::min()) {
+                        std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                        return 0;
+                      }
+                      hi = pred.hi_inclusive ? pred.hi : (pred.hi - 1);
+                    }
+                    if (lo > hi) {
+                      std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                      return 0;
+                    }
+                    const auto lo_u = static_cast<uint64_t>(lo);
+                    const uint64_t rspan = static_cast<uint64_t>(hi) - lo_u;
+                    const uint64_t bmlo = base_u - lo_u;
+                    const auto* tp = reinterpret_cast<const T*>(dp);
+                    uint32_t al = 0;
+                    for (uint32_t wi = 0; wi < nw; ++wi) {
+                      const uint32_t rbase = wi * 64;
+                      const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+                      uint64_t wmask = 0;
+                      if (and_mode) {
+                        uint64_t prev = mask_words[wi];
+                        if (prev == 0) continue;
+                        if (prev == ~uint64_t{0} && wlen == 64) {
+                          for (uint32_t bi = 0; bi < 64; ++bi) {
+                            const uint64_t off =
+                                (sizeof(T) == 8
+                                     ? (static_cast<uint64_t>(tp[rbase + bi]) -
+                                        lo_u)
+                                     : (static_cast<uint64_t>(tp[rbase + bi]) +
+                                        bmlo));
+                            wmask |= static_cast<uint64_t>(off <= rspan) << bi;
+                          }
+                        } else {
+                          while (prev != 0) {
+                            const uint32_t bi =
+                                static_cast<uint32_t>(std::countr_zero(prev));
+                            prev &= prev - 1;
+                            const uint64_t off =
+                                (sizeof(T) == 8
+                                     ? (static_cast<uint64_t>(tp[rbase + bi]) -
+                                        lo_u)
+                                     : (static_cast<uint64_t>(tp[rbase + bi]) +
+                                        bmlo));
+                            wmask |= static_cast<uint64_t>(off <= rspan) << bi;
+                          }
+                        }
+                      } else {
+                        for (uint32_t bi = 0; bi < wlen; ++bi) {
+                          const uint64_t off =
+                              (sizeof(T) == 8
+                                   ? (static_cast<uint64_t>(tp[rbase + bi]) -
+                                      lo_u)
+                                   : (static_cast<uint64_t>(tp[rbase + bi]) +
+                                      bmlo));
+                          wmask |= static_cast<uint64_t>(off <= rspan) << bi;
+                        }
+                      }
+                      mask_words[wi] = wmask;
+                      al += static_cast<uint32_t>(std::popcount(wmask));
+                    }
+                    return al;
+                  };
+                  if (mc.for_width == 1) {
+                    *alive_out = run_range_typed.template operator()<uint8_t>();
+                  } else if (mc.for_width == 2) {
+                    *alive_out =
+                        run_range_typed.template operator()<uint16_t>();
+                  } else if (mc.for_width == 4) {
+                    *alive_out =
+                        run_range_typed.template operator()<uint32_t>();
+                  } else if (mc.for_width == 8) {
+                    *alive_out =
+                        run_range_typed.template operator()<uint64_t>();
+                  } else {
+                    return false;
+                  }
+                  return true;
+                };
+
+                auto eval_ndict_pred =
+                    [](const TlcsFile::MmapPaxNativeColumn& mc, auto&& hit_v,
+                       bool and_mode, uint64_t* mask_words,
+                       uint32_t* alive_out) -> bool {
+                  if (mc.dict == nullptr || mc.type == ValueType::kDouble ||
+                      mc.type == ValueType::kVarChar) {
+                    return false;
+                  }
+                  const uint32_t n = mc.row_count;
+                  const uint32_t nw = (n + 63) / 64;
+                  const auto entries = mc.dict->IntEntries();
+                  if (mc.is_const_code && mc.raw_bytes.empty()) {
+                    const bool ok =
+                        mc.const_code != LSTableColumnDictionary::kNullCode &&
+                        mc.const_code < entries.size() &&
+                        hit_v(entries[mc.const_code]);
+                    if (!ok) {
+                      std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                      *alive_out = 0;
+                      return true;
+                    }
+                    if (!and_mode) {
+                      for (uint32_t wi = 0; wi < nw; ++wi) {
+                        const uint32_t rem = n - wi * 64;
+                        mask_words[wi] =
+                            (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
+                      }
+                      *alive_out = n;
+                      return true;
+                    }
+                    uint32_t al = 0;
+                    for (uint32_t wi = 0; wi < nw; ++wi) {
+                      al +=
+                          static_cast<uint32_t>(std::popcount(mask_words[wi]));
+                    }
+                    *alive_out = al;
+                    return true;
+                  }
+                  if (mc.raw_bytes.size() != n) {
+                    return false;
+                  }
+                  std::array<uint64_t, 4> pass_bits{0, 0, 0, 0};
+                  bool any_pass = false;
+                  const size_t nent = std::min<size_t>(entries.size(), 255);
+                  for (size_t c = 0; c < nent; ++c) {
+                    if (c == LSTableColumnDictionary::kNullCode) continue;
+                    if (hit_v(entries[c])) {
+                      pass_bits[c >> 6] |= (uint64_t{1} << (c & 63));
+                      any_pass = true;
+                    }
+                  }
+                  if (!any_pass) {
+                    std::memset(mask_words, 0, nw * sizeof(uint64_t));
+                    *alive_out = 0;
+                    return true;
+                  }
+                  const uint8_t* dp = mc.raw_bytes.data();
+                  uint32_t al = 0;
+                  for (uint32_t wi = 0; wi < nw; ++wi) {
+                    const uint32_t rbase = wi * 64;
+                    const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
+                    uint64_t wmask = 0;
+                    if (and_mode) {
+                      uint64_t prev = mask_words[wi];
+                      if (prev == 0) continue;
+                      while (prev != 0) {
+                        const uint32_t bi =
+                            static_cast<uint32_t>(std::countr_zero(prev));
+                        prev &= prev - 1;
+                        const uint8_t c = dp[rbase + bi];
+                        if (((pass_bits[c >> 6] >> (c & 63)) & 1ULL) != 0) {
+                          wmask |= (uint64_t{1} << bi);
+                        }
+                      }
+                    } else {
+                      for (uint32_t bi = 0; bi < wlen; ++bi) {
+                        const uint8_t c = dp[rbase + bi];
+                        if (((pass_bits[c >> 6] >> (c & 63)) & 1ULL) != 0) {
+                          wmask |= (uint64_t{1} << bi);
+                        }
+                      }
+                    }
+                    mask_words[wi] = wmask;
+                    al += static_cast<uint32_t>(std::popcount(wmask));
+                  }
+                  *alive_out = al;
+                  return true;
+                };
+
+                auto eval_col_dense =
+                    [&](const TlcsFile::MmapPaxNativeColumn& mc,
+                        const PaxDenseBitsetPred& pred, bool and_mode,
+                        uint64_t* mask_words, uint32_t* alive_out) -> bool {
+                  if (mc.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
+                    return PaxCompressedJit::FilterDenseBitsetNativeBlock(
+                        mc.raw_bytes, mc.row_count, pred, and_mode, mask_words,
+                        alive_out, &t_jit_stats[w]);
+                  }
+                  if (mc.encoding == TlcsColumnEncoding::kFor) {
+                    return eval_for_dense(mc, pred, and_mode, mask_words,
+                                          alive_out);
+                  }
+                  if (mc.encoding == TlcsColumnEncoding::kNarrowDict) {
+                    const auto lo_u = static_cast<uint64_t>(pred.lo);
+                    return eval_ndict_pred(
+                        mc,
+                        [&](int64_t v) noexcept {
+                          const uint64_t off = static_cast<uint64_t>(v) - lo_u;
+                          return off < pred.span &&
+                                 ((pred.bits[off >> 6] >> (off & 63)) &
+                                  uint64_t{1}) != 0;
+                        },
+                        and_mode, mask_words, alive_out);
+                  }
+                  return false;
+                };
+                auto eval_col_range =
+                    [&](const TlcsFile::MmapPaxNativeColumn& mc,
+                        const PaxIntRangePred& pred, bool and_mode,
+                        uint64_t* mask_words, uint32_t* alive_out) -> bool {
+                  if (mc.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
+                    return PaxCompressedJit::FilterRangeNativeBlock(
+                        mc.raw_bytes, mc.row_count, pred, and_mode, mask_words,
+                        alive_out, &t_jit_stats[w]);
+                  }
+                  if (mc.encoding == TlcsColumnEncoding::kFor) {
+                    return eval_for_range(mc, pred, and_mode, mask_words,
+                                          alive_out);
+                  }
+                  if (mc.encoding == TlcsColumnEncoding::kNarrowDict) {
+                    return eval_ndict_pred(
+                        mc,
+                        [&](int64_t v) noexcept {
+                          if (pred.has_lo &&
+                              (pred.lo_inclusive ? (v < pred.lo)
+                                                 : (v <= pred.lo))) {
+                            return false;
+                          }
+                          if (pred.has_hi &&
+                              (pred.hi_inclusive ? (v > pred.hi)
+                                                 : (v >= pred.hi))) {
+                            return false;
+                          }
+                          return true;
+                        },
+                        and_mode, mask_words, alive_out);
+                  }
+                  return false;
+                };
+
+                // Load Stage 1 columns lazily on demand so blocks pruned to 0
+                // rows by the first filter never even read subsequent columns.
+                std::array<uint8_t, 16> s1_loaded{};
+                auto ensure_s1_col = [&](size_t idx) -> bool {
+                  if (idx < s1_loaded.size() && s1_loaded[idx] != 0) {
+                    return true;
+                  }
+                  if (!clean_tlcs->TryGetMmapPaxNativeColumn(
+                          b, stage1_cols[idx], &s1_pax_cols[idx],
+                          &s1_data_scratch[idx], &s1_nulls_scratch[idx],
+                          &s1_read_ctx) ||
+                      s1_pax_cols[idx].is_unsigned) {
+                    return false;
+                  }
+                  if (idx < s1_loaded.size()) {
+                    s1_loaded[idx] = 1;
+                  }
+                  return true;
+                };
+
+                bool ok_jit = true;
+                bool has_mask = false;
+                uint32_t alive = 0;
+                uint32_t nwords = 0;
+                if (runtime_filter != nullptr) {
+                  if (!ensure_s1_col(0)) {
+                    ok_jit = false;
+                  } else {
+                    rc = s1_pax_cols[0].row_count;
+                    nwords = (rc + 63) / 64;
+                    pax_mask_words.resize(nwords);
+                    alive = rc;
+                    if (rc > 0) {
+                      PaxDenseBitsetPred rf_pred{
+                          .lo = rf_lo, .span = rf_span, .bits = rf_bits};
+                      ok_jit = eval_col_dense(s1_pax_cols[0], rf_pred, false,
+                                              pax_mask_words.data(), &alive);
+                      has_mask = true;
+                    }
+                  }
                 }
-                abort_tlcs.store(true, std::memory_order_relaxed);
-                return;
+                for (size_t ei = 0; ok_jit && (!has_mask || alive > 0) &&
+                                    ei < tlcs_extra_rfs.size();
+                     ++ei) {
+                  const size_t s1_i = extra_rf_s1_idx[ei];
+                  if (!ensure_s1_col(s1_i)) {
+                    ok_jit = false;
+                    break;
+                  }
+                  if (!has_mask) {
+                    rc = s1_pax_cols[s1_i].row_count;
+                    nwords = (rc + 63) / 64;
+                    pax_mask_words.resize(nwords);
+                    alive = rc;
+                    if (rc == 0) break;
+                  }
+                  const RuntimeFilterGroup* ef_rf = tlcs_extra_rfs[ei].second;
+                  const int64_t elo = ef_rf->Lo();
+                  const uint64_t espan = static_cast<uint64_t>(ef_rf->Hi()) -
+                                         static_cast<uint64_t>(elo) + 1ULL;
+                  PaxDenseBitsetPred ef_pred{.lo = elo,
+                                             .span = espan,
+                                             .bits = ef_rf->dense_bits_data()};
+                  ok_jit = eval_col_dense(s1_pax_cols[s1_i], ef_pred, has_mask,
+                                          pax_mask_words.data(), &alive);
+                  has_mask = true;
+                }
+                if (ok_jit && (!has_mask || alive > 0) && !all_match_peek) {
+                  for (size_t pi = 0; ok_jit && (!has_mask || alive > 0) &&
+                                      pi < merged_peek_preds.size();
+                       ++pi) {
+                    const size_t s1_i = merged_peek_s1_idx[pi];
+                    if (!ensure_s1_col(s1_i)) {
+                      ok_jit = false;
+                      break;
+                    }
+                    if (!has_mask) {
+                      rc = s1_pax_cols[s1_i].row_count;
+                      nwords = (rc + 63) / 64;
+                      pax_mask_words.resize(nwords);
+                      alive = rc;
+                      if (rc == 0) break;
+                    }
+                    ok_jit =
+                        eval_col_range(s1_pax_cols[s1_i], merged_peek_preds[pi],
+                                       has_mask, pax_mask_words.data(), &alive);
+                    has_mask = true;
+                  }
+                }
+                if (ok_jit && has_mask) {
+                  {
+                    t_seen[w] += rc;
+                    if (rc == 0 || alive == 0) {
+                      ++t_jit_blks[w];
+                      continue;
+                    }
+                    sel.clear();
+                    sel.reserve(alive);
+                    if (!has_mask) {
+                      sel.resize(rc);
+                      for (uint32_t r = 0; r < rc; ++r) {
+                        sel[r] = r;
+                      }
+                    } else {
+                      for (uint32_t wi = 0; wi < nwords; ++wi) {
+                        uint64_t word = pax_mask_words[wi];
+                        const uint32_t rbase = wi * 64;
+                        while (word != 0) {
+                          const uint32_t bit =
+                              static_cast<uint32_t>(std::countr_zero(word));
+                          word &= word - 1;
+                          sel.push_back(rbase + bit);
+                        }
+                      }
+                    }
+                    // Exclude rows that are NULL in any filtered Stage 1
+                    // column (sparse gather over surviving rows only).
+                    bool null_ok = true;
+                    auto apply_null_mask = [&](size_t s1_idx) {
+                      const auto& mc = s1_pax_cols[s1_idx];
+                      if (!mc.has_null || sel.empty()) return;
+                      size_t out_n = 0;
+                      if (mc.nulls_bytes.size() == rc) {
+                        const uint8_t* np = mc.nulls_bytes.data();
+                        for (size_t i = 0; i < sel.size(); ++i) {
+                          const uint32_t r = sel[i];
+                          sel[out_n] = r;
+                          out_n += static_cast<size_t>(np[r] == 0U);
+                        }
+                      } else {
+                        pax_null_buf.resize(sel.size());
+                        if (!tlcs_compression::GatherCompactNulls(
+                                mc.nulls_bytes, rc, sel, pax_null_buf.data())) {
+                          null_ok = false;
+                          return;
+                        }
+                        for (size_t i = 0; i < sel.size(); ++i) {
+                          sel[out_n] = sel[i];
+                          out_n += static_cast<size_t>(pax_null_buf[i] == 0U);
+                        }
+                      }
+                      sel.resize(out_n);
+                    };
+                    if (runtime_filter != nullptr) {
+                      apply_null_mask(0);
+                    }
+                    for (size_t ei = 0;
+                         null_ok && !sel.empty() && ei < extra_rf_s1_idx.size();
+                         ++ei) {
+                      apply_null_mask(extra_rf_s1_idx[ei]);
+                    }
+                    if (!all_match_peek) {
+                      for (size_t pi = 0; null_ok && !sel.empty() &&
+                                          pi < merged_peek_s1_idx.size();
+                           ++pi) {
+                        apply_null_mask(merged_peek_s1_idx[pi]);
+                      }
+                    }
+                    if (null_ok) {
+                      if (sel.empty()) {
+                        continue;
+                      }
+                      if (any_stage1_in_output) {
+                        if (sel.size() * 4 < rc &&
+                            clean_tlcs->TryGatherMmapFixedColumns(
+                                b, stage1_cols, sel, table.GetSchema(), &blk1,
+                                &io_scratch)) {
+                          stage1_gathered = true;
+                          ++t_s1_gath[w];
+                        } else {
+                          const Status st1 = clean_tlcs->DecodeBlockColumns(
+                              b, stage1_cols, table.GetSchema(), &blk1, true,
+                              &io_scratch, /*allow_zero_copy_cache=*/true);
+                          if (!st1.ok()) {
+                            std::scoped_lock lk(tlcs_err_mu);
+                            if (tlcs_err.ok()) {
+                              tlcs_err = st1;
+                            }
+                            abort_tlcs.store(true, std::memory_order_relaxed);
+                            return;
+                          }
+                        }
+                      }
+                      stage1_pax_done = true;
+                      ++t_jit_blks[w];
+                    }
+                  }
+                }
               }
-              rc = blk1.row_count;
-              t_seen[w] += rc;
-              if (rc == 0) {
-                continue;
-              }
-              sel.resize(rc);
-              size_t sel_n = 0;
-              if (runtime_filter != nullptr) {
-                const auto& rf_col = blk1.Column(0);
-                const int64_t* rf_cells = rf_col.int_cells.data();
-                if (!rf_col.has_null && rf_has_dense) {
-                  const auto lo_u = static_cast<uint64_t>(rf_lo);
-                  for (uint32_t r = 0; r < rc; ++r) {
-                    const uint64_t off =
-                        static_cast<uint64_t>(rf_cells[r]) - lo_u;
-                    const bool hit =
-                        off < rf_span &&
-                        ((rf_bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
-                    sel[sel_n] = r;
-                    sel_n += static_cast<size_t>(hit);
+              if (!stage1_pax_done) {
+                ++t_fb_blks[w];
+                // Fallback Stage 1: decode filter columns only.
+                const Status st1 = clean_tlcs->DecodeBlockColumns(
+                    b, stage1_cols, table.GetSchema(), &blk1, true, &io_scratch,
+                    /*allow_zero_copy_cache=*/true);
+                if (!st1.ok()) {
+                  std::scoped_lock lk(tlcs_err_mu);
+                  if (tlcs_err.ok()) {
+                    tlcs_err = st1;
+                  }
+                  abort_tlcs.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                rc = blk1.row_count;
+                t_seen[w] += rc;
+                if (rc == 0) {
+                  continue;
+                }
+                sel.resize(rc);
+                size_t sel_n = 0;
+                if (runtime_filter != nullptr) {
+                  const auto& rf_col = blk1.Column(0);
+                  const int64_t* rf_cells = rf_col.int_cells.data();
+                  if (!rf_col.has_null && rf_has_dense) {
+                    const auto lo_u = static_cast<uint64_t>(rf_lo);
+                    for (uint32_t r = 0; r < rc; ++r) {
+                      const uint64_t off =
+                          static_cast<uint64_t>(rf_cells[r]) - lo_u;
+                      const bool hit =
+                          off < rf_span && ((rf_bits[off >> 6] >> (off & 63)) &
+                                            uint64_t{1}) != 0;
+                      sel[sel_n] = r;
+                      sel_n += static_cast<size_t>(hit);
+                    }
+                  } else {
+                    for (uint32_t r = 0; r < rc; ++r) {
+                      if (rf_col.has_null && rf_col.IsNull(r)) {
+                        continue;
+                      }
+                      if (!runtime_filter->Reject(rf_cells[r])) {
+                        sel[sel_n++] = r;
+                      }
+                    }
                   }
                 } else {
                   for (uint32_t r = 0; r < rc; ++r) {
-                    if (rf_col.has_null && rf_col.IsNull(r)) {
-                      continue;
-                    }
-                    if (!runtime_filter->Reject(rf_cells[r])) {
-                      sel[sel_n++] = r;
-                    }
+                    sel[r] = r;
                   }
+                  sel_n = rc;
                 }
-              } else {
-                for (uint32_t r = 0; r < rc; ++r) {
-                  sel[r] = r;
-                }
-                sel_n = rc;
-              }
-              if (sel_n == 0) {
-                continue;
-              }
-              for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
-                const auto s1_idx = static_cast<size_t>(
-                    std::distance(stage1_cols.begin(),
-                                  std::ranges::find(stage1_cols, ef_col)));
-                const auto& ecol = blk1.Column(s1_idx);
-                const int64_t* ecells = ecol.int_cells.data();
-                size_t out_n = 0;
-                if (!ecol.has_null && ef_rf->has_dense_bits()) {
-                  const auto elo_u = static_cast<uint64_t>(ef_rf->Lo());
-                  const uint64_t espan =
-                      static_cast<uint64_t>(ef_rf->Hi()) - elo_u + 1ULL;
-                  const uint64_t* ebits = ef_rf->dense_bits_data();
-                  for (size_t i = 0; i < sel_n; ++i) {
-                    const uint32_t r = sel[i];
-                    const uint64_t off =
-                        static_cast<uint64_t>(ecells[r]) - elo_u;
-                    const bool hit =
-                        off < espan &&
-                        ((ebits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
-                    sel[out_n] = r;
-                    out_n += static_cast<size_t>(hit);
-                  }
-                } else {
-                  for (size_t i = 0; i < sel_n; ++i) {
-                    const uint32_t r = sel[i];
-                    if (ecol.has_null && ecol.IsNull(r)) {
-                      continue;
-                    }
-                    if (!ef_rf->Reject(ecells[r])) {
-                      sel[out_n++] = r;
-                    }
-                  }
-                }
-                sel_n = out_n;
                 if (sel_n == 0) {
-                  break;
+                  continue;
                 }
-              }
-              if (sel_n == 0) {
-                continue;
-              }
-              if (!all_match_peek) {
-                for (const IntegerPeekCompare& pk : integer_peeks) {
+                for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
                   const auto s1_idx = static_cast<size_t>(
                       std::distance(stage1_cols.begin(),
-                                    std::ranges::find(stage1_cols, pk.column)));
-                  const auto& pcol = blk1.Column(s1_idx);
-                  const int64_t* pcells = pcol.int_cells.data();
-                  const int64_t rhs = pk.constant;
+                                    std::ranges::find(stage1_cols, ef_col)));
+                  const auto& ecol = blk1.Column(s1_idx);
+                  const int64_t* ecells = ecol.int_cells.data();
                   size_t out_n = 0;
-                  if (!pcol.has_null) {
-                    switch (pk.op) {
-                      case BinaryOperation::kEquals:
-                        for (size_t i = 0; i < sel_n; ++i) {
-                          const uint32_t r = sel[i];
-                          sel[out_n] = r;
-                          out_n += static_cast<size_t>(pcells[r] == rhs);
-                        }
-                        break;
-                      case BinaryOperation::kNotEquals:
-                        for (size_t i = 0; i < sel_n; ++i) {
-                          const uint32_t r = sel[i];
-                          sel[out_n] = r;
-                          out_n += static_cast<size_t>(pcells[r] != rhs);
-                        }
-                        break;
-                        {
-                        }
-                      case BinaryOperation::kLessThan:
-                        for (size_t i = 0; i < sel_n; ++i) {
-                          const uint32_t r = sel[i];
-                          sel[out_n] = r;
-                          out_n += static_cast<size_t>(pcells[r] < rhs);
-                        }
-                        break;
-                      case BinaryOperation::kLessThanEquals:
-                        for (size_t i = 0; i < sel_n; ++i) {
-                          const uint32_t r = sel[i];
-                          sel[out_n] = r;
-                          out_n += static_cast<size_t>(pcells[r] <= rhs);
-                        }
-                        break;
-                      case BinaryOperation::kGreaterThan:
-                        for (size_t i = 0; i < sel_n; ++i) {
-                          const uint32_t r = sel[i];
-                          sel[out_n] = r;
-                          out_n += static_cast<size_t>(pcells[r] > rhs);
-                        }
-                        break;
-                      case BinaryOperation::kGreaterThanEquals:
-                        for (size_t i = 0; i < sel_n; ++i) {
-                          const uint32_t r = sel[i];
-                          sel[out_n] = r;
-                          out_n += static_cast<size_t>(pcells[r] >= rhs);
-                        }
-                        break;
-                      default:
-                        break;
+                  if (!ecol.has_null && ef_rf->has_dense_bits()) {
+                    const auto elo_u = static_cast<uint64_t>(ef_rf->Lo());
+                    const uint64_t espan =
+                        static_cast<uint64_t>(ef_rf->Hi()) - elo_u + 1ULL;
+                    const uint64_t* ebits = ef_rf->dense_bits_data();
+                    for (size_t i = 0; i < sel_n; ++i) {
+                      const uint32_t r = sel[i];
+                      const uint64_t off =
+                          static_cast<uint64_t>(ecells[r]) - elo_u;
+                      const bool hit =
+                          off < espan &&
+                          ((ebits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
+                      sel[out_n] = r;
+                      out_n += static_cast<size_t>(hit);
                     }
                   } else {
                     for (size_t i = 0; i < sel_n; ++i) {
                       const uint32_t r = sel[i];
-                      if (pcol.IsNull(r)) {
+                      if (ecol.has_null && ecol.IsNull(r)) {
                         continue;
                       }
-                      const int64_t lv = pcells[r];
-                      bool ok = false;
-                      switch (pk.op) {
-                        case BinaryOperation::kEquals:
-                          ok = (lv == rhs);
-                          break;
-                        case BinaryOperation::kNotEquals:
-                          ok = (lv != rhs);
-                          break;
-                        case BinaryOperation::kLessThan:
-                          ok = (lv < rhs);
-                          break;
-                        case BinaryOperation::kLessThanEquals:
-                          ok = (lv <= rhs);
-                          break;
-                        case BinaryOperation::kGreaterThan:
-                          ok = (lv > rhs);
-                          break;
-                        case BinaryOperation::kGreaterThanEquals:
-                          ok = (lv >= rhs);
-                          break;
-                        default:
-                          break;
-                      }
-                      if (ok) {
+                      if (!ef_rf->Reject(ecells[r])) {
                         sel[out_n++] = r;
                       }
                     }
@@ -3624,18 +4236,120 @@ bool TryParallelTableScan(
                     break;
                   }
                 }
+                if (sel_n == 0) {
+                  continue;
+                }
+                if (!all_match_peek) {
+                  for (const IntegerPeekCompare& pk : integer_peeks) {
+                    const auto s1_idx = static_cast<size_t>(std::distance(
+                        stage1_cols.begin(),
+                        std::ranges::find(stage1_cols, pk.column)));
+                    const auto& pcol = blk1.Column(s1_idx);
+                    const int64_t* pcells = pcol.int_cells.data();
+                    const int64_t rhs = pk.constant;
+                    size_t out_n = 0;
+                    if (!pcol.has_null) {
+                      switch (pk.op) {
+                        case BinaryOperation::kEquals:
+                          for (size_t i = 0; i < sel_n; ++i) {
+                            const uint32_t r = sel[i];
+                            sel[out_n] = r;
+                            out_n += static_cast<size_t>(pcells[r] == rhs);
+                          }
+                          break;
+                        case BinaryOperation::kNotEquals:
+                          for (size_t i = 0; i < sel_n; ++i) {
+                            const uint32_t r = sel[i];
+                            sel[out_n] = r;
+                            out_n += static_cast<size_t>(pcells[r] != rhs);
+                          }
+                          break;
+                        case BinaryOperation::kLessThan:
+                          for (size_t i = 0; i < sel_n; ++i) {
+                            const uint32_t r = sel[i];
+                            sel[out_n] = r;
+                            out_n += static_cast<size_t>(pcells[r] < rhs);
+                          }
+                          break;
+                        case BinaryOperation::kLessThanEquals:
+                          for (size_t i = 0; i < sel_n; ++i) {
+                            const uint32_t r = sel[i];
+                            sel[out_n] = r;
+                            out_n += static_cast<size_t>(pcells[r] <= rhs);
+                          }
+                          break;
+                        case BinaryOperation::kGreaterThan:
+                          for (size_t i = 0; i < sel_n; ++i) {
+                            const uint32_t r = sel[i];
+                            sel[out_n] = r;
+                            out_n += static_cast<size_t>(pcells[r] > rhs);
+                          }
+                          break;
+                        case BinaryOperation::kGreaterThanEquals:
+                          for (size_t i = 0; i < sel_n; ++i) {
+                            const uint32_t r = sel[i];
+                            sel[out_n] = r;
+                            out_n += static_cast<size_t>(pcells[r] >= rhs);
+                          }
+                          break;
+                        default:
+                          break;
+                      }
+                    } else {
+                      for (size_t i = 0; i < sel_n; ++i) {
+                        const uint32_t r = sel[i];
+                        if (pcol.IsNull(r)) {
+                          continue;
+                        }
+                        const int64_t lv = pcells[r];
+                        bool ok = false;
+                        switch (pk.op) {
+                          case BinaryOperation::kEquals:
+                            ok = (lv == rhs);
+                            break;
+                          case BinaryOperation::kNotEquals:
+                            ok = (lv != rhs);
+                            break;
+                          case BinaryOperation::kLessThan:
+                            ok = (lv < rhs);
+                            break;
+                          case BinaryOperation::kLessThanEquals:
+                            ok = (lv <= rhs);
+                            break;
+                          case BinaryOperation::kGreaterThan:
+                            ok = (lv > rhs);
+                            break;
+                          case BinaryOperation::kGreaterThanEquals:
+                            ok = (lv >= rhs);
+                            break;
+                          default:
+                            break;
+                        }
+                        if (ok) {
+                          sel[out_n++] = r;
+                        }
+                      }
+                    }
+                    sel_n = out_n;
+                    if (sel_n == 0) {
+                      break;
+                    }
+                  }
+                }
+                if (sel_n == 0) {
+                  continue;
+                }
+                sel.resize(sel_n);
               }
-              if (sel_n == 0) {
-                continue;
-              }
-              sel.resize(sel_n);
               if (!stage2_cols.empty()) {
                 stage2_col_gathered.assign(stage2_cols.size(), 0);
-                if (sel_n * 4 < rc) {
+                if (sel.size() * 4 < rc) {
                   stage2_gathered = clean_tlcs->TryGatherMmapFixedColumns(
-                      b, stage2_cols, sel, table.GetSchema(), &blk2);
+                      b, stage2_cols, sel, table.GetSchema(), &blk2,
+                      &io_scratch);
                   if (stage2_gathered) {
                     stage2_col_gathered.assign(stage2_cols.size(), 1);
+                    ++t_s2_gath[w];
                   } else if (stage2_cols.size() > 1) {
                     // Mixed encodings (e.g. kNarrowDict/kBitPackedFor +
                     // kXorDouble): sparse-gather each gatherable column in
@@ -3647,7 +4361,8 @@ bool TryParallelTableScan(
                     for (size_t j = 0; j < stage2_cols.size(); ++j) {
                       const std::array<slot_t, 1> one_col{stage2_cols[j]};
                       if (clean_tlcs->TryGatherMmapFixedColumns(
-                              b, one_col, sel, table.GetSchema(), &blk_tmp)) {
+                              b, one_col, sel, table.GetSchema(), &blk_tmp,
+                              &io_scratch)) {
                         blk2.columns[j] = std::move(blk_tmp.columns[0]);
                         stage2_col_gathered[j] = 1;
                       } else {
@@ -3710,8 +4425,9 @@ bool TryParallelTableScan(
                       out_stage[k] == 1 ? blk1.Column(out_stage_idx[k])
                                         : blk2.Column(out_stage_idx[k]);
                   const uint32_t r =
-                      (out_stage[k] == 2 &&
-                       stage2_col_gathered[out_stage_idx[k]] != 0)
+                      ((out_stage[k] == 1 && stage1_gathered) ||
+                       (out_stage[k] == 2 &&
+                        stage2_col_gathered[out_stage_idx[k]] != 0))
                           ? static_cast<uint32_t>(i)
                           : sel[i];
                   if (src.has_null && src.IsNull(r)) {
@@ -3834,7 +4550,8 @@ bool TryParallelTableScan(
                           ? blk1.Column(sidx)
                           : (stg == 2 ? blk2.Column(sidx) : blk3.Column(sidx));
                   const uint32_t r =
-                      stg == 1 ? sel_passed_row[j]
+                      stg == 1 ? (stage1_gathered ? sel_passed_i[j]
+                                                  : sel_passed_row[j])
                                : (stg == 2 ? (stage2_col_gathered[sidx] != 0
                                                   ? sel_passed_i[j]
                                                   : sel_passed_row[j])
@@ -3884,8 +4601,9 @@ bool TryParallelTableScan(
                   out_in_stage1[k] != 0 ? blk1.Column(out_stage_idx[k])
                                         : blk2.Column(out_stage_idx[k]);
               const bool src_dense =
-                  select_all || (out_in_stage1[k] == 0 &&
-                                 stage2_col_gathered[out_stage_idx[k]] != 0);
+                  select_all || (out_in_stage1[k] != 0 && stage1_gathered) ||
+                  (out_in_stage1[k] == 0 &&
+                   stage2_col_gathered[out_stage_idx[k]] != 0);
               ColumnarColumn& dst = cur_chunk.columns[k];
               if (!src.has_null && !dst.has_null) {
                 if (dst.type == ValueType::kInt64 ||
@@ -3974,13 +4692,38 @@ bool TryParallelTableScan(
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tlcs_begin)
                     .count();
+            uint64_t jb = 0, fb = 0, s1g = 0, s2g = 0, s_out = 0, s_seen = 0;
+            uint64_t rgs_jit = 0, rgs_fb = 0, rgs_empty = 0;
+            for (size_t w = 0; w < tworkers; ++w) {
+              jb += t_jit_blks[w];
+              fb += t_fb_blks[w];
+              s1g += t_s1_gath[w];
+              s2g += t_s2_gath[w];
+              s_out += t_out[w];
+              s_seen += t_seen[w];
+              rgs_jit += t_jit_stats[w].rgs_jit_executed;
+              rgs_fb += t_jit_stats[w].rgs_fallback;
+              rgs_empty += t_jit_stats[w].rgs_pruned_empty;
+            }
             // Debug output is best effort and cannot change the scan status.
             // NOLINTNEXTLINE(cert-err33-c)
             std::fprintf(stderr,
                          "[scan-tlcs] blocks=%u out_cols=%zu stage1=%zu "
-                         "stage2=%zu stage3=%zu ms=%.2f\n",
+                         "stage2=%zu stage3=%zu elig=%d jit=%llu fb=%llu "
+                         "rgs_jit=%llu rgs_fb=%llu rgs_emp=%llu "
+                         "s1g=%llu s2g=%llu seen=%llu out=%llu ms=%.2f\n",
                          total_blocks, out_cols, stage1_cols.size(),
-                         stage2_cols.size(), stage3_cols.size(), tlcs_ms);
+                         stage2_cols.size(), stage3_cols.size(),
+                         stage1_pax_jit_eligible ? 1 : 0,
+                         static_cast<unsigned long long>(jb),
+                         static_cast<unsigned long long>(fb),
+                         static_cast<unsigned long long>(rgs_jit),
+                         static_cast<unsigned long long>(rgs_fb),
+                         static_cast<unsigned long long>(rgs_empty),
+                         static_cast<unsigned long long>(s1g),
+                         static_cast<unsigned long long>(s2g),
+                         static_cast<unsigned long long>(s_seen),
+                         static_cast<unsigned long long>(s_out), tlcs_ms);
           }
           auto merged = std::make_shared<ColumnarTable>();
           uint64_t total_seen = 0;

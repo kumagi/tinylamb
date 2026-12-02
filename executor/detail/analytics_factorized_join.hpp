@@ -20,6 +20,11 @@
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 
+namespace tinylamb {
+class Table;
+class TlcsFile;
+}  // namespace tinylamb
+
 namespace tinylamb::relational_detail {
 
 // Lean proof:
@@ -401,6 +406,19 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
 // lean/TinylambOpt/ResearchProofs/SmallDimDenseArrayDirectLookup.lean (sound)
 StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
     TransactionContext& context, const std::vector<Relation>& relations,
+    const std::vector<uint8_t>& absorbed,
+    const std::vector<PredicateInfo>& predicates, const Scope* outer,
+    const CteMap& ctes, GroupedJoinFusionSpec* fusion);
+
+// Zero-materialization compressed-domain 1-pass star-join + grouped aggregate
+// directly over a clean backing `TlcsFile` for 2-dim star queries (e.g. TPC-DS
+// DS_INV, DS_CS_AGG, DS_WS_AGG, DS_Q03/Q42/Q52/Q55) before scanning/decoding
+// the fact table into a `ColumnarTable`.
+StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
+    TransactionContext& context, const Table& fact_table,
+    const std::shared_ptr<const TlcsFile>& fact_tlcs, size_t fact_idx,
+    const std::vector<Expression>& fact_local_preds,
+    const std::vector<Relation>& relations,
     const std::vector<uint8_t>& absorbed,
     const std::vector<PredicateInfo>& predicates, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion);

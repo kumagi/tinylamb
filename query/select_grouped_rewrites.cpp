@@ -985,40 +985,58 @@ bool SubqueryMayReferenceDimSource(  // NOLINT(misc-no-recursion)
       return true;
     }
   }
+  // If `q`'s own FROM clause binds a source with the same alias/table name,
+  // qualified references (`alias.col`) inside `q`'s body resolve to the inner
+  // source rather than the outer `dim_si`.
+  bool alias_shadowed = false;
+  bool table_shadowed = false;
+  for (const SelectSource& s : q.Sources()) {
+    const std::string_view inner_eff = s.alias.empty() ? s.table : s.alias;
+    if (!dim_alias.empty() && IdentifierEquals(inner_eff, dim_alias)) {
+      alias_shadowed = true;
+    }
+    if (!dim_table.empty() && IdentifierEquals(inner_eff, dim_table)) {
+      table_shadowed = true;
+    }
+  }
+  const std::string_view body_alias =
+      alias_shadowed ? std::string_view{} : dim_alias;
+  const std::string_view body_table =
+      table_shadowed ? std::string_view{} : dim_table;
   for (const SelectSource& s : q.Sources()) {
     if (s.query != nullptr && SubqueryMayReferenceDimSource(
                                   *s.query, dim_alias, dim_table, dim_schema)) {
       return true;
     }
-    if (ExprMayReferenceDimInsideSubquery(s.join_condition, dim_alias,
-                                          dim_table, dim_schema) ||
-        ExprMayReferenceDimInsideSubquery(s.unnest, dim_alias, dim_table,
+    if (ExprMayReferenceDimInsideSubquery(s.join_condition, body_alias,
+                                          body_table, dim_schema) ||
+        ExprMayReferenceDimInsideSubquery(s.unnest, body_alias, body_table,
                                           dim_schema)) {
       return true;
     }
   }
-  if (ExprMayReferenceDimInsideSubquery(q.WhereClause(), dim_alias, dim_table,
+  if (ExprMayReferenceDimInsideSubquery(q.WhereClause(), body_alias, body_table,
                                         dim_schema) ||
-      ExprMayReferenceDimInsideSubquery(q.Having(), dim_alias, dim_table,
+      ExprMayReferenceDimInsideSubquery(q.Having(), body_alias, body_table,
                                         dim_schema) ||
-      ExprMayReferenceDimInsideSubquery(q.Qualify(), dim_alias, dim_table,
+      ExprMayReferenceDimInsideSubquery(q.Qualify(), body_alias, body_table,
                                         dim_schema)) {
     return true;
   }
   for (const NamedExpression& it : q.SelectList()) {
-    if (ExprMayReferenceDimInsideSubquery(it.expression, dim_alias, dim_table,
+    if (ExprMayReferenceDimInsideSubquery(it.expression, body_alias, body_table,
                                           dim_schema)) {
       return true;
     }
   }
   for (const Expression& g : q.GroupBy()) {
-    if (ExprMayReferenceDimInsideSubquery(g, dim_alias, dim_table,
+    if (ExprMayReferenceDimInsideSubquery(g, body_alias, body_table,
                                           dim_schema)) {
       return true;
     }
   }
   for (const auto& ot : q.OrderBy()) {
-    if (ExprMayReferenceDimInsideSubquery(ot.expression, dim_alias, dim_table,
+    if (ExprMayReferenceDimInsideSubquery(ot.expression, body_alias, body_table,
                                           dim_schema)) {
       return true;
     }

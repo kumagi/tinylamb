@@ -1529,6 +1529,1366 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       }
     }
   }
+  // Check per-query direct-filled `FlatIntSet` cache (avoids running the same
+  // uncorrelated membership subquery twice when both scan-level and post-join
+  // filters compile the same `IN`/`NOT IN` predicate).
+  if (ctes.empty() && runtime != nullptr) {
+    if (auto it = runtime->direct_int_membership_by_stmt.find(&statement);
+        it != runtime->direct_int_membership_by_stmt.end() &&
+        it->second.runtime_id == statement.RuntimeId() &&
+        it->second.values != nullptr) {
+      values = std::static_pointer_cast<FlatIntSet>(it->second.values);
+      contains_null = it->second.contains_null;
+      has_domain = it->second.has_domain;
+      domain_type = it->second.domain_type;
+      domain_unsigned = it->second.domain_unsigned;
+      direct_filled = true;
+    }
+  }
+  // Multi-table star-join direct membership fill: an uncorrelated
+  // `SELECT fact.col FROM fact JOIN dim1 ... [JOIN dimK ...] WHERE ...`
+  // subquery inside `IN` / `NOT IN` (e.g. Iceberg position/equality delete
+  // anti-joins) probes `fact`'s `LSTableStore` blocks in parallel directly
+  // against tiny L1/L2 in-memory dim hash indexes without boxing any rows.
+  if (!direct_filled && !direct_fill_disabled && !grouped_subquery &&
+      statement.Sources().size() >= 2 && statement.Sources().size() <= 4 &&
+      statement.SelectList().size() == 1 &&
+      statement.SelectList()[0].expression != nullptr &&
+      statement.SelectList()[0].expression->Type() == TypeTag::kColumnValue &&
+      !statement.SelectList()[0]
+           .expression->AsColumnValue()
+           .GetColumnName()
+           .Empty() &&
+      statement.WithQueries().empty() && statement.UnionAll().empty() &&
+      statement.GetSetOperationTree() == nullptr && !statement.HasLimit() &&
+      statement.Offset() == 0) {
+    auto try_star_join_fill = [&]() -> bool {
+      const size_t nsrc = statement.Sources().size();
+      auto extract_int_const = [](const Expression& e, int64_t* out) -> bool {
+        if (!e) return false;
+        if (e->Type() == TypeTag::kConstantValue) {
+          const Value& v = e->AsConstantValue().GetValue();
+          if (v.IsNull() || v.IsUnsigned() ||
+              (v.type != ValueType::kInt64 && v.type != ValueType::kDate)) {
+            return false;
+          }
+          *out = v.value.int_value;
+          return true;
+        }
+        if (e->Type() == TypeTag::kUnaryExp &&
+            e->AsUnaryExpression().Op() == UnaryOperation::kMinus &&
+            e->AsUnaryExpression().Child() &&
+            e->AsUnaryExpression().Child()->Type() == TypeTag::kConstantValue) {
+          const Value& v =
+              e->AsUnaryExpression().Child()->AsConstantValue().GetValue();
+          if (v.IsNull() || v.IsUnsigned() || v.type != ValueType::kInt64 ||
+              v.value.int_value == std::numeric_limits<int64_t>::min()) {
+            return false;
+          }
+          *out = -v.value.int_value;
+          return true;
+        }
+        return false;
+      };
+
+      struct TinyDerivedData {
+        bool valid{false};
+        uint32_t nrows{0};
+        std::vector<std::vector<int64_t>> col_vals;
+        std::vector<std::vector<uint8_t>> col_nulls;
+      };
+      std::vector<std::shared_ptr<Table>> tables(nsrc);
+      std::vector<const Relation*> derived_rels(nsrc, nullptr);
+      std::vector<TinyDerivedData> tiny_derived(nsrc);
+      std::vector<Schema> schemas(nsrc);
+
+      auto valid_store = [&](const Table& tbl, const LSTableStore* st) -> bool {
+        if (st == nullptr || st->layout_generation != tbl.LayoutGeneration() ||
+            st->first_pid != tbl.FirstPageId()) {
+          return false;
+        }
+        if (st->uncommitted_owner_txn != 0) {
+          return st->uncommitted_owner_txn == context.txn_.ID();
+        }
+        if (!context.txn_.IsReadOnly() && !context.txn_.WriteSetEmpty()) {
+          return false;
+        }
+        if (context.txn_.HasAnyPageVersionChains()) {
+          for (const page_id_t pid : st->page_ids) {
+            if (context.txn_.HasPageVersionChains(pid)) return false;
+          }
+        }
+        return true;
+      };
+
+      // Fast raw-int64 evaluator for a tiny 2-table derived dimension
+      // (`<= 4096` rows each, e.g. `ice_files (600) x ice_eq (642)`): runs in
+      // ~0.15ms instead of ~4ms through the generic row NestedLoopJoin!
+      auto try_eval_tiny_2table_derived =
+          [&](const SelectStatement& dq, const std::string& alias,
+              Schema* out_schema, TinyDerivedData* out_data) -> bool {
+        if (dq.Sources().size() != 2 || dq.Having() != nullptr ||
+            dq.HasLimit() || dq.Offset() != 0 || !dq.WithQueries().empty() ||
+            !dq.UnionAll().empty() || dq.GetSetOperationTree() != nullptr ||
+            dq.SelectList().empty() || dq.SelectList().size() > 4) {
+          return false;
+        }
+        const SelectSource& s0 = dq.Sources()[0];
+        const SelectSource& s1 = dq.Sources()[1];
+        if (s0.query || s0.unnest || s0.sample || ctes.contains(s0.table) ||
+            s1.query || s1.unnest || s1.sample || ctes.contains(s1.table) ||
+            (s1.join_type != JoinType::kInner &&
+             s1.join_type != JoinType::kCross)) {
+          return false;
+        }
+        auto t0 = context.GetTable(s0.table);
+        auto t1 = context.GetTable(s1.table);
+        if (!t0.HasValue() || !t1.HasValue() || !t0.Value() || !t1.Value()) {
+          return false;
+        }
+        const std::string q0 = s0.alias.empty() ? s0.table : s0.alias;
+        const std::string q1 = s1.alias.empty() ? s1.table : s1.alias;
+        const Schema sc[2] = {
+            q0.empty() ? t0.Value()->GetSchema()
+                       : QualifySchema(t0.Value()->GetSchema(), q0),
+            q1.empty() ? t1.Value()->GetSchema()
+                       : QualifySchema(t1.Value()->GetSchema(), q1),
+        };
+        auto res2 = [&](const ColumnName& cn, int* os, slot_t* osl) -> bool {
+          const auto o0 = LocalColumnOffset(sc[0], cn);
+          const auto o1 = LocalColumnOffset(sc[1], cn);
+          if (o0.has_value() == o1.has_value()) return false;
+          *os = o0.has_value() ? 0 : 1;
+          *osl = static_cast<slot_t>(o0.has_value() ? *o0 : *o1);
+          return true;
+        };
+        struct OutProj {
+          int src{0};
+          slot_t slot{0};
+          ValueType type{ValueType::kInt64};
+          bool has_coalesce{false};
+          int64_t sentinel{0};
+          std::string name;
+        };
+        std::vector<OutProj> projs;
+        projs.reserve(dq.SelectList().size());
+        std::array<std::vector<slot_t>, 2> need;
+        auto add_need = [&](int s, slot_t sl) {
+          if (std::ranges::find(need[s], sl) == need[s].end()) {
+            need[s].push_back(sl);
+          }
+        };
+        for (const auto& item : dq.SelectList()) {
+          if (!item.expression) return false;
+          OutProj op;
+          op.name = item.name;
+          if (item.expression->Type() == TypeTag::kColumnValue) {
+            const ColumnName& cn =
+                item.expression->AsColumnValue().GetColumnName();
+            if (!res2(cn, &op.src, &op.slot)) return false;
+            const Column& cm = sc[op.src].GetColumn(op.slot);
+            if (cm.IsUnsigned() || (cm.Type() != ValueType::kInt64 &&
+                                    cm.Type() != ValueType::kDate)) {
+              return false;
+            }
+            op.type = cm.Type();
+            if (op.name.empty()) op.name = cn.name;
+          } else if (item.expression->Type() == TypeTag::kFunctionCallExp) {
+            const auto& fn = item.expression->AsFunctionCallExpression();
+            if ((fn.FuncName() != "coalesce" && fn.FuncName() != "ifnull") ||
+                fn.Args().size() != 2 || !fn.Args()[0] ||
+                fn.Args()[0]->Type() != TypeTag::kColumnValue ||
+                !extract_int_const(fn.Args()[1], &op.sentinel)) {
+              return false;
+            }
+            if (!res2(fn.Args()[0]->AsColumnValue().GetColumnName(), &op.src,
+                      &op.slot)) {
+              return false;
+            }
+            const Column& cm = sc[op.src].GetColumn(op.slot);
+            if (cm.IsUnsigned() || (cm.Type() != ValueType::kInt64 &&
+                                    cm.Type() != ValueType::kDate)) {
+              return false;
+            }
+            op.type = cm.Type();
+            op.has_coalesce = true;
+          } else {
+            return false;
+          }
+          add_need(op.src, op.slot);
+          projs.push_back(std::move(op));
+        }
+
+        struct Cmp2 {
+          int ls{0};
+          slot_t lsl{0};
+          BinaryOperation op{BinaryOperation::kEquals};
+          bool rhs_const{false};
+          int rs{0};
+          slot_t rsl{0};
+          int64_t rval{0};
+        };
+        auto parse_c2 = [&](const Expression& e, Cmp2* out) -> bool {
+          if (!e || e->Type() != TypeTag::kBinaryExp) return false;
+          const auto& be = e->AsBinaryExpression();
+          const BinaryOperation op = be.Op();
+          if (op != BinaryOperation::kEquals &&
+              op != BinaryOperation::kNotEquals &&
+              op != BinaryOperation::kLessThan &&
+              op != BinaryOperation::kLessThanEquals &&
+              op != BinaryOperation::kGreaterThan &&
+              op != BinaryOperation::kGreaterThanEquals) {
+            return false;
+          }
+          int ls = -1, rs = -1;
+          slot_t lsl = 0, rsl = 0;
+          int64_t cv = 0;
+          const bool lc =
+              be.Left() && be.Left()->Type() == TypeTag::kColumnValue &&
+              res2(be.Left()->AsColumnValue().GetColumnName(), &ls, &lsl);
+          const bool rc =
+              be.Right() && be.Right()->Type() == TypeTag::kColumnValue &&
+              res2(be.Right()->AsColumnValue().GetColumnName(), &rs, &rsl);
+          if (lc && rc) {
+            const Column& cm0 = sc[ls].GetColumn(lsl);
+            const Column& cm1 = sc[rs].GetColumn(rsl);
+            if (cm0.IsUnsigned() || cm1.IsUnsigned() ||
+                cm0.Type() != cm1.Type() ||
+                (cm0.Type() != ValueType::kInt64 &&
+                 cm0.Type() != ValueType::kDate)) {
+              return false;
+            }
+            *out = Cmp2{ls, lsl, op, false, rs, rsl, 0};
+            return true;
+          }
+          if (lc && extract_int_const(be.Right(), &cv)) {
+            const Column& cm0 = sc[ls].GetColumn(lsl);
+            if (cm0.IsUnsigned() || (cm0.Type() != ValueType::kInt64 &&
+                                     cm0.Type() != ValueType::kDate)) {
+              return false;
+            }
+            *out = Cmp2{ls, lsl, op, true, 0, 0, cv};
+            return true;
+          }
+          if (rc && extract_int_const(be.Left(), &cv)) {
+            const Column& cm1 = sc[rs].GetColumn(rsl);
+            if (cm1.IsUnsigned() || (cm1.Type() != ValueType::kInt64 &&
+                                     cm1.Type() != ValueType::kDate)) {
+              return false;
+            }
+            BinaryOperation fl = op;
+            if (op == BinaryOperation::kLessThan)
+              fl = BinaryOperation::kGreaterThan;
+            else if (op == BinaryOperation::kLessThanEquals)
+              fl = BinaryOperation::kGreaterThanEquals;
+            else if (op == BinaryOperation::kGreaterThan)
+              fl = BinaryOperation::kLessThan;
+            else if (op == BinaryOperation::kGreaterThanEquals)
+              fl = BinaryOperation::kLessThanEquals;
+            *out = Cmp2{rs, rsl, fl, true, 0, 0, cv};
+            return true;
+          }
+          return false;
+        };
+        struct Pred2 {
+          bool is_or{false};
+          Cmp2 a;
+          Cmp2 b;
+        };
+        std::vector<Pred2> preds;
+        std::vector<Expression> conjs;
+        if (s1.join_condition) {
+          for (const auto& c : SplitConjuncts(s1.join_condition)) {
+            conjs.push_back(c);
+          }
+        }
+        if (dq.WhereClause()) {
+          for (const auto& c : SplitConjuncts(dq.WhereClause())) {
+            conjs.push_back(c);
+          }
+        }
+        for (const auto& c : conjs) {
+          if (!c) continue;
+          Cmp2 a;
+          if (parse_c2(c, &a)) {
+            add_need(a.ls, a.lsl);
+            if (!a.rhs_const) add_need(a.rs, a.rsl);
+            preds.push_back(Pred2{false, a, {}});
+            continue;
+          }
+          if (c->Type() == TypeTag::kBinaryExp &&
+              c->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+            Cmp2 b;
+            if (parse_c2(c->AsBinaryExpression().Left(), &a) &&
+                parse_c2(c->AsBinaryExpression().Right(), &b)) {
+              add_need(a.ls, a.lsl);
+              if (!a.rhs_const) add_need(a.rs, a.rsl);
+              add_need(b.ls, b.lsl);
+              if (!b.rhs_const) add_need(b.rs, b.rsl);
+              preds.push_back(Pred2{true, a, b});
+              continue;
+            }
+          }
+          return false;
+        }
+
+        auto st0 =
+            GetOrBuildLSTableStore(context.txn_, *t0.Value(), true, &need[0]);
+        auto st1 =
+            GetOrBuildLSTableStore(context.txn_, *t1.Value(), true, &need[1]);
+        if (!valid_store(*t0.Value(), st0.get()) ||
+            !valid_store(*t1.Value(), st1.get()) || st0->total_rows > 65536 ||
+            st1->total_rows > 8192) {
+          return false;
+        }
+        const uint32_t n0 = static_cast<uint32_t>(st0->total_rows);
+        const uint32_t n1 = static_cast<uint32_t>(st1->total_rows);
+        // Load flat arrays for T0 and T1.
+        std::array<std::vector<std::vector<int64_t>>, 2> vals;
+        std::array<std::vector<std::vector<uint8_t>>, 2> nulls;
+        auto load_tbl = [&](int ti, const LSTableStore& st,
+                            uint32_t nr) -> bool {
+          vals[ti].resize(need[ti].size());
+          nulls[ti].resize(need[ti].size());
+          for (size_t ci = 0; ci < need[ti].size(); ++ci) {
+            vals[ti][ci].resize(nr);
+            nulls[ti][ci].resize(nr, 0U);
+          }
+          uint32_t off = 0;
+          for (const auto& blk : st.blocks) {
+            for (size_t ci = 0; ci < need[ti].size(); ++ci) {
+              const auto& cb = blk.columns[need[ti][ci]];
+              if (cb.int_cells.size() < blk.row_count) return false;
+              std::memcpy(vals[ti][ci].data() + off, cb.int_cells.data(),
+                          static_cast<size_t>(blk.row_count) * sizeof(int64_t));
+              if (cb.has_null) {
+                for (uint32_t r = 0; r < blk.row_count; ++r) {
+                  nulls[ti][ci][off + r] = cb.IsNull(r) ? 1U : 0U;
+                }
+              }
+            }
+            off += blk.row_count;
+          }
+          return true;
+        };
+        if (!load_tbl(0, *st0, n0) || !load_tbl(1, *st1, n1)) return false;
+
+        auto find_ci = [&](int ti, slot_t sl) -> int {
+          for (size_t i = 0; i < need[ti].size(); ++i) {
+            if (need[ti][i] == sl) return static_cast<int>(i);
+          }
+          return -1;
+        };
+        // Remap Cmp2 and OutProj slots to local `need[ti]` indices.
+        for (auto& p : preds) {
+          p.a.lsl = static_cast<slot_t>(find_ci(p.a.ls, p.a.lsl));
+          if (!p.a.rhs_const)
+            p.a.rsl = static_cast<slot_t>(find_ci(p.a.rs, p.a.rsl));
+          if (p.is_or) {
+            p.b.lsl = static_cast<slot_t>(find_ci(p.b.ls, p.b.lsl));
+            if (!p.b.rhs_const)
+              p.b.rsl = static_cast<slot_t>(find_ci(p.b.rs, p.b.rsl));
+          }
+        }
+        std::vector<int> proj_ci(projs.size());
+        for (size_t j = 0; j < projs.size(); ++j) {
+          proj_ci[j] = find_ci(projs[j].src, projs[j].slot);
+        }
+
+        auto eval_c2 = [&](const Cmp2& c, uint32_t r0, uint32_t r1) -> bool {
+          const uint32_t lr = (c.ls == 0) ? r0 : r1;
+          if (nulls[c.ls][c.lsl][lr] != 0U) return false;
+          const int64_t lv = vals[c.ls][c.lsl][lr];
+          int64_t rv = c.rval;
+          if (!c.rhs_const) {
+            const uint32_t rr = (c.rs == 0) ? r0 : r1;
+            if (nulls[c.rs][c.rsl][rr] != 0U) return false;
+            rv = vals[c.rs][c.rsl][rr];
+          }
+          return ComparePositional(c.op, lv, rv);
+        };
+
+        // If any disjunctive predicate has `(T0.c0 == T1.c1 OR T1.c1 == const)`
+        // (e.g. Iceberg `f.part = e.scope OR e.scope = -1`), bucket T1 rows by
+        // `c1` + a small `global_rows` list so large `n0` (18,000+ at SF=30)
+        // only probes matching T1 rows instead of all `n1` rows.
+        bool use_t1_bucket = false;
+        slot_t bkt_c0 = 0;
+        std::vector<uint32_t> t1_global;
+        std::unordered_map<int64_t, std::vector<uint32_t>> t1_buckets;
+        for (const auto& p : preds) {
+          if (!p.is_or) continue;
+          const Cmp2* eq_cmp = nullptr;
+          const Cmp2* cst_cmp = nullptr;
+          if (!p.a.rhs_const && p.a.op == BinaryOperation::kEquals &&
+              p.a.ls != p.a.rs && p.b.rhs_const &&
+              p.b.op == BinaryOperation::kEquals) {
+            eq_cmp = &p.a;
+            cst_cmp = &p.b;
+          } else if (!p.b.rhs_const && p.b.op == BinaryOperation::kEquals &&
+                     p.b.ls != p.b.rs && p.a.rhs_const &&
+                     p.a.op == BinaryOperation::kEquals) {
+            eq_cmp = &p.b;
+            cst_cmp = &p.a;
+          }
+          if (eq_cmp != nullptr && cst_cmp != nullptr && cst_cmp->ls == 1) {
+            const slot_t c0 = (eq_cmp->ls == 0) ? eq_cmp->lsl : eq_cmp->rsl;
+            const slot_t c1 = (eq_cmp->ls == 1) ? eq_cmp->lsl : eq_cmp->rsl;
+            if (c1 == cst_cmp->lsl) {
+              use_t1_bucket = true;
+              bkt_c0 = c0;
+              for (uint32_t r1 = 0; r1 < n1; ++r1) {
+                if (nulls[1][c1][r1] != 0U) continue;
+                const int64_t kv = vals[1][c1][r1];
+                if (kv == cst_cmp->rval) {
+                  t1_global.push_back(r1);
+                } else {
+                  t1_buckets[kv].push_back(r1);
+                }
+              }
+              break;
+            }
+          }
+        }
+
+        out_data->col_vals.assign(projs.size(), {});
+        out_data->col_nulls.assign(projs.size(), {});
+        auto check_and_emit = [&](uint32_t r0, uint32_t r1) -> bool {
+          for (const auto& p : preds) {
+            if (!p.is_or) {
+              if (!eval_c2(p.a, r0, r1)) return true;
+            } else {
+              if (!eval_c2(p.a, r0, r1) && !eval_c2(p.b, r0, r1)) return true;
+            }
+          }
+          if (out_data->nrows >= 524288) return false;
+          for (size_t j = 0; j < projs.size(); ++j) {
+            const auto& pr = projs[j];
+            const uint32_t rr = (pr.src == 0) ? r0 : r1;
+            if (nulls[pr.src][proj_ci[j]][rr] != 0U) {
+              if (pr.has_coalesce) {
+                out_data->col_vals[j].push_back(pr.sentinel);
+                out_data->col_nulls[j].push_back(0U);
+              } else {
+                out_data->col_vals[j].push_back(0);
+                out_data->col_nulls[j].push_back(1U);
+              }
+            } else {
+              out_data->col_vals[j].push_back(vals[pr.src][proj_ci[j]][rr]);
+              out_data->col_nulls[j].push_back(0U);
+            }
+          }
+          ++out_data->nrows;
+          return true;
+        };
+
+        for (uint32_t r0 = 0; r0 < n0; ++r0) {
+          if (use_t1_bucket) {
+            for (uint32_t r1 : t1_global) {
+              if (!check_and_emit(r0, r1)) return false;
+            }
+            if (nulls[0][bkt_c0][r0] == 0U) {
+              if (auto it = t1_buckets.find(vals[0][bkt_c0][r0]);
+                  it != t1_buckets.end()) {
+                for (uint32_t r1 : it->second) {
+                  if (!check_and_emit(r0, r1)) return false;
+                }
+              }
+            }
+          } else {
+            for (uint32_t r1 = 0; r1 < n1; ++r1) {
+              if (!check_and_emit(r0, r1)) return false;
+            }
+          }
+        }
+        std::vector<Column> dcols;
+        dcols.reserve(projs.size());
+        for (const auto& pr : projs) {
+          dcols.emplace_back(pr.name, pr.type);
+        }
+        Schema ds(alias, std::move(dcols));
+        *out_schema = alias.empty() ? ds : QualifySchema(ds, alias);
+        out_data->valid = true;
+        return true;
+      };
+
+      for (size_t s = 0; s < nsrc; ++s) {
+        const SelectSource& src = statement.Sources()[s];
+        if (s > 0 && src.join_type != JoinType::kInner) return false;
+        if (src.unnest || src.sample) return false;
+        if (src.query != nullptr) {
+          if (try_eval_tiny_2table_derived(*src.query, src.alias, &schemas[s],
+                                           &tiny_derived[s])) {
+            continue;
+          }
+          // Fallback: execute small derived-table dimension once via
+          // `ExecuteCachedUncorrelated` and index it in L1/L2.
+          if (runtime == nullptr) return false;
+          RetainSubqueryStatement(runtime, src.query);
+          const Relation* drel =
+              ExecuteCachedUncorrelated(context, *src.query, ctes, false);
+          if (drel == nullptr || drel->TotalRows() > 65536) return false;
+          derived_rels[s] = drel;
+          schemas[s] = src.alias.empty()
+                           ? drel->schema
+                           : QualifySchema(drel->schema, src.alias);
+        } else {
+          if (ctes.contains(src.table)) return false;
+          StatusOr<std::shared_ptr<Table>> tbl = context.GetTable(src.table);
+          if (!tbl.HasValue() || tbl.Value() == nullptr) return false;
+          tables[s] = tbl.Value();
+          const std::string qual = src.alias.empty() ? src.table : src.alias;
+          schemas[s] = qual.empty()
+                           ? tbl.Value()->GetSchema()
+                           : QualifySchema(tbl.Value()->GetSchema(), qual);
+        }
+      }
+      auto resolve_col = [&](const ColumnName& cn, int* out_src,
+                             slot_t* out_slot) -> bool {
+        int found_s = -1;
+        slot_t found_slot = 0;
+        for (size_t s = 0; s < nsrc; ++s) {
+          const auto off = LocalColumnOffset(schemas[s], cn);
+          if (off.has_value()) {
+            if (found_s >= 0) return false;  // ambiguous
+            found_s = static_cast<int>(s);
+            found_slot = static_cast<slot_t>(*off);
+          }
+        }
+        if (found_s < 0) return false;
+        *out_src = found_s;
+        *out_slot = found_slot;
+        return true;
+      };
+      auto unwrap_plain_col = [&](int s, slot_t sl, slot_t* out_base,
+                                  ValueType* out_type) -> bool {
+        const Column& cm = schemas[s].GetColumn(sl);
+        if (cm.IsUnsigned() ||
+            (cm.Type() != ValueType::kInt64 && cm.Type() != ValueType::kDate)) {
+          return false;
+        }
+        *out_base = sl;
+        *out_type = cm.Type();
+        return true;
+      };
+
+      int fact_idx = -1;
+      slot_t raw_out_slot = 0;
+      if (!resolve_col(statement.SelectList()[0]
+                           .expression->AsColumnValue()
+                           .GetColumnName(),
+                       &fact_idx, &raw_out_slot)) {
+        return false;
+      }
+      if (tables[fact_idx] == nullptr) return false;
+      slot_t out_slot = 0;
+      ValueType out_col_type = ValueType::kNull;
+      if (!unwrap_plain_col(fact_idx, raw_out_slot, &out_slot, &out_col_type)) {
+        return false;
+      }
+
+      struct KeyRef {
+        int src{-1};
+        slot_t slot{0};
+        ValueType type{ValueType::kNull};
+        bool has_coalesce{false};
+        int64_t sentinel{0};
+      };
+      auto extract_key_ref = [&](const Expression& e, KeyRef* out) -> bool {
+        if (!e) return false;
+        if (e->Type() == TypeTag::kColumnValue) {
+          int s = -1;
+          slot_t sl = 0;
+          if (!resolve_col(e->AsColumnValue().GetColumnName(), &s, &sl)) {
+            return false;
+          }
+          const Column& cm = schemas[s].GetColumn(sl);
+          if (cm.IsUnsigned() || (cm.Type() != ValueType::kInt64 &&
+                                  cm.Type() != ValueType::kDate)) {
+            return false;
+          }
+          *out = KeyRef{s, sl, cm.Type(), false, 0};
+          return true;
+        }
+        if (e->Type() == TypeTag::kFunctionCallExp) {
+          const auto& fn = e->AsFunctionCallExpression();
+          if ((fn.FuncName() == "coalesce" || fn.FuncName() == "ifnull") &&
+              fn.Args().size() == 2 && fn.Args()[0] &&
+              fn.Args()[0]->Type() == TypeTag::kColumnValue) {
+            int s = -1;
+            slot_t sl = 0;
+            int64_t sent = 0;
+            if (!resolve_col(fn.Args()[0]->AsColumnValue().GetColumnName(), &s,
+                             &sl) ||
+                !extract_int_const(fn.Args()[1], &sent)) {
+              return false;
+            }
+            slot_t base_sl = 0;
+            ValueType base_ty = ValueType::kNull;
+            if (!unwrap_plain_col(s, sl, &base_sl, &base_ty)) {
+              return false;
+            }
+            *out = KeyRef{s, base_sl, base_ty, true, sent};
+            return true;
+          }
+        }
+        return false;
+      };
+
+      struct AtomicCmp {
+        int lhs_src{-1};
+        slot_t lhs_slot{0};
+        BinaryOperation op{BinaryOperation::kEquals};
+        bool rhs_is_const{false};
+        int rhs_src{-1};
+        slot_t rhs_slot{0};
+        int64_t rhs_const{0};
+      };
+      auto parse_atomic_cmp = [&](const Expression& e, AtomicCmp* out) -> bool {
+        if (!e || e->Type() != TypeTag::kBinaryExp) return false;
+        const auto& be = e->AsBinaryExpression();
+        const BinaryOperation op = be.Op();
+        if (op != BinaryOperation::kEquals &&
+            op != BinaryOperation::kNotEquals &&
+            op != BinaryOperation::kLessThan &&
+            op != BinaryOperation::kLessThanEquals &&
+            op != BinaryOperation::kGreaterThan &&
+            op != BinaryOperation::kGreaterThanEquals) {
+          return false;
+        }
+        int ls = -1, rs = -1;
+        slot_t lsl = 0, rsl = 0;
+        int64_t cval = 0;
+        const bool lcol =
+            be.Left() && be.Left()->Type() == TypeTag::kColumnValue &&
+            resolve_col(be.Left()->AsColumnValue().GetColumnName(), &ls, &lsl);
+        const bool rcol =
+            be.Right() && be.Right()->Type() == TypeTag::kColumnValue &&
+            resolve_col(be.Right()->AsColumnValue().GetColumnName(), &rs, &rsl);
+        if (lcol && rcol) {
+          slot_t lb = 0, rb = 0;
+          ValueType lt = ValueType::kNull, rt = ValueType::kNull;
+          if (!unwrap_plain_col(ls, lsl, &lb, &lt) ||
+              !unwrap_plain_col(rs, rsl, &rb, &rt) || lt != rt) {
+            return false;
+          }
+          *out = AtomicCmp{ls, lb, op, false, rs, rb, 0};
+          return true;
+        }
+        if (lcol && extract_int_const(be.Right(), &cval)) {
+          slot_t lb = 0;
+          ValueType lt = ValueType::kNull;
+          if (!unwrap_plain_col(ls, lsl, &lb, &lt)) return false;
+          *out = AtomicCmp{ls, lb, op, true, -1, 0, cval};
+          return true;
+        }
+        if (rcol && extract_int_const(be.Left(), &cval)) {
+          slot_t rb = 0;
+          ValueType rt = ValueType::kNull;
+          if (!unwrap_plain_col(rs, rsl, &rb, &rt)) return false;
+          BinaryOperation flipped = op;
+          if (op == BinaryOperation::kLessThan) {
+            flipped = BinaryOperation::kGreaterThan;
+          } else if (op == BinaryOperation::kLessThanEquals) {
+            flipped = BinaryOperation::kGreaterThanEquals;
+          } else if (op == BinaryOperation::kGreaterThan) {
+            flipped = BinaryOperation::kLessThan;
+          } else if (op == BinaryOperation::kGreaterThanEquals) {
+            flipped = BinaryOperation::kLessThanEquals;
+          }
+          *out = AtomicCmp{rs, rb, flipped, true, -1, 0, cval};
+          return true;
+        }
+        return false;
+      };
+
+      struct ResidualConj {
+        bool is_or{false};
+        AtomicCmp a;
+        AtomicCmp b;
+      };
+      struct JoinKeyPair {
+        KeyRef fact;
+        KeyRef dim;
+      };
+      std::vector<std::vector<JoinKeyPair>> dim_keys(nsrc);
+      std::vector<ResidualConj> residuals;
+
+      std::vector<Expression> all_conjs;
+      for (size_t s = 1; s < nsrc; ++s) {
+        if (statement.Sources()[s].join_condition != nullptr) {
+          for (const Expression& c :
+               SplitConjuncts(statement.Sources()[s].join_condition)) {
+            all_conjs.push_back(c);
+          }
+        }
+      }
+      if (statement.WhereClause() != nullptr) {
+        for (const Expression& c : SplitConjuncts(statement.WhereClause())) {
+          all_conjs.push_back(c);
+        }
+      }
+
+      for (const Expression& conj : all_conjs) {
+        if (!conj) continue;
+        // Skip trivial constant true (`1 = 1`).
+        if (conj->Type() == TypeTag::kBinaryExp &&
+            conj->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
+          int64_t lc = 0, rc = 0;
+          if (extract_int_const(conj->AsBinaryExpression().Left(), &lc) &&
+              extract_int_const(conj->AsBinaryExpression().Right(), &rc)) {
+            if (lc == rc) continue;
+            return false;
+          }
+          KeyRef lk, rk;
+          if (extract_key_ref(conj->AsBinaryExpression().Left(), &lk) &&
+              extract_key_ref(conj->AsBinaryExpression().Right(), &rk) &&
+              lk.type == rk.type && lk.src != rk.src) {
+            if (lk.src == fact_idx && dim_keys[rk.src].size() < 2) {
+              dim_keys[rk.src].push_back(JoinKeyPair{lk, rk});
+              continue;
+            }
+            if (rk.src == fact_idx && dim_keys[lk.src].size() < 2) {
+              dim_keys[lk.src].push_back(JoinKeyPair{rk, lk});
+              continue;
+            }
+          }
+        }
+        AtomicCmp a;
+        if (parse_atomic_cmp(conj, &a)) {
+          residuals.push_back(ResidualConj{false, a, {}});
+          continue;
+        }
+        if (conj->Type() == TypeTag::kBinaryExp &&
+            conj->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+          AtomicCmp b;
+          if (parse_atomic_cmp(conj->AsBinaryExpression().Left(), &a) &&
+              parse_atomic_cmp(conj->AsBinaryExpression().Right(), &b)) {
+            residuals.push_back(ResidualConj{true, a, b});
+            continue;
+          }
+        }
+        return false;
+      }
+
+      // Every non-fact source must have 1 or 2 join keys to `fact_idx`.
+      std::vector<int> dim_srcs;
+      for (size_t s = 0; s < nsrc; ++s) {
+        if (static_cast<int>(s) == fact_idx) continue;
+        if (dim_keys[s].empty() || dim_keys[s].size() > 2) return false;
+        dim_srcs.push_back(static_cast<int>(s));
+      }
+
+      // Collect needed columns per source and validate MVCC + `LSTableStore`.
+      std::vector<std::vector<slot_t>> needed(nsrc);
+      auto add_needed = [&](int s, slot_t sl) {
+        auto& v = needed[s];
+        if (std::ranges::find(v, sl) == v.end()) v.push_back(sl);
+      };
+      add_needed(fact_idx, out_slot);
+      for (int ds : dim_srcs) {
+        for (const auto& kp : dim_keys[ds]) {
+          add_needed(fact_idx, kp.fact.slot);
+          add_needed(ds, kp.dim.slot);
+        }
+      }
+      for (const auto& rc : residuals) {
+        add_needed(rc.a.lhs_src, rc.a.lhs_slot);
+        if (!rc.a.rhs_is_const) add_needed(rc.a.rhs_src, rc.a.rhs_slot);
+        if (rc.is_or) {
+          add_needed(rc.b.lhs_src, rc.b.lhs_slot);
+          if (!rc.b.rhs_is_const) add_needed(rc.b.rhs_src, rc.b.rhs_slot);
+        }
+      }
+
+      std::vector<std::shared_ptr<const LSTableStore>> stores(nsrc);
+      for (size_t s = 0; s < nsrc; ++s) {
+        if (tiny_derived[s].valid || derived_rels[s] != nullptr) continue;
+        stores[s] =
+            GetOrBuildLSTableStore(context.txn_, *tables[s], true, &needed[s]);
+        if (!valid_store(*tables[s], stores[s].get())) return false;
+      }
+      const LSTableStore& fact_store = *stores[fact_idx];
+      if (fact_store.total_rows < 4096 || fact_store.blocks.empty()) {
+        return false;
+      }
+      for (int ds : dim_srcs) {
+        const size_t drows =
+            tiny_derived[ds].valid
+                ? tiny_derived[ds].nrows
+                : (derived_rels[ds] != nullptr ? derived_rels[ds]->TotalRows()
+                                               : stores[ds]->total_rows);
+        if (drows > 524288) return false;
+      }
+
+      // Materialize small dim columns into flat arrays and build hash indexes.
+      struct DimIndex {
+        int src{-1};
+        uint32_t nrows{0};
+        uint8_t nkeys{1};
+        KeyRef k0_fact, k1_fact;
+        bool use_dense{false};
+        int64_t dense_min{0};
+        std::vector<int32_t> dense_row;  // -1 if absent
+        // Open-addressed hash table: key -> [start, count) in `packed_rows`.
+        struct Slot {
+          int64_t k0{0};
+          int64_t k1{0};
+          uint32_t start{0};
+          uint32_t count{0};  // 0 = empty
+        };
+        uint32_t mask{0};
+        std::vector<Slot> htab;
+        std::vector<uint32_t> packed_rows;
+        // Needed columns: map physical `slot_t` -> flat int64 & null vectors.
+        std::vector<slot_t> col_slots;
+        std::vector<std::vector<int64_t>> col_vals;
+        std::vector<std::vector<uint8_t>> col_nulls;
+        int FindColIdx(slot_t sl) const {
+          for (size_t i = 0; i < col_slots.size(); ++i) {
+            if (col_slots[i] == sl) return static_cast<int>(i);
+          }
+          return -1;
+        }
+      };
+
+      auto hash_key = [](int64_t k0, int64_t k1,
+                         uint8_t nk) noexcept -> uint64_t {
+        uint64_t h = static_cast<uint64_t>(k0) * 0x9E3779B97F4A7C15ULL;
+        if (nk == 2) {
+          h ^= (static_cast<uint64_t>(k1) + 0x9E3779B97F4A7C15ULL + (h << 6) +
+                (h >> 2));
+        }
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 33;
+        return h;
+      };
+
+      std::vector<DimIndex> dims;
+      dims.reserve(dim_srcs.size());
+      for (int ds : dim_srcs) {
+        const size_t drows =
+            tiny_derived[ds].valid
+                ? tiny_derived[ds].nrows
+                : (derived_rels[ds] != nullptr ? derived_rels[ds]->TotalRows()
+                                               : stores[ds]->total_rows);
+        if (drows == 0) {
+          // Empty inner-join dimension => empty subquery result!
+          contains_null = false;
+          direct_filled = true;
+          return true;
+        }
+        DimIndex di;
+        di.src = ds;
+        di.nrows = static_cast<uint32_t>(drows);
+        di.nkeys = static_cast<uint8_t>(dim_keys[ds].size());
+        di.k0_fact = dim_keys[ds][0].fact;
+        if (di.nkeys == 2) di.k1_fact = dim_keys[ds][1].fact;
+        di.col_slots = needed[ds];
+        di.col_vals.resize(di.col_slots.size());
+        di.col_nulls.resize(di.col_slots.size());
+        if (tiny_derived[ds].valid) {
+          for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
+            const slot_t sl = di.col_slots[ci];
+            if (sl >= tiny_derived[ds].col_vals.size()) return false;
+            di.col_vals[ci] = tiny_derived[ds].col_vals[sl];
+            di.col_nulls[ci] = tiny_derived[ds].col_nulls[sl];
+          }
+        } else {
+          for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
+            di.col_vals[ci].resize(di.nrows);
+            di.col_nulls[ci].resize(di.nrows, 0U);
+          }
+          if (derived_rels[ds] != nullptr) {
+            uint32_t r = 0;
+            bool rel_ok = true;
+            const Status st = derived_rels[ds]->ForEachRow([&](const Row& row) {
+              if (!rel_ok || r >= di.nrows) return;
+              for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
+                const slot_t sl = di.col_slots[ci];
+                if (sl >= row.values_.size()) {
+                  rel_ok = false;
+                  return;
+                }
+                const Value& v = row.values_[sl];
+                if (v.IsNull()) {
+                  di.col_nulls[ci][r] = 1U;
+                  di.col_vals[ci][r] = 0;
+                } else if ((v.type == ValueType::kInt64 ||
+                            v.type == ValueType::kDate) &&
+                           !v.IsUnsigned()) {
+                  di.col_vals[ci][r] = v.value.int_value;
+                } else {
+                  rel_ok = false;
+                  return;
+                }
+              }
+              ++r;
+            });
+            if (st != Status::kSuccess || !rel_ok || r != di.nrows)
+              return false;
+          } else {
+            const LSTableStore& dst = *stores[ds];
+            uint32_t row_off = 0;
+            for (const auto& blk : dst.blocks) {
+              for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
+                const auto& cb = blk.columns[di.col_slots[ci]];
+                if (cb.int_cells.size() < blk.row_count) return false;
+                std::memcpy(
+                    di.col_vals[ci].data() + row_off, cb.int_cells.data(),
+                    static_cast<size_t>(blk.row_count) * sizeof(int64_t));
+                if (cb.has_null) {
+                  for (uint32_t r = 0; r < blk.row_count; ++r) {
+                    di.col_nulls[ci][row_off + r] = cb.IsNull(r) ? 1U : 0U;
+                  }
+                }
+              }
+              row_off += blk.row_count;
+            }
+          }
+        }
+
+        const KeyRef& dk0 = dim_keys[ds][0].dim;
+        const int c0_idx = di.FindColIdx(dk0.slot);
+        const int c1_idx =
+            (di.nkeys == 2) ? di.FindColIdx(dim_keys[ds][1].dim.slot) : -1;
+        if (c0_idx < 0 || (di.nkeys == 2 && c1_idx < 0)) return false;
+
+        // Collect valid (k0, k1, row_id) entries.
+        struct KeyRow {
+          int64_t k0;
+          int64_t k1;
+          uint32_t row;
+        };
+        std::vector<KeyRow> entries;
+        entries.reserve(di.nrows);
+        int64_t min_k0 = std::numeric_limits<int64_t>::max();
+        int64_t max_k0 = std::numeric_limits<int64_t>::min();
+        for (uint32_t r = 0; r < di.nrows; ++r) {
+          int64_t v0 = 0;
+          if (di.col_nulls[c0_idx][r] != 0U) {
+            if (!dk0.has_coalesce) continue;
+            v0 = dk0.sentinel;
+          } else {
+            v0 = di.col_vals[c0_idx][r];
+          }
+          int64_t v1 = 0;
+          if (di.nkeys == 2) {
+            const KeyRef& dk1 = dim_keys[ds][1].dim;
+            if (di.col_nulls[c1_idx][r] != 0U) {
+              if (!dk1.has_coalesce) continue;
+              v1 = dk1.sentinel;
+            } else {
+              v1 = di.col_vals[c1_idx][r];
+            }
+          }
+          if (v0 < min_k0) min_k0 = v0;
+          if (v0 > max_k0) max_k0 = v0;
+          entries.push_back(KeyRow{v0, v1, r});
+        }
+        if (entries.empty()) {
+          contains_null = false;
+          direct_filled = true;
+          return true;
+        }
+        if (residuals.empty() && di.nkeys == 2) {
+          // Presence-only 2-key dim hash set: O(N) direct insert without
+          // sorting `entries` (major win on SF=30 Iceberg equality deletes!).
+          size_t cap = 16;
+          while (cap < entries.size() * 2U) cap <<= 1U;
+          di.mask = static_cast<uint32_t>(cap - 1U);
+          di.htab.resize(cap);
+          di.packed_rows.push_back(0U);
+          for (const auto& e : entries) {
+            uint32_t pos =
+                static_cast<uint32_t>(hash_key(e.k0, e.k1, 2)) & di.mask;
+            while (di.htab[pos].count != 0U) {
+              if (di.htab[pos].k0 == e.k0 && di.htab[pos].k1 == e.k1) break;
+              pos = (pos + 1U) & di.mask;
+            }
+            if (di.htab[pos].count == 0U) {
+              di.htab[pos] = DimIndex::Slot{e.k0, e.k1, 0U, 1U};
+            }
+          }
+          dims.push_back(std::move(di));
+          continue;
+        }
+        std::ranges::sort(entries, [](const KeyRow& a, const KeyRow& b) {
+          return a.k0 != b.k0 ? a.k0 < b.k0 : a.k1 < b.k1;
+        });
+        // Check if 1-key dim is unique with small dense span.
+        bool unique_1k = (di.nkeys == 1);
+        if (unique_1k) {
+          for (size_t i = 1; i < entries.size(); ++i) {
+            if (entries[i].k0 == entries[i - 1].k0) {
+              unique_1k = false;
+              break;
+            }
+          }
+        }
+        const __int128 span =
+            static_cast<__int128>(max_k0) - static_cast<__int128>(min_k0) + 1;
+        if (unique_1k && span > 0 && span <= 65536) {
+          di.use_dense = true;
+          di.dense_min = min_k0;
+          di.dense_row.assign(static_cast<size_t>(span), -1);
+          for (const auto& e : entries) {
+            di.dense_row[static_cast<size_t>(e.k0 - min_k0)] =
+                static_cast<int32_t>(e.row);
+          }
+        } else {
+          // Count distinct keys and build packed open-addressed hash table.
+          size_t ndist = 1;
+          for (size_t i = 1; i < entries.size(); ++i) {
+            if (entries[i].k0 != entries[i - 1].k0 ||
+                entries[i].k1 != entries[i - 1].k1) {
+              ++ndist;
+            }
+          }
+          size_t cap = 16;
+          while (cap < ndist * 2U) cap <<= 1U;
+          di.mask = static_cast<uint32_t>(cap - 1U);
+          di.htab.resize(cap);
+          di.packed_rows.reserve(entries.size());
+          size_t i = 0;
+          while (i < entries.size()) {
+            size_t j = i + 1;
+            while (j < entries.size() && entries[j].k0 == entries[i].k0 &&
+                   entries[j].k1 == entries[i].k1) {
+              ++j;
+            }
+            const uint32_t start = static_cast<uint32_t>(di.packed_rows.size());
+            const uint32_t cnt = static_cast<uint32_t>(j - i);
+            for (size_t p = i; p < j; ++p) {
+              di.packed_rows.push_back(entries[p].row);
+            }
+            uint32_t pos = static_cast<uint32_t>(hash_key(
+                               entries[i].k0, entries[i].k1, di.nkeys)) &
+                           di.mask;
+            while (di.htab[pos].count != 0U) pos = (pos + 1U) & di.mask;
+            di.htab[pos] =
+                DimIndex::Slot{entries[i].k0, entries[i].k1, start, cnt};
+            i = j;
+          }
+        }
+        dims.push_back(std::move(di));
+      }
+
+      // Probe selective (2-key or non-dense hash) dims BEFORE dense-PK dims!
+      std::ranges::stable_sort(dims, [](const DimIndex& a, const DimIndex& b) {
+        if (a.use_dense != b.use_dense) return !a.use_dense;
+        if (a.nkeys != b.nkeys) return a.nkeys > b.nkeys;
+        return a.nrows < b.nrows;
+      });
+
+      // Map `src -> dim_pos` (`-1` for `fact_idx`) and pre-resolve residual col
+      // indexes so the inner loop has zero map lookups.
+      std::array<int, 4> src_to_dim{-1, -1, -1, -1};
+      for (size_t di = 0; di < dims.size(); ++di) {
+        src_to_dim[dims[di].src] = static_cast<int>(di);
+      }
+      struct FastAtomic {
+        int lhs_dim{-1};  // -1 => fact_idx
+        int lhs_col{0};   // physical slot if fact, else dim.col_vals index
+        BinaryOperation op{BinaryOperation::kEquals};
+        bool rhs_is_const{false};
+        int rhs_dim{-1};
+        int rhs_col{0};
+        int64_t rhs_const{0};
+      };
+      struct FastResidual {
+        bool is_or{false};
+        FastAtomic a;
+        FastAtomic b;
+      };
+      auto compile_atomic = [&](const AtomicCmp& ac, FastAtomic* out) -> bool {
+        out->lhs_dim = src_to_dim[ac.lhs_src];
+        out->lhs_col = (out->lhs_dim < 0)
+                           ? static_cast<int>(ac.lhs_slot)
+                           : dims[out->lhs_dim].FindColIdx(ac.lhs_slot);
+        if (out->lhs_col < 0) return false;
+        out->op = ac.op;
+        out->rhs_is_const = ac.rhs_is_const;
+        out->rhs_const = ac.rhs_const;
+        if (!ac.rhs_is_const) {
+          out->rhs_dim = src_to_dim[ac.rhs_src];
+          out->rhs_col = (out->rhs_dim < 0)
+                             ? static_cast<int>(ac.rhs_slot)
+                             : dims[out->rhs_dim].FindColIdx(ac.rhs_slot);
+          if (out->rhs_col < 0) return false;
+        }
+        return true;
+      };
+      std::vector<FastResidual> fast_res;
+      fast_res.reserve(residuals.size());
+      for (const auto& r : residuals) {
+        FastResidual fr;
+        fr.is_or = r.is_or;
+        if (!compile_atomic(r.a, &fr.a)) return false;
+        if (r.is_or && !compile_atomic(r.b, &fr.b)) return false;
+        fast_res.push_back(fr);
+      }
+
+      const size_t nblocks = fact_store.blocks.size();
+      const size_t nworkers = std::max<size_t>(
+          1, std::min<size_t>(
+                 {nblocks,
+                  QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+                  size_t{16}}));
+      std::vector<std::vector<int64_t>> worker_keys(nworkers);
+      std::vector<char> worker_saw_null(nworkers, 0);
+      std::atomic<bool> worker_err{false};
+
+      auto run_worker = [&](size_t w) {
+        const size_t b_begin = (nblocks * w) / nworkers;
+        const size_t b_end = (nblocks * (w + 1)) / nworkers;
+        auto& out_keys = worker_keys[w];
+        const size_t nd = dims.size();
+        std::array<const uint32_t*, 3> m_ptr{};
+        std::array<uint32_t, 3> m_cnt{};
+        std::array<uint32_t, 3> single_buf{};
+        std::array<uint32_t, 3> cur_drow{};
+
+        for (size_t bi = b_begin; bi < b_end; ++bi) {
+          if (worker_err.load(std::memory_order_relaxed)) return;
+          const LSTablePageBlock& blk = fact_store.blocks[bi];
+          const uint32_t rn = blk.row_count;
+          const auto& out_cb = blk.columns[out_slot];
+          if (out_cb.int_cells.size() < rn) {
+            worker_err.store(true, std::memory_order_relaxed);
+            return;
+          }
+          // Pre-fetch dim key columns on this fact block.
+          std::array<const LSTableColumnBlock*, 3> fk0{}, fk1{};
+          for (size_t di = 0; di < nd; ++di) {
+            fk0[di] = &blk.columns[dims[di].k0_fact.slot];
+            if (fk0[di]->int_cells.size() < rn) {
+              worker_err.store(true, std::memory_order_relaxed);
+              return;
+            }
+            if (dims[di].nkeys == 2) {
+              fk1[di] = &blk.columns[dims[di].k1_fact.slot];
+              if (fk1[di]->int_cells.size() < rn) {
+                worker_err.store(true, std::memory_order_relaxed);
+                return;
+              }
+            }
+          }
+
+          auto eval_atomic = [&](const FastAtomic& fa, uint32_t fr) -> bool {
+            int64_t lv = 0;
+            if (fa.lhs_dim < 0) {
+              const auto& cb = blk.columns[fa.lhs_col];
+              if (cb.IsNull(fr)) return false;
+              lv = cb.int_cells[fr];
+            } else {
+              const DimIndex& d = dims[fa.lhs_dim];
+              const uint32_t dr = cur_drow[fa.lhs_dim];
+              if (d.col_nulls[fa.lhs_col][dr] != 0U) return false;
+              lv = d.col_vals[fa.lhs_col][dr];
+            }
+            int64_t rv = fa.rhs_const;
+            if (!fa.rhs_is_const) {
+              if (fa.rhs_dim < 0) {
+                const auto& cb = blk.columns[fa.rhs_col];
+                if (cb.IsNull(fr)) return false;
+                rv = cb.int_cells[fr];
+              } else {
+                const DimIndex& d = dims[fa.rhs_dim];
+                const uint32_t dr = cur_drow[fa.rhs_dim];
+                if (d.col_nulls[fa.rhs_col][dr] != 0U) return false;
+                rv = d.col_vals[fa.rhs_col][dr];
+              }
+            }
+            return ComparePositional(fa.op, lv, rv);
+          };
+
+          auto check_residuals = [&](uint32_t fr) -> bool {
+            for (const auto& res : fast_res) {
+              if (!res.is_or) {
+                if (!eval_atomic(res.a, fr)) return false;
+              } else {
+                if (!eval_atomic(res.a, fr) && !eval_atomic(res.b, fr)) {
+                  return false;
+                }
+              }
+            }
+            return true;
+          };
+
+          for (uint32_t r = 0; r < rn; ++r) {
+            bool all_hit = true;
+            for (size_t di = 0; di < nd; ++di) {
+              const DimIndex& d = dims[di];
+              int64_t kv0 = 0;
+              if (fk0[di]->has_null && fk0[di]->IsNull(r)) {
+                if (!d.k0_fact.has_coalesce) {
+                  all_hit = false;
+                  break;
+                }
+                kv0 = d.k0_fact.sentinel;
+              } else {
+                kv0 = fk0[di]->int_cells[r];
+              }
+              if (d.use_dense) {
+                const int64_t off = kv0 - d.dense_min;
+                if (off < 0 || static_cast<size_t>(off) >= d.dense_row.size()) {
+                  all_hit = false;
+                  break;
+                }
+                const int32_t dr = d.dense_row[static_cast<size_t>(off)];
+                if (dr < 0) {
+                  all_hit = false;
+                  break;
+                }
+                single_buf[di] = static_cast<uint32_t>(dr);
+                m_ptr[di] = &single_buf[di];
+                m_cnt[di] = 1U;
+              } else {
+                int64_t kv1 = 0;
+                if (d.nkeys == 2) {
+                  if (fk1[di]->has_null && fk1[di]->IsNull(r)) {
+                    if (!d.k1_fact.has_coalesce) {
+                      all_hit = false;
+                      break;
+                    }
+                    kv1 = d.k1_fact.sentinel;
+                  } else {
+                    kv1 = fk1[di]->int_cells[r];
+                  }
+                }
+                uint32_t pos =
+                    static_cast<uint32_t>(hash_key(kv0, kv1, d.nkeys)) & d.mask;
+                uint32_t cnt = 0;
+                uint32_t start = 0;
+                while (true) {
+                  const auto& sl = d.htab[pos];
+                  if (sl.count == 0U) break;
+                  if (sl.k0 == kv0 && (d.nkeys == 1 || sl.k1 == kv1)) {
+                    start = sl.start;
+                    cnt = sl.count;
+                    break;
+                  }
+                  pos = (pos + 1U) & d.mask;
+                }
+                if (cnt == 0U) {
+                  all_hit = false;
+                  break;
+                }
+                m_ptr[di] = d.packed_rows.data() + start;
+                m_cnt[di] = cnt;
+              }
+            }
+            if (!all_hit) continue;
+
+            bool matched = false;
+            if (fast_res.empty()) {
+              matched = true;
+            } else if (nd == 1) {
+              for (uint32_t i0 = 0; i0 < m_cnt[0]; ++i0) {
+                cur_drow[0] = m_ptr[0][i0];
+                if (check_residuals(r)) {
+                  matched = true;
+                  break;
+                }
+              }
+            } else if (nd == 2) {
+              for (uint32_t i0 = 0; i0 < m_cnt[0] && !matched; ++i0) {
+                cur_drow[0] = m_ptr[0][i0];
+                for (uint32_t i1 = 0; i1 < m_cnt[1]; ++i1) {
+                  cur_drow[1] = m_ptr[1][i1];
+                  if (check_residuals(r)) {
+                    matched = true;
+                    break;
+                  }
+                }
+              }
+            } else {
+              for (uint32_t i0 = 0; i0 < m_cnt[0] && !matched; ++i0) {
+                cur_drow[0] = m_ptr[0][i0];
+                for (uint32_t i1 = 0; i1 < m_cnt[1] && !matched; ++i1) {
+                  cur_drow[1] = m_ptr[1][i1];
+                  for (uint32_t i2 = 0; i2 < m_cnt[2]; ++i2) {
+                    cur_drow[2] = m_ptr[2][i2];
+                    if (check_residuals(r)) {
+                      matched = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (matched) {
+              if (out_cb.has_null && out_cb.IsNull(r)) {
+                worker_saw_null[w] = 1;
+              } else {
+                out_keys.push_back(out_cb.int_cells[r]);
+              }
+            }
+          }
+        }
+      };
+
+      if (nworkers == 1) {
+        run_worker(0);
+      } else {
+        std::vector<std::jthread> threads;
+        threads.reserve(nworkers);
+        for (size_t w = 0; w < nworkers; ++w) {
+          threads.emplace_back([&, w] { run_worker(w); });
+        }
+      }
+      if (worker_err.load(std::memory_order_relaxed)) return false;
+
+      size_t total_k = 0;
+      int64_t min_out = std::numeric_limits<int64_t>::max();
+      int64_t max_out = std::numeric_limits<int64_t>::min();
+      contains_null = false;
+      for (size_t w = 0; w < nworkers; ++w) {
+        if (worker_saw_null[w] != 0) contains_null = true;
+        total_k += worker_keys[w].size();
+        for (int64_t k : worker_keys[w]) {
+          if (k < min_out) min_out = k;
+          if (k > max_out) max_out = k;
+        }
+      }
+      if (total_k > 0) {
+        has_domain = true;
+        domain_type = out_col_type;
+        domain_unsigned = false;
+        if (!values->TryReserveDense(min_out, max_out)) {
+          values->Reserve(total_k);
+        }
+        for (const auto& wk : worker_keys) {
+          for (int64_t k : wk) {
+            values->Insert(k);
+          }
+        }
+      }
+      direct_filled = true;
+      return true;
+    };
+    const bool sj_ok = try_star_join_fill();
+    if (!sj_ok) {
+      contains_null = false;
+      has_domain = false;
+      domain_type = ValueType::kNull;
+      domain_unsigned = false;
+      values = std::make_shared<FlatIntSet>();
+    } else if (ctes.empty() && runtime != nullptr) {
+      RetainSubqueryStatement(runtime, query.Query());
+      runtime->direct_int_membership_by_stmt[&statement] =
+          ExecutionRuntime::DirectIntMembershipEntry{
+              .runtime_id = statement.RuntimeId(),
+              .values = values,
+              .contains_null = contains_null,
+              .has_domain = has_domain,
+              .domain_type = domain_type,
+              .domain_unsigned = domain_unsigned,
+          };
+    }
+  }
   const Relation* members = nullptr;
   bool columnar_filled = false;
   if (!direct_filled) {

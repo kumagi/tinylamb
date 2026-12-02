@@ -24,6 +24,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "executor/detail/columnar_table.hpp"
@@ -32,12 +33,17 @@
 #include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/pax_jit.hpp"
+#include "table/scan_options.hpp"
+#include "table/table.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -4337,11 +4343,291 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       }
     }
   } else if (two_int_gk) {
-    FlatIntKeyMap<size_t> global_int_groups;
+    bool any_overflow = false;
+    size_t total_worker_entries = 0;
     size_t max_worker_groups = 0;
     for (const auto& wl : locals) {
+      if (!wl.group_keys.empty()) any_overflow = true;
+      total_worker_entries += wl.int_group_keys.size();
       max_worker_groups = std::max(max_worker_groups, wl.int_group_keys.size());
     }
+
+    // Parallel sharded merge + direct ColumnarTable emission for high-
+    // cardinality 2-int-key grouped factorized joins (e.g. LDBC-SNB L2 SF=30
+    // with 785K groups): eliminates 785K `Row` + `vector<AggSlotState>` heap
+    // allocations and parallelizes both merge and chunk building across 8T!
+    if (!any_overflow && !fusion->having && fusion->output_sink == nullptr &&
+        locals.size() >= 2 && total_worker_entries >= 16384 && n_gkeys == 2 &&
+        n_aggs <= 4) {
+      const size_t ncols = fusion->select_items.size();
+      enum class EmitSrc : uint8_t { kGk0 = 0, kGk1 = 1, kAgg = 2 };
+      struct DirectCol {
+        EmitSrc src{EmitSrc::kGk0};
+        size_t ai{0};
+      };
+      std::vector<DirectCol> dcols;
+      dcols.reserve(ncols);
+      bool all_direct = (ncols > 0);
+      const auto matches_gk = [&](size_t col_off, size_t k) -> bool {
+        if (col_off == ar_schema_offset[root_ar] + root_group_cols[k] ||
+            col_off ==
+                ar_schema_offset[gk_refs[k].orig_ar] + gk_refs[k].orig_col) {
+          return true;
+        }
+        if (gk_refs[k].eq_cls.has_value()) {
+          for (const auto& [m_ar, m_col] :
+               eq_classes[*gk_refs[k].eq_cls].members) {
+            if (col_off == ar_schema_offset[m_ar] + m_col) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      for (size_t ci = 0; ci < ncols && all_direct; ++ci) {
+        const Expression& se = fusion->select_items[ci];
+        if (!se) {
+          all_direct = false;
+          break;
+        }
+        if (se->Type() == TypeTag::kColumnValue) {
+          const auto off = LocalColumnOffset(
+              full_active_schema, se->AsColumnValue().GetColumnName());
+          if (!off.has_value()) {
+            all_direct = false;
+            break;
+          }
+          if (matches_gk(*off, 0)) {
+            dcols.push_back(DirectCol{EmitSrc::kGk0, 0});
+          } else if (matches_gk(*off, 1)) {
+            dcols.push_back(DirectCol{EmitSrc::kGk1, 0});
+          } else {
+            all_direct = false;
+            break;
+          }
+        } else if (se->Type() == TypeTag::kAggregateExp) {
+          const AggregateExpression* ptr = &se->AsAggregateExpression();
+          size_t found_ai = SIZE_MAX;
+          for (size_t ai = 0; ai < fusion->aggregates.size(); ++ai) {
+            if (fusion->aggregates[ai] == ptr) {
+              found_ai = ai;
+              break;
+            }
+          }
+          if (found_ai == SIZE_MAX) {
+            all_direct = false;
+            break;
+          }
+          dcols.push_back(DirectCol{EmitSrc::kAgg, found_ai});
+        } else {
+          all_direct = false;
+          break;
+        }
+      }
+
+      if (all_direct) {
+        constexpr size_t kShards = 8;
+        constexpr size_t kShardMask = kShards - 1;
+        struct EntryRef {
+          int64_t packed;
+          uint32_t w;
+          uint32_t gi;
+        };
+        std::array<std::vector<EntryRef>, kShards> shard_in;
+        for (size_t s = 0; s < kShards; ++s) {
+          shard_in[s].reserve(total_worker_entries / kShards + 256);
+        }
+        for (size_t w = 0; w < locals.size(); ++w) {
+          const auto& wl = locals[w];
+          for (size_t gi = 0; gi < wl.int_group_keys.size(); ++gi) {
+            const int64_t pk = wl.int_group_keys[gi];
+            uint64_t h = static_cast<uint64_t>(pk) * 0x9E3779B97F4A7C15ULL;
+            h ^= h >> 33;
+            shard_in[h & kShardMask].push_back(EntryRef{
+                pk, static_cast<uint32_t>(w), static_cast<uint32_t>(gi)});
+          }
+        }
+
+        std::array<std::vector<ColumnarChunk>, kShards> shard_chunks;
+        std::array<std::vector<ValueType>, kShards> shard_types;
+        std::array<size_t, kShards> shard_rows{};
+        std::atomic<bool> shard_fail{false};
+
+        RETURN_IF_FAIL(RunParallelTasks(kShards, [&](size_t s) {
+          const auto& refs = shard_in[s];
+          if (refs.empty()) return;
+          FlatIntKeyMap<uint32_t> smap;
+          smap.Reserve(refs.size());
+          std::vector<int64_t> skeys;
+          std::vector<AggSlotState> saggs;
+          skeys.reserve(refs.size());
+          saggs.reserve(refs.size() * n_aggs);
+          for (const EntryRef& er : refs) {
+            const auto& src_aggs = locals[er.w].group_aggs[er.gi];
+            if (const uint32_t* found = smap.Find(er.packed)) {
+              const size_t base = static_cast<size_t>(*found) * n_aggs;
+              for (size_t ai = 0; ai < n_aggs; ++ai) {
+                if (!MergeAggSlot(&saggs[base + ai], src_aggs[ai],
+                                  agg_kinds[ai], 1)) {
+                  shard_fail.store(true, std::memory_order_relaxed);
+                  return;
+                }
+              }
+            } else {
+              const auto gid = static_cast<uint32_t>(skeys.size());
+              *smap.TryEmplace(er.packed) = gid;
+              skeys.push_back(er.packed);
+              for (size_t ai = 0; ai < n_aggs; ++ai) {
+                saggs.push_back(src_aggs[ai]);
+              }
+            }
+          }
+          const size_t ng = skeys.size();
+          shard_rows[s] = ng;
+          // Determine column types from first non-null value.
+          std::vector<ValueType> ctypes(ncols, ValueType::kNull);
+          for (size_t ci = 0; ci < ncols; ++ci) {
+            if (dcols[ci].src == EmitSrc::kGk0) {
+              ctypes[ci] = gk0_type;
+            } else if (dcols[ci].src == EmitSrc::kGk1) {
+              ctypes[ci] = gk1_type;
+            }
+          }
+          for (size_t gi = 0; gi < ng; ++gi) {
+            bool any_unk = false;
+            for (size_t ci = 0; ci < ncols; ++ci) {
+              if (ctypes[ci] != ValueType::kNull) continue;
+              Value cell;
+              if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
+                                 agg_kinds[dcols[ci].ai], &cell)) {
+                shard_fail.store(true, std::memory_order_relaxed);
+                return;
+              }
+              if (cell.IsNull()) {
+                any_unk = true;
+                continue;
+              }
+              if (cell.IsUnsigned() || cell.IsInterval() ||
+                  (cell.type != ValueType::kInt64 &&
+                   cell.type != ValueType::kDate &&
+                   cell.type != ValueType::kDouble)) {
+                shard_fail.store(true, std::memory_order_relaxed);
+                return;
+              }
+              ctypes[ci] = cell.type;
+            }
+            if (!any_unk) break;
+          }
+          for (ValueType vt : ctypes) {
+            if (vt == ValueType::kNull) {
+              shard_fail.store(true, std::memory_order_relaxed);
+              return;
+            }
+          }
+          shard_types[s] = ctypes;
+
+          constexpr size_t kChunkRows = 4096;
+          shard_chunks[s].reserve((ng + kChunkRows - 1) / kChunkRows);
+          for (size_t base = 0; base < ng; base += kChunkRows) {
+            const size_t cnt = std::min(kChunkRows, ng - base);
+            ColumnarChunk ch;
+            ch.rows = cnt;
+            ch.columns.resize(ncols);
+            for (size_t ci = 0; ci < ncols; ++ci) {
+              auto& cc = ch.columns[ci];
+              cc.type = ctypes[ci];
+              cc.is_uniform = true;
+              cc.encoding = ColumnarColumn::Encoding::kFlat;
+              if (ctypes[ci] == ValueType::kDouble) {
+                cc.doubles.resize(cnt, 0.0);
+              } else {
+                cc.ints.resize(cnt, 0);
+              }
+            }
+            for (size_t r = 0; r < cnt; ++r) {
+              const size_t gi = base + r;
+              const auto u = static_cast<uint64_t>(skeys[gi]);
+              const auto k0 = static_cast<int64_t>(
+                  static_cast<int32_t>(static_cast<uint32_t>(u >> 32U)));
+              const auto k1 = static_cast<int64_t>(
+                  static_cast<int32_t>(static_cast<uint32_t>(u)));
+              for (size_t ci = 0; ci < ncols; ++ci) {
+                auto& cc = ch.columns[ci];
+                if (dcols[ci].src == EmitSrc::kGk0) {
+                  cc.ints[r] = k0;
+                } else if (dcols[ci].src == EmitSrc::kGk1) {
+                  cc.ints[r] = k1;
+                } else {
+                  Value cell;
+                  if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
+                                     agg_kinds[dcols[ci].ai], &cell)) {
+                    shard_fail.store(true, std::memory_order_relaxed);
+                    return;
+                  }
+                  if (cell.IsNull()) {
+                    if (!cc.has_null) {
+                      cc.has_null = true;
+                      cc.nulls.assign(cnt, 0);
+                    }
+                    cc.nulls[r] = 1;
+                  } else if (cell.type != ctypes[ci] || cell.IsUnsigned() ||
+                             cell.IsInterval()) {
+                    shard_fail.store(true, std::memory_order_relaxed);
+                    return;
+                  } else if (ctypes[ci] == ValueType::kDouble) {
+                    cc.doubles[r] = cell.value.double_value;
+                  } else {
+                    cc.ints[r] = cell.value.int_value;
+                  }
+                }
+              }
+            }
+            shard_chunks[s].push_back(std::move(ch));
+          }
+        }));
+
+        if (!shard_fail.load(std::memory_order_relaxed)) {
+          // Verify all non-empty shards agree on output column types.
+          std::vector<ValueType> final_types;
+          bool types_ok = true;
+          auto tbl = std::make_shared<ColumnarTable>();
+          for (size_t s = 0; s < kShards; ++s) {
+            if (shard_rows[s] == 0) continue;
+            if (final_types.empty()) {
+              final_types = shard_types[s];
+            } else if (shard_types[s] != final_types) {
+              types_ok = false;
+              break;
+            }
+            for (auto& ch : shard_chunks[s]) {
+              tbl->total_rows += ch.rows;
+              tbl->chunks.push_back(std::move(ch));
+            }
+          }
+          if (types_ok && !final_types.empty()) {
+            std::vector<Column> out_cols;
+            out_cols.reserve(ncols);
+            for (size_t ci = 0; ci < ncols; ++ci) {
+              const std::string name = ci < fusion->select_names.size() &&
+                                               !fusion->select_names[ci].empty()
+                                           ? fusion->select_names[ci]
+                                           : "col_" + std::to_string(ci);
+              out_cols.emplace_back(name, final_types[ci]);
+            }
+            Relation out(context.execution_runtime());
+            out.schema = Schema("", std::move(out_cols));
+            out.SetColumnarTable(std::move(tbl), /*uniform_types=*/true);
+            if (context.execution_runtime() != nullptr) {
+              ++context.execution_runtime()->grouped_join_fusions;
+            }
+            fusion->fired = true;
+            return std::optional<Relation>(std::move(out));
+          }
+        }
+      }
+    }
+
+    FlatIntKeyMap<size_t> global_int_groups;
     final_rep_rows.reserve(max_worker_groups);
     final_group_aggs.reserve(max_worker_groups);
     for (const auto& wl : locals) {
@@ -5631,6 +5917,968 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
     return std::optional<Relation>{};
   }
   fusion->fired = true;
+  return std::optional<Relation>(result_or.MoveValue());
+}
+
+StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
+    TransactionContext& context, const Table& fact_table,
+    const std::shared_ptr<const TlcsFile>& fact_tlcs, size_t fact_idx,
+    const std::vector<Expression>& fact_local_preds,
+    const std::vector<Relation>& relations,
+    const std::vector<uint8_t>& absorbed,
+    const std::vector<PredicateInfo>& predicates, const Scope* outer,
+    const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
+  constexpr size_t kMaxStarAggs = PaxCompressedJit::Star2DimAggSpec::kMaxAggs;
+  constexpr size_t kMaxStarDims =
+      2 + PaxCompressedJit::Star2DimAggSpec::kMaxExtraDims;
+  if (fact_tlcs == nullptr || fact_tlcs->BlockCount() == 0 ||
+      fact_tlcs->TotalRows() == 0 || fusion == nullptr || !fusion->eligible ||
+      fusion->fired || fusion->aggregates.empty() ||
+      fusion->aggregates.size() > kMaxStarAggs ||
+      fusion->rollup_count_distribution || fusion->anti_unmatched_only ||
+      outer != nullptr || !ctes.empty()) {
+    return std::optional<Relation>{};
+  }
+  if (!PaxCompressedJit::IsAvailable()) {
+    return std::optional<Relation>{};
+  }
+  if (fact_idx >= relations.size() ||
+      (fact_idx < absorbed.size() && absorbed[fact_idx] != 0U)) {
+    return std::optional<Relation>{};
+  }
+
+  // Collect 3..6 active relations: 1 fact + 2..5 small dimensions.
+  std::vector<size_t> active_rels;
+  size_t fact_ar = 0;
+  for (size_t i = 0; i < relations.size(); ++i) {
+    if (i < absorbed.size() && absorbed[i] != 0U) continue;
+    if (i == fact_idx) {
+      fact_ar = active_rels.size();
+    } else if (relations[i].HasSpill()) {
+      return std::optional<Relation>{};
+    }
+    active_rels.push_back(i);
+  }
+  const size_t n_active = active_rels.size();
+  if (n_active < 3 || n_active > 1 + kMaxStarDims) {
+    return std::optional<Relation>{};
+  }
+  const size_t n_dims = n_active - 1;
+  std::unordered_map<size_t, size_t> rel_to_ar;
+  for (size_t ar = 0; ar < n_active; ++ar) {
+    rel_to_ar[active_rels[ar]] = ar;
+  }
+
+  // Parse `n_dims` binary equijoin edges connecting fact to each dimension.
+  struct DimEdge {
+    size_t dim_ar{0};
+    slot_t fact_col{0};
+    slot_t dim_pk_col{0};
+    ValueType key_type{ValueType::kInt64};
+    int64_t min_pk{0};
+    uint64_t span{0};
+    std::vector<uint32_t> dense_row_idx;
+    std::vector<uint64_t> dense_bits;
+    std::vector<uint32_t> row_to_code;
+    std::vector<int64_t> pks;
+    std::vector<std::vector<Value>> unique_gkey_tuples;
+    std::vector<size_t> gkey_indices;
+    std::vector<slot_t> gkey_dim_cols;
+  };
+  std::vector<DimEdge> dims;
+  std::unordered_map<size_t, size_t> ar_to_dim;
+  for (const PredicateInfo& p : predicates) {
+    if (!p.resolved || p.sources.size() < 2) continue;
+    if (p.contains_query || p.sources.size() != 2 ||
+        !IsColumnEqualityPredicate(p.expression) ||
+        p.expression->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
+      return std::optional<Relation>{};
+    }
+    auto it = p.sources.begin();
+    const size_t r0 = *it++;
+    const size_t r1 = *it;
+    auto it0 = rel_to_ar.find(r0);
+    auto it1 = rel_to_ar.find(r1);
+    if (it0 == rel_to_ar.end() || it1 == rel_to_ar.end()) {
+      return std::optional<Relation>{};
+    }
+    const size_t a0 = it0->second;
+    const size_t a1 = it1->second;
+    if (a0 != fact_ar && a1 != fact_ar) {
+      return std::optional<Relation>{};
+    }
+    const BinaryExpression& bin = p.expression->AsBinaryExpression();
+    const ColumnName& lhs = bin.Left()->AsColumnValue().GetColumnName();
+    const ColumnName& rhs = bin.Right()->AsColumnValue().GetColumnName();
+    const auto l0 = LocalColumnOffset(relations[r0].schema, lhs);
+    const auto r0_off = LocalColumnOffset(relations[r0].schema, rhs);
+    const auto l1 = LocalColumnOffset(relations[r1].schema, lhs);
+    const auto r1_off = LocalColumnOffset(relations[r1].schema, rhs);
+    slot_t c0 = 0, c1 = 0;
+    if (l0.has_value() && r1_off.has_value() && !r0_off.has_value() &&
+        !l1.has_value()) {
+      c0 = static_cast<slot_t>(*l0);
+      c1 = static_cast<slot_t>(*r1_off);
+    } else if (r0_off.has_value() && l1.has_value() && !l0.has_value() &&
+               !r1_off.has_value()) {
+      c0 = static_cast<slot_t>(*r0_off);
+      c1 = static_cast<slot_t>(*l1);
+    } else {
+      return std::optional<Relation>{};
+    }
+    const Column& col0 = relations[r0].schema.GetColumn(c0);
+    const Column& col1 = relations[r1].schema.GetColumn(c1);
+    if (col0.Type() != col1.Type() || col0.IsUnsigned() || col1.IsUnsigned() ||
+        (col0.Type() != ValueType::kInt64 && col0.Type() != ValueType::kDate)) {
+      return std::optional<Relation>{};
+    }
+    const size_t d_ar = (a0 == fact_ar) ? a1 : a0;
+    const slot_t fc = (a0 == fact_ar) ? c0 : c1;
+    const slot_t dc = (a0 == fact_ar) ? c1 : c0;
+    if (ar_to_dim.contains(d_ar)) {
+      if (dims[ar_to_dim[d_ar]].fact_col == fc &&
+          dims[ar_to_dim[d_ar]].dim_pk_col == dc) {
+        continue;
+      }
+      return std::optional<Relation>{};
+    }
+    ar_to_dim[d_ar] = dims.size();
+    DimEdge de;
+    de.dim_ar = d_ar;
+    de.fact_col = fc;
+    de.dim_pk_col = dc;
+    de.key_type = col0.Type();
+    dims.push_back(std::move(de));
+  }
+  if (dims.size() != n_dims) {
+    return std::optional<Relation>{};
+  }
+
+  // Build combined schema for resolving group keys and aggregates.
+  Schema full_active_schema;
+  std::vector<size_t> ar_schema_offset(n_active, 0);
+  for (size_t ar = 0; ar < n_active; ++ar) {
+    ar_schema_offset[ar] = full_active_schema.ColumnCount();
+    full_active_schema = full_active_schema + relations[active_rels[ar]].schema;
+  }
+  auto resolve_to_ar_col =
+      [&](const ColumnName& cn) -> std::optional<std::pair<size_t, slot_t>> {
+    const auto off = LocalColumnOffset(full_active_schema, cn);
+    if (!off.has_value()) return std::nullopt;
+    for (size_t ar = n_active; ar-- > 0;) {
+      if (static_cast<size_t>(*off) >= ar_schema_offset[ar]) {
+        return std::make_pair(ar,
+                              static_cast<slot_t>(static_cast<size_t>(*off) -
+                                                  ar_schema_offset[ar]));
+      }
+    }
+    return std::nullopt;
+  };
+
+  // All group keys must come from the dimension tables (any number of keys
+  // per dimension, e.g. (d_year) + (i_brand, i_brand_id), or single dim
+  // (i_item_id) in DS_Q07).
+  const size_t n_gkeys = fusion->group_keys.size();
+  if (n_gkeys == 0) {
+    return std::optional<Relation>{};
+  }
+  for (size_t k = 0; k < n_gkeys; ++k) {
+    if (!fusion->group_keys[k] ||
+        fusion->group_keys[k]->Type() != TypeTag::kColumnValue) {
+      return std::optional<Relation>{};
+    }
+    auto res = resolve_to_ar_col(
+        fusion->group_keys[k]->AsColumnValue().GetColumnName());
+    if (!res.has_value() || res->first == fact_ar) {
+      return std::optional<Relation>{};
+    }
+    DimEdge& de = dims[ar_to_dim[res->first]];
+    de.gkey_indices.push_back(k);
+    de.gkey_dim_cols.push_back(res->second);
+  }
+
+  // Validate 1..4 aggregates (COUNT(*), COUNT, SUM, AVG) on fact columns only.
+  const size_t n_aggs = fusion->aggregates.size();
+  std::vector<SimpleAggKind> agg_kinds(n_aggs);
+  std::array<uint8_t, kMaxStarAggs> pax_agg_kind{};
+  std::array<slot_t, kMaxStarAggs> agg_fact_cols{};
+  for (size_t ai = 0; ai < n_aggs; ++ai) {
+    auto kind =
+        ClassifySimpleAgg(fusion->aggregates[ai], fusion->count_star[ai]);
+    if (!kind.has_value() || *kind == SimpleAggKind::kMin ||
+        *kind == SimpleAggKind::kMax) {
+      return std::optional<Relation>{};
+    }
+    agg_kinds[ai] = *kind;
+    if (fusion->count_star[ai]) {
+      pax_agg_kind[ai] = 0;
+    } else {
+      const Expression& ch = fusion->aggregates[ai]->Child();
+      if (!ch || ch->Type() != TypeTag::kColumnValue) {
+        return std::optional<Relation>{};
+      }
+      auto res = resolve_to_ar_col(ch->AsColumnValue().GetColumnName());
+      if (!res.has_value() || res->first != fact_ar) {
+        return std::optional<Relation>{};
+      }
+      const Column& ac = fact_table.GetSchema().GetColumn(res->second);
+      if (ac.IsUnsigned() ||
+          (ac.Type() != ValueType::kInt64 && ac.Type() != ValueType::kDouble)) {
+        return std::optional<Relation>{};
+      }
+      agg_fact_cols[ai] = res->second;
+      if (*kind == SimpleAggKind::kCount) {
+        pax_agg_kind[ai] = 1;
+      } else {
+        pax_agg_kind[ai] = (ac.Type() == ValueType::kDouble) ? 3 : 2;
+      }
+    }
+  }
+
+  // Validate optional local fact predicates: must be a single INT64 closed
+  // range (e.g. DS_INV `inv_quantity_on_hand BETWEEN 100 AND 500`).
+  bool has_local_range = false;
+  slot_t local_range_col = 0;
+  int64_t local_lo = std::numeric_limits<int64_t>::min();
+  int64_t local_hi = std::numeric_limits<int64_t>::max();
+  std::vector<IntegerPeekCompare> local_peeks;
+  if (!fact_local_preds.empty()) {
+    if (std::ranges::any_of(fact_local_preds, [](const Expression& e) {
+          return ContainsQuery(e);
+        })) {
+      return std::optional<Relation>{};
+    }
+    const CompiledScanFilter sf =
+        CompileScanFilter(fact_local_preds, relations[fact_idx].schema);
+    if (sf.compile_decided_reject || !sf.prefix_in.empty() ||
+        !sf.prebuilt_membership.empty() ||
+        !sf.prebuilt_scalar_compare.empty() ||
+        !sf.disjunctive_branches.empty() || !sf.residual.empty()) {
+      return std::optional<Relation>{};
+    }
+    local_peeks = BuildIntegerPeeks(sf, nullptr, fact_table.GetSchema());
+    if (local_peeks.size() != sf.simple.size() || local_peeks.empty()) {
+      return std::optional<Relation>{};
+    }
+    local_range_col = local_peeks[0].column;
+    const Column& lcol = fact_table.GetSchema().GetColumn(local_range_col);
+    if (lcol.IsUnsigned() ||
+        (lcol.Type() != ValueType::kInt64 && lcol.Type() != ValueType::kDate)) {
+      return std::optional<Relation>{};
+    }
+    for (const IntegerPeekCompare& pk : local_peeks) {
+      if (pk.column != local_range_col) {
+        return std::optional<Relation>{};
+      }
+      switch (pk.op) {
+        case BinaryOperation::kEquals:
+          local_lo = std::max(local_lo, pk.constant);
+          local_hi = std::min(local_hi, pk.constant);
+          break;
+        case BinaryOperation::kGreaterThanEquals:
+          local_lo = std::max(local_lo, pk.constant);
+          break;
+        case BinaryOperation::kGreaterThan:
+          if (pk.constant == std::numeric_limits<int64_t>::max()) {
+            local_lo = 1;
+            local_hi = 0;
+          } else {
+            local_lo = std::max(local_lo, pk.constant + 1);
+          }
+          break;
+        case BinaryOperation::kLessThanEquals:
+          local_hi = std::min(local_hi, pk.constant);
+          break;
+        case BinaryOperation::kLessThan:
+          if (pk.constant == std::numeric_limits<int64_t>::min()) {
+            local_lo = 1;
+            local_hi = 0;
+          } else {
+            local_hi = std::min(local_hi, pk.constant - 1);
+          }
+          break;
+        default:
+          return std::optional<Relation>{};
+      }
+    }
+    has_local_range = true;
+  }
+
+  // Materialize the small dimension tables and build PK-unique dense arrays
+  // (compact 1-bit bitset for semi-filter-only dims, or dense LUT for dims
+  // contributing group keys).
+  constexpr size_t kMaxSmallDimRows = 250000;
+  constexpr uint64_t kMaxSmallDimSpan = 4000000;
+  constexpr size_t kMaxDenseGroups = 131072;
+  constexpr uint32_t kAbsent = PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
+  for (DimEdge& de : dims) {
+    const Relation& drel = relations[active_rels[de.dim_ar]];
+    const size_t d_total = drel.TotalRows();
+    if (d_total > kMaxSmallDimRows) {
+      return std::optional<Relation>{};
+    }
+    if (d_total == 0) {
+      // Empty dimension -> empty grouped result.
+      std::vector<const Relation*> keep_rels;
+      for (size_t ar = 0; ar < n_active; ++ar) {
+        if (ar != fact_ar) keep_rels.push_back(&relations[active_rels[ar]]);
+      }
+      auto empty_or = EmitGroupedProjectionRelation(
+          context, full_active_schema, {}, {}, agg_kinds, std::nullopt, *fusion,
+          n_dims, 0, keep_rels);
+      if (!empty_or.HasValue()) {
+        return std::optional<Relation>{};
+      }
+      fusion->fired = true;
+      return std::optional<Relation>(empty_or.MoveValue());
+    }
+    int64_t min_pk = std::numeric_limits<int64_t>::max();
+    int64_t max_pk = std::numeric_limits<int64_t>::min();
+    de.pks.reserve(d_total);
+    const bool has_gkeys = !de.gkey_dim_cols.empty();
+    const bool single_varchar_gkey =
+        has_gkeys && de.gkey_dim_cols.size() == 1 &&
+        drel.schema.GetColumn(de.gkey_dim_cols[0]).Type() ==
+            ValueType::kVarChar;
+    if (has_gkeys) {
+      de.row_to_code.reserve(d_total);
+    } else {
+      de.unique_gkey_tuples.emplace_back();  // 1 constant code = 0
+    }
+    TransparentStringSlotMap str_map;
+    uint32_t str_null_code = kAbsent;
+    std::unordered_map<std::string, uint32_t> code_map;
+    if (single_varchar_gkey) {
+      str_map.reserve(std::min<size_t>(d_total, kMaxDenseGroups));
+    } else if (has_gkeys) {
+      code_map.reserve(std::min<size_t>(d_total, kMaxDenseGroups));
+    }
+    std::vector<Value> tuple(de.gkey_dim_cols.size());
+    bool bad = false;
+    ForEachRelationEntry(
+        drel, [&](const ColumnarChunk* chunk, const Row* r, size_t ri) -> bool {
+          int64_t pk = 0;
+          if (!ReadIntKeyFromEntry(chunk, r, ri, de.dim_pk_col, de.key_type,
+                                   &pk, &bad)) {
+            return !bad;
+          }
+          if (bad) {
+            return false;
+          }
+          min_pk = std::min(min_pk, pk);
+          max_pk = std::max(max_pk, pk);
+          de.pks.push_back(pk);
+          if (single_varchar_gkey) {
+            ReadColValueOrRow(chunk, r, ri, de.gkey_dim_cols[0], &tuple[0]);
+            if (tuple[0].IsNull()) {
+              if (str_null_code == kAbsent) {
+                str_null_code =
+                    static_cast<uint32_t>(de.unique_gkey_tuples.size());
+                de.unique_gkey_tuples.push_back({Value()});
+              }
+              de.row_to_code.push_back(str_null_code);
+            } else {
+              if (tuple[0].IsCaseInsensitive()) {
+                bad = true;
+                return false;
+              }
+              const std::string_view sv = tuple[0].value.varchar_value;
+              auto it = str_map.find(sv);
+              if (it == str_map.end()) {
+                const auto new_code =
+                    static_cast<uint32_t>(de.unique_gkey_tuples.size());
+                Value ov{std::string(sv)};
+                de.unique_gkey_tuples.push_back({std::move(ov)});
+                str_map.emplace(std::string(sv), new_code);
+                de.row_to_code.push_back(new_code);
+              } else {
+                de.row_to_code.push_back(it->second);
+              }
+            }
+          } else if (has_gkeys) {
+            for (size_t j = 0; j < de.gkey_dim_cols.size(); ++j) {
+              ReadColValueOrRow(chunk, r, ri, de.gkey_dim_cols[j], &tuple[j]);
+              if (tuple[j].IsCaseInsensitive() || tuple[j].IsInterval()) {
+                bad = true;
+                return false;
+              }
+            }
+            std::string enc = EncodeKeyTuple(tuple);
+            auto [it, ins] = code_map.emplace(
+                std::move(enc),
+                static_cast<uint32_t>(de.unique_gkey_tuples.size()));
+            if (ins) {
+              std::vector<Value> owned = tuple;
+              for (Value& v : owned) {
+                if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
+                    !v.value.varchar_value.empty()) {
+                  v.owned_data.assign(v.value.varchar_value);
+                  v.value.varchar_value = v.owned_data;
+                }
+              }
+              de.unique_gkey_tuples.push_back(std::move(owned));
+            }
+            de.row_to_code.push_back(it->second);
+          }
+          return true;
+        });
+    if (bad || de.pks.empty()) {
+      return std::optional<Relation>{};
+    }
+    const uint64_t span =
+        static_cast<uint64_t>(max_pk) - static_cast<uint64_t>(min_pk) + 1ULL;
+    if (span == 0 || span > kMaxSmallDimSpan) {
+      return std::optional<Relation>{};
+    }
+    de.min_pk = min_pk;
+    de.span = span;
+    if (!has_gkeys) {
+      // Compact 1-bit dense bitset (32x smaller than uint32_t LUT, keeps
+      // customer_demographics 1.92M span in 240 KiB L2 cache!).
+      de.dense_bits.assign(static_cast<size_t>((span + 63ULL) / 64ULL), 0ULL);
+      for (int64_t pk : de.pks) {
+        const uint64_t off =
+            static_cast<uint64_t>(pk) - static_cast<uint64_t>(min_pk);
+        const uint64_t bit = 1ULL << (off & 63ULL);
+        if ((de.dense_bits[static_cast<size_t>(off >> 6)] & bit) != 0ULL) {
+          return std::optional<Relation>{};  // duplicate PK
+        }
+        de.dense_bits[static_cast<size_t>(off >> 6)] |= bit;
+      }
+    } else {
+      de.dense_row_idx.assign(static_cast<size_t>(span), kAbsent);
+      for (size_t i = 0; i < de.pks.size(); ++i) {
+        const size_t off = static_cast<size_t>(
+            static_cast<uint64_t>(de.pks[i]) - static_cast<uint64_t>(min_pk));
+        if (de.dense_row_idx[off] != kAbsent) {
+          return std::optional<Relation>{};  // duplicate PK
+        }
+        de.dense_row_idx[off] = static_cast<uint32_t>(i);
+      }
+    }
+  }
+
+  // Order dimensions by ascending selectivity (`pks.size() / span`, tie-break
+  // smaller PK count) so the most selective filters evaluate first.
+  std::vector<size_t> dim_order(n_dims);
+  for (size_t i = 0; i < n_dims; ++i) dim_order[i] = i;
+  std::ranges::sort(dim_order, [&](size_t a, size_t b) {
+    const double sa = static_cast<double>(dims[a].pks.size()) /
+                      static_cast<double>(dims[a].span);
+    const double sb = static_cast<double>(dims[b].pks.size()) /
+                      static_cast<double>(dims[b].span);
+    if (sa != sb) return sa < sb;
+    return dims[a].pks.size() < dims[b].pks.size();
+  });
+
+  // Compute per-dimension group cardinalities, strides, and total dense groups.
+  std::vector<size_t> cards(n_dims, 1);
+  std::vector<size_t> strides(n_dims, 1);
+  size_t dense_total_groups = 1;
+  for (size_t di = n_dims; di-- > 0;) {
+    const size_t c = dims[dim_order[di]].unique_gkey_tuples.size();
+    if (c == 0 || dense_total_groups > kMaxDenseGroups / c) {
+      return std::optional<Relation>{};
+    }
+    cards[di] = c;
+    strides[di] = dense_total_groups;
+    dense_total_groups *= c;
+  }
+  if (dense_total_groups == 0 || dense_total_groups > kMaxDenseGroups) {
+    return std::optional<Relation>{};
+  }
+
+  // Build 1-hop scaled LUTs (only for dimensions with group keys;
+  // semi-filter-only dims use their compact 1-bit `dense_bits`) and
+  // RuntimeFilterGroups for block-level ZoneMap pruning.
+  std::vector<std::vector<uint32_t>> luts(n_dims);
+  std::vector<std::shared_ptr<const RuntimeFilterGroup>> rf_ptrs(n_dims);
+  for (size_t di = 0; di < n_dims; ++di) {
+    const DimEdge& de = dims[dim_order[di]];
+    if (!de.gkey_dim_cols.empty()) {
+      luts[di].assign(de.dense_row_idx.size(), kAbsent);
+      for (size_t i = 0; i < luts[di].size(); ++i) {
+        const uint32_t ri = de.dense_row_idx[i];
+        if (ri != kAbsent) {
+          luts[di][i] = static_cast<uint32_t>(de.row_to_code[ri] * strides[di]);
+        }
+      }
+    }
+    rf_ptrs[di] = RuntimeFilterBuilder::FromKeys(de.pks);
+  }
+
+  // Pre-filter blocks by ZoneMap so contiguous date-sorted ranges (e.g.
+  // DS_Q07 `d_year=2000` ~175 blocks, DS_Q52 `d_moy=11` ~18 blocks) are split
+  // evenly across ALL worker threads instead of starving 6-7 idle threads!
+  const uint32_t total_blocks = fact_tlcs->BlockCount();
+  std::vector<uint32_t> active_blocks;
+  active_blocks.reserve(total_blocks);
+  for (uint32_t b = 0; b < total_blocks; ++b) {
+    bool block_ok = true;
+    for (size_t di = 0; di < n_dims; ++di) {
+      if (!fact_tlcs->BlockMatchesZoneMaps(
+              b, (di == 0 && !local_peeks.empty()) ? &local_peeks : nullptr,
+              rf_ptrs[di].get(), dims[dim_order[di]].fact_col)) {
+        block_ok = false;
+        break;
+      }
+    }
+    if (block_ok) {
+      active_blocks.push_back(b);
+    }
+  }
+  if (active_blocks.empty()) {
+    std::vector<const Relation*> keep_rels;
+    for (size_t ar = 0; ar < n_active; ++ar) {
+      if (ar != fact_ar) keep_rels.push_back(&relations[active_rels[ar]]);
+    }
+    auto empty_or = EmitGroupedProjectionRelation(
+        context, full_active_schema, {}, {}, agg_kinds, std::nullopt, *fusion,
+        n_dims, 0, keep_rels);
+    if (!empty_or.HasValue()) {
+      return std::optional<Relation>{};
+    }
+    fusion->fired = true;
+    return std::optional<Relation>(empty_or.MoveValue());
+  }
+
+  const size_t workers = ParallelWorkerCount(active_blocks.size());
+  struct WorkerAgg {
+    std::vector<uint8_t> seen;
+    std::array<std::vector<uint64_t>, kMaxStarAggs> cnt;
+    std::array<std::vector<__int128>, kMaxStarAggs> sum_i;
+    std::array<std::vector<__int128>, kMaxStarAggs> pos_i;
+    std::array<std::vector<__int128>, kMaxStarAggs> neg_i;
+    std::array<std::vector<double>, kMaxStarAggs> sum_d;
+    uint64_t matched{0};
+  };
+  std::vector<WorkerAgg> locals(workers);
+
+  const bool local_same_as_agg0 = has_local_range && pax_agg_kind[0] != 0 &&
+                                  local_range_col == agg_fact_cols[0];
+  std::atomic<bool> failed{false};
+
+  auto to_col_ref = [](const TlcsFile::MmapPaxNativeColumn& mc)
+      -> PaxCompressedJit::CompressedColRef {
+    PaxCompressedJit::CompressedColRef ref;
+    if (mc.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
+      ref.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+    } else if (mc.encoding == TlcsColumnEncoding::kFor) {
+      ref.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+    } else {
+      ref.kind = PaxCompressedJit::CompressedColRef::Kind::kNarrowDict;
+      if (mc.dict != nullptr) {
+        auto ent = mc.dict->IntEntries();
+        ref.dict_entries = ent.data();
+        ref.dict_size = ent.size();
+      }
+    }
+    ref.raw_bytes = mc.raw_bytes;
+    ref.nulls_bytes = mc.nulls_bytes;
+    ref.for_base = mc.for_base;
+    ref.for_width = mc.for_width;
+    ref.const_code = mc.const_code;
+    ref.is_const_code = mc.is_const_code;
+    ref.has_null = mc.has_null;
+    return ref;
+  };
+
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) -> Status {
+    const size_t i_begin = (active_blocks.size() * w) / workers;
+    const size_t i_end = (active_blocks.size() * (w + 1)) / workers;
+    if (i_begin >= i_end) return Status::kSuccess;
+
+    // Parallelize accumulator allocation + zero-fill across workers (avoids
+    // ~12ms serial page-fault storm on high-group queries like DS_Q07 51K).
+    WorkerAgg& wl = locals[w];
+    wl.seen.assign(dense_total_groups, 0);
+    PaxCompressedJit::Star2DimAggState st;
+    st.seen = wl.seen.data();
+    for (size_t ai = 0; ai < n_aggs; ++ai) {
+      wl.cnt[ai].assign(dense_total_groups, 0);
+      st.cnt[ai] = wl.cnt[ai].data();
+      if (pax_agg_kind[ai] == 2) {
+        wl.sum_i[ai].assign(dense_total_groups, 0);
+        wl.pos_i[ai].assign(dense_total_groups, 0);
+        wl.neg_i[ai].assign(dense_total_groups, 0);
+        st.sum_i[ai] = wl.sum_i[ai].data();
+        st.pos_i[ai] = wl.pos_i[ai].data();
+        st.neg_i[ai] = wl.neg_i[ai].data();
+      } else if (pax_agg_kind[ai] == 3) {
+        wl.sum_d[ai].assign(dense_total_groups, 0.0);
+        st.sum_d[ai] = wl.sum_d[ai].data();
+      }
+    }
+
+    // Slots: [0..kMaxStarDims) = dims, [kMaxStarDims] = local_range,
+    //        [kMaxStarDims+1 .. kMaxStarDims+kMaxStarAggs] = aggs.
+    constexpr size_t kMaxCols = kMaxStarDims + 1 + kMaxStarAggs;
+    std::array<TlcsFile::MmapPaxNativeColumn, kMaxCols> mcols;
+    std::array<std::vector<uint8_t>, kMaxCols> d_scratch;
+    std::array<std::vector<uint8_t>, kMaxCols> n_scratch;
+    TlcsFile::MmapReadContext read_ctx;
+
+    for (size_t bi = i_begin; bi < i_end; ++bi) {
+      const uint32_t b = active_blocks[bi];
+      if (failed.load(std::memory_order_relaxed)) {
+        return Status::kSuccess;
+      }
+      for (size_t di = 0; di < n_dims; ++di) {
+        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
+                b, dims[dim_order[di]].fact_col, &mcols[di], &d_scratch[di],
+                &n_scratch[di], &read_ctx)) {
+          failed.store(true, std::memory_order_relaxed);
+          return Status::kSuccess;
+        }
+      }
+      const uint32_t rc = mcols[0].row_count;
+      if (rc == 0) continue;
+
+      PaxCompressedJit::Star2DimAggSpec spec;
+      const DimEdge& de0 = dims[dim_order[0]];
+      spec.fk0 = to_col_ref(mcols[0]);
+      spec.min0 = de0.min_pk;
+      spec.span0 = de0.span;
+      spec.lut0 = luts[0].empty() ? nullptr : luts[0].data();
+      spec.bits0 = luts[0].empty() ? de0.dense_bits.data() : nullptr;
+
+      const DimEdge& de1 = dims[dim_order[1]];
+      spec.fk1 = to_col_ref(mcols[1]);
+      spec.min1 = de1.min_pk;
+      spec.span1 = de1.span;
+      spec.lut1 = luts[1].empty() ? nullptr : luts[1].data();
+      spec.bits1 = luts[1].empty() ? de1.dense_bits.data() : nullptr;
+
+      spec.num_extra_dims = static_cast<uint32_t>(n_dims - 2);
+      for (size_t di = 2; di < n_dims; ++di) {
+        const DimEdge& dei = dims[dim_order[di]];
+        auto& ed = spec.extra_dims[di - 2];
+        ed.fk = to_col_ref(mcols[di]);
+        ed.min_pk = dei.min_pk;
+        ed.span = dei.span;
+        ed.lut = luts[di].empty() ? nullptr : luts[di].data();
+        ed.bits = luts[di].empty() ? dei.dense_bits.data() : nullptr;
+      }
+
+      spec.has_local_range = has_local_range;
+      spec.local_range_same_as_agg0 = local_same_as_agg0;
+      spec.local_lo = local_lo;
+      spec.local_hi = local_hi;
+      spec.num_aggs = static_cast<uint32_t>(n_aggs);
+      spec.agg_kind = pax_agg_kind;
+      spec.dense_groups = static_cast<uint32_t>(dense_total_groups);
+
+      if (has_local_range && !local_same_as_agg0) {
+        constexpr size_t kLocSlot = kMaxStarDims;
+        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
+                b, local_range_col, &mcols[kLocSlot], &d_scratch[kLocSlot],
+                &n_scratch[kLocSlot], &read_ctx)) {
+          failed.store(true, std::memory_order_relaxed);
+          return Status::kSuccess;
+        }
+        spec.local_range_col = to_col_ref(mcols[kLocSlot]);
+      }
+      for (size_t ai = 0; ai < n_aggs; ++ai) {
+        if (pax_agg_kind[ai] == 0) continue;
+        const size_t slot_i = kMaxStarDims + 1 + ai;
+        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
+                b, agg_fact_cols[ai], &mcols[slot_i], &d_scratch[slot_i],
+                &n_scratch[slot_i], &read_ctx)) {
+          failed.store(true, std::memory_order_relaxed);
+          return Status::kSuccess;
+        }
+        spec.agg_cols[ai] = to_col_ref(mcols[slot_i]);
+      }
+
+      if (!PaxCompressedJit::FusedStar2DimAggBlock(rc, spec, &st)) {
+        failed.store(true, std::memory_order_relaxed);
+        return Status::kSuccess;
+      }
+    }
+    wl.matched = st.matched_rows;
+    return Status::kSuccess;
+  }));
+
+  if (failed.load(std::memory_order_relaxed)) {
+    return std::optional<Relation>{};
+  }
+
+  // Build compact group-key-only schema for representative rows so high-group
+  // queries (e.g. DS_Q07 39K groups across 101 total star columns) allocate
+  // O(n_gkeys) Values per group instead of O(101) Values per group.
+  std::vector<Column> compact_cols;
+  compact_cols.reserve(n_gkeys);
+  std::vector<std::vector<size_t>> dim_gkey_compact_slot(n_dims);
+  for (size_t di = 0; di < n_dims; ++di) {
+    const DimEdge& de = dims[dim_order[di]];
+    dim_gkey_compact_slot[di].reserve(de.gkey_dim_cols.size());
+    for (slot_t dc : de.gkey_dim_cols) {
+      dim_gkey_compact_slot[di].push_back(compact_cols.size());
+      compact_cols.push_back(
+          full_active_schema.GetColumn(ar_schema_offset[de.dim_ar] + dc));
+    }
+  }
+  const Schema compact_gkey_schema("star_gkey", std::move(compact_cols));
+  const bool use_compact_rep =
+      fusion->having == nullptr &&
+      std::ranges::all_of(fusion->select_items, [&](const Expression& item) {
+        if (!item) return false;
+        if (item->Type() == TypeTag::kAggregateExp) return true;
+        if (item->Type() == TypeTag::kColumnValue) {
+          return LocalColumnOffset(compact_gkey_schema,
+                                   item->AsColumnValue().GetColumnName())
+              .has_value();
+        }
+        return false;
+      });
+  const Schema& rep_schema =
+      use_compact_rep ? compact_gkey_schema : full_active_schema;
+  const size_t rep_col_count = rep_schema.ColumnCount();
+
+  // Merge worker-local dense group accumulators into final rows.
+  uint64_t total_matched = 0;
+  for (const auto& wl : locals) {
+    total_matched += wl.matched;
+  }
+
+  std::vector<const Relation*> keep_rels;
+  keep_rels.reserve(n_dims);
+  for (size_t ar = 0; ar < n_active; ++ar) {
+    if (ar != fact_ar) keep_rels.push_back(&relations[active_rels[ar]]);
+  }
+
+  // Zero-intermediate direct emission when every SELECT item is a bare group
+  // key or bare aggregate and there is no HAVING or output_sink. Eliminates
+  // 2x heap allocations (`final_rep_rows` + `final_group_aggs`) on high-group
+  // queries like DS_Q07 (39K groups).
+  if (use_compact_rep && fusion->output_sink == nullptr) {
+    struct DirectOutItem {
+      bool is_agg{false};
+      size_t dim_i{0};
+      size_t key_j{0};
+      size_t agg_i{0};
+    };
+    const size_t ncols = fusion->select_items.size();
+    std::vector<DirectOutItem> out_map;
+    out_map.reserve(ncols);
+    bool map_ok = true;
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      const Expression& se = fusion->select_items[ci];
+      if (se->Type() == TypeTag::kAggregateExp) {
+        const AggregateExpression* ptr = &se->AsAggregateExpression();
+        size_t found = SIZE_MAX;
+        for (size_t ai = 0; ai < n_aggs; ++ai) {
+          if (fusion->aggregates[ai] == ptr) {
+            found = ai;
+            break;
+          }
+        }
+        if (found == SIZE_MAX) {
+          map_ok = false;
+          break;
+        }
+        out_map.push_back(DirectOutItem{.is_agg = true, .agg_i = found});
+      } else {
+        const auto off = LocalColumnOffset(compact_gkey_schema,
+                                           se->AsColumnValue().GetColumnName());
+        if (!off.has_value()) {
+          map_ok = false;
+          break;
+        }
+        bool found_slot = false;
+        for (size_t di = 0; di < n_dims && !found_slot; ++di) {
+          for (size_t j = 0; j < dim_gkey_compact_slot[di].size(); ++j) {
+            if (dim_gkey_compact_slot[di][j] == static_cast<size_t>(*off)) {
+              out_map.push_back(
+                  DirectOutItem{.is_agg = false, .dim_i = di, .key_j = j});
+              found_slot = true;
+              break;
+            }
+          }
+        }
+        if (!found_slot) {
+          map_ok = false;
+          break;
+        }
+      }
+    }
+    if (map_ok) {
+      std::vector<Column> out_cols;
+      out_cols.reserve(ncols);
+      for (size_t i = 0; i < ncols; ++i) {
+        const std::string name =
+            i < fusion->select_names.size() && !fusion->select_names[i].empty()
+                ? fusion->select_names[i]
+                : "col_" + std::to_string(i);
+        out_cols.emplace_back(name, ValueType::kNull);
+      }
+      std::vector<ColumnTypeTracker> col_tracks(ncols);
+      Relation out(context.execution_runtime());
+      std::array<AggSlotState, kMaxStarAggs> merged{};
+      std::array<size_t, kMaxStarDims> dim_codes{};
+      size_t out_groups = 0;
+      for (size_t gid = 0; gid < dense_total_groups; ++gid) {
+        bool any = false;
+        for (const auto& wl : locals) {
+          if (!wl.seen.empty() && wl.seen[gid] != 0U) {
+            any = true;
+            break;
+          }
+        }
+        if (!any) continue;
+        for (size_t ai = 0; ai < n_aggs; ++ai) {
+          merged[ai] = AggSlotState{};
+        }
+        for (const auto& wl : locals) {
+          if (wl.seen.empty() || wl.seen[gid] == 0U) continue;
+          for (size_t ai = 0; ai < n_aggs; ++ai) {
+            AggSlotState part;
+            part.count = wl.cnt[ai][gid];
+            if (pax_agg_kind[ai] == 2 && part.count > 0) {
+              part.numeric_mode = 1;
+              part.sum_i128 = wl.sum_i[ai][gid];
+              part.pos_i128 = wl.pos_i[ai][gid];
+              part.neg_i128 = wl.neg_i[ai][gid];
+            } else if (pax_agg_kind[ai] == 3 && part.count > 0) {
+              part.numeric_mode = 2;
+              part.sum_dbl = wl.sum_d[ai][gid];
+            }
+            if (!MergeAggSlot(&merged[ai], part, agg_kinds[ai], 1)) {
+              return std::optional<Relation>{};
+            }
+          }
+        }
+        size_t rem = gid;
+        for (size_t di = 0; di < n_dims; ++di) {
+          dim_codes[di] = rem / strides[di];
+          rem %= strides[di];
+        }
+        Row out_row;
+        out_row.values_.reserve(ncols);
+        for (size_t ci = 0; ci < ncols; ++ci) {
+          Value cell;
+          if (out_map[ci].is_agg) {
+            const size_t ai = out_map[ci].agg_i;
+            if (!FinishAggSlot(merged[ai], agg_kinds[ai], &cell)) {
+              return std::optional<Relation>{};
+            }
+          } else {
+            const size_t di = out_map[ci].dim_i;
+            const DimEdge& de = dims[dim_order[di]];
+            cell = de.unique_gkey_tuples[dim_codes[di]][out_map[ci].key_j];
+          }
+          col_tracks[ci].Observe(cell);
+          out_row.values_.push_back(std::move(cell));
+        }
+        out.AddRow(std::move(out_row));
+        ++out_groups;
+      }
+      const bool all_uniform = ColumnTypeTracker::FinalizeColumns(
+          std::span<const std::vector<ColumnTypeTracker>>(&col_tracks, 1),
+          out_cols);
+      out.schema = Schema("", std::move(out_cols));
+      RETURN_IF_FAIL(out.FinishSpill());
+      RETURN_IF_FAIL(out.GetStatus());
+      out.uniform_cell_types =
+          !out.HasSpill() && all_uniform && !out.rows.empty();
+      if (fusion->columnar_output && !out.HasSpill() && !out.rows.empty()) {
+        ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, built,
+                         BuildColumnarTableFromRows(out.schema, out.rows));
+        out.SetColumnarTable(std::move(built), all_uniform);
+      }
+      for (const Relation* kr : keep_rels) {
+        if (kr != nullptr) {
+          RetainColumnarKeepalives(context, *kr);
+        }
+      }
+      out.hash_joins = n_dims;
+      out.in_memory_hash_joins = n_dims;
+      out.join_comparisons = total_matched;
+      out.peak_intermediate_rows = out.TotalRows();
+      if (context.execution_runtime() != nullptr) {
+        ++context.execution_runtime()->grouped_join_fusions;
+      }
+      fusion->fired = true;
+      if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+        std::fprintf(stderr,
+                     "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
+                     "blocks=%zu/%u groups=%zu matched=%llu\n",
+                     n_dims, n_aggs, active_blocks.size(), total_blocks,
+                     out_groups,
+                     static_cast<unsigned long long>(total_matched));
+      }
+      return std::optional<Relation>(std::move(out));
+    }
+  }
+
+  std::vector<Row> final_rep_rows;
+  std::vector<std::vector<AggSlotState>> final_group_aggs;
+  for (size_t gid = 0; gid < dense_total_groups; ++gid) {
+    bool any = false;
+    for (const auto& wl : locals) {
+      if (!wl.seen.empty() && wl.seen[gid] != 0U) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) continue;
+    std::vector<AggSlotState> merged(n_aggs);
+    for (const auto& wl : locals) {
+      if (wl.seen.empty() || wl.seen[gid] == 0U) continue;
+      for (size_t ai = 0; ai < n_aggs; ++ai) {
+        AggSlotState part;
+        part.count = wl.cnt[ai][gid];
+        if (pax_agg_kind[ai] == 2 && part.count > 0) {
+          part.numeric_mode = 1;
+          part.sum_i128 = wl.sum_i[ai][gid];
+          part.pos_i128 = wl.pos_i[ai][gid];
+          part.neg_i128 = wl.neg_i[ai][gid];
+        } else if (pax_agg_kind[ai] == 3 && part.count > 0) {
+          part.numeric_mode = 2;
+          part.sum_dbl = wl.sum_d[ai][gid];
+        }
+        if (!MergeAggSlot(&merged[ai], part, agg_kinds[ai], 1)) {
+          return std::optional<Relation>{};
+        }
+      }
+    }
+    Row rep{std::vector<Value>(rep_col_count)};
+    size_t rem = gid;
+    for (size_t di = 0; di < n_dims; ++di) {
+      const size_t code = rem / strides[di];
+      rem %= strides[di];
+      const DimEdge& de = dims[dim_order[di]];
+      for (size_t j = 0; j < de.gkey_dim_cols.size(); ++j) {
+        const size_t dst_slot =
+            use_compact_rep
+                ? dim_gkey_compact_slot[di][j]
+                : (ar_schema_offset[de.dim_ar] + de.gkey_dim_cols[j]);
+        rep.values_[dst_slot] = de.unique_gkey_tuples[code][j];
+      }
+    }
+    EnsureOwnedStringValues(&rep);
+    final_rep_rows.push_back(std::move(rep));
+    final_group_aggs.push_back(std::move(merged));
+  }
+
+  auto result_or = EmitGroupedProjectionRelation(
+      context, rep_schema, final_rep_rows, final_group_aggs, agg_kinds,
+      std::nullopt, *fusion, n_dims, total_matched, keep_rels);
+  if (!result_or.HasValue()) {
+    if (!IsEagerFallbackStatus(result_or.GetStatus())) {
+      return result_or.GetStatus();
+    }
+    return std::optional<Relation>{};
+  }
+  fusion->fired = true;
+  if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+    std::fprintf(stderr,
+                 "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
+                 "blocks=%zu/%u groups=%zu matched=%llu\n",
+                 n_dims, n_aggs, active_blocks.size(), total_blocks,
+                 final_rep_rows.size(),
+                 static_cast<unsigned long long>(total_matched));
+  }
   return std::optional<Relation>(result_or.MoveValue());
 }
 
