@@ -1901,4 +1901,73 @@ TEST(BatchNestedLoopJoinTest, HonorsStatementTimeout) {
   EXPECT_EQ(join.GetStatus(), Status::kQueryCanceled);
 }
 
+TEST(SharedBuildParallelHashJoinTest, MatchesArrayKeysContainingNaN) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value nan_array = Value::Array({Value(nan)}, "FLOAT64");
+  const std::vector<Row> left_rows{Row({nan_array, Value(int64_t{1})})};
+  const std::vector<Row> right_rows{Row({nan_array, Value(int64_t{2})})};
+  SharedBuildParallelHashJoin join(
+      std::make_shared<ValuesExecutor>(left_rows), {0},
+      std::make_shared<ValuesExecutor>(right_rows), {0}, 2, JoinKind::kInner);
+
+  std::vector<Row> result;
+  Row row;
+  while (join.Next(&row, nullptr)) {
+    result.push_back(row);
+  }
+
+  EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(result.size(), 1U);
+  EXPECT_EQ(result[0][1], Value(int64_t{1}));
+  EXPECT_EQ(result[0][3], Value(int64_t{2}));
+}
+
+TEST(SharedBuildParallelHashJoinTest, FoldsCaseInsensitiveVarCharKeys) {
+  const std::vector<Row> left_rows{
+      Row({Value("A").WithCollation(2), Value(int64_t{1})}),
+      Row({Value("B"), Value(int64_t{3})})};
+  const std::vector<Row> right_rows{
+      Row({Value("a").WithCollation(2), Value(int64_t{2})}),
+      Row({Value("b").WithCollation(2), Value(int64_t{4})})};
+  SharedBuildParallelHashJoin join(
+      std::make_shared<ValuesExecutor>(left_rows), {0},
+      std::make_shared<ValuesExecutor>(right_rows), {0}, 2, JoinKind::kInner);
+
+  std::vector<Row> result;
+  Row row;
+  while (join.Next(&row, nullptr)) {
+    result.push_back(row);
+  }
+
+  EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(result.size(), 2U);
+}
+
+TEST(ParallelAggregationTest, Int64SumDetectsRowOrderOverflowCancelingInBatch) {
+  std::vector<Row> rows;
+  rows.reserve(1028);
+  rows.emplace_back(
+      std::vector<Value>{Value(std::numeric_limits<int64_t>::max() - 1)});
+  for (int i = 0; i < 1023; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(int64_t{0})});
+  }
+  rows.emplace_back(std::vector<Value>{Value(int64_t{1})});
+  rows.emplace_back(std::vector<Value>{Value(int64_t{1})});
+  rows.emplace_back(std::vector<Value>{Value(int64_t{-2})});
+  rows.emplace_back(std::vector<Value>{Value(int64_t{0})});
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  ParallelAggregationExecutor parallel(
+      std::make_shared<ValuesExecutor>(rows), schema,
+      std::vector<NamedExpression>{NamedExpression(
+          "s",
+          AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")))},
+      1);
+
+  Row row;
+  const bool produced = parallel.Next(&row, nullptr);
+
+  EXPECT_FALSE(produced);
+  EXPECT_EQ(parallel.GetStatus(), Status::kIsInfinity);
+}
+
 }  // namespace tinylamb

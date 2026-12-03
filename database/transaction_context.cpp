@@ -120,31 +120,36 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     std::unordered_map<std::string, std::shared_ptr<TableStatistics>> entries;
   };
   thread_local ThreadStatsCache cache;
-  const uint64_t owner_id = catalog_->CatalogInstanceId();
-  const uint64_t epoch = catalog_->CatalogEpoch();
-  const uint64_t snapshot = txn_.SnapshotTimestamp();
-  // The live epoch can advance while this transaction still sees older
-  // catalog rows. Cache each read under the catalog instance identity and
-  // snapshot that produced it so address reuse across destroyed catalogs
-  // cannot serve stale entries.
-  if (cache.owner != catalog_ || cache.owner_id != owner_id ||
-      cache.epoch != epoch || cache.snapshot != snapshot) {
-    cache.owner = catalog_;
-    cache.owner_id = owner_id;
-    cache.epoch = epoch;
-    cache.snapshot = snapshot;
-    cache.entries.clear();
-  }
-  if (const auto cached = cache.entries.find(name);
-      cached != cache.entries.end()) {
-    std::scoped_lock lock(cache_mutex_);
-    auto result = stats_.emplace(name, cached->second);
-    return result.first->second;
+  const bool catalog_dirty = txn_.IsCatalogDirty();
+  if (!catalog_dirty) {
+    const uint64_t owner_id = catalog_->CatalogInstanceId();
+    const uint64_t epoch = catalog_->CatalogEpoch();
+    const uint64_t snapshot = txn_.SnapshotTimestamp();
+    // The live epoch can advance while this transaction still sees older
+    // catalog rows. Cache each read under the catalog instance identity and
+    // snapshot that produced it so address reuse across destroyed catalogs
+    // cannot serve stale entries.
+    if (cache.owner != catalog_ || cache.owner_id != owner_id ||
+        cache.epoch != epoch || cache.snapshot != snapshot) {
+      cache.owner = catalog_;
+      cache.owner_id = owner_id;
+      cache.epoch = epoch;
+      cache.snapshot = snapshot;
+      cache.entries.clear();
+    }
+    if (const auto cached = cache.entries.find(name);
+        cached != cache.entries.end()) {
+      std::scoped_lock lock(cache_mutex_);
+      auto result = stats_.emplace(name, cached->second);
+      return result.first->second;
+    }
   }
   ASSIGN_OR_RETURN(TableStatistics, tbl,
                    catalog_->GetStatistics(*this, table_name));
   auto shared = std::make_shared<TableStatistics>(std::move(tbl));
-  cache.entries.emplace(name, shared);
+  if (!catalog_dirty) {
+    cache.entries.emplace(name, shared);
+  }
   std::scoped_lock lock(cache_mutex_);
   auto result = stats_.emplace(name, std::move(shared));
   return result.first->second;

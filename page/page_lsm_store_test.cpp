@@ -26,7 +26,8 @@ void* operator new(std::size_t bytes) {
   if (allocations_before_failure > 0) {
     --allocations_before_failure;
   }
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): global operator new.
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
+  // global operator new.
   if (void* result = std::malloc(bytes == 0 ? 1 : bytes)) {
     return result;
   }
@@ -34,11 +35,13 @@ void* operator new(std::size_t bytes) {
 }
 
 void operator delete(void* ptr) noexcept {
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): paired global delete.
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
+  // paired global delete.
   std::free(ptr);
 }
 void operator delete(void* ptr, std::size_t /*unused*/) noexcept {
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): paired sized delete.
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
+  // paired sized delete.
   std::free(ptr);
 }
 
@@ -104,8 +107,9 @@ TEST(LsmBlockCacheTest, AllocationFailureReturnsStatusAndLeavesCacheUsable) {
     SCOPED_TRACE(fail_after);
     LsmBlockCache cache;
     auto attempted = [&] {
-      struct ResetFailure {  // NOLINT(cppcoreguidelines-special-member-functions):
-                             // scope-owned cleanup.
+      struct
+          ResetFailure {  // NOLINT(cppcoreguidelines-special-member-functions):
+                          // scope-owned cleanup.
         ~ResetFailure() { allocations_before_failure = -1; }
       } reset_failure;
       allocations_before_failure = fail_after;
@@ -146,6 +150,98 @@ TEST(LsmRunCursorTest, CurrentOnInvalidCursorYieldsEmptyEntry) {
   EXPECT_TRUE(entry.key.empty());
   EXPECT_TRUE(entry.value.empty());
   EXPECT_FALSE(entry.deleted);
+}
+
+TEST(LsmBlockCacheTest,
+     RejectedNormalAndEmergencyReserveDoesNotRefundOtherOwnerBytes) {
+  struct TempRun {  // NOLINT(cppcoreguidelines-special-member-functions):
+                    // scope-owned cleanup.
+    int fd = platform::OpenUnlinkedTempFile();
+    ~TempRun() {
+      if (fd >= 0) {
+        platform::CloseFile(fd);
+      }
+    }
+  } run;
+  ASSERT_GE(run.fd, 0);
+  std::mutex file_mu;
+  uint64_t end = 0;
+  uint64_t count = 0;
+  bool tombstones = false;
+  std::vector<LsmRunBlockMeta> blocks;
+  bool wrote = false;
+  const std::string payload(512, 'x');
+  ASSERT_EQ(WriteLsmRunStream(
+                run.fd, file_mu, &end,
+                [&](LsmRunEntry* entry) {
+                  if (wrote) {
+                    return false;
+                  }
+                  *entry = LsmRunEntry{.key = "k", .value = payload};
+                  wrote = true;
+                  return true;
+                },
+                &blocks, &count, &tombstones),
+            Status::kSuccess);
+  ASSERT_EQ(blocks.size(), 1U);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t initial_storage = budget.StorageUsed();
+  const size_t other_owner_bytes = 4096;
+  const size_t target_cap = initial_storage + other_owner_bytes;
+  budget.SetStoragePoolLimitForTest(target_cap);
+  const bool reserved_other =
+      budget.TryReserve(MemoryPoolKind::kStorage, other_owner_bytes,
+                        /*respect_soft_limit=*/false);
+  const size_t emergency_fill =
+      budget.EmergencyLimit() > budget.EmergencyUsed()
+          ? budget.EmergencyLimit() - budget.EmergencyUsed()
+          : 0;
+  const bool reserved_emergency =
+      emergency_fill > 0 &&
+      budget.ReserveEmergency(MemoryPoolKind::kStorage, emergency_fill);
+  struct RestoreBudget {  // NOLINT(cppcoreguidelines-special-member-functions):
+                          // scope-owned cleanup.
+    ProcessMemoryBudget& b;
+    bool rel_other;
+    size_t other_bytes;
+    bool rel_em;
+    size_t em_bytes;
+    ~RestoreBudget() {
+      if (rel_em) {
+        b.ReleaseEmergency(MemoryPoolKind::kStorage, em_bytes);
+      }
+      if (rel_other) {
+        b.Release(MemoryPoolKind::kStorage, other_bytes);
+      }
+      b.SetStoragePoolLimitForTest(0);
+    }
+  } restore{.b = budget,
+            .rel_other = reserved_other,
+            .other_bytes = other_owner_bytes,
+            .rel_em = reserved_emergency,
+            .em_bytes = emergency_fill};
+  ASSERT_TRUE(reserved_other);
+  const size_t baseline_storage = budget.StorageUsed();
+  ASSERT_GE(baseline_storage, target_cap);
+
+  LsmBlockCache cache;
+  const auto loaded = cache.GetOrLoad(run.fd, file_mu, 1, 0, blocks.front(),
+                                      64 << 10, /*populate_cache=*/true);
+  ASSERT_TRUE(loaded.HasValue()) << loaded.GetStatus();
+  ASSERT_GT(cache.CachedBytes(), 0U);
+  EXPECT_EQ(budget.StorageUsed(), baseline_storage);
+
+  cache.EvictToTarget(0);
+  EXPECT_EQ(cache.CachedBytes(), 0U);
+  EXPECT_EQ(budget.StorageUsed(), baseline_storage);
+
+  const auto loaded2 = cache.GetOrLoad(run.fd, file_mu, 1, 0, blocks.front(),
+                                       64 << 10, /*populate_cache=*/true);
+  ASSERT_TRUE(loaded2.HasValue()) << loaded2.GetStatus();
+  cache.Clear();
+  EXPECT_EQ(cache.CachedBytes(), 0U);
+  EXPECT_EQ(budget.StorageUsed(), baseline_storage);
 }
 
 }  // namespace

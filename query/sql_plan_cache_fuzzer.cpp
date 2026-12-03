@@ -209,9 +209,28 @@ constexpr const char* kDdl = "CREATE TABLE t (u INT64, k INT64, a INT64);";
 
 // Executes the setup script on a throwaway ScopedDb database (the scope
 // deletes the .db/.log files when the iteration ends).  Returns false if the
-// engine rejected anything (caller skips the iteration).
-bool BuildDatabase(const std::vector<std::string>& setup, ScopedDb* out) {
+// engine rejected anything; `*disk_space_error` is set when host volume
+// pressure (ENOSPC / NoSpace) caused the failure so callers skip instead of
+// recording a bogus finding.
+bool BuildDatabase(const std::vector<std::string>& setup, ScopedDb* out,
+                   bool* disk_space_error = nullptr,
+                   std::string* error_detail = nullptr) {
+  if (disk_space_error != nullptr) {
+    *disk_space_error = false;
+  }
   if (out == nullptr || !*out) {
+    if (out != nullptr) {
+      const Status st = out->last_reopen_status();
+      const std::string text = ToString(st);
+      if (st == Status::kNoSpace || IsHostDiskSpaceError(text)) {
+        if (disk_space_error != nullptr) {
+          *disk_space_error = true;
+        }
+      }
+      if (error_detail != nullptr) {
+        *error_detail = text;
+      }
+    }
     return false;
   }
   TransactionContext ctx = (*out)->BeginContext();
@@ -223,7 +242,20 @@ bool BuildDatabase(const std::vector<std::string>& setup, ScopedDb* out) {
   // A failed commit (e.g. WAL write error under disk pressure) leaves the
   // tables empty; reporting mirror mismatches against that state would be a
   // false positive, so skip the iteration instead.
-  return ctx.txn_.PreCommit() == Status::kSuccess;
+  const Status commit_status = ctx.txn_.PreCommit();
+  if (commit_status != Status::kSuccess) {
+    const std::string text = ToString(commit_status);
+    if (commit_status == Status::kNoSpace || IsHostDiskSpaceError(text)) {
+      if (disk_space_error != nullptr) {
+        *disk_space_error = true;
+      }
+    }
+    if (error_detail != nullptr) {
+      *error_detail = text;
+    }
+    return false;
+  }
+  return true;
 }
 
 std::vector<std::vector<std::vector<Value>>> ExecuteAll(
@@ -370,11 +402,17 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
 
   // ---- Phase 1+2: fresh DB, miss then hit. ----
   ScopedDb db_a("sql_plancache_fuzz");
-  if (!BuildDatabase(t.setup, &db_a)) {
-    if (verbose) {
-      std::cerr << "[plancache_fuzz][skip-setup]\n";
+  bool setup_disk_space = false;
+  std::string setup_err;
+  if (!BuildDatabase(t.setup, &db_a, &setup_disk_space, &setup_err)) {
+    if (setup_disk_space) {
+      return "";
     }
-    return "[PLANCACHE FUZZ SETUP ERROR] db_a";
+    if (verbose) {
+      std::cerr << "[plancache_fuzz][skip-setup] " << setup_err << "\n";
+    }
+    return "[PLANCACHE FUZZ SETUP ERROR] db_a" +
+           (setup_err.empty() ? "" : (": " + setup_err));
   }
   bool ok = false;
   const auto phase1_before = PlanCacheStats().fills.load();
@@ -422,8 +460,14 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
   std::vector<std::string> setup_b = t.setup;
   setup_b.insert(setup_b.end(), t.mutations.begin(), t.mutations.end());
   ScopedDb db_b("sql_plancache_fuzz");
-  if (!BuildDatabase(setup_b, &db_b)) {
-    return "[PLANCACHE FUZZ SETUP ERROR] db_b";
+  bool setup_b_disk_space = false;
+  std::string setup_b_err;
+  if (!BuildDatabase(setup_b, &db_b, &setup_b_disk_space, &setup_b_err)) {
+    if (setup_b_disk_space) {
+      return "";
+    }
+    return "[PLANCACHE FUZZ SETUP ERROR] db_b" +
+           (setup_b_err.empty() ? "" : (": " + setup_b_err));
   }
   const auto phase4_before = PlanCacheStats().fills.load();
   const auto r4 = ExecuteAll(*db_b, t.queries, &ok);

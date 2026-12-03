@@ -1368,8 +1368,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
       ::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr;
   const auto t_p0 = std::chrono::steady_clock::now();
 
-  const size_t finest_workers =
-      std::max<size_t>(1, std::min<size_t>(8, agg_workers));
+  const size_t finest_workers = std::max<size_t>(1, agg_workers);
   std::vector<std::vector<CompactColDict>> local_dicts(
       finest_workers, std::vector<CompactColDict>(kcols));
   std::vector<std::vector<std::vector<uint32_t>>> worker_codes(
@@ -2080,7 +2079,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
       return false;
     }
     if (pg_count >= 16384 && agg_workers > 1) {
-      const size_t cw = std::min<size_t>(8, agg_workers);
+      const size_t cw = agg_workers;
       std::vector<uint64_t> c_pks(pg_count);
       std::vector<uint8_t> c_row_bucket(pg_count);
       std::vector<std::vector<std::vector<size_t>>> c_buckets(
@@ -4239,8 +4238,8 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
       .single_int_key = single_int_key,
   };
 
-  const size_t max_workers = std::min<size_t>(
-      8, QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
+  const size_t max_workers =
+      ParallelWorkerCount(std::thread::hardware_concurrency());
   std::shared_ptr<QueryMemoryCharge> parallel_charge;
   if (plan.slim && total_rows >= 32768 && max_workers > 1 &&
       total_rows <= SIZE_MAX / 16) {
@@ -5895,8 +5894,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
     std::cerr << "[group] " << name << " " << ms << " rows=" << total_rows
               << " sets=" << count << "\n";
   };
-  const size_t agg_workers = std::min<size_t>(
-      8, QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
+  const size_t agg_workers =
+      ParallelWorkerCount(std::thread::hardware_concurrency());
   std::vector<TypedWorkerGroups> groups(count);
   bool borrow_keys = false;
   if (total_rows > 0) {
@@ -6796,7 +6795,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       RETURN_IF_FAIL(packed_or.GetStatus());
       packed_done = packed_or.MoveValue();
     }
-    const size_t finest_workers = std::min<size_t>(8, agg_workers);
+    const size_t finest_workers = agg_workers;
     if (!packed_done) {
       if (packed_only) {
         return std::optional<std::vector<Relation>>{};
@@ -7211,7 +7210,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         }
         if (borrow_keys && groups[s].slim && pg_count >= 8192 &&
             agg_workers > 1) {
-          const size_t cw = std::min<size_t>(8, agg_workers);
+          const size_t cw = agg_workers;
           std::vector<size_t> c_hashes(pg_count);
           std::vector<std::vector<std::vector<size_t>>> c_buckets(
               cw, std::vector<std::vector<size_t>>(cw));
@@ -7854,9 +7853,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       return std::optional<std::vector<Relation>>{};
     }
     const size_t rank_workers =
-        (shaped && agg_workers > 1 && total_rank_groups >= 8192)
-            ? std::min<size_t>(8, agg_workers)
-            : 1;
+        (shaped && agg_workers > 1 && total_rank_groups >= 8192) ? agg_workers
+                                                                 : 1;
     if (shaped && rank_workers > 1) {
       struct RankSlice {
         size_t set;
@@ -8128,7 +8126,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         ::tinylamb::platform::GetEnv(
             "TINYLAMB_DISABLE_GROUPING_SET_EMIT_SPLIT") != nullptr;
     const size_t workers = split_disabled
-                               ? std::min<size_t>(8, set_workers)
+                               ? set_workers
                                : ParallelWorkerCount(output_groups / 8192);
     const size_t chunk = std::max<size_t>(
         4096, (output_groups + workers * 4 - 1) / (workers * 4));

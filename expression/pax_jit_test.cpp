@@ -1111,5 +1111,140 @@ TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAggMatchesScalar) {
   }
 }
 
+TEST(PaxCompressedJitTest, FusedTemplateAggOneSidedArithFilterDoesNotTruncate) {
+  constexpr uint32_t kN = 4096;
+  constexpr uint32_t kDict0 = 2;
+  std::vector<uint8_t> k0_codes(kN);
+  std::vector<uint8_t> k1_bytes;
+  std::vector<uint32_t> k1_ends;
+  k1_ends.reserve(kN);
+  std::vector<int64_t> seq_vals(kN);
+  std::vector<int64_t> val_bits(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    k0_codes[i] = static_cast<uint8_t>(i % kDict0);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "SYM_%03u", (i * 7U) % 200U);
+    const std::string_view sv(buf);
+    k1_bytes.insert(k1_bytes.end(), sv.begin(), sv.end());
+    k1_ends.push_back(static_cast<uint32_t>(k1_bytes.size()));
+    seq_vals[i] = static_cast<int64_t>(i);
+    const double d = static_cast<double>(10000 + (i % 5000)) * 0.01;
+    std::memcpy(&val_bits[i], &d, sizeof(double));
+  }
+
+  const PaxNativeBlock k1_blk =
+      EncodePaxNativeVarcharBlock(k1_bytes, k1_ends, {}, kN);
+  std::vector<uint8_t> k1_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(k1_blk, &k1_raw));
+
+  setenv("TINYLAMB_FORCE_SCHEME", "ARITH", 1);
+  const PaxNativeBlock seq_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, seq_vals, {});
+  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  const PaxNativeBlock val_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, val_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  std::vector<uint8_t> seq_raw, val_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(seq_blk, &seq_raw));
+  ASSERT_TRUE(SerializePaxNativeBlock(val_blk, &val_raw));
+
+  PaxCompressedJit::TemplateTwoKeyAggSpec two_spec;
+  two_spec.k0_bytes = k0_codes;
+  two_spec.k0_dict_size = kDict0;
+  two_spec.k1_bytes = k1_raw;
+  two_spec.has_filter = true;
+  two_spec.filter_col.kind =
+      PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  two_spec.filter_col.raw_bytes = seq_raw;
+  two_spec.filter_lo = 0;
+  two_spec.filter_hi = std::numeric_limits<int64_t>::max();
+  two_spec.agg_col.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  two_spec.agg_col.raw_bytes = val_raw;
+
+  PaxCompressedJit::TemplateTwoKeyAggState two_st;
+  ASSERT_TRUE(PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(kN, two_spec,
+                                                                  &two_st));
+
+  EXPECT_EQ(two_st.matched_rows, kN);
+
+  PaxCompressedJit::TemplateTwoKeyAggSpec nullable_spec = two_spec;
+  nullable_spec.agg_col.has_null = true;
+  PaxCompressedJit::TemplateTwoKeyAggState nullable_st;
+  EXPECT_FALSE(PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
+      kN, nullable_spec, &nullable_st));
+
+  PaxCompressedJit::TemplateSingleKeyAggSpec one_spec;
+  one_spec.k0_bytes = k1_raw;
+  one_spec.agg_kind =
+      PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kSumDouble;
+  one_spec.has_filter = true;
+  one_spec.filter_col.kind =
+      PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  one_spec.filter_col.raw_bytes = seq_raw;
+  one_spec.filter_lo = 0;
+  one_spec.filter_hi = std::numeric_limits<int64_t>::max();
+  one_spec.agg_col.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  one_spec.agg_col.raw_bytes = val_raw;
+
+  PaxCompressedJit::TemplateSingleKeyAggState one_st;
+  ASSERT_TRUE(
+      PaxCompressedJit::FusedTemplateSingleKeyAggBlock(kN, one_spec, &one_st));
+  ASSERT_TRUE(
+      PaxCompressedJit::FusedTemplateSingleKeyAggBlock(kN, one_spec, &one_st));
+
+  EXPECT_EQ(one_st.matched_rows, 2ULL * kN);
+}
+
+TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAlpLargeMantissaDoesNotWrap) {
+  constexpr uint32_t kN = 8192;
+  std::vector<uint8_t> k0_bytes;
+  std::vector<uint32_t> k0_ends;
+  k0_ends.reserve(kN);
+  std::vector<int64_t> val_bits(kN);
+  double expected_sum = 0.0;
+  uint64_t expected_cnt = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint32_t pid = 1U + ((i * 7U) % 200U);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "SYM_%03u", pid);
+    const std::string_view sv(buf);
+    k0_bytes.insert(k0_bytes.end(), sv.begin(), sv.end());
+    k0_ends.push_back(static_cast<uint32_t>(k0_bytes.size()));
+    const double d = 2.0e15 + static_cast<double>((i % 4U) * 4U);
+    if (pid == 1U) {
+      expected_sum += d;
+      ++expected_cnt;
+    }
+    std::memcpy(&val_bits[i], &d, sizeof(double));
+  }
+
+  const PaxNativeBlock k0_blk =
+      EncodePaxNativeVarcharBlock(k0_bytes, k0_ends, {}, kN);
+  std::vector<uint8_t> k0_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(k0_blk, &k0_raw));
+
+  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  const PaxNativeBlock val_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, val_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  std::vector<uint8_t> val_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(val_blk, &val_raw));
+
+  PaxCompressedJit::TemplateSingleKeyAggSpec spec;
+  spec.k0_bytes = k0_raw;
+  spec.agg_kind =
+      PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kSumDouble;
+  spec.agg_col.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+  spec.agg_col.raw_bytes = val_raw;
+
+  PaxCompressedJit::TemplateSingleKeyAggState st;
+  ASSERT_TRUE(PaxCompressedJit::FusedTemplateSingleKeyAggBlock(kN, spec, &st));
+
+  ASSERT_GT(st.sum_d.size(), 1U);
+  EXPECT_EQ(st.cnt[1], expected_cnt);
+  EXPECT_GT(st.sum_d[1], 0.0);
+  EXPECT_NEAR(st.sum_d[1], expected_sum, expected_sum * 1e-12);
+}
+
 }  // namespace
 }  // namespace tinylamb

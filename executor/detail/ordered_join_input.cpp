@@ -2547,9 +2547,8 @@ StatusOr<Relation> BuildOrderedJoinInput(
       }
       auto eval_fast_int_tlcs = eval_fast_int_stream;
       const uint32_t total_blocks = clean_tlcs->BlockCount();
-      size_t tlcs_workers = std::min<size_t>(
-          total_blocks,
-          QueryParallelWorkerLimit(std::min<size_t>(8, total_blocks)));
+      size_t tlcs_workers =
+          std::min<size_t>(total_blocks, ParallelWorkerCount(total_blocks));
       tlcs_workers = std::max<size_t>(1, tlcs_workers);
       std::atomic<uint32_t> next_block{0};
       std::vector<std::vector<ColumnarChunk>> worker_chunks(tlcs_workers);
@@ -2911,8 +2910,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
     const CompiledScanFilter local_filter =
         CompileScanFilter(ordered_local[index], projected);
     const size_t nblocks = store->blocks.size();
-    size_t workers = std::min<size_t>(
-        nblocks, QueryParallelWorkerLimit(std::min<size_t>(8, nblocks)));
+    size_t workers = std::min<size_t>(nblocks, ParallelWorkerCount(nblocks));
     workers = std::max<size_t>(1, workers);
     struct StreamMatch {
       uint32_t left_row;
@@ -4038,8 +4036,10 @@ StatusOr<Relation> BuildOrderedJoinInput(
               bound_proj_cols.end()) {
             continue;
           }
-          RuntimeFilterBuilder builder;
-          builder.Reserve(result.TotalRows());
+          RuntimeFilterBuilder builder(
+              RuntimeFilterBuilder::kMaxJoinTrackedKeys);
+          builder.Reserve(std::min(result.TotalRows(),
+                                   RuntimeFilterBuilder::kMaxJoinTrackedKeys));
           if (result.HasColumnarOnly()) {
             for (const ColumnarChunk& chunk : result.columnar->chunks) {
               if (chunk.rows == 0) {

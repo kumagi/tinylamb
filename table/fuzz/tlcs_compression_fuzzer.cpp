@@ -192,8 +192,8 @@ void VerifyVarCharEqual(const char* codec, std::span<const char> exp_bytes,
       Fail(codec, "decoded ends out of range");
     }
     if ((ee - eb) != (ge - gb) ||
-        std::memcmp(exp_bytes.data() + eb, got_bytes.data() + gb, ee - eb) !=
-            0) {
+        ((ee - eb) > 0 && std::memcmp(exp_bytes.data() + eb,
+                                      got_bytes.data() + gb, ee - eb) != 0)) {
       Fail(codec, "decoded string mismatch");
     }
   }

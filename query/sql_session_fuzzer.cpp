@@ -1638,8 +1638,14 @@ std::string RunDualTxnSession(Gen& g, bool verbose, SessionStats* stats,
       continue;
     }
     if (roll <= 23) {
-      if (db->WriteCheckpoint().GetStatus() != Status::kSuccess) {
-        return "dual checkpoint failed at step " + std::to_string(step) + "\n";
+      const Status ckpt_st = db->WriteCheckpoint().GetStatus();
+      if (ckpt_st != Status::kSuccess) {
+        const std::string detail = ToString(ckpt_st);
+        if (ckpt_st == Status::kNoSpace || IsHostDiskSpaceError(detail)) {
+          return "";
+        }
+        return "dual checkpoint failed at step " + std::to_string(step) + ": " +
+               detail + "\n";
       }
       t.steps.push_back({.is_checkpoint = true});
       if (stats != nullptr) {
@@ -2047,8 +2053,14 @@ std::string RunSessionIteration(std::mt19937& rng, bool verbose,
       // visible state must not change (the ATT snapshot may even carry this
       // still-open transaction), but a later crash now replays from the
       // DPT rather than LSN 0 — a materially different recovery path.
-      if (db->WriteCheckpoint().GetStatus() != Status::kSuccess) {
-        return "checkpoint failed at step " + std::to_string(step) + "\n";
+      const Status ckpt_st = db->WriteCheckpoint().GetStatus();
+      if (ckpt_st != Status::kSuccess) {
+        const std::string detail = ToString(ckpt_st);
+        if (ckpt_st == Status::kNoSpace || IsHostDiskSpaceError(detail)) {
+          return "";
+        }
+        return "checkpoint failed at step " + std::to_string(step) + ": " +
+               detail + "\n";
       }
       if (verbose) {
         std::cerr << "[session][stmt] --CHECKPOINT--\n";
@@ -2976,9 +2988,11 @@ std::string ExecuteSessionTrace(
     } else if (step.is_checkpoint) {
       // Same fuzzy checkpoint as generation: no transaction boundary, no
       // state change — it only moves where a later crash replays from.
-      if (db->WriteCheckpoint(step.allow_checkpoint_compaction).GetStatus() !=
-          Status::kSuccess) {
-        return "replay checkpoint failed at step " + std::to_string(i) + "\n";
+      const Status ckpt_st =
+          db->WriteCheckpoint(step.allow_checkpoint_compaction).GetStatus();
+      if (ckpt_st != Status::kSuccess) {
+        return "replay checkpoint failed at step " + std::to_string(i) + ": " +
+               ToString(ckpt_st) + "\n";
       }
     } else if (step.is_ddl) {
       bool rejected_dup = false;

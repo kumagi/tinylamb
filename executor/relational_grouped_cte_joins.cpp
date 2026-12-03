@@ -573,7 +573,7 @@ BuildReverseGroupedTransfers(
   const size_t bits = BloomRuntimeFilter::BitsForKeys(left->store->total_rows);
   const size_t nblocks = left->store->blocks.size();
   const size_t workers =
-      std::max<size_t>(1, std::min(nblocks, QueryParallelWorkerLimit(8)));
+      std::max<size_t>(1, std::min(nblocks, ParallelWorkerCount(nblocks)));
   auto charge = TryReserveQueryMemory(((bits / 8) * workers) + 4096);
   if (!charge) {
     return filters;
@@ -3107,11 +3107,31 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       return true;
     };
 
+    // Use high-bit contiguous range sharding (>= 64 elements per shard) so
+    // parallel accum_shard workers never false-share cache lines on cur_y1/y2
+    // or cur_y1_has/y2_has and each shard stays L2-resident.
+    uint32_t shard_shift = 6;
+    while ((n_active >> shard_shift) >= kShards) {
+      ++shard_shift;
+    }
+
     auto scan_fact = [&](size_t w) {
       auto& local = w_buckets[w];
       if (use_tlcs) {
-        TlcsFile::DecodedBlock blk;
+        TlcsFile::DecodedBlock blk_key;
+        TlcsFile::DecodedBlock blk_expr;
         std::vector<uint8_t> io_scratch;
+        const std::array<slot_t, 2> key_cols{cs.fk_date, cs.fk_dim};
+        const std::span<const slot_t> expr_only_cols =
+            t_cols.size() > 2
+                ? std::span<const slot_t>(t_cols.data() + 2, t_cols.size() - 2)
+                : std::span<const slot_t>{};
+        struct MatchedRow {
+          uint32_t r{0};
+          uint32_t dense_yr{0};
+        };
+        std::vector<MatchedRow> matched;
+        matched.reserve(4096);
         for (size_t b = w; b < nb; b += nw) {
           if (decode_err.load(std::memory_order_relaxed)) {
             return;
@@ -3124,33 +3144,21 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
             continue;
           }
           if (!ch_tlcs[ch]
-                   ->DecodeBlockColumns(static_cast<uint32_t>(b), t_cols,
-                                        cs.fact_schema, &blk, true, &io_scratch,
+                   ->DecodeBlockColumns(static_cast<uint32_t>(b), key_cols,
+                                        cs.fact_schema, &blk_key, true,
+                                        &io_scratch,
                                         /*allow_zero_copy_cache=*/true)
                    .ok()) {
             decode_err.store(true, std::memory_order_relaxed);
             return;
           }
-          const uint32_t nr = blk.row_count;
+          const uint32_t nr = blk_key.row_count;
           if (nr == 0) {
             continue;
           }
-          const auto& c_dt = blk.Column(0);
-          const auto& c_sk = blk.Column(1);
-          auto get_cell = [&](uint8_t ei, bool is_dbl, uint32_t r,
-                              double* out_v) noexcept -> bool {
-            const auto& col = blk.Column(expr_tpos[ei]);
-            if (col.has_null && col.IsNull(r)) {
-              return false;
-            }
-            const int64_t bits = col.int_cells[r];
-            if (!is_dbl) {
-              *out_v = static_cast<double>(bits);
-            } else {
-              std::memcpy(out_v, &bits, sizeof(double));
-            }
-            return true;
-          };
+          const auto& c_dt = blk_key.Column(0);
+          const auto& c_sk = blk_key.Column(1);
+          matched.clear();
           for (uint32_t r = 0; r < nr; ++r) {
             if ((c_dt.has_null && c_dt.IsNull(r)) ||
                 (c_sk.has_null && c_sk.IsNull(r))) {
@@ -3174,17 +3182,50 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
             if (did == kNoDense) {
               continue;
             }
+            matched.push_back(MatchedRow{
+                .r = r,
+                .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U)});
+          }
+          if (matched.empty()) {
+            continue;
+          }
+          if (!expr_only_cols.empty() &&
+              !ch_tlcs[ch]
+                   ->DecodeBlockColumns(static_cast<uint32_t>(b),
+                                        expr_only_cols, cs.fact_schema,
+                                        &blk_expr, true, &io_scratch,
+                                        /*allow_zero_copy_cache=*/true)
+                   .ok()) {
+            decode_err.store(true, std::memory_order_relaxed);
+            return;
+          }
+          auto get_cell = [&](uint8_t ei, bool is_dbl, uint32_t r,
+                              double* out_v) noexcept -> bool {
+            const size_t tpos = expr_tpos[ei];
+            const auto& col =
+                tpos < 2 ? blk_key.Column(tpos) : blk_expr.Column(tpos - 2);
+            if (col.has_null && col.IsNull(r)) {
+              return false;
+            }
+            const int64_t bits = col.int_cells[r];
+            if (!is_dbl) {
+              *out_v = static_cast<double>(bits);
+            } else {
+              std::memcpy(out_v, &bits, sizeof(double));
+            }
+            return true;
+          };
+          for (const MatchedRow& m : matched) {
+            const uint32_t shard = (m.dense_yr >> 1U) >> shard_shift;
             double val = 0.0;
-            if (!eval_expr_row(get_cell, r, &val)) {
+            if (!eval_expr_row(get_cell, m.r, &val)) {
               // NULL inside SUM() is ignored, but still creates the group!
-              local[did & kShardMask].push_back(Tuple{
-                  .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
-                  .val = std::numeric_limits<double>::quiet_NaN()});
+              local[shard].push_back(
+                  Tuple{.dense_yr = m.dense_yr,
+                        .val = std::numeric_limits<double>::quiet_NaN()});
               continue;
             }
-            local[did & kShardMask].push_back(Tuple{
-                .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
-                .val = val});
+            local[shard].push_back(Tuple{.dense_yr = m.dense_yr, .val = val});
           }
         }
         return;
@@ -3241,12 +3282,12 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           }
           double val = 0.0;
           if (!eval_expr_row(get_cell, r, &val)) {
-            local[did & kShardMask].push_back(Tuple{
+            local[did >> shard_shift].push_back(Tuple{
                 .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
                 .val = std::numeric_limits<double>::quiet_NaN()});
             continue;
           }
-          local[did & kShardMask].push_back(Tuple{
+          local[did >> shard_shift].push_back(Tuple{
               .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
               .val = val});
         }

@@ -311,7 +311,8 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   // that a later Abort can undo; stamping from it would freeze that
   // temporary state (shared per-thread stamp, T485) -- re-discover next
   // time instead.
-  if (complete && !ctx.txn_.IsCatalogDirty()) {
+  if (complete && !ctx.txn_.IsCatalogDirty() &&
+      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp()) {
     registered = RegisteredState{
         .database = database_, .epoch = epoch, .session_scope = session_scope};
   }
@@ -1908,7 +1909,9 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   // an audited immutable artifact under its exact fingerprint.
   // A transaction with staged catalog changes can see an index that other
   // transactions cannot use and that may disappear on rollback.
-  const bool catalog_clean = !ctx.txn_.IsCatalogDirty();
+  const bool catalog_clean =
+      !ctx.txn_.IsCatalogDirty() &&
+      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp();
   const bool use_compiled_cache = !force_relational_fallback_ &&
                                   !force_cascades_grouped_route_ &&
                                   catalog_clean;
@@ -2044,6 +2047,8 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     templated.templatable = false;
   }
   if (templated.templatable && !cache_hit && catalog_clean &&
+      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
+      database_->SchemaEpoch() == template_epoch &&
       !force_relational_fallback_ && !bypass_template_cache_ &&
       !IsExplicitZeroLimit(*statement)) {
     // Template caching is best-effort; a bind failure just means the
@@ -4643,9 +4648,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             return item.expression &&
                    item.expression->Type() != TypeTag::kAggregateExp;
           });
-      if (allow_simple_count_star && table.HasValue() &&
+      const std::string& alias = select->Sources()[0].alias;
+      const bool has_selective_index =
+          select->WhereClause() != nullptr && table.HasValue() &&
+          stats.HasValue() &&
+          relational_detail::HasSelectiveIndexRange(
+              ctx, *table.Value(), *stats.Value(),
+              alias.empty() ? table.Value()->GetSchema()
+                            : relational_detail::QualifySchema(
+                                  table.Value()->GetSchema(), alias),
+              nullptr, SplitConjuncts(select->WhereClause()));
+      if (allow_simple_count_star && table.HasValue() && !has_selective_index &&
           (has_computed_child || has_post_agg_wrapper || large_table)) {
-        const std::string& alias = select->Sources()[0].alias;
         const Schema schema = alias.empty()
                                   ? table.Value()->GetSchema()
                                   : relational_detail::QualifySchema(
@@ -5457,6 +5471,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     compiled->kind = CompiledPlan::Kind::kSelect;
     compiled->database = database_;
     compiled->epoch = database_->SchemaEpoch();
+    const bool snapshot_current =
+        ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp();
+    if (!snapshot_current) {
+      return WithPlanExplain(std::move(executor), std::move(plan));
+    }
     compiled->opt_bits = CurrentPlanOptToggleBits();
     compiled->parameters = plan_cache_parameters_;
     if (!dml_fold_applied_) {

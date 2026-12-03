@@ -979,6 +979,31 @@ TEST_F(PlanTest, DistinctPlansEstimateProjectedNdv) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(PlanTest, DistinctOnEstimatesKeyNdv) {
+  auto ctx = rs_->BeginContext();
+  const Schema schema("cardinality_distinct_on",
+                      {Column("group_id", ValueType::kInt64),
+                       Column("payload", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, table, rs_->CreateTable(ctx, schema));
+  for (int64_t i = 0; i < 100; ++i) {
+    ASSERT_SUCCESS(
+        table.Insert(ctx.txn_, Row({Value(i % 10), Value(i)})).GetStatus());
+  }
+  TableStatistics statistics(schema);
+  ASSERT_SUCCESS(statistics.Update(ctx.txn_, table));
+  Plan scan = std::make_shared<FullScanPlan>(table, statistics);
+
+  DistinctPlan plain(scan);
+  DistinctPlan distinct_on(
+      scan,
+      {ColumnValueExp(ColumnName("cardinality_distinct_on", "group_id"))});
+
+  EXPECT_EQ(plain.EmitRowCount(), 100U);
+  EXPECT_EQ(distinct_on.EmitRowCount(), 10U);
+  EXPECT_EQ(distinct_on.GetStats().Rows(), 10U);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 TEST_F(PlanTest, DistinctPlanUsesHashExecutorAndPreservesOrderingMetadata) {
   auto ctx = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable("Sc1"));

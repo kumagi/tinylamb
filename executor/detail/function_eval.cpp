@@ -1411,13 +1411,40 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   // Branch results are normalized to the common supertype of every branch
   // (GoogleSQL coerces INT64 branch arms to FLOAT64 when any arm is a
   // float), keeping downstream comparisons type-consistent.
+  auto resolve_scope_type = [&](const Expression& branch) -> Type {
+    static const Schema kEmptySchema;
+    const Schema& inner =
+        scope.schema != nullptr ? *scope.schema : kEmptySchema;
+    const Scope* first_outer = scope.outer;
+    while (first_outer != nullptr && first_outer->schema == nullptr) {
+      first_outer = first_outer->outer;
+    }
+    if (first_outer == nullptr) {
+      return branch->ResultType(inner);
+    }
+    const Scope* second_outer = first_outer->outer;
+    while (second_outer != nullptr && second_outer->schema == nullptr) {
+      second_outer = second_outer->outer;
+    }
+    if (second_outer == nullptr) {
+      return branch->ResultType(inner, *first_outer->schema);
+    }
+    std::vector<Column> outer_cols;
+    for (const Scope* cur = first_outer; cur != nullptr; cur = cur->outer) {
+      if (cur->schema == nullptr) {
+        continue;
+      }
+      for (size_t i = 0; i < cur->schema->ColumnCount(); ++i) {
+        outer_cols.push_back(cur->schema->GetColumn(i));
+      }
+    }
+    const Schema combined_outer("", std::move(outer_cols));
+    return branch->ResultType(inner, combined_outer);
+  };
   auto promotes_to_double = [&](const std::vector<Expression>& exprs) {
     return std::ranges::any_of(exprs, [&](const Expression& branch) {
-      if (scope.schema == nullptr) {
-        return false;
-      }
       try {
-        return branch->ResultType(*scope.schema).GetType() == TypeTag::kDouble;
+        return resolve_scope_type(branch).GetType() == TypeTag::kDouble;
       } catch (const std::exception&) {
         // Static types are unavailable for subqueries/aggregates; the
         // runtime value types then stand on their own.
@@ -6080,7 +6107,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       if (std::isnan(val)) {
         return Value(val);
       }
-      return Value(ScaleRoundDouble(val, digits, /*truncate=*/true));
+      const std::optional<double> truncated =
+          ScaleRoundDouble(val, digits, /*truncate=*/true);
+      if (!truncated.has_value()) {
+        return StatusError(StatusCode::kIsInfinity,
+                           "Floating point overflow in function: " + name);
+      }
+      return Value(*truncated);
     }
     return StatusError(StatusCode::kInvalidArgument,
                        name + " requires numeric argument");

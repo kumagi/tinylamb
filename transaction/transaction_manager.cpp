@@ -326,7 +326,9 @@ void TransactionManager::DeadlockDetectorLoop() {
     WaitEdgeWindow window{};
   };
   std::unordered_map<txn_id_t, WaitSnapshotEdge> waits_for;
-  std::unordered_set<txn_id_t> visited;
+  // Per-pass node visitation state for the O(V) functional-graph walk:
+  // 1 = on the current walk path, 2 = fully explored.
+  std::unordered_map<txn_id_t, uint8_t> node_state;
   std::unordered_set<txn_id_t> already_wounded;
   std::vector<txn_id_t> path;
   std::vector<WaitEdgeWindow> cycle_windows;
@@ -352,9 +354,10 @@ void TransactionManager::DeadlockDetectorLoop() {
       continue;
     }
     analyzed_generation = wait_for_generation_.load(std::memory_order_acquire);
-    // Snapshot the current edges under the mutex, then analyze without it.
-    // The inverse adjacency (holder -> waiting txn) is built once per pass so
-    // the walk below is O(V + E), not a linear scan per hop.
+    // Snapshot the current forward wait-for map (waiter -> holder) under the
+    // mutex, then analyze without it. Each waiter has out-degree <= 1
+    // (functional graph), so tracking per-pass visitation state makes the
+    // cycle walk below O(V + E) = O(V) with each node visited at most once.
     waits_for.clear();
     {
       std::scoped_lock g(wait_for_mu_);
@@ -371,31 +374,42 @@ void TransactionManager::DeadlockDetectorLoop() {
     if (waits_for.empty()) {
       continue;
     }
-    // For every waiter, walk the chain forward (waiter -> its holder -> that
-    // holder's waiters' holders -> ...). When a holder equals the original
-    // waiter, we have a cycle. Wound the maximum-id (youngest) participant.
+    // For every unvisited waiter, walk the forward chain (waiter -> holder ->
+    // ...). Hitting a node on the current path (state == 1) identifies the
+    // unique cycle reachable from this component; hitting an already-finished
+    // node (state == 2) means its outgoing chain was already analyzed. Wound
+    // the maximum-id (youngest) participant of each simultaneous cycle.
+    node_state.clear();
+    node_state.reserve(waits_for.size());
     already_wounded.clear();
+    const size_t max_hops = waits_for.size() + 1;
     for (const auto& [start, _] : waits_for) {
-      visited.clear();
+      if (node_state.contains(start)) {
+        continue;
+      }
       path.clear();
       txn_id_t cur = start;
       bool found_cycle = false;
-      // A wait chain can be longer than 64 under high contention; walking at
-      // most the number of wait edges guarantees we can reach any cycle.
-      const size_t max_hops = waits_for.size() + 1;
       for (size_t safety = 0; safety < max_hops; ++safety) {
-        if (!visited.insert(cur).second) {
-          // Found a cycle. Truncate path back to the first visit.
-          auto dup = std::find(path.begin(), path.end(), cur);
-          if (dup != path.end()) {
-            path.erase(path.begin(), dup);
-            found_cycle = true;
+        const auto [state_it, inserted] = node_state.emplace(cur, uint8_t{1});
+        if (!inserted) {
+          if (state_it->second == 1) {
+            // Found a cycle on the current path. Mark all walked nodes
+            // finished, then truncate path to the cycle members only.
+            for (const txn_id_t n : path) {
+              node_state[n] = 2;
+            }
+            auto dup = std::find(path.begin(), path.end(), cur);
+            if (dup != path.end()) {
+              path.erase(path.begin(), dup);
+              found_cycle = true;
+            }
           }
           break;
         }
         path.push_back(cur);
-        // cur is waiting for someone. That someone's holder chain continues
-        // through the inverse adjacency.
+        // cur is waiting for someone; follow the forward edge (waiter ->
+        // holder).
         const auto it = waits_for.find(cur);
         if (it == waits_for.end()) {
           break;  // cur is not waiting; no follow-on.
@@ -403,6 +417,9 @@ void TransactionManager::DeadlockDetectorLoop() {
         cur = it->second.holder;
       }
       if (!found_cycle) {
+        for (const txn_id_t n : path) {
+          node_state[n] = 2;
+        }
         continue;
       }
       cycle_windows.clear();
@@ -875,6 +892,9 @@ Status TransactionManager::PreCommit(Transaction& txn,
     ForgetTransaction(txn);
     return Status::kSuccess;
   } else {
+    if (txn.IsCatalogDirty()) {
+      NotifyCatalogCommitted(stable_timestamp_.load(std::memory_order_acquire));
+    }
     txn.SetStatus(TransactionStatus::kCommitted);
     // D4 also applies to a write-capable context with no persistent work.
     // A transaction that read a
@@ -1258,6 +1278,17 @@ bool TransactionManager::AcquireWriteIntent(
     return false;
   }
   // Wait path: apply the configured deadlock policy.
+  // Only claim a bounded waiter slot when the intent is actually contended;
+  // if all waiter slots are occupied, fail fast to keep server worker pools
+  // from starving intent holders' COMMIT/ROLLBACK tasks.
+  IntentWaiterSlotGuard waiter_slot(this, !available_for_self());
+  if (!available_for_self() && !waiter_slot.Acquired()) {
+    if (measure) {
+      write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+    }
+    txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
+    return false;
+  }
   switch (policy) {
     case DeadlockPolicy::kLegacy: {
       // Pre-policy behavior: wait up to 5ms, then give up. Used for
@@ -1691,6 +1722,11 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
   const txn_id_t initial_holder = holder_id();
   if (initial_holder == 0 || initial_holder == txn.ID()) {
     return Status::kSuccess;
+  }
+  IntentWaiterSlotGuard waiter_slot(this, true);
+  if (!waiter_slot.Acquired()) {
+    txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
+    return Status::kConflicts;
   }
   {
     const auto found = shard.versions.find(rp);
@@ -2847,6 +2883,26 @@ uint64_t TransactionManager::AllocatePendingCommit() {
   return ts;
 }
 
+void TransactionManager::SetCatalogCommitCallback(
+    CatalogCommitCallback callback) {
+  std::scoped_lock lk(catalog_commit_cb_mu_);
+  catalog_commit_cb_ = std::move(callback);
+}
+
+void TransactionManager::NotifyCatalogCommitted(uint64_t commit_ts) noexcept {
+  CatalogCommitCallback callback;
+  {
+    std::scoped_lock lk(catalog_commit_cb_mu_);
+    callback = catalog_commit_cb_;
+  }
+  if (callback) {
+    try {
+      callback(commit_ts);
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+  }
+}
+
 void TransactionManager::PublishCommit(uint64_t ts) {
   uint64_t next_stable = ts;
   {
@@ -3049,6 +3105,9 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
              std::memory_order_relaxed)) {
   }
   CommitIndexMutations(txn, commit_ts);
+  if (txn.IsCatalogDirty()) {
+    NotifyCatalogCommitted(commit_ts);
+  }
   // From here on every snapshot >= commit_ts observes this publication.
   PublishCommit(commit_ts);
   txn.write_set_.clear();
@@ -4001,6 +4060,14 @@ Status TransactionManager::WaitForIndexReservationDrain(
     return total;
   };
   std::unique_lock lock(shard.mutex);
+  if (foreign() == 0) {
+    return Status::kSuccess;
+  }
+  IntentWaiterSlotGuard waiter_slot(this, limit.count() > 0);
+  if (limit.count() > 0 && !waiter_slot.Acquired()) {
+    return StatusError(StatusCode::kConflicts,
+                       "index-undo reservation drain timed out");
+  }
   while (foreign() != 0) {
     if (shard.released.wait_until(lock, deadline) == std::cv_status::timeout) {
       return foreign() == 0
@@ -4043,6 +4110,14 @@ Status TransactionManager::WaitForAllIndexReservationsDrain(
   // immediately. Undo-byte admission itself remains unchanged.
   if (GetDeadlockPolicy() == DeadlockPolicy::kNoWait) {
     limit = std::chrono::milliseconds(0);
+  }
+  if (!HasForeignIndexReservations(self)) {
+    return Status::kSuccess;
+  }
+  IntentWaiterSlotGuard waiter_slot(this, limit.count() > 0);
+  if (limit.count() > 0 && !waiter_slot.Acquired()) {
+    return StatusError(StatusCode::kConflicts,
+                       "index-undo reservation drain timed out");
   }
   const auto deadline = std::chrono::steady_clock::now() + limit;
   std::unique_lock drain_lock(reservation_drain_mu_);
@@ -4279,7 +4354,6 @@ void TransactionManager::GarbageCollectVersions(
                                 : logger_->DurableLSN();
 
   bool saw_pending_chain = false;
-  std::vector<mvcc::GcVersionStamp> stamp_scratch;
   auto collect_shard = [&](VersionShard& shard, bool record_fence) {
     std::scoped_lock lock(shard.mutex);
     for (auto chain_iter = shard.versions.begin();
@@ -4318,13 +4392,15 @@ void TransactionManager::GarbageCollectVersions(
         if (chain.pending) {
           saw_pending_chain = true;
         } else if (!chain.committed.empty()) {
-          stamp_scratch.clear();
-          stamp_scratch.reserve(chain.committed.size());
-          for (const CommittedVersion& ve : chain.committed) {
-            stamp_scratch.push_back(
-                mvcc::GcVersionStamp{.ts = ve.begin_ts, .lsn = ve.commit_lsn});
-          }
-          out_fence->Observe(stamp_scratch, /*pending=*/false);
+          const std::optional<uint64_t> second_ts =
+              chain.committed.size() >= 2
+                  ? std::optional<uint64_t>(chain.committed[1].begin_ts)
+                  : std::nullopt;
+          const CommittedVersion& last = chain.committed.back();
+          out_fence->ObserveEndpoints(
+              second_ts,
+              mvcc::GcVersionStamp{.ts = last.begin_ts, .lsn = last.commit_lsn},
+              /*pending=*/false);
         }
       }
       ++chain_iter;

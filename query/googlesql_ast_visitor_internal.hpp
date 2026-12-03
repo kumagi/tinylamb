@@ -97,8 +97,15 @@ bool AstReferencesTable(const GoogleSqlAstNode& node,
                         std::string_view lowered_table);
 // Drops every definition owned by `session_id` (server disconnect).
 void PurgeUdfSessionDefinitions(uint64_t session_id);
+// True when the current session scope owns any registered UDF/TVF.
+bool HasUdfDefinitionsForCurrentScope();
 
 std::unordered_map<std::string, Expression>& SessionConstantExpressions();
+// Read-only lookup for the current session's constant expressions; returns
+// nullptr without inserting an empty outer-map entry.
+const std::unordered_map<std::string, Expression>*
+FindSessionConstantExpressions();
+void ClearSessionConstantExpressionsForScope(uint64_t session_id);
 
 struct UdfExpansionFrame {
   const SqlUdf* udf;

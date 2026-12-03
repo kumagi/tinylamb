@@ -84,6 +84,8 @@ class ScopedDb {
       StatusOr<std::unique_ptr<Database>> created = Database::Create(name_);
       if (created.HasValue()) {
         db_ = created.MoveValue();
+      } else {
+        last_reopen_status_ = created.GetStatus();
       }
     }
   }
@@ -468,7 +470,10 @@ inline std::string MakeFlakyVerify(std::string_view detail) {
 
 inline bool IsHostDiskSpaceError(std::string_view text) {
   return text.find("Disk quota exceeded") != std::string_view::npos ||
-         text.find("No space left on device") != std::string_view::npos;
+         text.find("No space left on device") != std::string_view::npos ||
+         text.find("NoSpace") != std::string_view::npos ||
+         text.find("free space") != std::string_view::npos ||
+         text.find("no temporary space available") != std::string_view::npos;
 }
 
 // Persists a fuzz finding to the working directory and optionally to

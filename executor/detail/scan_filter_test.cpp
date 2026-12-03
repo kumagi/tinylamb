@@ -1189,5 +1189,58 @@ TEST(ScanFilterTest, ManualNullBinaryChildrenStayOnResidualPath) {
   EXPECT_GE(filter.residual.size(), 1U);
 }
 
+TEST(ScanFilterTest, LikeTrailingEscapeDoesNotBypassErrorInOrDisjunction) {
+  const Schema schema("test", {Column(ColumnName("s"), ValueType::kVarChar)});
+  const Expression bad_like =
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
+                          ConstantValueExp(Value(std::string("\\\\\\\\\\"))));
+  const Expression always_true = BinaryExpressionExp(
+      ColumnValueExp("s"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(std::string(""))));
+  const Expression disj =
+      BinaryExpressionExp(bad_like, BinaryOperation::kOr, always_true);
+  const Row row({Value(std::string("AAAAA"))});
+
+  const CompiledScanFilter filter = CompileScanFilter({disj}, schema);
+  const relational_detail::WorkerScanFilterPrograms programs =
+      relational_detail::CompileWorkerFilter(filter, schema);
+
+  EXPECT_FALSE(disj->TryEvaluate(row, schema).HasValue());
+  if (programs.complete) {
+    EXPECT_NE(
+        relational_detail::MatchScanFilterWorker(row, schema, filter, programs),
+        1);
+  }
+}
+
+TEST(ScanFilterTest,
+     LikeTrailingEscapeInsideAndBranchDoesNotShortCircuitOnNull) {
+  const Schema schema("test", {Column(ColumnName("i"), ValueType::kInt64),
+                               Column(ColumnName("s"), ValueType::kVarChar)});
+  const Expression branch0 = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
+                          ConstantValueExp(Value(std::string("abc\\")))));
+  const Expression branch1 =
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(std::string("AAAAA"))));
+  const Expression disj =
+      BinaryExpressionExp(branch0, BinaryOperation::kOr, branch1);
+  const Row row({Value(), Value(std::string(""))});
+
+  const CompiledScanFilter filter = CompileScanFilter({disj}, schema);
+  const relational_detail::WorkerScanFilterPrograms programs =
+      relational_detail::CompileWorkerFilter(filter, schema);
+
+  EXPECT_FALSE(disj->TryEvaluate(row, schema).HasValue());
+  if (programs.complete) {
+    EXPECT_NE(
+        relational_detail::MatchScanFilterWorker(row, schema, filter, programs),
+        1);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

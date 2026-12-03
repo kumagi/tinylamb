@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -243,7 +244,10 @@ class Logger final {
   // starts here after recycling). 0 when segment 0 exists.
   [[nodiscard]] lsn_t LowestRetainedLSN() const;
 
-  [[nodiscard]] int Fd() const { return dst_; }
+  [[nodiscard]] int Fd() const {
+    std::scoped_lock segment_guard(segment_mu_);
+    return dst_;
+  }
 
   // True once the worker thread gave up after a write error (e.g. ENOSPC,
   // EIO). Every subsequent AddLog/WaitForDurable/Finish returns a failure.
@@ -372,18 +376,15 @@ class Logger final {
   // ring starts zeroed -- the file bytes below this LSN are not in it) and
   // advanced on TruncateTo. TryCopyBuffered never serves below it.
   alignas(64) std::atomic<lsn_t> ring_floor_lsn_{0};
-  // P424/473: the segment pre-roll memsets its padding gap into the ring
-  // BEFORE advancing buffered_lsn_, and the zeroed positions are exactly the
-  // OLDEST still-window-resident bytes (the write cursor is the oldest slot).
-  // Until the store lands, TryCopyBuffered could serve those zeroed bytes as
-  // a complete read while the disk holds real record bytes. The producer
-  // raises this flag ahead of the memset and clears it only after the
-  // buffered store; TryCopyBuffered refuses the window while it is set. The
-  // flag and buffered_lsn_ form a Dekker pair: both sides keep seq_cst
-  // ordering between the two variables, so a read that starts before the
-  // bump and re-checks after the store fails the `after < lsn + cap` window
-  // test, and a read fully inside the window sees the flag.
-  alignas(64) std::atomic<bool> ring_zeroing_{false};
+  // P424/473: leaf shared mutex synchronizing ring-buffer writes in AddLog
+  // (pre-roll memset and payload memcpy) and TruncateTo against concurrent
+  // reads in TryCopyBuffered. Writers take a unique_lock only around the
+  // non-blocking ring mutation + buffered_lsn_ update (never while waiting on
+  // work_cv_ or disk I/O); TryCopyBuffered uses try_lock_shared() so readers
+  // never block writers and fall back to the segment files on contention.
+  // This provides a strict happens-before edge (TSan-clean, no UB) without
+  // introducing lock-order cycles.
+  mutable std::shared_mutex ring_mu_;
   std::thread worker_;
 };
 

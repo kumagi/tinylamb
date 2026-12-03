@@ -56,6 +56,7 @@ def main():
                    help='maximum seconds to wait for --measure-gate (default: 600)')
     p.add_argument('--server-cpus', default='0-15')
     p.add_argument('--timeout', type=int, default=60)
+    p.add_argument('--seed', type=int, default=20261030)
     p.add_argument('--postgres-image', default='postgres@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4')
     a = p.parse_args()
     out = a.output.resolve(); out.mkdir(parents=True, exist_ok=False)
@@ -132,7 +133,14 @@ def main():
                 validate_fixture_counts(c, engine, counts)
                 c.close()
             settings = pg.execute("SELECT name, setting FROM pg_settings WHERE name IN ('server_version','shared_buffers','work_mem','max_parallel_workers_per_gather','jit','fsync','synchronous_commit','full_page_writes','wal_sync_method') ORDER BY name")
+            try:
+                git_head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+            except Exception:
+                git_head = None
+            harness_files = (Path(__file__).resolve(), Path(run.__file__).resolve())
             meta = dict(args={k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()},
+                        seed=a.seed, git_head=git_head,
+                        harness_sha256={str(f.relative_to(ROOT)): run.file_sha256(f) for f in harness_files},
                         ports=ports, counts=counts, pg_settings=settings, load_start=os.getloadavg(),
                         image=call(['docker', 'image', 'inspect', image]),
                         source_sha256={str(f.relative_to(ROOT)): run.file_sha256(f) for f in ROOT.rglob('*.cpp') if not any(x.startswith('build') or x=='.git' for x in f.relative_to(ROOT).parts)},
@@ -157,7 +165,7 @@ def main():
                 unknown = set(a.queries) - queries.keys()
                 if unknown:
                     raise ValueError(f'unknown TPC-H queries: {sorted(unknown)}')
-            args = SimpleNamespace(timeout=a.timeout, repeats=a.repeats, seed=20261030, explain_analyze=True)
+            args = SimpleNamespace(timeout=a.timeout, repeats=a.repeats, seed=a.seed, explain_analyze=True)
             run.run_olap(SimpleNamespace(ports=ports), args, out, a.scale, queries, 'tpch')
             records = [json.loads(s) for s in (out / 'results.jsonl').read_text().splitlines()]
             if not records or any(not r['correct'] for r in records):

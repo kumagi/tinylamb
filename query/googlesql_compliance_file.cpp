@@ -634,15 +634,17 @@ std::string ReadLogicalOptionLine(std::istringstream* stream,
       trimmed_first.ends_with(']')) {
     return first_line;
   }
-  auto unbalanced = [](const std::string& text) {
-    std::vector<char> delimiters;
-    bool in_string = false;
-    char quote = '\0';
-    for (size_t i = 0; i < text.size(); ++i) {
-      const char c = text[i];
+  std::vector<char> delimiters;
+  bool in_string = false;
+  char quote = '\0';
+  bool escaped = false;
+  auto scan = [&](std::string_view chunk) {
+    for (const char c : chunk) {
       if (in_string) {
-        if (c == '\\' && i + 1 < text.size()) {
-          ++i;
+        if (escaped) {
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
         } else if (c == quote) {
           in_string = false;
         }
@@ -660,16 +662,18 @@ std::string ReadLogicalOptionLine(std::istringstream* stream,
         }
       }
     }
-    return !delimiters.empty();
   };
   std::string line = std::move(first_line);
-  while (unbalanced(line)) {
+  scan(line);
+  while (!delimiters.empty()) {
     std::string next;
     if (!std::getline(*stream, next)) {
       break;
     }
     line.push_back(' ');
     line += next;
+    scan(" ");
+    scan(next);
   }
   return line;
 }

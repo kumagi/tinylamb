@@ -160,8 +160,9 @@ class SharedBuildParallelHashJoin : public ExecutorBase,
   Status EnsureMaterialized();
   Status BuildSharedHashTable();
   Status ParallelProbe();
-  [[nodiscard]] static std::string MakeKey(const Row& row,
-                                           const std::vector<slot_t>& cols);
+  [[nodiscard]] static std::string MakeKey(
+      const Row& row, const std::vector<slot_t>& cols,
+      const std::vector<bool>& ci_key_cols = {});
   [[nodiscard]] static bool KeyHasNull(const Row& row,
                                        const std::vector<slot_t>& cols);
   [[nodiscard]] static bool KeyHasNaN(const Row& row,
@@ -197,6 +198,9 @@ class SharedBuildParallelHashJoin : public ExecutorBase,
   // Decided once in BuildSharedHashTable before any insert; the probe phase
   // reads it after the build barrier.
   int int_key_type_{0};
+  // Per-key-position flag set when either side carries a case-insensitive
+  // VARCHAR key at that position, so MakeKey folds both sides consistently.
+  std::vector<bool> ci_key_cols_;
 
   ConcurrentJoinHashTable shared_hash_table_;
   std::vector<std::pair<Row, RowPosition>> output_;

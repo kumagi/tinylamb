@@ -11,6 +11,9 @@ export PATH="$HOME/.elan/bin:$PATH"
 
 MODULES=(
   TinylambOpt
+  TinylambOpt.ResearchProofs.Compression.Text_All
+  TinylambOpt.ResearchProofs.Frontiers.WorkloadBases_All
+  TinylambOpt.ResearchProofs.Atlas.RangePlans_All
   TinylambOpt.ResearchProofs.StorageExecution.AllGoalProofs
   TinylambOpt.ResearchProofs.JitFrontiers.AllGoalProofs
   TinylambOpt.ResearchProofs.EngineBoundaries.AllGoalProofs

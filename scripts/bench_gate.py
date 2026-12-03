@@ -175,6 +175,8 @@ def main() -> int:
     parser.add_argument("--allow-empty", action="store_true",
                         help="exit 0 when no metric is comparable")
     args = parser.parse_args()
+    if not math.isfinite(args.threshold_pct):
+        parser.error("--threshold-pct must be a finite number")
     if args.threshold_pct < 0:
         parser.error("--threshold-pct must be >= 0")
     if args.threshold_pct >= 100:

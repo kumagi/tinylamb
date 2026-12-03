@@ -1673,6 +1673,30 @@ TEST(GooglesqlSessionRegistryTest, StringConstantsAreSessionScoped) {
   SetUdfSessionScope(0);
 }
 
+TEST(GooglesqlSessionRegistryTest,
+     ReadOnlyLookupsAndClearDoNotLeakOuterEntries) {
+  constexpr uint64_t kSession = 0x5E5510EEULL;
+  SetUdfSessionScope(kSession);
+
+  EXPECT_EQ(FindViewRegistry(), nullptr);
+  EXPECT_EQ(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_FALSE(HasSessionLocalDefinitions());
+
+  ViewRegistry()["tv"].is_temp = true;
+  ast_visitor_detail::SessionConstantExpressions()["k"] =
+      ConstantValueExp(Value(int64_t{7}));
+  EXPECT_NE(FindViewRegistry(), nullptr);
+  EXPECT_NE(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_TRUE(HasSessionLocalDefinitions());
+
+  ClearSessionRegistries();
+
+  EXPECT_EQ(FindViewRegistry(), nullptr);
+  EXPECT_EQ(ast_visitor_detail::FindSessionConstantExpressions(), nullptr);
+  EXPECT_FALSE(HasSessionLocalDefinitions());
+  SetUdfSessionScope(0);
+}
+
 TEST(GoogleSqlAstTest, RejectsCreateTableWithColumnsAndAsSelect) {
   if (!GoogleSqlFrontend::Available()) {
     GTEST_SKIP() << "skipped";

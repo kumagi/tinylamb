@@ -936,6 +936,83 @@ TEST_F(CatalogTest, AbortedColumnRenameInvalidatesCatalogEpoch) {
   ASSERT_SUCCESS(check.PreCommit());
 }
 
+TEST_F(CatalogTest, SchemaEpochAdvancesOnCommitNotPreCommit) {
+  {
+    auto setup = rs_->BeginContext();
+    ASSERT_SUCCESS(
+        rs_->CreateTable(setup, Schema("rename_commit_epoch",
+                                       {Column("a", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  const uint64_t before = rs_->SchemaEpoch();
+
+  auto rename = rs_->BeginContext();
+  ASSERT_SUCCESS(rs_->RenameColumn(rename, "rename_commit_epoch", "a", "b"));
+  EXPECT_EQ(rs_->SchemaEpoch(), before);
+
+  ASSERT_SUCCESS(rename.PreCommit());
+
+  EXPECT_EQ(rs_->SchemaEpoch(), before + 1);
+}
+
+TEST_F(CatalogTest, SchemaEpochAdvancesBeforeFinishHooksObserveNewCatalog) {
+  {
+    auto setup = rs_->BeginContext();
+    ASSERT_SUCCESS(
+        rs_->CreateTable(setup, Schema("rename_hook_order",
+                                       {Column("a", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  const uint64_t before = rs_->SchemaEpoch();
+  uint64_t observed_epoch_in_hook = 0;
+  int observed_new_col_offset = -1;
+  bool hook_ran = false;
+
+  class EarlyObserverHook final : public TransactionFinishHook {
+   public:
+    EarlyObserverHook(Database* db, uint64_t* epoch_out, int* col_out,
+                      bool* ran_out)
+        : db_(db),
+          epoch_out_(epoch_out),
+          col_out_(col_out),
+          ran_out_(ran_out) {}
+
+    void OnTransactionFinished(TransactionStatus status) noexcept override {
+      if (status != TransactionStatus::kCommitted) {
+        return;
+      }
+      *ran_out_ = true;
+      *epoch_out_ = db_->SchemaEpoch();
+      auto ro = db_->BeginReadOnlyContext();
+      auto tbl = ro.GetTable("rename_hook_order");
+      if (tbl.HasValue()) {
+        *col_out_ = tbl.Value()->GetSchema().Offset(ColumnName("b"));
+      }
+    }
+
+   private:
+    Database* db_;
+    uint64_t* epoch_out_;
+    int* col_out_;
+    bool* ran_out_;
+  };
+
+  auto rename = rs_->BeginContext();
+  rename.txn_.AddFinishHook(std::make_shared<EarlyObserverHook>(
+      rs_.get(), &observed_epoch_in_hook, &observed_new_col_offset, &hook_ran));
+  ASSERT_SUCCESS(rs_->RenameColumn(rename, "rename_hook_order", "a", "b"));
+  EXPECT_EQ(rs_->SchemaEpoch(), before);
+
+  ASSERT_SUCCESS(rename.PreCommit());
+
+  EXPECT_TRUE(hook_ran);
+  EXPECT_EQ(observed_new_col_offset, 0);
+  EXPECT_GT(observed_epoch_in_hook, before);
+  EXPECT_GT(rs_->LastCatalogCommitTimestamp(), 0U);
+}
+
 TEST_F(CatalogTest, DdlInvalidatesEveryCaseVariantInTheContextCache) {
   const Schema schema("Mixed", {Column("id", ValueType::kInt64)});
   {

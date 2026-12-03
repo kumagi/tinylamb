@@ -3474,10 +3474,10 @@ StatusOr<Expression> VisitExpression(
     // the same typed expression registry as unqualified ones; only the
     // legacy string registry below stringified them ('5', or '' for a
     // per-reference subquery constant).
-    {
-      const auto& constants = SessionConstantExpressions();
-      const auto found = constants.find(Lower(path_name));
-      if (found != constants.end()) {
+    if (const auto* constants = FindSessionConstantExpressions();
+        constants != nullptr) {
+      const auto found = constants->find(Lower(path_name));
+      if (found != constants->end()) {
         return found->second;
       }
     }

@@ -35,6 +35,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -1564,6 +1565,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   std::vector<QtySuffixEntry> suf_table(live_sales.size());
   FlatIntKeyMap<ItemWeekRange> iw_map;
   iw_map.Reserve(live_sales.size());
+  int64_t live_wk_min = std::numeric_limits<int64_t>::max();
+  int64_t live_wk_max = std::numeric_limits<int64_t>::min();
   for (size_t i = 0; i < live_sales.size();) {
     size_t j = i;
     while (j < live_sales.size() &&
@@ -1585,7 +1588,10 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                                     .suf_promo = acc_p,
                                     .suf_total = acc_t};
     }
-    auto iwk = pack_pair(live_sales[i].item_sk, live_sales[i].week_seq);
+    const int64_t cur_wk = live_sales[i].week_seq;
+    live_wk_min = std::min(live_wk_min, cur_wk);
+    live_wk_max = std::max(live_wk_max, cur_wk);
+    auto iwk = pack_pair(live_sales[i].item_sk, cur_wk);
     if (!iwk) {
       return std::optional<Relation>{};
     }
@@ -1595,6 +1601,31 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                         .end = static_cast<uint32_t>(j),
                         .max_qty_limit = live_sales[j - 1].qty_limit};
     i = j;
+  }
+  // Compact L2/L3-resident (week, item) membership bitset to filter ~96% of
+  // inventory rows before probing the large iw_map hash table.
+  std::vector<uint64_t> iw_bitset;
+  uint64_t iw_item_span = 0;
+  uint64_t iw_wk_span = 0;
+  if (live_item_min <= live_item_max && live_wk_min <= live_wk_max) {
+    const uint64_t ispan = static_cast<uint64_t>(live_item_max) -
+                           static_cast<uint64_t>(live_item_min) + 1ULL;
+    const uint64_t wspan = static_cast<uint64_t>(live_wk_max) -
+                           static_cast<uint64_t>(live_wk_min) + 1ULL;
+    if (ispan > 0 && wspan > 0 && wspan <= 33'554'432ULL / ispan) {
+      iw_item_span = ispan;
+      iw_wk_span = wspan;
+      const uint64_t total_bits = ispan * wspan;
+      iw_bitset.assign(static_cast<size_t>((total_bits + 63ULL) >> 6U), 0ULL);
+      for (const LiveSale& ls : live_sales) {
+        const uint64_t bit = (static_cast<uint64_t>(ls.week_seq) -
+                              static_cast<uint64_t>(live_wk_min)) *
+                                 iw_item_span +
+                             (static_cast<uint64_t>(ls.item_sk) -
+                              static_cast<uint64_t>(live_item_min));
+        iw_bitset[static_cast<size_t>(bit >> 6U)] |= uint64_t{1} << (bit & 63U);
+      }
+    }
   }
 
   // Step 4: Parallel scan of inventory with d2 zone-map pruning and
@@ -1647,8 +1678,25 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
                                 : inv_store->blocks.size();
   const size_t inv_workers =
       std::max<size_t>(1, ParallelWorkerCount(inv_blocks));
-  std::vector<std::unordered_map<TriKey, GroupCounts, TriKeyHash>>
-      worker_groups(inv_workers);
+  struct WorkerTriGroups {
+    FlatIntKeyMap<GroupCounts> packed;
+    std::unordered_map<TriKey, GroupCounts, TriKeyHash> overflow;
+  };
+  std::vector<WorkerTriGroups> worker_groups(inv_workers);
+  std::vector<QueryMemoryCharge> worker_charges(inv_workers);
+  std::atomic<bool> budget_exceeded{false};
+  constexpr size_t kPackedTriEntryBytes =
+      sizeof(int64_t) + sizeof(GroupCounts) + 8;
+  constexpr size_t kTriGroupEntryBytes =
+      sizeof(TriKey) + sizeof(GroupCounts) + 64;
+  auto pack_tri = [](int64_t isk, int64_t wsk,
+                     int64_t wk) noexcept -> std::optional<int64_t> {
+    if (isk < 0 || isk >= (int64_t{1} << 24) || wsk < 0 ||
+        wsk >= (int64_t{1} << 16) || wk < 0 || wk >= (int64_t{1} << 20)) {
+      return std::nullopt;
+    }
+    return (isk << 36) | (wsk << 20) | wk;
+  };
 
   std::vector<uint8_t> live_item_bits;
   const uint64_t live_item_diff = static_cast<uint64_t>(live_item_max) -
@@ -1672,42 +1720,78 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     return live_items.Find(isk) != nullptr;
   };
 
-  auto probe_inv_row =
-      [&](int64_t wk, int64_t isk, int64_t wsk, int64_t qoh,
-          std::unordered_map<TriKey, GroupCounts, TriKeyHash>& local_map) {
-        if (!is_live_item(isk)) {
-          return;
-        }
-        auto iwk = pack_pair(isk, wk);
-        if (!iwk) {
-          return;
-        }
-        const ItemWeekRange* rng = iw_map.Find(*iwk);
-        if (rng == nullptr || qoh >= rng->max_qty_limit) {
-          return;
-        }
-        if (wh_map.Find(wsk) == nullptr) {
-          return;
-        }
-        uint32_t lo = rng->begin;
-        uint32_t hi = rng->end;
-        while (lo < hi) {
-          const uint32_t mid = lo + ((hi - lo) >> 1U);
-          if (suf_table[mid].qty_limit <= qoh) {
-            lo = mid + 1;
-          } else {
-            hi = mid;
+  auto probe_inv_row = [&](int64_t wk, int64_t isk, int64_t wsk, int64_t qoh,
+                           WorkerTriGroups& local_map,
+                           QueryMemoryCharge& local_charge) {
+    if (!iw_bitset.empty()) {
+      const uint64_t ioff =
+          static_cast<uint64_t>(isk) - static_cast<uint64_t>(live_item_min);
+      const uint64_t woff =
+          static_cast<uint64_t>(wk) - static_cast<uint64_t>(live_wk_min);
+      if (ioff >= iw_item_span || woff >= iw_wk_span) {
+        return;
+      }
+      const uint64_t bit = woff * iw_item_span + ioff;
+      if (((iw_bitset[static_cast<size_t>(bit >> 6U)] >> (bit & 63U)) &
+           uint64_t{1}) == 0) {
+        return;
+      }
+    } else if (!is_live_item(isk)) {
+      return;
+    }
+    auto iwk = pack_pair(isk, wk);
+    if (!iwk) {
+      return;
+    }
+    const ItemWeekRange* rng = iw_map.Find(*iwk);
+    if (rng == nullptr || qoh >= rng->max_qty_limit) {
+      return;
+    }
+    if (wh_map.Find(wsk) == nullptr) {
+      return;
+    }
+    uint32_t lo = rng->begin;
+    uint32_t hi = rng->end;
+    while (lo < hi) {
+      const uint32_t mid = lo + ((hi - lo) >> 1U);
+      if (suf_table[mid].qty_limit <= qoh) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo < rng->end) {
+      const QtySuffixEntry& se = suf_table[lo];
+      if (auto pk = pack_tri(isk, wsk, wk); pk.has_value()) {
+        bool inserted = false;
+        GroupCounts* gc = local_map.packed.TryEmplace(*pk, &inserted);
+        if (inserted) {
+          if (!local_charge.TryAdd(kPackedTriEntryBytes)) {
+            budget_exceeded.store(true, std::memory_order_relaxed);
+            return;
           }
+          *gc = GroupCounts{};
         }
-        if (lo < rng->end) {
-          const QtySuffixEntry& se = suf_table[lo];
-          GroupCounts& gc =
-              local_map[TriKey{.item_sk = isk, .wh_sk = wsk, .week_seq = wk}];
-          gc.no_promo += se.suf_no_promo;
-          gc.promo += se.suf_promo;
-          gc.total += se.suf_total;
+        gc->no_promo += se.suf_no_promo;
+        gc->promo += se.suf_promo;
+        gc->total += se.suf_total;
+      } else {
+        const TriKey key{.item_sk = isk, .wh_sk = wsk, .week_seq = wk};
+        auto it = local_map.overflow.find(key);
+        if (it == local_map.overflow.end()) {
+          if (!local_charge.TryAdd(kTriGroupEntryBytes)) {
+            budget_exceeded.store(true, std::memory_order_relaxed);
+            return;
+          }
+          it = local_map.overflow.emplace(key, GroupCounts{}).first;
         }
-      };
+        GroupCounts& gc = it->second;
+        gc.no_promo += se.suf_no_promo;
+        gc.promo += se.suf_promo;
+        gc.total += se.suf_total;
+      }
+    }
+  };
 
   std::atomic<bool> inv_decode_failed{false};
   if (inv_tlcs) {
@@ -1722,10 +1806,12 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
     const Schema& inv_schema = schemas[*inv_idx];
     auto scan_inv_tlcs = [&](size_t w) {
       auto& local_map = worker_groups[w];
+      auto& local_charge = worker_charges[w];
       TlcsFile::DecodedBlock decoded;
       std::vector<uint8_t> io_scratch;
       for (size_t b = w; b < inv_blocks; b += inv_workers) {
-        if (inv_decode_failed.load(std::memory_order_relaxed)) {
+        if (inv_decode_failed.load(std::memory_order_relaxed) ||
+            budget_exceeded.load(std::memory_order_relaxed)) {
           return;
         }
         const auto bi = static_cast<uint32_t>(b);
@@ -1785,18 +1871,26 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
           if (wk == kMissingInt) {
             continue;
           }
-          probe_inv_row(wk, it_p[r], wh_p[r], qh_p[r], local_map);
+          probe_inv_row(wk, it_p[r], wh_p[r], qh_p[r], local_map, local_charge);
+          if (budget_exceeded.load(std::memory_order_relaxed)) {
+            return;
+          }
         }
       }
     };
     if (RunParallelTasks(inv_workers, scan_inv_tlcs) != Status::kSuccess ||
-        inv_decode_failed.load(std::memory_order_relaxed)) {
+        inv_decode_failed.load(std::memory_order_relaxed) ||
+        budget_exceeded.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
     }
   } else {
     auto scan_inv = [&](size_t w) {
       auto& local_map = worker_groups[w];
+      auto& local_charge = worker_charges[w];
       for (size_t b = w; b < inv_blocks; b += inv_workers) {
+        if (budget_exceeded.load(std::memory_order_relaxed)) {
+          return;
+        }
         const LSTablePageBlock& blk = inv_store->blocks[b];
         const uint32_t nr = blk.row_count;
         if (nr == 0) {
@@ -1833,11 +1927,15 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
             continue;
           }
           probe_inv_row(wk, c_it.IntAt(r), c_wh.IntAt(r), c_qh.IntAt(r),
-                        local_map);
+                        local_map, local_charge);
+          if (budget_exceeded.load(std::memory_order_relaxed)) {
+            return;
+          }
         }
       }
     };
-    if (RunParallelTasks(inv_workers, scan_inv) != Status::kSuccess) {
+    if (RunParallelTasks(inv_workers, scan_inv) != Status::kSuccess ||
+        budget_exceeded.load(std::memory_order_relaxed)) {
       return std::optional<Relation>{};
     }
   }
@@ -1862,23 +1960,82 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       return h;
     }
   };
-  std::unordered_map<OutGroupKey, GroupCounts, OutGroupKeyHash> final_groups;
-  for (const auto& wm : worker_groups) {
-    for (const auto& [tk, gc] : wm) {
-      const size_t* ir = item_map.Find(tk.item_sk);
-      const size_t* wr = wh_map.Find(tk.wh_sk);
-      if (ir == nullptr || wr == nullptr) {
-        continue;
+  // Merge packed worker maps into worker 0 first so item/warehouse lookups
+  // and OutGroupKey hashing happen once per distinct (item_sk, wh_sk,
+  // week_seq).
+  for (size_t wi = 1; wi < worker_groups.size(); ++wi) {
+    worker_groups[wi].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
+      bool inserted = false;
+      GroupCounts* dst = worker_groups[0].packed.TryEmplace(pk, &inserted);
+      if (inserted) {
+        *dst = gc;
+      } else {
+        dst->no_promo += gc.no_promo;
+        dst->promo += gc.promo;
+        dst->total += gc.total;
       }
-      OutGroupKey ok{.item_desc = item_rel.rows[*ir][*i_ds_o],
-                     .wh_name = wh_rel.rows[*wr][*w_nm_o],
-                     .week_seq = tk.week_seq};
-      GroupCounts& dst = final_groups[std::move(ok)];
-      dst.no_promo += gc.no_promo;
-      dst.promo += gc.promo;
-      dst.total += gc.total;
+    });
+    worker_groups[wi].packed.Clear();
+  }
+
+  std::unordered_map<OutGroupKey, GroupCounts, OutGroupKeyHash> final_groups;
+  QueryMemoryCharge final_groups_charge;
+  auto emit_tri = [&](int64_t item_sk, int64_t wh_sk, int64_t week_seq,
+                      const GroupCounts& gc) -> bool {
+    const size_t* ir = item_map.Find(item_sk);
+    const size_t* wr = wh_map.Find(wh_sk);
+    if (ir == nullptr || wr == nullptr) {
+      return true;
+    }
+    OutGroupKey ok{.item_desc = item_rel.rows[*ir][*i_ds_o],
+                   .wh_name = wh_rel.rows[*wr][*w_nm_o],
+                   .week_seq = week_seq};
+    auto it = final_groups.find(ok);
+    if (it == final_groups.end()) {
+      const size_t entry_bytes = EstimateValueBytes(ok.item_desc) +
+                                 EstimateValueBytes(ok.wh_name) +
+                                 sizeof(int64_t) + sizeof(GroupCounts) + 64;
+      if (!final_groups_charge.TryAdd(entry_bytes)) {
+        return false;
+      }
+      it = final_groups.emplace(std::move(ok), GroupCounts{}).first;
+    }
+    GroupCounts& dst = it->second;
+    dst.no_promo += gc.no_promo;
+    dst.promo += gc.promo;
+    dst.total += gc.total;
+    return true;
+  };
+  bool final_ok = true;
+  if (!worker_groups.empty()) {
+    worker_groups[0].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
+      if (!final_ok) {
+        return;
+      }
+      const int64_t isk = pk >> 36;
+      const int64_t wsk = (pk >> 20) & 0xFFFF;
+      const int64_t wk = pk & 0xFFFFF;
+      if (!emit_tri(isk, wsk, wk, gc)) {
+        final_ok = false;
+      }
+    });
+  }
+  for (const auto& wm : worker_groups) {
+    if (!final_ok) {
+      break;
+    }
+    for (const auto& [tk, gc] : wm.overflow) {
+      if (!emit_tri(tk.item_sk, tk.wh_sk, tk.week_seq, gc)) {
+        final_ok = false;
+        break;
+      }
     }
   }
+  if (!final_ok) {
+    return std::optional<Relation>{};
+  }
+  worker_groups.clear();
+  worker_charges.clear();
 
   std::vector<Row> rows;
   rows.reserve(final_groups.size());

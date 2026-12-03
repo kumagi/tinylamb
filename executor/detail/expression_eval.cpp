@@ -1677,9 +1677,38 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
         }
         try {
           static const Schema kEmptySchema;
-          const Schema& type_schema =
+          const Schema& inner =
               scope.schema != nullptr ? *scope.schema : kEmptySchema;
-          if (value.ResultType(type_schema).GetType() == TypeTag::kDouble) {
+          const Scope* first_outer = scope.outer;
+          while (first_outer != nullptr && first_outer->schema == nullptr) {
+            first_outer = first_outer->outer;
+          }
+          Type case_type(TypeTag::kInvalid);
+          if (first_outer == nullptr) {
+            case_type = value.ResultType(inner);
+          } else {
+            const Scope* second_outer = first_outer->outer;
+            while (second_outer != nullptr && second_outer->schema == nullptr) {
+              second_outer = second_outer->outer;
+            }
+            if (second_outer == nullptr) {
+              case_type = value.ResultType(inner, *first_outer->schema);
+            } else {
+              std::vector<Column> outer_cols;
+              for (const Scope* cur = first_outer; cur != nullptr;
+                   cur = cur->outer) {
+                if (cur->schema == nullptr) {
+                  continue;
+                }
+                for (size_t i = 0; i < cur->schema->ColumnCount(); ++i) {
+                  outer_cols.push_back(cur->schema->GetColumn(i));
+                }
+              }
+              const Schema combined_outer("", std::move(outer_cols));
+              case_type = value.ResultType(inner, combined_outer);
+            }
+          }
+          if (case_type.GetType() == TypeTag::kDouble) {
             const double converted =
                 out.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
                                        out.value.int_value))
@@ -1687,8 +1716,8 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
             return Value(converted);
           }
         } catch (const std::exception& e) {
-          // Outer-scope column references may not exist in scope.schema; keep
-          // the uncoerced branch value.
+          // Subquery/aggregate branches may not resolve statically; keep the
+          // uncoerced branch value.
           (void)e;
         }
         return out;

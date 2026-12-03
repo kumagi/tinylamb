@@ -94,9 +94,9 @@ class ParallelPool {
     bool wake_all = false;
     {
       std::scoped_lock lock(mutex_);
-      // Cap the shared pool like the server's read-worker pool so many
-      // concurrent queries cannot each spawn a core-count worth of threads.
-      constexpr size_t kMaxPoolWorkers = 16;
+      // Cap the shared pool so many concurrent queries cannot each spawn an
+      // unbounded number of threads, while still scaling across 16C/32T+ CPUs.
+      constexpr size_t kMaxPoolWorkers = 64;
       helpers =
           std::min<size_t>({batch->count - 1, kMaxPoolWorkers,
                             std::max(1U, std::thread::hardware_concurrency())});
@@ -150,8 +150,8 @@ class ParallelPool {
         if (batch->affinity->ApplyToCurrentThread()) {
           current_affinity = batch->affinity;
         } else {
-          error = StatusError(StatusCode::kRuntimeError,
-                              "cannot apply parallel task CPU affinity");
+          error = SafeStatusError(StatusCode::kRuntimeError,
+                                  "cannot apply parallel task CPU affinity");
         }
       }
       // Affinity is a scheduling constraint, not permission to skip work.

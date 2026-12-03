@@ -987,6 +987,68 @@ TEST(FunctionCallTest, RoundAndTruncTreatLargeUnsignedDigitsAsPositive) {
   }
 }
 
+TEST(FunctionCallTest, Float64RoundAndTruncAtHighPrecisionDigits) {
+  for (const char* name : {"round", "trunc", "truncate"}) {
+    const auto r309 =
+        ExecuteFunction(name, {Value(3.001e-308), Value(int64_t{309})});
+    ASSERT_TRUE(r309.HasValue()) << name;
+    EXPECT_EQ(r309.Value().value.double_value, 3.0e-308) << name;
+
+    const auto neg309 =
+        ExecuteFunction(name, {Value(-3.001e-308), Value(int64_t{309})});
+    ASSERT_TRUE(neg309.HasValue()) << name;
+    EXPECT_EQ(neg309.Value().value.double_value, -3.0e-308) << name;
+
+    const auto r311 =
+        ExecuteFunction(name, {Value(3.001e-308), Value(int64_t{311})});
+    ASSERT_TRUE(r311.HasValue()) << name;
+    EXPECT_EQ(r311.Value().value.double_value, 3.001e-308) << name;
+
+    const auto sub323 =
+        ExecuteFunction(name, {Value(5e-324), Value(int64_t{323})});
+    ASSERT_TRUE(sub323.HasValue()) << name;
+    EXPECT_EQ(sub323.Value().value.double_value, 0.0) << name;
+  }
+
+  const auto sub324_round =
+      ExecuteFunction("round", {Value(5e-324), Value(int64_t{324})});
+  ASSERT_TRUE(sub324_round.HasValue());
+  EXPECT_EQ(sub324_round.Value().value.double_value, 5e-324);
+}
+
+TEST(FunctionCallTest, Float64RoundOverflowReturnsError) {
+  const auto pos_ovf =
+      ExecuteFunction("round", {Value(1.7e308), Value(int64_t{-308})});
+  ASSERT_FALSE(pos_ovf.HasValue());
+  EXPECT_EQ(pos_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+
+  const auto neg_ovf =
+      ExecuteFunction("round", {Value(-1.7e308), Value(int64_t{-308})});
+  ASSERT_FALSE(neg_ovf.HasValue());
+  EXPECT_EQ(neg_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+
+  const auto max_ovf = ExecuteFunction(
+      "round", {Value(1.7976931348623157e308), Value(int64_t{-307})});
+  ASSERT_FALSE(max_ovf.HasValue());
+  EXPECT_EQ(max_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+
+  const auto trunc_ok =
+      ExecuteFunction("trunc", {Value(1.7e308), Value(int64_t{-308})});
+  ASSERT_TRUE(trunc_ok.HasValue());
+  EXPECT_EQ(trunc_ok.Value().value.double_value, 1.0e308);
+
+  const auto round_to_zero =
+      ExecuteFunction("round", {Value(1.7e308), Value(int64_t{-309})});
+  ASSERT_TRUE(round_to_zero.HasValue());
+  EXPECT_EQ(round_to_zero.Value().value.double_value, 0.0);
+
+  const auto inf_passthrough = ExecuteFunction(
+      "round",
+      {Value(std::numeric_limits<double>::infinity()), Value(int64_t{-308})});
+  ASSERT_TRUE(inf_passthrough.HasValue());
+  EXPECT_TRUE(std::isinf(inf_passthrough.Value().value.double_value));
+}
+
 TEST(FunctionCallTest, TimestampArrayHandlesHugeDaySteps) {
   const Value start("2020-01-01 00:00:00+00");
   const Value end("2021-01-01 00:00:00+00");
@@ -2039,6 +2101,18 @@ TEST(FunctionCallTest, RegexpExtractRejectsMultipleCapturingGroups) {
   EXPECT_FALSE(byte_extract_all_multi.HasValue());
   ASSERT_TRUE(single_group.HasValue());
   EXPECT_EQ(single_group.Value(), Value("123"));
+}
+
+TEST(FunctionCallTest, GetFieldSafeRejectsRepeatedHasOnMalformedProtoText) {
+  auto malformed_repeated = ExecuteFunction(
+      "__get_field_safe",
+      {Value("} repeated_int64_val: 1"), Value("has_repeated_int64_val")});
+  auto malformed_schema_repeated =
+      ExecuteFunction("__get_field_safe",
+                      {Value("} str_value: \"x\""), Value("has_str_value")});
+
+  EXPECT_FALSE(malformed_repeated.HasValue());
+  EXPECT_FALSE(malformed_schema_repeated.HasValue());
 }
 
 }  // namespace

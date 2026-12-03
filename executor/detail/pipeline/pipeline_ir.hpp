@@ -140,6 +140,14 @@ class PipelineOperator {
                                        const DataChunk& input,
                                        DataChunk* output, bool* exhausted) = 0;
   [[nodiscard]] virtual std::string Describe() const = 0;
+  // True when this operator emits exactly one output row per input row
+  // (e.g. ProjectionOp, RenameOp), allowing downstream LimitOp demand to bound
+  // upstream source batch sizes directly.
+  [[nodiscard]] virtual bool IsRowPreserving() const noexcept { return false; }
+  // Optional upper bound on remaining input rows needed by this operator.
+  [[nodiscard]] virtual std::optional<size_t> MaxInputDemand() const noexcept {
+    return std::nullopt;
+  }
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << Describe() << "\n";

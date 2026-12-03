@@ -57,13 +57,12 @@ FUZZ_PATTERNS = (
 )
 
 
-def tracked_files(root: Path) -> set | None:
+def tracked_files(root: Path) -> set[str] | None:
     try:
         out = subprocess.run(
-            ["git", "ls-files"],
+            ["git", "ls-files", "-z"],
             cwd=root,
             capture_output=True,
-            text=True,
             check=True,
         ).stdout
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
@@ -72,7 +71,7 @@ def tracked_files(root: Path) -> set | None:
         print(f"warning: git ls-files failed ({error}); tracked-file "
               "protection is disabled", file=sys.stderr)
         return None
-    return {line for line in out.splitlines() if line}
+    return {os.fsdecode(entry) for entry in out.split(b"\0") if entry}
 
 
 def is_artifact(name: str, fuzz_artifacts: bool) -> bool:
@@ -135,14 +134,14 @@ def main() -> int:
                         print(f"kept (add-only findings store): {entry}/")
                         continue
                     try:
-                        relative_dir = entry.resolve().relative_to(
-                            repo_root.resolve())
+                        own_dir = entry.parent.resolve() / entry.name
+                        relative_dir = own_dir.relative_to(repo_root.resolve())
                     except ValueError:
                         continue
                     # When git failed, `tracked` is None: the tracked set is
                     # unknown, so nothing may be deleted (same rule as the
                     # regular-file branch below).
-                    if tracked is None or str(relative_dir) in tracked_dirs:
+                    if tracked is None or relative_dir.as_posix() in tracked_dirs:
                         continue  # unknown or versioned findings dir
                     verb = "would remove" if args.dry_run else "removed"
                     print(f"{verb}: {entry}/")
@@ -169,19 +168,29 @@ def main() -> int:
                     continue
             elif not is_artifact(entry.name, args.fuzz_artifacts):
                 continue
+            repo_root_resolved = repo_root.resolve()
             try:
-                relative = entry.resolve().relative_to(repo_root.resolve())
+                own_path = entry.parent.resolve() / entry.name
+                own_relative = own_path.relative_to(repo_root_resolved)
             except ValueError:
-                relative = None
-            if not temp_only and relative is None:
+                own_relative = None
+            try:
+                resolved_relative = entry.resolve().relative_to(repo_root_resolved)
+            except ValueError:
+                resolved_relative = None
+            if not temp_only and own_relative is None:
                 # Outside the repository we cannot consult git at all, so
                 # we cannot prove this is untracked debris. Never delete it.
                 continue
-            if relative is not None:
+            if own_relative is not None or resolved_relative is not None:
                 if tracked is None:
                     continue  # cannot prove the file is untracked debris
-                if str(relative) in tracked:
-                    continue  # a versioned fixture that merely looks like debris
+                if (own_relative is not None
+                        and own_relative.as_posix() in tracked):
+                    continue  # a versioned fixture or tracked symlink
+                if (resolved_relative is not None
+                        and resolved_relative.as_posix() in tracked):
+                    continue  # points to a versioned fixture
             verb = "would remove" if args.dry_run else "removed"
             print(f"{verb}: {entry}")
             if not args.dry_run:

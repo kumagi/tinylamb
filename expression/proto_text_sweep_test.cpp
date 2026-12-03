@@ -260,6 +260,16 @@ TEST(ProtoTextExtractTest, HasPrefixReportsPresence) {
   EXPECT_FALSE(TryProtoTextExtractField("repeated_int64_val: 1",
                                         "has_repeated_int64_val", &out)
                    .HasValue());
+  EXPECT_FALSE(
+      TryProtoTextExtractField("str_value: \"x\"", "has_str_value", &out)
+          .HasValue());
+  EXPECT_FALSE(TryProtoTextExtractField("foo_array: 1", "has_foo_array", &out)
+                   .HasValue());
+  EXPECT_FALSE(TryProtoTextExtractField("array_foo: 1", "has_array_foo", &out)
+                   .HasValue());
+  EXPECT_FALSE(TryProtoTextExtractField("string_int32_map { key: \"a\" }",
+                                        "has_string_int32_map", &out)
+                   .HasValue());
 }
 
 TEST(ProtoTextExtractTest, ExtensionKeysResolveLeafNames) {

@@ -65,6 +65,8 @@ class JoinHashIndex {
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   void PrefetchInt64(uint64_t hash) const;
 
+  [[nodiscard]] size_t ChargedBytes() const { return charge_.Bytes(); }
+
   [[nodiscard]] static uint64_t HashInt64(int64_t key);
   [[nodiscard]] static uint64_t HashBytes(std::string_view key);
 
@@ -80,6 +82,8 @@ class JoinHashIndex {
   [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
                                    std::string_view byte_key) const;
   void Grow();
+  [[nodiscard]] size_t AllocatedBytes() const;
+  void SyncCharge();
 
   KeyMode mode_{KeyMode::kBytes};
   std::vector<size_t> slots_;
@@ -90,6 +94,7 @@ class JoinHashIndex {
   std::string arena_;
   // Offsets and lengths must cover the entire std::string arena.
   std::vector<std::pair<size_t, size_t>> slot_byte_keys_;
+  QueryMemoryCharge charge_;
 };
 
 class HashJoin : public ExecutorBase, public PipelineBreaker {

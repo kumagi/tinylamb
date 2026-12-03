@@ -61,6 +61,10 @@ Value DecodeProtoTextScalarToken(std::string_view raw_token);
 bool ProtoTextExtractField(std::string_view text, std::string_view key,
                            Value* out);
 
+// True when `key` is recognized as a repeated proto field by name convention,
+// extension leaf convention, or the modelled proto schema registry.
+bool IsRepeatedProtoFieldName(std::string_view key);
+
 // Presence test used for has_xxx pseudo fields.
 bool ProtoTextHasField(std::string_view text, std::string_view key);
 

@@ -62,6 +62,44 @@ def goal_inventory() -> set[str]:
     return goals
 
 
+def split_md_row(raw: str) -> list[str] | None:
+    """Split a Markdown table row into trimmed cells, respecting escaped `\\|`."""
+    stripped = raw.strip()
+    if not stripped.startswith("|"):
+        return None
+    body = stripped[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        if body[i] == "\\" and i + 1 < n and body[i + 1] == "|":
+            cur.append("|")
+            i += 2
+        elif body[i] == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+            i += 1
+        else:
+            cur.append(body[i])
+            i += 1
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def is_separator_row(cells: list[str]) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells)
+
+
+def parse_status_value(cell: str) -> str | None:
+    status = cell.strip("`* _").upper()
+    if status in ("PROVEN", "REFUTED"):
+        return status
+    return None
+
+
 def read_reports() -> tuple[dict[str, str], list[str]]:
     statuses: dict[str, str] = {}
     errors: list[str] = []
@@ -71,26 +109,49 @@ def read_reports() -> tuple[dict[str, str], list[str]]:
             errors.append(f"missing report: {display_path(path)}")
             continue
         shard_seen: set[str] = set()
+        goal_col = 0
+        status_col = 1
         for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            names = FULL_GOAL_RE.findall(raw)
+            cells = split_md_row(raw)
+            if cells is None:
+                goal_col = 0
+                status_col = 1
+                continue
+            if is_separator_row(cells):
+                continue
+            lowered = [c.strip("`* _").lower() for c in cells]
+            if "status" in lowered and any("goal" in c for c in lowered):
+                status_col = lowered.index("status")
+                goal_col = next(i for i, c in enumerate(lowered) if "goal" in c)
+                continue
+            if goal_col >= len(cells):
+                continue
+            names = FULL_GOAL_RE.findall(cells[goal_col])
             if not names:
                 continue
-            upper = raw.upper()
-            if "REFUTED" in upper:
-                status = "REFUTED"
-            elif "PROVEN" in upper:
-                status = "PROVEN"
-            else:
-                errors.append(f"{display_path(path)}:{lineno}: no PROVEN/REFUTED status")
+            if len(names) > 1:
+                errors.append(
+                    f"{display_path(path)}:{lineno}: multiple Goals in Goal cell"
+                )
                 continue
-            for name in names:
-                if name in shard_seen:
-                    errors.append(f"{display_path(path)}:{lineno}: duplicate {name}")
-                shard_seen.add(name)
-                previous = statuses.get(name)
-                if previous is not None and previous != status:
-                    errors.append(f"conflicting status for {name}: {previous} vs {status}")
-                statuses[name] = status
+            status = (
+                parse_status_value(cells[status_col])
+                if status_col < len(cells)
+                else None
+            )
+            if status is None:
+                errors.append(
+                    f"{display_path(path)}:{lineno}: invalid or missing Status cell (expected PROVEN or REFUTED)"
+                )
+                continue
+            name = names[0]
+            if name in shard_seen:
+                errors.append(f"{display_path(path)}:{lineno}: duplicate {name}")
+            shard_seen.add(name)
+            previous = statuses.get(name)
+            if previous is not None and previous != status:
+                errors.append(f"conflicting status for {name}: {previous} vs {status}")
+            statuses[name] = status
         if len(shard_seen) != 50:
             errors.append(
                 f"{display_path(path)}: expected 50 Goals, found {len(shard_seen)}"

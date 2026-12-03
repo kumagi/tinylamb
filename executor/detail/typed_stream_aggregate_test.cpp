@@ -3121,8 +3121,8 @@ TEST(TypedStreamAggregateTest, LiteralLikeMatchesAstAndRejectsOtherDomains) {
     }
   }
   for (const auto& pattern :
-       {Value("a_b"), Value("a%b"), Value("%a\\b%"), Value("%%%"), Value(),
-        Value(1), Value("alpha%").WithCollation(2)}) {
+       {Value("a%b"), Value("%a\\b%"), Value("%%%"), Value(), Value(1),
+        Value("alpha%").WithCollation(2)}) {
     SCOPED_TRACE(pattern.AsString());
     EXPECT_FALSE(TryCompileTypedFilterCompare(
         BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,

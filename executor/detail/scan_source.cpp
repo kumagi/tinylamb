@@ -494,7 +494,7 @@ StatusOr<bool> TrySelectiveIndexSource(
   const Schema& schema = table.GetSchema();
   for (size_t i = 0; i < table.IndexCount(); ++i) {
     const Index& index = table.GetIndex(i);
-    if (index.sc_.key_.empty() || index.RetainsDeletedEntries()) {
+    if (index.sc_.key_.empty()) {
       continue;
     }
     const slot_t key = index.sc_.key_.front();
@@ -533,53 +533,84 @@ StatusOr<bool> TrySelectiveIndexSource(
     if (!safe_range) {
       continue;
     }
-    std::optional<Value> lower, upper;
-    for (const auto& predicate : filter.simple) {
-      if (predicate.column_payload ||
-          predicate.column >= filter_schema.ColumnCount()) {
-        continue;
+    std::vector<Value> cand_begin;
+    std::vector<Value> cand_end;
+    double fraction = 1.0;
+    bool has_bound = false;
+    for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
+      const slot_t key_col = index.sc_.key_[k];
+      const Column& col_def = schema.GetColumn(key_col);
+      if (col_def.IsUnsigned() ||
+          (col_def.Type() != ValueType::kInt64 &&
+           col_def.Type() != ValueType::kDate) ||
+          key_col >= statistics.Columns()) {
+        break;
       }
-      const slot_t full_column = (projection != nullptr)
-                                     ? (*projection)[predicate.column]
-                                     : predicate.column;
-      if (full_column != key || predicate.constant.IsNull() ||
-          predicate.constant.type != column.Type() ||
-          predicate.constant.IsUnsigned()) {
-        continue;
-      }
-      const auto op = predicate.op;
-      if (op == BinaryOperation::kEquals ||
-          op == BinaryOperation::kGreaterThan ||
-          op == BinaryOperation::kGreaterThanEquals) {
-        if (!lower ||
-            predicate.constant.value.int_value > lower->value.int_value) {
-          lower = predicate.constant;
+      std::optional<Value> lower, upper;
+      for (const auto& predicate : filter.simple) {
+        if (predicate.column_payload ||
+            predicate.column >= filter_schema.ColumnCount()) {
+          continue;
+        }
+        const slot_t full_column = (projection != nullptr)
+                                       ? (*projection)[predicate.column]
+                                       : predicate.column;
+        if (full_column != key_col || predicate.constant.IsNull() ||
+            predicate.constant.type != col_def.Type() ||
+            predicate.constant.IsUnsigned()) {
+          continue;
+        }
+        const auto op = predicate.op;
+        if (op == BinaryOperation::kEquals ||
+            op == BinaryOperation::kGreaterThan ||
+            op == BinaryOperation::kGreaterThanEquals) {
+          if (!lower ||
+              predicate.constant.value.int_value > lower->value.int_value) {
+            lower = predicate.constant;
+          }
+        }
+        if (op == BinaryOperation::kEquals ||
+            op == BinaryOperation::kLessThan ||
+            op == BinaryOperation::kLessThanEquals) {
+          if (!upper ||
+              predicate.constant.value.int_value < upper->value.int_value) {
+            upper = predicate.constant;
+          }
         }
       }
-      if (op == BinaryOperation::kEquals || op == BinaryOperation::kLessThan ||
-          op == BinaryOperation::kLessThanEquals) {
-        if (!upper ||
-            predicate.constant.value.int_value < upper->value.int_value) {
-          upper = predicate.constant;
-        }
+      if (!lower && !upper) {
+        break;
       }
+      has_bound = true;
+      const double col_frac =
+          statistics.Column(key_col).EstimateRange(lower, true, upper, true) /
+          static_cast<double>(statistics.Rows());
+      if (col_frac < 0) {
+        has_bound = false;
+        break;
+      }
+      fraction *= std::clamp(col_frac, 0.0, 1.0);
+      if (lower && upper && lower->value.int_value == upper->value.int_value) {
+        cand_begin.push_back(*lower);
+        cand_end.push_back(*upper);
+        continue;
+      }
+      if (lower) {
+        cand_begin.push_back(*lower);
+      }
+      if (upper) {
+        cand_end.push_back(*upper);
+      }
+      break;
     }
-    if (!lower && !upper) {
+    if (!has_bound) {
       continue;
     }
-    // Cost the enclosure itself; an unrelated predicate must not disguise
-    // a broad index range as a selective lookup.
-    if (key >= statistics.Columns()) {
-      continue;
-    }
-    const double fraction =
-        statistics.Column(key).EstimateRange(lower, true, upper, true) /
-        static_cast<double>(statistics.Rows());
     if (fraction >= 0 && fraction < best) {
       selected = &index;
       selected_keys = nullptr;
-      begin = lower ? std::vector<Value>{*lower} : std::vector<Value>{};
-      end = upper ? std::vector<Value>{*upper} : std::vector<Value>{};
+      begin = std::move(cand_begin);
+      end = std::move(cand_end);
       best = fraction;
     }
   }
@@ -635,19 +666,33 @@ StatusOr<bool> TrySelectiveIndexSource(
     }
     IndexScanIterator iterator(table, *selected, context.txn_, begin, end, true,
                                false, &guard);
-    if (projection != nullptr) {
+    const bool manual_project =
+        projection != nullptr && selected->RetainsDeletedEntries();
+    if (projection != nullptr && !manual_project) {
       RETURN_IF_FAIL(iterator.SetProjection(*projection));
     }
     while (iterator.IsValid()) {
       if (++visited > kMaxRows) {
         return false;
       }
-      const Row& full_row = *iterator;
+      const Row& raw_row = *iterator;
       RETURN_IF_FAIL(iterator.GetStatus());
-      if (!full_row.IsValid()) {
+      if (!raw_row.IsValid()) {
         ++iterator;
         continue;
       }
+      Row projected_row;
+      if (manual_project) {
+        projected_row.values_.reserve(projection->size());
+        for (const slot_t slot : *projection) {
+          if (slot >= raw_row.Count()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "indexed source projection out of bounds");
+          }
+          projected_row.values_.push_back(raw_row[slot]);
+        }
+      }
+      const Row& full_row = manual_project ? projected_row : raw_row;
       if (full_row.Count() != filter_schema.ColumnCount()) {
         return StatusError(StatusCode::kCorrupt,
                            "indexed source row width mismatch");
@@ -723,40 +768,56 @@ StatusOr<bool> TrySelectiveIndexSource(
         if (bytes > kBytes / 2) {
           return false;
         }
-        rows.push_back({iterator.Position(), std::move(*iterator), 0});
+        rows.push_back(
+            {iterator.Position(),
+             manual_project ? std::move(projected_row) : std::move(*iterator),
+             0});
       }
       ++iterator;
     }
     RETURN_IF_FAIL(iterator.GetStatus());
   }
   if (rows.size() > 1) {
-    std::unordered_map<page_id_t, size_t> page_order;
-    Status morsel_status = Status::kSuccess;
-    const auto morsels =
-        table.BuildScanMorsels(context.txn_, 8, &morsel_status);
-    RETURN_IF_FAIL(morsel_status);
-    size_t ordinal = 0;
-    for (const auto& morsel : morsels) {
-      for (page_id_t page : morsel) {
-        if ((page_order.size() * 64) + bytes > kBytes) {
+    const page_id_t first_page = rows.front().position.page_id;
+    const bool all_same_page = std::ranges::all_of(
+        rows,
+        [&](const SourceRow& r) { return r.position.page_id == first_page; });
+    if (all_same_page || rows.size() <= 64) {
+      std::stable_sort(rows.begin(), rows.end(),
+                       [](const auto& a, const auto& b) {
+                         return a.position.page_id != b.position.page_id
+                                    ? a.position.page_id < b.position.page_id
+                                    : a.position.slot < b.position.slot;
+                       });
+    } else {
+      std::unordered_map<page_id_t, size_t> page_order;
+      Status morsel_status = Status::kSuccess;
+      const auto morsels =
+          table.BuildScanMorsels(context.txn_, 8, &morsel_status);
+      RETURN_IF_FAIL(morsel_status);
+      size_t ordinal = 0;
+      for (const auto& morsel : morsels) {
+        for (page_id_t page : morsel) {
+          if ((page_order.size() * 64) + bytes > kBytes) {
+            return false;
+          }
+          page_order.emplace(page, ordinal++);
+        }
+      }
+      for (auto& row : rows) {
+        const auto found = page_order.find(row.position.page_id);
+        if (found == page_order.end()) {
           return false;
         }
-        page_order.emplace(page, ordinal++);
+        row.page_ordinal = found->second;
       }
+      std::stable_sort(rows.begin(), rows.end(),
+                       [](const auto& a, const auto& b) {
+                         return a.page_ordinal != b.page_ordinal
+                                    ? a.page_ordinal < b.page_ordinal
+                                    : a.position.slot < b.position.slot;
+                       });
     }
-    for (auto& row : rows) {
-      const auto found = page_order.find(row.position.page_id);
-      if (found == page_order.end()) {
-        return false;
-      }
-      row.page_ordinal = found->second;
-    }
-    std::stable_sort(rows.begin(), rows.end(),
-                     [](const auto& a, const auto& b) {
-                       return a.page_ordinal != b.page_ordinal
-                                  ? a.page_ordinal < b.page_ordinal
-                                  : a.position.slot < b.position.slot;
-                     });
   }
   // The auxiliary reservation remains held until its buffers are destroyed;
   // Relation independently charges (and can spill) the transferred rows.
@@ -782,6 +843,102 @@ StatusOr<bool> TrySelectiveIndexSource(
   return true;
 }
 
+}  // namespace
+
+bool HasSelectiveIndexRange(TransactionContext& context, const Table& table,
+                            const TableStatistics& statistics,
+                            const Schema& filter_schema,
+                            const std::vector<slot_t>* projection,
+                            const std::vector<Expression>& predicates) {
+  if (table.IndexCount() == 0 || statistics.Rows() < 1024 ||
+      predicates.empty()) {
+    return false;
+  }
+  const CompiledScanFilter filter =
+      CompileScanFilter(predicates, filter_schema);
+  if (filter.simple.empty() || filter.compile_decided_reject ||
+      !filter.prefix_in.empty() || !filter.prebuilt_membership.empty() ||
+      !filter.prebuilt_scalar_compare.empty() ||
+      !filter.disjunctive_branches.empty() || filter.needs_unsigned_tagging ||
+      !filter.residual.empty()) {
+    return false;
+  }
+  const Schema& schema = table.GetSchema();
+  constexpr double kThreshold = 0.05;
+  for (size_t i = 0; i < table.IndexCount(); ++i) {
+    const Index& index = table.GetIndex(i);
+    if (index.sc_.key_.empty() ||
+        context.txn_.IndexKeysMayBeStale(index.Root())) {
+      continue;
+    }
+    double fraction = 1.0;
+    bool has_bound = false;
+    for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
+      const slot_t key_col = index.sc_.key_[k];
+      const Column& col_def = schema.GetColumn(key_col);
+      if (col_def.IsUnsigned() ||
+          (col_def.Type() != ValueType::kInt64 &&
+           col_def.Type() != ValueType::kDate) ||
+          key_col >= statistics.Columns()) {
+        break;
+      }
+      std::optional<Value> lower, upper;
+      for (const auto& predicate : filter.simple) {
+        if (predicate.column_payload ||
+            predicate.column >= filter_schema.ColumnCount()) {
+          continue;
+        }
+        const slot_t full_column = (projection != nullptr)
+                                       ? (*projection)[predicate.column]
+                                       : predicate.column;
+        if (full_column != key_col || predicate.constant.IsNull() ||
+            predicate.constant.type != col_def.Type() ||
+            predicate.constant.IsUnsigned()) {
+          continue;
+        }
+        const auto op = predicate.op;
+        if (op == BinaryOperation::kEquals ||
+            op == BinaryOperation::kGreaterThan ||
+            op == BinaryOperation::kGreaterThanEquals) {
+          if (!lower ||
+              predicate.constant.value.int_value > lower->value.int_value) {
+            lower = predicate.constant;
+          }
+        }
+        if (op == BinaryOperation::kEquals ||
+            op == BinaryOperation::kLessThan ||
+            op == BinaryOperation::kLessThanEquals) {
+          if (!upper ||
+              predicate.constant.value.int_value < upper->value.int_value) {
+            upper = predicate.constant;
+          }
+        }
+      }
+      if (!lower && !upper) {
+        break;
+      }
+      has_bound = true;
+      const double col_frac =
+          statistics.Column(key_col).EstimateRange(lower, true, upper, true) /
+          static_cast<double>(statistics.Rows());
+      if (col_frac < 0) {
+        has_bound = false;
+        break;
+      }
+      fraction *= std::clamp(col_frac, 0.0, 1.0);
+      if (!(lower && upper &&
+            lower->value.int_value == upper->value.int_value)) {
+        break;
+      }
+    }
+    if (has_bound && fraction >= 0 && fraction < kThreshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
 void MaterializeSingleArenaRow(const BaseRelationArena& arena,
                                const Schema& schema, size_t index, Row* row) {
   const size_t stride = arena.stride;

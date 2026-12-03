@@ -43,7 +43,8 @@ class EvaluationContext;
 class TransactionContext {
  public:
   ~TransactionContext() {
-    if (!txn_.IsFinished() && txn_.IsCatalogDirty()) {
+    if (!txn_.IsFinished() && txn_.IsCatalogDirty() &&
+        txn_.IsManagerAttached()) {
       (void)Abort();
     }
   }
@@ -105,24 +106,27 @@ class TransactionContext {
 
   Status PreCommit() {
     const bool catalog_dirty = txn_.IsCatalogDirty();
+    const bool manager_attached = txn_.IsManagerAttached();
     Status status = txn_.PreCommit();
     if (status != Status::kSuccess) {
-      InvalidateAfterAbort(catalog_dirty);
+      InvalidateAfterAbort(catalog_dirty, manager_attached);
     }
     return status;
   }
   StatusOr<lsn_t> PrepareCommitForDurableReply() {
     const bool catalog_dirty = txn_.IsCatalogDirty();
+    const bool manager_attached = txn_.IsManagerAttached();
     StatusOr<lsn_t> result = txn_.PrepareCommitForDurableReply();
     if (!result.HasValue()) {
-      InvalidateAfterAbort(catalog_dirty);
+      InvalidateAfterAbort(catalog_dirty, manager_attached);
     }
     return result;
   }
   Status Abort() {
     const bool catalog_dirty = txn_.IsCatalogDirty();
+    const bool manager_attached = txn_.IsManagerAttached();
     Status status = txn_.Abort();
-    InvalidateAfterAbort(catalog_dirty);
+    InvalidateAfterAbort(catalog_dirty, manager_attached);
     return status;
   }
   // True once the underlying transaction committed or aborted.
@@ -182,7 +186,7 @@ class TransactionContext {
   std::unordered_map<std::string, std::shared_ptr<TableStatistics>> stats_;
 
  private:
-  void InvalidateAfterAbort(bool catalog_dirty) {
+  void InvalidateAfterAbort(bool catalog_dirty, bool manager_attached) {
     {
       std::scoped_lock lock(cache_mutex_);
       tables_.clear();
@@ -191,8 +195,10 @@ class TransactionContext {
     // T485: the rollback revives (or drops) uncommitted catalog entries,
     // but the epoch counter never unwinds -- without the bump, a stamp
     // taken from the transaction-local view would keep claiming that
-    // vanished state.
-    if (catalog_dirty && catalog_ != nullptr) {
+    // vanished state. Skip when the TransactionManager has already detached
+    // this transaction during Database teardown/crash-reopen, because the raw
+    // catalog_ pointer is no longer live.
+    if (catalog_dirty && manager_attached && catalog_ != nullptr) {
       catalog_->BumpCatalogEpoch();
     }
   }

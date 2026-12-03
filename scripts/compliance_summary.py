@@ -83,8 +83,6 @@ def main() -> None:
         sys.exit(1)
     if proc.returncode not in (0, 1):
         if proc.returncode < 0:
-            import signal
-
             sig = -proc.returncode
             try:
                 name = signal.Signals(sig).name

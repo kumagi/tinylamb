@@ -40,6 +40,11 @@ BATCHES = 12
 READERS = 4
 
 
+def _sha256_file(path):
+    with Path(path).open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def source(cache, spec):
     name, url, digest = spec
     path = cache / name
@@ -49,12 +54,12 @@ def source(cache, spec):
                 with urllib.request.urlopen(url, timeout=90) as response:
                     tmp.write(response.read())
                 tmp.flush()
-                if hashlib.sha256(Path(tmp.name).read_bytes()).hexdigest() != digest:
+                if _sha256_file(tmp.name) != digest:
                     raise ValueError(f"download checksum mismatch for {name}")
                 os.replace(tmp.name, path)
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+    if _sha256_file(path) != digest:
         raise ValueError(f"checksum mismatch for {path}")
     return path
 
@@ -402,8 +407,11 @@ def plot(report, out):
     handles = [plt.Line2D([], [], color=c, marker="o", linestyle="none", label=k)
                for k, c in colors.items()]
     fig.legend(handles=handles, loc="outside lower center", ncols=3)
-    fig.suptitle("Local comparison · median and observed range · missing marks = no valid measurement",
-                 fontsize=13)
+    error_count = sum(1 for r in report["records"] if "error" in r)
+    suptitle = "Local comparison · median and observed range · missing marks = no valid measurement"
+    if error_count:
+        suptitle += f" · {error_count} failed case(s) excluded"
+    fig.suptitle(suptitle, fontsize=13)
     fig.savefig(out, dpi=150)
     plt.close(fig)
 
@@ -439,6 +447,7 @@ def run(args):
                             if l.startswith("model name")), None), repeats=args.repeats, warmup=1,
                   git=subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip(),
                   inputs=[MLB, TRACE, PUBLISHED_COST], iceberg_revision=ICE_REV, versions={}, records=[],
+                  expected_records_by_engine={}, expected_records=None,
                   mixed_config=dict(batches=BATCHES, batch_size=BATCH_SIZE, readers=READERS),
                   host_load_at_start=os.getloadavg())
     cost = json.loads(source(args.cache, PUBLISHED_COST).read_text())
@@ -481,18 +490,24 @@ def run(args):
                 engine.setup()
                 report["versions"][name] = engine.version()
                 if name == "tinylamb":
-                    report["server_sha256"] = hashlib.sha256(args.server.read_bytes()).hexdigest()
-                report["records"].extend(mixed(engine))
+                    report["server_sha256"] = _sha256_file(args.server)
+                mixed_records = mixed(engine)
+                report["records"].extend(mixed_records)
+                expected_for_engine = len(mixed_records)
                 for suite, (tables, cases) in fixtures.items():
                     for schema, _ in tables:
                         engine.create_table(schema)
                         engine.load(schema, work / (schema.name + ".csv"))
+                    expected_for_engine += len(cases) * (2 if suite == "PBench" else 1)
                     measure(engine, suite, cases, args.repeats, report["records"])
                 if name == "duckdb":
                     engine.query("LOAD iceberg")
                 if name in ("duckdb", "clickhouse"):
-                    measure(engine, "Iceberg native", native_cases(engine, native),
+                    n_cases = native_cases(engine, native)
+                    expected_for_engine += len(n_cases)
+                    measure(engine, "Iceberg native", n_cases,
                             args.repeats, report["records"])
+                report["expected_records_by_engine"][name] = expected_for_engine
                 report["engines_completed"].append(name)
             except Exception as exc:
                 report["failed_engine"] = name
@@ -502,12 +517,22 @@ def run(args):
                 engine.close()
                 if report["records"] or report["engines_completed"]:
                     target.write_text(json.dumps(report, indent=2) + "\n")
-    report["complete"] = True
+    report["expected_records"] = sum(report["expected_records_by_engine"].values())
+    error_records = [r for r in report["records"] if "error" in r]
+    if error_records:
+        report["complete"] = False
+        summary = "; ".join(
+            f"{r.get('engine')}/{r.get('suite')}/{r.get('case')}/{r.get('mode')}: {r['error']}"
+            for r in error_records[:5]
+        )
+        report["error"] = f"{len(error_records)} measurement record(s) failed: {summary}"
+    else:
+        report["complete"] = True
     report["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     target.write_text(json.dumps(report, indent=2) + "\n")
     plot(report, args.output / "latency.png")
     plot_published(cost, args.output / "published-cost.png")
-    return any("error" in r for r in report["records"])
+    return bool(error_records)
 
 
 def validate_measurements_complete(data):
@@ -518,8 +543,31 @@ def validate_measurements_complete(data):
     if requested is not None and set(data.get("engines_completed", [])) != set(requested):
         missing = [e for e in requested if e not in set(data.get("engines_completed", []))]
         raise ValueError(f"incomplete measurements.json: missing engines {missing}")
-    if not data.get("records"):
+    records = data.get("records")
+    if not records:
         raise ValueError("incomplete measurements.json: no measurement records")
+    error_records = [r for r in records if "error" in r]
+    if error_records:
+        sample = ", ".join(
+            f"{r.get('engine')}/{r.get('suite')}/{r.get('case')}/{r.get('mode')}"
+            for r in error_records[:5]
+        )
+        raise ValueError(
+            f"incomplete measurements.json: {len(error_records)} failed record(s) ({sample})"
+        )
+    expected_total = data.get("expected_records")
+    if expected_total is not None and len(records) != expected_total:
+        raise ValueError(
+            f"incomplete measurements.json: expected {expected_total} records, got {len(records)}"
+        )
+    expected_by_engine = data.get("expected_records_by_engine")
+    if isinstance(expected_by_engine, dict):
+        for eng, exp_count in expected_by_engine.items():
+            actual_count = sum(1 for r in records if r.get("engine") == eng)
+            if actual_count != exp_count:
+                raise ValueError(
+                    f"incomplete measurements.json: engine {eng} expected {exp_count} records, got {actual_count}"
+                )
 
 
 def main():

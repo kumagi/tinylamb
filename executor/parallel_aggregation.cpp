@@ -585,30 +585,25 @@ Status ParallelAggregationExecutor::AccumulateInt64Column(
         total = Value(static_cast<int64_t>(sum)).WithUnsigned();
         break;
       }
-      // The serial executor raises "integer overflow on '+'"; the parallel
-      // path must not silently wrap (UB) instead.
-      int64_t sum = 0;
+      // Accumulate straight into the running total, row by row, matching
+      // serial AggregationExecutor. Folding a batch into a fresh 0 hides
+      // row-order overflow when values cancel inside a batch.
+      Value& total = state->values[aggregate_index];
+      int64_t running = total.IsNull() ? 0 : total.value.int_value;
       bool any = false;
-      bool overflow = false;
       for (size_t row = 0; row < column.Size(); ++row) {
         if (column.IsNull(row)) {
           continue;
         }
-        if (__builtin_add_overflow(sum, data[row], &sum)) {
-          overflow = true;
+        if (__builtin_add_overflow(running, data[row], &running)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '+'");
         }
         any = true;
       }
-      if (!any) {
-        break;
+      if (any) {
+        total = Value(running);
       }
-      Value& total = state->values[aggregate_index];
-      if (overflow ||
-          (!total.IsNull() &&
-           __builtin_add_overflow(total.value.int_value, sum, &sum))) {
-        return StatusError(StatusCode::kIsInfinity, "integer overflow on '+'");
-      }
-      total = Value(sum);
       break;
     }
     case AggregationType::kAvg: {
@@ -922,31 +917,24 @@ Status ParallelAggregationExecutor::AccumulateLSTableBlock(
           total = Value(static_cast<int64_t>(sum)).WithUnsigned();
           break;
         }
-        int64_t sum = 0;
+        Value& total = state->values[index];
+        int64_t running = total.IsNull() ? 0 : total.value.int_value;
         bool any = false;
-        bool overflow = false;
         for (size_t i = 0; i < count; ++i) {
           const uint32_t r =
               rows == nullptr ? static_cast<uint32_t>(i) : rows[i];
           if (col.IsNull(r)) {
             continue;
           }
-          if (__builtin_add_overflow(sum, data[r], &sum)) {
-            overflow = true;
+          if (__builtin_add_overflow(running, data[r], &running)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow on '+'");
           }
           any = true;
         }
-        if (!any) {
-          break;
+        if (any) {
+          total = Value(running);
         }
-        Value& total = state->values[index];
-        if (overflow ||
-            (!total.IsNull() &&
-             __builtin_add_overflow(total.value.int_value, sum, &sum))) {
-          return StatusError(StatusCode::kIsInfinity,
-                             "integer overflow on '+'");
-        }
-        total = Value(sum);
         break;
       }
       case AggregationType::kAvg: {

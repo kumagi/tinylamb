@@ -74,8 +74,11 @@ rule 6; the reverse acquisition remains forbidden.
   never acquires the enqueue latch, so the wait can never form a cycle.  A
   record's byte stream is never fragmented by another producer.
 - **Logger internal mutex order**: `enqueue_latch_` → `segment_mu_` →
-  (`durable_mu_`, `work_mu_`).  `AddLog` / `TruncateTo` take the enqueue latch
-  first; segment rolls and the flush worker take `segment_mu_`; `SetFailed`
+  (`durable_mu_`, `work_mu_`, `ring_mu_`).  `AddLog` / `TruncateTo` take the enqueue latch
+  first; segment rolls and the flush worker take `segment_mu_`; `ring_mu_` is
+  a leaf `std::shared_mutex` taken exclusively around ring-buffer `memset`/
+  `memcpy` + `buffered_lsn_` updates (never while waiting on `work_cv_` or
+  disk I/O) and via non-blocking `try_lock_shared()` in `TryCopyBuffered`; `SetFailed`
   takes `durable_mu_` and then `work_mu_` in separate short scopes (even when
   called with `segment_mu_` held), and `AdvanceDurable` / `NotifyWorker` take
   one of those leaf mutexes alone.  Never acquire `segment_mu_` or the enqueue

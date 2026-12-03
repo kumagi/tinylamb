@@ -386,6 +386,11 @@ class Transaction final {
     return current == TransactionStatus::kCommitted ||
            current == TransactionStatus::kAborted;
   }
+  // False once this Transaction has been moved-from or detached by
+  // ~TransactionManager() during database teardown/crash-reopen.
+  [[nodiscard]] bool IsManagerAttached() const noexcept {
+    return transaction_manager_ != nullptr;
+  }
   lsn_t PrevLSN() const { return prev_lsn_.load(std::memory_order_relaxed); }
   // Start LSN of this transaction's FIRST WAL record. The checkpoint's
   // recycle floor takes the minimum over active transactions so a segment

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+#
+# Copyright 2026 KUMAZAKI Hiroki
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+"""ooc-invariants-lint: prevent new unbudgeted / full-materialization calls.
+
+Scans production *.hpp/*.cpp files (outside build*/, scripts/, docs/, benchmark/,
+tools/, and excluding *_test*, *_fuzzer*, *_benchmark*, main.cpp) for:
+  - forced_reserve: ReserveForced( / AddForced( (definition + legacy sites)
+  - collect:        QueryResult::Collect( / .Collect( / ->Collect(
+  - read_all_rows:  ReadAllRows( / ReadAllPositioned(
+  - grant_blind_rows: (T36) inside executor/detail/ooc/ and
+    executor/detail/pipeline/ only: std::vector<Row>/std::vector<DataChunk>/
+    DataChunk member declarations in files that carry NO budget vocabulary
+    (QueryMemoryGrant / LocalBatchCache / TryConsume / Reserve / memory_budget
+    / "budget").  The OOC layer consumes its budget through the grant APIs,
+    which the three legacy patterns above never match, so before this
+    category the lint checked literally nothing about OOC sinks/sources:
+    a new sink could materialise its whole input into a member vector and
+    stay green.  This is the static approximation of ooca-v2.md §2
+    "charge for everything you hold" that regex scanning can express.
+
+Per ooca-v2.md (P0 / ADR 0003 / ADR 0006), new production code must use
+pre-reservation and chunk streaming. Existing legacy calls live in
+DEFAULT_ALLOWLIST with exact per-file upper bounds and shrink over P1-P6.
+"""
+
+import argparse
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Non-production directory prefixes; generated build directories are also
+# excluded in `is_scanned_file` (matching `check_layering.py`), without
+# excluding source directories like `builder/` or files like `builder.cpp`.
+IGNORED_PREFIXES = ("scripts/", "docs/", ".git/", "benchmark/", "tools/")
+BUILD_DIR_RE = re.compile(r"^(?:cmake-)?build(?:$|[-_.])")
+TEST_PATTERN = re.compile(r"_test[\._]|_fuzzer|_benchmark\.")
+
+PATTERNS = {
+    "forced_reserve": re.compile(r"\b(?:ReserveForced|AddForced)\s*\("),
+    "collect": re.compile(r"(?:->|\.|::)Collect\s*\("),
+    "read_all_rows": re.compile(r"\bReadAll(?:Rows|Positioned)\s*\("),
+}
+
+# grant_blind_rows (bug 36): applies only under these prefixes.
+GRANT_BLIND_DIRS = ("executor/detail/ooc/", "executor/detail/pipeline/")
+
+ROW_ACCUMULATOR = re.compile(
+    r"\b(?:std::vector<\s*(?:Row|DataChunk)\s*>|DataChunk)\s+[A-Za-z_]\w*\s*[;{=]")
+BUDGET_VOCAB = re.compile(
+    r"TryConsume|LocalBatchCache|QueryMemoryGrant|QueryMemoryBudget|"
+    r"memory_budget|ReserveForced|\bReserve\s*\(|budget", re.IGNORECASE)
+
+# Exact per-(relative_path, category) upper bounds for existing P0 legacy/infra
+# occurrences. Shrink these numbers toward zero as P1-P6 migrate callers.
+DEFAULT_ALLOWLIST = {
+    ("common/memory_budget.hpp", "forced_reserve"): 2,
+    ("common/memory_budget.cpp", "forced_reserve"): 4,
+    ("executor/query_memory.hpp", "forced_reserve"): 1,
+    ("executor/query_memory.cpp", "forced_reserve"): 4,
+    ("executor/aggregation.cpp", "forced_reserve"): 1,
+    ("executor/parallel_aggregation.cpp", "forced_reserve"): 2,
+    ("executor/detail/relation.cpp", "forced_reserve"): 1,
+    ("executor/detail/window_eval.cpp", "forced_reserve"): 1,
+    ("query/sql_engine.hpp", "collect"): 1,  # declaration: std::vector<Row> Collect();
+    ("query/sql_engine.cpp", "collect"): 1,  # definition: QueryResult::Collect()
+    ("query/sql_oracle_checks.cpp", "collect"): 1,
+    ("executor/spill_file.hpp", "read_all_rows"): 2,
+    ("executor/spill_file.cpp", "read_all_rows"): 2,
+    ("executor/hash_join.cpp", "read_all_rows"): 17,
+    ("executor/set_operation.cpp", "read_all_rows"): 1,
+    ("executor/window.cpp", "read_all_rows"): 1,
+    # T36: pre-materialised pipeline sources.  The two vector members hold
+    # caller-owned input fixed at construction (test/fixture supply, not an
+    # operator growing during execution) and active_chunk_ is one bounded
+    # read buffer refilled from the spill store.  New OOC accumulators must
+    # either charge through a grant (any budget vocabulary clears the file)
+    # or land here.
+    ("executor/detail/pipeline/pipeline_ops.hpp", "grant_blind_rows"): 3,
+}
+
+
+def is_scanned_file(rel: Path) -> bool:
+  s = rel.as_posix()
+  if rel.suffix not in (".hpp", ".cpp"):
+    return False
+  if any(BUILD_DIR_RE.match(part) for part in rel.parts[:-1]):
+    return False
+  if any(s.startswith(p) for p in IGNORED_PREFIXES):
+    return False
+  if s == "main.cpp" or TEST_PATTERN.search(s):
+    return False
+  return True
+
+
+def strip_comments_and_strings(text: str) -> str:
+  # Preserve newlines while blanking // line comments, /* */ comments, and "".
+  out = []
+  i = 0
+  n = len(text)
+  while i < n:
+    ch = text[i]
+    nxt = text[i + 1] if i + 1 < n else ""
+    if ch == "/" and nxt == "/":
+      i += 2
+      while i < n and text[i] != "\n":
+        i += 1
+    elif ch == "/" and nxt == "*":
+      i += 2
+      while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+        if text[i] == "\n":
+          out.append("\n")
+        i += 1
+      i += 2
+    elif ch == "'":
+      # T2223: C++ character literals. Without this branch the double-quote
+      # INSIDE `push_back('"')` / `L'"'` (e.g. common/json_string.hpp,
+      # common/platform/process.cpp) opened a phantom string, blanking code
+      # up to the next '"'; an odd number of them blanked the rest of the
+      # file, silently dropping real invariant hits from the count.
+      # Scan to the matching *unescaped* closing quote: multi-character
+      # literals ('ab') and escapes ('\'', '\\') all end at that quote.
+      # Leave `'` alone when it is a digit separator (1'000'000) or has no
+      # closing quote on the line, so a stray quote cannot blank later code.
+      prev = text[i - 1] if i > 0 else ""
+      prefix = prev in ("L", "u", "U") or (i >= 2 and text[i - 2:i] == "u8")
+      if prev.isalnum() and not prefix:
+        out.append(ch)
+        i += 1
+        continue
+      j = i + 1
+      closing = -1
+      while j < n and text[j] != "\n":
+        if text[j] == "\\":
+          j += 2
+          continue
+        if text[j] == "'":
+          closing = j
+          break
+        j += 1
+      if closing < 0:
+        out.append(ch)
+        i += 1
+      else:
+        out.append("''")
+        i = closing + 1
+    elif ch == '"':
+      # Handle C++ raw string literals: [u8|L|u|U]R"delim(...)delim".
+      is_raw = False
+      if i > 0 and text[i - 1] == "R":
+        r_pos = i - 1
+        if r_pos >= 2 and text[r_pos - 2:r_pos] == "u8":
+          prefix_start = r_pos - 2
+        elif r_pos >= 1 and text[r_pos - 1] in ("L", "u", "U"):
+          prefix_start = r_pos - 1
+        else:
+          prefix_start = r_pos
+        if prefix_start == 0 or not (
+            text[prefix_start - 1].isalnum() or text[prefix_start - 1] == "_"):
+          d_end = i + 1
+          while (d_end < n and d_end - (i + 1) <= 16 and
+                 text[d_end] not in ("(", ")", "\\", " ", "\t", "\r", "\n",
+                                     "\v", "\f")):
+            d_end += 1
+          if d_end < n and text[d_end] == "(":
+            is_raw = True
+            delim = text[i + 1:d_end]
+            end_marker = ")" + delim + '"'
+            close_idx = text.find(end_marker, d_end + 1)
+            out.append('""')
+            if close_idx < 0:
+              out.append("\n" * text[d_end + 1:].count("\n"))
+              i = n
+            else:
+              out.append("\n" * text[d_end + 1:close_idx].count("\n"))
+              i = close_idx + len(end_marker)
+      if not is_raw:
+        out.append('""')
+        i += 1
+        while i < n and text[i] != '"':
+          if text[i] == "\\" and i + 1 < n:
+            i += 2
+          else:
+            if text[i] == "\n":
+              out.append("\n")
+            i += 1
+        i += 1
+    else:
+      out.append(ch)
+      i += 1
+  return "".join(out)
+
+
+def scan_repo(root: Path) -> Counter:
+  counts: Counter = Counter()
+  for path in sorted(root.rglob("*")):
+    if not path.is_file():
+      continue
+    rel = path.relative_to(root)
+    if not is_scanned_file(rel):
+      continue
+    content = strip_comments_and_strings(
+        path.read_text(encoding="utf-8", errors="replace"))
+    # Also scan declarations in headers (Collect() without qualifier in header
+    # is matched specifically below).
+    rel_s = rel.as_posix()
+    for cat, pat in PATTERNS.items():
+      matches = pat.findall(content)
+      if matches:
+        counts[(rel_s, cat)] += len(matches)
+    if rel_s == "query/sql_engine.hpp":
+      # The generic PATTERNS['collect'] only sees qualified calls
+      # (`x.Collect(`, `Foo::Collect(`); this header also declares an
+      # unqualified `std::vector<Row> Collect(...)`.  Recompute the count as
+      # the union of both forms and *assign* it instead of adding: a
+      # qualified declaration is already counted by the generic pattern,
+      # and incrementing again would spuriously exceed allowlist=1.
+      counts[(rel_s, "collect")] = len(re.findall(
+          r"(?:->|\.|::)Collect\s*\(|\bstd::vector<Row>\s+Collect\s*\(",
+          content))
+    if any(rel_s.startswith(d) for d in GRANT_BLIND_DIRS):
+      if not BUDGET_VOCAB.search(content):
+        n = len(ROW_ACCUMULATOR.findall(content))
+        if n:
+          counts[(rel_s, "grant_blind_rows")] += n
+  return counts
+
+
+def check_repo(root: Path, allowlist: dict | None = None,
+               counts=None) -> list[str]:
+  if allowlist is None:
+    allowlist = DEFAULT_ALLOWLIST
+  if counts is None:
+    counts = scan_repo(root)
+  errors: list[str] = []
+  for (rel_s, cat), _ in sorted(allowlist.items()):
+    if not (root / rel_s).is_file():
+      errors.append(f"{rel_s}: stale allowlist entry for {cat}; file is missing")
+  for (rel_s, cat), count in sorted(counts.items()):
+    allowed = allowlist.get((rel_s, cat), 0)
+    if count > allowed:
+      errors.append(
+          f"{rel_s}: {cat} count {count} exceeds allowlist {allowed}")
+  return errors
+
+
+def main() -> int:
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--root", type=Path, default=ROOT)
+  args = parser.parse_args()
+  # One scan serves both the lint and the summary (T4628: the old code
+  # walked the whole tree a second time just for the totals line).
+  try:
+    counts = scan_repo(args.root)
+  except OSError as exc:
+    location = f"{exc.filename}: " if exc.filename else ""
+    print(f"OOC lint could not scan repository: {location}{exc}",
+          file=sys.stderr)
+    return 1
+  errors = check_repo(args.root, counts=counts)
+  if errors:
+    for err in errors:
+      print(f"OOC lint violation: {err}", file=sys.stderr)
+    return 1
+  total = sum(counts.values())
+  print(f"ooc-invariants-lint OK ({total} allowlisted occurrences across "
+        f"{len(counts)} entries)")
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

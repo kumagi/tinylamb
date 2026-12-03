@@ -171,13 +171,16 @@ CFTimeZoneRef FindZone(std::string_view name) {
       static_cast<CFIndex>(name.size()), kCFStringEncodingUTF8, false));
   if (cf_name == nullptr) return nullptr;
   std::string key(name);
-  CFTimeZoneRef zone = CFTimeZoneCreateWithName(
+  std::unique_ptr<const void, CfRelease> zone(CFTimeZoneCreateWithName(
       kCFAllocatorDefault, static_cast<CFStringRef>(cf_name.get()),
-      /*tryAbbrev=*/false);
+      /*tryAbbrev=*/false));
   if (zone == nullptr) return nullptr;
   std::scoped_lock lock(mu);
-  const auto [it, inserted] = cache.emplace(std::move(key), zone);
-  if (!inserted) CFRelease(zone);
+  const auto [it, inserted] =
+      cache.emplace(std::move(key), static_cast<CFTimeZoneRef>(zone.get()));
+  if (inserted) {
+    (void)zone.release();
+  }
   return it->second;
 }
 

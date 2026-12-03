@@ -910,6 +910,7 @@ Status PageManager::OpenOrCreateLsmFileLocked(uint64_t generation,
   active_lsm_file_.reset();
   lsm_fd_ = -1;
   lsm_append_offset_ = 0;
+  auto handle = std::make_shared<ManagedLsmFile>(-1, generation);
   const std::string path = LsmFilePath(generation);
   const int fd = platform::OpenFile(path,
                                     {.mode = platform::OpenMode::kReadWrite,
@@ -921,14 +922,14 @@ Status PageManager::OpenOrCreateLsmFileLocked(uint64_t generation,
                        "open failed on LSM file " + path + ": " +
                            ::tinylamb::platform::StrError(errno));
   }
+  handle->fd = fd;
   std::error_code ec;
   const auto fsize = std::filesystem::file_size(path, ec);
   if (ec) {
-    platform::CloseFile(fd);
     return StatusError(StatusCode::kIOError,
                        "stat failed on LSM file " + path + ": " + ec.message());
   }
-  active_lsm_file_ = std::make_shared<ManagedLsmFile>(fd, generation);
+  active_lsm_file_ = std::move(handle);
   lsm_fd_ = fd;
   lsm_generation_ = generation;
   lsm_append_offset_ = fsize;
@@ -1855,6 +1856,7 @@ Status PageManager::OpenOrCreateBlocksFileLocked(uint64_t generation,
     return Status::kSuccess;
   }
   CloseBlocksFileLocked();
+  auto handle = std::make_shared<ManagedBlockFile>(-1, generation);
   const std::string path = BlocksFilePath(generation);
   const int fd = platform::OpenFile(path,
                                     {.mode = platform::OpenMode::kReadWrite,
@@ -1866,18 +1868,15 @@ Status PageManager::OpenOrCreateBlocksFileLocked(uint64_t generation,
                        "open failed on blocks file " + path + ": " +
                            std::string(::tinylamb::platform::StrError(errno)));
   }
+  handle->fd = fd;
   std::error_code ec;
   const auto fsize = std::filesystem::file_size(path, ec);
   if (ec) {
-    platform::CloseFile(fd);
     return StatusError(StatusCode::kIOError, "stat failed on blocks file " +
                                                  path + ": " + ec.message());
   }
-  auto handle = std::make_shared<ManagedBlockFile>();
-  handle->fd = fd;
-  handle->generation = generation;
-  active_block_file_ = handle;
   retained_block_files_[generation] = handle;
+  active_block_file_ = std::move(handle);
   blocks_fd_ = fd;
   blocks_generation_ = generation;
   blocks_append_offset_ = fsize;

@@ -51,6 +51,49 @@ Narrow NearlyDivisionless(Engine& engine, Narrow range) {
   return Narrow(product >> kDigits);
 }
 
+struct Uint128 {
+  uint64_t hi;
+  uint64_t lo;
+};
+
+constexpr Uint128 Mul64x64(uint64_t a, uint64_t b) noexcept {
+#ifdef __SIZEOF_INT128__
+  __extension__ using uint128_t = unsigned __int128;
+  const uint128_t product =
+      static_cast<uint128_t>(a) * static_cast<uint128_t>(b);
+  return {.hi = static_cast<uint64_t>(product >> 64),
+          .lo = static_cast<uint64_t>(product)};
+#else
+  const uint64_t a_lo = static_cast<uint32_t>(a);
+  const uint64_t a_hi = a >> 32;
+  const uint64_t b_lo = static_cast<uint32_t>(b);
+  const uint64_t b_hi = b >> 32;
+
+  const uint64_t p0 = a_lo * b_lo;
+  const uint64_t p1 = a_lo * b_hi;
+  const uint64_t p2 = a_hi * b_lo;
+  const uint64_t p3 = a_hi * b_hi;
+
+  const uint64_t mid =
+      (p0 >> 32) + static_cast<uint32_t>(p1) + static_cast<uint32_t>(p2);
+  const uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+  const uint64_t lo = (mid << 32) | static_cast<uint32_t>(p0);
+  return {.hi = hi, .lo = lo};
+#endif
+}
+
+template <typename Engine>
+uint64_t NearlyDivisionless64(Engine& engine, uint64_t range) {
+  Uint128 product = Mul64x64(static_cast<uint64_t>(engine()), range);
+  if (product.lo < range) {
+    const uint64_t threshold = static_cast<uint64_t>(-range) % range;
+    while (product.lo < threshold) {
+      product = Mul64x64(static_cast<uint64_t>(engine()), range);
+    }
+  }
+  return product.hi;
+}
+
 // libstdc++ uniform_int_distribution<...>::operator() over the unsigned
 // offset range [0, urange].
 template <typename Engine>
@@ -66,13 +109,9 @@ uint64_t UniformOffset(Engine& engine, uint64_t urange) {
       return static_cast<uint64_t>(engine());
     }
     const uint64_t uerange = urange + 1;
-#ifdef __SIZEOF_INT128__
     if constexpr (kEngineRange == UINT64_MAX) {
-      __extension__ using uint128_t = unsigned __int128;
-      return NearlyDivisionless<uint128_t, uint64_t>(engine, uerange);
-    } else
-#endif
-        if constexpr (kEngineRange == UINT32_MAX) {
+      return NearlyDivisionless64(engine, uerange);
+    } else if constexpr (kEngineRange == UINT32_MAX) {
       return NearlyDivisionless<uint64_t, uint32_t>(
           engine, static_cast<uint32_t>(uerange));
     } else {

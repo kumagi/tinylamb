@@ -358,6 +358,11 @@ Status MemTable::Put(const Row& r, bool sync) try {
   if (r.values_.size() <= kci) {
     return Status::kCorruption;
   }
+  // Recursively validate nested array elements (tags, nesting depth, element
+  // counts, and nested VARCHAR / element type-name lengths) before mutating
+  // any shard so Sync() -> Row::Serialize() can never abort on a malformed
+  // nested Value or leave an unserializable entry stranded in `sealed`.
+  RETURN_IF_FAIL(r.CheckSerializable());
   const auto put_entry = [&](std::string_view key) {
     Shard& s = ShardFor(key);
     std::scoped_lock lk(s.lock);

@@ -942,6 +942,45 @@ bool SimplifyValuesEqual(const Value& a, const Value& b) {
 
 namespace {
 
+// True when `expr` is an untyped NULL constant or a CASE/COALESCE/IFNULL/NULLIF
+// whose value branches/arguments are all untyped NULLs. Such expressions have
+// no inherent SQL type and must not force surrounding CASE/COALESCE to INT64
+// when another branch/argument is STRING.
+bool IsAllUntypedNull(const Expression& expr) {
+  if (!expr) {
+    return true;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue:
+      return expr->AsConstantValue().GetValue().IsNull();
+    case TypeTag::kCaseExp: {
+      const auto& c = expr->AsCaseExpression();
+      for (const auto& [cond, value] : c.when_clauses_) {
+        (void)cond;
+        if (!IsAllUntypedNull(value)) {
+          return false;
+        }
+      }
+      return IsAllUntypedNull(c.else_clause_);
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& call = expr->AsFunctionCallExpression();
+      const std::string& name = call.FuncName();
+      if (name != "coalesce" && name != "ifnull" && name != "nullif") {
+        return false;
+      }
+      for (const auto& arg : call.Args()) {
+        if (!IsAllUntypedNull(arg)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
 // SQL serializer needs the generator static type for untyped NULLs, so it
 // re-derives the type bottom-up with the same coercion the generator used.
 GenType InferType(const Expression& expr) {
@@ -1002,14 +1041,10 @@ GenType InferType(const Expression& expr) {
       }
     case TypeTag::kCaseExp: {
       const auto& c = expr->AsCaseExpression();
-      auto is_untyped_null = [](const Expression& e) {
-        return e && e->Type() == TypeTag::kConstantValue &&
-               e->AsConstantValue().GetValue().IsNull();
-      };
       GenType result = GenType::kInt;
       bool first = true;
       auto consider = [&](const Expression& branch) {
-        if (!branch || is_untyped_null(branch)) {
+        if (!branch || IsAllUntypedNull(branch)) {
           return;
         }
         GenType t = InferType(branch);
@@ -1096,14 +1131,22 @@ GenType InferType(const Expression& expr) {
         }
         return GenType::kInt;
       }
-      if (name == "nullif" || name == "ifnull" || name == "coalesce") {
-        auto is_untyped_null = [](const Expression& e) {
-          return e && e->Type() == TypeTag::kConstantValue &&
-                 e->AsConstantValue().GetValue().IsNull();
-        };
+      if (name == "nullif") {
+        // NULLIF(a, b) returns the type of its first argument `a` (not the
+        // common supertype of a and b), falling back to `b` only when `a` is
+        // an untyped NULL.
+        if (!call.Args().empty() && !IsAllUntypedNull(call.Args()[0])) {
+          return InferType(call.Args()[0]);
+        }
+        if (call.Args().size() >= 2 && !IsAllUntypedNull(call.Args()[1])) {
+          return InferType(call.Args()[1]);
+        }
+        return GenType::kInt;
+      }
+      if (name == "ifnull" || name == "coalesce") {
         std::optional<GenType> first_non_null;
         for (const auto& arg : call.Args()) {
-          if (!arg || is_untyped_null(arg)) {
+          if (!arg || IsAllUntypedNull(arg)) {
             continue;
           }
           const GenType t = InferType(arg);
@@ -1150,8 +1193,9 @@ std::string ConstantSql(const Value& v, GenType type) {
   }
   // Bools are stored as INT64 0/1, so inspect the generated type before the
   // generic INT64 formatter below.
-  if (type == GenType::kBool) {
-    return v.Truthy() ? "TRUE" : "FALSE";
+  if (type == GenType::kBool && v.type == ValueType::kInt64 &&
+      !v.IsUnsigned() && (v.value.int_value == 0 || v.value.int_value == 1)) {
+    return v.value.int_value != 0 ? "TRUE" : "FALSE";
   }
   if (v.type == ValueType::kInt64) {
     // P668/5037 harness fidelity: an unsigned-tagged (collation tag 3) leaf
@@ -1339,7 +1383,9 @@ std::string SerializeSql(const Expression& expr, GenType type) {
     }
     case TypeTag::kCaseExp: {
       const auto& c = expr->AsCaseExpression();
-      GenType branch = InferType(expr);
+      GenType branch = (IsAllUntypedNull(expr) && type == GenType::kString)
+                           ? type
+                           : InferType(expr);
       std::string out = "(CASE";
       for (const auto& [cond, value] : c.when_clauses_) {
         out += " WHEN " + SerializeSql(cond, GenType::kBool) + " THEN " +
@@ -1428,7 +1474,9 @@ std::string SerializeSql(const Expression& expr, GenType type) {
       }
       const std::string name = Upper(fname);
       std::string out = name + "(";
-      GenType element = InferType(expr);
+      GenType element = (IsAllUntypedNull(expr) && type == GenType::kString)
+                            ? type
+                            : InferType(expr);
       for (size_t i = 0; i < call.Args().size(); ++i) {
         if (i != 0) {
           out += ", ";

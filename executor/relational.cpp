@@ -2814,7 +2814,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
   // materialize millions of qualifying rows (TPC-H Q1/Q6/Q21-derived pattern).
   // When the table is reusable, populate the shared cache once then aggregate
   // from the cache without deep-copying into an intermediate relation.
-  const bool stream_agg =
+  bool stream_agg =
       outer == nullptr && statement.WithQueries().empty() &&
       statement.Sources().size() == 1 && !statement.Sources()[0].query &&
       !statement.Sources()[0].unnest && !statement.Sources()[0].sample &&
@@ -2828,6 +2828,36 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                      return ContainsAggregate(projection.expression);
                    }) ||
        ContainsAggregate(statement.Having()));
+  if (stream_agg && statement.WhereClause() != nullptr) {
+    const SelectSource& source = statement.Sources()[0];
+    const bool reusable =
+        context.execution_runtime() != nullptr &&
+        context.execution_runtime()->reusable_base_relations.contains(
+            source.table);
+    if (!reusable) {
+      StatusOr<std::shared_ptr<Table>> probe_table =
+          context.GetTable(source.table);
+      StatusOr<std::shared_ptr<TableStatistics>> probe_stats =
+          context.GetStats(source.table);
+      if (probe_table.HasValue() && probe_table.Value() != nullptr &&
+          probe_table.Value()->IndexCount() > 0 && probe_stats.HasValue() &&
+          probe_stats.Value() != nullptr) {
+        const std::string qualifier =
+            source.alias.empty() ? source.table : source.alias;
+        const Schema& raw_schema = probe_table.Value()->GetSchema();
+        const Schema qual_schema = qualifier.empty()
+                                       ? raw_schema
+                                       : QualifySchema(raw_schema, qualifier);
+        const std::vector<Expression> preds =
+            SplitConjuncts(statement.WhereClause());
+        if (HasSelectiveIndexRange(context, *probe_table.Value(),
+                                   *probe_stats.Value(), qual_schema, nullptr,
+                                   preds)) {
+          stream_agg = false;
+        }
+      }
+    }
+  }
   if (::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_GS") !=
       nullptr) {  // NOLINT(cert-err33-c)
     (void)fprintf(stderr,

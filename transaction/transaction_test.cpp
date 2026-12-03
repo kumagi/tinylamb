@@ -49,6 +49,7 @@
 #include "recovery/log_record.hpp"
 #include "recovery/logger.hpp"
 #include "recovery/recovery_manager.hpp"
+#include "transaction/gc_wakeup.hpp"
 #include "transaction/mvcc_decisions.hpp"
 #include "transaction/transaction_manager.hpp"
 
@@ -1723,6 +1724,39 @@ TEST(TransactionMvccDecisionsTest, EngineDecisionsMvccPrimitives) {
   auto batches2 = batches;
   batches2.push_back({.wal_end = 12, .edits = {{2, false}}});
   EXPECT_EQ(mvcc::ExistsDurabilityFence({}, batches2), 12U);
+}
+
+TEST(TransactionMvccDecisionsTest, OverflowAndGcWakeupFenceEdgeCases) {
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+
+  const std::vector<int64_t> exact_u64_peak = {kMaxI64, 1};
+  EXPECT_EQ(mvcc::OwnerUndoPeakBytes(exact_u64_peak), uint64_t{1} << 63);
+
+  const std::vector<int64_t> saturated_peak = {kMaxI64, kMaxI64, 2};
+  EXPECT_EQ(mvcc::OwnerUndoPeakBytes(saturated_peak), kMaxU64);
+
+  const std::vector<std::vector<int64_t>> overflowing_owners = {
+      {kMaxI64}, {kMaxI64}, {2}};
+  EXPECT_EQ(mvcc::TotalInterleavedUndoReserve(overflowing_owners), kMaxU64);
+
+  const std::vector<uint64_t> single_snap = {7};
+  EXPECT_FALSE(mvcc::IsQuotaGuardedDeleteValid(
+      single_snap, {}, single_snap, {}, std::numeric_limits<size_t>::max()));
+
+  const std::vector<mvcc::GcVersionStamp> one_version = {{.ts = 4, .lsn = 100}};
+  EXPECT_FALSE(
+      mvcc::IsGcChainWakeupDue(one_version, /*pending=*/false, kMaxU64, 99));
+  mvcc::GcSweepWakeupFence fence;
+  fence.Observe(one_version, /*pending=*/false);
+  EXPECT_FALSE(fence.MayReleaseAt(kMaxU64, 99));
+  EXPECT_TRUE(fence.MayReleaseAt(kMaxU64, 100));
+
+  mvcc::GcSweepWakeupFence endpoint_fence;
+  endpoint_fence.ObserveEndpoints(std::nullopt, one_version.back(),
+                                  /*pending=*/false);
+  EXPECT_FALSE(endpoint_fence.MayReleaseAt(kMaxU64, 99));
+  EXPECT_TRUE(endpoint_fence.MayReleaseAt(kMaxU64, 100));
 }
 
 TEST_F(TransactionTest, ReadVersionCacheBoundedByBytesForWideRows) {

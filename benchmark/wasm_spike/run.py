@@ -31,14 +31,20 @@ class SharedMemory(W.SharedMemory):
             _ffi.wasmtime_extern_union(sharedmemory=self.ptr()))
 
 
-def measure(call, repeats):
+def measure(call, repeats, keep_all=True):
     call()
-    times, answers = [], []
+    times = []
+    answers = [] if keep_all else None
+    last = None
     for _ in range(repeats):
         start = time.perf_counter_ns()
-        answers.append(call())
+        result = call()
         times.append((time.perf_counter_ns() - start) / 1e6)
-    return times, answers
+        if keep_all:
+            answers.append(result)
+        else:
+            last = result
+    return times, (answers if keep_all else last)
 
 
 def main():
@@ -88,8 +94,7 @@ def main():
     config.cranelift_opt_level = 'speed'
     engine = W.Engine(config)
     binary = wasm.read_bytes()
-    compile_times, modules = measure(lambda: W.Module(engine, binary), args.repeats)
-    module = modules[-1]
+    compile_times, module = measure(lambda: W.Module(engine, binary), args.repeats, keep_all=False)
     n = args.rows
     # Start above 4 GiB so every benchmark proves real memory64 addressing.
     column = (1 << 32) + 65536

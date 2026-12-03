@@ -1613,7 +1613,8 @@ void HashColumnarSetSlice(const ColumnarChunk& chunk, uint32_t row_begin,
 
 // Precomputed per-column fast-gather mode for MaterializeSetChunk:
 // 0 = general tile-cached path, 1 = flat non-null, 2 = flat nullable,
-// 3 = 1-hop kGathered -> kFlat uniform.
+// 3 = 1-hop kGathered -> kFlat uniform,
+// 4 = flat or 1..2-hop kGathered -> kFlat uniform.
 std::vector<uint8_t> ClassifySetMaterializeColumns(
     const ColumnarTable& src_tbl, std::span<const uint8_t> side_all_null,
     std::span<const ValueType> canon_types) {
@@ -1635,6 +1636,7 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
     bool all_flat = true;
     bool any_null = false;
     bool all_1hop = true;
+    bool all_2hop_or_less = true;
     struct LeafColKey {
       const ColumnarTable* table{nullptr};
       size_t col{0};
@@ -1647,6 +1649,26 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
       }
     };
     std::unordered_set<LeafColKey, LeafColKeyHash> verified_leaf_cols;
+    std::unordered_set<LeafColKey, LeafColKeyHash> verified_mid_cols;
+    auto verify_flat_table_col = [&](const ColumnarTable* tbl,
+                                     size_t col) -> bool {
+      if (!verified_leaf_cols.insert(LeafColKey{tbl, col}).second) {
+        return true;
+      }
+      for (const ColumnarChunk& sch : tbl->chunks) {
+        if (sch.rows == 0) {
+          continue;
+        }
+        if (col >= sch.columns.size()) {
+          return false;
+        }
+        const ColumnarColumn& leaf = sch.columns[col];
+        if (!leaf.IsFlat() || !leaf.is_uniform || leaf.type != vt) {
+          return false;
+        }
+      }
+      return true;
+    };
     for (const ColumnarChunk& ch : chunks) {
       if (ch.rows == 0) {
         continue;
@@ -1667,27 +1689,53 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
             sc.gather_index->src_chunks.size() < ch.rows) {
           all_1hop = false;
         } else {
-          const ColumnarTable* ltbl = sc.gather_index->source_table.get();
-          const size_t gcol = sc.gather_col;
-          if (verified_leaf_cols.insert(LeafColKey{ltbl, gcol}).second) {
-            for (const ColumnarChunk& sch : ltbl->chunks) {
-              if (sch.rows == 0) {
-                continue;
-              }
-              if (gcol >= sch.columns.size()) {
-                all_1hop = false;
-                break;
-              }
-              const ColumnarColumn& leaf = sch.columns[gcol];
-              if (!leaf.IsFlat() || !leaf.is_uniform || leaf.type != vt) {
-                all_1hop = false;
-                break;
-              }
-            }
+          if (!verify_flat_table_col(sc.gather_index->source_table.get(),
+                                     sc.gather_col)) {
+            all_1hop = false;
           }
         }
       }
-      if (!all_flat && !all_1hop) {
+      if (all_2hop_or_less) {
+        if (sc.IsFlat() && sc.is_uniform && sc.type == vt) {
+          // ok
+        } else if (sc.encoding == ColumnarColumn::Encoding::kGathered &&
+                   sc.gather_index != nullptr &&
+                   sc.gather_index->source_table != nullptr &&
+                   sc.gather_index->src_rows.size() >= ch.rows &&
+                   sc.gather_index->src_chunks.size() >= ch.rows) {
+          const ColumnarTable* mtbl = sc.gather_index->source_table.get();
+          const size_t mcol = sc.gather_col;
+          if (verified_mid_cols.insert(LeafColKey{mtbl, mcol}).second) {
+            for (const ColumnarChunk& mch : mtbl->chunks) {
+              if (mch.rows == 0) {
+                continue;
+              }
+              if (mcol >= mch.columns.size()) {
+                all_2hop_or_less = false;
+                break;
+              }
+              const ColumnarColumn& mc = mch.columns[mcol];
+              if (mc.IsFlat() && mc.is_uniform && mc.type == vt) {
+                continue;
+              }
+              if (mc.encoding == ColumnarColumn::Encoding::kGathered &&
+                  mc.gather_index != nullptr &&
+                  mc.gather_index->source_table != nullptr &&
+                  mc.gather_index->src_rows.size() >= mch.rows &&
+                  mc.gather_index->src_chunks.size() >= mch.rows &&
+                  verify_flat_table_col(mc.gather_index->source_table.get(),
+                                        mc.gather_col)) {
+                continue;
+              }
+              all_2hop_or_less = false;
+              break;
+            }
+          }
+        } else {
+          all_2hop_or_less = false;
+        }
+      }
+      if (!all_flat && !all_1hop && !all_2hop_or_less) {
         break;
       }
     }
@@ -1695,6 +1743,8 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
       modes[c] = any_null ? 2 : 1;
     } else if (all_1hop) {
       modes[c] = 3;
+    } else if (all_2hop_or_less) {
+      modes[c] = 4;
     }
   }
   return modes;
@@ -1866,6 +1916,76 @@ ColumnarChunk MaterializeSetChunk(
             out_ptr[i] = 0.0;
           } else {
             out_ptr[i] = leaf.doubles[tr];
+          }
+        }
+      }
+    } else if (mode == 4) {
+      auto resolve_2hop = [&](uint32_t ci, uint32_t ri,
+                              const ColumnarColumn** leaf_out,
+                              uint32_t* lr_out) noexcept -> bool {
+        const ColumnarColumn* cur = &chunks[ci].columns[c];
+        uint32_t r = ri;
+        if (cur->encoding == ColumnarColumn::Encoding::kGathered) {
+          const ChunkGatherIndex* gi = cur->gather_index.get();
+          if (r >= gi->src_rows.size() || r >= gi->src_chunks.size())
+              [[unlikely]] {
+            return false;
+          }
+          const uint32_t tr = gi->src_rows[r];
+          const uint32_t tc = gi->src_chunks[r];
+          if (tr == ChunkGatherIndex::kNullRow ||
+              tc >= gi->source_table->chunks.size()) [[unlikely]] {
+            return false;
+          }
+          cur = &gi->source_table->chunks[tc].columns[cur->gather_col];
+          r = tr;
+          if (cur->encoding == ColumnarColumn::Encoding::kGathered) {
+            const ChunkGatherIndex* gi2 = cur->gather_index.get();
+            if (r >= gi2->src_rows.size() || r >= gi2->src_chunks.size())
+                [[unlikely]] {
+              return false;
+            }
+            const uint32_t tr2 = gi2->src_rows[r];
+            const uint32_t tc2 = gi2->src_chunks[r];
+            if (tr2 == ChunkGatherIndex::kNullRow ||
+                tc2 >= gi2->source_table->chunks.size()) [[unlikely]] {
+              return false;
+            }
+            cur = &gi2->source_table->chunks[tc2].columns[cur->gather_col];
+            r = tr2;
+          }
+        }
+        if (cur->has_null && cur->nulls[r] != 0) [[unlikely]] {
+          return false;
+        }
+        *leaf_out = cur;
+        *lr_out = r;
+        return true;
+      };
+      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+        int64_t* __restrict__ out_ptr = dst.ints.data();
+        for (size_t i = 0; i < count; ++i) {
+          const auto [ci, ri] = refs[i];
+          const ColumnarColumn* leaf = nullptr;
+          uint32_t lr = 0;
+          if (!resolve_2hop(ci, ri, &leaf, &lr)) [[unlikely]] {
+            mark_null_fast(i);
+            out_ptr[i] = 0;
+          } else {
+            out_ptr[i] = leaf->ints[lr];
+          }
+        }
+      } else {
+        double* __restrict__ out_ptr = dst.doubles.data();
+        for (size_t i = 0; i < count; ++i) {
+          const auto [ci, ri] = refs[i];
+          const ColumnarColumn* leaf = nullptr;
+          uint32_t lr = 0;
+          if (!resolve_2hop(ci, ri, &leaf, &lr)) [[unlikely]] {
+            mark_null_fast(i);
+            out_ptr[i] = 0.0;
+          } else {
+            out_ptr[i] = leaf->doubles[lr];
           }
         }
       }

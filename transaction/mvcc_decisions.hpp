@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -62,23 +63,63 @@ struct SealedWriteTx {
 //     (UndoPeak.Goal)
 // The least sufficient free space on a page to guarantee all interleaved
 // rollback schedules succeed is the sum of each owner's maximum prefix demand.
+// Prefix sums are accumulated in 128-bit signed precision so every
+// uint64_t-representable peak is exact; results exceeding UINT64_MAX saturate
+// at UINT64_MAX.
 // ============================================================================
 [[nodiscard]] inline uint64_t OwnerUndoPeakBytes(
     std::span<const int64_t> steps) noexcept {
-  int64_t cur = 0;
-  int64_t peak = 0;
+#ifdef __SIZEOF_INT128__
+  __int128 cur = 0;
+  __int128 peak = 0;
   for (const int64_t delta : steps) {
-    cur += delta;
-    peak = std::max(peak, cur);
+    cur += static_cast<__int128>(delta);
+    if (cur > peak) {
+      peak = cur;
+    }
   }
-  return peak > 0 ? static_cast<uint64_t>(peak) : 0;
+  if (peak <= 0) {
+    return 0;
+  }
+  constexpr auto kMaxU64 =
+      static_cast<__int128>(std::numeric_limits<uint64_t>::max());
+  return peak >= kMaxU64 ? std::numeric_limits<uint64_t>::max()
+                         : static_cast<uint64_t>(peak);
+#else
+  // Portable exact signed 128-bit accumulator (two's complement: hi * 2^64 +
+  // lo).
+  int64_t cur_hi = 0;
+  uint64_t cur_lo = 0;
+  int64_t peak_hi = 0;
+  uint64_t peak_lo = 0;
+  for (const int64_t delta : steps) {
+    const auto d_lo = static_cast<uint64_t>(delta);
+    const int64_t d_hi = delta < 0 ? -1 : 0;
+    const uint64_t next_lo = cur_lo + d_lo;
+    const int64_t carry = next_lo < cur_lo ? 1 : 0;
+    cur_lo = next_lo;
+    cur_hi += d_hi + carry;
+    if (cur_hi > peak_hi || (cur_hi == peak_hi && cur_lo > peak_lo)) {
+      peak_hi = cur_hi;
+      peak_lo = cur_lo;
+    }
+  }
+  if (peak_hi < 0) {
+    return 0;
+  }
+  return peak_hi > 0 ? std::numeric_limits<uint64_t>::max() : peak_lo;
+#endif
 }
 
 [[nodiscard]] inline uint64_t TotalInterleavedUndoReserve(
     std::span<const std::vector<int64_t>> owner_steps) noexcept {
   uint64_t total = 0;
   for (const auto& steps : owner_steps) {
-    total += OwnerUndoPeakBytes(steps);
+    const uint64_t owner_peak = OwnerUndoPeakBytes(steps);
+    if (owner_peak > std::numeric_limits<uint64_t>::max() - total) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    total += owner_peak;
   }
   return total;
 }
@@ -269,7 +310,11 @@ CompactOverlayDelta(std::span<const OverlayEdit> oldest_first_delta) {
       ++gained;
     }
   }
-  return quota + lost <= base_count + gained;
+  // Every counted `lost` row belongs to `snap \ own`, so `lost <= base_count`.
+  // Subtract first and compare without overflowing `quota + lost` or
+  // `survived + gained`.
+  const size_t survived = base_count - lost;
+  return quota <= survived || quota - survived <= gained;
 }
 
 // ============================================================================

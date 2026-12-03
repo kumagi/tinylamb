@@ -647,6 +647,7 @@ StatusOr<std::string> BindSqlParameters(
   bool single_quote = false;
   bool double_quote = false;
   bool backtick_quote = false;
+  char triple_quote = '\0';
   bool line_comment = false;
   int block_comment_depth = 0;
   bool dollar_quote = false;
@@ -679,6 +680,24 @@ StatusOr<std::string> BindSqlParameters(
         i += dollar_tag.size() - 1;
         dollar_quote = false;
         dollar_tag.clear();
+        continue;
+      }
+      out.push_back(ch);
+      continue;
+    }
+    if (triple_quote != '\0') {
+      if (ch == '\\' && i + 1 < sql.size()) {
+        out.push_back(ch);
+        out.push_back(sql[++i]);
+        continue;
+      }
+      if (ch == triple_quote && i + 2 < sql.size() &&
+          sql[i + 1] == triple_quote && sql[i + 2] == triple_quote) {
+        out.push_back(ch);
+        out.push_back(sql[i + 1]);
+        out.push_back(sql[i + 2]);
+        i += 2;
+        triple_quote = '\0';
         continue;
       }
       out.push_back(ch);
@@ -737,11 +756,23 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (ch == '\'') {
+      if (i + 2 < sql.size() && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
+        triple_quote = '\'';
+        out.append("'''");
+        i += 2;
+        continue;
+      }
       out.push_back(ch);
       single_quote = true;
       continue;
     }
     if (ch == '"') {
+      if (i + 2 < sql.size() && sql[i + 1] == '"' && sql[i + 2] == '"') {
+        triple_quote = '"';
+        out.append("\"\"\"");
+        i += 2;
+        continue;
+      }
       out.push_back(ch);
       double_quote = true;
       continue;
@@ -1511,6 +1542,7 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
   bool double_quote = false;
   bool backtick_quote = false;
   bool dollar_quote = false;
+  char triple_quote = '\0';
   std::string dollar_tag;
   bool line_comment = false;
   bool block_comment = false;
@@ -1574,7 +1606,8 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       }
       continue;
     }
-    if (!single_quote && !double_quote && !backtick_quote && !dollar_quote) {
+    if (!single_quote && !double_quote && !backtick_quote && !dollar_quote &&
+        triple_quote == '\0') {
       if (current_char == '-' && next == '-') {
         line_comment = true;
         ++i;
@@ -1638,8 +1671,31 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       Append(current_char);
       continue;
     }
-    // Backslash escapes the next character inside a quoted string
-    // (the parser decodes \', \" and \\): swallowing the pair here keeps
+    if (triple_quote != '\0') {
+      // In GoogleSQL, even raw triple-quoted strings (r'''...''', r"""...""")
+      // treat a backslash as escaping the immediately following character so
+      // \' / \" does not close the literal and \\ escapes the backslash.
+      if (current_char == '\\' && i + 1 < sql.size()) {
+        Append(current_char);
+        ++i;
+        Append(sql[i]);
+        continue;
+      }
+      if (current_char == triple_quote && i + 2 < sql.size() &&
+          sql[i + 1] == triple_quote && sql[i + 2] == triple_quote) {
+        Append(current_char);
+        Append(sql[i + 1]);
+        Append(sql[i + 2]);
+        i += 2;
+        triple_quote = '\0';
+        continue;
+      }
+      Append(current_char);
+      continue;
+    }
+    // Backslash escapes the next character inside a quoted string (including
+    // GoogleSQL raw strings r'...' / r"...", where \' / \" does not close the
+    // literal and \\ escapes the backslash): swallowing the pair here keeps
     // `SELECT 'It\'s'; SELECT 2;` in two statements and prevents a `;`
     // inside a string from splitting statements.  GoogleSQL double quotes
     // are STRINGS too, so `"` must escape there as well -- restricting this
@@ -1653,6 +1709,15 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       continue;
     }
     if (!double_quote && !backtick_quote && current_char == '\'') {
+      if (!single_quote && i + 2 < sql.size() && sql[i + 1] == '\'' &&
+          sql[i + 2] == '\'') {
+        triple_quote = '\'';
+        Append(current_char);
+        Append(sql[i + 1]);
+        Append(sql[i + 2]);
+        i += 2;
+        continue;
+      }
       if (single_quote && next == '\'') {
         ++i;
         Append(current_char);
@@ -1664,6 +1729,15 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       continue;
     }
     if (!single_quote && !backtick_quote && current_char == '"') {
+      if (!double_quote && i + 2 < sql.size() && sql[i + 1] == '"' &&
+          sql[i + 2] == '"') {
+        triple_quote = '"';
+        Append(current_char);
+        Append(sql[i + 1]);
+        Append(sql[i + 2]);
+        i += 2;
+        continue;
+      }
       if (double_quote && next == '"') {
         ++i;
         Append(current_char);

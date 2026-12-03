@@ -416,6 +416,7 @@ struct PreparedProbeKeys {
   std::vector<uint64_t> hash;
   std::vector<uint32_t> offset;  // size()+1 entries into `bytes` (kBytes only)
   std::string bytes;
+  QueryMemoryCharge charge;
 
   // Existence lookup of row `i`: 0 = no match, 1 = match, -1 = NULL key.
   [[nodiscard]] int Lookup(const SideIndex& side, size_t i) const {
@@ -434,11 +435,31 @@ struct PreparedProbeKeys {
   }
 };
 
+// On-the-fly existence lookup used when PreparedProbeKeys cannot fit inside
+// QueryMemoryBudget (avoids materializing per-row key arrays outside budget).
+int LookupProbeRow(const SideIndex& side, const Row& row,
+                   const std::vector<slot_t>& cols,
+                   std::optional<ValueType> int_mode,
+                   const std::vector<bool>* null_safe, std::string* scratch) {
+  JoinHashIndex::KeyMode mode = JoinHashIndex::KeyMode::kBytes;
+  ValueType int_type = ValueType::kInt64;
+  if (null_safe == nullptr && int_mode.has_value()) {
+    mode = JoinHashIndex::KeyMode::kInt64;
+    int_type = *int_mode;
+  }
+  const KeyRef k = KeyOf(row, cols, mode, int_type, scratch, null_safe);
+  if (!k.valid) {
+    return k.has_null ? -1 : 0;
+  }
+  return side.index.Find(k.hash, k.int_key, k.byte_key) != JoinHashIndex::kNil
+             ? 1
+             : 0;
+}
+
 template <typename Container>
-PreparedProbeKeys PrepareProbeKeys(const Container& rows,
-                                   const std::vector<slot_t>& cols,
-                                   std::optional<ValueType> int_mode,
-                                   const std::vector<bool>* null_safe) {
+std::optional<PreparedProbeKeys> TryPrepareProbeKeys(
+    const Container& rows, const std::vector<slot_t>& cols,
+    std::optional<ValueType> int_mode, const std::vector<bool>* null_safe) {
   PreparedProbeKeys out;
   ValueType int_type = ValueType::kInt64;
   if (null_safe == nullptr && int_mode.has_value()) {
@@ -446,12 +467,19 @@ PreparedProbeKeys PrepareProbeKeys(const Container& rows,
     int_type = *int_mode;
   }
   const bool bytes_mode = out.mode == JoinHashIndex::KeyMode::kBytes;
+  const size_t fixed_bytes =
+      rows.size() * (sizeof(uint8_t) + sizeof(int64_t) + sizeof(uint64_t)) +
+      (bytes_mode ? (rows.size() + 1) * sizeof(uint32_t) : 0);
+  if (!out.charge.TryAdd(fixed_bytes)) {
+    return std::nullopt;
+  }
   out.state.assign(rows.size(), PreparedProbeKeys::kNoMatch);
   out.int_key.assign(rows.size(), 0);
   out.hash.assign(rows.size(), 0);
   if (bytes_mode) {
     out.offset.assign(rows.size() + 1, 0);
   }
+  size_t charged_bytes_cap = 0;
   std::string scratch;
   for (size_t i = 0; i < rows.size(); ++i) {
     const KeyRef k =
@@ -461,6 +489,16 @@ PreparedProbeKeys PrepareProbeKeys(const Container& rows,
       out.int_key[i] = k.int_key;
       out.hash[i] = k.hash;
       if (bytes_mode) {
+        const size_t needed = out.bytes.size() + k.byte_key.size();
+        if (needed > charged_bytes_cap) {
+          const size_t next_cap =
+              std::max(needed, charged_bytes_cap == 0 ? size_t{64}
+                                                      : charged_bytes_cap * 2);
+          if (!out.charge.TryAdd(next_cap - charged_bytes_cap)) {
+            return std::nullopt;
+          }
+          charged_bytes_cap = next_cap;
+        }
         out.bytes.append(k.byte_key);
       }
     } else if (k.has_null) {
@@ -484,6 +522,23 @@ size_t SumRowBytes(const Container& rows) {
 
 }  // namespace
 
+size_t JoinHashIndex::AllocatedBytes() const {
+  return slots_.capacity() * sizeof(size_t) +
+         slot_int_keys_.capacity() * sizeof(int64_t) +
+         slot_byte_keys_.capacity() * sizeof(std::pair<size_t, size_t>) +
+         entries_.capacity() * sizeof(Entry) + arena_.capacity();
+}
+
+void JoinHashIndex::SyncCharge() {
+  const size_t current = AllocatedBytes();
+  const size_t charged = charge_.Bytes();
+  if (current > charged) {
+    charge_.Add(current - charged);
+  } else if (charged > current) {
+    charge_.Release(charged - current);
+  }
+}
+
 void JoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   mode_ = mode;
   entries_.clear();
@@ -496,13 +551,16 @@ void JoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   if (mode_ == KeyMode::kInt64) {
     slot_int_keys_.assign(slots, 0);
     slot_byte_keys_.clear();
+    slot_byte_keys_.shrink_to_fit();
   } else {
     slot_int_keys_.clear();
+    slot_int_keys_.shrink_to_fit();
     slot_byte_keys_.assign(slots, {0, 0});
   }
   mask_ = slots - 1;
   occupied_slots_ = 0;
   entries_.reserve(expected_entries);
+  SyncCharge();
 }
 
 uint64_t JoinHashIndex::HashInt64(int64_t key) { return HashInt64Key(key); }
@@ -518,8 +576,12 @@ void JoinHashIndex::StoreSlotKey(size_t slot, int64_t int_key,
     return;
   }
   const size_t off = arena_.size();
+  const size_t prev_cap = arena_.capacity();
   arena_.append(byte_key);
   slot_byte_keys_[slot] = {off, byte_key.size()};
+  if (arena_.capacity() != prev_cap) {
+    SyncCharge();
+  }
 }
 
 bool JoinHashIndex::SlotKeyEquals(size_t slot, int64_t int_key,
@@ -536,6 +598,7 @@ void JoinHashIndex::Insert(uint64_t hash, int64_t int_key,
   if (occupied_slots_ * 10 >= slots_.size() * 7) {
     Grow();
   }
+  const size_t prev_entries_cap = entries_.capacity();
   size_t idx = hash & mask_;
   for (;;) {
     const size_t head = slots_[idx];
@@ -544,11 +607,17 @@ void JoinHashIndex::Insert(uint64_t hash, int64_t int_key,
       ++occupied_slots_;
       slots_[idx] = entries_.size();
       entries_.push_back(Entry{.row = row_index, .next = kNil});
+      if (entries_.capacity() != prev_entries_cap) {
+        SyncCharge();
+      }
       return;
     }
     if (SlotKeyEquals(idx, int_key, byte_key)) {
       entries_.push_back(Entry{.row = row_index, .next = slots_[idx]});
       slots_[idx] = entries_.size() - 1;
+      if (entries_.capacity() != prev_entries_cap) {
+        SyncCharge();
+      }
       return;
     }
     idx = (idx + 1) & mask_;
@@ -634,6 +703,7 @@ void JoinHashIndex::Grow() {
   slot_int_keys_ = std::move(new_int_keys);
   slot_byte_keys_ = std::move(new_byte_keys);
   mask_ = new_mask;
+  SyncCharge();
 }
 
 struct HashJoin::JoinState {
@@ -673,7 +743,12 @@ struct HashJoin::JoinState {
                     const std::vector<slot_t>& cols) {
       QueryMemoryBudget& budget = QueryMemoryBudget::Global();
       const size_t bytes = EstimateRowBytes(row);
-      if (!Spilled() && !budget.CanReserve(bytes)) {
+      // Reserve headroom for JoinHashIndex slot/key/entry arrays (~48B/row)
+      // when checking the spill threshold so tight budgets spill before index
+      // allocation blows past QueryMemoryBudget.
+      constexpr size_t kPerRowHashIndexReserveBytes = 48;
+      if (!Spilled() &&
+          !budget.CanReserve(bytes + kPerRowHashIndexReserveBytes)) {
         Flush(cols);
       }
       if (Spilled()) {
@@ -1217,8 +1292,8 @@ Status HashJoin::MaterializeMarkJoin() {
       }
     }
 
-    const PreparedProbeKeys probe_keys =
-        PrepareProbeKeys(rows, left_cols_, int_mode, NullSafeArg());
+    const std::optional<PreparedProbeKeys> probe_keys =
+        TryPrepareProbeKeys(rows, left_cols_, int_mode, NullSafeArg());
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
       ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
                        (s.right.spills[p].ReadAllPositioned()));
@@ -1231,7 +1306,12 @@ Status HashJoin::MaterializeMarkJoin() {
         if (match_state[i] == 1 || match_state[i] == -1) {
           continue;
         }
-        if (probe_keys.Lookup(build, i) == 1) {
+        const int found =
+            probe_keys.has_value()
+                ? probe_keys->Lookup(build, i)
+                : LookupProbeRow(build, rows[i].first, left_cols_, int_mode,
+                                 NullSafeArg(), &scratch_key);
+        if (found == 1) {
           match_state[i] = 1;
         }
       }
@@ -1669,21 +1749,65 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
   if (null_aware && left_cols_.size() == 2 && right_cols_.size() == 2 &&
       !s.left.Spilled() && !s.right.Spilled() && !residual_predicate_ &&
       !any_null_safe_key) {
-    engine_decisions::TupleAntiIndex tuple_anti;
     const slot_t rc0 = right_cols_[0];
     const slot_t rc1 = right_cols_[1];
-    for (const PositionedRow& br : s.right.rows) {
-      tuple_anti.Insert(br.first[rc0], br.first[rc1]);
-    }
     const slot_t lc0 = left_cols_[0];
     const slot_t lc1 = left_cols_[1];
-    for (const PositionedRow& probe : s.left.rows) {
-      if (tuple_anti.Keep(probe.first[lc0], probe.first[lc1])) {
-        emit_probe(probe);
+    bool tuple_anti_fit = true;
+    {
+      engine_decisions::TupleAntiIndex tuple_anti;
+      QueryMemoryCharge tuple_anti_charge;
+      for (const PositionedRow& br : s.right.rows) {
+        const Value& v0 = br.first[rc0];
+        const Value& v1 = br.first[rc1];
+        const size_t est_bytes =
+            (v0.IsNull() && v1.IsNull()) ? 0
+            : v0.IsNull()                ? (2 * EstimateValueBytes(v1) + 96)
+            : v1.IsNull()
+                ? (2 * EstimateValueBytes(v0) + 96)
+                : (2 * (EstimateValueBytes(v0) + EstimateValueBytes(v1)) + 192);
+        if (est_bytes > 0 && !tuple_anti_charge.TryAdd(est_bytes)) {
+          tuple_anti_fit = false;
+          break;
+        }
+        tuple_anti.Insert(v0, v1);
+      }
+      if (tuple_anti_fit) {
+        for (const PositionedRow& probe : s.left.rows) {
+          if (tuple_anti.Keep(probe.first[lc0], probe.first[lc1])) {
+            emit_probe(probe);
+          }
+        }
+        output_charge_.Add(output_bytes);
+        return Status::kSuccess;
       }
     }
-    output_charge_.Add(output_bytes);
-    return Status::kSuccess;
+    // TupleAntiIndex exceeded QueryMemoryBudget. When the build side has no
+    // NULL keys we can fall through to the generic resident/hash anti path
+    // below; when partial NULL keys are present, evaluate exact 3VL 2-column
+    // NOT IN directly without extra index memory.
+    if (build.has_null_key) {
+      for (const PositionedRow& probe : s.left.rows) {
+        const Value& a = probe.first[lc0];
+        const Value& b = probe.first[lc1];
+        bool keep = true;
+        for (const PositionedRow& br : s.right.rows) {
+          const Value& x = br.first[rc0];
+          const Value& y = br.first[rc1];
+          const bool ne0 = !a.IsNull() && !x.IsNull() && !(a == x);
+          const bool ne1 = !b.IsNull() && !y.IsNull() && !(b == y);
+          if (!ne0 && !ne1) {
+            keep = false;
+            break;
+          }
+        }
+        if (keep) {
+          emit_probe(probe);
+        }
+      }
+      output_charge_.Add(output_bytes);
+      return Status::kSuccess;
+    }
   }
 
   if (null_aware && build.has_null_key) {
@@ -1759,8 +1883,8 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         matched[i] = ProbeState::kNull;
       }
     }
-    const PreparedProbeKeys probe_keys =
-        PrepareProbeKeys(s.left.rows, left_cols_, int_mode, NullSafeArg());
+    const std::optional<PreparedProbeKeys> probe_keys =
+        TryPrepareProbeKeys(s.left.rows, left_cols_, int_mode, NullSafeArg());
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
       ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
                        (s.right.spills[p].ReadAllPositioned()));
@@ -1774,7 +1898,11 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
             matched[i] == ProbeState::kNull) {
           continue;
         }
-        const int state = probe_keys.Lookup(side_index, i);
+        const int state =
+            probe_keys.has_value()
+                ? probe_keys->Lookup(side_index, i)
+                : LookupProbeRow(side_index, s.left.rows[i].first, left_cols_,
+                                 int_mode, NullSafeArg(), &scratch);
         if (state == 1) {
           matched[i] = ProbeState::kMatch;
         } else if (state < 0) {
@@ -1903,10 +2031,6 @@ Status HashJoin::BuildShards() {
   for (size_t i = 0; i < shard_count; ++i) {
     counts[i + 1] += counts[i];
   }
-  std::vector<size_t> sizes(shard_count, 0);
-  for (size_t i = 0; i < rows.size(); ++i) {
-    ++sizes[shard_of(hashes[i])];
-  }
   std::vector<size_t> ordered(rows.size());
   {
     std::vector<size_t> cursor(counts.begin(), counts.end() - 1);
@@ -1917,7 +2041,7 @@ Status HashJoin::BuildShards() {
 
   s.shards.resize(shard_count);
   for (size_t k = 0; k < shard_count; ++k) {
-    s.shards[k].Init(s.key_mode, sizes[k]);
+    s.shards[k].Init(s.key_mode, counts[k + 1] - counts[k]);
   }
 
   const auto fill_range = [&](size_t begin, size_t end) {

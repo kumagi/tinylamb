@@ -1198,6 +1198,29 @@ Value DecodeProtoTextScalarToken(std::string_view raw_token) {
   return DecodeScalarToken(raw_token);
 }
 
+bool IsRepeatedProtoFieldName(std::string_view key) {
+  const std::string lower_key = ToLowerCopy(key);
+  // Bracketed extension keys ([pkg.Ext.field]) resolve directly.
+  const bool extension_key =
+      !key.empty() && key.front() == '[' && key.back() == ']';
+  std::string repeated_leaf;
+  if (extension_key) {
+    const std::string inner(key.substr(1, key.size() - 2));
+    const size_t dot = inner.rfind('.');
+    repeated_leaf = dot == std::string::npos ? inner : inner.substr(dot + 1);
+  }
+  // Repetition shows up in the schema or name for the modelled protos
+  // ("repeated_int64_val", "nested_repeated_value", "*_array", "array_*",
+  // "string_int32_map", extension leaves).
+  const auto unique_field_schema =
+      extension_key ? std::nullopt : FindUniqueProtoField(lower_key);
+  return lower_key.find("repeated") != std::string::npos ||
+         lower_key == "str_value" || lower_key.ends_with("_array") ||
+         lower_key.starts_with("array_") || lower_key == "string_int32_map" ||
+         (unique_field_schema.has_value() && unique_field_schema->repeated) ||
+         ToLowerCopy(repeated_leaf).find("repeated") != std::string::npos;
+}
+
 StatusOr<bool> TryProtoTextExtractField(std::string_view text,
                                         std::string_view key, Value* out) {
   std::string_view body = text;
@@ -1216,11 +1239,10 @@ StatusOr<bool> TryProtoTextExtractField(std::string_view text,
   }
 
   // has_xxx pseudo fields report entry presence.
-  std::string lower_key = ToLowerCopy(key);
+  const std::string lower_key = ToLowerCopy(key);
   if (lower_key.starts_with("has_") && lower_key.size() > 4) {
     const std::string bare(key.substr(4));
-    const std::string lower_bare = ToLowerCopy(bare);
-    if (lower_bare.find("repeated") != std::string::npos) {
+    if (IsRepeatedProtoFieldName(bare)) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "Field " + bare + " is repeated, so has_" + bare + " is not allowed");
@@ -1228,26 +1250,15 @@ StatusOr<bool> TryProtoTextExtractField(std::string_view text,
     *out = Value((ProtoTextHasField(text, bare) ? int64_t{1} : 0));
     return true;
   }
-  // Bracketed extension keys ([pkg.Ext.field]) resolve directly.
   const bool extension_key =
       !key.empty() && key.front() == '[' && key.back() == ']';
   std::string repeated_leaf;
   if (extension_key) {
-    std::string inner(key.substr(1, key.size() - 2));
+    const std::string inner(key.substr(1, key.size() - 2));
     const size_t dot = inner.rfind('.');
     repeated_leaf = dot == std::string::npos ? inner : inner.substr(dot + 1);
   }
-  // Repetition shows up in the schema or name for the modelled protos
-  // ("repeated_int64_val", "nested_repeated_value", "*_array", "array_*",
-  // "string_int32_map", extension leaves).
-  const auto unique_field_schema =
-      extension_key ? std::nullopt : FindUniqueProtoField(lower_key);
-  const bool is_repeated_field =
-      lower_key.find("repeated") != std::string::npos ||
-      lower_key == "str_value" || lower_key.ends_with("_array") ||
-      lower_key.starts_with("array_") || lower_key == "string_int32_map" ||
-      (unique_field_schema.has_value() && unique_field_schema->repeated) ||
-      ToLowerCopy(repeated_leaf).find("repeated") != std::string::npos;
+  const bool is_repeated_field = IsRepeatedProtoFieldName(key);
 
   std::vector<Value> scalars;
   scalars.reserve(entries.size());

@@ -4791,8 +4791,11 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
     uint32_t epoch{0};
     std::vector<CompactEpochSlot> slots;
   };
+  static constexpr size_t kMaxEpochPool = 16;
   static std::mutex epoch_pool_mu;
-  static std::vector<std::unique_ptr<CompactEpochBuffer>> epoch_pool;
+  static std::array<std::unique_ptr<CompactEpochBuffer>, kMaxEpochPool>
+      epoch_pool;
+  static size_t epoch_pool_size = 0;
 
   const size_t bytes_per_worker =
       use_compact_epoch
@@ -4836,8 +4839,8 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
       }
       std::scoped_lock lock(epoch_pool_mu);
       for (auto& st : *states_ptr) {
-        if (st.epoch_buf && epoch_pool.size() < 16) {
-          epoch_pool.push_back(std::move(st.epoch_buf));
+        if (st.epoch_buf && epoch_pool_size < kMaxEpochPool) {
+          epoch_pool[epoch_pool_size++] = std::move(st.epoch_buf);
         }
       }
     }
@@ -4845,9 +4848,8 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
   if (use_compact_epoch) {
     std::scoped_lock lock(epoch_pool_mu);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (!epoch_pool.empty()) {
-        states[w].epoch_buf = std::move(epoch_pool.back());
-        epoch_pool.pop_back();
+      if (epoch_pool_size > 0) {
+        states[w].epoch_buf = std::move(epoch_pool[--epoch_pool_size]);
       } else {
         states[w].epoch_buf = std::make_unique<CompactEpochBuffer>();
       }
@@ -5783,7 +5785,9 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
   const ColAggSpec& as = req.agg_specs[0];
   if ((as.kind != ColAggKind::kAvgDouble &&
        as.kind != ColAggKind::kSumDouble) ||
-      as.double_arith != nullptr) {
+      as.double_arith != nullptr ||
+      as.full_col >= req.table_schema.ColumnCount() ||
+      req.table_schema.GetColumn(as.full_col).Type() != ValueType::kDouble) {
     return std::optional<Relation>{};
   }
   for (size_t k = 0; k < 2; ++k) {
@@ -6167,12 +6171,22 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       agg_kind = PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kSumInt64;
       break;
     case ColAggKind::kSumDouble:
-      if (as.double_arith != nullptr) return std::optional<Relation>{};
+      if (as.double_arith != nullptr ||
+          as.full_col >= req.table_schema.ColumnCount() ||
+          req.table_schema.GetColumn(as.full_col).Type() !=
+              ValueType::kDouble) {
+        return std::optional<Relation>{};
+      }
       agg_kind =
           PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kSumDouble;
       break;
     case ColAggKind::kAvgDouble:
-      if (as.double_arith != nullptr) return std::optional<Relation>{};
+      if (as.double_arith != nullptr ||
+          as.full_col >= req.table_schema.ColumnCount() ||
+          req.table_schema.GetColumn(as.full_col).Type() !=
+              ValueType::kDouble) {
+        return std::optional<Relation>{};
+      }
       agg_kind =
           PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kAvgDouble;
       break;
@@ -6469,7 +6483,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       };
       if (entries.size() >= 16384 && workers_used >= 2) {
         // Parallel block sort + 2-level parallel merge.
-        const size_t nparts = std::min<size_t>(workers_used, size_t{8});
+        const size_t nparts = std::min<size_t>(workers_used, size_t{32});
         std::vector<size_t> bounds(nparts + 1);
         for (size_t p = 0; p <= nparts; ++p) {
           bounds[p] = (entries.size() * p) / nparts;
@@ -6512,7 +6526,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       Relation output(req.runtime);
       output.rows.resize(entries.size());
       const size_t emit_workers =
-          entries.size() >= 16384 ? std::min<size_t>(workers_used, size_t{8})
+          entries.size() >= 16384 ? std::min<size_t>(workers_used, size_t{32})
                                   : size_t{1};
       RETURN_IF_FAIL(RunParallelTasks(emit_workers, [&](size_t w) {
         const size_t r_begin = (entries.size() * w) / emit_workers;
