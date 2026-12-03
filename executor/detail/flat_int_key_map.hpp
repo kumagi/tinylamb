@@ -45,6 +45,12 @@ class FlatIntKeyMap {
  public:
   T* TryEmplace(int64_t key, bool* inserted = nullptr) {
     if ((size_ + 1) * 10 > Capacity() * 7) {
+      if (const T* existing = Find(key); existing != nullptr) {
+        if (inserted != nullptr) {
+          *inserted = false;
+        }
+        return const_cast<T*>(existing);
+      }
       Grow();
     }
     size_t slot = SlotOf(key);
@@ -82,7 +88,12 @@ class FlatIntKeyMap {
         return nullptr;
       }
       const size_t old_bytes = slots_.capacity() * sizeof(Slot);
-      GrowTo(next);
+      try {
+        GrowTo(next);
+      } catch (...) {
+        charge.Release(next * sizeof(Slot));
+        throw;
+      }
       charge.Release(old_bytes);
     }
     return TryEmplace(key, inserted);
@@ -97,6 +108,9 @@ class FlatIntKeyMap {
 
   [[nodiscard]] size_t Size() const noexcept { return size_; }
   [[nodiscard]] bool Empty() const noexcept { return size_ == 0; }
+  [[nodiscard]] size_t AllocatedBytes() const noexcept {
+    return slots_.capacity() * sizeof(Slot);
+  }
 
   // Warms the slot for a key whose TryEmplace happens a few rows later (the
   // caller's filter work covers most of the line-fill latency).
@@ -200,12 +214,16 @@ class FlatIntKeyMap {
   }
 
   [[nodiscard]] size_t Capacity() const { return mask_ + 1; }
-  [[nodiscard]] size_t SlotOf(int64_t key) const {
+  [[nodiscard]] static size_t SlotOfWithMask(int64_t key,
+                                             size_t mask) noexcept {
     auto x = static_cast<uint64_t>(key);
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return static_cast<size_t>(x ^ (x >> 31)) & mask_;
+    return static_cast<size_t>(x ^ (x >> 31)) & mask;
+  }
+  [[nodiscard]] size_t SlotOf(int64_t key) const {
+    return SlotOfWithMask(key, mask_);
   }
   [[nodiscard]] size_t NextCapacity() const {
     // Quadruple instead of double: total rehash work across a build is
@@ -216,30 +234,32 @@ class FlatIntKeyMap {
   }
   void Grow() { GrowTo(NextCapacity()); }
   void GrowTo(size_t next) {
-    std::vector<Slot> old_slots = std::move(slots_);
-    mask_ = next - 1;
-    slots_.clear();
+    std::vector<Slot> new_slots;
     if constexpr (kCompact) {
-      slots_.resize(next, EmptySlot());
+      new_slots.resize(next, EmptySlot());
     } else {
-      slots_.resize(next);  // T may be non-copyable: value-init only
+      new_slots.resize(next);  // T may be non-copyable: value-init only
     }
-    size_ = 0;
-    for (Slot& old : old_slots) {
+    const size_t new_mask = next - 1;
+    size_t new_size = 0;
+    for (Slot& old : slots_) {
       if (!Occupied(old)) {
         continue;
       }
-      size_t probe = SlotOf(old.key);
-      while (Occupied(slots_[probe])) {
-        probe = (probe + 1) & mask_;
+      size_t probe = SlotOfWithMask(old.key, new_mask);
+      while (Occupied(new_slots[probe])) {
+        probe = (probe + 1) & new_mask;
       }
-      slots_[probe].key = old.key;
-      slots_[probe].value = std::move(old.value);
+      new_slots[probe].key = old.key;
+      new_slots[probe].value = std::move(old.value);
       if constexpr (!kCompact) {
-        slots_[probe].used = 1;
+        new_slots[probe].used = 1;
       }
-      ++size_;
+      ++new_size;
     }
+    slots_ = std::move(new_slots);
+    mask_ = new_mask;
+    size_ = new_size;
   }
 
   std::vector<Slot> slots_;

@@ -368,4 +368,48 @@ TEST(RowTest,
   EXPECT_FALSE(decoded.HasValue());
 }
 
+TEST(RowTest, TryDeserializeSparse_ReusedRow_ClearsUnprojectedSlots) {
+  const Schema schema(
+      "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kVarChar)});
+  const Row source({Value(int64_t{11}), Value(int64_t{22}), Value("thirty")});
+  std::vector<char> buf(source.Size());
+  source.Serialize(buf.data());
+
+  const Row null_source({Value(), Value(int64_t{44}), Value("fifty")});
+  std::vector<char> null_buf(null_source.Size());
+  null_source.Serialize(null_buf.data());
+
+  Row reused;
+
+  ASSERT_TRUE(reused.TryDeserializeSparse(buf.data(), schema, {0}).HasValue());
+  ASSERT_EQ(reused.values_.size(), 3U);
+  EXPECT_EQ(reused[0], Value(int64_t{11}));
+  EXPECT_TRUE(reused[1].IsNull());
+  EXPECT_TRUE(reused[2].IsNull());
+
+  ASSERT_TRUE(reused.TryDeserializeSparse(buf.data(), schema, {1}).HasValue());
+  EXPECT_TRUE(reused[0].IsNull());
+  EXPECT_EQ(reused[1], Value(int64_t{22}));
+  EXPECT_TRUE(reused[2].IsNull());
+
+  ASSERT_TRUE(reused.TryDeserializeSparse(buf.data(), schema, {2}).HasValue());
+  EXPECT_TRUE(reused[0].IsNull());
+  EXPECT_TRUE(reused[1].IsNull());
+  EXPECT_EQ(reused[2], Value("thirty"));
+
+  ASSERT_TRUE(reused.TryDeserializeSparse(buf.data(), schema, {}).HasValue());
+  EXPECT_TRUE(reused[0].IsNull());
+  EXPECT_TRUE(reused[1].IsNull());
+  EXPECT_TRUE(reused[2].IsNull());
+
+  ASSERT_TRUE(
+      reused.TryDeserializeSparse(buf.data(), schema, {0, 1, 2}).HasValue());
+  ASSERT_TRUE(
+      reused.TryDeserializeSparse(null_buf.data(), schema, {1}).HasValue());
+  EXPECT_TRUE(reused[0].IsNull());
+  EXPECT_EQ(reused[1], Value(int64_t{44}));
+  EXPECT_TRUE(reused[2].IsNull());
+}
+
 }  // namespace tinylamb

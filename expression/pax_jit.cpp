@@ -9951,18 +9951,25 @@ struct ColSubCursor {
       subs = sub_count <= stack_subs.size() ? stack_subs.data()
                                             : overflow_subs.data();
     } else if (c->kind == PaxCompressedJit::CompressedColRef::Kind::kFor) {
+      if (c->for_width != 0 && c->for_width != 1 && c->for_width != 2 &&
+          c->for_width != 4 && c->for_width != 8) {
+        return false;
+      }
       if (c->for_width != 0 &&
           c->raw_bytes.size() !=
               static_cast<size_t>(total_rows) * c->for_width) {
         return false;
       }
-    } else {
+    } else if (c->kind ==
+               PaxCompressedJit::CompressedColRef::Kind::kNarrowDict) {
       if (!c->is_const_code && c->raw_bytes.size() != total_rows) {
         return false;
       }
       if (c->dict_entries == nullptr) {
         return false;
       }
+    } else {
+      return false;
     }
     return true;
   }
@@ -10674,17 +10681,42 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
   // Ultra-fast zero-buffer 1-pass path for DS_INV-shaped queries:
   // 1 INT64 SUM/AVG where local range filter is on the same kFor agg0 column
   // and both FKs are kFor/kNarrowDict (zero intermediate arrays!).
+  auto valid_fast_fk = [row_count](const CompressedColRef& c) -> bool {
+    if (c.kind == CompressedColRef::Kind::kFor) {
+      if (c.for_width != 0 && c.for_width != 1 && c.for_width != 2 &&
+          c.for_width != 4 && c.for_width != 8) {
+        return false;
+      }
+      if (c.for_width != 0 &&
+          c.raw_bytes.size() != static_cast<size_t>(row_count) * c.for_width) {
+        return false;
+      }
+      return true;
+    }
+    if (c.kind == CompressedColRef::Kind::kNarrowDict) {
+      if (c.dict_entries == nullptr) {
+        return false;
+      }
+      if (!c.is_const_code && c.raw_bytes.size() != row_count) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  };
   if (spec.num_extra_dims == 0 && spec.lut0 != nullptr &&
       spec.lut1 != nullptr && spec.has_local_range &&
       spec.local_range_same_as_agg0 && spec.num_aggs == 1 &&
       spec.agg_kind[0] == 2 &&
       spec.agg_cols[0].kind == CompressedColRef::Kind::kFor &&
-      spec.agg_cols[0].for_width == 2 &&
-      spec.fk0.kind != CompressedColRef::Kind::kPaxNative &&
-      spec.fk1.kind != CompressedColRef::Kind::kPaxNative &&
-      !spec.fk0.has_null && !spec.fk1.has_null && !spec.agg_cols[0].has_null) {
+      spec.agg_cols[0].for_width == 2 && !spec.fk0.has_null &&
+      !spec.fk1.has_null && !spec.agg_cols[0].has_null &&
+      valid_fast_fk(spec.fk0) && valid_fast_fk(spec.fk1)) {
     if (spec.agg_cols[0].raw_bytes.size() ==
         static_cast<size_t>(row_count) * 2U) {
+      if (spec.local_lo > spec.local_hi) {
+        return true;
+      }
       const auto* ap =
           reinterpret_cast<const uint16_t*>(spec.agg_cols[0].raw_bytes.data());
       const uint64_t a_base = static_cast<uint64_t>(spec.agg_cols[0].for_base);
@@ -11696,7 +11728,8 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
             if (static_cast<size_t>(reg.end - ep) < 4) return false;
             const uint32_t elen = ReadBE32(ep);
             const char* estr = ep + 4;
-            ep += 4 + elen;
+            if (static_cast<size_t>(reg.end - estr) < elen) return false;
+            ep = estr + elen;
             if (sub_nulls != nullptr && sub_nulls[i] != 0U) continue;
             if (contains_plain(estr, elen)) {
               emit_fn(emit_ctx, std::string_view(estr, elen), 1ULL);

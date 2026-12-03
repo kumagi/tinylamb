@@ -859,4 +859,33 @@ TEST_F(SqlEngineExtraTest, InsertPlansDeclineClockAndRandomExpressions) {
       ContainsNonDeterministicCall(FunctionCallExp("GENERATE_UUID", {})));
   EXPECT_FALSE(ContainsNonDeterministicCall(FunctionCallExp("abs", {})));
 }
+
+TEST_F(SqlEngineExtraTest,
+       SameTxnPutViewDefinitionRefreshesWarmViewRegistryAndIsolatesReaders) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  {
+    auto setup = database_->BeginContext();
+    ASSERT_SUCCESS(
+        database_->PutViewDefinition(setup, "myv", "SELECT 1 AS n", false));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto writer = database_->BeginContext();
+  EXPECT_EQ(RunSql(engine_.get(), &writer, "SELECT n FROM myv"),
+            (std::vector<Row>{Row({Value(int64_t{1})})}));
+
+  ASSERT_SUCCESS(
+      database_->PutViewDefinition(writer, "myv", "SELECT 2 AS n", true));
+  EXPECT_EQ(RunSql(engine_.get(), &writer, "SELECT n FROM myv"),
+            (std::vector<Row>{Row({Value(int64_t{2})})}));
+
+  auto reader = database_->BeginReadOnlyContext();
+  EXPECT_EQ(RunSql(engine_.get(), &reader, "SELECT n FROM myv"),
+            (std::vector<Row>{Row({Value(int64_t{1})})}));
+  ASSERT_SUCCESS(reader.PreCommit());
+
+  ASSERT_SUCCESS(writer.Abort());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+}
+
 }  // namespace tinylamb

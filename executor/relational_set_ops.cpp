@@ -1648,26 +1648,32 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
                (std::hash<size_t>{}(k.col) * 0x9e3779b97f4a7c15ULL);
       }
     };
-    std::unordered_set<LeafColKey, LeafColKeyHash> verified_leaf_cols;
-    std::unordered_set<LeafColKey, LeafColKeyHash> verified_mid_cols;
+    std::unordered_map<LeafColKey, bool, LeafColKeyHash> verified_leaf_cols;
+    std::unordered_map<LeafColKey, bool, LeafColKeyHash> verified_mid_cols;
     auto verify_flat_table_col = [&](const ColumnarTable* tbl,
                                      size_t col) -> bool {
-      if (!verified_leaf_cols.insert(LeafColKey{tbl, col}).second) {
-        return true;
+      const LeafColKey key{tbl, col};
+      if (const auto it = verified_leaf_cols.find(key);
+          it != verified_leaf_cols.end()) {
+        return it->second;
       }
+      bool ok = true;
       for (const ColumnarChunk& sch : tbl->chunks) {
         if (sch.rows == 0) {
           continue;
         }
         if (col >= sch.columns.size()) {
-          return false;
+          ok = false;
+          break;
         }
         const ColumnarColumn& leaf = sch.columns[col];
         if (!leaf.IsFlat() || !leaf.is_uniform || leaf.type != vt) {
-          return false;
+          ok = false;
+          break;
         }
       }
-      return true;
+      verified_leaf_cols.emplace(key, ok);
+      return ok;
     };
     for (const ColumnarChunk& ch : chunks) {
       if (ch.rows == 0) {
@@ -1705,13 +1711,20 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
                    sc.gather_index->src_chunks.size() >= ch.rows) {
           const ColumnarTable* mtbl = sc.gather_index->source_table.get();
           const size_t mcol = sc.gather_col;
-          if (verified_mid_cols.insert(LeafColKey{mtbl, mcol}).second) {
+          const LeafColKey mkey{mtbl, mcol};
+          if (const auto mit = verified_mid_cols.find(mkey);
+              mit != verified_mid_cols.end()) {
+            if (!mit->second) {
+              all_2hop_or_less = false;
+            }
+          } else {
+            bool mid_ok = true;
             for (const ColumnarChunk& mch : mtbl->chunks) {
               if (mch.rows == 0) {
                 continue;
               }
               if (mcol >= mch.columns.size()) {
-                all_2hop_or_less = false;
+                mid_ok = false;
                 break;
               }
               const ColumnarColumn& mc = mch.columns[mcol];
@@ -1727,8 +1740,12 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
                                         mc.gather_col)) {
                 continue;
               }
-              all_2hop_or_less = false;
+              mid_ok = false;
               break;
+            }
+            verified_mid_cols.emplace(mkey, mid_ok);
+            if (!mid_ok) {
+              all_2hop_or_less = false;
             }
           }
         } else {

@@ -2909,19 +2909,25 @@ uint64_t TransactionManager::AllocatePendingCommit() {
 
 void TransactionManager::SetCatalogCommitCallback(
     CatalogCommitCallback callback) {
-  std::scoped_lock lk(catalog_commit_cb_mu_);
-  catalog_commit_cb_ = std::move(callback);
+  std::shared_ptr<const CatalogCommitCallback> holder;
+  if (callback) {
+    holder = std::make_shared<const CatalogCommitCallback>(std::move(callback));
+  }
+  {
+    std::scoped_lock lk(catalog_commit_cb_mu_);
+    catalog_commit_cb_.swap(holder);
+  }
 }
 
 void TransactionManager::NotifyCatalogCommitted(uint64_t commit_ts) noexcept {
-  CatalogCommitCallback callback;
+  std::shared_ptr<const CatalogCommitCallback> callback;
   {
     std::scoped_lock lk(catalog_commit_cb_mu_);
     callback = catalog_commit_cb_;
   }
-  if (callback) {
+  if (callback && *callback) {
     try {
-      callback(commit_ts);
+      (*callback)(commit_ts);
     } catch (...) {  // NOLINT(bugprone-empty-catch)
     }
   }

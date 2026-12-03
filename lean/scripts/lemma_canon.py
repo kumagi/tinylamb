@@ -9,6 +9,7 @@ import re
 IDENT = r"(?:[^\W\d_]|_|«)[\w'»]*"
 IDENT_RE = re.compile(IDENT)
 FREE_B_RE = re.compile(r"^b\d+$")
+UNIV_RE = re.compile(r"^u_\d+$")
 CHAR_LIT_RE = re.compile(r"'(?:\\.|[^'\\])'")
 
 
@@ -149,8 +150,36 @@ _ASCII = [
 ]
 
 
-def pre_norm(s):
-    """Fold common ASCII spellings into the unicode forms ppExpr emits."""
+def _split_literals(s):
+    """Yield (is_literal, segment) spans, splitting out Lean string and char literals."""
+    i = 0
+    n = len(s)
+    start = 0
+    while i < n:
+        c = s[i]
+        if c == '"':
+            if i > start:
+                yield False, s[start:i]
+            end = _scan_string(s, i)
+            yield True, s[i:end]
+            i = end
+            start = i
+            continue
+        if c == "'":
+            end = _scan_char_lit(s, i)
+            if end > 0:
+                if i > start:
+                    yield False, s[start:i]
+                yield True, s[i:end]
+                i = end
+                start = i
+                continue
+        i += 1
+    if start < n:
+        yield False, s[start:]
+
+
+def _pre_norm_code(s):
     s = s.replace('↦', '=>')
     for a, b in _ASCII:
         s = s.replace(a, b)
@@ -159,17 +188,52 @@ def pre_norm(s):
     return s
 
 
+def pre_norm(s):
+    """Fold common ASCII spellings into the unicode forms ppExpr emits, skipping literals."""
+    return ''.join(seg if is_lit else _pre_norm_code(seg) for is_lit, seg in _split_literals(s))
+
+
+def _find_outside_literals(s, ch):
+    """Return sorted indices where `ch` appears outside string/char literals."""
+    positions = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == '"':
+            i = _scan_string(s, i)
+            continue
+        if c == "'":
+            end = _scan_char_lit(s, i)
+            if end > 0:
+                i = end
+                continue
+        if c == ch:
+            positions.append(i)
+        i += 1
+    return positions
+
+
 def _smallest_hole_group(s):
-    """Return (i, j) of the smallest bracketed span containing '·', else None."""
+    """Return (i, j) of the smallest bracketed span containing '·' outside literals, else None."""
     best = None
     i = 0
     n = len(s)
     while i < n:
-        if s[i] in '([{':
+        c = s[i]
+        if c == '"':
+            i = _scan_string(s, i)
+            continue
+        if c == "'":
+            end = _scan_char_lit(s, i)
+            if end > 0:
+                i = end
+                continue
+        if c in '([{':
             j = matching_close(s, i)
             if j > 0:
                 inner = s[i + 1:j]
-                if '·' in inner and (best is None or j - i < best[1] - best[0]):
+                if _find_outside_literals(inner, '·') and (best is None or j - i < best[1] - best[0]):
                     best = (i, j)
         i += 1
     return best
@@ -187,12 +251,16 @@ def expand_holes(s):
             return s
         i, j = g
         inner = s[i + 1:j]
-        cnt = inner.count('·')
-        names = [f'«h{k}»' for k in range(cnt)]
-        parts = inner.split('·')
-        new_inner = parts[0]
-        for k, p in enumerate(parts[1:]):
-            new_inner += names[k] + p
+        hole_pos = _find_outside_literals(inner, '·')
+        names = [f'«h{k}»' for k in range(len(hole_pos))]
+        pieces = []
+        prev = 0
+        for k, pos in enumerate(hole_pos):
+            pieces.append(inner[prev:pos])
+            pieces.append(names[k])
+            prev = pos + 1
+        pieces.append(inner[prev:])
+        new_inner = ''.join(pieces)
         s = s[:i + 1] + f'fun {" ".join(names)} => {new_inner}' + s[j:]
 
 
@@ -230,6 +298,17 @@ def split_fun_binders(s):
     i = 0
     n = len(s)
     while i < n:
+        if s[i] == '"':
+            end = _scan_string(s, i)
+            out.append(s[i:end])
+            i = end
+            continue
+        if s[i] == "'":
+            end = _scan_char_lit(s, i)
+            if end > 0:
+                out.append(s[i:end])
+                i = end
+                continue
         if (s.startswith('fun', i) and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] in "_'»"))
                 and i + 3 < n and s[i + 3] in ' ('):
             atoms, arrow = _fun_atoms(s, i + 3)
@@ -534,6 +613,82 @@ def _walk_canon(s, scopes, state, collect_free):
     return '' if collect_free else ''.join(out)
 
 
+def _collapse_ws(s):
+    """Collapse whitespace runs outside string/char literals and trim outer whitespace."""
+    out = []
+    pending_space = False
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == '"':
+            if pending_space and out:
+                out.append(' ')
+            pending_space = False
+            end = _scan_string(s, i)
+            out.append(s[i:end])
+            i = end
+            continue
+        if c == "'":
+            end = _scan_char_lit(s, i)
+            if end > 0:
+                if pending_space and out:
+                    out.append(' ')
+                pending_space = False
+                out.append(s[i:end])
+                i = end
+                continue
+        if c.isspace():
+            if out:
+                pending_space = True
+            i += 1
+            continue
+        if pending_space:
+            out.append(' ')
+            pending_space = False
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def _norm_universes(s):
+    """Alpha-canonicalize universe params `u_N` by order of first appearance, skipping literals."""
+    seen = {}
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == '"':
+            end = _scan_string(s, i)
+            out.append(s[i:end])
+            i = end
+            continue
+        if c == "'":
+            end = _scan_char_lit(s, i)
+            if end > 0:
+                out.append(s[i:end])
+                i = end
+                continue
+        m = IDENT_RE.match(s, i)
+        if m:
+            tok = m.group(0)
+            preceded_by_dot = i > 0 and s[i - 1] == '.'
+            if not preceded_by_dot and UNIV_RE.match(tok):
+                canon_u = seen.get(tok)
+                if canon_u is None:
+                    canon_u = f'u_{len(seen) + 1}'
+                    seen[tok] = canon_u
+                out.append(canon_u)
+            else:
+                out.append(tok)
+            i = m.end()
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
 def canon(sig):
     sig = pre_norm(sig)
     sig = expand_holes(sig)
@@ -541,9 +696,9 @@ def canon(sig):
     _walk_canon(sig, [{}], state, collect_free=True)
     out = _walk_canon(sig, [{}], state, collect_free=False)
     out = split_fun_binders(out)
-    out = re.sub(r'\s+', ' ', out).strip()
-    # universe params print as u_1, u_2, ... per declaration; normalize.
-    out = re.sub(r'\bu_\d+\b', 'u', out)
+    out = _collapse_ws(out)
+    # universe params print as u_1, u_2, ... per declaration; alpha-normalize by first use.
+    out = _norm_universes(out)
     return out
 
 

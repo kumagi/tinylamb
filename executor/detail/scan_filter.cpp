@@ -1579,7 +1579,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
            .Empty() &&
       statement.WithQueries().empty() && statement.UnionAll().empty() &&
       statement.GetSetOperationTree() == nullptr && !statement.HasLimit() &&
-      statement.Offset() == 0) {
+      statement.Offset() == 0 && statement.Qualify() == nullptr &&
+      !statement.IsGroupAll() && !statement.ForUpdate()) {
     auto try_star_join_fill = [&]() -> bool {
       const size_t nsrc = statement.Sources().size();
       auto extract_int_const = [](const Expression& e, int64_t* out) -> bool {
@@ -1645,16 +1646,22 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       auto try_eval_tiny_2table_derived =
           [&](const SelectStatement& dq, const std::string& alias,
               Schema* out_schema, TinyDerivedData* out_data) -> bool {
-        if (dq.Sources().size() != 2 || dq.Having() != nullptr ||
-            dq.HasLimit() || dq.Offset() != 0 || !dq.WithQueries().empty() ||
+        if (dq.Sources().size() != 2 || dq.Distinct() || dq.HasDistinctOn() ||
+            !dq.GroupBy().empty() || dq.IsGroupAll() ||
+            dq.Having() != nullptr || dq.Qualify() != nullptr ||
+            dq.AsStruct() || dq.ForUpdate() || dq.HasLimit() ||
+            dq.Offset() != 0 || !dq.WithQueries().empty() ||
             !dq.UnionAll().empty() || dq.GetSetOperationTree() != nullptr ||
             dq.SelectList().empty() || dq.SelectList().size() > 4) {
           return false;
         }
         const SelectSource& s0 = dq.Sources()[0];
         const SelectSource& s1 = dq.Sources()[1];
-        if (s0.query || s0.unnest || s0.sample || ctes.contains(s0.table) ||
-            s1.query || s1.unnest || s1.sample || ctes.contains(s1.table) ||
+        if (s0.query || s0.unnest || s0.sample || s0.is_lateral ||
+            s0.from_nested_join || s0.join_condition != nullptr ||
+            !s0.using_columns.empty() || ctes.contains(s0.table) || s1.query ||
+            s1.unnest || s1.sample || s1.is_lateral || s1.from_nested_join ||
+            !s1.using_columns.empty() || ctes.contains(s1.table) ||
             (s1.join_type != JoinType::kInner &&
              s1.join_type != JoinType::kCross)) {
           return false;
@@ -2032,8 +2039,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
 
       for (size_t s = 0; s < nsrc; ++s) {
         const SelectSource& src = statement.Sources()[s];
+        if (s == 0 && src.join_condition != nullptr) return false;
         if (s > 0 && src.join_type != JoinType::kInner) return false;
-        if (src.unnest || src.sample) return false;
+        if (src.unnest || src.sample || src.is_lateral ||
+            src.from_nested_join || !src.using_columns.empty()) {
+          return false;
+        }
         if (src.query != nullptr) {
           if (try_eval_tiny_2table_derived(*src.query, src.alias, &schemas[s],
                                            &tiny_derived[s])) {
@@ -2647,6 +2658,22 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         if (r.is_or && !compile_atomic(r.b, &fr.b)) return false;
         fast_res.push_back(fr);
       }
+      std::vector<int> res_fact_cols;
+      auto add_res_fact_col = [&](const FastAtomic& fa) {
+        if (fa.lhs_dim < 0 && std::ranges::find(res_fact_cols, fa.lhs_col) ==
+                                  res_fact_cols.end()) {
+          res_fact_cols.push_back(fa.lhs_col);
+        }
+        if (!fa.rhs_is_const && fa.rhs_dim < 0 &&
+            std::ranges::find(res_fact_cols, fa.rhs_col) ==
+                res_fact_cols.end()) {
+          res_fact_cols.push_back(fa.rhs_col);
+        }
+      };
+      for (const auto& res : fast_res) {
+        add_res_fact_col(res.a);
+        if (res.is_or) add_res_fact_col(res.b);
+      }
 
       const size_t nblocks = fact_store.blocks.size();
       const size_t nworkers = std::max<size_t>(
@@ -2691,6 +2718,13 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                 worker_err.store(true, std::memory_order_relaxed);
                 return;
               }
+            }
+          }
+          for (int fc : res_fact_cols) {
+            if (static_cast<size_t>(fc) >= blk.columns.size() ||
+                blk.columns[fc].int_cells.size() < rn) {
+              worker_err.store(true, std::memory_order_relaxed);
+              return;
             }
           }
 
@@ -2750,8 +2784,13 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                 kv0 = fk0[di]->int_cells[r];
               }
               if (d.use_dense) {
-                const int64_t off = kv0 - d.dense_min;
-                if (off < 0 || static_cast<size_t>(off) >= d.dense_row.size()) {
+                if (kv0 < d.dense_min) {
+                  all_hit = false;
+                  break;
+                }
+                const uint64_t off = static_cast<uint64_t>(kv0) -
+                                     static_cast<uint64_t>(d.dense_min);
+                if (off >= d.dense_row.size()) {
                   all_hit = false;
                   break;
                 }

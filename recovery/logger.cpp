@@ -1497,9 +1497,10 @@ bool Logger::TryCopyBuffered(lsn_t lsn, char* dst, size_t len) const {
   }
   // P424/473: synchronize ring reads against AddLog's pre-roll memset and
   // wrap-around payload memcpy. Non-blocking try_lock_shared() ensures readers
-  // never stall writers and simply fall back to the segment files on
-  // contention, while holding the shared lock establishes a strict
-  // happens-before edge so no concurrent ring write can overlap the memcpy.
+  // never wait on an active writer and simply fall back to the segment files
+  // on contention; once acquired, holding the shared lock across the short
+  // memcpy (briefly blocking subsequent writers' unique_lock) establishes a
+  // strict happens-before edge so no concurrent ring write can overlap it.
   std::shared_lock ring_lk(ring_mu_, std::try_to_lock);
   if (!ring_lk.owns_lock()) {
     return false;

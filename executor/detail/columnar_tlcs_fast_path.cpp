@@ -67,6 +67,18 @@
 namespace tinylamb::relational_detail {
 namespace {
 
+// Computes `hi - lo + 1` in unsigned arithmetic without wrapping
+// `INT64_MIN..INT64_MAX` to 0, returning false when the inclusive span exceeds
+// `max_span` or `hi < lo`.
+bool TryInclusiveSpan(int64_t lo, int64_t hi, uint64_t max_span,
+                      uint64_t* out_span) {
+  if (hi < lo || max_span == 0) return false;
+  const uint64_t diff = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+  if (diff >= max_span) return false;
+  *out_span = diff + 1ULL;
+  return true;
+}
+
 // Specialized single-int64/date worker group table using FlatIntKeyMap so
 // integer-key grouped scans (Q28/Q43) pay a single 16-byte probe instead of
 // multi-key slice hashing + indirect key array chase.
@@ -913,12 +925,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           non_null_blocks.push_back(bidx);
         }
       }
-      const uint64_t span =
-          (stats_ok && any_non_null && global_max >= global_min)
-              ? (static_cast<uint64_t>(global_max) -
-                 static_cast<uint64_t>(global_min) + 1ULL)
-              : 0ULL;
-      if (stats_ok && (!any_non_null || span <= 8ULL * 1024ULL * 1024ULL)) {
+      uint64_t span = 0;
+      const bool span_ok =
+          !any_non_null || TryInclusiveSpan(global_min, global_max,
+                                            8ULL * 1024ULL * 1024ULL, &span);
+      if (stats_ok && span_ok) {
         int64_t distinct_cnt = 0;
         if (any_non_null && !non_null_blocks.empty()) {
           const size_t n_words = static_cast<size_t>((span + 63ULL) >> 6U);
@@ -1122,21 +1133,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           active_blocks.push_back(bidx);
         }
       }
-      const uint64_t k_span = (stats_ok && any_rows && k_max >= k_min)
-                                  ? (static_cast<uint64_t>(k_max) -
-                                     static_cast<uint64_t>(k_min) + 1ULL)
-                                  : 0ULL;
-      const uint64_t d_span = (stats_ok && any_dist_non_null && d_max >= d_min)
-                                  ? (static_cast<uint64_t>(d_max) -
-                                     static_cast<uint64_t>(d_min) + 1ULL)
-                                  : 0ULL;
+      uint64_t k_span = 0;
+      const bool k_span_ok = stats_ok && any_rows &&
+                             TryInclusiveSpan(k_min, k_max, 512ULL, &k_span);
+      uint64_t d_span = 0;
+      const bool d_span_ok =
+          !any_dist_non_null ||
+          TryInclusiveSpan(d_min, d_max, 8ULL * 1024ULL * 1024ULL, &d_span);
       const size_t n_words =
           d_span > 0 ? static_cast<size_t>((d_span + 63ULL) >> 6U) : 0;
       const uint64_t total_bytes =
           static_cast<uint64_t>(k_span) * static_cast<uint64_t>(n_words) * 8ULL;
-      if (stats_ok && any_rows && k_span <= 512ULL &&
-          d_span <= 8ULL * 1024ULL * 1024ULL &&
-          total_bytes <= 64ULL * 1024ULL * 1024ULL) {
+      if (k_span_ok && d_span_ok && total_bytes <= 64ULL * 1024ULL * 1024ULL) {
         QueryMemoryCharge bitset_charge;
         if (total_bytes == 0 ||
             bitset_charge.TryAdd(static_cast<size_t>(total_bytes))) {
@@ -1316,8 +1324,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       (agg_specs[0].kind == ColAggKind::kCountDistinctInt64 ||
        agg_specs[0].kind == ColAggKind::kCountDistinctDate) &&
       preds.inlists.empty() && preds.nulls.empty() &&
-      preds.derived_compares.empty() && preds.compares.size() <= 1 &&
-      stmt.SelectList().size() <= 4 &&
+      preds.derived_compares.empty() && preds.contains_prechecks.empty() &&
+      preds.compares.size() <= 1 && stmt.SelectList().size() <= 4 &&
+      CollationOfExpression(stmt.GroupBy()[0]) != Collation::kCaseInsensitive &&
+      key_specs[0].full_col < table_schema.ColumnCount() &&
+      !table_schema.GetColumn(key_specs[0].full_col).IsInterval() &&
       tlcs->DictionaryKind(key_specs[0].full_col) ==
           TlcsDictKind::kCompleteNarrow) {
     const slot_t key_col = key_specs[0].full_col;
@@ -1371,7 +1382,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       if (binds_ok) {
         ord_items.reserve(stmt.OrderBy().size());
         for (const auto& oi : stmt.OrderBy()) {
-          if (!oi.expression) {
+          if (!oi.expression || CollationOfExpression(oi.expression) ==
+                                    Collation::kCaseInsensitive) {
             binds_ok = false;
             break;
           }
@@ -1451,17 +1463,15 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             active_blocks.push_back(bidx);
           }
         }
-        const uint64_t d_span =
-            (stats_ok && any_dist_non_null && d_max >= d_min)
-                ? (static_cast<uint64_t>(d_max) - static_cast<uint64_t>(d_min) +
-                   1ULL)
-                : 0ULL;
+        uint64_t d_span = 0;
+        const bool d_span_ok =
+            !any_dist_non_null ||
+            TryInclusiveSpan(d_min, d_max, 8ULL * 1024ULL * 1024ULL, &d_span);
         const size_t n_words =
             d_span > 0 ? static_cast<size_t>((d_span + 63ULL) >> 6U) : 0;
         const uint64_t total_bytes =
             static_cast<uint64_t>(nd) * static_cast<uint64_t>(n_words) * 8ULL;
-        if (stats_ok && !active_blocks.empty() &&
-            d_span <= 8ULL * 1024ULL * 1024ULL &&
+        if (stats_ok && !active_blocks.empty() && d_span_ok &&
             total_bytes <= 64ULL * 1024ULL * 1024ULL) {
           QueryMemoryCharge bitset_charge;
           if (total_bytes == 0 ||
@@ -1622,7 +1632,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
        key_specs[0].kind == ColKeyKind::kColDate) &&
       !agg_specs.empty() && agg_specs.size() <= 4 && preds.inlists.empty() &&
       preds.nulls.empty() && preds.derived_compares.empty() &&
-      preds.compares.size() <= 1 && stmt.SelectList().size() <= 6) {
+      preds.contains_prechecks.empty() && preds.compares.size() <= 1 &&
+      stmt.SelectList().size() <= 6) {
     bool aggs_ok = true;
     for (const ColAggSpec& as : agg_specs) {
       if (as.kind != ColAggKind::kSumDouble &&
@@ -1695,7 +1706,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       if (binds_ok) {
         ord_items.reserve(stmt.OrderBy().size());
         for (const auto& oi : stmt.OrderBy()) {
-          if (!oi.expression) {
+          if (!oi.expression || CollationOfExpression(oi.expression) ==
+                                    Collation::kCaseInsensitive) {
             binds_ok = false;
             break;
           }
@@ -1778,11 +1790,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             tasks.push_back(BlkTask{bidx, blk_all_pass});
           }
         }
-        const uint64_t k_span = (stats_ok && !tasks.empty() && k_max >= k_min)
-                                    ? (static_cast<uint64_t>(k_max) -
-                                       static_cast<uint64_t>(k_min) + 1ULL)
-                                    : 0ULL;
-        if (stats_ok && k_span > 0 && k_span <= 4096ULL) {
+        uint64_t k_span = 0;
+        if (stats_ok && !tasks.empty() &&
+            TryInclusiveSpan(k_min, k_max, 4096ULL, &k_span)) {
           const size_t ks = static_cast<size_t>(k_span);
           const size_t n_workers = std::max<size_t>(
               1, std::min<size_t>({QueryParallelWorkerLimit(
@@ -6110,20 +6120,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 dense_d_min = std::min(dense_d_min, cm.min_int);
                 d_max = std::max(d_max, cm.max_int);
               }
-              if (d_ok && d_any && d_max >= dense_d_min) {
-                const uint64_t d_span = static_cast<uint64_t>(d_max) -
-                                        static_cast<uint64_t>(dense_d_min) +
-                                        1ULL;
-                if (d_span <= 8ULL * 1024ULL * 1024ULL) {
-                  const size_t nw = static_cast<size_t>((d_span + 63ULL) >> 6U);
-                  const uint64_t tot_b = static_cast<uint64_t>(n_win) *
-                                         static_cast<uint64_t>(nw) * 8ULL;
-                  if (tot_b <= 32ULL * 1024ULL * 1024ULL &&
-                      dense_d_charge.TryAdd(static_cast<size_t>(tot_b))) {
-                    dense_d_words = nw;
-                    dense_win_bits.assign(n_win * nw, 0ULL);
-                    use_dense_win_bitset = true;
-                  }
+              uint64_t d_span = 0;
+              if (d_ok && d_any &&
+                  TryInclusiveSpan(dense_d_min, d_max, 8ULL * 1024ULL * 1024ULL,
+                                   &d_span)) {
+                const size_t nw = static_cast<size_t>((d_span + 63ULL) >> 6U);
+                const uint64_t tot_b = static_cast<uint64_t>(n_win) *
+                                       static_cast<uint64_t>(nw) * 8ULL;
+                if (tot_b <= 32ULL * 1024ULL * 1024ULL &&
+                    dense_d_charge.TryAdd(static_cast<size_t>(tot_b))) {
+                  dense_d_words = nw;
+                  dense_win_bits.assign(n_win * nw, 0ULL);
+                  use_dense_win_bitset = true;
                 }
               }
             }

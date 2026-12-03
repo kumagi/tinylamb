@@ -124,6 +124,97 @@ TEST_F(SqlWindowAggCoverageTest, SlidingSumIgnoresTransientFrameOverflow) {
   EXPECT_EQ(rows[2][0], Value(int64_t{9223372036854775806LL}));
 }
 
+TEST_F(SqlWindowAggCoverageTest, FactLeftJoinWeightedSumAndMembershipGuards) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE f_wsum (k INT64, v INT64, w INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE d_wsum (k INT64, w INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO f_wsum "
+         "SELECT MOD(n, 2), 1, 100 FROM UNNEST(GENERATE_ARRAY(1, 4096)) AS n;");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO d_wsum VALUES (0, 2), (1, 3);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE f_date (k DATE, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE d_date (k DATE, w INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO f_date "
+         "SELECT CASE WHEN MOD(n, 2) = 0 THEN DATE '2025-01-01' "
+         "ELSE DATE '2025-01-02' END, 1 "
+         "FROM UNNEST(GENERATE_ARRAY(1, 4096)) AS n;");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO d_date VALUES "
+         "(DATE '2025-01-01', 10), (DATE '2025-01-02', 3);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE f_ov (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE d_ov (k INT64, w INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO f_ov "
+         "SELECT 1, CASE WHEN n = 1 THEN 9223372036854775807 "
+         "WHEN n = 2 THEN -9223372036854775807 ELSE 0 END "
+         "FROM UNNEST(GENERATE_ARRAY(1, 4096)) AS n;");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO d_ov VALUES (1, 2);");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const auto struct_wsum =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT (SELECT AS STRUCT SUM(f.v * d.w) AS s "
+             "FROM f_wsum f LEFT JOIN d_wsum d ON f.k = d.k)");
+  const auto struct_mem =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT (SELECT AS STRUCT COUNT(*) AS c "
+             "FROM f_wsum WHERE k IN (SELECT k FROM d_wsum))");
+  const auto ambig = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT SUM(f.v * w) FROM f_wsum f LEFT JOIN d_wsum d ON f.k = d.k");
+  const auto subq = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT SUM(f.v * (SELECT MAX(d2.w) FROM d_wsum d2 WHERE d2.k = f.k)) "
+      "FROM f_wsum f LEFT JOIN d_wsum d ON f.k = d.k");
+  const auto date_res = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT SUM(f.v * CASE WHEN f.k >= DATE '2025-01-02' THEN d.w ELSE 0 "
+      "END) FROM f_date f LEFT JOIN d_date d ON f.k = d.k");
+  const auto ov_res = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT SUM(f.v * d.w) FROM f_ov f LEFT JOIN d_ov d ON f.k = d.k");
+
+  ASSERT_EQ(struct_wsum.size(), 1U);
+  EXPECT_EQ(struct_wsum[0][0].type, ValueType::kVarChar);
+  EXPECT_TRUE(struct_wsum[0][0].value.varchar_value.starts_with('{'));
+  ASSERT_EQ(struct_mem.size(), 1U);
+  EXPECT_EQ(struct_mem[0][0].type, ValueType::kVarChar);
+  EXPECT_TRUE(struct_mem[0][0].value.varchar_value.starts_with('{'));
+  EXPECT_FALSE(ambig.HasValue());
+  ASSERT_EQ(subq.size(), 1U);
+  EXPECT_EQ(subq[0][0], Value(int64_t{10240}));
+  ASSERT_EQ(date_res.size(), 1U);
+  EXPECT_EQ(date_res[0][0], Value(int64_t{6144}));
+  EXPECT_FALSE(ov_res.HasValue());
+}
+
+TEST_F(SqlWindowAggCoverageTest,
+       PostingBandJoinDoubleSumAvoidsPrefixCancellation) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE band_l (k INT64, v FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE band_r (k INT64, v FLOAT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO band_l VALUES (2, 1.0);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO band_r VALUES (1, 1e16), (2, 1.0), (3, -1e16), "
+         "(4, 2.0);");
+
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT SUM(r.v) FROM band_l l INNER JOIN band_r r "
+                           "ON r.k >= l.k AND r.k <= l.k + 0");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(rows[0][0].value.double_value, 1.0);
+}
+
 // ---------------------------------------------------------------------------
 // Window functions through the SQL surface with ties, NULLs, NaNs, and every
 // frame spec the frontend can spell.

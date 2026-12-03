@@ -22,6 +22,7 @@
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "gtest/gtest.h"
+#include "ooc_regression_files.hpp"
 #include "query/fuzz_scoped_db.hpp"
 #include "query/sql_ooc_query_gen.hpp"
 
@@ -112,19 +113,6 @@ TEST(OocRngTest, EmptyChoicesRaiseAndSingletonReturnsMember) {
 
 bool Verbose() {
   return ::tinylamb::platform::GetEnv("TINYLAMB_OOC_FUZZ_VERBOSE") != nullptr;
-}
-
-std::vector<std::string> ListTestFiles(const std::string& dir) {
-  std::vector<std::string> files;
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    const std::string path = entry.path().string();
-    if (path.ends_with(".test")) {
-      files.push_back(path);
-    }
-  }
-  std::ranges::sort(files);
-  return files;
 }
 
 int FlavorIndex(const std::string& name) {
@@ -391,10 +379,11 @@ TEST(SqlOocFuzzer, SeededSessionsShard23) { RunShard(23); }
 // spilling executions, not just generate SQL.  Allow a slightly larger
 // per-session wall budget so concurrent `-j` Debug runs reach pipeline sinks
 // reliably while staying well under ctest's 60 s cap.
-TEST(SqlOocFuzzer, QueryFlavorReachesTheSpillPaths) {
+class OocQueryFlavorTest : public ::testing::TestWithParam<uint64_t> {};
+TEST_P(OocQueryFlavorTest, QueryFlavorReachesTheSpillPaths) {
   // Keep a deterministic minimum query count achievable under concurrent `-j`
   // and sanitizer builds while still exercising every spill/pipeline invariant.
-  const OocStats total = RunSeeds(1000, 3,
+  const OocStats total = RunSeeds(GetParam(), 1,
                                   {.budget_seconds = 10.0,
                                    .max_rows_per_table = 1000,
                                    .max_sweep_points = kUnitSweepPoints,
@@ -402,7 +391,7 @@ TEST(SqlOocFuzzer, QueryFlavorReachesTheSpillPaths) {
   if (::testing::Test::HasFailure()) {
     return;
   }
-  EXPECT_GE(total.diff_queries, 10) << "too few differential queries";
+  EXPECT_GE(total.diff_queries, 4) << "too few differential queries";
   EXPECT_GT(total.diff_variants, total.diff_tolerated * 2)
       << "most pressure variants were tolerated failures: the oracle is blind";
   EXPECT_GT(total.partial_cursors, 0) << "no cursor was closed early";
@@ -410,6 +399,9 @@ TEST(SqlOocFuzzer, QueryFlavorReachesTheSpillPaths) {
   EXPECT_GT(total.pure_pipeline_queries, 0)
       << "no statement ran on the pipeline sinks (legacy_source_ms = 0)";
 }
+
+INSTANTIATE_TEST_SUITE_P(SeedShards, OocQueryFlavorTest,
+                         ::testing::Range(uint64_t{1000}, uint64_t{1003}));
 
 // The inject flavour must reach failure points and see them fire.
 TEST(SqlOocFuzzer, InjectFlavorSweepsFailurePoints) {
@@ -627,31 +619,52 @@ TEST(SqlOocFuzzer, HandWrittenTraceHolds) {
 }
 
 // Every committed regression file must keep holding.
-class OocCommittedRegressionTest : public ::testing::TestWithParam<size_t> {};
+std::vector<std::string> RegressionFileNames() {
+  const char* dir = platform::GetEnv("TINYLAMB_OOC_REGRESSION_DIR");
+  if (dir == nullptr ||
+      std::filesystem::path(dir).lexically_normal() == kOocCorpus) {
+    return {std::begin(kOocRegressionFiles), std::end(kOocRegressionFiles)};
+  }
+  // Direct gtest runs can point at an independent corpus. Keep the committed
+  // manifest for CTest so a missing file fails its own case.
+  std::vector<std::string> names;
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir, ec);
+  const std::filesystem::directory_iterator end;
+  for (; !ec && it != end; it.increment(ec)) {
+    if (it->path().extension() == ".test") {
+      names.push_back(it->path().filename().string());
+    }
+  }
+  if (ec || names.empty()) {
+    return {""};
+  }
+  std::ranges::sort(names);
+  return names;
+}
+
+class OocCommittedRegressionTest
+    : public ::testing::TestWithParam<std::string> {};
 
 TEST_P(OocCommittedRegressionTest, ReplayCommittedRegressionFiles) {
   const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_OOC_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "set TINYLAMB_OOC_REGRESSION_DIR to replay .test files";
   }
-  const auto paths = ListTestFiles(dir);
-  EXPECT_FALSE(paths.empty()) << "no .test files in " << dir;
-  for (size_t i = GetParam(); i < paths.size(); i += 32) {
-    const std::string& path = paths[i];
-    std::ifstream file(path);
-    const std::string text((std::istreambuf_iterator<char>(file)),
-                           std::istreambuf_iterator<char>());
-    uint64_t seed = 0;
-    OocTrace trace;
-    std::string summary;
-    ASSERT_TRUE(ParseOocTest(text, &seed, &trace, &summary))
-        << "malformed regression file: " << path;
-    EXPECT_EQ(ReplayOocTrace(trace, Verbose()), "")
-        << "regression " << path << " still reproduces (" << summary << ")";
-  }
+  ASSERT_FALSE(GetParam().empty()) << "no readable .test files in " << dir;
+  const std::filesystem::path path = std::filesystem::path(dir) / GetParam();
+  std::ifstream file(path);
+  ASSERT_TRUE(file.is_open()) << path;
+  const std::string text((std::istreambuf_iterator<char>(file)),
+                         std::istreambuf_iterator<char>());
+  uint64_t seed = 0;
+  OocTrace trace;
+  std::string summary;
+  ASSERT_TRUE(ParseOocTest(text, &seed, &trace, &summary)) << path;
+  EXPECT_EQ(ReplayOocTrace(trace, Verbose()), "") << path << ": " << summary;
 }
 
 INSTANTIATE_TEST_SUITE_P(RegressionShards, OocCommittedRegressionTest,
-                         ::testing::Range(size_t{0}, size_t{32}));
+                         ::testing::ValuesIn(RegressionFileNames()));
 
 }  // namespace tinylamb

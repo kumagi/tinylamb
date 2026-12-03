@@ -5803,7 +5803,8 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
     }
   }
   if (!req.preds.inlists.empty() || !req.preds.nulls.empty() ||
-      !req.preds.derived_compares.empty()) {
+      !req.preds.derived_compares.empty() ||
+      !req.preds.contains_prechecks.empty()) {
     return std::optional<Relation>{};
   }
   bool has_filter = false;
