@@ -1,13 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef _WIN32
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <csignal>
 #endif
-
-#include <poll.h>
 
 #include <chrono>
 #include <cstdlib>

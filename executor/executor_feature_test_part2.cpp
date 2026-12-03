@@ -1235,4 +1235,33 @@ TEST(MergeJoinTest, FailedChildLatchesStatusWithoutPartialResult) {
   }
 }
 
+TEST(MergeJoinTest, CrossTypeInt64AndDoubleKeysMatchNumerically) {
+  MergeJoin serial(Src({Row({Value(int64_t{2})})}), {0},
+                   Src({Row({Value(1.0)}), Row({Value(2.0)})}), {0},
+                   JoinKind::kInner);
+  ParallelMergeJoin parallel(Src({Row({Value(int64_t{2})})}), {0},
+                             Src({Row({Value(1.0)}), Row({Value(2.0)})}), {0},
+                             2, JoinKind::kInner, Expression(), Schema(), 1, 1);
+
+  const std::vector<Row> serial_out = Drain(&serial);
+  const std::vector<Row> parallel_out = Drain(&parallel);
+
+  ASSERT_EQ(serial_out.size(), 1U);
+  EXPECT_EQ(serial_out[0], Row({Value(int64_t{2}), Value(2.0)}));
+  EXPECT_EQ(serial.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(parallel_out.size(), 1U);
+  EXPECT_EQ(parallel_out[0], Row({Value(int64_t{2}), Value(2.0)}));
+  EXPECT_EQ(parallel.GetStatus(), Status::kSuccess);
+}
+
+TEST(ParallelMergeJoinTest, UnsupportedKindLatchesErrorOnMaterializePipeline) {
+  ParallelMergeJoin unsupported(Src({IRow(1)}), {0}, Src({IRow(1)}), {0}, 2,
+                                JoinKind::kSingle, Expression(), Schema(), 1,
+                                1);
+
+  unsupported.MaterializePipeline();
+
+  EXPECT_NE(unsupported.GetStatus(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
