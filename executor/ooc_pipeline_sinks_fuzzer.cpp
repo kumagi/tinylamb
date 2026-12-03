@@ -99,8 +99,7 @@ std::string CanonicalRow(const Row& row) {
       }
     } else {
       if (static_cast<int>(v.type) > static_cast<int>(ValueType::kArray)) {
-        std::fprintf(stderr,
-                     "BAD VALUE TYPE col=%zu/%zu type=%d int=%lld\n", i,
+        std::fprintf(stderr, "BAD VALUE TYPE col=%zu/%zu type=%d int=%lld\n", i,
                      row.values_.size(), static_cast<int>(v.type),
                      static_cast<long long>(v.value.int_value));
         assert(false);
@@ -192,15 +191,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   }
   FuzzedDataProvider fdp(data, size);
 
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("ooc_sinks_fuzz_" + RandomString(10));
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                    ("ooc_sinks_fuzz_" + RandomString(10));
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
 
-  const Schema schema("t", {Column("k", ValueType::kInt64),
-                            Column("v", ValueType::kInt64),
-                            Column("s", ValueType::kVarChar)});
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
   const std::vector<ValueType> types = {ValueType::kInt64, ValueType::kInt64,
                                         ValueType::kVarChar};
 
@@ -225,8 +223,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const bool asc1 = fdp.ConsumeBool();
     const bool has_limit = fdp.ConsumeBool();
     const std::optional<size_t> limit =
-        has_limit ? std::optional<size_t>(fdp.ConsumeIntegralInRange<size_t>(0, 40))
-                  : std::nullopt;
+        has_limit
+            ? std::optional<size_t>(fdp.ConsumeIntegralInRange<size_t>(0, 40))
+            : std::nullopt;
     const size_t offset =
         has_limit ? fdp.ConsumeIntegralInRange<size_t>(0, 15) : 0;
 
@@ -266,8 +265,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   } else if (op == 1) {
     // OocDistinctSink: full-row or key-col DISTINCT
     const bool full_row = fdp.ConsumeBool();
-    std::vector<slot_t> key_cols = full_row ? std::vector<slot_t>{}
-                                            : std::vector<slot_t>{0, 1};
+    std::vector<slot_t> key_cols =
+        full_row ? std::vector<slot_t>{} : std::vector<slot_t>{0, 1};
     auto run_distinct = [&](size_t grant_bytes) {
       auto ctx = MakeCtx(dir, grant_bytes);
       OocDistinctSink sink(schema, key_cols);
@@ -284,7 +283,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     auto actual = run_distinct(tight_budget);
     assert(actual == expected);
   } else if (op == 2) {
-    // OocGroupAggSink: GROUP BY k, COUNT(*), SUM(v), MIN(v), MAX(v), COUNT(DISTINCT v)
+    // OocGroupAggSink: GROUP BY k, COUNT(*), SUM(v), MIN(v), MAX(v),
+    // COUNT(DISTINCT v)
     const bool with_distinct = fdp.ConsumeBool();
     auto run_agg = [&](size_t grant_bytes) {
       auto ctx = MakeCtx(dir, grant_bytes);
@@ -296,10 +296,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v")),
       };
       std::vector<Column> out_cols = {
-          Column("k", ValueType::kInt64),
-          Column("c", ValueType::kInt64),
-          Column("s", ValueType::kInt64),
-          Column("mn", ValueType::kInt64),
+          Column("k", ValueType::kInt64),  Column("c", ValueType::kInt64),
+          Column("s", ValueType::kInt64),  Column("mn", ValueType::kInt64),
           Column("mx", ValueType::kInt64),
       };
       if (with_distinct) {

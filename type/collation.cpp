@@ -99,7 +99,7 @@ std::string FoldCaseForCollation(std::string_view s) {
 
 Value ApplyCollation(const Value& value, Collation collation) {
   if (collation != Collation::kCaseInsensitive ||
-      value.type != ValueType::kVarChar) {
+      value.type != ValueType::kVarChar || value.IsInterval()) {
     return value;
   }
   // The tag rides along so a folded value still reports its collator to
@@ -207,9 +207,23 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
     return CompareForOrderBy(left, right) == 0;
   }
   if (ResolveCollation(left, right) == Collation::kCaseInsensitive &&
-      left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
-    return FoldCaseForCollation(left.value.varchar_value) ==
-           FoldCaseForCollation(right.value.varchar_value);
+      left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
+      !left.IsInterval() && !right.IsInterval()) {
+    const std::string_view lhs = left.value.varchar_value;
+    const std::string_view rhs = right.value.varchar_value;
+    if (lhs.size() != rhs.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      const unsigned char lc = static_cast<unsigned char>(lhs[i]);
+      const unsigned char rc = static_cast<unsigned char>(rhs[i]);
+      const unsigned char lf = (lc >= 'A' && lc <= 'Z') ? lc - 'A' + 'a' : lc;
+      const unsigned char rf = (rc >= 'A' && rc <= 'Z') ? rc - 'A' + 'a' : rc;
+      if (lf != rf) {
+        return false;
+      }
+    }
+    return true;
   }
   return left == right;
 }

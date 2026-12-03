@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/int128_conversion.hpp"
 
 namespace tinylamb {
 
@@ -132,6 +133,7 @@ class JitInt64Kernels {
   using ProjectionCheckedFn = void (*)(const int64_t*, int64_t*, uint64_t,
                                        int64_t, int64_t, uint8_t*, uint8_t*);
 
+  [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjection();
   static std::optional<JitInt64Kernels> CompileSum();
@@ -157,12 +159,13 @@ class JitInt64Kernels {
                                                int64_t max_value,
                                                size_t count) noexcept;
 
-  // Tighter prefix-envelope certificate (`PrefixKernels.SignedSum.PeakEnvelope`):
-  // exact necessary-and-sufficient guard when a block's prefix-sum extrema
+  // Tighter prefix-envelope certificate
+  // (`PrefixKernels.SignedSum.PeakEnvelope`): exact necessary-and-sufficient
+  // guard when a block's prefix-sum extrema
   // `[prefix_min, prefix_max]` are known.
   [[nodiscard]] static bool CanUseUncheckedSumWithEnvelope(
-      int64_t running_total, __int128 prefix_min,
-      __int128 prefix_max) noexcept;
+      int64_t running_total, platform::Int128 prefix_min,
+      platform::Int128 prefix_max) noexcept;
 
   // Interval-entry certificate (`PrefixKernels.SignedSum.TwoEntryChecks`):
   // checking only the two endpoints `[init_lo, init_hi]` certifies every
@@ -363,12 +366,12 @@ class JitBranchlessProgram {
   if (x < 0 || x > kMax48) {
     return false;
   }
-  const __int128 delta = static_cast<__int128>(y) - static_cast<__int128>(x);
-  if (delta < kMin16 || delta > kMax16) {
+  if (y < x + kMin16 || y > x + kMax16) {
     return false;
   }
+  const int64_t delta = y - x;
   const auto uhi = static_cast<uint64_t>(x);
-  const auto ulo = static_cast<uint64_t>(static_cast<int64_t>(delta) - kMin16);
+  const auto ulo = static_cast<uint64_t>(delta - kMin16);
   *out = (uhi << 16U) | ulo;
   return true;
 }
@@ -454,15 +457,15 @@ class JitDenseSplitRadixAgg {
     // Discard partial outputs when Run returns kInvalidExtractCount.
     [[nodiscard]] uint32_t Run(
         uint32_t count, uint32_t source_count, const uint32_t* sel,
-        const int64_t* jk_vals,
-        const uint8_t* jk_nulls, int64_t jk_min, uint64_t jk_span,
-        const uint32_t* key_to_rsubgid, const int64_t* pk0_vals,
-        const uint8_t* pk0_nulls, int64_t pk0_min, uint64_t pk0_span,
-        const uint32_t* pk0_subgid, uint32_t pk0_card, const int64_t* v0,
-        const uint8_t* n0, const int64_t* v1, const uint8_t* n1,
-        const int64_t* v2, const uint8_t* n2, const int64_t* v3,
-        const uint8_t* n3, double div_const, uint32_t* out_tagged_gids,
-        double* out_vals, std::span<uint32_t> part_hist) const noexcept;
+        const int64_t* jk_vals, const uint8_t* jk_nulls, int64_t jk_min,
+        uint64_t jk_span, const uint32_t* key_to_rsubgid,
+        const int64_t* pk0_vals, const uint8_t* pk0_nulls, int64_t pk0_min,
+        uint64_t pk0_span, const uint32_t* pk0_subgid, uint32_t pk0_card,
+        const int64_t* v0, const uint8_t* n0, const int64_t* v1,
+        const uint8_t* n1, const int64_t* v2, const uint8_t* n2,
+        const int64_t* v3, const uint8_t* n3, double div_const,
+        uint32_t* out_tagged_gids, double* out_vals,
+        std::span<uint32_t> part_hist) const noexcept;
 
    private:
     friend class JitDenseSplitRadixAgg;

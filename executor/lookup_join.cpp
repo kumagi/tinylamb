@@ -62,8 +62,7 @@ bool JoinValueOrdered(const Value& lhs_operand, const Value& rhs_operand,
   if (lhs_operand.IsNull() || rhs_operand.IsNull()) {
     return false;
   }
-  const auto result =
-      TryEvaluateBinary(operation, lhs_operand, rhs_operand);
+  const auto result = TryEvaluateBinary(operation, lhs_operand, rhs_operand);
   return result.HasValue() && !result.Value().IsNull() &&
          result.Value().Truthy();
 }
@@ -141,8 +140,7 @@ LookupJoin::LookupJoin(Transaction& txn, Executor left,
       range_position_(range_position),
       range_operation_(range_operation),
       second_range_column_(second_range_column),
-      second_range_operation_(second_range_operation)
-      {
+      second_range_operation_(second_range_operation) {
   // The probe columns must be aligned with the index's key order: the seek key
   // is built from left_cols_ and has to be a prefix of the stored key image.
   // A misaligned vector seeks between unrelated keys and silently drops
@@ -264,7 +262,8 @@ bool LookupJoin::Matches(const Row& left_key, const Row& right_row) const {
       }
       if (second_range_operation_) {
         if (std::optional<Value> bound = SecondRangeBound()) {
-          if (!JoinValueOrdered(right_value, *bound, *second_range_operation_)) {
+          if (!JoinValueOrdered(right_value, *bound,
+                                *second_range_operation_)) {
             return false;
           }
         }
@@ -385,22 +384,24 @@ bool LookupJoin::NextRow(Row* dst) {
       return true;
     }
     ++*right_it_;
-    *dst = hold_left_ + right_row;
     if (!right_it_->IsValid()) {
       if (right_it_->GetStatus() != Status::kSuccess) {
         return FailWith(right_it_->GetStatus());
       }
       const bool last_matched = matched;
-      hold_left_.Clear();
       if (last_matched) {
+        *dst = hold_left_ + right_row;
+        hold_left_.Clear();
         return true;
       }
+      hold_left_.Clear();
       if (!Load()) {
         return false;
       }
       continue;
     }
     if (matched) {
+      *dst = hold_left_ + right_row;
       return true;
     }
   }
@@ -408,7 +409,7 @@ bool LookupJoin::NextRow(Row* dst) {
 
 size_t LookupJoin::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
-  if (max_rows == 0) {
+  if (!ok() || max_rows == 0) {
     return 0;
   }
   Row row;

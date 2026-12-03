@@ -7,6 +7,8 @@
 #include <optional>
 #include <span>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -152,15 +154,15 @@ namespace tinylamb::benchmark_rematch {
   if (n == 0 || den == 0) {
     return std::nullopt;
   }
-  const unsigned __int128 rank =
-      (static_cast<unsigned __int128>(n) * static_cast<unsigned __int128>(num) +
-       static_cast<unsigned __int128>(den) - 1U) /
-      static_cast<unsigned __int128>(den);
+  const platform::UInt128 rank =
+      (static_cast<platform::UInt128>(n) * static_cast<platform::UInt128>(num) +
+       static_cast<platform::UInt128>(den) - 1U) /
+      static_cast<platform::UInt128>(den);
   if (rank == 0) {
     return size_t{0};
   }
-  const unsigned __int128 idx = rank - 1U;
-  return idx < static_cast<unsigned __int128>(n) ? static_cast<size_t>(idx)
+  const platform::UInt128 idx = rank - 1U;
+  return idx < static_cast<platform::UInt128>(n) ? static_cast<size_t>(idx)
                                                  : (n - 1U);
 }
 

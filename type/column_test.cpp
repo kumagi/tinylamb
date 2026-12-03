@@ -173,4 +173,28 @@ TEST(ColumnTest,
   EXPECT_NE(hasher(narrower_column), h1);
   EXPECT_NE(hasher(unsigned_column), hasher(interval_column));
 }
+
+TEST(ColumnTest, CollationAndWithConstraintSurviveSerialization) {
+  Column ci("col_ci", ValueType::kVarChar);
+  ci.SetTextDomain(TextDomain::kString);
+  ci.SetCollation(2);
+  Column pk_ci = ci.WithConstraint(Constraint(Constraint::kPrimaryKey));
+
+  EXPECT_EQ(pk_ci.GetCollation(), 2U);
+  EXPECT_EQ(pk_ci.GetTextDomain(), TextDomain::kString);
+  EXPECT_EQ(pk_ci.GetConstraint().ctype, Constraint::kPrimaryKey);
+  SerializeDeserializeTest(pk_ci);
+
+  Column bin("col_bin", ValueType::kVarChar);
+  bin.SetCollation(1);
+  EXPECT_EQ(bin.GetCollation(), 1U);
+  SerializeDeserializeTest(bin);
+  EXPECT_NE(std::hash<Column>{}(ci), std::hash<Column>{}(bin));
+
+  bin.SetInterval(true);
+  EXPECT_EQ(bin.GetCollation(), 0U);
+  Column cleared = pk_ci;
+  cleared.SetType(ValueType::kInt64);
+  EXPECT_EQ(cleared.GetCollation(), 0U);
+}
 }  // namespace tinylamb

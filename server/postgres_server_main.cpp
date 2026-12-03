@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "common/platform/process.hpp"
 #include "recovery/recovery_manager.hpp"
@@ -19,21 +20,21 @@
 
 namespace {
 
-// Atomic so the signal handler reads it without a data race;
-// RequestStopFromSignal() only performs an atomic store and a write(), which
-// are async-signal-safe.
+// Atomic so signal handling and watcher/main synchronization have no data race.
 std::atomic<tinylamb::PostgresServer*> server{nullptr};
-volatile std::sig_atomic_t stop_requested{0};
+std::atomic<bool> stop_requested{false};
 
+#ifndef TINYLAMB_OS_POSIX
 void StopServer(int /*signal*/) {
   const int saved_errno = errno;
-  stop_requested = 1;
+  stop_requested.store(true, std::memory_order_release);
   tinylamb::PostgresServer* instance = server.load(std::memory_order_acquire);
   if (instance != nullptr) {
     instance->RequestStopFromSignal();
   }
   errno = saved_errno;
 }
+#endif
 
 void Usage(std::ostream& output) {
   output << "usage: tinylamb_server <database-file> [--host ADDRESS] "
@@ -167,20 +168,61 @@ int main(int argc, char** argv) {
   }
 
   std::unique_ptr<tinylamb::PostgresServer> instance;
-  // P2090: install the signal handlers BEFORE constructing the server.
-  // The constructor opens and recovers the database -- a WAL replay can
-  // take seconds -- and with the default disposition an interrupt in that
-  // window killed the process outright, skipping the clean shutdown that
-  // joins the WAL logger and checkpoint workers. StopServer tolerates the
-  // still-null pointer. (RequestStopFromSignal()'s waker write is
-  // async-signal-safe on POSIX; on Windows the loopback send is best-effort --
-  // recorded here so the comment above does not overstate the guarantee.)
+#ifdef TINYLAMB_OS_POSIX
+  // Block SIGINT/SIGTERM/SIGUSR1 before creating PostgresServer so spawned
+  // worker/logger threads inherit the blocked mask and a dedicated sigwait
+  // thread stops deterministically before `instance` is destroyed.
+  sigset_t sigset;
+  sigemptyset(&sigset);
+  sigaddset(&sigset, SIGINT);
+  sigaddset(&sigset, SIGTERM);
+  sigaddset(&sigset, SIGUSR1);
+  if (pthread_sigmask(SIG_BLOCK, &sigset, nullptr) != 0) {
+    std::cerr << "failed to configure signal mask; Ctrl-C will not stop "
+                 "the server cleanly\n";
+    return 1;
+  }
+  std::atomic<bool> watcher_exiting{false};
+  std::thread signal_watcher([&]() {
+    while (!watcher_exiting.load(std::memory_order_acquire)) {
+      int sig = 0;
+      if (sigwait(&sigset, &sig) != 0) {
+        continue;
+      }
+      if (sig == SIGUSR1 || watcher_exiting.load(std::memory_order_acquire)) {
+        break;
+      }
+      if (sig == SIGINT || sig == SIGTERM) {
+        stop_requested.store(true, std::memory_order_release);
+        if (tinylamb::PostgresServer* live =
+                server.load(std::memory_order_acquire);
+            live != nullptr) {
+          live->RequestStopFromSignal();
+        }
+        break;
+      }
+    }
+  });
+  struct WatcherGuard {
+    std::atomic<bool>& exiting;
+    std::thread& watcher;
+    ~WatcherGuard() {
+      exiting.store(true, std::memory_order_release);
+      if (watcher.joinable()) {
+        ::pthread_kill(watcher.native_handle(), SIGUSR1);
+        watcher.join();
+      }
+      server.store(nullptr, std::memory_order_release);
+    }
+  } watcher_guard{watcher_exiting, signal_watcher};
+#else
   if (std::signal(SIGINT, StopServer) == SIG_ERR ||
       std::signal(SIGTERM, StopServer) == SIG_ERR) {
     std::cerr << "failed to install signal handlers; Ctrl-C will not stop "
                  "the server cleanly\n";
     return 1;
   }
+#endif
   // The constructor opens (and recovers) the database; a startup failure is
   // reported by Listen() below instead of terminating the process.
   instance = std::make_unique<tinylamb::PostgresServer>(argv[1], options);
@@ -190,14 +232,19 @@ int main(int argc, char** argv) {
     return 1;
   }
   server.store(instance.get(), std::memory_order_release);
-  if (stop_requested != 0) {
+  if (stop_requested.load(std::memory_order_acquire)) {
     instance->RequestStopFromSignal();
   }
   std::cout << "tinylamb PostgreSQL server listening on "
             << options.listen_address << ':' << instance->BoundPort()
-            << " with " << instance->ReadWorkerCount() << " read workers\n";
+            << " with " << instance->ReadWorkerCount() << " read workers\n"
+            << std::flush;
   const int result = instance->Run(&error);
   server.store(nullptr, std::memory_order_release);
+#ifndef TINYLAMB_OS_POSIX
+  std::signal(SIGINT, SIG_DFL);
+  std::signal(SIGTERM, SIG_DFL);
+#endif
   if (result != 0) {
     std::cerr << "server failed: " << error << '\n';
   }

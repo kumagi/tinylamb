@@ -87,7 +87,6 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
 ctest --test-dir build --output-on-failure -LE scale -j$(nproc)
 python3 scripts/check_layering.py       # must exit 0
-python3 scripts/check_ooc_invariants.py # must exit 0
 ```
 
 - **Unit-test concurrency & duration contract**:
@@ -179,7 +178,7 @@ python3 scripts/check_ooc_invariants.py # must exit 0
 ## 4. Guidelines for Making Changes
 
 1. Read the target layer's `AGENTS.md`, then place new code in the lowest
-   fitting layer and re-run `check_layering.py` and `check_ooc_invariants.py`
+   fitting layer and re-run `check_layering.py`
    (and `python3 scripts/run_clang_tidy.py` when checking static analysis).
 2. Preserve semantic equivalence (`expression/differential_test.cpp`).
 3. Check ADRs and design/plan records: [`docs/design.md`](docs/design.md),

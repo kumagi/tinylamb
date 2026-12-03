@@ -43,15 +43,21 @@ MinMaxIndexPlan::MinMaxIndexPlan(Plan child, NamedExpression aggregate,
               case TypeTag::kDate:
                 value_type = ValueType::kDate;
                 break;
+              case TypeTag::kArray:
+                value_type = ValueType::kArray;
+                break;
               default:
                 break;
             }
           } catch (const std::exception& e) {
-            LOG(LogLevel::kWarn) << "MinMaxIndexPlan: cannot derive aggregate result "
-                            "type, defaulting to INT64: " << e.what();
+            LOG(LogLevel::kWarn)
+                << "MinMaxIndexPlan: cannot derive aggregate result "
+                   "type, defaulting to INT64: "
+                << e.what();
           } catch (...) {
-            LOG(LogLevel::kWarn) << "MinMaxIndexPlan: cannot derive aggregate result "
-                            "type, defaulting to INT64";
+            LOG(LogLevel::kWarn)
+                << "MinMaxIndexPlan: cannot derive aggregate result "
+                   "type, defaulting to INT64";
           }
         }
         return Schema("", {Column(aggregate_.name, value_type)});

@@ -105,7 +105,8 @@ TEST(SqlDiffOracleFuzzer, ResourcePressureCountsAsSkippedNotAgreed) {
   // test in this process; restore it on every exit path.
   tinylamb::UnwindGuard restore_env([&] {
     EXPECT_EQ(previous ? platform::SetEnv(kForceFailure, previous->c_str())
-                       : platform::UnsetEnv(kForceFailure), 0);
+                       : platform::UnsetEnv(kForceFailure),
+              0);
   });
   // Fixed seed: the trace must stay reproducible, only the database is gone.
   std::mt19937 rng(0);  // NOLINT(cert-msc32-c,cert-msc51-cpp)
@@ -146,8 +147,9 @@ TEST(SqlDiffOracleFuzzer, ResourcePressureCountsAsSkippedNotAgreed) {
 }
 
 TEST(SqlDiffOracleFuzzer, SkippedVerificationPreservesTraceAndContinues) {
-  const std::filesystem::path base = std::filesystem::temp_directory_path() /
-                                     ("tinylamb_diff_unverified_" + RandomString());
+  const std::filesystem::path base =
+      std::filesystem::temp_directory_path() /
+      ("tinylamb_diff_unverified_" + RandomString());
   const std::string regression = base.string() + ".test";
   const std::string unverified = base.string() + ".unverified";
   const std::string report = unverified + ".report.txt";

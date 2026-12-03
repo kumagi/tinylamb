@@ -1176,7 +1176,8 @@ TEST_F(RelationalRegressionTest, ResidentSetOperationsPreserveMultiplicities) {
   }
 }
 
-TEST(ResidentSetOperationTest, ParallelPartitionsPreserveNullAndDuplicateCounts) {
+TEST(ResidentSetOperationTest,
+     ParallelPartitionsPreserveNullAndDuplicateCounts) {
   using relational_detail::Relation;
   constexpr int64_t kKeys = 6000;
   constexpr int64_t kFirstSharedKey = kKeys / 2;

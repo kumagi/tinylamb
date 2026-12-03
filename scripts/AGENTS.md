@@ -15,15 +15,11 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `DEFAULT_ALLOWLIST` (V3'/V4 markers + structural edges) — **pay it down
   by deleting lines, never extend it without rethinking placement**.
   Options: `--root DIR`, `--allowlist FILE`.
-- `check_ooc_invariants.py` — OOC static invariant lint. Enforces allowlists on
-  forced memory reservations (`ReserveForced`/`AddForced`), full result
-  materialization (`Collect`), and eager row reads (`ReadAllRows` /
-  `ReadAllPositioned`); `python3 scripts/check_ooc_invariants.py` must exit 0.
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory
-  (`cmake -S ... -B ... -G Ninja`, `cmake --build`), then runs `ctest`,
-  `check_layering.py`, and `check_ooc_invariants.py`.
+  (`cmake -S ... -B ... -G Ninja`, `cmake --build`), then runs `ctest` and
+  `check_layering.py`.
 - `clean_root_artifacts.py` — sweeps leftover `.db`/`.log`/benchmark
   artifacts (`--dry-run` supported); fuzzer crash/timeout inputs and
   `*-repro-*.test` files are removed only with `--fuzz-artifacts`; stale

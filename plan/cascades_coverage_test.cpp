@@ -86,4 +86,14 @@ TEST(PlanMemoOracleGraph, EdgeShapedJoinGraphsStaySound) {
   }
 }
 
+TEST(PlanMemoOracleComplex, SeededComplexMemosPreserveEquivalence) {
+  for (uint32_t seed = 0; seed < 12; ++seed) {
+    std::mt19937 rng(seed);
+    const GeneratedComplexMemo gen = GenerateComplexMemo(rng);
+    SCOPED_TRACE("seed=" + std::to_string(seed) + " " + gen.description);
+    const std::string err = CheckComplexMemoEquivalence(gen);
+    EXPECT_TRUE(err.empty()) << err;
+  }
+}
+
 }  // namespace tinylamb

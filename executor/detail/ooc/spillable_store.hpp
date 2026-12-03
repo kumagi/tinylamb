@@ -96,7 +96,7 @@ class SpillableStore {
   void TrimCodecScratch();
 
   Options options_;
-  std::weak_ptr<const bool> spill_store_alive_;
+  SpillStore::LifetimeTokenHandle spill_store_alive_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 

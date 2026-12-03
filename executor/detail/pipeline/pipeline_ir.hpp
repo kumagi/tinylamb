@@ -103,6 +103,9 @@ class PipelineSource {
   }
 
   [[nodiscard]] virtual bool IsLegacy() const noexcept { return false; }
+  [[nodiscard]] virtual bool RequiresBufferMemoryGrant() const noexcept {
+    return false;
+  }
   [[nodiscard]] virtual std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const {
     (void)ctx;

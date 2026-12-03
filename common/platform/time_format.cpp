@@ -81,7 +81,10 @@ thread_local WinTmZoneShadow tls_win_tm_shadow;
 
 void GmTime(int64_t seconds, struct tm* out) {
   const int64_t days = FloorDiv(seconds, 86400);
-  const int64_t rem = seconds - (days * 86400);
+  int64_t rem = seconds % 86400;
+  if (rem < 0) {
+    rem += 86400;
+  }
   int64_t y = 0;
   int64_t m = 0;
   int64_t d = 0;
@@ -607,6 +610,9 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm,
 }  // namespace
 
 const char* ParseTime(const char* input, const char* format, struct tm* tm) {
+  if (tm != nullptr) {
+    SetTmGmtoff(tm, 0);
+  }
   // Hand everything except "%z"/"%Z" to PortableStrptime piecewise while
   // carrying %p/%I/%C state across "%z"/"%Z" splits.
   std::string piece;

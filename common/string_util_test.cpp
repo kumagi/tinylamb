@@ -36,12 +36,23 @@ inline void CountAllocationIfActive() {
   }
 }
 
+[[maybe_unused]] const auto kKeepCounterHelper = &CountAllocationIfActive;
+
 }  // namespace
 
+#if defined(__has_feature)
+#define TINYLAMB_HAS_SANITIZER_FEATURE \
+  (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
+#else
+#define TINYLAMB_HAS_SANITIZER_FEATURE 0
+#endif
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !TINYLAMB_HAS_SANITIZER_FEATURE
 // NOLINTBEGIN(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
 // This test executable replaces the global allocation pair to count
 // allocations.
-void* operator new(std::size_t n) {
+[[gnu::noinline]] void* operator new(std::size_t n) {
   CountAllocationIfActive();
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // global operator new.
@@ -77,12 +88,12 @@ void* operator new(std::size_t n, std::align_val_t a) {
 void* operator new[](std::size_t n, std::align_val_t a) {
   return operator new(n, a);
 }
-void operator delete(void* p) noexcept {
+[[gnu::noinline]] void operator delete(void* p) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // paired global delete.
   std::free(p);
 }
-void operator delete[](void* p) noexcept {
+[[gnu::noinline]] void operator delete[](void* p) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // paired global delete[].
   std::free(p);
@@ -90,12 +101,12 @@ void operator delete[](void* p) noexcept {
 void operator delete(void* p, std::size_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // sized global delete.
-  std::free(p);
+  ::operator delete(p);
 }
 void operator delete[](void* p, std::size_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
   // sized global delete[].
-  std::free(p);
+  ::operator delete[](p);
 }
 void operator delete(void* p, std::align_val_t /*unused*/) noexcept {
   // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
@@ -136,6 +147,8 @@ void operator delete[](void* p, std::size_t /*unused*/,
 #endif
 }
 // NOLINTEND(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
+#endif
+#undef TINYLAMB_HAS_SANITIZER_FEATURE
 
 namespace tinylamb {
 namespace {

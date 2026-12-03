@@ -142,7 +142,7 @@ class ExternalSorter {
   void DropRunSegments() noexcept;
 
   Options options_;
-  std::weak_ptr<const bool> spill_store_alive_;
+  SpillStore::LifetimeTokenHandle spill_store_alive_;
   std::vector<SortKeyOrder> key_orders_;
   // Count this sorter as a live memory consumer for the query's grant, like
   // SpillableStore does, so ComputeEffectiveDop sees the whole query (#12699).

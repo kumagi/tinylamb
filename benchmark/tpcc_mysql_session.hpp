@@ -69,8 +69,7 @@ class TpccMySqlSession final : public TpccSqlSession {
     const Status rollback_status = Execute("ROLLBACK", &ignored);
     if (!rollback_status.ok()) {
       const std::string detail = error_;
-      error_ = "ROLLBACK failed: " +
-               std::string(ToString(rollback_status)) +
+      error_ = "ROLLBACK failed: " + std::string(ToString(rollback_status)) +
                (detail.empty() ? std::string() : ": " + detail);
       rollback_failed_ = true;
     }

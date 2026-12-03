@@ -340,11 +340,29 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
     return key.size() > key_pos && key[key_pos].type == ValueType::kDouble &&
            std::isfinite(key[key_pos].value.double_value);
   };
-  if (!end_key_.empty() && finite_bound(end_key_)) {
+  bool prefix_equality_pinned = true;
+  for (size_t k = 0; k < key_pos; ++k) {
+    if (k >= begin_key_.size() || k >= end_key_.size() ||
+        begin_key_[k].IsNull() || begin_key_[k] != end_key_[k] ||
+        (begin_key_[k].type == ValueType::kDouble &&
+         std::isnan(begin_key_[k].value.double_value))) {
+      prefix_equality_pinned = false;
+      break;
+    }
+  }
+  if (prefix_equality_pinned && !end_key_.empty() && finite_bound(end_key_)) {
     return true;
   }
   if (!point_ranges_.empty() &&
       std::ranges::all_of(point_ranges_, [&](const auto& r) {
+        for (size_t k = 0; k < key_pos; ++k) {
+          if (k >= r.first.size() || k >= r.second.size() ||
+              r.first[k].IsNull() || r.first[k] != r.second[k] ||
+              (r.first[k].type == ValueType::kDouble &&
+               std::isnan(r.first[k].value.double_value))) {
+            return false;
+          }
+        }
         return finite_bound(r.second);
       })) {
     return true;
@@ -452,7 +470,8 @@ struct BoundRange {
 
   void Update(BinaryOperation operation, const Value& value,
               Direction direction) {
-    if (value.IsNull()) {
+    if (value.IsNull() || value.IsCaseInsensitive() ||
+        value.type == ValueType::kArray) {
       return;
     }
     switch (operation) {
@@ -548,7 +567,8 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
           continue;
         }
         if (point->type != column_type || point->IsCaseInsensitive() ||
-            point->IsUnsigned() != column_unsigned) {
+            point->IsUnsigned() != column_unsigned ||
+            column_type == ValueType::kArray) {
           indexable = false;
           break;
         }
@@ -592,7 +612,8 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
     }
     const Column& col = schema.GetColumn(static_cast<size_t>(offset));
     if (constant->type != col.Type() || constant->IsCaseInsensitive() ||
-        constant->IsUnsigned() != col.IsUnsigned()) {
+        constant->IsUnsigned() != col.IsUnsigned() ||
+        col.Type() == ValueType::kArray) {
       continue;
     }
     ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *constant,
@@ -623,8 +644,15 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       if (points != point_sets.end() &&
           !ranges.contains(index.sc_.key_[point_key_offset])) {
         std::vector<Value> values = points->second;
-        std::ranges::sort(values);
-        values.erase(std::ranges::unique(values).begin(), values.end());
+        std::ranges::sort(values, [](const Value& a, const Value& b) {
+          return CompareForOrderBy(a, b) < 0;
+        });
+        values.erase(std::ranges::unique(values,
+                                         [](const Value& a, const Value& b) {
+                                           return CompareForOrderBy(a, b) == 0;
+                                         })
+                         .begin(),
+                     values.end());
         keys.point_ranges.reserve(values.size());
         for (const Value& value : values) {
           std::vector<Value> key;

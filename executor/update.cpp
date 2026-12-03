@@ -439,8 +439,8 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                   // Self-referencing edge only: compare normalized schema names
                   // rather than Table* pointer identity so cached-plan replay
                   // recognizes self-referencing FK edges.
-                  const auto same_table_name = [](std::string_view a,
-                                                  std::string_view b) {
+                  const auto is_same_table_name = [](std::string_view a,
+                                                     std::string_view b) {
                     if (a.size() != b.size()) {
                       return false;
                     }
@@ -453,8 +453,8 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                     return true;
                   };
                   if (check.child != target_ &&
-                      !same_table_name(check.child->GetSchema().Name(),
-                                       target_->GetSchema().Name())) {
+                      !is_same_table_name(check.child->GetSchema().Name(),
+                                          target_->GetSchema().Name())) {
                     return Status::kSuccess;
                   }
                   return pending.ForEach(
@@ -472,8 +472,8 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                   " violates foreign key constraint (referenced by " +
                   std::string(check.child->GetSchema().Name()) + ")"));
         }
-        const auto same_table_name = [](std::string_view a,
-                                        std::string_view b) {
+        const auto matches_table_name = [](std::string_view a,
+                                           std::string_view b) {
           if (a.size() != b.size()) {
             return false;
           }
@@ -486,8 +486,8 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
           return true;
         };
         if (check.child == target_ ||
-            same_table_name(check.child->GetSchema().Name(),
-                            target_->GetSchema().Name())) {
+            matches_table_name(check.child->GetSchema().Name(),
+                               target_->GetSchema().Name())) {
           // The probe skipped this statement's own rows (pre-images); a
           // rewritten row whose post-image still references a vacated key
           // is a violation the scan cannot see.

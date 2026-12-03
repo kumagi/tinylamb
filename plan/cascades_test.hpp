@@ -165,11 +165,10 @@ struct TopNProvenJoinFixture {
       // state after push_selection_through_join merged it into this group's
       // scan filter. It can remove exactly the row the FOREIGN KEY
       // certificate guarantees, so the scan-free FK fallback must not fire.
-      memo.MergeScanFilter(dim,
-                           BinaryExpressionExp(
-                               ColumnValueExp(ColumnName("dim", "val")),
-                               BinaryOperation::kGreaterThan,
-                               ConstantValueExp(Value(int64_t{0}))));
+      memo.MergeScanFilter(
+          dim, BinaryExpressionExp(ColumnValueExp(ColumnName("dim", "val")),
+                                   BinaryOperation::kGreaterThan,
+                                   ConstantValueExp(Value(int64_t{0}))));
     }
     const GroupId join = memo.EnsureDerivedGroup({"fact", "dim"}, "inner_join");
     const Expression equality = BinaryExpressionExp(

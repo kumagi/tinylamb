@@ -779,7 +779,8 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
                 [&]<bool Nullable, bool Encoded>() -> Status {
               // Encoded rows can reuse the hash by code. For raw strings, a
               // pointer-cache probe would only pay off for repeated empties.
-              std::array<std::optional<uint64_t>, Encoded ? 256 : 0> hashes{};
+              std::array<std::optional<uint64_t>, Encoded ? 256 : 0>
+                  dict_hashes{};
               for (uint32_t row : rows) {
                 if constexpr (Nullable) {
                   if (chunk.IsNull(row)) {
@@ -804,7 +805,7 @@ StatusOr<std::optional<Relation>> TryRunQuotientBucketHeavyHittersTopK(
                 uint64_t hash = 0;
                 if constexpr (Encoded) {
                   if (row < chunk.dict_codes.size()) {
-                    auto& cached = hashes[chunk.dict_codes[row]];
+                    auto& cached = dict_hashes[chunk.dict_codes[row]];
                     if (!cached) cached = hash_text();
                     hash = *cached;
                   } else {

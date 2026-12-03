@@ -925,19 +925,19 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       // Both sides must be plain unsigned integers consumed in full:
       // std::stoll used to accept "1-2abc" as y=1,m=2 (trailing garbage
       // dropped) and its catch-all turned total garbage into 0.
-      const auto parse_component = [](std::string_view text,
+      const auto parse_component = [](std::string_view part,
                                       int64_t* out) -> bool {
-        if (text.empty()) {
+        if (part.empty()) {
           return false;
         }
-        for (const char c : text) {
+        for (const char c : part) {
           if (c < '0' || c > '9') {
             return false;
           }
         }
         const auto [end, ec] =
-            std::from_chars(text.data(), text.data() + text.size(), *out);
-        return ec == std::errc() && end == text.data() + text.size();
+            std::from_chars(part.data(), part.data() + part.size(), *out);
+        return ec == std::errc() && end == part.data() + part.size();
       };
       int64_t y = 0;
       int64_t m = 0;

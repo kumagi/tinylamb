@@ -104,7 +104,7 @@ RecursivePartitioner::RecursivePartitioner(Options options, RowHashFn hash_fn)
     : options_(options),
       store_alive_((options.spill_store != nullptr)
                        ? options.spill_store->LifetimeToken()
-                       : std::weak_ptr<const bool>{}),
+                       : SpillStore::LifetimeTokenHandle{}),
       hash_fn_(std::move(hash_fn)) {
   if (options_.grant != nullptr) {
     const size_t refill =
@@ -175,15 +175,30 @@ Status RecursivePartitioner::FlushBucket(BucketWriter* bucket) {
 
 Status RecursivePartitioner::WriteRowToBucket(BucketWriter* bucket, Row&& row,
                                               size_t est_bytes) {
-  bucket->estimated_bytes += est_bytes;
-  ++bucket->row_count;
-  bucket->batch_bytes += est_bytes;
-  bucket->batch.push_back(std::move(row));
-  if (bucket->batch.size() >= kPartitionWriteBatchRows ||
-      bucket->batch_bytes >= kPartitionWriteBatchBytes) {
-    RETURN_IF_FAIL(FlushBucket(bucket));
+  try {
+    bucket->batch.push_back(std::move(row));
+    bucket->estimated_bytes += est_bytes;
+    ++bucket->row_count;
+    bucket->batch_bytes += est_bytes;
+    if (bucket->batch.size() >= kPartitionWriteBatchRows ||
+        bucket->batch_bytes >= kPartitionWriteBatchBytes) {
+      const Status flush_status = FlushBucket(bucket);
+      if (flush_status != Status::kSuccess) {
+        if (!bucket->batch.empty()) {
+          bucket->batch.pop_back();
+          bucket->estimated_bytes -= est_bytes;
+          --bucket->row_count;
+          bucket->batch_bytes -= est_bytes;
+        }
+        return flush_status;
+      }
+    }
+    return Status::kSuccess;
+  } catch (const std::length_error&) {
+    return Status::kTooBigData;
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
   }
-  return Status::kSuccess;
 }
 
 StatusOr<uint64_t> RecursivePartitioner::HashRow(const Row& row) {

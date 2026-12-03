@@ -567,33 +567,37 @@ const LsmRunEntry* DecodedLsmBlock::Find(std::string_view key) const noexcept {
 
 LsmBlockCache::~LsmBlockCache() { Clear(); }
 
-void LsmBlockCache::ReserveStorageBytes(size_t bytes,
-                                        size_t* emergency_out) noexcept {
+void LsmBlockCache::ReserveStorageBytes(size_t bytes, size_t* emergency_out,
+                                        size_t* untracked_out) noexcept {
   if (bytes == 0) {
     return;
   }
   if (!ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kStorage, bytes,
                                                 /*respect_soft_limit=*/false)) {
-    // T1835: centrally capped; untracked on rejection (emergency_out is the
-    // release-pairing flag, so it only counts granted reserves).
+    // T1835: centrally capped; track rejected reserves in untracked_out so
+    // eviction/clear never releases never-reserved bytes from kStorage.
     if (ProcessMemoryBudget::Global().ReserveEmergency(MemoryPoolKind::kStorage,
                                                        bytes)) {
       *emergency_out += bytes;
+    } else {
+      *untracked_out += bytes;
     }
   }
 }
 
-void LsmBlockCache::ReleaseStorageBytes(size_t bytes,
-                                        size_t emergency_bytes) noexcept {
-  if (bytes == 0) {
+void LsmBlockCache::ReleaseStorageBytes(size_t bytes, size_t emergency_bytes,
+                                        size_t untracked_bytes) noexcept {
+  const size_t untracked_rel = std::min(bytes, untracked_bytes);
+  const size_t tracked = bytes - untracked_rel;
+  if (tracked == 0) {
     return;
   }
-  const size_t em_rel = std::min(bytes, emergency_bytes);
+  const size_t em_rel = std::min(tracked, emergency_bytes);
   if (em_rel > 0) {
     ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
                                                    em_rel);
   }
-  const size_t norm_rel = bytes - em_rel;
+  const size_t norm_rel = tracked - em_rel;
   if (norm_rel > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
   }
@@ -632,10 +636,13 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
       const size_t vb = vit->second.bytes;
       const size_t em_rel =
           std::min(vit->second.emergency_bytes, emergency_bytes_);
+      const size_t untracked_rel =
+          std::min(vit->second.untracked_bytes, untracked_bytes_);
       map_.erase(vit);
       cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
       emergency_bytes_ -= em_rel;
-      ReleaseStorageBytes(vb, em_rel);
+      untracked_bytes_ -= untracked_rel;
+      ReleaseStorageBytes(vb, em_rel, untracked_rel);
     }
   }
   lru_.push_back(key);
@@ -645,6 +652,7 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
         map_.emplace(key, Entry{.block = loaded,
                                 .bytes = entry_bytes,
                                 .emergency_bytes = 0,
+                                .untracked_bytes = 0,
                                 .lru_it = std::prev(lru_.end())});
     if (!inserted) {
       lru_.pop_back();
@@ -658,9 +666,12 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
   }
   // Publish accounting only after both cache containers own the entry.
   size_t entry_emergency = 0;
-  ReserveStorageBytes(entry_bytes, &entry_emergency);
+  size_t entry_untracked = 0;
+  ReserveStorageBytes(entry_bytes, &entry_emergency, &entry_untracked);
   inserted_it->second.emergency_bytes = entry_emergency;
+  inserted_it->second.untracked_bytes = entry_untracked;
   emergency_bytes_ += entry_emergency;
+  untracked_bytes_ += entry_untracked;
   cached_bytes_.fetch_add(entry_bytes, std::memory_order_relaxed);
   return loaded;
 } catch (...) {
@@ -689,11 +700,14 @@ size_t LsmBlockCache::EvictToTarget(size_t target_bytes,
     const size_t vb = it->second.bytes;
     const size_t em_rel =
         std::min(it->second.emergency_bytes, emergency_bytes_);
+    const size_t untracked_rel =
+        std::min(it->second.untracked_bytes, untracked_bytes_);
     map_.erase(it);
     cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
     freed += vb;
     emergency_bytes_ -= em_rel;
-    ReleaseStorageBytes(vb, em_rel);
+    untracked_bytes_ -= untracked_rel;
+    ReleaseStorageBytes(vb, em_rel, untracked_rel);
   }
   return freed;
 }
@@ -707,10 +721,13 @@ void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
         const size_t vb = mit->second.bytes;
         const size_t em_rel =
             std::min(mit->second.emergency_bytes, emergency_bytes_);
+        const size_t untracked_rel =
+            std::min(mit->second.untracked_bytes, untracked_bytes_);
         map_.erase(mit);
         cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
         emergency_bytes_ -= em_rel;
-        ReleaseStorageBytes(vb, em_rel);
+        untracked_bytes_ -= untracked_rel;
+        ReleaseStorageBytes(vb, em_rel, untracked_rel);
       }
       it = lru_.erase(it);
     } else {
@@ -723,9 +740,12 @@ void LsmBlockCache::Clear() noexcept {
   std::scoped_lock lk(mu_);
   const size_t total = cached_bytes_.exchange(0, std::memory_order_acq_rel);
   const size_t em = std::exchange(emergency_bytes_, 0);
+  const size_t untracked = std::exchange(untracked_bytes_, 0);
   map_.clear();
   lru_.clear();
-  ReleaseStorageBytes(total, std::min(total, em));
+  const size_t untracked_rel = std::min(total, untracked);
+  ReleaseStorageBytes(total, std::min(total - untracked_rel, em),
+                      untracked_rel);
 }
 
 LsmRunCursor::LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,
@@ -837,9 +857,8 @@ Status MergeLsmSourcesToFd(
   bool mem_valid = next_mem_entry ? next_mem_entry(&mem_cur) : false;
 
   struct HeapItem {
-    std::string key;
+    std::string_view key;
     size_t source_id{0};
-    LsmRunEntry entry;
   };
   // Min-heap by key ascending; on equal keys, HIGHEST source_id (newest) first.
   auto cmp = [](const HeapItem& a, const HeapItem& b) {
@@ -853,52 +872,48 @@ Status MergeLsmSourcesToFd(
 
   for (size_t i = 0; i < cursors.size(); ++i) {
     if (cursors[i].Valid()) {
-      LsmRunEntry e = cursors[i].Current();
-      pq.push(HeapItem{.key = e.key, .source_id = i, .entry = std::move(e)});
+      pq.push(HeapItem{.key = cursors[i].Current().key, .source_id = i});
     }
   }
   if (mem_valid) {
-    pq.push(HeapItem{.key = mem_cur.key,
-                     .source_id = mem_source_id,
-                     .entry = std::move(mem_cur)});
+    pq.push(HeapItem{.key = mem_cur.key, .source_id = mem_source_id});
   }
 
   LsmRunStreamWriter writer(out_fd, out_file_mu, out_append_offset, blocks_out);
 
-  // NOLINTNEXTLINE(bugprone-use-after-move): next_mem_entry overwrites mem_cur.
   auto advance_source = [&](size_t src_id) -> Status {
     if (src_id == mem_source_id) {
       mem_valid = next_mem_entry(&mem_cur);
       if (mem_valid) {
-        pq.push(HeapItem{.key = mem_cur.key,
-                         .source_id = mem_source_id,
-                         .entry = std::move(mem_cur)});
+        pq.push(HeapItem{.key = mem_cur.key, .source_id = mem_source_id});
       }
       return Status::kSuccess;
     }
     RETURN_IF_FAIL(cursors[src_id].Next());
     if (cursors[src_id].Valid()) {
-      LsmRunEntry e = cursors[src_id].Current();
       pq.push(
-          HeapItem{.key = e.key, .source_id = src_id, .entry = std::move(e)});
+          HeapItem{.key = cursors[src_id].Current().key, .source_id = src_id});
     }
     return Status::kSuccess;
   };
 
   while (!pq.empty()) {
-    HeapItem winner = pq.top();
+    const size_t winner_src = pq.top().source_id;
     pq.pop();
-    const std::string cur_key = winner.key;
-    // Drain all older duplicates for the same key and advance their cursors.
-    while (!pq.empty() && pq.top().key == cur_key) {
+    LsmRunEntry winner_entry = winner_src == mem_source_id
+                                   ? std::move(mem_cur)
+                                   : cursors[winner_src].Current();
+    // Drain all older duplicates for the same key and advance their cursors
+    // (all losers have source_id < winner_src <= mem_source_id).
+    while (!pq.empty() && pq.top().key == winner_entry.key) {
       const size_t loser_src = pq.top().source_id;
       pq.pop();
       RETURN_IF_FAIL(advance_source(loser_src));
     }
-    RETURN_IF_FAIL(advance_source(winner.source_id));
+    RETURN_IF_FAIL(advance_source(winner_src));
 
-    if (!drop_tombstones || !winner.entry.deleted) {
-      RETURN_IF_FAIL(writer.Add(winner.entry));
+    if (!drop_tombstones || !winner_entry.deleted) {
+      RETURN_IF_FAIL(writer.Add(winner_entry));
     }
   }
   return writer.Finish(entry_count_out, has_tombstones_out);

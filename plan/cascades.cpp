@@ -35,6 +35,7 @@
 #include "common/string_util.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -416,18 +417,32 @@ bool ConjunctionIsContradictory(const std::vector<Expression>& conjuncts) {
           continue;
         }
         bool contradiction = false;
+        // Without schema types here, an INT64 literal compared against a
+        // DOUBLE column loses precision outside [-2^53, 2^53] (for example,
+        // 2^53 and 2^53 + 1 both coerce to 2^53 as IEEE-754 double). Skip exact
+        // integer contradiction claims outside the lossless double range.
+        constexpr int64_t kMaxExactDoubleInt = int64_t{1} << 53;
+        constexpr uint64_t kMaxExactDoubleUint = uint64_t{1} << 53;
         if (preds[i].val.type == ValueType::kDouble) {
           contradiction = EmptyRangeOrEqualityContradiction(
               oi, preds[i].val.value.double_value, oj,
               preds[j].val.value.double_value);
         } else if (preds[i].val.IsUnsigned()) {
-          contradiction = EmptyRangeOrEqualityContradiction(
-              oi, static_cast<uint64_t>(preds[i].val.value.int_value), oj,
-              static_cast<uint64_t>(preds[j].val.value.int_value));
+          const auto ui = static_cast<uint64_t>(preds[i].val.value.int_value);
+          const auto uj = static_cast<uint64_t>(preds[j].val.value.int_value);
+          if (ui <= kMaxExactDoubleUint && uj <= kMaxExactDoubleUint) {
+            contradiction = EmptyRangeOrEqualityContradiction(oi, ui, oj, uj);
+          }
         } else {
-          contradiction = EmptyRangeOrEqualityContradiction(
-              oi, preds[i].val.value.int_value, oj,
-              preds[j].val.value.int_value);
+          const int64_t si = preds[i].val.value.int_value;
+          const int64_t sj = preds[j].val.value.int_value;
+          const bool safe_int =
+              preds[i].val.type == ValueType::kDate ||
+              (si >= -kMaxExactDoubleInt && si <= kMaxExactDoubleInt &&
+               sj >= -kMaxExactDoubleInt && sj <= kMaxExactDoubleInt);
+          if (safe_int) {
+            contradiction = EmptyRangeOrEqualityContradiction(oi, si, oj, sj);
+          }
         }
         if (contradiction) {
           return true;
@@ -557,6 +572,24 @@ int ConjunctCostClass(const Expression& conjunct) {
       return 4;
   }
 }
+bool SafeToDeduplicateConjunct(  // NOLINT(misc-no-recursion)
+    const Expression& expression) {
+  if (!expression) {
+    return false;
+  }
+  if (expression->Type() == TypeTag::kQueryExp ||
+      expression->Type() == TypeTag::kAggregateExp) {
+    return false;
+  }
+  if (expression->Type() == TypeTag::kFunctionCallExp &&
+      GetFunctionVolatility(
+          expression->AsFunctionCallExpression().FuncName()) !=
+          Volatility::kImmutable) {
+    return false;
+  }
+  return std::ranges::all_of(ExpressionChildren(expression),
+                             SafeToDeduplicateConjunct);
+}
 }  // namespace
 
 Expression CanonicalizeConjuncts(const Expression& predicate) {
@@ -570,15 +603,22 @@ Expression CanonicalizeConjuncts(const Expression& predicate) {
     if (left != right) {
       return left < right;
     }
+    const std::string ia = ExpressionIdentity(a);
+    const std::string ib = ExpressionIdentity(b);
+    if (ia != ib) {
+      return ia < ib;
+    }
     return a->ToString() < b->ToString();
   });
-  conjuncts.erase(
-      std::ranges::unique(conjuncts,
-                          [](const Expression& a, const Expression& b) {
-                            return a->ToString() == b->ToString();
-                          })
-          .begin(),
-      conjuncts.end());
+  conjuncts.erase(std::ranges::unique(
+                      conjuncts,
+                      [](const Expression& a, const Expression& b) {
+                        return SafeToDeduplicateConjunct(a) &&
+                               SafeToDeduplicateConjunct(b) &&
+                               ExpressionIdentity(a) == ExpressionIdentity(b);
+                      })
+                      .begin(),
+                  conjuncts.end());
   // Provably-empty predicate: a contradictory conjunction, an always-false
   // conjunct, or a disjunction whose every branch is contradictory.
   if (ConjunctionIsContradictory(conjuncts) ||
@@ -652,7 +692,8 @@ void PushOrLocalConditions(
   if (branches.size() < 2) {
     return;
   }
-  // Collect all table names touched by the OR.
+  // Collect all table names touched by the OR. Refuse if any column inside a
+  // branch conjunct is unqualified (cannot safely attribute to one relation).
   std::unordered_set<std::string> all_tables;
   for (const Expression& branch : branches) {
     for (const ColumnName& col : branch->TouchedColumns()) {
@@ -674,13 +715,20 @@ void PushOrLocalConditions(
       std::vector<Expression> local;
       local.reserve(branch_conjuncts.size());
       for (const Expression& conjunct : branch_conjuncts) {
-        std::unordered_set<std::string> touched;
-        for (const ColumnName& col : conjunct->TouchedColumns()) {
-          if (!col.schema.empty()) {
-            touched.insert(col.schema);
-          }
+        if (!SafePlannerExpression(memo, conjunct)) {
+          continue;
         }
-        if (touched.size() == 1 && touched.contains(table)) {
+        std::unordered_set<std::string> touched;
+        bool has_unqualified = false;
+        for (const ColumnName& col : conjunct->TouchedColumns()) {
+          if (col.schema.empty()) {
+            has_unqualified = true;
+            break;
+          }
+          touched.insert(col.schema);
+        }
+        if (!has_unqualified && touched.size() == 1 &&
+            touched.contains(table)) {
           local.push_back(conjunct);
         }
       }
@@ -717,20 +765,27 @@ std::vector<Expression> PushSingleRelationConjuncts(
   residual.reserve(conjuncts.size());
   for (const Expression& conjunct : conjuncts) {
     std::unordered_set<std::string> touched;
+    bool has_unqualified = false;
     for (const ColumnName& column : conjunct->TouchedColumns()) {
-      if (!column.schema.empty()) {
+      if (column.schema.empty()) {
+        has_unqualified = true;
+      } else {
         touched.insert(column.schema);
       }
     }
-    if (touched.size() == 1 && memo.ContainsRelation({*touched.begin()}) &&
+    if (!has_unqualified && touched.size() == 1 &&
+        SafePlannerExpression(memo, conjunct) &&
+        memo.ContainsRelation({*touched.begin()}) &&
         relation_enabled(*touched.begin())) {
       memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), conjunct);
       continue;
     }
     // For cross-table OR predicates, extract per-table local conditions
     // and push them to each table's scan filter.
-    if (touched.size() > 1 && conjunct->Type() == TypeTag::kBinaryExp &&
-        conjunct->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+    if (!has_unqualified && touched.size() > 1 &&
+        conjunct->Type() == TypeTag::kBinaryExp &&
+        conjunct->AsBinaryExpression().Op() == BinaryOperation::kOr &&
+        SafePlannerExpression(memo, conjunct)) {
       PushOrLocalConditions(memo, conjunct, relation_enabled);
     }
     residual.push_back(conjunct);
@@ -988,12 +1043,16 @@ Expression BuildEqualityOnAllColumns(const Memo& memo,
   };
 
   const auto resolve_column =
-      [](const Group& g, size_t i, const ColumnName& name,
-         const std::string& rel) -> std::optional<ColumnName> {
+      [&memo](const Group& g, size_t i, const ColumnName& name,
+              const std::string& rel) -> std::optional<ColumnName> {
     ColumnName col = name;
+    bool resolved_from_targets = false;
     for (const auto& expr : g.expressions) {
-      if (expr.target_list.empty() || i >= expr.target_list.size()) {
+      if (expr.target_list.empty()) {
         continue;
+      }
+      if (i >= expr.target_list.size()) {
+        return std::nullopt;
       }
       const NamedExpression& target = expr.target_list[i];
       if (!target.expression ||
@@ -1003,7 +1062,19 @@ Expression BuildEqualityOnAllColumns(const Memo& memo,
         return std::nullopt;
       }
       col = target.expression->AsColumnValue().GetColumnName();
+      resolved_from_targets = true;
       break;
+    }
+    if (!resolved_from_targets) {
+      if (g.relations.size() == 1 && !rel.empty()) {
+        const auto& schemas = memo.GetTableSchemas();
+        if (const auto found = schemas.find(rel); found != schemas.end()) {
+          if (i >= found->second.ColumnCount()) {
+            return std::nullopt;
+          }
+          col = found->second.GetColumn(i).Name();
+        }
+      }
     }
     if (col.schema.empty() && g.relations.size() <= 1 && !rel.empty()) {
       col.schema = rel;
@@ -1155,23 +1226,37 @@ bool AreFiltersEquivalent(const Expression& f1, const std::string& r1,
   if (!f1 || !f2) {
     return false;
   }
-  std::string s1 = f1->ToString();
-  std::string s2 = f2->ToString();
-  if (s1 == s2) {
-    return true;
+  if (!SafeToReduceEvaluationCount(f1) || !SafeToReduceEvaluationCount(f2) ||
+      ContainsParameterSlot(f1) || ContainsParameterSlot(f2)) {
+    return false;
   }
-  auto normalize = [](std::string str, const std::string& rel) {
-    if (rel.empty()) {
-      return str;
+  // Rebind only the table alias inside ColumnValue nodes rather than mutating
+  // string renderings (raw substring replace collides with literals like `'a'`
+  // or column names containing the alias substring).
+  auto rebind_rel = [&](auto& self,  // NOLINT(misc-no-recursion)
+                        const Expression& expr,
+                        const std::string& from_rel) -> Expression {
+    if (!expr) {
+      return expr;
     }
-    size_t pos = 0;
-    while ((pos = str.find(rel, pos)) != std::string::npos) {
-      str.replace(pos, rel.length(), "$T");
-      pos += 2;
+    if (expr->Type() == TypeTag::kColumnValue) {
+      ColumnName col = expr->AsColumnValue().GetColumnName();
+      if (col.schema == from_rel || (col.schema.empty() && !from_rel.empty())) {
+        col.schema = "$T";
+      }
+      return ColumnValueExp(col);
     }
-    return str;
+    std::vector<Expression> children = ExpressionChildren(expr);
+    if (children.empty()) {
+      return expr;
+    }
+    for (Expression& child : children) {
+      child = self(self, child, from_rel);
+    }
+    return WithExpressionChildren(expr, std::move(children));
   };
-  return normalize(s1, r1) == normalize(s2, r2);
+  return ExpressionIdentity(rebind_rel(rebind_rel, f1, r1)) ==
+         ExpressionIdentity(rebind_rel(rebind_rel, f2, r2));
 }
 }  // namespace
 
@@ -1213,10 +1298,33 @@ std::optional<std::string> SingleUniqueKeyEquality(
   if (offset < 0) {
     return std::nullopt;
   }
-  if (!found->second.GetColumn(static_cast<size_t>(offset))
-           .GetConstraint()
-           .IsUnique()) {
+  const Column& unique_col =
+      found->second.GetColumn(static_cast<size_t>(offset));
+  if (!unique_col.GetConstraint().IsUnique()) {
     return std::nullopt;
+  }
+  // When both relation schemas are known, reject lossy cross-type pairs (such
+  // as DOUBLE = INT64 PK where multiple INT64 keys round to one double) and
+  // mixed signedness or differing non-binary column collations.
+  const auto other_rel = unique_relation == r1 ? r2 : r1;
+  const auto other_found = schemas.find(other_rel);
+  if (other_found != schemas.end()) {
+    const ColumnName& other_name =
+        (forward ? (unique_relation == r1 ? c2 : c1)
+                 : (unique_relation == r1 ? c1 : c2));
+    const int other_offset =
+        other_found->second.Offset(ColumnName("", other_name.name));
+    if (other_offset < 0) {
+      return std::nullopt;
+    }
+    const Column& other_col =
+        other_found->second.GetColumn(static_cast<size_t>(other_offset));
+    if (unique_col.Type() != other_col.Type() ||
+        unique_col.IsUnsigned() != other_col.IsUnsigned() ||
+        unique_col.IsInterval() != other_col.IsInterval() ||
+        unique_col.GetTextDomain() != other_col.GetTextDomain()) {
+      return std::nullopt;
+    }
   }
   return c1.name;
 }
@@ -1412,7 +1520,9 @@ void AppendIdentityExpression(IdentityBuffer& out,
 namespace {
 void AppendIdentityValue(IdentityBuffer& out, const Value& value) {
   out << "v" << static_cast<int>(value.type) << ':'
-      << static_cast<unsigned>(value.Collation()) << ':';
+      << static_cast<unsigned>(value.Collation()) << ':'
+      << static_cast<int>(value.IsUnsigned()) << ':'
+      << static_cast<int>(value.IsInterval()) << ':';
   switch (value.type) {
     case ValueType::kNull:
       break;
@@ -1508,7 +1618,9 @@ void AppendIdentityExpression(IdentityBuffer& out,
       out << ':';
       for (const WindowOrderTerm& term : aggregate.InnerOrderBy()) {
         AppendIdentityExpression(out, term.expression);
-        out << ':' << term.ascending << ':' << term.nulls_first.value_or(false)
+        out << ':' << term.ascending << ':'
+            << (!term.nulls_first.has_value() ? 'd'
+                                              : (*term.nulls_first ? 'f' : 'l'))
             << ';';
       }
       out << ':';
@@ -1564,7 +1676,9 @@ void AppendIdentityExpression(IdentityBuffer& out,
       out << ':';
       for (const WindowOrderTerm& term : window.order_by) {
         AppendIdentityExpression(out, term.expression);
-        out << ':' << term.ascending << ':' << term.nulls_first.value_or(false)
+        out << ':' << term.ascending << ':'
+            << (!term.nulls_first.has_value() ? 'd'
+                                              : (*term.nulls_first ? 'f' : 'l'))
             << ';';
       }
       out << ':' << static_cast<int>(window.frame_unit) << ':'
@@ -1577,6 +1691,46 @@ void AppendIdentityExpression(IdentityBuffer& out,
           << window.inner_limit.has_value() << ':';
       if (window.inner_limit.has_value()) {
         out << *window.inner_limit;
+      }
+      break;
+    }
+    case TypeTag::kCastExp: {
+      const auto& cast = expression->AsCastExpression();
+      AppendIdentityString(out, cast.TargetTypeName());
+      out << ':' << static_cast<int>(cast.TargetValueType()) << ':'
+          << cast.ReturnNullOnError() << ':';
+      AppendIdentityExpression(out, cast.Child());
+      break;
+    }
+    case TypeTag::kCaseExp: {
+      const auto& cas = expression->AsCaseExpression();
+      out << cas.IsFromIf() << ':' << cas.when_clauses_.size() << ':';
+      for (const auto& [cond, then_expr] : cas.when_clauses_) {
+        AppendIdentityExpression(out, cond);
+        out << ':';
+        AppendIdentityExpression(out, then_expr);
+        out << ';';
+      }
+      AppendIdentityExpression(out, cas.else_clause_);
+      break;
+    }
+    case TypeTag::kInExp: {
+      const auto& in = expression->AsInExpression();
+      AppendIdentityExpression(out, in.child_);
+      out << ':' << in.list_.size() << ':';
+      for (const Expression& item : in.list_) {
+        AppendIdentityExpression(out, item);
+        out << ';';
+      }
+      break;
+    }
+    case TypeTag::kArrayExp: {
+      const auto& arr = expression->AsArrayExpression();
+      AppendIdentityString(out, arr.ElementSqlType());
+      out << ':' << arr.Elements().size() << ':';
+      for (const Expression& elem : arr.Elements()) {
+        AppendIdentityExpression(out, elem);
+        out << ';';
       }
       break;
     }
@@ -1754,9 +1908,15 @@ std::string LogicalExpression::Fingerprint() const {
   }
   if (operation == LogicalOperator::kValues) {
     out << "#v:" << output_schema.ColumnCount() << ':' << values.size();
+    rule_detail::IdentityBuffer val_buf;
     for (const Row& row : values) {
-      out << ':' << row;
+      val_buf << ':' << row.Count() << ':';
+      for (size_t c = 0; c < row.Count(); ++c) {
+        rule_detail::AppendIdentityValue(val_buf, row[c]);
+        val_buf << ';';
+      }
     }
+    out << std::move(val_buf).Take();
   }
   if (output_schema.ColumnCount() > 0) {
     out << "#sc:";
@@ -1924,9 +2084,10 @@ StatusOr<GroupId> Memo::TryBuild(const std::vector<std::string>& relations,
     bool changed = false;
     if (group.relations.size() == 1) {
       const Expression refreshed = ScanFilterFor(group);
-      const bool same = (!group.filter && !refreshed) ||
-                        (group.filter && refreshed &&
-                         group.filter->ToString() == refreshed->ToString());
+      const bool same =
+          (!group.filter && !refreshed) ||
+          (group.filter && refreshed &&
+           ExpressionIdentity(group.filter) == ExpressionIdentity(refreshed));
       if (!same) {
         group.filter = refreshed;
         changed = true;
@@ -1941,9 +2102,10 @@ StatusOr<GroupId> Memo::TryBuild(const std::vector<std::string>& relations,
             JoinConditionFor(Get(expr.children[0]), Get(expr.children[1]));
         const Expression existing =
             expr.predicate ? *expr.predicate : Expression{};
-        const bool same = (!existing && !refreshed) ||
-                          (existing && refreshed &&
-                           existing->ToString() == refreshed->ToString());
+        const bool same =
+            (!existing && !refreshed) ||
+            (existing && refreshed &&
+             ExpressionIdentity(existing) == ExpressionIdentity(refreshed));
         if (!same) {
           if (refreshed) {
             expr.predicate = refreshed;
@@ -2116,7 +2278,7 @@ bool Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
           : predicate);
   if ((!target.filter && !next) ||
       (target.filter && next &&
-       target.filter->ToString() == next->ToString())) {
+       ExpressionIdentity(target.filter) == ExpressionIdentity(next))) {
     return true;
   }
   target.filter = next;
@@ -2624,8 +2786,8 @@ bool HasCanonicalStoredJoinPredicate(const Memo& memo, GroupId left,
   if (!stored) {
     return false;
   }
-  return CanonicalizeConjuncts(*expression.predicate)->ToString() ==
-         stored->ToString();
+  return ExpressionIdentity(CanonicalizeConjuncts(*expression.predicate)) ==
+         ExpressionIdentity(stored);
 }
 }  // namespace
 
@@ -2843,8 +3005,13 @@ bool WindowValueStableUnderTruncation(
     if (bound.type != WindowFrameBoundType::kOffsetPreceding) {
       return true;
     }
-    return bound.offset && bound.offset->Type() == TypeTag::kConstantValue &&
-           !ContainsParameterSlot(bound.offset);
+    if (!bound.offset || bound.offset->Type() != TypeTag::kConstantValue ||
+        ContainsParameterSlot(bound.offset)) {
+      return false;
+    }
+    const Value& v = bound.offset->AsConstantValue().GetValue();
+    return !v.IsNull() && v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+           v.value.int_value >= 0;
   };
   return reads_backward(call.frame_start.type) &&
          reads_backward(call.frame_end.type) &&
@@ -3258,6 +3425,138 @@ std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
   return it->second.GetColumn(static_cast<size_t>(off)).Type();
 }
 
+namespace {
+
+bool PlannerComparisonTypesCompatible(const Memo& memo, const ColumnName& col,
+                                      const Value& constant) {
+  if (constant.IsNull()) {
+    return true;
+  }
+  const std::optional<ValueType> col_type = ResolveMemoColumnType(memo, col);
+  if (!col_type.has_value()) {
+    return true;
+  }
+  if (*col_type == constant.type) {
+    if (constant.IsInterval()) {
+      const auto& schemas = memo.GetTableSchemas();
+      const auto it = schemas.find(col.schema);
+      if (it != schemas.end()) {
+        const int off = it->second.Offset(ColumnName("", col.name));
+        if (off >= 0) {
+          return it->second.GetColumn(static_cast<size_t>(off)).IsInterval();
+        }
+      }
+    }
+    return true;
+  }
+  const bool col_num =
+      *col_type == ValueType::kInt64 || *col_type == ValueType::kDouble;
+  const bool val_num =
+      constant.type == ValueType::kInt64 || constant.type == ValueType::kDouble;
+  return col_num && val_num && !constant.IsInterval();
+}
+
+bool SchemaFreePlannerExprSafe(  // NOLINT(misc-no-recursion)
+    const Memo& memo, const Expression& expression) {
+  if (!expression) {
+    return false;
+  }
+  switch (expression->Type()) {
+    case TypeTag::kConstantValue:
+    case TypeTag::kColumnValue:
+      return true;
+    case TypeTag::kUnaryExp: {
+      const auto& unary = expression->AsUnaryExpression();
+      if (unary.Op() == UnaryOperation::kIsNull ||
+          unary.Op() == UnaryOperation::kIsNotNull) {
+        return SchemaFreePlannerExprSafe(memo, unary.Child());
+      }
+      return false;
+    }
+    case TypeTag::kInExp: {
+      const auto& in = expression->AsInExpression();
+      if (!SchemaFreePlannerExprSafe(memo, in.child_)) {
+        return false;
+      }
+      for (const Expression& item : in.list_) {
+        if (!SchemaFreePlannerExprSafe(memo, item)) {
+          return false;
+        }
+        if (in.child_->Type() == TypeTag::kColumnValue &&
+            item->Type() == TypeTag::kConstantValue &&
+            !PlannerComparisonTypesCompatible(
+                memo, in.child_->AsColumnValue().GetColumnName(),
+                item->AsConstantValue().GetValue())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& bin = expression->AsBinaryExpression();
+      switch (bin.Op()) {
+        case BinaryOperation::kAnd:
+        case BinaryOperation::kOr:
+        case BinaryOperation::kXor:
+          return SchemaFreePlannerExprSafe(memo, bin.Left()) &&
+                 SchemaFreePlannerExprSafe(memo, bin.Right());
+        case BinaryOperation::kEquals:
+        case BinaryOperation::kNotEquals:
+        case BinaryOperation::kLessThan:
+        case BinaryOperation::kLessThanEquals:
+        case BinaryOperation::kGreaterThan:
+        case BinaryOperation::kGreaterThanEquals:
+        case BinaryOperation::kIsDistinctFrom:
+        case BinaryOperation::kIsNotDistinctFrom: {
+          if (!SchemaFreePlannerExprSafe(memo, bin.Left()) ||
+              !SchemaFreePlannerExprSafe(memo, bin.Right())) {
+            return false;
+          }
+          if (bin.Left()->Type() == TypeTag::kConstantValue &&
+              bin.Right()->Type() == TypeTag::kConstantValue) {
+            return ExpressionCannotThrowForPlanner(expression);
+          }
+          if (bin.Left()->Type() == TypeTag::kColumnValue &&
+              bin.Right()->Type() == TypeTag::kColumnValue) {
+            return !ColumnsProvenDifferentType(
+                memo, bin.Left()->AsColumnValue().GetColumnName(),
+                bin.Right()->AsColumnValue().GetColumnName());
+          }
+          if (bin.Left()->Type() == TypeTag::kColumnValue &&
+              bin.Right()->Type() == TypeTag::kConstantValue) {
+            return PlannerComparisonTypesCompatible(
+                memo, bin.Left()->AsColumnValue().GetColumnName(),
+                bin.Right()->AsConstantValue().GetValue());
+          }
+          if (bin.Right()->Type() == TypeTag::kColumnValue &&
+              bin.Left()->Type() == TypeTag::kConstantValue) {
+            return PlannerComparisonTypesCompatible(
+                memo, bin.Right()->AsColumnValue().GetColumnName(),
+                bin.Left()->AsConstantValue().GetValue());
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    }
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool SafePlannerExpression(const Memo& memo, const Expression& expression) {
+  if (!SafeToReduceEvaluationCount(expression)) {
+    return false;
+  }
+  if (ExpressionCannotThrowForPlanner(expression)) {
+    return true;
+  }
+  return SchemaFreePlannerExprSafe(memo, expression);
+}
+
 }  // namespace rule_detail
 
 const RuleSet& RuleSet::Default() {
@@ -3507,10 +3806,6 @@ const RuleSet& RuleSet::Default() {
             // unavailable the push must refuse.
             const auto touched = (*expression.predicate)->TouchedColumns();
             const auto& schemas = memo.GetTableSchemas();
-            // The published map is normally keyed by the FROM alias (which is
-            // what branch.relations holds), but hand-built memos may key it by
-            // the real table name. Accept either spelling so an alias such as
-            // `t1_1` does not leave matches==0 and reject every push.
             const auto schema_for =
                 [&](const std::string& relation) -> const Schema* {
               const auto found = schemas.find(relation);
@@ -3524,48 +3819,157 @@ const RuleSet& RuleSet::Default() {
               }
               return nullptr;
             };
-            auto resolves_in_branch = [&](const Group& branch,
-                                          const ColumnName& column) {
-              if (!column.schema.empty()) {
-                // "Resolves unambiguously" must check the column itself,
-                // not just that the qualifier names a relation in the
-                // branch: otherwise t.x is pushed where t has no x.
-                if (std::ranges::find(branch.relations, column.schema) ==
-                    branch.relations.end()) {
-                  return false;
+            // Extract positional output expressions/columns for a branch
+            // when available (kProjection target_list or singleton table).
+            const auto branch_outputs = [&](const Group& branch)
+                -> std::optional<std::vector<NamedExpression>> {
+              for (const auto& bexpr : branch.expressions) {
+                if (!bexpr.target_list.empty()) {
+                  return bexpr.target_list;
                 }
-                const Schema* schema = schema_for(column.schema);
-                return schema != nullptr &&
-                       schema->Offset(ColumnName("", column.name)) >= 0;
-              }
-              if (schemas.empty()) {
-                return false;
-              }
-              // Count publishing relations rather than requiring all_of:
-              // in a two-relation branch {a,b} a predicate touching only a.x
-              // must still be pushable when b has no x. Accepting more than
-              // one match would be ambiguous, so refuse that case.
-              size_t matches = 0;
-              for (const auto& rel : branch.relations) {
-                const Schema* schema = schema_for(rel);
-                if (schema != nullptr &&
-                    schema->Offset(ColumnName("", column.name)) >= 0) {
-                  ++matches;
+                if (bexpr.output_schema.ColumnCount() > 0) {
+                  std::vector<NamedExpression> cols;
+                  cols.reserve(bexpr.output_schema.ColumnCount());
+                  for (size_t i = 0; i < bexpr.output_schema.ColumnCount();
+                       ++i) {
+                    const ColumnName cn =
+                        bexpr.output_schema.GetColumn(i).Name();
+                    cols.emplace_back(cn.name, ColumnValueExp(cn));
+                  }
+                  return cols;
                 }
               }
-              return matches == 1;
+              if (branch.relations.size() == 1) {
+                if (const Schema* s = schema_for(branch.relations.front());
+                    s != nullptr) {
+                  std::vector<NamedExpression> cols;
+                  cols.reserve(s->ColumnCount());
+                  for (size_t i = 0; i < s->ColumnCount(); ++i) {
+                    ColumnName cn = s->GetColumn(i).Name();
+                    if (cn.schema.empty()) {
+                      cn.schema = branch.relations.front();
+                    }
+                    cols.emplace_back(cn.name, ColumnValueExp(cn));
+                  }
+                  return cols;
+                }
+              }
+              return std::nullopt;
             };
+            const Group& first_branch = memo.Get(setop.children.front());
+            std::optional<std::vector<std::string>> setop_col_names;
+            if (setop.output_schema.ColumnCount() > 0) {
+              setop_col_names.emplace();
+              for (size_t i = 0; i < setop.output_schema.ColumnCount(); ++i) {
+                setop_col_names->push_back(
+                    setop.output_schema.GetColumn(i).Name().name);
+              }
+            } else if (!setop.target_list.empty()) {
+              setop_col_names.emplace();
+              for (const auto& t : setop.target_list) {
+                setop_col_names->push_back(t.name);
+              }
+            } else if (const auto b0 = branch_outputs(first_branch)) {
+              setop_col_names.emplace();
+              for (const auto& t : *b0) {
+                setop_col_names->push_back(t.name);
+              }
+            }
+            const bool positional_branches_ready =
+                setop_col_names.has_value() &&
+                std::ranges::all_of(setop.children, [&](GroupId cid) {
+                  const auto bo = branch_outputs(memo.Get(cid));
+                  return bo.has_value() &&
+                         bo->size() == setop_col_names->size();
+                });
+
+            std::vector<Expression> branch_predicates;
+            branch_predicates.reserve(setop.children.size());
             bool pushable = true;
-            for (const GroupId child : setop.children) {
-              const Group& child_group = memo.Get(child);
-              for (const ColumnName& column : touched) {
-                if (!resolves_in_branch(child_group, column)) {
+            if (positional_branches_ready) {
+              for (const GroupId child : setop.children) {
+                const auto bo = branch_outputs(memo.Get(child));
+                bool ok = true;
+                auto remap_expr = [&](auto& self,  // NOLINT(misc-no-recursion)
+                                      const Expression& node) -> Expression {
+                  if (!ok || !node) {
+                    return node;
+                  }
+                  if (node->Type() == TypeTag::kColumnValue) {
+                    const ColumnName& col =
+                        node->AsColumnValue().GetColumnName();
+                    std::optional<size_t> pos;
+                    for (size_t i = 0; i < setop_col_names->size(); ++i) {
+                      if (IdentifierEquals((*setop_col_names)[i], col.name)) {
+                        if (pos.has_value()) {
+                          ok = false;  // Ambiguous output name.
+                          return node;
+                        }
+                        pos = i;
+                      }
+                    }
+                    if (!pos.has_value() || !(*bo)[*pos].expression) {
+                      ok = false;
+                      return node;
+                    }
+                    return (*bo)[*pos].expression;
+                  }
+                  std::vector<Expression> kids = ExpressionChildren(node);
+                  if (kids.empty()) {
+                    return node;
+                  }
+                  for (Expression& k : kids) {
+                    k = self(self, k);
+                  }
+                  return WithExpressionChildren(node, std::move(kids));
+                };
+                Expression remapped =
+                    remap_expr(remap_expr, *expression.predicate);
+                if (!ok) {
                   pushable = false;
                   break;
                 }
+                branch_predicates.push_back(std::move(remapped));
               }
-              if (!pushable) {
-                break;
+            } else {
+              // Fallback for multi-relation branches sharing relation sets
+              // (e.g., FULL OUTER JOIN LeftOuter + Anti decomposition).
+              auto resolves_in_branch = [&](const Group& branch,
+                                            const ColumnName& column) {
+                if (!column.schema.empty()) {
+                  if (std::ranges::find(branch.relations, column.schema) ==
+                      branch.relations.end()) {
+                    return false;
+                  }
+                  const Schema* schema = schema_for(column.schema);
+                  return schema != nullptr &&
+                         schema->Offset(ColumnName("", column.name)) >= 0;
+                }
+                if (schemas.empty()) {
+                  return false;
+                }
+                size_t matches = 0;
+                for (const auto& rel : branch.relations) {
+                  const Schema* schema = schema_for(rel);
+                  if (schema != nullptr &&
+                      schema->Offset(ColumnName("", column.name)) >= 0) {
+                    ++matches;
+                  }
+                }
+                return matches == 1;
+              };
+              for (const GroupId child : setop.children) {
+                const Group& child_group = memo.Get(child);
+                for (const ColumnName& column : touched) {
+                  if (!resolves_in_branch(child_group, column)) {
+                    pushable = false;
+                    break;
+                  }
+                }
+                if (!pushable) {
+                  break;
+                }
+                branch_predicates.push_back(*expression.predicate);
               }
             }
             if (!pushable) {
@@ -3574,11 +3978,13 @@ const RuleSet& RuleSet::Default() {
             std::vector<GroupId> filtered_children;
             filtered_children.reserve(setop.children.size());
             bool cycle = false;
-            for (const GroupId child : setop.children) {
+            for (size_t bi = 0; bi < setop.children.size(); ++bi) {
+              const GroupId child = setop.children[bi];
+              const Expression& bpred = branch_predicates[bi];
               const GroupId filtered = memo.EnsureDerivedGroup(
                   memo.Get(child).relations,
                   "setop-filter:" + std::to_string(child) + ":" +
-                      (*expression.predicate)->ToString());
+                      ExpressionIdentity(bpred));
               if (filtered == child || filtered == group) {
                 cycle = true;
                 break;
@@ -3588,7 +3994,7 @@ const RuleSet& RuleSet::Default() {
                   filtered,
                   LogicalExpression{.operation = LogicalOperator::kSelection,
                                     .children = {child},
-                                    .predicate = expression.predicate});
+                                    .predicate = bpred});
               filtered_children.push_back(filtered);
             }
             if (cycle) {
@@ -3636,9 +4042,9 @@ const RuleSet& RuleSet::Default() {
           }
         },
         LogicalOperator::kSelection));
-    // Projection(UNION[X]) distributes to both branches.  Keep this rule
-    // limited to UNION/UNION ALL: projection is not distributive over
-    // INTERSECT/EXCEPT when the expression is non-injective.
+    // Projection(UNION ALL) distributes to all branches with positional target
+    // remapping. Never push non-injective projections below UNION DISTINCT, as
+    // projecting first collapses distinct rows before set deduplication.
     // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
     //   (projection_transpose_and_merge_sound)
     built.Add(Rule(
@@ -3647,18 +4053,127 @@ const RuleSet& RuleSet::Default() {
            const LogicalExpression& expression) {
           for (const LogicalExpression& setop :
                memo.Get(bindings.at("input")).expressions) {
-            if (setop.operation != LogicalOperator::kUnion &&
-                setop.operation != LogicalOperator::kUnionAll) {
+            if (setop.operation != LogicalOperator::kUnionAll ||
+                setop.children.empty()) {
               continue;
             }
+            const auto& schemas = memo.GetTableSchemas();
+            const auto branch_cols = [&](const Group& branch)
+                -> std::optional<std::vector<NamedExpression>> {
+              for (const auto& bexpr : branch.expressions) {
+                if (!bexpr.target_list.empty()) {
+                  return bexpr.target_list;
+                }
+                if (bexpr.output_schema.ColumnCount() > 0) {
+                  std::vector<NamedExpression> cols;
+                  cols.reserve(bexpr.output_schema.ColumnCount());
+                  for (size_t i = 0; i < bexpr.output_schema.ColumnCount();
+                       ++i) {
+                    const ColumnName cn =
+                        bexpr.output_schema.GetColumn(i).Name();
+                    cols.emplace_back(cn.name, ColumnValueExp(cn));
+                  }
+                  return cols;
+                }
+              }
+              if (branch.relations.size() == 1) {
+                const auto found = schemas.find(branch.relations.front());
+                if (found != schemas.end()) {
+                  std::vector<NamedExpression> cols;
+                  cols.reserve(found->second.ColumnCount());
+                  for (size_t i = 0; i < found->second.ColumnCount(); ++i) {
+                    ColumnName cn = found->second.GetColumn(i).Name();
+                    if (cn.schema.empty()) {
+                      cn.schema = branch.relations.front();
+                    }
+                    cols.emplace_back(cn.name, ColumnValueExp(cn));
+                  }
+                  return cols;
+                }
+              }
+              return std::nullopt;
+            };
+            std::optional<std::vector<std::string>> out_names;
+            if (setop.output_schema.ColumnCount() > 0) {
+              out_names.emplace();
+              for (size_t i = 0; i < setop.output_schema.ColumnCount(); ++i) {
+                out_names->push_back(
+                    setop.output_schema.GetColumn(i).Name().name);
+              }
+            } else if (!setop.target_list.empty()) {
+              out_names.emplace();
+              for (const auto& t : setop.target_list) {
+                out_names->push_back(t.name);
+              }
+            } else if (const auto b0 =
+                           branch_cols(memo.Get(setop.children[0]))) {
+              out_names.emplace();
+              for (const auto& t : *b0) {
+                out_names->push_back(t.name);
+              }
+            }
+
             std::vector<GroupId> projected_children;
             projected_children.reserve(setop.children.size());
             bool cycle = false;
             for (const GroupId child : setop.children) {
+              std::vector<NamedExpression> child_targets =
+                  expression.target_list;
+              if (out_names.has_value()) {
+                const auto bo = branch_cols(memo.Get(child));
+                if (!bo.has_value() || bo->size() != out_names->size()) {
+                  cycle = true;
+                  break;
+                }
+                bool ok = true;
+                auto remap = [&](auto& self,  // NOLINT(misc-no-recursion)
+                                 const Expression& node) -> Expression {
+                  if (!ok || !node) {
+                    return node;
+                  }
+                  if (node->Type() == TypeTag::kColumnValue) {
+                    const ColumnName& col =
+                        node->AsColumnValue().GetColumnName();
+                    std::optional<size_t> pos;
+                    for (size_t i = 0; i < out_names->size(); ++i) {
+                      if (IdentifierEquals((*out_names)[i], col.name)) {
+                        if (pos.has_value()) {
+                          ok = false;
+                          return node;
+                        }
+                        pos = i;
+                      }
+                    }
+                    if (!pos.has_value() || !(*bo)[*pos].expression) {
+                      ok = false;
+                      return node;
+                    }
+                    return (*bo)[*pos].expression;
+                  }
+                  std::vector<Expression> kids = ExpressionChildren(node);
+                  if (kids.empty()) {
+                    return node;
+                  }
+                  for (Expression& k : kids) {
+                    k = self(self, k);
+                  }
+                  return WithExpressionChildren(node, std::move(kids));
+                };
+                for (NamedExpression& target : child_targets) {
+                  target.expression = remap(remap, target.expression);
+                  if (!ok) {
+                    break;
+                  }
+                }
+                if (!ok) {
+                  cycle = true;
+                  break;
+                }
+              }
               const GroupId projected = memo.EnsureDerivedGroup(
                   memo.Get(child).relations,
                   "setop-projection:" + std::to_string(child) + ":" +
-                      TargetListFingerprint(expression.target_list));
+                      TargetListFingerprint(child_targets));
               if (projected == child || projected == group) {
                 cycle = true;
                 break;
@@ -3667,7 +4182,7 @@ const RuleSet& RuleSet::Default() {
                   projected,
                   LogicalExpression{.operation = LogicalOperator::kProjection,
                                     .children = {child},
-                                    .target_list = expression.target_list});
+                                    .target_list = std::move(child_targets)});
               projected_children.push_back(projected);
             }
             if (cycle) {
@@ -4159,10 +4674,35 @@ const RuleSet& RuleSet::Default() {
             if (memo.Get(input).tag.starts_with("sel-below-agg:")) {
               continue;
             }
-            std::vector<NamedExpression> grouping =
-                GroupingOutputs(aggregation.target_list);
-            grouping.reserve(grouping.size() +
-                             aggregation.grouping_sets.size());
+            // Only targets whose columns all belong to `grouping_sets` are safe
+            // to filter before grouping; arbitrary aggregate-free targets on
+            // functional expressions or ungrouped columns are not.
+            std::vector<ColumnName> group_key_cols;
+            for (const Expression& key : aggregation.grouping_sets) {
+              if (key && key->Type() == TypeTag::kColumnValue) {
+                group_key_cols.push_back(key->AsColumnValue().GetColumnName());
+              }
+            }
+            std::vector<NamedExpression> grouping;
+            for (const NamedExpression& out :
+                 GroupingOutputs(aggregation.target_list)) {
+              if (!out.expression) {
+                continue;
+              }
+              const auto touched = out.expression->TouchedColumns();
+              const bool covered_by_grouping_sets =
+                  !touched.empty() &&
+                  std::ranges::all_of(touched, [&](const ColumnName& tc) {
+                    return std::ranges::any_of(
+                        group_key_cols, [&](const ColumnName& gc) {
+                          return SameColumnReference(tc, gc);
+                        });
+                  });
+              if (covered_by_grouping_sets) {
+                grouping.push_back(out);
+              }
+            }
+            grouping.reserve(grouping.size() + group_key_cols.size());
             for (const Expression& key : aggregation.grouping_sets) {
               if (key && key->Type() == TypeTag::kColumnValue) {
                 const ColumnName& col = key->AsColumnValue().GetColumnName();
@@ -4181,9 +4721,15 @@ const RuleSet& RuleSet::Default() {
             pushed.reserve(conjuncts.size());
             residual.reserve(conjuncts.size());
             for (const Expression& conjunct : conjuncts) {
+              if (!conjunct || !SafeToReduceEvaluationCount(conjunct)) {
+                residual.push_back(conjunct);
+                continue;
+              }
               std::optional<Expression> rewritten =
                   RewriteThroughOutputs(conjunct, grouping);
-              if (rewritten && !ContainsAggregate(*rewritten)) {
+              if (rewritten && !ContainsAggregate(*rewritten) &&
+                  SafePlannerExpression(memo, *rewritten) &&
+                  CollationOfExpression(*rewritten) == Collation::kNone) {
                 pushed.push_back(*rewritten);
               } else {
                 residual.push_back(conjunct);
@@ -6031,6 +6577,13 @@ const RuleSet& RuleSet::Default() {
           if (!ColumnIsDeclaredNonNull(memo, r1, ColumnName("", *unique_key))) {
             return;
           }
+          // DOUBLE keys containing NaN fail `NaN = NaN` in the inner join
+          // while surviving in the single scan.
+          if (const std::optional<ValueType> key_type =
+                  ResolveMemoColumnType(memo, ColumnName(r1, *unique_key));
+              key_type.has_value() && *key_type == ValueType::kDouble) {
+            return;
+          }
           // The replacement is a single scan of the left table: the join's
           // own target list must not reference the eliminated right side.
           for (const NamedExpression& target : expression.target_list) {
@@ -6053,12 +6606,35 @@ const RuleSet& RuleSet::Default() {
             }
           }
 
-          memo.AddExpression(
-              group,
-              LogicalExpression{.operation = LogicalOperator::kScan,
-                                .table = t1,
-                                .target_list = expression.target_list,
-                                .output_schema = expression.output_schema});
+          if (!left_group.filter) {
+            memo.AddExpression(
+                group,
+                LogicalExpression{.operation = LogicalOperator::kScan,
+                                  .table = t1,
+                                  .target_list = expression.target_list,
+                                  .output_schema = expression.output_schema});
+          } else {
+            const GroupId scan_group = memo.EnsureDerivedGroup(
+                memo.Get(group).relations,
+                "self_join_scan:" + t1 + ":" +
+                    ExpressionIdentity(left_group.filter));
+            if (scan_group == group) {
+              return;
+            }
+            memo.AddExpression(
+                scan_group,
+                LogicalExpression{.operation = LogicalOperator::kScan,
+                                  .table = t1,
+                                  .target_list = expression.target_list,
+                                  .output_schema = expression.output_schema});
+            memo.AddExpression(
+                group,
+                LogicalExpression{.operation = LogicalOperator::kSelection,
+                                  .children = {scan_group},
+                                  .predicate = left_group.filter,
+                                  .target_list = expression.target_list,
+                                  .output_schema = expression.output_schema});
+          }
         },
         LogicalOperator::kJoin));
 
@@ -6082,13 +6658,16 @@ const RuleSet& RuleSet::Default() {
           const GroupId right_id = bindings.at("right");
           const Group& left_group = memo.Get(left_id);
           const Group& right_group = memo.Get(right_id);
+          if (right_group.relations.size() != 1 ||
+              UnionRelations(left_group.relations, right_group.relations) !=
+                  memo.Get(group).relations) {
+            return;
+          }
           if (expression.predicate) {
             std::string r_left = left_group.relations.empty()
                                      ? ""
                                      : left_group.relations.front();
-            std::string r_right = right_group.relations.empty()
-                                      ? ""
-                                      : right_group.relations.front();
+            std::string r_right = right_group.relations.front();
             if (SingleUniqueKeyEquality(memo, *expression.predicate, r_left,
                                         r_right, r_right)) {
               memo.AddExpression(
@@ -6175,8 +6754,12 @@ const RuleSet& RuleSet::Default() {
                   const ColumnName& col =
                       child->AsColumnValue().GetColumnName();
                   if (!col.schema.empty() && right_rels.contains(col.schema)) {
+                    const auto& right_group = memo.Get(right_id);
                     const bool not_null_in_match =
-                        ColumnIsDeclaredNonNull(memo, col.schema, col) ||
+                        right_group.logical_properties.IsNotNull(
+                            col.ToString()) ||
+                        (right_group.relations.size() == 1 &&
+                         ColumnIsDeclaredNonNull(memo, col.schema, col)) ||
                         (join_expr.predicate && *join_expr.predicate &&
                          ExpressionRejectsNullsWhere(
                              *join_expr.predicate,
@@ -6737,42 +7320,54 @@ const RuleSet& RuleSet::Default() {
                 partition_cols.push_back(p->AsColumnValue().GetColumnName());
               }
             }
-            // Every WindowFunctionCallExpression in `target_list` must also
-            // partition by any column we push on; node-level `partition_by`
-            // alone is insufficient on mixed-spec kWindow nodes before
-            // `split_window` runs.
+            // Every WindowFunctionCallExpression anywhere inside `target_list`
+            // (including compound targets such as `ROW_NUMBER() OVER (...) +
+            // 1`) must also partition by any column we push on; node-level
+            // `partition_by` alone is insufficient on mixed-spec kWindow nodes.
             bool all_calls_valid = true;
+            auto check_calls = [&](auto& self,  // NOLINT(misc-no-recursion)
+                                   const Expression& expr) -> void {
+              if (!all_calls_valid || !expr) {
+                return;
+              }
+              if (expr->Type() == TypeTag::kWindowFunctionExp) {
+                const auto& call = expr->AsWindowFunctionCallExpression();
+                std::vector<ColumnName> call_cols;
+                call_cols.reserve(call.partition_by.size());
+                for (const Expression& kp : call.partition_by) {
+                  if (kp && kp->Type() == TypeTag::kColumnValue) {
+                    call_cols.push_back(kp->AsColumnValue().GetColumnName());
+                  }
+                }
+                std::erase_if(partition_cols, [&](const ColumnName& cand) {
+                  return !std::ranges::any_of(
+                      call_cols, [&](const ColumnName& cc) {
+                        return SameColumnReference(cand, cc);
+                      });
+                });
+                return;
+              }
+              for (const Expression& child : ExpressionChildren(expr)) {
+                self(self, child);
+              }
+            };
             for (const NamedExpression& target : win_expr.target_list) {
               if (!target.expression) {
                 all_calls_valid = false;
                 break;
               }
-              if (target.expression->Type() != TypeTag::kWindowFunctionExp) {
-                continue;
+              check_calls(check_calls, target.expression);
+              if (!all_calls_valid) {
+                break;
               }
-              const auto& call =
-                  target.expression->AsWindowFunctionCallExpression();
-              std::vector<ColumnName> call_cols;
-              call_cols.reserve(call.partition_by.size());
-              for (const Expression& kp : call.partition_by) {
-                if (kp && kp->Type() == TypeTag::kColumnValue) {
-                  call_cols.push_back(kp->AsColumnValue().GetColumnName());
-                }
-              }
-              std::erase_if(partition_cols, [&](const ColumnName& cand) {
-                return !std::ranges::any_of(
-                    call_cols, [&](const ColumnName& cc) {
-                      return SameColumnReference(cand, cc);
-                    });
-              });
             }
             if (!all_calls_valid || partition_cols.empty()) {
               continue;
             }
 
-            std::unordered_set<std::string> window_outputs;
+            std::unordered_set<std::string> window_outputs_lower;
             for (const NamedExpression& target : win_expr.target_list) {
-              window_outputs.insert(target.name);
+              window_outputs_lower.insert(AsciiToLower(target.name));
             }
 
             const auto push_conjuncts = SplitConjuncts(*expression.predicate);
@@ -6794,7 +7389,8 @@ const RuleSet& RuleSet::Default() {
                     partition_cols, [&](const ColumnName& partition) {
                       return SameColumnReference(col, partition);
                     });
-                if (window_outputs.contains(col.name) || !in_partition) {
+                if (window_outputs_lower.contains(AsciiToLower(col.name)) ||
+                    !in_partition) {
                   can_push = false;
                   break;
                 }
@@ -7054,11 +7650,23 @@ const RuleSet& RuleSet::Default() {
               continue;
             }
 
+            const auto& group_rels = memo.Get(group).relations;
+            const auto rels_disjoint = [](const std::vector<std::string>& lhs,
+                                          const std::vector<std::string>& rhs) {
+              return std::ranges::none_of(lhs, [&](const std::string& l) {
+                return std::ranges::find(rhs, l) != rhs.end();
+              });
+            };
             if (touches_a && !touches_b) {
+              const std::vector<std::string> ac_rels =
+                  UnionRelations(a_rels, c_rels);
+              if (!rels_disjoint(ac_rels, b_rels) ||
+                  UnionRelations(ac_rels, b_rels) != group_rels) {
+                continue;
+              }
               const GroupId ac_group = memo.EnsureDerivedGroup(
-                  UnionRelations(a_rels, c_rels),
-                  "semi_inner_push_ac:" + GroupIdsTag({a_id, c_id}) +
-                      PredicateTag(expression.predicate));
+                  ac_rels, "semi_inner_push_ac:" + GroupIdsTag({a_id, c_id}) +
+                               PredicateTag(expression.predicate));
               if (ac_group == group || ac_group == a_id || ac_group == c_id) {
                 continue;
               }
@@ -7076,10 +7684,15 @@ const RuleSet& RuleSet::Default() {
                                     .target_list = expression.target_list,
                                     .output_schema = expression.output_schema});
             } else if (touches_b && !touches_a) {
+              const std::vector<std::string> bc_rels =
+                  UnionRelations(b_rels, c_rels);
+              if (!rels_disjoint(a_rels, bc_rels) ||
+                  UnionRelations(a_rels, bc_rels) != group_rels) {
+                continue;
+              }
               const GroupId bc_group = memo.EnsureDerivedGroup(
-                  UnionRelations(b_rels, c_rels),
-                  "semi_inner_push_bc:" + GroupIdsTag({b_id, c_id}) +
-                      PredicateTag(expression.predicate));
+                  bc_rels, "semi_inner_push_bc:" + GroupIdsTag({b_id, c_id}) +
+                               PredicateTag(expression.predicate));
               if (bc_group == group || bc_group == b_id || bc_group == c_id) {
                 continue;
               }
@@ -7407,8 +8020,7 @@ const RuleSet& RuleSet::Default() {
                 break;
               }
               for (const Expression& arg : call.args) {
-                if (!arg || !SafeToReduceEvaluationCount(arg) ||
-                    !ExpressionCannotThrowForPlanner(arg)) {
+                if (!arg || !SafePlannerExpression(memo, arg)) {
                   ok = false;
                   break;
                 }
@@ -7600,12 +8212,8 @@ const RuleSet& RuleSet::Default() {
               }
               case TypeTag::kFunctionCallExp: {
                 const auto& fn = expr->AsFunctionCallExpression();
-                if (IdentifierEquals(fn.FuncName(), "rand") ||
-                    IdentifierEquals(fn.FuncName(), "random") ||
-                    IdentifierEquals(fn.FuncName(), "now") ||
-                    IdentifierEquals(fn.FuncName(), "current_timestamp") ||
-                    IdentifierEquals(fn.FuncName(), "uuid") ||
-                    IdentifierEquals(fn.FuncName(), "generate_uuid")) {
+                if (GetFunctionVolatility(fn.FuncName()) !=
+                    Volatility::kImmutable) {
                   return false;
                 }
                 return std::ranges::all_of(

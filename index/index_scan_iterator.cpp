@@ -43,21 +43,28 @@
 namespace tinylamb {
 namespace {
 
-std::string EncodeParts(const std::vector<Value>& parts) {
+std::string EncodeParts(const std::vector<Value>& parts,
+                        size_t* encoded_count = nullptr) {
   std::string encoded;
+  size_t count = 0;
   for (const Value& value : parts) {
     if (value.IsNull()) {
       break;
     }
     encoded += value.EncodeMemcomparableFormat();
+    ++count;
+  }
+  if (encoded_count != nullptr) {
+    *encoded_count = count;
   }
   return encoded;
 }
 
 std::string EncodeEndParts(const Index& index,
                            const std::vector<Value>& parts) {
-  std::string encoded = EncodeParts(parts);
-  if (!encoded.empty() && parts.size() < index.sc_.key_.size()) {
+  size_t encoded_count = 0;
+  std::string encoded = EncodeParts(parts, &encoded_count);
+  if (!encoded.empty() && encoded_count < index.sc_.key_.size()) {
     encoded.push_back(static_cast<char>(0xff));
   }
   return encoded;
@@ -747,10 +754,19 @@ IteratorBase& IndexScanIterator::operator++() {
     ++iter_;
     entry_loaded_ = false;
   } else {
-    if (resolve_head_ && !ReloadResolveHeadValueList()) {
-      return *this;
+    if (resolve_head_) {
+      const RowPosition previous_pos = pos_;
+      if (!ReloadResolveHeadValueList()) {
+        return *this;
+      }
+      const auto it = std::ranges::find_if(
+          value_list_, [&](const auto& v) { return v.pos == previous_pos; });
+      if (it != value_list_.end()) {
+        value_offset_ = static_cast<int64_t>((it - value_list_.begin()) + 1);
+      }
+    } else {
+      ++value_offset_;
     }
-    ++value_offset_;
     if (std::cmp_less_equal(value_list_.size(), value_offset_)) {
       ++iter_;
       entry_loaded_ = false;
@@ -799,8 +815,16 @@ IteratorBase& IndexScanIterator::operator--() {
     --iter_;
     entry_loaded_ = false;
   } else {
-    if (resolve_head_ && !ReloadResolveHeadValueList()) {
-      return *this;
+    if (resolve_head_) {
+      const RowPosition previous_pos = pos_;
+      if (!ReloadResolveHeadValueList()) {
+        return *this;
+      }
+      const auto it = std::ranges::find_if(
+          value_list_, [&](const auto& v) { return v.pos == previous_pos; });
+      if (it != value_list_.end()) {
+        value_offset_ = static_cast<int64_t>(it - value_list_.begin());
+      }
     }
     if (0 < value_offset_) {
       --value_offset_;
@@ -810,7 +834,7 @@ IteratorBase& IndexScanIterator::operator--() {
           entry_loaded_ = false;
           value_offset_ = -1;
         } else {
-          value_offset_ = static_cast<int>(value_list_.size()) - 1;
+          value_offset_ = static_cast<int64_t>(value_list_.size()) - 1;
         }
       }
     } else {

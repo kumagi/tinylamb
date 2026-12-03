@@ -29,6 +29,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -1497,9 +1498,12 @@ TEST(ExpressionRewriteTest, WildcardFreeLikeBecomesEquality) {
                           ConstantValueExp(Value("abc")));
   rewritten = rewrite(not_like_exact);
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
-  EXPECT_EQ(
-      rewritten->AsBinaryExpression().Op(),
-      BinaryOperation::kNotLike);  // The column may carry an INTERVAL tag.
+  EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kNotEquals);
+  EXPECT_EQ(ExpressionRewriter(ExpressionRuleSet::Default())
+                .Rewrite(not_like_exact)
+                ->AsBinaryExpression()
+                .Op(),
+            BinaryOperation::kNotLike);
 
   // Wildcards keep the LIKE operator.
   Expression like_percent =
@@ -2335,13 +2339,15 @@ TEST(ExpressionRewriteTest, ShortPassCapReturnsLastFormWithoutThrowing) {
 }
 
 TEST(ExpressionRewriteTest, RegexpPrefixExtraction) {
+  Schema schema("t", {Column("str", ValueType::kVarChar)});
   ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
 
   Expression str = ColumnValueExp("str");
 
-  // REGEXP_CONTAINS(str, '^abc.*') -> str LIKE 'abc%'
+  // REGEXP_CONTAINS(str, '^abc') -> str LIKE 'abc%'
   Expression fn1 = FunctionCallExp("regexp_contains",
-                                   {str, ConstantValueExp(Value("^abc.*"))});
+                                   {str, ConstantValueExp(Value("^abc"))});
   Expression rewritten1 = rewriter.Rewrite(fn1);
   ASSERT_EQ(rewritten1->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(rewritten1->AsBinaryExpression().Op(), BinaryOperation::kLike);
@@ -2370,20 +2376,21 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtraction) {
       rewritten3->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
       Value("test"));
 
-  // REGEXP_MATCH(str, '^test.*') -> str LIKE 'test%': under full-match
-  // semantics '.*' consumes any suffix, so the literal prefix is a prefix.
+  // Patterns with `.*` (`^test.*`, `^abc.*$`) must stay untouched because `.`
+  // refuses '\n' while SQL LIKE `%` matches newlines.
   Expression fn4 = FunctionCallExp("regexp_match",
                                    {str, ConstantValueExp(Value("^test.*"))});
-  Expression rewritten4 = rewriter.Rewrite(fn4);
-  ASSERT_EQ(rewritten4->Type(), TypeTag::kBinaryExp);
-  EXPECT_EQ(rewritten4->AsBinaryExpression().Op(), BinaryOperation::kLike);
-  EXPECT_EQ(
-      rewritten4->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
-      Value("test%"));
+  EXPECT_EQ(rewriter.Rewrite(fn4)->ToString(), fn4->ToString());
+  Expression fn5 = FunctionCallExp("regexp_contains",
+                                   {str, ConstantValueExp(Value("^abc.*$"))});
+  EXPECT_EQ(rewriter.Rewrite(fn5)->ToString(), fn5->ToString());
 }
 
 TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
+  Schema str_schema("t", {Column("str", ValueType::kVarChar)});
   ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&str_schema);
+  ExpressionRewriter schemaless_rewriter(ExpressionRuleSet::Default());
   Expression str = ColumnValueExp("str");
 
   auto assert_untouched = [&](const Expression& input) {
@@ -2391,6 +2398,12 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
     EXPECT_EQ(rewritten->ToString(), input->ToString())
         << "regexp call must not be rewritten: " << *rewritten;
   };
+
+  // Without an active schema, column inputs must stay untouched.
+  Expression no_schema_call = FunctionCallExp(
+      "regexp_contains", {str, ConstantValueExp(Value("^abc"))});
+  EXPECT_EQ(schemaless_rewriter.Rewrite(no_schema_call)->ToString(),
+            no_schema_call->ToString());
 
   // Brace-wrapped struct-shaped strings compare field-wise (ignoring
   // whitespace) under `=` via StructJsonCompare, whereas REGEXP_MATCH /
@@ -2403,15 +2416,15 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
   // '%' is literal in the regex but a wildcard in LIKE: '50%' + '%' would
   // match "50abc" where ^50%.* does not.
   assert_untouched(FunctionCallExp("regexp_contains",
-                                   {str, ConstantValueExp(Value("^50%.*"))}));
+                                   {str, ConstantValueExp(Value("^50%"))}));
   // '_' is literal in the regex but a single-char wildcard in LIKE.
   assert_untouched(FunctionCallExp("regexp_contains",
                                    {str, ConstantValueExp(Value("^a_b"))}));
   assert_untouched(FunctionCallExp("regexp_match",
                                    {str, ConstantValueExp(Value("^a_b.*"))}));
   // '\' is literal in the regex (written as \\) but an escape char in LIKE.
-  assert_untouched(FunctionCallExp(
-      "regexp_contains", {str, ConstantValueExp(Value("^a\\\\b.*"))}));
+  assert_untouched(FunctionCallExp("regexp_contains",
+                                   {str, ConstantValueExp(Value("^a\\\\b"))}));
 
   // With a schema, non-VARCHAR columns must not be rewritten to LIKE (LIKE
   // rejects non-VARCHAR operands while REGEXP_CONTAINS stringifies them).
@@ -2425,7 +2438,7 @@ TEST(ExpressionRewriteTest, RegexpPrefixExtractionRefusesUnsafeRewrites) {
             int_regexp->ToString());
   Expression str_regexp =
       FunctionCallExp("regexp_contains",
-                      {ColumnValueExp("s"), ConstantValueExp(Value("^abc.*"))});
+                      {ColumnValueExp("s"), ConstantValueExp(Value("^abc"))});
   Expression str_rewritten = typed_rewriter.Rewrite(str_regexp);
   ASSERT_EQ(str_rewritten->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(str_rewritten->AsBinaryExpression().Op(), BinaryOperation::kLike);
@@ -2796,11 +2809,21 @@ TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
   ASSERT_EQ(rewritten_arrays->Type(), TypeTag::kArrayExp);
   EXPECT_EQ(rewritten_arrays->AsArrayExpression().Elements().size(), 4);
 
-  // array_concat(a, []) -> a
+  // array_concat(a, []) -> a when `a` is schema-proven ARRAY, while unknown
+  // or non-array operands keep the call so type errors are preserved.
   Expression empty_arr = ArrayExpressionExp({}, "INT64");
   Expression concat_empty = FunctionCallExp("array_concat", {a, empty_arr});
-  Expression rewritten_empty = rewriter.Rewrite(concat_empty);
-  EXPECT_EQ(rewritten_empty->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(rewriter.Rewrite(concat_empty)->Type(), TypeTag::kFunctionCallExp);
+  Schema arr_schema(
+      "t", {Column("a", ValueType::kArray), Column("n", ValueType::kInt64)});
+  ExpressionRewriter typed_rewriter(ExpressionRuleSet::Default());
+  typed_rewriter.set_schema(&arr_schema);
+  EXPECT_EQ(typed_rewriter.Rewrite(concat_empty)->Type(),
+            TypeTag::kColumnValue);
+  Expression concat_non_array =
+      FunctionCallExp("array_concat", {ColumnValueExp("n"), empty_arr});
+  EXPECT_EQ(typed_rewriter.Rewrite(concat_non_array)->Type(),
+            TypeTag::kFunctionCallExp);
 
   // array_flatten([[1, 2], [3, 4]]) -> [1, 2, 3, 4]
   Expression nested_array = ArrayExpressionExp({arr1, arr2}, "ARRAY<INT64>");
@@ -3753,6 +3776,123 @@ TEST(ExpressionRewriteTest, SimplifyCasePreservesDateAndVarcharNullType) {
   ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
   EXPECT_EQ(actual.type, expected.type);
   EXPECT_EQ(actual, expected);
+}
+
+TEST(ExpressionRewriteTest, CaseInAndNotCaseAndExtractWindowAndUnsignedGuards) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "s", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate),
+            u_col});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
+  const int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  const Expression mixed_case = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        ConstantValueExp(Value(kMaxI64))}},
+      ConstantValueExp(Value(1.0)));
+  const Expression case_in =
+      InExpressionExp(mixed_case, {ConstantValueExp(Value(kMaxI64 - 1))});
+  const Row r({Value(int64_t{1}), Value(1.0), Value("2024-01-01"),
+               Value::Date("2024-01-01"), Value(int64_t{0}).WithUnsigned()});
+  EXPECT_EQ(rewriter.Rewrite(case_in)->TryEvaluate(r, schema).MoveValue(),
+            case_in->TryEvaluate(r, schema).MoveValue());
+
+  const Expression not_case = UnaryExpressionExp(
+      CaseExpressionExp({{ColumnValueExp("i"), ConstantValueExp(Value(2))}},
+                        ConstantValueExp(Value(0))),
+      UnaryOperation::kNot);
+  EXPECT_EQ(rewriter.Rewrite(not_case)->Type(), TypeTag::kUnaryExp);
+
+  const Expression cast_date_like = BinaryExpressionExp(
+      CastExpressionExp(ColumnValueExp("s"), "DATE"), BinaryOperation::kLike,
+      ConstantValueExp(Value("2024-01-01")));
+  EXPECT_EQ(rewriter.Rewrite(cast_date_like)->AsBinaryExpression().Op(),
+            BinaryOperation::kLike);
+
+  const Expression u_mul_zero =
+      BinaryExpressionExp(ColumnValueExp("u"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{0})));
+  const auto typed_rewritten = RewriteTypedArithmetic(u_mul_zero, schema);
+  EXPECT_EQ(typed_rewritten->Type(), TypeTag::kBinaryExp);
+
+  auto make_win = [](bool ignore_nulls, const Expression& filter) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = "FIRST_VALUE";
+    w->args = {ColumnValueExp("i")};
+    w->respect_nulls = !ignore_nulls;
+    w->ignore_nulls = ignore_nulls;
+    w->where_filter = filter;
+    return Expression(std::move(w));
+  };
+  size_t counter = 0;
+  std::unordered_map<std::string, size_t> dedup;
+  const Expression two_wins = BinaryExpressionExp(
+      make_win(true, ConstantValueExp(Value(true))), BinaryOperation::kAdd,
+      make_win(false, ConstantValueExp(Value(false))));
+  const auto extracted = ExtractWindowCalls(two_wins, &counter, &dedup);
+  ASSERT_TRUE(extracted.has_value());
+  EXPECT_EQ(extracted->second.size(), 2U);
+
+  auto nested = std::make_shared<WindowFunctionCallExpression>();
+  nested->function = "SUM";
+  nested->args = {FunctionCallExp("abs", {make_win(true, nullptr)})};
+  EXPECT_FALSE(ExtractWindowCalls(nested, &counter, &dedup).has_value());
+}
+
+TEST(ExpressionRewriteTest, SchemaBoundTypeAndTypedArithmeticCoverBranches) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "s", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate),
+            u_col});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
+  const std::vector<Expression> exprs = {
+      UnaryExpressionExp(ColumnValueExp("i"), UnaryOperation::kMinus),
+      BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kAdd,
+                          ColumnValueExp("d")),
+      InExpressionExp(ColumnValueExp("i"),
+                      {ConstantValueExp(Value(1)), ConstantValueExp(Value(2))}),
+      CaseExpressionExp(
+          {{BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
+                                ConstantValueExp(Value(1))),
+            ColumnValueExp("d")}},
+          ColumnValueExp("i")),
+      CastExpressionExp(ConstantValueExp(Value(int64_t{42})), "DOUBLE"),
+      FunctionCallExp("extract_year", {ColumnValueExp("dt")}),
+      FunctionCallExp("extract_month",
+                      {ConstantValueExp(Value::Date("2026-05-01"))}),
+      FunctionCallExp("extract_day", {ColumnValueExp("dt")}),
+      FunctionCallExp("extract_quarter", {ColumnValueExp("dt")}),
+      FunctionCallExp("extract_dayofweek", {ColumnValueExp("dt")}),
+      FunctionCallExp("extract_dayofyear", {ColumnValueExp("dt")}),
+      IntervalExpressionExp(int64_t{2}, "DAY"),
+  };
+  for (const Expression& expr : exprs) {
+    EXPECT_TRUE(rewriter.Rewrite(expr) != nullptr);
+  }
+
+  for (const Expression& arith : {
+           BinaryExpressionExp(
+               BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kAdd,
+                                   ConstantValueExp(Value(int64_t{5}))),
+               BinaryOperation::kSubtract, ConstantValueExp(Value(int64_t{5}))),
+           BinaryExpressionExp(
+               BinaryExpressionExp(ColumnValueExp("i"),
+                                   BinaryOperation::kMultiply,
+                                   ConstantValueExp(Value(int64_t{1}))),
+               BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{0}))),
+           BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kSubtract,
+                               ColumnValueExp("i")),
+       }) {
+    EXPECT_TRUE(RewriteTypedArithmetic(arith, schema) != nullptr);
+  }
 }
 
 }  // namespace tinylamb

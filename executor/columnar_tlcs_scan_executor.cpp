@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/columnar_tlcs_scan_executor.hpp"
 
 #include <algorithm>
@@ -24,6 +23,7 @@
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -654,7 +654,8 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
       //   lean/TinylambOpt/ResearchProofs/StorageExecution/DerivedZonesA.lean
       //     (Product.DominatedTop)
       //   lean/TinylambOpt/ResearchProofs/StorageExecution/OrderedFootersA.lean
-      //     (MonotoneBreaks.SortingCertificate, MonotoneBreaks.ParallelMergeFree)
+      //     (MonotoneBreaks.SortingCertificate,
+      //     MonotoneBreaks.ParallelMergeFree)
       auto double_order_key = [](double d) noexcept -> uint64_t {
         const auto bits = std::bit_cast<uint64_t>(d);
         return (bits >> 63U) != 0U ? ~bits : (bits ^ (uint64_t{1} << 63U));
@@ -1343,7 +1344,8 @@ bool TryBuildDirectColumnarScanSpec(
     const std::vector<OocSortSink::KeySpec>& sort_keys, bool has_limit,
     size_t limit, size_t offset, size_t visible_columns,
     DirectColumnarScanSpec* out) {
-  static const bool dbg = ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr;
+  static const bool dbg =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_TLCS") != nullptr;
   auto dbg_bail = [&](const char* why) -> bool {
     if (dbg) {
       (void)std::fprintf(stderr, "[TLCS-SCAN-BAIL] %s\n", why);

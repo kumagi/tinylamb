@@ -67,11 +67,11 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr ||
       !statement.GroupBy().empty() || statement.IsGroupAll() ||
-      statement.Having() || statement.Distinct() || statement.HasDistinctOn() ||
-      statement.WithTies() || statement.AsStruct() || statement.ForUpdate() ||
-      !statement.HasLimit() || statement.Limit() > 4096 ||
-      statement.Offset() > 1024 || statement.OrderBy().size() != 1 ||
-      statement.Sources().size() != 1 ||
+      statement.Having() || statement.Qualify() || statement.Distinct() ||
+      statement.HasDistinctOn() || statement.WithTies() ||
+      statement.AsStruct() || statement.ForUpdate() || !statement.HasLimit() ||
+      statement.Limit() > 4096 || statement.Offset() > 1024 ||
+      statement.OrderBy().size() != 1 || statement.Sources().size() != 1 ||
       StatementContainsVolatileFunction(statement) ||
       HasWindowFunctions(statement)) {
     return std::optional<Relation>{};
@@ -93,7 +93,7 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
   auto resolve_slot = [&](const ColumnName& cn) -> std::optional<slot_t> {
     if (!cn.schema.empty()) {
       const std::string sc = AsciiToLower(cn.schema);
-      if (sc != alias && sc != tbl_lc) {
+      if (!src.alias.empty() ? sc != alias : sc != tbl_lc) {
         return std::nullopt;
       }
     }
@@ -117,6 +117,18 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
               .expression->AsColumnValue()
               .GetColumnName()
               .name == "*" &&
+      (statement.SelectList()[0]
+           .expression->AsColumnValue()
+           .GetColumnName()
+           .schema.empty() ||
+       (!src.alias.empty() ? AsciiToLower(statement.SelectList()[0]
+                                              .expression->AsColumnValue()
+                                              .GetColumnName()
+                                              .schema) == alias
+                           : AsciiToLower(statement.SelectList()[0]
+                                              .expression->AsColumnValue()
+                                              .GetColumnName()
+                                              .schema) == tbl_lc)) &&
       statement.SelectList()[0].star_modifiers == nullptr;
   if (is_star) {
     out_slots.reserve(schema.ColumnCount());
@@ -184,7 +196,7 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
   const bool nulls_first = ob0.nulls_first.value_or(asc);
   const bool ord_is_str = (ord_type == ValueType::kVarChar);
   auto compare_str = [](std::string_view a, std::string_view b) -> int {
-    return CompareForOrderBy(Value(std::string(a)), Value(std::string(b)));
+    return CompareVarCharForOrderBy(a, b, /*case_insensitive=*/false);
   };
 
   // Parse simple WHERE predicates (LIKE '%needle%', =, <>, <, <=, >, >=).
@@ -223,7 +235,10 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
         auto sl = resolve_slot(be.Left()->AsColumnValue().GetColumnName());
         const Value& pat_v = be.Right()->AsConstantValue().GetValue();
         if (!sl || schema.GetColumn(*sl).Type() != ValueType::kVarChar ||
-            pat_v.IsNull() || pat_v.type != ValueType::kVarChar) {
+            schema.GetColumn(*sl).IsInterval() ||
+            schema.GetColumn(*sl).GetTextDomain() == TextDomain::kTimestamp ||
+            pat_v.IsNull() || pat_v.type != ValueType::kVarChar ||
+            pat_v.IsInterval() || pat_v.Collation() != 0) {
           return std::optional<Relation>{};
         }
         const std::string_view pat = pat_v.value.varchar_value;
@@ -279,6 +294,11 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       }
       const ValueType ct = schema.GetColumn(*sl).Type();
       if (ct == ValueType::kVarChar && lv.type == ValueType::kVarChar) {
+        if (schema.GetColumn(*sl).IsInterval() ||
+            schema.GetColumn(*sl).GetTextDomain() == TextDomain::kTimestamp ||
+            lv.IsInterval() || lv.Collation() != 0) {
+          return std::optional<Relation>{};
+        }
         if (op == BinaryOperation::kEquals) {
           preds.push_back(
               SimplePred{.col = *sl,
@@ -757,7 +777,9 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       GetOrBuildLSTableStore(context.txn_, *table,
                              /*allow_lazy_build=*/false, &needed_out,
                              /*allow_block_lazy=*/true);
-  if (!lazy_store || lazy_store->blocks.size() != nb) {
+  if (!lazy_store || lazy_store->blocks.size() != nb ||
+      lazy_store->layout_generation != store->layout_generation ||
+      lazy_store->first_pid != store->first_pid) {
     return std::optional<Relation>{};
   }
   LSTableStore::LazyBlockScratch scratch;

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -3955,28 +3956,28 @@ bool RewriteAffineLinearSumsOneSelect(
       continue;
     }
     const auto i64_min =
-        static_cast<__int128>(std::numeric_limits<int64_t>::min());
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
     const auto i64_max =
-        static_cast<__int128>(std::numeric_limits<int64_t>::max());
-    const auto n = static_cast<__int128>(bounds->row_upper_bound);
-    const auto lo = static_cast<__int128>(bounds->min_val);
-    const auto hi = static_cast<__int128>(bounds->max_val);
-    const __int128 min_neg_sum =
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+    const auto n = static_cast<platform::Int128>(bounds->row_upper_bound);
+    const auto lo = static_cast<platform::Int128>(bounds->min_val);
+    const auto hi = static_cast<platform::Int128>(bounds->max_val);
+    const platform::Int128 min_neg_sum =
         (bounds->non_empty_bounds && lo < 0) ? (n * lo) : 0;
-    const __int128 max_pos_sum =
+    const platform::Int128 max_pos_sum =
         (bounds->non_empty_bounds && hi > 0) ? (n * hi) : 0;
     if (min_neg_sum < i64_min || max_pos_sum > i64_max) {
       continue;
     }
     bool all_ok = true;
     for (const int64_t d64 : deltas) {
-      const auto d = static_cast<__int128>(d64);
+      const auto d = static_cast<platform::Int128>(d64);
       if (bounds->non_empty_bounds && (lo + d < i64_min || lo + d > i64_max ||
                                        hi + d < i64_min || hi + d > i64_max)) {
         all_ok = false;
         break;
       }
-      const __int128 max_shift = d * n;
+      const platform::Int128 max_shift = d * n;
       if (max_shift < i64_min || max_shift > i64_max) {
         all_ok = false;
         break;
@@ -3986,14 +3987,14 @@ bool RewriteAffineLinearSumsOneSelect(
       // adding the sign-split unshifted sums to d*n assumed a fixed sign for
       // n*hi and could both over- and under-estimate the true overflow range
       // when d is negative (or positive) and rows span zero.
-      const __int128 shifted_lo = lo + d;
-      const __int128 shifted_hi = hi + d;
+      const platform::Int128 shifted_lo = lo + d;
+      const platform::Int128 shifted_hi = hi + d;
       // `shifted_hi` can be as large as 2^64 and `n` as large as 2^64, so
-      // their product may exceed signed __int128. Decide overflow by
+      // their product may exceed signed platform::Int128. Decide overflow by
       // division before multiplying instead of multiplying then comparing.
       bool extremes_ok = true;
-      __int128 worst_lo = 0;
-      __int128 worst_hi = 0;
+      platform::Int128 worst_lo = 0;
+      platform::Int128 worst_hi = 0;
       if (bounds->non_empty_bounds && n > 0) {
         if (shifted_lo < 0) {
           if (shifted_lo < i64_min / n) {

@@ -48,9 +48,7 @@ class SortedDistinctRuns {
 
   // Test-only fault injection: makes the next Merge fail before it reads or
   // creates any file, so the strong-guarantee failure path is reproducible.
-  void SetFailNextMergeForTest(bool fail) {
-    fail_next_merge_for_test_ = fail;
-  }
+  void SetFailNextMergeForTest(bool fail) { fail_next_merge_for_test_ = fail; }
 
  private:
   struct CloseFile {

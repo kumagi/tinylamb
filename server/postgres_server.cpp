@@ -326,14 +326,31 @@ std::string_view StripLeadingComments(std::string_view sql) {
   }
 }
 
-std::string UppercaseCommand(std::string_view sql) {
+std::string_view LeadingKeywordSpan(std::string_view sql) {
   sql = StripLeadingComments(sql);
-  const size_t begin = sql.find_first_not_of(" \t\r\n");
-  if (begin == std::string_view::npos) {
+  size_t begin = 0;
+  while (begin < sql.size() &&
+         std::isspace(static_cast<unsigned char>(sql[begin])) != 0) {
+    ++begin;
+  }
+  if (begin >= sql.size()) {
     return {};
   }
-  const size_t end = sql.find_first_of(" \t\r\n", begin);
-  std::string command(sql.substr(begin, end - begin));
+  size_t end = begin;
+  while (end < sql.size() &&
+         (std::isalnum(static_cast<unsigned char>(sql[end])) != 0 ||
+          sql[end] == '_')) {
+    ++end;
+  }
+  if (end == begin) {
+    return sql.substr(begin, 1);
+  }
+  return sql.substr(begin, end - begin);
+}
+
+std::string UppercaseCommand(std::string_view sql) {
+  const std::string_view span = LeadingKeywordSpan(sql);
+  std::string command(span);
   for (char& c : command) {
     c = AsciiToUpper(c);
   }
@@ -351,13 +368,13 @@ bool IsCatalogCommand(std::string_view command) {
 
 bool IsCopyFrom(std::string_view sql) {
   sql = StripLeadingComments(sql);
-  size_t pos = 0;
+  const std::string_view kw = LeadingKeywordSpan(sql);
+  if (kw.empty()) {
+    return false;
+  }
+  size_t pos = static_cast<size_t>(kw.data() - sql.data()) + kw.size();
   while (pos < sql.size() &&
          std::isspace(static_cast<unsigned char>(sql[pos])) != 0) {
-    ++pos;
-  }
-  while (pos < sql.size() &&
-         std::isspace(static_cast<unsigned char>(sql[pos])) == 0) {
     ++pos;
   }
   size_t depth = 0;
@@ -445,12 +462,12 @@ bool IsBeginStatement(std::string_view sql) {
     return false;
   }
   const std::string_view rest = StripLeadingComments(sql);
-  const size_t begin = rest.find_first_not_of(" \t\r\n");
-  const size_t end = rest.find_first_of(" \t\r\n", begin);
-  if (end == std::string_view::npos) {
+  const std::string_view kw = LeadingKeywordSpan(rest);
+  if (kw.empty()) {
     return false;
   }
-  return UppercaseCommand(rest.substr(end)) == "TRANSACTION";
+  const size_t after = static_cast<size_t>(kw.data() - rest.data()) + kw.size();
+  return UppercaseCommand(rest.substr(after)) == "TRANSACTION";
 }
 
 enum class TransactionAccessMode : uint8_t {
@@ -1372,7 +1389,9 @@ class PostgresServer::
         std::chrono::steady_clock::now()};
     std::shared_ptr<ReplySocket> reply_socket{};
     bool reply_send_failed{false};
+    lsn_t reply_durability_target{0};
     std::unique_ptr<ActiveSelectStream> active_stream;
+    std::unique_ptr<TransactionContext> stream_durability_client_txn{};
     // Stream durability wait offloaded from PumpActiveStream so the event loop
     // never blocks on WaitForCommitDurable. Connection state stays owned by
     // the event loop (session remains null); DurabilityWorkerLoop waits for
@@ -1692,6 +1711,9 @@ class PostgresServer::
       return false;
     }
     Client& client = found->second;
+    if (client.output_overflow) {
+      return false;
+    }
     size_t bytes_sent_this_turn = 0;
     while (true) {
       while (client.output_offset < client.output.size()) {
@@ -2596,21 +2618,28 @@ class PostgresServer::
             ctx = owned_txn.get();
           }
           SqlEngine engine(*database_);
-          StatusOr<QueryResult> executed = engine.Execute(*ctx, probe_sql);
-          if (executed.HasValue()) {
-            const QueryResult& result = executed.Value();
-            if (result.Statement() &&
-                *result.Statement() == StatementType::kSelect &&
-                msg.result_formats.size() != result.ColumnNames().size()) {
-              FailExtendedProtocol(
-                  client,
-                  "bind message has " +
-                      std::to_string(msg.result_formats.size()) +
-                      " result formats but query has " +
-                      std::to_string(result.ColumnNames().size()) + " columns",
-                  "08P01");
-              return;
+          bool format_mismatch = false;
+          size_t col_count = 0;
+          {
+            StatusOr<QueryResult> executed = engine.Execute(*ctx, probe_sql);
+            if (executed.HasValue()) {
+              const QueryResult& result = executed.Value();
+              if (result.Statement() &&
+                  *result.Statement() == StatementType::kSelect &&
+                  msg.result_formats.size() != result.ColumnNames().size()) {
+                format_mismatch = true;
+                col_count = result.ColumnNames().size();
+              }
             }
+          }
+          if (format_mismatch) {
+            FailExtendedProtocol(client,
+                                 "bind message has " +
+                                     std::to_string(msg.result_formats.size()) +
+                                     " result formats but query has " +
+                                     std::to_string(col_count) + " columns",
+                                 "08P01");
+            return;
           }
         } catch (...) {
           // Defer non-format probe failures to Describe/Execute.
@@ -2758,21 +2787,32 @@ class PostgresServer::
               client, error, SqlStateForStatus(executed.GetStatus(), "42601"));
           return;
         }
-        QueryResult result = std::move(executed.Value());
-        if (!result.Statement() ||
-            *result.Statement() != StatementType::kSelect) {
+        bool is_select = false;
+        size_t col_count = 0;
+        std::string row_desc_wire;
+        {
+          QueryResult result = std::move(executed.Value());
+          if (result.Statement() &&
+              *result.Statement() == StatementType::kSelect) {
+            is_select = true;
+            col_count = result.ColumnNames().size();
+            if (col_count <= std::numeric_limits<uint16_t>::max()) {
+              row_desc_wire = pgwire::RowDescription(
+                  BuildColumnDescriptions(result.ColumnNames(), Row(),
+                                          col_count, result.ColumnTypes()));
+            }
+          }
+        }
+        if (!is_select) {
           Queue(client, pgwire::NoData());
           return;
         }
-        if (result.ColumnNames().size() >
-            std::numeric_limits<uint16_t>::max()) {
+        if (col_count > std::numeric_limits<uint16_t>::max()) {
           FailExtendedProtocol(
               client, "too many columns for PostgreSQL protocol", "54001");
           return;
         }
-        Queue(client, pgwire::RowDescription(BuildColumnDescriptions(
-                          result.ColumnNames(), Row(),
-                          result.ColumnNames().size(), result.ColumnTypes())));
+        Queue(client, row_desc_wire);
       } catch (const std::exception&) {
         const Status failure =
             StatusFromCurrentException("statement describe failed");
@@ -2853,30 +2893,43 @@ class PostgresServer::
                              SqlStateForStatus(executed.GetStatus(), "42601"));
         return;
       }
-      QueryResult result = std::move(executed.Value());
-      if (!result.Statement() ||
-          *result.Statement() != StatementType::kSelect) {
+      bool is_select = false;
+      size_t col_count = 0;
+      std::string row_desc_wire;
+      {
+        QueryResult result = std::move(executed.Value());
+        if (result.Statement() &&
+            *result.Statement() == StatementType::kSelect) {
+          is_select = true;
+          col_count = result.ColumnNames().size();
+          const bool formats_ok = portal.result_formats.size() <= 1 ||
+                                  portal.result_formats.size() == col_count;
+          if (formats_ok && col_count <= std::numeric_limits<uint16_t>::max()) {
+            row_desc_wire = pgwire::RowDescription(
+                BuildColumnDescriptions(result.ColumnNames(), Row(), col_count,
+                                        result.ColumnTypes()),
+                portal.result_formats);
+          }
+        }
+      }
+      if (!is_select) {
         portal.described = true;
         portal.is_select = false;
         Queue(client, pgwire::NoData());
         return;
       }
       if (portal.result_formats.size() > 1 &&
-          portal.result_formats.size() != result.ColumnNames().size()) {
+          portal.result_formats.size() != col_count) {
         FailExtendedProtocol(
             client, "result format count does not match column count", "08P01");
         return;
       }
-      if (result.ColumnNames().size() > std::numeric_limits<uint16_t>::max()) {
+      if (col_count > std::numeric_limits<uint16_t>::max()) {
         FailExtendedProtocol(client, "too many columns for PostgreSQL protocol",
                              "54001");
         return;
       }
-      Queue(client, pgwire::RowDescription(
-                        BuildColumnDescriptions(result.ColumnNames(), Row(),
-                                                result.ColumnNames().size(),
-                                                result.ColumnTypes()),
-                        portal.result_formats));
+      Queue(client, row_desc_wire);
       portal.described = true;
       portal.is_select = true;
     } catch (const std::exception&) {
@@ -3009,7 +3062,28 @@ class PostgresServer::
                       SqlStateForStatus(commit, "40001"));
                   return;
                 }
+              } else if (client.transaction) {
+                RecordReplyDependency(client, *client.transaction);
               }
+              if (client.reply_durability_target > database_->DurableWalLSN()) {
+                const bool in_client_txn = stream->in_client_txn;
+                portal.completed = true;
+                if (EnqueueStreamDurabilityWait(
+                        client, client.reply_durability_target, &wire, nullptr,
+                        in_client_txn, /*emit_rfq=*/false,
+                        /*read_only_error=*/!in_client_txn,
+                        /*abort_open_txn_on_fail=*/in_client_txn)) {
+                  return;
+                }
+                const Status dur_st =
+                    WaitForCommitDurableSafe(client.reply_durability_target);
+                if (dur_st != Status::kSuccess) {
+                  fail_stream(dur_st.GetMessage(),
+                              SqlStateForStatus(dur_st, "XX000"));
+                  return;
+                }
+              }
+              client.reply_durability_target = 0;
               portal.completed = true;
               Queue(client, wire);
               return;
@@ -3092,7 +3166,28 @@ class PostgresServer::
                           SqlStateForStatus(commit, "40001"));
               return;
             }
+          } else if (client.transaction) {
+            RecordReplyDependency(client, *client.transaction);
           }
+          if (client.reply_durability_target > database_->DurableWalLSN()) {
+            const bool in_client_txn = stream->in_client_txn;
+            portal.completed = true;
+            if (EnqueueStreamDurabilityWait(
+                    client, client.reply_durability_target, &wire, nullptr,
+                    in_client_txn, /*emit_rfq=*/false,
+                    /*read_only_error=*/!in_client_txn,
+                    /*abort_open_txn_on_fail=*/in_client_txn)) {
+              return;
+            }
+            const Status dur_st =
+                WaitForCommitDurableSafe(client.reply_durability_target);
+            if (dur_st != Status::kSuccess) {
+              fail_stream(dur_st.GetMessage(),
+                          SqlStateForStatus(dur_st, "XX000"));
+              return;
+            }
+          }
+          client.reply_durability_target = 0;
           portal.completed = true;
           Queue(client, wire);
           return;
@@ -3193,7 +3288,27 @@ class PostgresServer::
                       SqlStateForStatus(commit, "40001"));
           return;
         }
+      } else if (client.transaction) {
+        RecordReplyDependency(client, *client.transaction);
       }
+      if (client.reply_durability_target > database_->DurableWalLSN()) {
+        const bool in_client_txn = stream->in_client_txn;
+        portal.completed = true;
+        if (EnqueueStreamDurabilityWait(
+                client, client.reply_durability_target, &wire, nullptr,
+                in_client_txn, /*emit_rfq=*/false,
+                /*read_only_error=*/!in_client_txn,
+                /*abort_open_txn_on_fail=*/in_client_txn)) {
+          return;
+        }
+        const Status dur_st =
+            WaitForCommitDurableSafe(client.reply_durability_target);
+        if (dur_st != Status::kSuccess) {
+          fail_stream(dur_st.GetMessage(), SqlStateForStatus(dur_st, "XX000"));
+          return;
+        }
+      }
+      client.reply_durability_target = 0;
       portal.completed = true;
       Queue(client, wire);
     };
@@ -3230,8 +3345,9 @@ class PostgresServer::
     const pgwire::SqlStatement& stmt = split.Value()[0];
     const std::string command = UppercaseCommand(stmt.text);
     if (IsBeginStatement(stmt.text)) {
-      const ParsedTransactionModes parsed = ParseBeginAccessMode(stmt.text);
-      if (!parsed.ok) {
+      const ParsedTransactionModes mode_parsed =
+          ParseBeginAccessMode(stmt.text);
+      if (!mode_parsed.ok) {
         fail_portal("syntax error at or near \"" + stmt.text + "\"", "42601");
         return;
       }
@@ -3245,8 +3361,8 @@ class PostgresServer::
       }
       if (!client.transaction) {
         const bool read_only =
-            (parsed.mode == TransactionAccessMode::kReadOnly) ||
-            (parsed.mode == TransactionAccessMode::kDefault &&
+            (mode_parsed.mode == TransactionAccessMode::kReadOnly) ||
+            (mode_parsed.mode == TransactionAccessMode::kDefault &&
              client.session_default_read_only);
         client.transaction = std::make_unique<TransactionContext>(
             read_only ? database_->BeginReadOnlyContext()
@@ -4296,6 +4412,10 @@ class PostgresServer::
       if (durability_stopping_) {
         return false;
       }
+      std::unique_ptr<TransactionContext> client_txn;
+      if (in_client_txn && client.transaction) {
+        client_txn = std::move(client.transaction);
+      }
       ReadCompletion completion{
           .client_fd = client.fd,
           .client_id = client.id,
@@ -4305,6 +4425,7 @@ class PostgresServer::
           .literal_constant_sql = {},
           .active_stream =
               active_stream != nullptr ? std::move(*active_stream) : nullptr,
+          .stream_durability_client_txn = std::move(client_txn),
           .stream_durability_wait = true,
           .stream_durability_target = target,
           .stream_durability_in_client_txn = in_client_txn,
@@ -4813,6 +4934,16 @@ class PostgresServer::
         tokens.push_back(LockingTokenSpan{start, i, std::move(tok)});
         continue;
       }
+      if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
+        const size_t start = i;
+        while (i < sql.size() &&
+               std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+          ++i;
+        }
+        tokens.push_back(LockingTokenSpan{start, i, "__num__"});
+        continue;
+      }
+      tokens.push_back(LockingTokenSpan{i, i + 1, std::string(1, c)});
       ++i;
     }
     return tokens;
@@ -5382,6 +5513,7 @@ class PostgresServer::
     session->output.clear();
     session->output_offset = 0;
     session->output_overflow = false;
+    session->close_after_write = false;
     session->reply_durability_target = 0;
     session->transaction = std::move(client.transaction);
     session->transaction_status = client.transaction_status;
@@ -5696,49 +5828,93 @@ class PostgresServer::
         std::scoped_lock lock(read_task_mutex_);
         read_worker_running_[worker] = false;
       }
-      if (read_target != 0) {
-        task.session =
-            std::make_unique<Client>(task.client_fd, task.client_id, 0, false);
-        task.session->reply_durability_target = read_target;
-        task.session->plan_cache = std::move(task.plan_cache);
-      }
-      ReadCompletion completion{.client_fd = task.client_fd,
-                                .client_id = task.client_id,
-                                .response = std::move(response),
-                                .session = std::move(task.session),
-                                .literal_constant_sql = {},
-                                .active_stream = std::move(active_stream)};
-      completion.plan_cache = std::move(task.plan_cache);
-      completion.reply_socket = std::move(task.reply_socket);
-      if (literal_constant && read_target == 0 && !completion.active_stream &&
-          task.statements.size() == 1) {
-        completion.literal_constant_sql = task.statements[0].text;
-      }
-      const bool needs_durability =
-          completion.session && completion.session->reply_durability_target >
-                                    database_->DurableWalLSN();
-      if (needs_durability) {
-        {
-          std::scoped_lock lock(durability_mutex_);
-          durability_tasks_.push_back(std::move(completion));
-          // Publish the queue entry before retiring its candidate, under the
-          // coordinator's lock. Its cohort never observes a missing commit.
-          if (task.potential_commit) {
-            potential_commit_tasks_.fetch_sub(1, std::memory_order_relaxed);
+      struct PotentialCommitGuard {
+        bool& active;
+        std::mutex& mutex;
+        std::atomic<size_t>& counter;
+        std::condition_variable& ready;
+        void Release() {
+          if (active) {
+            {
+              std::scoped_lock lock(mutex);
+              counter.fetch_sub(1, std::memory_order_relaxed);
+            }
+            ready.notify_one();
+            active = false;
           }
         }
-        durability_ready_.notify_one();
-      } else {
-        if (task.potential_commit) {
+        ~PotentialCommitGuard() {
+          try {
+            Release();
+          } catch (...) {
+          }
+        }
+      } commit_guard{task.potential_commit, durability_mutex_,
+                     potential_commit_tasks_, durability_ready_};
+      try {
+        ReadCompletion completion{.client_fd = task.client_fd,
+                                  .client_id = task.client_id,
+                                  .response = std::move(response),
+                                  .session = std::move(task.session),
+                                  .literal_constant_sql = {},
+                                  .reply_durability_target = read_target,
+                                  .active_stream = std::move(active_stream)};
+        completion.plan_cache = std::move(task.plan_cache);
+        completion.reply_socket = std::move(task.reply_socket);
+        if (literal_constant && read_target == 0 && !completion.active_stream &&
+            task.statements.size() == 1) {
+          completion.literal_constant_sql = task.statements[0].text;
+        }
+        const lsn_t target_lsn =
+            completion.session ? completion.session->reply_durability_target
+                               : completion.reply_durability_target;
+        const bool needs_durability = target_lsn > database_->DurableWalLSN();
+        if (needs_durability) {
           {
             std::scoped_lock lock(durability_mutex_);
-            potential_commit_tasks_.fetch_sub(1, std::memory_order_relaxed);
+            durability_tasks_.push_back(std::move(completion));
+            // Publish the queue entry before retiring its candidate, under the
+            // coordinator's lock. Its cohort never observes a missing commit.
+            if (task.potential_commit) {
+              potential_commit_tasks_.fetch_sub(1, std::memory_order_relaxed);
+              task.potential_commit = false;
+            }
           }
-          // Also wake a batch when a candidate finishes without a new commit
-          // (zero-row DML, error, or an already-durable dependency).
           durability_ready_.notify_one();
+        } else {
+          commit_guard.Release();
+          PublishReadCompletion(std::move(completion));
         }
-        PublishReadCompletion(std::move(completion));
+      } catch (const std::exception& error) {
+        commit_guard.Release();
+        active_stream.reset();
+        if (task.session) {
+          EndOpenBlockDdl(*task.session);
+          AbortOpenTransaction(*task.session);
+        }
+        try {
+          ReadCompletion err_completion;
+          err_completion.client_fd = task.client_fd;
+          err_completion.client_id = task.client_id;
+          err_completion.response =
+              pgwire::ErrorResponse(
+                  std::string("read worker completion failed: ") + error.what(),
+                  "53200") +
+              pgwire::ReadyForQuery('I');
+          err_completion.session = std::move(task.session);
+          err_completion.plan_cache = std::move(task.plan_cache);
+          PublishReadCompletion(std::move(err_completion));
+        } catch (...) {
+          pending_worker_tasks_.fetch_sub(1);
+        }
+      } catch (...) {
+        commit_guard.Release();
+        active_stream.reset();
+        if (task.session) {
+          EndOpenBlockDdl(*task.session);
+          AbortOpenTransaction(*task.session);
+        }
+        pending_worker_tasks_.fetch_sub(1);
       }
     }
   }
@@ -5820,13 +5996,13 @@ class PostgresServer::
       }
       lsn_t target = 0;
       for (const auto& completion : batch) {
-        // The processing loop below explicitly handles a null session; do
-        // not dereference one here before that guard gets a chance to run.
         if (completion.stream_durability_wait) {
           target = std::max(target, completion.stream_durability_target);
         } else if (completion.session != nullptr) {
           target =
               std::max(target, completion.session->reply_durability_target);
+        } else {
+          target = std::max(target, completion.reply_durability_target);
         }
       }
       Status durable = Status::kSuccess;
@@ -5856,8 +6032,59 @@ class PostgresServer::
         durability_batches_.fetch_add(1, std::memory_order_relaxed);
       }
       for (auto& completion : batch) {
-        if (completion.stream_durability_wait) {
-          completion.stream_durability_status = durable;
+        try {
+          if (completion.stream_durability_wait) {
+            completion.stream_durability_status = durable;
+            const auto ready = std::chrono::steady_clock::now();
+            if (metrics_enabled_) {
+              durability_wait_ns_.fetch_add(
+                  static_cast<uint64_t>(
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          ready - completion.ready_at)
+                          .count()),
+                  std::memory_order_relaxed);
+              durability_commands_.fetch_add(1, std::memory_order_relaxed);
+            }
+            completion.ready_at = ready;
+            PublishReadCompletion(std::move(completion));
+            continue;
+          }
+          if (!completion.session) {
+            if (durable != Status::kSuccess) {
+              completion.active_stream.reset();
+              completion.response =
+                  pgwire::ErrorResponse("read transaction durability failed: " +
+                                            StatusMessage(durable),
+                                        SqlStateForStatus(durable, "XX000")) +
+                  pgwire::ReadyForQuery('I');
+            }
+            const auto ready = std::chrono::steady_clock::now();
+            if (metrics_enabled_) {
+              durability_wait_ns_.fetch_add(
+                  static_cast<uint64_t>(
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          ready - completion.ready_at)
+                          .count()),
+                  std::memory_order_relaxed);
+              durability_commands_.fetch_add(1, std::memory_order_relaxed);
+            }
+            completion.ready_at = ready;
+            completion.reply_durability_target = 0;
+            PublishReadCompletion(std::move(completion));
+            continue;
+          }
+          if (durable != Status::kSuccess) {
+            completion.active_stream.reset();
+            CleanupActiveStream(*completion.session);
+            const bool block = completion.session->transaction_status == 'T';
+            AbortOpenTransaction(*completion.session);
+            completion.session->transaction_status = block ? 'E' : 'I';
+            completion.response =
+                pgwire::ErrorResponse(
+                    "transaction durability failed: " + StatusMessage(durable),
+                    SqlStateForStatus(durable, "XX000")) +
+                pgwire::ReadyForQuery(completion.session->transaction_status);
+          }
           const auto ready = std::chrono::steady_clock::now();
           if (metrics_enabled_) {
             durability_wait_ns_.fetch_add(
@@ -5869,43 +6096,17 @@ class PostgresServer::
             durability_commands_.fetch_add(1, std::memory_order_relaxed);
           }
           completion.ready_at = ready;
+          completion.session->reply_durability_target = 0;
           PublishReadCompletion(std::move(completion));
-          continue;
-        }
-        if (!completion.session) {
-          // A completion without its session cannot safely restore the
-          // connection's transaction state, regardless of the sync result.
+        } catch (...) {
           completion.active_stream.reset();
-          completion.reply_send_failed = true;
-          completion.ready_at = std::chrono::steady_clock::now();
-          PublishReadCompletion(std::move(completion));
-          continue;
+          if (completion.session) {
+            EndOpenBlockDdl(*completion.session);
+            AbortOpenTransaction(*completion.session);
+          }
+          completion.stream_durability_client_txn.reset();
+          pending_worker_tasks_.fetch_sub(1);
         }
-        if (durable != Status::kSuccess) {
-          completion.active_stream.reset();
-          CleanupActiveStream(*completion.session);
-          const bool block = completion.session->transaction_status == 'T';
-          AbortOpenTransaction(*completion.session);
-          completion.session->transaction_status = block ? 'E' : 'I';
-          completion.response =
-              pgwire::ErrorResponse(
-                  "transaction durability failed: " + StatusMessage(durable),
-                  SqlStateForStatus(durable, "XX000")) +
-              pgwire::ReadyForQuery(completion.session->transaction_status);
-        }
-        const auto ready = std::chrono::steady_clock::now();
-        if (metrics_enabled_) {
-          durability_wait_ns_.fetch_add(
-              static_cast<uint64_t>(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      ready - completion.ready_at)
-                      .count()),
-              std::memory_order_relaxed);
-          durability_commands_.fetch_add(1, std::memory_order_relaxed);
-        }
-        completion.ready_at = ready;
-        completion.session->reply_durability_target = 0;
-        PublishReadCompletion(std::move(completion));
       }
     }
   }
@@ -6095,6 +6296,14 @@ class PostgresServer::
       const auto found = clients_.find(completion.client_fd);
       if (found == clients_.end() || found->second.id != completion.client_id) {
         completion.active_stream.reset();
+        if (completion.stream_durability_client_txn) {
+          if (!completion.session) {
+            completion.session = std::make_unique<Client>(
+                completion.client_fd, completion.client_id, 0, false);
+          }
+          completion.session->transaction =
+              std::move(completion.stream_durability_client_txn);
+        }
         if (completion.session) {
           CleanupActiveStream(*completion.session);
         }
@@ -6103,6 +6312,14 @@ class PostgresServer::
       }
       if (completion.reply_send_failed) {
         completion.active_stream.reset();
+        if (completion.stream_durability_client_txn) {
+          if (!completion.session) {
+            completion.session = std::make_unique<Client>(
+                completion.client_fd, completion.client_id, 0, false);
+          }
+          completion.session->transaction =
+              std::move(completion.stream_durability_client_txn);
+        }
         if (completion.session) {
           CleanupActiveStream(*completion.session);
         }
@@ -6180,11 +6397,15 @@ class PostgresServer::
         client.open_block_has_ddl =
             std::exchange(completion.session->open_block_has_ddl, false);
         client.output_overflow |= completion.session->output_overflow;
+        client.close_after_write |= completion.session->close_after_write;
         if (!completion.active_stream && completion.session->active_stream) {
           completion.active_stream =
               std::move(completion.session->active_stream);
         }
         client.worker_shell = std::move(completion.session);
+      }
+      if (completion.stream_durability_client_txn) {
+        client.transaction = std::move(completion.stream_durability_client_txn);
       }
       client.read_query_in_flight = false;
       const bool cancelled = std::exchange(client.cancel_requested, false);
@@ -6263,6 +6484,15 @@ class PostgresServer::
             client.active_stream = std::move(completion.active_stream);
           }
         } else {
+          client.reply_durability_target = 0;
+          if (!completion.response.empty()) {
+            client.last_activity = std::chrono::steady_clock::now();
+            if (client.output_offset != 0) {
+              client.output.erase(0, client.output_offset);
+              client.output_offset = 0;
+            }
+            Queue(client, completion.response);
+          }
           if (completion.stream_durability_emit_rfq) {
             Queue(client, pgwire::ReadyForQuery(client.transaction_status));
           } else if (completion.stream_durability_prior_failed) {
@@ -6293,6 +6523,10 @@ class PostgresServer::
         continue;
       }
       ProcessInput(client);
+      if (client.output_overflow) {
+        CloseClient(completion.client_fd);
+        continue;
+      }
       if (client.peer_eof_seen && !client.read_query_in_flight &&
           !client.active_stream) {
         client.close_after_write = true;
@@ -6441,6 +6675,7 @@ class PostgresServer::
       ClearSessionRegistries();
     }
     if (found->second.transaction && !read_workers_.empty()) {
+      CloseTransactionPortals(found->second);
       auto session = std::make_unique<Client>(fd, found->second.id, 0, false);
       session->transaction = std::move(found->second.transaction);
       ScheduleSessionCleanup(std::move(session));

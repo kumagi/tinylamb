@@ -216,8 +216,7 @@ TEST(ConstraintTest, ForeignKeyReference_RoundTripsDelimiterIdentifiers) {
     std::vector<std::string> parsed_cols;
     ASSERT_TRUE(ParseForeignKeyReference(
         Constraint(Constraint::kForeign, Value(std::string(encoded))),
-        &parsed_table,
-        &parsed_cols))
+        &parsed_table, &parsed_cols))
         << "encoded=" << encoded;
     EXPECT_EQ(parsed_table, tc.table);
     EXPECT_EQ(parsed_cols, tc.columns);

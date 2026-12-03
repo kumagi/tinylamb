@@ -8,6 +8,8 @@
 #include <span>
 #include <utility>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -594,9 +596,9 @@ namespace tinylamb::benchmark_rematch {
     return 0;
   }
   const uint64_t n = hi - lo;
-  const unsigned __int128 sum = (static_cast<unsigned __int128>(n) *
-                                 (static_cast<unsigned __int128>(lo) +
-                                  static_cast<unsigned __int128>(hi) - 1U)) /
+  const platform::UInt128 sum = (static_cast<platform::UInt128>(n) *
+                                 (static_cast<platform::UInt128>(lo) +
+                                  static_cast<platform::UInt128>(hi) - 1U)) /
                                 2U;
   return static_cast<uint64_t>(sum);
 }

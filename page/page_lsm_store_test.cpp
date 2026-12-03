@@ -13,12 +13,22 @@
 
 namespace {
 
-thread_local int allocations_before_failure = -1;
+[[maybe_unused]] thread_local int allocations_before_failure = -1;
 
 }  // namespace
 
+#if defined(__has_feature)
+#define TINYLAMB_HAS_SANITIZER_FEATURE \
+  (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
+#else
+#define TINYLAMB_HAS_SANITIZER_FEATURE 0
+#endif
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !TINYLAMB_HAS_SANITIZER_FEATURE
+constexpr bool kOomInjectionEnabled = true;
 // Inject a single allocation failure in this test executable and thread.
-void* operator new(std::size_t bytes) {
+[[gnu::noinline]] void* operator new(std::size_t bytes) {
   if (allocations_before_failure == 0) {
     allocations_before_failure = -1;
     throw std::bad_alloc();
@@ -26,21 +36,26 @@ void* operator new(std::size_t bytes) {
   if (allocations_before_failure > 0) {
     --allocations_before_failure;
   }
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): global operator new.
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
+  // global operator new.
   if (void* result = std::malloc(bytes == 0 ? 1 : bytes)) {
     return result;
   }
   throw std::bad_alloc();
 }
 
-void operator delete(void* ptr) noexcept {
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): paired global delete.
+[[gnu::noinline]] void operator delete(void* ptr) noexcept {
+  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory):
+  // paired global delete.
   std::free(ptr);
 }
 void operator delete(void* ptr, std::size_t /*unused*/) noexcept {
-  // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): paired sized delete.
-  std::free(ptr);
+  ::operator delete(ptr);
 }
+#else
+constexpr bool kOomInjectionEnabled = false;
+#endif
+#undef TINYLAMB_HAS_SANITIZER_FEATURE
 
 namespace tinylamb {
 namespace {
@@ -104,8 +119,9 @@ TEST(LsmBlockCacheTest, AllocationFailureReturnsStatusAndLeavesCacheUsable) {
     SCOPED_TRACE(fail_after);
     LsmBlockCache cache;
     auto attempted = [&] {
-      struct ResetFailure {  // NOLINT(cppcoreguidelines-special-member-functions):
-                             // scope-owned cleanup.
+      struct
+          ResetFailure {  // NOLINT(cppcoreguidelines-special-member-functions):
+                          // scope-owned cleanup.
         ~ResetFailure() { allocations_before_failure = -1; }
       } reset_failure;
       allocations_before_failure = fail_after;
@@ -113,7 +129,9 @@ TEST(LsmBlockCacheTest, AllocationFailureReturnsStatusAndLeavesCacheUsable) {
                              /*populate_cache=*/true);
     }();
     if (attempted.HasValue()) {
-      EXPECT_GE(fail_after, 5);
+      if (kOomInjectionEnabled) {
+        EXPECT_GE(fail_after, 5);
+      }
       ASSERT_NE(attempted.Value(), nullptr);
       return;
     }

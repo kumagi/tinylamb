@@ -67,8 +67,9 @@ class FullScan : public ExecutorBase {
   [[nodiscard]] const Schema& OutputSchema() const { return output_schema_; }
   [[nodiscard]] bool WasTypedFolded() const { return typed_folded_; }
   // Accepts a dynamic join filter published by the hash join this scan probes
-  // for. FullScan yields whole table rows, so `column` is a table-schema slot
-  // and the rejection happens inside the iterator before row decode.
+  // for. `column` is an output-schema slot (translated through `projection_`
+  // to a table-schema slot when projected) and the rejection happens inside
+  // the iterator before row decode.
   bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
       ValueType type) override;
@@ -98,6 +99,7 @@ class FullScan : public ExecutorBase {
   // Owned copy of the schema the projected iterator yields (the table schema
   // when no projection was requested); NextBatch resets chunks to this width.
   Schema output_schema_{Schema("", {})};
+  std::optional<std::vector<slot_t>> projection_;
   // Diagnostic only: the plan decided the chain walk is in this key's order.
   std::optional<ColumnName> clustered_order_;
 };

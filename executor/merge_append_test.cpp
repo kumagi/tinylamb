@@ -324,5 +324,49 @@ TEST(MergeAppendExecutorTest, UnnamedChildFallsBackToOutputPosition) {
   EXPECT_EQ(out, std::vector<int64_t>({1, 2}));
 }
 
+TEST(MergeAppendExecutorTest,
+     ReorderedBranchColumnsResolveThroughOutputSchema) {
+  const Schema branch0(
+      "", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema branch1(
+      "", {Column("b", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  const std::vector<SortExecutor::Key> keys{
+      SortExecutor::Key{.expression = ColumnValueExp("a"), .ascending = true}};
+  std::vector<Executor> sources;
+  sources.emplace_back(std::make_shared<FakeRowSource>(
+      std::vector<Row>{Row(std::vector<Value>{Value(int64_t{2}), Value(20)}),
+                       Row(std::vector<Value>{Value(int64_t{6}), Value(60)})}));
+  sources.emplace_back(std::make_shared<FakeRowSource>(
+      std::vector<Row>{Row(std::vector<Value>{Value(int64_t{4}), Value(1)})}));
+  MergeAppendExecutor ex(std::move(sources), {branch0, branch1}, branch0, keys);
+
+  std::vector<int64_t> first_cols;
+  Row row;
+  while (ex.Next(&row, nullptr)) {
+    first_cols.push_back(row[0].value.int_value);
+  }
+
+  ASSERT_EQ(ex.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(first_cols, (std::vector<int64_t>{2, 4, 6}));
+}
+
+TEST(MergeAppendExecutorTest, DumpReflectsResolvedNullsOrder) {
+  const Schema schema("", {Column("k", ValueType::kInt64)});
+  const std::vector<SortExecutor::Key> keys{
+      SortExecutor::Key{.expression = ColumnValueExp("k"),
+                        .ascending = true,
+                        .nulls_first = std::nullopt},
+      SortExecutor::Key{.expression = ColumnValueExp("k"),
+                        .ascending = true,
+                        .nulls_first = false}};
+  MergeAppendExecutor ex(Sources({{1}}), {schema}, schema, keys);
+  std::ostringstream oss;
+
+  ex.Dump(oss, 0);
+
+  EXPECT_NE(oss.str().find("k ASC NULLS FIRST, k ASC NULLS LAST"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace tinylamb

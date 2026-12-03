@@ -45,7 +45,8 @@ TEST(OocScaleBaselineTest, ReportsBaselineStructureFootprintsAndPressure) {
   // observation must have re-armed the high-water peak tracker.
   const uint64_t unaccounted = b.CurrentUnaccountedRssBytes();
   EXPECT_LE(unaccounted, platform::CurrentProcessRssBytes());
-  EXPECT_GE(b.PeakUnaccountedRssBytes(), unaccounted);  // NOLINT(clang-diagnostic-error)
+  EXPECT_GE(b.PeakUnaccountedRssBytes(),
+            unaccounted);  // NOLINT(clang-diagnostic-error)
 }
 
 TEST(OocScaleBaselineTest, SmallMemoryCapAdmitsValidBudgetQueries) {

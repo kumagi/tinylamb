@@ -65,7 +65,11 @@ namespace {
     (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
 
 GoogleSqlParseResult RetryableParserFailure(std::string error) {
-  return {.ok = false, .ast = {}, .error = std::move(error), .retryable = true};
+  return {.ok = false,
+          .ast = {},
+          .source_sql = {},
+          .error = std::move(error),
+          .retryable = true};
 }
 
 // Child stdout and stderr share one pipe; a stderr warning can precede the
@@ -426,16 +430,32 @@ void CloseAll(std::array<int, 2>& pipes) {
   ::close(pipes[1]);
 }
 
-// Writing to a pipe whose reader already died raises SIGPIPE, which would
-// take down the whole worker; block it and rely on the EPIPE error instead.
+// Writing to a pipe whose reader already died raises SIGPIPE, which stays
+// queued while blocked and would terminate the thread as soon as the mask
+// is restored. Drain any SIGPIPE generated inside this scope before restoring
+// the caller's signal mask.
 class BlockedSigPipe {
  public:
   BlockedSigPipe() {
     sigemptyset(&set_);
     sigaddset(&set_, SIGPIPE);
+    sigset_t pending_before{};
+    if (::sigpending(&pending_before) == 0 &&
+        sigismember(&pending_before, SIGPIPE) > 0) {
+      had_pending_ = true;
+    }
     pthread_sigmask(SIG_BLOCK, &set_, &old_);
   }
-  ~BlockedSigPipe() { pthread_sigmask(SIG_SETMASK, &old_, nullptr); }
+  ~BlockedSigPipe() {
+    if (!had_pending_ && sigismember(&old_, SIGPIPE) == 0) {
+      sigset_t pending{};
+      if (::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) > 0) {
+        int sig = 0;
+        (void)::sigwait(&set_, &sig);
+      }
+    }
+    pthread_sigmask(SIG_SETMASK, &old_, nullptr);
+  }
   BlockedSigPipe(const BlockedSigPipe&) = delete;
   BlockedSigPipe& operator=(const BlockedSigPipe&) = delete;
   BlockedSigPipe(BlockedSigPipe&&) = delete;
@@ -444,6 +464,7 @@ class BlockedSigPipe {
  private:
   sigset_t set_{};
   sigset_t old_{};
+  bool had_pending_{false};
 };
 
 // Lazily spawns a per-process persistent GoogleSQL parser daemon on first
@@ -964,6 +985,10 @@ GoogleSqlParseResult ParseRawSubprocess(
       if ((fds[1].revents & POLLNVAL) != 0) {
         input_pipe[1] = -1;
         input_open = false;
+      } else if ((fds[1].revents & (POLLHUP | POLLERR)) != 0) {
+        close(input_pipe[1]);
+        input_pipe[1] = -1;
+        input_open = false;
       } else {
         const ssize_t count =
             write(input_pipe[1], sql.data() + written, sql.size() - written);
@@ -1042,17 +1067,20 @@ GoogleSqlParseResult ParseRawSubprocess(
       return truncated;
     }
     if (exit_code != 0 || !ParserErrorLine(output).empty()) {
-      return {.ok = false, .ast = {}, .error = std::move(output)};
+      return {
+          .ok = false, .ast = {}, .source_sql = {}, .error = std::move(output)};
     }
     if (output.empty() &&
         std::any_of(sql.begin(), sql.end(),
                     [](unsigned char c) { return std::isspace(c) == 0; })) {
       return {.ok = false,
               .ast = {},
+              .source_sql = {},
               .error =
                   "GoogleSQL parser exited 0 without output for non-empty SQL"};
     }
-    return {.ok = true, .ast = std::move(output), .error = {}};
+    return {
+        .ok = true, .ast = std::move(output), .source_sql = {}, .error = {}};
   }
 
   // Reap the child with a deadline; escalate to SIGKILL on overrun.
@@ -1080,7 +1108,8 @@ GoogleSqlParseResult ParseRawSubprocess(
   }
   if (!WIFEXITED(status) ||        // NOLINT(misc-include-cleaner) glibc macro
       WEXITSTATUS(status) != 0) {  // NOLINT(misc-include-cleaner) glibc macro
-    return {.ok = false, .ast = {}, .error = std::move(output)};
+    return {
+        .ok = false, .ast = {}, .source_sql = {}, .error = std::move(output)};
   }
   if (output_truncated) {
     GoogleSqlParseResult truncated;
@@ -1089,7 +1118,8 @@ GoogleSqlParseResult ParseRawSubprocess(
     return truncated;
   }
   if (!ParserErrorLine(output).empty()) {
-    return {.ok = false, .ast = {}, .error = std::move(output)};
+    return {
+        .ok = false, .ast = {}, .source_sql = {}, .error = std::move(output)};
   }
   // T1811: same guard as the Windows implementation above -- exit 0 with no
   // output is only a valid "empty SQL" result for whitespace input; a broken
@@ -1099,11 +1129,12 @@ GoogleSqlParseResult ParseRawSubprocess(
                   [](unsigned char c) { return std::isspace(c) == 0; })) {
     return {.ok = false,
             .ast = {},
+            .source_sql = {},
             .error =
                 "GoogleSQL parser exited 0 without output for non-empty "
                 "SQL"};
   }
-  return {.ok = true, .ast = std::move(output), .error = {}};
+  return {.ok = true, .ast = std::move(output), .source_sql = {}, .error = {}};
 }
 
 #endif  // TINYLAMB_OS_WINDOWS
@@ -2514,6 +2545,7 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
       if (now - failed->second < neg_ttl) {
         return {.ok = false,
                 .ast = {},
+                .source_sql = {},
                 .error = "GoogleSQL parse failed (recently cached)"};
       }
       shard.negative_key_bytes -=

@@ -141,8 +141,8 @@ Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
         if (has_row) {
           ASSIGN_OR_RETURN(KeyedRow, decoded,
                            DecodeKeyedRunRow(std::move(next_raw), key_count));
-          heap.push_back(HeapItem{.entry = std::move(decoded),
-                                  .reader_idx = ridx});
+          heap.push_back(
+              HeapItem{.entry = std::move(decoded), .reader_idx = ridx});
           std::push_heap(heap.begin(), heap.end(), heap_greater);
         }
       }
@@ -427,9 +427,9 @@ StatusOr<Relation> DistinctOf(Relation input,
 // row_idx)`. The Top1 name refers to one winner per key; this does not impose
 // a global LIMIT 1 and returns every group's winner.
 StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
-                                 const SelectStatement& statement,
-                                 Relation* output, const Scope* outer,
-                                 const CteMap& ctes);
+                                           const SelectStatement& statement,
+                                           Relation* output, const Scope* outer,
+                                           const CteMap& ctes);
 
 Status ApplyOrderBy(TransactionContext& context,
                     const SelectStatement& statement, Relation* output,

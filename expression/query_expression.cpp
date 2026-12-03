@@ -32,18 +32,25 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
   for (const Value& candidate : rows) {
     any_ci = any_ci || candidate.IsCaseInsensitive();
   }
-  Value test_value = test;
-  std::vector<Value> candidates = rows;
+  const Value* active_test = &test;
+  const std::vector<Value>* active_candidates = &rows;
+  Value folded_test;
+  std::vector<Value> folded_candidates;
   if (any_ci && test.type == ValueType::kVarChar) {
-    test_value = Value(FoldCase(test.value.varchar_value))
-                     .WithCollation(test.Collation());
-    for (Value& candidate : candidates) {
+    folded_test = Value(FoldCase(test.value.varchar_value))
+                      .WithCollation(test.Collation());
+    folded_candidates = rows;
+    for (Value& candidate : folded_candidates) {
       if (candidate.type == ValueType::kVarChar) {
         candidate = Value(FoldCase(candidate.value.varchar_value))
                         .WithCollation(candidate.Collation());
       }
     }
+    active_test = &folded_test;
+    active_candidates = &folded_candidates;
   }
+  const Value& test_value = *active_test;
+  const std::vector<Value>& candidates = *active_candidates;
   bool saw_true = false;
   bool saw_unknown = false;
   // Collated LIKE rejects the '_' wildcard outright (validation error, not a
@@ -128,6 +135,10 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
     ASSIGN_OR_RETURN(Value, probe, test_->TryEvaluate(row, schema, context));
     test_value = std::move(probe);
   }
+  if (query_ == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "subquery expression has null query");
+  }
   StatusOr<EvaluationContext::SubqueryResult> rows =
       context.RunSubqueryDetailed(*query_, &row);
   if (!rows.HasValue()) {
@@ -208,6 +219,10 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
   if (values.empty()) {
     return Value();
   }
+  if (values.size() > 1) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Scalar subquery produced more than one row");
+  }
   return values.front();
 }
 
@@ -239,6 +254,9 @@ std::string QueryExpression::ToString() const {
              (mode_ == QuantifierMode::kAny ? " ANY(...)" : " ALL(...)");
     }
     return test_->ToString() + (negated_ ? " NOT IN(...)" : " IN(...)");
+  }
+  if (array_result_) {
+    return "ARRAY_SUBQUERY(...)";
   }
   return "SCALAR_SUBQUERY(...)";
 }

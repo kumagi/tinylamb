@@ -72,6 +72,9 @@ class IncrementalSortExecutor : public ExecutorBase, public PipelineBreaker {
   std::vector<SortKeyOrder> prefix_orders_;
   std::shared_ptr<std::vector<SortKeyOrder>> suffix_orders_;
   Status ObserveSingleton(const Row& row);
+  Status ObserveSuffixRow(const Row& row);
+  Status PullSourceRow(Row* dst, RowPosition* rp, bool* got_row);
+  Status PullGroupSortRow(Row* dst, RowPosition* rp, bool* got_row);
 
   std::vector<std::pair<Row, RowPosition>> output_;
   size_t output_offset_{0};
@@ -79,6 +82,10 @@ class IncrementalSortExecutor : public ExecutorBase, public PipelineBreaker {
   bool materialized_{false};
   QueryMemoryCharge charge_;
   std::shared_ptr<SortExecutor> group_sort_;
+  DataChunk source_chunk_;
+  size_t source_offset_{0};
+  DataChunk group_sort_chunk_;
+  size_t group_sort_offset_{0};
   Row pending_row_;
   RowPosition pending_position_;
   bool has_pending_{false};

@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include "common/platform/process.hpp"
 #include "log_message.hpp"
 
 #include <array>
@@ -27,6 +26,8 @@
 #include <mutex>
 #include <string_view>
 #include <tuple>
+
+#include "common/platform/process.hpp"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -56,22 +57,31 @@ LogLevel ParseLogLevelEnv() {
     }
     return s;
   }();
-  if (value == "TRACE") return LogLevel::kTrace;  // NOLINT(readability-braces-around-statements)
-  if (value == "DEBUG") return LogLevel::kDebug;  // NOLINT(readability-braces-around-statements)
-  if (value == "USER") return LogLevel::kUser;  // NOLINT(readability-braces-around-statements)
-  if (value == "INFO") return LogLevel::kInfo;  // NOLINT(readability-braces-around-statements)
-  if (value == "NOTICE") return LogLevel::kNotice;  // NOLINT(readability-braces-around-statements)
-  if (value == "WARN" || value == "WARNING") return LogLevel::kWarn;  // NOLINT(readability-braces-around-statements)
-  if (value == "ERROR") return LogLevel::kError;  // NOLINT(readability-braces-around-statements)
-  if (value == "ALERT") return LogLevel::kAlert;  // NOLINT(readability-braces-around-statements)
-  if (value == "FATAL") return LogLevel::kFatal;  // NOLINT(readability-braces-around-statements)
+  if (value == "TRACE")
+    return LogLevel::kTrace;  // NOLINT(readability-braces-around-statements)
+  if (value == "DEBUG")
+    return LogLevel::kDebug;  // NOLINT(readability-braces-around-statements)
+  if (value == "USER")
+    return LogLevel::kUser;  // NOLINT(readability-braces-around-statements)
+  if (value == "INFO")
+    return LogLevel::kInfo;  // NOLINT(readability-braces-around-statements)
+  if (value == "NOTICE")
+    return LogLevel::kNotice;  // NOLINT(readability-braces-around-statements)
+  if (value == "WARN" || value == "WARNING")
+    return LogLevel::kWarn;  // NOLINT(readability-braces-around-statements)
+  if (value == "ERROR")
+    return LogLevel::kError;  // NOLINT(readability-braces-around-statements)
+  if (value == "ALERT")
+    return LogLevel::kAlert;  // NOLINT(readability-braces-around-statements)
+  if (value == "FATAL")
+    return LogLevel::kFatal;  // NOLINT(readability-braces-around-statements)
   return LogLevel::kTrace;
 }
 
 void EnsureLogLevelInitialized() noexcept {
   std::call_once(g_log_level_env_once, [] {
     g_min_log_level.store(static_cast<int>(ParseLogLevelEnv()),
-                           std::memory_order_relaxed);
+                          std::memory_order_relaxed);
   });
 }
 }  // namespace
@@ -140,12 +150,11 @@ LogMessage::LogMessage(LogLevel log_level, const char* filename, int lineno,
   std::tm now_tm{};
   // localtime() is not thread-safe (shared static buffer); use the reentrant
   // form so concurrent loggers on worker threads do not race.
-  const bool local_ok =
-      tinylamb::platform::LocalTime(now_time, &now_tm);
-  const size_t formatted =
-      local_ok ? std::strftime(buff.data(), buff.size(),
-                              "%Y-%m-%d %H:%M:%S ", &now_tm)
-               : 0;
+  const bool local_ok = tinylamb::platform::LocalTime(now_time, &now_tm);
+  const size_t formatted = local_ok
+                               ? std::strftime(buff.data(), buff.size(),
+                                               "%Y-%m-%d %H:%M:%S ", &now_tm)
+                               : 0;
   const std::string_view timestamp =
       formatted == 0 ? std::string_view("<time?> ")
                      : std::string_view(buff.data(), formatted);

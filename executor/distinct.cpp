@@ -71,8 +71,7 @@ size_t DistinctRowHash::operator()(const Row& row) const {
       // Fold every text cell, tagged or not: one CI-tagged side is enough
       // for EqualUnderCollation to compare folded text, so both peers must
       // land in the same bucket. Equal binary text still hashes equally.
-      h = std::hash<std::string>{}(
-          FoldCaseForCollation(value.value.varchar_value));
+      h = HashFoldedForCollation(value.value.varchar_value);
     } else {
       h = std::hash<Value>{}(value);
     }
@@ -102,9 +101,19 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     ++input_offset_;
     ++input_rows_;
     if (distinct_on_.empty() && key_cols_.empty()) {
-      const auto [it, inserted] = seen_.insert(std::move(row));
-      if (inserted) {
-        destination->Append(*it, position);
+      if (!seen_.contains(row)) {
+        const size_t entry_bytes =
+            EstimateRowBytesFast(row) + sizeof(void*) * 2;
+        if (!charge_.TryAdd(entry_bytes)) {
+          FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
+                               "DistinctExecutor exceeds query memory budget"));
+          destination->Reset();
+          return 0;
+        }
+        const auto [it, inserted] = seen_.insert(std::move(row));
+        if (inserted) {
+          destination->Append(*it, position);
+        }
       }
     } else {
       Row current_keys;
@@ -134,8 +143,18 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           current_keys.values_.push_back(row[static_cast<size_t>(c)]);
         }
       }
-      if (seen_keys_.insert(std::move(current_keys)).second) {
-        destination->Append(std::move(row), position);
+      if (!seen_keys_.contains(current_keys)) {
+        const size_t entry_bytes =
+            EstimateRowBytesFast(current_keys) + sizeof(void*) * 2;
+        if (!charge_.TryAdd(entry_bytes)) {
+          FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
+                               "DistinctExecutor exceeds query memory budget"));
+          destination->Reset();
+          return 0;
+        }
+        if (seen_keys_.insert(std::move(current_keys)).second) {
+          destination->Append(std::move(row), position);
+        }
       }
     }
   }

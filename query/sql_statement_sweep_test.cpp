@@ -93,10 +93,10 @@ bool DumpMatches(const std::string& actual, const std::string& expected) {
       if (token.empty()) {
         return false;
       }
-      char* end = nullptr;
+      char* endptr = nullptr;
       // NOLINTNEXTLINE(cert-err33-c) error intentionally ignored
-      std::strtod(token.c_str(), &end);
-      return end != token.c_str() && *end == '\0';
+      std::strtod(token.c_str(), &endptr);
+      return endptr != token.c_str() && *endptr == '\0';
     };
     const double av = std::strtod(a.c_str(), nullptr);
     const double ev = std::strtod(e.c_str(), nullptr);

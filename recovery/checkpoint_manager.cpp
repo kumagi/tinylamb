@@ -166,10 +166,10 @@ void CheckpointManager::WorkerThreadTask() {
       requested = compaction_requested_;
       consumed_generation = request_generation_;
     }
+    if (!start_.load(std::memory_order_acquire)) {
+      continue;
+    }
     if (!requested) {
-      if (!start_.load(std::memory_order_acquire)) {
-        continue;
-      }
       // Periodic watchdog pass: only checkpoint when the retained (durable
       // but not yet recycled) WAL has grown past the lag threshold. An
       // embedded caller may run without a transaction manager / logger, in

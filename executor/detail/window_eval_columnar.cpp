@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -1167,14 +1168,14 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
           } else {
             const auto& src = int_arg_cols[spec.col_data_idx];
             const int64_t* svals = src.vals;
-            std::vector<std::vector<__int128>> w_sum(
-                workers, std::vector<__int128>(num_slots, 0));
+            std::vector<std::vector<platform::Int128>> w_sum(
+                workers, std::vector<platform::Int128>(num_slots, 0));
             std::vector<std::vector<int64_t>> w_cnt(
                 workers, std::vector<int64_t>(num_slots, 0));
             RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
               const size_t begin = n * worker / workers;
               const size_t end = n * (worker + 1) / workers;
-              __int128* sum = w_sum[worker].data();
+              platform::Int128* sum = w_sum[worker].data();
               int64_t* cnt = w_cnt[worker].data();
               for (size_t r = begin; r < end; ++r) {
                 if (src.IsNull(r)) continue;
@@ -1183,7 +1184,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                         ? null_slot
                         : static_cast<size_t>(static_cast<uint64_t>(pvals[r]) -
                                               base_k);
-                sum[slot] += static_cast<__int128>(svals[r]);
+                sum[slot] += static_cast<platform::Int128>(svals[r]);
                 ++cnt[slot];
               }
             }));
@@ -1192,16 +1193,16 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
             std::vector<int64_t> slot_i64(num_slots, 0);
             std::vector<uint8_t> slot_null(num_slots, 1);
             for (size_t s = 0; s < num_slots; ++s) {
-              __int128 tot = 0;
+              platform::Int128 tot = 0;
               int64_t cnt = 0;
               for (size_t wk = 0; wk < workers; ++wk) {
                 tot += w_sum[wk][s];
                 cnt += w_cnt[wk][s];
               }
               if (cnt > 0) {
-                if (tot < static_cast<__int128>(
+                if (tot < static_cast<platform::Int128>(
                               std::numeric_limits<int64_t>::min()) ||
-                    tot > static_cast<__int128>(
+                    tot > static_cast<platform::Int128>(
                               std::numeric_limits<int64_t>::max())) {
                   return StatusError(StatusCode::kIsInfinity,
                                      "integer overflow in " + spec.fn_name);

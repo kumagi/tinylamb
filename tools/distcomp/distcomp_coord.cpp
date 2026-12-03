@@ -61,6 +61,11 @@ void WaitClientClose(int fd) {
 
 std::mutex g_trace_mu;
 FILE* g_trace = nullptr;
+std::atomic<bool> g_stop_requested{false};
+
+void OnShutdownSignal(int /*sig*/) {
+  g_stop_requested.store(true, std::memory_order_release);
+}
 
 int64_t NowUs() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -130,9 +135,9 @@ class Coordinator {
               int remote_cap, std::string token)
       : remote_ip_(std::move(remote_ip)),
         remote_port_(remote_port),
+        token_(std::move(token)),
         local_cap_(local_cap),
         remote_cap_(remote_cap),
-        token_(std::move(token)),
         remote_slots_(static_cast<size_t>(remote_cap)),
         local_busy_(static_cast<size_t>(local_cap)) {}
 
@@ -827,6 +832,22 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  struct SockUnlinkGuard {
+    std::string path;
+    ~SockUnlinkGuard() {
+      if (!path.empty()) {
+        ::unlink(path.c_str());
+      }
+    }
+  } sock_guard{sock_path};
+
+  struct sigaction sa{};
+  sa.sa_handler = OnShutdownSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // Wake accept4() on SIGINT/SIGTERM without SA_RESTART.
+  ::sigaction(SIGINT, &sa, nullptr);
+  ::sigaction(SIGTERM, &sa, nullptr);
+
   std::cout << "distcomp_coord ready on " << sock_path
             << " (local=" << local_cap << ", remote=" << remote_cap << "@"
             << remote_ip << ":" << remote_port << ")" << std::endl;
@@ -854,10 +875,13 @@ int main(int argc, char** argv) {
   };
 
   int exit_code = 0;
-  for (;;) {
+  while (!g_stop_requested.load(std::memory_order_acquire)) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (g_stop_requested.load(std::memory_order_acquire)) break;
+        continue;
+      }
       std::perror("accept");
       exit_code = 1;
       break;
@@ -876,7 +900,14 @@ int main(int argc, char** argv) {
       client_threads.reserve(client_threads.size() + 1);
       auto done = std::make_shared<std::atomic<bool>>(false);
       std::thread worker([&coord, cfd, done] {
-        HandleLocalClient(coord, cfd);
+        try {
+          HandleLocalClient(coord, cfd);
+        } catch (const std::exception& error) {
+          std::cerr << "distcomp_coord: client error: " << error.what() << "\n";
+          ::close(cfd);
+        } catch (...) {
+          ::close(cfd);
+        }
         done->store(true, std::memory_order_release);
       });
       client_threads.push_back(

@@ -177,9 +177,7 @@ TEST(PipelineP3aTest, FilterProjectLimitAndMetricsWorkEndToEnd) {
   });
   PipelineExecutor legacy_exec(nullptr, std::move(legacy_graph));
   EXPECT_EQ(DrainExecutor(&legacy_exec).size(), 1U);
-  // Legacy-source timing is opt-in (TINYLAMB_PIPELINE_METRICS, read once per
-  // process), so only a non-negative, well-formed metric is guaranteed here.
-  EXPECT_GE(legacy_exec.Metrics().legacy_source_ms, 0.0);
+  EXPECT_GT(legacy_exec.Metrics().legacy_source_ms, 0.0);
 }
 
 TEST(PipelineP3aTest, OocSortAndTopNSinkHandleSpilledExpressionKeys) {

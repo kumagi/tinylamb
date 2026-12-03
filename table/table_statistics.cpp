@@ -47,6 +47,7 @@
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
@@ -148,9 +149,13 @@ class ColumnCollector {
     }
     CHECK_MSG(value.type == type_, "column statistics type mismatch");
     ++non_null_count_;
-    // Only oversized VARCHAR cells need the truncating copy; everything
-    // else is tracked by reference, saving one full Value copy (and a
-    // string materialization for VARCHAR) per column per scanned row.
+    // Track physical order on the full untruncated Value: truncating VARCHARs
+    // to kStoredStringPrefixLength before TrackOrder would compare long
+    // strings sharing a 32-byte prefix as equal (<= 0), falsely certifying
+    // Correlation() == 1.0 so FullScanPlan elides ORDER BY.
+    TrackOrder(value);
+    // Only oversized VARCHAR cells need the truncating copy for boundary and
+    // reservoir tracking; everything else is tracked by reference.
     Value compacted;
     const bool oversized =
         value.type == ValueType::kVarChar &&
@@ -159,7 +164,21 @@ class ColumnCollector {
       compacted = CompactValue(value);
     }
     const Value& tracked = oversized ? compacted : value;
-    TrackOrder(tracked);
+    TrackLowest(tracked);
+    TrackHighest(tracked);
+    Sample(tracked);
+  }
+
+  void AddVarChar(std::string_view val) {
+    CHECK_MSG(type_ == ValueType::kVarChar, "column statistics type mismatch");
+    ++non_null_count_;
+    TrackOrderVarChar(val);
+    const std::string_view prefix =
+        val.size() > kStoredStringPrefixLength
+            ? val.substr(0, kStoredStringPrefixLength)
+            : val;
+    Value tracked;
+    tracked.CopyFromStringView(prefix);
     TrackLowest(tracked);
     TrackHighest(tracked);
     Sample(tracked);
@@ -315,6 +334,26 @@ class ColumnCollector {
       }
     }
     prev_ = value;
+    has_prev_ = true;
+  }
+
+  void TrackOrderVarChar(std::string_view val) {
+    if (has_prev_) {
+      ++total_pairs_;
+      if (prev_.type == ValueType::kVarChar && !prev_.IsInterval()) {
+        if (CompareVarCharForOrderBy(prev_.value.varchar_value, val,
+                                     /*case_insensitive=*/false) <= 0) {
+          ++ordered_pairs_;
+        }
+      } else {
+        Value tmp;
+        tmp.CopyFromStringView(val);
+        if (CompareForOrderBy(prev_, tmp) <= 0) {
+          ++ordered_pairs_;
+        }
+      }
+    }
+    prev_.CopyFromStringView(val);
     has_prev_ = true;
   }
 
@@ -883,7 +922,8 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
     }
   }
   for (const HistogramBucket& bucket : histogram_) {
-    if (*value < bucket.lower || bucket.upper < *value) {
+    if (CompareForOrderBy(*value, bucket.lower) < 0 ||
+        CompareForOrderBy(bucket.upper, *value) < 0) {
       continue;
     }
     if (bucket.distinct == 0) {
@@ -901,6 +941,9 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
 }
 
 double ColumnStats::ClusteringStrength() const {
+  if (!std::isfinite(correlation_)) {
+    return 0.0;
+  }
   return std::clamp(std::abs((2.0 * correlation_) - 1.0), 0.0, 1.0);
 }
 
@@ -931,8 +974,10 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
     return (cross / widest) + null_pairs;
   }
   if (!histogram_.empty() && !other.histogram_.empty() &&
-      (histogram_.back().upper < other.histogram_.front().lower ||
-       other.histogram_.back().upper < histogram_.front().lower)) {
+      (CompareForOrderBy(histogram_.back().upper,
+                         other.histogram_.front().lower) < 0 ||
+       CompareForOrderBy(other.histogram_.back().upper,
+                         histogram_.front().lower) < 0)) {
     return null_pairs;
   }
   std::vector<Value> tracked;
@@ -1059,14 +1104,14 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
 
   double result = 0;
   for (const HistogramBucket& bucket : histogram_) {
-    if (*value <= bucket.lower) {
+    if (CompareForOrderBy(*value, bucket.lower) <= 0) {
       break;
     }
-    if (bucket.upper < *value) {
+    if (CompareForOrderBy(bucket.upper, *value) < 0) {
       result += static_cast<double>(bucket.count);
       continue;
     }
-    if (SameValue(*value, bucket.upper)) {
+    if (CompareForOrderBy(*value, bucket.upper) == 0) {
       result += std::max(
           0.0, static_cast<double>(bucket.count) - EstimateEqual(*value));
       break;
@@ -1074,12 +1119,17 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
     const long double lower = Position(bucket.lower);
     const long double upper = Position(bucket.upper);
     const long double target = Position(*value);
-    const double fraction =
-        upper <= lower
-            ? 0
-            : std::clamp(
-                  static_cast<double>((target - lower) / (upper - lower)), 0.0,
-                  1.0);
+    double fraction = 0.0;
+    if (std::isfinite(lower) && std::isfinite(upper) && std::isfinite(target) &&
+        upper > lower) {
+      const double raw_fraction =
+          static_cast<double>((target - lower) / (upper - lower));
+      if (std::isfinite(raw_fraction)) {
+        fraction = std::clamp(raw_fraction, 0.0, 1.0);
+      }
+    } else if (bucket.distinct > 1) {
+      fraction = 0.5;
+    }
     result += static_cast<double>(bucket.count) * fraction;
     break;
   }
@@ -1107,10 +1157,10 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
   if (upper) {
     *upper = CompactValue(*upper);
   }
-  if (lower && upper && *upper < *lower) {
+  if (lower && upper && CompareForOrderBy(*upper, *lower) < 0) {
     return 0;
   }
-  if (lower && upper && SameValue(*lower, *upper)) {
+  if (lower && upper && CompareForOrderBy(*lower, *upper) == 0) {
     return lower_inclusive && upper_inclusive ? EstimateEqual(*lower) : 0;
   }
 
@@ -1186,7 +1236,8 @@ ColumnStats ColumnStats::FromRawParts(
   stats.lowest_values_ = std::move(lowest_values);
   stats.highest_values_ = std::move(highest_values);
   stats.most_common_values_ = std::move(most_common_values);
-  stats.correlation_ = std::clamp(correlation, 0.0, 1.0);
+  stats.correlation_ =
+      std::isfinite(correlation) ? std::clamp(correlation, 0.0, 1.0) : 0.0;
   CompactFrequencies(&stats.lowest_values_);
   CompactFrequencies(&stats.highest_values_);
   CompactFrequencies(&stats.most_common_values_);
@@ -1723,7 +1774,12 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
     double correlation = 1.0;
     decoder >> correlation;
     if (!decoder.Failed()) {
-      stats.correlation_ = std::clamp(correlation, 0.0, 1.0);
+      if (!std::isfinite(correlation)) {
+        decoder.Fail();
+        stats.correlation_ = 0.0;
+      } else {
+        stats.correlation_ = std::clamp(correlation, 0.0, 1.0);
+      }
     }
   }
   return decoder;
@@ -1779,7 +1835,12 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
         double correlation = 1.0;
         decoder >> correlation;
         if (!decoder.Failed()) {
-          column.correlation_ = std::clamp(correlation, 0.0, 1.0);
+          if (!std::isfinite(correlation)) {
+            decoder.Fail();
+            column.correlation_ = 0.0;
+          } else {
+            column.correlation_ = std::clamp(correlation, 0.0, 1.0);
+          }
         }
       }
     }
@@ -1980,16 +2041,13 @@ void StreamingStatsCollector::AddDouble(slot_t col, double val) {
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
   if (col < impl_->collectors.size()) {
-    const std::string_view prefix =
-        val.size() > kStoredStringPrefixLength
-            ? val.substr(0, kStoredStringPrefixLength)
-            : val;
     // The streaming path sees raw TLCS bytes with no Value tag, unlike
     // AddRow()->ColumnCollector::Add(), which calls CompactValue and may carry
     // an existing collation over the truncation.  There is no column-level
     // collation in Schema to recover here, so a binary VARCHAR is the only
-    // faithful representation of these bytes.
-    impl_->collectors[col].Add(Value(std::string(prefix)));
+    // faithful representation of these bytes.  Pass the full view so
+    // TrackOrder observes differences beyond kStoredStringPrefixLength.
+    impl_->collectors[col].AddVarChar(val);
   }
 }
 

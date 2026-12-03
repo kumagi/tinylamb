@@ -12,8 +12,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
@@ -335,12 +335,10 @@ TEST_F(PipelineP3aSqlTest, ExplainAnalyzeShowsPipelineMetricsAndZeroLegacy) {
   EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos) << analyze;
   EXPECT_NE(analyze.find("Memory:"), std::string::npos) << analyze;
   EXPECT_NE(analyze.find("OOC:"), std::string::npos) << analyze;
-  // The aggregate is now pushed below the join ("Aggregate below Join"), so
-  // the join builds a handful of pre-aggregated rows and fits the 32 KiB op
-  // budget without spilling. Only the reporting contract is pinned here:
-  // the pipeline line carries its spill counter.
-  EXPECT_NE(analyze.find("Aggregate below Join"), std::string::npos)
-      << analyze;
+  // With OOC lowering active, the join+group+sort query lowers directly to the
+  // multi-stage GroupAgg/Sort pipeline (zero LegacySource fallback) and spills
+  // cleanly under the 32 KiB op budget.
+  EXPECT_NE(analyze.find("GroupAgg"), std::string::npos) << analyze;
   EXPECT_NE(analyze.find("spill_bytes="), std::string::npos) << analyze;
 }
 

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/query_rewrite_tpcds.hpp"
 
 namespace tinylamb::query_rewrites {
@@ -503,7 +504,7 @@ struct FileRowIdTotals {
     ++file_mult[f];
   }
   uint64_t total_rows = 0;
-  unsigned __int128 total_sum = 0;
+  platform::UInt128 total_sum = 0;
   for (const auto& run : runs) {
     if (run.count == 0) {
       continue;
@@ -514,12 +515,12 @@ struct FileRowIdTotals {
     }
     const uint64_t m = it->second;
     total_rows += m * run.count;
-    const unsigned __int128 arith =
-        (static_cast<unsigned __int128>(run.count) *
-         ((2U * static_cast<unsigned __int128>(run.base_rid)) + run.count -
+    const platform::UInt128 arith =
+        (static_cast<platform::UInt128>(run.count) *
+         ((2U * static_cast<platform::UInt128>(run.base_rid)) + run.count -
           1U)) /
         2U;
-    total_sum += static_cast<unsigned __int128>(m) * arith;
+    total_sum += static_cast<platform::UInt128>(m) * arith;
   }
   return {.row_count = total_rows,
           .rid_sum = total_rows > 0 ? std::optional<uint64_t>(

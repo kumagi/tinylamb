@@ -73,6 +73,9 @@ Status SortedDistinctRuns::Add(std::span<const uint64_t> sorted) try {
     return StatusError(StatusCode::kIOError, "distinct run write failed");
   }
   return Insert(std::move(run), 0);
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "distinct run out of memory");
 } catch (const std::exception& error) {
   return StatusError(StatusCode::kRuntimeError, error.what());
 } catch (...) {
@@ -129,18 +132,19 @@ StatusOr<SortedDistinctRuns::Run> SortedDistinctRuns::Merge(const Run& left,
 }
 
 Status SortedDistinctRuns::Insert(Run run, size_t level) {
-  while (level < levels_.size()) {
-    auto& existing = levels_[level];
-    if (!existing) {
-      break;
-    }
-    ASSIGN_OR_RETURN(Run, merged, Merge(run, *existing));
-    existing.reset();
+  const size_t start_level = level;
+  while (level < levels_.size() && levels_[level].has_value()) {
+    // Stage merged carries without mutating `levels_` so an error partway
+    // through never destroys already-committed runs in lower levels.
+    ASSIGN_OR_RETURN(Run, merged, Merge(run, *levels_[level]));
     run = std::move(merged);
     ++level;
   }
   if (level >= levels_.size()) {
     levels_.resize(level + 1);
+  }
+  for (size_t i = start_level; i < level; ++i) {
+    levels_[i].reset();
   }
   levels_[level] = std::move(run);
   return Status::kSuccess;
@@ -212,6 +216,9 @@ Status SortedDistinctRuns::Absorb(SortedDistinctRuns&& other) try {
   levels_ = std::move(result);
   other.levels_.clear();
   return Status::kSuccess;
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "distinct absorb out of memory");
 } catch (const std::exception& error) {
   return StatusError(StatusCode::kRuntimeError, error.what());
 } catch (...) {

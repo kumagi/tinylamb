@@ -1673,11 +1673,14 @@ TEST(GooglesqlSessionRegistryTest, StringConstantsAreSessionScoped) {
   SetUdfSessionScope(0);
 }
 
-TEST(GoogleSqlAstTest, RejectsCreateTableWithColumnsAndAsSelect) {
+TEST(GoogleSqlAstTest,
+     ParsesCreateTableWithColumnsAndAsSelectAndColumnCollate) {
   if (!GoogleSqlFrontend::Available()) {
     GTEST_SKIP() << "skipped";
   }
-  const std::string sql = "CREATE TABLE t (a INT64) AS SELECT 1 AS a";
+  const std::string sql =
+      "CREATE TABLE t (a INT64, s STRING COLLATE 'und:ci') "
+      "AS SELECT 1 AS a, 'x' AS s";
   GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
   ASSERT_TRUE(parsed.ok) << parsed.error;
   StatusOr<std::unique_ptr<GoogleSqlAstNode>> ast =
@@ -1686,10 +1689,28 @@ TEST(GoogleSqlAstTest, RejectsCreateTableWithColumnsAndAsSelect) {
 
   auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
 
-  ASSERT_FALSE(visited.HasValue());
-  EXPECT_NE(visited.GetStatus().GetMessage().find("both column definitions"),
+  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
+  const auto& create =
+      dynamic_cast<const CreateTableStatement&>(*visited.Value());
+  EXPECT_TRUE(create.IsAsSelect());
+  ASSERT_EQ(create.Columns().size(), 2U);
+  EXPECT_EQ(create.Columns()[0].Name().name, "a");
+  EXPECT_EQ(create.Columns()[0].Type(), ValueType::kInt64);
+  EXPECT_EQ(create.Columns()[1].Name().name, "s");
+  EXPECT_EQ(create.Columns()[1].Type(), ValueType::kVarChar);
+  EXPECT_EQ(create.Columns()[1].GetCollation(), 2U);
+
+  const std::string bad_sql =
+      "CREATE TABLE t2 (s STRING COLLATE 'bogus_spec') AS SELECT 'x' AS s";
+  GoogleSqlParseResult bad_parsed = GoogleSqlFrontend::Parse(bad_sql);
+  ASSERT_TRUE(bad_parsed.ok) << bad_parsed.error;
+  auto bad_ast = GoogleSqlAstParser::Parse(bad_parsed.ast);
+  ASSERT_TRUE(bad_ast.HasValue());
+  auto bad_visited = GoogleSqlAstVisitor::Visit(*bad_ast.Value(), bad_sql);
+  ASSERT_FALSE(bad_visited.HasValue());
+  EXPECT_NE(bad_visited.GetStatus().GetMessage().find("COLLATE"),
             std::string::npos)
-      << visited.GetStatus().GetMessage();
+      << bad_visited.GetStatus().GetMessage();
 }
 
 }  // namespace tinylamb

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/spill/spill_store.hpp"
@@ -667,7 +668,7 @@ Relation FinalizePartitionedRelation(
   std::vector<uint8_t> refined(out_cols.size(), 0);
   for (size_t r = 0; r < emit_count; ++r) {
     auto& vals = survivors[r].emit_vals;
-    for (size_t i = 0; i < vals.size(); ++i) {
+    for (size_t i = 0; i < vals.size() && i < out_cols.size(); ++i) {
       if (refined[i] == 0U && !vals[i].IsNull()) {
         out_cols[i] = Column(out_cols[i].Name(), ValueTypeOf(vals[i]));
         out_cols[i].SetUnsigned(vals[i].IsUnsigned());
@@ -4382,8 +4383,8 @@ bool CanFoldAggsInParallel(
     if (spec.kind != ColAggKind::kSumInt64) {
       continue;
     }
-    __int128 max_pos_sum = 0;
-    __int128 min_neg_sum = 0;
+    platform::Int128 max_pos_sum = 0;
+    platform::Int128 min_neg_sum = 0;
     for (const uint32_t bidx : req.candidate_blocks) {
       const auto& blk = dir_groups[bidx / dg_size]->blocks[bidx % dg_size];
       const auto& meta = blk.columns[spec.full_col];
@@ -4395,18 +4396,18 @@ bool CanFoldAggsInParallel(
         return false;
       }
       if (meta.max_int > 0) {
-        max_pos_sum += static_cast<__int128>(meta.max_int) *
-                       static_cast<__int128>(blk.row_count);
-        if (max_pos_sum >
-            static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+        max_pos_sum += static_cast<platform::Int128>(meta.max_int) *
+                       static_cast<platform::Int128>(blk.row_count);
+        if (max_pos_sum > static_cast<platform::Int128>(
+                              std::numeric_limits<int64_t>::max())) {
           return false;
         }
       }
       if (meta.min_int < 0) {
-        min_neg_sum += static_cast<__int128>(meta.min_int) *
-                       static_cast<__int128>(blk.row_count);
-        if (min_neg_sum <
-            static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+        min_neg_sum += static_cast<platform::Int128>(meta.min_int) *
+                       static_cast<platform::Int128>(blk.row_count);
+        if (min_neg_sum < static_cast<platform::Int128>(
+                              std::numeric_limits<int64_t>::min())) {
           return false;
         }
       }

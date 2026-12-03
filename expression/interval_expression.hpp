@@ -2,8 +2,8 @@
 #ifndef TINYLAMB_INTERVAL_EXPRESSION_HPP
 #define TINYLAMB_INTERVAL_EXPRESSION_HPP
 
-#include <cstdint>
 #include <cctype>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <utility>

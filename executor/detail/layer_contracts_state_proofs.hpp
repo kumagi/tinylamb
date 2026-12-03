@@ -9,6 +9,8 @@
 #include <span>
 #include <utility>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -566,10 +568,10 @@ struct AffinePatch {
   if (dist < 0 || lower_bound > upper_bound) {
     return {1, 0};
   }
-  const __int128 lo128 =
-      std::max<__int128>(lower_bound, static_cast<__int128>(center) - dist);
-  const __int128 hi128 =
-      std::min<__int128>(upper_bound, static_cast<__int128>(center) + dist);
+  const platform::Int128 lo128 = std::max<platform::Int128>(
+      lower_bound, static_cast<platform::Int128>(center) - dist);
+  const platform::Int128 hi128 = std::min<platform::Int128>(
+      upper_bound, static_cast<platform::Int128>(center) + dist);
   if (lo128 > hi128) {
     return {1, 0};
   }

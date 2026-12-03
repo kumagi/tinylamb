@@ -22,7 +22,9 @@
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/query_memory.hpp"
+#include "expression/binary_expression.hpp"
 #include "page/row_position.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -221,6 +223,10 @@ std::string SharedBuildParallelHashJoin::MakeKey(
       if (value.type == ValueType::kInt64 && value.IsUnsigned() &&
           value.value.int_value >= 0) {
         key += Value(value.value.int_value).EncodeMemcomparableFormat();
+      } else if (value.type == ValueType::kVarChar &&
+                 value.IsCaseInsensitive()) {
+        key += Value(FoldCaseForCollation(value.value.varchar_value))
+                   .EncodeMemcomparableFormat();
       } else {
         key += value.EncodeMemcomparableFormat();
       }
@@ -243,16 +249,8 @@ bool SharedBuildParallelHashJoin::KeyHasNaN(const Row& row,
       return false;
     }
     const Value& value = row[col];
-    if (value.type == ValueType::kDouble) {
-      return std::isnan(value.value.double_value);
-    }
-    if (value.type != ValueType::kArray) {
-      return false;
-    }
-    return std::ranges::any_of(value.ArrayElements(), [](const Value& item) {
-      return item.type == ValueType::kDouble &&
-             std::isnan(item.value.double_value);
-    });
+    return value.type == ValueType::kDouble &&
+           std::isnan(value.value.double_value);
   });
 }
 
@@ -282,6 +280,7 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
                        "SharedBuildParallelHashJoin only supports residual "
                        "predicates on inner/left-outer joins");
   }
+  null_aware_build_rows_.clear();
   std::vector<std::pair<Row, RowPosition>> left_tuples;
   std::vector<std::pair<Row, RowPosition>> right_tuples;
   QueryMemoryCharge left_drain_charge;
@@ -289,9 +288,9 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   DataChunk batch;
   while (left_ && left_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
-      left_tuples.emplace_back(batch.RowAt(i), batch.PositionAt(i));
-      left_drain_charge.Add(EstimateRowBytes(batch.RowAt(i)) +
-                            sizeof(RowPosition));
+      Row row = batch.RowAt(i);
+      left_drain_charge.Add(EstimateRowBytes(row) + sizeof(RowPosition));
+      left_tuples.emplace_back(std::move(row), batch.PositionAt(i));
     }
   }
   if (left_ && left_->GetStatus() != Status::kSuccess) {
@@ -299,9 +298,9 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   }
   while (right_ && right_->NextBatch(&batch) != 0) {
     for (size_t i = 0; i < batch.Size(); ++i) {
-      right_tuples.emplace_back(batch.RowAt(i), batch.PositionAt(i));
-      right_drain_charge.Add(EstimateRowBytes(batch.RowAt(i)) +
-                             sizeof(RowPosition));
+      Row row = batch.RowAt(i);
+      right_drain_charge.Add(EstimateRowBytes(row) + sizeof(RowPosition));
+      right_tuples.emplace_back(std::move(row), batch.PositionAt(i));
     }
   }
   if (right_ && right_->GetStatus() != Status::kSuccess) {
@@ -456,6 +455,14 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
 
   RETURN_IF_FAIL(RunParallelTasks(num_threads, build_worker));
   charge_.Add(shared_hash_table_.EstimatedBytes());
+  if (kind_ == JoinKind::kNullAwareAnti && left_cols_.size() >= 2 &&
+      !build_tuples.empty()) {
+    null_aware_build_rows_.reserve(build_tuples.size());
+    for (auto& t : build_tuples) {
+      charge_.Add(EstimateRowBytesFast(t.first));
+      null_aware_build_rows_.push_back(std::move(t.first));
+    }
+  }
 
   return Status::kSuccess;
 }
@@ -632,10 +639,11 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
                              build_row, build_rp, build_left_);
       };
 
-      if (kind_ == JoinKind::kNullAwareAnti && build_has_null_key_) {
-        // NOT IN against a set containing NULL is UNKNOWN unless the probe
-        // key matches; UNKNOWN rows are filtered by the surrounding WHERE,
-        // so the whole join yields nothing (matches the serial HashJoin).
+      if (kind_ == JoinKind::kNullAwareAnti && left_cols_.size() == 1 &&
+          build_has_null_key_) {
+        // Single-column NOT IN against a set containing NULL is UNKNOWN unless
+        // the probe key matches; UNKNOWN rows are filtered by WHERE, so the
+        // join yields nothing (matches serial HashJoin).
         continue;
       }
       switch (kind_) {
@@ -661,8 +669,52 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           }
           break;
         case JoinKind::kNullAwareAnti:
-          // NOT IN over an empty set is TRUE even for a NULL probe.
-          // Otherwise a NULL probe is UNKNOWN and cannot pass.
+          if (left_cols_.size() >= 2) {
+            bool keep = build_empty_;
+            if (!build_empty_) {
+              keep = true;
+              for (const Row& build_row : null_aware_build_rows_) {
+                bool any_false = false;
+                for (size_t c = 0; c < left_cols_.size(); ++c) {
+                  const Value& pv = probe_tuple.first[left_cols_[c]];
+                  const Value& bv = build_row[right_cols_[c]];
+                  if (!pv.IsNull() && !bv.IsNull()) {
+                    StatusOr<Value> eq =
+                        TryEvaluateBinary(BinaryOperation::kEquals, pv, bv);
+                    if (!eq.HasValue()) {
+                      std::scoped_lock lock(residual_error_mutex);
+                      if (residual_error == Status::kSuccess) {
+                        residual_error = eq.GetStatus();
+                      }
+                      residual_failed.store(true, std::memory_order_relaxed);
+                      keep = false;
+                      any_false = true;
+                      break;
+                    }
+                    if (eq.Value().IsNull() || !eq.Value().Truthy()) {
+                      any_false = true;
+                      break;
+                    }
+                  }
+                }
+                if (!any_false) {
+                  keep = false;
+                  break;
+                }
+              }
+            }
+            if (residual_failed.load(std::memory_order_relaxed)) {
+              break;
+            }
+            if (keep &&
+                account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
+                                     sizeof(RowPosition))) {
+              out.emplace_back(probe_tuple.first, probe_tuple.second);
+            }
+            break;
+          }
+          // Single-column NOT IN over an empty set is TRUE even for a NULL
+          // probe. Otherwise a NULL probe is UNKNOWN and cannot pass.
           if (build_empty_ ||
               (!probe_has_null &&
                !lookup([](const Row&, const RowPosition&) { return true; }))) {

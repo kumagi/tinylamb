@@ -17,6 +17,7 @@
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "executor/executor_test.hpp"
+#include "expression/jit.hpp"
 
 namespace tinylamb {
 TEST_F(ExecutorTest, Construct) {
@@ -702,7 +703,9 @@ TEST_F(ExecutorTest, SelectionUsesJitForLargeIntegerBatches) {
     selected += output.Size();
   }
   EXPECT_EQ(selected, 1047U);
-  EXPECT_GE(selection.JitBatches(), 1U);
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GE(selection.JitBatches(), 1U);
+  }
 }
 
 TEST_F(ExecutorTest, ProjectionUsesJitForLargeAffineIntegerBatches) {
@@ -731,7 +734,9 @@ TEST_F(ExecutorTest, ProjectionUsesJitForLargeAffineIntegerBatches) {
     offset += output.Size();
   }
   EXPECT_EQ(offset, 2048U);
-  EXPECT_GE(projection.JitBatches(), 1U);
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GE(projection.JitBatches(), 1U);
+  }
 }
 
 TEST_F(ExecutorTest, AggregationUsesJitForLargeIntegerSumBatches) {
@@ -752,7 +757,9 @@ TEST_F(ExecutorTest, AggregationUsesJitForLargeIntegerSumBatches) {
   Row result;
   ASSERT_TRUE(aggregate.Next(&result, nullptr));
   EXPECT_EQ(result[0], Value(expected));
-  EXPECT_GE(aggregate.JitBatches(), 1U);
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GE(aggregate.JitBatches(), 1U);
+  }
 }
 
 TEST_F(ExecutorTest, BasicJoin) {

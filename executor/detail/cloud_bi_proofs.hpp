@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/analytical_operators_proofs.hpp"
 
 namespace tinylamb::benchmark_rematch {
@@ -321,9 +322,9 @@ template <typename PayloadFn>
   if (served_time > base_time) {
     return false;
   }
-  return static_cast<unsigned __int128>(query_count) *
+  return static_cast<platform::UInt128>(query_count) *
              (base_time - served_time) >=
-         static_cast<unsigned __int128>(maint_cost) * fresh;
+         static_cast<platform::UInt128>(maint_cost) * fresh;
 }
 
 }  // namespace tinylamb::benchmark_rematch

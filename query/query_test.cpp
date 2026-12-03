@@ -1,0 +1,4620 @@
+/**
+ * Copyright 2023 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "common/constants.hpp"
+#include "common/random_string.hpp"
+#include "common/status_or.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "executor/detail/relation.hpp"
+#include "executor/detail/window_eval.hpp"
+#include "executor/executor_base.hpp"
+#include "executor/parallel_scan.hpp"
+#include "executor/query_memory.hpp"
+#include "executor/spill_file.hpp"
+#include "expression/expression.hpp"
+#include "expression/window_function_expression.hpp"
+#include "gtest/gtest.h"
+#include "index/index_schema.hpp"
+#include "query/plan_cache.hpp"
+#include "query/sql_engine.hpp"
+#include "query/statement.hpp"
+#include "table/table_statistics.hpp"
+#include "transaction/transaction.hpp"
+#include "type/column_name.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+#include "type/value.hpp"
+#include "type/value_type.hpp"
+
+namespace tinylamb {
+
+class QueryTest : public ::testing::Test {
+ public:
+  void SetUp() override {
+    prefix_ = "query_test-" + RandomString();
+    db_ = Database::Create(prefix_).MoveValue();
+  }
+
+  void TearDown() override { db_->DeleteAll(); }
+
+  std::string prefix_;
+  std::unique_ptr<Database> db_;
+};
+
+namespace {
+std::vector<Row> RunSql(TransactionContext& ctx, Database& db,
+                        std::string_view sql) {
+  SqlEngine engine(db);
+  StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+  EXPECT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine.LastError();
+  std::vector<Row> rows;
+  if (!prepared.HasValue()) {
+    return rows;
+  }
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    rows.push_back(row);
+  }
+  return rows;
+}
+}  // namespace
+
+TEST_F(QueryTest, SimpleSelect) {
+  // Arrange
+  TransactionContext ctx = db_->BeginContext();
+
+  // Act + Assert: CREATE TABLE t1
+  RunSql(ctx, *db_, "CREATE TABLE t1 (c1 INT64, c2 INT64, c3 VARCHAR(10));");
+
+  // Act + Assert: INSERT (1, 10, 'hello') and (2, 20, 'world'), one row each
+  std::vector<Row> insert1 =
+      RunSql(ctx, *db_, "INSERT INTO t1 VALUES (1, 10, 'hello');");
+  ASSERT_EQ(insert1.size(), 1U);
+  EXPECT_EQ(insert1[0][1], Value(1));
+  std::vector<Row> insert2 =
+      RunSql(ctx, *db_, "INSERT INTO t1 VALUES (2, 20, 'world');");
+  ASSERT_EQ(insert2.size(), 1U);
+  EXPECT_EQ(insert2[0][1], Value(1));
+
+  // Act + Assert: SELECT * FROM t1 WHERE c1 = 1
+  std::vector<Row> rows = RunSql(ctx, *db_, "SELECT * FROM t1 WHERE c1 = 1;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(1));
+  EXPECT_EQ(rows[0][1], Value(10));
+  EXPECT_EQ(rows[0][2], Value("hello"));
+
+  // Act + Assert: PreCommit
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+// A qualified star with an unknown qualifier must be rejected; silently
+// erasing it used to produce an empty select list.
+TEST_F(QueryTest, QualifiedStarWithUnknownRelationFails) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t1 (c1 INT64, c2 INT64, c3 VARCHAR(10));");
+  SqlEngine engine(*db_);
+  // The engine may reject at prepare time or at first execution; both count.
+  bool rejected = false;
+  StatusOr<QueryResult> executed =
+      engine.Execute(ctx, "SELECT no_such_rel.* FROM t1;");
+  if (!executed.HasValue()) {
+    rejected = true;
+  } else {
+    try {
+      Row row;
+      while (executed.Value().Next(&row)) {
+      }
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+  }
+  EXPECT_TRUE(rejected);
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(QueryTest, NaturalJoinIsRejectedNotCrossProduct) {
+  // A NATURAL join's key is the shared column set, which the AST visitor
+  // cannot resolve; previously the join silently ran as a cross product.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (u INT64, a INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE j (u INT64, x INT64);");
+  SqlEngine engine(*db_);
+  bool rejected = false;
+  StatusOr<QueryResult> executed =
+      engine.Execute(ctx, "SELECT * FROM t NATURAL JOIN j;");
+  if (!executed.HasValue()) {
+    rejected = true;
+  } else {
+    Row row;
+    while (executed.Value().Next(&row)) {
+    }
+    rejected = executed.Value().GetStatus() != Status::kSuccess;
+  }
+  EXPECT_TRUE(rejected);
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(QueryTest, GroupByEmptyParensFormsSingleGroup) {
+  // `GROUP BY ()` keys on a synthesized constant so every row lands in one
+  // group; previously the empty key list degenerated into "no GROUP BY".
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (u INT64, a INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1,10),(2,20),(3,NULL);");
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT 1 FROM t GROUP BY ();").size(), 1U);
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT COUNT(*) FROM t GROUP BY ();"),
+            std::vector<Row>{Row({Value(3)})});
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(QueryTest, SelectWithProjection) {
+  // Arrange
+  TransactionContext ctx = db_->BeginContext();
+
+  // Act + Assert: CREATE TABLE t1 and two INSERTs
+  RunSql(ctx, *db_, "CREATE TABLE t1 (c1 INT64, c2 INT64, c3 VARCHAR(10));");
+  RunSql(ctx, *db_, "INSERT INTO t1 VALUES (1, 10, 'hello');");
+  RunSql(ctx, *db_, "INSERT INTO t1 VALUES (2, 20, 'world');");
+
+  // Act + Assert: SELECT c1, c3 FROM t1 WHERE c1 = 2
+  std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT c1, c3 FROM t1 WHERE c1 = 2;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(2));
+  EXPECT_EQ(rows[0][1], Value("world"));
+
+  // Act + Assert: PreCommit
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(QueryTest, SqlEngineExplainRequiresQuery) {
+  // Arrange
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  // Act + Assert -- bare EXPLAIN is rejected with a precise message.
+  StatusOr<Executor> prepared = engine.Prepare(ctx, "EXPLAIN");
+  EXPECT_FALSE(prepared.HasValue());
+  EXPECT_EQ(prepared.GetStatus(), Status::kUnknown);
+  EXPECT_EQ(engine.LastError(), "EXPLAIN requires a query");
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineExplainRejectsNonSelect) {
+  // Arrange
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  // Act + Assert -- EXPLAIN of DDL is rejected as not-implemented.
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx, "EXPLAIN CREATE TABLE t (a INT64);");
+  EXPECT_FALSE(prepared.HasValue());
+  EXPECT_EQ(prepared.GetStatus(), Status::kNotImplemented);
+  EXPECT_EQ(engine.LastError(),
+            "EXPLAIN currently supports SELECT and WITH queries");
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineExplainAnalyzeSelect) {
+  // Arrange -- a table with a few rows.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  ASSERT_TRUE(engine.Prepare(ctx, "CREATE TABLE t (a INT64);").HasValue());
+  ASSERT_TRUE(
+      engine.Prepare(ctx, "INSERT INTO t VALUES (1), (2), (3);").HasValue());
+
+  // Act -- EXPLAIN ANALYZE a simple SELECT.
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx, "EXPLAIN ANALYZE SELECT a FROM t;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+  const std::optional<StatementType> explain_type = engine.LastStatementType();
+  ASSERT_TRUE(explain_type.has_value());
+  EXPECT_EQ(explain_type, std::optional(StatementType::kSelect));
+  Row row;
+  std::string text;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    text += row[0].AsString();
+  }
+
+  // Assert -- the plan embeds the runtime statistics.
+  EXPECT_NE(text.find("Planning Time"), std::string::npos) << text;
+  EXPECT_NE(text.find("Actual Rows"), std::string::npos) << text;
+  EXPECT_NE(text.find("Execution Time"), std::string::npos) << text;
+  EXPECT_NE(text.find("Buffer Pool"), std::string::npos) << text;
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineAnalyzeRefreshesStatistics) {
+  // Arrange -- insert rows without refreshing catalog statistics.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  auto run = [&](std::string_view sql) {
+    StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+    ASSERT_TRUE(prepared.HasValue()) << sql << "\n" << engine.LastError();
+    Row consumed;
+    while (prepared.Value()->Next(&consumed, nullptr)) {
+    }
+  };
+  run("CREATE TABLE stats_t (a INT64);");
+  run("INSERT INTO stats_t VALUES (1), (2), (3);");
+
+  const auto stats_before = ctx.GetStats("stats_t");
+  ASSERT_EQ(stats_before.GetStatus(), Status::kSuccess);
+  const std::shared_ptr<TableStatistics>& before = stats_before.Value();
+  EXPECT_EQ(before->Rows(), 0);
+  EXPECT_EQ(before->Rows(), 0);
+
+  // Act -- force a statistics refresh.
+  StatusOr<Executor> analyzed = engine.Prepare(ctx, "ANALYZE stats_t;");
+  ASSERT_TRUE(analyzed.HasValue()) << engine.LastError();
+  const std::optional<StatementType> analyzed_type = engine.LastStatementType();
+  ASSERT_TRUE(analyzed_type.has_value());
+  EXPECT_EQ(analyzed_type, std::optional(StatementType::kAnalyze));
+  Row row;
+  ASSERT_TRUE(analyzed.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value(std::string("ANALYZE")));
+  EXPECT_EQ(row[1], Value(std::string("stats_t")));
+  EXPECT_EQ(row[2], Value(int64_t{3}));
+  ASSERT_FALSE(analyzed.Value()->Next(&row, nullptr));
+
+  const auto stats_after = ctx.GetStats("stats_t");
+  ASSERT_EQ(stats_after.GetStatus(), Status::kSuccess);
+  const std::shared_ptr<TableStatistics>& after = stats_after.Value();
+  EXPECT_EQ(after->Rows(), 3);
+
+  // Act -- ANALYZE without a table list refreshes every catalog table.
+  StatusOr<Executor> all = engine.Prepare(ctx, "ANALYZE;");
+  ASSERT_TRUE(all.HasValue()) << engine.LastError();
+  size_t analyze_rows = 0;
+  while (all.Value()->Next(&row, nullptr)) {
+    ++analyze_rows;
+  }
+  EXPECT_GE(analyze_rows, 1U);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineExplainBoundaryRejectsMalformedKeyword) {
+  // Arrange
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  // Act + Assert -- "EXPLAINX" is not EXPLAIN; it must fail as bad SQL.
+  StatusOr<Executor> prepared = engine.Prepare(ctx, "EXPLAINX SELECT 1;");
+  EXPECT_FALSE(prepared.HasValue());
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineInsertValidationErrors) {
+  // Arrange -- a two-column table.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  ASSERT_TRUE(
+      engine.Prepare(ctx, "CREATE TABLE t (a INT64, b INT64);").HasValue());
+
+  // Act + Assert -- column/value count mismatch.
+  StatusOr<Executor> mismatch =
+      engine.Prepare(ctx, "INSERT INTO t (a, b) VALUES (1);");
+  EXPECT_FALSE(mismatch.HasValue());
+  EXPECT_EQ(mismatch.GetStatus(), Status::kUnknown);
+  EXPECT_NE(engine.LastError().find("mismatch"), std::string::npos)
+      << engine.LastError();
+
+  // Act + Assert -- unknown column name.
+  StatusOr<Executor> unknown =
+      engine.Prepare(ctx, "INSERT INTO t (nope) VALUES (1);");
+  EXPECT_FALSE(unknown.HasValue());
+  EXPECT_EQ(unknown.GetStatus(), Status::kNotExists);
+  EXPECT_NE(engine.LastError().find("unknown INSERT column"), std::string::npos)
+      << engine.LastError();
+
+  // Act + Assert -- value count does not match the schema.
+  StatusOr<Executor> too_few = engine.Prepare(ctx, "INSERT INTO t VALUES (1);");
+  EXPECT_FALSE(too_few.HasValue());
+  EXPECT_NE(engine.LastError().find("does not match"), std::string::npos)
+      << engine.LastError();
+
+  // Act + Assert -- type mismatch on a typed column.
+  StatusOr<Executor> type_mismatch =
+      engine.Prepare(ctx, "INSERT INTO t VALUES ('x', 2);");
+  EXPECT_FALSE(type_mismatch.HasValue());
+  EXPECT_NE(engine.LastError().find("type mismatch"), std::string::npos)
+      << engine.LastError();
+
+  // Act + Assert -- a well-formed insert still works afterwards.
+  EXPECT_TRUE(engine.Prepare(ctx, "INSERT INTO t VALUES (1, 2);").HasValue());
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineDistinctAndDropTable) {
+  // Arrange -- a table with duplicate values.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1), (1), (2), (3);");
+
+  // Act + Assert -- SELECT DISTINCT removes duplicates.
+  std::vector<Row> distinct = RunSql(ctx, *db_, "SELECT DISTINCT a FROM t;");
+  ASSERT_EQ(distinct.size(), 3);
+  EXPECT_EQ(distinct[0][0], Value(1));
+  EXPECT_EQ(distinct[1][0], Value(2));
+  EXPECT_EQ(distinct[2][0], Value(3));
+
+  // Act + Assert -- DROP TABLE removes the table from the catalog.
+  ASSERT_TRUE(engine.Prepare(ctx, "DROP TABLE t;").HasValue());
+  EXPECT_FALSE(ctx.GetTable("t").HasValue());
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(QueryTest, SqlEngineDistinctDoesNotStackDuplicateDistinctExecutor) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t_nodup (a INT64, b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t_nodup VALUES (1, 10), (1, 20), (2, 30);");
+
+  auto count_distinct_in_explain = [&](std::string_view sql) -> size_t {
+    StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prepared.HasValue()) << engine.LastError();
+    if (!prepared.HasValue()) {
+      return 0;
+    }
+    Row row;
+    std::string explain_text;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      explain_text += row[0].AsString();
+    }
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = explain_text.find("Distinct", pos)) != std::string::npos) {
+      ++count;
+      pos += 8;
+    }
+    return count;
+  };
+
+  EXPECT_EQ(
+      count_distinct_in_explain("EXPLAIN SELECT DISTINCT a FROM t_nodup;"), 1);
+  EXPECT_EQ(count_distinct_in_explain(
+                "EXPLAIN SELECT DISTINCT a FROM t_nodup ORDER BY a;"),
+            1);
+  EXPECT_EQ(count_distinct_in_explain(
+                "EXPLAIN SELECT DISTINCT a FROM t_nodup LIMIT 2;"),
+            1);
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT DISTINCT a FROM t_nodup ORDER BY a;");
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0][0], Value(1));
+  EXPECT_EQ(rows[1][0], Value(2));
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(QueryTest, SqlEngineQueryDataRewriteErrors) {
+  // Arrange -- a table with a known schema.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64, b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+
+  // Act + Assert -- a SELECT of a missing column fails during rewrite.
+  StatusOr<Executor> bad_select = engine.Prepare(ctx, "SELECT nope FROM t;");
+  EXPECT_FALSE(bad_select.HasValue());
+
+  // Act + Assert -- a WHERE on a missing column fails during rewrite.
+  StatusOr<Executor> bad_where =
+      engine.Prepare(ctx, "SELECT a FROM t WHERE nope = 1;");
+  EXPECT_FALSE(bad_where.HasValue());
+
+  // Act + Assert -- unary NOT and IN resolve correctly in WHERE.
+  std::vector<Row> not_rows =
+      RunSql(ctx, *db_, "SELECT a FROM t WHERE NOT a = 2;");
+  ASSERT_EQ(not_rows.size(), 1);
+  EXPECT_EQ(not_rows[0][0], Value(1));
+
+  std::vector<Row> in_rows =
+      RunSql(ctx, *db_, "SELECT a FROM t WHERE a IN (1, 3);");
+  ASSERT_EQ(in_rows.size(), 1);
+  EXPECT_EQ(in_rows[0][0], Value(1));
+
+  // Act + Assert -- a binary expression in WHERE is planned and executed.
+  StatusOr<Executor> fn =
+      engine.Prepare(ctx, "SELECT a FROM t WHERE a + 1 = 3;");
+  ASSERT_TRUE(fn.HasValue()) << engine.LastError();
+  Row row;
+  ASSERT_TRUE(fn.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value(2));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineAnalyzeEdgeCases) {
+  // Arrange -- two tables so the comma-separated table list is meaningful.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t1 (a INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE t2 (a INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t1 VALUES (1), (2);");
+
+  // Act + Assert -- a trailing semicolon + whitespace is trimmed by the
+  // ParseAnalyze parser before the table name is read.
+  ASSERT_TRUE(engine.Prepare(ctx, "ANALYZE t1;  ").HasValue());
+
+  // Act + Assert -- a comma-separated table list refreshes both tables.
+  StatusOr<Executor> list = engine.Prepare(ctx, "ANALYZE t1, t2");
+  ASSERT_TRUE(list.HasValue()) << engine.LastError();
+  size_t analyzed = 0;
+  Row row;
+  while (list.Value()->Next(&row, nullptr)) {
+    ++analyzed;
+  }
+  EXPECT_EQ(analyzed, 2U);
+
+  // Act + Assert -- ANALYZE of a missing table fails with the engine error.
+  StatusOr<Executor> missing = engine.Prepare(ctx, "ANALYZE no_such_table");
+  EXPECT_FALSE(missing.HasValue());
+  EXPECT_EQ(missing.GetStatus(), Status::kNotExists);
+  EXPECT_EQ(engine.LastError(), "ANALYZE failed");
+
+  // Act + Assert -- "ANALYZEt" is not the ANALYZE keyword; the boundary check
+  // rejects it and the query falls through to the SQL parser.
+  EXPECT_FALSE(engine.Prepare(ctx, "ANALYZEt;").HasValue());
+
+  // Act + Assert -- a table list that starts with a non-identifier char.
+  EXPECT_FALSE(engine.Prepare(ctx, "ANALYZE 1abc").HasValue());
+
+  // Act + Assert -- table names separated without a comma are rejected.
+  EXPECT_FALSE(engine.Prepare(ctx, "ANALYZE t1 t2").HasValue());
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineTemplateCacheEvictsFullShard) {
+  // Arrange -- the process-global template cache has 16 shards of 64 entries.
+  // Prepare thousands of distinct templatable statements so every shard
+  // overflows and the oldest cached template in a shard is evicted.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    RunSql(ctx, *db_, "CREATE TABLE tpl_t (a INT64);");
+    ASSERT_SUCCESS(ctx.txn_.PreCommit());
+  }
+  SqlEngine engine(*db_);
+  for (size_t i = 0; i < 50; ++i) {
+    const std::string sql =
+        "INSERT INTO tpl_tbl" + std::to_string(i) + " VALUES (1);";
+    TransactionContext ctx = db_->BeginContext();
+    (void)engine.Prepare(ctx, sql);
+    ctx.txn_.Abort();
+  }
+  // Assert -- implicit; preparing a templatable statement afterwards still
+  // succeeds and can hit the (now-trimmed) cache without crashing.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        engine.Prepare(ctx, "INSERT INTO tpl_t VALUES (1);").HasValue());
+    ctx.txn_.Abort();
+  }
+}
+
+TEST_F(QueryTest, SqlEngineUpdateAndDelete) {
+  // Arrange -- a three-row table.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64, b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  // Act + Assert -- UPDATE rewrites the matched row (draining the executor
+  // applies the changes).
+  StatusOr<Executor> update_stmt =
+      engine.Prepare(ctx, "UPDATE t SET b = 99 WHERE a = 2;");
+  ASSERT_TRUE(update_stmt.HasValue()) << engine.LastError();
+  Row update_result;
+  ASSERT_TRUE(update_stmt.Value()->Next(&update_result, nullptr));
+  std::vector<Row> updated = RunSql(ctx, *db_, "SELECT b FROM t WHERE a = 2;");
+  ASSERT_EQ(updated.size(), 1U);
+  EXPECT_EQ(updated[0][0], Value(99));
+
+  // Act + Assert -- DELETE removes the matched row.
+  StatusOr<Executor> delete_stmt =
+      engine.Prepare(ctx, "DELETE FROM t WHERE a = 1;");
+  ASSERT_TRUE(delete_stmt.HasValue()) << engine.LastError();
+  Row delete_result;
+  ASSERT_TRUE(delete_stmt.Value()->Next(&delete_result, nullptr));
+  std::vector<Row> remaining = RunSql(ctx, *db_, "SELECT a FROM t;");
+  ASSERT_EQ(remaining.size(), 2U);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelectOrderByLimitOffset) {
+  // Arrange -- rows inserted out of order.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64, b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (3, 30), (1, 10), (2, 20);");
+
+  // Act + Assert -- ORDER BY over a hidden sort column is projected away and
+  // rows come back sorted.
+  std::vector<Row> sorted = RunSql(ctx, *db_, "SELECT b FROM t ORDER BY a;");
+  ASSERT_EQ(sorted.size(), 3U);
+  EXPECT_EQ(sorted[0][0], Value(10));
+  EXPECT_EQ(sorted[1][0], Value(20));
+  EXPECT_EQ(sorted[2][0], Value(30));
+
+  // Act + Assert -- ORDER BY over a selected column with LIMIT + OFFSET.
+  std::vector<Row> page =
+      RunSql(ctx, *db_, "SELECT a FROM t ORDER BY a DESC LIMIT 2 OFFSET 1;");
+  ASSERT_EQ(page.size(), 2U);
+  EXPECT_EQ(page[0][0], Value(2));
+  EXPECT_EQ(page[1][0], Value(1));
+
+  // A literal ORDER BY key cannot distinguish rows and must not introduce a
+  // physical sort or disturb LIMIT enforcement.
+  std::vector<Row> literal_order =
+      RunSql(ctx, *db_, "SELECT a FROM t ORDER BY 1 LIMIT 2;");
+  ASSERT_EQ(literal_order.size(), 2U);
+
+  const std::vector<Row> repeated_projection = RunSql(
+      ctx, *db_, "SELECT a + 1 AS first, a + 1 AS second FROM t ORDER BY a;");
+  ASSERT_EQ(repeated_projection[0], Row({Value(2), Value(2)}));
+
+  // Act + Assert -- LIMIT + OFFSET without ORDER BY is enforced exactly once,
+  // whether or not the optimizer folded it into the plan (D6).
+  std::vector<Row> window =
+      RunSql(ctx, *db_, "SELECT a FROM t LIMIT 2 OFFSET 1;");
+  ASSERT_EQ(window.size(), 2U);
+
+  // Act + Assert -- DISTINCT sees every row before truncation even when LIMIT
+  // is present; duplicates collapse first, then the limit applies.
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (3, 300);");
+  std::vector<Row> distinct_page =
+      RunSql(ctx, *db_, "SELECT DISTINCT a FROM t LIMIT 3;");
+  ASSERT_EQ(distinct_page.size(), 3U);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, DistinctWithInSubqueryOnNonProjectedColumn) {
+  // REGRESSION: the hidden $semiN correlation key of a decorrelated IN
+  // subquery used to sit below DISTINCT, so two rows equal on the selected
+  // column but differing in the probe column both survived dedup and the
+  // final trim re-emitted the duplicate.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64, x INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (y INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (1, 20), (2, 10), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (10), (20);");
+
+  // (a=1,x=10), (a=1,x=20), (a=2,x=10) satisfy `x IN (SELECT y FROM u)`;
+  // DISTINCT over the caller-visible column must collapse a=1's two rows
+  // while a=3 (no matching x) stays out.
+  std::vector<Row> rows = RunSql(
+      ctx, *db_, "SELECT DISTINCT a FROM t WHERE x IN (SELECT y FROM u);");
+  ASSERT_EQ(rows.size(), 2U);
+  std::vector<int64_t> as;
+  as.reserve(rows.size());
+  for (const Row& row : rows) {
+    as.push_back(row[0].value.int_value);
+  }
+  std::sort(as.begin(), as.end());
+  EXPECT_EQ(as, (std::vector<int64_t>{1, 2}));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, OrderByAliasKeyResolvesAcrossSelfJoinScopes) {
+  // REGRESSION: an aliased self-join evaluates ORDER BY keys against the
+  // projected output schema first. A qualified key over the second input
+  // (p2.id, spelled through its output alias) must bind to the join input
+  // tuple it names, not be captured by the projection's same-named bare
+  // column of the FIRST input -- which silently degraded every tie of
+  // `ORDER BY p1.id, other_id` to hash-build order.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE probe (id INT64, k INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO probe VALUES (1, 10), (2, 10), (3, 20), (4, 20);");
+
+  std::vector<Row> pairs =
+      RunSql(ctx, *db_,
+             "SELECT p1.id, p2.id AS other_id FROM probe p1 "
+             "JOIN probe p2 ON p1.k = p2.k ORDER BY p1.id, other_id;");
+  ASSERT_EQ(pairs.size(), 8U);
+  EXPECT_EQ(pairs[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(pairs[1], Row({Value(1), Value(2)}));
+  EXPECT_EQ(pairs[2], Row({Value(2), Value(1)}));
+  EXPECT_EQ(pairs[3], Row({Value(2), Value(2)}));
+  EXPECT_EQ(pairs[4], Row({Value(3), Value(3)}));
+  EXPECT_EQ(pairs[5], Row({Value(3), Value(4)}));
+  EXPECT_EQ(pairs[6], Row({Value(4), Value(3)}));
+  EXPECT_EQ(pairs[7], Row({Value(4), Value(4)}));
+
+  // The alias as the sole ordering key orders by the second input column.
+  std::vector<Row> alias_only =
+      RunSql(ctx, *db_,
+             "SELECT p1.id, p2.id AS other_id FROM probe p1 "
+             "JOIN probe p2 ON p1.k = p2.k ORDER BY other_id, p1.id;");
+  ASSERT_EQ(alias_only.size(), 8U);
+  EXPECT_EQ(alias_only[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(alias_only[1], Row({Value(2), Value(1)}));
+  EXPECT_EQ(alias_only[2], Row({Value(1), Value(2)}));
+  EXPECT_EQ(alias_only[3], Row({Value(2), Value(2)}));
+  EXPECT_EQ(alias_only[4], Row({Value(3), Value(3)}));
+  EXPECT_EQ(alias_only[5], Row({Value(4), Value(3)}));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineWindowFunctionsPartitionRankAndCumulativeSum) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE w (g INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO w VALUES (1, 20), (1, 10), (2, 5), (2, 15);");
+
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v), "
+             "SUM(v) OVER (PARTITION BY g ORDER BY v ROWS BETWEEN "
+             "UNBOUNDED PRECEDING AND CURRENT ROW) FROM w ORDER BY g, v;");
+
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(10), Value(1), Value(10)}));
+  EXPECT_EQ(rows[1], Row({Value(1), Value(20), Value(2), Value(30)}));
+  EXPECT_EQ(rows[2], Row({Value(2), Value(5), Value(1), Value(5)}));
+  EXPECT_EQ(rows[3], Row({Value(2), Value(15), Value(2), Value(20)}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, WindowRangeOffsetFollowingStartBoundsFrameCorrectly) {
+  // PRODUCTION BUG (fixed): `RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED
+  // FOLLOWING` collapsed every frame start onto the last row, so the SUM
+  // reported only the final partition row's value.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE wf (k INT64, v INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO wf VALUES (1, 10), (2, 20), (3, 30), (5, 50), "
+         "(8, 80);");
+
+  // Frame start = first row with k >= k + 1:
+  //   k=1 -> rows k=2,3,5,8 -> 20+30+50+80 = 180
+  //   k=2 -> rows k=3,5,8 -> 160
+  //   k=3 -> rows k=5,8 -> 130
+  //   k=5 -> row k=8 -> 80
+  //   k=8 -> no row with k >= 9 -> empty frame (NULL per SQL)
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT k, SUM(v) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING "
+             "AND UNBOUNDED FOLLOWING) FROM wf ORDER BY k;");
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(180)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(160)}));
+  EXPECT_EQ(rows[2], Row({Value(3), Value(130)}));
+  EXPECT_EQ(rows[3], Row({Value(5), Value(80)}));
+  EXPECT_TRUE(rows[4][1].IsNull());
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, WindowGroupsFrameUsesPeerGroups) {
+  TransactionContext ctx = db_->BeginContext();
+  auto window = std::make_shared<WindowFunctionCallExpression>();
+  window->function = "SUM";
+  window->args = {ColumnValueExp(ColumnName("v"))};
+  window->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp(ColumnName("v")),
+                      .ascending = true,
+                      .nulls_first = std::nullopt}};
+  window->frame_unit = WindowFrameUnit::kGroups;
+  window->has_frame = true;
+  window->frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                         .offset = ConstantValueExp(Value(1))};
+  window->frame_end = {.type = WindowFrameBoundType::kCurrentRow,
+                       .offset = nullptr};
+  SelectStatement statement({NamedExpression("sum", Expression(window))}, {},
+                            nullptr);
+  relational_detail::Relation input;
+  input.schema = Schema("", {Column("v", ValueType::kInt64)});
+  input.rows = {Row({Value(10)}), Row({Value(10)}), Row({Value(20)}),
+                Row({Value(30)})};
+  auto windowed = relational_detail::ApplyWindows(ctx, statement,
+                                                  std::move(input), nullptr, {})
+                      .MoveValue();
+  std::vector<Row> rows;
+  windowed.input.ForEachRow([&](const Row& row) { rows.push_back(row); });
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0][1], Value(20));
+  EXPECT_EQ(rows[1][1], Value(20));
+  EXPECT_EQ(rows[2][1], Value(40));
+  EXPECT_EQ(rows[3][1], Value(50));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, WindowFrameExclusionRemovesCurrentRow) {
+  TransactionContext ctx = db_->BeginContext();
+  auto window = std::make_shared<WindowFunctionCallExpression>();
+  window->function = "SUM";
+  window->args = {ColumnValueExp(ColumnName("v"))};
+  window->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp(ColumnName("v")),
+                      .ascending = true,
+                      .nulls_first = std::nullopt}};
+  window->frame_unit = WindowFrameUnit::kRows;
+  window->has_frame = true;
+  window->frame_start = {.type = WindowFrameBoundType::kUnboundedPreceding,
+                         .offset = nullptr};
+  window->frame_end = {.type = WindowFrameBoundType::kCurrentRow,
+                       .offset = nullptr};
+  window->exclusion = WindowFrameExclusion::kCurrentRow;
+  SelectStatement statement({NamedExpression("sum", Expression(window))}, {},
+                            nullptr);
+  relational_detail::Relation input;
+  input.schema = Schema("", {Column("v", ValueType::kInt64)});
+  input.rows = {Row({Value(10)}), Row({Value(20)}), Row({Value(30)})};
+  auto windowed = relational_detail::ApplyWindows(ctx, statement,
+                                                  std::move(input), nullptr, {})
+                      .MoveValue();
+  std::vector<Row> rows;
+  windowed.input.ForEachRow([&](const Row& row) { rows.push_back(row); });
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_TRUE(rows[0][1].IsNull());
+  EXPECT_EQ(rows[1][1], Value(10));
+  EXPECT_EQ(rows[2][1], Value(30));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, WindowFrameExclusionHandlesPeerGroupsAndTies) {
+  for (const auto& [exclusion, expected] :
+       std::vector<std::pair<WindowFrameExclusion, std::vector<Value>>>{
+           {WindowFrameExclusion::kGroup, {Value(20), Value(20), Value(20)}},
+           {WindowFrameExclusion::kTies, {Value(30), Value(30), Value(40)}}}) {
+    TransactionContext ctx = db_->BeginContext();
+    auto window = std::make_shared<WindowFunctionCallExpression>();
+    window->function = "SUM";
+    window->args = {ColumnValueExp(ColumnName("v"))};
+    window->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp(ColumnName("v")),
+                        .ascending = true,
+                        .nulls_first = std::nullopt}};
+    window->frame_unit = WindowFrameUnit::kRows;
+    window->has_frame = true;
+    window->frame_start = {.type = WindowFrameBoundType::kUnboundedPreceding,
+                           .offset = nullptr};
+    window->frame_end = {.type = WindowFrameBoundType::kUnboundedFollowing,
+                         .offset = nullptr};
+    window->exclusion = exclusion;
+    SelectStatement statement({NamedExpression("sum", Expression(window))}, {},
+                              nullptr);
+    relational_detail::Relation input;
+    input.schema = Schema("", {Column("v", ValueType::kInt64)});
+    input.rows = {Row({Value(10)}), Row({Value(10)}), Row({Value(20)})};
+    auto windowed = relational_detail::ApplyWindows(
+                        ctx, statement, std::move(input), nullptr, {})
+                        .MoveValue();
+    std::vector<Row> rows;
+    windowed.input.ForEachRow([&](const Row& row) { rows.push_back(row); });
+    ASSERT_EQ(rows.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(rows[i][1], expected[i]) << "row " << i;
+    }
+    ctx.txn_.Abort();
+  }
+}
+
+TEST_F(QueryTest, SqlEngineUnionAllConcatenatesMultipleBranches) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE u (v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (1), (2);");
+
+  const std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT v FROM u WHERE v = 1 UNION ALL "
+      "SELECT v FROM u WHERE v >= 1 UNION ALL SELECT v FROM u WHERE v = 2;");
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0], Row({Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(1)}));
+  EXPECT_EQ(rows[2], Row({Value(2)}));
+  EXPECT_EQ(rows[3], Row({Value(2)}));
+  const std::vector<Row> distinct =
+      RunSql(ctx, *db_, "SELECT v FROM u UNION DISTINCT SELECT v FROM u;");
+  EXPECT_EQ(distinct, (std::vector<Row>{Row({Value(1)}), Row({Value(2)})}));
+  const std::vector<Row> except =
+      RunSql(ctx, *db_,
+             "SELECT v FROM u EXCEPT DISTINCT SELECT v FROM u WHERE v = 2;");
+  EXPECT_EQ(except, (std::vector<Row>{Row({Value(1)})}));
+  const std::vector<Row> intersect =
+      RunSql(ctx, *db_,
+             "SELECT v FROM u INTERSECT DISTINCT SELECT v FROM u WHERE v = 2;");
+  EXPECT_EQ(intersect, (std::vector<Row>{Row({Value(2)})}));
+  const std::vector<Row> promoted =
+      RunSql(ctx, *db_, "SELECT 1 AS v UNION ALL SELECT 2.5 AS v;");
+  EXPECT_EQ(promoted, (std::vector<Row>{Row({Value(1.0)}), Row({Value(2.5)})}));
+  const std::vector<Row> limited_union =
+      RunSql(ctx, *db_, "SELECT v FROM u UNION ALL SELECT v FROM u LIMIT 3;");
+  EXPECT_EQ(limited_union, (std::vector<Row>{Row({Value(1)}), Row({Value(2)}),
+                                             Row({Value(1)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, RightJoinRoutesThroughCascadesOuterLowering) {
+  // M6+1: a single plain RIGHT JOIN lowers through the Cascades outer
+  // slice (EXPLAIN shows the memo Product node); rows prove the
+  // null-supplying (left) side pads while unmatched left rows drop.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE rj_l (a INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE rj_r (b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO rj_l VALUES (1), (2), (3);");
+  RunSql(ctx, *db_, "INSERT INTO rj_r VALUES (2), (3), (4);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explained =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT a, b FROM rj_l RIGHT JOIN rj_r "
+                     "ON a = b;");
+  ASSERT_TRUE(explained.HasValue()) << engine.LastError();
+  std::string plan_text;
+  Row plan_row;
+  while (explained.Value()->Next(&plan_row, nullptr)) {
+    plan_text += plan_row[0].AsString();
+  }
+  // Cascades-lowered hash join, not the relational interpreter.
+  EXPECT_NE(plan_text.find("RightHashJoin"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalExecutor"), std::string::npos)
+      << plan_text;
+
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT a, b FROM rj_l RIGHT JOIN rj_r ON a = b;");
+  ASSERT_EQ(rows.size(), 3U);
+  size_t matched = 0;
+  size_t padded = 0;
+  for (const Row& row : rows) {
+    ASSERT_EQ(row.values_.size(), 2U);
+    if (row[0].IsNull()) {
+      ++padded;
+      EXPECT_EQ(row[1], Value(4));
+    } else {
+      ++matched;
+      EXPECT_EQ(row[0], row[1]);
+    }
+  }
+  EXPECT_EQ(matched, 2U);
+  EXPECT_EQ(padded, 1U);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, FullJoinRoutesThroughCascadesOuterLowering) {
+  // M6+1: single FULL JOIN lowers the same way; both sides pad (a = 1 has
+  // no partner on the right, b = 4 has none on the left).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE fj_l (a INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE fj_r (b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO fj_l VALUES (1), (2), (3);");
+  RunSql(ctx, *db_, "INSERT INTO fj_r VALUES (2), (3), (4);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explained =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT a, b FROM fj_l FULL JOIN fj_r "
+                     "ON a = b;");
+  ASSERT_TRUE(explained.HasValue()) << engine.LastError();
+  std::string plan_text;
+  Row plan_row;
+  while (explained.Value()->Next(&plan_row, nullptr)) {
+    plan_text += plan_row[0].AsString();
+  }
+  // Cascades-lowered hash join, not the relational interpreter.
+  EXPECT_NE(plan_text.find("FullHashJoin"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalExecutor"), std::string::npos)
+      << plan_text;
+
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT a, b FROM fj_l FULL JOIN fj_r ON a = b;");
+  ASSERT_EQ(rows.size(), 4U);
+  size_t matched = 0;
+  size_t left_padded = 0;
+  size_t right_padded = 0;
+  for (const Row& row : rows) {
+    ASSERT_EQ(row.values_.size(), 2U);
+    if (row[0].IsNull()) {
+      ++left_padded;
+      EXPECT_EQ(row[1], Value(4));
+    } else if (row[1].IsNull()) {
+      ++right_padded;
+      EXPECT_EQ(row[0], Value(1));
+    } else {
+      ++matched;
+      EXPECT_EQ(row[0], row[1]);
+    }
+  }
+  EXPECT_EQ(matched, 2U);
+  EXPECT_EQ(left_padded, 1U);
+  EXPECT_EQ(right_padded, 1U);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, OuterJoinChainStaysRelationalAndCorrect) {
+  // Chains are beyond the single-edge slice and keep the relational path;
+  // row correctness guards the routing boundary.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE oc_a (a INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE oc_b (b INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE oc_c (c INT64);");
+  RunSql(ctx, *db_, "INSERT INTO oc_a VALUES (1), (2);");
+  RunSql(ctx, *db_, "INSERT INTO oc_b VALUES (2), (3);");
+  RunSql(ctx, *db_, "INSERT INTO oc_c VALUES (3), (4);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explained =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT a, b, c FROM oc_a LEFT JOIN oc_b "
+                     "ON a = b LEFT JOIN oc_c ON b = c;");
+  ASSERT_TRUE(explained.HasValue()) << engine.LastError();
+  std::string plan_text;
+  Row plan_row;
+  while (explained.Value()->Next(&plan_row, nullptr)) {
+    plan_text += plan_row[0].AsString();
+  }
+  EXPECT_NE(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a, b, c FROM oc_a LEFT JOIN oc_b ON a = b "
+             "LEFT JOIN oc_c ON b = c;");
+  // (1,NULL): a=1 matches nothing, pads through both joins.
+  // (2,2,NULL): a=2 matches b=2, which matches no c.
+  ASSERT_EQ(rows.size(), 2U);
+  size_t both_padded = 0;
+  size_t right_padded = 0;
+  for (const Row& row : rows) {
+    ASSERT_EQ(row.values_.size(), 3U);
+    if (row[1].IsNull()) {
+      ++both_padded;
+      EXPECT_EQ(row[0], Value(1));
+      EXPECT_TRUE(row[2].IsNull());
+    } else {
+      ++right_padded;
+      EXPECT_EQ(row[0], Value(2));
+      EXPECT_EQ(row[1], Value(2));
+      EXPECT_TRUE(row[2].IsNull());
+    }
+  }
+  EXPECT_EQ(both_padded, 1U);
+  EXPECT_EQ(right_padded, 1U);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SetOperationKeepsFirstBranchColumnNames) {
+  // PRODUCTION BUG (fixed): the recursive operand prepares overwrote
+  // result_column_names_, so a set operation reported the LAST branch's
+  // labels; PostgreSQL derives set-operation output names from the FIRST
+  // branch and pgwire RowDescription follows this member.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx,
+                     "SELECT 1 AS first_col UNION ALL "
+                     "SELECT 2 AS second_col UNION ALL "
+                     "SELECT 3 AS third_col;");
+  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess) << engine.LastError();
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+  }
+  EXPECT_EQ(engine.ResultColumnNames(),
+            (std::vector<std::string>{"first_col"}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, MixedSetOperationChainsHonorPerPairOperators) {
+  // PRODUCTION BUG (fixed): the visitor derived ONE kind from the
+  // SetOperation detail and applied it to every pair, so
+  // `A EXCEPT B UNION ALL C` executed as `A EXCEPT B EXCEPT C` and
+  // `UNION ALL ... INTERSECT ...` lost the INTERSECT entirely.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE m (x INT64);");
+  RunSql(ctx, *db_, "INSERT INTO m VALUES (1), (2);");
+
+  // {1,2} EXCEPT {3} UNION ALL {4} = {1,2,4}; the old code returned {1,2}.
+  const std::vector<Row> mixed =
+      RunSql(ctx, *db_,
+             "SELECT x FROM m EXCEPT DISTINCT SELECT 3 UNION ALL SELECT 4;");
+  ASSERT_EQ(mixed.size(), 3U);
+  EXPECT_NE(std::ranges::find(mixed, Row({Value(1)})), mixed.end());
+  EXPECT_NE(std::ranges::find(mixed, Row({Value(2)})), mixed.end());
+  EXPECT_NE(std::ranges::find(mixed, Row({Value(4)})), mixed.end());
+
+  // `1 UNION ALL (2 INTERSECT DISTINCT 2)` = {1, 2}; the old code returned
+  // three rows.
+  const std::vector<Row> intersect_chain = RunSql(
+      ctx, *db_, "SELECT 1 UNION ALL SELECT 2 INTERSECT DISTINCT SELECT 2;");
+  ASSERT_EQ(intersect_chain.size(), 2U);
+
+  // A trailing UNION DISTINCT pair must de-duplicate its own result.
+  const std::vector<Row> distinct_tail = RunSql(
+      ctx, *db_, "SELECT x FROM m UNION ALL SELECT 9 UNION DISTINCT SELECT 9;");
+  ASSERT_EQ(distinct_tail.size(), 3U);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, CteIsMaterializedOnceAndCanBeReadByMultipleConsumers) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE cte_source (v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO cte_source VALUES (1), (2), (3);");
+
+  const std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "WITH filtered AS (SELECT v FROM cte_source WHERE v > 1) "
+      "SELECT v FROM filtered UNION ALL SELECT v FROM filtered ORDER BY v;");
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(2)}), Row({Value(2)}),
+                                    Row({Value(3)}), Row({Value(3)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineUnnestExpandsArraysAndEmitsOffsets) {
+  TransactionContext ctx = db_->BeginContext();
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT x, p FROM UNNEST([3, NULL]) x WITH OFFSET p ORDER BY p;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(3), Value(0)}));
+  EXPECT_EQ(rows[1][0], Value());
+  EXPECT_EQ(rows[1][1], Value(1));
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT x FROM UNNEST([]) x;").empty());
+
+  const std::vector<Row> product =
+      RunSql(ctx, *db_,
+             "SELECT a, b FROM UNNEST([1, 2]) a, UNNEST([10, 20]) b "
+             "ORDER BY a, b;");
+  EXPECT_EQ(product,
+            (std::vector<Row>{
+                Row({Value(1), Value(10)}), Row({Value(1), Value(20)}),
+                Row({Value(2), Value(10)}), Row({Value(2), Value(20)})}));
+
+  const std::vector<Row> lateral = RunSql(
+      ctx, *db_,
+      "SELECT x FROM UNNEST([[1, 2], [3]]) arr, UNNEST(arr) x ORDER BY x;");
+  EXPECT_EQ(lateral, (std::vector<Row>{Row({Value(1)}), Row({Value(2)}),
+                                       Row({Value(3)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineUnnestStructColumnKeepsWholeElementWidth) {
+  // UNNEST over a STRUCT array column: the plan declares a single element
+  // column, so per-row member flattening (a NULL element decodes as a scalar
+  // cell, a sibling row flattens two members) must be re-projected back to a
+  // stable width or vectorized consumers reject the batch with "data chunk row
+  // width mismatch".
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE StructArr AS "
+         "SELECT ARRAY<STRUCT<int64, int64>>[(11, 12), NULL, "
+         "(31, 32)] arr "
+         "UNION ALL "
+         "SELECT ARRAY<STRUCT<int64, int64>>[NULL, (21, 22)];");
+  const std::vector<Row> rows = RunSql(
+      ctx, *db_, "SELECT elem FROM StructArr t, t.arr elem ORDER BY elem;");
+  ASSERT_EQ(rows.size(), 5U);
+  for (const Row& row : rows) {
+    ASSERT_EQ(row.values_.size(), 1U);
+  }
+  EXPECT_EQ(rows[0][0], Value());
+  EXPECT_EQ(rows[1][0], Value());
+  EXPECT_EQ(rows[2], Row({Value(std::string("{\"f1\":11,\"f2\":12}"))}));
+  EXPECT_EQ(rows[3], Row({Value(std::string("{\"f1\":21,\"f2\":22}"))}));
+  EXPECT_EQ(rows[4], Row({Value(std::string("{\"f1\":31,\"f2\":32}"))}));
+
+  // A positional ORDER BY over an alias-qualified field reference must sort
+  // the rewritten accessor, not the pre-rewrite column (which the unnest
+  // output does not carry).
+  EXPECT_EQ(RunSql(ctx, *db_,
+                   "SELECT elem.f1 FROM StructArr t, t.arr elem ORDER BY 1;"),
+            (std::vector<Row>{Row({Value()}), Row({Value()}), Row({Value(11)}),
+                              Row({Value(21)}), Row({Value(31)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineUnnestFlattenedStructFeedsProjectionAndAggregate) {
+  // UNNEST([STRUCT(1 AS y, 2 AS x)]) flattens y and x to top-level columns;
+  // both the projection and an aggregate over them used to fail with "numeric
+  // value required" because the executor emitted the raw struct JSON cell.
+  TransactionContext ctx = db_->BeginContext();
+  EXPECT_EQ(
+      RunSql(ctx, *db_, "SELECT y, x FROM UNNEST([STRUCT(1 AS y, 2 AS x)]);"),
+      (std::vector<Row>{Row({Value(1), Value(2)})}));
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT SUM(y) FROM UNNEST([STRUCT(1 AS y)]) x;"),
+            (std::vector<Row>{Row({Value(1)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineNullSafeJoinMatchesNulls) {
+  // `IS NOT DISTINCT FROM` becomes a null-safe hash-join key: NULL must join
+  // to NULL (plain `=` would drop the NULL=NULL pair).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE ns_l (id INT64, k INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE ns_r (id INT64, k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO ns_l VALUES (1, 5), (2, NULL);");
+  RunSql(ctx, *db_, "INSERT INTO ns_r VALUES (7, 5), (8, NULL);");
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT l.id, r.id FROM ns_l l JOIN ns_r r "
+             "ON l.k IS NOT DISTINCT FROM r.k ORDER BY l.id;"),
+      (std::vector<Row>{Row({Value(1), Value(7)}), Row({Value(2), Value(8)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineContradictoryOrPredicateEliminatesScan) {
+  // `(x > 100 AND x < 10) OR (b IS TRUE AND b IS FALSE)` is false for every
+  // row; the disjunction must collapse so the scan is eliminated (empty).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE contra (x INT64, b BOOL);");
+  RunSql(ctx, *db_, "INSERT INTO contra VALUES (1, true), (2, false);");
+  EXPECT_TRUE(
+      RunSql(ctx, *db_,
+             "SELECT x FROM contra "
+             "WHERE (x > 100 AND x < 10) OR (b IS TRUE AND b IS FALSE);")
+          .empty());
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineCompositeAndResidualEquiJoin) {
+  // Composite equality keys hash on both columns; a non-key residual conjunct
+  // rides above the hash join without demoting it to a nested loop.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE cj_l (id INT64, a INT64, amt INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE cj_r (id INT64, a INT64, qty INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO cj_l VALUES (1, 1, 50), (1, 2, 10), (2, 2, 5);");
+  RunSql(ctx, *db_,
+         "INSERT INTO cj_r VALUES (1, 1, 20), (1, 2, 40), (2, 2, 3);");
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT l.id, r.id FROM cj_l l JOIN cj_r r "
+             "ON l.id = r.id AND l.a = r.a AND l.amt > r.qty "
+             "ORDER BY l.id, r.id;"),
+      (std::vector<Row>{Row({Value(1), Value(1)}), Row({Value(2), Value(2)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineUnusedParentJoinEliminatedKeepsMultiplicity) {
+  // Eliminating an inner join to a unique parent whose columns are unused must
+  // preserve the child's rows exactly (no duplication, no filtering).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE up_parent (pid INT64, label STRING);");
+  RunSql(ctx, *db_, "CREATE TABLE up_child (cid INT64, pid INT64);");
+  RunSql(ctx, *db_, "INSERT INTO up_parent VALUES (1, 'a'), (2, 'b');");
+  RunSql(ctx, *db_, "INSERT INTO up_child VALUES (10, 1), (11, 1), (12, 2);");
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT c.cid FROM up_child c JOIN up_parent p "
+             "ON c.pid = p.pid ORDER BY c.cid;"),
+      (std::vector<Row>{Row({Value(10)}), Row({Value(11)}), Row({Value(12)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineOrderBySelectAliasOnJoin) {
+  // ORDER BY a SELECT-list alias over a self-join (`other_id`) must not push a
+  // Sort below the projection that produces the alias ("column not found").
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE ob (id INT64, k INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO ob VALUES (1, 10), (2, 10), (3, 20), (4, 20);");
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.id, b.id AS other_id FROM ob a JOIN ob b "
+             "ON a.k = b.k ORDER BY a.id, other_id;");
+  ASSERT_EQ(rows.size(), 8U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(1), Value(2)}));
+  EXPECT_EQ(rows.back(), Row({Value(4), Value(4)}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineUnresolvedColumnInSubqueryPredicateFailsCleanly) {
+  // An unresolvable qualified reference inside a correlated subquery
+  // predicate (`tree.grp`, `d.parent` with `tree` out of scope) used to
+  // escape as a std::runtime_error from the per-row WHERE evaluation (found
+  // by the Griffin fuzzer).  It must fail through the Status channel like
+  // the top-level form of the same mistake does.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE rs_c (id INT64, grp INT64, val INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE rs_tree (id INT64, parent INT64);");
+  RunSql(ctx, *db_, "INSERT INTO rs_c VALUES (1, 1, 10), (2, NULL, 30);");
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> executed = engine.Execute(
+      ctx,
+      "SELECT val FROM rs_c WHERE EXISTS (SELECT 1 FROM rs_c d WHERE "
+      "d.parent = rs_c.val AND d.val > rs_tree.grp);");
+  if (executed.HasValue()) {
+    // Rejection may surface at Execute or lazily during drain; either way it
+    // must be a Status, and iterating must not throw.
+    Row row;
+    EXPECT_NO_THROW({
+      while (executed.Value().Next(&row)) {
+      }
+    });
+    EXPECT_NE(executed.Value().GetStatus(), Status::kSuccess);
+  }
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, DmlWhereBareBoolColumnOnlyTouchesTrueRows) {
+  // `DELETE FROM t WHERE flag` / `UPDATE ... WHERE flag`: a bare column in
+  // the DELETE/UPDATE WHERE arrives as a PathExpression in the GoogleSQL
+  // dump -- the same node kind as the target table.  The visitor skipped
+  // every PathExpression while hunting for the predicate, so the WHERE was
+  // silently dropped and the statement hit the WHOLE table (found by
+  // sql_oracle_fuzzer's DQE oracle: DELETE WHERE flag removed FALSE and
+  // NULL rows too).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE bb (u INT64, flag BOOL);");
+  RunSql(ctx, *db_,
+         "INSERT INTO bb VALUES (1, TRUE), (2, FALSE), (3, NULL), (4, TRUE);");
+  const std::vector<Row> deleted =
+      RunSql(ctx, *db_, "DELETE FROM bb WHERE flag;");
+  ASSERT_EQ(deleted.size(), 1U);
+  EXPECT_EQ(deleted[0][1], Value(int64_t{2}));
+  const std::vector<Row> rest =
+      RunSql(ctx, *db_, "SELECT u FROM bb ORDER BY u;");
+  ASSERT_EQ(rest.size(), 2U);
+  EXPECT_EQ(rest[0][0], Value(int64_t{2}));
+  EXPECT_EQ(rest[1][0], Value(int64_t{3}));
+
+  RunSql(ctx, *db_, "UPDATE bb SET u = 9 WHERE flag;");
+  const std::vector<Row> untouched =
+      RunSql(ctx, *db_, "SELECT COUNT(*) FROM bb WHERE u = 9;");
+  ASSERT_EQ(untouched.size(), 1U);
+  EXPECT_EQ(untouched[0][0], Value(int64_t{0}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, ComparisonAgainstNullLiteralIsUnknownNotError) {
+  // `WHERE a > NULL` must evaluate to UNKNOWN for every row (zero rows).
+  // The Cascades range-extraction pass narrowed the scan envelope with
+  // Value::operator< (ExcShim) using the NULL literal as a bound, which
+  // made PLANNING abort with "Different type cannot be compared."
+  // (found by sql_oracle_fuzzer's TLP oracle partitioning on
+  // `(a > NULL) AND (a IN (-3))`).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE nl (a INT64, b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO nl VALUES (1, 2), (NULL, 5), (7, 2);");
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM nl WHERE a > NULL;").empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM nl WHERE NULL < a;").empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM nl WHERE a = NULL;").empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM nl WHERE a >= NULL;")
+                  .empty());  // LCOV_EXCL_LINE
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT COUNT(*) FROM nl WHERE a > 0;"),
+            (std::vector<Row>{Row({Value(int64_t{2})})}));
+  EXPECT_EQ(RunSql(ctx, *db_,
+                   "SELECT COUNT(*) FROM nl WHERE (a > NULL) AND (a > 0);"),
+            (std::vector<Row>{Row({Value(int64_t{0})})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, AndOfOrPredicatesKeepConjunctionInScanFilter) {
+  // CompileScanFilter decomposes each top-level OR conjunct into
+  // disjunctive branches; appending the branch lists of SEPARATE OR
+  // predicates evaluated the whole WHERE as one flat OR, accepting rows
+  // that satisfied only one of the two conjuncts (sql_oracle_fuzzer
+  // AGG-TLP oracle: `(s >= 'a' OR s != 'zz') AND (s = 'zz' OR s < 'a')`
+  // returned every p-true row on the relational fallback path).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE ao (a INT64, b INT64, s VARCHAR(8));");
+  RunSql(ctx, *db_,
+         "INSERT INTO ao VALUES (1, 3, 'zz'), (1, 4, 'a'), (2, 5, 'zz'), "
+         "(7, 7, 'a'), (3, 3, NULL);");
+  // (a IN {1,2}) AND (b IN {3,4}) as OR-of-equals: intersection, not union.
+  const std::vector<Row> joined =
+      RunSql(ctx, *db_,
+             "SELECT a, b FROM ao WHERE (a = 1 OR a = 2) AND (b = 3 OR b = 4) "
+             "ORDER BY a, b;");
+  ASSERT_EQ(joined.size(), 2U);
+  EXPECT_EQ(joined[0][0], Value(int64_t{1}));
+  EXPECT_EQ(joined[0][1], Value(int64_t{3}));
+  EXPECT_EQ(joined[1][0], Value(int64_t{1}));
+  EXPECT_EQ(joined[1][1], Value(int64_t{4}));
+  // The fuzzer shape: q is true only for s = 'zz' rows here, so the
+  // conjunction keeps exactly those; the flat-OR bug kept s = 'a' too.
+  const std::vector<Row> strings =
+      RunSql(ctx, *db_,
+             "SELECT a FROM ao WHERE (s >= 'a' OR s != 'zz') AND (s = 'zz' OR "
+             "s < 'a') ORDER BY a;");
+  ASSERT_EQ(strings.size(), 2U);
+  EXPECT_EQ(strings[0][0], Value(int64_t{1}));
+  EXPECT_EQ(strings[1][0], Value(int64_t{2}));
+  // Same filter under GROUP BY (the plan that surfaced the bug).
+  const std::vector<Row> grouped =
+      RunSql(ctx, *db_,
+             "SELECT a, COUNT(*) FROM ao WHERE (s >= 'a' OR s != 'zz') AND "
+             "(s = 'zz' OR s < 'a') GROUP BY a ORDER BY a;");
+  ASSERT_EQ(grouped.size(), 2U);
+  EXPECT_EQ(grouped[0][0], Value(int64_t{1}));
+  EXPECT_EQ(grouped[0][1], Value(int64_t{1}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineUnnestDistinctOrderByOffsetAndUnionAll) {
+  TransactionContext ctx = db_->BeginContext();
+
+  // DISTINCT above UNNEST used to throw std::bad_cast: the optimizer's
+  // distinct-as-aggregation alternative built an aggregate executor whose
+  // target list held plain columns.
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT DISTINCT x FROM UNNEST([2, 1, 2, 3, 1]) x "
+             "ORDER BY x;"),
+      (std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(3)})}));
+  EXPECT_TRUE(
+      RunSql(ctx, *db_, "SELECT DISTINCT x FROM UNNEST(ARRAY<INT64>[]) x;")
+          .empty());
+
+  // ORDER BY the WITH OFFSET pseudo-column: the sort node sits above the
+  // projection, so the engine must project a hidden key column it can sort
+  // on (and strip it from the output).
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT x FROM UNNEST([30, 10, 20]) AS x WITH OFFSET "
+             "ORDER BY OFFSET;"),
+      (std::vector<Row>{Row({Value(30)}), Row({Value(10)}), Row({Value(20)})}));
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT x FROM UNNEST([30, 10, 20]) AS x WITH OFFSET AS o "
+             "ORDER BY o DESC;"),
+      (std::vector<Row>{Row({Value(20)}), Row({Value(10)}), Row({Value(30)})}));
+
+  // Every UNION ALL branch must execute; the unnest route used to drop the
+  // non-head branches.
+  EXPECT_EQ(RunSql(ctx, *db_,
+                   "SELECT x FROM UNNEST([1]) x UNION ALL "
+                   "SELECT x FROM UNNEST([2]) x;"),
+            (std::vector<Row>{Row({Value(1)}), Row({Value(2)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineArrayGeneratorsFeedUnnest) {
+  TransactionContext ctx = db_->BeginContext();
+  EXPECT_EQ(
+      RunSql(ctx, *db_,
+             "SELECT x FROM UNNEST(GENERATE_ARRAY(1, 5, 2)) x ORDER BY x;"),
+      (std::vector<Row>{Row({Value(1)}), Row({Value(3)}), Row({Value(5)})}));
+  EXPECT_EQ(
+      RunSql(
+          ctx, *db_,
+          "SELECT x FROM UNNEST(GENERATE_SERIES(3, 1, -1)) x ORDER BY x DESC;"),
+      (std::vector<Row>{Row({Value(3)}), Row({Value(2)}), Row({Value(1)})}));
+  EXPECT_EQ(RunSql(ctx, *db_,
+                   "SELECT x FROM UNNEST(GENERATE_DATE_ARRAY('2020-01-01', "
+                   "'2020-01-03')) x ORDER BY x;"),
+            (std::vector<Row>{Row({Value::Date("2020-01-01")}),
+                              Row({Value::Date("2020-01-02")}),
+                              Row({Value::Date("2020-01-03")})}));
+  EXPECT_EQ(RunSql(ctx, *db_,
+                   "SELECT x FROM UNNEST(GENERATE_DATE_ARRAY('2020-01-01', "
+                   "'2020-01-05', INTERVAL 2 DAY)) x ORDER BY x;"),
+            (std::vector<Row>{Row({Value::Date("2020-01-01")}),
+                              Row({Value::Date("2020-01-03")}),
+                              Row({Value::Date("2020-01-05")})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, CascadesOptimizesUnnestPlans) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx, "EXPLAIN SELECT x FROM UNNEST([1, 2, 3]) x;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  std::string plan_text;
+  Row row;
+  while (explain.Value()->Next(&row, nullptr)) {
+    plan_text += row[0].value.varchar_value;
+    plan_text += "\n";
+  }
+  EXPECT_NE(plan_text.find("Unnest"), std::string::npos);
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos);
+
+  const std::vector<Row> filtered =
+      RunSql(ctx, *db_,
+             "SELECT x FROM UNNEST([1, 2, 3, 4, 5]) x WHERE x > 2 ORDER BY x;");
+  EXPECT_EQ(filtered, (std::vector<Row>{Row({Value(3)}), Row({Value(4)}),
+                                        Row({Value(5)})}));
+
+  const std::vector<Row> grouped =
+      RunSql(ctx, *db_,
+             "SELECT count(*), max(x), min(x) FROM UNNEST([10, 20, 30]) x;");
+  ASSERT_EQ(grouped.size(), 1U);
+  EXPECT_EQ(grouped[0], Row({Value(int64_t{3}), Value(30), Value(10)}));
+
+  ASSERT_TRUE(engine.Execute(ctx, "CREATE TABLE tbl_u (id INT);").HasValue());
+  RunSql(ctx, *db_, "INSERT INTO tbl_u VALUES (1), (2);");
+  StatusOr<Executor> explain_joined =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT tbl_u.id, x FROM tbl_u, UNNEST([10, 20]) "
+                     "x ORDER BY tbl_u.id, x;");
+  ASSERT_TRUE(explain_joined.HasValue()) << engine.LastError();
+  std::string explain_joined_text;
+  while (explain_joined.Value()->Next(&row, nullptr)) {
+    explain_joined_text += row[0].value.varchar_value;
+    explain_joined_text += "\n";
+  }
+  EXPECT_NE(explain_joined_text.find("Unnest"), std::string::npos);
+  EXPECT_NE(explain_joined_text.find("FullScan"), std::string::npos);
+  EXPECT_EQ(explain_joined_text.find("RelationalPlan"), std::string::npos);
+
+  const std::vector<Row> joined =
+      RunSql(ctx, *db_,
+             "SELECT tbl_u.id, x FROM tbl_u, UNNEST([10, 20]) x ORDER BY "
+             "tbl_u.id, x;");
+  EXPECT_EQ(joined,
+            (std::vector<Row>{
+                Row({Value(1), Value(10)}), Row({Value(1), Value(20)}),
+                Row({Value(2), Value(10)}), Row({Value(2), Value(20)})}));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineInsertSelectCopiesAndMapsRows) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  ASSERT_TRUE(
+      engine.Execute(ctx, "CREATE TABLE src (id INT, name VARCHAR(10));")
+          .HasValue());
+  ASSERT_TRUE(
+      engine.Execute(ctx, "CREATE TABLE dst (name VARCHAR(10), id INT);")
+          .HasValue());
+  auto source_insert =
+      engine.Execute(ctx, "INSERT INTO src VALUES (1, 'one'), (2, 'two');");
+  ASSERT_TRUE(source_insert.HasValue()) << engine.LastError();
+  EXPECT_EQ(source_insert.Value().AffectedRows(), 2);
+
+  auto inserted = engine.Execute(
+      ctx, "INSERT INTO dst (id, name) SELECT id, name FROM src WHERE id > 1;");
+  ASSERT_TRUE(inserted.HasValue()) << engine.LastError();
+  EXPECT_EQ(inserted.Value().AffectedRows(), 1);
+
+  auto selected = engine.Execute(ctx, "SELECT name, id FROM dst;");
+  ASSERT_TRUE(selected.HasValue()) << engine.LastError();
+  const std::vector<Row> rows = selected.Value().Collect();
+  ASSERT_EQ(rows.size(), 1);
+  EXPECT_EQ(rows[0][0], Value("two"));
+  EXPECT_EQ(rows[0][1], Value(2));
+}
+
+TEST_F(QueryTest, SqlEngineUnionAllAppliesLimitAfterConcatenation) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE ul (v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO ul VALUES (1), (2);");
+
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT v FROM ul UNION ALL SELECT v FROM ul LIMIT 3;");
+  EXPECT_EQ(rows.size(), 3U);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSingleTableAlias) {
+  // Phase 8: an aliased table resolves through the optimizer's relation-key
+  // schemas.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT a.v FROM t AS a WHERE a.k > 1 ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(20));
+  EXPECT_EQ(rows[1][0], Value(30));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelfJoinEquiJoin) {
+  // Phase 8: two aliases of one physical table join through the optimizer;
+  // each side renames its schema so `a.k` and `b.k` stay distinguishable.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM t AS a JOIN t AS b ON a.k = b.k WHERE b.k >= 2 "
+             "ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(20));
+  EXPECT_EQ(rows[1][0], Value(30));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelfJoinCommaWithWhere) {
+  // Phase 8: comma-separated self-join with the condition in WHERE.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT x.v FROM t AS x, t AS y WHERE x.k = y.k AND "
+             "y.k < 3 ORDER BY x.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(10));
+  EXPECT_EQ(rows[1][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelfJoinResidualCondition) {
+  // Phase 8: a non-equality ON condition cannot drive hash/index joins; the
+  // residual predicate is applied above the cross product.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE s (k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO s VALUES (1), (2), (3);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.k FROM s AS a JOIN s AS b ON a.k > b.k ORDER BY a.k;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][0], Value(2));
+  EXPECT_EQ(rows[1][0], Value(3));
+  EXPECT_EQ(rows[2][0], Value(3));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineLeftJoinStaysCorrect) {
+  // Outer joins keep the syntactic relational path and preserve NULL padding
+  // semantics end-to-end.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (9, 90);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(10));
+  EXPECT_EQ(rows[1][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineRightAndFullJoinPreserveUnmatchedRows) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200), (3, 300);");
+
+  std::vector<Row> right_rows = RunSql(
+      ctx, *db_, "SELECT a.v, b.w FROM l AS a RIGHT JOIN r AS b ON a.k = b.k;");
+  ASSERT_EQ(right_rows.size(), 2U);
+  EXPECT_TRUE(std::ranges::any_of(right_rows, [](const Row& row) {
+    return row == Row({Value(20), Value(200)});
+  }));
+  EXPECT_TRUE(std::ranges::any_of(right_rows, [](const Row& row) {
+    return row == Row({Value(), Value(300)});
+  }));
+
+  std::vector<Row> full_rows = RunSql(
+      ctx, *db_, "SELECT a.v, b.w FROM l AS a FULL JOIN r AS b ON a.k = b.k;");
+  ASSERT_EQ(full_rows.size(), 3U);
+  EXPECT_TRUE(std::ranges::any_of(full_rows, [](const Row& row) {
+    return row == Row({Value(10), Value()});
+  }));
+  EXPECT_TRUE(std::ranges::any_of(full_rows, [](const Row& row) {
+    return row == Row({Value(20), Value(200)});
+  }));
+  EXPECT_TRUE(std::ranges::any_of(full_rows, [](const Row& row) {
+    return row == Row({Value(), Value(300)});
+  }));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineLeftJoinReducesToInnerOnNullRejectingWhere) {
+  // A WHERE conjunct that cannot survive a NULL-padded right side proves the
+  // padded rows never reach the result, so the LEFT JOIN collapses to an
+  // inner join. Results must equal the plain outer join filtered afterwards.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200);");
+
+  std::vector<Row> reduced =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "WHERE b.w > 500 ORDER BY a.v;");
+  EXPECT_TRUE(reduced.empty());
+
+  std::vector<Row> matched =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "WHERE b.k = 2 ORDER BY a.v;");
+  ASSERT_EQ(matched.size(), 1U);
+  EXPECT_EQ(matched[0][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+// A WHERE conjunct over the preserved (left) side filters rows before the
+// join while unmatched left rows still NULL-pad.
+TEST_F(QueryTest, SqlEngineLeftJoinPushesLeftSideFilter) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20), (4, 40);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "WHERE a.v >= 10 AND a.v < 40 ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(10));
+  EXPECT_EQ(rows[1][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+// M6: a plain LEFT JOIN plans through the Cascades memo (outer hash/merge
+// alternatives) instead of the relational fallback, preserving NULL padding.
+TEST_F(QueryTest, SqlEngineLeftJoinCascadesPlansOuterJoin) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b "
+                     "ON a.k = b.k ORDER BY a.v;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value()}));
+  EXPECT_EQ(rows[1], Row({Value(20), Value(200)}));
+
+  ctx.txn_.Abort();
+}
+
+// M6 ON-vs-WHERE contract: ON decides the match (before padding), WHERE
+// filters the joined rows (after padding). A left-only ON keeps every left
+// row; the same predicate in WHERE drops rows. A right-only ON filters the
+// build side before matching; WHERE over the null-supplying side observes
+// padded NULLs.
+TEST_F(QueryTest, SqlEngineLeftJoinOnVsWhereSemantics) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200), (3, 5);");
+
+  // Left-only ON: the v = 30 row fails its ON (30 < 25 is false) yet
+  // survives padded; the same predicate in WHERE would drop the row.
+  std::vector<Row> on_left = RunSql(
+      ctx, *db_,
+      "SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b ON a.k = b.k AND a.v < 25 "
+      "ORDER BY a.v;");
+  ASSERT_EQ(on_left.size(), 3U);
+  EXPECT_EQ(on_left[0], Row({Value(10), Value()}));
+  EXPECT_EQ(on_left[1], Row({Value(20), Value(200)}));
+  EXPECT_EQ(on_left[2], Row({Value(30), Value()}));
+
+  // Same predicate in WHERE: only rows with v > 15 survive.
+  std::vector<Row> where_left =
+      RunSql(ctx, *db_,
+             "SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "WHERE a.v > 15 ORDER BY a.v;");
+  ASSERT_EQ(where_left.size(), 2U);
+  EXPECT_EQ(where_left[0], Row({Value(20), Value(200)}));
+  EXPECT_EQ(where_left[1], Row({Value(30), Value(5)}));
+
+  // Right-only ON: build rows with w <= 100 never match; their left rows pad.
+  std::vector<Row> on_right = RunSql(
+      ctx, *db_,
+      "SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b ON a.k = b.k AND b.w > 100 "
+      "ORDER BY a.v;");
+  ASSERT_EQ(on_right.size(), 3U);
+  EXPECT_EQ(on_right[0], Row({Value(10), Value()}));
+  EXPECT_EQ(on_right[1], Row({Value(20), Value(200)}));
+  EXPECT_EQ(on_right[2], Row({Value(30), Value()}));
+
+  // WHERE over the null-supplying side observes padded NULLs.
+  std::vector<Row> where_null =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "WHERE b.w IS NULL ORDER BY a.v;");
+  ASSERT_EQ(where_null.size(), 1U);
+  EXPECT_EQ(where_null[0][0], Value(10));
+
+  ctx.txn_.Abort();
+}
+
+// M6: an empty build side pads every preserved row (no match is still a row).
+TEST_F(QueryTest, SqlEngineLeftJoinEmptyInnerSidePadsAll) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value()}));
+  EXPECT_EQ(rows[1], Row({Value(20), Value()}));
+
+  ctx.txn_.Abort();
+}
+
+// M6: ORDER BY + LIMIT compose above the outer join through the engine's
+// Sort/Limit safety net.
+TEST_F(QueryTest, SqlEngineLeftJoinWithOrderAndLimit) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v, b.w FROM l AS a LEFT JOIN r AS b ON a.k = b.k "
+             "ORDER BY a.v DESC LIMIT 2;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(30), Value()}));
+  EXPECT_EQ(rows[1], Row({Value(20), Value(200)}));
+
+  ctx.txn_.Abort();
+}
+
+// M-union: UNION ALL branches over one table with disjoint equality
+// predicates merge into a single OR-filtered scan (bag-identical).
+TEST_F(QueryTest, SqlEngineUnionAllDisjointMergesToSingleScan) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN SELECT k FROM t WHERE k = 1 UNION ALL SELECT k FROM t "
+      "WHERE k = 2 ORDER BY k;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_NE(plan_text.find("IN (1, 2)"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT k FROM t WHERE k = 1 UNION ALL SELECT k FROM t WHERE k = 2 "
+      "ORDER BY k;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(1));
+  EXPECT_EQ(rows[1][0], Value(2));
+
+  ctx.txn_.Abort();
+}
+
+// M-union: UNION DISTINCT merges regardless of overlap (dedup absorbs it).
+TEST_F(QueryTest, SqlEngineUnionDistinctMergesToSingleScan) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT k FROM t WHERE k >= 2 UNION DISTINCT SELECT k FROM t WHERE "
+      "k <= 2 ORDER BY k;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][0], Value(1));
+  EXPECT_EQ(rows[2][0], Value(3));
+
+  ctx.txn_.Abort();
+}
+
+// M-union negative shapes keep the branch-wise path: overlapping UNION ALL
+// branches must preserve duplicates, and grouped branches keep grouping.
+TEST_F(QueryTest, SqlEngineUnionOverlappingAndGroupedStayCorrect) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  // Overlapping predicates: k = 2 appears twice (bag semantics).
+  std::vector<Row> overlap = RunSql(
+      ctx, *db_,
+      "SELECT k FROM t WHERE k >= 2 UNION ALL SELECT k FROM t WHERE k <= 2 "
+      "ORDER BY k;");
+  ASSERT_EQ(overlap.size(), 4U);
+  EXPECT_EQ(overlap[0][0], Value(1));
+  EXPECT_EQ(overlap[1][0], Value(2));
+  EXPECT_EQ(overlap[2][0], Value(2));
+  EXPECT_EQ(overlap[3][0], Value(3));
+
+  // Grouped branch: aggregation boundary preserved.
+  std::vector<Row> grouped = RunSql(
+      ctx, *db_,
+      "SELECT k, SUM(v) AS s FROM t GROUP BY k UNION ALL SELECT k, v FROM t "
+      "ORDER BY k;");
+  ASSERT_EQ(grouped.size(), 6U);
+
+  ctx.txn_.Abort();
+}
+
+// M5: a single-table uncorrelated FROM-subquery flattens into the outer
+// query and plans through Cascades (join ordering, access paths apply).
+TEST_F(QueryTest, SqlEngineDerivedTableFlattensToCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (2, 200), (3, 300);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN SELECT s.v, u.w FROM (SELECT k, v FROM t WHERE v >= 20) AS s "
+      "JOIN u ON s.k = u.k ORDER BY s.v;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT s.v, u.w FROM (SELECT k, v FROM t WHERE v >= 20) AS s "
+             "JOIN u ON s.k = u.k ORDER BY s.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(20), Value(200)}));
+  EXPECT_EQ(rows[1], Row({Value(30), Value(300)}));
+
+  ctx.txn_.Abort();
+}
+
+// M5: computed (immutable) derived outputs rebind wherever the outer query
+// names them, including the WHERE clause and ORDER BY.
+TEST_F(QueryTest, SqlEngineDerivedTableComputedOutputs) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT s.y FROM (SELECT k, v + 1 AS y FROM t WHERE v >= 20) AS s "
+             "WHERE s.y >= 21 ORDER BY s.y;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(21));
+  EXPECT_EQ(rows[1][0], Value(31));
+
+  ctx.txn_.Abort();
+}
+
+// M5: an inner `*` expands over the base schema before flattening. (A star
+// in the OUTER select list keeps the dedicated expansion paths, including
+// the lone-star value-table wrapper, so it is out of scope for this slice.)
+TEST_F(QueryTest, SqlEngineDerivedTableInnerStarExpansion) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT s.k, s.kk FROM (SELECT *, k AS kk FROM t WHERE v >= 20) AS s "
+      "ORDER BY s.k;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], Row({Value(2), Value(2)}));
+
+  ctx.txn_.Abort();
+}
+
+// M5: an inner WHERE under a LEFT JOIN rides the ON condition, so rows the
+// derived table filters out still NULL-pad instead of vanishing.
+TEST_F(QueryTest, SqlEngineDerivedTableUnderLeftJoinKeepsPadding) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (1, 100), (2, 5);");
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT a.v, s.w FROM l AS a LEFT JOIN (SELECT k, w FROM r WHERE w > 50) "
+      "AS s ON a.k = s.k ORDER BY a.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value(100)}));
+  EXPECT_EQ(rows[1], Row({Value(20), Value()}));
+
+  ctx.txn_.Abort();
+}
+
+// M5 negative shapes stay correct on the relational path: aggregation
+// inside the derived table, and a correlated reference to the outer query.
+TEST_F(QueryTest, SqlEngineDerivedTableFallbackShapesStayCorrect) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (1, 20), (2, 30);");
+
+  std::vector<Row> grouped = RunSql(
+      ctx, *db_,
+      "SELECT s.k, s.total FROM (SELECT k, SUM(v) AS total FROM t GROUP BY k) "
+      "AS s ORDER BY s.k;");
+  ASSERT_EQ(grouped.size(), 2U);
+  EXPECT_EQ(grouped[0], Row({Value(1), Value(30)}));
+  EXPECT_EQ(grouped[1], Row({Value(2), Value(30)}));
+
+  std::vector<Row> correlated =
+      RunSql(ctx, *db_,
+             "SELECT a.v FROM t AS a WHERE a.v IN (SELECT v FROM t AS b "
+             "WHERE b.k = a.k) ORDER BY a.v;");
+  ASSERT_EQ(correlated.size(), 3U);
+  EXPECT_EQ(correlated[0][0], Value(10));
+
+  ctx.txn_.Abort();
+}
+
+// M4: a singly-referenced non-recursive CTE inlines into a derived source
+// (and flattens further through M5), reaching Cascades with the same rows.
+TEST_F(QueryTest, SqlEngineSingleUseCteInlinesToCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (2, 200), (3, 300);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN WITH c AS (SELECT k, v FROM t WHERE v >= 20) "
+      "SELECT c.v, u.w FROM c JOIN u ON c.k = u.k ORDER BY c.v;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT k, v FROM t WHERE v >= 20) "
+             "SELECT c.v, u.w FROM c JOIN u ON c.k = u.k ORDER BY c.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(20), Value(200)}));
+  EXPECT_EQ(rows[1], Row({Value(30), Value(300)}));
+
+  ctx.txn_.Abort();
+}
+
+// M4: chained CTEs inline inside-out (c1 into c2, then c2 into the outer
+// query) when each has a single reference.
+TEST_F(QueryTest, SqlEngineChainedCteInlinesInsideOut) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH a AS (SELECT k, v FROM t WHERE v >= 20), "
+             "b AS (SELECT k, v FROM a WHERE k >= 3) "
+             "SELECT b.v FROM b ORDER BY b.v;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(30));
+
+  ctx.txn_.Abort();
+}
+
+// M4/M5: a derived output used as a nested-field scope (`st.y` where `st`
+// is an output, not a relation) must not flatten: substituting the alias
+// away would orphan the qualifier. The query keeps the existing
+// (relational) path with identical rows.
+TEST_F(QueryTest, SqlEngineDerivedOutputAsScopeStaysCorrect) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN WITH c AS (SELECT STRUCT(v AS y) AS st FROM t WHERE k = 2) "
+      "SELECT st.y FROM c;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_NE(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT STRUCT(v AS y) AS st FROM t WHERE k = 2) "
+             "SELECT st.y FROM c;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+// M4 negative shapes keep the materialized path with identical rows: a
+// multiply-referenced CTE (shared rescan, not re-evaluation per inline)
+// and a recursive CTE.
+TEST_F(QueryTest, SqlEngineMultiUseAndRecursiveCteStayCorrect) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+
+  std::vector<Row> shared = RunSql(
+      ctx, *db_,
+      "WITH c AS (SELECT k, v FROM t) "
+      "SELECT x.v, y.v FROM c AS x JOIN c AS y ON x.k = y.k ORDER BY x.v;");
+  ASSERT_EQ(shared.size(), 2U);
+  EXPECT_EQ(shared[0], Row({Value(10), Value(10)}));
+  EXPECT_EQ(shared[1], Row({Value(20), Value(20)}));
+
+  std::vector<Row> rec =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r "
+             "WHERE n < 3) SELECT n FROM r ORDER BY n;");
+  ASSERT_EQ(rec.size(), 3U);
+  EXPECT_EQ(rec[0][0], Value(1));
+  EXPECT_EQ(rec[2][0], Value(3));
+
+  ctx.txn_.Abort();
+}
+
+// M4 materialization: a multiply-referenced small CTE lifts into one shared
+// eager cell scanned from every site (kValues leaves, no CTE rescan nodes).
+TEST_F(QueryTest, SqlEngineMultiUseCteMaterializesOnceToCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN WITH c AS (SELECT k, v FROM t WHERE v >= 10) "
+      "SELECT x.v, y.v FROM c AS x JOIN c AS y ON x.k = y.k ORDER BY x.v;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "WITH c AS (SELECT k, v FROM t WHERE v >= 10) "
+      "SELECT x.v, y.v FROM c AS x JOIN c AS y ON x.k = y.k ORDER BY x.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value(10)}));
+  EXPECT_EQ(rows[1], Row({Value(20), Value(20)}));
+
+  ctx.txn_.Abort();
+}
+
+// M4 CTE predicate pushdown (TODO.md item 2a): the shared cell is narrowed
+// by the weakening over every reference site (here v >= min(20, 10) = 10);
+// each site keeps its own filter as the residual.
+TEST_F(QueryTest, SqlEngineMultiSiteCtePushesWeakenedFilter) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN WITH c AS (SELECT k, v FROM t) "
+                     "SELECT x.v FROM c AS x JOIN c AS y ON x.k = y.k "
+                     "WHERE x.v >= 20 AND y.v >= 10 ORDER BY x.v;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // The lifted path reads the eager cell through a Values leaf, not the
+  // map-scoped rescan path.
+  EXPECT_NE(plan_text.find("Values"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT k, v FROM t) "
+             "SELECT x.v FROM c AS x JOIN c AS y ON x.k = y.k "
+             "WHERE x.v >= 20 AND y.v >= 10 ORDER BY x.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(20));
+  EXPECT_EQ(rows[1][0], Value(30));
+
+  // Unanimous equalities narrow to the equality itself.
+  std::vector<Row> eq_rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT k, v FROM t) "
+             "SELECT x.v FROM c AS x JOIN c AS y ON x.k = y.k "
+             "WHERE x.v = 20 AND y.v = 20 ORDER BY x.v;");
+  ASSERT_EQ(eq_rows.size(), 1U);
+  EXPECT_EQ(eq_rows[0][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+// M4 shared-cell safety: a multiply-referenced CTE never takes a
+// site-specific filter into its cell; every site observes complete rows.
+TEST_F(QueryTest, SqlEngineMultiUseCteCellIgnoresSiteSpecificFilter) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT k, v FROM t) "
+             "SELECT x.v, y.v FROM c AS x JOIN c AS y ON x.k = y.k "
+             "WHERE x.v >= 20 ORDER BY x.v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(20), Value(20)}));
+  EXPECT_EQ(rows[1], Row({Value(30), Value(30)}));
+
+  ctx.txn_.Abort();
+}
+
+// M4 pushdown boundary: grouped bodies keep their groups (a filter on an
+// output column must not move below the aggregation), with identical rows.
+TEST_F(QueryTest, SqlEngineGroupedCteBodyKeepsGroupsUnderFilter) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 20), (4, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT v, COUNT(*) AS n FROM t GROUP BY v) "
+             "SELECT v, n FROM c WHERE v >= 20 ORDER BY v;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(20), Value(2)}));
+  EXPECT_EQ(rows[1], Row({Value(30), Value(1)}));
+
+  ctx.txn_.Abort();
+}
+
+// M4 pushdown firing proof: without narrowing, the 2000-row body would
+// overflow the 1024-row cell budget and fall back to the rescan path; the
+// weakened filter (v >= 1990) keeps the shared cell at 10 rows so the plan
+// reads the eager cell through a Values leaf.
+TEST_F(QueryTest, SqlEngineWeakenedCteFilterFitsCellBudget) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE big (k INT64, v INT64);");
+  std::string insert = "INSERT INTO big VALUES ";
+  for (int i = 0; i < 2000; ++i) {
+    insert += (i == 0 ? "(" : ",(") + std::to_string(i) + "," +
+              std::to_string(i) + ")";
+  }
+  insert += ";";
+  RunSql(ctx, *db_, insert);
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN WITH c AS (SELECT k, v FROM big) "
+                     "SELECT x.v FROM c AS x JOIN c AS y ON x.k = y.k "
+                     "WHERE x.v >= 1990 AND y.v >= 1990 ORDER BY x.v;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_NE(plan_text.find("Values"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH c AS (SELECT k, v FROM big) "
+             "SELECT x.v FROM c AS x JOIN c AS y ON x.k = y.k "
+             "WHERE x.v >= 1990 AND y.v >= 1990 ORDER BY x.v;");
+  ASSERT_EQ(rows.size(), 10U);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(rows[static_cast<size_t>(i)][0], Value(1990 + i));
+  }
+
+  ctx.txn_.Abort();
+}
+
+// M5+ LATERAL decorrelation (TODO.md item 3a): a single-table equality
+// LATERAL becomes a decorrelated hash join; per-row lateral evaluation and
+// the join agree row-for-row (t=3 matches nothing and drops out).
+TEST_F(QueryTest, SqlEngineSingleTableLateralDecorrelatesToJoin) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (id INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (uid INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_,
+         "INSERT INTO u VALUES (1, 100), (1, 101), (2, 200), (4, 400);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT t.v, d.w FROM t, "
+                     "(SELECT u.uid, u.w FROM u WHERE u.uid = t.id) AS d "
+                     "ORDER BY t.v, d.w;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Decorrelated: a hash join, with no per-row Apply left.
+  EXPECT_NE(plan_text.find("HashJoin"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("ApplyPlan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT t.v, d.w FROM t, "
+             "(SELECT u.uid, u.w FROM u WHERE u.uid = t.id) AS d "
+             "ORDER BY t.v, d.w;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value(100)}));
+  EXPECT_EQ(rows[1], Row({Value(10), Value(101)}));
+  EXPECT_EQ(rows[2], Row({Value(20), Value(200)}));
+
+  ctx.txn_.Abort();
+}
+
+// LEFT LATERAL keeps unmatched outer rows null-padded through decorrelation.
+TEST_F(QueryTest, SqlEngineLeftLateralDecorrelatesWithNullPadding) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (id INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (uid INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_,
+         "INSERT INTO u VALUES (1, 100), (1, 101), (2, 200), (4, 400);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT t.v, d.w FROM t LEFT JOIN "
+             "(SELECT u.uid, u.w FROM u WHERE u.uid = t.id) AS d ON t.v > 0 "
+             "ORDER BY t.v, d.w;");
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value(100)}));
+  EXPECT_EQ(rows[1], Row({Value(10), Value(101)}));
+  EXPECT_EQ(rows[2], Row({Value(20), Value(200)}));
+  EXPECT_EQ(rows[3], Row({Value(30), Value()}));
+
+  ctx.txn_.Abort();
+}
+
+// Non-equality correlations and aggregate bodies stay on the lateral path
+// with identical rows.
+TEST_F(QueryTest, SqlEngineNonEquiAndAggregateLateralStayCorrect) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (id INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (uid INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (1, 100), (2, 200);");
+
+  std::vector<Row> range_rows =
+      RunSql(ctx, *db_,
+             "SELECT t.v, d.w FROM t, "
+             "(SELECT u.uid, u.w FROM u WHERE u.uid > t.id) AS d "
+             "ORDER BY t.v, d.w;");
+  ASSERT_EQ(range_rows.size(), 1U);
+  EXPECT_EQ(range_rows[0], Row({Value(10), Value(200)}));
+
+  std::vector<Row> agg_rows =
+      RunSql(ctx, *db_,
+             "SELECT t.v, d.n FROM t, "
+             "(SELECT COUNT(*) AS n FROM u WHERE u.uid = t.id) AS d "
+             "ORDER BY t.v;");
+  ASSERT_EQ(agg_rows.size(), 2U);
+  EXPECT_EQ(agg_rows[0], Row({Value(10), Value(1)}));
+  EXPECT_EQ(agg_rows[1], Row({Value(20), Value(1)}));
+
+  ctx.txn_.Abort();
+}
+
+// M4 materialization boundary: an over-budget CTE keeps the map-scoped
+// rescan path (CteScan) with identical rows.
+TEST_F(QueryTest, SqlEngineOverBudgetCteKeepsRescanPath) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t1 (k INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE t2 (k INT64);");
+  std::string insert1 = "INSERT INTO t1 VALUES ";
+  std::string insert2 = "INSERT INTO t2 VALUES ";
+  for (int i = 0; i < 40; ++i) {
+    insert1 += (i == 0 ? "(" : ",(") + std::to_string(i) + ")";
+    if (i < 30) {
+      insert2 += (i == 0 ? "(" : ",(") + std::to_string(i) + ")";
+    }
+  }
+  insert1 += ";";
+  insert2 += ";";
+  RunSql(ctx, *db_, insert1);
+  RunSql(ctx, *db_, insert2);
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN WITH c AS (SELECT t1.k FROM t1 CROSS JOIN t2) "
+                     "SELECT COUNT(*) FROM c;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // 40 x 30 = 1200 rows exceeds the eager cell budget: the CTE stays mapped.
+  EXPECT_NE(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "WITH c AS (SELECT t1.k FROM t1 CROSS JOIN t2) SELECT COUNT(*) FROM c;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(1200));
+
+  ctx.txn_.Abort();
+}
+
+// M4 recursive leaf: a singly-referenced recursive CTE plans its outer
+// query through Cascades around an opaque worktable leaf (same fixpoint,
+// same rows), instead of running the whole statement relationally.
+TEST_F(QueryTest, SqlEngineRecursiveCtePlansOuterThroughCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 "
+      "FROM r WHERE n < 3) SELECT n, n + 100 AS m FROM r WHERE n >= 2 "
+      "ORDER BY n;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+  EXPECT_NE(plan_text.find("RecursiveCte"), std::string::npos) << plan_text;
+
+  // Same fixpoint rows as the relational path: 2, 3 filtered and projected.
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 "
+             "FROM r WHERE n < 3) SELECT n, n + 100 AS m FROM r WHERE n >= 2 "
+             "ORDER BY n;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(2), Value(102)}));
+  EXPECT_EQ(rows[1], Row({Value(3), Value(103)}));
+
+  ctx.txn_.Abort();
+}
+
+// ORDER BY over an unnamed computed projection sorts by the projected
+// output column (previously the source form evaluated against output rows
+// that no longer expose the source columns, yielding no rows).
+TEST_F(QueryTest, SqlEngineOrderByUnnamedComputedSortsOutput) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 30), (2, 10), (3, 20);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (1, 100), (2, 200), (3, 300);");
+
+  std::vector<Row> single =
+      RunSql(ctx, *db_, "SELECT v + 1 FROM t ORDER BY v + 1;");
+  ASSERT_EQ(single.size(), 3U);
+  EXPECT_EQ(single[0][0], Value(11));
+  EXPECT_EQ(single[2][0], Value(31));
+
+  std::vector<Row> dup =
+      RunSql(ctx, *db_, "SELECT v + 1, v + 1 FROM t ORDER BY v + 1, v + 1;");
+  ASSERT_EQ(dup.size(), 3U);
+  EXPECT_EQ(dup[0], Row({Value(11), Value(11)}));
+
+  std::vector<Row> joined =
+      RunSql(ctx, *db_,
+             "SELECT a.v + 1, b.w FROM t AS a JOIN u AS b ON a.k = b.k "
+             "ORDER BY a.v + 1;");
+  ASSERT_EQ(joined.size(), 3U);
+  EXPECT_EQ(joined[0], Row({Value(11), Value(200)}));
+  EXPECT_EQ(joined[2], Row({Value(31), Value(100)}));
+
+  ctx.txn_.Abort();
+}
+
+// M-window: ranking functions plan through the Cascades memo (kWindow +
+// WindowExecutor delegating to the canonical evaluator) instead of the
+// relational pre-computation, with identical row multisets.
+TEST_F(QueryTest, SqlEngineWindowRankingPlansThroughCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (2, 25), (3, 30);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rnk "
+      "FROM t ORDER BY k, rnk;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_NE(plan_text.find("Window"), std::string::npos) << plan_text;
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rnk "
+             "FROM t ORDER BY k, rnk;");
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(1)}));
+  EXPECT_EQ(rows[2], Row({Value(2), Value(2)}));
+  EXPECT_EQ(rows[3], Row({Value(3), Value(1)}));
+
+  ctx.txn_.Abort();
+}
+
+// M-window: frame aggregation (cumulative SUM) and multi-spec chaining
+// (two partition specs lower two kWindow nodes).
+TEST_F(QueryTest, SqlEngineWindowFramesAndChainedSpecs) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (1, 20), (2, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT k, SUM(v) OVER (PARTITION BY k ORDER BY v ROWS BETWEEN "
+             "UNBOUNDED PRECEDING AND CURRENT ROW) AS running, "
+             "ROW_NUMBER() OVER () AS rn FROM t ORDER BY k, v;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(10), Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(1), Value(30), Value(2)}));
+  EXPECT_EQ(rows[2], Row({Value(2), Value(30), Value(3)}));
+
+  ctx.txn_.Abort();
+}
+
+// M-window: QUALIFY filters windowed rows above the kWindow nodes.
+TEST_F(QueryTest, SqlEngineWindowQualifyFiltersWindowedRows) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (1, 20), (2, 30);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rnk "
+             "FROM t QUALIFY rnk = 1 ORDER BY k;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(1)}));
+
+  ctx.txn_.Abort();
+}
+
+// RANGE `1 FOLLOWING .. 2 FOLLOWING` under DESC ordering must open the frame
+// on the lower values (the regression made the start bound `>= key - off`,
+// which matched the largest keys and collapsed the frame to the partition
+// head).
+TEST_F(QueryTest, SqlEngineRangeDescendingFollowingStartBound) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, id INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (10,1),(9,2),(8,3),(7,4),(6,5);");
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT id, MIN(id) OVER (ORDER BY k DESC "
+      "RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS e FROM t ORDER BY id;");
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(2)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(3)}));
+  EXPECT_EQ(rows[2], Row({Value(3), Value(4)}));
+  EXPECT_EQ(rows[3], Row({Value(4), Value(5)}));
+  EXPECT_EQ(rows[4], Row({Value(5), Value()}));
+
+  ctx.txn_.Abort();
+}
+
+// RANGE `0 PRECEDING` is defined as CURRENT ROW, so the end bound is the last
+// row of the peer group, not the current row.
+TEST_F(QueryTest, SqlEngineRangeZeroPrecedingEndsAtPeer) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (5),(5);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT SUM(k) OVER (ORDER BY k "
+             "RANGE BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING), "
+             "SUM(k) OVER (ORDER BY k "
+             "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value(10)}));
+  EXPECT_EQ(rows[1], Row({Value(10), Value(10)}));
+
+  ctx.txn_.Abort();
+}
+
+// MERGE of UNION ALL branches must not fold window calls into one shared scan:
+// each branch's window is evaluated over its own rows.
+TEST_F(QueryTest, SqlEngineUnionMergeKeepsWindowPartitions) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1,30),(2,10),(3,20);");
+
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT k, RANK() OVER (ORDER BY v) AS r FROM t WHERE k=1 "
+      "UNION ALL "
+      "SELECT k, RANK() OVER (ORDER BY v) AS r FROM t WHERE k=2 ORDER BY k;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(1)}));
+
+  ctx.txn_.Abort();
+}
+
+// A merged UNION ALL still honors an integer ORDER BY ordinal.
+TEST_F(QueryTest, SqlEngineUnionMergeKeepsOrderByOrdinal) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1),(2);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT k FROM t WHERE k=1 UNION ALL SELECT k FROM t WHERE k=2 "
+             "ORDER BY 1 DESC LIMIT 1;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], Row({Value(2)}));
+
+  ctx.txn_.Abort();
+}
+
+// A derived table on the right of an inner join must have its own ON
+// condition rebound through the derived outputs before the alias disappears.
+TEST_F(QueryTest, SqlEngineDerivedJoinOnRebindsOutputs) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, x INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1,11),(2,22),(3,33);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (1,100),(2,200),(3,300);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT d.x, u.w FROM u JOIN (SELECT k AS x FROM t) d "
+             "ON d.x = u.k ORDER BY u.w;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(100)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(200)}));
+  EXPECT_EQ(rows[2], Row({Value(3), Value(300)}));
+
+  ctx.txn_.Abort();
+}
+
+// An inner WHERE of a derived table placed on the NULL-supplying left of a
+// RIGHT join must ride the join's ON, so padded right rows survive.
+TEST_F(QueryTest, SqlEngineDerivedLeftOfRightJoinKeepsPaddedRows) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE u (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1,5),(2,22),(3,33);");
+  RunSql(ctx, *db_, "INSERT INTO u VALUES (1,100),(2,200),(3,300);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT d.x, u.w FROM (SELECT k AS x, v FROM t WHERE v > 10) d "
+             "RIGHT JOIN u ON d.x = u.k ORDER BY u.w;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(), Value(100)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(200)}));
+  EXPECT_EQ(rows[2], Row({Value(3), Value(300)}));
+
+  ctx.txn_.Abort();
+}
+
+// Two window calls differing only in the aggregate WHERE filter are distinct
+// outputs and must not be deduplicated onto one hidden column.
+TEST_F(QueryTest, SqlEngineWindowWhereFilterNotDeduplicated) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t2 (a INT64, x INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t2 VALUES (1,10),(-1,20),(2,30),(-2,40);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT SUM(x WHERE a > 0) OVER () AS s_pos, "
+             "SUM(x WHERE a < 0) OVER () AS s_neg FROM t2 ORDER BY s_pos;");
+  ASSERT_EQ(rows.size(), 4U);
+  for (const Row& row : rows) {
+    EXPECT_EQ(row, Row({Value(40), Value(60)}));
+  }
+
+  ctx.txn_.Abort();
+}
+
+// A filter on the NULL-supplying side of a RIGHT/FULL join must not leak into
+// the preserved side's scan (it would drop the padded rows the join keeps).
+TEST_F(QueryTest, SqlEngineNullSupplyingFilterNotPushed) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE a (x INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE b (y INT64);");
+  RunSql(ctx, *db_, "INSERT INTO a VALUES (1),(2),(3);");
+  RunSql(ctx, *db_, "INSERT INTO b VALUES (2),(4);");
+
+  std::vector<Row> right =
+      RunSql(ctx, *db_,
+             "SELECT a.x, b.y FROM a RIGHT JOIN b ON a.x = b.y "
+             "WHERE a.x IS NULL ORDER BY b.y;");
+  ASSERT_EQ(right.size(), 1U);
+  EXPECT_EQ(right[0], Row({Value(), Value(4)}));
+
+  std::vector<Row> full =
+      RunSql(ctx, *db_,
+             "SELECT a.x, b.y FROM a FULL JOIN b ON a.x > b.y "
+             "WHERE a.x IS NULL ORDER BY b.y;");
+  ASSERT_EQ(full.size(), 1U);
+  EXPECT_EQ(full[0], Row({Value(), Value(4)}));
+
+  ctx.txn_.Abort();
+}
+
+// A unique index on a nullable column stores NULL-bearing keys in the
+// multi-value encoding, so it may hold many NULL rows; DISTINCT must not be
+// dropped on the strength of that index.
+TEST_F(QueryTest, DistinctKeepsNullableUniqueKey) {
+  TransactionContext ctx = db_->BeginContext();
+  Schema schema("nullable_unique", {Column("id", ValueType::kInt64,
+                                           Constraint(Constraint::kUnique)),
+                                    Column("name", ValueType::kVarChar)});
+  ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+  RunSql(ctx, *db_,
+         "INSERT INTO nullable_unique VALUES (NULL, 'a'), (NULL, 'b');");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_, "SELECT DISTINCT id FROM nullable_unique;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_TRUE(rows[0][0].IsNull());
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineWindowOverLeftJoinWithAliasOrder) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE l (k INT64, v INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE r (k INT64, w INT64);");
+  RunSql(ctx, *db_, "INSERT INTO l VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO r VALUES (2, 200);");
+
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v, ROW_NUMBER() OVER (ORDER BY a.v) AS rn "
+             "FROM l AS a LEFT JOIN r AS b ON a.k = b.k ORDER BY rn;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(10), Value(1)}));
+  EXPECT_EQ(rows[2], Row({Value(30), Value(3)}));
+
+  ctx.txn_.Abort();
+}
+
+// WITH RECURSIVE: the relational engine evaluates recursive CTEs with a
+// work table (anchor pass seeds it; each round binds the CTE name to the
+// previous round's rows until nothing new is produced).
+TEST_F(QueryTest, SqlEngineRecursiveCteCountsToLimit) {
+  TransactionContext ctx = db_->BeginContext();
+  std::vector<Row> total =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 "
+             "FROM t WHERE n < 5) SELECT SUM(n) FROM t;");
+  ASSERT_EQ(total.size(), 1U);
+  EXPECT_EQ(total[0][0], Value(15));
+
+  std::vector<Row> ordered =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE t AS (SELECT 3 AS n UNION ALL SELECT n - 1 FROM t "
+             "WHERE n > 0) SELECT n FROM t ORDER BY n;");
+  ASSERT_EQ(ordered.size(), 4U);
+  EXPECT_EQ(ordered[0][0], Value(0));
+  EXPECT_EQ(ordered[3][0], Value(3));
+}
+
+TEST_F(QueryTest, SqlEngineRecursiveCteTransitiveClosureWithUnionDistinct) {
+  // UNION DISTINCT keeps a seen-row set, so a cycle (2 -> 2) terminates at
+  // the transitive closure instead of walking forever.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE edges (src INT64, dst INT64);");
+  RunSql(ctx, *db_, "INSERT INTO edges VALUES (1, 2), (2, 3), (3, 4), (2, 2);");
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "WITH RECURSIVE reach AS (SELECT src, dst FROM edges WHERE src = 1 "
+      "UNION DISTINCT SELECT e.src, e.dst FROM edges e JOIN reach r ON "
+      "e.src = r.dst) SELECT COUNT(*) FROM reach;");
+  ASSERT_EQ(rows.size(), 1U);
+  // Closure edges reachable from node 1: (1,2), (2,2), (2,3), (3,4).
+  EXPECT_EQ(rows[0][0], Value(4));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineRecursiveCteMixedWithPlainCte) {
+  TransactionContext ctx = db_->BeginContext();
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE t AS (SELECT 5 AS n UNION ALL SELECT n - 1 "
+             "FROM t WHERE n > 1), plain AS (SELECT 100 AS x) "
+             "SELECT x + (SELECT MAX(n) FROM t) FROM plain;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(105));
+  ctx.txn_.Abort();
+}
+
+// UNION DISTINCT BY NAME inside a recursive body aligns each round's output
+// on column names, so a term selecting columns in a different order still
+// dedupes against the accumulated rows.
+TEST_F(QueryTest, SqlEngineRecursiveCteByNameUnionDedupesAlignedRows) {
+  TransactionContext ctx = db_->BeginContext();
+  std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE t AS (SELECT 1 AS a, 2 AS b "
+             "UNION DISTINCT BY NAME SELECT b, a FROM t) SELECT * FROM t;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(2)}));
+  ctx.txn_.Abort();
+}
+
+// WITH DEPTH modifier: iteration count is bounded explicitly, every row
+// carries its depth, and the depth-0 anchor stays hidden below a non-zero
+// lower bound.
+TEST_F(QueryTest, SqlEngineRecursiveCteDepthModifierBoundsIterations) {
+  TransactionContext ctx = db_->BeginContext();
+  std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "WITH RECURSIVE t AS (SELECT 0 AS n UNION ALL SELECT MOD(n + 1, 3) "
+      "AS n FROM t) WITH DEPTH BETWEEN 1 AND 4 "
+      "SELECT n, depth FROM t ORDER BY depth, n;");
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(1)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(2)}));
+  EXPECT_EQ(rows[2], Row({Value(0), Value(3)}));
+  EXPECT_EQ(rows[3], Row({Value(1), Value(4)}));
+
+  std::vector<Row> anchored = RunSql(
+      ctx, *db_,
+      "WITH RECURSIVE t AS (SELECT 0 AS n UNION ALL SELECT MOD(n + 1, 3) "
+      "AS n FROM t) WITH DEPTH BETWEEN 0 AND 2 "
+      "SELECT n, depth FROM t ORDER BY depth, n;");
+  ASSERT_EQ(anchored.size(), 3U);
+  EXPECT_EQ(anchored[0], Row({Value(0), Value(0)}));
+  ctx.txn_.Abort();
+}
+
+// EXTRACT(YEAR FROM date_col) predicates rewrite into column ranges so scan
+// filters can skip pages; results must match the original function form.
+TEST_F(QueryTest, SqlEngineExtractYearPredicateUsesDateRange) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE events (d DATE, v INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO events VALUES (DATE '2023-12-31', 1), "
+         "(DATE '2024-01-01', 2), (DATE '2024-06-15', 3), "
+         "(DATE '2024-12-31', 4), (DATE '2025-01-01', 5);");
+
+  std::vector<Row> in_2024 =
+      RunSql(ctx, *db_,
+             "SELECT v FROM events WHERE EXTRACT(YEAR FROM d) = 2024 "
+             "ORDER BY v;");
+  ASSERT_EQ(in_2024.size(), 3U);
+  EXPECT_EQ(in_2024[0][0], Value(2));
+  EXPECT_EQ(in_2024[2][0], Value(4));
+
+  std::vector<Row> from_2025 =
+      RunSql(ctx, *db_,
+             "SELECT v FROM events WHERE EXTRACT(YEAR FROM d) >= "
+             "2025 ORDER BY v;");
+  ASSERT_EQ(from_2025.size(), 1U);
+  EXPECT_EQ(from_2025[0][0], Value(5));
+
+  std::vector<Row> before_2024 = RunSql(
+      ctx, *db_, "SELECT v FROM events WHERE EXTRACT(YEAR FROM d) < 2024;");
+  ASSERT_EQ(before_2024.size(), 1U);
+  EXPECT_EQ(before_2024[0][0], Value(1));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelfJoinAmbiguousColumnRejected) {
+  // Phase 8: unqualified references across aliased relations are ambiguous.
+  // The rejection surfaces either at prepare time or when the executor first
+  // resolves the column, depending on which engine plans the statement.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE t (k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx, "SELECT k FROM t AS a JOIN t AS b ON a.k = b.k;");
+  if (!prepared.HasValue()) {
+    EXPECT_NE(engine.LastError().find("ambiguous"), std::string::npos)
+        << engine.LastError();
+  } else {
+    Row row;
+    bool rejected = false;
+    try {
+      while (prepared.Value()->Next(&row, nullptr)) {
+      }
+    } catch (const std::exception& error) {
+      rejected = true;
+      EXPECT_NE(std::string(error.what()).find("ambiguous"), std::string::npos)
+          << (error.what() != nullptr);
+    }
+    EXPECT_TRUE(rejected) << true;
+  }
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineMultiRelationGroupByUnqualifiedColumns) {
+  // Verifies that multi-relation GROUP BY with unambiguous unqualified columns
+  // executes through the Cascades-optimized core (ExecuteGroupedSelect).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE dept (d_id INT64, d_name VARCHAR(32));");
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp (e_id INT64, e_dept INT64, e_salary INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO dept VALUES (1, 'Engineering'), (2, 'Sales');");
+  RunSql(ctx, *db_,
+         "INSERT INTO emp VALUES (10, 1, 100), (20, 1, 150), (30, 2, 200);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared = engine.Prepare(
+      ctx,
+      "SELECT d_name, COUNT(*) AS cnt, SUM(e_salary) AS total "
+      "FROM emp, dept WHERE e_dept = d_id GROUP BY d_name ORDER BY d_name;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+
+  Row row;
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Engineering"));
+  EXPECT_EQ(row[1], Value(2));
+  EXPECT_EQ(row[2], Value(250));
+
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Sales"));
+  EXPECT_EQ(row[1], Value(1));
+  EXPECT_EQ(row[2], Value(200));
+
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineGroupedLeftJoinRoutesThroughCascadesBridge) {
+  // M6-bridge: GROUP BY over a LEFT JOIN rides the Cascades core with
+  // QueryData::OuterJoinEdge payloads. The null-padded row of a department
+  // without employees must survive grouping (COUNT(*)=1, SUM=NULL): folding
+  // the ON condition into WHERE would filter that row away and drop the
+  // group entirely.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE dept (d_id INT64, d_name VARCHAR(32));");
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp (e_id INT64, e_dept INT64, e_salary INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO dept VALUES (1, 'Engineering'), (2, 'Sales');");
+  RunSql(ctx, *db_, "INSERT INTO emp VALUES (10, 1, 100), (20, 1, 150);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx,
+                     "SELECT d_name, COUNT(*) AS cnt, SUM(e_salary) AS total "
+                     "FROM dept LEFT JOIN emp ON e_dept = d_id "
+                     "GROUP BY d_name ORDER BY d_name;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+
+  Row row;
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Engineering"));
+  EXPECT_EQ(row[1], Value(2));
+  EXPECT_EQ(row[2], Value(250));
+
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Sales"));
+  EXPECT_EQ(row[1], Value(1));
+  EXPECT_TRUE(row[2].IsNull());
+
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineScalarAggregateOverLeftJoin) {
+  // Scalar aggregation over an outer join also rides the M6-bridge: the
+  // preserved (null-padded) rows must be counted, not filtered by the ON
+  // condition.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE dept (d_id INT64, d_name VARCHAR(32));");
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp (e_id INT64, e_dept INT64, e_salary INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO dept VALUES (1, 'Engineering'), (2, 'Sales');");
+  RunSql(ctx, *db_, "INSERT INTO emp VALUES (10, 1, 100);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared = engine.Prepare(
+      ctx, "SELECT COUNT(*) FROM dept LEFT JOIN emp ON e_dept = d_id;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+
+  Row row;
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value(2));  // one matched row + one null-padded row
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineGroupedLeftJoinChainRoutesThroughCascadesBridge) {
+  // A LEFT-join chain (multiple LEFT edges) with GROUP BY stays on the
+  // M6-bridge slice: every edge keeps its own ON predicate.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE region (r_id INT64, r_name VARCHAR(32));");
+  RunSql(ctx, *db_,
+         "CREATE TABLE dept (d_id INT64, d_name VARCHAR(32), r_id INT64);");
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp (e_id INT64, e_dept INT64, e_salary INT64);");
+  RunSql(ctx, *db_, "INSERT INTO region VALUES (1, 'West'), (2, 'East');");
+  RunSql(ctx, *db_, "INSERT INTO dept VALUES (1, 'Eng', 1);");
+  RunSql(ctx, *db_, "INSERT INTO emp VALUES (10, 1, 100);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx,
+                     "SELECT r_name, COUNT(*) AS cnt "
+                     "FROM region LEFT JOIN dept ON dept.r_id = region.r_id "
+                     "LEFT JOIN emp ON e_dept = d_id "
+                     "GROUP BY r_name ORDER BY r_name;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+
+  Row row;
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("East"));
+  EXPECT_EQ(row[1], Value(1));  // null-padded twice: dept and emp both absent
+
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("West"));
+  EXPECT_EQ(row[1], Value(1));
+
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelfJoinWithAliasesGroupBy) {
+  // Verifies that self-joins with distinct aliases and grouping execute
+  // successfully through Cascades and GroupByPlan.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE dept (d_id INT64, d_name VARCHAR(32));");
+  RunSql(ctx, *db_, "INSERT INTO dept VALUES (1, 'Eng'), (2, 'Sales');");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared =
+      engine.Prepare(ctx,
+                     "SELECT a.d_name, COUNT(*) AS cnt "
+                     "FROM dept AS a JOIN dept AS b ON a.d_id = b.d_id "
+                     "GROUP BY a.d_name ORDER BY a.d_name;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+
+  Row row;
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Eng"));
+  EXPECT_EQ(row[1], Value(1));
+
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Sales"));
+  EXPECT_EQ(row[1], Value(1));
+
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineMultiRelationUnqualifiedSelectWithoutGrouping) {
+  // Verifies that multi-relation joins with unqualified non-ambiguous columns
+  // execute directly through the Cascades optimizer.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE dept (d_id INT64, d_name VARCHAR(32));");
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp (e_id INT64, e_dept INT64, e_salary INT64);");
+  RunSql(ctx, *db_, "INSERT INTO dept VALUES (1, 'Engineering');");
+  RunSql(ctx, *db_, "INSERT INTO emp VALUES (10, 1, 100);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> prepared = engine.Prepare(
+      ctx, "SELECT d_name, e_salary FROM emp, dept WHERE e_dept = d_id;");
+  ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+
+  Row row;
+  ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_EQ(row[0], Value("Engineering"));
+  EXPECT_EQ(row[1], Value(100));
+
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineSelectLimitZeroReturnsNoRows) {
+  // Arrange -- a non-empty table; LIMIT 0 must yield an empty result (§6.3).
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64, b INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);");
+
+  // Act + Assert -- explicit LIMIT 0 returns zero rows on every route.
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM t LIMIT 0;").empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM t ORDER BY a LIMIT 0;").empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT DISTINCT a FROM t LIMIT 0;").empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT a FROM t WHERE a > 1 LIMIT 0 OFFSET 2;")
+                  .empty());
+  EXPECT_TRUE(RunSql(ctx, *db_, "SELECT x.a FROM t AS x WHERE x.a = 2 LIMIT 0;")
+                  .empty());
+
+  // Act + Assert -- neighbouring queries keep working after a LIMIT 0 ran.
+  std::vector<Row> limited = RunSql(ctx, *db_, "SELECT a FROM t LIMIT 2;");
+  ASSERT_EQ(limited.size(), 2U);
+  std::vector<Row> all = RunSql(ctx, *db_, "SELECT a FROM t;");
+  ASSERT_EQ(all.size(), 3U);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineExplainDoesNotExecuteDdlOrDml) {
+  // Arrange
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE t (a INT64);");
+  RunSql(ctx, *db_, "INSERT INTO t VALUES (1);");
+
+  // Act + Assert -- EXPLAIN rejects DDL without executing it: the table must
+  // still exist and EXPLAIN CREATE must not have created anything.
+  StatusOr<Executor> explain_drop =
+      engine.Prepare(ctx, "EXPLAIN DROP TABLE t;");
+  EXPECT_FALSE(explain_drop.HasValue());
+  ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
+
+  StatusOr<Executor> explain_create =
+      engine.Prepare(ctx, "EXPLAIN CREATE TABLE ghost_t (a INT64);");
+  EXPECT_FALSE(explain_create.HasValue());
+  ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
+
+  // Act + Assert -- EXPLAIN INSERT neither inserts nor drains the executor.
+  StatusOr<Executor> explain_insert =
+      engine.Prepare(ctx, "EXPLAIN INSERT INTO t VALUES (2);");
+  EXPECT_FALSE(explain_insert.HasValue());
+  ASSERT_EQ(RunSql(ctx, *db_, "SELECT a FROM t;").size(), 1U);
+
+  // Act + Assert -- EXPLAIN over SELECT still works.
+  StatusOr<Executor> explain_select =
+      engine.Prepare(ctx, "EXPLAIN SELECT a FROM t;");
+  ASSERT_TRUE(explain_select.HasValue()) << engine.LastError();
+
+  ctx.txn_.Abort();
+}
+
+namespace {
+// Drains one statement through `engine` and returns the materialized rows.
+std::vector<Row> RunPrepared(SqlEngine* engine, TransactionContext* ctx,
+                             const std::string& sql) {
+  std::vector<Row> rows;
+  StatusOr<Executor> prepared = engine->Prepare(*ctx, sql);
+  EXPECT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine->LastError();
+  if (!prepared.HasValue()) {
+    return rows;
+  }
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    rows.push_back(row);
+  }
+  return rows;
+}
+}  // namespace
+
+TEST_F(QueryTest, SqlEnginePlanCacheHitsOnRepeatedStatement) {
+  // Arrange -- a unique table so no other test shares this fingerprint.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE pcache_hit (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO pcache_hit VALUES (7, 70), (8, 80);");
+
+  // Act -- run the identical templatable SELECT twice.
+  const std::string sql = "SELECT v FROM pcache_hit WHERE k = 7;";
+  std::vector<Row> first = RunPrepared(&engine, &ctx, sql);
+  const uint64_t hits_before = PlanCacheStats().hits.load();
+  std::vector<Row> second = RunPrepared(&engine, &ctx, sql);
+
+  // Assert -- the second execution is a compiled-plan cache hit and both
+  // executions agree with the table contents.
+  ASSERT_EQ(first.size(), 1U);
+  EXPECT_EQ(first[0][0], Value(70));
+  ASSERT_EQ(second.size(), 1U);
+  EXPECT_EQ(second[0][0], Value(70));
+  EXPECT_EQ(PlanCacheStats().hits.load(), hits_before + 1);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEnginePlanCacheInvalidatedByDdlAndAnalyze) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE pcache_ddl (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO pcache_ddl VALUES (5, 50);");
+  ASSERT_EQ(
+      RunPrepared(&engine, &ctx, "SELECT v FROM pcache_ddl WHERE k = 5;")[0][0],
+      Value(50));
+
+  // Act (a) -- DROP + re-CREATE the same-named table with different data.
+  // The fingerprint of the SELECT is unchanged, but the stale entry must be
+  // discarded via the epoch check instead of replaying old page contents.
+  ASSERT_TRUE(engine.Prepare(ctx, "DROP TABLE pcache_ddl;").HasValue());
+  RunSql(ctx, *db_, "CREATE TABLE pcache_ddl (k INT64, v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO pcache_ddl VALUES (5, 555);");
+  const uint64_t invalidations_before =
+      PlanCacheStats().epoch_invalidations.load();
+  std::vector<Row> recreated =
+      RunPrepared(&engine, &ctx, "SELECT v FROM pcache_ddl WHERE k = 5;");
+
+  // Assert (a) -- fresh compile observed the new table contents.
+  ASSERT_EQ(recreated.size(), 1U);
+  EXPECT_EQ(recreated[0][0], Value(555));
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), invalidations_before);
+
+  // Act (b) -- ANALYZE refreshes statistics and must invalidate too.
+  RunSql(ctx, *db_, "INSERT INTO pcache_ddl VALUES (6, 60);");
+  ASSERT_TRUE(engine.Prepare(ctx, "ANALYZE pcache_ddl;").HasValue());
+  const uint64_t invalidations_mid =
+      PlanCacheStats().epoch_invalidations.load();
+  std::vector<Row> analyzed =
+      RunPrepared(&engine, &ctx, "SELECT v FROM pcache_ddl WHERE k = 6;");
+  ASSERT_EQ(analyzed.size(), 1U);
+  EXPECT_EQ(analyzed[0][0], Value(60));
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), invalidations_mid);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEnginePlanCacheParameterCorrectness) {
+  // (1) SELECT with differing literals: a specialized entry is only served
+  // for identical parameters, and differing parameters re-specialize it.
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE pcache_param (k INT64, v INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO pcache_param VALUES (1, 10), (2, 20), (3, 30);");
+  ASSERT_EQ(RunPrepared(&engine, &ctx,
+                        "SELECT v FROM pcache_param WHERE k = 1;")[0][0],
+            Value(10));  // fills the entry with k=1's plan
+  ASSERT_EQ(RunPrepared(&engine, &ctx,
+                        "SELECT v FROM pcache_param WHERE k = 2;")[0][0],
+            Value(20));  // parameter mismatch: legacy compile, refresh entry
+  uint64_t hits_before = PlanCacheStats().hits.load();
+  ASSERT_EQ(RunPrepared(&engine, &ctx,
+                        "SELECT v FROM pcache_param WHERE k = 2;")[0][0],
+            Value(20));  // repeat must HIT the refreshed k=2 plan
+  EXPECT_EQ(PlanCacheStats().hits.load(), hits_before + 1);
+  EXPECT_EQ(RunPrepared(&engine, &ctx,
+                        "SELECT v FROM pcache_param WHERE k = 3;")[0][0],
+            Value(30));
+
+  // (2) INSERT artifacts are parametric: every repeated shape hits regardless
+  // of its literal values because slots receive per-execution values.
+  RunSql(ctx, *db_, "CREATE TABLE pcache_ins (a INT64, b STRING(8));");
+  RunSql(ctx, *db_, "INSERT INTO pcache_ins VALUES (11, 'x');");
+  hits_before = PlanCacheStats().hits.load();
+  RunSql(ctx, *db_, "INSERT INTO pcache_ins VALUES (12, 'y');");
+  EXPECT_GT(PlanCacheStats().hits.load(), hits_before);
+  // Explicit column lists exercise the baked reorder map under the cache.
+  RunSql(ctx, *db_, "INSERT INTO pcache_ins (b, a) VALUES ('z', 13);");
+  hits_before = PlanCacheStats().hits.load();
+  RunSql(ctx, *db_, "INSERT INTO pcache_ins (b, a) VALUES ('w', 14);");
+  EXPECT_GT(PlanCacheStats().hits.load(), hits_before);
+
+  // Assert -- exactly the inserted rows are visible.
+  std::vector<Row> contents =
+      RunPrepared(&engine, &ctx, "SELECT a, b FROM pcache_ins ORDER BY a;");
+  ASSERT_EQ(contents.size(), 4U);
+  EXPECT_EQ(contents[0][0], Value(11));
+  EXPECT_EQ(contents[0][1], Value("x"));
+  EXPECT_EQ(contents[1][0], Value(12));
+  EXPECT_EQ(contents[1][1], Value("y"));
+  EXPECT_EQ(contents[2][0], Value(13));
+  EXPECT_EQ(contents[2][1], Value("z"));
+  EXPECT_EQ(contents[3][0], Value(14));
+  EXPECT_EQ(contents[3][1], Value("w"));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, LateralJoinExpansion) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE lat_outer (id INT64, name STRING(16));");
+  RunSql(ctx, *db_, "CREATE TABLE lat_inner (outer_id INT64, score INT64);");
+  RunSql(
+      ctx, *db_,
+      "INSERT INTO lat_outer VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie');");
+  RunSql(ctx, *db_, "INSERT INTO lat_inner VALUES (1, 100), (1, 95), (2, 80);");
+
+  // Correlated LATERAL subquery: inner query references outer's id
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN SELECT o.name, i.score FROM lat_outer o, LATERAL (SELECT score "
+      "FROM lat_inner WHERE outer_id = o.id) i ORDER BY o.name, i.score;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  std::string plan_text;
+  Row r;
+  while (explain.Value()->Next(&r, nullptr)) {
+    plan_text += r[0].value.varchar_value;
+    plan_text += "\n";
+  }
+  // M5+ decorrelation (TODO.md item 3a): the single-table equality LATERAL
+  // plans as a decorrelated hash join instead of per-row Apply execution.
+  EXPECT_NE(plan_text.find("HashJoin"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("ApplyPlan"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos);
+
+  std::vector<Row> result = RunSql(
+      ctx, *db_,
+      "SELECT o.name, i.score FROM lat_outer o, LATERAL (SELECT score FROM "
+      "lat_inner WHERE outer_id = o.id) i ORDER BY o.name, i.score;");
+  ASSERT_EQ(result.size(), 3U);
+  EXPECT_EQ(result[0][0], Value("Alice"));
+  EXPECT_EQ(result[0][1], Value(95));
+  EXPECT_EQ(result[1][0], Value("Alice"));
+  EXPECT_EQ(result[1][1], Value(100));
+  EXPECT_EQ(result[2][0], Value("Bob"));
+  EXPECT_EQ(result[2][1], Value(80));
+
+  // LEFT LATERAL JOIN: includes Charlie with NULL score
+  std::vector<Row> left_result =
+      RunSql(ctx, *db_,
+             "SELECT o.name, i.score FROM lat_outer o LEFT JOIN LATERAL "
+             "(SELECT score FROM lat_inner WHERE outer_id = o.id) i ON TRUE "
+             "ORDER BY o.name, i.score;");
+  ASSERT_EQ(left_result.size(), 4U);
+  EXPECT_EQ(left_result[0][0], Value("Alice"));
+  EXPECT_EQ(left_result[0][1], Value(95));
+  EXPECT_EQ(left_result[1][0], Value("Alice"));
+  EXPECT_EQ(left_result[1][1], Value(100));
+  EXPECT_EQ(left_result[2][0], Value("Bob"));
+  EXPECT_EQ(left_result[2][1], Value(80));
+  EXPECT_EQ(left_result[3][0], Value("Charlie"));
+  EXPECT_TRUE(left_result[3][1].IsNull());
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, PreparedStatementGenericCustomPlan) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE pcache_thresh (id INT64, val INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO pcache_thresh VALUES (1, 10), (2, 20), (3, 30);");
+
+  // Repeated executions of parameterized SELECT
+  for (int i = 0; i < 8; ++i) {
+    std::vector<Row> res = RunPrepared(
+        &engine, &ctx, "SELECT val FROM pcache_thresh WHERE id = 1;");
+    ASSERT_EQ(res.size(), 1U);
+    EXPECT_EQ(res[0][0], Value(10));
+  }
+  // Parameter variation
+  std::vector<Row> res2 =
+      RunPrepared(&engine, &ctx, "SELECT val FROM pcache_thresh WHERE id = 2;");
+  ASSERT_EQ(res2.size(), 1U);
+  EXPECT_EQ(res2[0][0], Value(20));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, BatchInsertChunking) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE batch_tbl (id INT64, val INT64);");
+
+  // Construct a large batch INSERT statement with 150 rows (> 2 chunks of 64)
+  std::string sql = "INSERT INTO batch_tbl VALUES ";
+  for (int i = 0; i < 150; ++i) {
+    if (i > 0) {
+      sql += ", ";
+    }
+    sql += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+  }
+  sql += ";";
+
+  RunSql(ctx, *db_, sql);
+
+  std::vector<Row> count_res =
+      RunSql(ctx, *db_, "SELECT COUNT(*) FROM batch_tbl;");
+  ASSERT_EQ(count_res.size(), 1U);
+  EXPECT_EQ(count_res[0][0], Value(150));
+
+  std::vector<Row> sample_res =
+      RunSql(ctx, *db_, "SELECT val FROM batch_tbl WHERE id = 70;");
+  ASSERT_EQ(sample_res.size(), 1U);
+  EXPECT_EQ(sample_res[0][0], Value(700));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SelectDistinctOnExecution) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp_dist (dept VARCHAR, salary INT64, name VARCHAR);");
+  RunSql(
+      ctx, *db_,
+      "INSERT INTO emp_dist VALUES ('HR', 100, 'Alice'), ('HR', 120, 'Bob'), "
+      "('IT', 200, 'Charlie'), ('IT', 180, 'David');");
+
+  std::vector<Row> res = RunSql(ctx, *db_,
+                                "SELECT DISTINCT ON (dept) dept, salary, name "
+                                "FROM emp_dist ORDER BY dept, salary DESC;");
+  ASSERT_EQ(res.size(), 2U);
+  EXPECT_EQ(res[0][0], Value("HR"));
+  EXPECT_EQ(res[0][1], Value(120));
+  EXPECT_EQ(res[0][2], Value("Bob"));
+  EXPECT_EQ(res[1][0], Value("IT"));
+  EXPECT_EQ(res[1][1], Value(200));
+  EXPECT_EQ(res[1][2], Value("Charlie"));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, FetchFirstWithTiesExecution) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE score_ties (name VARCHAR, score INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO score_ties VALUES ('Alice', 100), ('Bob', 90), "
+         "('Charlie', 90), ('Dave', 80);");
+
+  std::vector<Row> res = RunSql(ctx, *db_,
+                                "SELECT name, score FROM score_ties ORDER BY "
+                                "score DESC FETCH FIRST 2 ROWS WITH TIES;");
+  ASSERT_EQ(res.size(), 3U);
+  EXPECT_EQ(res[0][0], Value("Alice"));
+  EXPECT_EQ(res[0][1], Value(100));
+  EXPECT_EQ(res[1][1], Value(90));
+  EXPECT_EQ(res[2][1], Value(90));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, GroupByAllAndDistinctExecution) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(
+      ctx, *db_,
+      "CREATE TABLE sales_grp (dept VARCHAR, region VARCHAR, amount INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO sales_grp VALUES ('A', 'North', 10), ('A', 'North', 20), "
+         "('B', 'South', 30);");
+
+  std::vector<Row> res_all =
+      RunSql(ctx, *db_,
+             "SELECT dept, region, sum(amount) AS total FROM sales_grp GROUP "
+             "BY ALL ORDER BY dept;");
+  ASSERT_EQ(res_all.size(), 2U);
+  EXPECT_EQ(res_all[0][0], Value("A"));
+  EXPECT_EQ(res_all[0][1], Value("North"));
+  EXPECT_EQ(res_all[0][2], Value(30));
+  EXPECT_EQ(res_all[1][0], Value("B"));
+  EXPECT_EQ(res_all[1][1], Value("South"));
+  EXPECT_EQ(res_all[1][2], Value(30));
+
+  std::vector<Row> res_dist =
+      RunSql(ctx, *db_,
+             "SELECT dept, sum(amount) AS total FROM sales_grp GROUP BY "
+             "DISTINCT dept ORDER BY dept;");
+  ASSERT_EQ(res_dist.size(), 2U);
+  EXPECT_EQ(res_dist[0][0], Value("A"));
+  EXPECT_EQ(res_dist[0][1], Value(30));
+  EXPECT_EQ(res_dist[1][0], Value("B"));
+  EXPECT_EQ(res_dist[1][1], Value(30));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, QualifyExecution) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE emp_qual (dept VARCHAR, salary INT64, name VARCHAR);");
+  RunSql(
+      ctx, *db_,
+      "INSERT INTO emp_qual VALUES ('HR', 100, 'Alice'), ('HR', 120, 'Bob'), "
+      "('HR', 90, 'Charlie'), ('IT', 200, 'Dave');");
+
+  std::vector<Row> res =
+      RunSql(ctx, *db_,
+             "SELECT dept, name, salary, row_number() OVER (PARTITION BY dept "
+             "ORDER BY salary DESC) as rn "
+             "FROM emp_qual QUALIFY rn <= 2 ORDER BY dept, rn;");
+  ASSERT_EQ(res.size(), 3U);
+  EXPECT_EQ(res[0][0], Value("HR"));
+  EXPECT_EQ(res[0][1], Value("Bob"));
+  EXPECT_EQ(res[1][0], Value("HR"));
+  EXPECT_EQ(res[1][1], Value("Alice"));
+  EXPECT_EQ(res[2][0], Value("IT"));
+  EXPECT_EQ(res[2][1], Value("Dave"));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, PivotAndUnpivotExecution) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(
+      ctx, *db_,
+      "CREATE TABLE piv_sales (dept VARCHAR, quarter VARCHAR, amount INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO piv_sales VALUES ('A', 'Q1', 10), ('A', 'Q2', 20), ('B', "
+         "'Q1', 30), ('B', 'Q2', 40);");
+
+  std::vector<Row> res_p = RunSql(
+      ctx, *db_,
+      "SELECT dept, Q1, Q2 FROM (SELECT dept, quarter, amount FROM piv_sales) "
+      "PIVOT(sum(amount) FOR quarter IN ('Q1', 'Q2')) ORDER BY dept;");
+  ASSERT_EQ(res_p.size(), 2U);
+  EXPECT_EQ(res_p[0][0], Value("A"));
+  EXPECT_EQ(res_p[0][1], Value(10));
+  EXPECT_EQ(res_p[0][2], Value(20));
+  EXPECT_EQ(res_p[1][0], Value("B"));
+  EXPECT_EQ(res_p[1][1], Value(30));
+  EXPECT_EQ(res_p[1][2], Value(40));
+
+  RunSql(ctx, *db_, "CREATE TABLE widetab (dept VARCHAR, q1 INT64, q2 INT64);");
+  RunSql(ctx, *db_, "INSERT INTO widetab VALUES ('A', 10, 20), ('B', 30, 40);");
+
+  std::vector<Row> res_u =
+      RunSql(ctx, *db_,
+             "SELECT dept, val, col FROM widetab UNPIVOT(val FOR col IN (q1, "
+             "q2)) ORDER BY dept, col;");
+  ASSERT_EQ(res_u.size(), 4U);
+  EXPECT_EQ(res_u[0][0], Value("A"));
+  EXPECT_EQ(res_u[0][1], Value(10));
+  EXPECT_EQ(res_u[0][2], Value("q1"));
+  EXPECT_EQ(res_u[1][0], Value("A"));
+  EXPECT_EQ(res_u[1][1], Value(20));
+  EXPECT_EQ(res_u[1][2], Value("q2"));
+  EXPECT_EQ(res_u[2][0], Value("B"));
+  EXPECT_EQ(res_u[2][1], Value(30));
+  EXPECT_EQ(res_u[2][2], Value("q1"));
+  EXPECT_EQ(res_u[3][0], Value("B"));
+  EXPECT_EQ(res_u[3][1], Value(40));
+  EXPECT_EQ(res_u[3][2], Value("q2"));
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, OrderByHonorsExplicitNullsFirstLast) {
+  // PRODUCTION BUG (fixed): SortExecutor dropped the explicit NULLS FIRST /
+  // NULLS LAST request (TopN honored it), so the position of NULLs changed
+  // merely by adding LIMIT to the same ORDER BY.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE nls (x INT64);");
+  RunSql(ctx, *db_, "INSERT INTO nls VALUES (2), (NULL), (1);");
+
+  const std::vector<Row> asc_last =
+      RunSql(ctx, *db_, "SELECT x FROM nls ORDER BY x ASC NULLS LAST;");
+  ASSERT_EQ(asc_last.size(), 3U);
+  EXPECT_EQ(asc_last[0][0], Value(1));
+  EXPECT_EQ(asc_last[1][0], Value(2));
+  EXPECT_TRUE(asc_last[2][0].IsNull());
+
+  const std::vector<Row> desc_first =
+      RunSql(ctx, *db_, "SELECT x FROM nls ORDER BY x DESC NULLS FIRST;");
+  ASSERT_EQ(desc_first.size(), 3U);
+  EXPECT_TRUE(desc_first[0][0].IsNull());
+  EXPECT_EQ(desc_first[1][0], Value(2));
+  EXPECT_EQ(desc_first[2][0], Value(1));
+
+  // TopN (LIMIT) and Sort must agree on the same ORDER BY.
+  const std::vector<Row> topn_last =
+      RunSql(ctx, *db_, "SELECT x FROM nls ORDER BY x ASC NULLS LAST LIMIT 3;");
+  ASSERT_EQ(topn_last.size(), 3U);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(topn_last[i], asc_last[i]);
+  }
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, DescendingIndexScanReturnsReversedRange) {
+  // The optimizer must offer reverse index scans for a descending ORDER BY
+  // over a range: the B+Tree iterator positions below `end` and walks left,
+  // so the sort (or TopN) can be elided.  Data correctness is the point:
+  // begin/end keys are direction-symmetric and the residual predicate
+  // re-checks boundary inclusivity.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE r (c1 INT64);");
+  {
+    Status index = db_->CreateIndex(
+        ctx, "r", IndexSchema("rpk", {0}, {}, IndexMode::kUnique));
+    ASSERT_EQ(index, Status::kSuccess);
+  }
+  RunSql(ctx, *db_,
+         "INSERT INTO r VALUES (1), (2), (94), (95), (96), (97), (98), (99),"
+         " (100);");
+
+  const std::vector<Row> desc =
+      RunSql(ctx, *db_,
+             "SELECT c1 FROM r WHERE c1 >= 95 AND c1 <= 99 ORDER BY c1 DESC;");
+  ASSERT_EQ(desc.size(), 5U);
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(desc[i][0], Value(static_cast<int64_t>(99 - i)));
+  }
+
+  // DESC with LIMIT goes through the same reverse candidate (TopN must not
+  // reorder what the index already delivers in reverse).
+  const std::vector<Row> desc_limit = RunSql(
+      ctx, *db_, "SELECT c1 FROM r WHERE c1 >= 95 ORDER BY c1 DESC LIMIT 2;");
+  ASSERT_EQ(desc_limit.size(), 2U);
+  EXPECT_EQ(desc_limit[0][0], Value(int64_t{100}));
+  EXPECT_EQ(desc_limit[1][0], Value(int64_t{99}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, UnknownColumnOnSingleColumnTableIsAnError) {
+  // A bare unknown name must not silently become a proto __get_field_safe
+  // probe that returns NULL; only proto value tables absorb unknown fields.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE sc (only_col INT64);");
+  RunSql(ctx, *db_, "INSERT INTO sc VALUES (7);");
+
+  SqlEngine engine(*db_);
+  const StatusOr<Executor> prepared =
+      engine.Prepare(ctx, "SELECT typo_name FROM sc;");
+  EXPECT_FALSE(prepared.HasValue());
+  EXPECT_EQ(prepared.GetStatus(), Status::kNotExists);
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, StructConstantFoldingEscapesQuotesAndBackslashes) {
+  // Folded STRUCT JSON must stay parseable when a field value contains
+  // quotes, backslashes or control characters.
+  TransactionContext ctx = db_->BeginContext();
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_, R"(SELECT STRUCT('a"b\\c' AS s, 3 AS n);)");
+  ASSERT_EQ(rows.size(), 1U);
+  ASSERT_TRUE(rows[0][0].type == ValueType::kVarChar);
+  const std::string json(rows[0][0].value.varchar_value);
+  // The quote and backslash must be escaped inside the JSON string value.
+  EXPECT_NE(json.find(R"(a\"b\\c)"), std::string::npos) << true << json;
+  EXPECT_NE(json.find(R"("n":3)"), std::string::npos) << json;
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, MixedDottedAndPlainSetTargetsAreRejected) {
+  // The dotted STRUCT-field update path cannot apply plain column targets;
+  // previously the plain assignments were silently dropped.  A table whose
+  // dotted target is an ordinary column still trips the guard (the check is
+  // syntactic, before any STRUCT machinery runs).
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE mix (id INT64, s INT64);");
+  RunSql(ctx, *db_, "INSERT INTO mix VALUES (1, 10);");
+
+  SqlEngine engine(*db_);
+  const StatusOr<Executor> prepared =
+      engine.Prepare(ctx, "UPDATE mix SET s.a = 20, id = 2 WHERE id = 1;");
+  EXPECT_FALSE(prepared.HasValue());
+  EXPECT_EQ(prepared.GetStatus(), Status::kInvalidArgument);
+  EXPECT_NE(prepared.GetStatus().GetMessage().find("cannot mix dotted"),
+            std::string::npos);
+  ctx.txn_.Abort();
+}
+
+namespace {
+// Runs a scalar SELECT to completion; execution-time errors (overflow, divide
+// by zero) surface as exceptions from Next(), matching how the engine reports
+// them to callers.
+std::vector<Row> RunScalar(TransactionContext& ctx, Database& db,
+                           std::string_view sql) {
+  SqlEngine engine(db);
+  StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+  EXPECT_TRUE(prepared.HasValue()) << engine.LastError();
+  std::vector<Row> rows;
+  if (!prepared.HasValue()) {
+    return rows;
+  }
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    rows.push_back(row);
+  }
+  const Status st = prepared.Value()->GetStatus();
+  if (st != Status::kSuccess) {
+    throw std::runtime_error(st.GetMessage());
+  }
+  return rows;
+}
+}  // namespace
+
+TEST_F(QueryTest, EighthScanNumericEdgeCases) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE one (x INT64);");
+  RunSql(ctx, *db_, "INSERT INTO one VALUES (7);");
+
+  // A1: IN must promote INT64/DOUBLE like `=` (was folded to FALSE).
+  EXPECT_EQ(RunScalar(ctx, *db_, "SELECT x FROM one WHERE 1 IN (1.0);").size(),
+            1U);  // 1 == 1.0 promotes to TRUE, so the row survives
+  EXPECT_EQ(RunScalar(ctx, *db_, "SELECT x FROM one WHERE 1 IN (2.0);").size(),
+            0U);  // 1 != 2.0
+  EXPECT_EQ(RunScalar(ctx, *db_, "SELECT x FROM one WHERE 7 IN (7.0);").size(),
+            1U);
+
+  // A11: ROUND/TRUNC of INT64_MAX must not wrap through double.
+  const auto round_max =
+      RunScalar(ctx, *db_, "SELECT ROUND(9223372036854775807);");
+  ASSERT_EQ(round_max.size(), 1U);
+  EXPECT_EQ(round_max[0][0], Value(std::numeric_limits<int64_t>::max()));
+
+  // C26: ABS(INT64_MIN) throws (UB / wrong sign before).
+  EXPECT_THROW(RunScalar(ctx, *db_, "SELECT ABS(-9223372036854775808);"),
+               std::exception);
+
+  // A9: MOD(INT64_MIN, -1) raises like the AST reference (was a raw SIGFPE;
+  // the fast path briefly returned the mathematical 0, diverging from
+  // Value::operator% and the sibling ABS/DIV edges pinned below).
+  EXPECT_THROW(RunScalar(ctx, *db_, "SELECT MOD(-9223372036854775808, -1);"),
+               std::exception);
+
+  // B14: GREATEST/LEAST promote mixed INT64/DOUBLE (was a type error).
+  const auto greatest = RunScalar(ctx, *db_, "SELECT GREATEST(1, 2.5);");
+  ASSERT_EQ(greatest.size(), 1U);
+  EXPECT_EQ(greatest[0][0], Value(2.5));
+
+  // B16: SAFE_ADD overflow to +inf returns NULL.
+  const auto safe = RunScalar(ctx, *db_, "SELECT SAFE_ADD(1e308, 1e308);");
+  ASSERT_EQ(safe.size(), 1U);
+  EXPECT_TRUE(safe[0][0].IsNull());
+
+  // B17: DIV out of INT64 range throws (was UB wrap).
+  EXPECT_THROW(RunScalar(ctx, *db_, "SELECT DIV(1e300, 2.0);"), std::exception);
+
+  // A10: DATE_BUCKET with a zero interval throws (was SIGFPE).
+  EXPECT_THROW(
+      RunScalar(ctx, *db_,
+                "SELECT DATE_BUCKET(DATE '2024-03-15', INTERVAL 0 MONTH);"),
+      std::exception);
+
+  // A4: AVG OVER a negative int64 sum (was uint64 misinterpretation).
+  RunSql(ctx, *db_, "CREATE TABLE av (v INT64);");
+  RunSql(ctx, *db_, "INSERT INTO av VALUES (-5), (3);");
+  const auto avg_over =
+      RunScalar(ctx, *db_, "SELECT AVG(v) OVER () FROM av ORDER BY v;");
+  ASSERT_GE(avg_over.size(), 1U);
+  EXPECT_EQ(avg_over[0][0], Value(-1.0));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, EighthScanSingleColumnTypoRejected) {
+  // D2-query: an unknown column on a plain single-column table must error,
+  // not silently resolve through __get_field_safe to NULL.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE solo (only INT64);");
+  RunSql(ctx, *db_, "INSERT INTO solo VALUES (5);");
+  SqlEngine engine(*db_);
+  const StatusOr<Executor> prepared =
+      engine.Prepare(ctx, "SELECT only FROM solo WHERE typo_col = 5;");
+  EXPECT_FALSE(prepared.HasValue());
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineNonEqualityJoinCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE a (k INT64, v VARCHAR(10));");
+  RunSql(ctx, *db_, "CREATE TABLE b (k INT64, w VARCHAR(10));");
+  RunSql(ctx, *db_, "INSERT INTO a VALUES (1, 'a1'), (3, 'a3');");
+  RunSql(ctx, *db_, "INSERT INTO b VALUES (2, 'b2'), (4, 'b4');");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx,
+      "EXPLAIN SELECT a.v, b.w FROM a JOIN b ON a.k < b.k ORDER BY a.v, b.w;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  const std::vector<Row> rows =
+      RunSql(ctx, *db_,
+             "SELECT a.v, b.w FROM a JOIN b ON a.k < b.k ORDER BY a.v, b.w;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value("a1"), Value("b2")}));
+  EXPECT_EQ(rows[1], Row({Value("a1"), Value("b4")}));
+  EXPECT_EQ(rows[2], Row({Value("a3"), Value("b4")}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineJoinOnlySourceCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE x (id INT64, val INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE y (id INT64, active INT64);");
+  RunSql(ctx, *db_, "INSERT INTO x VALUES (1, 100), (2, 200), (3, 300);");
+  RunSql(ctx, *db_, "INSERT INTO y VALUES (1, 1), (3, 1);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain = engine.Prepare(
+      ctx, "EXPLAIN SELECT x.val FROM x JOIN y ON x.id = y.id ORDER BY x.val;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  const std::vector<Row> rows = RunSql(
+      ctx, *db_, "SELECT x.val FROM x JOIN y ON x.id = y.id ORDER BY x.val;");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(100));
+  EXPECT_EQ(rows[1][0], Value(300));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineCompoundJoinPredicateCascades) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE p (k INT64, num INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE q (k INT64, threshold INT64);");
+  RunSql(ctx, *db_, "INSERT INTO p VALUES (1, 10), (1, 50), (2, 30);");
+  RunSql(ctx, *db_, "INSERT INTO q VALUES (1, 20), (2, 40);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN SELECT p.num FROM p JOIN q ON p.k = q.k AND "
+                     "p.num > q.threshold;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  const std::vector<Row> rows = RunSql(
+      ctx, *db_,
+      "SELECT p.num FROM p JOIN q ON p.k = q.k AND p.num > q.threshold;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(50));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineRecursiveCteCascadesPlan) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  StatusOr<Executor> explain =
+      engine.Prepare(ctx,
+                     "EXPLAIN WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL "
+                     "SELECT n + 1 FROM t "
+                     "WHERE n < 5) SELECT SUM(n) FROM t;");
+  ASSERT_TRUE(explain.HasValue()) << engine.LastError();
+  Row exp_row;
+  std::string plan_text;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  EXPECT_NE(plan_text.find("RecursiveCtePlan"), std::string::npos) << plan_text;
+  // Fully-relational plans render as "Relational Physical Plan"; a
+  // Cascades-native plan never contains that marker (nor the opaque
+  // kRelational fallback node).
+  EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
+
+  std::vector<Row> total =
+      RunSql(ctx, *db_,
+             "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 "
+             "FROM t WHERE n < 5) SELECT SUM(n) FROM t;");
+  ASSERT_EQ(total.size(), 1U);
+  EXPECT_EQ(total[0][0], Value(15));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, SqlEngineWholeRowRefNestedInExpressionResolves) {
+  // A bare FROM-relation name denotes that relation's whole row (rewritten
+  // into __struct_json__).  When the reference sits INSIDE a composite
+  // expression, the rewrite used to be resolved into a temporary and
+  // dropped, leaving an unresolvable column behind.
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE wr (k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO wr VALUES (1);");
+  // Row compared with itself: the struct JSON must round-trip through the
+  // rewrite on both sides of the equality.
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT s = s FROM wr s;"),
+            (std::vector<Row>{Row({Value(true)})}));
+  // A CASE branch and a NOT wrapper carry nested rewrites the same way.
+  EXPECT_EQ(
+      RunSql(ctx, *db_, "SELECT CASE WHEN s = s THEN 7 ELSE 0 END FROM wr s;"),
+      (std::vector<Row>{Row({Value(7)})}));
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, UnsignedInt64_CreateInsertOrderAndIndex) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE u_tbl (u UINT64);");
+  Status idx_st = db_->CreateIndex(
+      ctx, "u_tbl", IndexSchema("upk", {0}, {}, IndexMode::kUnique));
+  ASSERT_EQ(idx_st, Status::kSuccess);
+
+  // Rejects negative numbers
+  {
+    SqlEngine engine(*db_);
+    auto prep = engine.Prepare(ctx, "INSERT INTO u_tbl VALUES (-1);");
+    EXPECT_FALSE(prep.HasValue());
+    EXPECT_NE(engine.LastError().find("assignment out of range for column u"),
+              std::string::npos);
+  }
+
+  // Accepts 0, 10, and 2^64 - 1
+  RunSql(ctx, *db_,
+         "INSERT INTO u_tbl VALUES (10), (18446744073709551615), (0);");
+
+  // ORDER BY u ASC
+  const std::vector<Row> asc =
+      RunSql(ctx, *db_, "SELECT u FROM u_tbl ORDER BY u ASC;");
+  ASSERT_EQ(asc.size(), 3U);
+  EXPECT_EQ(asc[0][0].AsString(), "0");
+  EXPECT_EQ(asc[1][0].AsString(), "10");
+  EXPECT_EQ(asc[2][0].AsString(), "18446744073709551615");
+  EXPECT_TRUE(asc[0][0].IsUnsigned());
+  EXPECT_TRUE(asc[1][0].IsUnsigned());
+  EXPECT_TRUE(asc[2][0].IsUnsigned());
+
+  // ORDER BY u DESC
+  const std::vector<Row> desc =
+      RunSql(ctx, *db_, "SELECT u FROM u_tbl ORDER BY u DESC;");
+  ASSERT_EQ(desc.size(), 3U);
+  EXPECT_EQ(desc[0][0].AsString(), "18446744073709551615");
+  EXPECT_EQ(desc[1][0].AsString(), "10");
+  EXPECT_EQ(desc[2][0].AsString(), "0");
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, UnsignedInt64_CastQuerySemantics) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE u_cast_tbl (u UINT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO u_cast_tbl VALUES (10), (18446744073709551615);");
+
+  // String to UINT64 cast
+  std::vector<Row> parsed =
+      RunSql(ctx, *db_, "SELECT CAST('18446744073709551615' AS UINT64);");
+  ASSERT_EQ(parsed.size(), 1U);
+  EXPECT_TRUE(parsed[0][0].IsUnsigned());
+  EXPECT_EQ(parsed[0][0].AsString(), "18446744073709551615");
+
+  // SAFE_CAST to INT64 returns NULL for UINT64_MAX
+  std::vector<Row> safe_rows = RunSql(
+      ctx, *db_,
+      "SELECT SAFE_CAST(u AS INT64), CAST(u AS STRING), CAST(u AS DOUBLE) "
+      "FROM u_cast_tbl WHERE u = 18446744073709551615;");
+  ASSERT_EQ(safe_rows.size(), 1U);
+  EXPECT_TRUE(safe_rows[0][0].IsNull());
+  EXPECT_EQ(std::string(safe_rows[0][1].value.varchar_value),
+            "18446744073709551615");
+  EXPECT_GT(safe_rows[0][2].value.double_value, 1.8e19);
+
+  // In-range UINT64 converts to signed INT64
+  std::vector<Row> in_range = RunSql(
+      ctx, *db_, "SELECT CAST(u AS INT64) FROM u_cast_tbl WHERE u = 10;");
+  ASSERT_EQ(in_range.size(), 1U);
+  EXPECT_FALSE(in_range[0][0].IsUnsigned());
+  EXPECT_EQ(in_range[0][0].value.int_value, 10LL);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, UnsignedInt64_AggregationSemantics) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE u_agg_tbl (g INT64, u UINT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO u_agg_tbl VALUES "
+         "(1, 10), (1, 18446744073709551600), (1, 5), "
+         "(2, 0), (2, 18446744073709551615);");
+
+  // MIN and MAX on unsigned int64 columns (scalar aggregate)
+  std::vector<Row> min_max =
+      RunSql(ctx, *db_, "SELECT MIN(u), MAX(u) FROM u_agg_tbl WHERE g = 1;");
+  ASSERT_EQ(min_max.size(), 1U);
+  EXPECT_TRUE(min_max[0][0].IsUnsigned());
+  EXPECT_EQ(min_max[0][0].AsString(), "5");
+  EXPECT_TRUE(min_max[0][1].IsUnsigned());
+  EXPECT_EQ(min_max[0][1].AsString(), "18446744073709551600");
+
+  // SUM on unsigned int64 columns
+  std::vector<Row> sum_rows =
+      RunSql(ctx, *db_, "SELECT SUM(u) FROM u_agg_tbl WHERE g = 1;");
+  ASSERT_EQ(sum_rows.size(), 1U);
+  EXPECT_TRUE(sum_rows[0][0].IsUnsigned());
+  EXPECT_EQ(sum_rows[0][0].AsString(), "18446744073709551615");
+
+  // AVG on unsigned int64 columns (must be positive double)
+  std::vector<Row> avg_rows =
+      RunSql(ctx, *db_, "SELECT AVG(u) FROM u_agg_tbl WHERE g = 2;");
+  ASSERT_EQ(avg_rows.size(), 1U);
+  EXPECT_GT(avg_rows[0][0].value.double_value, 9.0e18);
+
+  // BIT_AND and BIT_OR on unsigned int64 columns
+  std::vector<Row> bit_rows = RunSql(
+      ctx, *db_, "SELECT BIT_AND(u), BIT_OR(u) FROM u_agg_tbl WHERE g = 2;");
+  ASSERT_EQ(bit_rows.size(), 1U);
+  EXPECT_TRUE(bit_rows[0][0].IsUnsigned());
+  EXPECT_EQ(bit_rows[0][0].AsString(), "0");
+  EXPECT_TRUE(bit_rows[0][1].IsUnsigned());
+  EXPECT_EQ(bit_rows[0][1].AsString(), "18446744073709551615");
+
+  // GROUP BY aggregations on unsigned int64
+  std::vector<Row> group_rows =
+      RunSql(ctx, *db_,
+             "SELECT g, MIN(u), MAX(u) FROM u_agg_tbl GROUP BY g ORDER BY g;");
+  ASSERT_EQ(group_rows.size(), 2U);
+  EXPECT_EQ(group_rows[0][0].value.int_value, 1LL);
+  EXPECT_EQ(group_rows[0][1].AsString(), "5");
+  EXPECT_EQ(group_rows[0][2].AsString(), "18446744073709551600");
+  EXPECT_EQ(group_rows[1][0].value.int_value, 2LL);
+  EXPECT_EQ(group_rows[1][1].AsString(), "0");
+  EXPECT_EQ(group_rows[1][2].AsString(), "18446744073709551615");
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, OuterJoinNullPadGolden) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE oj_a (id INT64, name STRING, val INT64);");
+  RunSql(ctx, *db_,
+         "CREATE TABLE oj_b (id INT64, b_name STRING, score INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE oj_c (id INT64, extra STRING);");
+
+  RunSql(ctx, *db_,
+         "INSERT INTO oj_a VALUES (1, 'Alice', 10), (2, 'Bob', 20), (3, "
+         "'Charlie', 30);");
+  RunSql(ctx, *db_,
+         "INSERT INTO oj_b VALUES (1, 'B-Alice', 100), (2, 'B-Bob', 5), (4, "
+         "'B-David', 400);");
+  RunSql(ctx, *db_, "INSERT INTO oj_c VALUES (1, 'C-One'), (4, 'C-Four');");
+
+  // 1. Basic LEFT JOIN with null-padding:
+  // Charlie (id=3) has no match in oj_b.
+  // Projections test expressions on NULL-padded columns:
+  // - COALESCE(b.score, -1) -> -1
+  // - IFNULL(b.score, -2) -> -2
+  // - b.score + 10 -> NULL
+  // - b.score = 100 -> NULL
+  // - b.score IS NULL -> TRUE
+  // - b.score IS NOT NULL -> FALSE
+  // - CASE WHEN b.score IS NULL THEN 'absent' ELSE 'present' END -> 'absent'
+  // - CONCAT('name:', b.b_name) -> NULL
+  std::vector<Row> left_res = RunSql(
+      ctx, *db_,
+      "SELECT a.id, b.score, COALESCE(b.score, -1), IFNULL(b.score, -2), "
+      "b.score + 10, b.score IS NULL, b.score IS NOT NULL, "
+      "CASE WHEN b.score IS NULL THEN 'absent' ELSE 'present' END, "
+      "CONCAT('name:', b.b_name) "
+      "FROM oj_a a LEFT JOIN oj_b b ON a.id = b.id ORDER BY a.id;");
+  ASSERT_EQ(left_res.size(), 3U);
+  // Row 1 (Alice)
+  EXPECT_EQ(left_res[0][0], Value(1));
+  EXPECT_EQ(left_res[0][1], Value(100));
+  EXPECT_EQ(left_res[0][2], Value(100));
+  EXPECT_EQ(left_res[0][3], Value(100));
+  EXPECT_EQ(left_res[0][4], Value(110));
+  EXPECT_EQ(left_res[0][5], Value(false));
+  EXPECT_EQ(left_res[0][6], Value(true));
+  EXPECT_EQ(left_res[0][7], Value("present"));
+  EXPECT_EQ(left_res[0][8], Value("name:B-Alice"));
+  // Row 3 (Charlie - NULL padded)
+  EXPECT_EQ(left_res[2][0], Value(3));
+  EXPECT_TRUE(left_res[2][1].IsNull());
+  EXPECT_EQ(left_res[2][2], Value(-1));
+  EXPECT_EQ(left_res[2][3], Value(-2));
+  EXPECT_TRUE(left_res[2][4].IsNull());
+  EXPECT_EQ(left_res[2][5], Value(true));
+  EXPECT_EQ(left_res[2][6], Value(false));
+  EXPECT_EQ(left_res[2][7], Value("absent"));
+  EXPECT_TRUE(left_res[2][8].IsNull());
+
+  // 2. LEFT JOIN with residual ON predicate:
+  // ON a.id = b.id AND a.val < b.score
+  // For Bob (id=2), a.val=20, b.score=5 -> 20 < 5 is FALSE!
+  // So Bob must NOT match and should be NULL-padded!
+  std::vector<Row> res_pred =
+      RunSql(ctx, *db_,
+             "SELECT a.id, a.name, b.score FROM oj_a a LEFT JOIN oj_b b "
+             "ON a.id = b.id AND a.val < b.score ORDER BY a.id;");
+  ASSERT_EQ(res_pred.size(), 3U);
+  EXPECT_EQ(res_pred[0][0], Value(1));
+  EXPECT_EQ(res_pred[0][2], Value(100));
+  EXPECT_EQ(res_pred[1][0], Value(2));
+  EXPECT_TRUE(res_pred[1][2].IsNull());
+  EXPECT_EQ(res_pred[2][0], Value(3));
+  EXPECT_TRUE(res_pred[2][2].IsNull());
+
+  // 3. RIGHT JOIN with null-padding:
+  // oj_b has David (id=4) which is not in oj_a.
+  std::vector<Row> right_res = RunSql(
+      ctx, *db_,
+      "SELECT a.id, a.name, b.id, b.b_name FROM oj_a a RIGHT JOIN oj_b b "
+      "ON a.id = b.id ORDER BY b.id;");
+  ASSERT_EQ(right_res.size(), 3U);
+  EXPECT_EQ(right_res[2][2], Value(4));
+  EXPECT_TRUE(right_res[2][0].IsNull());
+  EXPECT_TRUE(right_res[2][1].IsNull());
+
+  // 4. FULL OUTER JOIN:
+  // Both Charlie (id=3 in a) and David (id=4 in b) must be present.
+  std::vector<Row> full_res =
+      RunSql(ctx, *db_,
+             "SELECT a.id, b.id FROM oj_a a FULL JOIN oj_b b ON a.id = b.id "
+             "ORDER BY COALESCE(a.id, b.id);");
+  ASSERT_EQ(full_res.size(), 4U);
+  EXPECT_EQ(full_res[0][0], Value(1));
+  EXPECT_EQ(full_res[0][1], Value(1));
+  EXPECT_EQ(full_res[1][0], Value(2));
+  EXPECT_EQ(full_res[1][1], Value(2));
+  EXPECT_EQ(full_res[2][0], Value(3));
+  EXPECT_TRUE(full_res[2][1].IsNull());
+  EXPECT_TRUE(full_res[3][0].IsNull());
+  EXPECT_EQ(full_res[3][1], Value(4));
+
+  // 5. Aggregations on NULL-padded rows:
+  // Charlie has NULL b.score.
+  // COUNT(*) = 1, COUNT(b.score) = 0, SUM(b.score) = NULL, AVG = NULL.
+  std::vector<Row> agg_res = RunSql(
+      ctx, *db_,
+      "SELECT a.id, COUNT(*), COUNT(b.score), SUM(b.score), AVG(b.score), "
+      "MIN(b.score), MAX(b.score) FROM oj_a a LEFT JOIN oj_b b ON a.id = b.id "
+      "GROUP BY a.id ORDER BY a.id;");
+  ASSERT_EQ(agg_res.size(), 3U);
+  EXPECT_EQ(agg_res[2][0], Value(3));
+  EXPECT_EQ(agg_res[2][1], Value(1));
+  EXPECT_EQ(agg_res[2][2], Value(0));
+  EXPECT_TRUE(agg_res[2][3].IsNull());
+  EXPECT_TRUE(agg_res[2][4].IsNull());
+  EXPECT_TRUE(agg_res[2][5].IsNull());
+  EXPECT_TRUE(agg_res[2][6].IsNull());
+
+  // 6. Multi-table chained LEFT JOIN:
+  // a LEFT JOIN b ON a.id = b.id LEFT JOIN c ON b.id = c.id
+  // Charlie (id=3): b is null, so b.id = c.id fails -> c is also null!
+  std::vector<Row> chain_res =
+      RunSql(ctx, *db_,
+             "SELECT a.id, b.b_name, c.extra FROM oj_a a "
+             "LEFT JOIN oj_b b ON a.id = b.id "
+             "LEFT JOIN oj_c c ON b.id = c.id "
+             "ORDER BY a.id;");
+  ASSERT_EQ(chain_res.size(), 3U);
+  EXPECT_EQ(chain_res[0][0], Value(1));
+  EXPECT_EQ(chain_res[0][1], Value("B-Alice"));
+  EXPECT_EQ(chain_res[0][2], Value("C-One"));
+  EXPECT_EQ(chain_res[1][0], Value(2));
+  EXPECT_EQ(chain_res[1][1], Value("B-Bob"));
+  EXPECT_TRUE(chain_res[1][2].IsNull());
+  EXPECT_EQ(chain_res[2][0], Value(3));
+  EXPECT_TRUE(chain_res[2][1].IsNull());
+  EXPECT_TRUE(chain_res[2][2].IsNull());
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, CancellationResourceLeakVerification) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE cancel_t (id INT64, val INT64, str STRING);");
+
+  for (int i = 0; i < 300; ++i) {
+    std::string sql = "INSERT INTO cancel_t VALUES (" + std::to_string(i) +
+                      ", " + std::to_string(300 - i) + ", '" +
+                      std::string(80, static_cast<char>('A' + (i % 26))) +
+                      "');";
+    RunSql(ctx, *db_, sql);
+  }
+
+  Table tbl = db_->GetTable(ctx, "cancel_t").Value();
+
+  // Part 1: ParallelScan early destruction and worker join.
+  // 1a. ParallelScan destroyed after 0 rows read.
+  {
+    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    scan.reset();
+    EXPECT_EQ(db_->PinnedPageCount(), 0U);
+  }
+
+  // 1b. ParallelScan destroyed after reading 1 row.
+  {
+    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Row r;
+    RowPosition p;
+    EXPECT_TRUE(scan->Next(&r, &p));
+    scan.reset();
+    EXPECT_EQ(db_->PinnedPageCount(), 0U);
+  }
+
+  // 1c. ParallelScan destroyed after reading 1 batch.
+  {
+    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    DataChunk chunk;
+    EXPECT_GT(scan->NextBatch(&chunk, 16), 0U);
+    scan.reset();
+    EXPECT_EQ(db_->PinnedPageCount(), 0U);
+  }
+
+  // Part 2: QueryMemoryBudget and SpillFile cleanup on Sort mid-execution
+  // destruction. The leak check counts spill files in SpillFile's temp
+  // directory, which defaults to a system-wide folder shared by every
+  // concurrently running test binary; point TINYLAMB_TEMP at a fresh
+  // per-process directory so external spills cannot land between the
+  // baseline and post-cancellation counts.
+  const std::filesystem::path spill_isolation_dir =
+      std::filesystem::temp_directory_path() /
+      ("tinylamb-spill-test-" + RandomString());
+  std::filesystem::create_directories(spill_isolation_dir);
+  setenv("TINYLAMB_TEMP", spill_isolation_dir.c_str(), 1);
+  auto count_spill_files = []() -> size_t {
+    size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(SpillFile::TempDirectory(), ec)) {
+      if (entry.path().filename().string().starts_with("tinylamb-spill-") &&
+          entry.path().extension() == ".bin") {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  const size_t baseline_memory = QueryMemoryBudget::Global().Used();
+  const size_t baseline_spills = count_spill_files();
+
+  {
+    // Restrict memory to force spilling.
+    QueryMemoryBudget::Global().ResetForTest(2048);
+    SqlEngine engine(*db_);
+    StatusOr<Executor> exec =
+        engine.Prepare(ctx, "SELECT * FROM cancel_t ORDER BY val;");
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+
+    // Read 1 row: triggers Materialize() -> external sort / spilling.
+    Row r;
+    EXPECT_TRUE(exec.Value()->Next(&r, nullptr));
+
+    // Destroy executor midway without exhausting result rows.
+    exec = StatusError(StatusCode::kUnknown, "cancelled");
+
+    EXPECT_EQ(QueryMemoryBudget::Global().Used(), baseline_memory);
+    EXPECT_EQ(count_spill_files(), baseline_spills);
+    EXPECT_EQ(db_->PinnedPageCount(), 0U);
+  }
+
+  // Part 3: QueryMemoryBudget and SpillFile cleanup on HashJoin mid-execution
+  // destruction.
+  RunSql(ctx, *db_,
+         "CREATE TABLE cancel_t2 (id INT64, val INT64, info STRING);");
+  for (int i = 0; i < 200; ++i) {
+    std::string sql = "INSERT INTO cancel_t2 VALUES (" + std::to_string(i) +
+                      ", " + std::to_string(i) + ", '" + std::string(80, 'x') +
+                      "');";
+    RunSql(ctx, *db_, sql);
+  }
+
+  {
+    QueryMemoryBudget::Global().ResetForTest(2048);
+    SqlEngine engine(*db_);
+    StatusOr<Executor> exec = engine.Prepare(
+        ctx,
+        "SELECT a.id, b.id FROM cancel_t a JOIN cancel_t2 b ON a.id = b.id;");
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+
+    // Read 1 row: triggers join build and probe.
+    Row r;
+    EXPECT_TRUE(exec.Value()->Next(&r, nullptr));
+
+    // Destroy executor midway.
+    exec = StatusError(StatusCode::kUnknown, "cancelled");
+
+    EXPECT_EQ(QueryMemoryBudget::Global().Used(), baseline_memory);
+    EXPECT_EQ(count_spill_files(), baseline_spills);
+    EXPECT_EQ(db_->PinnedPageCount(), 0U);
+  }
+
+  // Part 4: Reset budget to unlimited.
+  QueryMemoryBudget::Global().ResetForTest(0);
+  EXPECT_EQ(QueryMemoryBudget::Global().Used(), baseline_memory);
+  EXPECT_EQ(count_spill_files(), baseline_spills);
+  EXPECT_EQ(db_->PinnedPageCount(), 0U);
+
+  unsetenv("TINYLAMB_TEMP");
+  std::error_code cleanup_ec;
+  std::filesystem::remove_all(spill_isolation_dir, cleanup_ec);
+
+  ctx.txn_.Abort();
+}
+
+TEST_F(QueryTest, DifferentialTestCascadesVsRelationalFallback) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE diff_t1 (id INT64, val INT64, name STRING, score "
+         "NUMERIC);");
+  RunSql(ctx, *db_,
+         "CREATE TABLE diff_t2 (id INT64, t1_id INT64, note STRING, bonus "
+         "NUMERIC);");
+
+  for (int i = 1; i <= 60; ++i) {
+    std::string sql1 = "INSERT INTO diff_t1 VALUES (" + std::to_string(i) +
+                       ", " + std::to_string(i % 10) + ", 'user_" +
+                       std::to_string(i % 7) + "', " + std::to_string(i * 1.5) +
+                       ");";
+    RunSql(ctx, *db_, sql1);
+  }
+  // Add a row with NULLs in diff_t1:
+  RunSql(ctx, *db_, "INSERT INTO diff_t1 VALUES (61, NULL, NULL, 0.0);");
+
+  for (int i = 1; i <= 50; ++i) {
+    std::string sql2 = "INSERT INTO diff_t2 VALUES (" + std::to_string(i) +
+                       ", " + std::to_string(((i * 2) % 60) + 1) + ", 'note_" +
+                       std::to_string(i % 5) + "', " + std::to_string(i * 2.0) +
+                       ");";
+    RunSql(ctx, *db_, sql2);
+  }
+
+  auto run_differential = [&](std::string_view sql, bool ordered = true) {
+    SCOPED_TRACE(sql);
+    SqlEngine engine_cascades(*db_);
+    engine_cascades.SetForceRelationalFallback(false);
+
+    SqlEngine engine_relational(*db_);
+    engine_relational.SetForceRelationalFallback(true);
+
+    StatusOr<Executor> exec_cascades = engine_cascades.Prepare(ctx, sql);
+    StatusOr<Executor> exec_relational = engine_relational.Prepare(ctx, sql);
+
+    ASSERT_EQ(exec_cascades.GetStatus(), Status::kSuccess)
+        << "Cascades error: " << engine_cascades.LastError()
+        << " for SQL: " << sql;
+    ASSERT_EQ(exec_relational.GetStatus(), Status::kSuccess)
+        << "Relational error: " << engine_relational.LastError()
+        << " for SQL: " << sql;
+
+    std::vector<Row> rows_cascades;
+    Row r;
+    while (exec_cascades.Value()->Next(&r, nullptr)) {
+      rows_cascades.push_back(r);
+    }
+
+    std::vector<Row> rows_relational;
+    while (exec_relational.Value()->Next(&r, nullptr)) {
+      rows_relational.push_back(r);
+    }
+
+    ASSERT_EQ(rows_cascades.size(), rows_relational.size())
+        << "Row count mismatch for SQL: " << sql;
+
+    if (ordered) {
+      for (size_t i = 0; i < rows_cascades.size(); ++i) {
+        EXPECT_EQ(rows_cascades[i], rows_relational[i])
+            << "Row " << i << " mismatch for SQL: " << sql;
+      }
+    } else {
+      auto row_less = [](const Row& a, const Row& b) {
+        return a.ToString() < b.ToString();
+      };
+      std::sort(rows_cascades.begin(), rows_cascades.end(), row_less);
+      std::sort(rows_relational.begin(), rows_relational.end(), row_less);
+      for (size_t i = 0; i < rows_cascades.size(); ++i) {
+        EXPECT_EQ(rows_cascades[i], rows_relational[i])
+            << "Row " << i << " mismatch (sorted) for SQL: " << sql;
+      }
+    }
+  };
+
+  // 1. Basic scans, filters, and projections:
+  run_differential("SELECT id, val FROM diff_t1 WHERE val > 3 ORDER BY id;");
+  run_differential(
+      "SELECT id, val * 2 + 10, CONCAT('Hello ', name) FROM diff_t1 WHERE val "
+      "> 5 ORDER BY id;");
+  run_differential(
+      "SELECT id, name FROM diff_t1 WHERE val BETWEEN 2 AND 7 AND name LIKE "
+      "'%user%' ORDER BY id;");
+
+  // 2. Arithmetic, NULL functions, and conditionals:
+  run_differential(
+      "SELECT id, CASE WHEN val < 3 THEN 'low' WHEN val < 7 THEN 'mid' ELSE "
+      "'high' END FROM diff_t1 ORDER BY id;");
+  run_differential(
+      "SELECT id, COALESCE(val, -1), IFNULL(name, 'missing') FROM diff_t1 "
+      "ORDER BY id;");
+
+  // 3. Filtering with IN and OR:
+  run_differential(
+      "SELECT id, val FROM diff_t1 WHERE val IN (1, 3, 5, 7) ORDER BY id;");
+  run_differential(
+      "SELECT id, val FROM diff_t1 WHERE (val = 2 OR val = 8) AND id > 20 "
+      "ORDER BY id;");
+
+  // 4. Distinct, Limit, and Offset:
+  run_differential("SELECT DISTINCT val FROM diff_t1 ORDER BY val;");
+  run_differential(
+      "SELECT id, val FROM diff_t1 ORDER BY val DESC, id ASC LIMIT 10 OFFSET "
+      "5;");
+  run_differential(
+      "SELECT DISTINCT val, name FROM diff_t1 ORDER BY val, name;");
+
+  // 5. Aggregations and GROUP BY:
+  run_differential(
+      "SELECT val, COUNT(*), SUM(id), MIN(id), MAX(id) FROM diff_t1 GROUP BY "
+      "val ORDER BY val;");
+  run_differential(
+      "SELECT val, COUNT(*) FROM diff_t1 GROUP BY val HAVING COUNT(*) > 5 "
+      "ORDER BY val;");
+  run_differential(
+      "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM diff_t1;");
+
+  // 6. Joins:
+  run_differential(
+      "SELECT a.id, b.id, a.val, b.note FROM diff_t1 a JOIN diff_t2 b ON a.id "
+      "= "
+      "b.t1_id ORDER BY a.id, b.id;");
+  run_differential(
+      "SELECT a.id, b.id, a.name, b.note FROM diff_t1 a JOIN diff_t2 b ON a.id "
+      "= "
+      "b.t1_id WHERE a.val > 5 AND b.bonus > 10 ORDER BY a.id, b.id;");
+  run_differential(
+      "SELECT a.id, b.bonus + a.val FROM diff_t1 a JOIN diff_t2 b ON a.id = "
+      "b.t1_id ORDER BY a.id, b.id;");
+
+  // 7. Subqueries:
+  run_differential(
+      "SELECT id, val FROM diff_t1 WHERE id IN (SELECT t1_id FROM diff_t2 "
+      "WHERE bonus > 50) ORDER BY id;");
+  run_differential(
+      "SELECT a.id, a.val FROM diff_t1 a WHERE EXISTS (SELECT * FROM diff_t2 b "
+      "WHERE b.t1_id = a.id AND b.bonus > 20) ORDER BY a.id;");
+
+  // 8. Queries without explicit ORDER BY (compared as multisets):
+  run_differential("SELECT val, COUNT(*) FROM diff_t1 GROUP BY val;", false);
+  run_differential("SELECT id, val FROM diff_t1 WHERE val = 5;", false);
+
+  ctx.txn_.Abort();
+}
+
+// The optimizer canonicalizes conjunct order (lexicographic sort in
+// plan/cascades.cpp CanonicalizeConjuncts), so a WHERE conjunction is not
+// evaluated strictly left-to-right. Under commutative WHERE semantics a
+// conjunct that cleanly rejects a row suppresses errors raised by sibling
+// conjuncts: `a <> 0` discards the a=0 rows and `b / a` must never raise
+// division-by-zero on them. Every executor that applies a canonicalized
+// conjunctive predicate (Selection, index scan filters, inner-join
+// residuals) must follow that rule; the Cascades Selection used to evaluate
+// the reordered AND tree strictly and surfaced a division-by-zero the
+// relational scan filter suppressed.
+TEST_F(QueryTest, WhereConjunctReorderSuppressesSiblingError) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE div_t (u INT64, a INT64, b INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO div_t VALUES (0, 0, 5), (1, 2, -3), (2, NULL, 0), "
+         "(3, 1, NULL);");
+
+  const auto run_checked =
+      [&](std::string_view sql,
+          bool fallback) -> std::pair<std::vector<Row>, Status> {
+    SCOPED_TRACE(sql);
+    SqlEngine engine(*db_);
+    engine.SetForceRelationalFallback(fallback);
+    StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
+    EXPECT_EQ(prepared.GetStatus(), Status::kSuccess) << engine.LastError();
+    std::vector<Row> rows;
+    if (!prepared.HasValue()) {
+      return std::pair{rows, Status::kSuccess};
+    }
+    Executor executor = prepared.MoveValue();
+    Row row;
+    while (executor->Next(&row, nullptr)) {
+      rows.push_back(row);
+    }
+    return std::pair{rows, executor->GetStatus()};
+  };
+
+  for (const bool fallback : {false, true}) {
+    // Guard-first and guard-second orderings agree under commutative WHERE
+    // semantics: the a=0 row is rejected by `a <> 0` before division runs.
+    for (std::string_view sql :
+         {"SELECT u FROM div_t WHERE a <> 0 AND b/a > -10 ORDER BY u;",
+          "SELECT u FROM div_t WHERE b/a > -10 AND a <> 0 ORDER BY u;",
+          "SELECT COUNT(*) FROM div_t WHERE a <> 0 AND b/a > -10;"}) {
+      auto [rows, status] = run_checked(sql, fallback);
+      ASSERT_EQ(status, Status::kSuccess) << sql;
+      ASSERT_EQ(rows.size(), 1U) << sql;
+      EXPECT_EQ(rows[0][0], Value(int64_t{1})) << sql;
+    }
+    // Without a rejecting sibling the division error must still surface.
+    auto [rows, status] =
+        run_checked("SELECT u FROM div_t WHERE b/a > -10;", fallback);
+    EXPECT_NE(status, Status::kSuccess) << "expected division-by-zero";
+  }
+
+  // Inner-join predicates go through the same canonicalization; a spanning
+  // conjunct that rejects the pair suppresses errors from its siblings.
+  // Pairs formed on u=k: (0,0): 5/1>-10 passes; (1,1): j.d=0 rejects before
+  // -3/0 raises; (2,2): 0/4>-10 passes; u=3 joins nothing.
+  RunSql(ctx, *db_, "CREATE TABLE div_j (k INT64, d INT64);");
+  RunSql(ctx, *db_, "INSERT INTO div_j VALUES (0, 1), (1, 0), (2, 4);");
+  for (const bool fallback : {false, true}) {
+    auto [rows, status] = run_checked(
+        "SELECT a.u, j.k FROM div_t a JOIN div_j j ON a.u = j.k "
+        "WHERE j.d <> 0 AND a.b / j.d > -10 ORDER BY a.u;",
+        fallback);
+    ASSERT_EQ(status, Status::kSuccess);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{0}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  }
+
+  ctx.txn_.Abort();
+}
+
+// UPDATE/DELETE build a QueryData whose WHERE may hold an IN/EXISTS
+// subquery.  TryDecorrelate wraps the core plan in a semi/anti ProductPlan
+// keyed on qualified names (t.u) — but the UPDATE select list projects the
+// SET expressions under unqualified output names, so the key was not
+// resolvable (FATAL in BuildKeyOffsets) and, once resolvable, the trim
+// projection must not re-evaluate the SET expression (a+1 applied twice).
+TEST_F(QueryTest, UpdateWithInSubqueryDecorrelatesOnce) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE upd_t (u INT64, a INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE upd_s (k INT64);");
+  RunSql(ctx, *db_, "INSERT INTO upd_t VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(ctx, *db_, "INSERT INTO upd_s VALUES (1), (3);");
+
+  SqlEngine engine(*db_);
+  StatusOr<Executor> updated =
+      engine.Prepare(ctx,
+                     "UPDATE upd_t SET a = a + 1 WHERE u IN "
+                     "(SELECT k FROM upd_s);");
+  ASSERT_TRUE(updated.HasValue()) << engine.LastError();
+  Executor executor = updated.MoveValue();
+  Row row;
+  while (executor->Next(&row, nullptr)) {
+  }
+  ASSERT_EQ(executor->GetStatus(), Status::kSuccess);
+
+  auto dump = [&]() {
+    SqlEngine reader(*db_);
+    StatusOr<Executor> sel =
+        reader.Prepare(ctx, "SELECT u, a FROM upd_t ORDER BY u;");
+    EXPECT_TRUE(sel.HasValue()) << reader.LastError();
+    std::vector<Row> rows;
+    Executor ex = sel.MoveValue();
+    Row r;
+    while (ex->Next(&r, nullptr)) {
+      rows.push_back(r);
+    }
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+    return rows;
+  };
+  std::vector<Row> rows = dump();
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][1], Value(int64_t{11})) << "a+1 must apply exactly once";
+  EXPECT_EQ(rows[1][1], Value(int64_t{20}));
+  EXPECT_EQ(rows[2][1], Value(int64_t{31}));
+
+  // Correlated EXISTS and NOT IN take the same decorrelation wrap.
+  updated = engine.Prepare(ctx,
+                           "UPDATE upd_t SET a = a * 2 WHERE NOT EXISTS "
+                           "(SELECT 1 FROM upd_s WHERE upd_s.k = upd_t.u);");
+  ASSERT_TRUE(updated.HasValue()) << engine.LastError();
+  executor = updated.MoveValue();
+  while (executor->Next(&row, nullptr)) {
+  }
+  ASSERT_EQ(executor->GetStatus(), Status::kSuccess);
+  rows = dump();
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][1], Value(int64_t{11}));
+  EXPECT_EQ(rows[1][1], Value(int64_t{40}));
+  EXPECT_EQ(rows[2][1], Value(int64_t{31}));
+
+  // Null-aware anti join: NOT IN over a list containing NULL keeps nothing.
+  RunSql(ctx, *db_, "INSERT INTO upd_s VALUES (NULL);");
+  updated = engine.Prepare(ctx,
+                           "UPDATE upd_t SET a = 0 WHERE u NOT IN "
+                           "(SELECT k FROM upd_s);");
+  ASSERT_TRUE(updated.HasValue()) << engine.LastError();
+  executor = updated.MoveValue();
+  while (executor->Next(&row, nullptr)) {
+  }
+  ASSERT_EQ(executor->GetStatus(), Status::kSuccess);
+  rows = dump();
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][1], Value(int64_t{11})) << "NOT IN with NULL: no updates";
+
+  // DELETE through the same wrap still positions rows correctly.
+  updated = engine.Prepare(ctx,
+                           "DELETE FROM upd_t WHERE u IN "
+                           "(SELECT k FROM upd_s);");
+  ASSERT_TRUE(updated.HasValue()) << engine.LastError();
+  executor = updated.MoveValue();
+  while (executor->Next(&row, nullptr)) {
+  }
+  ASSERT_EQ(executor->GetStatus(), Status::kSuccess);
+  rows = dump();
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{2}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{40}));
+
+  ctx.txn_.Abort();
+}
+}  // namespace tinylamb

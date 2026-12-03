@@ -86,6 +86,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
@@ -379,6 +380,7 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
 
   bool converged = false;
   for (size_t iteration = 0; iteration < kMaxIterations; ++iteration) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     if (delta.TotalRows() == 0) {
       converged = true;
       break;
@@ -545,6 +547,13 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   }
   RETURN_IF_FAIL(result.FinishSpill());
   RETURN_IF_FAIL(result.GetStatus());
+  if (!body.OrderBy().empty()) {
+    RETURN_IF_FAIL(ApplyOrderBy(context, body, &result, outer, inherited_ctes));
+  }
+  if (body.HasLimit() || body.Offset() > 0) {
+    return LimitedRows(body, std::move(result), &context, outer,
+                       &inherited_ctes);
+  }
   return result;
 }
 
@@ -728,6 +737,39 @@ void MergeWorkerRuntimeIntoParent(ExecutionRuntime& worker,
       worker.null_aware_anti_build_contains_null;
 }
 
+bool BranchContainsForUpdate(const SelectStatement& stmt) {
+  if (stmt.ForUpdate()) {
+    return true;
+  }
+  for (const SelectSource& source : stmt.Sources()) {
+    if (source.query && BranchContainsForUpdate(*source.query)) {
+      return true;
+    }
+  }
+  for (const auto& [name, cte_stmt] : stmt.WithQueries()) {
+    (void)name;
+    if (cte_stmt && BranchContainsForUpdate(*cte_stmt)) {
+      return true;
+    }
+  }
+  for (const auto& branch : stmt.UnionAll()) {
+    if (branch && BranchContainsForUpdate(*branch)) {
+      return true;
+    }
+  }
+  if (const auto& tree = stmt.GetSetOperationTree()) {
+    if (tree->first && BranchContainsForUpdate(*tree->first)) {
+      return true;
+    }
+    for (const auto& branch : tree->branches) {
+      if (branch && BranchContainsForUpdate(*branch)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
@@ -754,6 +796,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
   size_t non_trivial = 0;
   for (const SelectStatement* branch : branches) {
     if (branch == nullptr || StatementContainsVolatileFunction(*branch) ||
+        BranchContainsForUpdate(*branch) ||
         BranchHasLargeDataScan(context, *branch, ctes)) {
       return std::optional<std::vector<Relation>>{};
     }
@@ -813,7 +856,11 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
   } reset_guard(context, saved_raw_runtime);
   TransactionContext::ScopedRuntimeOverride clear_caller_tls(context, nullptr);
 
+  const int64_t statement_deadline_ns =
+      Transaction::ThreadStatementDeadlineNs();
   const auto run_worker = [&]() {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        statement_deadline_ns);
     ScopedQueryParallelismBudget budget(&active_workers, avail);
     for (;;) {
       const size_t b = next_branch.fetch_add(1, std::memory_order_relaxed);
@@ -940,12 +987,12 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
     const SelectStatement& consumer, const std::string& name,
     const SelectStatement& active_body, const CteMap& ctes) {
   if (!consumer.UnionAll().empty() || consumer.GetSetOperationTree() ||
-      consumer.Sources().size() < 2 ||
+      consumer.HasDistinctOn() || consumer.Sources().size() < 2 ||
       StatementContainsVolatileFunction(consumer) ||
       active_body.GroupBy().empty() || active_body.IsGroupAll() ||
-      active_body.HasLimit() || active_body.Offset() != 0 ||
-      !active_body.UnionAll().empty() || active_body.GetSetOperationTree() ||
-      HasWindowFunctions(active_body) ||
+      active_body.HasDistinctOn() || active_body.HasLimit() ||
+      active_body.Offset() != 0 || !active_body.UnionAll().empty() ||
+      active_body.GetSetOperationTree() || HasWindowFunctions(active_body) ||
       StatementContainsVolatileFunction(active_body)) {
     return nullptr;
   }
@@ -1946,10 +1993,16 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     };
     const bool all_intersect_distinct =
         !shared_input && outer == nullptr && !statement.UnionAll().empty() &&
+        !statement.UnionByName() &&
         statement.SetOperationKinds().size() == statement.UnionAll().size() &&
         std::ranges::all_of(statement.SetOperationKinds(),
                             [](SetOperationKind k) {
                               return k == SetOperationKind::kIntersect;
+                            }) &&
+        std::ranges::all_of(statement.Matches(),
+                            [](const SetOperationMatch& m) {
+                              return !m.by_name && !m.corresponding &&
+                                     m.columns.empty();
                             }) &&
         branches_are_repeatable();
     size_t shared_term_index = 0;
@@ -2603,6 +2656,46 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       for (size_t i = 0; i < statement.UnionAll().size(); ++i) {
         const auto& union_stmt = statement.UnionAll()[i];
         ASSIGN_OR_RETURN(Relation, branch, run_shared_term(*union_stmt));
+        const SetOperationMatch match = statement.MatchFor(i);
+        if (match.corresponding || !match.columns.empty()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "CORRESPONDING/ON set operation match is not "
+                             "supported in relational execution");
+        }
+        if (match.by_name) {
+          std::vector<std::string> target_names;
+          target_names.reserve(terms.front().schema.ColumnCount());
+          for (size_t c = 0; c < terms.front().schema.ColumnCount(); ++c) {
+            target_names.push_back(
+                terms.front().schema.GetColumn(c).Name().name);
+          }
+          ASSIGN_OR_RETURN(
+              std::vector<size_t>, alignment,
+              ResolveNameAlignment(target_names, branch.schema,
+                                   /*strict=*/true, "BY NAME set operation"));
+          RETURN_IF_FAIL(branch.FinishSpill());
+          RETURN_IF_FAIL(branch.EnsureRowsMaterialized());
+          std::vector<Column> aligned_cols;
+          aligned_cols.reserve(alignment.size());
+          for (const size_t idx : alignment) {
+            aligned_cols.push_back(
+                branch.schema.GetColumn(static_cast<slot_t>(idx)));
+          }
+          Relation aligned(context.execution_runtime());
+          aligned.schema =
+              Schema(branch.schema.Name(), std::move(aligned_cols));
+          RETURN_IF_FAIL(branch.ForEachRow([&](const Row& r) {
+            std::vector<Value> reordered;
+            reordered.reserve(alignment.size());
+            for (const size_t idx : alignment) {
+              reordered.push_back(r[idx]);
+            }
+            aligned.AddRow(Row(std::move(reordered)));
+          }));
+          RETURN_IF_FAIL(aligned.FinishSpill());
+          RETURN_IF_FAIL(aligned.GetStatus());
+          branch = std::move(aligned);
+        }
         const SetOperationKind operation =
             i < statement.SetOperationKinds().size()
                 ? statement.SetOperationKinds()[i]
@@ -3404,7 +3497,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           bool all_fixed = true;
           for (slot_t i = 0; i < scan_schema.ColumnCount(); ++i) {
             const ValueType type = scan_schema.GetColumn(i).Type();
-            if (type != ValueType::kInt64 && type != ValueType::kDate) {
+            if ((type != ValueType::kInt64 && type != ValueType::kDate) ||
+                scan_schema.GetColumn(i).IsUnsigned()) {
               all_fixed = false;
               break;
             }
@@ -3803,6 +3897,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     size_t select_col{0};
     BinaryOperation op{BinaryOperation::kGreaterThan};
     double constant_or_factor{0.0};
+    bool factor_is_double{true};
+    int64_t int_factor{0};
   };
   PostFusionHavingFilter post_having;
   const auto same_expr = [](const Expression& a, const Expression& b) -> bool {
@@ -3812,12 +3908,13 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     if (!a || !b) {
       return false;
     }
-    return a->ToString() == b->ToString();
+    return SamePrintedExpression(a, b);
   };
   if (statement.Having() && statement.Having()->Type() == TypeTag::kBinaryExp) {
     const BinaryExpression& hbin = statement.Having()->AsBinaryExpression();
     if (IsComparison(hbin.Op()) && hbin.Left() &&
         hbin.Left()->Type() == TypeTag::kAggregateExp) {
+      const auto& left_agg = hbin.Left()->AsAggregateExpression();
       std::optional<size_t> matched_col;
       for (size_t si = 0; si < statement.SelectList().size(); ++si) {
         if (same_expr(hbin.Left(), statement.SelectList()[si].expression)) {
@@ -3842,7 +3939,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                    !statement.Distinct() && !statement.HasLimit() &&
                    statement.Offset() == 0 && statement.WithQueries().empty() &&
                    statement.UnionAll().empty() &&
-                   statement.GetSetOperationTree() == nullptr) {
+                   statement.GetSetOperationTree() == nullptr &&
+                   !StatementContainsVolatileFunction(statement)) {
           // Lean proof: lean/TinylambOpt/JoinAndAggregatePushdown.lean
           //   (grouped_having_global_sum_fubini_sound,
           //    grouped_having_distinct_sum_fubini_bug)
@@ -3850,10 +3948,14 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           // WHERE <same>) so TryFusedGroupedJoin computes the grand total
           // from group sums in a single pass without scanning the inputs twice
           // or materializing a CTE.
-          const auto& left_agg = hbin.Left()->AsAggregateExpression();
           const auto& right_qe = hbin.Right()->AsQueryExpression();
           if (left_agg.GetType() == AggregationType::kSum &&
               !left_agg.Distinct() && !left_agg.HasWhereFilter() &&
+              !left_agg.IgnoreNulls() &&
+              left_agg.Having() == AggregateHavingModifier::kNone &&
+              !left_agg.HavingCondition() && left_agg.InnerOrderBy().empty() &&
+              !left_agg.InnerLimit().has_value() && !left_agg.SecondaryArg() &&
+              !left_agg.HasInnerGroupBy() && left_agg.TrailingArgs().empty() &&
               right_qe.Query() != nullptr && !right_qe.Test() &&
               !right_qe.Exists() && !right_qe.Negated() &&
               !right_qe.ArrayResult()) {
@@ -3886,9 +3988,10 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                   sub_expr->AsBinaryExpression().Op() ==
                       BinaryOperation::kMultiply) {
                 const auto& mbin = sub_expr->AsBinaryExpression();
-                auto extract_factor = [&](const Expression& a,
-                                          const Expression& b,
-                                          double* factor_out) -> bool {
+                auto extract_factor =
+                    [&](const Expression& a, const Expression& b,
+                        double* factor_out, bool* is_double_out,
+                        int64_t* int_factor_out) -> bool {
                   if (!a || !b || a->Type() != TypeTag::kAggregateExp ||
                       b->Type() != TypeTag::kConstantValue ||
                       !same_expr(a, hbin.Left())) {
@@ -3899,6 +4002,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                     return false;
                   }
                   double f = 0.0;
+                  bool is_dbl = true;
+                  int64_t ifac = 0;
                   if (fv.type == ValueType::kDouble) {
                     f = fv.value.double_value;
                   } else if (fv.type == ValueType::kInt64) {
@@ -3913,7 +4018,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                         fv.value.int_value < -kExactDoubleLimit) {
                       return false;
                     }
-                    f = static_cast<double>(fv.value.int_value);
+                    is_dbl = false;
+                    ifac = fv.value.int_value;
+                    f = static_cast<double>(ifac);
                   } else {
                     return false;
                   }
@@ -3921,16 +4028,24 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                     return false;
                   }
                   *factor_out = f;
+                  *is_double_out = is_dbl;
+                  *int_factor_out = ifac;
                   return true;
                 };
                 double factor = 0.0;
-                if (extract_factor(mbin.Left(), mbin.Right(), &factor) ||
-                    extract_factor(mbin.Right(), mbin.Left(), &factor)) {
+                bool factor_is_double = true;
+                int64_t int_factor = 0;
+                if (extract_factor(mbin.Left(), mbin.Right(), &factor,
+                                   &factor_is_double, &int_factor) ||
+                    extract_factor(mbin.Right(), mbin.Left(), &factor,
+                                   &factor_is_double, &int_factor)) {
                   post_having.active = true;
                   post_having.is_self_sum_factor = true;
                   post_having.select_col = *matched_col;
                   post_having.op = hbin.Op();
                   post_having.constant_or_factor = factor;
+                  post_having.factor_is_double = factor_is_double;
+                  post_having.int_factor = int_factor;
                 }
               }
             }
@@ -3996,7 +4111,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
   } rank_guard;
   if (auto* runtime = context.execution_runtime();
       runtime != nullptr && statement.Sources().size() == 1 &&
-      statement.Sources()[0].query != nullptr && statement.Qualify() &&
+      statement.Sources()[0].query != nullptr &&
+      !statement.Sources()[0].sample.has_value() && !statement.WhereClause() &&
+      !statement.IsGroupAll() && !statement.Having() && statement.Qualify() &&
       statement.Qualify()->Type() == TypeTag::kBinaryExp &&
       statement.GroupBy().empty()) {
     const WindowFunctionCallExpression* rank = nullptr;
@@ -4031,6 +4148,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         rank->inner_order_by.empty() && !rank->inner_limit &&
         !rank->has_frame && rank->partition_by.size() == 1 &&
         rank->order_by.size() == 1 && !rank->order_by[0].ascending &&
+        (!rank->order_by[0].nulls_first.has_value() ||
+         !*rank->order_by[0].nulls_first) &&
         rank->partition_by[0] &&
         rank->partition_by[0]->Type() == TypeTag::kColumnValue &&
         rank->order_by[0].expression &&
@@ -4156,56 +4275,132 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     RETURN_IF_FAIL(input.GetStatus());
     if (post_having.active && !fusion_spec.post_having_applied) {
       // UINT64 aggregates live in int_value with the unsigned tag; reading
-      // them as signed would turn values >= 2^63 negative.
-      const auto having_numeric = [](const Value& v) -> double {
+      // them as signed would turn values >= 2^63 negative. Reject non-numeric
+      // aggregates cleanly instead of reading int_value on strings or dates.
+      const auto having_numeric = [](const Value& v) -> StatusOr<double> {
         if (v.type == ValueType::kDouble) {
           return v.value.double_value;
         }
-        return v.IsUnsigned() ? static_cast<double>(
-                                    static_cast<uint64_t>(v.value.int_value))
-                              : static_cast<double>(v.value.int_value);
+        if (v.type == ValueType::kInt64) {
+          return v.IsUnsigned() ? static_cast<double>(
+                                      static_cast<uint64_t>(v.value.int_value))
+                                : static_cast<double>(v.value.int_value);
+        }
+        return StatusError(StatusCode::kInvalidArgument,
+                           "HAVING comparison requires numeric aggregate");
       };
-      double threshold = post_having.constant_or_factor;
+      Value threshold_val(post_having.constant_or_factor);
       bool valid_threshold = true;
       if (post_having.is_self_sum_factor) {
         double grand_total = 0.0;
+        platform::Int128 int_total = 0;
+        bool all_signed_int = true;
         bool any_nonnull = false;
+        Status agg_status = Status::kSuccess;
         RETURN_IF_FAIL(input.ForEachRow([&](const Row& r) {
+          if (!agg_status.ok()) {
+            return;
+          }
           const Value& v = r[post_having.select_col];
           if (v.IsNull()) {
             return;
           }
           any_nonnull = true;
-          grand_total += having_numeric(v);
+          if (all_signed_int && v.type == ValueType::kInt64 &&
+              !v.IsUnsigned()) {
+            int_total += static_cast<platform::Int128>(v.value.int_value);
+            if (int_total < static_cast<platform::Int128>(
+                                std::numeric_limits<int64_t>::min()) ||
+                int_total > static_cast<platform::Int128>(
+                                std::numeric_limits<int64_t>::max())) {
+              agg_status = StatusError(StatusCode::kIsInfinity,
+                                       "integer overflow in SUM");
+              return;
+            }
+          } else {
+            all_signed_int = false;
+          }
+          const StatusOr<double> dv = having_numeric(v);
+          if (!dv.HasValue()) {
+            agg_status = dv.GetStatus();
+            return;
+          }
+          grand_total += dv.Value();
         }));
+        RETURN_IF_FAIL(agg_status);
         if (!any_nonnull) {
           valid_threshold = false;
+        } else if (all_signed_int && !post_having.factor_is_double) {
+          const platform::Int128 int_threshold =
+              int_total * static_cast<platform::Int128>(post_having.int_factor);
+          if (int_threshold < static_cast<platform::Int128>(
+                                  std::numeric_limits<int64_t>::min()) ||
+              int_threshold > static_cast<platform::Int128>(
+                                  std::numeric_limits<int64_t>::max())) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow in HAVING");
+          }
+          threshold_val = Value(static_cast<int64_t>(int_threshold));
         } else {
-          threshold = grand_total * post_having.constant_or_factor;
+          const double base_total =
+              all_signed_int
+                  ? static_cast<double>(static_cast<int64_t>(int_total))
+                  : grand_total;
+          threshold_val = Value(base_total * post_having.constant_or_factor);
         }
       }
+      Status filter_status = Status::kSuccess;
+      auto compare_ordered = [&]<typename T>(const T& lhs, const T& rhs) {
+        switch (post_having.op) {
+          case BinaryOperation::kEquals:
+            return lhs == rhs;
+          case BinaryOperation::kNotEquals:
+            return lhs != rhs;
+          case BinaryOperation::kLessThan:
+            return lhs < rhs;
+          case BinaryOperation::kLessThanEquals:
+            return lhs <= rhs;
+          case BinaryOperation::kGreaterThan:
+            return lhs > rhs;
+          case BinaryOperation::kGreaterThanEquals:
+            return lhs >= rhs;
+          default:
+            return false;
+        }
+      };
       auto row_passes_having = [&](const Row& r) -> bool {
+        if (!filter_status.ok()) {
+          return false;
+        }
         const Value& v = r[post_having.select_col];
         if (v.IsNull()) {
           return false;
         }
-        const double dv = having_numeric(v);
-        switch (post_having.op) {
-          case BinaryOperation::kEquals:
-            return dv == threshold;
-          case BinaryOperation::kNotEquals:
-            return dv != threshold;
-          case BinaryOperation::kLessThan:
-            return dv < threshold;
-          case BinaryOperation::kLessThanEquals:
-            return dv <= threshold;
-          case BinaryOperation::kGreaterThan:
-            return dv > threshold;
-          case BinaryOperation::kGreaterThanEquals:
-            return dv >= threshold;
-          default:
-            return false;
+        if (threshold_val.type == ValueType::kInt64 &&
+            !threshold_val.IsUnsigned() && v.type == ValueType::kInt64 &&
+            !v.IsUnsigned()) {
+          return compare_ordered(v.value.int_value,
+                                 threshold_val.value.int_value);
         }
+        const StatusOr<double> dv_or = having_numeric(v);
+        if (!dv_or.HasValue()) {
+          filter_status = dv_or.GetStatus();
+          return false;
+        }
+        if (threshold_val.type == ValueType::kDouble &&
+            v.type == ValueType::kDouble) {
+          return compare_ordered(dv_or.Value(),
+                                 threshold_val.value.double_value);
+        }
+        const Expression cmp =
+            BinaryExpressionExp(ConstantValueExp(v), post_having.op,
+                                ConstantValueExp(threshold_val));
+        const StatusOr<Value> eval = cmp->TryEvaluate(Row{}, Schema{});
+        if (!eval.HasValue()) {
+          filter_status = eval.GetStatus();
+          return false;
+        }
+        return !eval.Value().IsNull() && eval.Value().Truthy();
       };
       if (!valid_threshold) {
         input.ResetContents();
@@ -4219,6 +4414,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
             }
             ++out_idx;
           }
+          if (!filter_status.ok()) {
+            return filter_status;
+          }
         }
         input.rows.resize(out_idx);
       } else {
@@ -4231,6 +4429,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
             filtered.AddRow(r);
           }
         }));
+        RETURN_IF_FAIL(filter_status);
         RETURN_IF_FAIL(filtered.FinishSpill());
         RETURN_IF_FAIL(filtered.GetStatus());
         input = std::move(filtered);
@@ -4705,25 +4904,6 @@ Status RelationalExecutor::Initialize() {
   } else {
     RETURN_IF_FAIL(result.TakeRowAndSpillBacking(&rows_, &spill_files_));
   }
-  if (statement_->Sources().size() == 1 && statement_->Sources()[0].query &&
-      statement_->Sources()[0].query->WhereClause() &&
-      statement_->Sources()[0].query->WhereClause()->Type() ==
-          TypeTag::kConstantValue &&
-      !statement_->Sources()[0]
-           .query->WhereClause()
-           ->AsConstantValue()
-           .GetValue()
-           .Truthy()) {
-    runtime.empty_build_short_circuit = true;
-  }
-  if (statement_->WhereClause() &&
-      statement_->WhereClause()->Type() == TypeTag::kQueryExp) {
-    const QueryExpression& query =
-        statement_->WhereClause()->AsQueryExpression();
-    if (!query.Exists() && query.Negated() && query.Test()) {
-      runtime.null_aware_anti_build_contains_null = true;
-    }
-  }
   hash_joins_ = result.hash_joins;
   hybrid_hash_joins_ = result.hybrid_hash_joins;
   in_memory_hash_joins_ = result.in_memory_hash_joins;
@@ -4807,11 +4987,12 @@ RelationalExecutor::~RelationalExecutor() {
 
 size_t RelationalExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
-  if (max_rows == 0) {
+  if (!GetStatus().ok() || max_rows == 0) {
     return 0;
   }
   if (!initialized_) {
     const Status st = Initialize();
+    initialized_ = true;
     if (st != Status::kSuccess) {
       FailWith(st);
       return 0;

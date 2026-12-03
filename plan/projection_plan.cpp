@@ -221,26 +221,54 @@ bool ProjectionPlan::IsOrderedBy(
     return false;
   }
   const std::string_view src_relation = src_->GetSchema().Name();
+  const auto column_matches_name = [&](const ColumnName& requested,
+                                       const ColumnName& candidate,
+                                       bool allow_src_relation_fallback) {
+    if (requested.schema.empty()) {
+      return candidate.name == requested.name;
+    }
+    if (!candidate.schema.empty()) {
+      return candidate.schema == requested.schema &&
+             candidate.name == requested.name;
+    }
+    return allow_src_relation_fallback && !src_relation.empty() &&
+           src_relation == requested.schema && candidate.name == requested.name;
+  };
   std::vector<Expression> child_expressions;
   child_expressions.reserve(expressions.size());
   for (const Expression& expression : expressions) {
+    if (!expression || expression->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
     Expression translated = expression;
-    if (expression && expression->Type() == TypeTag::kColumnValue) {
-      const ColumnName& requested = expression->AsColumnValue().GetColumnName();
-      bool matched = false;
-      for (size_t i = 0; i < columns_.size(); ++i) {
-        const ColumnName& out_name = output_schema_.GetColumn(i).Name();
-        bool matches = false;
-        if (requested.schema.empty()) {
-          matches = (out_name.name == requested.name);
-        } else if (!out_name.schema.empty()) {
-          matches = (out_name.schema == requested.schema &&
-                     out_name.name == requested.name);
-        } else if (columns_[i].name.empty() && !src_relation.empty()) {
-          matches = (src_relation == requested.schema &&
-                     out_name.name == requested.name);
+    const ColumnName& requested = expression->AsColumnValue().GetColumnName();
+    bool matched = false;
+    bool any_output_has_name = false;
+    for (size_t i = 0; i < columns_.size(); ++i) {
+      const ColumnName& out_name = output_schema_.GetColumn(i).Name();
+      if (out_name.name == requested.name) {
+        any_output_has_name = true;
+      }
+      if (column_matches_name(requested, out_name, columns_[i].name.empty())) {
+        if (matched) {
+          return false;
         }
-        if (matches) {
+        matched = true;
+        translated = columns_[i].expression;
+      }
+    }
+    if (!matched) {
+      // Allow ORDER BY referencing an aliased source column (e.g.
+      // `SELECT Sc1.c1 AS key ORDER BY Sc1.c1`) or an unprojected,
+      // unshadowed source column (e.g. `SELECT c1, c2 ORDER BY c3`).
+      for (size_t i = 0; i < columns_.size(); ++i) {
+        if (!columns_[i].expression ||
+            columns_[i].expression->Type() != TypeTag::kColumnValue) {
+          continue;
+        }
+        const ColumnName& expr_col =
+            columns_[i].expression->AsColumnValue().GetColumnName();
+        if (column_matches_name(requested, expr_col, true)) {
           if (matched) {
             return false;
           }
@@ -248,6 +276,13 @@ bool ProjectionPlan::IsOrderedBy(
           translated = columns_[i].expression;
         }
       }
+    }
+    if (!matched && !any_output_has_name &&
+        src_->GetSchema().Offset(requested) >= 0) {
+      matched = true;
+    }
+    if (!matched) {
+      return false;
     }
     child_expressions.push_back(std::move(translated));
   }

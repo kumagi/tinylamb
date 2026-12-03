@@ -36,7 +36,7 @@ class PartitionLeafSet {
   explicit PartitionLeafSet(SpillStore* store = nullptr)
       : store_(store),
         store_alive_(store != nullptr ? store->LifetimeToken()
-                                      : std::weak_ptr<const bool>{}) {}
+                                      : SpillStore::LifetimeTokenHandle{}) {}
   ~PartitionLeafSet() { DropAll(); }
 
   PartitionLeafSet(const PartitionLeafSet&) = delete;
@@ -52,7 +52,7 @@ class PartitionLeafSet {
  private:
   friend class RecursivePartitioner;
   SpillStore* store_{nullptr};
-  std::weak_ptr<const bool> store_alive_;
+  SpillStore::LifetimeTokenHandle store_alive_;
 };
 
 // Grace-style recursive radix hash partitioner (`ooca-v2.md` §5.2, ADR 0005 /
@@ -161,7 +161,7 @@ class RecursivePartitioner {
   void CleanupInternal() noexcept;
 
   Options options_;
-  std::weak_ptr<const bool> store_alive_;
+  SpillStore::LifetimeTokenHandle store_alive_;
   RowHashFn hash_fn_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 

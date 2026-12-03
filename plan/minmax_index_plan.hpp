@@ -18,6 +18,14 @@ class MinMaxIndexPlan final : public PlanBase {
                   bool reverse);
 
   Executor EmitExecutor(TransactionContext& ctx) const override;
+  [[nodiscard]] bool ContainsParameterSlots() const override {
+    return child_ && child_->ContainsParameterSlots();
+  }
+  bool InstallParameterSlots(const std::vector<Value>& parameters,
+                             size_t* cursor,
+                             std::vector<Expression>* slots) override {
+    return !child_ || child_->InstallParameterSlots(parameters, cursor, slots);
+  }
   [[nodiscard]] const Table* ScanSource() const override {
     return child_->ScanSource();
   }

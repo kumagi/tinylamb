@@ -23,6 +23,24 @@ namespace {
 // P464 test hook: full CompileReplacement() executions (cache misses) on
 // this thread.  Exposed via ReplacementProgramFullCompilesForTest().
 thread_local size_t g_replacement_full_compiles = 0;
+// If `pattern[i]` starts a nested POSIX bracket element (`[:...:]`, `[....]`,
+// or `[=...=]`) inside a character class, returns the index of its closing `]`.
+size_t FindPosixBracketEnd(std::string_view pattern, size_t i) {
+  if (i + 3 >= pattern.size() || pattern[i] != '[') {
+    return std::string_view::npos;
+  }
+  const char kind = pattern[i + 1];
+  if (kind != ':' && kind != '.' && kind != '=') {
+    return std::string_view::npos;
+  }
+  for (size_t j = i + 2; j + 1 < pattern.size(); ++j) {
+    if (pattern[j] == kind && pattern[j + 1] == ']') {
+      return j + 1;
+    }
+  }
+  return std::string_view::npos;
+}
+
 std::string Utf8RegexPattern(std::string_view pattern) {
   // std::regex searches bytes. An unescaped wildcard in a STRING pattern
   // consumes a full code point; in a BYTES pattern it consumes one byte.
@@ -38,12 +56,19 @@ std::string Utf8RegexPattern(std::string_view pattern) {
     const char ch = pattern[i];
     if (ch == '\\' && i + 1 < pattern.size()) {
       ++i;  // the escaped character is copied verbatim below
-    } else if (ch == '.' && !counting_in_class) {
+    } else if (counting_in_class) {
+      if (ch == '[') {
+        const size_t posix_end = FindPosixBracketEnd(pattern, i);
+        if (posix_end != std::string_view::npos) {
+          i = posix_end;
+        }
+      } else if (ch == ']') {
+        counting_in_class = false;
+      }
+    } else if (ch == '.') {
       ++dots;
     } else if (ch == '[') {
       counting_in_class = true;
-    } else if (ch == ']') {
-      counting_in_class = false;
     }
   }
   constexpr size_t growth = dot.size() - 1;
@@ -58,14 +83,25 @@ std::string Utf8RegexPattern(std::string_view pattern) {
     if (ch == '\\' && i + 1 < pattern.size()) {
       converted.append(pattern.substr(i, 2));
       ++i;
-    } else if (ch == '.' && !in_class) {
+    } else if (in_class) {
+      if (ch == '[') {
+        const size_t posix_end = FindPosixBracketEnd(pattern, i);
+        if (posix_end != std::string_view::npos) {
+          converted.append(pattern.substr(i, posix_end - i + 1));
+          i = posix_end;
+          continue;
+        }
+      }
+      converted.push_back(ch);
+      if (ch == ']') {
+        in_class = false;
+      }
+    } else if (ch == '.') {
       converted.append(dot);
     } else {
       converted.push_back(ch);
       if (ch == '[') {
         in_class = true;
-      } else if (ch == ']') {
-        in_class = false;
       }
     }
   }
@@ -637,10 +673,17 @@ std::optional<std::string> LinearPattern(std::string_view pattern) {
       result += escaped;
       continue;
     }
-    if (c == '[') {
+    if (!in_class && c == '[') {
+      // RE2 uses POSIX leading-']' character-class rules, whereas ECMAScript
+      // treats `[]` as an empty class and `[^]` as match-all. Fall back to
+      // std::regex whenever `]` immediately follows `[` or `[^`.
+      const size_t first_char =
+          (i + 1 < pattern.size() && pattern[i + 1] == '^') ? i + 2 : i + 1;
+      if (first_char < pattern.size() && pattern[first_char] == ']') {
+        return std::nullopt;
+      }
       in_class = true;
-    }
-    if (c == ']') {
+    } else if (in_class && c == ']') {
       in_class = false;
     }
     // ECMAScript dot also excludes CR, unlike RE2's default dot.
@@ -1255,9 +1298,9 @@ struct FastRegexParser {
         ++pos;
       }
       std::array<uint64_t, 2> cs{};
-      bool first = true;
-      while (pos < pat.size() && (pat[pos] != ']' || first)) {
-        first = false;
+      // ECMAScript character classes allow empty `[]` (matches nothing) and
+      // negated `[^]` (matches any character). Do not apply POSIX leading-']'.
+      while (pos < pat.size() && pat[pos] != ']') {
         const auto uc = static_cast<unsigned char>(pat[pos]);
         if (uc >= 128U) {
           aborted = true;
@@ -1866,7 +1909,12 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
   }
 
   const char* const begin = input.data();
-  std::cregex_iterator current(begin + start, begin + input.size(), compiled);
+  const std::regex_constants::match_flag_type flags =
+      start > 0 ? (std::regex_constants::match_prev_avail |
+                   std::regex_constants::match_not_bol)
+                : std::regex_constants::match_default;
+  std::cregex_iterator current(begin + start, begin + input.size(), compiled,
+                               flags);
   const std::cregex_iterator end;
   for (; current != end && occurrence > 1; --occurrence) {
     ++current;

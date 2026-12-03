@@ -79,13 +79,19 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
   if (!statement.WithQueries().empty() || ctes.contains("__two_pass_avg_sc") ||
       !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || !statement.WhereClause() ||
-      statement.Sources().size() < 2) {
+      statement.HasDistinctOn() || statement.Sources().size() < 2) {
     return std::optional<Relation>{};
   }
   const auto& sources = statement.Sources();
   for (size_t i = 0; i < sources.size(); ++i) {
     if (i > 0 && sources[i].join_type != JoinType::kInner &&
         sources[i].join_type != JoinType::kCross) {
+      return std::optional<Relation>{};
+    }
+  }
+  for (const NamedExpression& ne : statement.SelectList()) {
+    if (ne.expression && ne.expression->Type() == TypeTag::kColumnValue &&
+        ne.expression->AsColumnValue().GetColumnName().name == "*") {
       return std::optional<Relation>{};
     }
   }
@@ -106,16 +112,21 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
   for (size_t i = 0; i < sources.size() && !match; ++i) {
     const SelectSource& sbs = sources[i];
     if (!sbs.query || sbs.unnest || sbs.is_lateral || sbs.sample.has_value() ||
-        !sbs.using_columns.empty() || sbs.alias.empty()) {
+        !sbs.using_columns.empty() || sbs.join_condition != nullptr ||
+        sbs.alias.empty()) {
       continue;
     }
     const SelectStatement& sb = *sbs.query;
     if (!sb.WithQueries().empty() || !sb.UnionAll().empty() ||
         sb.GetSetOperationTree() != nullptr || sb.WhereClause() ||
-        sb.Having() || sb.Distinct() || sb.HasDistinctOn() || sb.HasLimit() ||
+        sb.Having() || sb.Qualify() || sb.Distinct() || sb.HasDistinctOn() ||
+        sb.WithTies() || sb.AsStruct() || sb.IsGroupAll() || sb.HasLimit() ||
         sb.Offset() != 0 || HasWindowFunctions(sb) ||
         sb.Sources().size() != 1 || !sb.Sources()[0].query ||
-        sb.GroupBy().size() != 1 || sb.SelectList().size() != 2) {
+        sb.Sources()[0].sample.has_value() || sb.Sources()[0].is_lateral ||
+        !sb.Sources()[0].using_columns.empty() ||
+        sb.Sources()[0].join_condition != nullptr || sb.GroupBy().size() != 1 ||
+        sb.SelectList().size() != 2) {
       continue;
     }
     const Expression& gb0 = sb.GroupBy()[0];
@@ -142,6 +153,11 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
                  sb_ave_name.empty()) {
         const auto& agg = ne.expression->AsAggregateExpression();
         if (agg.GetType() != AggregationType::kAvg || agg.Distinct() ||
+            agg.IgnoreNulls() ||
+            agg.Having() != AggregateHavingModifier::kNone ||
+            agg.HavingCondition() || !agg.InnerOrderBy().empty() ||
+            agg.InnerLimit().has_value() || agg.SecondaryArg() ||
+            agg.HasInnerGroupBy() || !agg.TrailingArgs().empty() ||
             agg.WhereFilter() || !agg.Child() ||
             agg.Child()->Type() != TypeTag::kColumnValue) {
           ok_sel = false;
@@ -305,11 +321,18 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
     return std::optional<Relation>{};
   }
 
+  if (!match || !sources[match->sc_idx].table.empty() ||
+      sources[match->sc_idx].join_condition != nullptr) {
+    return std::optional<Relation>{};
+  }
   // Ensure sb_alias / sb_ave_name are NOT referenced anywhere else in the
   // query (remaining WHERE, ON, SELECT, GROUP BY, HAVING, ORDER BY).
   auto expr_refs_sb = [&](const Expression& e, auto& self) -> bool {
     if (!e) {
       return false;
+    }
+    if (e->Type() == TypeTag::kQueryExp) {
+      return true;
     }
     if (e->Type() == TypeTag::kColumnValue) {
       const ColumnName& cn = e->AsColumnValue().GetColumnName();
@@ -534,9 +557,13 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || statement.Distinct() ||
-      statement.Having() || statement.HasLimit() || statement.Offset() > 0 ||
-      HasWindowFunctions(statement) || statement.SelectList().size() != 4 ||
-      statement.GroupBy().size() != 3 || statement.Sources().size() != 6) {
+      statement.HasDistinctOn() || statement.WithTies() ||
+      statement.AsStruct() || statement.IsGroupAll() || statement.ForUpdate() ||
+      statement.Having() || statement.Qualify() || statement.HasLimit() ||
+      statement.Offset() > 0 || HasWindowFunctions(statement) ||
+      StatementContainsVolatileFunction(statement) ||
+      statement.SelectList().size() != 4 || statement.GroupBy().size() != 3 ||
+      statement.Sources().size() != 6) {
     return std::optional<Relation>{};
   }
   const auto& sources = statement.Sources();
@@ -649,6 +676,10 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   }
   const auto& agg = s3->AsAggregateExpression();
   if (agg.GetType() != AggregationType::kSum || agg.Distinct() ||
+      agg.IgnoreNulls() || agg.Having() != AggregateHavingModifier::kNone ||
+      agg.HavingCondition() || !agg.InnerOrderBy().empty() ||
+      agg.InnerLimit().has_value() || agg.SecondaryArg() ||
+      agg.HasInnerGroupBy() || !agg.TrailingArgs().empty() ||
       agg.WhereFilter() || !agg.Child() ||
       agg.Child()->Type() != TypeTag::kBinaryExp ||
       agg.Child()->AsBinaryExpression().Op() != BinaryOperation::kMultiply) {
@@ -699,6 +730,22 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   const slot_t n1_name_slot = n1_nm->second;
   const size_t n2_idx = n2_nm->first;
   const slot_t n2_name_slot = n2_nm->second;
+  const Column& n1_col = schemas[n1_idx].GetColumn(n1_name_slot);
+  const Column& n2_col = schemas[n2_idx].GetColumn(n2_name_slot);
+  const Column& price_col = schemas[fact_idx].GetColumn(fact_price_slot);
+  const Column& disc_col = schemas[fact_idx].GetColumn(fact_disc_slot);
+  if (n1_col.Type() != ValueType::kVarChar || n1_col.IsInterval() ||
+      n1_col.GetTextDomain() == TextDomain::kTimestamp ||
+      n2_col.Type() != ValueType::kVarChar || n2_col.IsInterval() ||
+      n2_col.GetTextDomain() == TextDomain::kTimestamp ||
+      (price_col.Type() != ValueType::kDouble &&
+       disc_col.Type() != ValueType::kDouble) ||
+      (price_col.Type() != ValueType::kDouble &&
+       (price_col.Type() != ValueType::kInt64 || price_col.IsUnsigned())) ||
+      (disc_col.Type() != ValueType::kDouble &&
+       (disc_col.Type() != ValueType::kInt64 || disc_col.IsUnsigned()))) {
+    return std::optional<Relation>{};
+  }
 
   // Partition WHERE + ON conjuncts into:
   //   - 5 equijoin edges
@@ -751,7 +798,7 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     auto r = resolve_col(ce->AsColumnValue().GetColumnName());
     const Value& v = le->AsConstantValue().GetValue();
     if (!r || r->first != want_src || r->second != want_col || v.IsNull() ||
-        v.type != ValueType::kVarChar) {
+        v.type != ValueType::kVarChar || v.IsInterval() || v.Collation() != 0) {
       return std::nullopt;
     }
     return std::string(v.value.varchar_value);
@@ -878,7 +925,9 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
   std::vector<std::vector<std::tuple<size_t, slot_t, slot_t>>> adj(6);
   for (const EqEdge& e : eq_edges) {
     if (schemas[e.src1].GetColumn(e.c1).Type() != ValueType::kInt64 ||
-        schemas[e.src2].GetColumn(e.c2).Type() != ValueType::kInt64) {
+        schemas[e.src1].GetColumn(e.c1).IsUnsigned() ||
+        schemas[e.src2].GetColumn(e.c2).Type() != ValueType::kInt64 ||
+        schemas[e.src2].GetColumn(e.c2).IsUnsigned()) {
       return std::optional<Relation>{};
     }
     adj[e.src1].emplace_back(e.src2, e.c1, e.c2);

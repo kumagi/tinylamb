@@ -166,6 +166,20 @@ OocQueryMetrics* OocQueryScope::Current() noexcept {
                                        : nullptr;
 }
 
+OocQueryScope* OocQueryScope::CurrentScope() noexcept {
+  return tl_ooc_query_scope;
+}
+
+InheritedOocQueryScope::InheritedOocQueryScope(
+    OocQueryScope* parent_head) noexcept
+    : prev_scope_(tl_ooc_query_scope) {
+  tl_ooc_query_scope = parent_head;
+}
+
+InheritedOocQueryScope::~InheritedOocQueryScope() {
+  tl_ooc_query_scope = prev_scope_;
+}
+
 ProcessMemoryBudget::ProcessMemoryBudget() {
   // `TINYLAMB_MEMORY_LIMIT_BYTES=auto` opts into scaling with the host: half
   // of physical memory (never below the 16 GiB default).  The storage and
@@ -748,6 +762,73 @@ void ProcessMemoryBudget::PublishReleaseListenerView() {
   release_listener_count_.store(published_count, std::memory_order_release);
 }
 
+size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
+    ReclaimStage stage, size_t target_bytes) noexcept {
+  if (target_bytes == 0) {
+    return 0;
+  }
+  std::vector<std::pair<uint64_t, ReclaimCallback>> cbs;
+  try {
+    {
+      std::unique_lock<std::mutex> lk(hooks_mu_, std::try_to_lock);
+      if (!lk.owns_lock()) {
+        return 0;
+      }
+      for (const ReclaimHookEntry& e : reclaim_hooks_) {
+        if (e.stage == stage && e.cb) {
+          cbs.emplace_back(
+              e.recency ? e.recency->load(std::memory_order_relaxed) : 0, e.cb);
+        }
+      }
+    }
+    std::stable_sort(cbs.begin(), cbs.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first;
+    });
+  } catch (...) {
+    // T1844: this function is noexcept and runs precisely under memory
+    // pressure; staging/sorting the hook list can itself throw (bad_alloc,
+    // or std::function copy allocation). Same contract as the hook bodies
+    // below: count the suppressed throw and move on instead of turning
+    // OOM relief into std::terminate.
+    static std::atomic<uint64_t> suppressed_reclaim_staging{0};
+    suppressed_reclaim_staging.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  size_t reclaimed_stage = 0;
+  for (const auto& [recency, cb] : cbs) {
+    const size_t need =
+        reclaimed_stage < target_bytes ? target_bytes - reclaimed_stage : 0;
+    if (need == 0) {
+      break;
+    }
+    try {
+      reclaimed_stage = SaturatingAdd(reclaimed_stage, cb(need));
+    } catch (...) {
+      // Reclaim hooks run inside memory-pressure paths marked noexcept;
+      // count suppressed throws rather than crashing recovery paths.
+      static std::atomic<uint64_t> suppressed_reclaim_throws{0};
+      suppressed_reclaim_throws.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  return reclaimed_stage;
+}
+
+size_t ProcessMemoryBudget::InvokeReclaimStage(ReclaimStage stage,
+                                               size_t target_bytes) noexcept {
+  if (tl_in_reclaim_hook || target_bytes == 0) {
+    return 0;
+  }
+  tl_in_reclaim_hook = true;
+  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
+  const size_t reclaimed = InvokeReclaimStageUnlocked(stage, target_bytes);
+  tl_in_reclaim_hook = false;
+  clear_reclaim_flag.Disarm();
+  if (reclaimed > 0) {
+    RecordReclaim(reclaimed);
+  }
+  return reclaimed;
+}
+
 size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
   if (tl_in_reclaim_hook) {
     return 0;
@@ -758,49 +839,12 @@ size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
   for (ReclaimStage stage :
        {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
         ReclaimStage::kSpillableQuery}) {
-    std::vector<std::pair<uint64_t, ReclaimCallback>> cbs;
-    try {
-      {
-        std::unique_lock<std::mutex> lk(hooks_mu_, std::try_to_lock);
-        if (!lk.owns_lock()) {
-          continue;
-        }
-        for (const ReclaimHookEntry& e : reclaim_hooks_) {
-          if (e.stage == stage && e.cb) {
-            cbs.emplace_back(
-                e.recency ? e.recency->load(std::memory_order_relaxed) : 0,
-                e.cb);
-          }
-        }
-      }
-      std::stable_sort(
-          cbs.begin(), cbs.end(),
-          [](const auto& a, const auto& b) { return a.first < b.first; });
-    } catch (...) {
-      // T1844: this function is noexcept and runs precisely under memory
-      // pressure; staging/sorting the hook list can itself throw (bad_alloc,
-      // or std::function copy allocation). Same contract as the hook bodies
-      // below: count the suppressed throw and move on instead of turning
-      // OOM relief into std::terminate.
-      static std::atomic<uint64_t> suppressed_reclaim_staging{0};
-      suppressed_reclaim_staging.fetch_add(1, std::memory_order_relaxed);
-      continue;
+    if (reclaimed_total >= target_bytes) {
+      break;
     }
-    for (const auto& [recency, cb] : cbs) {
-      const size_t need =
-          reclaimed_total < target_bytes ? target_bytes - reclaimed_total : 0;
-      if (need == 0) {
-        break;
-      }
-      try {
-        reclaimed_total = SaturatingAdd(reclaimed_total, cb(need));
-      } catch (...) {
-        // Reclaim hooks run inside memory-pressure paths marked noexcept;
-        // count suppressed throws rather than crashing recovery paths.
-        static std::atomic<uint64_t> suppressed_reclaim_throws{0};
-        suppressed_reclaim_throws.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
+    reclaimed_total = SaturatingAdd(
+        reclaimed_total,
+        InvokeReclaimStageUnlocked(stage, target_bytes - reclaimed_total));
     if (reclaimed_total >= target_bytes) {
       break;
     }
@@ -843,63 +887,98 @@ void ProcessMemoryBudget::NotifyReleaseListeners() {
 bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
                                                 size_t bytes,
                                                 Status* status_out) {
-  if (TryReserve(pool, bytes, /*respect_soft_limit=*/true)) {
+  auto set_oom_status = [&] {
+    if (status_out != nullptr) {
+      *status_out = StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "memory limit exceeded reserving " + std::to_string(bytes) +
+              " bytes from pool '" + std::string(MemoryPoolName(pool)) +
+              "' (pool_max=" + std::to_string(EffectivePoolMaxBytes(pool)) +
+              ", total_soft_limit=" + std::to_string(SoftLimit()) + ")");
+    }
+  };
+  // Check fault injection once at entry so single-shot countdown faults are
+  // not silently retried away after running reclaim hooks.
+  if (bytes > 0 && ConsumeInjectedMemoryFailure()) {
+    set_oom_status();
+    return false;
+  }
+  if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
     return true;
   }
   if (!tl_in_reclaim_hook) {
-    size_t reclaim_target = bytes;
-    const size_t soft = SoftLimit();
-    if (soft > 0) {
-      const size_t u = total_used_.load(std::memory_order_acquire);
-      const size_t protected_other = ProtectedFloorForOthers(pool);
-      const size_t avail_after_u = soft > u ? soft - u : 0;
-      const size_t overshoot =
-          (u > soft ? u - soft : 0) + (protected_other > avail_after_u
-                                           ? protected_other - avail_after_u
-                                           : 0);
-      const size_t need = overshoot > std::numeric_limits<size_t>::max() - bytes
-                              ? std::numeric_limits<size_t>::max()
-                              : overshoot + bytes;
-      reclaim_target = std::max(reclaim_target, need);
+    const size_t pool_cap = PoolLimitFor(pool);
+    const auto compute_pool_need = [&]() -> size_t {
+      if (pool_cap == 0) {
+        return 0;
+      }
+      const size_t pu = PoolCounter(pool).load(std::memory_order_acquire);
+      if (pu > pool_cap) {
+        return SaturatingAdd(pu - pool_cap, bytes);
+      }
+      return bytes > pool_cap - pu ? bytes - (pool_cap - pu) : 0;
+    };
+    size_t pool_need = compute_pool_need();
+    bool blocked_by_storage_cap = false;
+    // When blocked by kStorage's own per-pool cap, columnar reclaim cannot
+    // decrement storage_used_; target clean storage pages directly first.
+    if (pool == MemoryPoolKind::kStorage && pool_need > 0) {
+      (void)InvokeReclaimStage(ReclaimStage::kCleanStorage, pool_need);
+      if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
+        return true;
+      }
+      pool_need = compute_pool_need();
+      blocked_by_storage_cap = (pool_need > 0);
     }
-    if (check_rss_pressure_.load(std::memory_order_acquire)) {
-      const uint64_t rss = CachedRssBytes();
-      const size_t rss_soft = RssWarnLimit();
-      if (rss_soft > 0 && rss > rss_soft) {
-        const size_t rss_over = static_cast<size_t>(rss - rss_soft);
+    if (!blocked_by_storage_cap) {
+      size_t reclaim_target = std::max(bytes, pool_need);
+      const size_t soft = SoftLimit();
+      if (soft > 0) {
+        const size_t u = total_used_.load(std::memory_order_acquire);
+        const size_t protected_other = ProtectedFloorForOthers(pool);
+        const size_t avail_after_u = soft > u ? soft - u : 0;
+        const size_t overshoot =
+            (u > soft ? u - soft : 0) + (protected_other > avail_after_u
+                                             ? protected_other - avail_after_u
+                                             : 0);
         const size_t need =
-            rss_over > std::numeric_limits<size_t>::max() - bytes
+            overshoot > std::numeric_limits<size_t>::max() - bytes
                 ? std::numeric_limits<size_t>::max()
-                : rss_over + bytes;
+                : overshoot + bytes;
         reclaim_target = std::max(reclaim_target, need);
       }
-    }
-    (void)InvokeReclaimHooks(reclaim_target);
-    if (TryReserve(pool, bytes, /*respect_soft_limit=*/true)) {
-      return true;
-    }
-    // RSS-gated refusals count memory the allocator still retains after
-    // free().  Hand it back to the OS and re-sample before giving up, or a
-    // retaining allocator can starve every later reservation indefinitely.
-    if (check_rss_pressure_.load(std::memory_order_acquire) &&
-        platform::ReleaseFreeHeapToOs()) {
-      // Only re-sample when the trim actually released heap back to the OS;
-      // otherwise the forced refresh just adds another /proc read on an
-      // already-failing hot path.
-      (void)SampledRssBytes(/*force_refresh=*/true);
-    }
-    if (TryReserve(pool, bytes, /*respect_soft_limit=*/true)) {
-      return true;
+      if (check_rss_pressure_.load(std::memory_order_acquire)) {
+        const uint64_t rss = CachedRssBytes();
+        const size_t rss_soft = RssWarnLimit();
+        if (rss_soft > 0 && rss > rss_soft) {
+          const size_t rss_over = static_cast<size_t>(rss - rss_soft);
+          const size_t need =
+              rss_over > std::numeric_limits<size_t>::max() - bytes
+                  ? std::numeric_limits<size_t>::max()
+                  : rss_over + bytes;
+          reclaim_target = std::max(reclaim_target, need);
+        }
+      }
+      (void)InvokeReclaimHooks(reclaim_target);
+      if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
+        return true;
+      }
+      // RSS-gated refusals count memory the allocator still retains after
+      // free().  Hand it back to the OS and re-sample before giving up, or a
+      // retaining allocator can starve every later reservation indefinitely.
+      if (check_rss_pressure_.load(std::memory_order_acquire) &&
+          platform::ReleaseFreeHeapToOs()) {
+        // Only re-sample when the trim actually released heap back to the OS;
+        // otherwise the forced refresh just adds another /proc read on an
+        // already-failing hot path.
+        (void)SampledRssBytes(/*force_refresh=*/true);
+      }
+      if (TryReserveNoFault(pool, bytes, /*respect_soft_limit=*/true)) {
+        return true;
+      }
     }
   }
-  if (status_out != nullptr) {
-    *status_out = StatusError(
-        StatusCode::kMemoryLimitExceeded,
-        "memory limit exceeded reserving " + std::to_string(bytes) +
-            " bytes from pool '" + std::string(MemoryPoolName(pool)) +
-            "' (pool_max=" + std::to_string(EffectivePoolMaxBytes(pool)) +
-            ", total_soft_limit=" + std::to_string(SoftLimit()) + ")");
-  }
+  set_oom_status();
   return false;
 }
 
