@@ -397,7 +397,7 @@ TEST(ExprOracleFuzzer, SeededIterationsHoldOracles) {
 }
 
 class ExprOracleExtendedTest : public ::testing::TestWithParam<uint32_t> {};
-constexpr uint32_t kExtendedOpsShards = 4;
+constexpr uint32_t kExtendedOpsShards = 12;
 
 TEST_P(ExprOracleExtendedTest, SeededExtendedOpsHoldOracles) {
   int ran = 0;
