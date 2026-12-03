@@ -230,17 +230,14 @@ TEST(SqlOracleFuzzer, OrdinalOrderCoversAllThreeShapes) {
 
 // Plan feedback: across a run the bandit must observe several distinct plan
 // shapes from EXPLAIN.
-TEST(SqlOracleFuzzer, PlanFeedbackObservesPlansShard0) {
-  RunPlanFeedbackRange(0, 16);
+class PlanFeedbackTest : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(PlanFeedbackTest, ObservesDistinctPlans) {
+  RunPlanFeedbackRange(GetParam(), GetParam() + 4);
 }
 
-TEST(SqlOracleFuzzer, PlanFeedbackObservesPlansShard1) {
-  RunPlanFeedbackRange(16, 32);
-}
-
-TEST(SqlOracleFuzzer, PlanFeedbackObservesPlansShard2) {
-  RunPlanFeedbackRange(32, 48);
-}
+INSTANTIATE_TEST_SUITE_P(SeedShards, PlanFeedbackTest,
+                         ::testing::Range(0U, 48U, 4U));
 
 // AMOEBA: equivalent predicates over a 2000-row table must not diverge
 // beyond the conservative thresholds.

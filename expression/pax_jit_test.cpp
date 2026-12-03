@@ -1246,5 +1246,212 @@ TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAlpLargeMantissaDoesNotWrap) {
   EXPECT_NEAR(st.sum_d[1], expected_sum, expected_sum * 1e-12);
 }
 
+TEST(PaxCompressedJitTest, FusedStar2DimAggKForEmptyRangeMatchesZeroRows) {
+  constexpr uint32_t kN = 16;
+  constexpr uint32_t kGroups = 4;
+  std::vector<uint8_t> fk0_bytes(kN, 0);
+  std::vector<uint8_t> fk1_bytes(kN, 0);
+  std::vector<uint8_t> agg_bytes(kN * 2U, 0);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint16_t d = static_cast<uint16_t>(i * 10U);
+    std::memcpy(agg_bytes.data() + static_cast<size_t>(i) * 2U, &d, 2U);
+  }
+  std::vector<uint32_t> lut0(2, 0U);
+  std::vector<uint32_t> lut1(2, 0U);
+
+  PaxCompressedJit::Star2DimAggSpec spec;
+  spec.fk0.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+  spec.fk0.for_width = 1;
+  spec.fk0.raw_bytes = fk0_bytes;
+  spec.min0 = 0;
+  spec.span0 = lut0.size();
+  spec.lut0 = lut0.data();
+  spec.fk1.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+  spec.fk1.for_width = 1;
+  spec.fk1.raw_bytes = fk1_bytes;
+  spec.min1 = 0;
+  spec.span1 = lut1.size();
+  spec.lut1 = lut1.data();
+  spec.has_local_range = true;
+  spec.local_range_same_as_agg0 = true;
+  spec.local_lo = 100;
+  spec.local_hi = 50;
+  spec.num_aggs = 1;
+  spec.agg_kind[0] = 2;
+  spec.agg_cols[0].kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+  spec.agg_cols[0].for_width = 2;
+  spec.agg_cols[0].raw_bytes = agg_bytes;
+  spec.dense_groups = kGroups;
+
+  std::vector<uint8_t> seen(kGroups, 0);
+  std::vector<uint64_t> cnt0(kGroups, 0);
+  std::vector<__int128> sum0(kGroups, 0), pos0(kGroups, 0), neg0(kGroups, 0);
+  PaxCompressedJit::Star2DimAggState st;
+  st.seen = seen.data();
+  st.cnt[0] = cnt0.data();
+  st.sum_i[0] = sum0.data();
+  st.pos_i[0] = pos0.data();
+  st.neg_i[0] = neg0.data();
+
+  ASSERT_TRUE(PaxCompressedJit::FusedStar2DimAggBlock(kN, spec, &st));
+
+  EXPECT_EQ(st.matched_rows, 0ULL);
+  for (uint32_t g = 0; g < kGroups; ++g) {
+    EXPECT_EQ(seen[g], 0U);
+    EXPECT_EQ(cnt0[g], 0ULL);
+    EXPECT_EQ(static_cast<int64_t>(sum0[g]), 0);
+  }
+}
+
+TEST(PaxCompressedJitTest, FusedStar2DimAggKForRejectsMalformedFkBuffers) {
+  constexpr uint32_t kN = 8;
+  constexpr uint32_t kGroups = 2;
+  std::vector<uint8_t> fk_ok(kN, 0);
+  std::vector<uint8_t> fk_short(kN - 1, 0);
+  std::vector<uint8_t> fk_bad_width(kN * 3U, 0);
+  std::vector<uint8_t> agg_bytes(kN * 2U, 0);
+  std::vector<uint32_t> lut0(2, 0U);
+  std::vector<uint32_t> lut1(2, 0U);
+  const int64_t dict_entries[1] = {0};
+
+  auto make_base_spec = [&]() {
+    PaxCompressedJit::Star2DimAggSpec spec;
+    spec.fk0.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+    spec.fk0.for_width = 1;
+    spec.fk0.raw_bytes = fk_ok;
+    spec.min0 = 0;
+    spec.span0 = lut0.size();
+    spec.lut0 = lut0.data();
+    spec.fk1.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+    spec.fk1.for_width = 1;
+    spec.fk1.raw_bytes = fk_ok;
+    spec.min1 = 0;
+    spec.span1 = lut1.size();
+    spec.lut1 = lut1.data();
+    spec.has_local_range = true;
+    spec.local_range_same_as_agg0 = true;
+    spec.local_lo = 0;
+    spec.local_hi = 100;
+    spec.num_aggs = 1;
+    spec.agg_kind[0] = 2;
+    spec.agg_cols[0].kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+    spec.agg_cols[0].for_width = 2;
+    spec.agg_cols[0].raw_bytes = agg_bytes;
+    spec.dense_groups = kGroups;
+    return spec;
+  };
+
+  std::vector<uint8_t> seen(kGroups, 0);
+  std::vector<uint64_t> cnt0(kGroups, 0);
+  std::vector<__int128> sum0(kGroups, 0), pos0(kGroups, 0), neg0(kGroups, 0);
+  PaxCompressedJit::Star2DimAggState st;
+  st.seen = seen.data();
+  st.cnt[0] = cnt0.data();
+  st.sum_i[0] = sum0.data();
+  st.pos_i[0] = pos0.data();
+  st.neg_i[0] = neg0.data();
+
+  auto spec_trunc_for = make_base_spec();
+  spec_trunc_for.fk0.for_width = 2;
+  spec_trunc_for.fk0.raw_bytes = fk_ok;
+
+  auto spec_bad_width = make_base_spec();
+  spec_bad_width.fk1.for_width = 3;
+  spec_bad_width.fk1.raw_bytes = fk_bad_width;
+
+  auto spec_trunc_nd = make_base_spec();
+  spec_trunc_nd.fk0.kind =
+      PaxCompressedJit::CompressedColRef::Kind::kNarrowDict;
+  spec_trunc_nd.fk0.dict_entries = dict_entries;
+  spec_trunc_nd.fk0.dict_size = 1;
+  spec_trunc_nd.fk0.raw_bytes = fk_short;
+
+  auto spec_bad_kind = make_base_spec();
+  spec_bad_kind.fk1.kind =
+      static_cast<PaxCompressedJit::CompressedColRef::Kind>(99);
+
+  EXPECT_FALSE(
+      PaxCompressedJit::FusedStar2DimAggBlock(kN, spec_trunc_for, &st));
+  EXPECT_FALSE(
+      PaxCompressedJit::FusedStar2DimAggBlock(kN, spec_bad_width, &st));
+  EXPECT_FALSE(PaxCompressedJit::FusedStar2DimAggBlock(kN, spec_trunc_nd, &st));
+  EXPECT_FALSE(PaxCompressedJit::FusedStar2DimAggBlock(kN, spec_bad_kind, &st));
+}
+
+TEST(PaxCompressedJitTest,
+     GroupedVarCharContainsCountDStreamHandlesExceptionsAndRejectsTruncated) {
+  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("needle");
+  ASSERT_TRUE(dfa.has_value());
+  auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
+    auto* m = static_cast<std::unordered_map<std::string, uint64_t>*>(ctx);
+    (*m)[std::string(key)] += cnt;
+  };
+
+  auto build_dstream_block = [](uint32_t nrows, uint32_t nexc, uint8_t bmp_byte,
+                                std::string_view exc_payload) {
+    std::string region;
+    region.push_back(static_cast<char>(1));  // nsym = 1
+    region.push_back(static_cast<char>(2));  // sym[0].len = 2
+    region.append("ab");
+    const uint32_t nconf = nrows - nexc;
+    const uint16_t ndir = static_cast<uint16_t>((nconf + 15U) / 16U);
+    region.push_back(static_cast<char>((ndir >> 8) & 0xFF));
+    region.push_back(static_cast<char>(ndir & 0xFF));
+    const uint32_t stream_len = nconf * 2U;
+    region.push_back(static_cast<char>((stream_len >> 24) & 0xFF));
+    region.push_back(static_cast<char>((stream_len >> 16) & 0xFF));
+    region.push_back(static_cast<char>((stream_len >> 8) & 0xFF));
+    region.push_back(static_cast<char>(stream_len & 0xFF));
+    for (uint16_t d = 0; d < ndir; ++d) {
+      region.append(4, '\0');
+    }
+    for (uint32_t r = 0; r < nconf; ++r) {
+      region.push_back(static_cast<char>(1));
+      region.push_back(static_cast<char>(1));
+    }
+    region.push_back(static_cast<char>(bmp_byte));
+    region.append(exc_payload);
+
+    PaxNativeBlock blk;
+    blk.type = ValueType::kVarChar;
+    blk.total_rows = nrows;
+    blk.subs.push_back(PaxNativeSubRegion{
+        .scheme = PaxChunk::Scheme::kDStream,
+        .param = nexc,
+        .row_count = nrows,
+        .bytes = {region.begin(), region.end()},
+    });
+    std::vector<uint8_t> raw;
+    EXPECT_TRUE(SerializePaxNativeBlock(blk, &raw));
+    return raw;
+  };
+
+  std::string valid_exc;
+  const std::string_view match_str = "xx_needle_yy";
+  const uint32_t mlen = static_cast<uint32_t>(match_str.size());
+  valid_exc.push_back(static_cast<char>((mlen >> 24) & 0xFF));
+  valid_exc.push_back(static_cast<char>((mlen >> 16) & 0xFF));
+  valid_exc.push_back(static_cast<char>((mlen >> 8) & 0xFF));
+  valid_exc.push_back(static_cast<char>(mlen & 0xFF));
+  valid_exc.append(match_str);
+  const std::vector<uint8_t> valid_raw =
+      build_dstream_block(2, 1, 0x40, valid_exc);
+
+  const std::vector<uint8_t> malformed_raw =
+      build_dstream_block(2, 1, 0x00, valid_exc);
+
+  std::unordered_map<std::string, uint64_t> got_valid;
+  const bool ok_valid = PaxCompressedJit::GroupedVarCharContainsCountBlock(
+      valid_raw, {}, false, 2, *dfa, &got_valid, emit_cb);
+  std::unordered_map<std::string, uint64_t> got_bad;
+  const bool ok_bad = PaxCompressedJit::GroupedVarCharContainsCountBlock(
+      malformed_raw, {}, false, 2, *dfa, &got_bad, emit_cb);
+
+  EXPECT_TRUE(ok_valid);
+  EXPECT_EQ(got_valid.size(), 1U);
+  EXPECT_EQ(got_valid[std::string(match_str)], 1ULL);
+  EXPECT_FALSE(ok_bad);
+}
+
 }  // namespace
 }  // namespace tinylamb

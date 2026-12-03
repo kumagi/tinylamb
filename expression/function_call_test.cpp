@@ -1014,6 +1014,40 @@ TEST(FunctionCallTest, Float64RoundAndTruncAtHighPrecisionDigits) {
       ExecuteFunction("round", {Value(5e-324), Value(int64_t{324})});
   ASSERT_TRUE(sub324_round.HasValue());
   EXPECT_EQ(sub324_round.Value().value.double_value, 5e-324);
+
+  // Finite digits where val * 10^digits would double-round in double
+  // arithmetic: 10^-18 < 0.5 ULP of 1.3599999999999999, so both ROUND and
+  // TRUNC must preserve the input bit-for-bit.
+  for (const char* name : {"round", "trunc", "truncate"}) {
+    const auto r18 =
+        ExecuteFunction(name, {Value(1.3599999999999999), Value(int64_t{18})});
+    ASSERT_TRUE(r18.HasValue()) << name;
+    EXPECT_EQ(r18.Value().value.double_value, 1.3599999999999999) << name;
+  }
+
+  const auto r15_round =
+      ExecuteFunction("round", {Value(1.3599999999999999), Value(int64_t{15})});
+  ASSERT_TRUE(r15_round.HasValue());
+  EXPECT_EQ(r15_round.Value().value.double_value, 1.36);
+
+  const auto r15_trunc =
+      ExecuteFunction("trunc", {Value(1.3599999999999999), Value(int64_t{15})});
+  ASSERT_TRUE(r15_trunc.HasValue());
+  EXPECT_EQ(r15_trunc.Value().value.double_value, 1.359999999999999);
+
+  // Near-1 boundary: 1 - 2^-53 has ULP 2^-53; at digits=16, ROUND keeps the
+  // value while TRUNC steps down by one ULP.
+  const double one_minus_eps = std::nextafter(1.0, 0.0);
+  const auto eps_round =
+      ExecuteFunction("round", {Value(one_minus_eps), Value(int64_t{16})});
+  ASSERT_TRUE(eps_round.HasValue());
+  EXPECT_EQ(eps_round.Value().value.double_value, one_minus_eps);
+
+  const auto eps_trunc =
+      ExecuteFunction("trunc", {Value(one_minus_eps), Value(int64_t{16})});
+  ASSERT_TRUE(eps_trunc.HasValue());
+  EXPECT_EQ(eps_trunc.Value().value.double_value,
+            std::nextafter(one_minus_eps, 0.0));
 }
 
 TEST(FunctionCallTest, Float64RoundOverflowReturnsError) {

@@ -1291,7 +1291,10 @@ bool TryParallelTableScan(
             if (v.IsNull()) return std::nullopt;
             return v;
           }
-          if (!expr->TouchedColumns().empty()) return std::nullopt;
+          if (!expr->TouchedColumns().empty() || ContainsVolatileCall(expr) ||
+              ContainsParameterSlot(expr) || ContainsQuery(expr)) {
+            return std::nullopt;
+          }
           auto val_or = expr->TryEvaluate(Row{}, Schema{});
           if (!val_or.HasValue() || val_or.Value().IsNull()) {
             return std::nullopt;

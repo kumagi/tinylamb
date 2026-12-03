@@ -38,6 +38,7 @@ DEFAULT_ALLOWLIST with exact per-file upper bounds and shrink over P1-P6.
 """
 
 import argparse
+import os
 import re
 import sys
 from collections import Counter
@@ -207,14 +208,21 @@ def strip_comments_and_strings(text: str) -> str:
   return "".join(out)
 
 
+def production_files(root: Path):
+  for directory, dirs, files in os.walk(root):
+    rel_dir = Path(directory).relative_to(root)
+    dirs[:] = [name for name in dirs if not BUILD_DIR_RE.match(name)
+               and (rel_dir / name).as_posix() + "/" not in IGNORED_PREFIXES]
+    for name in files:
+      rel = rel_dir / name
+      if is_scanned_file(rel) and (root / rel).is_file():
+        yield root / rel
+
+
 def scan_repo(root: Path) -> Counter:
   counts: Counter = Counter()
-  for path in sorted(root.rglob("*")):
-    if not path.is_file():
-      continue
+  for path in sorted(production_files(root)):
     rel = path.relative_to(root)
-    if not is_scanned_file(rel):
-      continue
     content = strip_comments_and_strings(
         path.read_text(encoding="utf-8", errors="replace"))
     # Also scan declarations in headers (Collect() without qualifier in header

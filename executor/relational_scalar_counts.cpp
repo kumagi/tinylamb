@@ -39,6 +39,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -1062,25 +1063,22 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
     return std::optional<Relation>{};
   }
 
-  // Validate SELECT list: only COUNT(*), COUNT(col), SUM(col) on L or R.
+  // Validate SELECT list: only COUNT(*), COUNT(col), SUM(int64 col) on L or
+  // R.
   struct AggItem {
     enum class Kind : uint8_t {
       kCountStar = 0,
       kCountLeft,
       kCountRight,
       kSumLeftInt,
-      kSumLeftDouble,
       kSumRightInt,
-      kSumRightDouble,
     };
     Kind kind{Kind::kCountStar};
     size_t col{0};
     std::vector<int64_t> r_cnt_prefix;
     std::vector<platform::Int128> r_int_prefix;
-    std::vector<double> r_dbl_prefix;
     int64_t count_acc{0};
     platform::Int128 int_sum_acc{0};
-    double dbl_sum_acc{0.0};
     bool has_value{false};
   };
   std::vector<AggItem> items;
@@ -1119,16 +1117,15 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
       item.col = local_col;
       items.push_back(std::move(item));
     } else {
-      if (cm.IsUnsigned() ||
-          (cm.Type() != ValueType::kInt64 && cm.Type() != ValueType::kDouble)) {
+      // Only exact INT64 SUM is sound under prefix-sum subtraction and
+      // multiplicity scaling; DOUBLE SUM must fall back to canonical
+      // left-to-right addition.
+      if (cm.IsUnsigned() || cm.Type() != ValueType::kInt64) {
         return std::optional<Relation>{};
       }
-      const bool is_dbl = (cm.Type() == ValueType::kDouble);
       AggItem item;
-      item.kind = is_right ? (is_dbl ? AggItem::Kind::kSumRightDouble
-                                     : AggItem::Kind::kSumRightInt)
-                           : (is_dbl ? AggItem::Kind::kSumLeftDouble
-                                     : AggItem::Kind::kSumLeftInt);
+      item.kind =
+          is_right ? AggItem::Kind::kSumRightInt : AggItem::Kind::kSumLeftInt;
       item.col = local_col;
       items.push_back(std::move(item));
     }
@@ -1246,23 +1243,6 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
             item.r_int_prefix[i] +
             (v.IsNull() ? platform::Int128{0}
                         : static_cast<platform::Int128>(v.value.int_value));
-      }
-    } else if (item.kind == AggItem::Kind::kSumRightDouble) {
-      item.r_cnt_prefix.assign(n_r + 1, 0);
-      item.r_dbl_prefix.assign(n_r + 1, 0.0);
-      for (size_t i = 0; i < n_r; ++i) {
-        const Value& v = right_rows[r_sorted[i].row_idx][item.col];
-        if (!v.IsNull() && !std::isfinite(v.value.double_value)) {
-          // Prefix subtraction cannot handle Inf - Inf or NaN; fall back.
-          return std::optional<Relation>{};
-        }
-        item.r_cnt_prefix[i + 1] =
-            item.r_cnt_prefix[i] + static_cast<int64_t>(!v.IsNull());
-        item.r_dbl_prefix[i + 1] =
-            item.r_dbl_prefix[i] + (v.IsNull() ? 0.0 : v.value.double_value);
-        if (!std::isfinite(item.r_dbl_prefix[i + 1])) {
-          return std::optional<Relation>{};
-        }
       }
     }
   }
@@ -1524,19 +1504,6 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
             item.has_value = true;
           }
           break;
-        case AggItem::Kind::kSumLeftDouble:
-          if (!lr[item.col].IsNull()) {
-            const double lv_d = lr[item.col].value.double_value;
-            if (!std::isfinite(lv_d)) {
-              return std::optional<Relation>{};
-            }
-            item.dbl_sum_acc += static_cast<double>(left_mult) * lv_d;
-            if (!std::isfinite(item.dbl_sum_acc)) {
-              return std::optional<Relation>{};
-            }
-            item.has_value = true;
-          }
-          break;
         case AggItem::Kind::kCountRight:
           for (size_t s = 0; s < slice_cnt; ++s) {
             item.count_acc += item.r_cnt_prefix[slices[s].second] -
@@ -1550,20 +1517,6 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
             if (rc > 0) {
               item.int_sum_acc += item.r_int_prefix[slices[s].second] -
                                   item.r_int_prefix[slices[s].first];
-              item.has_value = true;
-            }
-          }
-          break;
-        case AggItem::Kind::kSumRightDouble:
-          for (size_t s = 0; s < slice_cnt; ++s) {
-            const int64_t rc = item.r_cnt_prefix[slices[s].second] -
-                               item.r_cnt_prefix[slices[s].first];
-            if (rc > 0) {
-              item.dbl_sum_acc += item.r_dbl_prefix[slices[s].second] -
-                                  item.r_dbl_prefix[slices[s].first];
-              if (!std::isfinite(item.dbl_sum_acc)) {
-                return std::optional<Relation>{};
-              }
               item.has_value = true;
             }
           }
@@ -1604,15 +1557,6 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
           out_vals.emplace_back(static_cast<int64_t>(item.int_sum_acc));
         }
         break;
-      case AggItem::Kind::kSumLeftDouble:
-      case AggItem::Kind::kSumRightDouble:
-        out_cols.emplace_back(name, ValueType::kDouble);
-        if (!item.has_value) {
-          out_vals.emplace_back();
-        } else {
-          out_vals.emplace_back(item.dbl_sum_acc);
-        }
-        break;
     }
   }
   out.schema = Schema("", std::move(out_cols));
@@ -1625,19 +1569,24 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
   if (statement.Sources().size() != 2 || statement.WhereClause() != nullptr ||
-      !statement.GroupBy().empty() || statement.Having() != nullptr ||
-      statement.Qualify() != nullptr || statement.Distinct() ||
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      statement.Having() != nullptr || statement.Qualify() != nullptr ||
+      statement.Distinct() || statement.HasDistinctOn() ||
       !statement.OrderBy().empty() || statement.HasLimit() ||
-      statement.Offset() != 0 || !statement.WithQueries().empty() ||
-      !statement.UnionAll().empty() ||
+      statement.Offset() != 0 || statement.AsStruct() ||
+      statement.ForUpdate() || HasWindowFunctions(statement) ||
+      !statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr ||
       statement.SelectList().size() != 1) {
     return std::optional<Relation>{};
   }
   const SelectSource& src0 = statement.Sources()[0];
   const SelectSource& src1 = statement.Sources()[1];
-  if (src0.query != nullptr || src0.unnest || src0.sample ||
-      ctes.contains(src0.table) || src1.unnest || src1.sample ||
+  if (src0.query != nullptr || src0.unnest || src0.is_lateral || src0.sample ||
+      !src0.using_columns.empty() || src0.from_nested_join ||
+      src0.join_condition != nullptr || ctes.contains(src0.table) ||
+      src1.unnest || src1.is_lateral || src1.sample ||
+      !src1.using_columns.empty() || src1.from_nested_join ||
       (src1.join_type != JoinType::kLeft &&
        src1.join_type != JoinType::kInner) ||
       src1.join_condition == nullptr) {
@@ -1646,14 +1595,17 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   const bool is_left = (src1.join_type == JoinType::kLeft);
 
   const Expression& sel_expr = statement.SelectList()[0].expression;
-  if (!sel_expr || sel_expr->Type() != TypeTag::kAggregateExp) {
+  if (!sel_expr || statement.SelectList()[0].star_modifiers != nullptr ||
+      sel_expr->Type() != TypeTag::kAggregateExp) {
     return std::optional<Relation>{};
   }
   const auto& agg = sel_expr->AsAggregateExpression();
   if (agg.GetType() != AggregationType::kSum || agg.Distinct() ||
       agg.WhereFilter() != nullptr ||
       agg.Having() != AggregateHavingModifier::kNone ||
-      agg.Child() == nullptr || agg.Child()->Type() != TypeTag::kBinaryExp ||
+      !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
+      agg.NeedsGroupContext() || agg.Child() == nullptr ||
+      agg.Child()->Type() != TypeTag::kBinaryExp ||
       agg.Child()->AsBinaryExpression().Op() != BinaryOperation::kMultiply) {
     return std::optional<Relation>{};
   }
@@ -1782,14 +1734,31 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   } else {
     return std::optional<Relation>{};
   }
-  if (!weight_expr) return std::optional<Relation>{};
+  if (!weight_expr || ContainsQuery(weight_expr) ||
+      ContainsParameterSlot(weight_expr) || ContainsVolatileCall(weight_expr) ||
+      ContainsAggregate(weight_expr)) {
+    return std::optional<Relation>{};
+  }
+
+  auto count_col = [](const Schema& sc, const ColumnName& cn) -> size_t {
+    if (sc.Offset(cn) >= 0) return 1;
+    if (!cn.schema.empty()) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      if (sc.GetColumn(i).Name().name == cn.name) ++n;
+    }
+    return n;
+  };
 
   // Verify `weight_expr` touches ONLY `fact.k` and columns of `dim` (no
-  // `fact.v` or other fact columns, and no subqueries).
+  // `fact.v` or other fact columns, no ambiguous columns, and no subqueries).
   for (const ColumnName& cn : weight_expr->TouchedColumns()) {
+    if (count_col(s0, cn) + count_col(s1, cn) != 1) {
+      return std::optional<Relation>{};
+    }
     const auto sl0 = find_col(s0, cn);
     const auto sl1 = find_col(s1, cn);
-    if (sl0 && !sl1) {
+    if (sl0) {
       if (*sl0 != fk_slot) return std::optional<Relation>{};
     } else if (!sl1) {
       return std::optional<Relation>{};
@@ -1885,7 +1854,8 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
         probe_row.values_[n0 + j] = dit->second.values_[j];
       }
     }
-    probe_row.values_[fk_slot] = Value(k);
+    probe_row.values_[fk_slot] =
+        (fk_col.Type() == ValueType::kDate) ? Value::DateFromDays(k) : Value(k);
     auto wv = TryEvaluate(weight_expr, scope, nullptr, context, ctes);
     if (!wv.HasValue()) return std::optional<Relation>{};
     if (wv.Value().IsNull()) continue;
@@ -1948,7 +1918,12 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
           if (wpres[ki] != 0U) {
             const int64_t wt = wp[ki];
             if (wt != 0) {
-              lsum += static_cast<__int128>(vp[r]) * static_cast<__int128>(wt);
+              int64_t prod = 0;
+              if (__builtin_mul_overflow(vp[r], wt, &prod)) [[unlikely]] {
+                w_err.store(true, std::memory_order_relaxed);
+                return;
+              }
+              lsum += static_cast<__int128>(prod);
             }
             lany = true;
           }
@@ -1958,8 +1933,13 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
           if (vcb.has_null && vcb.IsNull(r)) continue;
           if (kcb.has_null && kcb.IsNull(r)) {
             if (null_k_present) {
-              lsum += static_cast<__int128>(vp[r]) *
-                      static_cast<__int128>(null_k_weight);
+              int64_t prod = 0;
+              if (__builtin_mul_overflow(vp[r], null_k_weight, &prod))
+                  [[unlikely]] {
+                w_err.store(true, std::memory_order_relaxed);
+                return;
+              }
+              lsum += static_cast<__int128>(prod);
               lany = true;
             }
             continue;
@@ -1968,7 +1948,12 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
           if (wpres[ki] != 0U) {
             const int64_t wt = wp[ki];
             if (wt != 0) {
-              lsum += static_cast<__int128>(vp[r]) * static_cast<__int128>(wt);
+              int64_t prod = 0;
+              if (__builtin_mul_overflow(vp[r], wt, &prod)) [[unlikely]] {
+                w_err.store(true, std::memory_order_relaxed);
+                return;
+              }
+              lsum += static_cast<__int128>(prod);
             }
             lany = true;
           }
@@ -2026,18 +2011,21 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
     TransactionContext& context, const SelectStatement& statement,
     const CteMap& ctes) {
   if (statement.Sources().size() != 1 || statement.WhereClause() == nullptr ||
-      !statement.GroupBy().empty() || statement.Having() != nullptr ||
-      statement.Qualify() != nullptr || statement.Distinct() ||
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      statement.Having() != nullptr || statement.Qualify() != nullptr ||
+      statement.Distinct() || statement.HasDistinctOn() ||
       !statement.OrderBy().empty() || statement.HasLimit() ||
-      statement.Offset() != 0 || !statement.WithQueries().empty() ||
-      !statement.UnionAll().empty() ||
+      statement.Offset() != 0 || statement.AsStruct() ||
+      statement.ForUpdate() || HasWindowFunctions(statement) ||
+      !statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr ||
       statement.SelectList().empty() || statement.SelectList().size() > 4) {
     return std::optional<Relation>{};
   }
   const SelectSource& src = statement.Sources()[0];
-  if (src.query != nullptr || src.unnest || src.sample ||
-      ctes.contains(src.table)) {
+  if (src.query != nullptr || src.unnest || src.is_lateral || src.sample ||
+      !src.using_columns.empty() || src.from_nested_join ||
+      src.join_condition != nullptr || ctes.contains(src.table)) {
     return std::optional<Relation>{};
   }
 
@@ -2072,12 +2060,15 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
   std::vector<AggSpec> aggs;
   aggs.reserve(statement.SelectList().size());
   for (const auto& item : statement.SelectList()) {
-    if (!item.expression || item.expression->Type() != TypeTag::kAggregateExp) {
+    if (!item.expression || item.star_modifiers != nullptr ||
+        item.expression->Type() != TypeTag::kAggregateExp) {
       return std::optional<Relation>{};
     }
     const auto& agg = item.expression->AsAggregateExpression();
     if (agg.Distinct() || agg.WhereFilter() != nullptr ||
-        agg.Having() != AggregateHavingModifier::kNone) {
+        agg.Having() != AggregateHavingModifier::kNone ||
+        !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
+        agg.NeedsGroupContext()) {
       return std::optional<Relation>{};
     }
     if (agg.GetType() == AggregationType::kCount &&

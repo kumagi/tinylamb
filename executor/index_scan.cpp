@@ -172,7 +172,6 @@ IndexScan::IndexScan(Transaction& txn, const Table& table, const Index& index,
       iter_(new IndexScanIterator(table, index, txn, begin_key, end_key,
                                   ascending, lock_rows, &index_read_guard_)),
       cond_(std::move(where)),
-      cond_conjuncts_(SplitConjuncts(cond_)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
   CompileIntegerPeeks();
@@ -201,7 +200,6 @@ IndexScan::IndexScan(
                                         ranges.front().second, ascending,
                                         lock_rows, &index_read_guard_)),
       cond_(std::move(where)),
-      cond_conjuncts_(SplitConjuncts(cond_)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
   range_count_ = ranges.size();

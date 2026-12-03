@@ -229,14 +229,24 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   };
   static thread_local RegisteredState registered;
   const uint64_t session_scope = UdfSessionScope();
+  const bool catalog_clean =
+      !ctx.txn_.IsCatalogDirty() &&
+      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp();
   // T485: registration identity is (database, epoch, session_scope). The old
   // key also required `engine == this` plus a per-instance epoch, so callers
   // that construct a fresh SqlEngine wrapper per statement missed the fast
   // path and re-discovered (catalog scan + parse) every view, every statement.
-  if (registered.database == database_ && registered.epoch == epoch &&
-      registered.session_scope == session_scope) {
+  // Never hit the cached registration when this transaction has uncommitted
+  // catalog writes or an older snapshot than the latest catalog commit.
+  if (catalog_clean && registered.database == database_ &&
+      registered.epoch == epoch && registered.session_scope == session_scope) {
     return Status::kSuccess;
   }
+  // Clear the stamp before mutating the thread-local ViewRegistry(): a dirty
+  // or old-snapshot transaction will populate transaction-local view bodies
+  // here, so a subsequent clean transaction on the same thread must not hit a
+  // stale stamp at the unchanged epoch.
+  registered = RegisteredState{};
   ASSIGN_OR_RETURN(std::vector<std::string>, names,
                    database_->ListViewDefinitions(ctx));
   auto& registry = ViewRegistry();
@@ -311,8 +321,7 @@ Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
   // that a later Abort can undo; stamping from it would freeze that
   // temporary state (shared per-thread stamp, T485) -- re-discover next
   // time instead.
-  if (complete && !ctx.txn_.IsCatalogDirty() &&
-      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp()) {
+  if (complete && catalog_clean) {
     registered = RegisteredState{
         .database = database_, .epoch = epoch, .session_scope = session_scope};
   }

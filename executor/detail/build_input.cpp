@@ -1917,10 +1917,12 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           if (!local_predicates[index].empty() &&
               post_load_exists_predicates[index].empty()) {
             // When the fact itself has local predicates (e.g. TPC-DS Q48
-            // store_sales), preload genuinely small filtered dimensions
-            // (<= 500k rows, e.g. customer_address 250k) so the fact receives
-            // their RF without full-scanning multi-million-row dimensions like
-            // customer_demographics (1.92M) that benefit from the fact's RF.
+            // store_sales), preload small filtered dimensions (<= 500k rows,
+            // e.g. customer_address 250k) whenever the fact is > 4x larger, and
+            // medium filtered dimensions (<= 2.5M rows, e.g.
+            // customer_demographics 1.92M) only when the fact is > 32x larger,
+            // so the fact receives their RF without full-scanning multi-million
+            // row dimensions ahead of smaller facts that can filter them.
             return (estimated_rows[other] <= 500000 &&
                     estimated_rows[other] * 4 < estimated_rows[index]) ||
                    (estimated_rows[other] <= 2500000 &&

@@ -16,6 +16,7 @@
 
 #include "transaction/transaction.hpp"
 
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cstdint>
@@ -1795,6 +1796,43 @@ TEST_F(TransactionTest, ReadVersionCacheBoundedByBytesForWideRows) {
   }
   EXPECT_LE(reader.VersionReadCacheBytesForTest(), 3ULL << 20);
   ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(TransactionTest, CatalogCommitCallbackDoesNotCopyCallableOnNotify) {
+  struct ThrowingOnCopyCallback {
+    std::shared_ptr<bool> arm_throw;
+    std::shared_ptr<std::atomic<int>> invocations;
+
+    ThrowingOnCopyCallback(std::shared_ptr<bool> arm,
+                           std::shared_ptr<std::atomic<int>> count)
+        : arm_throw(std::move(arm)), invocations(std::move(count)) {}
+    ThrowingOnCopyCallback(const ThrowingOnCopyCallback& other)
+        : arm_throw(other.arm_throw), invocations(other.invocations) {
+      if (arm_throw && *arm_throw) {
+        throw std::runtime_error("unexpected callback copy during notify");
+      }
+    }
+    ThrowingOnCopyCallback(ThrowingOnCopyCallback&&) noexcept = default;
+    ThrowingOnCopyCallback& operator=(const ThrowingOnCopyCallback&) = default;
+    ThrowingOnCopyCallback& operator=(ThrowingOnCopyCallback&&) noexcept =
+        default;
+
+    void operator()(uint64_t /*commit_ts*/) const {
+      invocations->fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  auto arm_throw = std::make_shared<bool>(false);
+  auto invocations = std::make_shared<std::atomic<int>>(0);
+  tm_->SetCatalogCommitCallback(ThrowingOnCopyCallback(arm_throw, invocations));
+  *arm_throw = true;
+
+  Transaction txn = tm_->Begin();
+  txn.MarkCatalogDirty();
+  ASSERT_SUCCESS(txn.PreCommit());
+
+  EXPECT_EQ(invocations->load(std::memory_order_relaxed), 1);
+  tm_->SetCatalogCommitCallback({});
 }
 
 }  // namespace

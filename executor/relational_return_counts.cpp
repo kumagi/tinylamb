@@ -1687,8 +1687,6 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   std::vector<WorkerTriGroups> worker_groups(inv_workers);
   std::vector<QueryMemoryCharge> worker_charges(inv_workers);
   std::atomic<bool> budget_exceeded{false};
-  constexpr size_t kPackedTriEntryBytes =
-      sizeof(int64_t) + sizeof(GroupCounts) + 8;
   constexpr size_t kTriGroupEntryBytes =
       sizeof(TriKey) + sizeof(GroupCounts) + 64;
   auto pack_tri = [](int64_t isk, int64_t wsk,
@@ -1703,7 +1701,8 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   std::vector<uint8_t> live_item_bits;
   const uint64_t live_item_diff = static_cast<uint64_t>(live_item_max) -
                                   static_cast<uint64_t>(live_item_min);
-  if (live_item_min <= live_item_max && live_item_diff < 2000000ULL) {
+  if (iw_bitset.empty() && live_item_min <= live_item_max &&
+      live_item_diff < 2000000ULL) {
     live_item_bits.assign(static_cast<size_t>(live_item_diff) + 1, 0);
     live_items.ForEach([&](int64_t k, uint8_t) {
       live_item_bits[static_cast<size_t>(
@@ -1766,12 +1765,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       const QtySuffixEntry& se = suf_table[lo];
       if (auto pk = pack_tri(isk, wsk, wk); pk.has_value()) {
         bool inserted = false;
-        GroupCounts* gc = local_map.packed.TryEmplace(*pk, &inserted);
+        GroupCounts* gc =
+            local_map.packed.TryEmplaceCharged(*pk, local_charge, &inserted);
+        if (gc == nullptr) {
+          budget_exceeded.store(true, std::memory_order_relaxed);
+          return;
+        }
         if (inserted) {
-          if (!local_charge.TryAdd(kPackedTriEntryBytes)) {
-            budget_exceeded.store(true, std::memory_order_relaxed);
-            return;
-          }
           *gc = GroupCounts{};
         }
         gc->no_promo += se.suf_no_promo;
@@ -1965,10 +1965,19 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   // Merge packed worker maps into worker 0 first so item/warehouse lookups
   // and OutGroupKey hashing happen once per distinct (item_sk, wh_sk,
   // week_seq).
+  bool merge_ok = true;
   for (size_t wi = 1; wi < worker_groups.size(); ++wi) {
     worker_groups[wi].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
+      if (!merge_ok) {
+        return;
+      }
       bool inserted = false;
-      GroupCounts* dst = worker_groups[0].packed.TryEmplace(pk, &inserted);
+      GroupCounts* dst = worker_groups[0].packed.TryEmplaceCharged(
+          pk, worker_charges[0], &inserted);
+      if (dst == nullptr) {
+        merge_ok = false;
+        return;
+      }
       if (inserted) {
         *dst = gc;
       } else {
@@ -1977,7 +1986,12 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         dst->total += gc.total;
       }
     });
-    worker_groups[wi].packed.Clear();
+    if (!merge_ok) {
+      return std::optional<Relation>{};
+    }
+    const size_t freed_bytes = worker_groups[wi].packed.AllocatedBytes();
+    worker_groups[wi].packed = FlatIntKeyMap<GroupCounts>{};
+    worker_charges[wi].Release(freed_bytes);
   }
 
   std::unordered_map<OutGroupKey, GroupCounts, OutGroupKeyHash> final_groups;

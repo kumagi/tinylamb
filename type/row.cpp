@@ -348,13 +348,20 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
     bitmap = src;
     src += (count + 7) / 8;
   }
-  if (values_.size() != count) {
-    if (values_.size() < count) {
+  const size_t prev_size = values_.size();
+  if (prev_size != count) {
+    if (prev_size < count) {
       values_.reserve(count);
     }
     values_.resize(count);
   }
+  const size_t clear_limit = std::min<size_t>(prev_size, count);
   if (kept_count == 0) {
+    for (size_t j = 0; j < clear_limit; ++j) {
+      if (!values_[j].IsNull()) {
+        values_[j] = Value{};
+      }
+    }
     return static_cast<size_t>(src - original_offset);
   }
   const Column* const schema_columns = &sc.GetColumn(0);
@@ -366,8 +373,10 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
   for (; has_null && i < stop_after; ++i) {
     const bool keep = projection < kept_count && kept[projection] == i;
     if ((bitmap[i / 8] & static_cast<char>(1U << (i % 8))) != 0) {
-      if (keep) {
+      if (!values_[i].IsNull()) {
         values_[i] = Value{};
+      }
+      if (keep) {
         ++projection;
       }
       continue;
@@ -398,6 +407,9 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
       }
       ++projection;
     } else {
+      if (!values_[i].IsNull()) {
+        values_[i] = Value{};
+      }
       if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
           [[likely]] {
         src += fixed;
@@ -438,6 +450,9 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
       }
       ++projection;
     } else {
+      if (!values_[i].IsNull()) {
+        values_[i] = Value{};
+      }
       if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
           [[likely]] {
         src += fixed;
@@ -448,6 +463,11 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
         }
         src += skipped;
       }
+    }
+  }
+  for (size_t j = stop_after; j < clear_limit; ++j) {
+    if (!values_[j].IsNull()) {
+      values_[j] = Value{};
     }
   }
   return static_cast<size_t>(src - original_offset);

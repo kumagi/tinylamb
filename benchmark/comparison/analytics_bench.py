@@ -766,6 +766,28 @@ CLICKHOUSE_CONFIG = """<clickhouse>
 </clickhouse>"""
 
 
+class _PrefixedFile:
+    """File-like wrapper streaming a bytes prefix followed by an open binary file."""
+
+    def __init__(self, prefix, fileobj):
+        self._prefix = prefix
+        self._offset = 0
+        self._file = fileobj
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            rem = self._prefix[self._offset:]
+            self._offset = len(self._prefix)
+            return rem + self._file.read()
+        if self._offset < len(self._prefix):
+            chunk = self._prefix[self._offset:self._offset + size]
+            self._offset += len(chunk)
+            if len(chunk) < size:
+                chunk += self._file.read(size - len(chunk))
+            return chunk
+        return self._file.read(size)
+
+
 class ClickHouseEngine:
     """HTTP interface; can also spawn a dedicated local server like clickbench.py."""
 
@@ -788,6 +810,19 @@ class ClickHouseEngine:
         if query:
             params.update(query)
         url = self.url + "/?" + urllib.parse.urlencode(params)
+        if isinstance(payload, (Path, os.PathLike)):
+            path = Path(payload)
+            prefix = sql.encode() + b"\n"
+            headers = {"Content-Length": str(len(prefix) + path.stat().st_size)}
+            with path.open("rb") as handle:
+                request = urllib.request.Request(
+                    url, data=_PrefixedFile(prefix, handle), headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                        return response.read().decode("utf-8", "replace")
+                except urllib.error.HTTPError as exc:
+                    detail = exc.read().decode("utf-8", "replace").strip()[:400]
+                    raise RuntimeError(f"ClickHouse HTTP {exc.code}: {detail}") from exc
         if payload is None:
             data = sql.encode()  # ordinary SELECT / DDL goes in the POST body
         else:
@@ -875,8 +910,7 @@ class ClickHouseEngine:
         self._request(f"CREATE TABLE IF NOT EXISTS {self.database}.{table.ddl('clickhouse').split('IF NOT EXISTS ', 1)[1]}")
 
     def load(self, table, csv_path):
-        body = csv_path.read_bytes()
-        self._request(f"INSERT INTO {self.database}.{table.name} FORMAT CSV", body)
+        self._request(f"INSERT INTO {self.database}.{table.name} FORMAT CSV", Path(csv_path))
 
     def query(self, sql):
         text = self._request(sql + " FORMAT TabSeparatedWithNamesAndTypes")

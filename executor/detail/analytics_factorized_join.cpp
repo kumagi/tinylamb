@@ -1506,7 +1506,239 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         use_dense_int = true;
         dense_min = bmin;
         dense_slots.assign(static_cast<size_t>(span), kAbsentSlot);
-        if (build_workers > 1 && all_build_aggs_direct) {
+        if (build_rel.HasColumnarOnly() && build_workers > 1 && span >= 1 &&
+            span < 32768 && n_build_aggs == 1 && all_build_aggs_direct &&
+            agg_kinds[build_agg_indices[0]] == SimpleAggKind::kSum &&
+            !build_rel.schema.GetColumn(agg_local_col[build_agg_indices[0]])
+                 .IsUnsigned() &&
+            build_rel.schema.GetColumn(agg_local_col[build_agg_indices[0]])
+                    .Type() == ValueType::kInt64) {
+          const size_t span_n = static_cast<size_t>(span);
+          const slot_t agg_col = agg_local_col[build_agg_indices[0]];
+          struct SmallBuildSlot {
+            uint64_t cnt{0};
+            uint64_t agg_cnt{0};
+            platform::Int128 pos_i128{0};
+            platform::Int128 neg_i128{0};
+          };
+          const auto& chunks = build_rel.columnar->chunks;
+          const size_t nchunks = chunks.size();
+          const size_t cw =
+              std::min(build_workers, std::max<size_t>(1, nchunks));
+          const size_t need_bytes = cw * span_n * sizeof(SmallBuildSlot);
+          if (auto ccharge = TryReserveQueryMemory(need_bytes)) {
+            std::vector<std::vector<SmallBuildSlot>> w_slots(cw);
+            std::atomic<bool> fallback_needed{false};
+            RETURN_IF_FAIL(RunParallelTasks(cw, [&](size_t w) {
+              auto& slots = w_slots[w];
+              slots.assign(span_n, SmallBuildSlot{});
+              const size_t cb = (nchunks * w) / cw;
+              const size_t ce = (nchunks * (w + 1)) / cw;
+              std::vector<int64_t> k_buf;
+              std::vector<uint8_t> k_nulls;
+              std::vector<int64_t> v_buf;
+              std::vector<uint8_t> v_nulls;
+              for (size_t ci = cb;
+                   ci < ce && !fallback_needed.load(std::memory_order_relaxed);
+                   ++ci) {
+                const ColumnarChunk& ch = chunks[ci];
+                if (ch.rows == 0) {
+                  continue;
+                }
+                const DecodedIntColumnView kv =
+                    DecodeIntColumnChunk(ch.columns[build_key_col], ch.rows,
+                                         key_type, &k_buf, &k_nulls);
+                const DecodedIntColumnView vv =
+                    DecodeIntColumnChunk(ch.columns[agg_col], ch.rows,
+                                         ValueType::kInt64, &v_buf, &v_nulls);
+                if (!kv.ok || !vv.ok) {
+                  fallback_needed.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                if (kv.all_null) {
+                  continue;
+                }
+                for (size_t ri = 0; ri < ch.rows; ++ri) {
+                  if (kv.nulls != nullptr && kv.nulls[ri] != 0) {
+                    continue;
+                  }
+                  const int64_t k = kv.is_const ? kv.const_val : kv.values[ri];
+                  const auto off =
+                      static_cast<size_t>(static_cast<uint64_t>(k) -
+                                          static_cast<uint64_t>(dense_min));
+                  auto& cs = slots[off];
+                  ++cs.cnt;
+                  if (!vv.all_null &&
+                      (vv.nulls == nullptr || vv.nulls[ri] == 0)) {
+                    const int64_t val =
+                        vv.is_const ? vv.const_val : vv.values[ri];
+                    ++cs.agg_cnt;
+                    if (val >= 0) {
+                      cs.pos_i128 += static_cast<platform::Int128>(val);
+                    } else {
+                      cs.neg_i128 += static_cast<platform::Int128>(val);
+                    }
+                  }
+                }
+              }
+            }));
+            if (!fallback_needed.load(std::memory_order_relaxed)) {
+              collapsed_cnt.assign(span_n, 0);
+              collapsed_aggs.resize(span_n);
+              for (size_t off = 0; off < span_n; ++off) {
+                uint64_t total_c = 0;
+                uint64_t total_ac = 0;
+                platform::Int128 pos = 0;
+                platform::Int128 neg = 0;
+                for (size_t w = 0; w < cw; ++w) {
+                  const auto& cs = w_slots[w][off];
+                  total_c += cs.cnt;
+                  total_ac += cs.agg_cnt;
+                  pos += cs.pos_i128;
+                  neg += cs.neg_i128;
+                }
+                if (total_c == 0) {
+                  continue;
+                }
+                dense_slots[off] = static_cast<uint32_t>(off);
+                collapsed_cnt[off] = total_c;
+                if (total_ac > 0) {
+                  AggSlotState& dst = collapsed_aggs[off];
+                  dst.count = total_ac;
+                  dst.numeric_mode = 1;
+                  dst.pos_i128 = pos;
+                  dst.neg_i128 = neg;
+                  dst.sum_i128 = pos + neg;
+                }
+              }
+              phase_a_done = true;
+            }
+          }
+        }
+        if (!phase_a_done && build_rel.HasColumnarOnly() && build_workers > 1 &&
+            span >= 32768 && n_build_aggs == 1 && all_build_aggs_direct &&
+            agg_kinds[build_agg_indices[0]] == SimpleAggKind::kSum &&
+            !build_rel.schema.GetColumn(agg_local_col[build_agg_indices[0]])
+                 .IsUnsigned() &&
+            build_rel.schema.GetColumn(agg_local_col[build_agg_indices[0]])
+                    .Type() == ValueType::kInt64) {
+          const size_t span_n = static_cast<size_t>(span);
+          const slot_t agg_col = agg_local_col[build_agg_indices[0]];
+          struct CompactBuildSlot {
+            uint64_t cnt{0};
+            uint64_t agg_cnt{0};
+            int64_t pos_sum{0};
+            int64_t neg_sum{0};
+          };
+          const size_t compact_bytes = span_n * sizeof(CompactBuildSlot);
+          if (auto ccharge = TryReserveQueryMemory(compact_bytes)) {
+            std::vector<CompactBuildSlot> cslots(span_n);
+            const auto& chunks = build_rel.columnar->chunks;
+            const size_t nchunks = chunks.size();
+            const size_t cw =
+                std::min(build_workers, std::max<size_t>(1, nchunks));
+            std::atomic<bool> fallback_needed{false};
+            RETURN_IF_FAIL(RunParallelTasks(cw, [&](size_t w) {
+              const size_t cb = (nchunks * w) / cw;
+              const size_t ce = (nchunks * (w + 1)) / cw;
+              std::vector<int64_t> k_buf;
+              std::vector<uint8_t> k_nulls;
+              std::vector<int64_t> v_buf;
+              std::vector<uint8_t> v_nulls;
+              constexpr int64_t kSafeBound =
+                  std::numeric_limits<int64_t>::max() / 4;
+              for (size_t ci = cb;
+                   ci < ce && !fallback_needed.load(std::memory_order_relaxed);
+                   ++ci) {
+                const ColumnarChunk& ch = chunks[ci];
+                if (ch.rows == 0) {
+                  continue;
+                }
+                const DecodedIntColumnView kv =
+                    DecodeIntColumnChunk(ch.columns[build_key_col], ch.rows,
+                                         key_type, &k_buf, &k_nulls);
+                const DecodedIntColumnView vv =
+                    DecodeIntColumnChunk(ch.columns[agg_col], ch.rows,
+                                         ValueType::kInt64, &v_buf, &v_nulls);
+                if (!kv.ok || !vv.ok) {
+                  fallback_needed.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                if (kv.all_null) {
+                  continue;
+                }
+                for (size_t ri = 0; ri < ch.rows; ++ri) {
+                  if (kv.nulls != nullptr && kv.nulls[ri] != 0) {
+                    continue;
+                  }
+                  const int64_t k = kv.is_const ? kv.const_val : kv.values[ri];
+                  const auto off =
+                      static_cast<size_t>(static_cast<uint64_t>(k) -
+                                          static_cast<uint64_t>(dense_min));
+                  auto& cs = cslots[off];
+                  std::atomic_ref<uint64_t>(cs.cnt).fetch_add(
+                      1, std::memory_order_relaxed);
+                  if (!vv.all_null &&
+                      (vv.nulls == nullptr || vv.nulls[ri] == 0)) {
+                    const int64_t val =
+                        vv.is_const ? vv.const_val : vv.values[ri];
+                    if (val > kSafeBound || val < -kSafeBound) {
+                      fallback_needed.store(true, std::memory_order_relaxed);
+                      return;
+                    }
+                    std::atomic_ref<uint64_t>(cs.agg_cnt)
+                        .fetch_add(1, std::memory_order_relaxed);
+                    if (val >= 0) {
+                      const int64_t prev =
+                          std::atomic_ref<int64_t>(cs.pos_sum)
+                              .fetch_add(val, std::memory_order_relaxed);
+                      if (prev > kSafeBound) {
+                        fallback_needed.store(true, std::memory_order_relaxed);
+                        return;
+                      }
+                    } else {
+                      const int64_t prev =
+                          std::atomic_ref<int64_t>(cs.neg_sum)
+                              .fetch_add(val, std::memory_order_relaxed);
+                      if (prev < -kSafeBound) {
+                        fallback_needed.store(true, std::memory_order_relaxed);
+                        return;
+                      }
+                    }
+                  }
+                }
+              }
+            }));
+            if (!fallback_needed.load(std::memory_order_relaxed)) {
+              collapsed_cnt.assign(span_n, 0);
+              collapsed_aggs.resize(span_n);
+              const size_t mw =
+                  ParallelWorkerCount(std::max<size_t>(1, span_n / 4096));
+              RETURN_IF_FAIL(RunParallelTasks(mw, [&](size_t w) {
+                const size_t b = (span_n * w) / mw;
+                const size_t e = (span_n * (w + 1)) / mw;
+                for (size_t off = b; off < e; ++off) {
+                  const auto& cs = cslots[off];
+                  if (cs.cnt == 0) {
+                    continue;
+                  }
+                  dense_slots[off] = static_cast<uint32_t>(off);
+                  collapsed_cnt[off] = cs.cnt;
+                  if (cs.agg_cnt > 0) {
+                    AggSlotState& dst = collapsed_aggs[off];
+                    dst.count = cs.agg_cnt;
+                    dst.numeric_mode = 1;
+                    dst.pos_i128 = static_cast<platform::Int128>(cs.pos_sum);
+                    dst.neg_i128 = static_cast<platform::Int128>(cs.neg_sum);
+                    dst.sum_i128 = dst.pos_i128 + dst.neg_i128;
+                  }
+                }
+              }));
+              phase_a_done = true;
+            }
+          }
+        }
+        if (!phase_a_done && build_workers > 1 && all_build_aggs_direct) {
           const size_t per_worker_dense_bytes =
               static_cast<size_t>(span) *
               (sizeof(uint64_t) + (n_build_aggs * sizeof(AggSlotState)));
@@ -1523,15 +1755,13 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
             bool invalid{false};
           };
           std::vector<BuildLocal> blocals(build_workers);
-          for (BuildLocal& bl : blocals) {
-            bl.cnt.assign(static_cast<size_t>(span), 0);
-            if (n_build_aggs > 0) {
-              bl.aggs.resize(static_cast<size_t>(span) * n_build_aggs);
-            }
-          }
           RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
               build_rel, build_workers, [&](size_t w, auto&& iter_fn) {
                 BuildLocal& bl = blocals[w];
+                bl.cnt.assign(static_cast<size_t>(span), 0);
+                if (n_build_aggs > 0) {
+                  bl.aggs.resize(static_cast<size_t>(span) * n_build_aggs);
+                }
                 iter_fn([&](const ColumnarChunk* chunk, const Row* r,
                             size_t ri) {
                   int64_t kv = 0;
@@ -1560,34 +1790,50 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               return std::optional<Relation>{};
             }
           }
-          for (size_t off = 0; off < static_cast<size_t>(span); ++off) {
-            uint64_t total_c = 0;
-            for (const BuildLocal& bl : blocals) {
-              total_c += bl.cnt[off];
-            }
-            if (total_c == 0) {
-              continue;
-            }
-            const auto sid = static_cast<uint32_t>(collapsed_cnt.size());
-            dense_slots[off] = sid;
-            collapsed_cnt.push_back(total_c);
-            if (n_build_aggs > 0) {
-              const size_t dst_base = static_cast<size_t>(sid) * n_build_aggs;
-              collapsed_aggs.resize(dst_base + n_build_aggs);
+          const size_t span_n = static_cast<size_t>(span);
+          collapsed_cnt.assign(span_n, 0);
+          if (n_build_aggs > 0) {
+            collapsed_aggs.resize(span_n * n_build_aggs);
+          }
+          const size_t merge_workers =
+              ParallelWorkerCount(std::max<size_t>(1, span_n / 4096));
+          std::atomic<bool> merge_failed{false};
+          RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t mw) {
+            const size_t begin = (span_n * mw) / merge_workers;
+            const size_t end = (span_n * (mw + 1)) / merge_workers;
+            for (size_t off = begin; off < end; ++off) {
+              uint64_t total_c = 0;
               for (const BuildLocal& bl : blocals) {
-                if (bl.cnt[off] == 0) {
+                if (bl.cnt.empty()) {
                   continue;
                 }
-                const size_t src_base = off * n_build_aggs;
-                for (size_t ba = 0; ba < n_build_aggs; ++ba) {
-                  const slot_t ai = build_agg_indices[ba];
-                  if (!MergeAggSlot(&collapsed_aggs[dst_base + ba],
-                                    bl.aggs[src_base + ba], agg_kinds[ai], 1)) {
-                    return std::optional<Relation>{};
+                total_c += bl.cnt[off];
+              }
+              if (total_c == 0) {
+                continue;
+              }
+              dense_slots[off] = static_cast<uint32_t>(off);
+              collapsed_cnt[off] = total_c;
+              if (n_build_aggs > 0) {
+                const size_t base = off * n_build_aggs;
+                for (const BuildLocal& bl : blocals) {
+                  if (bl.cnt.empty() || bl.cnt[off] == 0) {
+                    continue;
+                  }
+                  for (size_t ba = 0; ba < n_build_aggs; ++ba) {
+                    const slot_t ai = build_agg_indices[ba];
+                    if (!MergeAggSlot(&collapsed_aggs[base + ba],
+                                      bl.aggs[base + ba], agg_kinds[ai], 1)) {
+                      merge_failed.store(true, std::memory_order_relaxed);
+                      return;
+                    }
                   }
                 }
               }
             }
+          }));
+          if (merge_failed.load(std::memory_order_relaxed)) {
+            return std::optional<Relation>{};
           }
           phase_a_done = true;
         }
@@ -2108,50 +2354,420 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     }
   }
 
-  RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
-      probe_rel, workers, [&](size_t w, auto&& iter_fn) {
-        WorkerLocal& wl = locals[w];
-        Row combined_scratch(std::vector<Value>(left_width + right_width));
-        std::vector<Value> gk_vals(n_gkeys);
-        const size_t probe_offset = probe_is_left ? 0 : left_width;
-        const size_t build_offset = probe_is_left ? left_width : 0;
-        const size_t probe_width = probe_rel.schema.ColumnCount();
-        Value probe_key_tmp;
-        Value group_str_tmp;
-        Value agg_val_tmp;
-
-        iter_fn([&](const ColumnarChunk* chunk, const Row* probe_row,
-                    size_t ri) -> bool {
-          uint64_t weight = 1;
-          uint32_t sid = kAbsentSlot;
-          bool key_invalid = false;
-          int64_t matched_int = 0;
-          std::string_view matched_str;
-          const bool matched = lookup_build_slot(
-              chunk, probe_row, ri, &probe_key_tmp, &matched_str, &matched_int,
-              &weight, &sid, &key_invalid);
-          if (key_invalid) {
-            wl.invalid = true;
-            return false;
-          }
-          if (!matched) {
-            if (join_type == JoinType::kInner) {
+  bool fast_phase_b_done = false;
+  const bool can_fast_int_phase_b =
+      probe_rel.HasColumnarOnly() && is_int_join_key && use_dense_int &&
+      single_int_group_key && join_type == JoinType::kInner &&
+      !has_non_direct_probe_agg && n_gkeys == 1 &&
+      std::ranges::all_of(
+          probe_agg_indices,
+          [&](slot_t ai) {
+            if (fusion->count_star[ai]) {
               return true;
             }
-            weight = 1;
-          } else {
-            wl.matched_comparisons += weight;
+            return agg_direct_col[ai] && agg_kinds[ai] == SimpleAggKind::kSum &&
+                   !probe_rel.schema.GetColumn(agg_local_col[ai])
+                        .IsUnsigned() &&
+                   probe_rel.schema.GetColumn(agg_local_col[ai]).Type() ==
+                       ValueType::kInt64;
+          }) &&
+      std::ranges::all_of(build_agg_indices, [&](slot_t ai) {
+        return agg_kinds[ai] == SimpleAggKind::kSum;
+      });
+  if (can_fast_int_phase_b) {
+    const auto& chunks = probe_rel.columnar->chunks;
+    const size_t nchunks = chunks.size();
+    const size_t cw = std::min(workers, std::max<size_t>(1, nchunks));
+    const size_t dense_span = dense_slots.size();
+    std::atomic<bool> fast_b_fallback{false};
+    RETURN_IF_FAIL(RunParallelTasks(cw, [&](size_t w) {
+      WorkerLocal& wl = locals[w];
+      const size_t cb = (nchunks * w) / cw;
+      const size_t ce = (nchunks * (w + 1)) / cw;
+      std::vector<int64_t> k_buf;
+      std::vector<uint8_t> k_nulls;
+      std::vector<int64_t> g_buf;
+      std::vector<uint8_t> g_nulls;
+      std::vector<std::vector<int64_t>> a_bufs(probe_agg_indices.size());
+      std::vector<std::vector<uint8_t>> a_nulls(probe_agg_indices.size());
+      std::vector<DecodedIntColumnView> a_views(probe_agg_indices.size());
+      const uint32_t* dslots = dense_slots.data();
+      const uint64_t* ccnt = collapsed_cnt.data();
+      const AggSlotState* caggs = collapsed_aggs.data();
+      for (size_t ci = cb;
+           ci < ce && !fast_b_fallback.load(std::memory_order_relaxed); ++ci) {
+        const ColumnarChunk& ch = chunks[ci];
+        if (ch.rows == 0) {
+          continue;
+        }
+        const DecodedIntColumnView kv = DecodeIntColumnChunk(
+            ch.columns[probe_key_col], ch.rows, key_type, &k_buf, &k_nulls);
+        const DecodedIntColumnView gv =
+            DecodeIntColumnChunk(ch.columns[single_gk_col], ch.rows,
+                                 single_gk_type, &g_buf, &g_nulls);
+        if (!kv.ok || !gv.ok) {
+          fast_b_fallback.store(true, std::memory_order_relaxed);
+          return;
+        }
+        if (kv.all_null) {
+          continue;
+        }
+        for (size_t pa = 0; pa < probe_agg_indices.size(); ++pa) {
+          const slot_t ai = probe_agg_indices[pa];
+          if (fusion->count_star[ai]) {
+            continue;
           }
-
-          // Locate target group accumulators.
+          a_views[pa] = DecodeIntColumnChunk(ch.columns[agg_local_col[ai]],
+                                             ch.rows, ValueType::kInt64,
+                                             &a_bufs[pa], &a_nulls[pa]);
+          if (!a_views[pa].ok) {
+            fast_b_fallback.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        for (size_t ri = 0; ri < ch.rows; ++ri) {
+          if (kv.nulls != nullptr && kv.nulls[ri] != 0) {
+            continue;
+          }
+          const int64_t k = kv.is_const ? kv.const_val : kv.values[ri];
+          const uint64_t off =
+              static_cast<uint64_t>(k) - static_cast<uint64_t>(dense_min);
+          if (off >= dense_span) {
+            continue;
+          }
+          const uint32_t sid = dslots[off];
+          if (sid == kAbsentSlot) {
+            continue;
+          }
+          const uint64_t weight = ccnt[sid];
+          wl.matched_comparisons += weight;
           AggSlotState* dst_aggs = nullptr;
-          if (n_gkeys == 0) {
-            wl.has_scalar = true;
-            dst_aggs = wl.scalar_aggs.data();
+          if (gv.all_null || (gv.nulls != nullptr && gv.nulls[ri] != 0)) {
+            if (wl.null_group_idx == kAbsentSlot) {
+              wl.null_group_idx = static_cast<uint32_t>(wl.group_keys.size());
+              wl.group_keys.push_back({Value()});
+              wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+            }
+            dst_aggs = wl.flat_group_aggs.data() +
+                       (static_cast<size_t>(wl.null_group_idx) * n_aggs);
           } else {
-            bool populated_combined = false;
-            auto ensure_combined = [&]() {
-              if (!populated_combined) {
+            const int64_t iv = gv.is_const ? gv.const_val : gv.values[ri];
+            uint32_t gid = kAbsentSlot;
+            if (iv >= 0 && iv < kDirectGroupKeyLimit) {
+              gid = wl.direct_gid[static_cast<size_t>(iv)];
+              if (gid == kAbsentSlot) {
+                gid = static_cast<uint32_t>(wl.group_keys.size());
+                wl.direct_gid[static_cast<size_t>(iv)] = gid;
+                wl.group_keys.push_back({single_gk_type == ValueType::kDate
+                                             ? Value::DateFromDays(iv)
+                                             : Value(iv)});
+                wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+              }
+            } else if (const uint32_t* found = wl.int_map.Find(iv)) {
+              gid = *found;
+            } else {
+              gid = static_cast<uint32_t>(wl.group_keys.size());
+              *wl.int_map.TryEmplace(iv) = gid;
+              wl.group_keys.push_back({single_gk_type == ValueType::kDate
+                                           ? Value::DateFromDays(iv)
+                                           : Value(iv)});
+              wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+            }
+            dst_aggs =
+                wl.flat_group_aggs.data() + (static_cast<size_t>(gid) * n_aggs);
+          }
+          for (size_t pa = 0; pa < probe_agg_indices.size(); ++pa) {
+            const slot_t ai = probe_agg_indices[pa];
+            AggSlotState& dst = dst_aggs[ai];
+            if (fusion->count_star[ai]) {
+              dst.count += weight;
+              continue;
+            }
+            const auto& av = a_views[pa];
+            if (av.all_null || (av.nulls != nullptr && av.nulls[ri] != 0)) {
+              continue;
+            }
+            const int64_t v = av.is_const ? av.const_val : av.values[ri];
+            dst.numeric_mode = 1;
+            dst.count += weight;
+            const platform::Int128 delta =
+                static_cast<platform::Int128>(v) *
+                static_cast<platform::Int128>(weight);
+            dst.sum_i128 += delta;
+            if (v >= 0) {
+              dst.pos_i128 += delta;
+            } else {
+              dst.neg_i128 += delta;
+            }
+          }
+          if (n_build_aggs > 0) {
+            const size_t base = static_cast<size_t>(sid) * n_build_aggs;
+            for (size_t ba = 0; ba < n_build_aggs; ++ba) {
+              const AggSlotState& src = caggs[base + ba];
+              if (src.count == 0) {
+                continue;
+              }
+              if (src.numeric_mode != 1) {
+                fast_b_fallback.store(true, std::memory_order_relaxed);
+                return;
+              }
+              AggSlotState& dst = dst_aggs[build_agg_indices[ba]];
+              dst.numeric_mode = 1;
+              dst.count += src.count;
+              dst.sum_i128 += src.sum_i128;
+              dst.pos_i128 += src.pos_i128;
+              dst.neg_i128 += src.neg_i128;
+            }
+          }
+        }
+      }
+    }));
+    if (!fast_b_fallback.load(std::memory_order_relaxed)) {
+      fast_phase_b_done = true;
+    } else {
+      for (WorkerLocal& wl : locals) {
+        wl.group_keys.clear();
+        wl.flat_group_aggs.clear();
+        wl.int_map = FlatIntKeyMap<uint32_t>();
+        wl.null_group_idx = kAbsentSlot;
+        wl.matched_comparisons = 0;
+        std::fill(wl.direct_gid.begin(), wl.direct_gid.end(), kAbsentSlot);
+      }
+    }
+  }
+
+  if (!fast_phase_b_done)
+    RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
+        probe_rel, workers, [&](size_t w, auto&& iter_fn) {
+          WorkerLocal& wl = locals[w];
+          Row combined_scratch(std::vector<Value>(left_width + right_width));
+          std::vector<Value> gk_vals(n_gkeys);
+          const size_t probe_offset = probe_is_left ? 0 : left_width;
+          const size_t build_offset = probe_is_left ? left_width : 0;
+          const size_t probe_width = probe_rel.schema.ColumnCount();
+          Value probe_key_tmp;
+          Value group_str_tmp;
+          Value agg_val_tmp;
+
+          iter_fn([&](const ColumnarChunk* chunk, const Row* probe_row,
+                      size_t ri) -> bool {
+            uint64_t weight = 1;
+            uint32_t sid = kAbsentSlot;
+            bool key_invalid = false;
+            int64_t matched_int = 0;
+            std::string_view matched_str;
+            const bool matched = lookup_build_slot(
+                chunk, probe_row, ri, &probe_key_tmp, &matched_str,
+                &matched_int, &weight, &sid, &key_invalid);
+            if (key_invalid) {
+              wl.invalid = true;
+              return false;
+            }
+            if (!matched) {
+              if (join_type == JoinType::kInner) {
+                return true;
+              }
+              weight = 1;
+            } else {
+              wl.matched_comparisons += weight;
+            }
+
+            // Locate target group accumulators.
+            AggSlotState* dst_aggs = nullptr;
+            if (n_gkeys == 0) {
+              wl.has_scalar = true;
+              dst_aggs = wl.scalar_aggs.data();
+            } else {
+              bool populated_combined = false;
+              auto ensure_combined = [&]() {
+                if (!populated_combined) {
+                  if (probe_row != nullptr) {
+                    for (size_t c = 0; c < probe_row->Count(); ++c) {
+                      combined_scratch.values_[probe_offset + c] =
+                          (*probe_row)[c];
+                    }
+                  } else {
+                    for (size_t c = 0; c < probe_width; ++c) {
+                      chunk->columns[c].WriteValueInto(
+                          ri, &combined_scratch.values_[probe_offset + c]);
+                    }
+                  }
+                  if (matched) {
+                    combined_scratch.values_[build_offset + build_key_col] =
+                        is_int_join_key
+                            ? (key_type == ValueType::kDate
+                                   ? Value::DateFromDays(matched_int)
+                                   : Value(matched_int))
+                            : Value(std::string(matched_str));
+                  }
+                  populated_combined = true;
+                }
+              };
+              if (single_int_group_key) {
+                int64_t iv = 0;
+                bool ginv = false;
+                if (!ReadIntKeyFromEntry(chunk, probe_row, ri, single_gk_col,
+                                         single_gk_type, &iv, &ginv)) {
+                  if (ginv) {
+                    wl.invalid = true;
+                    return false;
+                  }
+                  if (wl.null_group_idx == kAbsentSlot) {
+                    wl.null_group_idx =
+                        static_cast<uint32_t>(wl.group_keys.size());
+                    wl.group_keys.push_back({Value()});
+                    wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                  }
+                  dst_aggs = wl.flat_group_aggs.data() +
+                             (static_cast<size_t>(wl.null_group_idx) * n_aggs);
+                } else {
+                  uint32_t gid = kAbsentSlot;
+                  if (iv >= 0 && iv < kDirectGroupKeyLimit) {
+                    gid = wl.direct_gid[static_cast<size_t>(iv)];
+                    if (gid == kAbsentSlot) {
+                      gid = static_cast<uint32_t>(wl.group_keys.size());
+                      wl.direct_gid[static_cast<size_t>(iv)] = gid;
+                      wl.group_keys.push_back(
+                          {single_gk_type == ValueType::kDate
+                               ? Value::DateFromDays(iv)
+                               : Value(iv)});
+                      wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                    }
+                  } else if (const uint32_t* found = wl.int_map.Find(iv)) {
+                    gid = *found;
+                  } else {
+                    gid = static_cast<uint32_t>(wl.group_keys.size());
+                    *wl.int_map.TryEmplace(iv) = gid;
+                    wl.group_keys.push_back({single_gk_type == ValueType::kDate
+                                                 ? Value::DateFromDays(iv)
+                                                 : Value(iv)});
+                    wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                  }
+                  dst_aggs = wl.flat_group_aggs.data() +
+                             (static_cast<size_t>(gid) * n_aggs);
+                }
+              } else if (single_pack7_group_key) {
+                std::string_view sv;
+                bool ginv = false;
+                if (!ReadStringKeyFromEntry(chunk, probe_row, ri, single_gk_col,
+                                            &sv, &group_str_tmp, &ginv)) {
+                  if (ginv) {
+                    wl.invalid = true;
+                    return false;
+                  }
+                  if (wl.null_group_idx == kAbsentSlot) {
+                    wl.null_group_idx =
+                        static_cast<uint32_t>(wl.group_keys.size());
+                    wl.group_keys.push_back({Value()});
+                    wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                  }
+                  dst_aggs = wl.flat_group_aggs.data() +
+                             (static_cast<size_t>(wl.null_group_idx) * n_aggs);
+                } else {
+                  uint32_t gid = kAbsentSlot;
+                  if (auto p7 = PackShortString7(sv)) {
+                    const auto pk = std::bit_cast<int64_t>(*p7);
+                    if (const uint32_t* found = wl.pack7_map.Find(pk)) {
+                      gid = *found;
+                    } else {
+                      gid = static_cast<uint32_t>(wl.group_keys.size());
+                      *wl.pack7_map.TryEmplace(pk) = gid;
+                      Value owned{std::string(sv)};
+                      wl.group_keys.push_back({std::move(owned)});
+                      wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                    }
+                  } else {
+                    if (auto it = wl.str_map.find(sv); it != wl.str_map.end()) {
+                      gid = it->second;
+                    } else {
+                      gid = static_cast<uint32_t>(wl.group_keys.size());
+                      wl.str_map.emplace(std::string(sv), gid);
+                      Value owned{std::string(sv)};
+                      wl.group_keys.push_back({std::move(owned)});
+                      wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                    }
+                  }
+                  dst_aggs = wl.flat_group_aggs.data() +
+                             (static_cast<size_t>(gid) * n_aggs);
+                }
+              } else {
+                ensure_combined();
+                for (size_t k = 0; k < n_gkeys; ++k) {
+                  if (direct_group_probe_cols[k].has_value()) {
+                    ReadColValueOrRow(chunk, probe_row, ri,
+                                      *direct_group_probe_cols[k], &gk_vals[k]);
+                  } else {
+                    StatusOr<Value> kv_or =
+                        key_programs[k].TryEvaluateRow(combined_scratch);
+                    if (!kv_or.HasValue()) {
+                      wl.error = kv_or.GetStatus();
+                      return false;
+                    }
+                    gk_vals[k] = kv_or.MoveValue();
+                  }
+                  if (gk_vals[k].IsCaseInsensitive() ||
+                      gk_vals[k].IsInterval()) {
+                    wl.invalid = true;
+                    return false;
+                  }
+                }
+                std::string enc = EncodeKeyTuple(gk_vals);
+                auto [it, inserted] = wl.str_map.emplace(
+                    std::move(enc),
+                    static_cast<uint32_t>(wl.group_keys.size()));
+                if (inserted) {
+                  std::vector<Value> owned_keys = gk_vals;
+                  for (Value& v : owned_keys) {
+                    if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
+                        !v.value.varchar_value.empty()) {
+                      v.owned_data.assign(v.value.varchar_value);
+                      v.value.varchar_value = v.owned_data;
+                    }
+                  }
+                  wl.group_keys.push_back(std::move(owned_keys));
+                  wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
+                }
+                dst_aggs = wl.flat_group_aggs.data() +
+                           (static_cast<size_t>(it->second) * n_aggs);
+              }
+
+              if (wl.group_keys.size() > wl.charged_groups) {
+                const size_t new_groups =
+                    wl.group_keys.size() - wl.charged_groups;
+                const size_t batch = std::max<size_t>(new_groups, 64);
+                size_t batch_bytes = 0;
+                if (__builtin_mul_overflow(batch, per_worker_group_bytes,
+                                           &batch_bytes) ||
+                    !wl.charge.TryAdd(batch_bytes)) {
+                  wl.invalid = true;
+                  return false;
+                }
+                wl.charged_groups += batch;
+              }
+
+              // For non-direct probe agg expressions, ensure combined_scratch.
+              if (has_non_direct_probe_agg) {
+                ensure_combined();
+              }
+            }
+
+            // Accumulate probe aggregates weighted by `weight`.
+            for (const slot_t ai : probe_agg_indices) {
+              if (fusion->count_star[ai]) {
+                if (!AddCheckedCount(&dst_aggs[ai], weight)) {
+                  wl.invalid = true;
+                  return false;
+                }
+                continue;
+              }
+              if (agg_direct_col[ai]) {
+                if (!AddEntryCellWithWeight(&dst_aggs[ai], agg_kinds[ai], chunk,
+                                            probe_row, ri, agg_local_col[ai],
+                                            weight)) {
+                  wl.invalid = true;
+                  return false;
+                }
+              } else {
                 if (probe_row != nullptr) {
                   for (size_t c = 0; c < probe_row->Count(); ++c) {
                     combined_scratch.values_[probe_offset + c] =
@@ -2163,218 +2779,36 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                         ri, &combined_scratch.values_[probe_offset + c]);
                   }
                 }
-                if (matched) {
-                  combined_scratch.values_[build_offset + build_key_col] =
-                      is_int_join_key ? (key_type == ValueType::kDate
-                                             ? Value::DateFromDays(matched_int)
-                                             : Value(matched_int))
-                                      : Value(std::string(matched_str));
-                }
-                populated_combined = true;
-              }
-            };
-            if (single_int_group_key) {
-              int64_t iv = 0;
-              bool ginv = false;
-              if (!ReadIntKeyFromEntry(chunk, probe_row, ri, single_gk_col,
-                                       single_gk_type, &iv, &ginv)) {
-                if (ginv) {
-                  wl.invalid = true;
+                StatusOr<Value> av =
+                    child_programs[ai].TryEvaluateRow(combined_scratch);
+                if (!av.HasValue()) {
+                  wl.error = av.GetStatus();
                   return false;
                 }
-                if (wl.null_group_idx == kAbsentSlot) {
-                  wl.null_group_idx =
-                      static_cast<uint32_t>(wl.group_keys.size());
-                  wl.group_keys.push_back({Value()});
-                  wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-                }
-                dst_aggs = wl.flat_group_aggs.data() +
-                           (static_cast<size_t>(wl.null_group_idx) * n_aggs);
-              } else {
-                uint32_t gid = kAbsentSlot;
-                if (iv >= 0 && iv < kDirectGroupKeyLimit) {
-                  gid = wl.direct_gid[static_cast<size_t>(iv)];
-                  if (gid == kAbsentSlot) {
-                    gid = static_cast<uint32_t>(wl.group_keys.size());
-                    wl.direct_gid[static_cast<size_t>(iv)] = gid;
-                    wl.group_keys.push_back({single_gk_type == ValueType::kDate
-                                                 ? Value::DateFromDays(iv)
-                                                 : Value(iv)});
-                    wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-                  }
-                } else if (const uint32_t* found = wl.int_map.Find(iv)) {
-                  gid = *found;
-                } else {
-                  gid = static_cast<uint32_t>(wl.group_keys.size());
-                  *wl.int_map.TryEmplace(iv) = gid;
-                  wl.group_keys.push_back({single_gk_type == ValueType::kDate
-                                               ? Value::DateFromDays(iv)
-                                               : Value(iv)});
-                  wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-                }
-                dst_aggs = wl.flat_group_aggs.data() +
-                           (static_cast<size_t>(gid) * n_aggs);
-              }
-            } else if (single_pack7_group_key) {
-              std::string_view sv;
-              bool ginv = false;
-              if (!ReadStringKeyFromEntry(chunk, probe_row, ri, single_gk_col,
-                                          &sv, &group_str_tmp, &ginv)) {
-                if (ginv) {
-                  wl.invalid = true;
-                  return false;
-                }
-                if (wl.null_group_idx == kAbsentSlot) {
-                  wl.null_group_idx =
-                      static_cast<uint32_t>(wl.group_keys.size());
-                  wl.group_keys.push_back({Value()});
-                  wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-                }
-                dst_aggs = wl.flat_group_aggs.data() +
-                           (static_cast<size_t>(wl.null_group_idx) * n_aggs);
-              } else {
-                uint32_t gid = kAbsentSlot;
-                if (auto p7 = PackShortString7(sv)) {
-                  const auto pk = std::bit_cast<int64_t>(*p7);
-                  if (const uint32_t* found = wl.pack7_map.Find(pk)) {
-                    gid = *found;
-                  } else {
-                    gid = static_cast<uint32_t>(wl.group_keys.size());
-                    *wl.pack7_map.TryEmplace(pk) = gid;
-                    Value owned{std::string(sv)};
-                    wl.group_keys.push_back({std::move(owned)});
-                    wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-                  }
-                } else {
-                  if (auto it = wl.str_map.find(sv); it != wl.str_map.end()) {
-                    gid = it->second;
-                  } else {
-                    gid = static_cast<uint32_t>(wl.group_keys.size());
-                    wl.str_map.emplace(std::string(sv), gid);
-                    Value owned{std::string(sv)};
-                    wl.group_keys.push_back({std::move(owned)});
-                    wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-                  }
-                }
-                dst_aggs = wl.flat_group_aggs.data() +
-                           (static_cast<size_t>(gid) * n_aggs);
-              }
-            } else {
-              ensure_combined();
-              for (size_t k = 0; k < n_gkeys; ++k) {
-                if (direct_group_probe_cols[k].has_value()) {
-                  ReadColValueOrRow(chunk, probe_row, ri,
-                                    *direct_group_probe_cols[k], &gk_vals[k]);
-                } else {
-                  StatusOr<Value> kv_or =
-                      key_programs[k].TryEvaluateRow(combined_scratch);
-                  if (!kv_or.HasValue()) {
-                    wl.error = kv_or.GetStatus();
-                    return false;
-                  }
-                  gk_vals[k] = kv_or.MoveValue();
-                }
-                if (gk_vals[k].IsCaseInsensitive() || gk_vals[k].IsInterval()) {
+                agg_val_tmp = av.MoveValue();
+                if (!AddValueWithWeight(&dst_aggs[ai], agg_kinds[ai],
+                                        agg_val_tmp, weight)) {
                   wl.invalid = true;
                   return false;
                 }
               }
-              std::string enc = EncodeKeyTuple(gk_vals);
-              auto [it, inserted] = wl.str_map.emplace(
-                  std::move(enc), static_cast<uint32_t>(wl.group_keys.size()));
-              if (inserted) {
-                std::vector<Value> owned_keys = gk_vals;
-                for (Value& v : owned_keys) {
-                  if (v.type == ValueType::kVarChar && v.owned_data.empty() &&
-                      !v.value.varchar_value.empty()) {
-                    v.owned_data.assign(v.value.varchar_value);
-                    v.value.varchar_value = v.owned_data;
-                  }
-                }
-                wl.group_keys.push_back(std::move(owned_keys));
-                wl.flat_group_aggs.resize(wl.group_keys.size() * n_aggs);
-              }
-              dst_aggs = wl.flat_group_aggs.data() +
-                         (static_cast<size_t>(it->second) * n_aggs);
             }
-
-            if (wl.group_keys.size() > wl.charged_groups) {
-              const size_t new_groups =
-                  wl.group_keys.size() - wl.charged_groups;
-              const size_t batch = std::max<size_t>(new_groups, 64);
-              size_t batch_bytes = 0;
-              if (__builtin_mul_overflow(batch, per_worker_group_bytes,
-                                         &batch_bytes) ||
-                  !wl.charge.TryAdd(batch_bytes)) {
-                wl.invalid = true;
-                return false;
-              }
-              wl.charged_groups += batch;
-            }
-
-            // For non-direct probe agg expressions, ensure combined_scratch.
-            if (has_non_direct_probe_agg) {
-              ensure_combined();
-            }
-          }
-
-          // Accumulate probe aggregates weighted by `weight`.
-          for (const slot_t ai : probe_agg_indices) {
-            if (fusion->count_star[ai]) {
-              if (!AddCheckedCount(&dst_aggs[ai], weight)) {
-                wl.invalid = true;
-                return false;
-              }
-              continue;
-            }
-            if (agg_direct_col[ai]) {
-              if (!AddEntryCellWithWeight(&dst_aggs[ai], agg_kinds[ai], chunk,
-                                          probe_row, ri, agg_local_col[ai],
-                                          weight)) {
-                wl.invalid = true;
-                return false;
-              }
-            } else {
-              if (probe_row != nullptr) {
-                for (size_t c = 0; c < probe_row->Count(); ++c) {
-                  combined_scratch.values_[probe_offset + c] = (*probe_row)[c];
-                }
-              } else {
-                for (size_t c = 0; c < probe_width; ++c) {
-                  chunk->columns[c].WriteValueInto(
-                      ri, &combined_scratch.values_[probe_offset + c]);
+            // Accumulate matched build-side aggregates (once per matched key
+            // lookup).
+            if (matched && n_build_aggs > 0) {
+              const size_t base = sid * n_build_aggs;
+              for (size_t ba = 0; ba < n_build_aggs; ++ba) {
+                const slot_t ai = build_agg_indices[ba];
+                if (!MergeAggSlot(&dst_aggs[ai], collapsed_aggs[base + ba],
+                                  agg_kinds[ai], 1)) {
+                  wl.invalid = true;
+                  return false;
                 }
               }
-              StatusOr<Value> av =
-                  child_programs[ai].TryEvaluateRow(combined_scratch);
-              if (!av.HasValue()) {
-                wl.error = av.GetStatus();
-                return false;
-              }
-              agg_val_tmp = av.MoveValue();
-              if (!AddValueWithWeight(&dst_aggs[ai], agg_kinds[ai], agg_val_tmp,
-                                      weight)) {
-                wl.invalid = true;
-                return false;
-              }
             }
-          }
-          // Accumulate matched build-side aggregates (once per matched key
-          // lookup).
-          if (matched && n_build_aggs > 0) {
-            const size_t base = sid * n_build_aggs;
-            for (size_t ba = 0; ba < n_build_aggs; ++ba) {
-              const slot_t ai = build_agg_indices[ba];
-              if (!MergeAggSlot(&dst_aggs[ai], collapsed_aggs[base + ba],
-                                agg_kinds[ai], 1)) {
-                wl.invalid = true;
-                return false;
-              }
-            }
-          }
-          return true;
-        });
-      }));
+            return true;
+          });
+        }));
 
   uint64_t total_comparisons = 0;
   for (const WorkerLocal& wl : locals) {

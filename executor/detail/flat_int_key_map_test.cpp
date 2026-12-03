@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <set>
 #include <thread>
 #include <vector>
@@ -111,6 +112,69 @@ TEST(FlatIntKeyMapTest, ForEachOnEmptyMapVisitsNothing) {
   size_t visited = 0;
   map.ForEach([&](int64_t, int64_t) { ++visited; });
   EXPECT_EQ(visited, 0U);
+}
+
+TEST(FlatIntKeyMapTest, TryEmplaceExistingKeyAtLoadBoundaryDoesNotGrow) {
+  relational_detail::FlatIntKeyMap<uint32_t> map;
+  for (int64_t k = 0; k < 11; ++k) {
+    bool inserted = false;
+    *map.TryEmplace(k, &inserted) = static_cast<uint32_t>(k);
+    ASSERT_TRUE(inserted);
+  }
+  const size_t bytes_before = map.AllocatedBytes();
+
+  bool inserted = true;
+  uint32_t* val = map.TryEmplace(5, &inserted);
+
+  ASSERT_NE(val, nullptr);
+  EXPECT_FALSE(inserted);
+  EXPECT_EQ(*val, 5U);
+  EXPECT_EQ(map.Size(), 11U);
+  EXPECT_EQ(map.AllocatedBytes(), bytes_before);
+}
+
+namespace {
+struct ThrowingValue {
+  static inline bool armed = false;
+  int64_t payload{0};
+  ThrowingValue() {
+    if (armed) {
+      throw std::bad_alloc();
+    }
+  }
+  explicit ThrowingValue(int64_t v) noexcept : payload(v) {}
+  ThrowingValue(ThrowingValue&&) noexcept = default;
+  ThrowingValue& operator=(ThrowingValue&&) noexcept = default;
+  ThrowingValue(const ThrowingValue&) = default;
+  ThrowingValue& operator=(const ThrowingValue&) = default;
+};
+}  // namespace
+
+TEST(FlatIntKeyMapTest, GrowToFailurePreservesExistingEntries) {
+  ThrowingValue::armed = false;
+  relational_detail::FlatIntKeyMap<ThrowingValue> map;
+  for (int64_t k = 0; k < 11; ++k) {
+    bool inserted = false;
+    map.TryEmplace(k, &inserted)->payload = k * 10;
+    ASSERT_TRUE(inserted);
+  }
+
+  ThrowingValue::armed = true;
+  EXPECT_THROW((void)map.TryEmplace(11), std::bad_alloc);
+  ThrowingValue::armed = false;
+
+  EXPECT_EQ(map.Size(), 11U);
+  size_t visited = 0;
+  map.ForEach([&](int64_t k, const ThrowingValue& v) {
+    EXPECT_EQ(v.payload, k * 10);
+    ++visited;
+  });
+  EXPECT_EQ(visited, 11U);
+  for (int64_t k = 0; k < 11; ++k) {
+    const ThrowingValue* found = map.Find(k);
+    ASSERT_NE(found, nullptr) << "key " << k;
+    EXPECT_EQ(found->payload, k * 10);
+  }
 }
 
 TEST(FlatIntSetTest, ConcurrentInsertPublishesAtomicBounds) {

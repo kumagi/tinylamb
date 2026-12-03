@@ -276,6 +276,60 @@ class ClickHouseTest(unittest.TestCase):
         finally:
             urllib.request.urlopen = original
 
+    def test_load_streams_csv_without_holding_full_copies(self):
+        import tracemalloc
+        import urllib.request
+
+        engine = self._engine()
+        table = ab.Table("t", [ab.Column("a", "I", False), ab.Column("b", "S", False)], 0)
+        seen = {"len": 0, "head": b"", "content_length": None}
+
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b""
+
+        def fake_urlopen(request, timeout=None):
+            seen["content_length"] = int(request.get_header("Content-length"))
+            stream = request.data
+            self.assertFalse(isinstance(stream, (bytes, bytearray)))
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if not seen["head"]:
+                    seen["head"] = chunk[:48]
+                seen["len"] += len(chunk)
+            return Response()
+
+        with tempfile.TemporaryDirectory() as directory:
+            csv_path = Path(directory) / "big.csv"
+            block = b"1,hello\n" * (1024 * 16)  # 128 KiB
+            with csv_path.open("wb") as handle:
+                for _ in range(128):  # 16 MiB
+                    handle.write(block)
+            expected_prefix = b"INSERT INTO bench.t FORMAT CSV\n"
+            expected_len = len(expected_prefix) + csv_path.stat().st_size
+
+            original = urllib.request.urlopen
+            urllib.request.urlopen = fake_urlopen
+            tracemalloc.start()
+            try:
+                engine.load(table, csv_path)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+                urllib.request.urlopen = original
+
+            self.assertEqual(seen["len"], expected_len)
+            self.assertEqual(seen["content_length"], expected_len)
+            self.assertTrue(seen["head"].startswith(expected_prefix + b"1,hello\n"))
+            # Peak Python heap must stay far below a single 16 MiB file copy.
+            self.assertLess(peak, 2 * 1024 * 1024)
+
     def test_readiness_and_setup_use_default_database(self):
         engine = self._engine()
         seen = []

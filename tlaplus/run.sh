@@ -118,9 +118,10 @@ for name in "${TARGETS[@]}"; do
      ! grep -qE "(Invariant|Action property) ${EXPECT_INV[$name]} is violated" "$log"; then
     inv_ok=0
   fi
+  dest="out/$name.log"
   log_ok=1
-  if ! mv -f "$log" "out/$name.log"; then
-    echo "failed to publish TLC log to out/$name.log (preserved at $log)" >&2
+  if [[ -d "$dest" ]] || ! mv -fT "$log" "$dest"; then
+    echo "failed to publish TLC log to $dest (preserved at $log)" >&2
     log_ok=0
     preserve_run_dir=1
   fi

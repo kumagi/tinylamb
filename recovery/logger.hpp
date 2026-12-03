@@ -378,11 +378,13 @@ class Logger final {
   alignas(64) std::atomic<lsn_t> ring_floor_lsn_{0};
   // P424/473: leaf shared mutex synchronizing ring-buffer writes in AddLog
   // (pre-roll memset and payload memcpy) and TruncateTo against concurrent
-  // reads in TryCopyBuffered. Writers take a unique_lock only around the
-  // non-blocking ring mutation + buffered_lsn_ update (never while waiting on
-  // work_cv_ or disk I/O); TryCopyBuffered uses try_lock_shared() so readers
-  // never block writers and fall back to the segment files on contention.
-  // This provides a strict happens-before edge (TSan-clean, no UB) without
+  // reads in TryCopyBuffered. Writers take a blocking unique_lock only around
+  // the non-blocking ring mutation + buffered_lsn_ update (never while waiting
+  // on work_cv_ or disk I/O); TryCopyBuffered uses try_lock_shared() so
+  // readers never block waiting on an active writer and fall back to the
+  // segment files on contention (once acquired, the shared lock is held across
+  // the short in-memory memcpy, during which a subsequent writer waits). This
+  // provides a strict happens-before edge (TSan-clean, no UB) without
   // introducing lock-order cycles.
   mutable std::shared_mutex ring_mu_;
   std::thread worker_;

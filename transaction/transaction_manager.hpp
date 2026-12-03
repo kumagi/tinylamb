@@ -1188,7 +1188,7 @@ class TransactionManager {
 
   void NotifyCatalogCommitted(uint64_t commit_ts) noexcept;
   mutable std::mutex catalog_commit_cb_mu_;
-  CatalogCommitCallback catalog_commit_cb_;
+  std::shared_ptr<const CatalogCommitCallback> catalog_commit_cb_;
 };
 
 }  // namespace tinylamb

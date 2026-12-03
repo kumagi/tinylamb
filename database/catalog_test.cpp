@@ -1589,4 +1589,37 @@ TEST_F(CatalogTest, ImplicitAbortViaPreCommitClearsThreadStatsCache) {
   ASSERT_SUCCESS(after.PreCommit());
 }
 
+TEST_F(CatalogTest, UncommittedViewDefinitionIsNotVisibleToOtherTransactions) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSERT_SUCCESS(
+        rs_->PutViewDefinition(setup, "myv", "SELECT 1 AS n", false));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  TransactionContext writer = rs_->BeginContext();
+  ASSERT_SUCCESS(rs_->PutViewDefinition(writer, "myv", "SELECT 2 AS n", true));
+  ASSERT_SUCCESS(
+      rs_->PutViewDefinition(writer, "uncommitted_v", "SELECT 9 AS n", false));
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, writer_def,
+                        rs_->GetViewDefinition(writer, "myv"));
+  EXPECT_EQ(writer_def, "SELECT 2 AS n");
+
+  TransactionContext reader = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::string, reader_def,
+                        rs_->GetViewDefinition(reader, "myv"));
+  EXPECT_EQ(reader_def, "SELECT 1 AS n");
+  EXPECT_EQ(rs_->GetViewDefinition(reader, "uncommitted_v").GetStatus(),
+            Status::kNotExists);
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, reader_names,
+                        rs_->ListViewDefinitions(reader));
+  EXPECT_NE(std::ranges::find(reader_names, "myv"), reader_names.end());
+  EXPECT_EQ(std::ranges::find(reader_names, "uncommitted_v"),
+            reader_names.end());
+  ASSERT_SUCCESS(reader.PreCommit());
+
+  ASSERT_SUCCESS(writer.Abort());
+}
+
 }  // namespace tinylamb

@@ -6234,5 +6234,165 @@ TEST(ColumnarTlcsFastPathTest,
   EXPECT_FALSE(bm::DiscretePercentileIndex(0, 50, 100).has_value());
 }
 
+TEST(ColumnarTlcsFastPathTest, ExtremeInt64SpanCountDistinctDoesNotWrap) {
+  const std::string prefix = "tlcs_extreme_span_" + RandomString();
+  const int64_t kMin = std::numeric_limits<int64_t>::min();
+  const int64_t kMax = std::numeric_limits<int64_t>::max();
+  Schema schema("extreme_span", {Column("k_small", ValueType::kInt64),
+                                 Column("k_wide", ValueType::kInt64),
+                                 Column("tag", ValueType::kVarChar),
+                                 Column("d", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "extreme_span").MoveValue();
+    const std::vector<Row> rows = {
+        Row({Value(int64_t{1}), Value(kMin), Value("a"), Value(kMin)}),
+        Row({Value(int64_t{1}), Value(kMin), Value("a"), Value(kMax)}),
+        Row({Value(int64_t{1}), Value(kMin), Value("a"), Value(int64_t{0})}),
+        Row({Value(int64_t{2}), Value(kMax), Value("b"), Value(kMin)}),
+        Row({Value(int64_t{2}), Value(kMax), Value("b"), Value(kMax)}),
+        Row({Value(int64_t{2}), Value(kMax), Value(""), Value(int64_t{7})}),
+    };
+    for (const Row& row : rows) {
+      ASSERT_TRUE(table.Insert(context.txn_, row).HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "extreme_span"),
+              Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto q04 =
+      RunSql(&engine, &context, "SELECT COUNT(DISTINCT d) FROM extreme_span");
+  const auto q08_d = RunSql(&engine, &context,
+                            "SELECT k_small, COUNT(DISTINCT d) FROM "
+                            "extreme_span GROUP BY k_small ORDER BY k_small");
+  const auto q08_k = RunSql(&engine, &context,
+                            "SELECT k_wide, COUNT(DISTINCT d) FROM "
+                            "extreme_span GROUP BY k_wide ORDER BY k_wide");
+  const auto q10 = RunSql(&engine, &context,
+                          "SELECT tag, COUNT(DISTINCT d) FROM extreme_span "
+                          "WHERE tag <> '' GROUP BY tag ORDER BY tag");
+  const auto q09 = RunSql(
+      &engine, &context,
+      "SELECT tag, COUNT(*) AS c, COUNT(DISTINCT d) AS dc FROM extreme_span "
+      "GROUP BY tag ORDER BY c DESC, tag ASC LIMIT 2");
+
+  EXPECT_EQ(q04, (std::vector<Row>{Row({Value(int64_t{4})})}));
+  EXPECT_EQ(q08_d, (std::vector<Row>{
+                       Row({Value(int64_t{1}), Value(int64_t{3})}),
+                       Row({Value(int64_t{2}), Value(int64_t{3})}),
+                   }));
+  EXPECT_EQ(q08_k, (std::vector<Row>{
+                       Row({Value(kMin), Value(int64_t{3})}),
+                       Row({Value(kMax), Value(int64_t{3})}),
+                   }));
+  EXPECT_EQ(q10, (std::vector<Row>{
+                     Row({Value("a"), Value(int64_t{3})}),
+                     Row({Value("b"), Value(int64_t{2})}),
+                 }));
+  EXPECT_EQ(q09, (std::vector<Row>{
+                     Row({Value("a"), Value(int64_t{3}), Value(int64_t{3})}),
+                     Row({Value("b"), Value(int64_t{2}), Value(int64_t{2})}),
+                 }));
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     FastPathsRespectContainsPrechecksLikePredicates) {
+  const std::string prefix = "tlcs_like_guard_" + RandomString();
+  Schema schema(
+      "like_guard",
+      {Column("k", ValueType::kInt64), Column("s1", ValueType::kVarChar),
+       Column("s2", ValueType::kVarChar), Column("d", ValueType::kInt64),
+       Column("v", ValueType::kDouble)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "like_guard").MoveValue();
+    for (int64_t i = 0; i < 40; ++i) {
+      const bool keep = (i % 4 == 0);
+      const char* s1 = keep ? "xx_keep_yy" : "xx_drop_yy";
+      const char* s2 = (i % 2 == 0) ? "g0" : "g1";
+      ASSERT_TRUE(
+          table
+              .Insert(context.txn_, Row({Value(i % 2), Value(s1), Value(s2),
+                                         Value(i % 10), Value(1.5)}))
+              .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "like_guard"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto q10_like = RunSql(
+      &engine, &context,
+      "SELECT s1, COUNT(DISTINCT d) FROM like_guard WHERE s1 LIKE '%keep%' "
+      "GROUP BY s1 ORDER BY s1");
+  const auto q13_like = RunSql(
+      &engine, &context,
+      "SELECT k, SUM(v), COUNT(*) FROM like_guard WHERE s1 LIKE '%keep%' "
+      "GROUP BY k ORDER BY k");
+  const auto two_key_like =
+      RunSql(&engine, &context,
+             "SELECT s1, s2, SUM(v) FROM like_guard WHERE s1 LIKE '%keep%' "
+             "GROUP BY s1, s2 ORDER BY s1, s2");
+
+  EXPECT_EQ(q10_like,
+            (std::vector<Row>{Row({Value("xx_keep_yy"), Value(int64_t{5})})}));
+  EXPECT_EQ(q13_like, (std::vector<Row>{Row({Value(int64_t{0}), Value(15.0),
+                                             Value(int64_t{10})})}));
+  EXPECT_EQ(
+      two_key_like,
+      (std::vector<Row>{Row({Value("xx_keep_yy"), Value("g0"), Value(15.0)})}));
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     ParallelScanPrefilterDoesNotFoldVolatilePredicate) {
+  const std::string prefix = "tlcs_volatile_pred_" + RandomString();
+  Schema schema("vol_scan", {Column("id", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "vol_scan").MoveValue();
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_TRUE(table.Insert(context.txn_, Row({Value(i)})).HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "vol_scan"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto rows =
+      RunSql(&engine, &context,
+             "SELECT COUNT(*) FROM vol_scan WHERE id = -1 OR RAND() < 0.5");
+
+  ASSERT_EQ(rows.size(), 1U);
+  const int64_t matched = rows[0][0].AsInt64();
+  EXPECT_GT(matched, 0);
+  EXPECT_LT(matched, 200);
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

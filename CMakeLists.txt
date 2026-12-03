@@ -1386,7 +1386,21 @@ add_simple_test(query/sql_join_fuzzer_test.cpp)
 add_simple_test(query/sql_aggregate_fuzzer_test.cpp)
 add_simple_test(query/sql_plan_cache_fuzzer_test.cpp)
 add_simple_test(query/sql_session_fuzzer_test.cpp)
+# Changing the corpus regenerates the parameter list and reruns gtest discovery.
+set(_ooc_corpus "${CMAKE_CURRENT_SOURCE_DIR}/query/testdata/ooc_regressions")
+file(GLOB _ooc_files CONFIGURE_DEPENDS RELATIVE "${_ooc_corpus}" "${_ooc_corpus}/*.test")
+if(NOT _ooc_files)
+    message(FATAL_ERROR "No committed OOC regressions in ${_ooc_corpus}")
+endif()
+string(JOIN "\",\n    \"" _ooc_file_literals ${_ooc_files})
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/ooc_regression_files.hpp"
+     CONTENT "constexpr char kOocCorpus[] = \"${_ooc_corpus}\";\nconstexpr const char* kOocRegressionFiles[] = {\n    \"${_ooc_file_literals}\"};\n")
 add_simple_test(query/sql_ooc_fuzzer_test.cpp)
+target_include_directories(sql_ooc_fuzzer_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
+configure_file(cmake/ooc_test_scheduling.cmake ooc_test_scheduling.cmake COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
+             "${CMAKE_CURRENT_BINARY_DIR}/ooc_test_scheduling.cmake")
 add_simple_test(query/expr_oracle_fuzzer_test.cpp)
 add_simple_test(query/sql_diff_oracle_fuzzer_test.cpp)
 add_simple_test(query/griffin_fuzzer_test.cpp)

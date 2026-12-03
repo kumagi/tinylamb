@@ -12,6 +12,10 @@
 // Files that existed before the run are never touched, and
 // TINYLAMB_KEEP_TEST_DATABASES=1 disables the sweep for debugging.
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -29,6 +33,17 @@ namespace {
 class TestDatabaseCleanup : public ::testing::Environment {
  public:
   void SetUp() override {
+#ifdef __linux__
+    // A pipe-style core_pattern ignores RLIMIT_CORE=0 on Linux. A one-byte
+    // limit suppresses the external core collector for expected death tests.
+    // Preserve explicit requests for dumps and the inherited hard limit.
+    struct rlimit core_limit{};
+    if (getrlimit(RLIMIT_CORE, &core_limit) == 0 && core_limit.rlim_cur == 0 &&
+        core_limit.rlim_max >= 1) {
+      core_limit.rlim_cur = 1;
+      (void)setrlimit(RLIMIT_CORE, &core_limit);
+    }
+#endif
     // Record existing database bases before tests run. Database::Create also
     // sees reopen operations, so its process-local registration alone cannot
     // distinguish a test-created path from a user's pre-existing database.

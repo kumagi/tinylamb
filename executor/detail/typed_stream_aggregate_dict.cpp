@@ -1,4 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <atomic>
+
 #include "common/platform/process.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
@@ -899,9 +901,13 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
       });
   const size_t workers =
       summarized ? 1 : ParallelWorkerCount(store.blocks.size());
+  const bool can_shared_atomic =
+      !summarized && distinct_dictionary == nullptr && dependent_count == 0 &&
+      domain >= 65536 && workers > 1 && numeric_inputs.size() <= 1;
+  const size_t table_copies = workers;
   // Two counters per worker/code, the result permutation and predicate mask.
   size_t bytes_per_code =
-      (workers * 2 * sizeof(uint64_t)) + sizeof(size_t) + sizeof(uint8_t) +
+      (table_copies * 2 * sizeof(uint64_t)) + sizeof(size_t) + sizeof(uint8_t) +
       (transform_key == nullptr ? 0 : (sizeof(Value) * 2) + 128);
   size_t dependent_bytes_per_code = 0;
   size_t numeric_bytes_per_code = 0;
@@ -909,7 +915,8 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
                              &dependent_bytes_per_code) ||
       __builtin_add_overflow(bytes_per_code, dependent_bytes_per_code,
                              &bytes_per_code) ||
-      __builtin_mul_overflow(numeric_inputs.size(), workers * sizeof(int64_t),
+      __builtin_mul_overflow(numeric_inputs.size(),
+                             table_copies * sizeof(int64_t),
                              &numeric_bytes_per_code) ||
       __builtin_add_overflow(bytes_per_code, numeric_bytes_per_code,
                              &bytes_per_code)) {
@@ -1044,83 +1051,30 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     Status error{Status::kSuccess};
     PagedDomainAccumulator<int64_t> sums;
   };
-  std::vector<Counts> local(workers);
-  const auto execute_worker = [&]<bool Sparse>(size_t worker) {
-    auto& state = local[worker];
-    // Paged accumulators only materialize the 4 KiB pages this worker
-    // actually touches, instead of zero-filling the whole domain per worker.
-    state.slots.Init(domain);
-
-    state.distinct.resize(bitmap_words, 0);
-    if constexpr (Sparse) {
-      const size_t begin =
-          all_encoded ? store.total_rows * worker / workers
-                      : row_base[store.blocks.size() * worker / workers];
-      const size_t end =
-          all_encoded ? store.total_rows * (worker + 1) / workers
-                      : row_base[store.blocks.size() * (worker + 1) / workers];
-      state.distinct_pairs.reserve(std::min(end - begin, pair_capacity));
-    }
-    state.sums.Init(numeric_inputs.size() * domain);
-    if (summarized) {
-      for (size_t code = 0; code < domain; ++code) {
-        if (allowed[code]) {
-          GroupSlot& slot = state.slots.At(code);
-          slot.count = dictionary.code_counts[code];
-          slot.first = dictionary.code_first_row[code];
-        }
-      }
-      return;
-    }
-    const auto observe_arguments = [&](size_t group, size_t row) {
-      if (distinct_dictionary != nullptr) {
-        const size_t code = ReadDictionaryCode(*distinct_dictionary, row);
-        // NULL is excluded from COUNT(DISTINCT), but the group itself still
-        // exists, even when all of its argument values are NULL.
-        if (code < distinct_domain) {
-          if constexpr (Sparse) {
-            if (!state.error.ok()) {
-              return;
-            }
-            const uint64_t pair =
-                (static_cast<uint64_t>(group) << distinct_code_bits) |
-                static_cast<uint64_t>(code);
-            if (state.distinct_pairs.empty() ||
-                state.distinct_pairs.back() != pair) {
-              if (state.distinct_pairs.size() == pair_capacity) {
-                SortSparseDistinctPairs(
-                    state.distinct_pairs,
-                    static_cast<unsigned>(std::bit_width(null_code)) +
-                        distinct_code_bits);
-                const auto duplicates =
-                    std::ranges::unique(state.distinct_pairs);
-                state.distinct_pairs.erase(duplicates.begin(),
-                                           duplicates.end());
-                state.error = state.runs.Add(state.distinct_pairs);
-                state.distinct_pairs.clear();
-                if (!state.error.ok()) {
-                  return;
-                }
-              }
-              state.distinct_pairs.push_back(pair);
-            }
-          } else {
-            state.distinct[(group * words_per_group) + (code / 64)] |=
-                uint64_t{1} << (code % 64);
-          }
-        }
-      }
-      for (size_t i = 0; i < numeric_inputs.size(); ++i) {
-        state.sums.At((i * domain) + group) += numeric_inputs[i][row];
-      }
-    };
-    if (all_encoded) {
-      // Evaluate predicates by code and traverse contiguous compressed columns
-      // without chasing the metadata of every row-storage page.
-      const size_t rows = dictionary.DictionaryCodeCount();
-      for (size_t row = rows * worker / workers;
-           row < rows * (worker + 1) / workers; ++row) {
-        if (!std::ranges::all_of(encoded_filters, [&](const auto& filter) {
+  struct Merged {
+    std::vector<GroupSlot> slots;
+    std::vector<uint64_t> distinct;
+    std::vector<int64_t> sums;
+  };
+  Merged merged;
+  std::vector<Counts> local;
+  const bool use_shared_atomic = can_shared_atomic && all_encoded;
+  if (use_shared_atomic) {
+    // High-cardinality dictionary domains (>=64K groups) have negligible
+    // cross-thread key collisions; accumulating directly into one shared
+    // L3-resident table via relaxed atomics avoids O(W * domain) memory
+    // replication and eliminates the worker merge pass.
+    merged.slots.resize(domain);
+    merged.sums.resize(numeric_inputs.size() * domain, 0);
+    const size_t rows = dictionary.DictionaryCodeCount();
+    const bool has_num = !numeric_inputs.empty();
+    const bool has_enc_filters = !encoded_filters.empty();
+    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+      const size_t begin = (rows * worker) / workers;
+      const size_t end = (rows * (worker + 1)) / workers;
+      for (size_t row = begin; row < end; ++row) {
+        if (has_enc_filters &&
+            !std::ranges::all_of(encoded_filters, [&](const auto& filter) {
               return filter.Matches(row);
             })) {
           continue;
@@ -1128,11 +1082,186 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         const size_t code =
             std::min<size_t>(ReadDictionaryCode(dictionary, row), null_code);
         if (allowed[code] != 0) {
-          GroupSlot& slot = state.slots.At(code);
-          if (slot.count++ == 0) {
-            slot.first = row;
+          std::atomic_ref<uint64_t>(merged.slots[code].count)
+              .fetch_add(1, std::memory_order_relaxed);
+          if (has_num) {
+            std::atomic_ref<int64_t>(merged.sums[code])
+                .fetch_add(numeric_inputs[0][row], std::memory_order_relaxed);
           }
-          observe_arguments(code, row);
+        }
+      }
+    }));
+    const size_t init_workers =
+        ParallelWorkerCount(std::max<size_t>(1, domain / 8192));
+    RETURN_IF_FAIL(RunParallelTasks(init_workers, [&](size_t worker) {
+      const size_t begin = (domain * worker) / init_workers;
+      const size_t end = (domain * (worker + 1)) / init_workers;
+      for (size_t code = begin; code < end; ++code) {
+        if (merged.slots[code].count > 0) {
+          merged.slots[code].first = code;
+        }
+      }
+    }));
+  } else {
+    local.resize(workers);
+    const auto execute_worker = [&]<bool Sparse>(size_t worker) {
+      auto& state = local[worker];
+      // Paged accumulators only materialize the 4 KiB pages this worker
+      // actually touches, instead of zero-filling the whole domain per worker.
+      state.slots.Init(domain);
+
+      state.distinct.resize(bitmap_words, 0);
+      if constexpr (Sparse) {
+        const size_t begin =
+            all_encoded ? store.total_rows * worker / workers
+                        : row_base[store.blocks.size() * worker / workers];
+        const size_t end =
+            all_encoded
+                ? store.total_rows * (worker + 1) / workers
+                : row_base[store.blocks.size() * (worker + 1) / workers];
+        state.distinct_pairs.reserve(std::min(end - begin, pair_capacity));
+      }
+      state.sums.Init(numeric_inputs.size() * domain);
+      if (summarized) {
+        for (size_t code = 0; code < domain; ++code) {
+          if (allowed[code]) {
+            GroupSlot& slot = state.slots.At(code);
+            slot.count = dictionary.code_counts[code];
+            slot.first = dictionary.code_first_row[code];
+          }
+        }
+        return;
+      }
+      const auto observe_arguments = [&](size_t group, size_t row) {
+        if (distinct_dictionary != nullptr) {
+          const size_t code = ReadDictionaryCode(*distinct_dictionary, row);
+          // NULL is excluded from COUNT(DISTINCT), but the group itself still
+          // exists, even when all of its argument values are NULL.
+          if (code < distinct_domain) {
+            if constexpr (Sparse) {
+              if (!state.error.ok()) {
+                return;
+              }
+              const uint64_t pair =
+                  (static_cast<uint64_t>(group) << distinct_code_bits) |
+                  static_cast<uint64_t>(code);
+              if (state.distinct_pairs.empty() ||
+                  state.distinct_pairs.back() != pair) {
+                if (state.distinct_pairs.size() == pair_capacity) {
+                  SortSparseDistinctPairs(
+                      state.distinct_pairs,
+                      static_cast<unsigned>(std::bit_width(null_code)) +
+                          distinct_code_bits);
+                  const auto duplicates =
+                      std::ranges::unique(state.distinct_pairs);
+                  state.distinct_pairs.erase(duplicates.begin(),
+                                             duplicates.end());
+                  state.error = state.runs.Add(state.distinct_pairs);
+                  state.distinct_pairs.clear();
+                  if (!state.error.ok()) {
+                    return;
+                  }
+                }
+                state.distinct_pairs.push_back(pair);
+              }
+            } else {
+              state.distinct[(group * words_per_group) + (code / 64)] |=
+                  uint64_t{1} << (code % 64);
+            }
+          }
+        }
+        for (size_t i = 0; i < numeric_inputs.size(); ++i) {
+          state.sums.At((i * domain) + group) += numeric_inputs[i][row];
+        }
+      };
+      if (all_encoded) {
+        // Evaluate predicates by code and traverse contiguous compressed
+        // columns without chasing the metadata of every row-storage page.
+        const size_t rows = dictionary.DictionaryCodeCount();
+        for (size_t row = rows * worker / workers;
+             row < rows * (worker + 1) / workers; ++row) {
+          if (!std::ranges::all_of(encoded_filters, [&](const auto& filter) {
+                return filter.Matches(row);
+              })) {
+            continue;
+          }
+          const size_t code =
+              std::min<size_t>(ReadDictionaryCode(dictionary, row), null_code);
+          if (allowed[code] != 0) {
+            GroupSlot& slot = state.slots.At(code);
+            if (slot.count++ == 0) {
+              slot.first = row;
+            }
+            observe_arguments(code, row);
+          }
+        }
+        if constexpr (Sparse) {
+          SortSparseDistinctPairs(
+              state.distinct_pairs,
+              static_cast<unsigned>(std::bit_width(null_code)) +
+                  distinct_code_bits);
+          const auto duplicates = std::ranges::unique(state.distinct_pairs);
+          state.distinct_pairs.erase(duplicates.begin(), duplicates.end());
+        }
+        return;
+      }
+      std::vector<const TypedFilterCompare*> remaining;
+      remaining.reserve(filters.size());
+      for (size_t b = store.blocks.size() * worker / workers;
+           b < store.blocks.size() * (worker + 1) / workers; ++b) {
+        const auto& block = store.blocks[b];
+        const auto& key = block.columns[key_column];
+        remaining.clear();
+        for (const auto& filter : filters) {
+          const auto& column = block.columns[filter.left];
+          // Integer zone maps prove an entire block passes. For <> the two
+          // endpoints alone do not exclude a matching value in the interior.
+          bool all_pass = false;
+          if (!filter.string_payload && !filter.is_double && !column.has_null &&
+              column.has_min_max) {
+            all_pass =
+                filter.op == BinaryOperation::kNotEquals
+                    ? (filter.int_constant < column.min_int ||
+                       filter.int_constant > column.max_int)
+                    : (matches(column.min_int, filter.int_constant,
+                               filter.op) &&
+                       matches(column.max_int, filter.int_constant, filter.op));
+          }
+          if (!all_pass) {
+            remaining.push_back(&filter);
+          }
+        }
+        for (size_t r = 0; r < block.row_count; ++r) {
+          const size_t code =
+              key.IsNull(r) ? null_code : key.DictionaryCodeAt(r);
+          if (allowed[code] == 0) {
+            continue;
+          }
+          bool pass = true;
+          for (const auto* filter : remaining) {
+            const auto& column = block.columns[filter->left];
+            if (column.IsNull(r)) {
+              pass = false;
+            } else if (filter->string_payload) {
+              pass = MatchTypedStringCompare(column.VarcharAt(r), *filter);
+            } else if (filter->is_double) {
+              pass = matches(std::bit_cast<double>(column.int_cells[r]),
+                             filter->double_constant, filter->op);
+            } else {
+              pass = matches(column.int_cells[r], filter->int_constant,
+                             filter->op);
+            }
+            if (!pass) {
+              break;
+            }
+          }
+          if (pass) {
+            GroupSlot& slot = state.slots.At(code);
+            if (slot.count++ == 0) {
+              slot.first = row_base[b] + r;
+            }
+            observe_arguments(code, row_base[b] + r);
+          }
         }
       }
       if constexpr (Sparse) {
@@ -1143,152 +1272,82 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         const auto duplicates = std::ranges::unique(state.distinct_pairs);
         state.distinct_pairs.erase(duplicates.begin(), duplicates.end());
       }
-      return;
-    }
-    std::vector<const TypedFilterCompare*> remaining;
-    remaining.reserve(filters.size());
-    for (size_t b = store.blocks.size() * worker / workers;
-         b < store.blocks.size() * (worker + 1) / workers; ++b) {
-      const auto& block = store.blocks[b];
-      const auto& key = block.columns[key_column];
-      remaining.clear();
-      for (const auto& filter : filters) {
-        const auto& column = block.columns[filter.left];
-        // Integer zone maps prove an entire block passes. For <> the two
-        // endpoints alone do not exclude a matching value in the interior.
-        bool all_pass = false;
-        if (!filter.string_payload && !filter.is_double && !column.has_null &&
-            column.has_min_max) {
-          all_pass =
-              filter.op == BinaryOperation::kNotEquals
-                  ? (filter.int_constant < column.min_int ||
-                     filter.int_constant > column.max_int)
-                  : (matches(column.min_int, filter.int_constant, filter.op) &&
-                     matches(column.max_int, filter.int_constant, filter.op));
-        }
-        if (!all_pass) {
-          remaining.push_back(&filter);
-        }
+    };
+    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+      if (sparse_distinct) {
+        execute_worker.template operator()<true>(worker);
+      } else {
+        execute_worker.template operator()<false>(worker);
       }
-      for (size_t r = 0; r < block.row_count; ++r) {
-        const size_t code = key.IsNull(r) ? null_code : key.DictionaryCodeAt(r);
-        if (allowed[code] == 0) {
-          continue;
-        }
-        bool pass = true;
-        for (const auto* filter : remaining) {
-          const auto& column = block.columns[filter->left];
-          if (column.IsNull(r)) {
-            pass = false;
-          } else if (filter->string_payload) {
-            pass = MatchTypedStringCompare(column.VarcharAt(r), *filter);
-          } else if (filter->is_double) {
-            pass = matches(std::bit_cast<double>(column.int_cells[r]),
-                           filter->double_constant, filter->op);
-          } else {
-            pass =
-                matches(column.int_cells[r], filter->int_constant, filter->op);
-          }
-          if (!pass) {
-            break;
-          }
-        }
-        if (pass) {
-          GroupSlot& slot = state.slots.At(code);
-          if (slot.count++ == 0) {
-            slot.first = row_base[b] + r;
-          }
-          observe_arguments(code, row_base[b] + r);
-        }
-      }
+    }));
+    for (const auto& state : local) {
+      RETURN_IF_FAIL(state.error);
     }
-    if constexpr (Sparse) {
-      SortSparseDistinctPairs(state.distinct_pairs,
-                              static_cast<unsigned>(std::bit_width(null_code)) +
-                                  distinct_code_bits);
-      const auto duplicates = std::ranges::unique(state.distinct_pairs);
-      state.distinct_pairs.erase(duplicates.begin(), duplicates.end());
-    }
-  };
-  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
-    if (sparse_distinct) {
-      execute_worker.template operator()<true>(worker);
-    } else {
-      execute_worker.template operator()<false>(worker);
-    }
-  }));
-  for (const auto& state : local) {
-    RETURN_IF_FAIL(state.error);
-  }
-  // One dense accumulator is enough for the merged state; the worker-local
-  // page tables only exist to keep per-worker allocations sparse.
-  struct Merged {
-    std::vector<GroupSlot> slots;
-    std::vector<uint64_t> distinct;
-    std::vector<int64_t> sums;
-  };
-  Merged merged;
-  merged.slots.resize(domain);
-  merged.distinct.resize(bitmap_words, 0);
-  merged.sums.resize(numeric_inputs.size() * domain, 0);
-  const size_t merge_workers =
-      ParallelWorkerCount(std::max<size_t>(1, domain / 8192));
-  RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t worker) {
-    const size_t code_begin = domain * worker / merge_workers;
-    const size_t code_end = domain * (worker + 1) / merge_workers;
-    const size_t cell_begin = merged.sums.size() * worker / merge_workers;
-    const size_t cell_end = merged.sums.size() * (worker + 1) / merge_workers;
-    const size_t word_begin = bitmap_words * worker / merge_workers;
-    const size_t word_end = bitmap_words * (worker + 1) / merge_workers;
-    for (size_t w = 0; w < workers; ++w) {
-      const Counts& source = local[w];
-      // Each merge worker owns a contiguous range; probe only the pages a
-      // source worker actually materialized instead of scanning `domain`
-      // entries times `workers`.
-      for (size_t page =
-               code_begin >> PagedDomainAccumulator<GroupSlot>::kPageBits;
-           code_begin < code_end &&
-           (page << PagedDomainAccumulator<GroupSlot>::kPageBits) < code_end;
-           ++page) {
-        if (const GroupSlot* slots = source.slots.Page(
-                page << PagedDomainAccumulator<GroupSlot>::kPageBits)) {
-          const size_t from = std::max(
-              code_begin, page << PagedDomainAccumulator<GroupSlot>::kPageBits);
-          const size_t to = std::min(
-              code_end, (page + 1)
-                            << PagedDomainAccumulator<GroupSlot>::kPageBits);
-          for (size_t code = from; code < to; ++code) {
-            const GroupSlot& slot =
-                slots[code & PagedDomainAccumulator<GroupSlot>::kPageMask];
-            merged.slots[code].count += slot.count;
-            merged.slots[code].first =
-                std::min(merged.slots[code].first, slot.first);
+    // One dense accumulator is enough for the merged state; the worker-local
+    // page tables only exist to keep per-worker allocations sparse.
+    merged.slots.resize(domain);
+    merged.distinct.resize(bitmap_words, 0);
+    merged.sums.resize(numeric_inputs.size() * domain, 0);
+    const size_t merge_workers =
+        ParallelWorkerCount(std::max<size_t>(1, domain / 8192));
+    RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t worker) {
+      const size_t code_begin = domain * worker / merge_workers;
+      const size_t code_end = domain * (worker + 1) / merge_workers;
+      const size_t cell_begin = merged.sums.size() * worker / merge_workers;
+      const size_t cell_end = merged.sums.size() * (worker + 1) / merge_workers;
+      const size_t word_begin = bitmap_words * worker / merge_workers;
+      const size_t word_end = bitmap_words * (worker + 1) / merge_workers;
+      for (size_t w = 0; w < workers; ++w) {
+        const Counts& source = local[w];
+        // Each merge worker owns a contiguous range; probe only the pages a
+        // source worker actually materialized instead of scanning `domain`
+        // entries times `workers`.
+        for (size_t page =
+                 code_begin >> PagedDomainAccumulator<GroupSlot>::kPageBits;
+             code_begin < code_end &&
+             (page << PagedDomainAccumulator<GroupSlot>::kPageBits) < code_end;
+             ++page) {
+          if (const GroupSlot* slots = source.slots.Page(
+                  page << PagedDomainAccumulator<GroupSlot>::kPageBits)) {
+            const size_t from =
+                std::max(code_begin,
+                         page << PagedDomainAccumulator<GroupSlot>::kPageBits);
+            const size_t to = std::min(
+                code_end, (page + 1)
+                              << PagedDomainAccumulator<GroupSlot>::kPageBits);
+            for (size_t code = from; code < to; ++code) {
+              const GroupSlot& slot =
+                  slots[code & PagedDomainAccumulator<GroupSlot>::kPageMask];
+              merged.slots[code].count += slot.count;
+              merged.slots[code].first =
+                  std::min(merged.slots[code].first, slot.first);
+            }
           }
         }
-      }
-      for (size_t page =
-               cell_begin >> PagedDomainAccumulator<int64_t>::kPageBits;
-           cell_begin < cell_end &&
-           (page << PagedDomainAccumulator<int64_t>::kPageBits) < cell_end;
-           ++page) {
-        if (const int64_t* sums = source.sums.Page(
-                page << PagedDomainAccumulator<int64_t>::kPageBits)) {
-          const size_t from = std::max(
-              cell_begin, page << PagedDomainAccumulator<int64_t>::kPageBits);
-          const size_t to = std::min(
-              cell_end, (page + 1)
-                            << PagedDomainAccumulator<int64_t>::kPageBits);
-          for (size_t cell = from; cell < to; ++cell) {
-            merged.sums[cell] +=
-                sums[cell & PagedDomainAccumulator<int64_t>::kPageMask];
+        for (size_t page =
+                 cell_begin >> PagedDomainAccumulator<int64_t>::kPageBits;
+             cell_begin < cell_end &&
+             (page << PagedDomainAccumulator<int64_t>::kPageBits) < cell_end;
+             ++page) {
+          if (const int64_t* sums = source.sums.Page(
+                  page << PagedDomainAccumulator<int64_t>::kPageBits)) {
+            const size_t from = std::max(
+                cell_begin, page << PagedDomainAccumulator<int64_t>::kPageBits);
+            const size_t to = std::min(
+                cell_end, (page + 1)
+                              << PagedDomainAccumulator<int64_t>::kPageBits);
+            for (size_t cell = from; cell < to; ++cell) {
+              merged.sums[cell] +=
+                  sums[cell & PagedDomainAccumulator<int64_t>::kPageMask];
+            }
           }
         }
+        for (size_t word = word_begin; word < word_end; ++word) {
+          merged.distinct[word] |= source.distinct[word];
+        }
       }
-      for (size_t word = word_begin; word < word_end; ++word) {
-        merged.distinct[word] |= source.distinct[word];
-      }
-    }
-  }));
+    }));
+  }  // !use_shared_atomic
   std::vector<uint64_t> distinct_counts;
   if (distinct_dictionary != nullptr) {
     distinct_counts.resize(domain, 0);
@@ -2125,10 +2184,8 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
         return *slot;
       }
     };
-    const size_t workers = std::max<size_t>(
-        1, std::min<size_t>(
-               {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                store.blocks.size(), 16}));
+    const size_t workers =
+        std::max<size_t>(1, ParallelWorkerCount(store.blocks.size()));
     const auto packed_key = [&](size_t row) {
       uint64_t packed = 0;
       for (const auto& key : keys) {
@@ -2560,7 +2617,9 @@ StatusOr<std::optional<Relation>> TryCompositeDictionaryAggregate(
                                 : order.size();
     const size_t retained = std::min(capacity, order.size());
     bool sorted_with_radix = false;
-    if (retained < order.size() && retained * 2 < order.size()) {
+    if (plan.order_items.empty() && !statement.HasLimit()) {
+      sorted_with_radix = true;
+    } else if (retained < order.size() && retained * 2 < order.size()) {
       std::partial_sort(order.begin(),
                         order.begin() + static_cast<std::ptrdiff_t>(retained),
                         order.end(), precedes);

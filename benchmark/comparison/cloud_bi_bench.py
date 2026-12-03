@@ -199,23 +199,49 @@ def native_fixture(cache):
     if not tree_file.exists():
         with urllib.request.urlopen(url, timeout=60) as response:
             tree = json.load(response)
-        tree_file.write_text(json.dumps(tree))
+        entries = [e for e in tree.get("tree", []) if e["type"] == "blob"
+                   and e["path"].startswith(ICE_PREFIX) and not e["path"].endswith(".crc")]
+        if tree.get("sha") != ICE_REV or tree.get("truncated") or not entries:
+            raise ValueError("incomplete Iceberg fixture tree")
+        with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            try:
+                json.dump(tree, tmp)
+                tmp.flush()
+                os.replace(tmp_path, tree_file)
+            finally:
+                tmp_path.unlink(missing_ok=True)
     else:
         tree = json.loads(tree_file.read_text())
-    entries = [e for e in tree["tree"] if e["type"] == "blob" and e["path"].startswith(ICE_PREFIX)
-               and not e["path"].endswith(".crc")]
-    if tree["sha"] != ICE_REV or tree["truncated"] or not entries:
-        raise ValueError("incomplete Iceberg fixture tree")
+        entries = [e for e in tree.get("tree", []) if e["type"] == "blob"
+                   and e["path"].startswith(ICE_PREFIX) and not e["path"].endswith(".crc")]
+        if tree.get("sha") != ICE_REV or tree.get("truncated") or not entries:
+            tree_file.unlink(missing_ok=True)
+            raise ValueError("incomplete Iceberg fixture tree")
+
+    def blob_sha1(data):
+        return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
 
     def fetch(e):
         path = root / e["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             url = f"https://raw.githubusercontent.com/duckdb/duckdb-iceberg/{ICE_REV}/{e['path']}"
-            with urllib.request.urlopen(url, timeout=60) as response:
-                path.write_bytes(response.read())
-        data = path.read_bytes()
-        if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != e["sha"]:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as response:
+                        data = response.read()
+                    if blob_sha1(data) != e["sha"]:
+                        raise ValueError(f"bad fixture blob {path}")
+                    tmp.write(data)
+                    tmp.flush()
+                    os.replace(tmp_path, path)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            return
+        if blob_sha1(path.read_bytes()) != e["sha"]:
+            path.unlink(missing_ok=True)
             raise ValueError(f"bad fixture blob {path}")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -434,6 +460,9 @@ def plot_published(cost, out):
 
 
 def run(args):
+    if len(set(args.engines)) != len(args.engines):
+        dups = list(dict.fromkeys(e for e in args.engines if args.engines.count(e) > 1))
+        raise ValueError(f"duplicate engine(s) in engines: {', '.join(dups)}")
     args.cache.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=True)
     target = args.output / "measurements.json"
@@ -590,6 +619,9 @@ def main():
         return 0
     if min(args.threads, args.repeats) < 1:
         parser.error("threads and repeats must be positive")
+    if len(set(args.engines)) != len(args.engines):
+        dups = list(dict.fromkeys(e for e in args.engines if args.engines.count(e) > 1))
+        parser.error(f"duplicate engine(s) in --engines: {', '.join(dups)}")
     return run(args)
 
 

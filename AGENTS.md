@@ -144,7 +144,7 @@ python3 scripts/check_ooc_invariants.py # must exit 0
   (grep for `ReplayCommittedRegressionFilesShard`) over
   `TINYLAMB_SESSION_REGRESSION_DIR`, wired in CMake to
   `query/testdata/session_regressions/`; OOC traces through the parameterized
-  `RegressionShards/OocCommittedRegressionTest.ReplayCommittedRegressionFiles/0..31`
+  `RegressionShards/OocCommittedRegressionTest.ReplayCommittedRegressionFiles/<trace>`
   (grep for `ReplayCommittedRegressionFiles`) over
   `TINYLAMB_OOC_REGRESSION_DIR`, wired in CMake to
   `query/testdata/ooc_regressions/`).

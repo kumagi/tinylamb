@@ -545,6 +545,7 @@ StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
     return false;
   }
   if (relation.HasColumnarOnly()) {
+    std::unordered_set<const LSTableColumnDictionary*> checked_dicts;
     Value cell;
     for (const auto& chunk : relation.columnar->chunks) {
       if (chunk.rows == 0) {
@@ -556,6 +557,66 @@ StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
         continue;
       }
       const auto& values = chunk.columns[column];
+      if (values.is_uniform && values.type == ValueType::kVarChar &&
+          !values.is_interval) {
+        if (values.encoding == ColumnarColumn::Encoding::kConstant) {
+          if (!values.const_is_null &&
+              tinylamb::LooksLikeTimestampText(values.const_string)) {
+            return true;
+          }
+          continue;
+        }
+        if (values.encoding == ColumnarColumn::Encoding::kDictionary &&
+            values.dict != nullptr) {
+          if (!checked_dicts.insert(values.dict).second) {
+            continue;
+          }
+          const size_t dict_n = values.dict->StringEntryCount();
+          const size_t workers =
+              dict_n >= 4096 ? ParallelWorkerCount(dict_n / 4096) : 1;
+          if (workers <= 1) {
+            for (size_t code = 0; code < dict_n; ++code) {
+              if (tinylamb::LooksLikeTimestampText(
+                      values.dict->StringEntryAt(code))) {
+                return true;
+              }
+            }
+          } else {
+            std::atomic<bool> found{false};
+            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+              const size_t begin = (dict_n * w) / workers;
+              const size_t end = (dict_n * (w + 1)) / workers;
+              for (size_t code = begin;
+                   code < end && !found.load(std::memory_order_relaxed);
+                   ++code) {
+                if (tinylamb::LooksLikeTimestampText(
+                        values.dict->StringEntryAt(code))) {
+                  found.store(true, std::memory_order_relaxed);
+                  return;
+                }
+              }
+            }));
+            if (found.load(std::memory_order_relaxed)) {
+              return true;
+            }
+          }
+          continue;
+        }
+        if (values.encoding == ColumnarColumn::Encoding::kFlat &&
+            values.strings.size() >= chunk.rows) {
+          const bool has_nulls =
+              values.has_null && values.nulls.size() >= chunk.rows;
+          for (size_t row = 0; row < chunk.rows; ++row) {
+            if (has_nulls && values.nulls[row] != 0) {
+              continue;
+            }
+            if (tinylamb::LooksLikeTimestampText(values.strings[row])) {
+              return true;
+            }
+          }
+          continue;
+        }
+      }
       for (size_t row = 0; row < chunk.rows; ++row) {
         values.WriteValueInto(row, &cell);
         if (!cell.IsNull() && (cell.IsCaseInsensitive() || cell.IsInterval() ||
