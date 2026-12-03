@@ -91,8 +91,9 @@ ExpressionRuleSet MakeValueRules(const ExpressionRuleSet& base_rules) {
   // BOOLEAN (or NULL), while the collapsed operand may carry -1, "abc",
   // etc. (oracle-found: `(-1 OR -1)` -> AST TRUE, VM -1).
   for (const char* name :
-       {"boolean_identity", "double_negation", "xor_boolean_identity",
-        "and_idempotent", "or_idempotent", "absorption_and", "absorption_or",
+       {"boolean_identity", "double_negation", "de_morgan",
+        "xor_boolean_identity", "xor_to_or_and_not", "and_idempotent",
+        "or_idempotent", "absorption_and", "absorption_or",
         "absorption_and_reversed", "absorption_or_reversed",
         "factor_or_common_and", "boolean_filter_pullup",
         // Neutral-constant identities drop the 0/1.0 operand, which
@@ -304,13 +305,56 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
       return true;
     case TypeTag::kUnaryExp: {
       const UnaryExpression& unary = expr->AsUnaryExpression();
-      if (unary.Op() != UnaryOperation::kNot &&
-          unary.Op() != UnaryOperation::kIsNull &&
-          unary.Op() != UnaryOperation::kIsNotNull) {
-        return false;
+      if (unary.Op() == UnaryOperation::kIsNull ||
+          unary.Op() == UnaryOperation::kIsNotNull) {
+        return IsErrorFreePredicateForOrdering(unary.Child(), schema,
+                                               allow_volatile);
       }
-      return IsErrorFreePredicateForOrdering(unary.Child(), schema,
-                                             allow_volatile);
+      if (unary.Op() == UnaryOperation::kNot) {
+        // Logical NOT rejects non-BOOL values (DOUBLE/VARCHAR/DATE/INT64
+        // outside {0, 1}), so reordering it behind a cheaper FALSE conjunct
+        // can erase a "NOT requires a BOOL operand" error unless the child is
+        // statically boolean-valued.
+        const Expression& child = unary.Child();
+        if (!child) {
+          return false;
+        }
+        bool child_is_bool = false;
+        if (child->Type() == TypeTag::kConstantValue) {
+          const Value& v = child->AsConstantValue().GetValue();
+          child_is_bool = v.IsNull() ||
+                          (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                           (v.value.int_value == 0 || v.value.int_value == 1));
+        } else if (child->Type() == TypeTag::kUnaryExp) {
+          const UnaryOperation cop = child->AsUnaryExpression().Op();
+          child_is_bool =
+              (cop == UnaryOperation::kNot || cop == UnaryOperation::kIsNull ||
+               cop == UnaryOperation::kIsNotNull);
+        } else if (child->Type() == TypeTag::kBinaryExp) {
+          switch (child->AsBinaryExpression().Op()) {
+            case BinaryOperation::kEquals:
+            case BinaryOperation::kNotEquals:
+            case BinaryOperation::kLessThan:
+            case BinaryOperation::kLessThanEquals:
+            case BinaryOperation::kGreaterThan:
+            case BinaryOperation::kGreaterThanEquals:
+            case BinaryOperation::kIsDistinctFrom:
+            case BinaryOperation::kIsNotDistinctFrom:
+            case BinaryOperation::kAnd:
+            case BinaryOperation::kOr:
+            case BinaryOperation::kXor:
+            case BinaryOperation::kLike:
+            case BinaryOperation::kNotLike:
+              child_is_bool = true;
+              break;
+            default:
+              break;
+          }
+        }
+        return child_is_bool &&
+               IsErrorFreePredicateForOrdering(child, schema, allow_volatile);
+      }
+      return false;
     }
     case TypeTag::kBinaryExp: {
       const BinaryExpression& bin = expr->AsBinaryExpression();
@@ -1444,9 +1488,24 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                                    static_cast<int32_t>(branch_end));
       }
       if (case_expression.ResultType(schema).GetType() == TypeTag::kDouble) {
-        auto is_safe_double_branch = [&](const Expression& branch) -> bool {
+        auto is_safe_double_branch = [&](const auto& self,
+                                         const Expression& branch) -> bool {
           if (!branch) {
             return true;
+          }
+          // CaseExpression::ResultType skips kInvalid branches, so a nested
+          // CASE with a mixed-type sub-CASE can report kBigInt while still
+          // returning a DATE/VARCHAR/ARRAY at runtime. Recurse into nested
+          // CASE branches so we never emit kCast(FLOAT64) over non-numeric
+          // values that CoerceCaseBranch leaves untouched.
+          if (branch->Type() == TypeTag::kCaseExp) {
+            const auto& inner = branch->AsCaseExpression();
+            for (const auto& inner_when : inner.when_clauses_) {
+              if (!self(self, inner_when.second)) {
+                return false;
+              }
+            }
+            return self(self, inner.else_clause_);
           }
           const TypeTag tag = branch->ResultType(schema).GetType();
           if (tag == TypeTag::kInteger || tag == TypeTag::kBigInt ||
@@ -1458,11 +1517,12 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                  branch->AsConstantValue().GetValue().IsNull();
         };
         for (const auto& when : case_expression.when_clauses_) {
-          if (!is_safe_double_branch(when.second)) {
+          if (!is_safe_double_branch(is_safe_double_branch, when.second)) {
             return false;
           }
         }
-        if (!is_safe_double_branch(case_expression.else_clause_)) {
+        if (!is_safe_double_branch(is_safe_double_branch,
+                                   case_expression.else_clause_)) {
           return false;
         }
         uint16_t offset = 0;
@@ -2431,23 +2491,18 @@ std::optional<BytecodeProgram> BytecodeCompiler::CompileRowCached(
 
 std::optional<BytecodeProgram> BytecodeCompiler::Compile(
     const Expression& expression, const Schema& schema, Context context) {
+  (void)context;
   try {
-    // Mirror the optimizer's split: NOT() over an ordered double comparison
-    // is NaN-unsound, so such trees keep the comparison-free rule set instead
-    // of Default() (see plan/optimizer.cpp).  Value contexts additionally
-    // drop the truthiness-preserving collapses in MakeValueRules, which are
-    // only sound where the result is consumed as a predicate.
-    const ExpressionRuleSet& base_rules =
+    // Always use value-preserving rules in BytecodeCompiler, even for
+    // Context::kFilter: subexpressions inside a filter (e.g. `NOT(col_i AND
+    // col_i)` from `col_i XOR col_i`, or `(col_i OR col_i) = 1`) are still
+    // evaluated as values, so truthiness-only collapses like `and_idempotent`
+    // can turn a valid boolean `NOT(1)` into a throwing `NOT(42)`.
+    const ExpressionRuleSet& rules =
         ContainsNotOfOrderedDoubleComparison(expression, schema)
-            ? NotComparisonFreeRules()
-            : ExpressionRuleSet::Default();
-    const ExpressionRuleSet* rules = &base_rules;
-    if (context == Context::kValue) {
-      rules = (&base_rules) == &ExpressionRuleSet::Default()
-                  ? &DefaultValueRules()
-                  : &NotComparisonValueRules();
-    }
-    ExpressionRewriter rewriter(*rules);
+            ? NotComparisonValueRules()
+            : DefaultValueRules();
+    ExpressionRewriter rewriter(rules);
 
     rewriter.set_schema(&schema);
     StatusOr<Expression> folded_or = rewriter.TryRewrite(expression);

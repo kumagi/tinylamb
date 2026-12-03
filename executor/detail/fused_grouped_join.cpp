@@ -2055,7 +2055,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       prepared_pk_lookups.push_back(std::move(prep));
     }
-    constexpr uint64_t kMaxDensePkSpan = 262144;
+    const uint64_t kMaxDensePkSpan =
+        Relation::HasAmpleMemoryBudget() ? 2097152ULL : 262144ULL;
     for (PreparedDeferredPkGroup& grp : def_pk_groups) {
       if (grp.total_rows == 0 || grp.max_k < grp.min_k ||
           grp.span > kMaxDensePkSpan) {
@@ -4487,7 +4488,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   std::shared_ptr<QueryMemoryCharge> extended_direct_charge;
   if (layout.right_row_count > direct_group_limit && workers > 0 &&
       layout.right_row_count <=
-          (size_t{256} << 20) / workers / direct_state_bytes &&
+          (size_t{512} << 20) / workers / direct_state_bytes &&
       integer_key && build_int_keys_unique && right_only_group_keys &&
       all_direct_group_keys && !raw_aggregates.has_count_distinct) {
     extended_direct_charge = TryReserveQueryMemory(

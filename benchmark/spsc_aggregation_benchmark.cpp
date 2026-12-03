@@ -269,9 +269,10 @@ Result Run(const std::string& mode, const Options& o,
       }
     }
   }
-  std::barrier ready(static_cast<std::ptrdiff_t>(o.threads));
   std::barrier phase(static_cast<std::ptrdiff_t>(o.threads));
-  std::atomic<bool> start{false};
+  std::atomic<size_t> ready_count{0};
+  // 0 = waiting for all workers to spawn and pin, 1 = start, -1 = abort.
+  std::atomic<int> start_gate{0};
   std::atomic<bool> pin_failed{false};
   std::vector<std::jthread> team;
   team.reserve(producers);
@@ -320,9 +321,11 @@ Result Run(const std::string& mode, const Options& o,
     if (!TryPin(o, pipeline ? w + 1 : w)) {
       pin_failed.store(true, std::memory_order_release);
     }
-    ready.arrive_and_wait();
-    start.wait(false, std::memory_order_acquire);
-    if (pin_failed.load(std::memory_order_acquire)) {
+    ready_count.fetch_add(1, std::memory_order_release);
+    ready_count.notify_one();
+    start_gate.wait(0, std::memory_order_acquire);
+    if (start_gate.load(std::memory_order_acquire) < 0 ||
+        pin_failed.load(std::memory_order_acquire)) {
       return;
     }
     produce(w);
@@ -333,23 +336,34 @@ Result Run(const std::string& mode, const Options& o,
       }
     }
   };
-  for (size_t w = pipeline ? 0 : 1; w < producers; ++w) {
-    team.emplace_back(lane, w);
+  try {
+    for (size_t w = pipeline ? 0 : 1; w < producers; ++w) {
+      team.emplace_back(lane, w);
+    }
+  } catch (...) {
+    start_gate.store(-1, std::memory_order_release);
+    start_gate.notify_all();
+    throw;
   }
   if (!TryPin(o, 0)) {
     pin_failed.store(true, std::memory_order_release);
   }
-  ready.arrive_and_wait();
+  const size_t expected_workers = team.size();
+  for (size_t observed = ready_count.load(std::memory_order_acquire);
+       observed < expected_workers;
+       observed = ready_count.load(std::memory_order_acquire)) {
+    ready_count.wait(observed, std::memory_order_acquire);
+  }
   if (pin_failed.load(std::memory_order_acquire)) {
-    start.store(true, std::memory_order_release);
-    start.notify_all();
+    start_gate.store(-1, std::memory_order_release);
+    start_gate.notify_all();
     team.clear();
     throw std::runtime_error("CPU affinity failed");
   }
   const std::clock_t cpu_begin = std::clock();
   const auto begin = Clock::now();
-  start.store(true, std::memory_order_release);
-  start.notify_all();
+  start_gate.store(1, std::memory_order_release);
+  start_gate.notify_all();
   if (pipeline) {
     std::vector<bool> closed(producers, false);
     size_t remaining = producers;

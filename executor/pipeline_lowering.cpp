@@ -1,5 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "executor/pipeline_lowering.hpp"
 
 #include <algorithm>
@@ -13,6 +12,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -498,7 +498,8 @@ class FusedFilterProjectSumSink final : public PipelineSink {
 
 std::shared_ptr<PipelineSink> TryFuseFilterProjectSum(
     const AggregationPlan& plan, LoweredStream* stream) {
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_SUM_JIT") != nullptr ||
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_SUM_JIT") !=
+          nullptr ||
       !BytecodeEnabled() || !plan.GroupKeys().empty() || plan.Having() ||
       plan.Aggregates().size() != 1 || stream->operators.empty()) {
     return nullptr;
@@ -697,7 +698,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           // parked rows under the unprojected table schema, so neither may
           // take a row filter. Share the A/B hatch too.
           if (pscan->CanTakeRowFilter() &&
-              ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") == nullptr &&
+              ::tinylamb::platform::GetEnv(
+                  "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") == nullptr &&
               !relational_detail::ContainsQuery(sel->Predicate()) &&
               BytecodeEnabled()) {
             std::vector<Expression> conjuncts =
@@ -730,6 +732,20 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   // 4. Projection (`ProjectionPlan`).
   if (const auto* proj = dynamic_cast<const ProjectionPlan*>(base)) {
     RETURN_IF_FAIL(LowerNode(proj->GetSource(), ctx, custom_hook, graph, out));
+    if (const auto* ses =
+            dynamic_cast<const StreamingExecutorSource*>(out->source.get())) {
+      if (auto* idx_scan = dynamic_cast<IndexScan*>(ses->Underlying().get())) {
+        if (out->operators.empty()) {
+          (void)idx_scan->TrySetSparseProjection(proj->Columns());
+        } else if (out->operators.size() == 1) {
+          if (const auto* filter_op =
+                  dynamic_cast<const FilterOp*>(out->operators[0].get())) {
+            (void)idx_scan->TrySetSparseProjection(proj->Columns(),
+                                                   filter_op->Predicate());
+          }
+        }
+      }
+    }
     if (out->scan_origin.has_value()) {
       LoweredStream::ScanOrigin next_origin = std::move(*out->scan_origin);
       std::vector<ColumnName> remapped(proj->Columns().size());

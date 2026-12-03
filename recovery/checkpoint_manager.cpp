@@ -92,17 +92,31 @@ void CheckpointManager::Start() {
   // thread fires the callback under compaction_cb_mu_, and RequestCompaction
   // grabs worker_wait_mu_ -- acquiring cb_mu_ under worker_wait_mu_ would
   // invert that order.
+  bool registered_callback = false;
   if (stop_.load(std::memory_order_acquire) && pm_ != nullptr) {
     pm_->SetCompactionCallback([this] { RequestCompaction(); });
+    registered_callback = true;
   }
-  std::scoped_lock lk(worker_wait_mu_);
-  // Re-check under the lock: a concurrent Start() may have restarted
-  // already, in which case this call only (re-)armed start_.
-  if (stop_.load(std::memory_order_acquire) && !checkpoint_worker_.joinable()) {
-    stop_.store(false, std::memory_order_release);
-    checkpoint_worker_ = std::thread([this] { WorkerThreadTask(); });
+  {
+    std::unique_lock lk(worker_wait_mu_);
+    // Re-check under the lock: a concurrent Start() may have restarted
+    // already, in which case this call only (re-)armed start_.
+    if (stop_.load(std::memory_order_acquire) &&
+        !checkpoint_worker_.joinable()) {
+      stop_.store(false, std::memory_order_release);
+      try {
+        checkpoint_worker_ = std::thread([this] { WorkerThreadTask(); });
+      } catch (...) {
+        stop_.store(true, std::memory_order_release);
+        lk.unlock();
+        if (registered_callback && pm_ != nullptr) {
+          pm_->SetCompactionCallback({});
+        }
+        throw;
+      }
+    }
+    start_.store(true, std::memory_order_release);
   }
-  start_.store(true, std::memory_order_release);
   worker_wait_cv_.notify_all();
 }
 
@@ -163,13 +177,13 @@ void CheckpointManager::WorkerThreadTask() {
       if (stop_.load(std::memory_order_acquire) || interval_seconds_ == 0) {
         return;
       }
+      if (!start_.load(std::memory_order_acquire)) {
+        continue;
+      }
       requested = compaction_requested_;
       consumed_generation = request_generation_;
     }
     if (!requested) {
-      if (!start_.load(std::memory_order_acquire)) {
-        continue;
-      }
       // Periodic watchdog pass: only checkpoint when the retained (durable
       // but not yet recycled) WAL has grown past the lag threshold. An
       // embedded caller may run without a transaction manager / logger, in

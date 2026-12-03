@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <sstream>
 #include <string>
@@ -126,10 +127,118 @@ StatusOr<std::vector<ForeignKeyCheck>> ResolveForeignKeyChecks(
   return checks;
 }
 
+namespace {
+
+struct CachedReferencedByEntry {
+  const Database* database{nullptr};
+  uint64_t schema_epoch{0};
+  // Lowercase parent table name -> list of (child table name, child_offset,
+  // parent_offset). Empty map means no table in the database has any FK.
+  std::unordered_map<std::string,
+                     std::vector<std::tuple<std::string, slot_t, size_t>>>
+      edges;
+};
+
+std::shared_mutex& ReferencedByCacheMutex() {
+  static std::shared_mutex mu;
+  return mu;
+}
+
+CachedReferencedByEntry& ReferencedByCache() {
+  static CachedReferencedByEntry cache;
+  return cache;
+}
+
+std::string LowerAsciiCopy(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const unsigned char ch : text) {
+    out.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return out;
+}
+
+}  // namespace
+
 StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
     Database* database, TransactionContext& ctx, const Table& target) {
   std::vector<ReferencedByCheck> checks;
   const std::string target_name = std::string(target.GetSchema().Name());
+  if (database != nullptr && !ctx.txn_.IsCatalogDirty() &&
+      ctx.txn_.SnapshotTimestamp() >= database->LastCatalogCommitTimestamp()) {
+    const uint64_t epoch = database->SchemaEpoch();
+    const std::string target_lower = LowerAsciiCopy(target_name);
+    {
+      std::shared_lock lock(ReferencedByCacheMutex());
+      const CachedReferencedByEntry& cache = ReferencedByCache();
+      if (cache.database == database && cache.schema_epoch == epoch) {
+        const auto found = cache.edges.find(target_lower);
+        if (found == cache.edges.end()) {
+          return checks;
+        }
+        for (const auto& [child_name, child_offset, parent_offset] :
+             found->second) {
+          ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_child,
+                           (ctx.GetTable(child_name)));
+          checks.push_back(ReferencedByCheck{.child = h_child.get(),
+                                             .child_offset = child_offset,
+                                             .parent_offset = parent_offset});
+        }
+        return checks;
+      }
+    }
+    // Cache miss for (database, epoch): populate once across all tables.
+    ASSIGN_OR_RETURN(std::vector<std::string>, table_names,
+                     database->TryListTables(ctx));
+    std::unordered_map<std::string,
+                       std::vector<std::tuple<std::string, slot_t, size_t>>>
+        built;
+    for (const std::string& name : table_names) {
+      ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_child, (ctx.GetTable(name)));
+      const Table* child = h_child.get();
+      const Schema& schema = child->GetSchema();
+      for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
+        const Constraint& constraint = schema.GetColumn(i).GetConstraint();
+        if (constraint.ctype != Constraint::kForeign) {
+          continue;
+        }
+        std::string parent_table;
+        std::vector<std::string> parent_columns;
+        if (!ParseForeignKeyReference(constraint, &parent_table,
+                                      &parent_columns) ||
+            parent_columns.size() != 1) {
+          continue;
+        }
+        ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_parent,
+                         (ctx.GetTable(parent_table)));
+        const int parent_offset =
+            h_parent->GetSchema().Offset(ColumnName("", parent_columns[0]));
+        if (parent_offset < 0) {
+          continue;
+        }
+        built[LowerAsciiCopy(parent_table)].emplace_back(
+            std::string(schema.Name()), i, static_cast<size_t>(parent_offset));
+      }
+    }
+    if (const auto found = built.find(target_lower); found != built.end()) {
+      for (const auto& [child_name, child_offset, parent_offset] :
+           found->second) {
+        ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_child,
+                         (ctx.GetTable(child_name)));
+        checks.push_back(ReferencedByCheck{.child = h_child.get(),
+                                           .child_offset = child_offset,
+                                           .parent_offset = parent_offset});
+      }
+    }
+    if (database->SchemaEpoch() == epoch) {
+      std::unique_lock lock(ReferencedByCacheMutex());
+      CachedReferencedByEntry& cache = ReferencedByCache();
+      cache.database = database;
+      cache.schema_epoch = epoch;
+      cache.edges = std::move(built);
+    }
+    return checks;
+  }
   ASSIGN_OR_RETURN(std::vector<std::string>, table_names,
                    database->TryListTables(ctx));
   for (const std::string& name : table_names) {
@@ -836,33 +945,22 @@ StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
   std::vector<Row> rows;
   rows.reserve(tables.size());
   bool any_compacted = false;
-  bool any_refreshed = false;
   for (const std::string& table : tables) {
     if (database.AutoCompactTableForAnalyze(ctx, table)) {
       any_compacted = true;
     }
     const Status refreshed = database.RefreshStatistics(ctx, table);
     if (refreshed != Status::kSuccess) {
-      if (any_refreshed) {
-        database.BumpSchemaEpoch();
-      }
       return refreshed;
     }
-    any_refreshed = true;
     ctx.EraseCachedRelation(table);
     StatusOr<std::shared_ptr<TableStatistics>> stats = ctx.GetStats(table);
     if (!stats.HasValue()) {
-      database.BumpSchemaEpoch();
       return stats.GetStatus();
     }
     rows.emplace_back(std::vector<Value>{
         Value(std::string("ANALYZE")), Value(std::string(table)),
         Value(static_cast<int64_t>(stats.Value()->Rows()))});
-  }
-  if (any_refreshed) {
-    // Compiled-plan validity keys on SchemaEpoch(); bump once after refreshing
-    // all tables so cached plans invalidate once instead of N times.
-    database.BumpSchemaEpoch();
   }
   if (any_compacted) {
     RETURN_IF_FAIL(database.WriteCheckpoint().GetStatus());
@@ -3378,7 +3476,8 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
       compiled->insert_shape = std::move(shape);
       // Bug 57: VALUES rows folded to prepare-time constants must not
       // be cached for reuse after the inner tables move on.
-      if (!dml_fold_applied_) {
+      if (!dml_fold_applied_ && ctx.txn_.SnapshotTimestamp() >=
+                                    database_->LastCatalogCommitTimestamp()) {
         StoreCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
       }
     }
@@ -4473,13 +4572,18 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
     // EnsureViewsRegistered): persisting a same-named catalog view must not
     // clobber the active TEMP entry in this session.
     const std::string lowered_name = AsciiToLower(create.ViewName());
-    const auto& registry = ViewRegistry();
-    const auto existing = registry.find(lowered_name);
-    if (existing == registry.end() || !existing->second.is_temp) {
+    const auto* registry = FindViewRegistry();
+    const bool shadowed_by_temp = registry != nullptr && [&]() {
+      const auto existing = registry->find(lowered_name);
+      return existing != registry->end() && existing->second.is_temp;
+    }();
+    if (!shadowed_by_temp) {
       RegisterViewDefinition(create.ViewName(), *query_node,
                              create.QueryText());
     }
-    database_->BumpSchemaEpoch();
+    // PutViewDefinition already marked the transaction catalog-dirty so
+    // SchemaEpoch() advances atomically on commit (or on abort), not
+    // pre-commit.
   } else {
     // CREATE TEMP VIEW is session-scoped only; never persist it into the
     // durable catalog so other sessions and restarts do not see it.
@@ -4573,7 +4677,8 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
   }
   RETURN_IF_FAIL(database_->DeleteViewDefinition(ctx, drop.ViewName()));
   registry.erase(dropped_name);
-  database_->BumpSchemaEpoch();
+  // DeleteViewDefinition already marked the transaction catalog-dirty so
+  // SchemaEpoch() advances atomically on commit (or on abort), not pre-commit.
   return Executor(
       std::make_shared<ConstantExecutor>(Row({Value("DROP VIEW"), Value(0)})));
 }
@@ -4640,19 +4745,20 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
       RETURN_IF_FAIL(database_->GetTable(ctx, alter.TableName()).GetStatus());
       const std::string lowered_old = AsciiToLower(alter.TableName());
       const std::string lowered_target = AsciiToLower(action.new_name);
-      const auto& views = ViewRegistry();
-      if (auto it = views.find(lowered_target);
-          it != views.end() && it->second.is_temp) {
-        return StatusError(StatusCode::kAlreadyExists,
-                           "view " + action.new_name + " already exists");
-      }
-      for (const auto& [view_name, def] : views) {
-        if (def.is_temp && def.query != nullptr &&
-            ast_visitor_detail::AstReferencesTable(*def.query, lowered_old)) {
-          return StatusError(StatusCode::kConflicts,
-                             "cannot rename table " + alter.TableName() +
-                                 " because view " + view_name +
-                                 " references it");
+      if (const auto* views = FindViewRegistry(); views != nullptr) {
+        if (auto it = views->find(lowered_target);
+            it != views->end() && it->second.is_temp) {
+          return StatusError(StatusCode::kAlreadyExists,
+                             "view " + action.new_name + " already exists");
+        }
+        for (const auto& [view_name, def] : *views) {
+          if (def.is_temp && def.query != nullptr &&
+              ast_visitor_detail::AstReferencesTable(*def.query, lowered_old)) {
+            return StatusError(StatusCode::kConflicts,
+                               "cannot rename table " + alter.TableName() +
+                                   " because view " + view_name +
+                                   " references it");
+          }
         }
       }
       RETURN_IF_FAIL(
@@ -4669,15 +4775,16 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
       RETURN_IF_FAIL(database_->GetTable(ctx, alter.TableName()).GetStatus());
       if (AsciiToLower(action.old_column) != AsciiToLower(action.new_name)) {
         const std::string lowered_table = AsciiToLower(alter.TableName());
-        const auto& views = ViewRegistry();
-        for (const auto& [view_name, def] : views) {
-          if (def.is_temp && def.query != nullptr &&
-              ast_visitor_detail::AstReferencesTable(*def.query,
-                                                     lowered_table)) {
-            return StatusError(StatusCode::kConflicts,
-                               "cannot rename column " + action.old_column +
-                                   " because view " + view_name +
-                                   " references it");
+        if (const auto* views = FindViewRegistry(); views != nullptr) {
+          for (const auto& [view_name, def] : *views) {
+            if (def.is_temp && def.query != nullptr &&
+                ast_visitor_detail::AstReferencesTable(*def.query,
+                                                       lowered_table)) {
+              return StatusError(StatusCode::kConflicts,
+                                 "cannot rename column " + action.old_column +
+                                     " because view " + view_name +
+                                     " references it");
+            }
           }
         }
       }

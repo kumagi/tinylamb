@@ -348,6 +348,9 @@ import TinylambOpt.ResearchProofs.QueryRewrites.JoinMultiplicityAndZoneFilters
 import TinylambOpt.ResearchProofs.QueryRewrites.BlockPruningAndBoundedGrouping
 import TinylambOpt.ResearchProofs.QueryRewrites.PivotedAggregatesAndSemijoinFilters
 import TinylambOpt.ResearchProofs.QueryRewrites.SurrogateKeyRollupsAndSetCounts
+import TinylambOpt.ResearchProofs.QueryRewrites.SalesAndReturns.CappedGroupMembership
+import TinylambOpt.ResearchProofs.QueryRewrites.SalesAndReturns.OppositePeerRanks
+import TinylambOpt.ResearchProofs.QueryRewrites.SalesAndReturns.SharedHavingThreshold
 
 -- 第七波・第八波の提出型に対する証明（反例登録を含む）。
 import TinylambOpt.ResearchProofs.ExecutionStrategies.BinaryText
@@ -363,6 +366,7 @@ import TinylambOpt.ResearchProofs.ExecutionStrategies.RecursiveJoins
 import TinylambOpt.ResearchProofs.ExecutionStrategies.SearchBounds
 import TinylambOpt.ResearchProofs.ExecutionStrategies.VersionedIndexes
 import TinylambOpt.ResearchProofs.AnalyticsWorkloads.DictionaryJoinsAndLateLabels
+import TinylambOpt.ResearchProofs.AnalyticsWorkloads.AdaptiveFanout
 import TinylambOpt.ResearchProofs.AnalyticsWorkloads.UserRolesAndCommentJoins
 import TinylambOpt.ResearchProofs.AnalyticsWorkloads.HotKeyAndEpochAggregates
 import TinylambOpt.ResearchProofs.AnalyticsWorkloads.MovieJoinFiltersAndFanout
@@ -1346,8 +1350,14 @@ import TinylambOpt.ProposedGoals.BenchmarkRematch.AnalyticsAndCloudBI
 import TinylambOpt.ResearchGoals.SF30ScalingAndJoinCliffs
 import TinylambOpt.ResearchProofs.SF30ScalingAndJoinCliffs
 
--- PaxChunk / LSTable 67-encoding compression, null-bitmap, and branchless JIT goals.
-import TinylambOpt.ResearchGoals.PaxChunk
+-- PaxChunk / LSTable foundational compression, null-bitmap, and branchless JIT proofs.
+-- (Unproved `ResearchGoals.PaxChunk.Schemes` / `JitExecutionBridge` and `CompressedJit`,
+-- which imports them, stay outside the umbrella until all their goals are proved.)
+import TinylambOpt.ResearchGoals.PaxChunk.NullAndMaskSemantics
+import TinylambOpt.ResearchGoals.PaxChunk.FixedWidthBranchless
+import TinylambOpt.ResearchGoals.PaxChunk.DictionaryAndLutLowering
+import TinylambOpt.ResearchGoals.PaxChunk.ExceptionPatchTwoPass
+import TinylambOpt.ResearchGoals.PaxChunk.FloatBitOrderAndJoinProbe
 import TinylambOpt.ResearchProofs.PaxChunk.NullAndMaskSemantics
 import TinylambOpt.ResearchProofs.PaxChunk.FixedWidthBranchless
 import TinylambOpt.ResearchProofs.PaxChunk.DictionaryAndLutLowering

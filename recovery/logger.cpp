@@ -1469,10 +1469,13 @@ Status Logger::TruncateTo(lsn_t valid_end) {
     durable_lsn_.store(valid_end, std::memory_order_release);
   }
   durable_cv_.notify_all();
-  buffered_lsn_.store(valid_end, std::memory_order_release);
-  // Everything below the new end predates the truncation: the ring holds no
-  // valid bytes for it (post-truncation appends start at valid_end).
-  ring_floor_lsn_.store(valid_end, std::memory_order_release);
+  {
+    std::unique_lock ring_lk(ring_mu_);
+    buffered_lsn_.store(valid_end, std::memory_order_release);
+    // Everything below the new end predates the truncation: the ring holds no
+    // valid bytes for it (post-truncation appends start at valid_end).
+    ring_floor_lsn_.store(valid_end, std::memory_order_release);
+  }
   durable_cv_.notify_all();
   NotifyWorker();
   return Status::kSuccess;
@@ -1486,10 +1489,13 @@ bool Logger::TryCopyBuffered(lsn_t lsn, char* dst, size_t len) const {
   if (cap == 0) {
     return false;
   }
-  // Pre-roll zeroing makes the oldest resident bytes read as zeros ahead of
-  // the buffered_lsn_ store: refuse the ring for its whole duration and let
-  // the caller fall through to the (always correct) segment files (P424/473).
-  if (ring_zeroing_.load(std::memory_order_seq_cst)) {
+  // P424/473: synchronize ring reads against AddLog's pre-roll memset and
+  // wrap-around payload memcpy. Non-blocking try_lock_shared() ensures readers
+  // never stall writers and simply fall back to the segment files on
+  // contention, while holding the shared lock establishes a strict
+  // happens-before edge so no concurrent ring write can overlap the memcpy.
+  std::shared_lock ring_lk(ring_mu_, std::try_to_lock);
+  if (!ring_lk.owns_lock()) {
     return false;
   }
   const lsn_t buffered = buffered_lsn_.load(std::memory_order_acquire);
@@ -1519,25 +1525,7 @@ bool Logger::TryCopyBuffered(lsn_t lsn, char* dst, size_t len) const {
       pos = 0;
     }
   }
-  // Re-verify with a fresh load: producers overwrite position x only after
-  // the (monotonic) buffered pointer passes x + cap, so a passing check
-  // proves no byte of the copied range was rewritten while the memcpy ran.
-  // Pre-roll zeroing is the one writer that runs AHEAD of the pointer, so
-  // also require the zeroing flag to be clear: a copy straddling the memset
-  // reads a byte the memset wrote (after the flag store) and a whole-read
-  // inside the window loads the flag while set (P424/473).
-  // On weakly ordered architectures (ARM64), an acquire/seq_cst load does not
-  // prevent prior plain memcpy loads from sinking past it. Fence so every ring
-  // read completes before re-checking buffered_lsn_ and ring_zeroing_.
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-  const lsn_t after = buffered_lsn_.load(std::memory_order_acquire);
-  if (cap > std::numeric_limits<lsn_t>::max() - lsn) {
-    return false;
-  }
-  if (ring_zeroing_.load(std::memory_order_seq_cst)) {
-    return false;
-  }
-  return after >= end && after < lsn + static_cast<lsn_t>(cap);
+  return true;
 }
 
 void Logger::AdviseOldBytesDurable(lsn_t before) const {
@@ -1822,36 +1810,25 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
     // Zero the rolled pre-roll padding gap in the ring buffer so concurrent
     // in-memory WAL re-read scans (ADR 0008 / WalkWalRecordsForward) see zeros
     // matching disk instead of stale bytes from an earlier ring lap.
-    bool zeroing = false;
-    if (!buffer_.empty() && next_lsn > lsn) {
-      // Announce the zeroing before the memset starts (P424/473): readers
-      // refuse the ring while the flag is set, and the seq_cst pairing with
-      // the buffered_lsn_ store below means a read whose re-verify saw the
-      // pre-roll value still observed the flag.
-      zeroing = true;
-      ring_zeroing_.store(true, std::memory_order_seq_cst);
-      // On weakly ordered architectures (ARM64), STLR alone does not prevent
-      // subsequent plain memset stores from hoisting ahead of the flag store.
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      const size_t cap = buffer_.size();
-      const auto to_zero =
-          static_cast<size_t>(std::min<lsn_t>(next_lsn - lsn, cap));
-      auto pos = static_cast<size_t>(lsn % static_cast<lsn_t>(cap));
-      size_t rem = to_zero;
-      while (rem > 0) {
-        const size_t chunk = std::min(rem, cap - pos);
-        std::memset(buffer_.data() + pos, 0, chunk);
-        rem -= chunk;
-        pos = (pos + chunk) % cap;
+    // P424/473: hold ring_mu_ exclusively across the memset and buffered_lsn_
+    // store so TryCopyBuffered never races with the zeroing write.
+    {
+      std::unique_lock ring_lk(ring_mu_);
+      if (!buffer_.empty() && next_lsn > lsn) {
+        const size_t cap = buffer_.size();
+        const auto to_zero =
+            static_cast<size_t>(std::min<lsn_t>(next_lsn - lsn, cap));
+        auto pos = static_cast<size_t>(lsn % static_cast<lsn_t>(cap));
+        size_t rem = to_zero;
+        while (rem > 0) {
+          const size_t chunk = std::min(rem, cap - pos);
+          std::memset(buffer_.data() + pos, 0, chunk);
+          rem -= chunk;
+          pos = (pos + chunk) % cap;
+        }
       }
-    }
-    flushed_lsn_.store(next_lsn, std::memory_order_relaxed);
-    buffered_lsn_.store(next_lsn, std::memory_order_release);
-    if (zeroing) {
-      // The zeroed positions are out of the window at the new buffered
-      // value: ring and disk agree again (zeros on both), so readers may
-      // serve from the ring (P424/473).
-      ring_zeroing_.store(false, std::memory_order_seq_cst);
+      flushed_lsn_.store(next_lsn, std::memory_order_relaxed);
+      buffered_lsn_.store(next_lsn, std::memory_order_release);
     }
     lsn = next_lsn;
   }
@@ -1904,10 +1881,15 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
         flushed <= buffered
             ? std::min(payload.size(), buffer_.size() - buffered)
             : std::min(payload.size(), flushed - buffered);
-    memcpy(buffer_.data() + buffered, payload.data(), write_size);
+    {
+      // P424/473: synchronize wrap-around payload writes with TryCopyBuffered
+      // so concurrent ring reads never race on overwritten ring bytes.
+      std::unique_lock ring_lk(ring_mu_);
+      memcpy(buffer_.data() + buffered, payload.data(), write_size);
 
-    // Forward buffer pointer.
-    buffered_lsn_.store(buffered_lsn + write_size, std::memory_order_release);
+      // Forward buffer pointer.
+      buffered_lsn_.store(buffered_lsn + write_size, std::memory_order_release);
+    }
     payload.remove_prefix(write_size);
   }
   enq_lk.unlock();

@@ -1591,6 +1591,78 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         }
       }
     }
+  } else if (!is_int_join_key && n_build_aggs == 0 &&
+             build_rel.TotalRows() >= 32768) {
+    const size_t build_workers =
+        ParallelWorkerCount(std::max<size_t>(1, build_rel.TotalRows() / 16384));
+    if (build_workers > 1) {
+      std::vector<std::vector<uint32_t>> w_pids(build_workers);
+      std::vector<uint32_t> w_max(build_workers, 0);
+      std::vector<uint8_t> w_ok(build_workers, 1);
+      std::vector<uint8_t> w_invalid(build_workers, 0);
+      RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
+          build_rel, build_workers, [&](size_t w, auto&& iter_fn) {
+            auto& pids = w_pids[w];
+            uint32_t lmax = 0;
+            bool lok = true;
+            bool linv = false;
+            Value owned_tmp;
+            iter_fn([&](const ColumnarChunk* chunk, const Row* r, size_t ri) {
+              std::string_view sv;
+              if (!ReadStringKeyFromEntry(chunk, r, ri, build_key_col, &sv,
+                                          &owned_tmp, &linv)) {
+                return !linv;
+              }
+              uint32_t pid = 0;
+              if (!TryParseCanonicalPageUrl(sv, &pid, max_page_url_id)) {
+                lok = false;
+                return false;
+              }
+              pids.push_back(pid);
+              lmax = std::max(lmax, pid);
+              return true;
+            });
+            w_max[w] = lmax;
+            w_ok[w] = lok ? 1U : 0U;
+            w_invalid[w] = linv ? 1U : 0U;
+          }));
+      bool any_inv = false;
+      bool all_ok = true;
+      uint32_t gmax = 0;
+      size_t total_pids = 0;
+      for (size_t w = 0; w < build_workers; ++w) {
+        if (w_invalid[w] != 0U) {
+          any_inv = true;
+          break;
+        }
+        if (w_ok[w] == 0U) {
+          all_ok = false;
+          break;
+        }
+        gmax = std::max(gmax, w_max[w]);
+        total_pids += w_pids[w].size();
+      }
+      if (any_inv) {
+        return std::optional<Relation>{};
+      }
+      if (all_ok && total_pids > 0) {
+        const size_t span = static_cast<size_t>(gmax) + 1;
+        const size_t need_bytes = span * (sizeof(uint32_t) + sizeof(uint64_t));
+        if (auto pcharge = TryReserveQueryMemory(need_bytes)) {
+          page_url_slots.assign(span, kAbsentSlot);
+          collapsed_cnt.assign(span, 0);
+          RETURN_IF_FAIL(RunParallelTasks(build_workers, [&](size_t w) {
+            for (const uint32_t pid : w_pids[w]) {
+              std::atomic_ref<uint64_t>(collapsed_cnt[pid])
+                  .fetch_add(1, std::memory_order_relaxed);
+              std::atomic_ref<uint32_t>(page_url_slots[pid])
+                  .store(pid, std::memory_order_relaxed);
+            }
+          }));
+          phase_a_done = true;
+        }
+      }
+    }
   }
 
   std::vector<std::pair<std::string, uint32_t>> pack7_overflow_entries;
@@ -1797,6 +1869,79 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     }
   }
 
+  // Pre-resolve shared dictionary codes -> build slot IDs once in parallel for
+  // string-key joins over dictionary-encoded probe columns.
+  const LSTableColumnDictionary* probe_shared_dict = nullptr;
+  std::vector<uint32_t> probe_dict_to_sid;
+  std::shared_ptr<QueryMemoryCharge> probe_dict_sid_charge;
+  if (!is_int_join_key && !left_outer_unit_weight &&
+      probe_rel.HasColumnarOnly() && !probe_rel.columnar->chunks.empty() &&
+      probe_rel.TotalRows() >= 32768) {
+    const LSTableColumnDictionary* candidate = nullptr;
+    bool all_same_dict = true;
+    for (const ColumnarChunk& ch : probe_rel.columnar->chunks) {
+      if (ch.rows == 0) {
+        continue;
+      }
+      const ColumnarColumn& cc = ch.columns[probe_key_col];
+      if (cc.encoding != ColumnarColumn::Encoding::kDictionary ||
+          cc.dict == nullptr || cc.type != ValueType::kVarChar) {
+        all_same_dict = false;
+        break;
+      }
+      if (candidate == nullptr) {
+        candidate = cc.dict;
+      } else if (candidate != cc.dict) {
+        all_same_dict = false;
+        break;
+      }
+    }
+    if (all_same_dict && candidate != nullptr) {
+      const size_t dict_n = candidate->StringEntryCount();
+      if (dict_n > 0 && dict_n * 2 <= probe_rel.TotalRows()) {
+        probe_dict_sid_charge =
+            TryReserveQueryMemory(dict_n * sizeof(uint32_t));
+        if (probe_dict_sid_charge) {
+          probe_shared_dict = candidate;
+          probe_dict_to_sid.assign(dict_n, kAbsentSlot);
+          const size_t dworkers =
+              ParallelWorkerCount(std::max<size_t>(1, dict_n / 4096));
+          RETURN_IF_FAIL(RunParallelTasks(dworkers, [&](size_t w) {
+            const size_t begin = (dict_n * w) / dworkers;
+            const size_t end = (dict_n * (w + 1)) / dworkers;
+            for (size_t code = begin; code < end; ++code) {
+              const std::string_view sv = candidate->StringEntryAt(code);
+              if (!page_url_slots.empty()) {
+                uint32_t pid = 0;
+                if (TryParseCanonicalPageUrl(sv, &pid, max_page_url_id)) {
+                  if (pid < page_url_slots.size() &&
+                      page_url_slots[pid] != kAbsentSlot) {
+                    probe_dict_to_sid[code] = page_url_slots[pid];
+                  }
+                  continue;
+                }
+              }
+              if (use_pack7_str) {
+                if (auto p7 = PackShortString7(sv)) {
+                  auto it = pack7_key_to_slot.find(*p7);
+                  if (it != pack7_key_to_slot.end()) {
+                    probe_dict_to_sid[code] = it->second;
+                  }
+                }
+                continue;
+              }
+              auto it = str_key_to_slot.find(sv);
+              if (it != str_key_to_slot.end()) {
+                probe_dict_to_sid[code] = it->second;
+              }
+            }
+          }));
+        }
+      }
+    }
+  }
+  const bool use_probe_dict_sid = (probe_shared_dict != nullptr);
+
   auto lookup_build_slot = [&](const ColumnarChunk* chunk, const Row* probe_row,
                                size_t r_idx, Value* probe_key_tmp,
                                std::string_view* matched_str_out,
@@ -1832,6 +1977,22 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         return true;
       }
       return false;
+    }
+    if (use_probe_dict_sid && chunk != nullptr) {
+      const uint32_t code =
+          chunk->columns[probe_key_col].CheckedDictCodeAt(r_idx);
+      if (code == ColumnarColumn::kNullDictCode ||
+          code >= probe_dict_to_sid.size()) {
+        return false;
+      }
+      const uint32_t sid = probe_dict_to_sid[code];
+      if (sid == kAbsentSlot) {
+        return false;
+      }
+      *out_sid = sid;
+      *out_weight = collapsed_cnt[sid];
+      *matched_str_out = probe_shared_dict->StringEntryAt(code);
+      return true;
     }
     std::string_view sv;
     bool inv = false;
@@ -4453,136 +4614,141 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         std::array<size_t, kShards> shard_rows{};
         std::atomic<bool> shard_fail{false};
 
-        RETURN_IF_FAIL(RunParallelTasks(kShards, [&](size_t s) {
-          const auto& refs = shard_in[s];
-          if (refs.empty()) return;
-          FlatIntKeyMap<uint32_t> smap;
-          smap.Reserve(refs.size());
-          std::vector<int64_t> skeys;
-          std::vector<AggSlotState> saggs;
-          skeys.reserve(refs.size());
-          saggs.reserve(refs.size() * n_aggs);
-          for (const EntryRef& er : refs) {
-            const auto& src_aggs = locals[er.w].group_aggs[er.gi];
-            if (const uint32_t* found = smap.Find(er.packed)) {
-              const size_t base = static_cast<size_t>(*found) * n_aggs;
-              for (size_t ai = 0; ai < n_aggs; ++ai) {
-                if (!MergeAggSlot(&saggs[base + ai], src_aggs[ai],
-                                  agg_kinds[ai], 1)) {
+        const size_t merge_workers =
+            std::min(kShards, ParallelWorkerCount(kShards));
+        RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t worker_id) {
+          for (size_t s = worker_id; s < kShards; s += merge_workers) {
+            if (shard_fail.load(std::memory_order_relaxed)) return;
+            const auto& refs = shard_in[s];
+            if (refs.empty()) continue;
+            FlatIntKeyMap<uint32_t> smap;
+            smap.Reserve(refs.size());
+            std::vector<int64_t> skeys;
+            std::vector<AggSlotState> saggs;
+            skeys.reserve(refs.size());
+            saggs.reserve(refs.size() * n_aggs);
+            for (const EntryRef& er : refs) {
+              const auto& src_aggs = locals[er.w].group_aggs[er.gi];
+              if (const uint32_t* found = smap.Find(er.packed)) {
+                const size_t base = static_cast<size_t>(*found) * n_aggs;
+                for (size_t ai = 0; ai < n_aggs; ++ai) {
+                  if (!MergeAggSlot(&saggs[base + ai], src_aggs[ai],
+                                    agg_kinds[ai], 1)) {
+                    shard_fail.store(true, std::memory_order_relaxed);
+                    return;
+                  }
+                }
+              } else {
+                const auto gid = static_cast<uint32_t>(skeys.size());
+                *smap.TryEmplace(er.packed) = gid;
+                skeys.push_back(er.packed);
+                for (size_t ai = 0; ai < n_aggs; ++ai) {
+                  saggs.push_back(src_aggs[ai]);
+                }
+              }
+            }
+            const size_t ng = skeys.size();
+            shard_rows[s] = ng;
+            // Determine column types from first non-null value.
+            std::vector<ValueType> ctypes(ncols, ValueType::kNull);
+            for (size_t ci = 0; ci < ncols; ++ci) {
+              if (dcols[ci].src == EmitSrc::kGk0) {
+                ctypes[ci] = gk0_type;
+              } else if (dcols[ci].src == EmitSrc::kGk1) {
+                ctypes[ci] = gk1_type;
+              }
+            }
+            for (size_t gi = 0; gi < ng; ++gi) {
+              bool any_unk = false;
+              for (size_t ci = 0; ci < ncols; ++ci) {
+                if (ctypes[ci] != ValueType::kNull) continue;
+                Value cell;
+                if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
+                                   agg_kinds[dcols[ci].ai], &cell)) {
                   shard_fail.store(true, std::memory_order_relaxed);
                   return;
                 }
+                if (cell.IsNull()) {
+                  any_unk = true;
+                  continue;
+                }
+                if (cell.IsUnsigned() || cell.IsInterval() ||
+                    (cell.type != ValueType::kInt64 &&
+                     cell.type != ValueType::kDate &&
+                     cell.type != ValueType::kDouble)) {
+                  shard_fail.store(true, std::memory_order_relaxed);
+                  return;
+                }
+                ctypes[ci] = cell.type;
               }
-            } else {
-              const auto gid = static_cast<uint32_t>(skeys.size());
-              *smap.TryEmplace(er.packed) = gid;
-              skeys.push_back(er.packed);
-              for (size_t ai = 0; ai < n_aggs; ++ai) {
-                saggs.push_back(src_aggs[ai]);
-              }
+              if (!any_unk) break;
             }
-          }
-          const size_t ng = skeys.size();
-          shard_rows[s] = ng;
-          // Determine column types from first non-null value.
-          std::vector<ValueType> ctypes(ncols, ValueType::kNull);
-          for (size_t ci = 0; ci < ncols; ++ci) {
-            if (dcols[ci].src == EmitSrc::kGk0) {
-              ctypes[ci] = gk0_type;
-            } else if (dcols[ci].src == EmitSrc::kGk1) {
-              ctypes[ci] = gk1_type;
-            }
-          }
-          for (size_t gi = 0; gi < ng; ++gi) {
-            bool any_unk = false;
-            for (size_t ci = 0; ci < ncols; ++ci) {
-              if (ctypes[ci] != ValueType::kNull) continue;
-              Value cell;
-              if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
-                                 agg_kinds[dcols[ci].ai], &cell)) {
+            for (ValueType vt : ctypes) {
+              if (vt == ValueType::kNull) {
                 shard_fail.store(true, std::memory_order_relaxed);
                 return;
               }
-              if (cell.IsNull()) {
-                any_unk = true;
-                continue;
-              }
-              if (cell.IsUnsigned() || cell.IsInterval() ||
-                  (cell.type != ValueType::kInt64 &&
-                   cell.type != ValueType::kDate &&
-                   cell.type != ValueType::kDouble)) {
-                shard_fail.store(true, std::memory_order_relaxed);
-                return;
-              }
-              ctypes[ci] = cell.type;
             }
-            if (!any_unk) break;
-          }
-          for (ValueType vt : ctypes) {
-            if (vt == ValueType::kNull) {
-              shard_fail.store(true, std::memory_order_relaxed);
-              return;
-            }
-          }
-          shard_types[s] = ctypes;
+            shard_types[s] = ctypes;
 
-          constexpr size_t kChunkRows = 4096;
-          shard_chunks[s].reserve((ng + kChunkRows - 1) / kChunkRows);
-          for (size_t base = 0; base < ng; base += kChunkRows) {
-            const size_t cnt = std::min(kChunkRows, ng - base);
-            ColumnarChunk ch;
-            ch.rows = cnt;
-            ch.columns.resize(ncols);
-            for (size_t ci = 0; ci < ncols; ++ci) {
-              auto& cc = ch.columns[ci];
-              cc.type = ctypes[ci];
-              cc.is_uniform = true;
-              cc.encoding = ColumnarColumn::Encoding::kFlat;
-              if (ctypes[ci] == ValueType::kDouble) {
-                cc.doubles.resize(cnt, 0.0);
-              } else {
-                cc.ints.resize(cnt, 0);
-              }
-            }
-            for (size_t r = 0; r < cnt; ++r) {
-              const size_t gi = base + r;
-              const auto u = static_cast<uint64_t>(skeys[gi]);
-              const auto k0 = static_cast<int64_t>(
-                  static_cast<int32_t>(static_cast<uint32_t>(u >> 32U)));
-              const auto k1 = static_cast<int64_t>(
-                  static_cast<int32_t>(static_cast<uint32_t>(u)));
+            constexpr size_t kChunkRows = 4096;
+            shard_chunks[s].reserve((ng + kChunkRows - 1) / kChunkRows);
+            for (size_t base = 0; base < ng; base += kChunkRows) {
+              const size_t cnt = std::min(kChunkRows, ng - base);
+              ColumnarChunk ch;
+              ch.rows = cnt;
+              ch.columns.resize(ncols);
               for (size_t ci = 0; ci < ncols; ++ci) {
                 auto& cc = ch.columns[ci];
-                if (dcols[ci].src == EmitSrc::kGk0) {
-                  cc.ints[r] = k0;
-                } else if (dcols[ci].src == EmitSrc::kGk1) {
-                  cc.ints[r] = k1;
+                cc.type = ctypes[ci];
+                cc.is_uniform = true;
+                cc.encoding = ColumnarColumn::Encoding::kFlat;
+                if (ctypes[ci] == ValueType::kDouble) {
+                  cc.doubles.resize(cnt, 0.0);
                 } else {
-                  Value cell;
-                  if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
-                                     agg_kinds[dcols[ci].ai], &cell)) {
-                    shard_fail.store(true, std::memory_order_relaxed);
-                    return;
-                  }
-                  if (cell.IsNull()) {
-                    if (!cc.has_null) {
-                      cc.has_null = true;
-                      cc.nulls.assign(cnt, 0);
-                    }
-                    cc.nulls[r] = 1;
-                  } else if (cell.type != ctypes[ci] || cell.IsUnsigned() ||
-                             cell.IsInterval()) {
-                    shard_fail.store(true, std::memory_order_relaxed);
-                    return;
-                  } else if (ctypes[ci] == ValueType::kDouble) {
-                    cc.doubles[r] = cell.value.double_value;
+                  cc.ints.resize(cnt, 0);
+                }
+              }
+              for (size_t r = 0; r < cnt; ++r) {
+                const size_t gi = base + r;
+                const auto u = static_cast<uint64_t>(skeys[gi]);
+                const auto k0 = static_cast<int64_t>(
+                    static_cast<int32_t>(static_cast<uint32_t>(u >> 32U)));
+                const auto k1 = static_cast<int64_t>(
+                    static_cast<int32_t>(static_cast<uint32_t>(u)));
+                for (size_t ci = 0; ci < ncols; ++ci) {
+                  auto& cc = ch.columns[ci];
+                  if (dcols[ci].src == EmitSrc::kGk0) {
+                    cc.ints[r] = k0;
+                  } else if (dcols[ci].src == EmitSrc::kGk1) {
+                    cc.ints[r] = k1;
                   } else {
-                    cc.ints[r] = cell.value.int_value;
+                    Value cell;
+                    if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
+                                       agg_kinds[dcols[ci].ai], &cell)) {
+                      shard_fail.store(true, std::memory_order_relaxed);
+                      return;
+                    }
+                    if (cell.IsNull()) {
+                      if (!cc.has_null) {
+                        cc.has_null = true;
+                        cc.nulls.assign(cnt, 0);
+                      }
+                      cc.nulls[r] = 1;
+                    } else if (cell.type != ctypes[ci] || cell.IsUnsigned() ||
+                               cell.IsInterval()) {
+                      shard_fail.store(true, std::memory_order_relaxed);
+                      return;
+                    } else if (ctypes[ci] == ValueType::kDouble) {
+                      cc.doubles[r] = cell.value.double_value;
+                    } else {
+                      cc.ints[r] = cell.value.int_value;
+                    }
                   }
                 }
               }
+              shard_chunks[s].push_back(std::move(ch));
             }
-            shard_chunks[s].push_back(std::move(ch));
           }
         }));
 
@@ -6202,6 +6368,42 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
       }
     }
     has_local_range = true;
+  }
+
+  // Fast block-0 encoding feasibility check BEFORE building dimension LUTs,
+  // RuntimeFilters, ZoneMap scans, or WorkerAgg accumulators: avoids wasting
+  // hundreds of milliseconds when the fact TLCS uses Zstd/Plain encodings that
+  // `TryGetMmapPaxNativeColumn` cannot consume directly (e.g. TPC-DS SF=100
+  // Q7/Q36 on legacy Zstd double columns).
+  {
+    auto dg0_or = fact_tlcs->GetDirGroup(0);
+    if (!dg0_or.HasValue() || dg0_or.Value()->blocks.empty()) {
+      return std::optional<Relation>{};
+    }
+    const auto& blk0_cols = dg0_or.Value()->blocks[0].columns;
+    auto col_enc_supported = [&](slot_t col) -> bool {
+      if (col >= blk0_cols.size()) return false;
+      const auto& cm = blk0_cols[col];
+      if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric ||
+          cm.encoding == TlcsColumnEncoding::kFor) {
+        return true;
+      }
+      return cm.encoding == TlcsColumnEncoding::kNarrowDict &&
+             cm.type != ValueType::kDouble;
+    };
+    for (const DimEdge& de : dims) {
+      if (!col_enc_supported(de.fact_col)) {
+        return std::optional<Relation>{};
+      }
+    }
+    for (size_t ai = 0; ai < n_aggs; ++ai) {
+      if (pax_agg_kind[ai] != 0 && !col_enc_supported(agg_fact_cols[ai])) {
+        return std::optional<Relation>{};
+      }
+    }
+    if (has_local_range && !col_enc_supported(local_range_col)) {
+      return std::optional<Relation>{};
+    }
   }
 
   // Materialize the small dimension tables and build PK-unique dense arrays

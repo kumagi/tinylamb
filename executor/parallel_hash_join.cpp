@@ -23,6 +23,7 @@
 #include "executor/executor_base.hpp"
 #include "executor/query_memory.hpp"
 #include "page/row_position.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -200,9 +201,11 @@ SharedBuildParallelHashJoin::SharedBuildParallelHashJoin(
       shared_hash_table_(2048) {}
 
 std::string SharedBuildParallelHashJoin::MakeKey(
-    const Row& row, const std::vector<slot_t>& cols) {
+    const Row& row, const std::vector<slot_t>& cols,
+    const std::vector<bool>& ci_key_cols) {
   std::string key;
-  for (slot_t col : cols) {
+  for (size_t k = 0; k < cols.size(); ++k) {
+    const slot_t col = cols[k];
     if (col < row.values_.size()) {
       const Value& value = row[col];
       // PRODUCTION FIX: EncodeMemcomparableFormat() throws on NULL, and
@@ -221,6 +224,20 @@ std::string SharedBuildParallelHashJoin::MakeKey(
       if (value.type == ValueType::kInt64 && value.IsUnsigned() &&
           value.value.int_value >= 0) {
         key += Value(value.value.int_value).EncodeMemcomparableFormat();
+      } else if (value.type == ValueType::kVarChar &&
+                 (value.IsCaseInsensitive() ||
+                  (k < ci_key_cols.size() && ci_key_cols[k]))) {
+        const std::string_view s(value.value.varchar_value.data(),
+                                 value.value.varchar_value.size());
+        const bool has_upper = std::any_of(s.begin(), s.end(), [](char c) {
+          const auto uc = static_cast<unsigned char>(c);
+          return uc >= 'A' && uc <= 'Z';
+        });
+        if (has_upper) {
+          key += Value(FoldCaseForCollation(s)).EncodeMemcomparableFormat();
+        } else {
+          key += value.EncodeMemcomparableFormat();
+        }
       } else {
         key += value.EncodeMemcomparableFormat();
       }
@@ -238,21 +255,17 @@ bool SharedBuildParallelHashJoin::KeyHasNull(const Row& row,
 
 bool SharedBuildParallelHashJoin::KeyHasNaN(const Row& row,
                                             const std::vector<slot_t>& cols) {
+  // Only a scalar DOUBLE key with NaN is unmatchable under SQL `=`. Array
+  // equality recurses with Value::operator==, where identical NaN payloads
+  // ARE equal; excluding array keys at intake would drop valid matches
+  // (matching serial HashJoin::ContainsUnmatchableNaN).
   return std::ranges::any_of(cols, [&](slot_t col) {
     if (col >= row.values_.size()) {
       return false;
     }
     const Value& value = row[col];
-    if (value.type == ValueType::kDouble) {
-      return std::isnan(value.value.double_value);
-    }
-    if (value.type != ValueType::kArray) {
-      return false;
-    }
-    return std::ranges::any_of(value.ArrayElements(), [](const Value& item) {
-      return item.type == ValueType::kDouble &&
-             std::isnan(item.value.double_value);
-    });
+    return value.type == ValueType::kDouble &&
+           std::isnan(value.value.double_value);
   });
 }
 
@@ -420,6 +433,24 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
   if (all_int && int_key_width_ok && !int_keys_disabled) {
     int_key_type_ = build_type;
     shared_hash_table_.EnableIntKeys(build_cols.size());
+  } else {
+    ci_key_cols_.assign(std::max(build_cols.size(), probe_cols.size()), false);
+    auto scan_ci = [&](const std::vector<std::pair<Row, RowPosition>>& side,
+                       const std::vector<slot_t>& cols) {
+      for (const auto& t : side) {
+        for (size_t k = 0; k < cols.size(); ++k) {
+          if (ci_key_cols_[k] || cols[k] >= t.first.values_.size()) {
+            continue;
+          }
+          const Value& v = t.first[cols[k]];
+          if (v.type == ValueType::kVarChar && v.IsCaseInsensitive()) {
+            ci_key_cols_[k] = true;
+          }
+        }
+      }
+    };
+    scan_ci(build_tuples, build_cols);
+    scan_ci(probe_tuples_, probe_cols);
   }
 
   auto build_worker = [&](size_t thread_id) {
@@ -447,7 +478,7 @@ Status SharedBuildParallelHashJoin::BuildSharedHashTable() {
         if (KeyHasNaN(t.first, build_cols)) {
           continue;
         }
-        std::string key = MakeKey(t.first, build_cols);
+        std::string key = MakeKey(t.first, build_cols, ci_key_cols_);
         const uint64_t hash = HashKey(key);
         shared_hash_table_.Insert(hash, std::move(key), t.first, t.second);
       }
@@ -590,7 +621,7 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
           int_hash = HashIntParts(parts.data(), key_parts);
           probe_int = true;
         } else if (!int_mode && !KeyHasNaN(probe_tuple.first, probe_cols)) {
-          byte_key = MakeKey(probe_tuple.first, probe_cols);
+          byte_key = MakeKey(probe_tuple.first, probe_cols, ci_key_cols_);
           byte_hash = HashKey(byte_key);
         }
       }

@@ -1858,4 +1858,56 @@ TEST(BytecodeTest, RejectsOutOfBoundsAndNonPositiveJumpTargets) {
   }
 }
 
+TEST(BytecodeTest, FilterContextXorDoesNotIntroduceNotOnNonBoolInt64) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64)});
+  const Row row({Value(int64_t{2})});
+  const Expression expr = BinaryExpressionExp(
+      ColumnValueExp("col_i"), BinaryOperation::kXor, ColumnValueExp("col_i"));
+
+  const auto compiled = BytecodeCompiler::Compile(
+      expr, schema, BytecodeCompiler::Context::kFilter);
+
+  ASSERT_TRUE(compiled.has_value());
+  ASSIGN_OR_ASSERT_FAIL(Value, ast_val, expr->TryEvaluate(row, schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, vm_val, compiled->TryEvaluateRow(row));
+  EXPECT_EQ(vm_val, ast_val);
+  EXPECT_EQ(vm_val, Value(int64_t{0}));
+}
+
+TEST(BytecodeTest, FilterOrderingDoesNotReorderThrowingNotBehindFalse) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64),
+                            Column("col_d", ValueType::kDouble)});
+  const Row row({Value(int64_t{0}), Value(1.5)});
+  const Expression expr = BinaryExpressionExp(
+      UnaryExpressionExp(ColumnValueExp("col_d"), UnaryOperation::kNot),
+      BinaryOperation::kAnd, ColumnValueExp("col_i"));
+
+  const auto compiled = BytecodeCompiler::Compile(
+      expr, schema, BytecodeCompiler::Context::kFilter);
+
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_FALSE(expr->TryEvaluate(row, schema).HasValue());
+  EXPECT_FALSE(compiled->TryEvaluateRow(row).HasValue());
+}
+
+TEST(BytecodeTest, CaseDoublePromotionFallsBackOnNestedMixedCaseBranch) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64),
+                            Column("col_d", ValueType::kDouble)});
+  const Row row({Value(int64_t{1}), Value(1.5)});
+  const Expression inner_mixed = CaseExpressionExp(
+      {{ColumnValueExp("col_i"), ConstantValueExp(Value::DateFromDays(10))},
+       {ColumnValueExp("col_i"), ConstantValueExp(Value(-1.0))}},
+      ColumnValueExp("col_i"));
+  const Expression mid = CaseExpressionExp(
+      {{ColumnValueExp("col_i"), inner_mixed}}, ColumnValueExp("col_i"));
+  const Expression outer = CaseExpressionExp({{ColumnValueExp("col_i"), mid}},
+                                             ColumnValueExp("col_d"));
+
+  const auto compiled = BytecodeCompiler::Compile(outer, schema);
+
+  EXPECT_FALSE(compiled.has_value());
+  ASSIGN_OR_ASSERT_FAIL(Value, ast_val, outer->TryEvaluate(row, schema));
+  EXPECT_EQ(ast_val.type, ValueType::kDate);
+}
+
 }  // namespace tinylamb

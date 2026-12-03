@@ -1068,47 +1068,52 @@ StatusOr<SelectSource> VisitTableSource(
     }
     // TEMP views expand as their stored defining query; the reference alias
     // stays the name used at the reference site.
-    const auto& views = ViewRegistry();
-    const auto found_view = views.find(Lower(dotted));
-    if (found_view != views.end()) {
-      if (found_view->second.query == nullptr) {
-        std::string message = "view definition could not be loaded: " + dotted;
-        if (!found_view->second.load_error.empty()) {
-          message += " (" + found_view->second.load_error + ")";
+    const auto* views = FindViewRegistry();
+    if (views != nullptr) {
+      const auto found_view = views->find(Lower(dotted));
+      if (found_view != views->end()) {
+        if (found_view->second.query == nullptr) {
+          std::string message =
+              "view definition could not be loaded: " + dotted;
+          if (!found_view->second.load_error.empty()) {
+            message += " (" + found_view->second.load_error + ")";
+          }
+          return StatusError(StatusCode::kCorrupt, std::move(message));
         }
-        return StatusError(StatusCode::kCorrupt, std::move(message));
+        if (ViewExpansionDepth() >= 16) {
+          return AstError<SelectSource>("view expansion too deep: " + dotted);
+        }
+        ++ViewExpansionDepth();
+        SelectSource view_source;
+        Status st_view = [&]() -> Status {
+          const VisitSourceScope defining_source(found_view->second.source);
+          ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, h_tmp_4601,
+                           VisitQuery(*found_view->second.query));
+          view_source.query = std::move(h_tmp_4601);
+          view_source.alias =
+              source.alias.empty() ? Lower(dotted) : source.alias;
+          return Status::kSuccess;
+        }();
+        --ViewExpansionDepth();
+        if (st_view != Status::kSuccess) {
+          return st_view;
+        }
+        // The join context lives on `source`; a bare `view_source` would drop
+        // it and silently degrade `t JOIN v ON ...` (or LEFT/RIGHT/USING) to
+        // an unconditional CROSS JOIN.
+        view_source.join_type = source.join_type;
+        view_source.join_condition = std::move(source.join_condition);
+        view_source.offset_alias = std::move(source.offset_alias);
+        view_source.using_columns = std::move(source.using_columns);
+        view_source.is_lateral = source.is_lateral;
+        view_source.from_nested_join = source.from_nested_join;
+        if (const GoogleSqlAstNode* sample = node.Child("SampleClause")) {
+          ASSIGN_OR_RETURN(TableSampleSpec, parsed,
+                           (VisitTableSample(*sample)));
+          view_source.sample = std::move(parsed);
+        }
+        return view_source;
       }
-      if (ViewExpansionDepth() >= 16) {
-        return AstError<SelectSource>("view expansion too deep: " + dotted);
-      }
-      ++ViewExpansionDepth();
-      SelectSource view_source;
-      Status st_view = [&]() -> Status {
-        const VisitSourceScope defining_source(found_view->second.source);
-        ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, h_tmp_4601,
-                         VisitQuery(*found_view->second.query));
-        view_source.query = std::move(h_tmp_4601);
-        view_source.alias = source.alias.empty() ? Lower(dotted) : source.alias;
-        return Status::kSuccess;
-      }();
-      --ViewExpansionDepth();
-      if (st_view != Status::kSuccess) {
-        return st_view;
-      }
-      // The join context lives on `source`; a bare `view_source` would drop
-      // it and silently degrade `t JOIN v ON ...` (or LEFT/RIGHT/USING) to
-      // an unconditional CROSS JOIN.
-      view_source.join_type = source.join_type;
-      view_source.join_condition = std::move(source.join_condition);
-      view_source.offset_alias = std::move(source.offset_alias);
-      view_source.using_columns = std::move(source.using_columns);
-      view_source.is_lateral = source.is_lateral;
-      view_source.from_nested_join = source.from_nested_join;
-      if (const GoogleSqlAstNode* sample = node.Child("SampleClause")) {
-        ASSIGN_OR_RETURN(TableSampleSpec, parsed, (VisitTableSample(*sample)));
-        view_source.sample = std::move(parsed);
-      }
-      return view_source;
     }
   } else if (node.kind == "TVF") {
     // Table function invocation: expand the stored defining query with the
@@ -2077,13 +2082,33 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
 
 }  // namespace
 
-std::unordered_map<std::string, Expression>& SessionConstantExpressions() {
-  // Keyed by the same session scope as UDFs/views so a session clear cannot
-  // destroy another connection's definitions.
+namespace {
+
+std::unordered_map<uint64_t, std::unordered_map<std::string, Expression>>&
+AllSessionConstantExpressions() {
   static thread_local std::unordered_map<
       uint64_t, std::unordered_map<std::string, Expression>>
       registries;
-  return registries[UdfSessionScope()];
+  return registries;
+}
+
+}  // namespace
+
+std::unordered_map<std::string, Expression>& SessionConstantExpressions() {
+  // Keyed by the same session scope as UDFs/views so a session clear cannot
+  // destroy another connection's definitions.
+  return AllSessionConstantExpressions()[UdfSessionScope()];
+}
+
+const std::unordered_map<std::string, Expression>*
+FindSessionConstantExpressions() {
+  const auto& registries = AllSessionConstantExpressions();
+  const auto found = registries.find(UdfSessionScope());
+  return found == registries.end() ? nullptr : &found->second;
+}
+
+void ClearSessionConstantExpressionsForScope(uint64_t session_id) {
+  AllSessionConstantExpressions().erase(session_id);
 }
 
 namespace {
@@ -2138,6 +2163,22 @@ SqlUdf* FindUdf(const std::string& name) {
     }
   }
   return nullptr;
+}
+
+bool HasUdfDefinitionsForCurrentScope() {
+  const UdfRegistryState& state = UdfRegistryStateForThread();
+  if (state.definitions.empty()) {
+    return false;
+  }
+  for (const auto& [name, bucket] : state.definitions) {
+    (void)name;
+    for (const SqlUdf& udf : bucket) {
+      if (udf.owner_session == state.session_id) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Issue 2553: SQL UDFs/TVFs live only in the thread_local, session-bucketed
@@ -2276,9 +2317,12 @@ FirstUnshadowedTableRef(  // NOLINT(misc-no-recursion)
 
 std::optional<std::string> FirstSessionTempViewReference(
     const GoogleSqlAstNode& node) {
-  const auto& views = ViewRegistry();
+  const auto* views = FindViewRegistry();
+  if (views == nullptr) {
+    return std::nullopt;
+  }
   bool has_temp = false;
-  for (const auto& [name, def] : views) {
+  for (const auto& [name, def] : *views) {
     (void)name;
     if (def.is_temp) {
       has_temp = true;
@@ -2291,8 +2335,8 @@ std::optional<std::string> FirstSessionTempViewReference(
   std::unordered_set<std::string> shadowed_ctes;
   return FirstUnshadowedTableRef(
       node, &shadowed_ctes, [&](const std::string& lowered) {
-        auto it = views.find(lowered);
-        return it != views.end() && it->second.is_temp;
+        auto it = views->find(lowered);
+        return it != views->end() && it->second.is_temp;
       });
 }
 
@@ -4367,6 +4411,32 @@ ViewRegistryMap& ViewRegistry() {
   return AllViewRegistries()[tinylamb::UdfSessionScope()];
 }
 
+const ViewRegistryMap* FindViewRegistry() {
+  const auto& registries = AllViewRegistries();
+  const auto found = registries.find(tinylamb::UdfSessionScope());
+  return found == registries.end() ? nullptr : &found->second;
+}
+
+bool HasSessionLocalDefinitions() {
+  if (const auto* views = FindViewRegistry(); views != nullptr) {
+    for (const auto& [name, def] : *views) {
+      (void)name;
+      if (def.is_temp) {
+        return true;
+      }
+    }
+  }
+  if (ast_visitor_detail::HasUdfDefinitionsForCurrentScope()) {
+    return true;
+  }
+  if (const auto* constants =
+          ast_visitor_detail::FindSessionConstantExpressions();
+      constants != nullptr && !constants->empty()) {
+    return true;
+  }
+  return false;
+}
+
 void RegisterViewDefinition(std::string_view name,
                             const GoogleSqlAstNode& query,
                             std::string_view source, bool is_temp) {
@@ -4758,12 +4828,7 @@ void ClearSessionRegistries() {
   const uint64_t scope = ast_visitor_detail::UdfSessionScope();
   ast_visitor_detail::PurgeUdfSessionDefinitions(scope);
   AllViewRegistries().erase(scope);
-  {
-    // Same erase-by-scope for session constants (the public accessor returns
-    // the current scope's map).
-    auto& constants = SessionConstantExpressions();
-    constants.clear();
-  }
+  ast_visitor_detail::ClearSessionConstantExpressionsForScope(scope);
   t_named_windows.clear();
   t_udf_frames.clear();
   t_udf_bound_masks.clear();

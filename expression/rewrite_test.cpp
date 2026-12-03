@@ -2760,12 +2760,14 @@ TEST(ExpressionRewriteTest, NotInNullSemantics) {
   Row row3({Value(int64_t{3})});
   EXPECT_TRUE(rewritten_multi->Evaluate(row3, schema).IsNull());
 
-  // x NOT IN (NULL) -> NULL
+  // x NOT IN (NULL) -> NULL (preserving INT64 static type via CAST(NULL AS
+  // INT64) so enclosing CASE/NULLIF expressions do not change result type)
   Expression not_in_only_null =
       UnaryExpressionExp(InExpressionExp(x, {null_val}), UnaryOperation::kNot);
   Expression rewritten_only_null = rewriter.Rewrite(not_in_only_null);
-  ASSERT_EQ(rewritten_only_null->Type(), TypeTag::kConstantValue);
-  EXPECT_TRUE(rewritten_only_null->AsConstantValue().GetValue().IsNull());
+  EXPECT_TRUE(rewritten_only_null->Evaluate(row1, schema).IsNull());
+  EXPECT_EQ(rewritten_only_null->ResultType(schema).GetType(),
+            TypeTag::kBigInt);
 }
 
 TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
@@ -2936,11 +2938,11 @@ TEST(ExpressionRewriteTest, CoalesceAndNullifSimplification) {
   Expression rewritten_n1 = rewriter.Rewrite(n1);
   EXPECT_EQ(rewritten_n1->Type(), TypeTag::kFunctionCallExp);
 
-  // NULLIF(42, 42) -> NULL
+  // NULLIF(42, 42) -> NULL (preserving INT64 static type)
   Expression n2 = FunctionCallExp("nullif", {const_42, const_42});
   Expression rewritten_n2 = rewriter.Rewrite(n2);
-  ASSERT_EQ(rewritten_n2->Type(), TypeTag::kConstantValue);
-  EXPECT_TRUE(rewritten_n2->AsConstantValue().GetValue().IsNull());
+  EXPECT_TRUE(rewritten_n2->Evaluate(Row(), Schema()).IsNull());
+  EXPECT_EQ(rewritten_n2->ResultType(Schema()).GetType(), TypeTag::kBigInt);
 
   // NULLIF(42, 99) -> 42
   Expression n3 = FunctionCallExp("nullif", {const_42, const_99});
@@ -2959,13 +2961,14 @@ TEST(ExpressionRewriteTest, CoalesceAndNullifSimplification) {
   EXPECT_EQ(rewritten_n5->Type(), TypeTag::kFunctionCallExp);
   EXPECT_EQ(rewritten_n5->AsFunctionCallExpression().Args().size(), 3U);
 
-  // NULLIF(1, 1.0) -> NULL
+  // NULLIF(1, 1.0) -> NULL (preserving INT64 static type)
   Expression n_mixed = FunctionCallExp(
       "nullif",
       {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(1.0))});
   Expression rewritten_n_mixed = rewriter.Rewrite(n_mixed);
-  ASSERT_EQ(rewritten_n_mixed->Type(), TypeTag::kConstantValue);
-  EXPECT_TRUE(rewritten_n_mixed->AsConstantValue().GetValue().IsNull());
+  EXPECT_TRUE(rewritten_n_mixed->Evaluate(Row(), Schema()).IsNull());
+  EXPECT_EQ(rewritten_n_mixed->ResultType(Schema()).GetType(),
+            TypeTag::kBigInt);
 
   // NULLIF(NaN, NaN) -> NaN (not NULL because NaN = NaN is false)
   Expression const_nan =
@@ -2989,13 +2992,14 @@ TEST(ExpressionRewriteTest, CoalesceAndNullifSimplification) {
   Expression rewritten_n_rand = rewriter.Rewrite(n_rand);
   EXPECT_EQ(rewritten_n_rand->Type(), TypeTag::kFunctionCallExp);
 
-  // Statically non-double, non-throwing expressions fold to NULL
+  // Statically non-double, non-throwing expressions fold to NULL (preserving
+  // INT64 static type)
   Expression len_s =
       FunctionCallExp("length", {ConstantValueExp(Value("hello"))});
   Expression n_len = FunctionCallExp("nullif", {len_s, len_s});
   Expression rewritten_n_len = rewriter.Rewrite(n_len);
-  ASSERT_EQ(rewritten_n_len->Type(), TypeTag::kConstantValue);
-  EXPECT_TRUE(rewritten_n_len->AsConstantValue().GetValue().IsNull());
+  EXPECT_TRUE(rewritten_n_len->Evaluate(Row(), Schema()).IsNull());
+  EXPECT_EQ(rewritten_n_len->ResultType(Schema()).GetType(), TypeTag::kBigInt);
 }
 
 TEST(ExpressionRewriteTest, NullComparisonFoldsToUnknownNotIsNull) {
@@ -3753,6 +3757,123 @@ TEST(ExpressionRewriteTest, SimplifyCasePreservesDateAndVarcharNullType) {
   ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
   EXPECT_EQ(actual.type, expected.type);
   EXPECT_EQ(actual, expected);
+}
+
+TEST(ExpressionRewriteTest, XorFalseDoesNotDropCastToInt64) {
+  const Expression expr = BinaryExpressionExp(
+      CastExpressionExp(ConstantValueExp(Value(3.0)), "INT64"),
+      BinaryOperation::kXor, ConstantValueExp(Value(false)));
+
+  const Expression rewritten =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expr);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(Row(), Schema()));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(Row(), Schema()));
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(actual, Value(int64_t{1}));
+}
+
+TEST(ExpressionRewriteTest,
+     FoldedConstantPreservesInt64NullTypeInsideNullifAndCase) {
+  const Expression expr = CaseExpressionExp(
+      {{ConstantValueExp(Value(false)),
+        FunctionCallExp("nullif",
+                        {FunctionCallExp("least", {ConstantValueExp(Value()),
+                                                   ConstantValueExp(Value(0))}),
+                         ConstantValueExp(Value(2.5))})}},
+      ConstantValueExp(Value(int64_t{1})));
+
+  const Expression rewritten =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expr);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(Row(), Schema()));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(Row(), Schema()));
+  EXPECT_EQ(actual.type, ValueType::kInt64);
+  EXPECT_EQ(actual.type, expected.type);
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(ExpressionRewriteTest, FoldedConstantPreservesDateNullTypeInsideCase) {
+  const Schema schema("s", {Column("col_s", ValueType::kVarChar)});
+  const Row row({Value()});
+  const Expression is_null_s =
+      UnaryExpressionExp(ColumnValueExp("col_s"), UnaryOperation::kIsNull);
+  const Expression date_minus_null = BinaryExpressionExp(
+      ConstantValueExp(Value::DateFromDays(10)), BinaryOperation::kSubtract,
+      ConstantValueExp(Value()));
+  const Expression expr = UnaryExpressionExp(
+      CaseExpressionExp(
+          {{is_null_s, is_null_s},
+           {is_null_s,
+            CastExpressionExp(ConstantValueExp(Value(0)), "DOUBLE")}},
+          date_minus_null),
+      UnaryOperation::kIsNotTrue);
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression rewritten = rewriter.Rewrite(expr);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(row, schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
+  EXPECT_EQ(actual.type, expected.type);
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(ExpressionRewriteTest, SimplifyCasePreservesMixedInvalidType) {
+  const Schema schema("s", {Column("col_t", ValueType::kDate)});
+  const Expression inner = CaseExpressionExp(
+      {{ConstantValueExp(Value(true)), ColumnValueExp("col_t")}},
+      ConstantValueExp(Value(std::string("abc"))));
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression rewritten = rewriter.Rewrite(inner);
+
+  EXPECT_EQ(inner->ResultType(schema).GetType(), TypeTag::kInvalid);
+  EXPECT_EQ(rewritten->ResultType(schema).GetType(), TypeTag::kInvalid);
+}
+
+TEST(ExpressionRewriteTest,
+     NotOverCaseWithDoubleBranchDoesNotPushNotIntoBranches) {
+  const Schema schema("s", {Column("cond", ValueType::kInt64),
+                            Column("col_d", ValueType::kDouble)});
+  const Row row({Value(int64_t{1}), Value(1.5)});
+  const Expression expr = UnaryExpressionExp(
+      CaseExpressionExp(
+          {{ColumnValueExp("cond"), ConstantValueExp(Value(int64_t{1}))}},
+          ColumnValueExp("col_d")),
+      UnaryOperation::kNot);
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression rewritten = rewriter.Rewrite(expr);
+
+  EXPECT_FALSE(expr->TryEvaluate(row, schema).HasValue());
+  EXPECT_FALSE(rewritten->TryEvaluate(row, schema).HasValue());
+}
+
+TEST(ExpressionRewriteTest,
+     InOverMixedDoubleIntCaseDoesNotBypassDoubleCoercion) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64),
+                            Column("col_s", ValueType::kVarChar)});
+  const Row row({Value(std::numeric_limits<int64_t>::max()), Value()});
+  const Value u64_half =
+      Value(std::numeric_limits<int64_t>::min()).WithUnsigned();
+  const Expression expr = InExpressionExp(
+      CaseExpressionExp(
+          {{ColumnValueExp("col_s"), ConstantValueExp(Value(-1.5))},
+           {ColumnValueExp("col_i"), ConstantValueExp(u64_half)}},
+          nullptr),
+      {ColumnValueExp("col_i")});
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression rewritten = rewriter.Rewrite(expr);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(row, schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(row, schema));
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(actual, Value(int64_t{1}));
 }
 
 }  // namespace tinylamb

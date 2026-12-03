@@ -962,7 +962,14 @@ Database::Database(std::string_view /*dbname*/,
     : catalog_(kDefaultTableRoot),
       statistics_(kDefaultStatisticsRoot),
       functions_(kDefaultFunctionRoot),
-      storage_(std::move(storage)) {}
+      storage_(std::move(storage)) {
+  if (storage_ != nullptr && storage_->tm_ != nullptr) {
+    storage_->tm_->SetCatalogCommitCallback([this](uint64_t commit_ts) {
+      RecordCatalogCommitTimestamp(commit_ts);
+      BumpSchemaEpoch();
+    });
+  }
+}
 
 uint64_t Database::CacheHits() const noexcept {
   return storage_ && storage_->pm_ ? storage_->pm_->CacheHits() : 0;
@@ -1171,6 +1178,10 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
 }
 
 }  // namespace
+
+void Database::MarkCatalogMutated(TransactionContext& ctx) {
+  ctx.txn_.MarkCatalogDirty();
+}
 
 StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
                                       const Schema& schema) {
@@ -1425,12 +1436,10 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
     table_incarnations_[std::string(schema.Name())] =
         new_table.incarnation_state_;
   }
-  // Compiled plans may reference the previous catalog shape; drop them.
-  // The catalog write is transaction-local until commit: an abort rolls it
-  // back without rewinding the epoch, so the txn must be flagged dirty for
-  // the abort path to invalidate any plan/cache stamped from this view.
-  ctx.txn_.MarkCatalogDirty();
-  BumpSchemaEpoch();
+  // Compiled plans may reference the previous catalog shape; defer the
+  // SchemaEpoch() advance until commit so clean concurrent readers cannot
+  // populate epoch-keyed caches with pre-DDL state under the new epoch.
+  MarkCatalogMutated(ctx);
   return new_table;
 }
 
@@ -1495,11 +1504,10 @@ Status Database::DropTable(TransactionContext& ctx,
             table_incarnations_.erase(it);
           }
         }));
-    // T485: the catalog deletion is transaction-local until commit; if this
-    // txn aborts, the bumped epoch stays advanced while the table survives, so
-    // Abort() must invalidate any plan/cache stamped from this view.
-    ctx.txn_.MarkCatalogDirty();
-    BumpSchemaEpoch();
+    // T485: defer the SchemaEpoch() advance until commit (and invalidate on
+    // abort) so clean concurrent readers cannot cache pre-DROP state under the
+    // new epoch.
+    MarkCatalogMutated(ctx);
   }
   if (!incarnation->WaitForQuiescence(ctx.txn_.ID())) {
     return Status::kConflicts;
@@ -1611,10 +1619,9 @@ Status Database::PutMaterializedViewDefinition(TransactionContext& ctx,
     return existing;
   }
   RETURN_IF_FAIL(functions_.Insert(ctx.txn_, key, std::string(query_text)));
-  // The definition write is buffered in this txn until commit; an abort still
-  // needs to invalidate templates/plans stamped from this catalog view.
-  ctx.txn_.MarkCatalogDirty();
-  BumpSchemaEpoch();
+  // The definition write is buffered in this txn until commit; advance the
+  // epoch on commit (and invalidate on abort).
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -1641,8 +1648,7 @@ Status Database::DeleteMaterializedViewDefinition(TransactionContext& ctx,
   }
   // Mirror PutMaterializedViewDefinition: stale definitions must not survive
   // in epoch-keyed view registration or compiled-plan caches.
-  ctx.txn_.MarkCatalogDirty();
-  BumpSchemaEpoch();
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -1767,8 +1773,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
     names.push_back(lowered);
     Status stored = WriteViewIndex(functions_, ctx, names, previous_index);
     if (stored != Status::kSuccess) {
-      ctx.txn_.MarkCatalogDirty();
-      BumpSchemaEpoch();
+      MarkCatalogMutated(ctx);
       return stored;
     }
   }
@@ -1782,8 +1787,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
       } else {
         (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
       }
-      ctx.txn_.MarkCatalogDirty();
-      BumpSchemaEpoch();
+      MarkCatalogMutated(ctx);
     }
     return existing;
   }
@@ -1801,14 +1805,12 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
         (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
       }
     }
-    ctx.txn_.MarkCatalogDirty();
-    BumpSchemaEpoch();
+    MarkCatalogMutated(ctx);
     return inserted;
   }
-  // T485: the buffered catalog write is visible to this txn only until
-  // commit; an Abort must invalidate caches stamped from it.
-  ctx.txn_.MarkCatalogDirty();
-  BumpSchemaEpoch();
+  // T485: defer the SchemaEpoch() advance until commit (and invalidate on
+  // abort).
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -1849,8 +1851,7 @@ Status Database::DeleteViewDefinition(TransactionContext& ctx,
   if (erased > 0) {
     Status stored = WriteViewIndex(functions_, ctx, names, previous_index);
     if (stored != Status::kSuccess) {
-      ctx.txn_.MarkCatalogDirty();
-      BumpSchemaEpoch();
+      MarkCatalogMutated(ctx);
       return stored;
     }
   }
@@ -1861,16 +1862,12 @@ Status Database::DeleteViewDefinition(TransactionContext& ctx,
       (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
                               std::string(*previous_index));
     }
-    ctx.txn_.MarkCatalogDirty();
-    BumpSchemaEpoch();
+    MarkCatalogMutated(ctx);
     return deleted;
   }
-  // T485: the buffered catalog write is visible to this txn only until
-  // commit; an Abort must invalidate caches stamped from it.
-  ctx.txn_.MarkCatalogDirty();
-  // A dropped view changes what SELECTs against its name resolve to;
-  // cached plans must not keep the old expansion.
-  BumpSchemaEpoch();
+  // T485: a dropped view changes what SELECTs against its name resolve to;
+  // advance the epoch on commit (and invalidate on abort).
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -2100,11 +2097,9 @@ Status Database::RenameTable(TransactionContext& ctx,
   }
   ctx.EraseCachedRelation(canonical);
   ctx.EraseCachedRelation(target);
-  // Like CreateIndex: the catalog/stats rename is buffered in this txn. If it
-  // aborts, the epoch stays advanced while the catalog reverts to the old
-  // name, so plans built with the new name must be invalidated on abort.
-  ctx.txn_.MarkCatalogDirty();
-  BumpSchemaEpoch();
+  // Like CreateIndex: the catalog/stats rename is buffered in this txn.
+  // Advance the epoch on commit (and invalidate on abort).
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -2195,9 +2190,8 @@ Status Database::RenameColumn(TransactionContext& ctx,
       static_cast<size_t>(offset), new_column);
   ASSIGN_OR_RETURN(std::string, encoded, TryEncode(renamed));
   RETURN_IF_FAIL(catalog_.Update(ctx.txn_, canonical, encoded));
-  ctx.txn_.MarkCatalogDirty();
   ctx.EraseCachedRelation(canonical);
-  BumpSchemaEpoch();
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -2217,7 +2211,6 @@ Status Database::CreateIndex(TransactionContext& ctx,
   RETURN_IF_FAIL(tbl.CreateIndex(ctx.txn_, idx));
   ASSIGN_OR_RETURN(std::string, encoded, TryEncode(tbl));
   RETURN_IF_FAIL(catalog_.Update(ctx.txn_, canonical, encoded));
-  ctx.txn_.MarkCatalogDirty();
   // Refresh the cached image so later inserts maintain the new index.
   {
     std::scoped_lock cache_lock(ctx.CacheMutex());
@@ -2225,8 +2218,9 @@ Status Database::CreateIndex(TransactionContext& ctx,
     ctx.tables_[AsciiToLower(canonical)] =
         std::make_shared<Table>(std::move(tbl));
   }
-  // New access paths may change plan choices; invalidate compiled plans.
-  BumpSchemaEpoch();
+  // New access paths may change plan choices; invalidate compiled plans on
+  // commit (and on abort).
+  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -2241,7 +2235,7 @@ bool Database::IsCurrentIncarnation(
   }
   bool bound = false;
   {
-    std::scoped_lock incarnation_lock(table_incarnations_mu_);
+    std::shared_lock incarnation_lock(table_incarnations_mu_);
     auto it = table_incarnations_.find(canonical_name);
     bound = it != table_incarnations_.end() && it->second == state;
   }
@@ -2292,9 +2286,8 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
     ASSIGN_OR_RETURN(std::string, encoded, TryEncode(new_func));
     RETURN_IF_FAIL(functions_.Insert(ctx.txn_, canonical_name, encoded));
     // A new signature can change plan validity and the thread-local UDF
-    // registry; invalidate caches stamped from the pre-registration epoch.
-    ctx.txn_.MarkCatalogDirty();
-    BumpSchemaEpoch();
+    // registry; invalidate caches on commit (and on abort).
+    MarkCatalogMutated(ctx);
     return new_func;
   }
   Function func;
@@ -2431,18 +2424,21 @@ StatusOr<TableStatistics> Database::GetStatistics(
         entries;
   };
   thread_local ThreadStatsCache cache;
-  const uint64_t epoch = SchemaEpoch();
-  const uint64_t snapshot = ctx.txn_.SnapshotTimestamp();
-  if (cache.owner != this || cache.epoch != epoch ||
-      cache.snapshot != snapshot) {
-    cache.owner = this;
-    cache.epoch = epoch;
-    cache.snapshot = snapshot;
-    cache.entries.clear();
-  }
-  if (const auto found = cache.entries.find(schema_name);
-      found != cache.entries.end()) {
-    return found->second;
+  const bool catalog_dirty = ctx.txn_.IsCatalogDirty();
+  if (!catalog_dirty) {
+    const uint64_t epoch = SchemaEpoch();
+    const uint64_t snapshot = ctx.txn_.SnapshotTimestamp();
+    if (cache.owner != this || cache.epoch != epoch ||
+        cache.snapshot != snapshot) {
+      cache.owner = this;
+      cache.epoch = epoch;
+      cache.snapshot = snapshot;
+      cache.entries.clear();
+    }
+    if (const auto found = cache.entries.find(schema_name);
+        found != cache.entries.end()) {
+      return found->second;
+    }
   }
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   // Statistics live under the canonical (declared) table name; a differently
@@ -2454,7 +2450,9 @@ StatusOr<TableStatistics> Database::GetStatistics(
     if (!Deserialize(meta, &ts)) {
       return Status::kCorrupt;
     }
-    cache.entries.emplace(schema_name, ts);
+    if (!catalog_dirty) {
+      cache.entries.emplace(schema_name, ts);
+    }
     return ts;
   }
   uint64_t magic = 0;
@@ -2500,7 +2498,9 @@ StatusOr<TableStatistics> Database::GetStatistics(
     columns.push_back(std::move(stats));
   }
   ts.Assign(rows, std::move(columns), layout_generation);
-  cache.entries.emplace(schema_name, ts);
+  if (!catalog_dirty) {
+    cache.entries.emplace(schema_name, ts);
+  }
   return ts;
 }
 
@@ -2517,12 +2517,10 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
       WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts);
   if (updated == Status::kSuccess) {
     // ANALYZE (and any other refresh) changes cost inputs for compiled plans.
-    BumpSchemaEpoch();
-    // The statistics write is buffered in the caller's transaction until
-    // commit. An abort restores the old statistics, so caches stamped with
-    // the new epoch must be invalidated via the catalog-dirty rollback path
-    // (same contract as CreateIndex / catalog writes).
-    ctx.txn_.MarkCatalogDirty();
+    // Defer the SchemaEpoch() advance until commit (and invalidate on abort)
+    // so clean concurrent readers cannot cache pre-ANALYZE stats under the new
+    // epoch.
+    MarkCatalogMutated(ctx);
   }
   return updated;
 }
@@ -2536,6 +2534,9 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
 }
 
 Database::~Database() {
+  if (storage_ != nullptr && storage_->tm_ != nullptr) {
+    storage_->tm_->SetCatalogCommitCallback({});
+  }
   std::vector<std::shared_ptr<TableIncarnation>> incarnations;
   {
     std::scoped_lock incarnation_lock(table_incarnations_mu_);

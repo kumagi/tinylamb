@@ -531,6 +531,8 @@ std::vector<std::string> TokenizeSqlWords(std::string_view sql) {
 
 struct ParsedTransactionModes {
   bool ok{true};
+  bool unsupported{false};
+  std::string unsupported_reason;
   TransactionAccessMode mode{TransactionAccessMode::kDefault};
 };
 
@@ -565,18 +567,38 @@ ParsedTransactionModes ParseTransactionModeKeywords(
         return out;
       }
       if (words[i + 2] == "SERIALIZABLE") {
+        out.unsupported = true;
+        if (out.unsupported_reason.empty()) {
+          out.unsupported_reason =
+              "ISOLATION LEVEL SERIALIZABLE is not supported (only REPEATABLE "
+              "READ snapshot isolation is supported)";
+        }
         i += 3;
-      } else if (i + 3 < words.size() &&
-                 ((words[i + 2] == "REPEATABLE" && words[i + 3] == "READ") ||
-                  (words[i + 2] == "READ" &&
-                   (words[i + 3] == "COMMITTED" ||
-                    words[i + 3] == "UNCOMMITTED")))) {
+      } else if (i + 3 < words.size() && words[i + 2] == "REPEATABLE" &&
+                 words[i + 3] == "READ") {
+        // Tinylamb's MVCC transactions implement Repeatable Read (snapshot
+        // isolation).
+        i += 4;
+      } else if (i + 3 < words.size() && words[i + 2] == "READ" &&
+                 (words[i + 3] == "COMMITTED" ||
+                  words[i + 3] == "UNCOMMITTED")) {
+        out.unsupported = true;
+        if (out.unsupported_reason.empty()) {
+          out.unsupported_reason =
+              "ISOLATION LEVEL READ " + words[i + 3] +
+              " is not supported (only REPEATABLE READ snapshot isolation is "
+              "supported)";
+        }
         i += 4;
       } else {
         out.ok = false;
         return out;
       }
     } else if (words[i] == "DEFERRABLE") {
+      out.unsupported = true;
+      if (out.unsupported_reason.empty()) {
+        out.unsupported_reason = "DEFERRABLE transaction mode is not supported";
+      }
       ++i;
     } else if (words[i] == "NOT") {
       if (i + 1 >= words.size() || words[i + 1] != "DEFERRABLE") {
@@ -619,6 +641,8 @@ struct SetTransactionModeResult {
   bool is_set_transaction{false};
   bool is_session_characteristics{false};
   bool syntax_error{false};
+  bool unsupported{false};
+  std::string unsupported_reason;
   TransactionAccessMode mode{TransactionAccessMode::kDefault};
 };
 
@@ -633,6 +657,8 @@ SetTransactionModeResult ParseSetTransactionMode(std::string_view sql) {
     const ParsedTransactionModes parsed =
         ParseTransactionModeKeywords(words, 2, /*require_at_least_one=*/true);
     out.syntax_error = !parsed.ok;
+    out.unsupported = parsed.ok && parsed.unsupported;
+    out.unsupported_reason = parsed.unsupported_reason;
     out.mode = parsed.mode;
     return out;
   }
@@ -641,6 +667,8 @@ SetTransactionModeResult ParseSetTransactionMode(std::string_view sql) {
     const ParsedTransactionModes parsed =
         ParseTransactionModeKeywords(words, 3, /*require_at_least_one=*/true);
     out.syntax_error = !parsed.ok;
+    out.unsupported = parsed.ok && parsed.unsupported;
+    out.unsupported_reason = parsed.unsupported_reason;
     out.mode = parsed.mode;
     return out;
   }
@@ -651,6 +679,8 @@ SetTransactionModeResult ParseSetTransactionMode(std::string_view sql) {
     const ParsedTransactionModes parsed =
         ParseTransactionModeKeywords(words, 5, /*require_at_least_one=*/true);
     out.syntax_error = !parsed.ok;
+    out.unsupported = parsed.ok && parsed.unsupported;
+    out.unsupported_reason = parsed.unsupported_reason;
     out.mode = parsed.mode;
     return out;
   }
@@ -793,10 +823,6 @@ class PostgresServer::
         Database::Create(database_path, 1, true);
     if (created.HasValue()) {
       database_ = created.MoveValue();
-      // A bounded query pool can be occupied by waiters while their holders'
-      // next COMMIT/ROLLBACK messages are queued. Keep admission nonblocking
-      // even when writes run in workers, so the pool cannot starve its owners.
-      database_->SetDeadlockPolicy(Database::DeadlockPolicy::kNoWait);
       metrics_enabled_ =
           ::tinylamb::platform::GetEnv("TINYLAMB_SERVER_METRICS") != nullptr;
       database_->SetTransactionMetricsEnabled(metrics_enabled_);
@@ -823,6 +849,19 @@ class PostgresServer::
                    std::max<size_t>(1, std::thread::hardware_concurrency()));
     }
     if (database_ != nullptr) {
+      if (read_worker_count_ >= 2) {
+        // Allow bounded write-intent waits under deadlock detection while
+        // reserving spare workers so intent holders' COMMIT/ROLLBACK tasks can
+        // never starve behind waiters.
+        database_->SetDeadlockPolicy(Database::DeadlockPolicy::kDeadlockDetect);
+        database_->SetWriteIntentWaitLimit(std::chrono::milliseconds(25));
+        database_->SetMaxConcurrentIntentWaiters(
+            std::max<size_t>(1, read_worker_count_ - 2));
+      } else {
+        // Inline event-loop or single-worker execution cannot advance an
+        // intent holder while parked on a wait; keep admission nonblocking.
+        database_->SetDeadlockPolicy(Database::DeadlockPolicy::kNoWait);
+      }
       const size_t floor = options_.max_connections * kClientTxBufferFloorBytes;
       if (!ProcessMemoryBudget::Global().TryAddServerBufferFloorBytes(floor)) {
         startup_error_ = "combined server buffer floor exceeds the byte limit";
@@ -1780,8 +1819,9 @@ class PostgresServer::
 
   void UpdateClientInterest(Client& client) const {
     uint32_t interest = 0;
-    if (!client.read_query_in_flight && client.active_stream == nullptr &&
-        !client.peer_eof_seen && !client.close_after_write) {
+    if ((!client.read_query_in_flight || client.input.size() < 65536) &&
+        client.active_stream == nullptr && !client.peer_eof_seen &&
+        !client.close_after_write) {
       interest |= platform::kPollReadable | platform::kPollPeerClosed;
     }
     if (client.output_offset < client.output.size() ||
@@ -2451,7 +2491,10 @@ class PostgresServer::
     }
     const std::string& text = split.Value()[0].text;
     const std::string command = UppercaseCommand(text);
-    return (IsBeginStatement(text) && ParseBeginAccessMode(text).ok) ||
+    const ParsedTransactionModes begin_modes =
+        IsBeginStatement(text) ? ParseBeginAccessMode(text)
+                               : ParsedTransactionModes{.ok = false};
+    return (begin_modes.ok && !begin_modes.unsupported) ||
            command == "ROLLBACK" || command == "ABORT" || command == "COMMIT" ||
            command == "END";
   }
@@ -3235,6 +3278,10 @@ class PostgresServer::
         fail_portal("syntax error at or near \"" + stmt.text + "\"", "42601");
         return;
       }
+      if (parsed.unsupported) {
+        fail_portal(parsed.unsupported_reason, "0A000");
+        return;
+      }
       if (client.transaction_status == 'E') {
         portal.completed = true;
         Queue(client, pgwire::NoticeResponse(
@@ -3659,6 +3706,12 @@ class PostgresServer::
         std::unique_ptr<TransactionContext> no_auto;
         FailStatement(client, no_auto, implicit,
                       "syntax error at or near \"" + sql + "\"", "42601");
+        return false;
+      }
+      if (parsed.unsupported) {
+        std::unique_ptr<TransactionContext> no_auto;
+        FailStatement(client, no_auto, implicit, parsed.unsupported_reason,
+                      "0A000");
         return false;
       }
       // PostgreSQL: an explicit BEGIN inside an aborted transaction must not
@@ -5181,6 +5234,11 @@ class PostgresServer::
       *error_sqlstate = "42601";
       return false;
     }
+    if (parsed.unsupported) {
+      *error_msg = parsed.unsupported_reason;
+      *error_sqlstate = "0A000";
+      return false;
+    }
     if (parsed.is_session_characteristics) {
       if (parsed.mode == TransactionAccessMode::kReadOnly) {
         client.session_default_read_only = true;
@@ -5595,8 +5653,10 @@ class PostgresServer::
       }
       // The admission count includes pending durability replies: a writer
       // waiting for its barrier must retain CPU headroom for its next step.
-      ScopedQueryParallelismBudget parallelism(&pending_worker_tasks_, 8,
-                                               &active_read_queries_);
+      const size_t cpu_slots = std::max<size_t>(
+          8, static_cast<size_t>(std::thread::hardware_concurrency()));
+      ScopedQueryParallelismBudget parallelism(
+          &pending_worker_tasks_, cpu_slots, &active_read_queries_);
       const auto execution_begin =
           metrics_enabled_ ? std::chrono::steady_clock::now()
                            : std::chrono::steady_clock::time_point{};
@@ -5815,6 +5875,27 @@ class PostgresServer::
             return durability_stopping_ ||
                    potential_commit_tasks_.load(std::memory_order_relaxed) == 0;
           });
+        } else if (!durability_stopping_ && batch_window.count() >= 150 &&
+                   durability_tasks_.size() < 4 &&
+                   pending_worker_tasks_.load(std::memory_order_relaxed) >
+                       durability_tasks_.size()) {
+          // On slow storage (NVMe/SSD, EMA sync >= 150us), coalesce concurrent
+          // already-committed replies briefly when no queued entry holds an
+          // open transaction's row locks.
+          const auto has_open_txn = [&] {
+            return std::ranges::any_of(
+                durability_tasks_, [](const ReadCompletion& c) {
+                  return c.session != nullptr &&
+                         c.session->transaction != nullptr;
+                });
+          };
+          if (!has_open_txn()) {
+            durability_ready_.wait_for(
+                lock, std::chrono::microseconds(150), [&] {
+                  return durability_stopping_ ||
+                         durability_tasks_.size() >= 4 || has_open_txn();
+                });
+          }
         }
         batch.swap(durability_tasks_);
       }
@@ -5834,7 +5915,8 @@ class PostgresServer::
       // A wake can lose its batch to a stopping/shutdown race. LSN 0 is not
       // a meaningful wait target -- skip it instead of taking the lock/log
       // path for an empty cohort.
-      if (!batch.empty() && target != 0) {
+      if (!batch.empty() && target != 0 &&
+          target > database_->DurableWalLSN()) {
         try {
           durable = database_->WaitForCommitDurable(target);
         } catch (const std::exception& error) {
@@ -6430,12 +6512,11 @@ class PostgresServer::
     }
     EndOpenBlockDdl(found->second);
     CleanupActiveStream(found->second);
-    if (found->second.session_has_temp_objects) {
-      // These registries are thread-local on the event-loop thread; a
-      // disconnect must not leave this session's constants or views visible
-      // to the next session that runs here. Scope cleanup to the
-      // disconnecting connection id so other live sessions (and scope 0) keep
-      // their own entries.
+    {
+      // These registries are thread-local on the event-loop thread; clean up
+      // unconditionally on disconnect (not only when session_has_temp_objects
+      // is set) so persistent-view or empty outer-map entries keyed by this
+      // connection id cannot accumulate over server lifetime.
       ScopedUdfSessionScope udf_scope(found->second.id);
       PurgeUdfSessionDefinitions(found->second.id);
       ClearSessionRegistries();

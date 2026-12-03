@@ -1866,13 +1866,27 @@ std::optional<PositionalHaving> TryCompilePositionalHaving(
   }
   const bool agg_on_right = rhs_agg.has_value();
   const Expression& other = agg_on_right ? lhs : rhs;
-  if (!other || other->Type() != TypeTag::kConstantValue) {
+  if (!other) {
+    return std::nullopt;
+  }
+  Value const_val;
+  if (other->Type() == TypeTag::kConstantValue) {
+    const_val = other->AsConstantValue().GetValue();
+  } else if (!ContainsVolatileCall(other) && !ContainsParameterSlot(other) &&
+             !ContainsQuery(other) && !ContainsAggregate(other) &&
+             other->TouchedColumns().empty()) {
+    StatusOr<Value> eval_or = other->TryEvaluate(Row(), Schema());
+    if (!eval_or.HasValue()) {
+      return std::nullopt;
+    }
+    const_val = eval_or.MoveValue();
+  } else {
     return std::nullopt;
   }
   PositionalHaving compiled;
   compiled.agg_index = agg_on_right ? *rhs_agg : *lhs_agg;
   compiled.op = agg_on_right ? FlipHavingCompare(binary.Op()) : binary.Op();
-  compiled.constant = other->AsConstantValue().GetValue();
+  compiled.constant = std::move(const_val);
   compiled.has_constant = true;
   return compiled;
 }

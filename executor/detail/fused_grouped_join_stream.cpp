@@ -984,10 +984,9 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     uint64_t count{0}, pairs{0};
   };
   const size_t width = arguments.size();
-  const size_t workers = QueryParallelWorkerLimit(std::max<size_t>(
+  const size_t workers = ParallelWorkerCount(std::max<size_t>(
       1,
-      std::min<size_t>({probe_lstable_store != nullptr ? size_t{16} : size_t{8},
-                        morsels.size(), std::thread::hardware_concurrency()})));
+      std::min<size_t>(morsels.size(), std::thread::hardware_concurrency())));
   bool direct_emit = true;
   std::vector<int32_t> direct_agg_slot(fusion->select_items.size(), -1);
   for (size_t s = 0; s < fusion->select_items.size(); ++s) {

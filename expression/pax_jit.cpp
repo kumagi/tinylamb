@@ -214,6 +214,24 @@ inline uint32_t SafeBitUnpackCount(size_t payload_bytes, uint32_t n,
   return static_cast<uint32_t>(std::min<uint64_t>(n, max_idx + 1));
 }
 
+// Returns true iff every `m = base + u` (0 <= u < 2^w) and every partial sum of
+// up to `count` such mantissas is guaranteed to fit in signed int64_t without
+// wrapping.
+inline bool AlpBitWeaveMantissaSumFitsInt64(int64_t base, uint32_t w,
+                                            uint32_t count) noexcept {
+  if (count == 0) {
+    return true;
+  }
+  const __int128 lo = static_cast<__int128>(base);
+  const __int128 hi = static_cast<__int128>(base) +
+                      static_cast<__int128>((uint64_t{1} << w) - 1ULL);
+  const __int128 abs_lo = lo < 0 ? -lo : lo;
+  const __int128 abs_hi = hi < 0 ? -hi : hi;
+  const __int128 max_abs = abs_lo > abs_hi ? abs_lo : abs_hi;
+  return max_abs * static_cast<__int128>(count) <=
+         static_cast<__int128>(std::numeric_limits<int64_t>::max());
+}
+
 // Build a 64-bit pass mask (or byte table) for an INT64 kDict / kOpDict cell.
 struct ParsedIntDict {
   uint16_t ncodes{0};
@@ -2467,6 +2485,30 @@ using UniversalVarcharInMaskFn = uint32_t (*)(
     uint32_t scheme, uint32_t param, uint32_t n, const std::string* needles,
     size_t num_needles, uint64_t* mask_words);
 
+enum class UniversalKernelKind : uint8_t {
+  kPlainFilterSum = 1,
+  kPlainMask = 2,
+  kForBpMask = 3,
+  kBitWeaveLutLookup = 4,
+  kBitWeaveRangeCollect = 5,
+  kBitWeaveAlpMantissaAgg = 6,
+  kBitWeaveDenseBitset = 7,
+  kForBpDenseBitset = 8,
+  kRleFilterSum = 9,
+  kBitmapMask = 10,
+  kRleDictFilterSum = 11,
+  kUniversalIntFilterSum = 12,
+  kUniversalIntMask = 13,
+  kUniversalDoubleFilterSum = 14,
+  kUniversalDoubleMask = 15,
+  kUniversalVarcharInMask = 16,
+};
+
+constexpr uint64_t MakeUniversalKernelKey(UniversalKernelKind kind,
+                                          uint32_t params) noexcept {
+  return (static_cast<uint64_t>(kind) << 32) | static_cast<uint64_t>(params);
+}
+
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 auto& g_universal_kernel_cache =
     *new std::unordered_map<uint64_t, std::shared_ptr<KernelOwner>>;
@@ -2500,8 +2542,10 @@ void* LookupUniversalKernelCached(
 }
 
 PlainFilterSumFn GetPlainFilterSumKernel(double* compile_ms) {
+  const uint64_t key =
+      MakeUniversalKernelKey(UniversalKernelKind::kPlainFilterSum, 0U);
   return reinterpret_cast<PlainFilterSumFn>(
-      LookupUniversalKernelCached(0x1001ULL, compile_ms, []() {
+      LookupUniversalKernelCached(key, compile_ms, []() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = std::make_unique<llvm::Module>("pax_plain_fs", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -2582,7 +2626,8 @@ PlainFilterSumFn GetPlainFilterSumKernel(double* compile_ms) {
 }
 
 PlainMaskFn GetPlainMaskKernel(bool and_mode, double* compile_ms) {
-  const uint64_t key = 0x1010ULL | (and_mode ? 1ULL : 0ULL);
+  const uint64_t key = MakeUniversalKernelKey(UniversalKernelKind::kPlainMask,
+                                              and_mode ? 1U : 0U);
   return reinterpret_cast<PlainMaskFn>(
       LookupUniversalKernelCached(key, compile_ms, [and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -2677,8 +2722,8 @@ PlainMaskFn GetPlainMaskKernel(bool and_mode, double* compile_ms) {
 
 ForBpMaskFn GetForBpMaskKernel(uint32_t bpv, bool and_mode,
                                double* compile_ms) {
-  const uint64_t key =
-      0x1020ULL | (static_cast<uint64_t>(bpv) << 2) | (and_mode ? 1ULL : 0ULL);
+  const uint64_t key = MakeUniversalKernelKey(
+      UniversalKernelKind::kForBpMask, (bpv << 1) | (and_mode ? 1U : 0U));
   return reinterpret_cast<ForBpMaskFn>(
       LookupUniversalKernelCached(key, compile_ms, [bpv, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -2811,7 +2856,8 @@ using BitWeaveLutLookupFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
                                          const uint32_t* lut, uint32_t* out_g);
 
 BitWeaveLutLookupFn GetBitWeaveLutLookupKernel(uint32_t w, double* compile_ms) {
-  const uint64_t key = 0x2200ULL | static_cast<uint64_t>(w);
+  const uint64_t key =
+      MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveLutLookup, w);
   static thread_local std::unordered_map<uint64_t, BitWeaveLutLookupFn>
       tl_cache;
   if (auto it = tl_cache.find(key); it != tl_cache.end()) {
@@ -2929,7 +2975,8 @@ using BitWeaveRangeCollectFn = uint32_t (*)(const uint8_t* payload, uint32_t n,
 BitWeaveRangeCollectFn GetBitWeaveRangeCollectKernel(uint32_t w, bool nullable,
                                                      double* compile_ms) {
   const uint64_t key =
-      0x2400ULL | (static_cast<uint64_t>(w) << 1) | (nullable ? 1ULL : 0ULL);
+      MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveRangeCollect,
+                             (w << 1) | (nullable ? 1U : 0U));
   static thread_local std::unordered_map<uint64_t, BitWeaveRangeCollectFn>
       tl_cache;
   if (auto it = tl_cache.find(key); it != tl_cache.end()) {
@@ -3055,7 +3102,8 @@ using BitWeaveAlpAggFn = void (*)(const uint8_t* payload, uint32_t safe_n,
 BitWeaveAlpAggFn GetBitWeaveAlpMantissaAggKernel(uint32_t w, bool nullable,
                                                  double* compile_ms) {
   const uint64_t key =
-      0x2300ULL | (static_cast<uint64_t>(w) << 1) | (nullable ? 1ULL : 0ULL);
+      MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveAlpMantissaAgg,
+                             (w << 1) | (nullable ? 1U : 0U));
   static thread_local std::unordered_map<uint64_t, BitWeaveAlpAggFn> tl_cache;
   if (auto it = tl_cache.find(key); it != tl_cache.end()) {
     return it->second;
@@ -3223,7 +3271,8 @@ llvm::Value* EmitDenseBitsetHit(llvm::IRBuilder<>& b,
 BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
                                                    double* compile_ms) {
   const uint64_t key =
-      0x2000ULL | (static_cast<uint64_t>(w) << 1) | (and_mode ? 1ULL : 0ULL);
+      MakeUniversalKernelKey(UniversalKernelKind::kBitWeaveDenseBitset,
+                             (w << 1) | (and_mode ? 1U : 0U));
   static thread_local std::unordered_map<uint64_t, BitWeaveDenseBitsetFn>
       tl_cache;
   if (auto it = tl_cache.find(key); it != tl_cache.end()) {
@@ -3447,7 +3496,8 @@ BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
 ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
                                              double* compile_ms) {
   const uint64_t key =
-      0x2100ULL | (static_cast<uint64_t>(bpv) << 1) | (and_mode ? 1ULL : 0ULL);
+      MakeUniversalKernelKey(UniversalKernelKind::kForBpDenseBitset,
+                             (bpv << 1) | (and_mode ? 1U : 0U));
   static thread_local std::unordered_map<uint64_t, ForBpDenseBitsetFn> tl_cache;
   if (auto it = tl_cache.find(key); it != tl_cache.end()) {
     return it->second;
@@ -3625,8 +3675,10 @@ ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
 }
 
 RleFilterSumFn GetRleFilterSumKernel(double* compile_ms) {
+  const uint64_t key =
+      MakeUniversalKernelKey(UniversalKernelKind::kRleFilterSum, 0U);
   return reinterpret_cast<RleFilterSumFn>(
-      LookupUniversalKernelCached(0x1040ULL, compile_ms, []() {
+      LookupUniversalKernelCached(key, compile_ms, []() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = std::make_unique<llvm::Module>("pax_rle_fs", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -3729,7 +3781,8 @@ RleFilterSumFn GetRleFilterSumKernel(double* compile_ms) {
 BitmapMaskFn GetBitmapMaskKernel(bool invert, bool and_mode,
                                  double* compile_ms) {
   const uint64_t key =
-      0x1050ULL | (invert ? 2ULL : 0ULL) | (and_mode ? 1ULL : 0ULL);
+      MakeUniversalKernelKey(UniversalKernelKind::kBitmapMask,
+                             (invert ? 2U : 0U) | (and_mode ? 1U : 0U));
   return reinterpret_cast<BitmapMaskFn>(
       LookupUniversalKernelCached(key, compile_ms, [invert, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -3855,7 +3908,8 @@ BitmapMaskFn GetBitmapMaskKernel(bool invert, bool and_mode,
 }
 
 RleDictFilterSumFn GetRleDictFilterSumKernel(uint32_t cb, double* compile_ms) {
-  const uint64_t key = 0x1060ULL | static_cast<uint64_t>(cb);
+  const uint64_t key =
+      MakeUniversalKernelKey(UniversalKernelKind::kRleDictFilterSum, cb);
   return reinterpret_cast<
       RleDictFilterSumFn>(LookupUniversalKernelCached(key, compile_ms, [cb]() {
     auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -3968,8 +4022,10 @@ RleDictFilterSumFn GetRleDictFilterSumKernel(uint32_t cb, double* compile_ms) {
 }
 
 UniversalIntFilterSumFn GetUniversalIntFilterSumKernel(double* compile_ms) {
+  const uint64_t key =
+      MakeUniversalKernelKey(UniversalKernelKind::kUniversalIntFilterSum, 0U);
   return reinterpret_cast<UniversalIntFilterSumFn>(
-      LookupUniversalKernelCached(0x2001ULL, compile_ms, []() {
+      LookupUniversalKernelCached(key, compile_ms, []() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
         auto mod = std::make_unique<llvm::Module>("pax_univ_i64_fs", *ctx);
         llvm::IRBuilder<> b(*ctx);
@@ -4062,7 +4118,8 @@ UniversalIntFilterSumFn GetUniversalIntFilterSumKernel(double* compile_ms) {
 
 UniversalIntMaskFn GetUniversalIntMaskKernel(bool and_mode,
                                              double* compile_ms) {
-  const uint64_t key = 0x2010ULL | (and_mode ? 1ULL : 0ULL);
+  const uint64_t key = MakeUniversalKernelKey(
+      UniversalKernelKind::kUniversalIntMask, and_mode ? 1U : 0U);
   return reinterpret_cast<UniversalIntMaskFn>(
       LookupUniversalKernelCached(key, compile_ms, [and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -4170,9 +4227,10 @@ UniversalIntMaskFn GetUniversalIntMaskKernel(bool and_mode,
 
 UniversalDoubleFilterSumFn GetUniversalDoubleFilterSumKernel(
     bool has_lo, bool lo_inc, bool has_hi, bool hi_inc, double* compile_ms) {
-  const uint64_t key = 0x2020ULL | (has_lo ? 8ULL : 0ULL) |
-                       (lo_inc ? 4ULL : 0ULL) | (has_hi ? 2ULL : 0ULL) |
-                       (hi_inc ? 1ULL : 0ULL);
+  const uint64_t key =
+      MakeUniversalKernelKey(UniversalKernelKind::kUniversalDoubleFilterSum,
+                             (has_lo ? 8U : 0U) | (lo_inc ? 4U : 0U) |
+                                 (has_hi ? 2U : 0U) | (hi_inc ? 1U : 0U));
   return reinterpret_cast<UniversalDoubleFilterSumFn>(
       LookupUniversalKernelCached(
           key, compile_ms, [has_lo, lo_inc, has_hi, hi_inc]() {
@@ -4276,9 +4334,10 @@ UniversalDoubleMaskFn GetUniversalDoubleMaskKernel(bool has_lo, bool lo_inc,
                                                    bool has_hi, bool hi_inc,
                                                    bool and_mode,
                                                    double* compile_ms) {
-  const uint64_t key = 0x2040ULL | (has_lo ? 16ULL : 0ULL) |
-                       (lo_inc ? 8ULL : 0ULL) | (has_hi ? 4ULL : 0ULL) |
-                       (hi_inc ? 2ULL : 0ULL) | (and_mode ? 1ULL : 0ULL);
+  const uint64_t key = MakeUniversalKernelKey(
+      UniversalKernelKind::kUniversalDoubleMask,
+      (has_lo ? 16U : 0U) | (lo_inc ? 8U : 0U) | (has_hi ? 4U : 0U) |
+          (hi_inc ? 2U : 0U) | (and_mode ? 1U : 0U));
   return reinterpret_cast<UniversalDoubleMaskFn>(LookupUniversalKernelCached(
       key, compile_ms, [has_lo, lo_inc, has_hi, hi_inc, and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -4397,7 +4456,8 @@ UniversalDoubleMaskFn GetUniversalDoubleMaskKernel(bool has_lo, bool lo_inc,
 
 UniversalVarcharInMaskFn GetUniversalVarcharInMaskKernel(bool and_mode,
                                                          double* compile_ms) {
-  const uint64_t key = 0x2080ULL | (and_mode ? 1ULL : 0ULL);
+  const uint64_t key = MakeUniversalKernelKey(
+      UniversalKernelKind::kUniversalVarcharInMask, and_mode ? 1U : 0U);
   return reinterpret_cast<UniversalVarcharInMaskFn>(
       LookupUniversalKernelCached(key, compile_ms, [and_mode]() {
         auto ctx = std::make_unique<llvm::LLVMContext>();
@@ -11152,7 +11212,8 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
             const size_t pay_bytes =
                 static_cast<size_t>(reg->end - (inner + 9));
             if (w >= 1 && w <= 56 &&
-                pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+                pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8 &&
+                AlpBitWeaveMantissaSumFitsInt64(base, w, nhit)) {
               const uint32_t safe_n = SafeBitUnpackCount(pay_bytes, sub_n, w);
               uint32_t touched_n = 0;
 #ifdef TINYLAMB_HAS_LLVM
@@ -12140,7 +12201,8 @@ PaxChunk::Scheme PaxCompressedJit::PeekFirstSubRegionScheme(
 bool PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
     uint32_t row_count, const TemplateTwoKeyAggSpec& spec,
     TemplateTwoKeyAggState* state) {
-  if (state == nullptr || spec.k0_has_null || spec.k1_has_null) {
+  if (state == nullptr || spec.k0_has_null || spec.k1_has_null ||
+      spec.agg_col.has_null) {
     return false;
   }
   if (!spec.k0_is_pax_native &&
@@ -12287,13 +12349,23 @@ bool PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
               continue;  // Entire sub-region skipped in O(1)!
             }
             const __int128 lo_num = static_cast<__int128>(spec.filter_lo) - a;
-            r_lo = (lo_num <= 0) ? 0U
-                                 : static_cast<uint32_t>((lo_num + d - 1) / d);
+            if (lo_num <= 0) {
+              r_lo = 0U;
+            } else {
+              const __int128 lo_idx = (lo_num + d - 1) / d;
+              r_lo = (lo_idx >= static_cast<__int128>(sub_n))
+                         ? sub_n
+                         : static_cast<uint32_t>(lo_idx);
+            }
             const __int128 hi_num = static_cast<__int128>(spec.filter_hi) - a;
-            r_hi = (hi_num < 0)
-                       ? 0U
-                       : std::min<uint32_t>(
-                             sub_n, static_cast<uint32_t>((hi_num / d) + 1));
+            if (hi_num < 0) {
+              r_hi = 0U;
+            } else {
+              const __int128 hi_idx = (hi_num / d) + 1;
+              r_hi = (hi_idx >= static_cast<__int128>(sub_n))
+                         ? sub_n
+                         : static_cast<uint32_t>(hi_idx);
+            }
             if (r_lo >= r_hi) {
               row_base += sub_n;
               continue;
@@ -12564,7 +12636,8 @@ bool PaxCompressedJit::FusedTemplateTwoKeyDoubleAggBlock(
           const uint8_t* pay = reinterpret_cast<const uint8_t*>(inner + 9);
           const size_t pay_bytes = static_cast<size_t>(areg->end - (inner + 9));
           if (w >= 1 && w <= 56 &&
-              pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+              pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8 &&
+              AlpBitWeaveMantissaSumFitsInt64(base, w, nhit)) {
             const uint32_t safe_n = SafeBitUnpackCount(pay_bytes, sub_n, w);
             uint32_t touched_n = 0;
 #ifdef TINYLAMB_HAS_LLVM
@@ -12673,6 +12746,11 @@ bool PaxCompressedJit::FusedTemplateSingleKeyAggBlock(
   const bool is_double_agg =
       (spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kSumDouble ||
        spec.agg_kind == TemplateSingleKeyAggSpec::AggKind::kAvgDouble);
+  if (is_double_agg && !state->cnt.empty() && state->cnt.size() <= 65536) {
+    alp_m_sum.assign(state->cnt.size(), 0);
+    alp_mark.assign(state->cnt.size(), 0U);
+    alp_touched.resize(state->cnt.size());
+  }
 
   uint32_t row_base = 0;
   for (uint32_t si = 0; si < k0_sc; ++si) {
@@ -12711,13 +12789,23 @@ bool PaxCompressedJit::FusedTemplateSingleKeyAggBlock(
               continue;
             }
             const __int128 lo_num = static_cast<__int128>(spec.filter_lo) - a;
-            r_lo = (lo_num <= 0) ? 0U
-                                 : static_cast<uint32_t>((lo_num + d - 1) / d);
+            if (lo_num <= 0) {
+              r_lo = 0U;
+            } else {
+              const __int128 lo_idx = (lo_num + d - 1) / d;
+              r_lo = (lo_idx >= static_cast<__int128>(sub_n))
+                         ? sub_n
+                         : static_cast<uint32_t>(lo_idx);
+            }
             const __int128 hi_num = static_cast<__int128>(spec.filter_hi) - a;
-            r_hi = (hi_num < 0)
-                       ? 0U
-                       : std::min<uint32_t>(
-                             sub_n, static_cast<uint32_t>((hi_num / d) + 1));
+            if (hi_num < 0) {
+              r_hi = 0U;
+            } else {
+              const __int128 hi_idx = (hi_num / d) + 1;
+              r_hi = (hi_idx >= static_cast<__int128>(sub_n))
+                         ? sub_n
+                         : static_cast<uint32_t>(hi_idx);
+            }
             if (r_lo >= r_hi) {
               row_base += sub_n;
               continue;
@@ -13070,7 +13158,8 @@ bool PaxCompressedJit::FusedTemplateSingleKeyAggBlock(
             const size_t pay_bytes =
                 static_cast<size_t>(areg->end - (inner + 9));
             if (w >= 1 && w <= 56 &&
-                pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8) {
+                pay_bytes >= (static_cast<size_t>(sub_n) * w + 7) / 8 &&
+                AlpBitWeaveMantissaSumFitsInt64(base, w, nhit)) {
               const uint32_t safe_n = SafeBitUnpackCount(pay_bytes, sub_n, w);
               uint32_t touched_n = 0;
 #ifdef TINYLAMB_HAS_LLVM

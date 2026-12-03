@@ -419,7 +419,9 @@ int main(int argc, char** argv) {
       tinylamb::PlanCacheStats().parameter_mismatches.load(
           std::memory_order_relaxed);
 
-  std::cout << "clients=" << options.clients << '\n'
+  std::cout << "scale_factor=" << options.scale_factor << '\n'
+            << "seed=" << options.seed << '\n'
+            << "clients=" << options.clients << '\n'
             << "synchronous_commit="
             << (options.synchronous_commit ? "true" : "false") << '\n'
             << "wal_sync_ms=" << options.wal_sync_ms << '\n'

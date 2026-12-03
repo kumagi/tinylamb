@@ -107,7 +107,8 @@ TEST_F(MemTableSyncTest, FailedDurabilityHookKeepsDataForRetry) {
   // Sync can hand it to the hook again. Releasing the arenas first made the
   // failed run unrecoverable (the bytes existed only in the discarded blob).
   struct Thrower {
-    static void Boom(const char* /*unused*/, size_t /*unused*/, void* /*unused*/) {
+    static void Boom(const char* /*unused*/, size_t /*unused*/,
+                     void* /*unused*/) {
       throw std::runtime_error("disk on fire");
     }
   };
@@ -208,6 +209,30 @@ TEST(MemTableVersionTest, PendingHistoryIsCappedPerKey) {
   EXPECT_EQ(oldest_kept[0].second.row[1], Value(int64_t{3}));
   // v3 fell off the cap: pinned there, the key is no longer answerable.
   EXPECT_TRUE(mt.Snapshot(v0 + 3).empty());
+}
+
+TEST(MemTableValidationTest, PutRejectsNestedInvalidArrayElementTag) {
+  Schema sc("arr_tbl",
+            {Column("k", ValueType::kInt64), Column("a", ValueType::kArray)});
+  MemTable mt(sc);
+  Value bad_elem;
+  bad_elem.type = static_cast<ValueType>(99);
+  Row bad_row{Value(int64_t{7}), Value::Array({bad_elem}, "INT64")};
+
+  EXPECT_NE(mt.Put(bad_row, /*sync=*/true), Status::kSuccess);
+  EXPECT_NE(mt.Put(bad_row, /*sync=*/false), Status::kSuccess);
+  EXPECT_EQ(mt.Size(), 0U);
+
+  ASSERT_SUCCESS(mt.Put(
+      Row{Value(int64_t{8}), Value::Array({Value(int64_t{42})}, "INT64")},
+      /*sync=*/false));
+  std::vector<char> blob;
+  std::vector<uint32_t> key_run;
+  std::vector<uint32_t> row_run;
+  size_t generation = 0;
+
+  ASSERT_SUCCESS(mt.Sync(&blob, &key_run, &row_run, &generation));
+  EXPECT_EQ(key_run.size(), 1U);
 }
 
 }  // namespace

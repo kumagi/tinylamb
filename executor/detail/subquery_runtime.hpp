@@ -32,6 +32,11 @@ class RuntimeFilterGroup;
 class TransactionContext;
 }  // namespace tinylamb
 
+namespace tinylamb {
+class Table;
+class TableStatistics;
+}  // namespace tinylamb
+
 namespace tinylamb::relational_detail {
 
 struct ColumnLookupCache {
@@ -956,6 +961,16 @@ std::shared_ptr<SelectStatement> GroupPresenceOnlyCte(
 std::shared_ptr<SelectStatement> PushSingleUseCtePredicates(
     TransactionContext& context, const SelectStatement& consumer,
     const std::string& name);
+
+// Returns true when `predicates` narrow a non-stale index on `table` below
+// TrySelectiveIndexSource's selectivity threshold (< 5%), so single-table
+// streaming aggregation should defer to the selective index source path.
+bool HasSelectiveIndexRange(TransactionContext& context,
+                            const ::tinylamb::Table& table,
+                            const ::tinylamb::TableStatistics& statistics,
+                            const Schema& filter_schema,
+                            const std::vector<slot_t>* projection,
+                            const std::vector<Expression>& predicates);
 
 // Registers `relation` as the outer context for correlated-subquery builds
 // while alive.  FilterRelation holds this around its row loop, so a build

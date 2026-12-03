@@ -2123,4 +2123,41 @@ TEST(PostgresServerExtraTest,
   close(good_fd);
 }
 
+TEST(PostgresServerExtraTest, RejectsUnsupportedIsolationLevelsWith0A000) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_server_extra_test-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread([&] { server.Run(&error); });
+  StopGuard guard(&server);
+
+  const int fd = ConnectClient(server.BoundPort());
+  ASSERT_GE(fd, 0);
+
+  for (const char* sql :
+       {"BEGIN ISOLATION LEVEL READ COMMITTED;",
+        "BEGIN ISOLATION LEVEL SERIALIZABLE;",
+        "BEGIN ISOLATION LEVEL READ UNCOMMITTED;", "BEGIN DEFERRABLE;",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL "
+        "SERIALIZABLE;",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"}) {
+    ASSERT_TRUE(SendAll(fd, QueryMessage(sql)));
+    const std::string reply = ReadUntilReady(fd);
+    EXPECT_NE(reply.find("0A000"), std::string::npos) << sql << " => " << reply;
+    EXPECT_EQ(ReadyForQueryStatus(reply), 'I') << sql;
+  }
+
+  ASSERT_TRUE(SendAll(
+      fd, QueryMessage("BEGIN ISOLATION LEVEL REPEATABLE READ; COMMIT;")));
+  const std::string ok_reply = ReadUntilReady(fd);
+  EXPECT_EQ(ok_reply.find("ERROR"), std::string::npos) << ok_reply;
+  EXPECT_EQ(ReadyForQueryStatus(ok_reply), 'I');
+  close(fd);
+}
+
 }  // namespace tinylamb

@@ -125,6 +125,10 @@ class IndexScanIterator : public IteratorBase {
   // Snapshot-only projected decoding. Retained indexes require full rows to
   // revalidate their historical key images and deliberately decline this.
   [[nodiscard]] Status SetProjection(const std::vector<slot_t>& columns);
+  // Sparse projected decoding: decodes only `columns` into their original
+  // full-schema offsets (unprojected slots stay NULL). Allowed on retained
+  // indexes as long as `columns` includes every index key column.
+  [[nodiscard]] Status SetSparseProjection(const std::vector<slot_t>& columns);
   void Clear();
   IteratorBase& operator++() override;
   IteratorBase& operator--() override;
@@ -211,6 +215,7 @@ class IndexScanIterator : public IteratorBase {
   // empty list here; the SQL scan path does not.
   std::vector<IntegerPeekCompare> integer_peeks_;
   std::optional<std::vector<slot_t>> projection_;
+  std::optional<std::vector<slot_t>> sparse_projection_;
   uint64_t advance_steps_{0};
   [[nodiscard]] bool CheckTimeoutOnStep();
 };

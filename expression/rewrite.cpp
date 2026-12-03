@@ -1208,6 +1208,17 @@ bool StaticallyNonBoolean(const Expression& expression) {
       return true;
     }
   }
+  if (expression->Type() == TypeTag::kCastExp) {
+    const std::string& target = expression->AsCastExpression().TargetTypeName();
+    std::string upper;
+    upper.reserve(target.size());
+    for (unsigned char ch : target) {
+      upper.push_back(static_cast<char>(std::toupper(ch)));
+    }
+    if (upper != "BOOL" && upper != "BOOLEAN") {
+      return true;
+    }
+  }
   if (expression->Type() == TypeTag::kCaseExp) {
     const auto& c = expression->AsCaseExpression();
     for (const auto& [cond, result] : c.when_clauses_) {
@@ -1502,8 +1513,18 @@ Expression FoldedConstant(const Expression& expression, const Value& value) {
       const Schema empty;
       const Schema& schema =
           ActiveRewriteSchema() != nullptr ? *ActiveRewriteSchema() : empty;
-      if (expression->ResultType(schema).GetType() == TypeTag::kDouble) {
-        return CastExpressionExp(ConstantValueExp(Value()), "FLOAT64");
+      switch (expression->ResultType(schema).GetType()) {
+        case TypeTag::kBigInt:
+        case TypeTag::kInteger:
+          return CastExpressionExp(ConstantValueExp(Value()), "INT64");
+        case TypeTag::kDouble:
+          return CastExpressionExp(ConstantValueExp(Value()), "FLOAT64");
+        case TypeTag::kDate:
+          return CastExpressionExp(ConstantValueExp(Value()), "DATE");
+        case TypeTag::kVarChar:
+          return CastExpressionExp(ConstantValueExp(Value()), "VARCHAR");
+        default:
+          break;
       }
     } catch (const std::exception& e) {
       // Unresolved column references have no static type; fall back to plain
@@ -1799,6 +1820,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             }
             simplified = CastExpressionExp(std::move(simplified), "FLOAT64");
           } else if (!orig_is_double && simp_is_double) {
+            return Expression{};
+          } else if (orig_type == TypeTag::kInvalid &&
+                     simp_type != TypeTag::kInvalid) {
             return Expression{};
           } else if (simp_is_null_const && orig_type != TypeTag::kInvalid) {
             // Folding a typed CASE (e.g. CASE WHEN FALSE THEN x ELSE NULL END)
@@ -2667,13 +2691,16 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           if (IsConstant(fn.Args()[0]) && IsConstant(fn.Args()[1])) {
             const Value& val_a = fn.Args()[0]->AsConstantValue().GetValue();
             const Value& val_b = fn.Args()[1]->AsConstantValue().GetValue();
-            if (val_a.IsNull() || val_b.IsNull()) {
+            if (val_a.IsNull()) {
+              return FoldedConstant(expression, Value());
+            }
+            if (val_b.IsNull()) {
               return fn.Args()[0];
             }
             auto eq = TryEvaluateBinary(BinaryOperation::kEquals, val_a, val_b);
             if (eq.HasValue()) {
               if (eq.Value().Truthy()) {
-                return ConstantValueExp(Value());
+                return FoldedConstant(expression, Value());
               }
               return fn.Args()[0];
             }
@@ -3206,14 +3233,17 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             if (IsConstant(a) && IsConstant(b)) {
               const Value& val_a = a->AsConstantValue().GetValue();
               const Value& val_b = b->AsConstantValue().GetValue();
-              if (val_a.IsNull() || val_b.IsNull()) {
+              if (val_a.IsNull()) {
+                return FoldedConstant(expression, Value());
+              }
+              if (val_b.IsNull()) {
                 return a;
               }
               auto eq =
                   TryEvaluateBinary(BinaryOperation::kEquals, val_a, val_b);
               if (eq.HasValue()) {
                 if (eq.Value().Truthy()) {
-                  return ConstantValueExp(Value());
+                  return FoldedConstant(expression, Value());
                 }
                 return a;
               }
@@ -3795,17 +3825,17 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           // Unary expression over CASE.
           // CaseExpression::TryEvaluate coerces INT64 branches to DOUBLE when
           // another branch is DOUBLE (CoerceCaseBranch). Pushing type-sensitive
-          // unary ops (-, ~, IS [NOT] TRUE/FALSE) inside CASE bypasses that
-          // promotion (e.g. `IS NOT FALSE (-CASE WHEN i THEN i ELSE d END)`
-          // turns a throwing DOUBLE into a valid BOOL INT64 1, and `-INT64_MIN`
-          // overflows where `-(double)INT64_MIN` does not). Only IS NULL,
-          // IS NOT NULL, and NOT are invariant under INT64 -> DOUBLE coercion.
+          // unary ops (-, ~, NOT, IS [NOT] TRUE/FALSE) inside CASE bypasses
+          // that promotion (e.g. `IS NOT FALSE (-CASE WHEN i THEN i ELSE d
+          // END)` turns a throwing DOUBLE into a valid BOOL INT64 1, and
+          // `-INT64_MIN` overflows where `-(double)INT64_MIN` does not). Only
+          // IS NULL and IS NOT NULL are invariant under INT64 -> DOUBLE
+          // coercion.
           if (expression->Type() == TypeTag::kUnaryExp) {
             const auto& unary = expression->AsUnaryExpression();
             if (unary.Child() && unary.Child()->Type() == TypeTag::kCaseExp &&
                 (unary.Op() == UnaryOperation::kIsNull ||
-                 unary.Op() == UnaryOperation::kIsNotNull ||
-                 unary.Op() == UnaryOperation::kNot)) {
+                 unary.Op() == UnaryOperation::kIsNotNull)) {
               const auto& c = unary.Child()->AsCaseExpression();
               std::vector<std::pair<Expression, Expression>> new_whens;
               new_whens.reserve(c.when_clauses_.size());
@@ -3822,6 +3852,101 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                                        std::move(new_else));
             }
           }
+          auto safe_case_comparison_pushdown = [&](const CaseExpression& c,
+                                                   const Expression& other,
+                                                   bool is_like) {
+            auto other_is_coercion_invariant_const = [&]() {
+              if (is_like || !other ||
+                  other->Type() != TypeTag::kConstantValue ||
+                  dynamic_cast<const ParameterSlot*>(other.get()) != nullptr) {
+                return false;
+              }
+              const Value& v = other->AsConstantValue().GetValue();
+              if (v.IsNull() || v.type == ValueType::kDouble) {
+                return true;
+              }
+              if (v.type == ValueType::kInt64) {
+                constexpr int64_t kExactDoubleLimit = int64_t{1} << 53;
+                if (v.IsUnsigned()) {
+                  return static_cast<uint64_t>(v.value.int_value) <
+                         static_cast<uint64_t>(kExactDoubleLimit);
+                }
+                return v.value.int_value > -kExactDoubleLimit &&
+                       v.value.int_value < kExactDoubleLimit;
+              }
+              return false;
+            };
+            if (const Schema* schema = ActiveRewriteSchema();
+                schema != nullptr && schema->ColumnCount() > 0) {
+              try {
+                const Type case_type = c.ResultType(*schema);
+                if (case_type.GetType() == TypeTag::kInvalid) {
+                  return false;
+                }
+                if (case_type.GetType() != TypeTag::kDouble) {
+                  return true;
+                }
+                bool all_double_or_null = true;
+                auto check_branch = [&](const Expression& b) {
+                  if (!b) {
+                    return;
+                  }
+                  if (b->Type() == TypeTag::kConstantValue &&
+                      dynamic_cast<const ParameterSlot*>(b.get()) == nullptr &&
+                      b->AsConstantValue().GetValue().IsNull()) {
+                    return;
+                  }
+                  if (b->ResultType(*schema).GetType() != TypeTag::kDouble) {
+                    all_double_or_null = false;
+                  }
+                };
+                for (const auto& w : c.when_clauses_) {
+                  check_branch(w.second);
+                }
+                if (c.else_clause_) {
+                  check_branch(c.else_clause_);
+                }
+                if (all_double_or_null) {
+                  return true;
+                }
+                if (!is_like && other &&
+                    other->ResultType(*schema).GetType() == TypeTag::kDouble) {
+                  return true;
+                }
+                return other_is_coercion_invariant_const();
+              } catch (...) {
+                return false;
+              }
+            }
+            if (other_is_coercion_invariant_const()) {
+              return true;
+            }
+            bool all_const_same_type = true;
+            std::optional<ValueType> seen_type;
+            auto check_const_branch = [&](const Expression& b) {
+              if (!b || b->Type() != TypeTag::kConstantValue ||
+                  dynamic_cast<const ParameterSlot*>(b.get()) != nullptr) {
+                all_const_same_type = false;
+                return;
+              }
+              const Value& v = b->AsConstantValue().GetValue();
+              if (v.IsNull()) {
+                return;
+              }
+              if (!seen_type.has_value()) {
+                seen_type = v.type;
+              } else if (*seen_type != v.type) {
+                all_const_same_type = false;
+              }
+            };
+            for (const auto& w : c.when_clauses_) {
+              check_const_branch(w.second);
+            }
+            if (c.else_clause_) {
+              check_const_branch(c.else_clause_);
+            }
+            return all_const_same_type;
+          };
           // Binary expression where Left or Right is CASE
           if (expression->Type() == TypeTag::kBinaryExp) {
             const auto& binary = expression->AsBinaryExpression();
@@ -3832,111 +3957,15 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                 op != BinaryOperation::kIsNotDistinctFrom) {
               return Expression{};
             }
+            const bool is_like = (op == BinaryOperation::kLike ||
+                                  op == BinaryOperation::kNotLike);
             const Expression& left = binary.Left();
             const Expression& right = binary.Right();
-            auto safe_binary_case_pushdown = [&](const CaseExpression& c,
-                                                 const Expression& other) {
-              const bool is_like = (op == BinaryOperation::kLike ||
-                                    op == BinaryOperation::kNotLike);
-              auto other_is_coercion_invariant_const = [&]() {
-                if (is_like || !other ||
-                    other->Type() != TypeTag::kConstantValue ||
-                    dynamic_cast<const ParameterSlot*>(other.get()) !=
-                        nullptr) {
-                  return false;
-                }
-                const Value& v = other->AsConstantValue().GetValue();
-                if (v.IsNull() || v.type == ValueType::kDouble) {
-                  return true;
-                }
-                if (v.type == ValueType::kInt64) {
-                  constexpr int64_t kExactDoubleLimit = int64_t{1} << 53;
-                  if (v.IsUnsigned()) {
-                    return static_cast<uint64_t>(v.value.int_value) <
-                           static_cast<uint64_t>(kExactDoubleLimit);
-                  }
-                  return v.value.int_value > -kExactDoubleLimit &&
-                         v.value.int_value < kExactDoubleLimit;
-                }
-                return false;
-              };
-              if (const Schema* schema = ActiveRewriteSchema();
-                  schema != nullptr && schema->ColumnCount() > 0) {
-                try {
-                  const Type case_type = c.ResultType(*schema);
-                  if (case_type.GetType() == TypeTag::kInvalid) {
-                    return false;
-                  }
-                  if (case_type.GetType() != TypeTag::kDouble) {
-                    return true;
-                  }
-                  bool all_double_or_null = true;
-                  auto check_branch = [&](const Expression& b) {
-                    if (!b) {
-                      return;
-                    }
-                    if (b->Type() == TypeTag::kConstantValue &&
-                        dynamic_cast<const ParameterSlot*>(b.get()) ==
-                            nullptr &&
-                        b->AsConstantValue().GetValue().IsNull()) {
-                      return;
-                    }
-                    if (b->ResultType(*schema).GetType() != TypeTag::kDouble) {
-                      all_double_or_null = false;
-                    }
-                  };
-                  for (const auto& w : c.when_clauses_) {
-                    check_branch(w.second);
-                  }
-                  if (c.else_clause_) {
-                    check_branch(c.else_clause_);
-                  }
-                  if (all_double_or_null) {
-                    return true;
-                  }
-                  if (!is_like && other &&
-                      other->ResultType(*schema).GetType() ==
-                          TypeTag::kDouble) {
-                    return true;
-                  }
-                  return other_is_coercion_invariant_const();
-                } catch (...) {
-                  return false;
-                }
-              }
-              if (other_is_coercion_invariant_const()) {
-                return true;
-              }
-              bool all_const_same_type = true;
-              std::optional<ValueType> seen_type;
-              auto check_const_branch = [&](const Expression& b) {
-                if (!b || b->Type() != TypeTag::kConstantValue ||
-                    dynamic_cast<const ParameterSlot*>(b.get()) != nullptr) {
-                  all_const_same_type = false;
-                  return;
-                }
-                const Value& v = b->AsConstantValue().GetValue();
-                if (v.IsNull()) {
-                  return;
-                }
-                if (!seen_type.has_value()) {
-                  seen_type = v.type;
-                } else if (*seen_type != v.type) {
-                  all_const_same_type = false;
-                }
-              };
-              for (const auto& w : c.when_clauses_) {
-                check_const_branch(w.second);
-              }
-              if (c.else_clause_) {
-                check_const_branch(c.else_clause_);
-              }
-              return all_const_same_type;
-            };
             if (left && left->Type() == TypeTag::kCaseExp && right &&
                 right->Type() != TypeTag::kCaseExp &&
                 SafeToReduceEvaluationCount(right) &&
-                safe_binary_case_pushdown(left->AsCaseExpression(), right)) {
+                safe_case_comparison_pushdown(left->AsCaseExpression(), right,
+                                              is_like)) {
               const auto& c = left->AsCaseExpression();
               std::vector<std::pair<Expression, Expression>> new_whens;
               new_whens.reserve(c.when_clauses_.size());
@@ -3956,7 +3985,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                 left->Type() != TypeTag::kCaseExp &&
                 SafeToReduceEvaluationCount(left) &&
                 ExpressionCannotThrow(left) &&
-                safe_binary_case_pushdown(right->AsCaseExpression(), left)) {
+                safe_case_comparison_pushdown(right->AsCaseExpression(), left,
+                                              is_like)) {
               const auto& c = right->AsCaseExpression();
               std::vector<std::pair<Expression, Expression>> new_whens;
               new_whens.reserve(c.when_clauses_.size());
@@ -3980,6 +4010,12 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                 return Expression{};
               }
               const auto& c = in.child_->AsCaseExpression();
+              if (!std::ranges::all_of(in.list_, [&](const Expression& item) {
+                    return safe_case_comparison_pushdown(c, item,
+                                                         /*is_like=*/false);
+                  })) {
+                return Expression{};
+              }
               std::vector<std::pair<Expression, Expression>> new_whens;
               new_whens.reserve(c.when_clauses_.size());
               for (const auto& w : c.when_clauses_) {

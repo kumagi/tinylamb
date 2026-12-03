@@ -567,35 +567,34 @@ const LsmRunEntry* DecodedLsmBlock::Find(std::string_view key) const noexcept {
 
 LsmBlockCache::~LsmBlockCache() { Clear(); }
 
-void LsmBlockCache::ReserveStorageBytes(size_t bytes,
+void LsmBlockCache::ReserveStorageBytes(size_t bytes, size_t* normal_out,
                                         size_t* emergency_out) noexcept {
   if (bytes == 0) {
     return;
   }
-  if (!ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kStorage, bytes,
-                                                /*respect_soft_limit=*/false)) {
-    // T1835: centrally capped; untracked on rejection (emergency_out is the
-    // release-pairing flag, so it only counts granted reserves).
-    if (ProcessMemoryBudget::Global().ReserveEmergency(MemoryPoolKind::kStorage,
-                                                       bytes)) {
-      *emergency_out += bytes;
-    }
+  if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kStorage, bytes,
+                                               /*respect_soft_limit=*/false)) {
+    *normal_out += bytes;
+    return;
+  }
+  // T1835: centrally capped; if both normal and emergency reservations are
+  // rejected, leave the entry untracked so eviction/clear never refunds
+  // bytes that were not reserved (which would subtract another owner's usage).
+  if (ProcessMemoryBudget::Global().ReserveEmergency(MemoryPoolKind::kStorage,
+                                                     bytes)) {
+    *emergency_out += bytes;
   }
 }
 
-void LsmBlockCache::ReleaseStorageBytes(size_t bytes,
+void LsmBlockCache::ReleaseStorageBytes(size_t normal_bytes,
                                         size_t emergency_bytes) noexcept {
-  if (bytes == 0) {
-    return;
-  }
-  const size_t em_rel = std::min(bytes, emergency_bytes);
-  if (em_rel > 0) {
+  if (emergency_bytes > 0) {
     ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                   em_rel);
+                                                   emergency_bytes);
   }
-  const size_t norm_rel = bytes - em_rel;
-  if (norm_rel > 0) {
-    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
+  if (normal_bytes > 0) {
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage,
+                                          normal_bytes);
   }
 }
 
@@ -630,12 +629,14 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
     auto vit = map_.find(victim);
     if (vit != map_.end()) {
       const size_t vb = vit->second.bytes;
+      const size_t norm_rel = std::min(vit->second.normal_bytes, normal_bytes_);
       const size_t em_rel =
           std::min(vit->second.emergency_bytes, emergency_bytes_);
       map_.erase(vit);
       cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
+      normal_bytes_ -= norm_rel;
       emergency_bytes_ -= em_rel;
-      ReleaseStorageBytes(vb, em_rel);
+      ReleaseStorageBytes(norm_rel, em_rel);
     }
   }
   lru_.push_back(key);
@@ -644,6 +645,7 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
     const auto [it, inserted] =
         map_.emplace(key, Entry{.block = loaded,
                                 .bytes = entry_bytes,
+                                .normal_bytes = 0,
                                 .emergency_bytes = 0,
                                 .lru_it = std::prev(lru_.end())});
     if (!inserted) {
@@ -657,9 +659,12 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LsmBlockCache::GetOrLoad(
     throw;
   }
   // Publish accounting only after both cache containers own the entry.
+  size_t entry_normal = 0;
   size_t entry_emergency = 0;
-  ReserveStorageBytes(entry_bytes, &entry_emergency);
+  ReserveStorageBytes(entry_bytes, &entry_normal, &entry_emergency);
+  inserted_it->second.normal_bytes = entry_normal;
   inserted_it->second.emergency_bytes = entry_emergency;
+  normal_bytes_ += entry_normal;
   emergency_bytes_ += entry_emergency;
   cached_bytes_.fetch_add(entry_bytes, std::memory_order_relaxed);
   return loaded;
@@ -687,13 +692,15 @@ size_t LsmBlockCache::EvictToTarget(size_t target_bytes,
       continue;
     }
     const size_t vb = it->second.bytes;
+    const size_t norm_rel = std::min(it->second.normal_bytes, normal_bytes_);
     const size_t em_rel =
         std::min(it->second.emergency_bytes, emergency_bytes_);
     map_.erase(it);
     cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
     freed += vb;
+    normal_bytes_ -= norm_rel;
     emergency_bytes_ -= em_rel;
-    ReleaseStorageBytes(vb, em_rel);
+    ReleaseStorageBytes(norm_rel, em_rel);
   }
   return freed;
 }
@@ -705,12 +712,15 @@ void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
       auto mit = map_.find(*it);
       if (mit != map_.end()) {
         const size_t vb = mit->second.bytes;
+        const size_t norm_rel =
+            std::min(mit->second.normal_bytes, normal_bytes_);
         const size_t em_rel =
             std::min(mit->second.emergency_bytes, emergency_bytes_);
         map_.erase(mit);
         cached_bytes_.fetch_sub(vb, std::memory_order_relaxed);
+        normal_bytes_ -= norm_rel;
         emergency_bytes_ -= em_rel;
-        ReleaseStorageBytes(vb, em_rel);
+        ReleaseStorageBytes(norm_rel, em_rel);
       }
       it = lru_.erase(it);
     } else {
@@ -721,11 +731,12 @@ void LsmBlockCache::InvalidateRun(uint64_t run_id) noexcept {
 
 void LsmBlockCache::Clear() noexcept {
   std::scoped_lock lk(mu_);
-  const size_t total = cached_bytes_.exchange(0, std::memory_order_acq_rel);
+  cached_bytes_.exchange(0, std::memory_order_acq_rel);
+  const size_t norm = std::exchange(normal_bytes_, 0);
   const size_t em = std::exchange(emergency_bytes_, 0);
   map_.clear();
   lru_.clear();
-  ReleaseStorageBytes(total, std::min(total, em));
+  ReleaseStorageBytes(norm, em);
 }
 
 LsmRunCursor::LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,

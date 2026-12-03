@@ -685,4 +685,17 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST_F(DatabaseExtraTest, CatalogDirtyContextOutlivingDatabaseDestroysCleanly) {
+  SqlEngine engine(*db_);
+  std::optional<TransactionContext> ctx(db_->BeginContext());
+  ASSERT_TRUE(
+      RunStatement(&engine, &*ctx, "CREATE TABLE orphan_ddl (k INT64);"))
+      << engine.LastError();
+  ASSERT_TRUE(ctx->txn_.IsCatalogDirty());
+
+  db_->EmulateCrash();
+  db_.reset();
+  ctx.reset();
+}
+
 }  // namespace tinylamb

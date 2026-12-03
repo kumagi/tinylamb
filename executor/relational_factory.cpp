@@ -300,9 +300,11 @@ Executor SelectionPlan::EmitExecutor(TransactionContext& ctx) const {
 Executor ProjectionPlan::EmitExecutor(TransactionContext& ctx) const {
   Executor src = src_->EmitExecutor(ctx);
   if (auto* index_scan = dynamic_cast<IndexScan*>(src.get());
-      (index_scan != nullptr) &&
-      index_scan->TrySetProjection(columns_, GetSchema())) {
-    return src;
+      index_scan != nullptr) {
+    if (index_scan->TrySetProjection(columns_, GetSchema())) {
+      return src;
+    }
+    (void)index_scan->TrySetSparseProjection(columns_);
   }
   return std::make_shared<Projection>(columns_, src_->GetSchema(),
                                       std::move(src));

@@ -296,6 +296,16 @@ class TransactionManager {
     return std::chrono::milliseconds(
         write_intent_wait_limit_ms_.load(std::memory_order_acquire));
   }
+  // Caps how many threads may simultaneously park in a write-intent or
+  // index-reservation drain wait (0 = unlimited). Bounded server worker pools
+  // set this below the worker count so at least one worker remains free to
+  // execute an intent holder's next statement or COMMIT/ROLLBACK.
+  void SetMaxConcurrentIntentWaiters(size_t limit) {
+    max_concurrent_intent_waiters_.store(limit, std::memory_order_release);
+  }
+  [[nodiscard]] size_t GetMaxConcurrentIntentWaiters() const {
+    return max_concurrent_intent_waiters_.load(std::memory_order_acquire);
+  }
   // Upper bound for the durability-stall extension of the write-intent
   // escape hatch (see ExtendIntentDeadlineForDurabilityBarrier).  The twin
   // of the durability-intent wait floor: a stalled fsync must not turn
@@ -387,6 +397,11 @@ class TransactionManager {
   [[nodiscard]] uint64_t StableTimestamp() const {
     return stable_timestamp_.load(std::memory_order_acquire);
   }
+  using CatalogCommitCallback = std::function<void(uint64_t commit_ts)>;
+  // Installed by Database so catalog-dirty commits advance SchemaEpoch()
+  // atomically at MVCC publication (right before PublishCommit makes commit_ts
+  // visible to new snapshots, and before any TransactionFinishHook runs).
+  void SetCatalogCommitCallback(CatalogCommitCallback callback);
   // resolve_head=false keeps a caller-owned UNSTAGED write intent from
   // upgrading the read to the newest committed version: snapshot reads
   // (SELECT scans) use it so a scan-side intent taken by an earlier DML
@@ -1042,6 +1057,47 @@ class TransactionManager {
   // pre-policy behavior.
   // Write-intent wait escalation limit; see SetWriteIntentWaitLimit.
   std::atomic<int64_t> write_intent_wait_limit_ms_{5'000};
+  std::atomic<size_t> max_concurrent_intent_waiters_{0};
+  mutable std::atomic<size_t> active_intent_waiters_{0};
+
+  class IntentWaiterSlotGuard {
+   public:
+    IntentWaiterSlotGuard(const TransactionManager* tm, bool acquire)
+        : tm_(tm) {
+      if (!acquire || tm_ == nullptr) {
+        return;
+      }
+      const size_t limit =
+          tm_->max_concurrent_intent_waiters_.load(std::memory_order_acquire);
+      if (limit == 0) {
+        acquired_ = true;
+        return;
+      }
+      size_t cur = tm_->active_intent_waiters_.load(std::memory_order_relaxed);
+      while (cur < limit) {
+        if (tm_->active_intent_waiters_.compare_exchange_weak(
+                cur, cur + 1, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          acquired_ = true;
+          counted_ = true;
+          return;
+        }
+      }
+    }
+    ~IntentWaiterSlotGuard() {
+      if (counted_) {
+        tm_->active_intent_waiters_.fetch_sub(1, std::memory_order_release);
+      }
+    }
+    IntentWaiterSlotGuard(const IntentWaiterSlotGuard&) = delete;
+    IntentWaiterSlotGuard& operator=(const IntentWaiterSlotGuard&) = delete;
+    [[nodiscard]] bool Acquired() const { return acquired_; }
+
+   private:
+    const TransactionManager* tm_{nullptr};
+    bool acquired_{false};
+    bool counted_{false};
+  };
   // Startup read of TINYLAMB_WRITE_INTENT_WAIT_MS (fallback: the 5 s
   // default above; 0 or garbage keeps the default).
   static int64_t WriteIntentWaitLimitMsFromEnv();
@@ -1129,6 +1185,10 @@ class TransactionManager {
   // commit/abort so the graph cannot keep dead references to terminated
   // transactions).
   void RemoveWaitForEdgesOf(txn_id_t holder);
+
+  void NotifyCatalogCommitted(uint64_t commit_ts) noexcept;
+  mutable std::mutex catalog_commit_cb_mu_;
+  CatalogCommitCallback catalog_commit_cb_;
 };
 
 }  // namespace tinylamb

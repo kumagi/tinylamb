@@ -706,7 +706,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
       }
     }
     const bool right_available =
-        right_row_count > 0 && right_row_count <= 1048576;
+        right_row_count > 0 && right_row_count <= 2097152;
     bool has_any_right_key = false;
     bool supported = true;
     for (size_t k = 0; k < input.key_shapes.size(); ++k) {
@@ -737,7 +737,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                 ? input.prepared_pk_lookups[static_cast<size_t>(li)].group_idx
                 : 0;
         const bool pk_eligible =
-            li >= 0 && input.def_pk_groups[gi].total_rows <= 262144;
+            li >= 0 && input.def_pk_groups[gi].total_rows <= 2097152;
         bool bypass_prefer_probe = false;
         if (pk_eligible && input.deferred_left_probe != nullptr &&
             input.def_pk_groups.size() == 1 && input.right_col_only &&

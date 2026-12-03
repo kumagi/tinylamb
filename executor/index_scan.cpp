@@ -217,9 +217,11 @@ IndexScan::IndexScan(
 }
 
 void IndexScan::CompileIntegerPeeks() {
-  // Rebuild from the original predicate for each newly opened range. Locking
-  // scans must reserve the row intent before testing its head image.
+  // Compiled once in the constructor and reused across multi-range OpenRange()
+  // calls so IN-list scans do not re-split `cond_` per range. Locking scans
+  // must reserve the row intent before testing its head image.
   cond_conjuncts_ = SplitConjuncts(cond_);
+  compiled_integer_peeks_.clear();
   if (lock_rows_) {
     return;
   }
@@ -227,12 +229,13 @@ void IndexScan::CompileIntegerPeeks() {
   residual.reserve(cond_conjuncts_.size());
   for (const Expression& conjunct : cond_conjuncts_) {
     if (auto peek = CompileIntegerPeek(conjunct, schema_)) {
-      iter_->integer_peeks_.push_back(*peek);
+      compiled_integer_peeks_.push_back(*peek);
     } else {
       residual.push_back(conjunct);
     }
   }
   cond_conjuncts_ = std::move(residual);
+  iter_->integer_peeks_ = compiled_integer_peeks_;
 }
 
 void IndexScan::OpenRange(const std::vector<Value>& begin_key,
@@ -240,8 +243,9 @@ void IndexScan::OpenRange(const std::vector<Value>& begin_key,
   iter_ = std::make_unique<IndexScanIterator>(table_, index_, txn_, begin_key,
                                               end_key, ascending_, lock_rows_,
                                               &index_read_guard_);
-  CompileIntegerPeeks();
+  iter_->integer_peeks_ = compiled_integer_peeks_;
   iter_->projection_ = projection_;
+  iter_->sparse_projection_ = sparse_projection_;
   OpenPrefetch(begin_key, end_key);
 }
 
@@ -429,8 +433,60 @@ bool IndexScan::TrySetProjection(const std::vector<NamedExpression>& columns,
     slots.push_back(static_cast<slot_t>(offset));
   }
   projection_ = std::move(slots);
+  sparse_projection_.reset();
   iter_->projection_ = projection_;
+  iter_->sparse_projection_.reset();
   projected_schema_ = output_schema;
+  return true;
+}
+
+bool IndexScan::TrySetSparseProjection(
+    const std::vector<NamedExpression>& columns,
+    const Expression& extra_predicate) {
+  if (lock_rows_ || projection_ || sparse_projection_ || columns.empty()) {
+    return false;
+  }
+  const size_t col_count = table_.GetSchema().ColumnCount();
+  if (col_count <= 1) {
+    return false;
+  }
+  std::vector<slot_t> needed;
+  needed.reserve(col_count);
+  const auto add_expr = [&](const Expression& expr) -> bool {
+    if (!expr) {
+      return true;
+    }
+    for (const ColumnName& col : expr->TouchedColumns()) {
+      const int offset = schema_.Offset(col);
+      if (offset < 0 || std::cmp_greater_equal(offset, col_count)) {
+        return false;
+      }
+      needed.push_back(static_cast<slot_t>(offset));
+    }
+    return true;
+  };
+  for (const auto& item : columns) {
+    if (!add_expr(item.expression)) {
+      return false;
+    }
+  }
+  if (!add_expr(cond_) || !add_expr(extra_predicate)) {
+    return false;
+  }
+  if (index_.RetainsDeletedEntries()) {
+    for (const slot_t key_col : index_.sc_.key_) {
+      needed.push_back(key_col);
+    }
+  }
+  std::ranges::sort(needed);
+  needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
+  if (needed.empty() || needed.size() >= col_count) {
+    return false;
+  }
+  if (iter_->SetSparseProjection(needed) != Status::kSuccess) {
+    return false;
+  }
+  sparse_projection_ = std::move(needed);
   return true;
 }
 

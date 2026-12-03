@@ -319,18 +319,66 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       fast_proj_unsigned[c] =
           qualified_schema.GetColumn(c).IsUnsigned() ? 1 : 0;
     }
-    size_t early_workers = std::max<size_t>(
-        1, std::min<size_t>(
-               {QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                std::max<size_t>(1, direct_lstable_store->blocks.size()),
-                size_t{16}}));
+    size_t early_workers =
+        std::max<size_t>(1, ParallelWorkerCount(std::max<size_t>(
+                                1, direct_lstable_store->blocks.size())));
     // Match the canonical single-worker guarantee (see lines 1226-1283):
-    // floating-point SUM/AVG reassociation and checked SUM(INT64) range-local
-    // overflow checks require row-order folding on a single worker.
-    if (plan.slim && std::ranges::any_of(plan.slim_kinds, [](SlimAggKind k) {
-          return k == SlimAggKind::kSumInt64 || k == SlimAggKind::kSumDouble ||
-                 k == SlimAggKind::kAvgDouble;
-        })) {
+    // floating-point SUM/AVG reassociation requires row-order folding on a
+    // single worker. Checked SUM(INT64) is order-sensitive only if an
+    // intermediate prefix can overflow int64_t; when the column's global
+    // [min, max] guarantees total_rows * max(|min|, |max|) <= INT64_MAX,
+    // no prefix in any permutation can overflow and parallel folding is exact.
+    auto sum_int64_overflow_free = [&]() -> bool {
+      if (direct_lstable_store->total_rows == 0) {
+        return true;
+      }
+      const unsigned __int128 nrows = direct_lstable_store->total_rows;
+      for (size_t i = 0; i < plan.slim_kinds.size(); ++i) {
+        if (plan.slim_kinds[i] != SlimAggKind::kSumInt64) {
+          continue;
+        }
+        if (i >= plan.aggregates.size() ||
+            !plan.aggregates[i].column.has_value() ||
+            plan.aggregates[i].int_expr.has_value() ||
+            plan.aggregates[i].double_expr.has_value()) {
+          return false;
+        }
+        const slot_t col = *plan.aggregates[i].column;
+        if (col >= fast_proj_to_full.size()) {
+          return false;
+        }
+        const slot_t fc = fast_proj_to_full[col];
+        if (fc >= direct_lstable_store->column_min_int.size() ||
+            fc >= direct_lstable_store->column_max_int.size()) {
+          return false;
+        }
+        const int64_t lo = direct_lstable_store->column_min_int[fc];
+        const int64_t hi = direct_lstable_store->column_max_int[fc];
+        if (lo > hi) {
+          continue;
+        }
+        const auto abs_u64 = [](int64_t v) -> uint64_t {
+          return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
+                       : static_cast<uint64_t>(v);
+        };
+        const unsigned __int128 max_abs = std::max(abs_u64(lo), abs_u64(hi));
+        if (nrows * max_abs > static_cast<unsigned __int128>(
+                                  std::numeric_limits<int64_t>::max())) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (plan.slim &&
+        (std::ranges::any_of(plan.slim_kinds,
+                             [](SlimAggKind k) {
+                               return k == SlimAggKind::kSumDouble ||
+                                      k == SlimAggKind::kAvgDouble;
+                             }) ||
+         (std::ranges::any_of(
+              plan.slim_kinds,
+              [](SlimAggKind k) { return k == SlimAggKind::kSumInt64; }) &&
+          !sum_int64_overflow_free()))) {
       early_workers = 1;
     }
     ASSIGN_OR_RETURN(

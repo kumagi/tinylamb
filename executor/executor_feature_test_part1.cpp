@@ -510,6 +510,28 @@ TEST(JoinHashIndexTest, InsertFindAndChainBytesMode) {
             JoinHashIndex::kNil);
 }
 
+TEST(JoinHashIndexTest, ChargesAndReleasesQueryMemoryBudget) {
+  QueryMemoryBudget& budget = QueryMemoryBudget::Global();
+  const size_t baseline = budget.Used();
+
+  {
+    JoinHashIndex index;
+    index.Init(JoinHashIndex::KeyMode::kBytes, 64);
+    const size_t after_init = index.ChargedBytes();
+    EXPECT_GT(after_init, 0U);
+    EXPECT_GE(budget.Used(), baseline + after_init);
+
+    for (size_t i = 0; i < 200; ++i) {
+      const std::string key = "key_" + std::to_string(i) + "_padding_bytes";
+      index.Insert(JoinHashIndex::HashBytes(key), 0, key, i);
+    }
+    EXPECT_GT(index.ChargedBytes(), after_init);
+    EXPECT_GE(budget.Used(), baseline + index.ChargedBytes());
+  }
+
+  EXPECT_EQ(budget.Used(), baseline);
+}
+
 // ===========================================================================
 // HashJoin kinds that the SQL planner rarely emits: kSingle and kMark.
 // ===========================================================================

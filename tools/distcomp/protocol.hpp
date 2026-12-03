@@ -120,8 +120,13 @@ inline bool SecretEquals(const std::string& a, const std::string& b) {
   return diff == 0;
 }
 
+inline constexpr uint32_t kMaxFrameBytes = 256U * 1024 * 1024;  // 256 MiB
+
 inline bool SendFrame(int fd, const std::string& payload,
                       bool is_socket = true) {
+  if (payload.size() > kMaxFrameBytes) {
+    return false;
+  }
   uint32_t len = htonl(static_cast<uint32_t>(payload.size()));
   if (is_socket) {
     return WriteAll(fd, &len, sizeof(len)) &&
@@ -135,7 +140,6 @@ inline bool RecvFrame(int fd, std::string& payload) {
   uint32_t net_len = 0;
   if (!ReadExact(fd, &net_len, sizeof(net_len))) return false;
   uint32_t len = ntohl(net_len);
-  constexpr uint32_t kMaxFrameBytes = 256U * 1024 * 1024;  // 256 MiB
   if (len > kMaxFrameBytes) {
     return false;
   }

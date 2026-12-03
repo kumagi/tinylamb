@@ -1921,8 +1921,10 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             // (<= 500k rows, e.g. customer_address 250k) so the fact receives
             // their RF without full-scanning multi-million-row dimensions like
             // customer_demographics (1.92M) that benefit from the fact's RF.
-            return estimated_rows[other] <= 500000 &&
-                   estimated_rows[other] * 4 < estimated_rows[index];
+            return (estimated_rows[other] <= 500000 &&
+                    estimated_rows[other] * 4 < estimated_rows[index]) ||
+                   (estimated_rows[other] <= 2500000 &&
+                    estimated_rows[other] * 32 < estimated_rows[index]);
           }
           if (!post_load_exists_predicates[index].empty()) {
             // Correlated EXISTS probes are far more expensive than scanning
@@ -2002,7 +2004,38 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         }
       }
       if (all_others_small_dim && any_other_unloaded) {
-        return 3;
+        bool tlcs_star_compatible = false;
+        StatusOr<std::shared_ptr<Table>> b_table =
+            context.GetTable(statement.Sources()[index].table);
+        if (b_table.HasValue()) {
+          auto ft = ResolveCleanBackingTlcs(*b_table.Value(), context);
+          if (ft != nullptr && ft->BlockCount() > 0) {
+            auto dg0_or = ft->GetDirGroup(0);
+            if (dg0_or.HasValue() && !dg0_or.Value()->blocks.empty()) {
+              const auto& b0_cols = dg0_or.Value()->blocks[0].columns;
+              tlcs_star_compatible = !projections[index].empty();
+              for (const slot_t col : projections[index]) {
+                if (col >= b0_cols.size()) {
+                  tlcs_star_compatible = false;
+                  break;
+                }
+                const auto& cm = b0_cols[col];
+                const bool ok =
+                    cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric ||
+                    cm.encoding == TlcsColumnEncoding::kFor ||
+                    (cm.encoding == TlcsColumnEncoding::kNarrowDict &&
+                     cm.type != ValueType::kDouble);
+                if (!ok) {
+                  tlcs_star_compatible = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (tlcs_star_compatible) {
+          return 3;
+        }
       }
     }
     if (is_large_fact(index) && local_predicates[index].empty() &&

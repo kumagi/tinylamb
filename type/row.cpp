@@ -296,6 +296,138 @@ StatusOr<size_t> Row::TryDeserializeProjected(
   return static_cast<size_t>(src - original_offset);
 }
 
+StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
+                                           const std::vector<slot_t>& columns) {
+  const size_t kept_count = columns.size();
+  for (size_t k = 0; k < kept_count; ++k) {
+    if (columns[k] >= sc.ColumnCount()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row sparse projection column is out of range");
+    }
+    if (k != 0 && columns[k - 1] >= columns[k]) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row sparse projection must be strictly ascending");
+    }
+  }
+  const char* const original_offset = src;
+  constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
+  slot_t encoded_count = 0;
+  src += DeserializeSlot(src, &encoded_count);
+  const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
+  const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
+  if (count != sc.ColumnCount()) {
+    return StatusError(StatusCode::kCorrupt, "row image column count mismatch");
+  }
+  const char* bitmap = nullptr;
+  if (has_null) {
+    bitmap = src;
+    src += (count + 7) / 8;
+  }
+  if (values_.size() != count) {
+    if (values_.size() < count) {
+      values_.reserve(count);
+    }
+    values_.resize(count);
+  }
+  if (kept_count == 0) {
+    return static_cast<size_t>(src - original_offset);
+  }
+  const Column* const schema_columns = &sc.GetColumn(0);
+  const slot_t* const kept = columns.data();
+  const size_t stop_after = static_cast<size_t>(kept[kept_count - 1]) + 1;
+  Status error = Status::kSuccess;
+  size_t projection = 0;
+  size_t i = 0;
+  for (; has_null && i < stop_after; ++i) {
+    const bool keep = projection < kept_count && kept[projection] == i;
+    if ((bitmap[i / 8] & static_cast<char>(1U << (i % 8))) != 0) {
+      if (keep) {
+        values_[i] = Value{};
+        ++projection;
+      }
+      continue;
+    }
+    const ValueType type = schema_columns[i].Type();
+    if (keep) {
+      Value& value = values_[i];
+      if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
+          [[likely]] {
+        uint64_t bits = 0;
+        src += DeserializeU64(src, &bits);
+        value.value.int_value = static_cast<int64_t>(bits);
+        value.type = type;
+        value.SetCollation(0);
+        src += fixed - sizeof(int64_t);
+      } else {
+        const size_t consumed = value.DeserializeInto(src, type, &error);
+        if (error != Status::kSuccess) [[unlikely]] {
+          return error;
+        }
+        src += consumed;
+      }
+      if (schema_columns[i].IsUnsigned() && value.type == ValueType::kInt64) {
+        value.SetUnsigned();
+      }
+      if (schema_columns[i].IsInterval() && !value.IsNull()) {
+        value.SetInterval();
+      }
+      ++projection;
+    } else {
+      if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
+          [[likely]] {
+        src += fixed;
+      } else {
+        const size_t skipped = Value::SkipSerializedInto(src, type, &error);
+        if (error != Status::kSuccess) [[unlikely]] {
+          return error;
+        }
+        src += skipped;
+      }
+    }
+  }
+  for (; i < stop_after; ++i) {
+    const bool keep = projection < kept_count && kept[projection] == i;
+    const ValueType type = schema_columns[i].Type();
+    if (keep) {
+      Value& value = values_[i];
+      if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
+          [[likely]] {
+        uint64_t bits = 0;
+        src += DeserializeU64(src, &bits);
+        value.value.int_value = static_cast<int64_t>(bits);
+        value.type = type;
+        value.SetCollation(0);
+        src += fixed - sizeof(int64_t);
+      } else {
+        const size_t consumed = value.DeserializeInto(src, type, &error);
+        if (error != Status::kSuccess) [[unlikely]] {
+          return error;
+        }
+        src += consumed;
+      }
+      if (schema_columns[i].IsUnsigned() && value.type == ValueType::kInt64) {
+        value.SetUnsigned();
+      }
+      if (schema_columns[i].IsInterval() && !value.IsNull()) {
+        value.SetInterval();
+      }
+      ++projection;
+    } else {
+      if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
+          [[likely]] {
+        src += fixed;
+      } else {
+        const size_t skipped = Value::SkipSerializedInto(src, type, &error);
+        if (error != Status::kSuccess) [[unlikely]] {
+          return error;
+        }
+        src += skipped;
+      }
+    }
+  }
+  return static_cast<size_t>(src - original_offset);
+}
+
 StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
                                             const RowDecodePlan& plan) {
   const char* const original_offset = src;

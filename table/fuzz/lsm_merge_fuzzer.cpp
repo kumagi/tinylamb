@@ -96,7 +96,9 @@ int FuzzLsmMergeOneInput(const uint8_t* data, size_t size) {
           "x" + std::to_string(id) + "_g" + std::to_string(r);
       Row live{Value(id), Value(std::string(payload))};
       const bool tombstone =
-          ((id % 7 == 3) && (r % 2 == 1)) || ((id + r) % 11 == 0 && r > 0);
+          ((id % 7 == 3) && (r % 2 == 1)) ||
+          ((static_cast<uint64_t>(id) + static_cast<uint64_t>(r)) % 11 == 0 &&
+           r > 0);
       expected[id] =
           tombstone ? std::nullopt : std::optional<std::string>(payload);
       const std::string key = live.EncodeKeyMemcomparableFormat(sc);

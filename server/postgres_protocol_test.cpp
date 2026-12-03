@@ -329,6 +329,44 @@ TEST(PostgresProtocolTest, SplitSqlStatementsHandlesDollarQuotes) {
   EXPECT_EQ(placeholder[1], "SELECT 2");
 }
 
+TEST(PostgresProtocolTest, SplitSqlStatementsHandlesTripleQuotedStrings) {
+  const std::vector<std::string> single_triple =
+      Split("SELECT '''a';b'''; SELECT 2;");
+
+  ASSERT_EQ(single_triple.size(), 2U);
+  EXPECT_EQ(single_triple[0], "SELECT '''a';b'''");
+  EXPECT_EQ(single_triple[1], "SELECT 2");
+
+  const std::vector<std::string> double_triple =
+      Split("SELECT \"\"\"a\";b\"\"\"; SELECT 3;");
+
+  ASSERT_EQ(double_triple.size(), 2U);
+  EXPECT_EQ(double_triple[0], "SELECT \"\"\"a\";b\"\"\"");
+  EXPECT_EQ(double_triple[1], "SELECT 3");
+
+  // GoogleSQL raw strings still backslash-escape the following quote (and \\).
+  const std::vector<std::string> raw_single =
+      Split(R"(SELECT r'a\';b'; SELECT 2;)");
+
+  ASSERT_EQ(raw_single.size(), 2U);
+  EXPECT_EQ(raw_single[0], R"(SELECT r'a\';b')");
+  EXPECT_EQ(raw_single[1], "SELECT 2");
+
+  const std::vector<std::string> raw_triple_escaped =
+      Split(R"(SELECT r'''a\''' ; still raw'''; SELECT 2;)");
+
+  ASSERT_EQ(raw_triple_escaped.size(), 2U);
+  EXPECT_EQ(raw_triple_escaped[0], R"(SELECT r'''a\''' ; still raw''')");
+  EXPECT_EQ(raw_triple_escaped[1], "SELECT 2");
+
+  const std::vector<std::string> raw_triple_backslash =
+      Split(R"(SELECT r'''a;\\'''; SELECT 4;)");
+
+  ASSERT_EQ(raw_triple_backslash.size(), 2U);
+  EXPECT_EQ(raw_triple_backslash[0], R"(SELECT r'''a;\\''')");
+  EXPECT_EQ(raw_triple_backslash[1], "SELECT 4");
+}
+
 TEST(PostgresProtocolTest, RowDescriptionDefaultNameAndTypes) {
   // Act -- describe columns with empty names and every wire type
   const std::string description = RowDescription({{"", ValueType::kVarChar},
@@ -632,6 +670,21 @@ TEST(PostgresProtocolTest, ExtendedQueryParsersAndBinaryDataRows) {
         BindSqlParameters("SELECT '', $1", types, fmts, params);
     ASSERT_TRUE(empty_then_param.HasValue());
     EXPECT_EQ(empty_then_param.Value(), "SELECT '', 99");
+
+    auto triple_single =
+        BindSqlParameters("SELECT '''it's $1''', $1", types, fmts, params);
+    ASSERT_TRUE(triple_single.HasValue());
+    EXPECT_EQ(triple_single.Value(), "SELECT '''it's $1''', 99");
+
+    auto triple_double =
+        BindSqlParameters(R"(SELECT """a"b $1""", $1)", types, fmts, params);
+    ASSERT_TRUE(triple_double.HasValue());
+    EXPECT_EQ(triple_double.Value(), R"(SELECT """a"b $1""", 99)");
+
+    auto raw_escaped_triple =
+        BindSqlParameters(R"(SELECT r'''a\''' $1''', $1)", types, fmts, params);
+    ASSERT_TRUE(raw_escaped_triple.HasValue());
+    EXPECT_EQ(raw_escaped_triple.Value(), R"(SELECT r'''a\''' $1''', 99)");
 
     // Dollar-quoted strings, GoogleSQL '#' line comments, nested block
     // comments, and uint64 overflow parameter indices.

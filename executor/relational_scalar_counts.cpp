@@ -407,8 +407,7 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
 
   constexpr size_t kPartitions = 64;
   const size_t workers = std::max<size_t>(
-      1, std::min<size_t>(
-             QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 8));
+      1, ParallelWorkerCount(std::thread::hardware_concurrency()));
 
   auto partition_side =
       [&](const ColumnarTable& tbl, const std::array<slot_t, 2>& cols,

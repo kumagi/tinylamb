@@ -53,6 +53,12 @@ struct StoredViewDefinition {
 // definitions on demand so views survive a restart.  Declared here because
 // the engine seeds it in Prepare before the visitor runs.
 std::unordered_map<std::string, StoredViewDefinition>& ViewRegistry();
+// Read-only lookup for the current session's view registry; returns nullptr
+// without inserting an empty outer-map entry if the session has none.
+const std::unordered_map<std::string, StoredViewDefinition>* FindViewRegistry();
+// True when the current session scope has any thread-local TEMP views, UDFs,
+// or session constant expressions that must not leak through shared caches.
+bool HasSessionLocalDefinitions();
 
 // Clones `query` into the view registry under `name` (used by the engine to
 // re-seed persisted definitions after a reopen; CREATE VIEW registers

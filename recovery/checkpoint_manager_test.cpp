@@ -542,6 +542,33 @@ TEST_F(CheckpointManagerTest, StopThenStartRestartsWorker) {
   manager.Stop();
 }
 
+TEST_F(CheckpointManagerTest,
+       RequestCompactionBeforeStartDoesNotRunUntilStart) {
+  CheckpointManager manager(prefix_ + "_prestart.db.last_checkpoint", tm_.get(),
+                            pm_->GetPool(), 1);
+  Transaction t = tm_->Begin();
+  const RowPosition rp(6, 0);
+  ASSERT_TRUE(t.AddWriteSet(rp, "old"));
+  ASSERT_SUCCESS(t.UpdateLog(6, 0, "old", std::string(128, 'p')).GetStatus());
+  ASSERT_SUCCESS(t.RegisterVersionWrite(rp, "old", "new"));
+  ASSERT_SUCCESS(t.PreCommit());
+  ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));
+
+  manager.RequestCompaction();
+  std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+
+  EXPECT_EQ(manager.WorkerCheckpointsForTest(), 0U);
+
+  manager.Start();
+  for (int wait_ms = 0;
+       wait_ms < 5000 && manager.WorkerCheckpointsForTest() == 0;
+       wait_ms += 50) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_GE(manager.WorkerCheckpointsForTest(), 1U);
+  manager.Stop();
+}
+
 TEST_F(CheckpointManagerTest, ConcurrentStartStopDoesNotDeadlock) {
   // #10850: Start()/Stop() used to race on the PageManager compaction
   // callback registration (outside worker_wait_mu_), leaving a stale or

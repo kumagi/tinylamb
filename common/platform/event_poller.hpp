@@ -99,7 +99,8 @@ class EventPoller {
   std::unordered_map<SocketFd, uint32_t> interest_;
 #ifdef _WIN32
   // Cached WSAPOLLFD inputs: rebuilt only when the interest set changes.
-  std::vector<std::pair<SocketFd, uint32_t>> poll_cache_snapshot_;
+  bool poll_cache_dirty_{true};
+  size_t poll_scan_cursor_{0};
   std::vector<WSAPOLLFD> poll_cache_fds_;
   std::vector<uint32_t> poll_cache_interests_;
 #endif

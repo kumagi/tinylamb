@@ -80,8 +80,12 @@ thread_local WinTmZoneShadow tls_win_tm_shadow;
 }  // namespace
 
 void GmTime(int64_t seconds, struct tm* out) {
-  const int64_t days = FloorDiv(seconds, 86400);
-  const int64_t rem = seconds - (days * 86400);
+  int64_t days = seconds / 86400;
+  int64_t rem = seconds % 86400;
+  if (rem < 0) {
+    --days;
+    rem += 86400;
+  }
   int64_t y = 0;
   int64_t m = 0;
   int64_t d = 0;
@@ -124,11 +128,18 @@ int64_t TimeGm(struct tm* tm) {
 
 bool LocalTime(std::time_t seconds, struct tm* out) {
   *out = {};
+  struct tm tmp{};
 #ifdef _WIN32
-  return ::localtime_s(out, &seconds) == 0;
+  if (::localtime_s(&tmp, &seconds) != 0) {
+    return false;
+  }
 #else
-  return ::localtime_r(&seconds, out) != nullptr;
+  if (::localtime_r(&seconds, &tmp) == nullptr) {
+    return false;
+  }
 #endif
+  *out = tmp;
+  return true;
 }
 
 namespace {

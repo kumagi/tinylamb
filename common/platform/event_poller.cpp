@@ -56,6 +56,7 @@ void EventPoller::Close() {
     std::scoped_lock lock(mu_);
     poll_fd_ = -1;
     interest_.clear();
+    poll_cache_dirty_ = true;
   }
   interest_changed_.notify_all();
 #else
@@ -225,6 +226,7 @@ bool EventPoller::Add(SocketFd fd, uint32_t interest) {
     return false;
   }
   interest_[fd] = interest;
+  poll_cache_dirty_ = true;
   interest_changed_.notify_all();
   return true;
 }
@@ -241,6 +243,7 @@ bool EventPoller::Modify(SocketFd fd, uint32_t interest) {
     return false;
   }
   found->second = interest;
+  poll_cache_dirty_ = true;
   interest_changed_.notify_all();
   return true;
 }
@@ -257,6 +260,7 @@ bool EventPoller::Remove(SocketFd fd) {
     return false;
   }
   interest_.erase(found);
+  poll_cache_dirty_ = true;
   // Match Add/Modify: a waiter blocked in Wait must re-evaluate the cached
   // WSAPOLLFD set as soon as a descriptor disappears, not at the next timeout.
   interest_changed_.notify_all();
@@ -291,18 +295,12 @@ int EventPoller::Wait(std::span<PollResult> out, int timeout_ms) {
         errno = EBADF;
         return -1;
       }
-      std::vector<std::pair<SocketFd, uint32_t> > snapshot;
-      snapshot.reserve(interest_.size());
-      for (const auto& [fd, interest] : interest_) {
-        snapshot.emplace_back(fd, interest);
-      }
-      if (snapshot != poll_cache_snapshot_) {
-        poll_cache_snapshot_ = std::move(snapshot);
+      if (poll_cache_dirty_) {
         poll_cache_fds_.clear();
         poll_cache_interests_.clear();
-        poll_cache_fds_.reserve(poll_cache_snapshot_.size());
-        poll_cache_interests_.reserve(poll_cache_snapshot_.size());
-        for (const auto& [fd, interest] : poll_cache_snapshot_) {
+        poll_cache_fds_.reserve(interest_.size());
+        poll_cache_interests_.reserve(interest_.size());
+        for (const auto& [fd, interest] : interest_) {
           SHORT ev = 0;
           if ((interest & (kPollReadable | kPollPeerClosed)) != 0U) {
             ev |= POLLRDNORM;
@@ -314,6 +312,7 @@ int EventPoller::Wait(std::span<PollResult> out, int timeout_ms) {
               .fd = static_cast<SOCKET>(fd), .events = ev, .revents = 0});
           poll_cache_interests_.push_back(interest);
         }
+        poll_cache_dirty_ = false;
       }
     }
     if (timeout_ms >= 0) {
@@ -340,11 +339,16 @@ int EventPoller::Wait(std::span<PollResult> out, int timeout_ms) {
       return 0;
     }
 
+    // Rotate the scan start across Wait calls so perpetually-ready leading
+    // sockets cannot starve ready descriptors later in poll_cache_fds_.
+    const size_t total = poll_cache_fds_.size();
+    const size_t start = total == 0 ? 0 : (poll_scan_cursor_ % total);
     const size_t capacity = std::min(out.size(), kMaxBatch);
     int written = 0;
-    for (size_t i = 0;
-         i < poll_cache_fds_.size() && static_cast<size_t>(written) < capacity;
-         ++i) {
+    size_t visited = 0;
+    for (; visited < total && static_cast<size_t>(written) < capacity;
+         ++visited) {
+      const size_t i = (start + visited) % total;
       const SHORT rev = poll_cache_fds_[i].revents;
       if (rev == 0) continue;
       const SocketFd fd = static_cast<SocketFd>(poll_cache_fds_[i].fd);
@@ -391,6 +395,9 @@ int EventPoller::Wait(std::span<PollResult> out, int timeout_ms) {
       if (bits != 0U) {
         out[static_cast<size_t>(written++)] = {.fd = fd, .events = bits};
       }
+    }
+    if (total > 0) {
+      poll_scan_cursor_ = (start + visited) % total;
     }
     return written;
   }  // infinite-wait refresh loop

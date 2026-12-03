@@ -82,6 +82,11 @@ struct Row {
   // range.
   [[nodiscard]] StatusOr<size_t> TryDeserializeProjected(
       const char* src, const Schema& sc, const std::vector<slot_t>& columns);
+  // Like TryDeserializeProjected, but places each decoded column at its
+  // original full-schema offset (leaving unprojected slots NULL) and stops
+  // once the last requested column has been decoded.
+  [[nodiscard]] StatusOr<size_t> TryDeserializeSparse(
+      const char* src, const Schema& sc, const std::vector<slot_t>& columns);
   // Projected decode against a precomputed RowDecodePlan (same image
   // contract and slot-reuse behavior as TryDeserializeProjected).
   [[nodiscard]] StatusOr<size_t> TryDeserializePlanned(

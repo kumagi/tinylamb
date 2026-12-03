@@ -9,7 +9,8 @@
 
 namespace tinylamb {
 
-TableStatistics EstimateDistinctPlanStats(const Plan& child);
+TableStatistics EstimateDistinctPlanStats(
+    const Plan& child, const std::vector<Expression>& distinct_on = {});
 
 class DistinctPlan final : public PlanBase {
  public:

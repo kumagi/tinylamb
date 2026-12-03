@@ -431,8 +431,22 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   OocQueryScope ooc_scope(&ctx_->ooc_metrics);
   DataChunk batch;
   while (destination->Empty() && !root_exhausted_) {
+    size_t fetch_rows = max_rows;
+    for (const auto& op : root_ops_) {
+      if (const auto demand = op->MaxInputDemand(); demand.has_value()) {
+        fetch_rows = std::min(fetch_rows, *demand);
+        break;
+      }
+      if (!op->IsRowPreserving()) {
+        break;
+      }
+    }
+    if (fetch_rows == 0) {
+      root_exhausted_ = true;
+      break;
+    }
     batch.Reset();
-    auto next_or = root_source_->NextBatch(ctx_.get(), &batch, max_rows);
+    auto next_or = root_source_->NextBatch(ctx_.get(), &batch, fetch_rows);
     if (!next_or.HasValue()) {
       completed_metrics_ = ctx_->Snapshot();
       FailWith(next_or.GetStatus());

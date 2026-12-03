@@ -85,15 +85,26 @@ ORDER=(current current_harm bug_record bug_record_harm fixed bug_stale bug_gen b
   manifestgc_design manifestgc_bug_headfirst manifestgc_bug_sibling)
 TARGETS=("${@:-${ORDER[@]}}")
 mkdir -p out || { echo "cannot create output directory: out" >&2; exit 2; }
+run_dir=$(mktemp -d "out/run.XXXXXX") || { echo "cannot create run directory in out" >&2; exit 2; }
+preserve_run_dir=0
+cleanup() {
+  if [[ "$preserve_run_dir" -eq 0 ]]; then
+    rm -rf "$run_dir"
+  else
+    rm -rf "$run_dir"/states-*
+  fi
+}
+trap cleanup EXIT
 status=0
 for name in "${TARGETS[@]}"; do
   exp="${EXPECT[$name]:-}"
   if [[ -z "$exp" ]]; then echo "unknown config: $name" >&2; status=1; continue; fi
-  log="out/$name.log"
+  log="$run_dir/$name.log"
+  metadir="$run_dir/states-$name"
   # -noGenerateSpecTE: keep counterexample traces in the log only, so no
   # <Module>_TTrace_*.tla/.bin files are left next to the models.
   java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -noGenerateSpecTE \
-       -metadir "out/states-$name" -config "cfg/$name.cfg" "$(module_for "$name")" >"$log" 2>&1
+       -metadir "$metadir" -config "cfg/$name.cfg" "$(module_for "$name")" >"$log" 2>&1
   rc=$?
   if [[ $rc -eq 0 ]]; then got=pass; else got=fail; fi
   violated=$(grep -oE '(Invariant|Action property) [A-Za-z0-9_]+ is violated' "$log" | head -1)
@@ -107,7 +118,13 @@ for name in "${TARGETS[@]}"; do
      ! grep -qE "(Invariant|Action property) ${EXPECT_INV[$name]} is violated" "$log"; then
     inv_ok=0
   fi
-  if [[ "$got" == "$exp" && ( $rc -eq 0 || ( -n "$violated" && $inv_ok -eq 1 ) ) ]] &&
+  log_ok=1
+  if ! mv -f "$log" "out/$name.log"; then
+    echo "failed to publish TLC log to out/$name.log (preserved at $log)" >&2
+    log_ok=0
+    preserve_run_dir=1
+  fi
+  if [[ $log_ok -eq 1 && "$got" == "$exp" && ( $rc -eq 0 || ( -n "$violated" && $inv_ok -eq 1 ) ) ]] &&
      [[ "$got" != pass || "$states" =~ [1-9] ]]; then mark=OK
   else mark=UNEXPECTED; status=1; fi
   printf '%-11s %-21s expected=%-4s got=%-4s rc=%-3s %s %s\n' \

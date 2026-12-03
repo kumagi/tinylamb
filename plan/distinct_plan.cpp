@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -23,6 +24,18 @@
 namespace tinylamb {
 namespace {
 
+size_t ClampEstimatedRows(double estimated, size_t max_rows) {
+  const double rounded = std::ceil(estimated);
+  if (!std::isfinite(rounded) || rounded <= 0.0) {
+    return 0;
+  }
+  // Near SIZE_MAX, the floating-point representation of the input bound
+  // can round up beyond the range of size_t. Saturate before converting.
+  return rounded >= static_cast<double>(max_rows)
+             ? max_rows
+             : static_cast<size_t>(rounded);
+}
+
 size_t EstimateDistinctRowCount(const TableStatistics& stats,
                                 size_t column_count) {
   std::vector<size_t> columns;
@@ -30,24 +43,39 @@ size_t EstimateDistinctRowCount(const TableStatistics& stats,
   for (size_t i = 0; i < column_count; ++i) {
     columns.push_back(i);
   }
-  const double rounded = std::ceil(stats.EstimateDistinctRows(columns));
-  if (!std::isfinite(rounded) || rounded <= 0.0) {
-    return 0;
-  }
-  // Near SIZE_MAX, the floating-point representation of the input bound
-  // can round up beyond the range of size_t. Saturate before converting.
-  return rounded >= static_cast<double>(stats.Rows())
-             ? stats.Rows()
-             : static_cast<size_t>(rounded);
+  return ClampEstimatedRows(stats.EstimateDistinctRows(columns), stats.Rows());
 }
 
 }  // namespace
 
-TableStatistics EstimateDistinctPlanStats(const Plan& child) {
+TableStatistics EstimateDistinctPlanStats(
+    const Plan& child, const std::vector<Expression>& distinct_on) {
   TableStatistics stats = child->GetStats();
-  const size_t columns = child->GetSchema().ColumnCount();
+  const Schema& schema = child->GetSchema();
+  const size_t columns = schema.ColumnCount();
   if (stats.Rows() == 0 || columns == 0) {
     return stats;
+  }
+  if (!distinct_on.empty()) {
+    std::vector<size_t> key_columns;
+    key_columns.reserve(distinct_on.size());
+    bool all_resolved = true;
+    for (const Expression& expr : distinct_on) {
+      if (!expr || expr->Type() != TypeTag::kColumnValue) {
+        all_resolved = false;
+        break;
+      }
+      const int offset = schema.Offset(expr->AsColumnValue().GetColumnName());
+      if (offset < 0) {
+        all_resolved = false;
+        break;
+      }
+      key_columns.push_back(static_cast<size_t>(offset));
+    }
+    if (all_resolved && !key_columns.empty()) {
+      return stats.ScaleToRows(ClampEstimatedRows(
+          stats.EstimateDistinctRows(key_columns), stats.Rows()));
+    }
   }
   return stats.ScaleToRows(EstimateDistinctRowCount(stats, columns));
 }
@@ -55,7 +83,7 @@ TableStatistics EstimateDistinctPlanStats(const Plan& child) {
 DistinctPlan::DistinctPlan(Plan child, std::vector<Expression> distinct_on)
     : child_(std::move(child)),
       distinct_on_(std::move(distinct_on)),
-      stats_(EstimateDistinctPlanStats(child_)) {}
+      stats_(EstimateDistinctPlanStats(child_, distinct_on_)) {}
 
 void DistinctPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent)) << "HashDistinct";

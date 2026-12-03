@@ -30,10 +30,8 @@ TEST(ParallelWorkTest, ReusesHelpersAndExecutesEveryIndex) {
   // pool. Which helper draws which index is unspecified, so per-index thread
   // IDs must not be compared across submissions. Reuse is pinned instead by
   // the number of distinct threads observed over many submissions: a pool
-  // that spawned new helpers each time would blow past its 16-worker cap.
-  // Use more than 16 helper slots in one submission: a regression that raises
-  // the pool cap above 16 must be observable on hosts with that many CPUs.
-  std::array<std::thread::id, 65> ids{};
+  // that spawned new helpers each time would blow past its 64-worker cap.
+  std::array<std::thread::id, 129> ids{};
   std::unordered_set<std::thread::id> seen;
   for (int repeat = 0; repeat < 32; ++repeat) {
     ids = {};
@@ -42,8 +40,11 @@ TEST(ParallelWorkTest, ReusesHelpersAndExecutesEveryIndex) {
                 }).ok());
     seen.insert(ids.begin(), ids.end());
   }
+  const size_t max_expected_threads =
+      std::min<size_t>(64U, std::max(1U, std::thread::hardware_concurrency())) +
+      1U;
   EXPECT_GE(seen.size(), 2U);
-  EXPECT_LE(seen.size(), 17U);  // 16 pool helpers + the calling thread.
+  EXPECT_LE(seen.size(), max_expected_threads);
 
   std::array<std::atomic<int>, 65> counts{};
   ASSERT_TRUE(

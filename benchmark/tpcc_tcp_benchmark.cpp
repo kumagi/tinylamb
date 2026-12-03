@@ -554,6 +554,11 @@ int main(int argc, char** argv) {
   if (failed) {
     return 1;
   }
+  std::cout << "clients=" << clients << '\n'
+            << "seconds=" << seconds << '\n'
+            << "warmup=" << warmup << '\n'
+            << "seed=" << seed << '\n'
+            << "transport=" << (use_mysql ? "mysql" : "postgres") << '\n';
   uint64_t total = 0;
   for (size_t t = 0; t < tinylamb::kTpccTransactionTypeCount; ++t) {
     Metrics merged;

@@ -137,13 +137,15 @@ class ProjectOp final : public PipelineOperator {
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override { return "Projection"; }
-  [[nodiscard]] const std::vector<NamedExpression>& Expressions() const noexcept {
+  [[nodiscard]] const std::vector<NamedExpression>& Expressions()
+      const noexcept {
     return expressions_;
   }
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
 
  private:
   std::vector<NamedExpression> expressions_;
@@ -166,6 +168,7 @@ class RenameOp final : public PipelineOperator {
     return Status::kSuccess;
   }
   [[nodiscard]] std::string Describe() const override { return "Rename"; }
+  [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
@@ -183,6 +186,20 @@ class LimitOp final : public PipelineOperator {
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override;
+  [[nodiscard]] std::optional<size_t> MaxInputDemand() const noexcept override {
+    if (!has_limit_) {
+      return std::nullopt;
+    }
+    const size_t rem_skip = offset_ > skipped_ ? offset_ - skipped_ : 0;
+    const size_t rem_emit = limit_ > emitted_ ? limit_ - emitted_ : 0;
+    if (rem_emit == 0) {
+      return size_t{0};
+    }
+    if (rem_skip > std::numeric_limits<size_t>::max() - rem_emit) {
+      return std::nullopt;
+    }
+    return rem_skip + rem_emit;
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
   void Explain(std::ostream& out, int indent) const override;
 

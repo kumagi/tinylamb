@@ -73,6 +73,8 @@ class IndexScan : public ExecutorBase {
   bool EnforcesIntegerPredicate(const Expression& predicate) const;
   bool TrySetProjection(const std::vector<NamedExpression>& columns,
                         const Schema& output_schema);
+  bool TrySetSparseProjection(const std::vector<NamedExpression>& columns,
+                              const Expression& extra_predicate = nullptr);
   void Dump(std::ostream& o, int indent) const override;
 
  private:
@@ -114,9 +116,11 @@ class IndexScan : public ExecutorBase {
   // semantics (executor/detail/scan_filter.hpp) so conjunct order is not
   // observable.
   std::vector<Expression> cond_conjuncts_;
+  std::vector<IntegerPeekCompare> compiled_integer_peeks_;
   // Held by value (not reference): callers often pass a temporary Schema.
   Schema schema_;
   std::optional<std::vector<slot_t>> projection_;
+  std::optional<std::vector<slot_t>> sparse_projection_;
   std::optional<Schema> projected_schema_;
   bool prefetch_enabled_{true};
 };

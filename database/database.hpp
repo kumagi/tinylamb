@@ -23,6 +23,7 @@
 #include <limits>
 #include <mutex>
 #include <ostream>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -117,6 +118,12 @@ class Database final : public CatalogReader {
   }
   [[nodiscard]] DeadlockPolicy GetDeadlockPolicy() const {
     return storage_->tm_->GetDeadlockPolicy();
+  }
+  void SetWriteIntentWaitLimit(std::chrono::milliseconds limit) {
+    storage_->tm_->SetWriteIntentWaitLimit(limit);
+  }
+  void SetMaxConcurrentIntentWaiters(size_t limit) {
+    storage_->tm_->SetMaxConcurrentIntentWaiters(limit);
   }
   [[nodiscard]] TransactionRuntimeStats TransactionStats() const {
     return storage_->tm_->RuntimeStats();
@@ -256,6 +263,21 @@ class Database final : public CatalogReader {
   [[nodiscard]] uint64_t CatalogEpoch() const noexcept override {
     return SchemaEpoch();
   }
+  // Highest MVCC commit timestamp of a committed catalog/statistics mutation.
+  // Transactions whose SnapshotTimestamp() predates this timestamp may read a
+  // pre-DDL catalog image while SchemaEpoch() has already advanced, so they
+  // must not read or populate epoch-keyed caches.
+  [[nodiscard]] uint64_t LastCatalogCommitTimestamp() const noexcept {
+    return last_catalog_commit_ts_.load(std::memory_order_acquire);
+  }
+  void RecordCatalogCommitTimestamp(uint64_t commit_ts) noexcept {
+    uint64_t current = last_catalog_commit_ts_.load(std::memory_order_relaxed);
+    while (current < commit_ts &&
+           !last_catalog_commit_ts_.compare_exchange_weak(
+               current, commit_ts, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+  }
   uint64_t BumpSchemaEpoch() noexcept {
     return schema_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
@@ -287,7 +309,7 @@ class Database final : public CatalogReader {
   // registration can no longer allocate pages it would never reclaim.
   std::mutex catalog_mu_;
 
-  mutable std::mutex table_incarnations_mu_;
+  mutable std::shared_mutex table_incarnations_mu_;
   // T4634: transparent key lookup lets lookups probe with a string_view,
   // so hot paths (GetTable, IsCurrentIncarnation) do not materialize a
   // std::string while holding table_incarnations_mu_; only inserts
@@ -307,6 +329,11 @@ class Database final : public CatalogReader {
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);
   void MaybeAttachBackingTlcs(Table& table);
+  // Marks `ctx` as having uncommitted catalog/statistics writes.
+  // TransactionManager advances LastCatalogCommitTimestamp() and SchemaEpoch()
+  // atomically right before PublishCommit() makes the commit visible to new
+  // snapshots (and before any TransactionFinishHook runs).
+  void MarkCatalogMutated(TransactionContext& ctx);
 
   // Compiled-plan invalidation epoch; see SchemaEpoch()/BumpSchemaEpoch().
   // Starts from a process-global counter so two Database instances never
@@ -316,6 +343,7 @@ class Database final : public CatalogReader {
   // Assigned by Create() from TryNextDatabaseEpochBase(); a default-constructed
   // Database never observes an uninitialized epoch.
   std::atomic<uint64_t> schema_epoch_{0};
+  std::atomic<uint64_t> last_catalog_commit_ts_{0};
   std::atomic<bool> auto_tlcs_in_progress_{false};
 
   bool TryAutoCompactTable(TransactionContext& ctx,

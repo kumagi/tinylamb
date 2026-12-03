@@ -140,15 +140,25 @@ def main():
                 if mixed.returncode:
                     raise RuntimeError('diagnostic client failed; do not treat partial profile as successful workload')
         finally:
-            if mixed and mixed.poll() is None:
-                mixed.terminate(); mixed.wait(timeout=30)
-            if client:
-                client.close()
-            process.terminate()
             try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill(); process.wait()
+                if mixed and mixed.poll() is None:
+                    mixed.terminate()
+                    try:
+                        mixed.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        mixed.kill()
+                        mixed.wait()
+            finally:
+                try:
+                    if client:
+                        client.close()
+                finally:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
 
 
 if __name__ == '__main__':

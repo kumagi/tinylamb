@@ -315,6 +315,34 @@ Status IndexScanIterator::SetProjection(const std::vector<slot_t>& columns) {
     }
   }
   projection_ = columns;
+  sparse_projection_.reset();
+  current_row_resolved_ = false;
+  current_row_.Clear();
+  return Status::kSuccess;
+}
+
+Status IndexScanIterator::SetSparseProjection(
+    const std::vector<slot_t>& columns) {
+  if (resolve_head_) {
+    return Status::kInvalidArgument;
+  }
+  for (size_t i = 0; i < columns.size(); ++i) {
+    if (columns[i] >= table_.GetSchema().ColumnCount()) {
+      return Status::kInvalidArgument;
+    }
+    if (i > 0 && columns[i] <= columns[i - 1]) {
+      return Status::kInvalidArgument;
+    }
+  }
+  if (index_.RetainsDeletedEntries()) {
+    for (const slot_t key_col : index_.sc_.key_) {
+      if (!std::ranges::binary_search(columns, key_col)) {
+        return Status::kInvalidArgument;
+      }
+    }
+  }
+  sparse_projection_ = columns;
+  projection_.reset();
   current_row_resolved_ = false;
   current_row_.Clear();
   return Status::kSuccess;
@@ -683,10 +711,15 @@ void IndexScanIterator::DecodeVisibleRow(std::string_view image) const {
                 image
                     .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
                 table_.schema_, *projection_)
-          : current_row_.TryDeserialize(
-                image
-                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                table_.schema_);
+          : (sparse_projection_
+                 ? current_row_.TryDeserializeSparse(
+                       image
+                           .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                       table_.schema_, *sparse_projection_)
+                 : current_row_.TryDeserialize(
+                       image
+                           .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                       table_.schema_));
   if (!st.HasValue()) {
     status_ = st.GetStatus();
     const_cast<IndexScanIterator*>(this)->Clear();

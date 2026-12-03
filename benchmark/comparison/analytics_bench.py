@@ -895,17 +895,19 @@ class ClickHouseEngine:
         return self._request("SELECT version()").strip()
 
     def close(self):
-        if self.process is not None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-            self.process = None
-        if self.log is not None:
-            self.log.close()
-            self.log = None
+        try:
+            if self.process is not None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+                self.process = None
+        finally:
+            if self.log is not None:
+                self.log.close()
+                self.log = None
 
 
 def _click_value(field, kind):
@@ -1017,20 +1019,24 @@ class TinylambEngine:
             return "postgres-protocol/simple-query"
 
     def close(self):
-        if self.conn is not None:
-            self.conn.close()
-            self.conn = None
-        if self.process is not None:
-            self.process.terminate()
+        try:
+            if self.conn is not None:
+                self.conn.close()
+                self.conn = None
+        finally:
             try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-            self.process = None
-        if self.log is not None:
-            self.log.close()
-            self.log = None
+                if self.process is not None:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait()
+                    self.process = None
+            finally:
+                if self.log is not None:
+                    self.log.close()
+                    self.log = None
 
 
 def _tiny_literal(value, kind="S"):
@@ -1058,7 +1064,13 @@ def make_engine(name, args, work):
 # --------------------------------------------------------------------------
 
 def load_families(dataset_root, families, scale, seed):
-    manifest = {}
+    manifest = {
+        "_meta": {
+            "scale": scale,
+            "seed": seed,
+            "families": [family.key for family in families],
+        }
+    }
     for family in families:
         target = dataset_root / family.key
         target.mkdir(parents=True, exist_ok=True)
@@ -1070,108 +1082,139 @@ def load_families(dataset_root, families, scale, seed):
     return manifest
 
 
+def _manifest_matches(dataset_root, manifest, families, scale, seed):
+    meta = manifest.get("_meta")
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("scale") != scale or meta.get("seed") != seed:
+        return False
+    recorded_families = set(meta.get("families", []))
+    if not all(f.key in recorded_families for f in families):
+        return False
+    return all(
+        (dataset_root / f.key / f"{t.name}.csv").is_file()
+        for f in families
+        for t in f.tables
+    )
+
+
 def run_benchmark(args, out):
     families = [FAMILY_BY_KEY[k] for k in args.families]
     engines = list(args.engines)
     work = out / "work"
     work.mkdir(exist_ok=True)
     dataset = out / "dataset"
-    if not (dataset / "manifest.json").is_file():
-        load_families(dataset, families, args.scale, args.seed)
-    manifest = json.loads((dataset / "manifest.json").read_text())
+    manifest_path = dataset / "manifest.json"
+    manifest = None
+    if manifest_path.is_file():
+        candidate = json.loads(manifest_path.read_text())
+        if _manifest_matches(dataset, candidate, families, args.scale, args.seed):
+            manifest = candidate
+    if manifest is None:
+        manifest = load_families(dataset, families, args.scale, args.seed)
 
     available, unavailable = {}, {}
-    for name in engines:
-        engine = make_engine(name, args, work)
-        try:
-            engine.available()
-            engine.setup()
-            for family in families:
-                for table in family.tables:
-                    engine.create_table(table)
-                    engine.load(table, dataset / family.key / f"{table.name}.csv")
-            available[name] = engine
-        except Exception as exc:  # driver errors vary by engine; always clean up
-            unavailable[name] = f"{type(exc).__name__}: {exc}"
+    created_engines = []
+    try:
+        for name in engines:
+            engine = make_engine(name, args, work)
+            created_engines.append(engine)
+            try:
+                engine.available()
+                engine.setup()
+                for family in families:
+                    for table in family.tables:
+                        engine.create_table(table)
+                        engine.load(table, dataset / family.key / f"{table.name}.csv")
+                available[name] = engine
+            except Exception as exc:  # driver errors vary by engine; always clean up
+                unavailable[name] = f"{type(exc).__name__}: {exc}"
+                try:
+                    engine.close()
+                except Exception:  # pragma: no cover - best effort cleanup
+                    pass
+
+        records = []
+        order = list(available)
+        query_index = 0
+        for family in families:
+            for query in family.queries:
+                per_engine = {}
+                for index in range(len(order)):
+                    # Rotate the start engine per query so warm-cache/order effects
+                    # do not always favour the same engine.
+                    name = order[(index + query_index) % len(order)]
+                    engine = available[name]
+                    samples, last_answer, error = [], None, None
+                    try:
+                        for i in range(args.warmup + args.repeats):
+                            start = time.perf_counter()
+                            rows = engine.query(query.sql)
+                            elapsed = (time.perf_counter() - start) * 1000.0
+                            last_answer = rows
+                            if i >= args.warmup:
+                                samples.append(elapsed)
+                    except Exception as exc:  # one bad query must not lose the run
+                        error = f"{type(exc).__name__}: {exc}"
+                    per_engine[name] = {
+                        "engine": name, "family": family.key, "query": query.name,
+                        "status": "error" if error else "ok", "error": error,
+                        "samples_ms": samples,
+                        "median_ms": statistics.median(samples) if samples else None,
+                        "answer_sha256": hashlib.sha256(
+                            repr(last_answer).encode()).hexdigest(),
+                        "answer": last_answer if error is None else None,
+                        "sql": query.sql,
+                    }
+                mismatch = None
+                ok = [v for v in per_engine.values() if v["status"] == "ok"]
+                if len(ok) > 1:
+                    base = ok[0]
+                    for other in ok[1:]:
+                        mismatch = compare_rows(base["answer"], other["answer"])
+                        if mismatch:
+                            break
+                for value in per_engine.values():
+                    if value["status"] == "ok" and len(ok) > 1:
+                        value["answer_match"] = mismatch is None
+                        if mismatch:
+                            value["status"] = "mismatch"
+                            value["error"] = mismatch
+                    else:
+                        value["answer_match"] = None
+                    value.pop("answer", None)
+                    records.append(value)
+                query_index += 1
+                print(f"  {family.key:10} {query.name:3} " +
+                      " ".join(f"{k}={per_engine[k]['median_ms']:.1f}ms"
+                               for k in per_engine if per_engine[k]['median_ms'] is not None),
+                      flush=True)
+
+        versions = {name: engine.version() for name, engine in available.items()}
+        env = {
+            "tool": "analytics_bench.py",
+            "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "scale": args.scale, "seed": args.seed, "threads": args.threads,
+            "warmup": args.warmup, "repeats": args.repeats, "timeout": args.timeout,
+            "engines": engines, "available": sorted(available),
+            "unavailable": unavailable, "versions": versions,
+            "families": [f.key for f in families],
+            "family_titles": {f.key: f.title for f in families},
+            "family_queries": {f.key: [q.name for q in f.queries] for f in families},
+            "dataset": manifest,
+            "git_head": _git_head(),
+        }
+        _dump(out / "environment.json", env)
+        with (out / "results.jsonl").open("w") as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return env, records
+    finally:
+        for engine in created_engines:
             try:
                 engine.close()
             except Exception:  # pragma: no cover - best effort cleanup
                 pass
-
-    records = []
-    order = list(available)
-    query_index = 0
-    for family in families:
-        for query in family.queries:
-            per_engine = {}
-            for index in range(len(order)):
-                # Rotate the start engine per query so warm-cache/order effects
-                # do not always favour the same engine.
-                name = order[(index + query_index) % len(order)]
-                engine = available[name]
-                samples, answers, error = [], [], None
-                try:
-                    for i in range(args.warmup + args.repeats):
-                        start = time.perf_counter()
-                        rows = engine.query(query.sql)
-                        elapsed = (time.perf_counter() - start) * 1000.0
-                        answers.append(rows)
-                        if i >= args.warmup:
-                            samples.append(elapsed)
-                except Exception as exc:  # one bad query must not lose the run
-                    error = f"{type(exc).__name__}: {exc}"
-                per_engine[name] = {
-                    "engine": name, "family": family.key, "query": query.name,
-                    "status": "error" if error else "ok", "error": error,
-                    "samples_ms": samples,
-                    "median_ms": statistics.median(samples) if samples else None,
-                    "answer_sha256": hashlib.sha256(
-                        repr(answers[-1] if answers else None).encode()).hexdigest(),
-                    "answer": answers[-1] if answers and error is None else None,
-                    "sql": query.sql,
-                }
-            mismatch = None
-            ok = [v for v in per_engine.values() if v["status"] == "ok"]
-            if len(ok) > 1:
-                base = ok[0]
-                for other in ok[1:]:
-                    mismatch = compare_rows(base["answer"], other["answer"])
-                    if mismatch:
-                        break
-            for value in per_engine.values():
-                value["answer_match"] = mismatch is None if len(ok) > 1 else None
-                if mismatch and value["status"] == "ok":
-                    value["status"] = "mismatch"
-                    value["error"] = mismatch
-                value.pop("answer", None)
-                records.append(value)
-            query_index += 1
-            print(f"  {family.key:10} {query.name:3} " +
-                  " ".join(f"{k}={per_engine[k]['median_ms']:.1f}ms"
-                           for k in per_engine if per_engine[k]['median_ms'] is not None),
-                  flush=True)
-
-    versions = {name: engine.version() for name, engine in available.items()}
-    env = {
-        "tool": "analytics_bench.py",
-        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "scale": args.scale, "seed": args.seed, "threads": args.threads,
-        "warmup": args.warmup, "repeats": args.repeats, "timeout": args.timeout,
-        "engines": engines, "available": sorted(available),
-        "unavailable": unavailable, "versions": versions,
-        "families": [f.key for f in families],
-        "family_titles": {f.key: f.title for f in families},
-        "family_queries": {f.key: [q.name for q in f.queries] for f in families},
-        "dataset": manifest,
-        "git_head": _git_head(),
-    }
-    _dump(out / "environment.json", env)
-    with (out / "results.jsonl").open("w") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    for engine in available.values():
-        engine.close()
-    return env, records
 
 
 def _git_head():

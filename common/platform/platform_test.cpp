@@ -91,10 +91,40 @@ TEST(PlatformTimeTest, LocalTimeReportsUnrepresentableEpoch) {
   EXPECT_TRUE(platform::LocalTime(0, &tm));
   EXPECT_FALSE(
       platform::LocalTime(std::numeric_limits<std::time_t>::max(), &tm));
+  EXPECT_EQ(tm.tm_year, 0);
+  EXPECT_EQ(tm.tm_mon, 0);
+  EXPECT_EQ(tm.tm_mday, 0);
+  EXPECT_EQ(tm.tm_hour, 0);
+  EXPECT_EQ(tm.tm_min, 0);
+  EXPECT_EQ(tm.tm_sec, 0);
   if constexpr (std::numeric_limits<std::time_t>::is_signed) {
+    tm.tm_year = 123;
     EXPECT_FALSE(
         platform::LocalTime(std::numeric_limits<std::time_t>::min(), &tm));
+    EXPECT_EQ(tm.tm_year, 0);
+    EXPECT_EQ(tm.tm_hour, 0);
   }
+}
+
+TEST(PlatformTimeTest, GmTimeExtremeEpochsZeroWithoutOverflow) {
+  std::tm tm{};
+  tm.tm_year = 124;
+  tm.tm_hour = 9;
+
+  platform::GmTime(std::numeric_limits<int64_t>::min(), &tm);
+
+  EXPECT_EQ(tm.tm_year, 0);
+  EXPECT_EQ(tm.tm_hour, 0);
+  EXPECT_EQ(tm.tm_sec, 0);
+
+  tm.tm_year = 124;
+  tm.tm_hour = 9;
+
+  platform::GmTime(std::numeric_limits<int64_t>::max(), &tm);
+
+  EXPECT_EQ(tm.tm_year, 0);
+  EXPECT_EQ(tm.tm_hour, 0);
+  EXPECT_EQ(tm.tm_sec, 0);
 }
 
 #ifdef __SIZEOF_INT128__
@@ -129,6 +159,11 @@ TEST(PlatformRandomTest, UniformIntAndShuffleMatchLibstdcxxVectors) {
   std::array values{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   Shuffle(values.begin(), values.end(), shuffle_engine);
   EXPECT_EQ(values, (std::array{6, 8, 3, 5, 1, 2, 9, 7, 4, 0}));
+
+  // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): fixed regression vector.
+  std::mt19937_64 engine64(9);
+  EXPECT_EQ(UniformInt(engine64, uint64_t{0}, uint64_t{1} << 63),
+            uint64_t{2176164272600707116ULL});
 }
 
 TEST(SoftExtendedAuditTest,

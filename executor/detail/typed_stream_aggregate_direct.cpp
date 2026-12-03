@@ -3202,8 +3202,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
         }
       }
       if (ok) {
-        int threads = static_cast<int>(std::min<size_t>(
-            QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 8));
+        int threads = static_cast<int>(
+            ParallelWorkerCount(std::thread::hardware_concurrency()));
         if (const char* env_t =
                 ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
           threads = std::max(1, std::atoi(env_t));
@@ -5539,8 +5539,8 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
     return std::optional<Relation>{};
   }
 
-  int threads = static_cast<int>(std::min<size_t>(
-      QueryParallelWorkerLimit(std::thread::hardware_concurrency()), 8));
+  int threads = static_cast<int>(
+      ParallelWorkerCount(std::thread::hardware_concurrency()));
   if (const char* env_t =
           ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
     threads = std::max(1, std::atoi(env_t));

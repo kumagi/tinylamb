@@ -228,7 +228,14 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
   int fd = -1;
   do {
     tmpl = (target_dir / "tinylamb_tmp_XXXXXX").string();
+#if defined(__linux__)
+    // Apply O_CLOEXEC atomically so a concurrent platform::RunProcess
+    // (posix_spawn) in another thread cannot inherit the unlinked temp fd
+    // between open and fcntl(F_SETFD).
+    fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+#else
     fd = ::mkstemp(tmpl.data());
+#endif
   } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
 #if defined(__linux__) && defined(O_TMPFILE)
@@ -240,6 +247,7 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
 #endif
     return -1;
   }
+#if !defined(__linux__)
   // T2623: the header promises a non-inheritable descriptor (the O_TMPFILE
   // path passes O_CLOEXEC, Windows passes _O_NOINHERIT); a failed
   // F_SETFD must fail the call, not leak an inheritable temp fd.
@@ -251,6 +259,7 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
     errno = saved;
     return -1;
   }
+#endif
   if (::unlink(tmpl.c_str()) != 0) {
     const int saved = errno;
     (void)::close(fd);

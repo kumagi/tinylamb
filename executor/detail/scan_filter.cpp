@@ -278,7 +278,8 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
       pred.constant.type == ValueType::kVarChar) {
     if ((pred.op == BinaryOperation::kLike ||
          pred.op == BinaryOperation::kNotLike) &&
-        !value.IsCaseInsensitive() && !pred.constant.IsCaseInsensitive()) {
+        !value.IsCaseInsensitive() && !pred.constant.IsCaseInsensitive() &&
+        !HasTrailingUnescapedBackslash(pred.constant.value.varchar_value)) {
       const bool matched = FastLikeMatch(value.value.varchar_value,
                                          pred.constant.value.varchar_value);
       return pred.op == BinaryOperation::kLike ? matched : !matched;
@@ -592,6 +593,13 @@ std::optional<SimpleComparePredicate> TryCompileSimpleCompare(
       (compiled.constant.type == ValueType::kDate &&
        (target_col.Type() == ValueType::kInt64 ||
         target_col.Type() == ValueType::kDouble))) {
+    return std::nullopt;
+  }
+  if (is_like && compiled.constant.type == ValueType::kVarChar &&
+      HasTrailingUnescapedBackslash(compiled.constant.value.varchar_value)) {
+    // A LIKE pattern ending in an unescaped backslash raises an error in the
+    // checked evaluator; leave it on the residual path so OR branches and
+    // filter ordering preserve 3VL error propagation.
     return std::nullopt;
   }
   if (target_col.Type() == ValueType::kDate &&
@@ -3270,7 +3278,8 @@ bool IsNonThrowingLocalFilter(  // NOLINT(misc-no-recursion)
     }
     const Value& pat = binary.Right()->AsConstantValue().GetValue();
     return pat.type == ValueType::kNull ||
-           (pat.type == ValueType::kVarChar && !pat.IsCaseInsensitive());
+           (pat.type == ValueType::kVarChar && !pat.IsCaseInsensitive() &&
+            !HasTrailingUnescapedBackslash(pat.value.varchar_value));
   }
   switch (binary.Op()) {
     case BinaryOperation::kEquals:

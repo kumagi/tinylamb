@@ -229,6 +229,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       auto ckpt =
           scoped->WriteCheckpoint(/*allow_auto_compaction=*/fdp.ConsumeBool());
       assert(ckpt.HasValue());
+      refresh_positions();
     } else if (op == 2) {
       // Compact to TLCS
       TransactionContext ctx = scoped->BeginContext();

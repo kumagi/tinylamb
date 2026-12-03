@@ -23,7 +23,7 @@ Options:
 If the index is missing or stale, the script prints the rebuild command:
   bash lean/scripts/rebuild_lemma_index.sh
 """
-import os, re, sqlite3, sys
+import heapq, os, re, sqlite3, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -128,22 +128,48 @@ def staleness_warning(con, meta):
               f'Rebuild: {REBUILD}', file=sys.stderr)
 
 
-def fetch_filtered(con, args):
-    kinds = args.kinds
-    sql = 'SELECT id,name,kind,private,module,file,sig,csig,ctoks,generated FROM decls WHERE 1=1'
+def build_where(args, name_subs=(), exact_csig=None):
+    clauses = ['1=1']
     params = []
-    if kinds != 'all':
-        sql += ' AND kind IN (%s)' % ','.join('?' * len(kinds))
+    kinds = args.kinds
+    if kinds != 'all' and 'all' not in kinds:
+        clauses.append('kind IN (%s)' % ','.join('?' * len(kinds)))
         params += kinds
     if not args.private:
-        sql += ' AND private = 0'
+        clauses.append('private = 0')
     if not args.all_:
-        sql += ' AND generated = 0'
-    return con.execute(sql, params).fetchall()
+        clauses.append('generated = 0')
+    for sub in name_subs:
+        clauses.append('instr(lower(name), ?) > 0')
+        params.append(sub.lower())
+    if exact_csig is not None:
+        clauses.append('csig = ?')
+        params.append(exact_csig)
+    return ' AND '.join(clauses), params
 
 
-def score_row(row, qcsig, qtoks, name_hint):
-    cid, name, kind, priv, module, file, sig, csig, ctoks, gen = row
+def fetch_by_ids(con, ids):
+    if not ids:
+        return []
+    placeholders = ','.join('?' * len(ids))
+    rows = con.execute(
+        f'SELECT id,name,kind,private,module,file,sig,csig,ctoks,generated '
+        f'FROM decls WHERE id IN ({placeholders})',
+        list(ids),
+    ).fetchall()
+    by_id = {r[0]: r for r in rows}
+    return [by_id[cid] for cid in ids if cid in by_id]
+
+
+def matches_contains(name, ctoks, contains_lower):
+    if not contains_lower:
+        return True
+    toks = {x.lower() for x in ctoks.split()} if ctoks else set()
+    last_seg = name.split('.')[-1].lower()
+    return all(tt in toks or tt == last_seg for tt in contains_lower)
+
+
+def score_candidate(name, csig, ctoks, qcsig, qtoks, name_hint):
     dt = set(ctoks.split()) if ctoks else set()
     inter = len(qtoks & dt)
     if inter == 0 and csig != qcsig:
@@ -160,6 +186,11 @@ def score_row(row, qcsig, qtoks, name_hint):
     elif name_hint and name_hint in name.split('.'):
         score += 8.0
     return score
+
+
+def score_row(row, qcsig, qtoks, name_hint):
+    cid, name, kind, priv, module, file, sig, csig, ctoks, gen = row
+    return score_candidate(name, csig, ctoks, qcsig, qtoks, name_hint)
 
 
 def main():
@@ -184,7 +215,9 @@ def main():
         elif a == '--contains' and i + 1 < len(args):
             contains.append(args[i + 1]); i += 2
         elif a == '--kind' and i + 1 < len(args):
-            kinds = args[i + 1].split(','); i += 2
+            raw_kinds = [k.strip() for k in args[i + 1].split(',') if k.strip()]
+            kinds = 'all' if (not raw_kinds or 'all' in raw_kinds) else raw_kinds
+            i += 2
         elif a == '--private':
             include_private = True; i += 1
         elif a == '--all':
@@ -202,45 +235,92 @@ def main():
     a.private = include_private
     a.all_ = include_all
 
-    rows = fetch_filtered(con, a)
-
-    # explicit filters and bare-name lookup
-    if name_q is not None or contains:
-        if name_q is not None:
-            nq = name_q.lower()
-            rows = [r for r in rows if nq in r[1].lower()]
-        for t in contains:
-            tt = t.lower()
-            rows = [r for r in rows
-                    if tt in {x.lower() for x in r[8].split()}
-                    or tt == r[1].split('.')[-1].lower()]
-        rows.sort(key=lambda r: r[1])
-        print_results(rows[:top], meta)
-        return
+    top = max(0, top)
+    contains_lower = [t.lower() for t in contains]
 
     if not query:
-        sys.exit('usage: lemma_search.py "signature-or-name" [--top N] [--exact] '
-                 '[--name SUB] [--contains TOK] [--kind K,..] [--private] [--all]')
+        if exact_only:
+            sys.exit('error: --exact requires a signature query')
+        if name_q is None and not contains:
+            sys.exit('usage: lemma_search.py "signature-or-name" [--top N] [--exact] '
+                     '[--name SUB] [--contains TOK] [--kind K,..] [--private] [--all]')
+        name_subs = [name_q] if name_q is not None else []
+        where_sql, params = build_where(a, name_subs=name_subs)
+        if not contains_lower:
+            rows = con.execute(
+                f'SELECT id,name,kind,private,module,file,sig,csig,ctoks,generated '
+                f'FROM decls WHERE {where_sql} ORDER BY name LIMIT ?',
+                params + [top],
+            ).fetchall()
+        else:
+            cur = con.execute(
+                f'SELECT id,name,ctoks FROM decls WHERE {where_sql}',
+                params,
+            )
+            best = heapq.nsmallest(
+                top,
+                ((name, cid) for cid, name, ctoks in cur
+                 if matches_contains(name, ctoks, contains_lower)),
+                key=lambda x: x[0],
+            )
+            rows = fetch_by_ids(con, [cid for _, cid in best])
+        print_results(rows, meta)
+        return
 
-    # a lone identifier is a name lookup, not a signature
-    if re.fullmatch(IDENT, query.strip()):
-        qn = query.strip().lower()
-        hits = [r for r in rows if qn in r[1].lower()]
-        hits.sort(key=lambda r: (r[1].split('.')[-1].lower() != qn, r[1]))
-        print_results(hits[:top], meta, header=f'name ~ {query.strip()}')
+    # a lone identifier is a name lookup unless --exact asks for signature equality
+    if not exact_only and re.fullmatch(IDENT, query):
+        qn = query.lower()
+        name_subs = [qn] + ([name_q] if name_q is not None else [])
+        where_sql, params = build_where(a, name_subs=name_subs)
+        if not contains_lower:
+            cur = con.execute(
+                f'SELECT id,name FROM decls WHERE {where_sql}',
+                params,
+            )
+            best = heapq.nsmallest(
+                top,
+                ((name.split('.')[-1].lower() != qn, name, cid)
+                 for cid, name in cur),
+            )
+        else:
+            cur = con.execute(
+                f'SELECT id,name,ctoks FROM decls WHERE {where_sql}',
+                params,
+            )
+            best = heapq.nsmallest(
+                top,
+                ((name.split('.')[-1].lower() != qn, name, cid)
+                 for cid, name, ctoks in cur
+                 if matches_contains(name, ctoks, contains_lower)),
+            )
+        rows = fetch_by_ids(con, [cid for _, _, cid in best])
+        print_results(rows, meta, header=f'name ~ {query}')
         return
 
     name_hint, sig_text = parse_query(query)
     qcsig = canon(sig_text) if sig_text else ''
     qtoks = sig_tokens(qcsig)
 
-    scored = []
-    for r in rows:
-        s = score_row(r, qcsig, qtoks, name_hint)
-        if s is not None and (not exact_only or r[7] == qcsig):
-            scored.append((s, r))
-    scored.sort(key=lambda x: -x[0])
-    print_results([r for _, r in scored[:top]], meta,
+    name_subs = [name_q] if name_q is not None else []
+    where_sql, params = build_where(
+        a, name_subs=name_subs, exact_csig=(qcsig if exact_only else None)
+    )
+    cur = con.execute(
+        f'SELECT id,name,csig,ctoks FROM decls WHERE {where_sql}',
+        params,
+    )
+    best = heapq.nsmallest(
+        top,
+        (
+            (-s, name, cid)
+            for cid, name, csig, ctoks in cur
+            if matches_contains(name, ctoks, contains_lower)
+            and (s := score_candidate(name, csig, ctoks, qcsig, qtoks, name_hint)) is not None
+            and (not exact_only or csig == qcsig)
+        ),
+    )
+    rows = fetch_by_ids(con, [cid for _, _, cid in best])
+    print_results(rows, meta,
                   header=f'query: {sig_text[:120]}\ncanon: {qcsig[:160]}')
 
 

@@ -768,10 +768,16 @@ StatusOr<Value> TryProtoTextScalar(std::string_view raw) {
 StatusOr<bool> ProtoTextExtractFieldShim(std::string_view text,
                                          std::string_view key, Value* out) {
   // Proto presence fields (`has_xxx`) report whether `xxx` occurs.
-  if (key.size() > 4 && key.starts_with("has_")) {
+  if (key.size() > 4 && IdentifierEquals(key.substr(0, 4), "has_")) {
+    const std::string bare(key.substr(4));
+    if (IsRepeatedProtoFieldName(bare)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "Field " + bare + " is repeated, so has_" + bare + " is not allowed");
+    }
     Value probe;
     ASSIGN_OR_RETURN(bool, present,
-                     ProtoTextExtractFieldShim(text, key.substr(4), &probe));
+                     ProtoTextExtractFieldShim(text, bare, &probe));
     if (!present) {
       *out = Value(int64_t{0});
       return true;
@@ -1753,7 +1759,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (std::isnan(val)) {
         return Value(val);
       }
-      return Value(ScaleRoundDouble(val, digits, /*truncate=*/false));
+      const std::optional<double> rounded =
+          ScaleRoundDouble(val, digits, /*truncate=*/false);
+      if (!rounded.has_value()) {
+        return StatusError(StatusCode::kIsInfinity,
+                           "Floating point overflow in function: ROUND");
+      }
+      return Value(*rounded);
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "ROUND requires numeric argument");
@@ -2566,7 +2578,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (std::isnan(val)) {
         return Value(val);
       }
-      return Value(ScaleRoundDouble(val, digits, /*truncate=*/true));
+      const std::optional<double> truncated =
+          ScaleRoundDouble(val, digits, /*truncate=*/true);
+      if (!truncated.has_value()) {
+        return StatusError(StatusCode::kIsInfinity,
+                           "Floating point overflow in function: " + name);
+      }
+      return Value(*truncated);
     }
     return StatusError(StatusCode::kInvalidArgument,
                        name + " requires numeric argument");

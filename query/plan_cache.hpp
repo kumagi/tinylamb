@@ -677,13 +677,15 @@ inline void RememberThreadCompiledPlan(const std::string& fingerprint,
       plan ? plan->memory_settings : PlanMemorySettings::Current();
   const std::string key =
       PlanCacheKeyWithSettings(fingerprint, opt_bits, memory_settings);
-  if (CurrentCompiledPlans().size() >= ((active_plan_session != nullptr)
-                                            ? 64
-                                            : kThreadCompiledPlanCapacity) &&
-      !CurrentCompiledPlans().contains(key)) {
-    CurrentCompiledPlans().clear();
+  const size_t capacity = kThreadCompiledPlanCapacity;
+  auto& plans = CurrentCompiledPlans();
+  if (plans.size() >= capacity && !plans.contains(key)) {
+    // Evict a single entry instead of clearing the entire cache so a burst of
+    // variable-length IN-list shapes (e.g. TPC-C Stock-Level) does not thrash
+    // hot OLTP plans.
+    plans.erase(plans.begin());
   }
-  CurrentCompiledPlans().insert_or_assign(key, std::move(plan));
+  plans.insert_or_assign(key, std::move(plan));
 }
 
 inline void StoreThreadCompiledPlan(const std::string& fingerprint,
@@ -778,7 +780,12 @@ class PreparedPlanCache {
     }
     shard.lru.push_front(
         CacheEntry{.fingerprint = key, .plan = std::move(plan)});
-    shard.index.emplace(key, shard.lru.begin());
+    try {
+      shard.index.emplace(key, shard.lru.begin());
+    } catch (...) {
+      shard.lru.pop_front();
+      throw;
+    }
     if (shard.lru.size() > kCapacityPerShard) {
       shard.index.erase(shard.lru.back().fingerprint);
       shard.lru.pop_back();
