@@ -21,6 +21,7 @@
 
 #include "common/constants.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -1337,12 +1338,13 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
           }
           const bool r1_null = c_r1.has_null && c_r1.IsNull(r);
           const bool r2_null = c_r2.has_null && c_r2.IsNull(r);
-          const __int128 scaled = static_cast<__int128>(col_int_at(c_qt, r)) *
-                                  static_cast<__int128>(qty_scale);
-          if (scaled <
-                  static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
-              scaled >
-                  static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+          const platform::Int128 scaled =
+              static_cast<platform::Int128>(col_int_at(c_qt, r)) *
+              static_cast<platform::Int128>(qty_scale);
+          if (scaled < static_cast<platform::Int128>(
+                           std::numeric_limits<int64_t>::min()) ||
+              scaled > static_cast<platform::Int128>(
+                           std::numeric_limits<int64_t>::max())) {
             qty_overflow.store(true, std::memory_order_relaxed);
             return;
           }

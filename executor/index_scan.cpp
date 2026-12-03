@@ -195,24 +195,26 @@ IndexScan::IndexScan(
                                                   std::move(index_read_guard))),
       // Contract: at least one range. Callers build one entry per distinct
       // IN value.
-      iter_(new IndexScanIterator(
-          table, index, txn,
-          ranges.empty() ? std::vector<Value>{} : ranges.front().first,
-          ranges.empty() ? std::vector<Value>{} : ranges.front().second,
-          ascending, lock_rows, &index_read_guard_)),
+      iter_(ranges.empty()
+                ? nullptr
+                : new IndexScanIterator(table, index, txn, ranges.front().first,
+                                        ranges.front().second, ascending,
+                                        lock_rows, &index_read_guard_)),
       cond_(std::move(where)),
       cond_conjuncts_(SplitConjuncts(cond_)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
-  CompileIntegerPeeks();
   range_count_ = ranges.size();
   if (!ranges.empty()) {
+    CompileIntegerPeeks();
     // Open the prefetch from the untouched first range before moving any of
     // the remaining ranges into pending_, so a later widening of the move
     // range cannot feed a moved-from key here.
     OpenPrefetch(ranges.front().first, ranges.front().second);
     pending_.assign(std::make_move_iterator(ranges.begin()) + 1,
                     std::make_move_iterator(ranges.end()));
+  } else {
+    ReleaseIndexReadGuard();
   }
 }
 
@@ -298,6 +300,12 @@ void IndexScan::ReleaseIndexReadGuard() {
 size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset(projected_schema_ ? *projected_schema_ : schema_,
                      max_rows);
+  if (!ok() || max_rows == 0 || !iter_) {
+    if (!iter_) {
+      ReleaseIndexReadGuard();
+    }
+    return 0;
+  }
   Row dst;
   while (destination->Size() < max_rows) {
     while (!iter_->IsValid()) {
@@ -327,6 +335,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     if (!locked) {
       const Status ws_err = txn_.LastWriteSetFailureStatus();
       if (ws_err != Status::kSuccess && ws_err != Status::kConflicts) {
+        ReleaseIndexReadGuard();
         FailWith(ws_err);
         return destination->Size();
       }
@@ -349,6 +358,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
         case Failure::kNone:
           break;
       }
+      ReleaseIndexReadGuard();
       FailWith(StatusError(StatusCode::kConflicts,
                            "write intent unavailable on table " +
                                std::string(table_.GetSchema().Name()) + ": " +
@@ -376,6 +386,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
         if (lock_rows_ && !already_reserved) {
           txn_.ReleaseWriteIntent(pointed_row);
         }
+        ReleaseIndexReadGuard();
         FailWith(pass.GetStatus());
         return destination->Size();
       }
@@ -392,7 +403,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
 }
 
 bool IndexScan::EnforcesIntegerPredicate(const Expression& predicate) const {
-  if (lock_rows_ || projection_) {
+  if (lock_rows_ || projection_ || !iter_) {
     return false;
   }
   for (const Expression& conjunct : SplitConjuncts(predicate)) {
@@ -434,8 +445,10 @@ bool IndexScan::TrySetProjection(const std::vector<NamedExpression>& columns,
   }
   projection_ = std::move(slots);
   sparse_projection_.reset();
-  iter_->projection_ = projection_;
-  iter_->sparse_projection_.reset();
+  if (iter_) {
+    iter_->projection_ = projection_;
+    iter_->sparse_projection_.reset();
+  }
   projected_schema_ = output_schema;
   return true;
 }
@@ -494,6 +507,8 @@ void IndexScan::Dump(std::ostream& o, int /*indent*/) const {
   if (range_count_ > 1) {
     o << "IndexScan: " << table_.GetSchema().Name() << " x" << range_count_
       << " points";
+  } else if (!iter_) {
+    o << "IndexScan: " << table_.GetSchema().Name() << " empty";
   } else {
     o << "IndexScan: ";
     iter_->Dump(o, 0);

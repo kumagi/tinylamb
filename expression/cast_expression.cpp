@@ -844,12 +844,31 @@ std::vector<std::pair<std::string, std::string>> ParseStructTypeFields(
   std::vector<std::pair<std::string, std::string>> fields;
   for (const std::string& part : parts) {
     // "name TYPE" names the field; a lone token is an anonymous field type.
-    const size_t space = part.find_first_of(" \t");
+    // Find the delimiter outside <...> and (...) so nested anonymous structs
+    // such as STRUCT<STRUCT<a INT64>> are not split inside their inner spec.
+    int bracket_depth = 0;
+    size_t space = std::string::npos;
+    for (size_t i = 0; i < part.size(); ++i) {
+      const char ch = part[i];
+      if (ch == '<' || ch == '(') {
+        ++bracket_depth;
+      } else if ((ch == '>' || ch == ')') && bracket_depth > 0) {
+        --bracket_depth;
+      } else if (bracket_depth == 0 && (ch == ' ' || ch == '\t')) {
+        space = i;
+        break;
+      }
+    }
     if (space == std::string::npos) {
       fields.emplace_back(std::string(), part);
       continue;
     }
-    fields.emplace_back(part.substr(0, space), part.substr(space + 1));
+    size_t type_start = space + 1;
+    while (type_start < part.size() &&
+           (part[type_start] == ' ' || part[type_start] == '\t')) {
+      ++type_start;
+    }
+    fields.emplace_back(part.substr(0, space), part.substr(type_start));
   }
   return fields;
 }
@@ -1104,9 +1123,18 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       const auto fields = ParseStructTypeFields(upper);
       const auto members = SplitStructMembers(text.substr(1, text.size() - 2));
       const auto fail = [&]() -> Status {
+        if (safe) {
+          return Status::kSuccess;
+        }
         return StatusError(StatusCode::kInvalidArgument,
                            "cannot cast struct to " + type_name);
       };
+      if (members.size() != fields.size()) {
+        if (safe) {
+          return Value();
+        }
+        return fail();
+      }
       std::string rebuilt = "{";
       bool first = true;
       for (size_t i = 0; i < fields.size(); ++i) {
@@ -1118,7 +1146,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         const std::string key = field_name.empty() ? "f" + std::to_string(i + 1)
                                                    : ToLower(field_name);
         rebuilt += "\"" + key + "\":";
-        if (i >= members.size() || members[i].second == "null") {
+        if (members[i].second == "null") {
           rebuilt += "null";
           continue;
         }
@@ -1133,9 +1161,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                              TryCastValue(Value(std::move(raw)), field_type,
                                           ParseType(field_type).first, safe));
             if (nested.IsNull()) {
-              return fail();
+              return Value();
             }
-            rebuilt += EncodeStructMemberText(nested);
+            rebuilt += nested.AsString();
           } else {
             rebuilt += raw_member;
           }
@@ -1146,16 +1174,20 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         const bool ends_quoted =
             !raw_member.empty() && raw_member.back() == '"';
         if (starts_quoted != ends_quoted) {
+          if (safe) {
+            return Value();
+          }
           return fail();
         }
         const bool quoted_input = raw_member.size() >= 2 && starts_quoted;
         Value member_value;
         if (quoted_input) {
           member_value = Value(std::move(raw));
+        } else if (raw == "true" || raw == "false") {
+          member_value = Value(raw == "true");
         } else if (raw.find('.') != std::string::npos ||
                    raw.find('e') != std::string::npos ||
-                   raw.find('E') != std::string::npos || raw == "true" ||
-                   raw == "false") {
+                   raw.find('E') != std::string::npos) {
           member_value = Value(std::strtod(raw.c_str(), nullptr));
         } else {
           int64_t parsed_int = 0;
@@ -1168,11 +1200,11 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         auto casted_member = TryCastValue(member_value, field_type,
                                           ParseType(field_type).first, safe);
         if (!casted_member.HasValue()) {
-          return fail();
+          return casted_member.GetStatus();
         }
         member_value = casted_member.MoveValue();
         if (member_value.IsNull()) {
-          return fail();
+          return Value();
         }
         rebuilt += EncodeStructMemberText(member_value);
       }
@@ -1198,6 +1230,13 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       return StatusError(StatusCode::kIsInfinity, message);
     };
     if (val.type == ValueType::kInt64) {
+      if (val.IsUnsigned()) {
+        const auto u = static_cast<uint64_t>(val.value.int_value);
+        if (u > 2147483647ULL) {
+          return out_of_range("out of range cast of integer " +
+                              std::to_string(u) + " to enum type " + type_name);
+        }
+      }
       const int64_t ordinal = val.value.int_value;
       if (ordinal > 2147483647LL || ordinal < -2147483648LL) {
         return out_of_range("out of range cast of integer " +
@@ -1726,6 +1765,13 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           return CastCivilTime(val.value.varchar_value, "DATE");
         }
         if (val.type == ValueType::kInt64) {
+          if (val.IsUnsigned()) {
+            const auto u = static_cast<uint64_t>(val.value.int_value);
+            if (u > static_cast<uint64_t>(kDateMaxDays)) {
+              return StatusError(StatusCode::kInvalidArgument,
+                                 "DATE value out of range");
+            }
+          }
           RETURN_IF_FAIL(TryFormatDateDays(val.value.int_value).GetStatus());
           return Value::DateFromDays(val.value.int_value);
         }
@@ -1788,21 +1834,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             elements.emplace_back();
             continue;
           }
-          if (length_limit.has_value() && element.type == ValueType::kVarChar &&
-              element.value.varchar_value.size() > *length_limit) {
-            if (!safe) {
-              return StatusError(
-                  StatusCode::kInvalidArgument,
-                  length_base + "(" + std::to_string(*length_limit) +
-                      ") has maximum length " + std::to_string(*length_limit) +
-                      " but got a value with length " +
-                      std::to_string(element.value.varchar_value.size()));
-            }
-            ok = false;
-            break;
-          }
-          auto casted_element = TryCastValue(
-              element, element_type, ParseType(element_type).first, safe);
+          auto casted_element =
+              TryCastValue(element, element_type, ParseType(element_type).first,
+                           /*safe=*/false);
           if (!casted_element.HasValue()) {
             if (!safe) {
               return casted_element.GetStatus();
@@ -1810,7 +1844,33 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             ok = false;
             break;
           }
-          elements.push_back(casted_element.MoveValue());
+          Value converted = casted_element.MoveValue();
+          if (length_limit.has_value() &&
+              converted.type == ValueType::kVarChar) {
+            size_t measured_len = converted.value.varchar_value.size();
+            if (length_base == "STRING") {
+              measured_len = 0;
+              for (const char ch : converted.value.varchar_value) {
+                if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
+                  ++measured_len;
+                }
+              }
+            }
+            if (measured_len > *length_limit) {
+              if (!safe) {
+                return StatusError(StatusCode::kInvalidArgument,
+                                   length_base + "(" +
+                                       std::to_string(*length_limit) +
+                                       ") has maximum length " +
+                                       std::to_string(*length_limit) +
+                                       " but got a value with length " +
+                                       std::to_string(measured_len));
+              }
+              ok = false;
+              break;
+            }
+          }
+          elements.push_back(std::move(converted));
         }
         if (!ok) {
           break;

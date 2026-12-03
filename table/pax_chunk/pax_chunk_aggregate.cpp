@@ -1585,6 +1585,9 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
         uint64_t w{};
         if (b0 + 8 <= stride) {
           std::memcpy(&w, bmp + b0, sizeof(w));
+          if (b0 + 8 == stride && tail_mask != 0xFFU) {
+            reinterpret_cast<uint8_t*>(&w)[7] &= tail_mask;
+          }
         } else {
           // Partial final word: zero-pad bytes past the bitmap extent and
           // mask the final byte's padding bits.
@@ -1613,6 +1616,9 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
         uint64_t w{};
         if (b0 + 8 <= stride) {
           std::memcpy(&w, bmp + b0, sizeof(w));
+          if (b0 + 8 == stride && tail_mask != 0xFFU) {
+            reinterpret_cast<uint8_t*>(&w)[7] &= tail_mask;
+          }
           w = __builtin_bswap64(w);  // MSB-first stream position = bit index
         } else {
           // Partial final word: zero-pad bytes past the bitmap extent and
@@ -2313,6 +2319,18 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
     if (rows == 0) {
       continue;
     }
+    bool null_truncated = false;
+    const uint8_t* nulls_bmp =
+        chunk.CellNullBits(group, col, &null_truncated);
+    auto row_is_null = [&](uint32_t row_idx) -> bool {
+      if (!null_truncated && nulls_bmp == nullptr) {
+        return false;
+      }
+      if (!null_truncated) {
+        return (nulls_bmp[row_idx >> 3] & (0x80U >> (row_idx & 7U))) != 0;
+      }
+      return CellIsNull(f, group, col, row_idx);
+    };
     const size_t offset = (static_cast<size_t>(group) * f.column_count) + col;
     if (static_cast<Scheme>(f.encodings[offset]) != Scheme::kChimp128) {
       std::array<int64_t, PaxChunk::kRowGroupSize> decoded{};
@@ -2320,7 +2338,7 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
         return false;
       }
       for (uint32_t row = 0; row < rows; ++row) {
-        if (CellIsNull(f, group, col, row)) {
+        if (row_is_null(row)) {
           continue;
         }
         const double value =
@@ -2347,8 +2365,10 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
       const Chimp128Block& metadata = parsed.blocks[block];
       const uint32_t start = block * kChimp128BlockRows;
       uint32_t nulls = 0;
-      for (uint32_t row = 0; row < metadata.rows; ++row) {
-        nulls += CellIsNull(f, group, col, start + row) ? 1U : 0U;
+      if (null_truncated || nulls_bmp != nullptr) {
+        for (uint32_t row = 0; row < metadata.rows; ++row) {
+          nulls += row_is_null(start + row) ? 1U : 0U;
+        }
       }
       if (metadata.numeric_metadata) {
         const double minimum = Chimp128Double(metadata.minimum);
@@ -2378,7 +2398,7 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
         return false;
       }
       for (uint32_t row = 0; row < metadata.rows; ++row) {
-        if (CellIsNull(f, group, col, start + row)) {
+        if (row_is_null(start + row)) {
           continue;
         }
         if (!matches(Chimp128Double(decoded[row]), op, literal)) {
@@ -2492,6 +2512,18 @@ bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
     if (rows == 0) {
       continue;
     }
+    bool null_truncated = false;
+    const uint8_t* nulls_bmp =
+        chunk.CellNullBits(group, col, &null_truncated);
+    auto row_is_null = [&](uint32_t row_idx) -> bool {
+      if (!null_truncated && nulls_bmp == nullptr) {
+        return false;
+      }
+      if (!null_truncated) {
+        return (nulls_bmp[row_idx >> 3] & (0x80U >> (row_idx & 7U))) != 0;
+      }
+      return CellIsNull(f, group, col, row_idx);
+    };
     const size_t offset = (static_cast<size_t>(group) * f.column_count) + col;
     if (static_cast<Scheme>(f.encodings[offset]) != Scheme::kAlpRdTans) {
       std::array<int64_t, PaxChunk::kRowGroupSize> decoded{};
@@ -2499,7 +2531,7 @@ bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
         return false;
       }
       for (uint32_t row = 0; row < rows; ++row) {
-        if (CellIsNull(f, group, col, row)) {
+        if (row_is_null(row)) {
           continue;
         }
         const double value =
@@ -2527,8 +2559,10 @@ bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
       const AlpRdTansBlock& metadata = parsed.blocks[block];
       const uint32_t start = block * kAlpRdTansBlockRows;
       uint32_t nulls = 0;
-      for (uint32_t row = 0; row < metadata.rows; ++row) {
-        nulls += CellIsNull(f, group, col, start + row) ? 1U : 0U;
+      if (null_truncated || nulls_bmp != nullptr) {
+        for (uint32_t row = 0; row < metadata.rows; ++row) {
+          nulls += row_is_null(start + row) ? 1U : 0U;
+        }
       }
       if ((metadata.flags & 1U) != 0) {
         const double minimum = AlpRdTansDouble(metadata.minimum);
@@ -2550,7 +2584,7 @@ bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
         return false;
       }
       for (uint32_t row = 0; row < metadata.rows; ++row) {
-        if (CellIsNull(f, group, col, start + row)) {
+        if (row_is_null(start + row)) {
           continue;
         }
         const double value = AlpRdTansDouble(decoded[row]);
@@ -2665,6 +2699,18 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
     if (rows == 0) {
       continue;
     }
+    bool null_truncated = false;
+    const uint8_t* nulls_bmp =
+        chunk.CellNullBits(group, col, &null_truncated);
+    auto row_is_null = [&](uint32_t row_idx) -> bool {
+      if (!null_truncated && nulls_bmp == nullptr) {
+        return false;
+      }
+      if (!null_truncated) {
+        return (nulls_bmp[row_idx >> 3] & (0x80U >> (row_idx & 7U))) != 0;
+      }
+      return CellIsNull(f, group, col, row_idx);
+    };
     const size_t offset = (static_cast<size_t>(group) * f.column_count) + col;
     if (static_cast<Scheme>(f.encodings[offset]) != Scheme::kPatas) {
       std::array<int64_t, PaxChunk::kRowGroupSize> decoded{};
@@ -2672,7 +2718,7 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
         return false;
       }
       for (uint32_t row = 0; row < rows; ++row) {
-        if (CellIsNull(f, group, col, row)) {
+        if (row_is_null(row)) {
           continue;
         }
         const double value = PatasDouble(static_cast<uint64_t>(decoded[row]));
@@ -2698,8 +2744,10 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
       const PatasBlock& metadata = parsed.blocks[block];
       const uint32_t start = block * kPatasBlockRows;
       uint32_t nulls = 0;
-      for (uint32_t row = 0; row < metadata.rows; ++row) {
-        nulls += CellIsNull(f, group, col, start + row) ? 1U : 0U;
+      if (null_truncated || nulls_bmp != nullptr) {
+        for (uint32_t row = 0; row < metadata.rows; ++row) {
+          nulls += row_is_null(start + row) ? 1U : 0U;
+        }
       }
       if ((metadata.flags & 1U) != 0) {
         const double minimum = PatasDouble(metadata.minimum);
@@ -2721,7 +2769,7 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
         return false;
       }
       for (uint32_t row = 0; row < metadata.rows; ++row) {
-        if (CellIsNull(f, group, col, start + row)) {
+        if (row_is_null(start + row)) {
           continue;
         }
         const double value = PatasDouble(decoded[row]);
@@ -3628,8 +3676,9 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
         if (tr != nullptr && treg_end != nullptr &&
             ParsePBitSRegion(tr, rc, f.params[toff], treg_end, &parsed)) {
           const uint8_t* tnulls = RgColNullBits(f, g, plan.col);
-          const int64_t sm = PaxChunk::PBitSFilteredSum(
-              tr, f.params[toff], rc, treg_end, tnulls, sel.bits.data());
+          platform::Int128 sm = 0;
+          std::ignore = PaxChunk::PBitSFilteredSum(
+              tr, f.params[toff], rc, treg_end, tnulls, sel.bits.data(), &sm);
           if (!TryAccumulateScaledSum(plan.coeff, sm, &res.sum)) {
             return ReduceResult{};
           }
@@ -5282,25 +5331,28 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
     const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
     const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
     if (s == Scheme::kBp128 && region != nullptr && reg_end != nullptr) {
-      bool usable = true;
-      uint64_t count = 0;
-      uint64_t sum = 0;
-      for (int64_t literal : slits) {
-        uint64_t matches = 0;
-        if (!Bp128RegionCountSum(region, rc, f.params[zi], reg_end,
-                                 PaxChunk::CompareOp::kEq, literal, &matches,
-                                 nullptr)) {
-          usable = false;
-          break;
+      Bp128Region parsed;
+      if (ParseBp128Region(region, rc, f.params[zi], reg_end, &parsed) &&
+          (chunk.HasValidatedBp128Metadata() || Bp128MetadataMatches(parsed))) {
+        bool usable = true;
+        uint64_t count = 0;
+        uint64_t sum = 0;
+        for (int64_t literal : slits) {
+          uint64_t matches = 0;
+          if (!Bp128RegionCountSumParsed(parsed, PaxChunk::CompareOp::kEq,
+                                         literal, &matches, nullptr)) {
+            usable = false;
+            break;
+          }
+          count += matches;
+          sum += static_cast<uint64_t>(literal) * matches;
         }
-        count += matches;
-        sum += static_cast<uint64_t>(literal) * matches;
-      }
-      if (usable) {
-        r.hit_count += count;
-        r.hit_sum =
-            static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) + sum);
-        return;
+        if (usable) {
+          r.hit_count += count;
+          r.hit_sum =
+              static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) + sum);
+          return;
+        }
       }
     }
     if (s == Scheme::kFastPfor && region != nullptr && reg_end != nullptr) {
@@ -6758,11 +6810,13 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
   if (s == Scheme::kByteSlice) {
     // BSI slice-parallel mask over the raw region (nulls arrive as raw 0,
     // exactly what the generic decode path compares, so no null skipping).
+    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
+    if (reg_end == nullptr || region >= reg_end) {
+      return false;
+    }
     const auto w = static_cast<uint8_t>(region[0]);
     const size_t stride = (static_cast<size_t>(rc) + 7) / 8;
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr || w == 0 || w > 64 ||
-        w != static_cast<uint8_t>(f.params[off_idx]) ||
+    if (w == 0 || w > 64 || w != static_cast<uint8_t>(f.params[off_idx]) ||
         reg_end - region <
             static_cast<ptrdiff_t>(1 + (static_cast<size_t>(w) * stride))) {
       return false;
@@ -7921,8 +7975,7 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
       const platform::Int128 base =
           static_cast<platform::Int128>(SforMsb(parsed, gr)) << parsed.s;
       *lo128 = base;
-      *hi128 = parsed.s == 63 ? ~platform::Int128(0)
-                              : base | ((platform::Int128(1) << parsed.s) - 1);
+      *hi128 = base | ((platform::Int128(1) << parsed.s) - 1);
     };
     uint32_t alo = 0, ahi = parsed.ng;
     while (alo < ahi) {
@@ -8115,12 +8168,16 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     }
     uint64_t acc = 0;
     for (uint32_t r2 = 0; r2 < runs && acc < rc; ++r2) {
-      const uint64_t next = acc + static_cast<uint64_t>(run_lens[r2]);
-      const uint32_t end = (next > rc) ? rc : static_cast<uint32_t>(next);
+      if (run_lens[r2] < 0) {
+        return false;
+      }
+      const auto len = static_cast<uint64_t>(run_lens[r2]);
+      const uint32_t end =
+          (len >= rc - acc) ? rc : static_cast<uint32_t>(acc + len);
       if (end > acc && ScanMatch(run_vals[r2], p.op, p.lit)) {
         SvSetRangeRaw(out, static_cast<uint32_t>(acc), end);
       }
-      acc = next;
+      acc = end;
     }
     // Tail rows past the run walk decode as raw 0 (same rule as kRle).
     if (acc < rc && ScanMatch(static_cast<int64_t>(0), p.op, p.lit)) {
@@ -8207,6 +8264,10 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     }
     const char* posr = region + 14;
     const char* vreg = posr + pos_bytes;
+    std::vector<int64_t> sparse_vals(nnz, 0);
+    if (!DecodeInnerI64All(vreg, vs, vprm, nnz, reg_end, sparse_vals.data())) {
+      return false;
+    }
     if (ScanMatch(0, p.op, p.lit)) {
       SvSetRangeRaw(out, 0, rc);
     }
@@ -8216,8 +8277,7 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
       if (pv < 0 || std::cmp_greater_equal(pv, rc)) {
         continue;  // hostile position: skip the row
       }
-      const int64_t v =
-          Int64RegionAt(vreg, static_cast<Scheme>(vs), vprm, nnz, r, reg_end);
+      const int64_t v = sparse_vals[r];
       if (ScanMatch(v, p.op, p.lit)) {
         out[static_cast<uint32_t>(pv) >> 6] |=
             1ULL << (static_cast<uint32_t>(pv) & 63);
@@ -8482,6 +8542,7 @@ PaxSelectionVector BuildSelectionVector(const PaxChunk& chunk,
       SelWordBuf pm(nwords, 0);
       uint64_t* pm_p = pm.data();
       if (!TryFastPredicateMask(chunk, p, g, pm_p)) {
+        FillWords(pm_p, nwords, 0);
         // Generic fallback: decode the column once per row group and compare
         // per row (TryFastPredicateMask declined: no compressed kernel for
         // this scheme/op, or a hostile region made the fast path unsafe).
@@ -9067,7 +9128,9 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
       sum_ready = true;
     }
     // Decode fallback for other sum schemes (or failed fast paths).
-    if (!sum_ready && ss != Scheme::kConst && ss != Scheme::kRle &&
+    const bool sum_is_rle_family =
+        (ss == Scheme::kRle || ss == Scheme::kRleDict || ss == Scheme::kOpRle);
+    if (!sum_ready && ss != Scheme::kConst && !sum_is_rle_family &&
         ss != Scheme::kDict && ss != Scheme::kOpDict) {
       ResizeDecodeBuffer(sbuf, rc);
       if (!TryDecodeInt64ColumnRg(chunk, sum_col, g, sbuf.data())) {
@@ -9090,7 +9153,7 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
         emit(key, s, rc);
         continue;
       }
-      if (ss == Scheme::kRle && sum_ready && !sum_runs.empty()) {
+      if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
         platform::Int128 s = 0;
         for (const auto& [v, len] : sum_runs) {
           s += static_cast<platform::Int128>(v) * len;
@@ -9128,7 +9191,24 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
         const char* dict =
             gr + 2 +
             ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-        // Row-major code extraction for per-row sum folding.
+        if (ss == Scheme::kConst && sum_ready) {
+          for (uint32_t d = 0; d <= ncodes; ++d) {
+            if (freq[d] == 0) {
+              continue;
+            }
+            const int64_t key =
+                (d < ncodes)
+                    ? static_cast<int64_t>(
+                          ReadBE64(dict + (static_cast<size_t>(d) * 8)))
+                    : 0;  // clamped codes decode to raw 0
+            emit(key,
+                 static_cast<platform::Int128>(const_sum) *
+                     static_cast<platform::Int128>(freq[d]),
+                 freq[d]);
+          }
+          continue;
+        }
+        // Row-major code extraction for non-constant sum columns.
         gcodes.assign(rc, ncodes);
         WordBitReader br(
             gr + 2,
@@ -9140,12 +9220,7 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
         }
         std::vector<platform::Int128> acc(static_cast<size_t>(ncodes) + 1, 0);
         std::vector<uint64_t> cnt(static_cast<size_t>(ncodes) + 1, 0);
-        if (ss == Scheme::kConst && sum_ready) {
-          for (uint32_t i = 0; i < rc; ++i) {
-            acc[gcodes[i]] += const_sum;
-            ++cnt[gcodes[i]];
-          }
-        } else if (ss == Scheme::kRle && sum_ready && !sum_runs.empty()) {
+        if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
           uint32_t pos = 0;
           for (const auto& [v, len] : sum_runs) {
             for (uint32_t k = 0; k < len && pos < rc; ++k, ++pos) {
@@ -9202,7 +9277,7 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
           ResizeDecodeBuffer(sbuf, rc);
           if (ss == Scheme::kConst && sum_ready) {
             std::fill(sbuf.begin(), sbuf.end(), const_sum);
-          } else if (ss == Scheme::kRle && sum_ready && !sum_runs.empty()) {
+          } else if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
             uint32_t pos = 0;
             for (const auto& [v, len] : sum_runs) {
               for (uint32_t k = 0; k < len && pos < rc; ++k, ++pos) {
@@ -9270,7 +9345,7 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
           ResizeDecodeBuffer(sbuf, rc);
           if (ss == Scheme::kConst && sum_ready) {
             std::fill(sbuf.begin(), sbuf.end(), const_sum);
-          } else if (ss == Scheme::kRle && sum_ready && !sum_runs.empty()) {
+          } else if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
             uint32_t pos = 0;
             for (const auto& [v, len] : sum_runs) {
               for (uint32_t k = 0; k < len && pos < rc; ++k, ++pos) {

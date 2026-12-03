@@ -43,6 +43,7 @@
 #include "common/literal_like_pattern.hpp"
 #include "common/platform/time_format.hpp"
 #include "common/string_util.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
@@ -936,9 +937,16 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       // Keep ordinary signed-looking results signed when a UINT64 value is
       // still in INT64's range.  This preserves SQL's `0 - 1 == -1` behavior,
       // while values crossing the signed boundary use UINT64 wraparound.
-      if (left.IsUnsigned() && !right.IsUnsigned() &&
+      const bool commutative_mixed =
+          (op == BinaryOperation::kAdd || op == BinaryOperation::kMultiply) &&
+          left.IsUnsigned() != right.IsUnsigned();
+      if (((left.IsUnsigned() && !right.IsUnsigned()) || commutative_mixed) &&
           lhs <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
-          right.value.int_value >= 0) {
+          rhs <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+          (left.IsUnsigned() || left.value.int_value >= 0) &&
+          (right.IsUnsigned() || right.value.int_value >= 0)) {
+        const auto s_lhs = static_cast<int64_t>(lhs);
+        const auto s_rhs = static_cast<int64_t>(rhs);
         bool fits_signed = false;
         int64_t signed_result = 0;
         switch (op) {
@@ -947,12 +955,12 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                                      std::numeric_limits<int64_t>::max()) -
                                      lhs;
             if (fits_signed) {
-              signed_result = static_cast<int64_t>(lhs) + right.value.int_value;
+              signed_result = s_lhs + s_rhs;
             }
             break;
           case BinaryOperation::kSubtract:
             fits_signed = true;
-            signed_result = static_cast<int64_t>(lhs) - right.value.int_value;
+            signed_result = s_lhs - s_rhs;
             break;
           case BinaryOperation::kMultiply:
             fits_signed =
@@ -960,7 +968,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                                        std::numeric_limits<int64_t>::max()) /
                                        rhs;
             if (fits_signed) {
-              signed_result = static_cast<int64_t>(lhs) * right.value.int_value;
+              signed_result = s_lhs * s_rhs;
             }
             break;
           default:
@@ -1089,35 +1097,51 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         break;
     }
   }
+  auto is_interval_text = [](std::string_view s) {
+    // Exclude timestamps ("YYYY-MM-DD HH:MM:SS" / "YYYY-MM-DD") whose dashes
+    // precede spaces too.
+    const bool timestamp_shaped =
+        s.size() >= 10 && s[4] == '-' && s[7] == '-' &&
+        (s.size() == 10 || s[10] == ' ' || s[10] == 'T');
+    return !timestamp_shaped && s.find('-') != std::string_view::npos &&
+           s.find(' ') != std::string_view::npos && s.find('-') < s.find(' ');
+  };
   if (left.type != right.type) {
-    // Interval-shaped text ("Y-M D H:M:S"). A DATETIME/TIMESTAMP text
-    // ("2020-01-01 00:00:00") also has a '-' before the ' ', but STRING *
-    // INT64 is a type error for it (ADD/SUB already refuse it), not a
-    // 2020-year interval.
-    auto is_iv = [](std::string_view s) {
-      const bool timestamp_shaped =
-          s.size() >= 10 && s[4] == '-' && s[7] == '-' &&
-          (s.size() == 10 || s[10] == ' ' || s[10] == 'T');
-      return !timestamp_shaped && s.find('-') != std::string_view::npos &&
-             s.find(' ') != std::string_view::npos && s.find('-') < s.find(' ');
-    };
-    if (left.type == ValueType::kVarChar && right.type == ValueType::kInt64 &&
-        is_iv(left.value.varchar_value) && op == BinaryOperation::kMultiply) {
-      ASSIGN_OR_RETURN(IntervalValue, iv,
-                       IntervalValue::TryParse(left.value.varchar_value));
-      ASSIGN_OR_RETURN(IntervalValue, scaled,
-                       iv.TryMultiply(right.value.int_value));
-      ASSIGN_OR_RETURN(std::string, text, scaled.TryToString());
-      return Value(std::move(text)).WithInterval();
-    }
-    if (left.type == ValueType::kInt64 && right.type == ValueType::kVarChar &&
-        is_iv(right.value.varchar_value) && op == BinaryOperation::kMultiply) {
-      ASSIGN_OR_RETURN(IntervalValue, iv,
-                       IntervalValue::TryParse(right.value.varchar_value));
-      ASSIGN_OR_RETURN(IntervalValue, scaled,
-                       iv.TryMultiply(left.value.int_value));
-      ASSIGN_OR_RETURN(std::string, text, scaled.TryToString());
-      return Value(std::move(text)).WithInterval();
+    if (op == BinaryOperation::kMultiply) {
+      const auto try_scale_interval =
+          [&](const Value& iv_val,
+              const Value& scale_val) -> std::optional<StatusOr<Value>> {
+        if (iv_val.type != ValueType::kVarChar ||
+            (!iv_val.IsInterval() &&
+             !is_interval_text(iv_val.value.varchar_value)) ||
+            scale_val.type != ValueType::kInt64) {
+          return std::nullopt;
+        }
+        auto parsed_iv = IntervalValue::TryParse(iv_val.value.varchar_value);
+        if (!parsed_iv.HasValue()) {
+          if (!iv_val.IsInterval()) {
+            return std::nullopt;
+          }
+          return parsed_iv.GetStatus();
+        }
+        if (scale_val.IsUnsigned() &&
+            static_cast<uint64_t>(scale_val.value.int_value) >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "INTERVAL scale factor out of range");
+        }
+        ASSIGN_OR_RETURN(
+            IntervalValue, scaled,
+            parsed_iv.MoveValue().TryMultiply(scale_val.value.int_value));
+        ASSIGN_OR_RETURN(std::string, text, scaled.TryToString());
+        return Value(std::move(text)).WithInterval();
+      };
+      if (auto scaled = try_scale_interval(left, right); scaled.has_value()) {
+        return std::move(*scaled);
+      }
+      if (auto scaled = try_scale_interval(right, left); scaled.has_value()) {
+        return std::move(*scaled);
+      }
     }
     if (left.type == ValueType::kDate && right.type == ValueType::kVarChar) {
       auto days = TryParseDateDays(right.value.varchar_value);
@@ -1196,16 +1220,6 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
   if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
       ((left.IsInterval() && right.IsInterval()) ||
        op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) {
-    auto is_iv = [](std::string_view s) {
-      // Same timestamp-shape exclusion as the mixed-type multiply branch:
-      // "YYYY-MM-DD HH:MM:SS" also has '-' before ' ', but it is a timestamp
-      // spelling and must not be parsed as an interval's Y-M fields.
-      const bool timestamp_shaped =
-          s.size() >= 10 && s[4] == '-' && s[7] == '-' &&
-          (s.size() == 10 || s[10] == ' ' || s[10] == 'T');
-      return !timestamp_shaped && s.find('-') != std::string_view::npos &&
-             s.find(' ') != std::string_view::npos && s.find('-') < s.find(' ');
-    };
     // The shape test admits strings that are not intervals ("P-100 model");
     // a failing parse must fall back to ordinary comparison, not throw out
     // of an equality on plain text (mirrors Value::operator==).
@@ -1216,7 +1230,8 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       }
       return std::nullopt;
     };
-    if (is_iv(left.value.varchar_value) && is_iv(right.value.varchar_value)) {
+    if (is_interval_text(left.value.varchar_value) &&
+        is_interval_text(right.value.varchar_value)) {
       const auto iv1 = parse_iv(left.value.varchar_value);
       const auto iv2 = parse_iv(right.value.varchar_value);
       if (iv1 && iv2) {
@@ -1475,7 +1490,9 @@ Value BinaryExpression::Evaluate(const Row& row, const Schema& schema,
 }
 
 namespace {
-Type BinaryResultType(BinaryOperation operation, const Type& left,
+Type BinaryResultType(BinaryOperation operation,
+                      const Expression& /*left_expr*/,
+                      const Expression& right_expr, const Type& left,
                       const Type& right) {
   if (IsComparison(operation) || operation == BinaryOperation::kAnd ||
       operation == BinaryOperation::kOr || operation == BinaryOperation::kXor ||
@@ -1495,6 +1512,15 @@ Type BinaryResultType(BinaryOperation operation, const Type& left,
     if (left_date && right_date && operation == BinaryOperation::kSubtract) {
       return {TypeTag::kBigInt};
     }
+    if (operation == BinaryOperation::kSubtract && left_date &&
+        right.GetType() == TypeTag::kVarChar && right_expr &&
+        right_expr->Type() == TypeTag::kConstantValue) {
+      const Value& rv = right_expr->AsConstantValue().GetValue();
+      if (!rv.IsNull() && rv.type == ValueType::kVarChar && !rv.IsInterval() &&
+          TryParseDateDays(rv.value.varchar_value).HasValue()) {
+        return {TypeTag::kBigInt};
+      }
+    }
     // DATE ± INT64 (days), DATE ± INTERVAL (VARCHAR cell), INT64 + DATE.
     if (left_date != right_date) {
       return {TypeTag::kDate};
@@ -1505,9 +1531,19 @@ Type BinaryResultType(BinaryOperation operation, const Type& left,
     return {TypeTag::kDouble};
   }
 
-  if (operation == BinaryOperation::kAdd &&
+  if ((operation == BinaryOperation::kAdd ||
+       operation == BinaryOperation::kSubtract) &&
       left.GetType() == TypeTag::kVarChar &&
       right.GetType() == TypeTag::kVarChar) {
+    return {TypeTag::kVarChar};
+  }
+  if (operation == BinaryOperation::kMultiply &&
+      ((left.GetType() == TypeTag::kVarChar &&
+        (right.GetType() == TypeTag::kInteger ||
+         right.GetType() == TypeTag::kBigInt)) ||
+       (right.GetType() == TypeTag::kVarChar &&
+        (left.GetType() == TypeTag::kInteger ||
+         left.GetType() == TypeTag::kBigInt)))) {
     return {TypeTag::kVarChar};
   }
   return {TypeTag::kBigInt};
@@ -1518,7 +1554,7 @@ Type BinaryExpression::ResultType(const Schema& schema) const {
   if (!left_ || !right_) {
     return {TypeTag::kInvalid};
   }
-  return BinaryResultType(op_, left_->ResultType(schema),
+  return BinaryResultType(op_, left_, right_, left_->ResultType(schema),
                           right_->ResultType(schema));
 }
 
@@ -1527,7 +1563,7 @@ Type BinaryExpression::ResultType(const Schema& left,
   if (!left_ || !right_) {
     return {TypeTag::kInvalid};
   }
-  return BinaryResultType(op_, left_->ResultType(left, right),
+  return BinaryResultType(op_, left_, right_, left_->ResultType(left, right),
                           right_->ResultType(left, right));
 }
 

@@ -26,11 +26,12 @@ namespace tinylamb {
 //       value the AST reference computed;
 //   (c) relational evaluation: run the expression against a one-row table
 //       with relational fallback forced and compare with the AST reference.
-// The emitted S-expression can also be checked manually with scripts/expr_oracle.py.
+// The emitted S-expression can also be checked manually with
+// scripts/expr_oracle.py.
 //
-// A violation of any checked identity is a logic bug. The iteration serializes the
-// failing case to a self-contained `.test` file (seed + SQL + S-expression +
-// reference/actual values) that replays via ParseExprOracleTest +
+// A violation of any checked identity is a logic bug. The iteration serializes
+// the failing case to a self-contained `.test` file (seed + SQL + S-expression
+// + reference/actual values) that replays via ParseExprOracleTest +
 // ReplayExprOracleTrace: replay regenerates the expression from the seed, so
 // no AST persistence format is needed.
 

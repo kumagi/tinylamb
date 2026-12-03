@@ -573,15 +573,46 @@ const std::string& Value::ArrayElementSqlType() const {
 // contract: a view into a page buffer must not outlive the pin, so it lands
 // in owned_data here.
 
+namespace {
+void CopyVarcharPayload(Value& dst, const Value& src) {
+  const std::string_view src_owned = src.owned_data;
+  const std::string_view src_view = src.value.varchar_value;
+  if (!src_owned.empty() &&
+      !std::less<const char*>{}(src_view.data(), src_owned.data()) &&
+      !std::less<const char*>{}(src_owned.data() + src_owned.size(),
+                                src_view.data() + src_view.size())) {
+    const auto offset = static_cast<size_t>(src_view.data() - src_owned.data());
+    dst.owned_data = src.owned_data;
+    const std::string_view dst_owned = dst.owned_data;
+    dst.value.varchar_value = dst_owned.substr(offset, src_view.size());
+  } else {
+    dst.owned_data.assign(src_view);
+    dst.value.varchar_value = dst.owned_data;
+  }
+}
+
+void MoveVarcharPayload(Value& dst, Value& src) {
+  const std::string_view src_owned = src.owned_data;
+  const std::string_view src_view = src.value.varchar_value;
+  if (!src_owned.empty() &&
+      !std::less<const char*>{}(src_view.data(), src_owned.data()) &&
+      !std::less<const char*>{}(src_owned.data() + src_owned.size(),
+                                src_view.data() + src_view.size())) {
+    const auto offset = static_cast<size_t>(src_view.data() - src_owned.data());
+    dst.owned_data = std::move(src.owned_data);
+    const std::string_view dst_owned = dst.owned_data;
+    dst.value.varchar_value = dst_owned.substr(offset, src_view.size());
+  } else {
+    dst.owned_data.assign(src_view);
+    dst.value.varchar_value = dst.owned_data;
+  }
+}
+}  // namespace
+
 void Value::InitCopySlow(const Value& o) {
   collation_ = o.collation_;
   if (type == ValueType::kVarChar) {
-    if (!o.owned_data.empty()) {
-      owned_data = o.owned_data;
-    } else {
-      owned_data.assign(o.value.varchar_value);
-    }
-    value.varchar_value = owned_data;
+    CopyVarcharPayload(*this, o);
   } else {
     owned_data = o.owned_data;
   }
@@ -590,11 +621,7 @@ void Value::InitCopySlow(const Value& o) {
 void Value::InitMoveSlow(Value& o) {
   collation_ = o.collation_;
   if (type == ValueType::kVarChar) {
-    owned_data = std::move(o.owned_data);
-    if (owned_data.empty() && !o.value.varchar_value.empty()) {
-      owned_data.assign(o.value.varchar_value);
-    }
-    value.varchar_value = owned_data;
+    MoveVarcharPayload(*this, o);
   } else {
     owned_data = std::move(o.owned_data);
   }
@@ -606,12 +633,7 @@ Value& Value::CopyAssignSlow(const Value& rhs) {
   value = rhs.value;
   collation_ = rhs.collation_;
   if (rhs.type == ValueType::kVarChar) {
-    if (!rhs.owned_data.empty()) {
-      owned_data = rhs.owned_data;
-    } else {
-      owned_data.assign(rhs.value.varchar_value);
-    }
-    value.varchar_value = owned_data;
+    CopyVarcharPayload(*this, rhs);
   } else {
     owned_data = rhs.owned_data;
   }
@@ -623,11 +645,7 @@ Value& Value::MoveAssignSlow(Value& o) {
   value = o.value;
   collation_ = o.collation_;
   if (o.type == ValueType::kVarChar) {
-    owned_data = std::move(o.owned_data);
-    if (owned_data.empty() && !o.value.varchar_value.empty()) {
-      owned_data.assign(o.value.varchar_value);
-    }
-    value.varchar_value = owned_data;
+    MoveVarcharPayload(*this, o);
   } else {
     owned_data = std::move(o.owned_data);
   }
@@ -2346,9 +2364,9 @@ Decoder& operator>>(Decoder& e, Value& v) {
       // Value::Array produces a fresh value with collation 0; move-assigning
       // it would overwrite the tag decoded above. Keep it so ARRAY round-trips
       // through Encoder/Decoder without losing its collation.
-      const uint8_t collation = v.collation_;
+      const uint8_t saved_collation = v.collation_;
       v = Value::Array(std::move(elements), std::move(sql_type));
-      if (!v.SetCollation(collation)) {
+      if (!v.SetCollation(saved_collation)) {
         e.Fail();
       }
       break;

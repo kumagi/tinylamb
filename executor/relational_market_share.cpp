@@ -37,6 +37,7 @@
 #include "executor/detail/relational_fast_paths.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -86,7 +87,11 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || statement.Distinct() ||
-      statement.Having() || statement.HasLimit() || statement.Offset() > 0 ||
+      statement.HasDistinctOn() || statement.WithTies() ||
+      statement.AsStruct() || statement.Having() || statement.Qualify() ||
+      statement.HasLimit() || statement.Offset() > 0 ||
+      statement.IsGroupAll() || HasWindowFunctions(statement) ||
+      StatementContainsVolatileFunction(statement) ||
       statement.SelectList().size() != 2 || statement.GroupBy().size() != 1) {
     return std::optional<Relation>{};
   }
@@ -121,12 +126,13 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       [&](const ColumnName& cn) -> std::optional<std::pair<size_t, slot_t>> {
     std::optional<std::pair<size_t, slot_t>> found;
     for (size_t i = 0; i < 8; ++i) {
-      if (!cn.schema.empty() && cn.schema != aliases[i] &&
-          cn.schema != sources[i].table) {
+      if (!cn.schema.empty() && !IdentifierEquals(cn.schema, aliases[i]) &&
+          (!sources[i].alias.empty() ||
+           !IdentifierEquals(cn.schema, sources[i].table))) {
         continue;
       }
       for (slot_t c = 0; c < schemas[i].ColumnCount(); ++c) {
-        if (schemas[i].GetColumn(c).Name().name == cn.name) {
+        if (IdentifierEquals(schemas[i].GetColumn(c).Name().name, cn.name)) {
           if (found.has_value()) {
             return std::nullopt;
           }
@@ -176,8 +182,18 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   const auto& num_agg = num_e->AsAggregateExpression();
   const auto& den_agg = den_e->AsAggregateExpression();
   if (num_agg.GetType() != AggregationType::kSum || num_agg.Distinct() ||
+      num_agg.IgnoreNulls() ||
+      num_agg.Having() != AggregateHavingModifier::kNone ||
+      num_agg.HavingCondition() || !num_agg.InnerOrderBy().empty() ||
+      num_agg.InnerLimit().has_value() || num_agg.SecondaryArg() ||
+      num_agg.HasInnerGroupBy() || !num_agg.TrailingArgs().empty() ||
       num_agg.WhereFilter() || !num_agg.Child() ||
       den_agg.GetType() != AggregationType::kSum || den_agg.Distinct() ||
+      den_agg.IgnoreNulls() ||
+      den_agg.Having() != AggregateHavingModifier::kNone ||
+      den_agg.HavingCondition() || !den_agg.InnerOrderBy().empty() ||
+      den_agg.InnerLimit().has_value() || den_agg.SecondaryArg() ||
+      den_agg.HasInnerGroupBy() || !den_agg.TrailingArgs().empty() ||
       den_agg.WhereFilter() || !den_agg.Child()) {
     return std::optional<Relation>{};
   }
@@ -388,7 +404,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   std::vector<std::vector<std::tuple<size_t, slot_t, slot_t>>> adj(8);
   for (const EqEdge& e : eq_edges) {
     if (schemas[e.src1].GetColumn(e.c1).Type() != ValueType::kInt64 ||
-        schemas[e.src2].GetColumn(e.c2).Type() != ValueType::kInt64) {
+        schemas[e.src1].GetColumn(e.c1).IsUnsigned() ||
+        schemas[e.src2].GetColumn(e.c2).Type() != ValueType::kInt64 ||
+        schemas[e.src2].GetColumn(e.c2).IsUnsigned()) {
       return std::optional<Relation>{};
     }
     adj[e.src1].emplace_back(e.src2, e.c1, e.c2);
@@ -491,6 +509,11 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
 
   int64_t ord_date_lo = std::numeric_limits<int64_t>::min();
   int64_t ord_date_hi = std::numeric_limits<int64_t>::max();
+  if (local_filters[ord_idx].empty()) {
+    // Unfiltered o_orderdate could contain NULLs that produce a NULL year
+    // group.
+    return std::optional<Relation>{};
+  }
   for (const Expression& lf : local_filters[ord_idx]) {
     if (!lf || lf->Type() != TypeTag::kBinaryExp) {
       return std::optional<Relation>{};
@@ -725,7 +748,8 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
         return N2Mult{.all = 0, .chosen = 0};
       }
       if (!arr.empty()) {
-        return arr[static_cast<size_t>(sk - min_k)];
+        return arr[static_cast<size_t>(static_cast<uint64_t>(sk) -
+                                       static_cast<uint64_t>(min_k))];
       }
       const N2Mult* p = map.Find(sk);
       return p != nullptr ? *p : N2Mult{.all = 0, .chosen = 0};
@@ -887,8 +911,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
               if (nm == nullptr) {
                 continue;
               }
-              cnt[static_cast<size_t>(c_pk.IntAt(r) - gmin)].fetch_add(
-                  *nm, std::memory_order_relaxed);
+              cnt[static_cast<size_t>(static_cast<uint64_t>(c_pk.IntAt(r)) -
+                                      static_cast<uint64_t>(gmin))]
+                  .fetch_add(*nm, std::memory_order_relaxed);
               ++lcnt;
             }
           }
@@ -967,6 +992,13 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
       if (flt_r && flt_r->first == *part_idx && !lit.IsNull() &&
           (lit.type == ValueType::kVarChar || lit.type == ValueType::kInt64)) {
         const slot_t flt_slot = flt_r->second;
+        const Column& flt_col = schemas[*part_idx].GetColumn(flt_slot);
+        if (flt_col.Type() != lit.type || flt_col.IsUnsigned() ||
+            lit.IsUnsigned() || flt_col.IsInterval() || lit.IsInterval() ||
+            flt_col.GetTextDomain() == TextDomain::kTimestamp ||
+            lit.Collation() != 0) {
+          return std::optional<Relation>{};
+        }
         std::vector<slot_t> pcols{part_pk_slot, flt_slot};
         std::ranges::sort(pcols);
         pcols.erase(std::ranges::unique(pcols).begin(), pcols.end());
@@ -1038,8 +1070,10 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
                         (c_pk.has_null && c_pk.IsNull(r))) {
                       continue;
                     }
-                    cnt[static_cast<size_t>(c_pk.IntAt(r) - gmin)].fetch_add(
-                        1U, std::memory_order_relaxed);
+                    cnt[static_cast<size_t>(
+                            static_cast<uint64_t>(c_pk.IntAt(r)) -
+                            static_cast<uint64_t>(gmin))]
+                        .fetch_add(1U, std::memory_order_relaxed);
                     ++lcnt;
                   }
                 } else {
@@ -1053,8 +1087,10 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
                     if (!hit) {
                       continue;
                     }
-                    cnt[static_cast<size_t>(c_pk.IntAt(r) - gmin)].fetch_add(
-                        1U, std::memory_order_relaxed);
+                    cnt[static_cast<size_t>(
+                            static_cast<uint64_t>(c_pk.IntAt(r)) -
+                            static_cast<uint64_t>(gmin))]
+                        .fetch_add(1U, std::memory_order_relaxed);
                     ++lcnt;
                   }
                 }

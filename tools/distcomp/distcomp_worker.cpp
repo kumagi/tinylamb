@@ -32,6 +32,11 @@ std::atomic<uint64_t> g_job_seq{0};
 constexpr unsigned kMaxConnections = 256;
 constexpr uint32_t kDefaultJobTimeoutSec = 600;
 std::atomic<unsigned> g_active_connections{0};
+std::atomic<bool> g_stop_requested{false};
+
+void OnShutdownSignal(int /*sig*/) {
+  g_stop_requested.store(true, std::memory_order_release);
+}
 
 struct ScopedFd {
   int fd = -1;
@@ -649,17 +654,50 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  struct sigaction sa{};
+  sa.sa_handler = OnShutdownSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // Wake accept4() on SIGINT/SIGTERM without SA_RESTART.
+  ::sigaction(SIGINT, &sa, nullptr);
+  ::sigaction(SIGTERM, &sa, nullptr);
+
   std::cout << "distcomp_worker listening on " << bind_ip << ":" << port
             << std::endl;
+  struct ClientThread {
+    std::shared_ptr<std::atomic<bool>> done;
+    std::thread thread;
+  };
+  std::vector<ClientThread> client_threads;
+  auto reap_finished = [&]() {
+    size_t out = 0;
+    for (size_t i = 0; i < client_threads.size(); ++i) {
+      if (client_threads[i].done->load(std::memory_order_acquire)) {
+        if (client_threads[i].thread.joinable()) {
+          client_threads[i].thread.join();
+        }
+      } else {
+        if (out != i) {
+          client_threads[out] = std::move(client_threads[i]);
+        }
+        ++out;
+      }
+    }
+    client_threads.resize(out);
+  };
+
   int exit_code = 0;
-  for (;;) {
+  while (!g_stop_requested.load(std::memory_order_acquire)) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (g_stop_requested.load(std::memory_order_acquire)) break;
+        continue;
+      }
       std::perror("accept");
       exit_code = 1;
       break;
     }
+    reap_finished();
     // Account for connections before authentication, including idle ones.
     if (g_active_connections.fetch_add(1) >= kMaxConnections) {
       g_active_connections.fetch_sub(1);
@@ -667,7 +705,9 @@ int main(int argc, char** argv) {
       continue;
     }
     try {
-      std::thread([cfd, token = expected_token, shm_root, job_timeout_sec] {
+      client_threads.reserve(client_threads.size() + 1);
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      std::thread worker([cfd, token = expected_token, shm_root, job_timeout_sec, done] {
         try {
           HandleClient(cfd, token, shm_root, job_timeout_sec);
         } catch (const std::exception& error) {
@@ -677,7 +717,10 @@ int main(int argc, char** argv) {
           ::close(cfd);
         }
         g_active_connections.fetch_sub(1);
-      }).detach();
+        done->store(true, std::memory_order_release);
+      });
+      client_threads.push_back(
+          ClientThread{std::move(done), std::move(worker)});
     } catch (const std::exception& error) {
       g_active_connections.fetch_sub(1);
       ::close(cfd);
@@ -686,5 +729,9 @@ int main(int argc, char** argv) {
     }
   }
   ::close(srv);
+  // Join active compile handlers before ShmDirGuard removes shm_root.
+  for (ClientThread& entry : client_threads) {
+    if (entry.thread.joinable()) entry.thread.join();
+  }
   return exit_code;
 }

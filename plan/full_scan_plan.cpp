@@ -137,8 +137,13 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
   column_stats.reserve(projection_->size());
   const Schema& source = table_.GetSchema();
   for (const slot_t slot : *projection_) {
-    columns.push_back(source.GetColumn(slot));
-    column_stats.push_back(base.stats_.Column(slot));
+    const Column& col = source.GetColumn(slot);
+    columns.push_back(col);
+    if (slot < base.stats_.Columns()) {
+      column_stats.push_back(base.stats_.Column(slot));
+    } else {
+      column_stats.emplace_back(col.Type());
+    }
   }
   projected_schema_ = Schema(source.Name(), std::move(columns));
   projected_stats_.Assign(base.stats_.Rows(), std::move(column_stats),

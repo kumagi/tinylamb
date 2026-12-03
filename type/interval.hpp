@@ -137,7 +137,6 @@ struct IntervalValue {
                              std::string_view unit = "") {
     return ExcShimUnwrap(TryParse(text, unit), "IntervalValue::Parse");
   }
-
 };
 
 // Session constants live in a thread-local ledger, but several connections

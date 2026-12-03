@@ -1072,7 +1072,8 @@ if(BUILD_TESTING)
     # environment is installed even when no symbols in the TU are referenced.
     add_library(tinylamb_test_workspace OBJECT database/test_workspace_cleanup_env.cpp)
     tinylamb_apply_options(tinylamb_test_workspace)
-    target_link_libraries(tinylamb_test_workspace PRIVATE GTest::gtest tinylamb::database)
+    target_include_directories(tinylamb_test_workspace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(tinylamb_test_workspace PRIVATE GTest::gtest)
 
     set(TINYLAMB_GTEST_DISCOVERY_TIMEOUT 300 CACHE STRING
         "Timeout in seconds for gtest_discover_tests")
@@ -1209,13 +1210,14 @@ if(BUILD_TESTING)
         if(CMAKE_CROSSCOMPILING)
             set(_discovery_mode DISCOVERY_MODE PRE_TEST)
         endif()
+        string(REPLACE ";" "\\;" _scale_test_env_escaped "${_scale_test_env}")
         gtest_discover_tests(${target_name}
                              ${_discovery_mode}
                              DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
                              PROPERTIES
-                             ENVIRONMENT "${_scale_test_env}"
                              LABELS "scale"
-                             TIMEOUT 600)
+                             TIMEOUT 600
+                             ENVIRONMENT "${_scale_test_env_escaped}")
     endfunction()
 
 add_simple_test(common/log_message_test.cpp)
@@ -1316,6 +1318,8 @@ add_simple_test(query/select_rewrites_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
 add_simple_test(table/fragment/fragment_test.cpp)
 add_simple_test(table/memtable/memtable_sync_test.cpp)
+add_simple_test(table/sorted_run/sorted_run_test.cpp)
+add_simple_test(table/workload/workload_test.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(pax_chunk_codecs_test PRIVATE ${_pax_compile_opts})
 endif()
@@ -1403,6 +1407,8 @@ add_simple_test(benchmark/tpcc_workload_test.cpp LIBS tinylamb::tpcc)
 add_simple_test(executor/relational_extra_test.cpp)
 add_simple_test(benchmark/tpcc_workload_extra_test.cpp LIBS tinylamb::tpcc)
 add_simple_test(server/postgres_server_extra_test.cpp LIBS tinylamb::postgres_server)
+add_simple_test(server/postgres_server_main_test.cpp LIBS tinylamb::postgres_server)
+add_dependencies(postgres_server_main_test tinylamb_server)
 add_simple_test(table/table_statistics_extra_test.cpp)
 add_simple_test(query/sql_extra_test.cpp)
 add_simple_test(query/sql_audit_regression_test.cpp)
@@ -1464,7 +1470,15 @@ add_simple_test(query/sql_engine_extra_test.cpp)
 add_simple_test(plan/cascades_coverage_test.cpp)
 add_simple_test(plan/cascades_predicate_coverage_test.cpp)
 add_simple_test(executor/executor_coverage_test.cpp)
+add_simple_test(executor/executor_direct_coverage_test.cpp)
+add_simple_test(executor/executor_relational_direct_test.cpp)
+add_simple_test(executor/detail/detail_direct_coverage_test.cpp)
+add_simple_test(executor/detail/detail_direct_coverage_part2_test.cpp)
+add_simple_test(executor/detail/detail_direct_coverage_part3_test.cpp)
+add_simple_test(executor/detail/detail_direct_coverage_part4_test.cpp)
+add_simple_test(executor/detail/detail_direct_coverage_part5_test.cpp)
 add_simple_test(query/sql_feature_coverage_test.cpp)
+add_simple_test(query/query_direct_coverage_test.cpp)
 add_simple_test(query/tpcds_query_test_part1.cpp
         TARGET tpcds_query_test
         SOURCES
@@ -1663,11 +1677,10 @@ if(BUILD_TESTING)
                            TIMEOUT 60)
     endforeach()
 
-    foreach(_script_test
-            bench_gate_test
-            check_layering_test
-            check_ooc_invariants_test
-            ooc_fuzz_test)
+    file(GLOB _script_py_tests CONFIGURE_DEPENDS
+         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/*_test.py")
+    foreach(_test ${_script_py_tests})
+      get_filename_component(_script_test "${_test}" NAME_WE)
       add_test(NAME "python_scripts_${_script_test}"
                COMMAND "${Python3_EXECUTABLE}" -m unittest -q "scripts.${_script_test}"
                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

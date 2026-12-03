@@ -20,10 +20,12 @@
 #include "common/join_kind.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/aggregation.hpp"
+#include "executor/apply.hpp"
 #include "executor/batch_nested_loop_join.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/cross_join.hpp"
@@ -34,12 +36,19 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/full_scan.hpp"
 #include "executor/hash_join.hpp"
+#include "executor/incremental_sort.hpp"
+#include "executor/index_scan.hpp"
+#include "executor/insert.hpp"
+#include "executor/late_materialization_join.hpp"
 #include "executor/minmax_index.hpp"
 #include "executor/parallel_aggregation.hpp"
 #include "executor/parallel_hash_join.hpp"
 #include "executor/pdqsort.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
+#include "executor/relational.hpp"
 #include "executor/selection.hpp"
 #include "executor/set_operation.hpp"
 #include "executor/sort.hpp"
@@ -55,6 +64,9 @@
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
+#include "query/statement.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -1794,7 +1806,8 @@ TEST(WindowEvalTest, RowsFollowingInt64MaxDoesNotWrap) {
                WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
                                 .offset = ConstantValueExp(Value(max_i64))});
   auto tail_following =
-      make_sum(WindowFrameBound{.type = WindowFrameBoundType::kCurrentRow},
+      make_sum(WindowFrameBound{.type = WindowFrameBoundType::kCurrentRow,
+                                .offset = nullptr},
                WindowFrameBound{.type = WindowFrameBoundType::kOffsetFollowing,
                                 .offset = ConstantValueExp(Value(max_i64))});
   relational_detail::CteMap empty_ctes;
@@ -1968,6 +1981,634 @@ TEST(ParallelAggregationTest, Int64SumDetectsRowOrderOverflowCancelingInBatch) {
 
   EXPECT_FALSE(produced);
   EXPECT_EQ(parallel.GetStatus(), Status::kIsInfinity);
+}
+
+TEST(AggregationExecutorTest, TypedConstantLogicalAndBitwiseAndUintFallback) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  auto const_src = std::make_shared<ConstantExecutor>(std::vector<Row>{
+      Row({Value(int64_t{6})}),
+      Row({Value(int64_t{3})}),
+      Row({Value()}),
+  });
+  const std::vector<NamedExpression> aggs{
+      NamedExpression("band", AggregateExpressionExp(AggregationType::kBitAnd,
+                                                     ColumnValueExp("a"))),
+      NamedExpression("bor", AggregateExpressionExp(AggregationType::kBitOr,
+                                                    ColumnValueExp("a"))),
+      NamedExpression("bxor", AggregateExpressionExp(AggregationType::kBitXor,
+                                                     ColumnValueExp("a"))),
+      NamedExpression("land",
+                      AggregateExpressionExp(AggregationType::kLogicalAnd,
+                                             ColumnValueExp("a"))),
+      NamedExpression("lor", AggregateExpressionExp(AggregationType::kLogicalOr,
+                                                    ColumnValueExp("a"))),
+  };
+  AggregationExecutor exec(const_src, schema, aggs);
+  Row out;
+
+  ASSERT_TRUE(exec.Next(&out, nullptr));
+  EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(out[0], Value(int64_t{2}));
+  EXPECT_EQ(out[1], Value(int64_t{7}));
+  EXPECT_EQ(out[2], Value(int64_t{5}));
+  EXPECT_EQ(out[3], Value(int64_t{1}));
+  EXPECT_EQ(out[4], Value(int64_t{1}));
+  EXPECT_FALSE(exec.Next(&out, nullptr));
+
+  // LogicalOr generic path: false followed by NULL must return 0, not NULL.
+  auto false_null_src = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{0})}), Row({Value()})});
+  AggregationExecutor or_exec(
+      false_null_src, schema,
+      {NamedExpression("lor",
+                       AggregateExpressionExp(AggregationType::kLogicalOr,
+                                              ColumnValueExp("a")))});
+  ASSERT_TRUE(or_exec.Next(&out, nullptr));
+  EXPECT_EQ(or_exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(out[0], Value(int64_t{0}));
+
+  // JIT SUM fallback on runtime-unsigned UINT64 column must detect unsigned
+  // overflow rather than silently wrapping signed int64.
+  auto uint_src = std::make_shared<ValuesExecutor>(std::vector<Row>{
+      Row({Value(std::numeric_limits<uint64_t>::max()).WithUnsigned()}),
+      Row({Value(uint64_t{1}).WithUnsigned()}),
+  });
+  AggregationExecutor sum_exec(
+      uint_src, schema,
+      {NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
+                                                   ColumnValueExp("a")))});
+  EXPECT_FALSE(sum_exec.Next(&out, nullptr));
+  EXPECT_NE(sum_exec.GetStatus(), Status::kSuccess);
+}
+
+TEST(ParallelAggregationTest, DistinctAndHeterogeneousColumns) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    rows.push_back(Row({Value(i % 5), Value(i)}));
+  }
+  auto src = std::make_shared<ValuesExecutor>(rows);
+  auto dist_cnt = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                        ColumnValueExp("a"),
+                                                        /*distinct=*/true);
+  auto dist_sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                        ColumnValueExp("a"),
+                                                        /*distinct=*/true);
+  ParallelAggregationExecutor pagg(
+      src, schema,
+      {NamedExpression("cnt", dist_cnt), NamedExpression("sum", dist_sum)},
+      /*worker_count=*/4);
+  Row out;
+
+  ASSERT_TRUE(pagg.Next(&out, nullptr));
+  EXPECT_EQ(pagg.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(out[0], Value(int64_t{5}));
+  EXPECT_EQ(out[1], Value(int64_t{10}));
+  EXPECT_FALSE(pagg.Next(&out, nullptr));
+}
+
+TEST(FullScanTest, ProjectedAttachRuntimeFilterTranslatesOutputSlot) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("fullscan_rf_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(writer, schema));
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+          .GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, ro_tbl,
+                              reader.GetTable("t"));
+  auto group = RuntimeFilterBuilder::FromKeys({20});
+  FullScan scan(reader.txn_, *ro_tbl, std::numeric_limits<size_t>::max(), false,
+                true, std::nullopt, std::vector<slot_t>{1});
+
+  EXPECT_TRUE(scan.AttachRuntimeFilter(group, 0, ValueType::kInt64));
+
+  DataChunk chunk;
+  const size_t n = scan.NextBatch(&chunk, 16);
+  EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(n, 1U);
+  EXPECT_EQ(chunk.RowAt(0), Row({Value(int64_t{20})}));
+  EXPECT_EQ(scan.NextBatch(&chunk, 16), 0U);
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(IndexScanTest, EmptyRangesAndZeroMaxRowsReturnNoRows) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("idx_empty_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(writer, schema));
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(int64_t{42})})).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      writer, "t", IndexSchema("k_idx", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  {
+    TransactionContext reader = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, ro_tbl,
+                                reader.GetTable("t"));
+    const Index& index = ro_tbl->GetIndex(0);
+    std::vector<std::pair<std::vector<Value>, std::vector<Value>>> empty_ranges;
+    IndexScan empty_scan(reader.txn_, *ro_tbl, index, std::move(empty_ranges),
+                         true, Expression(), ro_tbl->GetSchema());
+    DataChunk chunk;
+
+    EXPECT_EQ(empty_scan.NextBatch(&chunk, 16), 0U);
+    EXPECT_EQ(empty_scan.GetStatus(), Status::kSuccess);
+    std::ostringstream dump;
+    empty_scan.Dump(dump, 0);
+    EXPECT_NE(dump.str().find("empty"), std::string::npos);
+
+    IndexScan full_scan(reader.txn_, *ro_tbl, index, Value(), Value(), true,
+                        Expression(), ro_tbl->GetSchema());
+    EXPECT_EQ(full_scan.NextBatch(&chunk, 0), 0U);
+    ASSERT_SUCCESS(reader.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(ApplyExecutorTest, LatchesErrorWithoutReEmittingOuterRow) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("apply_err_" + RandomString()));
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  const Schema outer_schema("l", {Column("a", ValueType::kInt64)});
+  const Schema inner_schema("r", {Column("b", ValueType::kInt64)});
+  auto outer = std::make_shared<ValuesExecutor>(std::vector<Row>{
+      Row({Value(int64_t{2})}),
+      Row({Value(int64_t{1})}),
+  });
+  auto inner = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{1})})});
+  Expression diff = BinaryExpressionExp(ColumnValueExp(ColumnName("l", "a")),
+                                        BinaryOperation::kSubtract,
+                                        ColumnValueExp(ColumnName("r", "b")));
+  Expression div_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, diff),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
+  ApplyExecutor apply(ctx, outer_schema, outer, nullptr, "r", inner, div_pred,
+                      JoinKind::kLeftOuter, outer_schema + inner_schema,
+                      inner_schema);
+  DataChunk chunk;
+
+  EXPECT_EQ(apply.NextBatch(&chunk, 8), 0U);
+  EXPECT_EQ(apply.GetStatus(), Status::kIsInfinity);
+  EXPECT_EQ(apply.NextBatch(&chunk, 8), 0U);
+  EXPECT_EQ(apply.GetStatus(), Status::kIsInfinity);
+  ASSERT_SUCCESS(ctx.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(InsertExecutorTest, NegativeZeroCanonicalizesAndUpsertLocksBeforeRead) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ins_pk_" + RandomString()));
+  {
+    TransactionContext writer = db->BeginContext();
+    const Schema dbl_schema("td", {Column("k", ValueType::kDouble)});
+    ASSIGN_OR_ASSERT_FAIL(Table, dbl_tbl, db->CreateTable(writer, dbl_schema));
+    auto first_neg_zero =
+        std::make_shared<ValuesExecutor>(std::vector<Row>{Row({Value(-0.0)})});
+    Insert ins1(writer.txn_, &dbl_tbl, first_neg_zero,
+                InsertExecutionMode::kDefault, true, {}, -1);
+    DataChunk out;
+    ASSERT_EQ(ins1.NextBatch(&out, 4), 1U);
+    EXPECT_EQ(ins1.GetStatus(), Status::kSuccess);
+
+    auto second_pos_zero =
+        std::make_shared<ValuesExecutor>(std::vector<Row>{Row({Value(0.0)})});
+    Insert ins2(writer.txn_, &dbl_tbl, second_pos_zero,
+                InsertExecutionMode::kDefault, true, {}, -1);
+    EXPECT_EQ(ins2.NextBatch(&out, 4), 0U);
+    EXPECT_EQ(ins2.GetStatus(), Status::kDuplicates);
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  {
+    TransactionContext writer = db->BeginContext();
+    const Schema int_schema(
+        "ti", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, int_tbl, db->CreateTable(writer, int_schema));
+    ASSERT_SUCCESS(db->CreateIndex(
+        writer, "ti", IndexSchema("ti_pk", {0}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, indexed_tbl,
+                          writer.GetTable("ti"));
+    auto src1 = std::make_shared<ValuesExecutor>(
+        std::vector<Row>{Row({Value(int64_t{7}), Value(int64_t{70})})});
+    Insert ins1(writer.txn_, indexed_tbl.get(), src1,
+                InsertExecutionMode::kDefault, true, {}, -1);
+    DataChunk out;
+    ASSERT_EQ(ins1.NextBatch(&out, 4), 1U);
+    EXPECT_EQ(ins1.GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    TransactionContext writer2 = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, live_tbl,
+                          writer2.GetTable("ti"));
+    auto dup_src = std::make_shared<ValuesExecutor>(
+        std::vector<Row>{Row({Value(int64_t{7}), Value(int64_t{99})})});
+    Insert dup_ins(writer2.txn_, live_tbl.get(), dup_src,
+                   InsertExecutionMode::kDefault, true, {}, -1);
+    EXPECT_EQ(dup_ins.NextBatch(&out, 4), 0U);
+    EXPECT_EQ(dup_ins.GetStatus(), Status::kDuplicates);
+    ASSERT_SUCCESS(writer2.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(LateMaterializationJoinTest, CompositeUniquePrefixProbeKeepsAllMatches) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("lm_prefix_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema right_schema(
+      "r", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, right_tbl,
+                        db->CreateTable(writer, right_schema));
+  ASSERT_SUCCESS(
+      right_tbl
+          .Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{10}),
+                                    Value(int64_t{100})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      right_tbl
+          .Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{20}),
+                                    Value(int64_t{200})}))
+          .GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      writer, "r", IndexSchema("r_uk", {0, 1}, {}, IndexMode::kUnique)));
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  {
+    TransactionContext reader = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, ro_right,
+                                reader.GetTable("r"));
+    const Schema left_schema("l", {Column("k1", ValueType::kInt64)});
+    auto left = std::make_shared<ValuesExecutor>(
+        std::vector<Row>{Row({Value(int64_t{1})})});
+    auto guard =
+        reader.txn_.AcquireIndexReadGuard(ro_right->GetIndex(0).Root());
+    LateMaterializationJoin join(reader.txn_, left, {0}, *ro_right,
+                                 ro_right->GetIndex(0), {0},
+                                 left_schema + right_schema, Expression(),
+                                 /*unique_winner=*/true, {}, std::move(guard));
+    std::vector<Row> results;
+    DataChunk chunk;
+
+    while (join.NextBatch(&chunk, 16) != 0) {
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        results.push_back(chunk.RowAt(i));
+      }
+    }
+
+    ASSERT_EQ(join.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(results.size(), 2U);
+    ASSERT_SUCCESS(reader.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(IncrementalSortExecutorTest, BatchedPullsAndOffsetSkipPropagateCollation) {
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  std::vector<Row> rows{
+      Row({Value(int64_t{1}), Value("b")}),
+      Row({Value(int64_t{1}), Value("a").WithCollation(2)}),
+      Row({Value(int64_t{2}), Value("z")}),
+  };
+  auto src = std::make_shared<ValuesExecutor>(rows);
+  std::vector<SortExecutor::Key> prefix{
+      {.expression = ColumnValueExp("p"), .ascending = true}};
+  std::vector<SortExecutor::Key> suffix{
+      {.expression = ColumnValueExp("s"), .ascending = true}};
+  IncrementalSortExecutor inc(src, schema, prefix, suffix);
+  EXPECT_TRUE(inc.TryPushOffset(2));
+  DataChunk chunk;
+
+  size_t count = 0;
+  while (inc.NextBatch(&chunk, 8) != 0) {
+    count += chunk.Size();
+  }
+
+  EXPECT_EQ(count, 0U);
+  EXPECT_NE(inc.GetStatus(), Status::kSuccess);
+}
+
+TEST(ProjectionExtraTest, CseDistinguishesDoublePrecisionAndExistingSlotNames) {
+  const Schema schema("t", {Column("x", ValueType::kDouble),
+                            Column("$cse0", ValueType::kDouble)});
+  auto src = std::make_shared<ValuesExecutor>(std::vector<Row>{
+      Row({Value(1.0), Value(99.0)}),
+  });
+  Expression e1 =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(1.0000001)));
+  Expression e2 =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(1.0000002)));
+  std::vector<NamedExpression> items{
+      NamedExpression("a1", e1),
+      NamedExpression("a2", e1),
+      NamedExpression("b1", e2),
+      NamedExpression("b2", e2),
+      NamedExpression("orig_cse", ColumnValueExp("$cse0")),
+  };
+
+  Projection proj(items, schema, src);
+  DataChunk chunk;
+  const size_t n = proj.NextBatch(&chunk, 8);
+
+  ASSERT_EQ(n, 1U);
+  ASSERT_EQ(proj.GetStatus(), Status::kSuccess);
+  EXPECT_DOUBLE_EQ(chunk.RowAt(0)[0].AsDouble(), 2.0000001);
+  EXPECT_DOUBLE_EQ(chunk.RowAt(0)[1].AsDouble(), 2.0000001);
+  EXPECT_DOUBLE_EQ(chunk.RowAt(0)[2].AsDouble(), 2.0000002);
+  EXPECT_DOUBLE_EQ(chunk.RowAt(0)[3].AsDouble(), 2.0000002);
+  EXPECT_DOUBLE_EQ(chunk.RowAt(0)[4].AsDouble(), 99.0);
+}
+
+TEST(PipelineLoweringExtraTest, LimitPlanClearsScanOrigin) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("pipe_limit_origin_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  Schema schema("t", {Column("a", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(writer, schema));
+  ASSERT_SUCCESS(tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  auto scan = std::make_shared<FullScanPlan>(tbl, TableStatistics(schema));
+  auto limit = std::make_shared<LimitPlan>(scan, 1, 0);
+  PipelineGraph graph;
+  LoweredStream stream;
+
+  ASSERT_SUCCESS(PipelineLowering::LowerNode(limit, reader, CustomPlanLowerer{},
+                                             &graph, &stream));
+
+  EXPECT_FALSE(stream.scan_origin.has_value());
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(RelationalDerivedExtraTest, PositionalUnionPredicateAndAggChildSafety) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("rel_derived_union_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema s1(
+      "t1", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema s2(
+      "t2", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(writer, s1));
+  ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(writer, s2));
+  ASSERT_SUCCESS(
+      t1.Insert(writer.txn_, Row({Value(int64_t{10}), Value(int64_t{20})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      t2.Insert(writer.txn_, Row({Value(int64_t{20}), Value(int64_t{10})}))
+          .GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  auto head = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("k", ColumnValueExp("a")),
+          NamedExpression("v", ColumnValueExp("b")),
+      },
+      std::vector<std::string>{"t1"}, Expression{});
+  auto branch = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("v", ColumnValueExp("x")),
+          NamedExpression("k", ColumnValueExp("y")),
+      },
+      std::vector<std::string>{"t2"}, Expression{});
+  head->AddSetOperation(SetOperationKind::kUnionAll, branch);
+
+  auto outer = std::make_shared<SelectStatement>();
+  outer->SetSources({SelectSource("", "u", head)});
+  outer->SetSelectList({NamedExpression("k", ColumnValueExp("k"))});
+  outer->SetWhereClause(
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{20}))));
+
+  RelationalExecutor exec(reader, outer);
+  DataChunk chunk;
+  const size_t n = exec.NextBatch(&chunk, 8);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(n, 1U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{20}));
+
+  auto outer_nested_agg = std::make_shared<SelectStatement>();
+  outer_nested_agg->SetSources({SelectSource("", "u", head)});
+  outer_nested_agg->SetSelectList({NamedExpression(
+      "bad", AggregateExpressionExp(
+                 AggregationType::kSum,
+                 BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kAdd,
+                                     ColumnValueExp("missing_col"))))});
+  RelationalExecutor bad_exec(reader, outer_nested_agg);
+  DataChunk bad_chunk;
+  EXPECT_EQ(bad_exec.NextBatch(&bad_chunk, 8), 0U);
+  EXPECT_NE(bad_exec.GetStatus(), Status::kSuccess);
+
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(RelationalExtraSafetyTest, NextBatchDoesNotRetryAfterFailure) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("rel_no_retry_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(writer, schema));
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{2})}))
+          .GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  auto stmt = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("missing", ColumnValueExp("missing_col"))},
+      std::vector<std::string>{"t"}, Expression{});
+  RelationalExecutor exec(reader, stmt);
+
+  DataChunk first;
+  EXPECT_EQ(exec.NextBatch(&first, 8), 0U);
+  const Status first_status = exec.GetStatus();
+  EXPECT_NE(first_status, Status::kSuccess);
+
+  DataChunk second;
+  EXPECT_EQ(exec.NextBatch(&second, 8), 0U);
+  EXPECT_EQ(exec.GetStatus(), first_status);
+
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(RelationalExtraSafetyTest, IntersectByNameAlignsColumnsByName) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("rel_intersect_byname_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema s1(
+      "t1", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema s2(
+      "t2", {Column("b", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(writer, s1));
+  ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(writer, s2));
+  ASSERT_SUCCESS(
+      t1.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{2})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      t2.Insert(writer.txn_, Row({Value(int64_t{2}), Value(int64_t{1})}))
+          .GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  auto head = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression("a", ColumnValueExp("a")),
+                                   NamedExpression("b", ColumnValueExp("b"))},
+      std::vector<std::string>{"t1"}, Expression{});
+  auto branch = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression("b", ColumnValueExp("b")),
+                                   NamedExpression("a", ColumnValueExp("a"))},
+      std::vector<std::string>{"t2"}, Expression{});
+  SetOperationMatch by_name_match;
+  by_name_match.by_name = true;
+  head->AddSetOperation(SetOperationKind::kIntersect, branch, by_name_match);
+
+  RelationalExecutor exec(reader, head);
+  DataChunk chunk;
+  const size_t n = exec.NextBatch(&chunk, 8);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(n, 1U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{1}));
+  EXPECT_EQ(chunk.RowAt(0)[1], Value(int64_t{2}));
+
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(RelationalExtraSafetyTest, RecursiveCteAppliesOrderByLimitAndOffset) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("rel_rec_cte_order_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema s("seed", {Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, seed, db->CreateTable(writer, s));
+  ASSERT_SUCCESS(
+      seed.Insert(writer.txn_, Row({Value(int64_t{1})})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto cte_body = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression("n", ColumnValueExp("v"))},
+      std::vector<std::string>{"seed"}, Expression{});
+  auto rec_branch = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression(
+          "n", BinaryExpressionExp(ColumnValueExp("n"), BinaryOperation::kAdd,
+                                   ConstantValueExp(Value(int64_t{1}))))},
+      std::vector<std::string>{"r"},
+      BinaryExpressionExp(ColumnValueExp("n"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{4}))));
+  cte_body->AddUnionAll(rec_branch);
+  SelectStatement::OrderByTerm desc_n;
+  desc_n.expression = ColumnValueExp("n");
+  desc_n.ascending = false;
+  cte_body->SetOrderBy({desc_n});
+  cte_body->SetLimit(1);
+  cte_body->SetOffset(1);
+
+  auto outer = std::make_shared<SelectStatement>();
+  outer->AddRecursiveWithQuery("r", cte_body);
+  outer->SetSources(
+      {SelectSource("r", "r", nullptr, JoinType::kCross, nullptr)});
+  outer->SetSelectList({NamedExpression("n", ColumnValueExp("n"))});
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  RelationalExecutor exec(reader, outer);
+  DataChunk chunk;
+  const size_t n = exec.NextBatch(&chunk, 8);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(n, 1U);
+  EXPECT_EQ(chunk.RowAt(0)[0], Value(int64_t{3}));
+
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(RelationalExtraSafetyTest, GroupedCteDistinctOnAndBranchForUpdateSafety) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("rel_cte_diston_" + RandomString()));
+  TransactionContext writer = db->BeginContext();
+  const Schema sc("items", {Column("k", ValueType::kInt64),
+                            Column("grp", ValueType::kInt64)});
+  const Schema sp("peer", {Column("k", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, items, db->CreateTable(writer, sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, peer, db->CreateTable(writer, sp));
+  ASSERT_SUCCESS(
+      items.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      items.Insert(writer.txn_, Row({Value(int64_t{2}), Value(int64_t{10})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      peer.Insert(writer.txn_, Row({Value(int64_t{2})})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto cte_body = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("k", ColumnValueExp("k")),
+          NamedExpression("grp", ColumnValueExp("grp")),
+          NamedExpression("c", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("*")))},
+      std::vector<std::string>{"items"}, Expression{});
+  cte_body->SetGroupBy({ColumnValueExp("k"), ColumnValueExp("grp")});
+  cte_body->SetDistinctOn({ColumnValueExp("grp")});
+  SelectStatement::OrderByTerm asc_grp;
+  asc_grp.expression = ColumnValueExp("grp");
+  asc_grp.ascending = true;
+  SelectStatement::OrderByTerm asc_k;
+  asc_k.expression = ColumnValueExp("k");
+  asc_k.ascending = true;
+  cte_body->SetOrderBy({asc_grp, asc_k});
+
+  auto outer = std::make_shared<SelectStatement>();
+  outer->AddWithQuery("g", cte_body);
+  outer->SetSources(
+      {SelectSource("g", "g", nullptr, JoinType::kCross, nullptr),
+       SelectSource("peer", "peer", nullptr, JoinType::kCross, nullptr)});
+  outer->SetSelectList(
+      {NamedExpression("gk", ColumnValueExp(ColumnName("g", "k")))});
+  outer->SetWhereClause(BinaryExpressionExp(
+      ColumnValueExp(ColumnName("g", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("peer", "k"))));
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  RelationalExecutor exec(reader, outer);
+  DataChunk chunk;
+  const size_t n = exec.NextBatch(&chunk, 8);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(n, 0U);
+
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

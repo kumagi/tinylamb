@@ -943,6 +943,8 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
     if (t == AggregationType::kArrayAgg || t == AggregationType::kStringAgg ||
         t == AggregationType::kArrayConcatAgg ||
         t == AggregationType::kPercentileCont ||
+        t == AggregationType::kPercentileDisc || t == AggregationType::kMode ||
+        t == AggregationType::kApproxCountDistinct ||
         t == AggregationType::kApproxQuantiles ||
         t == AggregationType::kApproxTopCount ||
         t == AggregationType::kApproxTopSum || !agg->InnerOrderBy().empty()) {
@@ -1344,14 +1346,13 @@ OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
 
 void OocGroupAggSink::Explain(std::ostream& out, int indent) const {
   const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
-  // After a spill the real path is GroupAggLeafSource over sorted partition
-  // streams (merging partial states when all_combinable_, re-folding raw rows
-  // otherwise), not the in-memory hash table.
-  // A spill switches to the sorted leaf path even with zero group keys: the
-  // keyless in-memory route is only "scalar" while it stays resident.
-  const char* strategy = spilled_ ? (all_combinable_ ? "sort-combine" : "sort")
-                         : group_keys_.empty() ? "scalar"
-                                               : "hash";
+  // After a spill GroupAggLeafSource runs partitioned hash aggregation per
+  // leaf (merging partial states when all_combinable_, re-folding raw rows
+  // otherwise), falling back to ExternalSorter only on skew or oversized
+  // leaves.
+  const char* strategy = spilled_
+                             ? (all_combinable_ ? "hash-combine" : "hash-spill")
+                             : (group_keys_.empty() ? "scalar" : "hash");
   out << pad << (explain_header_.empty() ? label_ : explain_header_)
       << " Aggregate strategy=" << strategy << "\n";
 }

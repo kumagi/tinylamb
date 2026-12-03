@@ -15,8 +15,8 @@ namespace tinylamb {
 // Multi-table join oracle.  Builds a fact table (u, k, a) and a dimension
 // table (k, tag) whose exact contents the harness mirrors in C++, then runs
 // random INNER, LEFT, RIGHT, FULL, and CROSS joins, including optional
-// post-join filters and random projections, and compares the results against the
-// mirror's nested-loop join.  Exercises hash join, nested loop join, merge
+// post-join filters and random projections, and compares the results against
+// the mirror's nested-loop join.  Exercises hash join, nested loop join, merge
 // join plan choices and NULL join-key semantics.
 
 struct QueryExpect {

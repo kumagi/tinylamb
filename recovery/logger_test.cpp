@@ -30,6 +30,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -869,4 +870,150 @@ TEST_F(LoggerTest, FixedFrameWithoutMetadataIsNeverMigratedAsLegacyBytes) {
   EXPECT_FALSE(std::filesystem::exists(Logger::SegmentPath(log_name_, 1)));
   EXPECT_FALSE(std::filesystem::exists(Logger::SegmentMetadataPath(log_name_)));
 }
+
+TEST_F(LoggerTest, TruncateDrainWaitMissingSegmentRecycleAndEmergencyBudget) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, slow,
+                          Logger::Create(log_name_, 1024, 5000, 128, false));
+    ASSERT_TRUE(slow->AddLog(std::string(80, 'x')).HasValue());
+    ASSERT_TRUE(slow->AddLog(std::string(80, 'y')).HasValue());
+    ASSERT_TRUE(slow->AddLog(std::string(80, 'z')).HasValue());
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_name_, 1), ec));
+    ASSERT_SUCCESS(slow->WaitForDurable(slow->BufferedLSN()));
+    std::filesystem::remove(log_name_, ec);
+    EXPECT_GE(slow->RecycleUpTo(256), 0U);
+    EXPECT_EQ(slow->TruncateTo(128), Status::kCorrupt);
+    ASSERT_SUCCESS(slow->TruncateTo(256));
+    EXPECT_FALSE(slow->ConfirmRecoveryEnd(256));
+    ASSERT_SUCCESS(slow->Finish());
+    EXPECT_EQ(slow->TruncateTo(0).GetCode(), StatusCode::kRuntimeError);
+  }
+  RemoveLogAndSegments(log_name_);
+
+  struct ResetMemKnob {
+    ~ResetMemKnob() {
+      ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(0);
+    }
+  } reset_mem;
+  ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(1);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, emerg,
+                          Logger::Create(log_name_, 4096, 1, 4096, false));
+    ASSERT_SUCCESS(emerg->Finish());
+  }
+  RemoveLogAndSegments(log_name_);
+
+  ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(1);
+  const size_t huge_buf = ProcessMemoryBudget::Global().EmergencyLimit() + 4096;
+  EXPECT_EQ(Logger::Create(log_name_, huge_buf, 1, 4096, false).GetStatus(),
+            Status::kMemoryLimitExceeded);
+}
+
+TEST_F(LoggerTest, MigratesOversizedLegacyLogAndRejectsSegmentLsnOverflow) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+
+  {
+    std::ofstream legacy(log_name_, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(legacy.good());
+    const std::string payload(600, 'm');
+    legacy.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, migrated,
+                          Logger::Create(log_name_, 512, 1, 256, false));
+    std::error_code ec;
+    EXPECT_EQ(std::filesystem::file_size(log_name_, ec), 256U);
+    EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_name_, 1), ec));
+    EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_name_, 2), ec));
+    ASSERT_SUCCESS(migrated->Finish());
+  }
+  RemoveLogAndSegments(log_name_);
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, meta_seed,
+                          Logger::Create(log_name_, 512, 1, 4096, false));
+    ASSERT_SUCCESS(meta_seed->Finish());
+  }
+  {
+    const auto huge_seg_path = log_name_ + ".9999999999999999";
+    std::ofstream bad_seg(huge_seg_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(bad_seg.good());
+  }
+  EXPECT_EQ(Logger::Create(log_name_, 512, 1, 4096, false).GetStatus(),
+            Status::kCorrupt);
+  std::error_code ec;
+  std::filesystem::remove(log_name_ + ".9999999999999999", ec);
+  RemoveLogAndSegments(log_name_);
+}
+
+TEST_F(LoggerTest, ErrorNumberAndStreamDumpReflectFailureAndState) {
+  struct HookGuard {
+    ~HookGuard() { Logger::SetBeforeSyncHookForTest({}); }
+  } hook_guard;
+  Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
+
+  std::ignore = l_->AddLog("trigger_fail");
+  EXPECT_NE(l_->WaitForDurable(l_->BufferedLSN()), Status::kSuccess);
+  EXPECT_TRUE(l_->Failed());
+  EXPECT_EQ(l_->ErrorNumber(), EIO);
+
+  std::ostringstream oss;
+  oss << *l_;
+  const std::string dump = oss.str();
+  EXPECT_NE(dump.find("failed=1"), std::string::npos);
+  EXPECT_NE(dump.find("errno=" + std::to_string(EIO)), std::string::npos);
+}
+
+TEST_F(LoggerTest,
+       TruncateWaitsForBufferedFlushAndRecycleValidatorHandlesRejects) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, slow,
+                        Logger::Create(log_name_, 4096, 60'000, 128, false));
+  ASSERT_TRUE(slow->AddLog(std::string(80, 'a')).HasValue());
+
+  ASSERT_SUCCESS(slow->TruncateTo(slow->BufferedLSN()));
+  EXPECT_EQ(slow->BufferedLSN(), 80U);
+
+  ASSERT_TRUE(slow->AddLog(std::string(80, 'b')).HasValue());
+  ASSERT_TRUE(slow->AddLog(std::string(80, 'c')).HasValue());
+  ASSERT_SUCCESS(slow->WaitForDurable(slow->BufferedLSN()));
+
+  slow->SetRecycleBoundaryValidator([](lsn_t) { return false; });
+  EXPECT_EQ(slow->RecycleUpTo(slow->BufferedLSN()), 0U);
+
+  slow->SetRecycleBoundaryValidator(
+      [](lsn_t) -> bool { throw std::runtime_error("validator boom"); });
+  EXPECT_EQ(slow->RecycleUpTo(slow->BufferedLSN()), 0U);
+
+  slow->SetRecycleBoundaryValidator([](lsn_t) -> bool { throw 42; });
+  EXPECT_EQ(slow->RecycleUpTo(slow->BufferedLSN()), 0U);
+
+  slow->SetRecycleBoundaryValidator({});
+  slow->AdviseOldBytesDurable(0);
+  ASSERT_SUCCESS(slow->Finish());
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, with_meta,
+                          Logger::Create(log_name_, 4096, 1, 4096, true));
+    ASSERT_SUCCESS(with_meta->Finish());
+  }
+  {
+    std::ofstream append_meta(Logger::SegmentMetadataPath(log_name_),
+                              std::ios::binary | std::ios::app);
+    ASSERT_TRUE(append_meta.good());
+    append_meta.put('\x7f');
+  }
+  EXPECT_EQ(Logger::Create(log_name_, 4096, 1, 4096, false).GetStatus(),
+            Status::kCorrupt);
+
+  RemoveLogAndSegments(log_name_);
+}
+
 }  // namespace tinylamb

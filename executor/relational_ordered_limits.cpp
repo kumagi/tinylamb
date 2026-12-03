@@ -24,6 +24,7 @@
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
+#include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -407,14 +408,14 @@ StatusOr<std::optional<Relation>> TryExecutePartitionBandedOrderByLimit(
           !IdentifierEquals(raw_col.schema, bs.table)) {
         continue;
       }
+      if (bs.join_type != JoinType::kCross &&
+          bs.join_type != JoinType::kInner) {
+        return std::nullopt;
+      }
       const Schema& bschema = tbl->GetSchema();
       const int off = bschema.Offset(ColumnName("", raw_col.name));
       if (off < 0) {
         continue;
-      }
-      if (bs.join_type != JoinType::kCross &&
-          bs.join_type != JoinType::kInner) {
-        return std::nullopt;
       }
       const auto slot = static_cast<slot_t>(off);
       const Column& cm = bschema.GetColumn(slot);
@@ -627,6 +628,21 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
   }
 
   // Locate the base dimension source owning `ord0_cn`.
+  if (ord0_cn.schema.empty()) {
+    for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+      const auto& ne = statement.SelectList()[i];
+      if (!IdentifierEquals(ProjectionName(ne, i), ord0_cn.name)) {
+        continue;
+      }
+      if (!ne.expression || ne.expression->Type() != TypeTag::kColumnValue) {
+        return std::optional<Relation>{};
+      }
+      const ColumnName& mapped = ne.expression->AsColumnValue().GetColumnName();
+      if (!IdentifierEquals(mapped.name, ord0_cn.name)) {
+        return std::optional<Relation>{};
+      }
+    }
+  }
   std::optional<size_t> dim_idx;
   std::shared_ptr<Table> dim_table;
   slot_t ord0_slot = 0;
@@ -983,28 +999,34 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
   });
 
   // Group PKs by distinct `ord_val` (all ties on `ord0` stay in one group).
+  // Require each PK to belong to a single distinct `ord0` group so probing one
+  // prefix group cannot accidentally match rows belonging to later groups.
   std::vector<std::vector<int64_t>> pk_groups;
   std::vector<Value> group_reps;
+  std::unordered_set<int64_t> seen_pks_across_groups;
   for (const DimEntry& e : entries) {
     if (pk_groups.empty() || !ord_eq(e.ord_val, group_reps.back())) {
       pk_groups.emplace_back();
       group_reps.push_back(e.ord_val);
     }
     if (pk_groups.back().empty() || pk_groups.back().back() != e.pk) {
+      if (!seen_pks_across_groups.insert(e.pk).second) {
+        return std::optional<Relation>{};
+      }
       pk_groups.back().push_back(e.pk);
     }
   }
   if (pk_groups.size() <= 1) {
     return std::optional<Relation>{};
   }
-  // Cost gate: only attempt speculative prefix execution when the dimension
-  // table has enough rows (>= 24, e.g. SF=10 store=102 vs SF=1 store=12) that
-  // the leading group yields >= LIMIT rows on the first attempt without
-  // re-scanning the fact table on fallback.
-  static const bool force_lex_prefix =
+  // Cost gate: only attempt speculative prefix execution when the expected
+  // prefix group selectivity is small enough relative to LIMIT that the first
+  // group can saturate LIMIT without paying full scan + fallback overhead.
+  const bool force_lex_prefix =
       ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_LEX_DIM_PREFIX_TOPK") !=
       nullptr;
-  if (!force_lex_prefix && entries.size() < 24) {
+  if (!force_lex_prefix &&
+      (pk_groups.size() < 2 || entries.size() <= statement.Limit())) {
     return std::optional<Relation>{};
   }
 
@@ -1219,8 +1241,21 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
     if (ord0_name.empty() || ord0_name == "*") {
       return bail("ord0_name");
     }
+    std::string target_dw2_name = ord0_name;
+    for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+      if (IdentifierEquals(ProjectionName(statement.SelectList()[i], i),
+                           ord0_name)) {
+        const Expression& outer_e = statement.SelectList()[i].expression;
+        if (!outer_e || outer_e->Type() != TypeTag::kColumnValue) {
+          return bail("outer_key_expr");
+        }
+        target_dw2_name = outer_e->AsColumnValue().GetColumnName().name;
+        break;
+      }
+    }
     for (size_t i = 0; i < dw2.SelectList().size(); ++i) {
-      if (IdentifierEquals(ProjectionName(dw2.SelectList()[i], i), ord0_name)) {
+      if (IdentifierEquals(ProjectionName(dw2.SelectList()[i], i),
+                           target_dw2_name)) {
         const Expression& e = dw2.SelectList()[i].expression;
         if (!e || e->Type() != TypeTag::kColumnValue) {
           return bail("dw2_key_expr");
@@ -1309,6 +1344,12 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
   const SelectStatement& dw1 = *dw1_ptr;
   if (!dw1.WithQueries().empty() || dw1.UnionAll().size() < 2 ||
       dw1.GetSetOperationTree() != nullptr || dw1.HasLimit() ||
+      dw1.UnionByName() ||
+      std::ranges::any_of(dw1.Matches(),
+                          [](const SetOperationMatch& m) {
+                            return m.by_name || m.corresponding ||
+                                   !m.columns.empty();
+                          }) ||
       dw1.Offset() != 0 || !dw1.OrderBy().empty() || dw1.Distinct() ||
       dw1.HasDistinctOn() || dw1.Having() || dw1.Qualify() ||
       HasWindowFunctions(dw1) || StatementContainsVolatileFunction(dw1)) {
@@ -1516,6 +1557,10 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
       return;
     }
     if (dim_col_type == ValueType::kVarChar && v.type == ValueType::kVarChar) {
+      if (v.IsInterval() || v.Collation() != 0) {
+        too_many_distinct = true;
+        return;
+      }
       if (seen_str.emplace(v.value.varchar_value).second) {
         if (seen_str.size() > 256) {
           too_many_distinct = true;
@@ -1686,28 +1731,27 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
       have_schema = true;
     }
     for (Row& r : part_rel.rows) {
-      combined.rows.push_back(std::move(r));
-      if (combined.rows.size() >= want_rows) {
+      combined.AddRow(std::move(r));
+      if (has_prefix_limit && combined.TotalRows() >= want_rows) {
         break;
       }
     }
+    RETURN_IF_FAIL(combined.GetStatus());
   }
 
   if (!have_schema) {
-    return bail("L1693");
+    return bail("no_schema");
+  }
+  if (!has_prefix_limit && !statement.OrderBy().empty()) {
+    RETURN_IF_FAIL(
+        ApplyOrderBy(context, statement, &combined, nullptr, inherited_ctes));
   }
   if (has_prefix_limit) {
-    if (statement.Offset() > 0) {
-      if (combined.rows.size() > statement.Offset()) {
-        combined.rows.erase(combined.rows.begin(),
-                            combined.rows.begin() + static_cast<std::ptrdiff_t>(
-                                                        statement.Offset()));
-      } else {
-        combined.rows.clear();
-      }
-    }
-    if (combined.rows.size() > statement.Limit()) {
-      combined.rows.resize(statement.Limit());
+    if (statement.Offset() > 0 || combined.TotalRows() > statement.Limit()) {
+      ASSIGN_OR_RETURN(Relation, trimmed,
+                       LimitedRows(statement, std::move(combined), &context,
+                                   nullptr, &inherited_ctes));
+      combined = std::move(trimmed);
     }
   }
   return std::optional<Relation>(std::move(combined));

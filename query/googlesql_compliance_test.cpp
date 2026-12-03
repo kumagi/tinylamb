@@ -692,7 +692,8 @@ ARRAY<STRUCT<x INT64>>[{1}]
   ASSERT_EQ(cases.size(), 1U);
   EXPECT_EQ(cases[0].name, "unbalanced_plan_fragment");
   EXPECT_EQ(cases[0].mode, "explain");
-  EXPECT_EQ(cases[0].plan_contains, (std::vector<std::string>{"TopN (limit=2"}));
+  EXPECT_EQ(cases[0].plan_contains,
+            (std::vector<std::string>{"TopN (limit=2"}));
   EXPECT_EQ(cases[0].plan_not_contains,
             (std::vector<std::string>{"COALESCE(NULL"}));
   EXPECT_EQ(cases[0].sql, "SELECT 1 AS x");

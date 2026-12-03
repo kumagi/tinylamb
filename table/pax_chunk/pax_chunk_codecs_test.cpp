@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/test_util.hpp"
 #include "table/fuzz/fuzz_chunk_common.hpp"
 #include "table/pax_chunk/codec_block_benchmark.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
@@ -2158,6 +2159,70 @@ TEST(PaxChunkCodecsTest, OpDictValidatesVarcharDictTilingInt64Width) {
 
   ASSERT_TRUE(roundtrip.HasValue()) << roundtrip.GetStatus();
   EXPECT_EQ(roundtrip.Value().TotalRowCount(), 160U);
+}
+
+TEST(PaxChunkCodecsTest, SelPopcountRangeAndExpForNegInfAndByteSliceBounds) {
+  PaxSelectionVector sel;
+  sel.bits.assign(4, 0ULL);
+  for (uint32_t i = 1; i < 128; ++i) {
+    sel.bits[i >> 6] |= UINT64_C(1) << (i & 63U);
+  }
+  EXPECT_EQ(pax_detail::SelPopcountRange(sel, 1, 128), 127U);
+  EXPECT_EQ(pax_detail::SelPopcountRange(sel, 5, 70), 65U);
+
+  std::vector<char> expfor_buf(17, 0);
+  expfor_buf[1] = 1;
+  expfor_buf[12] = 0;
+  expfor_buf[13] = 2;
+  pax_detail::ExpForRegion parsed{};
+  EXPECT_FALSE(pax_detail::ParseExpForRegion(
+      expfor_buf.data(), 2, 0, expfor_buf.data() + expfor_buf.size(), &parsed));
+
+  const StatusOr<uint32_t> empty_err = PaxChunk::ByteSliceNullAwareCount(
+      expfor_buf.data(), Scheme::kByteSlice, 1, 4, nullptr,
+      PaxChunk::CompareOp::kEq, 0, expfor_buf.data());
+  EXPECT_FALSE(empty_err.HasValue());
+  EXPECT_EQ(empty_err.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  const Schema one_char_schema("ch", {Column("s", ValueType::kVarChar)});
+  std::vector<Row> one_char_rows;
+  for (int i = 0; i < 32; ++i) {
+    one_char_rows.emplace_back(std::vector<Value>{Value(i < 16 ? "A" : "B")});
+  }
+  const auto run = fuzz::MakeRun(one_char_rows, one_char_schema, 1);
+  ScopedEnvVar force_fsst("TINYLAMB_FORCE_SCHEME", "FSST");
+  const auto chunk = PaxChunk::BuildFromSortedRun(run, one_char_schema, true);
+  ASSERT_TRUE(chunk.HasValue()) << chunk.GetStatus();
+  EXPECT_TRUE(PaxChunk::Deserialize(chunk.Value().Data()).HasValue());
+}
+
+TEST(PaxChunkCodecsTest, DecodeInt64AllRejectsRleUint32WrapAndTruncatedXor) {
+  codec_benchmark::EncodedBlock rle_bad;
+  rle_bad.scheme = Scheme::kRle;
+  rle_bad.kind = codec_benchmark::ValueKind::kInt64;
+  rle_bad.row_count = 8;
+  rle_bad.param = 1;
+  rle_bad.bytes.assign(16, 0);
+  rle_bad.bytes[12] = '\xFF';
+  rle_bad.bytes[13] = '\xFF';
+  rle_bad.bytes[14] = '\xFF';
+  rle_bad.bytes[15] = '\xFE';
+  std::vector<int64_t> out(8, -1);
+  codec_benchmark::DecodeInt64All(rle_bad, out);
+  for (int64_t v : out) {
+    EXPECT_EQ(v, 0);
+  }
+
+  codec_benchmark::EncodedBlock xor_trunc;
+  xor_trunc.scheme = Scheme::kXorFor;
+  xor_trunc.kind = codec_benchmark::ValueKind::kInt64;
+  xor_trunc.row_count = 8;
+  xor_trunc.param = 64;
+  xor_trunc.bytes.assign(4, 1);
+  codec_benchmark::DecodeInt64All(xor_trunc, out);
+  for (int64_t v : out) {
+    EXPECT_EQ(v, 0);
+  }
 }
 
 }  // namespace

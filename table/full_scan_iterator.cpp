@@ -890,7 +890,8 @@ const RowDecodePlan* FullScanIterator::RowPlan() {
   }
   const Schema& schema = table_->schema_;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    if (schema.GetColumn(i).IsInterval()) {
+    if (schema.GetColumn(i).IsInterval() ||
+        schema.GetColumn(i).GetCollation() != 0) {
       row_plan_failed_ = true;
       return nullptr;
     }
@@ -1001,6 +1002,7 @@ void FullScanIterator::BuildTypedDecodePlan() {
                       (kept_cursor < kept->size() && (*kept)[kept_cursor] == i);
     const ValueType type = schema.GetColumn(i).Type();
     if (keep && (schema.GetColumn(i).IsInterval() ||
+                 schema.GetColumn(i).GetCollation() != 0 ||
                  (type != ValueType::kInt64 && type != ValueType::kDate &&
                   type != ValueType::kDouble && type != ValueType::kVarChar))) {
       // ARRAY (and any future variable-shape type) has no cell payload; the
@@ -1692,7 +1694,7 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
   if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
       key_column_.has_value()) {
     const slot_t col_idx = *key_column_;
-    if (col_idx >= blk.columns.size()) {
+    if (!blk.columns.Contains(col_idx)) {
       return false;
     }
     const LSTableColumnBlock& col = blk.columns[col_idx];
@@ -1709,7 +1711,7 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
     }
   }
   for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
-    if (filter.column >= blk.columns.size()) {
+    if (!blk.columns.Contains(filter.column)) {
       return false;
     }
     const LSTableColumnBlock& col = blk.columns[filter.column];
@@ -1721,7 +1723,7 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
   }
   if (peek_compares_ != nullptr && !peek_compares_->empty()) {
     for (const IntegerPeekCompare& pred : *peek_compares_) {
-      if (pred.column >= blk.columns.size()) {
+      if (!blk.columns.Contains(pred.column)) {
         return false;
       }
       const LSTableColumnBlock& col = blk.columns[pred.column];
@@ -1749,7 +1751,7 @@ bool FullScanIterator::LSTableBlockAllRowsMatch(
     return true;
   }
   for (const IntegerPeekCompare& cmp : *peek_compares_) {
-    if (cmp.column >= blk.columns.size()) {
+    if (!blk.columns.Contains(cmp.column)) {
       return false;
     }
     const LSTableColumnBlock& col = blk.columns[cmp.column];
@@ -2198,6 +2200,9 @@ bool FullScanIterator::TryEnterStubPage() {
       !(*page_)->body.row_page.IsColumnarStub()) {
     return false;
   }
+  if (!PhysicalReadEligible(*txn_, **page_)) {
+    return false;
+  }
   if (projection_.has_value() && RowPlan() == nullptr) {
     return false;
   }
@@ -2205,6 +2210,7 @@ bool FullScanIterator::TryEnterStubPage() {
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
     const ValueType type = schema.GetColumn(i).Type();
     if (schema.GetColumn(i).IsInterval() ||
+        schema.GetColumn(i).GetCollation() != 0 ||
         (type != ValueType::kInt64 && type != ValueType::kDate &&
          type != ValueType::kDouble && type != ValueType::kVarChar)) {
       return false;
@@ -2939,11 +2945,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
       emitted = n_match;
     }
   } else {
-    uint32_t r = pos_.slot;
-    for (; r < stub_block_row_count_ && emitted < max_rows; ++r) {
-      if (!all_match && !StubRowMatches(r)) {
-        continue;
-      }
+    auto emit_row = [&](uint32_t r) -> bool {
       const size_t base = (count_offset + emitted) * stride;
       std::memset(batch->nulls.data() + base, 0, stride);
       for (size_t k = 0; k < kept_count; ++k) {
@@ -2972,7 +2974,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
                                   "batch varchar bytes exceed uint32 offset");
             pos_.page_id = ~0ULL;
             ClearStubBlockState();
-            return 0;
+            return false;
           }
           dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
           batch->varchar_ends[vslot].push_back(
@@ -2983,8 +2985,29 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
         batch->positions.emplace_back(pos_.page_id, static_cast<slot_t>(r));
       }
       ++emitted;
+      return true;
+    };
+    if (all_match) {
+      uint32_t r = pos_.slot;
+      for (; r < stub_block_row_count_ && emitted < max_rows; ++r) {
+        if (!emit_row(r)) {
+          return 0;
+        }
+      }
+      pos_.slot = static_cast<slot_t>(r);
+    } else {
+      while (stub_match_cursor_ < stub_match_rows_.size() &&
+             emitted < max_rows) {
+        const uint32_t r = stub_match_rows_[stub_match_cursor_++];
+        if (!emit_row(r)) {
+          return 0;
+        }
+      }
+      pos_.slot =
+          stub_match_cursor_ < stub_match_rows_.size()
+              ? static_cast<slot_t>(stub_match_rows_[stub_match_cursor_])
+              : static_cast<slot_t>(stub_block_row_count_);
     }
-    pos_.slot = static_cast<slot_t>(r);
   }
   if (pos_.slot >= stub_block_row_count_) {
     if (!AdvanceFromStubPage()) {

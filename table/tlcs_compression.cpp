@@ -819,6 +819,9 @@ bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
       return false;
     }
     const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
+    if (cur_len > std::numeric_limits<uint32_t>::max() - written) {
+      return false;
+    }
     if (written + cur_len > dict_bytes->capacity) {
       const size_t new_cap =
           std::max(written + cur_len, dict_bytes->capacity * 2U);
@@ -945,6 +948,13 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
   BitReader reader(encoded, pos);
 
   if (!selected_rows.empty()) {
+    for (size_t si = 0; si < selected_rows.size(); ++si) {
+      if (selected_rows[si] >= n ||
+          (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
+        dict_bytes.TrimIfLarge();
+        return false;
+      }
+    }
     row_ids.resize(selected_rows.size());
     size_t sel_idx = 0;
     uint64_t total_bytes = 0;
@@ -967,6 +977,10 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
         dict_bytes.TrimIfLarge();
         return false;
       }
+    }
+    if (total_bytes > std::numeric_limits<uint32_t>::max()) {
+      dict_bytes.TrimIfLarge();
+      return false;
     }
     bytes_out->resize(static_cast<size_t>(total_bytes));
     ends_out->resize(n);
@@ -1058,15 +1072,6 @@ bool MatchVarCharFrontDictContains(std::span<const uint8_t> encoded,
                                    std::string_view needle,
                                    std::vector<uint32_t>* matching_rows_out) {
   matching_rows_out->clear();
-  if (needle.empty()) {
-    matching_rows_out->reserve(n);
-    for (uint32_t r = 0; r < n; ++r) {
-      if (nulls == nullptr || nulls[r] == 0) {
-        matching_rows_out->push_back(r);
-      }
-    }
-    return true;
-  }
   thread_local RawByteScratch dict_bytes;
   thread_local std::vector<uint32_t> dict_ends;
   uint32_t dict_size = 0;
@@ -1078,12 +1083,38 @@ bool MatchVarCharFrontDictContains(std::span<const uint8_t> encoded,
     dict_bytes.TrimIfLarge();
     return false;
   }
+  const auto validate_all_codes = [&]() -> bool {
+    BitReader reader(encoded, pos);
+    const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
+    for (uint32_t r = 0; r < n; ++r) {
+      const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
+      if ((nulls == nullptr || nulls[r] == 0) && id >= dict_size) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (needle.empty()) {
+    if (!validate_all_codes()) {
+      dict_bytes.TrimIfLarge();
+      return false;
+    }
+    matching_rows_out->reserve(n);
+    for (uint32_t r = 0; r < n; ++r) {
+      if (nulls == nullptr || nulls[r] == 0) {
+        matching_rows_out->push_back(r);
+      }
+    }
+    dict_bytes.TrimIfLarge();
+    return true;
+  }
   const uint8_t* const dict_data = dict_bytes.data.get();
   const uint8_t* hit =
       FastMemmem(dict_data, dict_bytes_len, needle.data(), needle.size());
   if (hit == nullptr) {
+    const bool ok = validate_all_codes();
     dict_bytes.TrimIfLarge();
-    return true;
+    return ok;
   }
 
   thread_local std::vector<uint8_t> dict_match;
@@ -2132,11 +2163,30 @@ bool MatchZstdVarCharUnpackedContains(
     std::string_view needle, std::vector<uint32_t>* matching_rows_out) {
   matching_rows_out->clear();
   if (needle.empty()) {
+    size_t pos = 0;
+    const uint8_t* const base = packed.data();
+    const size_t packed_size = packed.size();
     matching_rows_out->reserve(n);
     for (uint32_t r = 0; r < n; ++r) {
+      uint32_t len = 0;
+      if (pos < packed_size && base[pos] < 0x80U) {
+        len = base[pos++];
+      } else if (!ReadVarU32(packed, &pos, &len)) {
+        matching_rows_out->clear();
+        return false;
+      }
+      if (len > packed_size - pos) {
+        matching_rows_out->clear();
+        return false;
+      }
+      pos += len;
       if (nulls == nullptr || nulls[r] == 0) {
         matching_rows_out->push_back(r);
       }
+    }
+    if (pos != packed_size) {
+      matching_rows_out->clear();
+      return false;
     }
     return true;
   }
@@ -2151,7 +2201,20 @@ bool MatchZstdVarCharUnpackedContains(
   const uint8_t* next_hit_ptr =
       FastMemmem(base, packed_size, needle.data(), nlen);
   if (next_hit_ptr == nullptr) {
-    return true;
+    size_t pos = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      uint32_t len = 0;
+      if (pos < packed_size && base[pos] < 0x80U) {
+        len = base[pos++];
+      } else if (!ReadVarU32(packed, &pos, &len)) {
+        return false;
+      }
+      if (len > packed_size - pos) {
+        return false;
+      }
+      pos += len;
+    }
+    return pos == packed_size;
   }
   auto next_hit = static_cast<size_t>(next_hit_ptr - base);
   size_t pos = 0;
@@ -2323,21 +2386,21 @@ ClockWindowPlan ChooseOptimalClockWindow(std::span<const int64_t> deltas,
                                          size_t exception_bytes) {
   const size_t packed_bytes =
       ((deltas.size() * static_cast<size_t>(bit_width)) + 7U) / 8U;
-  const __int128 span =
-      (bit_width == 0)
-          ? __int128{0}
-          : ((__int128{1} << std::min<unsigned>(bit_width, 62U)) - 1);
+  __extension__ using i128 = __int128;
+  const i128 span = (bit_width == 0)
+                        ? i128{0}
+                        : ((i128{1} << std::min<unsigned>(bit_width, 62U)) - 1);
   constexpr auto kMinI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::min());
+      static_cast<i128>(std::numeric_limits<int64_t>::min());
   constexpr auto kMaxI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
+      static_cast<i128>(std::numeric_limits<int64_t>::max());
 
   std::vector<int64_t> anchors;
   anchors.reserve(1U + (deltas.size() * 2U));
   anchors.push_back(0);
   for (int64_t d : deltas) {
     anchors.push_back(d);
-    const __int128 lo_anchor = static_cast<__int128>(d) - span;
+    const i128 lo_anchor = static_cast<i128>(d) - span;
     if (lo_anchor >= kMinI64 && lo_anchor <= kMaxI64) {
       anchors.push_back(static_cast<int64_t>(lo_anchor));
     }
@@ -2346,21 +2409,29 @@ ClockWindowPlan ChooseOptimalClockWindow(std::span<const int64_t> deltas,
   const auto dup = std::ranges::unique(anchors);
   anchors.erase(dup.begin(), dup.end());
 
+  std::vector<int64_t> sorted_deltas;
+  sorted_deltas.reserve(deltas.size());
+  for (int64_t d : deltas) {
+    sorted_deltas.push_back(d);
+  }
+  std::ranges::sort(sorted_deltas);
+
   ClockWindowPlan best{
       .base = 0,
       .total_bytes = std::numeric_limits<size_t>::max(),
       .exception_count = deltas.size(),
   };
   for (int64_t low : anchors) {
-    const auto lo128 = static_cast<__int128>(low);
-    const __int128 hi128 = lo128 + span;
-    size_t misses = 0;
-    for (int64_t d : deltas) {
-      const auto d128 = static_cast<__int128>(d);
-      if (d128 < lo128 || d128 > hi128) {
-        ++misses;
-      }
-    }
+    const auto lo128 = static_cast<i128>(low);
+    const i128 hi128 = lo128 + span;
+    const auto lo_it = std::ranges::lower_bound(
+        sorted_deltas, lo128, {},
+        [](int64_t d) { return static_cast<i128>(d); });
+    const auto hi_it = std::ranges::upper_bound(
+        sorted_deltas, hi128, {},
+        [](int64_t d) { return static_cast<i128>(d); });
+    const size_t misses = static_cast<size_t>(lo_it - sorted_deltas.begin()) +
+                          static_cast<size_t>(sorted_deltas.end() - hi_it);
     const size_t cost =
         1U + SVarIntBytes(low) + packed_bytes + (misses * exception_bytes);
     if (cost < best.total_bytes) {

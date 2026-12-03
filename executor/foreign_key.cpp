@@ -984,8 +984,9 @@ Status SpillablePendingUpdateList::PushBack(Row row, RowPosition pos) {
       return Status::kSuccess;
     }
   }
+  RETURN_IF_FAIL(WriteEntryToSpill(row, pos));
   ++count_;
-  return WriteEntryToSpill(row, pos);
+  return Status::kSuccess;
 }
 
 Status SpillablePendingUpdateList::ForEach(
@@ -1042,6 +1043,9 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
   if (!spill_mode) {
     const Status cand_st =
         for_each_candidate_key([&](const Value& val) -> Status {
+          if (spill_mode) {
+            return Status::kSuccess;
+          }
           if (val.IsNull()) {
             return Status::kSuccess;
           }
@@ -1067,15 +1071,21 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
     if (!spill_mode) {
       const Status ign_st =
           for_each_ignore_pos([&](const RowPosition& pos) -> Status {
+            if (spill_mode) {
+              return Status::kSuccess;
+            }
+            const uint64_t packed = PackRowPosition(pos);
+            if (ignore_packed.contains(packed)) {
+              return Status::kSuccess;
+            }
             const size_t add = sizeof(uint64_t) * 2;
             if (ignore_bytes + add > budget / 4 ||
                 !mem_charge.TryAddWithReclaim(add)) {
               spill_mode = true;
               return Status::kSuccess;
             }
-            if (ignore_packed.insert(PackRowPosition(pos)).second) {
-              ignore_bytes += add;
-            }
+            ignore_packed.insert(packed);
+            ignore_bytes += add;
             return Status::kSuccess;
           });
       RETURN_IF_FAIL(ign_st);
@@ -1146,15 +1156,21 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
   if (!force_spill) {
     const Status ign_st =
         for_each_ignore_pos([&](const RowPosition& pos) -> Status {
+          if (ignore_spilled) {
+            return Status::kSuccess;
+          }
+          const uint64_t packed = PackRowPosition(pos);
+          if (fast_ignore.contains(packed)) {
+            return Status::kSuccess;
+          }
           const size_t add = sizeof(uint64_t) * 2;
           if (fast_ign_bytes + add > budget / 4 ||
               !mem_charge.TryAddWithReclaim(add)) {
             ignore_spilled = true;
             return Status::kSuccess;
           }
-          if (fast_ignore.insert(PackRowPosition(pos)).second) {
-            fast_ign_bytes += add;
-          }
+          fast_ignore.insert(packed);
+          fast_ign_bytes += add;
           return Status::kSuccess;
         });
     RETURN_IF_FAIL(ign_st);

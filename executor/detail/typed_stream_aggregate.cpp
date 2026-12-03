@@ -582,15 +582,21 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
         }
       }
     }
-    for (const BytecodeProgram& program : plan.filter_programs) {
-      StatusOr<Value> decided = TryEvaluateRowAuto(program, row);
-      if (!decided.HasValue()) {
-        *error = decided.GetStatus();
-        return;
-      }
-      if (!Truthy(decided.Value())) {
-        keep = false;
-        break;
+    if (keep && stream_prebuilt_membership != nullptr &&
+        !MatchPrebuiltMembership(row, *stream_prebuilt_membership)) {
+      keep = false;
+    }
+    if (keep) {
+      for (const BytecodeProgram& program : plan.filter_programs) {
+        StatusOr<Value> decided = TryEvaluateRowAuto(program, row);
+        if (!decided.HasValue()) {
+          *error = decided.GetStatus();
+          return;
+        }
+        if (!Truthy(decided.Value())) {
+          keep = false;
+          break;
+        }
       }
     }
     if (!keep) {
@@ -860,6 +866,39 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
         if (!matched) {
           keep = false;
           break;
+        }
+      }
+    }
+    if (keep && stream_prebuilt_membership != nullptr) {
+      const PrebuiltMembershipPredicate& mpred = *stream_prebuilt_membership;
+      if (mpred.string_values != nullptr) {
+        if (is_null(mpred.column) ||
+            batch.slot_types[mpred.column] != ValueType::kVarChar) {
+          keep = false;
+        } else {
+          const Value probe = make_value(mpred.column);
+          bool found = false;
+          for (const auto& member : *mpred.string_values) {
+            auto equal = TryBinary(BinaryOperation::kEquals, probe,
+                                   Value(std::string(member)));
+            if (equal.HasValue() && equal.Value().Truthy()) {
+              found = true;
+              break;
+            }
+          }
+          keep = found ? !mpred.negated : !mpred.contains_null && mpred.negated;
+        }
+      } else {
+        const FlatIntSet& values = *mpred.values;
+        if (values.Empty() && !mpred.contains_null) {
+          keep = mpred.negated;
+        } else if (is_null(mpred.column)) {
+          keep = mpred.existence ? mpred.negated : false;
+        } else if (batch.slot_types[mpred.column] != mpred.domain_type) {
+          keep = false;
+        } else {
+          const bool found = values.Contains(batch.cells[base + mpred.column]);
+          keep = found ? !mpred.negated : !mpred.contains_null && mpred.negated;
         }
       }
     }
@@ -3616,8 +3655,12 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                     }
                   }
                   if (mship_cells != nullptr &&
-                      !stream_prebuilt_membership->values->Contains(
-                          mship_cells[r])) {
+                      ((blk.has_any_null &&
+                        blk.columns
+                            [proj_to_full[stream_prebuilt_membership->column]]
+                                .IsNull(r)) ||
+                       !stream_prebuilt_membership->values->Contains(
+                           mship_cells[r]))) {
                     continue;
                   }
                   sel[matched++] = r;
@@ -3970,8 +4013,12 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
                     }
                   }
                   if (mship_cells != nullptr &&
-                      !stream_prebuilt_membership->values->Contains(
-                          mship_cells[r])) {
+                      ((blk.has_any_null &&
+                        blk.columns
+                            [proj_to_full[stream_prebuilt_membership->column]]
+                                .IsNull(r)) ||
+                       !stream_prebuilt_membership->values->Contains(
+                           mship_cells[r]))) {
                     continue;
                   }
                   ++blk_matched;

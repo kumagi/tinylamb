@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -54,9 +56,10 @@ namespace tinylamb::benchmark_rematch {
 [[nodiscard]] inline int64_t SumDefaultLaneWithPatches(
     size_t row_count, int64_t base,
     std::span<const int64_t> patch_deltas) noexcept {
-  __int128 acc = static_cast<__int128>(row_count) * static_cast<__int128>(base);
+  platform::Int128 acc = static_cast<platform::Int128>(row_count) *
+                         static_cast<platform::Int128>(base);
   for (const int64_t d : patch_deltas) {
-    acc += static_cast<__int128>(d);
+    acc += static_cast<platform::Int128>(d);
   }
   return static_cast<int64_t>(acc);
 }
@@ -141,11 +144,11 @@ template <typename StepFn, typename StateT>
 // residual space as `count(d == target - base)`.
 [[nodiscard]] inline size_t CountResidualEqualsTarget(
     std::span<const int64_t> deltas, int64_t base, int64_t target) noexcept {
-  const __int128 want =
-      static_cast<__int128>(target) - static_cast<__int128>(base);
+  const platform::Int128 want = static_cast<platform::Int128>(target) -
+                                static_cast<platform::Int128>(base);
   size_t hits = 0;
   for (const int64_t d : deltas) {
-    if (static_cast<__int128>(d) == want) {
+    if (static_cast<platform::Int128>(d) == want) {
       ++hits;
     }
   }

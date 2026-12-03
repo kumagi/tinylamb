@@ -3033,8 +3033,8 @@ bool ParseExpForRegion(const char* r, uint32_t n, uint32_t param,
   for (uint32_t g = 0; g < ng; ++g) {
     const uint64_t gkey = ExpForGKey(p, g);
     const uint32_t w = ExpForWidth(p, g);
-    if (gkey > UINT64_C(0xffe)) {
-      return false;  // 0xfff = exponent 0x7ff: NaN/Inf
+    if (gkey == 0 || gkey > UINT64_C(0xffe)) {
+      return false;  // 0x000 = -Inf/-NaN, 0xfff = +Inf/+NaN
     }
     if (ExpForBase(p, g) > kExpForMantMask) {
       return false;

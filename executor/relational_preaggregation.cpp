@@ -23,6 +23,7 @@
 
 #include "common/constants.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -37,6 +38,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
+#include "executor/detail/window_eval.hpp"
 #include "executor/table_sample.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -449,12 +451,13 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
   // INT64 keys and the grouping dimension's PK domain is compact (<= 500k),
   // scan the fact table's LSTableStore blocks directly with zone-map pruning
   // and per-worker dense arrays indexed by (fk - min_pk) — zero hash probes.
+  constexpr uint64_t kMaxDensePkSpan = 500'000;
   const auto fk_resolved =
       find_source_for_col(fk_expr->AsColumnValue().GetColumnName());
   if (fk_resolved && max_pk >= min_pk &&
       std::cmp_less_equal(
           static_cast<uint64_t>(max_pk) - static_cast<uint64_t>(min_pk),
-          kMaxDimRows)) {
+          kMaxDensePkSpan)) {
     const size_t fact_idx = fk_resolved->first;
     const slot_t fact_fk_slot = fk_resolved->second;
     struct DenseAggSpec {
@@ -753,6 +756,26 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
               static_cast<size_t>(static_cast<uint64_t>(max_pk) -
                                   static_cast<uint64_t>(min_pk)) +
               1;
+          const size_t num_blocks = fact_store->blocks.size();
+          const size_t workers =
+              std::max<size_t>(1, ParallelWorkerCount(num_blocks));
+          size_t per_worker_slot_bytes = sizeof(uint8_t);
+          for (size_t a = 0; a < num_aggs; ++a) {
+            per_worker_slot_bytes += sizeof(int64_t);
+            if (dense_aggs[a].type == AggregationType::kSum) {
+              per_worker_slot_bytes +=
+                  dense_aggs[a].col_type == ValueType::kInt64
+                      ? sizeof(platform::Int128)
+                      : sizeof(double);
+            }
+          }
+          const size_t dense_budget_bytes =
+              (pk_range * sizeof(int32_t)) +
+              (workers * pk_range * per_worker_slot_bytes);
+          QueryMemoryCharge dense_charge;
+          if (!dense_charge.TryAdd(dense_budget_bytes)) {
+            return std::optional<Relation>{};
+          }
           std::vector<int32_t> dense_pk_to_row(pk_range, -1);
           dim_pk_to_row.ForEach([&](int64_t pk, size_t r) {
             dense_pk_to_row[static_cast<size_t>(
@@ -760,12 +783,9 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                 static_cast<int32_t>(r);
           });
 
-          const size_t num_blocks = fact_store->blocks.size();
-          const size_t workers =
-              std::max<size_t>(1, ParallelWorkerCount(num_blocks));
           struct DenseWorker {
             std::vector<uint8_t> seen;
-            std::vector<std::vector<__int128>> int_sums;
+            std::vector<std::vector<platform::Int128>> int_sums;
             std::vector<std::vector<double>> dbl_sums;
             std::vector<std::vector<int64_t>> cnts;
           };
@@ -841,7 +861,7 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                     blk.columns[dense_aggs[0].fact_col];
                 const int64_t* __restrict a_raw = a_blk.int_cells.data();
                 const bool a_has_null = a_blk.has_null;
-                __int128* __restrict sum_ptr = dw.int_sums[0].data();
+                platform::Int128* __restrict sum_ptr = dw.int_sums[0].data();
                 int64_t* __restrict cnt0_ptr = dw.cnts[0].data();
                 int64_t* __restrict cnt1_ptr = dw.cnts[1].data();
                 uint8_t* __restrict seen_ptr = dw.seen.data();
@@ -853,7 +873,9 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                   if (sk < min_pk || sk > max_pk) {
                     continue;
                   }
-                  const auto idx = static_cast<size_t>(sk - min_pk);
+                  const auto idx =
+                      static_cast<size_t>(static_cast<uint64_t>(sk) -
+                                          static_cast<uint64_t>(min_pk));
                   if (dense_pk_to_row[idx] < 0) {
                     continue;
                   }
@@ -888,8 +910,9 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                     }
                     if (!fd.is_contiguous) {
                       if (!fd.bitmap.empty()) {
-                        if (fd.bitmap[static_cast<size_t>(dv - fd.min_d)] ==
-                            0) {
+                        if (fd.bitmap[static_cast<size_t>(
+                                static_cast<uint64_t>(dv) -
+                                static_cast<uint64_t>(fd.min_d))] == 0) {
                           row_ok = false;
                           break;
                         }
@@ -911,7 +934,8 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                 if (sk < min_pk || sk > max_pk) {
                   continue;
                 }
-                const auto idx = static_cast<size_t>(sk - min_pk);
+                const auto idx = static_cast<size_t>(
+                    static_cast<uint64_t>(sk) - static_cast<uint64_t>(min_pk));
                 if (dense_pk_to_row[idx] < 0) {
                   continue;
                 }
@@ -965,10 +989,10 @@ StatusOr<std::optional<Relation>> TrySurrogatePreAggExactGroupingInput(
                 for (size_t idx = 0; idx < pk_range; ++idx) {
                   if (m.seen[idx] != 0 && m.cnts[a][idx] > 0 &&
                       (m.int_sums[a][idx] <
-                           static_cast<__int128>(
+                           static_cast<platform::Int128>(
                                std::numeric_limits<int64_t>::min()) ||
                        m.int_sums[a][idx] >
-                           static_cast<__int128>(
+                           static_cast<platform::Int128>(
                                std::numeric_limits<int64_t>::max()))) {
                     overflow = true;
                     break;
@@ -1103,14 +1127,17 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       statement.Having() || statement.Qualify() ||
       !statement.OrderBy().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || statement.Distinct() ||
-      statement.HasDistinctOn() || statement.Offset() != 0 ||
+      statement.HasDistinctOn() || statement.WithTies() ||
+      statement.AsStruct() || HasWindowFunctions(statement) ||
+      StatementContainsVolatileFunction(statement) || statement.Offset() != 0 ||
       !statement.WithQueries().empty() ||
       (statement.HasLimit() && statement.Limit() == 0)) {
     return std::optional<Relation>{};
   }
-  // Require SELECT * (single star item).
+  // Require SELECT * (single star item without EXCEPT/REPLACE modifiers).
   if (statement.SelectList().size() != 1 ||
       !statement.SelectList()[0].expression ||
+      statement.SelectList()[0].star_modifiers != nullptr ||
       statement.SelectList()[0].expression->Type() != TypeTag::kColumnValue) {
     return std::optional<Relation>{};
   }
@@ -1139,7 +1166,8 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         sub.Qualify() || !sub.OrderBy().empty() || !sub.UnionAll().empty() ||
         sub.GetSetOperationTree() != nullptr || sub.Distinct() ||
         sub.HasDistinctOn() || sub.HasLimit() || sub.Offset() != 0 ||
-        !sub.WithQueries().empty() || sub.SelectList().empty()) {
+        !sub.WithQueries().empty() || HasWindowFunctions(sub) ||
+        StatementContainsVolatileFunction(sub) || sub.SelectList().empty()) {
       return std::optional<Relation>{};
     }
     const auto& inner_src = sub.Sources()[0];
@@ -1168,7 +1196,15 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
   const Schema& schema = table->GetSchema();
 
   auto resolve_numeric_col =
-      [&](const ColumnName& cn) -> std::optional<std::pair<slot_t, ValueType>> {
+      [&](const ColumnName& cn, const std::string& inner_alias_lc,
+          const std::string& inner_tbl_lc,
+          bool has_inner_alias) -> std::optional<std::pair<slot_t, ValueType>> {
+    if (!cn.schema.empty()) {
+      const std::string sc = AsciiToLower(cn.schema);
+      if (has_inner_alias ? (sc != inner_alias_lc) : (sc != inner_tbl_lc)) {
+        return std::nullopt;
+      }
+    }
     const std::string want = AsciiToLower(cn.name);
     for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
       if (AsciiToLower(schema.GetColumn(c).Name().name) == want) {
@@ -1242,19 +1278,19 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         return std::nullopt;
       }
       if (l->is_int && r->is_int) {
-        __int128 res = 0;
+        platform::Int128 res = 0;
         switch (b.Op()) {
           case BinaryOperation::kAdd:
-            res = static_cast<__int128>(l->int_val) +
-                  static_cast<__int128>(r->int_val);
+            res = static_cast<platform::Int128>(l->int_val) +
+                  static_cast<platform::Int128>(r->int_val);
             break;
           case BinaryOperation::kSubtract:
-            res = static_cast<__int128>(l->int_val) -
-                  static_cast<__int128>(r->int_val);
+            res = static_cast<platform::Int128>(l->int_val) -
+                  static_cast<platform::Int128>(r->int_val);
             break;
           case BinaryOperation::kMultiply:
-            res = static_cast<__int128>(l->int_val) *
-                  static_cast<__int128>(r->int_val);
+            res = static_cast<platform::Int128>(l->int_val) *
+                  static_cast<platform::Int128>(r->int_val);
             break;
           default:
             return std::nullopt;
@@ -1357,6 +1393,11 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
   std::vector<BucketPlan> buckets(sources.size());
   for (size_t bi = 0; bi < sources.size(); ++bi) {
     const SelectStatement& sub = *sources[bi].query;
+    const auto& inner_src = sub.Sources()[0];
+    const bool has_inner_alias = !inner_src.alias.empty();
+    const std::string inner_tbl_lc = AsciiToLower(inner_src.table);
+    const std::string inner_alias_lc =
+        AsciiToLower(has_inner_alias ? inner_src.alias : inner_src.table);
     BucketPlan& bp = buckets[bi];
 
     // Compile SELECT aggregates.
@@ -1375,7 +1416,8 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         return std::optional<Relation>{};
       }
       const auto col_info =
-          resolve_numeric_col(agg.Child()->AsColumnValue().GetColumnName());
+          resolve_numeric_col(agg.Child()->AsColumnValue().GetColumnName(),
+                              inner_alias_lc, inner_tbl_lc, has_inner_alias);
       if (!col_info) {
         return std::optional<Relation>{};
       }
@@ -1450,11 +1492,13 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
       BinaryOperation op = b.Op();
       if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue) {
         col_info =
-            resolve_numeric_col(b.Left()->AsColumnValue().GetColumnName());
+            resolve_numeric_col(b.Left()->AsColumnValue().GetColumnName(),
+                                inner_alias_lc, inner_tbl_lc, has_inner_alias);
         cval = eval_num_const(b.Right());
       } else if (b.Right() && b.Right()->Type() == TypeTag::kColumnValue) {
         col_info =
-            resolve_numeric_col(b.Right()->AsColumnValue().GetColumnName());
+            resolve_numeric_col(b.Right()->AsColumnValue().GetColumnName(),
+                                inner_alias_lc, inner_tbl_lc, has_inner_alias);
         cval = eval_num_const(b.Left());
         auto flipped = flip_op(op);
         if (!flipped) {
@@ -1517,10 +1561,14 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
         std::optional<NumConst> cv;
         BinaryOperation op = b.Op();
         if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue) {
-          ci = resolve_numeric_col(b.Left()->AsColumnValue().GetColumnName());
+          ci = resolve_numeric_col(b.Left()->AsColumnValue().GetColumnName(),
+                                   inner_alias_lc, inner_tbl_lc,
+                                   has_inner_alias);
           cv = eval_num_const(b.Right());
         } else if (b.Right() && b.Right()->Type() == TypeTag::kColumnValue) {
-          ci = resolve_numeric_col(b.Right()->AsColumnValue().GetColumnName());
+          ci = resolve_numeric_col(b.Right()->AsColumnValue().GetColumnName(),
+                                   inner_alias_lc, inner_tbl_lc,
+                                   has_inner_alias);
           cv = eval_num_const(b.Left());
           if (auto fl = flip_op(op)) {
             op = *fl;
@@ -1787,7 +1835,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
 
   struct MetricState {
     double sum{0.0};
-    __int128 int_sum{0};
+    platform::Int128 int_sum{0};
     int64_t count{0};
     FlatIntKeyMap<uint8_t> distinct_keys;
   };
@@ -1989,7 +2037,7 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
               } else {
                 const int64_t iv = col_int_at(mcol, r);
                 if (ms.need_sum) {
-                  st.int_sum += static_cast<__int128>(iv);
+                  st.int_sum += static_cast<platform::Int128>(iv);
                   st.sum += static_cast<double>(iv);
                 }
                 if (ms.need_count) {
@@ -2073,9 +2121,9 @@ StatusOr<std::optional<Relation>> TryExecuteMultiBucketScalarCrossJoin(
             if (st.count == 0) {
               out_vals.emplace_back();
             } else {
-              if (st.int_sum < static_cast<__int128>(
+              if (st.int_sum < static_cast<platform::Int128>(
                                    std::numeric_limits<int64_t>::min()) ||
-                  st.int_sum > static_cast<__int128>(
+                  st.int_sum > static_cast<platform::Int128>(
                                    std::numeric_limits<int64_t>::max())) {
                 return Status::kIsInfinity;
               }

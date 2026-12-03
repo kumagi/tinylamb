@@ -214,6 +214,39 @@ StatusOr<std::string> ReadCString(std::string_view payload, size_t* cursor) {
   return out;
 }
 
+namespace {
+
+std::string FormatFloat64SqlLiteral(double d) {
+  if (std::isnan(d)) {
+    return std::string("CAST('NaN' AS FLOAT64)");
+  }
+  if (d == std::numeric_limits<double>::infinity()) {
+    return std::string("CAST('Infinity' AS FLOAT64)");
+  }
+  if (d == -std::numeric_limits<double>::infinity()) {
+    return std::string("CAST('-Infinity' AS FLOAT64)");
+  }
+  std::string literal = FormatDoubleShortest(d);
+  if (literal.find_first_of(".eE") == std::string::npos) {
+    literal.append(".0");
+  }
+  return literal;
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view sv) {
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+}  // namespace
+
 StatusOr<std::string> RenderParamAsSqlLiteral(
     uint32_t param_oid, uint16_t format_code,
     const std::optional<std::string>& raw) {
@@ -243,6 +276,11 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       ASSIGN_OR_RETURN(uint16_t, u, ReadUint16(bytes, 0));
       return std::to_string(std::bit_cast<int16_t>(u));
     }
+    if (param_oid == 700 && bytes.size() == 4) {  // float4
+      ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
+      return FormatFloat64SqlLiteral(
+          static_cast<double>(std::bit_cast<float>(u)));
+    }
     if (param_oid == 701 && bytes.size() == 8) {  // float8
       const auto* p = reinterpret_cast<const unsigned char*>(bytes.data());
       const uint64_t u = (static_cast<uint64_t>(p[0]) << 56U) |
@@ -253,21 +291,7 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
                          (static_cast<uint64_t>(p[5]) << 16U) |
                          (static_cast<uint64_t>(p[6]) << 8U) |
                          static_cast<uint64_t>(p[7]);
-      const auto d = std::bit_cast<double>(u);
-      if (std::isnan(d)) {
-        return std::string("CAST('NaN' AS FLOAT64)");
-      }
-      if (d == std::numeric_limits<double>::infinity()) {
-        return std::string("CAST('Infinity' AS FLOAT64)");
-      }
-      if (d == -std::numeric_limits<double>::infinity()) {
-        return std::string("CAST('-Infinity' AS FLOAT64)");
-      }
-      std::string literal = FormatDoubleShortest(d);
-      if (literal.find_first_of(".eE") == std::string::npos) {
-        literal.append(".0");
-      }
-      return literal;
+      return FormatFloat64SqlLiteral(std::bit_cast<double>(u));
     }
     if (param_oid == 1082 && bytes.size() == 4) {  // date
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
@@ -286,11 +310,11 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       return "DATE '" + Value::DateFromDays(unix_days).AsString() + "'";
     }
     if (param_oid == 16 && bytes.size() == 1) {  // bool
-      const auto raw = static_cast<unsigned char>(bytes[0]);
-      if (raw == 0U) {
+      const auto raw_byte = static_cast<unsigned char>(bytes[0]);
+      if (raw_byte == 0U) {
         return std::string("FALSE");
       }
-      if (raw == 1U) {
+      if (raw_byte == 1U) {
         return std::string("TRUE");
       }
       return StatusError(StatusCode::kInvalidArgument,
@@ -305,17 +329,19 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     }
   }
   // Numeric text OIDs render unquoted when syntactically valid and within the
-  // declared integer width.
+  // declared integer width, and reject invalid numeric syntax instead of
+  // falling through to SQL string literal quoting.
   if (format_code == 0 &&
       (param_oid == 20 || param_oid == 21 || param_oid == 23)) {
-    std::string_view sv(bytes);
+    std::string_view sv = TrimAsciiWhitespace(bytes);
     if (sv.size() >= 2 && sv[0] == '+' &&
         std::isdigit(static_cast<unsigned char>(sv[1])) != 0) {
       sv.remove_prefix(1);
     }
     int64_t parsed = 0;
     const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
-    if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size()) {
+    if (!sv.empty() && res.ec == std::errc{} &&
+        res.ptr == sv.data() + sv.size()) {
       if (param_oid == 21 && (parsed < std::numeric_limits<int16_t>::min() ||
                               parsed > std::numeric_limits<int16_t>::max())) {
         return StatusError(
@@ -330,20 +356,24 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       }
       return std::string(sv);
     }
+    const char* type_name = param_oid == 21   ? "smallint"
+                            : param_oid == 23 ? "integer"
+                                              : "bigint";
     if (res.ec == std::errc::result_out_of_range &&
         res.ptr == sv.data() + sv.size()) {
-      const char* type_name = param_oid == 21   ? "smallint"
-                              : param_oid == 23 ? "integer"
-                                                : "bigint";
       return StatusError(
           StatusCode::kInvalidArgument,
           "value \"" + bytes + "\" is out of range for type " + type_name);
     }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid input syntax for type " +
+                           std::string(type_name) + ": \"" + bytes + "\"");
   }
   if (format_code == 0 && (param_oid == 700 || param_oid == 701)) {
+    std::string_view trimmed = TrimAsciiWhitespace(bytes);
     std::string lower;
-    lower.reserve(bytes.size());
-    for (const char ch : bytes) {
+    lower.reserve(trimmed.size());
+    for (const char ch : trimmed) {
       lower.push_back(
           static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
@@ -357,7 +387,7 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     if (lower == "-infinity" || lower == "-inf") {
       return std::string("CAST('-Infinity' AS FLOAT64)");
     }
-    std::string_view sv(bytes);
+    std::string_view sv = trimmed;
     if (sv.size() >= 2 && sv[0] == '+' &&
         (std::isdigit(static_cast<unsigned char>(sv[1])) != 0 ||
          sv[1] == '.')) {
@@ -365,8 +395,8 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     }
     double parsed = 0.0;
     const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
-    if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() &&
-        std::isfinite(parsed)) {
+    if (!sv.empty() && res.ec == std::errc{} &&
+        res.ptr == sv.data() + sv.size() && std::isfinite(parsed)) {
       std::string literal(sv);
       if (literal.find_first_of(".eE") == std::string::npos) {
         literal.append(".0");
@@ -379,6 +409,9 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
           StatusCode::kInvalidArgument,
           "value \"" + bytes + "\" is out of range for type double precision");
     }
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "invalid input syntax for type double precision: \"" + bytes + "\"");
   }
   if (format_code == 0 && param_oid == 16) {  // bool
     std::string lower;
@@ -828,7 +861,17 @@ StatusOr<std::string> BindSqlParameters(
           return StatusError(StatusCode::kInvalidArgument,
                              "bind parameter index out of range");
         }
-        out.append(rendered[idx - 1]);
+        const std::string& param_sql = rendered[idx - 1];
+        if (!out.empty() && out.back() == '-' && !param_sql.empty() &&
+            param_sql.front() == '-') {
+          // Break `-` + `-5` so parameter substitution never forms a `--`
+          // SQL line comment delimiter.
+          out.push_back('(');
+          out.append(param_sql);
+          out.push_back(')');
+        } else {
+          out.append(param_sql);
+        }
         i = j - 1;
         continue;
       }

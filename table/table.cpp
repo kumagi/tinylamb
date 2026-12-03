@@ -220,6 +220,37 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
 }
 
 namespace {
+// Canonicalize INT64 signedness tags on write so heap rows and index keys agree
+// with Column::IsUnsigned() (matching Row::TryDeserialize).
+const Row& CanonicalizeIntSignForSchema(const Schema& schema, const Row& row,
+                                        Row* scratch) {
+  bool mismatch = false;
+  for (slot_t i = 0; i < schema.ColumnCount() && i < row.values_.size(); ++i) {
+    const Column& col = schema.GetColumn(i);
+    if (col.Type() == ValueType::kInt64 && !row[i].IsNull() &&
+        row[i].IsUnsigned() != col.IsUnsigned()) {
+      mismatch = true;
+      break;
+    }
+  }
+  if (!mismatch) {
+    return row;
+  }
+  *scratch = row;
+  for (slot_t i = 0; i < schema.ColumnCount() && i < scratch->values_.size();
+       ++i) {
+    const Column& col = schema.GetColumn(i);
+    if (col.Type() == ValueType::kInt64 && !(*scratch)[i].IsNull()) {
+      if (col.IsUnsigned()) {
+        scratch->values_[i].SetUnsigned();
+      } else {
+        scratch->values_[i].SetCollation(0);
+      }
+    }
+  }
+  return *scratch;
+}
+
 // Best-effort compensations run after the primary failure is already decided;
 // their own failures must stay observable instead of vanishing into
 // std::ignore, or heap/index divergence goes undiagnosed.
@@ -269,10 +300,19 @@ Status Table::LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
   Status reserved = page_manager->LinkReservedTableTail(
       txn.ID(), first_pid_, predecessor_pid, successor_pid);
   if (reserved != Status::kSuccess) {
-    successor.PageUnlock();
-    if (!best_effort) {
-      txn.MarkFailed();
+    if (best_effort) {
+      // A best-effort tail preallocation does not fail the transaction on
+      // link contention, so destroy the unlinked RowPage immediately instead
+      // of stranding it as an orphaned page on commit.
+      Page* dead_page = &*successor;
+      successor.PageReleaseLatch();
+      const Status destroy_status = page_manager->DestroyPage(txn, dead_page);
+      successor.PageUnlock();
+      LogCompensationFailure(txn, "tail-prealloc DestroyPage", destroy_status);
+      return destroy_status == Status::kSuccess ? reserved : destroy_status;
     }
+    successor.PageUnlock();
+    txn.MarkFailed();
     return reserved;
   }
   Status previous = successor->SetPrevPage(txn, predecessor_pid);
@@ -315,7 +355,7 @@ void Table::NoteRowMutationStart(Transaction& txn,
   }
 }
 
-StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
+StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
   // Opening the generation window first (and closing it on every exit below)
   // is what makes a concurrent ANALYZE unable to certify the chain: the row
   // this call appends may commit after the ANALYZE's snapshot yet still be
@@ -323,8 +363,11 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& row) {
   const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/false);
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   PageManager* const page_manager = txn.GetPageManager();
-  RETURN_IF_FAIL(CheckRowConstraints(row));
-  RETURN_IF_FAIL(row.CheckSerializable());
+  RETURN_IF_FAIL(CheckRowConstraints(input_row));
+  RETURN_IF_FAIL(input_row.CheckSerializable());
+  Row canonical_buf;
+  const Row& row =
+      CanonicalizeIntSignForSchema(schema_, input_row, &canonical_buf);
   const page_id_t cached_tail =
       page_manager->GetTableTailFor(txn.ID(), first_pid_, last_pid_);
   ASSIGN_OR_RETURN(PageRef, ref, page_manager->GetPage(cached_tail));
@@ -675,7 +718,7 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
 }
 
 StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
-                                    const Row& row, Row original_row) {
+                                    const Row& input_row, Row original_row) {
   const auto contextualize = [&](Status status, std::string_view phase) {
     if (status == Status::kSuccess) {
       return status;
@@ -700,10 +743,13 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
       page_manager->CheckTableTailPage(txn.ID(), first_pid_, pos.page_id),
       "tail visibility"));
   RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pos.page_id));
-  RETURN_IF_FAIL(CheckRowConstraints(row));
+  RETURN_IF_FAIL(CheckRowConstraints(input_row));
   // Reject unserializable rows before the before-image read and per-index
   // diff below: a failing batch otherwise pays that work for every row.
-  RETURN_IF_FAIL(row.CheckSerializable());
+  RETURN_IF_FAIL(input_row.CheckSerializable());
+  Row canonical_buf;
+  const Row& row =
+      CanonicalizeIntSignForSchema(schema_, input_row, &canonical_buf);
   // Phase2-3: the previous image feeds index maintenance only. Tables
   // without indexes skip the deserialize roundtrip entirely; RowPage::Update
   // still rejects absent/invisible slots with the same status Table::Read
@@ -1255,8 +1301,10 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
     return Status::kSuccess;
   }
   if (delete_status != Status::kSuccess && !indexes_.empty()) {
-    // The physical delete failed after all keys were removed: reinstate them
-    // so the surviving row stays reachable from every index.
+    // The physical delete failed after all keys were removed: release the
+    // page latch before reinstating indexes (docs/lock_order.md: IndexInsert
+    // acquires AcquireIndexWriteGuard / blocks_mu_ / PageRef).
+    source_page.PageUnlock();
     reinstate_indexes();
   }
   return delete_status;
@@ -1697,9 +1745,9 @@ std::shared_ptr<const LSTableStore> Table::GetLSTableStore() const {
       incarnation_state_->GetLSTableStoreRaw());
 }
 
-void Table::SetLSTableStore(std::shared_ptr<const LSTableStore> store)
-    const {  // NOLINT(readability-make-member-function-const):
-             // explicit mutation API
+void Table::SetLSTableStore(  // NOLINT(readability-make-member-function-const):
+                              // explicit mutation API
+    std::shared_ptr<const LSTableStore> store) {
   RefillLSTableStore(std::move(store));
 }
 
@@ -1822,16 +1870,24 @@ std::shared_ptr<const TablePageDirectory> Table::GetCleanPageDirectory() const {
       incarnation_state_->GetCleanPageDirectoryRaw());
 }
 
-void Table::SetCleanPageDirectory(
+void Table::
+    SetCleanPageDirectory(  // NOLINT(readability-make-member-function-const):
+                            // explicit mutation API
+        std::shared_ptr<const TablePageDirectory> dir) {
+  RefillCleanPageDirectory(std::move(dir));
+}
+
+void Table::RefillCleanPageDirectory(
     std::shared_ptr<const TablePageDirectory> dir) const {
   if (incarnation_state_ != nullptr) {
     incarnation_state_->SetCleanPageDirectoryRaw(std::move(dir));
   }
 }
 
-void Table::SetBackingTLCSStore(std::shared_ptr<const TlcsFile> store)
-    const {  // NOLINT(readability-make-member-function-const):
-             // explicit mutation API
+void Table::
+    SetBackingTLCSStore(  // NOLINT(readability-make-member-function-const):
+                          // explicit mutation API
+        std::shared_ptr<const TlcsFile> store) {
   RefillBackingTLCSStore(std::move(store));
 }
 
@@ -2065,7 +2121,7 @@ std::vector<Table::ScanMorsel> Table::BuildScanMorsels(
     for (const auto& m : morsels) {
       dir->page_ids.insert(dir->page_ids.end(), m.begin(), m.end());
     }
-    SetCleanPageDirectory(std::move(dir));
+    RefillCleanPageDirectory(std::move(dir));
   }
   return morsels;
 }

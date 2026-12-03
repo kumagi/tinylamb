@@ -1368,4 +1368,103 @@ TEST(MergeJoinTest, NullKeysNeverMatchAndOuterKeepsThem) {
   }
 }
 
+TEST(HashJoinTest, MultiColNullAwareAntiHandlesNullsNaNAndSemiReduction) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<Row> left_rows{
+      Row({Value(99.0), Value(2.0)}),  // keeps: 99 != 1 defeats (1, NULL)
+      Row({Value(1.0), Value(2.0)}),   // drops: matches (1, NULL) -> UNKNOWN
+      Row({Value(nan), Value(1.0)}),   // keeps: NaN = NaN is FALSE in SQL
+  };
+  const std::vector<Row> right_rows{
+      Row({Value(1.0), Value()}),
+      Row({Value(nan), Value(1.0)}),
+  };
+
+  for (bool enable_semi_red : {false, true}) {
+    HashJoin join(Src(left_rows), {0, 1}, Src(right_rows), {0, 1}, HashJoinMode::kInMemory,
+                  JoinKind::kNullAwareAnti, 2, 2, 2);
+    if (enable_semi_red) {
+      join.EnableSemiReduction();
+    }
+    const std::vector<Row> out = Drain(&join);
+
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(out.size(), 2U) << "semi_reduction=" << enable_semi_red;
+    EXPECT_EQ(out[0][0], Value(99.0));
+    EXPECT_TRUE(std::isnan(out[1][0].value.double_value));
+  }
+
+  // 3-column NOT IN with NULL in build must keep rows falsified on column 0.
+  HashJoin three_col(
+      Src({Row({Value(int64_t{99}), Value(int64_t{2}), Value(int64_t{3})}),
+           Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})})}),
+      {0, 1, 2}, Src({Row({Value(int64_t{1}), Value(), Value(int64_t{3})})}),
+      {0, 1, 2}, HashJoinMode::kInMemory, JoinKind::kNullAwareAnti, 1, 3, 3);
+  const std::vector<Row> three_out = Drain(&three_col);
+  EXPECT_EQ(three_col.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(three_out.size(), 1U);
+  EXPECT_EQ(three_out[0][0], Value(int64_t{99}));
+}
+
+TEST(HashJoinTest, DynamicFilterSkipsNonIntegerKeysAndDumpLabelsMarkSingle) {
+  HashJoin dyn_str(Src({Row({Value("a")}), Row({Value("b")})}), {0},
+                   Src({Row({Value("b")}), Row({Value("c")})}), {0}, HashJoinMode::kInMemory,
+                   JoinKind::kInner, 1);
+  dyn_str.EnableDynamicFilter(false);
+
+  const std::vector<Row> dyn_out = Drain(&dyn_str);
+  EXPECT_EQ(dyn_str.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(dyn_out.size(), 1U);
+  EXPECT_EQ(dyn_out[0], Row({Value("b"), Value("b")}));
+
+  HashJoin mark_join(Src({IRow(1)}), {0}, Src({IRow(1)}), {0}, HashJoinMode::kInMemory,
+                     JoinKind::kMark, 1);
+  HashJoin single_join(Src({IRow(1)}), {0}, Src({IRow(1)}), {0}, HashJoinMode::kInMemory,
+                       JoinKind::kSingle, 1);
+  std::ostringstream mark_dump;
+  std::ostringstream single_dump;
+  mark_join.Dump(mark_dump, 0);
+  single_join.Dump(single_dump, 0);
+  EXPECT_NE(mark_dump.str().find("MarkHashJoin"), std::string::npos);
+  EXPECT_NE(single_dump.str().find("SingleHashJoin"), std::string::npos);
+}
+
+TEST(SharedBuildParallelHashJoinTest, CaseInsensitiveArrayNaNAndMultiColNotIn) {
+  // CI VARCHAR mixed with uncollated VARCHAR must join under parallel hash.
+  {
+    SharedBuildParallelHashJoin join(
+        Src({Row({Value("Alice").WithCollation(2)})}), {0},
+        Src({Row({Value("ALICE")})}), {0}, 2, JoinKind::kInner, 1);
+    const std::vector<Row> out = Drain(&join);
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(out.size(), 1U);
+  }
+
+  // ARRAY<FLOAT64>[NaN] joins equal arrays matching HashJoin semantics.
+  {
+    const Value nan_arr = Value::Array(
+        {Value(std::numeric_limits<double>::quiet_NaN())}, "FLOAT64");
+    SharedBuildParallelHashJoin join(Src({Row({nan_arr})}), {0},
+                                     Src({Row({nan_arr})}), {0}, 2,
+                                     JoinKind::kInner, 1);
+    const std::vector<Row> out = Drain(&join);
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(out.size(), 1U);
+  }
+
+  // Multi-column NOT IN keeps rows where another column falsifies the NULL
+  // build tuple.
+  {
+    SharedBuildParallelHashJoin join(
+        Src({Row({Value(int64_t{99}), Value(int64_t{2})}),
+             Row({Value(int64_t{1}), Value(int64_t{2})})}),
+        {0, 1}, Src({Row({Value(int64_t{1}), Value()})}), {0, 1}, 2,
+        JoinKind::kNullAwareAnti, 2);
+    const std::vector<Row> out = Drain(&join);
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][0], Value(int64_t{99}));
+  }
+}
+
 }  // namespace tinylamb

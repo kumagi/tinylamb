@@ -122,8 +122,8 @@ struct QueryData {
     for (const auto& [alias, ref] : q.lifted_ctes_.recursive) {
       o << "\nRECURSIVE " << alias << " schema=" << ref.output_schema;
       if (ref.depth_spec) {
-        o << " depth=" << ref.depth_spec->column << "["
-          << ref.depth_spec->lower << "," << ref.depth_spec->upper << "]";
+        o << " depth=" << ref.depth_spec->column << "[" << ref.depth_spec->lower
+          << "," << ref.depth_spec->upper << "]";
       }
       if (ref.body) {
         o << " body=SELECT[";

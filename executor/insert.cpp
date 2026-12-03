@@ -35,6 +35,8 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/expression_eval.hpp"
+#include "executor/query_memory.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
 #include "type/value.hpp"
@@ -55,7 +57,13 @@ std::string KeyString(const Value& value) {
     // masquerade as a NULL key).
     return "\x01NULL";
   }
-  std::string text = value.AsString();
+  const Value canonical = relational_detail::CanonicalDistinctValue(value);
+  std::string text;
+  if (canonical.type == ValueType::kVarChar && canonical.IsInterval()) {
+    text = "\x01I:" + canonical.AsString();
+    return text;
+  }
+  text = canonical.AsString();
   if (!text.empty() && text[0] == '\x01') {
     text.insert(text.begin(), '\x01');
   }
@@ -97,8 +105,8 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
   }
   int64_t insertion_count = 0;
   Row new_row;
-  std::unordered_set<std::string> existing_keys;
   std::unordered_map<std::string, RowPosition> existing_positions;
+  QueryMemoryCharge pk_charge;
   // Keys inserted by this statement: a later row of the same statement
   // colliding with them modifies the same logical row once.
   std::unordered_set<std::string> batch_keys;
@@ -130,21 +138,131 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       return offset < row.values_.size();
     });
   };
+  const Index* pk_index = nullptr;
   if (!key_offsets.empty()) {
+    const Schema& target_schema = target_->GetSchema();
+    const bool simple_pk_types =
+        std::ranges::all_of(key_offsets, [&](size_t offset) {
+          if (offset >= target_schema.ColumnCount()) {
+            return false;
+          }
+          const Column& col = target_schema.GetColumn(offset);
+          return col.Type() == ValueType::kInt64 ||
+                 col.Type() == ValueType::kDate ||
+                 (col.Type() == ValueType::kVarChar && !col.IsInterval());
+        });
+    if (simple_pk_types) {
+      for (size_t idx_i = 0; idx_i < target_->IndexCount(); ++idx_i) {
+        const Index& idx = target_->GetIndex(idx_i);
+        if (!idx.StoresSingleValue() || idx.RetainsDeletedEntries() ||
+            idx.sc_.key_.size() != key_offsets.size()) {
+          continue;
+        }
+        bool match = true;
+        for (size_t k = 0; k < key_offsets.size(); ++k) {
+          if (idx.sc_.key_[k] != key_offsets[k]) {
+            match = false;
+            break;
+          }
+        }
+        if (match && !txn_->IndexKeysMayBeStale(idx.Root())) {
+          pk_index = &idx;
+          break;
+        }
+      }
+    }
+  }
+  bool full_table_scanned = false;
+  const auto record_existing_key = [&](std::string key,
+                                       RowPosition pos) -> Status {
+    if (existing_positions.contains(key)) {
+      return Status::kSuccess;
+    }
+    const size_t entry_bytes = key.size() + sizeof(RowPosition) + 48;
+    if (!pk_charge.TryAdd(entry_bytes)) {
+      return StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "Insert primary-key state exceeds query memory budget");
+    }
+    existing_positions.emplace(std::move(key), pos);
+    return Status::kSuccess;
+  };
+  const auto ensure_full_table_scanned = [&]() -> Status {
+    if (full_table_scanned || key_offsets.empty()) {
+      return Status::kSuccess;
+    }
+    full_table_scanned = true;
     auto it = target_->BeginFullScan(*txn_);
     for (; it.IsValid(); ++it) {
       const Row& current = *it;
       if (!has_key_columns(current)) {
         continue;
       }
-      std::string key = row_key(current);
-      existing_keys.insert(key);
-      existing_positions.emplace(std::move(key), it.Position());
+      RETURN_IF_FAIL(record_existing_key(row_key(current), it.Position()));
     }
     // IsValid() is false both at the end and after a read failure; judging
     // uniqueness against a prefix of the table would admit duplicates.
     if (it.GetStatus() != Status::kSuccess) {
-      return FailWith(it.GetStatus());
+      return it.GetStatus();
+    }
+    return Status::kSuccess;
+  };
+  const auto lookup_existing = [&](const Row& row, const std::string& key,
+                                   bool* exists) -> Status {
+    *exists = false;
+    if (existing_positions.contains(key)) {
+      *exists = true;
+      return Status::kSuccess;
+    }
+    if (full_table_scanned || key_offsets.empty()) {
+      return Status::kSuccess;
+    }
+    const bool has_null_or_unindexed =
+        pk_index == nullptr || txn_->IndexKeysMayBeStale(pk_index->Root()) ||
+        std::ranges::any_of(key_offsets, [&](size_t offset) {
+          const Value& v = row[offset];
+          const Column& col = target_->GetSchema().GetColumn(offset);
+          return v.IsNull() || v.IsCaseInsensitive() || v.IsInterval() ||
+                 v.type != col.Type() || v.IsUnsigned() != col.IsUnsigned();
+        });
+    if (has_null_or_unindexed) {
+      RETURN_IF_FAIL(ensure_full_table_scanned());
+      *exists = existing_positions.contains(key);
+      return Status::kSuccess;
+    }
+    std::vector<Value> probe_vals;
+    probe_vals.reserve(key_offsets.size());
+    for (size_t offset : key_offsets) {
+      probe_vals.push_back(row[offset]);
+    }
+    std::optional<RowPosition> found_pos;
+    {
+      auto idx_it = target_->BeginIndexScan(*txn_, *pk_index, probe_vals,
+                                            probe_vals, true);
+      for (; idx_it.IsValid(); ++idx_it) {
+        const Row& current = *idx_it;
+        if (has_key_columns(current) && row_key(current) == key) {
+          found_pos = idx_it.Position();
+          break;
+        }
+      }
+      if (idx_it.GetStatus() != Status::kSuccess) {
+        return idx_it.GetStatus();
+      }
+    }
+    if (found_pos.has_value()) {
+      RETURN_IF_FAIL(record_existing_key(key, *found_pos));
+      *exists = true;
+    }
+    return Status::kSuccess;
+  };
+  if (!key_offsets.empty() &&
+      (pk_index == nullptr ||
+       (!ref_checks_.empty() && (mode_ == InsertExecutionMode::kUpsert ||
+                                 mode_ == InsertExecutionMode::kReplace)))) {
+    if (const Status scan_st = ensure_full_table_scanned();
+        scan_st != Status::kSuccess) {
+      return FailWith(scan_st);
     }
   }
   // FOREIGN KEY child-side state: the parent key multiset is seeded once
@@ -228,20 +346,25 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     }
     return Status::kSuccess;
   };
-  // Upsert/replace rewrite an existing row whose old key is unknown here;
-  // re-seed the self-referencing multisets instead of guessing.
-  const auto reseed_self_counts = [&]() -> Status {
+  const bool has_self_ref_fk = std::ranges::any_of(
+      fk_checks_,
+      [&](const ForeignKeyCheck& c) { return is_self_reference(c.parent); });
+  const auto update_self_counts = [&](const Row& old_row,
+                                      const Row& updated_row) -> Status {
     for (size_t c = 0; c < fk_checks_.size(); ++c) {
       const ForeignKeyCheck& check = fk_checks_[c];
       if (!is_self_reference(check.parent)) {
         continue;
       }
-      StatusOr<ForeignKeyCounts> counts =
-          BuildForeignKeyCounts(*check.parent, *txn_, check.parent_offset);
-      if (!counts.HasValue()) {
-        return counts.GetStatus();
+      if (check.parent_offset < old_row.values_.size() &&
+          !old_row[check.parent_offset].IsNull()) {
+        RETURN_IF_FAIL(fk_counts[c].DecrementKey(old_row[check.parent_offset]));
       }
-      fk_counts[c] = counts.MoveValue();
+      if (check.parent_offset < updated_row.values_.size() &&
+          !updated_row[check.parent_offset].IsNull()) {
+        RETURN_IF_FAIL(
+            fk_counts[c].IncrementKey(updated_row[check.parent_offset]));
+      }
     }
     return Status::kSuccess;
   };
@@ -294,7 +417,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
         }
         return updated;
       };
-      if (has_key && existing_keys.contains(key)) {
+      if (has_key && existing_positions.contains(key)) {
         const Row* base_row = nullptr;
         auto sim_it = simulated_rows.find(key);
         if (sim_it != simulated_rows.end()) {
@@ -488,7 +611,13 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     new_row = std::move(row_input);
     const bool has_key = has_key_columns(new_row);
     const std::string key = has_key ? row_key(new_row) : std::string();
-    const bool exists = has_key && existing_keys.contains(key);
+    bool exists = false;
+    if (has_key) {
+      if (const Status lk_st = lookup_existing(new_row, key, &exists);
+          lk_st != Status::kSuccess) {
+        return FailWith(lk_st);
+      }
+    }
     // Rows arrive in full schema layout; listed columns keep their
     // destination offsets.
     const bool in_batch = has_key && batch_keys.contains(key);
@@ -498,8 +627,18 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           return true;
         case InsertExecutionMode::kUpsert: {
           const RowPosition& pos = existing_positions[key];
+          // Acquire the write-intent lock BEFORE reading the pre-existing row
+          // so old_row is the locked head image and a concurrent writer cannot
+          // slip a commit in before Table::Update runs.
+          const bool need_intent = !txn_->HasWriteSet(pos);
+          if (need_intent && !txn_->AddWriteSet(pos)) {
+            return FailWith(txn_->LastWriteSetFailureStatus());
+          }
           StatusOr<Row> existing = target_->Read(*txn_, pos);
           if (!existing.HasValue()) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
             return FailWith(existing.GetStatus());
           }
           const Row old_row = existing.MoveValue();
@@ -510,6 +649,9 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
               // its end, and a narrow stored row must not be grown.
               if (offset >= updated.values_.size() ||
                   offset >= new_row.values_.size()) {
+                if (need_intent) {
+                  txn_->ReleaseWriteIntent(pos);
+                }
                 return FailWith(StatusError(StatusCode::kInvalidArgument,
                                             "upsert column outside input row"));
               }
@@ -520,15 +662,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           }
           if (const Status fk_status = check_child_row(updated);
               fk_status != Status::kSuccess) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
             return FailWith(fk_status);
-          }
-          // Upsert/REPLACE resolves a pre-existing row without the locking
-          // source scan ordinary UPDATE/DELETE use. Take the write intent
-          // before Table::Update reads its before-image: a writer that
-          // commits in that gap has already released its own intent and
-          // would otherwise be silently overwritten.
-          if (!txn_->AddWriteSet(pos)) {
-            return FailWith(txn_->LastWriteSetFailureStatus());
           }
           if (const Status failure =
                   target_->Update(*txn_, pos, updated).GetStatus();
@@ -539,9 +676,11 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
                                 std::string(target_->GetSchema().Name()) +
                                 ": " + ToString(failure)));
           }
-          if (const Status reseed_status = reseed_self_counts();
-              reseed_status != Status::kSuccess) {
-            return FailWith(reseed_status);
+          if (has_self_ref_fk) {
+            if (const Status count_st = update_self_counts(old_row, updated);
+                count_st != Status::kSuccess) {
+              return FailWith(count_st);
+            }
           }
           if (!in_batch) {
             ++insertion_count;
@@ -555,8 +694,17 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
               fk_status != Status::kSuccess) {
             return FailWith(fk_status);
           }
-          if (!txn_->AddWriteSet(pos)) {
+          const bool need_intent = !txn_->HasWriteSet(pos);
+          if (need_intent && !txn_->AddWriteSet(pos)) {
             return FailWith(txn_->LastWriteSetFailureStatus());
+          }
+          Row old_row;
+          if (has_self_ref_fk) {
+            StatusOr<Row> existing = target_->Read(*txn_, pos);
+            if (!existing.HasValue()) {
+              return FailWith(existing.GetStatus());
+            }
+            old_row = existing.MoveValue();
           }
           if (const Status failure =
                   target_->Update(*txn_, pos, new_row).GetStatus();
@@ -567,9 +715,11 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
                                 std::string(target_->GetSchema().Name()) +
                                 ": " + ToString(failure)));
           }
-          if (const Status reseed_status = reseed_self_counts();
-              reseed_status != Status::kSuccess) {
-            return FailWith(reseed_status);
+          if (has_self_ref_fk) {
+            if (const Status count_st = update_self_counts(old_row, new_row);
+                count_st != Status::kSuccess) {
+              return FailWith(count_st);
+            }
           }
           if (!in_batch) {
             ++insertion_count;
@@ -604,9 +754,12 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       return FailWith(StatusError(failure.GetCode(), std::move(message)));
     }
     if (has_key) {
-      existing_keys.insert(key);
       batch_keys.insert(key);
-      existing_positions.insert_or_assign(key, inserted.Value());
+      if (const Status rec_st = record_existing_key(key, inserted.Value());
+          rec_st != Status::kSuccess) {
+        return FailWith(rec_st);
+      }
+      existing_positions[key] = inserted.Value();
     }
     const Status note_st = note_inserted_row(new_row);
     if (note_st != Status::kSuccess) {

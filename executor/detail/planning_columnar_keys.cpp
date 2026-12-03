@@ -318,24 +318,11 @@ void AppendMemcomparableVarChar(std::string_view input, std::string* output) {
 }
 
 void AppendMemcomparableDouble(double d, std::string* output) {
-  output->push_back(static_cast<char>(ValueType::kDouble));
-  uint64_t bits = 0;
-  std::memcpy(&bits, &d, sizeof(bits));
-  if (std::isnan(d)) {
-    // Every NaN is one peer: drop the sign/payload-dependent bits.
-    bits = 0x7ff8000000000000ULL;
-  }
-  if (d < 0.0) {
-    bits = ~bits;
-  }
+  // Delegate to Value's encoder so NaN ordering and -0/+0 canonicalization stay
+  // byte-for-byte identical to Row::EncodeMemcomparableFormat.
   const size_t offset = output->size();
-  AppendBigEndian(output, bits, sizeof(bits));
-  // NaN takes the non-negative flag too, exactly like
-  // Value::EncodeMemcomparableFormat: join keys and row keys must be the same
-  // bytes for the same value.
-  if (!(d < 0.0)) {
-    (*output)[offset] ^= static_cast<char>(0x80);
-  }
+  output->resize(offset + 9);
+  EncodeMemcomparableFormatDoubleTo(output->data() + offset, d);
 }
 
 void AppendMemcomparableValue(const Value& value, std::string* output) {

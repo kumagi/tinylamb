@@ -24,6 +24,7 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
+#include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -55,27 +56,25 @@ StatusOr<bool> PullStreamChunk(
     return false;
   }
   while (true) {
-    DataChunk batch;
-    ASSIGN_OR_RETURN(bool, got, src->NextBatch(ctx, &batch, max_rows));
-    if (!got || batch.Empty()) {
+    DataChunk cur;
+    ASSIGN_OR_RETURN(bool, got, src->NextBatch(ctx, &cur, max_rows));
+    if (!got || cur.Empty()) {
       *stream_eof = true;
       return false;
     }
-    bool exhausted = false;
-    DataChunk cur = std::move(batch);
     DataChunk next;
     for (const auto& op : ops) {
       if (cur.Empty()) {
         break;
       }
       next.Reset();
-      RETURN_IF_FAIL(op->Process(ctx, cur, &next, &exhausted));
+      bool op_exhausted = false;
+      RETURN_IF_FAIL(op->Process(ctx, cur, &next, &op_exhausted));
       // Swap so `next` keeps the consumed chunk's storage for the next
       // operator's `Reset` reuse path instead of moving into a husk.
       std::swap(cur, next);
-      if (exhausted) {
+      if (op_exhausted) {
         *stream_eof = true;
-        break;
       }
     }
     if (!cur.Empty()) {
@@ -86,6 +85,14 @@ StatusOr<bool> PullStreamChunk(
       return false;
     }
   }
+}
+
+StatusOr<Value> EvalSortKeyValue(const OocSortSink::KeySpec& key,
+                                 const Schema& schema, const Row& row) {
+  if (key.column_slot.has_value() && *key.column_slot < row.Count()) {
+    return row[*key.column_slot];
+  }
+  return EvalRowExpression(key.expression, schema, row);
 }
 
 void DumpStreamChain(
@@ -271,9 +278,10 @@ class OocSetOpOutputSource final : public PipelineSource {
  public:
   OocSetOpOutputSource(
       SetOperationKind op, Schema output_schema, size_t num_sources,
-      size_t width, std::vector<ValueType> common_types, SpillStore* store,
+      size_t width, std::vector<ValueType> common_types,
+      std::vector<bool> col_has_ci, SpillStore* store,
       std::optional<PartitionLeafSet> leaves, std::vector<Row> ready_rows,
-      size_t budget_bytes,
+      std::unique_ptr<SpillableStore> ready_store, size_t budget_bytes,
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard,
       std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
       std::vector<std::shared_ptr<PipelineSource>> explain_srcs)
@@ -282,9 +290,11 @@ class OocSetOpOutputSource final : public PipelineSource {
         num_sources_(num_sources),
         width_(width),
         common_types_(std::move(common_types)),
+        col_has_ci_(std::move(col_has_ci)),
         store_(store),
         leaves_(std::move(leaves)),
         ready_rows_(std::move(ready_rows)),
+        ready_store_(std::move(ready_store)),
         budget_bytes_(std::max<size_t>(16384, budget_bytes)),
         guard_(std::move(guard)),
         grant_cache_(std::move(grant_cache)),
@@ -309,6 +319,27 @@ class OocSetOpOutputSource final : public PipelineSource {
           }
         }
         continue;
+      }
+
+      if (ready_store_ != nullptr) {
+        while (out->Size() < max_rows) {
+          if (ready_store_row_idx_ >= ready_store_chunk_.Size()) {
+            ready_store_chunk_.Reset();
+            ready_store_row_idx_ = 0;
+            ASSIGN_OR_RETURN(bool, got,
+                             ready_store_->NextChunk(&ready_store_chunk_));
+            if (!got || ready_store_chunk_.Empty()) {
+              ready_store_.reset();
+              break;
+            }
+          }
+          out->Append(ready_store_chunk_.RowAt(ready_store_row_idx_),
+                      ready_store_chunk_.PositionAt(ready_store_row_idx_));
+          ++ready_store_row_idx_;
+        }
+        if (ready_store_ != nullptr || !out->Empty()) {
+          continue;
+        }
       }
 
       if (skew_pending_emits_ > 0) {
@@ -354,7 +385,11 @@ class OocSetOpOutputSource final : public PipelineSource {
         std::vector<OocSortKey> keys;
         keys.reserve(width_ + 1);
         for (size_t c = 0; c < width_; ++c) {
-          keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(c)});
+          const Collation col = (c < col_has_ci_.size() && col_has_ci_[c])
+                                    ? Collation::kCaseInsensitive
+                                    : Collation::kNone;
+          keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(c),
+                                    .collation = col});
         }
         ExternalSorter::Options opts;
         opts.spill_store = store_;
@@ -640,10 +675,14 @@ class OocSetOpOutputSource final : public PipelineSource {
   size_t num_sources_{0};
   size_t width_{0};
   std::vector<ValueType> common_types_;
+  std::vector<bool> col_has_ci_;
   SpillStore* store_{nullptr};
   std::optional<PartitionLeafSet> leaves_;
   std::vector<Row> ready_rows_;
   size_t ready_cursor_{0};
+  std::unique_ptr<SpillableStore> ready_store_;
+  DataChunk ready_store_chunk_;
+  size_t ready_store_row_idx_{0};
   size_t budget_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
@@ -828,8 +867,7 @@ Status OocMergeAppendSource::Open(PipelineContext* ctx) {
     const Row r = c.chunk.RowAt(0);
     c.cached_keys.reserve(order_keys_.size());
     for (const auto& k : order_keys_) {
-      ASSIGN_OR_RETURN(Value, kv,
-                       EvalRowExpression(k.expression, output_schema_, r));
+      ASSIGN_OR_RETURN(Value, kv, EvalSortKeyValue(k, output_schema_, r));
       c.cached_keys.push_back(std::move(kv));
     }
     RETURN_IF_FAIL(ObserveSortKeys(key_orders_, c.cached_keys));
@@ -895,8 +933,7 @@ StatusOr<bool> OocMergeAppendSource::NextBatch(PipelineContext* ctx,
     c.cached_keys.clear();
     c.cached_keys.reserve(order_keys_.size());
     for (const auto& k : order_keys_) {
-      ASSIGN_OR_RETURN(Value, kv,
-                       EvalRowExpression(k.expression, output_schema_, r));
+      ASSIGN_OR_RETURN(Value, kv, EvalSortKeyValue(k, output_schema_, r));
       c.cached_keys.push_back(std::move(kv));
     }
     RETURN_IF_FAIL(ObserveSortKeys(key_orders_, c.cached_keys));
@@ -928,6 +965,7 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
       in_mem_rows_(child_schemas.size()) {
   if (!child_schemas.empty()) {
     width_ = child_schemas[0].ColumnCount();
+    col_has_ci_.assign(*width_, false);
     common_type_status_ = InferCommonTypes(
         child_schemas.size(),
         [&](size_t i) -> const Schema& { return child_schemas[i]; },
@@ -1010,14 +1048,21 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   if (!width_.has_value()) {
     width_ = cols;
     common_types_.assign(cols, ValueType::kNull);
+    col_has_ci_.assign(cols, false);
   } else if (*width_ != cols) {
     return StatusError(StatusCode::kInvalidArgument,
                        "set operation inputs must have the same column count");
+  }
+  if (col_has_ci_.size() < cols) {
+    col_has_ci_.resize(cols, false);
   }
   for (size_t r = 0; r < input.Size(); ++r) {
     Row row = input.RowAt(r);
     for (size_t c = 0; c < cols; ++c) {
       if (!row[c].IsNull()) {
+        if (row[c].IsCaseInsensitive()) {
+          col_has_ci_[c] = true;
+        }
         const ValueType prev_type = common_types_[c];
         ASSIGN_OR_RETURN(ValueType, unified,
                          CommonSetValueType(prev_type, row[c].type));
@@ -1043,6 +1088,10 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
       row.values_.emplace_back(static_cast<int64_t>(source_idx));
       RETURN_IF_FAIL(partitioner_->AddRow(std::move(row)));
     } else {
+      if (source_idx >= in_mem_rows_.size()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "set operation source index out of range");
+      }
       mem_bytes_ += row_bytes;
       in_mem_rows_[source_idx].push_back(std::move(row));
     }
@@ -1121,26 +1170,34 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
         ready.push_back(key);
       }
     }
+    std::unique_ptr<SpillableStore> ready_store;
     if (grant_cache_.has_value()) {
       if (mem_bytes_ > ready_bytes) {
         grant_cache_->Release(mem_bytes_ - ready_bytes);
       } else if (ready_bytes > mem_bytes_) {
-        // The output rows are already resident; a failed Reserve must not be
-        // ignored, otherwise the ledger under-reports resident bytes and a
-        // later stage over-admits against the same grant. There is no spill
-        // path to fall back to at this point (the input was never spilled),
-        // so surface the budget failure instead of silently overdrafting.
         if (!grant_cache_->Reserve(ready_bytes - mem_bytes_)) {
-          return StatusError(StatusCode::kMemoryLimitExceeded,
-                             "set operation finalize output exceeds grant");
+          SpillableStore::Options sopts;
+          sopts.spill_store = &ctx->spill_store;
+          sopts.memory_budget_bytes = budget_bytes_;
+          sopts.grant = &ctx->grant;
+          sopts.force_spill = true;
+          ready_store = std::make_unique<SpillableStore>(sopts);
+          for (Row& rr : ready) {
+            RETURN_IF_FAIL(ready_store->AppendRow(std::move(rr)));
+          }
+          RETURN_IF_FAIL(ready_store->Seal());
+          RETURN_IF_FAIL(ready_store->ResetCursor());
+          std::vector<Row>().swap(ready);
+          grant_cache_->ReleaseAll();
         }
       }
     }
     mem_bytes_ = 0;
     return std::make_shared<OocSetOpOutputSource>(
-        operation_, output_schema_, num_sources_, w, common_types_, nullptr,
-        std::nullopt, std::move(ready), budget_bytes_,
-        std::move(consumer_guard_), std::move(grant_cache_), explain_sources_);
+        operation_, output_schema_, num_sources_, w, common_types_, col_has_ci_,
+        nullptr, std::nullopt, std::move(ready), std::move(ready_store),
+        budget_bytes_, std::move(consumer_guard_), std::move(grant_cache_),
+        explain_sources_);
   }
 
   PartitionLeafSet leaves;
@@ -1176,9 +1233,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     leaves = std::move(re_leaves);
   }
   return std::make_shared<OocSetOpOutputSource>(
-      operation_, output_schema_, num_sources_, w, common_types_,
-      &ctx->spill_store, std::move(leaves), std::vector<Row>{}, budget_bytes_,
-      std::move(consumer_guard_), std::move(grant_cache_), explain_sources_);
+      operation_, output_schema_, num_sources_, w, common_types_, col_has_ci_,
+      &ctx->spill_store, std::move(leaves), std::vector<Row>{}, nullptr,
+      budget_bytes_, std::move(consumer_guard_), std::move(grant_cache_),
+      explain_sources_);
 }
 
 void OocSetOpCoordinator::DumpExplain(std::ostream& out, int indent) const {
@@ -1265,7 +1323,7 @@ StatusOr<Row> IncrementalSortSource::ExtractPrefix(const Row& row) {
   std::vector<Value> vals;
   vals.reserve(prefix_keys_.size());
   for (const auto& k : prefix_keys_) {
-    ASSIGN_OR_RETURN(Value, kv, EvalRowExpression(k.expression, schema_, row));
+    ASSIGN_OR_RETURN(Value, kv, EvalSortKeyValue(k, schema_, row));
     vals.push_back(std::move(kv));
   }
   RETURN_IF_FAIL(ObserveSortKeys(prefix_orders_, vals));
@@ -1283,8 +1341,14 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
   const size_t max_slot = std::numeric_limits<slot_t>::max();
   for (size_t i = 0; i < suffix_keys_.size(); ++i) {
     int off = -1;
-    if (suffix_keys_[i].expression &&
-        suffix_keys_[i].expression->Type() == TypeTag::kColumnValue) {
+    if (suffix_keys_[i].column_slot.has_value()) {
+      if (*suffix_keys_[i].column_slot >= base_cols) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "sort key column index out of range");
+      }
+      off = static_cast<int>(*suffix_keys_[i].column_slot);
+    } else if (suffix_keys_[i].expression &&
+               suffix_keys_[i].expression->Type() == TypeTag::kColumnValue) {
       off = schema_.Offset(
           suffix_keys_[i].expression->AsColumnValue().GetColumnName());
     }
@@ -1975,11 +2039,14 @@ Status OocMultiIndexCoveringSource::Open(PipelineContext* ctx) {
   held.reserve(roots.size());
   for (const page_id_t root : roots) {
     if (txn_->txn_.IndexKeysMayBeStale(root)) {
+      held.clear();
       RETURN_IF_FAIL(BuildFallbackScan(ctx));
       return fallback_source_->Open(ctx);
     }
     auto guard = txn_->txn_.AcquireIndexReadGuard(root);
     if (txn_->txn_.IndexKeysMayBeStale(root)) {
+      guard = {};
+      held.clear();
       RETURN_IF_FAIL(BuildFallbackScan(ctx));
       return fallback_source_->Open(ctx);
     }

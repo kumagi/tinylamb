@@ -81,9 +81,7 @@ AggregationExecutor::AggregationExecutor(
           input_schema_.GetColumn(static_cast<size_t>(offset)).Type() ==
               ValueType::kInt64 &&
           !input_schema_.GetColumn(static_cast<size_t>(offset)).IsUnsigned() &&
-          BytecodeEnabled() &&
-          aggregate.Child()->AsColumnValue().GetColumnName().name.find(
-              "uint64") == std::string::npos) {
+          BytecodeEnabled()) {
         jit_sum_eligible_ = true;
         jit_sum_column_ = static_cast<uint16_t>(offset);
       }
@@ -173,6 +171,7 @@ bool AggregationExecutor::Execute(Row* dst) {
   if (jit_sum_eligible_) {
     int64_t total = 0;
     bool any = false;
+    std::optional<Value> fallback_sum;
     while (child_->NextBatch(&input_batch_) != 0) {
       if (const Status ts = Transaction::CheckThreadStatementTimeout();
           ts != Status::kSuccess) {
@@ -180,6 +179,10 @@ bool AggregationExecutor::Execute(Row* dst) {
       }
       rows_seen_ += input_batch_.Size();
       input_rows_ += input_batch_.Size();
+      if (jit_sum_column_ >= input_batch_.ColumnCount()) {
+        return FailWith(StatusError(StatusCode::kInvalidArgument,
+                                    "input batch missing SUM column"));
+      }
       if (!jit_attempted_ && rows_seen_ >= jit_threshold_rows_) {
         jit_attempted_ = true;
         // Prefer the overflow-checked kernel so a single huge batch throws
@@ -197,7 +200,7 @@ bool AggregationExecutor::Execute(Row* dst) {
       const ColumnVector& column = input_batch_.ColumnAt(jit_sum_column_);
       const ZoneMap& sum_zone = input_batch_.ZoneMapAt(jit_sum_column_);
       const bool valid_int_layout =
-          input_batch_.HasLayout(input_schema_) &&
+          !fallback_sum.has_value() && input_batch_.HasLayout(input_schema_) &&
           column.Type() == ValueType::kInt64 && !column.IsUnsigned() &&
           !column.IsHeterogeneous() && sum_zone.Initialized();
       if (valid_int_layout && sum_zone.ValueCount() == 0) {
@@ -257,7 +260,9 @@ bool AggregationExecutor::Execute(Row* dst) {
         }
         any = any || column.Size() != 0;
         ++jit_batches_;
-      } else {
+      } else if (!fallback_sum.has_value() &&
+                 column.Type() == ValueType::kInt64 && !column.IsUnsigned() &&
+                 !column.IsHeterogeneous()) {
         for (size_t row = 0; row < column.Size(); ++row) {
           if (column.IsNull(row)) {
             continue;
@@ -270,12 +275,46 @@ bool AggregationExecutor::Execute(Row* dst) {
           }
           any = true;
         }
+      } else {
+        if (!fallback_sum.has_value()) {
+          fallback_sum = any ? Value(total) : Value();
+        }
+        for (size_t row = 0; row < column.Size(); ++row) {
+          if (column.IsNull(row)) {
+            continue;
+          }
+          const Value val = column.ValueAt(row);
+          if (val.type != ValueType::kInt64 && val.type != ValueType::kDouble) {
+            return FailWith(StatusError(StatusCode::kInvalidArgument,
+                                        "numeric value required"));
+          }
+          if (fallback_sum->IsNull()) {
+            *fallback_sum = val;
+          } else if (val.type == ValueType::kDouble &&
+                     fallback_sum->type == ValueType::kDouble) {
+            StatusOr<double> next = relational_detail::CheckedDoubleSumAdd(
+                fallback_sum->value.double_value, val.value.double_value);
+            if (!next.HasValue()) {
+              return FailWith(next.GetStatus());
+            }
+            *fallback_sum = Value(next.Value());
+          } else {
+            StatusOr<Value> next =
+                fallback_sum->TryArithmetic(val, BinaryOperation::kAdd);
+            if (!next.HasValue()) {
+              return FailWith(next.GetStatus());
+            }
+            *fallback_sum = next.MoveValue();
+          }
+          any = true;
+        }
       }
     }
     if (FailWithChildOf(*child_)) {
       return false;
     }
-    *dst = Row({any ? Value(total) : Value()});
+    *dst = Row({fallback_sum.has_value() ? *fallback_sum
+                                         : (any ? Value(total) : Value())});
     executed_ = true;
     return true;
   }
@@ -1161,9 +1200,11 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
     const ColumnVector* column = &chunk.ColumnAt(input.column);
     bound_columns[i] = column;
     const ValueType actual = column->Type();
-    // An all-null kNull column contributes nothing, which matches the
-    // generic path; anything else unexpected defers to the generic loop.
-    if (actual != input.type && actual != ValueType::kNull) {
+    // Heterogeneous columns store mixed types under type_ == kNull and must
+    // defer to the generic per-row path; only a genuine all-null kNull column
+    // can be skipped cleanly.
+    if (column->IsHeterogeneous() ||
+        (actual != input.type && actual != ValueType::kNull)) {
       return false;
     }
   }
@@ -1259,6 +1300,77 @@ bool AggregationExecutor::AccumulateTypedBatch(std::vector<Value>* results,
         case AggregationType::kMax:
           // Constant argument: the result is the constant itself.
           (*results)[i] = constant;
+          break;
+        case AggregationType::kBitAnd:
+          if (rows > 0) {
+            const auto bits = static_cast<uint64_t>(constant.value.int_value);
+            if ((*results)[i].IsNull()) {
+              (*results)[i] = constant;
+            } else {
+              const auto acc =
+                  static_cast<uint64_t>((*results)[i].value.int_value) & bits;
+              Value v(static_cast<int64_t>(acc));
+              if (constant.IsUnsigned()) {
+                v = v.WithUnsigned();
+              }
+              (*results)[i] = v;
+            }
+          }
+          break;
+        case AggregationType::kBitOr:
+          if (rows > 0) {
+            const auto bits = static_cast<uint64_t>(constant.value.int_value);
+            if ((*results)[i].IsNull()) {
+              (*results)[i] = constant;
+            } else {
+              const auto acc =
+                  static_cast<uint64_t>((*results)[i].value.int_value) | bits;
+              Value v(static_cast<int64_t>(acc));
+              if (constant.IsUnsigned()) {
+                v = v.WithUnsigned();
+              }
+              (*results)[i] = v;
+            }
+          }
+          break;
+        case AggregationType::kBitXor:
+          if (rows > 0) {
+            const uint64_t bits =
+                (rows & 1U) != 0
+                    ? static_cast<uint64_t>(constant.value.int_value)
+                    : uint64_t{0};
+            if ((*results)[i].IsNull()) {
+              Value v(static_cast<int64_t>(bits));
+              if (constant.IsUnsigned()) {
+                v = v.WithUnsigned();
+              }
+              (*results)[i] = v;
+            } else {
+              const auto acc =
+                  static_cast<uint64_t>((*results)[i].value.int_value) ^ bits;
+              Value v(static_cast<int64_t>(acc));
+              if (constant.IsUnsigned()) {
+                v = v.WithUnsigned();
+              }
+              (*results)[i] = v;
+            }
+          }
+          break;
+        case AggregationType::kLogicalAnd:
+          if (rows > 0) {
+            if ((*results)[i].IsNull() || !constant.Truthy()) {
+              (*results)[i] =
+                  Value(constant.Truthy() ? int64_t{1} : int64_t{0});
+            }
+          }
+          break;
+        case AggregationType::kLogicalOr:
+          if (rows > 0) {
+            if ((*results)[i].IsNull() || constant.Truthy()) {
+              (*results)[i] =
+                  Value(constant.Truthy() ? int64_t{1} : int64_t{0});
+            }
+          }
           break;
         default:
           // Non-typed aggregate kinds are handled by the generic path.
@@ -1854,17 +1966,18 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
           }
           case AggregationType::kLogicalAnd:
             if (!val.IsNull()) {
-              if (results[i].IsNull()) {
-                results[i] =
-                    Value(val.value.int_value != 0 ? int64_t{1} : int64_t{0});
-              } else if (val.value.int_value == 0) {
-                results[i] = Value(int64_t{0});
+              const int64_t b = val.Truthy() ? int64_t{1} : int64_t{0};
+              if (results[i].IsNull() || b == 0) {
+                results[i] = Value(b);
               }
             }
             break;
           case AggregationType::kLogicalOr:
-            if (!val.IsNull() && val.value.int_value != 0) {
-              results[i] = Value(int64_t{1});
+            if (!val.IsNull()) {
+              const int64_t b = val.Truthy() ? int64_t{1} : int64_t{0};
+              if (results[i].IsNull() || b != 0) {
+                results[i] = Value(b);
+              }
             }
             break;
           default:

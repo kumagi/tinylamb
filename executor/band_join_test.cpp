@@ -616,4 +616,28 @@ TEST(BandJoinTest, PostingJoinsTwoSidedBandAndSemiAntiBounds) {
   }
 }
 
+TEST(BandJoinTest, PostingBandJoinPreservesSignedOverflowError) {
+  const Schema combined = IntSchema("l", "x") + IntSchema("r", "x");
+  Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                          BinaryOperation::kLessThan,
+                          ColumnValueExp(ColumnName("r", "x"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          ColumnValueExp(ColumnName("r", "x")),
+          BinaryOperation::kLessThanEquals,
+          BinaryExpressionExp(
+              ColumnValueExp(ColumnName("l", "x")), BinaryOperation::kAdd,
+              ConstantValueExp(Value(std::numeric_limits<int64_t>::max())))));
+  BandJoin join(Source({Row({Value(int64_t{1})})}), {0},
+                Source({Row({Value(int64_t{2})})}), {0},
+                BinaryOperation::kLessThan, pred, combined, JoinKind::kInner, 1,
+                1, combined);
+
+  const std::vector<Row> output = Drain(&join);
+
+  EXPECT_TRUE(output.empty());
+  EXPECT_EQ(join.GetStatus(), Status::kInvalidArgument);
+}
+
 }  // namespace tinylamb

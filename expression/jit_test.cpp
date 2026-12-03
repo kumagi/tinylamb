@@ -434,8 +434,9 @@ TEST(JitTest, JitDenseSplitRadixAgg_ExtractScatterAccum) {
   constexpr uint8_t kMaxShift = JitDenseSplitRadixAgg::kMaxPartShift;
   EXPECT_TRUE(JitDenseSplitRadixAgg::CompileScatter(kMaxShift).has_value());
   EXPECT_TRUE(JitDenseSplitRadixAgg::CompileExtract({
-                  .part_shift = kMaxShift,
-              }).has_value());
+                                                        .part_shift = kMaxShift,
+                                                    })
+                  .has_value());
 
   // 2 parts * 4 local gids/part = 8 total gids (r_card=4, pk0_card=2).
   // jk_min = 10, key_to_rsubgid: [0, UINT32_MAX, 2, 3] (10->0, 11->skip, 12->2,
@@ -471,12 +472,12 @@ TEST(JitTest, JitDenseSplitRadixAgg_ExtractScatterAccum) {
   std::array<uint32_t, 2> hist{0, 0};
 
   // Empty count = 0 check.
-  EXPECT_EQ(ext_mul_program.Run(0, 8, sel.data(), jk_vals.data(), jk_nulls.data(), 10,
-                         key_to_r.size(), key_to_r.data(), pk0_vals.data(),
-                         pk0_nulls.data(), 100, pk0_lut.size(), pk0_lut.data(),
-                         2, v0.data(), n0.data(), v1.data(), n1.data(), nullptr,
-                         nullptr, nullptr, nullptr, 1.0, out_tg.data(),
-                         out_v.data(), hist),
+  EXPECT_EQ(ext_mul_program.Run(
+                0, 8, sel.data(), jk_vals.data(), jk_nulls.data(), 10,
+                key_to_r.size(), key_to_r.data(), pk0_vals.data(),
+                pk0_nulls.data(), 100, pk0_lut.size(), pk0_lut.data(), 2,
+                v0.data(), n0.data(), v1.data(), n1.data(), nullptr, nullptr,
+                nullptr, nullptr, 1.0, out_tg.data(), out_v.data(), hist),
             0U);
 
   const auto run_selected = [&](std::span<const uint32_t> selected,
@@ -484,9 +485,9 @@ TEST(JitTest, JitDenseSplitRadixAgg_ExtractScatterAccum) {
     return ext_mul_program.Run(
         static_cast<uint32_t>(selected.size()), 8, selected.data(),
         jk_vals.data(), jk_nulls.data(), 10, key_to_r.size(), key_to_r.data(),
-        pk0_vals.data(), pk0_nulls.data(), 100, pk0_lut.size(), pk0_lut.data(), 2,
-        v0.data(), n0.data(), v1.data(), n1.data(), nullptr, nullptr, nullptr,
-        nullptr, 1.0, out_tg.data(), out_v.data(), histogram);
+        pk0_vals.data(), pk0_nulls.data(), 100, pk0_lut.size(), pk0_lut.data(),
+        2, v0.data(), n0.data(), v1.data(), n1.data(), nullptr, nullptr,
+        nullptr, nullptr, 1.0, out_tg.data(), out_v.data(), histogram);
   };
   const std::array<uint32_t, 1> invalid_row{8};
   const std::array<uint32_t, 1> row_in_second_partition{3};
@@ -554,13 +555,13 @@ TEST(JitTest, JitDenseSplitRadixAgg_ExtractScatterAccum) {
   std::vector<uint32_t> c_tg(1);
   std::vector<double> c_val(1);
   std::array<uint32_t, 2> c_hist{0, 0};
-  ASSERT_EQ(
-      ext_coal_program.Run(1, 1, nullptr, c_jk.data(), nullptr, 10, key_to_r.size(),
-                    key_to_r.data(), c_pk.data(), nullptr, 100, pk0_lut.size(),
-                    pk0_lut.data(), 2, c_v0.data(), c_n0.data(), c_v1.data(),
-                    c_n1.data(), nullptr, nullptr, nullptr, nullptr, 1.0,
-                    c_tg.data(), c_val.data(), c_hist),
-      1U);
+  ASSERT_EQ(ext_coal_program.Run(
+                1, 1, nullptr, c_jk.data(), nullptr, 10, key_to_r.size(),
+                key_to_r.data(), c_pk.data(), nullptr, 100, pk0_lut.size(),
+                pk0_lut.data(), 2, c_v0.data(), c_n0.data(), c_v1.data(),
+                c_n1.data(), nullptr, nullptr, nullptr, nullptr, 1.0,
+                c_tg.data(), c_val.data(), c_hist),
+            1U);
   EXPECT_EQ(c_tg[0], 1U);  // sign bit NOT set for COALESCE
   EXPECT_DOUBLE_EQ(c_val[0], 0.0);
 
@@ -1020,17 +1021,16 @@ TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
 
   const std::vector<int64_t> a_zero(16, 0);
   const std::vector<int64_t> b_any(16, 42);
-  const std::array<JitColumnInput, 2> cols_zero{
-      {{.values = a_zero.data(),
-        .has_nulls = false,
-        .has_bounds = true,
-        .min_value = 0,
-        .max_value = 0},
-       {.values = b_any.data(),
-        .has_nulls = false,
-        .has_bounds = true,
-        .min_value = 42,
-        .max_value = 42}}};
+  const std::array<JitColumnInput, 2> cols_zero{{{.values = a_zero.data(),
+                                                  .has_nulls = false,
+                                                  .has_bounds = true,
+                                                  .min_value = 0,
+                                                  .max_value = 0},
+                                                 {.values = b_any.data(),
+                                                  .has_nulls = false,
+                                                  .has_bounds = true,
+                                                  .min_value = 42,
+                                                  .max_value = 42}}};
   EXPECT_TRUE(prog->ProveOverflowFree(cols_zero));
   std::vector<uint8_t> keep(16, 1);
   bool used_unchecked = false;
@@ -1042,17 +1042,16 @@ TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
 
   // When `a` may be either 0 or 1, the fallthrough edge IS reachable, so
   // `b % a` cannot be proved overflow-free.
-  const std::array<JitColumnInput, 2> cols_mixed{
-      {{.values = a_zero.data(),
-        .has_nulls = false,
-        .has_bounds = true,
-        .min_value = 0,
-        .max_value = 1},
-       {.values = b_any.data(),
-        .has_nulls = false,
-        .has_bounds = true,
-        .min_value = 42,
-        .max_value = 42}}};
+  const std::array<JitColumnInput, 2> cols_mixed{{{.values = a_zero.data(),
+                                                   .has_nulls = false,
+                                                   .has_bounds = true,
+                                                   .min_value = 0,
+                                                   .max_value = 1},
+                                                  {.values = b_any.data(),
+                                                   .has_nulls = false,
+                                                   .has_bounds = true,
+                                                   .min_value = 42,
+                                                   .max_value = 42}}};
   EXPECT_FALSE(prog->ProveOverflowFree(cols_mixed));
 
   // 2. PrefixKernels.SignedSum.PeakEnvelope & TwoEntryChecks:
@@ -1087,6 +1086,83 @@ TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
   EXPECT_EQ(UnpackCorrelatedDelta48x16(p1),
             (std::pair<int64_t, int64_t>{big_base, big_base - 123}));
   EXPECT_FALSE(TryPackCorrelatedDelta48x16(100, 100 + 32768, &p1));
+}
+
+TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  const Expression neg_safe = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))),
+        UnaryExpressionExp(ColumnValueExp("x"), UnaryOperation::kMinus)}},
+      ConstantValueExp(Value(int64_t{0})));
+  const auto bc = BytecodeCompiler::Compile(neg_safe, schema);
+  ASSERT_TRUE(bc.has_value());
+  auto jit = JitBranchlessProgram::Compile(*bc, schema);
+  if (!jit) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  const std::vector<int64_t> xs = {std::numeric_limits<int64_t>::min(), 5};
+  const std::array<JitColumnInput, 1> cols{{{.values = xs.data()}}};
+  std::vector<int64_t> out(2, 0);
+  std::vector<uint8_t> nulls(2, 0);
+  bool any_null = false;
+  ASSERT_TRUE(jit->Evaluate(cols, 2, out.data(), nulls.data(), &any_null));
+  EXPECT_EQ(out[0], 0);
+  EXPECT_EQ(out[1], -5);
+
+  const Schema dschema("ds", {Column("d", ValueType::kDouble)});
+  const Expression in_expr = InExpressionExp(
+      ColumnValueExp("d"),
+      {ConstantValueExp(Value(1.0)), ConstantValueExp(Value(2.0))});
+  const auto d_bc = BytecodeCompiler::Compile(in_expr, dschema);
+  if (d_bc.has_value()) {
+    EXPECT_FALSE(JitBranchlessProgram::Compile(*d_bc, dschema).has_value());
+  }
+}
+
+TEST(JitTest, KernelAndDenseSplitRadixAggAndPackedProbeCoverBranches) {
+  auto masked_sum = JitInt64Kernels::CompileMaskedSum();
+  auto kernels =
+      JitInt64Kernels::CompileFilterHashProbe(BinaryOperation::kGreaterThan);
+  if (!masked_sum || !kernels) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  const std::vector<int64_t> vals = {10, 20, 30, 40, 5, 6, 7, 8, 9, 10};
+  const std::vector<uint8_t> null_mask = {0, 1, 0, 1, 0, 0, 0, 0, 0, 1};
+  const std::vector<int64_t> keys = {1, 2, 1, 2, 1, 2, 1, 2, 1, 2};
+  std::vector<size_t> heads = {0, 1, 2, 3};
+  std::vector<int64_t> slot_keys = {0, 1, 0, 2};
+  uint64_t cursor = 0;
+  size_t matched_row = 0;
+  size_t accepted = 0;
+  size_t head = kernels->FilterHashProbe(vals.data(), keys.data(), vals.size(),
+                                         9, heads.data(), slot_keys.data(), 3,
+                                         &cursor, &matched_row, &accepted);
+  EXPECT_NE(head, SIZE_MAX);
+
+  for (const auto op : {JitDenseSplitRadixAgg::ExprOp::kColDouble,
+                        JitDenseSplitRadixAgg::ExprOp::kColInt64,
+                        JitDenseSplitRadixAgg::ExprOp::kSubDouble,
+                        JitDenseSplitRadixAgg::ExprOp::kAddDouble,
+                        JitDenseSplitRadixAgg::ExprOp::kSubDivConst,
+                        JitDenseSplitRadixAgg::ExprOp::kSubSubAddDivConst,
+                        JitDenseSplitRadixAgg::ExprOp::kMulDoubleInt,
+                        JitDenseSplitRadixAgg::ExprOp::kCoalesceMulZero,
+                        JitDenseSplitRadixAgg::ExprOp::kMulDoubleDouble,
+                        JitDenseSplitRadixAgg::ExprOp::kCoalesceMulDoubleZero,
+                        JitDenseSplitRadixAgg::ExprOp::kMulIntInt,
+                        JitDenseSplitRadixAgg::ExprOp::kCoalesceMulIntZero}) {
+    JitDenseSplitRadixAgg::ExtractSpec spec;
+    spec.op = op;
+    spec.part_shift = 2;
+    spec.val_null_mask = 0x3;
+    auto ext = JitDenseSplitRadixAgg::CompileExtract(spec);
+    EXPECT_TRUE(ext.has_value());
+  }
+  auto scatter = JitDenseSplitRadixAgg::CompileScatter(2);
+  auto accum = JitDenseSplitRadixAgg::CompileAccum(true, true);
+  EXPECT_TRUE(scatter.has_value());
+  EXPECT_TRUE(accum.has_value());
 }
 
 }  // namespace tinylamb

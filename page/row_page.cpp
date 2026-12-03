@@ -249,21 +249,27 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
   if (head.Value() != prev_row) {
     return Status::kConflicts;
   }
+  const size_t prev_hole =
+      pos.slot < hole_sizes_.size() ? hole_sizes_[pos.slot] : 0;
+  const auto restore_hole_reservation = [&]() {
+    if (pos.slot < hole_sizes_.size()) {
+      hole_sizes_[pos.slot] = prev_hole;
+    }
+  };
   RETURN_IF_FAIL(UpdateRow(pos.slot, record));
   const Status reg_status = txn.RegisterVersionWrite(pos, prev_row, record);
   if (reg_status != Status::kSuccess) {
     const Status rollback = UpdateRow(pos.slot, prev_row);
-    const bool cancel_ok = txn.CancelStagedVersion(pos);
+    restore_hole_reservation();
+    // RegisterVersionWrite failed before marking pending->staged = true, so
+    // ReleaseWriteIntent cleanly drops the unstaged intent instead of
+    // CancelStagedVersion turning the error into kCorrupt.
+    txn.ReleaseWriteIntent(pos);
     txn.MarkFailed();
     if (rollback != Status::kSuccess) {
       // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial for
       // this type
       return rollback;
-    }
-    if (!cancel_ok) {
-      return StatusError(
-          StatusCode::kCorrupt,
-          "failed to cancel staged MVCC version on register error");
     }
     return reg_status;
   }
@@ -272,6 +278,7 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
     // Report a rollback failure rather than hiding it: otherwise the page
     // keeps the new image while the caller only sees the WAL error.
     const Status rollback = UpdateRow(pos.slot, prev_row);
+    restore_hole_reservation();
     const bool cancel_ok = txn.CancelStagedVersion(pos);
     txn.MarkFailed();
     if (rollback != Status::kSuccess) {

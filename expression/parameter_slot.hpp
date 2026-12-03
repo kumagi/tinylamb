@@ -389,7 +389,22 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       return ll.Parameters() == rl.Parameters() &&
              SameQuerySubtrees(ll.Body(), rl.Body());
     }
-    case TypeTag::kConstantValue:
+    case TypeTag::kConstantValue: {
+      const auto* left_slot = dynamic_cast<const ParameterSlot*>(left.get());
+      const auto* right_slot = dynamic_cast<const ParameterSlot*>(right.get());
+      if (left_slot != nullptr || right_slot != nullptr) {
+        return left_slot != nullptr && right_slot != nullptr &&
+               left_slot->Index() == right_slot->Index();
+      }
+      const auto& lc = left->AsConstantValue();
+      const auto& rc = right->AsConstantValue();
+      const Value& lv = lc.GetValue();
+      const Value& rv = rc.GetValue();
+      return lc.GetTextDomain() == rc.GetTextDomain() && lv.type == rv.type &&
+             lv.IsUnsigned() == rv.IsUnsigned() &&
+             lv.IsInterval() == rv.IsInterval() &&
+             lv.Collation() == rv.Collation();
+    }
     case TypeTag::kColumnValue:
     case TypeTag::kIntervalExp:
       return true;
@@ -410,22 +425,6 @@ inline bool SamePrintedExpression(const Expression& left,
   }
   if (!left || !right || left->Type() != right->Type()) {
     return false;
-  }
-  if (left->Type() == TypeTag::kConstantValue) {
-    const auto* left_slot = dynamic_cast<const ParameterSlot*>(left.get());
-    const auto* right_slot = dynamic_cast<const ParameterSlot*>(right.get());
-    if (left_slot != nullptr || right_slot != nullptr) {
-      return left_slot != nullptr && right_slot != nullptr &&
-             left_slot->Index() == right_slot->Index();
-    }
-    // ToString() deliberately omits the logical text domain, but a STRING
-    // literal and a TIMESTAMP literal can carry the identical VARCHAR value.
-    // Two such constants are not interchangeable to rewrite rules, so keep
-    // them distinct in the printed-equivalence key.
-    if (left->AsConstantValue().GetTextDomain() !=
-        right->AsConstantValue().GetTextDomain()) {
-      return false;
-    }
   }
   return left->ToString() == right->ToString() &&
          SameQuerySubtrees(left, right);

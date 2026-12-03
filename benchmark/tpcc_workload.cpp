@@ -480,7 +480,7 @@ Status TpccWorkload::Initialize(Database& database, const TpccScale& scale,
     return status;
   }
 
-  auto open_tables = [&](TransactionContext & context)
+  auto open_tables = [&](TransactionContext& context)
                          ->StatusOr<std::array<std::shared_ptr<Table>,
                                                kTpccTables.size()>> {
     std::array<std::shared_ptr<Table>, kTpccTables.size()> tables;

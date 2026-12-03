@@ -40,32 +40,44 @@ StatusOr<Value> CoerceTo(const Value& value, ValueType type) {
 StatusOr<Value> MergeAppendExecutor::KeyValue(
     const Head& head, const SortExecutor::Key& key) const {
   Value value;
-  if (key.expression->Type() == TypeTag::kColumnValue) {
-    const ColumnName& column = key.expression->AsColumnValue().GetColumnName();
-    const int child_offset = schemas_[head.source].Offset(column);
-    if (child_offset >= 0 &&
-        static_cast<size_t>(child_offset) < head.row.values_.size()) {
-      value = head.row.values_[static_cast<size_t>(child_offset)];
-    } else {
-      const int output_offset = output_schema_.Offset(column);
-      if (output_offset < 0 ||
-          static_cast<size_t>(output_offset) >= head.row.values_.size()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "merge append ordering column not found");
-      }
-      value = head.row.values_[static_cast<size_t>(output_offset)];
-    }
-  } else {
-    ASSIGN_OR_RETURN(
-        Value, computed,
-        (key.expression->TryEvaluate(head.row, schemas_[head.source])));
-    value = std::move(computed);
-  }
   const int output_offset =
       key.expression->Type() == TypeTag::kColumnValue
           ? output_schema_.Offset(
                 key.expression->AsColumnValue().GetColumnName())
           : -1;
+  if (key.expression->Type() == TypeTag::kColumnValue) {
+    const ColumnName& column = key.expression->AsColumnValue().GetColumnName();
+    if (output_offset >= 0 &&
+        static_cast<size_t>(output_offset) < head.row.values_.size()) {
+      value = head.row.values_[static_cast<size_t>(output_offset)];
+    } else {
+      const int child_offset = schemas_[head.source].Offset(column);
+      if (child_offset < 0 ||
+          static_cast<size_t>(child_offset) >= head.row.values_.size()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "merge append ordering column not found");
+      }
+      value = head.row.values_[static_cast<size_t>(child_offset)];
+    }
+  } else {
+    if (output_schema_.ColumnCount() == head.row.values_.size()) {
+      StatusOr<Value> computed =
+          key.expression->TryEvaluate(head.row, output_schema_);
+      if (computed.HasValue()) {
+        value = computed.MoveValue();
+      } else {
+        ASSIGN_OR_RETURN(
+            Value, fallback,
+            (key.expression->TryEvaluate(head.row, schemas_[head.source])));
+        value = std::move(fallback);
+      }
+    } else {
+      ASSIGN_OR_RETURN(
+          Value, computed,
+          (key.expression->TryEvaluate(head.row, schemas_[head.source])));
+      value = std::move(computed);
+    }
+  }
   if (output_offset >= 0 &&
       std::cmp_less(output_offset, output_schema_.ColumnCount())) {
     ASSIGN_OR_RETURN(
@@ -212,7 +224,7 @@ void MergeAppendExecutor::Dump(std::ostream& output, int indent) const {
     output << (keys_[i].expression ? keys_[i].expression->ToString()
                                    : std::string("?"))
            << (keys_[i].ascending ? " ASC" : " DESC");
-    if (keys_[i].nulls_first) {
+    if (key_orders_[i].NullsFirst()) {
       output << " NULLS FIRST";
     } else {
       output << " NULLS LAST";

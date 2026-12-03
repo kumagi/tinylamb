@@ -44,8 +44,8 @@ size_t ValuesExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           break;
         }
       }
-      Column& col = cols.emplace_back("", (sample != nullptr) ? sample->type
-                                                 : ValueType::kNull);
+      Column& col = cols.emplace_back(
+          "", (sample != nullptr) ? sample->type : ValueType::kNull);
       if (sample != nullptr) {
         col.SetUnsigned(sample->IsUnsigned());
         col.SetInterval(sample->IsInterval());

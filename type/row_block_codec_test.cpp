@@ -227,5 +227,54 @@ TEST(RowBlockCodecTest, RejectsHugeRowCountAndOversizedPayloadWithoutOom) {
   }
 }
 
+TEST(RowBlockCodecTest, MemoryEstimationAndSpillArgumentValidation) {
+  std::vector<Value> reserved_elems;
+  reserved_elems.reserve(8);
+  reserved_elems.emplace_back(int64_t{1});
+  reserved_elems.emplace_back("abc");
+  Value arr = Value::Array(std::move(reserved_elems), "INT64");
+  EXPECT_GT(EstimateValueMemoryBytes(arr), sizeof(Value));
+
+  Value v("retained_long_payload");
+  v = Value(int64_t{7});
+  EXPECT_GT(EstimateValueMemoryBytes(v), sizeof(Value));
+  EXPECT_GT(EstimateRowMemoryBytes(Row({v, arr, Value()})), sizeof(Row));
+
+  std::string dst;
+  EXPECT_EQ(EncodeSpillValue(v, nullptr).GetCode(),
+            StatusCode::kInvalidArgument);
+  std::string_view src;
+  EXPECT_EQ(DecodeSpillValue(nullptr).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(EncodeSpillRow(Row(), nullptr).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(DecodeSpillRow(nullptr).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(EncodeRowBlock({}, nullptr).GetCode(),
+            StatusCode::kInvalidArgument);
+  std::vector<Row> rows;
+  EXPECT_EQ(DecodeRowBlock(nullptr, &rows).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(DecodeRowBlock(&src, nullptr).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(WriteRowBlock(nullptr, {}).GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(ReadRowBlock(nullptr, &rows).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+
+  EXPECT_EQ(EncodeSpillValue(arr, &dst), Status::kSuccess);
+  std::string_view arr_sv(dst);
+  EXPECT_EQ(DecodeSpillValue(&arr_sv, /*max_depth=*/0).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+
+  Value oob_date;
+  oob_date.type = ValueType::kDate;
+  oob_date.value.int_value = 999999999LL;
+  std::string bad_date_buf;
+  EXPECT_EQ(EncodeSpillValue(oob_date, &bad_date_buf), Status::kSuccess);
+  std::string_view bad_date_sv(bad_date_buf);
+  EXPECT_EQ(DecodeSpillValue(&bad_date_sv).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+}
+
 }  // namespace
 }  // namespace tinylamb

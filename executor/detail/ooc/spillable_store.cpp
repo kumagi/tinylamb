@@ -17,7 +17,7 @@ SpillableStore::SpillableStore(Options options)
     : options_(options),
       spill_store_alive_(options_.spill_store != nullptr
                              ? options_.spill_store->LifetimeToken()
-                             : std::weak_ptr<const bool>{}) {
+                             : SpillStore::LifetimeTokenHandle{}) {
   if (options_.grant != nullptr) {
     consumer_guard_.emplace(options_.grant);
     const size_t refill =
@@ -338,6 +338,9 @@ Status SpillableStore::Seal() {
     // T3462: shrink_to_fit can throw bad_alloc across the Status boundary;
     // swap-with-empty frees the capacity without allocating (T2060 idiom).
     std::string().swap(scratch_codec_);
+  }
+  if (grant_cache_.has_value()) {
+    grant_cache_->FlushUnusedCache();
   }
   sealed_ = true;
   mem_cursor_idx_ = 0;

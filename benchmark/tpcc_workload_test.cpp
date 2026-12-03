@@ -637,7 +637,7 @@ TEST_F(TpccWorkloadTest, InitializeTwiceRejectsExistingSchema) {
   // the schema already exists, and the partial schema transaction aborts.
   std::string second_error;
   EXPECT_EQ(TpccWorkload::Initialize(*database_, scale, &second_error),
-            Status::kConflicts);
+            Status::kAlreadyExists);
   EXPECT_FALSE(second_error.empty());
 }
 

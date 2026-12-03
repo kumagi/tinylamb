@@ -691,5 +691,22 @@ TEST(RuntimeFilterTest, BatchedObservationsPreserveMembershipAndOverflow) {
   }
 }
 
+TEST(RuntimeFilterTest, SparseWideSpanSkipsOversizedDenseBitmap) {
+  RuntimeFilterBuilder builder;
+  for (int64_t i = 0; i < 65; ++i) {
+    builder.Observe(i);
+  }
+  builder.Observe(100'000'000);
+
+  const auto group = builder.Build();
+
+  ASSERT_NE(group, nullptr);
+  EXPECT_FALSE(group->has_dense_bits());
+  EXPECT_LT(group->MemoryBytes(), size_t{64} << 10);
+  EXPECT_FALSE(group->Reject(0));
+  EXPECT_FALSE(group->Reject(100'000'000));
+  EXPECT_TRUE(group->Reject(50'000'000));
+}
+
 }  // namespace
 }  // namespace tinylamb

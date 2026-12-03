@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -108,6 +109,10 @@ struct AnalyzeRequest {
 std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql);
 StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
                                   const AnalyzeRequest& request);
+
+bool CanDecorrelateWhereClause(
+    const Expression& where_clause,
+    const std::unordered_set<std::string>& outer_names);
 
 }  // namespace tinylamb
 

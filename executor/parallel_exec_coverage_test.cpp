@@ -1100,9 +1100,9 @@ TEST(ParallelRowMorselTest, FilteredProjectionReadsEachSnapshotsVersion) {
 }
 
 // This binary covers ParallelAggregationExecutor directly: one independent
-// per-worker state plus a deterministic merge.  The merge contract that matters is that
-// DISTINCT sets are merged by VALUE, so duplicates spanning morsels stay
-// correct for every team size -- exactly the path a per-shard "count of
+// per-worker state plus a deterministic merge.  The merge contract that matters
+// is that DISTINCT sets are merged by VALUE, so duplicates spanning morsels
+// stay correct for every team size -- exactly the path a per-shard "count of
 // partial counts" shortcut would break.
 class NumberSource final : public ExecutorBase {
  public:

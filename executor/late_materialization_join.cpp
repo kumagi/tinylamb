@@ -34,7 +34,7 @@
 namespace tinylamb {
 namespace {
 
-constexpr size_t kMaxCandidatesPerLeftRow = 1'000'000;
+constexpr size_t kCandidateChunkSize = 4096;
 
 bool JoinValueEqual(const Value& left, const Value& right) {
   if (left.IsNull() || right.IsNull()) {
@@ -169,7 +169,9 @@ bool LateMaterializationJoin::InitializeAndValidate() {
           "late materialization supports only signed INT64/DATE keys");
     }
   }
-  if (unique_winner_ && !right_index_->StoresSingleValue()) {
+  if (unique_winner_ &&
+      (!right_index_->StoresSingleValue() ||
+       right_columns_.size() != right_index_->sc_.key_.size())) {
     unique_winner_ = false;
     identity_ = LateMaterializationIdentity::kEquiKey;
   }
@@ -250,6 +252,50 @@ bool LateMaterializationJoin::KeyMatches(const Row& left_key,
   return true;
 }
 
+bool LateMaterializationJoin::LoadNextEquiCandidateChunk() {
+  candidates_.clear();
+  candidate_offset_ = 0;
+  if (right_iterator_ == nullptr || !right_iterator_->IsValid()) {
+    return true;
+  }
+  const auto extracted = ExtractLeftKey(hold_left_);
+  if (!extracted.HasValue()) {
+    return FailWith(extracted.GetStatus());
+  }
+  const Row& left_key = extracted.Value();
+  const bool unique_probe =
+      unique_winner_ && right_index_->StoresSingleValue() &&
+      right_columns_.size() == right_index_->sc_.key_.size() &&
+      std::ranges::none_of(left_key.values_,
+                           [](const Value& value) { return value.IsNull(); });
+  while (right_iterator_->IsValid() &&
+         candidates_.size() < kCandidateChunkSize) {
+    const Row index_key = right_iterator_->GetKey();
+    if (KeyMatches(left_key, index_key)) {
+      candidates_.push_back(
+          Candidate{.position = right_iterator_->Position(), .key = index_key});
+      ++candidate_count_;
+      if (unique_probe) {
+        ++*right_iterator_;
+        right_iterator_.reset();
+        return true;
+      }
+    }
+    ++*right_iterator_;
+    if (!right_iterator_->IsValid() &&
+        right_iterator_->GetStatus() != Status::kSuccess) {
+      return FailWith(right_iterator_->GetStatus());
+    }
+  }
+  if (!right_iterator_->IsValid()) {
+    if (right_iterator_->GetStatus() != Status::kSuccess) {
+      return FailWith(right_iterator_->GetStatus());
+    }
+    right_iterator_.reset();
+  }
+  return true;
+}
+
 bool LateMaterializationJoin::LoadEquiCandidates(const Row& left_row) {
   const auto extracted = ExtractLeftKey(left_row);
   if (!extracted.HasValue()) {
@@ -258,6 +304,7 @@ bool LateMaterializationJoin::LoadEquiCandidates(const Row& left_row) {
   const Row& left_key = extracted.Value();
   for (const Value& value : left_key.values_) {
     if (IsUnmatchable(value)) {
+      right_iterator_.reset();
       return true;
     }
     if ((value.type != ValueType::kInt64 && value.type != ValueType::kDate) ||
@@ -273,35 +320,7 @@ bool LateMaterializationJoin::LoadEquiCandidates(const Row& left_row) {
   if (right_iterator_->GetStatus() != Status::kSuccess) {
     return FailWith(right_iterator_->GetStatus());
   }
-  while (right_iterator_->IsValid()) {
-    const Row index_key = right_iterator_->GetKey();
-    if (KeyMatches(left_key, index_key)) {
-      if (candidates_.size() >= kMaxCandidatesPerLeftRow) {
-        return FailWith(StatusError(
-            StatusCode::kNotImplemented,
-            "late materialization refuses an unbounded duplicate probe"));
-      }
-      candidates_.push_back(
-          Candidate{.position = right_iterator_->Position(), .key = index_key});
-      ++candidate_count_;
-      if (unique_winner_ && right_index_->StoresSingleValue() &&
-          std::ranges::none_of(left_key.values_, [](const Value& value) {
-            return value.IsNull();
-          })) {
-        break;
-      }
-    }
-    ++*right_iterator_;
-    if (!right_iterator_->IsValid() &&
-        right_iterator_->GetStatus() != Status::kSuccess) {
-      return FailWith(right_iterator_->GetStatus());
-    }
-  }
-  if (!right_iterator_->IsValid() &&
-      right_iterator_->GetStatus() != Status::kSuccess) {
-    return FailWith(right_iterator_->GetStatus());
-  }
-  return true;
+  return LoadNextEquiCandidateChunk();
 }
 
 bool LateMaterializationJoin::LoadRowIdCandidate(const Row& left_row) {
@@ -318,19 +337,22 @@ bool LateMaterializationJoin::LoadNextIdentity() {
   if (initial_status_ != Status::kSuccess) {
     return FailWith(initial_status_);
   }
-  DataChunk left_batch;
   for (;;) {
-    if (left_->NextBatch(&left_batch, 1) == 0) {
-      hold_left_.Clear();
-      hold_left_position_ = RowPosition();
-      have_left_ = false;
-      if (left_->GetStatus() != Status::kSuccess) {
-        return FailWith(left_->GetStatus());
+    if (left_batch_offset_ >= left_batch_.Size()) {
+      left_batch_offset_ = 0;
+      if (left_->NextBatch(&left_batch_, kDefaultVectorSize) == 0) {
+        hold_left_.Clear();
+        hold_left_position_ = RowPosition();
+        have_left_ = false;
+        if (left_->GetStatus() != Status::kSuccess) {
+          return FailWith(left_->GetStatus());
+        }
+        return false;
       }
-      return false;
     }
-    hold_left_ = left_batch.RowAt(0);
-    hold_left_position_ = left_batch.PositionAt(0);
+    hold_left_ = left_batch_.RowAt(left_batch_offset_);
+    hold_left_position_ = left_batch_.PositionAt(left_batch_offset_);
+    ++left_batch_offset_;
     if (!IsLeftRowValid(hold_left_)) {
       return false;
     }
@@ -426,6 +448,15 @@ bool LateMaterializationJoin::NextRow(Row* destination, RowPosition* position) {
       }
       return true;
     }
+    if (right_iterator_ != nullptr && right_iterator_->IsValid()) {
+      if (!LoadNextEquiCandidateChunk()) {
+        return false;
+      }
+      if (candidate_offset_ < candidates_.size()) {
+        continue;
+      }
+    }
+    right_iterator_.reset();
     have_left_ = false;
     hold_left_.Clear();
     hold_left_position_ = RowPosition();

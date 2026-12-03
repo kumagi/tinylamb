@@ -194,6 +194,13 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
     StatusOr<Value> cmp = TryBinary(pred.op, left, right);
     return exact(std::move(cmp));
   }
+  if (pred.column >= row.Count()) {
+    if (error != nullptr) {
+      *error = StatusError(StatusCode::kInvalidArgument,
+                           "scan filter column offset out of range");
+    }
+    return false;
+  }
   const Value& value = row[pred.column];
   if (value.IsNull() || pred.constant.IsNull()) {
     return false;
@@ -982,6 +989,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
     compiled.domain_type = probe_type;
     compiled.contains_null = contains_null;
     compiled.string_values = std::move(strings);
+    if (compiled.negated && compiled.contains_null && runtime != nullptr) {
+      runtime->null_aware_anti_build_contains_null = true;
+    }
     return compiled;
   }
   auto values = std::make_shared<FlatIntSet>();
@@ -3070,6 +3080,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
   compiled.domain_type = probe_type;
   compiled.values = std::move(values);
   compiled.contains_null = contains_null;
+  if (compiled.negated && compiled.contains_null && runtime != nullptr) {
+    runtime->null_aware_anti_build_contains_null = true;
+  }
   if (membership_peel_debug) {
     std::cerr << "[prebuilt-mem] peeled: members=" << compiled.values->Size()
               << " contains_null=" << contains_null << "\n";
@@ -6080,9 +6093,12 @@ int MatchScanFilterWorker(const Row& row, const Schema& schema,
         }
       }
       if (branch_ok && !branch.residual.empty()) {
-        StatusOr<Value> decided = TryEvaluateRowAuto(
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-            *programs.branch_residuals[b], match_row);
+        if (b >= programs.branch_residuals.size() ||
+            !programs.branch_residuals[b].has_value()) {
+          return 2;
+        }
+        StatusOr<Value> decided =
+            TryEvaluateRowAuto(*programs.branch_residuals[b], match_row);
         // A raised program must not decide the row: sibling conjuncts or a
         // later branch may still cleanly reject/accept it, so defer.
         if (!decided.HasValue()) {
@@ -6105,7 +6121,9 @@ int MatchScanFilterWorker(const Row& row, const Schema& schema,
   if (filter.residual.empty()) {
     return 1;
   }
-  // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+  if (!programs.residual.has_value()) {
+    return 2;
+  }
   StatusOr<Value> decided = TryEvaluateRowAuto(*programs.residual, match_row);
   if (!decided.HasValue()) {
     return 2;

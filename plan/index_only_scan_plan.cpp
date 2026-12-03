@@ -34,6 +34,7 @@ namespace {
 // Without a finite upper bound the index byte order cannot prove ORDER BY.
 bool DoubleKeyOrderIsSound(const Table& table, const Index& index,
                            const TableStatistics& stats,
+                           const std::vector<Value>& begin_key,
                            const std::vector<Value>& end_key,
                            std::span<const ColumnName> provided_order) {
   if (provided_order.empty() || index.sc_.key_.empty()) {
@@ -63,7 +64,18 @@ bool DoubleKeyOrderIsSound(const Table& table, const Index& index,
           ValueType::kDouble) {
     return key_pos != index.sc_.key_.size();
   }
-  if (end_key.size() > key_pos && end_key[key_pos].type == ValueType::kDouble &&
+  bool prefix_equality_pinned = true;
+  for (size_t k = 0; k < key_pos; ++k) {
+    if (k >= begin_key.size() || k >= end_key.size() || begin_key[k].IsNull() ||
+        begin_key[k] != end_key[k] ||
+        (begin_key[k].type == ValueType::kDouble &&
+         std::isnan(begin_key[k].value.double_value))) {
+      prefix_equality_pinned = false;
+      break;
+    }
+  }
+  if (prefix_equality_pinned && end_key.size() > key_pos &&
+      end_key[key_pos].type == ValueType::kDouble &&
       std::isfinite(end_key[key_pos].value.double_value)) {
     return true;
   }
@@ -285,7 +297,7 @@ bool IndexOnlyScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
   if (!OrderMatches(provided_order_, ascending_, expressions, ascending, {},
                     table_.GetSchema().Name()) ||
       !DoubleKeyOrderIsSound(
-          table_, index_, stats_, end_key_,
+          table_, index_, stats_, begin_key_, end_key_,
           std::span{provided_order_}.first(expressions.size()))) {
     return false;
   }
@@ -306,7 +318,7 @@ bool IndexOnlyScanPlan::IsOrderedBy(
   if (!OrderMatches(provided_order_, ascending_, expressions, ascending,
                     nulls_first, table_.GetSchema().Name()) ||
       !DoubleKeyOrderIsSound(
-          table_, index_, stats_, end_key_,
+          table_, index_, stats_, begin_key_, end_key_,
           std::span{provided_order_}.first(expressions.size()))) {
     return false;
   }

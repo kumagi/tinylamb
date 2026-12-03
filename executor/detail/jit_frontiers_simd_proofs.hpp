@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -547,9 +549,9 @@ namespace tinylamb::benchmark_rematch {
   if (band < 0) {
     return false;
   }
-  const __int128 a128 = static_cast<__int128>(a);
-  const __int128 b128 = static_cast<__int128>(b);
-  const __int128 band128 = static_cast<__int128>(band);
+  const platform::Int128 a128 = static_cast<platform::Int128>(a);
+  const platform::Int128 b128 = static_cast<platform::Int128>(b);
+  const platform::Int128 band128 = static_cast<platform::Int128>(band);
   return a128 >= b128 - band128 && a128 <= b128 + band128;
 }
 
@@ -589,11 +591,11 @@ struct PinnedSpecCache {
   out.reserve(xs.size());
   int64_t prev = prev_chunk_tail;
   for (const int64_t x : xs) {
-    const __int128 diff =
-        static_cast<__int128>(x) - static_cast<__int128>(prev);
+    const platform::Int128 diff =
+        static_cast<platform::Int128>(x) - static_cast<platform::Int128>(prev);
     const int64_t clamped = static_cast<int64_t>(
-        std::clamp<__int128>(diff, std::numeric_limits<int64_t>::min(),
-                             std::numeric_limits<int64_t>::max()));
+        std::clamp<platform::Int128>(diff, std::numeric_limits<int64_t>::min(),
+                                     std::numeric_limits<int64_t>::max()));
     out.push_back(clamped);
     prev = x;
   }

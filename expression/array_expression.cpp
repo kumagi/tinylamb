@@ -78,9 +78,24 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
     const size_t close = type.rfind('>');
     if (close != std::string::npos && close > 6) {
       const std::string inner = type.substr(6, close - 6);
+      auto canonical_sql_elem = [](std::string_view s) -> std::string {
+        std::string u = Upper(std::string(s));
+        if (u == "FLOAT64" || u == "FLOAT" || u == "FLOAT32" || u == "REAL") {
+          return "DOUBLE";
+        }
+        if (u == "BIGINT" || u == "INT64" || u == "INT" || u == "INTEGER") {
+          return "INT64";
+        }
+        if (u == "VARCHAR" || u == "TEXT" || u == "CHAR") {
+          return "STRING";
+        }
+        return u;
+      };
       const std::string actual_element_type =
           Upper(value.ArrayElementSqlType());
-      if (!actual_element_type.empty() && actual_element_type != Upper(inner)) {
+      if (!actual_element_type.empty() &&
+          canonical_sql_elem(actual_element_type) !=
+              canonical_sql_elem(inner)) {
         return StatusError(
             StatusCode::kInvalidArgument,
             "array element type does not match the declared element type");
@@ -101,10 +116,11 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
   // (STRING(10), NUMERIC(10,2), ...) stay unvalidated at rewrite time.
   const std::string bare = type.substr(0, type.find('('));
   std::optional<ValueType> expected;
-  if (bare == "INT64" || bare == "INT" || bare == "INTEGER" ||
-      bare == "SMALLINT" || bare == "BIGINT" || bare == "BOOL" ||
-      bare == "BOOLEAN" || bare == "UINT64" || bare == "UINT32" ||
-      bare == "UINT16" || bare == "UINT8") {
+  if (bare == "INT64" || bare == "INT32" || bare == "INT" ||
+      bare == "INTEGER" || bare == "INT16" || bare == "SMALLINT" ||
+      bare == "INT8" || bare == "TINYINT" || bare == "BIGINT" ||
+      bare == "BOOL" || bare == "BOOLEAN" || bare == "UINT64" ||
+      bare == "UINT32" || bare == "UINT16" || bare == "UINT8") {
     expected = ValueType::kInt64;
   } else if (bare == "FLOAT64" || bare == "FLOAT" || bare == "FLOAT32" ||
              bare == "DOUBLE" || bare == "REAL" || bare == "NUMERIC" ||
@@ -121,6 +137,18 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
     expected = ValueType::kArray;
   }
   if (expected.has_value() && value.type != *expected) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "array element type does not match the declared element type");
+  }
+  if (bare == "INTERVAL" && !value.IsInterval()) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "array element type does not match the declared element type");
+  }
+  if ((bare == "STRING" || bare == "VARCHAR" || bare == "TEXT" ||
+       bare == "CHAR") &&
+      value.IsInterval()) {
     return StatusError(
         StatusCode::kInvalidArgument,
         "array element type does not match the declared element type");
@@ -144,20 +172,30 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
                          "ARRAY element expression is null");
     }
     ASSIGN_OR_RETURN(Value, v, element->TryEvaluate(args...));
-    if (inferred_type.empty() && !v.IsNull()) {
+    if (declared_type.empty() && !v.IsNull()) {
       if (v.type == ValueType::kVarChar) {
-        // INTERVAL is a tagged kVarChar; keep its SQL label instead of
-        // collapsing it to STRING (TryCoerceArrayElement accepts INTERVAL).
-        inferred_type = v.IsInterval() ? "INTERVAL" : "STRING";
+        if (inferred_type.empty()) {
+          inferred_type = v.IsInterval() ? "INTERVAL" : "STRING";
+        }
       } else if (v.type == ValueType::kInt64) {
-        // UINT64 shares the INT64 storage tag; preserve its signedness tag.
-        inferred_type = v.IsUnsigned() ? "UINT64" : "INT64";
+        if (inferred_type.empty()) {
+          inferred_type = v.IsUnsigned() ? "UINT64" : "INT64";
+        } else if (inferred_type == "INT64" && v.IsUnsigned()) {
+          inferred_type = "UINT64";
+        }
       } else if (v.type == ValueType::kDouble) {
-        inferred_type = "DOUBLE";
+        if (inferred_type.empty() || inferred_type == "INT64" ||
+            inferred_type == "UINT64") {
+          inferred_type = "DOUBLE";
+        }
       } else if (v.type == ValueType::kDate) {
-        inferred_type = "DATE";
+        if (inferred_type.empty()) {
+          inferred_type = "DATE";
+        }
       } else if (v.IsArray()) {
-        inferred_type = "ARRAY<" + v.ArrayElementSqlType() + ">";
+        if (inferred_type.empty()) {
+          inferred_type = "ARRAY<" + v.ArrayElementSqlType() + ">";
+        }
       }
     }
     values.push_back(std::move(v));

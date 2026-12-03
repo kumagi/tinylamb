@@ -35,13 +35,13 @@ struct PlanCacheTrace {
   bool operator==(const PlanCacheTrace&) const = default;
 };
 
-struct PlanCacheStats {
+struct PlanCacheFuzzStats {
   int queries_compared{0};
 };
 
 // Runs one seeded iteration; "" = every phase agreed with the mirror.
 std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
-                                  PlanCacheStats* stats = nullptr,
+                                  PlanCacheFuzzStats* stats = nullptr,
                                   PlanCacheTrace* trace = nullptr);
 
 // Replays the trace (same phase structure) on a fresh database.

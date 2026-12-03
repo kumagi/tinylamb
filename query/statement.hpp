@@ -320,6 +320,17 @@ class CreateTableStatement : public Statement {
         as_query_(std::move(as_query)),
         if_not_exists_(if_not_exists),
         or_replace_(or_replace) {}
+  CreateTableStatement(std::string table_name, std::vector<Column> columns,
+                       std::vector<ForeignKeyDef> foreign_keys,
+                       std::shared_ptr<SelectStatement> as_query,
+                       bool if_not_exists = false, bool or_replace = false)
+      : Statement(StatementType::kCreateTable),
+        table_name_(std::move(table_name)),
+        columns_(std::move(columns)),
+        foreign_keys_(std::move(foreign_keys)),
+        as_query_(std::move(as_query)),
+        if_not_exists_(if_not_exists),
+        or_replace_(or_replace) {}
 
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   [[nodiscard]] const std::vector<Column>& Columns() const { return columns_; }
@@ -359,9 +370,7 @@ class CreateTableStatement : public Statement {
     if (!engine_.empty()) {
       o << " engine=" << engine_;
     }
-    if (as_query_) {
-      o << " AS SELECT";
-    } else {
+    if (!columns_.empty()) {
       o << " columns=[";
       for (size_t i = 0; i < columns_.size(); i++) {
         if (i != 0U) {
@@ -370,6 +379,8 @@ class CreateTableStatement : public Statement {
         o << columns_[i];
       }
       o << "]";
+    }
+    if (!foreign_keys_.empty()) {
       for (const ForeignKeyDef& fk : foreign_keys_) {
         o << " FOREIGN KEY (";
         for (size_t i = 0; i < fk.child_columns.size(); i++) {
@@ -387,6 +398,9 @@ class CreateTableStatement : public Statement {
         }
         o << ")";
       }
+    }
+    if (as_query_) {
+      o << " AS SELECT";
     }
   }
 

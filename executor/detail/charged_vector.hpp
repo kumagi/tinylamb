@@ -15,8 +15,7 @@ template <typename T, typename Charge>
 bool ReserveChargedVector(std::vector<T>& values, Charge& charge,
                           size_t capacity) {
   if (capacity <= values.capacity()) {
-    if (values.capacity() >
-        std::numeric_limits<size_t>::max() / sizeof(T)) {
+    if (values.capacity() > std::numeric_limits<size_t>::max() / sizeof(T)) {
       return false;
     }
     const size_t allocated_bytes = values.capacity() * sizeof(T);

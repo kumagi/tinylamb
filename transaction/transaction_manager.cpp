@@ -89,19 +89,21 @@ constexpr auto kWriteIntentPollInterval = std::chrono::milliseconds(10);
 // 5 s write-intent wait limit stays as the final backstop for cycles with
 // no aborting participant at all.
 constexpr auto kHolderAbortGiveupDelay = std::chrono::milliseconds(250);
+
+bool ProgressResetDisabledFromEnv() {
+  const char* raw =
+      ::tinylamb::platform::GetEnv("TINYLAMB_INTENT_NO_PROGRESS_RESET");
+  return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0";
+}
 }  // namespace
 
 void TransactionManager::WireDurabilityWaiter() {
   // The page manager's WAL-before-data gates (EvictBatch,
-  // WriteFuzzyCheckpoint) need a way to observe the logger's durable LSN.
-  // The transaction manager is always constructed with the logger that
-  // writes this database's WAL, so connect it here as well as in PageStorage:
-  // an embedded/test setup that owns a logger but forgets to call
-  // PageManager::SetDurableWaiter must never silently skip the durability
-  // barrier. A manager without a logger has no WAL to wait for.
+  // WriteFuzzyCheckpoint) need a way to observe WAL durability via
+  // WaitForWalDurable so DurabilityBarrierGuard counts write-back waits too.
   if (page_manager_ != nullptr && logger_ != nullptr) {
     page_manager_->SetDurableWaiter(
-        [logger = logger_](lsn_t lsn) { return logger->WaitForDurable(lsn); });
+        [this](lsn_t lsn) { return WaitForWalDurable(lsn); });
   }
 }
 
@@ -1084,14 +1086,14 @@ TransactionManager::VersionChain& TransactionManager::GetOrCreateVersionChain(
       throw;
     }
     page_chain_counts_[PageChainShardIndex(rp.page_id)].fetch_add(
-        1, std::memory_order_relaxed);
+        1, std::memory_order_release);
   }
   return it->second;
 }
 
 void TransactionManager::ForgetVersionChain(const RowPosition& rp) {
   page_chain_counts_[PageChainShardIndex(rp.page_id)].fetch_sub(
-      1, std::memory_order_relaxed);
+      1, std::memory_order_release);
   PageChainForgotten(rp.page_id);
 }
 
@@ -1199,9 +1201,7 @@ bool TransactionManager::AcquireWriteIntent(
   // TINYLAMB_INTENT_NO_PROGRESS_RESET=1 restores the entry-time deadline
   // (diagnostic A/B: the escape hatch then counts wall clock from the first
   // wait, aborting deep-but-moving queues).
-  static const bool kProgressResetDisabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_INTENT_NO_PROGRESS_RESET") !=
-      nullptr;
+  static const bool kProgressResetDisabled = ProgressResetDisabledFromEnv();
   auto check_holder_progress = [&]() -> bool {
     const txn_id_t current = holder_id();
     if (current != observed_holder) {
@@ -1387,23 +1387,29 @@ bool TransactionManager::AcquireWriteIntent(
           return false;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= intent_wait_deadline &&
-            !ExtendIntentDeadlineForDurabilityBarrier(wait_begin,
-                                                      &intent_wait_deadline)) {
-          // Latch-cycle escape hatch: the holder may be a transaction whose
-          // abort walk needs the page latch THIS waiter holds (page ops run
-          // exclusively latched). Giving up unwinds us, releases the latch,
-          // and lets the holder's AbortVersions make progress.
-          RecordIntentWaitTimeout(txn, rp);
-          if (measure) {
-            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-          }
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+        if (now >= intent_wait_deadline) {
           if (const Status st = txn.CheckStatementTimeout();
               st != Status::kSuccess) {
             txn.RecordWriteSetFailure(st);
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kTimeout);
+            txn.DebugSetPhase(nullptr);
+            return false;
           }
-          return false;
+          if (!ExtendIntentDeadlineForDurabilityBarrier(
+                  wait_begin, &intent_wait_deadline)) {
+            // Latch-cycle escape hatch: the holder may be a transaction whose
+            // abort walk needs the page latch THIS waiter holds (page ops run
+            // exclusively latched). Giving up unwinds us, releases the latch,
+            // and lets the holder's AbortVersions make progress.
+            RecordIntentWaitTimeout(txn, rp);
+            if (measure) {
+              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+            }
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kTimeout);
+            return false;
+          }
         }
         if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
           const auto stmt_tp = std::chrono::steady_clock::time_point(
@@ -1486,20 +1492,26 @@ bool TransactionManager::AcquireWriteIntent(
           return false;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= intent_wait_deadline &&
-            !ExtendIntentDeadlineForDurabilityBarrier(wait_begin,
-                                                      &intent_wait_deadline)) {
-          // Latch-cycle escape hatch: see the kWaitDie branch.
-          RecordIntentWaitTimeout(txn, rp);
-          if (measure) {
-            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-          }
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+        if (now >= intent_wait_deadline) {
           if (const Status st = txn.CheckStatementTimeout();
               st != Status::kSuccess) {
             txn.RecordWriteSetFailure(st);
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kTimeout);
+            txn.DebugSetPhase(nullptr);
+            return false;
           }
-          return false;
+          if (!ExtendIntentDeadlineForDurabilityBarrier(
+                  wait_begin, &intent_wait_deadline)) {
+            // Latch-cycle escape hatch: see the kWaitDie branch.
+            RecordIntentWaitTimeout(txn, rp);
+            if (measure) {
+              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+            }
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kTimeout);
+            return false;
+          }
         }
         if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
           const auto stmt_tp = std::chrono::steady_clock::time_point(
@@ -1563,22 +1575,29 @@ bool TransactionManager::AcquireWriteIntent(
           return false;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= intent_wait_deadline &&
-            !ExtendIntentDeadlineForDurabilityBarrier(wait_begin,
-                                                      &intent_wait_deadline)) {
-          // Latch-cycle escape hatch: see the kWaitDie branch. The wait-for
-          // edge is moot once we give up.
-          RemoveWaitForEdge(txn.ID());
-          RecordIntentWaitTimeout(txn, rp);
-          if (measure) {
-            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-          }
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+        if (now >= intent_wait_deadline) {
           if (const Status st = txn.CheckStatementTimeout();
               st != Status::kSuccess) {
+            RemoveWaitForEdge(txn.ID());
             txn.RecordWriteSetFailure(st);
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kTimeout);
+            txn.DebugSetPhase(nullptr);
+            return false;
           }
-          return false;
+          if (!ExtendIntentDeadlineForDurabilityBarrier(
+                  wait_begin, &intent_wait_deadline)) {
+            // Latch-cycle escape hatch: see the kWaitDie branch. The wait-for
+            // edge is moot once we give up.
+            RemoveWaitForEdge(txn.ID());
+            RecordIntentWaitTimeout(txn, rp);
+            if (measure) {
+              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+            }
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kTimeout);
+            return false;
+          }
         }
         if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
           const auto stmt_tp = std::chrono::steady_clock::time_point(
@@ -1770,9 +1789,7 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     }
     return found->second.pending->owner == txn.ID();
   };
-  static const bool kProgressResetDisabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_INTENT_NO_PROGRESS_RESET") !=
-      nullptr;
+  static const bool kProgressResetDisabled = ProgressResetDisabledFromEnv();
   txn.DebugSetPhase("unique-intent-wait");
   while (!available()) {
     const txn_id_t current = holder_id();
@@ -1807,18 +1824,22 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
       return Status::kConflicts;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now >= intent_wait_deadline &&
-        !ExtendIntentDeadlineForDurabilityBarrier(wait_begin,
-                                                  &intent_wait_deadline)) {
-      RemoveWaitForEdge(txn.ID());
-      txn.DebugSetPhase(nullptr);
-      RecordIntentWaitTimeout(txn, rp);
-      txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+    if (now >= intent_wait_deadline) {
       if (const Status st = txn.CheckStatementTimeout();
           st != Status::kSuccess) {
+        RemoveWaitForEdge(txn.ID());
+        txn.DebugSetPhase(nullptr);
+        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
         return st;
       }
-      return Status::kConflicts;
+      if (!ExtendIntentDeadlineForDurabilityBarrier(wait_begin,
+                                                    &intent_wait_deadline)) {
+        RemoveWaitForEdge(txn.ID());
+        txn.DebugSetPhase(nullptr);
+        RecordIntentWaitTimeout(txn, rp);
+        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+        return Status::kConflicts;
+      }
     }
     if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
       const auto stmt_tp =
@@ -2000,8 +2021,8 @@ bool TransactionManager::ReleaseWriteIntent(Transaction& txn,
       chain.pending.reset();
       shard.write_intent_released.notify_all();
       if (chain.committed.empty()) {
-        ForgetVersionChain(rp);
         shard.versions.erase(found);
+        ForgetVersionChain(rp);
       }
     }
   }
@@ -2253,8 +2274,9 @@ StatusOr<std::optional<std::string>> TransactionManager::ReadLatestVersion(
     return StatusError(StatusCode::kIOError,
                        "transaction manager is fail-stopped");
   }
-  if (physical && page_chain_counts_[PageChainShardIndex(rp.page_id)].load(
-                      std::memory_order_acquire) == 0) {
+  if (txn.IsReadOnly() && physical &&
+      page_chain_counts_[PageChainShardIndex(rp.page_id)].load(
+          std::memory_order_acquire) == 0) {
     return std::optional<std::string>();
   }
   std::shared_ptr<const SpilledVersionSegment> spilled_seg;
@@ -2353,8 +2375,9 @@ void TransactionManager::InvalidatePageVersions(page_id_t pid,
     for (auto it = shard.versions.begin(); it != shard.versions.end();) {
       if (it->first.page_id == pid) {
         ReleaseChainPayloadBytes(it->second);
-        ForgetVersionChain(it->first);
+        const RowPosition erased_rp = it->first;
         it = shard.versions.erase(it);
+        ForgetVersionChain(erased_rp);
         erased = true;
       } else {
         ++it;
@@ -2408,8 +2431,9 @@ void TransactionManager::CommitRecycledPageAllocation(Transaction& txn,
         continue;
       }
       ReleaseChainPayloadBytes(it->second);
-      ForgetVersionChain(it->first);
+      const RowPosition erased_rp = it->first;
       it = shard.versions.erase(it);
+      ForgetVersionChain(erased_rp);
       erased = true;
     }
     if (erased) {
@@ -2638,7 +2662,7 @@ TransactionManager::IndexKeyChangesSinceSnapshot(
     const Transaction& txn, page_id_t index_root,
     const IndexReadGuard& guard) const {
   const size_t shard = IndexMutationShardIndex(index_root);
-  if (!guard.HoldsLock() || guard.lock_.mutex() != &index_gates_[shard] ||
+  if (!guard.HoldsLock() || guard.tracked_mutex_ != &index_gates_[shard] ||
       !index_key_tracking_complete_.load(std::memory_order_acquire)) {
     return std::nullopt;
   }
@@ -3072,8 +3096,8 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
           }
         }
         for (const RowPosition& rp : empty_chains) {
-          ForgetVersionChain(rp);
           shard.versions.erase(rp);
+          ForgetVersionChain(rp);
         }
       }
     }
@@ -3879,7 +3903,7 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
   return false;
 }
 
-void TransactionManager::ForEachPendingLsmWriteViaWal(
+Status TransactionManager::ForEachPendingLsmWriteViaWal(
     const Transaction& txn, page_id_t root, std::string_view key,
     const std::function<void(const LogRecord&)>& fn) const {
   lsn_t cur = 0;
@@ -3892,7 +3916,7 @@ void TransactionManager::ForEachPendingLsmWriteViaWal(
     has_log = txn.HasLogRecord();
   }
   if (!has_log) {
-    return;
+    return Status::kSuccess;
   }
   const bool walked = WalkWalRecordsForward(
       txn.ID(), cur, end_lsn,
@@ -3905,15 +3929,11 @@ void TransactionManager::ForEachPendingLsmWriteViaWal(
       },
       "WAL re-read pending LSM scan");
   if (!walked) {
-    // The void callback API has no Status channel, and the abort path has no
-    // way to learn that pending LSM writes went un-undone: finishing the
-    // abort would leave ghost index entries serving wrong results. This is
-    // unrecoverable in-process, so fail stop like the other cannot-continue
-    // states in this file.
-    fail_stop_.store(true, std::memory_order_release);
-    LOG(FATAL) << "WAL re-read pending LSM scan failed for txn " << txn.ID()
-               << "; abort cannot safely undo pending writes";
+    return StatusError(StatusCode::kIOError,
+                       "WAL re-read pending LSM scan failed for txn " +
+                           std::to_string(txn.ID()));
   }
+  return Status::kSuccess;
 }
 
 void TransactionManager::MoveActiveTransaction(Transaction* from,
@@ -4371,8 +4391,9 @@ void TransactionManager::GarbageCollectVersions(
           (!oldest_snapshot || chain.committed.empty() ||
            chain.committed.back().begin_ts <= *oldest_snapshot)) {
         ReleaseChainPayloadBytes(chain);
-        ForgetVersionChain(chain_iter->first);
+        const RowPosition erased_rp = chain_iter->first;
         chain_iter = shard.versions.erase(chain_iter);
+        ForgetVersionChain(erased_rp);
         continue;
       }
       if (oldest_snapshot) {
@@ -4384,8 +4405,9 @@ void TransactionManager::GarbageCollectVersions(
         }
       }
       if (!chain.pending && chain.committed.empty()) {
-        ForgetVersionChain(chain_iter->first);
+        const RowPosition erased_rp = chain_iter->first;
         chain_iter = shard.versions.erase(chain_iter);
+        ForgetVersionChain(erased_rp);
         continue;
       }
       if (record_fence) {
@@ -4517,8 +4539,18 @@ StatusOr<lsn_t> TransactionManager::AddLog(const LogRecord& lr) {
   // enqueue latch before returning, so a view of this buffer never escapes.
   static thread_local std::string serialized;
   serialized.clear();
-  lr.SerializeTo(&serialized);
-  return logger_->AddLog(serialized);
+  try {
+    lr.SerializeTo(&serialized);
+  } catch (const std::bad_alloc&) {
+    std::string().swap(serialized);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory serializing WAL record");
+  }
+  StatusOr<lsn_t> res = logger_->AddLog(serialized);
+  if (serialized.capacity() > (256U << 10)) {
+    std::string().swap(serialized);
+  }
+  return res;
 }
 
 uint64_t TransactionManager::CommittedLSN() const {

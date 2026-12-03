@@ -170,9 +170,9 @@ bool ZigZagJoin::LoadRight() {
       // instead of failing cleanly at the query memory limit.
       if (!right_charge_.TryAdd(EstimateRowBytes(candidate.row) +
                                 sizeof(RowPosition))) {
-        return FailWith(StatusError(
-            StatusCode::kMemoryLimitExceeded,
-            "ZigZagJoin right input exceeds query memory budget"));
+        return FailWith(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "ZigZagJoin right input exceeds query memory budget"));
       }
       right_rows_.push_back(std::move(candidate));
     }

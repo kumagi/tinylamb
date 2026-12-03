@@ -265,9 +265,18 @@ const MessageMap& Messages() {
 const std::vector<ProtoFieldSchema>* FindProtoMessageFields(
     const std::string& full_name) {
   const MessageMap& messages = Messages();
-  auto found = messages.find(full_name);
-  if (found != messages.end()) {
+  if (auto found = messages.find(full_name); found != messages.end()) {
     return &found->second;
+  }
+  for (const auto& [name, fields] : messages) {
+    if (name.size() == full_name.size() &&
+        std::equal(name.begin(), name.end(), full_name.begin(),
+                   [](char a, char b) {
+                     return std::tolower(static_cast<unsigned char>(a)) ==
+                            std::tolower(static_cast<unsigned char>(b));
+                   })) {
+      return &fields;
+    }
   }
   return nullptr;
 }

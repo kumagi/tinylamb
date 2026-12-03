@@ -9,7 +9,8 @@
 
 extern "C" [[maybe_unused]] int LLVMFuzzerTestOneInput(const uint8_t* data,
                                                        size_t size) {
-  tinylamb::JoinFuzzTry(data, size,
-                        ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_VERBOSE") != nullptr);
+  tinylamb::JoinFuzzTry(
+      data, size,
+      ::tinylamb::platform::GetEnv("TINYLAMB_FUZZ_VERBOSE") != nullptr);
   return 0;
 }

@@ -12,6 +12,8 @@
 #include <set>
 #include <unordered_set>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::execution_strategies {
 
 // ============================================================================
@@ -95,7 +97,9 @@ size_t SessionBoundaryCount(const std::vector<int64_t>& ts, int64_t gap) {
   }
   size_t sessions = 1;
   for (size_t i = 1; i < ts.size(); ++i) {
-    if (static_cast<__int128>(ts[i]) - static_cast<__int128>(ts[i - 1]) > gap) {
+    if (static_cast<platform::Int128>(ts[i]) -
+            static_cast<platform::Int128>(ts[i - 1]) >
+        gap) {
       ++sessions;
     }
   }
@@ -299,9 +303,9 @@ IntInterval TruncBucketPreimage(int64_t d, int64_t q) {
   if (d <= 0) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
-  const __int128 prod = static_cast<__int128>(q) * d;
-  __int128 lo = 0;
-  __int128 hi = 0;
+  const platform::Int128 prod = static_cast<platform::Int128>(q) * d;
+  platform::Int128 lo = 0;
+  platform::Int128 hi = 0;
   if (q > 0) {
     lo = prod;
     hi = prod + d - 1;
@@ -309,11 +313,11 @@ IntInterval TruncBucketPreimage(int64_t d, int64_t q) {
     lo = prod - d + 1;
     hi = prod;
   } else {
-    lo = -(static_cast<__int128>(d) - 1);
-    hi = static_cast<__int128>(d) - 1;
+    lo = -(static_cast<platform::Int128>(d) - 1);
+    hi = static_cast<platform::Int128>(d) - 1;
   }
-  constexpr __int128 kMin = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMax = std::numeric_limits<int64_t>::max();
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
   if (lo > kMax || hi < kMin) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
@@ -326,11 +330,12 @@ IntInterval RoundedBucketPreimage(int64_t d, int64_t k) {
   if (d <= 0) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
-  const __int128 half = static_cast<__int128>(d) / 2;
-  const __int128 lo = (static_cast<__int128>(k) * d) - half;
-  const __int128 hi = (static_cast<__int128>(k) * d) + d - 1 - half;
-  constexpr __int128 kMin = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMax = std::numeric_limits<int64_t>::max();
+  const platform::Int128 half = static_cast<platform::Int128>(d) / 2;
+  const platform::Int128 lo = (static_cast<platform::Int128>(k) * d) - half;
+  const platform::Int128 hi =
+      (static_cast<platform::Int128>(k) * d) + d - 1 - half;
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
   if (lo > kMax || hi < kMin) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
@@ -340,10 +345,13 @@ IntInterval RoundedBucketPreimage(int64_t d, int64_t k) {
 }
 
 int64_t ModularLookup(int64_t m, int64_t inv, int64_t bias, int64_t target) {
-  const __int128 diff =
-      ((static_cast<__int128>(target) - static_cast<__int128>(bias)) % m + m) %
-      m;
-  const __int128 inv_n = ((static_cast<__int128>(inv) % m) + m) % m;
+  const platform::Int128 diff = ((static_cast<platform::Int128>(target) -
+                                  static_cast<platform::Int128>(bias)) %
+                                     m +
+                                 m) %
+                                m;
+  const platform::Int128 inv_n =
+      ((static_cast<platform::Int128>(inv) % m) + m) % m;
   return static_cast<int64_t>((diff * inv_n) % m);
 }
 
@@ -352,12 +360,13 @@ IntInterval DescendingBandPreimage(int64_t lo, int64_t hi, int64_t bias,
   if (d <= 0 || lo > hi) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
-  const __int128 x_lo =
-      static_cast<__int128>(bias) - ((static_cast<__int128>(hi) + 1) * d) + 1;
-  const __int128 x_hi =
-      static_cast<__int128>(bias) - (static_cast<__int128>(lo) * d);
-  constexpr __int128 kMin = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMax = std::numeric_limits<int64_t>::max();
+  const platform::Int128 x_lo = static_cast<platform::Int128>(bias) -
+                                ((static_cast<platform::Int128>(hi) + 1) * d) +
+                                1;
+  const platform::Int128 x_hi = static_cast<platform::Int128>(bias) -
+                                (static_cast<platform::Int128>(lo) * d);
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
   if (x_lo > kMax || x_hi < kMin) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
@@ -370,10 +379,10 @@ IntInterval CheckedDistanceBand(int64_t center, int64_t rad) {
   if (rad < 0) {
     return IntInterval{.lo = 0, .hi = 0, .empty = true};
   }
-  const __int128 lo = static_cast<__int128>(center) - rad;
-  const __int128 hi = static_cast<__int128>(center) + rad;
-  constexpr __int128 kMin = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMax = std::numeric_limits<int64_t>::max();
+  const platform::Int128 lo = static_cast<platform::Int128>(center) - rad;
+  const platform::Int128 hi = static_cast<platform::Int128>(center) + rad;
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
   return IntInterval{.lo = static_cast<int64_t>(std::max(lo, kMin)),
                      .hi = static_cast<int64_t>(std::min(hi, kMax)),
                      .empty = false};
@@ -385,9 +394,9 @@ std::pair<IntInterval, IntInterval> DistanceRingPreimage(int64_t origin,
     return {IntInterval{.lo = 0, .hi = 0, .empty = true},
             IntInterval{.lo = 0, .hi = 0, .empty = true}};
   }
-  constexpr __int128 kMin = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kMax = std::numeric_limits<int64_t>::max();
-  auto clamp_iv = [&](__int128 a, __int128 b) -> IntInterval {
+  constexpr platform::Int128 kMin = std::numeric_limits<int64_t>::min();
+  constexpr platform::Int128 kMax = std::numeric_limits<int64_t>::max();
+  auto clamp_iv = [&](platform::Int128 a, platform::Int128 b) -> IntInterval {
     if (a > kMax || b < kMin || a > b) {
       return IntInterval{.lo = 0, .hi = 0, .empty = true};
     }
@@ -395,10 +404,10 @@ std::pair<IntInterval, IntInterval> DistanceRingPreimage(int64_t origin,
                        .hi = static_cast<int64_t>(std::min(b, kMax)),
                        .empty = false};
   };
-  return {clamp_iv(static_cast<__int128>(origin) - h,
-                   static_cast<__int128>(origin) - l),
-          clamp_iv(static_cast<__int128>(origin) + l,
-                   static_cast<__int128>(origin) + h)};
+  return {clamp_iv(static_cast<platform::Int128>(origin) - h,
+                   static_cast<platform::Int128>(origin) - l),
+          clamp_iv(static_cast<platform::Int128>(origin) + l,
+                   static_cast<platform::Int128>(origin) + h)};
 }
 
 std::vector<std::pair<int64_t, int64_t>> CursorRangeFilter(
@@ -442,10 +451,12 @@ std::optional<int64_t> PeriodicSeek(int64_t lo, int64_t hi, int64_t period,
   if (period <= 0 || phase < 0 || phase >= period || lo > hi) {
     return std::nullopt;
   }
-  const __int128 p128 = period;
-  const __int128 rem = ((static_cast<__int128>(lo) % p128) + p128) % p128;
-  const __int128 delta = (static_cast<__int128>(phase) - rem + p128) % p128;
-  const __int128 cand = static_cast<__int128>(lo) + delta;
+  const platform::Int128 p128 = period;
+  const platform::Int128 rem =
+      ((static_cast<platform::Int128>(lo) % p128) + p128) % p128;
+  const platform::Int128 delta =
+      (static_cast<platform::Int128>(phase) - rem + p128) % p128;
+  const platform::Int128 cand = static_cast<platform::Int128>(lo) + delta;
   if (cand > hi) {
     return std::nullopt;
   }
@@ -556,13 +567,13 @@ std::vector<std::pair<int64_t, int64_t>> RunIntersection(
 
 int64_t AbsoluteDistanceSum(std::vector<int64_t> xs) {
   std::ranges::sort(xs);
-  __int128 pref = 0;
-  __int128 half_sum = 0;
+  platform::Int128 pref = 0;
+  platform::Int128 half_sum = 0;
   for (size_t i = 0; i < xs.size(); ++i) {
-    half_sum += (static_cast<__int128>(i) * xs[i]) - pref;
+    half_sum += (static_cast<platform::Int128>(i) * xs[i]) - pref;
     pref += xs[i];
   }
-  const __int128 total = half_sum * 2;
+  const platform::Int128 total = half_sum * 2;
   if (total > std::numeric_limits<int64_t>::max()) {
     return std::numeric_limits<int64_t>::max();
   }
@@ -577,15 +588,15 @@ int64_t SquaredDistanceSum(const std::vector<int64_t>& xs,
   // Shift both arrays by xs[0] so (x - y)^2 = (dx - dy)^2 stays small when
   // inputs are clustered near INT64 extremes. Any single pair with
   // |x - y| > floor(sqrt(INT64_MAX)) already exceeds INT64_MAX.
-  constexpr __int128 kMaxSingleDiff = 3037000499;
+  constexpr platform::Int128 kMaxSingleDiff = 3037000499;
   constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
-  constexpr __int128 kMaxInt128 =
-      static_cast<__int128>((static_cast<unsigned __int128>(1) << 127) - 1);
-  const __int128 origin = xs[0];
-  __int128 sy = 0;
-  __int128 sy2 = 0;
+  constexpr platform::Int128 kMaxInt128 = static_cast<platform::Int128>(
+      (static_cast<platform::UInt128>(1) << 127) - 1);
+  const platform::Int128 origin = xs[0];
+  platform::Int128 sy = 0;
+  platform::Int128 sy2 = 0;
   for (int64_t y : ys) {
-    const __int128 dy = static_cast<__int128>(y) - origin;
+    const platform::Int128 dy = static_cast<platform::Int128>(y) - origin;
     if (dy > kMaxSingleDiff || dy < -kMaxSingleDiff) {
       return kMaxInt64;
     }
@@ -596,31 +607,31 @@ int64_t SquaredDistanceSum(const std::vector<int64_t>& xs,
       return kMaxInt64;
     }
   }
-  __int128 sx = 0;
-  __int128 sx2 = 0;
+  platform::Int128 sx = 0;
+  platform::Int128 sx2 = 0;
   for (int64_t x : xs) {
-    const __int128 dx = static_cast<__int128>(x) - origin;
+    const platform::Int128 dx = static_cast<platform::Int128>(x) - origin;
     if (dx > 2 * kMaxSingleDiff || dx < -2 * kMaxSingleDiff) {
       return kMaxInt64;
     }
     sx += dx;
-    const __int128 d2 = dx * dx;
+    const platform::Int128 d2 = dx * dx;
     if (sx2 > kMaxInt128 - d2) {
       return kMaxInt64;
     }
     sx2 += d2;
   }
-  const __int128 n = static_cast<__int128>(xs.size());
-  const __int128 m = static_cast<__int128>(ys.size());
+  const platform::Int128 n = static_cast<platform::Int128>(xs.size());
+  const platform::Int128 m = static_cast<platform::Int128>(ys.size());
   if (sx2 > 0 && m > kMaxInt128 / sx2) {
     return kMaxInt64;
   }
-  const __int128 term1 = m * sx2;
-  const __int128 term2 = n * sy2;
+  const platform::Int128 term1 = m * sx2;
+  const platform::Int128 term2 = n * sy2;
   if (term1 > kMaxInt128 - term2) {
     return kMaxInt64;
   }
-  const __int128 total = (term1 + term2) - (2 * sx * sy);
+  const platform::Int128 total = (term1 + term2) - (2 * sx * sy);
   if (total > kMaxInt64) {
     return kMaxInt64;
   }
@@ -634,7 +645,7 @@ uint64_t ResidualInequalityCount(std::vector<int64_t> l, std::vector<int64_t> r,
   uint64_t cnt = 0;
   size_t j = r.size();
   for (int64_t x : l) {
-    while (j > 0 && static_cast<__int128>(x) + r[j - 1] > t) {
+    while (j > 0 && static_cast<platform::Int128>(x) + r[j - 1] > t) {
       --j;
     }
     cnt += j;
@@ -665,8 +676,8 @@ uint64_t ComplementProbeCount(const std::vector<int64_t>& xs,
   }
   uint64_t total = 0;
   for (int64_t x : xs) {
-    const __int128 need =
-        static_cast<__int128>(target) - static_cast<__int128>(x);
+    const platform::Int128 need = static_cast<platform::Int128>(target) -
+                                  static_cast<platform::Int128>(x);
     if (need < std::numeric_limits<int64_t>::min() ||
         need > std::numeric_limits<int64_t>::max()) {
       continue;
@@ -884,11 +895,12 @@ int64_t OverlapDot(const std::vector<std::pair<int64_t, size_t>>& a,
   size_t j = 0;
   size_t ra = a.empty() ? 0 : a[0].second;
   size_t rb = b.empty() ? 0 : b[0].second;
-  __int128 sum = 0;
+  platform::Int128 sum = 0;
   while (i < a.size() && j < b.size()) {
     const size_t take = std::min(ra, rb);
-    sum += static_cast<__int128>(a[i].first) *
-           static_cast<__int128>(b[j].first) * static_cast<__int128>(take);
+    sum += static_cast<platform::Int128>(a[i].first) *
+           static_cast<platform::Int128>(b[j].first) *
+           static_cast<platform::Int128>(take);
     ra -= take;
     rb -= take;
     if (ra == 0) {
@@ -1043,8 +1055,10 @@ size_t CappedJoinCount(const std::vector<int64_t>& a,
 bool PredicateExchangePreferFirst(uint64_t n, uint64_t ca, uint64_t sa,
                                   uint64_t cb, uint64_t sb) noexcept {
   // Cost(A then B) = n*ca + sa*cb; Cost(B then A) = n*cb + sb*ca.
-  return (static_cast<__int128>(n) * ca) + (static_cast<__int128>(sa) * cb) <=
-         (static_cast<__int128>(n) * cb) + (static_cast<__int128>(sb) * ca);
+  return (static_cast<platform::Int128>(n) * ca) +
+             (static_cast<platform::Int128>(sa) * cb) <=
+         (static_cast<platform::Int128>(n) * cb) +
+             (static_cast<platform::Int128>(sb) * ca);
 }
 
 // ============================================================================
@@ -1499,14 +1513,14 @@ uint64_t NearPairsCount(std::vector<int64_t> a, std::vector<int64_t> b,
   size_t lo = 0;
   size_t hi = 0;
   for (int64_t x : a) {
-    const __int128 lower =
-        static_cast<__int128>(x) - static_cast<__int128>(eps);
-    const __int128 upper =
-        static_cast<__int128>(x) + static_cast<__int128>(eps);
-    while (lo < b.size() && static_cast<__int128>(b[lo]) < lower) {
+    const platform::Int128 lower =
+        static_cast<platform::Int128>(x) - static_cast<platform::Int128>(eps);
+    const platform::Int128 upper =
+        static_cast<platform::Int128>(x) + static_cast<platform::Int128>(eps);
+    while (lo < b.size() && static_cast<platform::Int128>(b[lo]) < lower) {
       ++lo;
     }
-    while (hi < b.size() && static_cast<__int128>(b[hi]) <= upper) {
+    while (hi < b.size() && static_cast<platform::Int128>(b[hi]) <= upper) {
       ++hi;
     }
     if (hi > lo) {
@@ -1540,24 +1554,24 @@ std::pair<int64_t, uint64_t> RepeatedScoreCheckedAdd(int64_t acc, int64_t v,
   }
   if (v > 0) {
     const auto room = static_cast<uint64_t>(
-        static_cast<__int128>(std::numeric_limits<int64_t>::max()) -
-        static_cast<__int128>(acc));
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max()) -
+        static_cast<platform::Int128>(acc));
     const uint64_t max_steps = room / static_cast<uint64_t>(v);
     const uint64_t steps = std::min(reps, max_steps);
-    const __int128 res =
-        static_cast<__int128>(acc) +
-        (static_cast<__int128>(steps) * static_cast<__int128>(v));
+    const platform::Int128 res = static_cast<platform::Int128>(acc) +
+                                 (static_cast<platform::Int128>(steps) *
+                                  static_cast<platform::Int128>(v));
     return {static_cast<int64_t>(res), steps};
   }
   const auto room = static_cast<uint64_t>(
-      static_cast<__int128>(acc) -
-      static_cast<__int128>(std::numeric_limits<int64_t>::min()));
-  const auto abs_v = static_cast<uint64_t>(-static_cast<__int128>(v));
+      static_cast<platform::Int128>(acc) -
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()));
+  const auto abs_v = static_cast<uint64_t>(-static_cast<platform::Int128>(v));
   const uint64_t max_steps = room / abs_v;
   const uint64_t steps = std::min(reps, max_steps);
-  const __int128 res =
-      static_cast<__int128>(acc) +
-      (static_cast<__int128>(steps) * static_cast<__int128>(v));
+  const platform::Int128 res =
+      static_cast<platform::Int128>(acc) +
+      (static_cast<platform::Int128>(steps) * static_cast<platform::Int128>(v));
   return {static_cast<int64_t>(res), steps};
 }
 
@@ -1567,9 +1581,10 @@ bool ExactAverageAtLeast(int64_t grp_sum, uint64_t grp_cnt,
   if (grp_cnt == 0 || threshold_den == 0) {
     return false;
   }
-  return static_cast<__int128>(grp_sum) *
-             static_cast<__int128>(threshold_den) >=
-         static_cast<__int128>(threshold_num) * static_cast<__int128>(grp_cnt);
+  return static_cast<platform::Int128>(grp_sum) *
+             static_cast<platform::Int128>(threshold_den) >=
+         static_cast<platform::Int128>(threshold_num) *
+             static_cast<platform::Int128>(grp_cnt);
 }
 
 // ============================================================================

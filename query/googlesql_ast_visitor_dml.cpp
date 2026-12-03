@@ -58,6 +58,7 @@
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "query/statement.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
@@ -1461,11 +1462,6 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
                    (ValidateCreateTableOptions(root)));
   const GoogleSqlAstNode* elements = root.Child("TableElementList");
   const GoogleSqlAstNode* query = root.Child("Query");
-  if (elements != nullptr && query != nullptr) {
-    return AstError<std::unique_ptr<Statement>>(
-        "GoogleSQL AST: CREATE TABLE with both column definitions and AS "
-        "SELECT is not supported");
-  }
   if (elements != nullptr) {
     // Fail loudly on table constraints we cannot enforce. Skipping a CHECK or
     // UNIQUE element would create a table that silently accepts rows the DDL
@@ -1498,6 +1494,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       // path and the attribute list.  GoogleSQL requires constant literals
       // here, so the expression must evaluate without a row.
       std::optional<Value> column_default;
+      std::optional<Collation> column_collation;
       bool saw_column_default = false;
       const GoogleSqlAstNode* column_schema =
           definition->Child("SimpleColumnSchema");
@@ -1518,8 +1515,20 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             continue;
           }
           if (kind == "Collate") {
-            return AstError<std::unique_ptr<Statement>>(
-                "GoogleSQL AST: column COLLATE is not supported");
+            const GoogleSqlAstNode* spec = child->Child("StringLiteral");
+            if (spec == nullptr) {
+              return AstError<std::unique_ptr<Statement>>(
+                  "GoogleSQL AST: column COLLATE requires a string literal");
+            }
+            ASSIGN_OR_RETURN(std::string, spec_name, (DecodeString(*spec)));
+            const std::optional<Collation> parsed = CollationOfSpec(spec_name);
+            if (!parsed.has_value()) {
+              return AstError<std::unique_ptr<Statement>>(
+                  "GoogleSQL AST: unsupported column COLLATE spec: " +
+                  spec_name);
+            }
+            column_collation = *parsed;
+            continue;
           }
           // A column-level OPTIONS list is a trailing schema child, not a
           // DEFAULT expression. Reject it explicitly instead of feeding a
@@ -1559,6 +1568,14 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       if (col_info.is_unsigned) {
         col.SetUnsigned(true);
       }
+      col.SetTextDomain(col_info.text_domain);
+      if (column_collation.has_value()) {
+        if (col.Type() != ValueType::kVarChar || col.IsInterval()) {
+          return AstError<std::unique_ptr<Statement>>(
+              "GoogleSQL AST: COLLATE is only supported on STRING columns");
+        }
+        col.SetCollation(static_cast<uint8_t>(*column_collation));
+      }
       columns.push_back(std::move(col));
       const GoogleSqlAstNode* schema = definition->Child("SimpleColumnSchema");
       if (schema == nullptr) {
@@ -1569,27 +1586,16 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       if (attrs != nullptr) {
         if (attrs->Child("PrimaryKeyColumnAttribute") != nullptr &&
             attrs->detail.find("NOT ENFORCED") == std::string::npos) {
-          const bool was_unsigned = columns.back().IsUnsigned();
-          const uint8_t integer_bits = columns.back().IntegerBits();
-          columns.back() = Column(columns.back().Name().name, col_info.type,
-                                  Constraint(Constraint::kPrimaryKey));
-          columns.back().SetUnsigned(was_unsigned);
-          columns.back().SetIntegerBits(integer_bits);
-          columns.back().SetInterval(col_info.is_interval);
+          columns.back() = columns.back().WithConstraint(
+              Constraint(Constraint::kPrimaryKey));
         }
         // PRIMARY KEY already enforces non-NULL in CheckRowConstraints.
         // Otherwise NOT NULL occupies the single constraint slot. DEFAULT
         // and FOREIGN KEY processing below reject a conflicting occupied slot.
         if (attrs->Child("NotNullColumnAttribute") != nullptr &&
             columns.back().GetConstraint().ctype == Constraint::kNothing) {
-          const bool was_unsigned = columns.back().IsUnsigned();
-          const uint8_t integer_bits = columns.back().IntegerBits();
           columns.back() =
-              Column(columns.back().Name().name, columns.back().Type(),
-                     Constraint(Constraint::kNotNull));
-          columns.back().SetUnsigned(was_unsigned);
-          columns.back().SetIntegerBits(integer_bits);
-          columns.back().SetInterval(col_info.is_interval);
+              columns.back().WithConstraint(Constraint(Constraint::kNotNull));
         }
         for (const GoogleSqlAstNode* attr :
              attrs->Children("ForeignKeyColumnAttribute")) {
@@ -1616,16 +1622,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
               "column " + columns.back().Name().name +
               " cannot combine DEFAULT with its existing constraint");
         }
-        const bool was_unsigned = columns.back().IsUnsigned();
-        const uint8_t integer_bits = columns.back().IntegerBits();
-        columns.back() =
-            Column(columns.back().Name().name, columns.back().Type(),
-                   Constraint(Constraint::kDefault, *column_default));
-        columns.back().SetUnsigned(was_unsigned);
-        columns.back().SetIntegerBits(integer_bits);
-        columns.back().SetInterval(col_info.is_interval);
+        columns.back() = columns.back().WithConstraint(
+            Constraint(Constraint::kDefault, *column_default));
       }
-      columns.back().SetTextDomain(col_info.text_domain);
     }
     // Table-level PRIMARY KEY (k): a single-column key rides the same
     // column constraint slot as the column-level `k INT64 PRIMARY KEY`
@@ -1681,16 +1680,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
                 " cannot combine PRIMARY KEY with its existing constraint");
           }
           if (existing == Constraint::kNothing) {
-            const bool was_unsigned = target->IsUnsigned();
-            const uint8_t integer_bits = target->IntegerBits();
-            const bool is_interval = target->IsInterval();
-            const TextDomain text_domain = target->GetTextDomain();
-            *target = Column(target->Name().name, target->Type(),
-                             Constraint(Constraint::kNotNull));
-            target->SetUnsigned(was_unsigned);
-            target->SetIntegerBits(integer_bits);
-            target->SetInterval(is_interval);
-            target->SetTextDomain(text_domain);
+            *target = target->WithConstraint(Constraint(Constraint::kNotNull));
           }
         }
         composite_primary_key = std::move(key_columns);
@@ -1713,16 +1703,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             "column " + target->Name().name +
             " cannot combine PRIMARY KEY with its existing constraint");
       }
-      const bool was_unsigned = target->IsUnsigned();
-      const uint8_t integer_bits = target->IntegerBits();
-      const bool is_interval = target->IsInterval();
-      const TextDomain text_domain = target->GetTextDomain();
-      *target = Column(target->Name().name, target->Type(),
-                       Constraint(Constraint::kPrimaryKey));
-      target->SetUnsigned(was_unsigned);
-      target->SetIntegerBits(integer_bits);
-      target->SetInterval(is_interval);
-      target->SetTextDomain(text_domain);
+      *target = target->WithConstraint(Constraint(Constraint::kPrimaryKey));
     }
     for (const GoogleSqlAstNode* fk : elements->Children("ForeignKey")) {
       if (fk->detail.find("NOT ENFORCED") != std::string::npos) {
@@ -1802,10 +1783,16 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             "GoogleSQL AST: duplicate column name " + col.Name().name);
       }
     }
+    std::shared_ptr<SelectStatement> as_query;
+    if (query != nullptr) {
+      ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, visited_query,
+                       (VisitQuery(*query)));
+      as_query = std::move(visited_query);
+    }
     ASSIGN_OR_RETURN(std::string, h_tbl, (Path(*path)));
     auto statement = std::make_unique<CreateTableStatement>(
         std::move(h_tbl), std::move(columns), std::move(foreign_keys),
-        if_not_exists, or_replace);
+        std::move(as_query), if_not_exists, or_replace);
     statement->SetEngine(std::move(create_engine));
     if (!composite_primary_key.empty()) {
       statement->SetPrimaryKeyColumns(std::move(composite_primary_key));
@@ -1886,8 +1873,23 @@ StatusOr<std::unique_ptr<Statement>> VisitInsert(const GoogleSqlAstNode& root) {
         "GoogleSQL AST: INSERT ... RETURNING is not supported");
   }
   std::vector<std::string> columns;
-  if (const GoogleSqlAstNode* list = root.Child("ColumnList")) {
-    for (const GoogleSqlAstNode* name : list->Children("Identifier")) {
+  if (const GoogleSqlAstNode* list = root.Child("InsertColumnList")) {
+    for (const auto& child : list->children) {
+      if (child->kind == "InsertColumnItem") {
+        const GoogleSqlAstNode* name = child->Child("Identifier");
+        if (name == nullptr) {
+          return AstError<std::unique_ptr<Statement>>(
+              "GoogleSQL AST: unsupported INSERT column item");
+        }
+        ASSIGN_OR_RETURN(std::string, col_name, (Identifier(*name)));
+        columns.push_back(std::move(col_name));
+      } else if (child->kind == "Identifier") {
+        ASSIGN_OR_RETURN(std::string, col_name, (Identifier(*child)));
+        columns.push_back(std::move(col_name));
+      }
+    }
+  } else if (const GoogleSqlAstNode* column_list = root.Child("ColumnList")) {
+    for (const GoogleSqlAstNode* name : column_list->Children("Identifier")) {
       ASSIGN_OR_RETURN(std::string, hv218946_0, (Identifier(*name)));
       columns.push_back(std::move(hv218946_0));
     }

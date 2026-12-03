@@ -18,8 +18,10 @@
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "index/index_schema.hpp"
 #include "plan/cascades.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -267,6 +269,85 @@ TEST_F(LateMaterializationPlanTest, RuleRejectsRowPositionOuterAndArrayShapes) {
                           array_context)
                   .empty());
   ASSERT_SUCCESS(array_statistics.txn_.Abort());
+}
+
+TEST_F(LateMaterializationPlanTest,
+       RowIdOrderingParametersDumpAndExecutionCoverage) {
+  Schema rowid_left_schema("RowIdLeft", {Column("pg", ValueType::kInt64),
+                                         Column("sl", ValueType::kInt64),
+                                         Column("k", ValueType::kInt64)});
+  Plan rowid_left =
+      std::make_shared<ValuesPlan>(rowid_left_schema, std::vector<Row>{});
+  Schema declared(
+      "Out", {Column("pg", ValueType::kInt64), Column("sl", ValueType::kInt64),
+              Column("k", ValueType::kInt64), Column("a", ValueType::kInt64),
+              Column("b", ValueType::kInt64)});
+  Expression param_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("RowIdLeft", "k")), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{1})));
+  LateMaterializationJoinPlan rowid_plan(
+      rowid_left, *right_table_, declared, {},
+      LateMaterializationRowIdBinding{.page_column = 0, .slot_column = 1},
+      param_pred, 3);
+  Schema fallback_declared(
+      "OutFallback",
+      {Column("pg", ValueType::kInt64), Column("sl", ValueType::kInt64),
+       Column("k", ValueType::kInt64),
+       Column("missing_col", ValueType::kInt64)});
+  LateMaterializationJoinPlan rowid_fallback(
+      rowid_left, *right_table_, fallback_declared, {},
+      LateMaterializationRowIdBinding{.page_column = 0, .slot_column = 1});
+
+  std::ostringstream dump;
+  rowid_plan.Dump(dump, 0);
+  std::vector<Expression> slots;
+  size_t cursor = 0;
+  const bool installed =
+      rowid_plan.InstallParameterSlots({Value(int64_t{7})}, &cursor, &slots);
+  const std::vector<Row> empty_rows = Drain(rowid_plan.EmitExecutor(*context_));
+
+  EXPECT_TRUE(rowid_plan.ContainsParameterSlots());
+  EXPECT_TRUE(installed);
+  EXPECT_EQ(slots.size(), 1U);
+  EXPECT_EQ(rowid_plan.ScanSource(), nullptr);
+  EXPECT_EQ(rowid_plan.EmitRowCount(), 3U);
+  EXPECT_GE(rowid_plan.AccessRowCount(), 3U);
+  EXPECT_EQ(rowid_plan.Identity(), LateMaterializationIdentity::kRowId);
+  EXPECT_EQ(rowid_plan.RightProjection(), (std::vector<slot_t>{1, 2}));
+  EXPECT_EQ(rowid_fallback.RightProjection().size(), 7U);
+  EXPECT_EQ(rowid_plan.OrderCollation(), Collation::kNone);
+  EXPECT_FALSE(rowid_plan.IsOrderedBy({ColumnValueExp("k")}, {true}));
+  EXPECT_FALSE(rowid_plan.IsOrderedBy({ColumnValueExp("k")}, {true}, {true}));
+  EXPECT_NE(dump.str().find("LateMaterializePayload"), std::string::npos);
+  EXPECT_NE(rowid_plan.ToString().find("identity=rowid"), std::string::npos);
+  EXPECT_TRUE(empty_rows.empty());
+
+  Plan left = std::make_shared<ValuesPlan>(LeftSchema(), std::vector<Row>{});
+  Schema partial_out("Partial", {Column("k", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64),
+                                 Column("a", ValueType::kInt64)});
+  LateMaterializationJoinPlan derived_proj_plan(
+      left, {ColumnName("LMPLeft", "k")}, *right_table_,
+      right_table_->GetIndex(0), {ColumnName("LMPRight", "k")}, *right_stats_,
+      nullptr, partial_out);
+  std::ostringstream idx_dump;
+  derived_proj_plan.Dump(idx_dump, 0);
+
+  EXPECT_EQ(derived_proj_plan.RightProjection(), std::vector<slot_t>{1});
+  EXPECT_EQ(derived_proj_plan.LeftKeys().size(), 1U);
+  EXPECT_EQ(derived_proj_plan.RightKeys().size(), 1U);
+  EXPECT_EQ(derived_proj_plan.GetStats().Rows(), 0U);
+  EXPECT_FALSE(derived_proj_plan.IsOrderedBy(
+      {ColumnValueExp(ColumnName("LMPLeft", "k"))}, {false}));
+  EXPECT_FALSE(derived_proj_plan.IsOrderedBy(
+      {ColumnValueExp(ColumnName("LMPLeft", "k"))}, {true}, {true}));
+  EXPECT_FALSE(derived_proj_plan.IsOrderedBy(
+      {ColumnValueExp(ColumnName("LMPLeft", "k")), ColumnValueExp("v")},
+      {true, true}));
+  EXPECT_FALSE(derived_proj_plan.IsOrderedBy(
+      {ColumnValueExp(ColumnName("LMPLeft", "k")), ColumnValueExp("v")},
+      {true, true}, {true, true}));
+  EXPECT_NE(idx_dump.str().find("via lmp_right_k"), std::string::npos);
 }
 
 }  // namespace

@@ -124,22 +124,29 @@ bool JitInt64Kernels::CanUseUncheckedSum(int64_t running_total,
   if (min_value > max_value) {
     return false;
   }
-  const auto n = static_cast<__int128>(count);
-  const __int128 min_neg = min_value < 0 ? static_cast<__int128>(min_value) : 0;
-  const __int128 max_pos = max_value > 0 ? static_cast<__int128>(max_value) : 0;
-  const __int128 lo_env = static_cast<__int128>(running_total) + (n * min_neg);
-  const __int128 hi_env = static_cast<__int128>(running_total) + (n * max_pos);
+  const auto n = static_cast<platform::Int128>(count);
+  const platform::Int128 min_neg =
+      min_value < 0 ? static_cast<platform::Int128>(min_value) : 0;
+  const platform::Int128 max_pos =
+      max_value > 0 ? static_cast<platform::Int128>(max_value) : 0;
+  const platform::Int128 lo_env =
+      static_cast<platform::Int128>(running_total) + (n * min_neg);
+  const platform::Int128 hi_env =
+      static_cast<platform::Int128>(running_total) + (n * max_pos);
   return lo_env >= std::numeric_limits<int64_t>::min() &&
          hi_env <= std::numeric_limits<int64_t>::max();
 }
 
 bool JitInt64Kernels::CanUseUncheckedSumWithEnvelope(
-    int64_t running_total, __int128 prefix_min, __int128 prefix_max) noexcept {
+    int64_t running_total, platform::Int128 prefix_min,
+    platform::Int128 prefix_max) noexcept {
   if (prefix_min > prefix_max) {
     return false;
   }
-  const __int128 lo_env = static_cast<__int128>(running_total) + prefix_min;
-  const __int128 hi_env = static_cast<__int128>(running_total) + prefix_max;
+  const platform::Int128 lo_env =
+      static_cast<platform::Int128>(running_total) + prefix_min;
+  const platform::Int128 hi_env =
+      static_cast<platform::Int128>(running_total) + prefix_max;
   return lo_env >= std::numeric_limits<int64_t>::min() &&
          hi_env <= std::numeric_limits<int64_t>::max();
 }
@@ -166,8 +173,8 @@ bool JitInt64Kernels::CanUseFilterProjectSum(int64_t min_value,
   if (min_value > max_value) {
     return false;
   }
-  const auto first = static_cast<__int128>(min_value) * multiplier;
-  const auto last = static_cast<__int128>(max_value) * multiplier;
+  const auto first = static_cast<platform::Int128>(min_value) * multiplier;
+  const auto last = static_cast<platform::Int128>(max_value) * multiplier;
   const auto low = std::min(first, last);
   const auto high = std::max(first, last);
   constexpr auto kMin = std::numeric_limits<int64_t>::min();
@@ -255,7 +262,11 @@ std::unique_ptr<llvm::orc::LLJIT> OptimizeAndCompileModule(
     return nullptr;
   }
   module->setDataLayout((*machine)->createDataLayout());
+#if LLVM_VERSION_MAJOR >= 21
   module->setTargetTriple(target->getTargetTriple());
+#else
+  module->setTargetTriple(target->getTargetTriple().str());
+#endif
   for (auto& function : *module) {
     if (!function.isDeclaration()) {
       function.addFnAttr("target-cpu", target->getCPU());
@@ -393,6 +404,14 @@ JitInt64Kernels::JitInt64Kernels(JitInt64Kernels&&) noexcept = default;
 JitInt64Kernels& JitInt64Kernels::operator=(JitInt64Kernels&&) noexcept =
     default;
 JitInt64Kernels::~JitInt64Kernels() = default;
+
+bool JitInt64Kernels::Available() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  return true;
+#else
+  return false;
+#endif
+}
 
 std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilter(
     BinaryOperation operation) {
@@ -2066,7 +2085,7 @@ struct ValidatedProgram {
 // Enforces `ValidStackDepths` and `stepInst_forward`, required by the
 // `if_conversion_sound_and_complete` theorem in
 // `lean/TinylambOpt/BranchlessJitCodegen.lean`.
-std::optional<ValidatedProgram> ValidateForBranchlessJit(
+[[maybe_unused]] std::optional<ValidatedProgram> ValidateForBranchlessJit(
     const BytecodeProgram& program, const Schema& schema) {
   if (program.ResultType() != ValueType::kInt64 ||
       program.Instructions().empty()) {
@@ -2161,9 +2180,7 @@ std::optional<ValidatedProgram> ValidateForBranchlessJit(
           return std::nullopt;
         }
         const Int64RangeSpec& rspec = out.int64_ranges[inst.operand];
-        if ((rspec.expected_type != ValueType::kInt64 &&
-             rspec.expected_type != ValueType::kDate) ||
-            rspec.lo > rspec.hi) {
+        if (rspec.expected_type != ValueType::kInt64 || rspec.lo > rspec.hi) {
           return std::nullopt;
         }
         break;
@@ -2379,9 +2396,11 @@ AbstractSlot MergeAbstractSlot(const AbstractSlot& a, const AbstractSlot& b) {
           .hi = std::max(a.hi, b.hi)};
 }
 
-bool FitsI64(__int128 v) noexcept {
-  return v >= static_cast<__int128>(std::numeric_limits<int64_t>::min()) &&
-         v <= static_cast<__int128>(std::numeric_limits<int64_t>::max());
+bool FitsI64(platform::Int128 v) noexcept {
+  return v >= static_cast<platform::Int128>(
+                  std::numeric_limits<int64_t>::min()) &&
+         v <=
+             static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
 }
 
 }  // namespace
@@ -2840,7 +2859,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
                   builder.CreateAnd(builder.CreateNot(child.is_null),
                                     builder.CreateExtractValue(pair, 1));
             } else {
-              out_lane = {.bits = builder.CreateNSWNeg(child.bits),
+              out_lane = {.bits = builder.CreateNeg(child.bits),
                           .is_null = child.is_null};
             }
             break;
@@ -2970,12 +2989,11 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
               local_err = builder.CreateAnd(
                   neither_null, builder.CreateExtractValue(pair, 1));
             } else {
-              llvm::Value* v =
-                  inst.binary == BinaryOperation::kAdd
-                      ? builder.CreateNSWAdd(left.bits, right.bits)
-                  : inst.binary == BinaryOperation::kSubtract
-                      ? builder.CreateNSWSub(left.bits, right.bits)
-                      : builder.CreateNSWMul(left.bits, right.bits);
+              llvm::Value* v = inst.binary == BinaryOperation::kAdd
+                                   ? builder.CreateAdd(left.bits, right.bits)
+                               : inst.binary == BinaryOperation::kSubtract
+                                   ? builder.CreateSub(left.bits, right.bits)
+                                   : builder.CreateMul(left.bits, right.bits);
               res = {.bits = v, .is_null = either_null};
             }
             break;
@@ -3581,8 +3599,10 @@ bool JitBranchlessProgram::ProveOverflowFree(
         switch (inst.binary) {
           case BinaryOperation::kAdd:
             if (both_nonnull) {
-              const __int128 lo = static_cast<__int128>(left.lo) + right.lo;
-              const __int128 hi = static_cast<__int128>(left.hi) + right.hi;
+              const platform::Int128 lo =
+                  static_cast<platform::Int128>(left.lo) + right.lo;
+              const platform::Int128 hi =
+                  static_cast<platform::Int128>(left.hi) + right.hi;
               if (!FitsI64(lo) || !FitsI64(hi)) {
                 return false;
               }
@@ -3596,8 +3616,10 @@ bool JitBranchlessProgram::ProveOverflowFree(
             break;
           case BinaryOperation::kSubtract:
             if (both_nonnull) {
-              const __int128 lo = static_cast<__int128>(left.lo) - right.hi;
-              const __int128 hi = static_cast<__int128>(left.hi) - right.lo;
+              const platform::Int128 lo =
+                  static_cast<platform::Int128>(left.lo) - right.hi;
+              const platform::Int128 hi =
+                  static_cast<platform::Int128>(left.hi) - right.lo;
               if (!FitsI64(lo) || !FitsI64(hi)) {
                 return false;
               }
@@ -3611,12 +3633,16 @@ bool JitBranchlessProgram::ProveOverflowFree(
             break;
           case BinaryOperation::kMultiply:
             if (both_nonnull) {
-              const __int128 c0 = static_cast<__int128>(left.lo) * right.lo;
-              const __int128 c1 = static_cast<__int128>(left.lo) * right.hi;
-              const __int128 c2 = static_cast<__int128>(left.hi) * right.lo;
-              const __int128 c3 = static_cast<__int128>(left.hi) * right.hi;
-              const __int128 mn = std::min({c0, c1, c2, c3});
-              const __int128 mx = std::max({c0, c1, c2, c3});
+              const platform::Int128 c0 =
+                  static_cast<platform::Int128>(left.lo) * right.lo;
+              const platform::Int128 c1 =
+                  static_cast<platform::Int128>(left.lo) * right.hi;
+              const platform::Int128 c2 =
+                  static_cast<platform::Int128>(left.hi) * right.lo;
+              const platform::Int128 c3 =
+                  static_cast<platform::Int128>(left.hi) * right.hi;
+              const platform::Int128 mn = std::min({c0, c1, c2, c3});
+              const platform::Int128 mx = std::max({c0, c1, c2, c3});
               if (!FitsI64(mn) || !FitsI64(mx)) {
                 return false;
               }

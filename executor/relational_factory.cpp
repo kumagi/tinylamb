@@ -495,18 +495,19 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
         dynamic_cast<const SelectionPlan*>(after_proj.get());
     const Plan& leaf = outer_sel != nullptr ? outer_sel->Src() : after_proj;
     const auto* idx_only = dynamic_cast<const IndexOnlyScanPlan*>(leaf.get());
-    const bool is_equality_seek = idx_only != nullptr &&
-                                  !idx_only->BeginKey().empty() &&
-                                  idx_only->BeginKey() == idx_only->EndKey();
-    if (idx_only != nullptr && !is_equality_seek &&
-        idx_only->ScanSource() != nullptr &&
+    const bool is_full_range = idx_only != nullptr &&
+                               idx_only->BeginKey().empty() &&
+                               idx_only->EndKey().empty();
+    if (is_full_range && idx_only->ScanSource() != nullptr &&
         idx_only->EmitRowCount() >= kParallelScanMinRows &&
         (ctx.txn_.IsReadOnly() || ctx.txn_.WriteSetEmpty()) &&
         !ctx.txn_.HasAnyPageVersionChains()) {
       const auto lstable = idx_only->ScanSource()->GetLSTableStore();
+      const Table& tbl = *idx_only->ScanSource();
       if (lstable != nullptr && !lstable->blocks.empty() &&
-          lstable->uncommitted_owner_txn == 0) {
-        const Table& tbl = *idx_only->ScanSource();
+          lstable->uncommitted_owner_txn == 0 && !tbl.RowsRewrittenInPlace() &&
+          lstable->layout_generation == tbl.LayoutGeneration() &&
+          lstable->first_pid == tbl.FirstPageId()) {
         const Schema& tbl_schema = tbl.GetSchema();
         bool is_distinct_fold = false;
         const bool eligible_aggs =
@@ -582,16 +583,25 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
               return true;
             });
         if (eligible_aggs) {
-          Plan rebuilt =
-              std::make_shared<FullScanPlan>(tbl, idx_only->GetStats());
+          TableStatistics full_stats(tbl_schema);
+          full_stats.Assign(idx_only->EmitRowCount(),
+                            std::vector<ColumnStats>(tbl_schema.ColumnCount()),
+                            tbl.LayoutGeneration());
+          Plan rebuilt = std::make_shared<FullScanPlan>(tbl, full_stats);
           Expression pred = outer_sel != nullptr ? outer_sel->Predicate()
                                                  : idx_only->ScanPredicate();
+          if (outer_sel != nullptr && outer_sel->Predicate() &&
+              idx_only->ScanPredicate()) {
+            pred = BinaryExpressionExp(outer_sel->Predicate(),
+                                       BinaryOperation::kAnd,
+                                       idx_only->ScanPredicate());
+          }
           const bool is_const_true =
               pred && pred->Type() == TypeTag::kConstantValue &&
               pred->AsConstantValue().GetValue().Truthy();
           if (pred && !is_const_true) {
             rebuilt = std::make_shared<SelectionPlan>(std::move(rebuilt), pred,
-                                                      idx_only->GetStats());
+                                                      full_stats);
           }
           if (outer_proj != nullptr) {
             rebuilt = std::make_shared<ProjectionPlan>(std::move(rebuilt),
@@ -782,8 +792,13 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
             }
             const ColumnName& cn =
                 col.expression->AsColumnValue().GetColumnName();
+            const ColumnName unqualified("", cn.name);
+            const int resolved_offset =
+                projected->GetSource()->GetSchema().Offset(cn);
             return (col.name.empty() || col.name == cn.name) &&
-                   projected->GetSource()->GetSchema().Offset(cn) >= 0;
+                   resolved_offset >= 0 &&
+                   projected->GetSource()->GetSchema().Offset(unqualified) ==
+                       resolved_offset;
           });
   // Keep the logical input schema (including aliases) below for positional
   // identity, or use the source schema when eliding a pure column-subset
@@ -1237,23 +1252,51 @@ Executor BitmapScanPlan::EmitExecutor(TransactionContext& context) const {
                                                 std::move(scan))
                   : scan;
   };
-  std::vector<TransactionManager::IndexReadGuard> index_read_guards;
-  index_read_guards.reserve(ranges_.size());
+  // Acquire guards in global shard order before reading any index.
+  std::vector<page_id_t> roots;
+  roots.reserve(ranges_.size());
+  for (const BitmapIndexRange& range : ranges_) {
+    roots.push_back(range.index->Root());
+  }
+  std::ranges::sort(roots, [](page_id_t a, page_id_t b) {
+    const size_t sa = TransactionManager::IndexMutationShardIndex(a);
+    const size_t sb = TransactionManager::IndexMutationShardIndex(b);
+    return sa != sb ? sa < sb : a < b;
+  });
+  roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+  std::vector<std::pair<page_id_t, TransactionManager::IndexReadGuard>> held;
+  held.reserve(roots.size());
+  for (const page_id_t root : roots) {
+    if (context.txn_.IndexKeysMayBeStale(root)) {
+      held.clear();
+      return stale_fallback();
+    }
+    auto guard = context.txn_.AcquireIndexReadGuard(root);
+    if (!guard.HoldsLock() || context.txn_.IndexKeysMayBeStale(root)) {
+      guard = TransactionManager::IndexReadGuard{};
+      held.clear();
+      return stale_fallback();
+    }
+    held.emplace_back(root, std::move(guard));
+  }
+  for (const BitmapIndexRange& range : ranges_) {
+    const page_id_t root = range.index->Root();
+    if (context.txn_.IndexKeysMayBeStale(root) ||
+        std::ranges::none_of(
+            held, [root](const auto& entry) { return entry.first == root; })) {
+      held.clear();
+      return stale_fallback();
+    }
+  }
   std::vector<RowPosition> positions;
   bool first = true;
   for (const BitmapIndexRange& range : ranges_) {
-    if (context.txn_.IndexKeysMayBeStale(range.index->Root())) {
-      return stale_fallback();
-    }
-    auto index_read_guard =
-        context.txn_.AcquireIndexReadGuard(range.index->Root());
-    if (context.txn_.IndexKeysMayBeStale(range.index->Root())) {
-      return stale_fallback();
-    }
-    index_read_guards.emplace_back(std::move(index_read_guard));
+    const page_id_t root = range.index->Root();
+    const auto found = std::ranges::find_if(
+        held, [root](const auto& entry) { return entry.first == root; });
     StatusOr<std::vector<RowPosition>> next_or =
         BitmapIndexScan(context.txn_, table_, *range.index, range.begin_key,
-                        range.end_key, &index_read_guards.back())
+                        range.end_key, &found->second)
             .ScanPositions();
     if (!next_or.HasValue()) {
       return std::make_shared<FailedScanExecutor>(next_or.GetStatus());
@@ -1290,19 +1333,26 @@ Executor IndexOnlyScanPlan::EmitExecutor(TransactionContext& txn) const {
     }
     std::vector<NamedExpression> columns;
     columns.reserve(index_.sc_.key_.size() + index_.sc_.include_.size());
-    for (slot_t offset : index_.sc_.key_) {
-      columns.emplace_back(table_.GetSchema().GetColumn(offset).Name());
-    }
-    for (slot_t offset : index_.sc_.include_) {
-      columns.emplace_back(table_.GetSchema().GetColumn(offset).Name());
-    }
     std::vector<Column> projected_columns;
-    projected_columns.reserve(columns.size());
+    projected_columns.reserve(index_.sc_.key_.size() +
+                              index_.sc_.include_.size());
+    std::vector<bool> seen(table_.GetSchema().ColumnCount(), false);
+    const auto add_slot = [&](slot_t offset) {
+      if (offset < seen.size() && seen[offset]) {
+        return;
+      }
+      if (offset < seen.size()) {
+        seen[offset] = true;
+      }
+      const Column& col = table_.GetSchema().GetColumn(offset);
+      columns.emplace_back(col.Name());
+      projected_columns.push_back(col);
+    };
     for (slot_t offset : index_.sc_.key_) {
-      projected_columns.push_back(table_.GetSchema().GetColumn(offset));
+      add_slot(offset);
     }
     for (slot_t offset : index_.sc_.include_) {
-      projected_columns.push_back(table_.GetSchema().GetColumn(offset));
+      add_slot(offset);
     }
     Executor projected = std::make_shared<Projection>(
         std::move(columns), table_.GetSchema(), std::move(executor));
@@ -1315,7 +1365,8 @@ Executor IndexOnlyScanPlan::EmitExecutor(TransactionContext& txn) const {
     return stale_fallback();
   }
   auto index_read_guard = txn.txn_.AcquireIndexReadGuard(index_.Root());
-  if (txn.txn_.IndexKeysMayBeStale(index_.Root())) {
+  if (!index_read_guard.HoldsLock() ||
+      txn.txn_.IndexKeysMayBeStale(index_.Root())) {
     return stale_fallback();
   }
   return std::make_shared<IndexOnlyScan>(
@@ -1376,26 +1427,39 @@ Executor MultiIndexCoveringScanPlan::EmitExecutor(
     }
   }
   // Acquire every participant's read guard in one global order (sorted by
-  // index root, deduplicated) so two concurrent multi-index scans cannot
-  // interleave their acquisitions into a writer-starvation deadlock.
+  // mutation shard index, deduplicated) so two concurrent multi-index scans
+  // cannot interleave their acquisitions into a deadlock.
   std::vector<page_id_t> roots;
   roots.reserve(participants.size());
   for (const BitmapIndexRange& range : participants) {
     roots.push_back(range.index->Root());
   }
-  std::ranges::sort(roots);
+  std::ranges::sort(roots, [](page_id_t a, page_id_t b) {
+    const size_t sa = TransactionManager::IndexMutationShardIndex(a);
+    const size_t sb = TransactionManager::IndexMutationShardIndex(b);
+    return sa != sb ? sa < sb : a < b;
+  });
   roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
   std::vector<std::pair<page_id_t, TransactionManager::IndexReadGuard>> held;
   held.reserve(roots.size());
   for (const page_id_t root : roots) {
     if (ctx.txn_.IndexKeysMayBeStale(root)) {
+      held.clear();
       return full_scan_fallback();
     }
     auto guard = ctx.txn_.AcquireIndexReadGuard(root);
-    if (ctx.txn_.IndexKeysMayBeStale(root)) {
+    if (!guard.HoldsLock() || ctx.txn_.IndexKeysMayBeStale(root)) {
+      guard = TransactionManager::IndexReadGuard{};
+      held.clear();
       return full_scan_fallback();
     }
     held.emplace_back(root, std::move(guard));
+  }
+  for (const page_id_t root : roots) {
+    if (ctx.txn_.IndexKeysMayBeStale(root)) {
+      held.clear();
+      return full_scan_fallback();
+    }
   }
   // Hand each participant the guard for its own index root; the scan keeps
   // them alive for its lifetime, which is what makes the index-only reads
@@ -1594,6 +1658,11 @@ Executor LateMaterializationJoinPlan::EmitExecutor(
     return fallback();
   }
   auto guard = ctx.txn_.AcquireIndexReadGuard(RightIndex()->Root());
+  if (!guard.HoldsLock() ||
+      ctx.txn_.IndexKeysMayBeStale(RightIndex()->Root())) {
+    guard = TransactionManager::IndexReadGuard{};
+    return fallback();
+  }
   return std::make_shared<LateMaterializationJoin>(
       ctx.txn_, Left()->EmitExecutor(ctx), std::move(left), *RightTable(),
       *RightIndex(), std::move(right), GetSchema(), Predicate(), UniqueWinner(),

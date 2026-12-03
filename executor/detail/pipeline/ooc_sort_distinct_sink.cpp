@@ -143,10 +143,12 @@ class DistinctOutputSource final : public PipelineSource {
                          "distinct spill sequence column index out of range");
     }
     // Preserve input order across partitions by deduplicating all leaves into a
-    // single ExternalSorter sorted by the original sequence tag.
+    // single ExternalSorter sorted by the original sequence tag. Split budget
+    // with BuildSkewSorter so both active sorters stay inside budget_bytes_.
+    const size_t open_budget = std::max<size_t>(16384, budget_bytes_ / 2);
     ExternalSorter::Options opts;
     opts.spill_store = store_;
-    opts.memory_budget_bytes = budget_bytes_;
+    opts.memory_budget_bytes = open_budget;
     opts.grant = ctx != nullptr ? &ctx->grant : nullptr;
     opts.keys = {OocSortKey{.column_index = static_cast<slot_t>(payload_width_),
                             .ascending = true,
@@ -155,39 +157,24 @@ class DistinctOutputSource final : public PipelineSource {
     auto order_sorter = std::make_unique<ExternalSorter>(std::move(opts));
     for (size_t li = 0; li < leaves_.leaves.size(); ++li) {
       const PartitionLeaf& leaf = leaves_.leaves[li];
-      if (leaf.skew_fallback) {
-        ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sk,
-                         BuildSkewSorter(leaf));
-        Row row;
-        Row prev_key;
-        bool have_prev = false;
-        while (true) {
-          ASSIGN_OR_RETURN(bool, has, sk->NextRow(&row));
-          if (!has) {
-            break;
-          }
-          RETURN_IF_FAIL(CheckOrderSequence(row));
-          ASSIGN_OR_RETURN(Row, key, ExtractKey(row));
-          if (!have_prev ||
-              !relational_detail::GroupKeyEqual{}(prev_key, key)) {
-            prev_key = std::move(key);
-            have_prev = true;
-            row.values_.resize(payload_width_ + 1);
-            RETURN_IF_FAIL(order_sorter->AddRow(std::move(row)));
-          }
+      ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sk,
+                       BuildSkewSorter(leaf, open_budget));
+      Row row;
+      Row prev_key;
+      bool have_prev = false;
+      while (true) {
+        ASSIGN_OR_RETURN(bool, has, sk->NextRow(&row));
+        if (!has) {
+          break;
         }
-      } else {
-        relational_detail::GroupKeyMap seen;
-        RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-            store_, leaf, [&](Row&& r) -> Status {
-              RETURN_IF_FAIL(CheckOrderSequence(r));
-              ASSIGN_OR_RETURN(Row, key, ExtractKey(r));
-              if (seen.emplace(std::move(key), 0).second) {
-                r.values_.resize(payload_width_ + 1);
-                return order_sorter->AddRow(std::move(r));
-              }
-              return Status::kSuccess;
-            }));
+        RETURN_IF_FAIL(CheckOrderSequence(row));
+        ASSIGN_OR_RETURN(Row, key, ExtractKey(row));
+        if (!have_prev || !relational_detail::GroupKeyEqual{}(prev_key, key)) {
+          prev_key = std::move(key);
+          have_prev = true;
+          row.values_.resize(payload_width_ + 1);
+          RETURN_IF_FAIL(order_sorter->AddRow(std::move(row)));
+        }
       }
       leaves_.DropLeaf(li);
     }
@@ -220,21 +207,6 @@ class DistinctOutputSource final : public PipelineSource {
       return !out->Empty();
     }
     while (out->Empty()) {
-      if (emit_cursor_ < active_rows_.size()) {
-        const size_t end =
-            emit_cursor_ +
-            std::min(active_rows_.size() - emit_cursor_, max_rows);
-        out->Reserve(end - emit_cursor_);
-        for (size_t i = emit_cursor_; i < end; ++i) {
-          out->Append(std::move(active_rows_[i]));
-        }
-        emit_cursor_ = end;
-        if (emit_cursor_ >= active_rows_.size()) {
-          active_rows_.clear();
-          emit_cursor_ = 0;
-        }
-        return true;
-      }
       if (skew_sorter_ != nullptr) {
         Row row;
         while (out->Size() < max_rows) {
@@ -289,7 +261,9 @@ class DistinctOutputSource final : public PipelineSource {
   }
 
   StatusOr<std::unique_ptr<ExternalSorter>> BuildSkewSorter(
-      const PartitionLeaf& leaf) {
+      const PartitionLeaf& leaf,
+      std::optional<size_t> budget_override = std::nullopt) {
+    const size_t sorter_budget = budget_override.value_or(budget_bytes_);
     if (!distinct_on_exprs_.empty()) {
       const size_t max_slot = std::numeric_limits<slot_t>::max();
       if (payload_width_ > max_slot) {
@@ -314,7 +288,7 @@ class DistinctOutputSource final : public PipelineSource {
       }
       ExternalSorter::Options opts;
       opts.spill_store = store_;
-      opts.memory_budget_bytes = budget_bytes_;
+      opts.memory_budget_bytes = sorter_budget;
       opts.grant = grant_;
       opts.keys = std::move(keys);
       auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
@@ -346,7 +320,7 @@ class DistinctOutputSource final : public PipelineSource {
     }
     ExternalSorter::Options opts;
     opts.spill_store = store_;
-    opts.memory_budget_bytes = budget_bytes_;
+    opts.memory_budget_bytes = sorter_budget;
     opts.grant = grant_;
     opts.keys = sort_keys;
     auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
@@ -375,7 +349,7 @@ class DistinctOutputSource final : public PipelineSource {
             }
             ExternalSorter::Options o2;
             o2.spill_store = store_;
-            o2.memory_budget_bytes = budget_bytes_;
+            o2.memory_budget_bytes = sorter_budget;
             o2.grant = grant_;
             o2.keys = std::move(keys);
             sorter = std::make_unique<ExternalSorter>(std::move(o2));
@@ -434,8 +408,6 @@ class DistinctOutputSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
 
   size_t leaf_idx_{0};
-  std::vector<Row> active_rows_;
-  size_t emit_cursor_{0};
   std::unique_ptr<ExternalSorter> skew_sorter_;
   std::unique_ptr<ExternalSorter> restored_order_sorter_;
   Row prev_key_;

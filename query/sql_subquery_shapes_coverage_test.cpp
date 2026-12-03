@@ -72,7 +72,8 @@ std::string JoinFirstColumn(const std::vector<Row>& rows) {
 }
 }  // namespace
 
-TEST(SqlSubquerySpillTest, ReadFailureReachesScalarArrayAndQuantifiedConsumers) {
+TEST(SqlSubquerySpillTest,
+     ReadFailureReachesScalarArrayAndQuantifiedConsumers) {
   using namespace relational_detail;
   auto statement = std::make_shared<SelectStatement>();
   auto relation = std::make_shared<Relation>();
@@ -88,10 +89,10 @@ TEST(SqlSubquerySpillTest, ReadFailureReachesScalarArrayAndQuantifiedConsumers) 
   TransactionContext context(Transaction{}, nullptr);
   context.set_execution_runtime(&runtime);
 
-  auto scalar = std::make_shared<QueryExpression>(statement, Expression{},
-                                                  false, false);
-  auto array = std::make_shared<QueryExpression>(statement, Expression{},
-                                                 false, false);
+  auto scalar =
+      std::make_shared<QueryExpression>(statement, Expression{}, false, false);
+  auto array =
+      std::make_shared<QueryExpression>(statement, Expression{}, false, false);
   array->SetArrayResult(true);
   auto quantified = std::make_shared<QueryExpression>(
       statement, ConstantValueExp(Value(1)), false, false,
@@ -179,11 +180,10 @@ TEST_F(SqlSubqueryShapesCoverageTest, CorrelatedScalarSubquery) {
       "2,3,4");
   EXPECT_EQ(Query("SELECT o.id, (SELECT name FROM custs c WHERE c.id = o.cust) "
                   "FROM orders o ORDER BY o.id"),
-            (std::vector<Row>{Row({Value(1), Value("a")}),
-                              Row({Value(2), Value("a")}),
-                              Row({Value(3), Value("b")}),
-                              Row({Value(4), Value()}),
-                              Row({Value(5), Value()})}));
+            (std::vector<Row>{
+                Row({Value(1), Value("a")}), Row({Value(2), Value("a")}),
+                Row({Value(3), Value("b")}), Row({Value(4), Value()}),
+                Row({Value(5), Value()})}));
 }
 
 TEST_F(SqlSubqueryShapesCoverageTest, InMembershipAndNullThreeValuedLogic) {

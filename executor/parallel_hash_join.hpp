@@ -207,6 +207,7 @@ class SharedBuildParallelHashJoin : public ExecutorBase,
   std::mutex output_mu_;  // guards output_offset_ across concurrent consumers
   size_t output_offset_{0};
   bool materialized_{false};
+  std::vector<Row> null_aware_build_rows_;
   // Latched by EnsureMaterialized when materialization throws, so a retried
   // Next() rethrows the same failure instead of reporting the half-built
   // output_ as a complete result.

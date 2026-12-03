@@ -853,8 +853,10 @@ TEST_F(SqlEngineExtraTest, InsertPlansDeclineClockAndRandomExpressions) {
   const auto first = RunSql(engine_.get(), context_.get(), select);
   ASSERT_EQ(first.size(), 1U);
   EXPECT_NE(first, RunSql(engine_.get(), context_.get(), select));
-  EXPECT_TRUE(ContainsNonDeterministicCall(FunctionCallExp("CURRENT_DATE", {})));
-  EXPECT_TRUE(ContainsNonDeterministicCall(FunctionCallExp("GENERATE_UUID", {})));
+  EXPECT_TRUE(
+      ContainsNonDeterministicCall(FunctionCallExp("CURRENT_DATE", {})));
+  EXPECT_TRUE(
+      ContainsNonDeterministicCall(FunctionCallExp("GENERATE_UUID", {})));
   EXPECT_FALSE(ContainsNonDeterministicCall(FunctionCallExp("abs", {})));
 }
 }  // namespace tinylamb

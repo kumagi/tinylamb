@@ -841,6 +841,12 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         lo_idx = peer_start_;
         break;
       case WindowFrameBoundType::kOffsetPreceding: {
+        if (!start_bound_.is_interval && key.type != ValueType::kInt64 &&
+            key.type != ValueType::kDouble) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "RANGE numeric offset requires a numeric order key");
+        }
         if (IsNaNOrderKey(key)) {
           // NaNs form one peer group and every NaN comparison is false, so
           // no candidate can ever satisfy the bound: window_eval collapses
@@ -898,6 +904,12 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         break;
       }
       case WindowFrameBoundType::kOffsetFollowing: {
+        if (!start_bound_.is_interval && key.type != ValueType::kInt64 &&
+            key.type != ValueType::kDouble) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "RANGE numeric offset requires a numeric order key");
+        }
         if (IsNaNOrderKey(key)) {
           // Same NaN collapse as the PRECEDING arm (window_eval: the offset
           // bound cannot distinguish NaNs, so it opens at the peer-group
@@ -966,6 +978,11 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
                            RangeIntervalBoundaryDays(key, ascending_ ? 1 : -1,
                                                      end_bound_.interval));
           boundary = b;
+        } else if (key.type != ValueType::kInt64 &&
+                   key.type != ValueType::kDouble) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "RANGE numeric offset requires a numeric order key");
         }
         if (!boundary.has_value() && IsNaNOrderKey(key)) {
           // NaN key: no candidate compares, so window_eval's end bound is
@@ -1035,9 +1052,16 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
             hi_idx = peer_end_;
             break;
           }
-        } else if (end_bound_.numeric == 0.0) {
-          hi_idx = peer_end_;
-          break;
+        } else {
+          if (key.type != ValueType::kInt64 && key.type != ValueType::kDouble) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "RANGE numeric offset requires a numeric order key");
+          }
+          if (end_bound_.numeric == 0.0) {
+            hi_idx = peer_end_;
+            break;
+          }
         }
         if (!boundary.has_value() && IsNaNOrderKey(key)) {
           // NaNs form one peer group: the offset bound collapses to the
@@ -1345,8 +1369,11 @@ class StreamingWindowAggState {
       }
       if (v.type == ValueType::kDouble) {
         if (!any_double_) {
-          double_sum_ = static_cast<double>(int_sum_);
+          double_sum_ = sum_is_uint64_ ? static_cast<double>(uint_sum_)
+                                       : static_cast<double>(int_sum_);
           int_sum_ = 0;
+          uint_sum_ = 0;
+          sum_is_uint64_ = false;
           any_double_ = true;
         }
         double_sum_ += v.value.double_value;
@@ -1355,10 +1382,18 @@ class StreamingWindowAggState {
         // ground truth): per-value tag-respecting cast, never an overflow
         // error. The exact int/uint totals stay untouched for the SUM arm.
         if (!any_double_) {
-          double_sum_ = static_cast<double>(int_sum_);
+          double_sum_ = sum_is_uint64_ ? static_cast<double>(uint_sum_)
+                                       : static_cast<double>(int_sum_);
           int_sum_ = 0;
+          uint_sum_ = 0;
+          sum_is_uint64_ = false;
           any_double_ = true;
         }
+        double_sum_ +=
+            v.IsUnsigned()
+                ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+                : static_cast<double>(v.value.int_value);
+      } else if (any_double_) {
         double_sum_ +=
             v.IsUnsigned()
                 ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
@@ -1384,8 +1419,6 @@ class StreamingWindowAggState {
         sum_is_uint64_ = true;
         uint_sum_ = static_cast<uint64_t>(next);
         int_sum_ = 0;
-      } else if (any_double_) {
-        double_sum_ += static_cast<double>(v.value.int_value);
       } else {
         if (__builtin_add_overflow(int_sum_, v.value.int_value, &int_sum_)) {
           return StatusError(StatusCode::kIsInfinity,
@@ -1409,9 +1442,9 @@ class StreamingWindowAggState {
         has_best_ = true;
         return Status::kSuccess;
       }
-      const StatusOr<bool> lt =
-          fn_ == "MIN" ? v.TryLess(best_val_) : best_val_.TryLess(v);
-      if (lt.HasValue() && lt.Value()) {
+      ASSIGN_OR_RETURN(
+          bool, lt, fn_ == "MIN" ? v.TryLess(best_val_) : best_val_.TryLess(v));
+      if (lt) {
         best_val_ = std::move(v);
       }
       return Status::kSuccess;
@@ -2022,7 +2055,25 @@ class SkewCallStream {
       SegmentRowReader scan(store_, seg_id_,
                             std::max<size_t>(4096, budget_bytes_ / 4));
       RETURN_IF_FAIL(scan.Open());
+      peer_reader_ = std::make_unique<SegmentRowReader>(
+          store_, seg_id_, std::max<size_t>(4096, budget_bytes_ / 4));
+      RETURN_IF_FAIL(peer_reader_->Open());
+      const uint64_t skip_rows =
+          start_delta > 0 ? std::min<uint64_t>(
+                                static_cast<uint64_t>(start_delta), total_rows_)
+                          : 0;
       Row r;
+      for (uint64_t idx = 0; idx < skip_rows; ++idx) {
+        ASSIGN_OR_RETURN(bool, got_scan, scan.Next(&r));
+        if (!got_scan) {
+          break;
+        }
+        ASSIGN_OR_RETURN(bool, got_peer, peer_reader_->Next(&r));
+        if (!got_peer) {
+          break;
+        }
+        ++lo_pos_;
+      }
       while (true) {
         ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
         if (!got) {
@@ -2030,12 +2081,8 @@ class SkewCallStream {
         }
         RETURN_IF_FAIL(prefix_agg_->AddRow(r));
       }
-      peer_reader_ = std::make_unique<SegmentRowReader>(
-          store_, seg_id_, std::max<size_t>(4096, budget_bytes_ / 4));
-      RETURN_IF_FAIL(peer_reader_->Open());
       if (clamped_empty_on_huge && start_delta > 0) {
-        // Defer first removal until k=0 -> start_delta handled cleanly in
-        // Next().
+        // start_delta rows already skipped before initial accumulation.
       }
       sliding_start_delta_ = start_delta;
       mode_ = Mode::kSuffixInvertibleRows;
@@ -2641,6 +2688,7 @@ class SkewCallStream {
             raw_lo < 0 ? 0 : static_cast<uint64_t>(raw_lo);
         const uint64_t target_hi =
             std::min<uint64_t>(static_cast<uint64_t>(raw_hi), total_rows_ - 1);
+        RETURN_IF_FAIL(FastForwardSlidingInvertible(target_lo));
         // Remove leaving rows BEFORE adding entering rows. The intermediate
         // execution sum is then always a subset of the next frame, so an
         // INT64 overflow raised here is a real frame overflow (matching the
@@ -2710,50 +2758,7 @@ class SkewCallStream {
             direct_streaming ? target_lo : std::min(k_, target_lo);
         const uint64_t keep_hi =
             direct_streaming ? target_hi : std::max(k_, target_hi);
-
-        while (deque_lo_ < keep_lo && !window_deque_.empty()) {
-          const size_t fb = EstimateRowMemoryBytes(window_deque_.front());
-          deque_bytes_ -= fb;
-          if (deque_grant_cache_.has_value()) {
-            deque_grant_cache_->Release(fb);
-          }
-          window_deque_.pop_front();
-          ++deque_lo_;
-        }
-        if (deque_lo_ < keep_lo) {
-          while (deque_hi_loaded_ < keep_lo) {
-            Row skip;
-            ASSIGN_OR_RETURN(bool, sk, peer_reader_->Next(&skip));
-            if (!sk) {
-              break;
-            }
-            ++deque_hi_loaded_;
-          }
-          deque_lo_ = keep_lo;
-        }
-        const size_t max_deque_bytes =
-            std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
-        while (deque_hi_loaded_ <= keep_hi) {
-          Row r;
-          ASSIGN_OR_RETURN(bool, rok, peer_reader_->Next(&r));
-          if (!rok) {
-            break;
-          }
-          const size_t rb = EstimateRowMemoryBytes(r);
-          if (deque_bytes_ + rb > max_deque_bytes ||
-              (deque_grant_cache_.has_value() &&
-               !deque_grant_cache_->Reserve(rb))) {
-            return StatusError(
-                StatusCode::kMemoryLimitExceeded,
-                "Sliding window frame width exceeds operator memory budget");
-          }
-          deque_bytes_ += rb;
-          if (minmax_.has_value()) {
-            RETURN_IF_FAIL(minmax_->Push(deque_hi_loaded_, r));
-          }
-          window_deque_.push_back(std::move(r));
-          ++deque_hi_loaded_;
-        }
+        RETURN_IF_FAIL(PrepareSlidingDequeWindow(keep_lo, keep_hi));
 
         if (empty_frame) {
           *val_out = (call_.function == "COUNT" || call_.function == "COUNTIF")
@@ -2765,8 +2770,7 @@ class SkewCallStream {
 
         if (direct_streaming) {
           if (minmax_.has_value()) {
-            minmax_->ExpireBefore(target_lo);
-            *val_out = minmax_->Result();
+            RETURN_IF_FAIL(EvalMinMaxWindow(target_lo, target_hi, val_out));
           } else {
             ASSIGN_OR_RETURN(bool, positional,
                              TryPositionalValue(target_lo, target_hi, val_out));
@@ -2801,33 +2805,7 @@ class SkewCallStream {
             }
           }
         } else {
-          std::vector<Row> sub_rows(window_deque_.begin(), window_deque_.end());
-          const auto rel_k = static_cast<size_t>(k_ - deque_lo_);
-          if (rel_k >= sub_rows.size()) {
-            *val_out = Value();
-          } else {
-            static const relational_detail::CteMap kEmptyCtes;
-            WindowFunctionCallExpression adj;
-            adj.function = call_.function;
-            adj.args = call_.args;
-            adj.where_filter = call_.where_filter;
-            adj.distinct = call_.distinct;
-            adj.inner_order_by = call_.inner_order_by;
-            adj.inner_limit = call_.inner_limit;
-            adj.order_by = call_.order_by;
-            adj.frame_unit = call_.frame_unit;
-            adj.frame_start = call_.frame_start;
-            adj.frame_end = call_.frame_end;
-            adj.has_frame = call_.has_frame;
-            adj.exclusion = call_.exclusion;
-            adj.respect_nulls = call_.respect_nulls;
-            adj.ignore_nulls = call_.ignore_nulls;
-            std::vector<Value> res;
-            RETURN_IF_FAIL(relational_detail::ComputeOneWindow(
-                *txn_, adj, sub_rows, input_schema_, nullptr, kEmptyCtes,
-                &res));
-            *val_out = rel_k < res.size() ? std::move(res[rel_k]) : Value();
-          }
+          RETURN_IF_FAIL(EvalDequeFallbackFrame(target_lo, target_hi, val_out));
         }
         ++k_;
         return true;
@@ -2850,27 +2828,7 @@ class SkewCallStream {
           return true;
         }
         const uint64_t target_hi_excl = target_hi + 1;
-        if (target_lo >= hi_pos_) {
-          // Non-overlapping jump: reset accumulator and fast-forward both
-          // readers without churning intermediate rows.
-          prefix_agg_->Reset();
-          while (lo_pos_ < target_lo) {
-            Row skip;
-            ASSIGN_OR_RETURN(bool, ok, lo_reader_->Next(&skip));
-            if (!ok) {
-              break;
-            }
-            ++lo_pos_;
-          }
-          while (hi_pos_ < target_lo) {
-            Row skip;
-            ASSIGN_OR_RETURN(bool, ok, peer_reader_->Next(&skip));
-            if (!ok) {
-              break;
-            }
-            ++hi_pos_;
-          }
-        }
+        RETURN_IF_FAIL(FastForwardSlidingInvertible(target_lo));
         // Same remove-first ordering as the ROWS sliding mode: keep every
         // intermediate sum inside the real frame to avoid transient overflow.
         while (lo_pos_ < target_lo) {
@@ -2941,50 +2899,7 @@ class SkewCallStream {
             direct_streaming ? eff_lo : std::min(k_, eff_lo);
         const uint64_t keep_hi =
             direct_streaming ? eff_hi : std::max(k_, eff_hi);
-
-        while (deque_lo_ < keep_lo && !window_deque_.empty()) {
-          const size_t fb = EstimateRowMemoryBytes(window_deque_.front());
-          deque_bytes_ -= fb;
-          if (deque_grant_cache_.has_value()) {
-            deque_grant_cache_->Release(fb);
-          }
-          window_deque_.pop_front();
-          ++deque_lo_;
-        }
-        if (deque_lo_ < keep_lo) {
-          while (deque_hi_loaded_ < keep_lo) {
-            Row skip;
-            ASSIGN_OR_RETURN(bool, sk, peer_reader_->Next(&skip));
-            if (!sk) {
-              break;
-            }
-            ++deque_hi_loaded_;
-          }
-          deque_lo_ = keep_lo;
-        }
-        const size_t max_deque_bytes =
-            std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
-        while (deque_hi_loaded_ <= keep_hi) {
-          Row r;
-          ASSIGN_OR_RETURN(bool, rok, peer_reader_->Next(&r));
-          if (!rok) {
-            break;
-          }
-          const size_t rb = EstimateRowMemoryBytes(r);
-          if (deque_bytes_ + rb > max_deque_bytes ||
-              (deque_grant_cache_.has_value() &&
-               !deque_grant_cache_->Reserve(rb))) {
-            return StatusError(
-                StatusCode::kMemoryLimitExceeded,
-                "Sliding window frame width exceeds operator memory budget");
-          }
-          deque_bytes_ += rb;
-          if (minmax_.has_value()) {
-            RETURN_IF_FAIL(minmax_->Push(deque_hi_loaded_, r));
-          }
-          window_deque_.push_back(std::move(r));
-          ++deque_hi_loaded_;
-        }
+        RETURN_IF_FAIL(PrepareSlidingDequeWindow(keep_lo, keep_hi));
         if (empty_frame) {
           *val_out = (call_.function == "COUNT" || call_.function == "COUNTIF")
                          ? Value(int64_t{0})
@@ -2994,8 +2909,7 @@ class SkewCallStream {
         }
         if (direct_streaming) {
           if (minmax_.has_value()) {
-            minmax_->ExpireBefore(target_lo);
-            *val_out = minmax_->Result();
+            RETURN_IF_FAIL(EvalMinMaxWindow(target_lo, target_hi, val_out));
           } else {
             ASSIGN_OR_RETURN(bool, positional,
                              TryPositionalValue(target_lo, target_hi, val_out));
@@ -3030,33 +2944,7 @@ class SkewCallStream {
             }
           }
         } else {
-          std::vector<Row> sub_rows(window_deque_.begin(), window_deque_.end());
-          const auto rel_k = static_cast<size_t>(k_ - deque_lo_);
-          if (rel_k >= sub_rows.size()) {
-            *val_out = Value();
-          } else {
-            static const relational_detail::CteMap kEmptyCtes;
-            WindowFunctionCallExpression adj;
-            adj.function = call_.function;
-            adj.args = call_.args;
-            adj.where_filter = call_.where_filter;
-            adj.distinct = call_.distinct;
-            adj.inner_order_by = call_.inner_order_by;
-            adj.inner_limit = call_.inner_limit;
-            adj.order_by = call_.order_by;
-            adj.frame_unit = call_.frame_unit;
-            adj.frame_start = call_.frame_start;
-            adj.frame_end = call_.frame_end;
-            adj.has_frame = call_.has_frame;
-            adj.exclusion = call_.exclusion;
-            adj.respect_nulls = call_.respect_nulls;
-            adj.ignore_nulls = call_.ignore_nulls;
-            std::vector<Value> res;
-            RETURN_IF_FAIL(relational_detail::ComputeOneWindow(
-                *txn_, adj, sub_rows, input_schema_, nullptr, kEmptyCtes,
-                &res));
-            *val_out = rel_k < res.size() ? std::move(res[rel_k]) : Value();
-          }
+          RETURN_IF_FAIL(EvalDequeFallbackFrame(target_lo, target_hi, val_out));
         }
         ++k_;
         return true;
@@ -3085,14 +2973,8 @@ class SkewCallStream {
           RETURN_IF_FAIL(range_scanner_->ResolveForRow(k_, *row_out,
                                                        &empty_frame, &lo, &hi));
         } else {
-          const int64_t raw_lo =
-              sliding_start_delta_ <= std::numeric_limits<int64_t>::min() / 4
-                  ? int64_t{0}
-                  : static_cast<int64_t>(k_) + sliding_start_delta_;
-          const int64_t raw_hi =
-              sliding_end_delta_ >= std::numeric_limits<int64_t>::max() / 4
-                  ? static_cast<int64_t>(total_rows_ - 1)
-                  : static_cast<int64_t>(k_) + sliding_end_delta_;
+          const int64_t raw_lo = SaturatingFrameIndex(k_, sliding_start_delta_);
+          const int64_t raw_hi = SaturatingFrameIndex(k_, sliding_end_delta_);
           if (raw_hi < 0 || std::cmp_greater_equal(raw_lo, total_rows_) ||
               raw_lo > raw_hi) {
             empty_frame = true;
@@ -3259,7 +3141,131 @@ class SkewCallStream {
   // MIN/MAX queue, and a lazily-resolved NTH_VALUE static target for the
   // direct positional evaluation path.
   std::optional<SlidingMinMax> minmax_;
+  uint64_t minmax_hi_pushed_{0};
   std::optional<size_t> positional_nth_;
+
+  Status FastForwardSlidingInvertible(uint64_t target_lo) {
+    if (target_lo < hi_pos_) {
+      return Status::kSuccess;
+    }
+    prefix_agg_->Reset();
+    while (lo_pos_ < target_lo) {
+      Row skip;
+      ASSIGN_OR_RETURN(bool, ok, lo_reader_->Next(&skip));
+      if (!ok) {
+        break;
+      }
+      ++lo_pos_;
+    }
+    while (hi_pos_ < target_lo) {
+      Row skip;
+      ASSIGN_OR_RETURN(bool, ok, peer_reader_->Next(&skip));
+      if (!ok) {
+        break;
+      }
+      ++hi_pos_;
+    }
+    return Status::kSuccess;
+  }
+
+  Status PrepareSlidingDequeWindow(uint64_t keep_lo, uint64_t keep_hi) {
+    while (deque_lo_ < keep_lo && !window_deque_.empty()) {
+      const size_t fb = EstimateRowMemoryBytes(window_deque_.front());
+      deque_bytes_ -= fb;
+      if (deque_grant_cache_.has_value()) {
+        deque_grant_cache_->Release(fb);
+      }
+      window_deque_.pop_front();
+      ++deque_lo_;
+    }
+    if (deque_lo_ < keep_lo) {
+      while (deque_hi_loaded_ < keep_lo) {
+        Row skip;
+        ASSIGN_OR_RETURN(bool, sk, peer_reader_->Next(&skip));
+        if (!sk) {
+          break;
+        }
+        ++deque_hi_loaded_;
+      }
+      deque_lo_ = keep_lo;
+    }
+    if (minmax_hi_pushed_ < deque_lo_) {
+      minmax_hi_pushed_ = deque_lo_;
+    }
+    const size_t max_deque_bytes =
+        std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
+    while (deque_hi_loaded_ <= keep_hi) {
+      Row r;
+      ASSIGN_OR_RETURN(bool, rok, peer_reader_->Next(&r));
+      if (!rok) {
+        break;
+      }
+      const size_t rb = EstimateRowMemoryBytes(r);
+      if (deque_bytes_ + rb > max_deque_bytes ||
+          (deque_grant_cache_.has_value() &&
+           !deque_grant_cache_->Reserve(rb))) {
+        return StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "Sliding window frame width exceeds operator memory budget");
+      }
+      deque_bytes_ += rb;
+      window_deque_.push_back(std::move(r));
+      ++deque_hi_loaded_;
+    }
+    return Status::kSuccess;
+  }
+
+  Status EvalMinMaxWindow(uint64_t target_lo, uint64_t target_hi,
+                          Value* val_out) {
+    if (minmax_hi_pushed_ < target_lo) {
+      minmax_hi_pushed_ = target_lo;
+    }
+    while (minmax_hi_pushed_ <= target_hi &&
+           minmax_hi_pushed_ < deque_hi_loaded_) {
+      const auto d = static_cast<size_t>(minmax_hi_pushed_ - deque_lo_);
+      if (d < window_deque_.size()) {
+        RETURN_IF_FAIL(minmax_->Push(minmax_hi_pushed_, window_deque_[d]));
+      }
+      ++minmax_hi_pushed_;
+    }
+    minmax_->ExpireBefore(target_lo);
+    *val_out = minmax_->Result();
+    return Status::kSuccess;
+  }
+
+  Status EvalDequeFallbackFrame(uint64_t target_lo, uint64_t target_hi,
+                                Value* val_out) {
+    if (k_ < deque_lo_ || k_ - deque_lo_ >= window_deque_.size() ||
+        deque_hi_loaded_ == 0 || target_hi < target_lo) {
+      *val_out = (call_.function == "COUNT" || call_.function == "COUNTIF")
+                     ? Value(int64_t{0})
+                     : Value();
+      return Status::kSuccess;
+    }
+    const uint64_t max_loaded = deque_hi_loaded_ - 1;
+    const uint64_t eff_target_hi = std::min(target_hi, max_loaded);
+    const uint64_t slice_lo = std::max(deque_lo_, std::min(k_, target_lo));
+    const uint64_t slice_hi = std::min(max_loaded, std::max(k_, eff_target_hi));
+    if (slice_hi < slice_lo || target_lo > eff_target_hi) {
+      *val_out = (call_.function == "COUNT" || call_.function == "COUNTIF")
+                     ? Value(int64_t{0})
+                     : Value();
+      return Status::kSuccess;
+    }
+    std::vector<Row> slice_rows;
+    slice_rows.reserve(static_cast<size_t>(slice_hi - slice_lo + 1));
+    for (uint64_t idx = slice_lo; idx <= slice_hi; ++idx) {
+      slice_rows.push_back(window_deque_[static_cast<size_t>(idx - deque_lo_)]);
+    }
+    ASSIGN_OR_RETURN(Value, res,
+                     relational_detail::ComputeWindowSingleRowFrame(
+                         *txn_, call_, slice_rows, input_schema_,
+                         static_cast<size_t>(target_lo - slice_lo),
+                         static_cast<size_t>(eff_target_hi - slice_lo),
+                         static_cast<size_t>(k_ - slice_lo)));
+    *val_out = std::move(res);
+    return Status::kSuccess;
+  }
 
   // Evaluates FIRST_VALUE / LAST_VALUE / NTH_VALUE directly at the frame
   // position when no FILTER / IGNORE NULLS / DISTINCT forces a full scan.
@@ -3768,7 +3774,7 @@ class OocWindowStreamSource final : public PipelineSource {
       if (skew_writer == nullptr &&
           (part_bytes + rb > part_budget_ ||
            ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-           (part_grant_cache_.has_value() && !part_rows.empty() &&
+           (part_grant_cache_.has_value() &&
             !part_grant_cache_->Reserve(rb)))) {
         // Partition exceeds its budget (max(B_op / 2, 16 KiB)) -> transition
         // this single partition to a
@@ -3791,11 +3797,6 @@ class OocWindowStreamSource final : public PipelineSource {
         RETURN_IF_FAIL(skew_writer->Append(std::move(row)));
         ++skew_rows;
       } else {
-        if (part_rows.empty() && part_grant_cache_.has_value() &&
-            !part_grant_cache_->Reserve(rb)) {
-          return StatusError(StatusCode::kMemoryLimitExceeded,
-                             "partition grant cache reserve failed");
-        }
         part_bytes += rb;
         part_rows.push_back(std::move(row));
       }
@@ -3894,7 +3895,7 @@ class OocWindowStreamSource final : public PipelineSource {
   size_t mem_cursor_{0};
 
   SpillStore* skew_store_{nullptr};
-  std::weak_ptr<const bool> skew_store_alive_;
+  SpillStore::LifetimeTokenHandle skew_store_alive_;
   SpillSegmentId raw_skew_seg_{kInvalidSpillSegmentId};
   SpillSegmentId active_skew_seg_{kInvalidSpillSegmentId};
   std::unique_ptr<SkewCallStream> active_skew_stream_;
@@ -4028,7 +4029,7 @@ Status DrainSortedGroupIntoSorter(
       if (skew_writer == nullptr &&
           (rb > part_budget - std::min(part_bytes, part_budget) ||
            ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-           (!part_rows.empty() && !part_cache.Reserve(rb)))) {
+           !part_cache.Reserve(rb))) {
         runtime_spilled->store(true, std::memory_order_relaxed);
         skew_writer = std::make_unique<SegmentRowWriter>(&ctx.spill_store);
         for (Row& prev : part_rows) {
@@ -4046,10 +4047,6 @@ Status DrainSortedGroupIntoSorter(
         RETURN_IF_FAIL(skew_writer->Append(std::move(r)));
         ++skew_rows;
       } else {
-        if (part_rows.empty() && !part_cache.Reserve(rb)) {
-          return StatusError(StatusCode::kMemoryLimitExceeded,
-                             "partition cache reserve failed");
-        }
         part_bytes += rb;
         part_rows.push_back(std::move(r));
       }

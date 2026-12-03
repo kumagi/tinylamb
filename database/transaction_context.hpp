@@ -49,16 +49,21 @@ class TransactionContext {
     }
   }
   TransactionContext(Transaction&& txn, CatalogReader* catalog)
-      : txn_(std::move(txn)), catalog_(catalog) {}
+      : txn_(std::move(txn)),
+        catalog_(catalog),
+        catalog_alive_(catalog != nullptr ? catalog->AliveToken()
+                                          : std::weak_ptr<const uint8_t>{}) {}
   TransactionContext(const TransactionContext&) = delete;
   TransactionContext& operator=(const TransactionContext&) = delete;
   TransactionContext(TransactionContext&& o) noexcept
       : txn_(std::move(o.txn_)),
-        catalog_(o.catalog_),
+        catalog_(std::exchange(o.catalog_, nullptr)),
         tables_(std::move(o.tables_)),
         stats_(std::move(o.stats_)),
+        catalog_alive_(std::move(o.catalog_alive_)),
         evaluation_context_(o.evaluation_context_),
         execution_runtime_(o.execution_runtime_) {
+    o.catalog_alive_.reset();
     o.evaluation_context_ = nullptr;
     o.execution_runtime_ = nullptr;
     // A moved-from map is valid but its contents are unspecified; clear it so
@@ -70,8 +75,13 @@ class TransactionContext {
     if (this == &o) {
       return *this;
     }
+    if (!txn_.IsFinished() && txn_.IsCatalogDirty()) {
+      (void)Abort();
+    }
     txn_ = std::move(o.txn_);
-    catalog_ = o.catalog_;
+    catalog_ = std::exchange(o.catalog_, nullptr);
+    catalog_alive_ = std::move(o.catalog_alive_);
+    o.catalog_alive_.reset();
     // Caches belong to the old context; the moved-in txn must not reuse them.
     // Clear the source too so a moved-from handle cannot observe stale
     // snapshot-bound Table/Stats shared_ptrs (the move ctor moves them).
@@ -198,7 +208,7 @@ class TransactionContext {
     // vanished state. Skip when the TransactionManager has already detached
     // this transaction during Database teardown/crash-reopen, because the raw
     // catalog_ pointer is no longer live.
-    if (catalog_dirty && manager_attached && catalog_ != nullptr) {
+    if (catalog_dirty && manager_attached && catalog_ != nullptr && !catalog_alive_.expired()) {
       catalog_->BumpCatalogEpoch();
     }
   }
@@ -206,6 +216,7 @@ class TransactionContext {
       const TransactionContext* owner,
       relational_detail::ExecutionRuntime** out);
 
+  std::weak_ptr<const uint8_t> catalog_alive_;
   mutable std::mutex cache_mutex_;
   mutable std::atomic<uint32_t> runtime_override_depth_{0};
   EvaluationContext* evaluation_context_{nullptr};

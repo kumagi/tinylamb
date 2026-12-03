@@ -112,7 +112,8 @@ TEST_F(SqlBugfixRegressionTest, CoalesceRejectsIncompatibleTypesInEitherOrder) {
 TEST_F(SqlBugfixRegressionTest, ProjectionDoesNotHoistGuardedDivision) {
   Exec("CREATE TABLE cse_rows (x INT64)");
   Exec("INSERT INTO cse_rows VALUES (0), (2)");
-  EXPECT_EQ(Query("SELECT IF(x = 0, 0, 6 / x), IF(x = 0, 1, 6 / x) FROM cse_rows ORDER BY x"),
+  EXPECT_EQ(Query("SELECT IF(x = 0, 0, 6 / x), IF(x = 0, 1, 6 / x) FROM "
+                  "cse_rows ORDER BY x"),
             (std::vector<std::string>{"0,1", "3,3"}));
 }
 
@@ -826,11 +827,10 @@ TEST_F(SqlBugfixRegressionTest, ProtoSetPathDepthIsCapped) {
   // Like the StructSet sibling above, the diagnostic may ride either the
   // result status or the engine's last_error_ depending on where the fold
   // boundary lands.
-  const std::string detail =
-      over.Value().GetStatus().GetMessage().find("exceeds 64 segments") !=
-              std::string::npos
-          ? over.Value().GetStatus().GetMessage()
-          : engine_->LastError();
+  const std::string detail = over.Value().GetStatus().GetMessage().find(
+                                 "exceeds 64 segments") != std::string::npos
+                                 ? over.Value().GetStatus().GetMessage()
+                                 : engine_->LastError();
   EXPECT_NE(detail.find("proto field path exceeds 64 segments"),
             std::string::npos)
       << detail << " / " << engine_->LastError();

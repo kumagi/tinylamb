@@ -991,7 +991,7 @@ struct CachedBitReader {
     const int sh = static_cast<int>(pos & 7);
     cache = be64toh(word);
     cache_start = pos - static_cast<uint64_t>(sh);
-    const uint64_t held = (load * 8) - static_cast<uint64_t>(sh);
+    const uint64_t held = load * 8;
     const uint64_t remaining = limit - cache_start;
     cache_end = cache_start + (held < remaining ? held : remaining);
     return true;
@@ -2087,6 +2087,8 @@ EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits);
 EncodedCol EncAlpF64(const std::vector<uint64_t>& bits);
 EncodedCol EncAlpRdTansF64(const std::vector<uint64_t>& bits);
 EncodedCol EncPatasF64(const std::vector<uint64_t>& bits);
+EncodedCol EncPatasF64WithBudget(const std::vector<uint64_t>& bits,
+                                 size_t budget);
 void BuildCellsInto(const SortedRun::Entry& e, const std::vector<char>& blob,
                     const Schema& sc, const std::vector<ValueType>& col_types,
                     size_t row_idx, RgCells* out);

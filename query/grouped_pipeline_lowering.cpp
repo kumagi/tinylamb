@@ -232,7 +232,12 @@ struct GroupedRewriter {
         valid = false;
         return {};
       }
-      if (!ValidateCoreExpr(ae.Child(), core_schema, &valid) ||
+      const bool is_count_star =
+          ae.GetType() == AggregationType::kCount && !ae.Distinct() &&
+          ae.Child() && ae.Child()->Type() == TypeTag::kColumnValue &&
+          ae.Child()->AsColumnValue().GetColumnName().name == "*";
+      if ((!is_count_star &&
+           !ValidateCoreExpr(ae.Child(), core_schema, &valid)) ||
           !ValidateCoreExpr(ae.WhereFilter(), core_schema, &valid) || !valid) {
         valid = false;
         return {};
@@ -643,8 +648,8 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       // ~24 bytes per Value slot is an optimistic fixed-size estimate;
       // VARCHAR/PAX cells can be much larger. This guards size_t overflow,
       // not a real memory bound.
-      core_rows > std::numeric_limits<size_t>::max() /
-                      kEstimatedBytesPerCell / core_cols
+      core_rows > std::numeric_limits<size_t>::max() / kEstimatedBytesPerCell /
+                      core_cols
           ? std::numeric_limits<size_t>::max()
           : core_rows * core_cols * kEstimatedBytesPerCell;
   graph.estimated_grant_bytes = PipelineGrantRequestBytes(est_bytes);

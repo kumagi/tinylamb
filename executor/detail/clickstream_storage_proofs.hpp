@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -235,8 +237,8 @@ struct ClockWindowChoice {
   auto eval_cost = [&](int64_t low) -> size_t {
     size_t misses = 0;
     for (const int64_t d : deltas) {
-      if (d < low ||
-          (static_cast<__int128>(d) - static_cast<__int128>(low)) > span) {
+      if (d < low || (static_cast<platform::Int128>(d) -
+                      static_cast<platform::Int128>(low)) > span) {
         ++misses;
       }
     }

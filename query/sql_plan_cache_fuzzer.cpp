@@ -279,7 +279,7 @@ std::vector<std::vector<std::vector<Value>>> ExecuteAll(
 }  // namespace
 
 std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
-                                  struct PlanCacheStats* stats,
+                                  PlanCacheFuzzStats* stats,
                                   PlanCacheTrace* trace) {
   Gen g(rng);
   PlanCacheTrace local;

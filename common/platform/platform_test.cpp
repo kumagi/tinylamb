@@ -1098,5 +1098,173 @@ TEST(PlatformTimeFormatTest, FormatTimeIsIndependentOfAmbientLcTime) {
   EXPECT_EQ(std::string(buf.data(), n), "Thu Thursday Jan January AM");
 }
 
+TEST(PlatformTimeFormatTest,
+     GmTimeExtremeNegativeDoesNotOverflowAndParseClearsOffset) {
+  struct tm out{};
+  GmTime(std::numeric_limits<int64_t>::min(), &out);
+  EXPECT_EQ(out.tm_year, 0);
+
+  struct tm parsed{};
+  parsed.tm_gmtoff = 3600;
+  const char* rem = ParseTime("2026-01-02", "%Y-%m-%d", &parsed);
+  ASSERT_NE(rem, nullptr);
+  EXPECT_EQ(TmGmtoff(&parsed), 0);
+}
+
+TEST(PlatformTimeZoneTest, UnknownTimeZonesStayBoundedWithoutCrashing) {
+  for (int i = 0; i < 1200; ++i) {
+    EXPECT_FALSE(IsKnownTimeZone("Invalid/Zone_" + std::to_string(i)));
+  }
+  EXPECT_TRUE(IsKnownTimeZone("UTC"));
+}
+
+TEST(SoftExtendedAuditTest, CoversSpecialValuesAndDivision) {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const SoftExtended s_inf(inf);
+  const SoftExtended s_neg_inf(-inf);
+  const SoftExtended s_nan(nan);
+  const SoftExtended zero(0.0);
+  const SoftExtended neg_zero(-0.0);
+
+  EXPECT_TRUE(s_inf.IsInf());
+  EXPECT_TRUE(s_nan.IsNaN());
+  EXPECT_TRUE((SoftExtended(1.0) / zero).IsInf());
+  EXPECT_TRUE((zero / zero).IsNaN());
+  EXPECT_TRUE((s_inf - s_inf).IsNaN());
+  EXPECT_TRUE((s_inf + s_neg_inf).IsNaN());
+  EXPECT_TRUE((s_nan + SoftExtended(1.0)).IsNaN());
+  EXPECT_TRUE((SoftExtended(1.0) + s_nan).IsNaN());
+  EXPECT_TRUE((s_inf + SoftExtended(1.0)).IsInf());
+  EXPECT_TRUE((SoftExtended(1.0) + s_inf).IsInf());
+  EXPECT_TRUE((s_inf * zero).IsNaN());
+  EXPECT_TRUE((zero * s_inf).IsNaN());
+  EXPECT_TRUE((s_nan * SoftExtended(1.0)).IsNaN());
+  EXPECT_TRUE((SoftExtended(1.0) * s_nan).IsNaN());
+  EXPECT_TRUE((s_inf * SoftExtended(-2.0)).IsInf());
+  EXPECT_LT(s_inf * SoftExtended(-2.0), zero);
+  EXPECT_TRUE((s_inf / s_inf).IsNaN());
+  EXPECT_TRUE((s_inf / SoftExtended(2.0)).IsInf());
+  EXPECT_EQ(static_cast<double>(SoftExtended(2.0) / s_inf), 0.0);
+  EXPECT_TRUE((s_nan / SoftExtended(1.0)).IsNaN());
+  EXPECT_TRUE((SoftExtended(1.0) / s_nan).IsNaN());
+
+  EXPECT_EQ(static_cast<double>(zero + SoftExtended(2.5)), 2.5);
+  EXPECT_EQ(static_cast<double>(SoftExtended(2.5) + zero), 2.5);
+  EXPECT_TRUE(std::signbit(static_cast<double>(neg_zero + neg_zero)));
+  EXPECT_EQ(static_cast<double>(SoftExtended(3.0) - SoftExtended(1.5)), 1.5);
+  EXPECT_EQ(static_cast<double>(SoftExtended(1.0) - SoftExtended(1.0)), 0.0);
+  EXPECT_EQ(SoftExtended(1.0) - SoftExtended(std::ldexp(1.0, -130)),
+            SoftExtended(1.0));
+  EXPECT_LT(SoftExtended(1.0) - SoftExtended(std::ldexp(1.0, -64)),
+            SoftExtended(1.0));
+  EXPECT_EQ(static_cast<double>(SoftExtended(1.0) - SoftExtended(1e-25)), 1.0);
+  EXPECT_EQ(static_cast<double>(SoftExtended(-2.5) * SoftExtended(-4.0)), 10.0);
+  EXPECT_EQ(static_cast<double>(zero * SoftExtended(2.0)), 0.0);
+  EXPECT_EQ(static_cast<double>(zero / SoftExtended(2.0)), 0.0);
+
+  SoftExtended huge(1e300);
+  for (int i = 0; i < 20; ++i) {
+    huge *= SoftExtended(1e300);
+  }
+  EXPECT_TRUE(huge.IsInf());
+  SoftExtended tiny(1e-300);
+  for (int i = 0; i < 20; ++i) {
+    tiny /= SoftExtended(1e300);
+  }
+  EXPECT_EQ(static_cast<double>(tiny), 0.0);
+
+  EXPECT_FALSE(static_cast<bool>(zero));
+  EXPECT_TRUE(static_cast<bool>(SoftExtended(-0.5)));
+  EXPECT_TRUE(static_cast<bool>(s_nan));
+  EXPECT_FLOAT_EQ(static_cast<float>(SoftExtended(1.25)), 1.25F);
+  EXPECT_EQ(static_cast<int64_t>(SoftExtended(0.5)), 0);
+  EXPECT_EQ(static_cast<int64_t>(s_inf), 0);
+  EXPECT_EQ(static_cast<int64_t>(SoftExtended(1e30)),
+            std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(static_cast<int64_t>(SoftExtended(-1e30)),
+            std::numeric_limits<int64_t>::lowest());
+  EXPECT_EQ(static_cast<int64_t>(SoftExtended(-9223372036854775808.0)),
+            std::numeric_limits<int64_t>::lowest());
+  EXPECT_EQ(static_cast<uint64_t>(SoftExtended(-5.0)), 0U);
+  EXPECT_EQ(static_cast<uint64_t>(SoftExtended(42.9)), 42U);
+
+  EXPECT_EQ(SoftExtended(+SoftExtended(3.0)), SoftExtended(3.0));
+  EXPECT_TRUE(SoftExtended(2.0) != SoftExtended(3.0));
+  EXPECT_TRUE(SoftExtended(3.0) > SoftExtended(2.0));
+  EXPECT_TRUE(SoftExtended(2.0) <= SoftExtended(2.0));
+  EXPECT_TRUE(SoftExtended(3.0) >= SoftExtended(2.0));
+  EXPECT_FALSE(s_nan <= SoftExtended(1.0));
+  EXPECT_FALSE(s_inf < s_inf);
+  EXPECT_LT(SoftExtended(1.0), s_inf);
+  EXPECT_EQ(s_inf, s_inf);
+  EXPECT_EQ(zero, neg_zero);
+  EXPECT_TRUE(std::isnan(static_cast<double>(-s_nan)));
+  EXPECT_EQ(static_cast<double>(s_neg_inf), -inf);
+  EXPECT_TRUE(Sqrt(s_nan).IsNaN());
+  EXPECT_TRUE(Sqrt(SoftExtended(-1.0)).IsNaN());
+  EXPECT_TRUE(std::signbit(static_cast<double>(Sqrt(neg_zero))));
+  EXPECT_TRUE(Sqrt(s_inf).IsInf());
+  EXPECT_NEAR(static_cast<double>(Sqrt(SoftExtended(2.0))), std::sqrt(2.0),
+              1e-15);
+  EXPECT_NEAR(static_cast<double>(Sqrt(SoftExtended(8.0))), std::sqrt(8.0),
+              1e-15);
+}
+
+TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
+  const std::string tag = tinylamb::RandomString(8);
+  const std::filesystem::path empty_path =
+      std::filesystem::temp_directory_path() / ("tl_mmap_empty_" + tag);
+  const std::filesystem::path data_path =
+      std::filesystem::temp_directory_path() / ("tl_mmap_data_" + tag);
+  const int empty_fd = OpenFile(
+      empty_path,
+      {.mode = OpenMode::kReadWrite, .create = true, .truncate = true});
+  ASSERT_GE(empty_fd, 0);
+  EXPECT_EQ(CloseFile(empty_fd), 0);
+  const int data_fd = OpenFile(
+      data_path,
+      {.mode = OpenMode::kReadWrite, .create = true, .truncate = true});
+  ASSERT_GE(data_fd, 0);
+  ASSERT_EQ(Write(data_fd, "hello", 5), 5);
+  EXPECT_EQ(CloseFile(data_fd), 0);
+
+  MemoryMap m_missing;
+  EXPECT_NE(m_missing.Open(std::filesystem::temp_directory_path() /
+                           ("tl_missing_" + tag)),
+            0);
+  MemoryMap m_empty;
+  ASSERT_EQ(m_empty.Open(empty_path), 0);
+  EXPECT_TRUE(m_empty.IsValid());
+  EXPECT_EQ(m_empty.Size(), 0U);
+  MemoryMap m_data;
+  ASSERT_EQ(m_data.Open(data_path), 0);
+  MemoryMap m_moved(std::move(m_data));
+  EXPECT_FALSE(m_data.IsValid());
+  EXPECT_TRUE(m_moved.IsValid());
+  EXPECT_EQ(m_moved.Size(), 5U);
+  m_empty = std::move(m_moved);
+  EXPECT_TRUE(m_empty.IsValid());
+  EXPECT_EQ(m_empty.Size(), 5U);
+  m_empty.AdviseSequential(0, 5);
+  m_empty.AdviseWillNeed(0, 5);
+  m_empty.AdviseRandom(0, 5);
+
+  EXPECT_EQ(FdOpenStream(-1, "r"), nullptr);
+  const int tmp_fd = OpenUnlinkedTempFile("");
+  ASSERT_GE(tmp_fd, 0);
+  const int dup_fd = Dup(tmp_fd);
+  ASSERT_GE(dup_fd, 0);
+  std::FILE* stream = FdOpenStream(dup_fd, "r+");
+  ASSERT_NE(stream, nullptr);
+  EXPECT_EQ(std::fclose(stream), 0);
+  ReleaseFile(tmp_fd);
+  ReleaseFile(-1);
+
+  std::error_code ec;
+  std::filesystem::remove(empty_path, ec);
+  std::filesystem::remove(data_path, ec);
+}
+
 }  // namespace
 }  // namespace tinylamb::platform

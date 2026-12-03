@@ -935,8 +935,7 @@ TEST_F(ScanFilterDirectTest, DisjunctiveBranchesOrOfAnds) {
                               BinaryOperation::kGreaterThan,
                               ConstantValueExp(Value(int64_t{1}))),
           BinaryOperation::kAnd,
-          BinaryExpressionExp(ColumnValueExp("v"),
-                              BinaryOperation::kLessThan,
+          BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kLessThan,
                               ColumnValueExp("w"))),
       BinaryOperation::kOr,
       BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kLessThan,
@@ -1378,7 +1377,7 @@ TEST(LeanPhase3ParityTest, WindowHaloAndDistinctOnAndOuterOrBranchesParity) {
     EXPECT_EQ(on_halo.size(), 7U);
     EXPECT_EQ(on_halo, off_halo);
   }
-  for (const std::string& wq :
+  for (const char* wq :
        {"SELECT id, AVG(val) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 "
         "FOLLOWING) AS a "
         "FROM w ORDER BY id LIMIT 10 OFFSET 15;",
@@ -1395,7 +1394,7 @@ TEST(LeanPhase3ParityTest, WindowHaloAndDistinctOnAndOuterOrBranchesParity) {
 
   // DistinctOnTop1 parity (ties, DESC + NULLS FIRST/LAST, ordinals, expression
   // keys).
-  for (const std::string& dq :
+  for (const char* dq :
        {"SELECT DISTINCT ON (grp) grp, id, val FROM w ORDER BY grp, val DESC "
         "NULLS LAST, id ASC;",
         "SELECT DISTINCT ON (grp) grp, id, val FROM w ORDER BY grp DESC, val "
@@ -1412,7 +1411,7 @@ TEST(LeanPhase3ParityTest, WindowHaloAndDistinctOnAndOuterOrBranchesParity) {
 
   // OuterOrBranches end-to-end through SqlEngine (PipelineLowering
   // OocCrossJoinProbeSource).
-  for (const std::string& jq :
+  for (const char* jq :
        {"SELECT lo.a, lo.b, ro.a, ro.b, ro.d FROM lo LEFT JOIN ro ON lo.a = "
         "ro.a OR lo.b = ro.b;",
         "SELECT lo.a, lo.b, ro.d FROM lo INNER JOIN ro ON (lo.a = ro.a AND "

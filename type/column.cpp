@@ -81,8 +81,10 @@ bool Column::IntegerValueFits(const Value& value) const {
 
 Encoder& operator<<(Encoder& a, const Column& c) {
   // Bits 0..2 encode ValueType, bit 3 marks INTERVAL, bits 4..5 encode
-  // integer width, and bit 7 marks unsignedness. For VARCHAR, bit 6 marks
-  // a declared text domain and bit 4 distinguishes TIMESTAMP from STRING.
+  // integer width, and bit 7 marks unsignedness. For VARCHAR (non-INTERVAL),
+  // bit 6 marks a declared text domain (with bit 4 distinguishing TIMESTAMP
+  // from STRING), bit 7 carries collation bit 0 and bit 5 carries collation
+  // bit 1 (0=none, 1=binary, 2=case-insensitive).
   auto encoded_type = static_cast<uint8_t>(c.type_);
   if (c.unsigned_) {
     encoded_type |= 0x80;
@@ -95,9 +97,16 @@ Encoder& operator<<(Encoder& a, const Column& c) {
                         : c.integer_bits_ == 32 ? 3
                                                 : 0;
   encoded_type |= static_cast<uint8_t>(width << 4);
-  if (c.type_ == ValueType::kVarChar &&
-      c.text_domain_ != TextDomain::kUnspecified) {
-    encoded_type |= c.text_domain_ == TextDomain::kTimestamp ? 0x50 : 0x40;
+  if (c.type_ == ValueType::kVarChar && !c.interval_) {
+    if (c.text_domain_ != TextDomain::kUnspecified) {
+      encoded_type |= c.text_domain_ == TextDomain::kTimestamp ? 0x50 : 0x40;
+    }
+    if ((c.collation_ & 0x01U) != 0U) {
+      encoded_type |= 0x80;
+    }
+    if ((c.collation_ & 0x02U) != 0U) {
+      encoded_type |= 0x20;
+    }
   }
   a << c.col_name_ << encoded_type << c.constraint_;
   return a;
@@ -108,22 +117,29 @@ Decoder& operator>>(Decoder& e, Column& c) {
   e >> c.col_name_ >> encoded_type >> c.constraint_;
   c.interval_ = (encoded_type & 0x08) != 0;
   const uint8_t raw_type = encoded_type & 0x07;
-  c.unsigned_ = raw_type == static_cast<uint8_t>(ValueType::kInt64) &&
-                (encoded_type & 0x80) != 0;
-  const uint8_t width = (encoded_type >> 4) & 0x03;
+  const bool is_int64 = raw_type == static_cast<uint8_t>(ValueType::kInt64);
   const bool is_varchar = raw_type == static_cast<uint8_t>(ValueType::kVarChar);
-  const bool has_unsigned = (encoded_type & 0x80) != 0;
+  const bool has_bit7 = (encoded_type & 0x80) != 0;
   const bool has_text_domain = (encoded_type & 0x40) != 0;
+  const uint8_t width = (encoded_type >> 4) & 0x03;
+  const uint8_t decoded_collation =
+      is_varchar && !c.interval_
+          ? static_cast<uint8_t>((has_bit7 ? 1U : 0U) |
+                                 ((encoded_type & 0x20) != 0 ? 2U : 0U))
+          : 0;
+  c.unsigned_ = is_int64 && has_bit7;
   c.integer_bits_ =
-      width == 0 || has_text_domain ? 64 : static_cast<uint8_t>(4U << width);
+      !is_int64 || width == 0 ? 64 : static_cast<uint8_t>(4U << width);
   c.text_domain_ = TextDomain::kUnspecified;
+  c.collation_ = 0;
   if (raw_type > static_cast<uint8_t>(ValueType::kArray) ||
-      (has_unsigned &&
-       raw_type != static_cast<uint8_t>(ValueType::kInt64)) ||
-      (has_text_domain && (!is_varchar || width > 1 || c.interval_)) ||
-      (c.interval_ && !is_varchar) ||
-      (width != 0 && !has_text_domain &&
-       raw_type != static_cast<uint8_t>(ValueType::kInt64))) {
+      (has_bit7 && !is_int64 && (!is_varchar || c.interval_)) ||
+      (decoded_collation > 2) ||
+      (has_text_domain && (!is_varchar || c.interval_)) ||
+      (c.interval_ && (!is_varchar || width != 0 || has_bit7)) ||
+      (width != 0 && !is_int64 && (!is_varchar || c.interval_)) ||
+      (is_varchar && !c.interval_ && (width & 0x01U) != 0 &&
+       !has_text_domain)) {
     // Corrupted persisted schema: sticky decoder failure so the enclosing
     // Schema/Table decode surfaces kCorrupt instead of a throw.
     e.Fail();
@@ -132,8 +148,10 @@ Decoder& operator>>(Decoder& e, Column& c) {
   }
   c.type_ = static_cast<ValueType>(raw_type);
   if (has_text_domain) {
-    c.text_domain_ = width == 1 ? TextDomain::kTimestamp : TextDomain::kString;
+    c.text_domain_ =
+        (width & 0x01U) != 0 ? TextDomain::kTimestamp : TextDomain::kString;
   }
+  c.collation_ = decoded_collation;
   return e;
 }
 
@@ -142,13 +160,14 @@ Decoder& operator>>(Decoder& e, Column& c) {
 uint64_t std::hash<tinylamb::Column>::operator()(
     const tinylamb::Column& c) const noexcept {
   uint64_t result = std::hash<tinylamb::ColumnName>()(c.Name());
-  const auto combine = [&](uint64_t hash) {
-    result ^= hash + 0x9e3779b97f4a7c15ULL + (result << 6) + (result >> 2);
+  const auto combine = [&](uint64_t h) {
+    result ^= h + 0x9e3779b97f4a7c15ULL + (result << 6) + (result >> 2);
   };
   combine(std::hash<tinylamb::ValueType>()(c.Type()));
   combine((c.IsUnsigned() ? 1U : 0U) | (c.IsInterval() ? 2U : 0U));
   combine(std::hash<uint8_t>()(c.IntegerBits()));
   combine(static_cast<uint64_t>(c.GetTextDomain()));
+  combine(std::hash<uint8_t>()(c.GetCollation()));
   combine(std::hash<tinylamb::Constraint>()(c.GetConstraint()));
   return result;
 }

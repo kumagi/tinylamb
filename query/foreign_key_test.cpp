@@ -391,7 +391,7 @@ TEST_F(ForeignKeyTest, RejectsCombiningForeignKeyWithNotNullOnSameColumn) {
   // KEY.  Rejecting the combination explicitly prevents the NOT NULL slot
   // from being silently overwritten by kForeign (which would let NULL rows
   // through Table::CheckRowConstraints).
-  for (const std::string& sql :
+  for (const char* sql :
        {"CREATE TABLE fk_nn_col (pid BIGINT NOT NULL REFERENCES fk_base(id))",
         "CREATE TABLE fk_nn_tbl (pid BIGINT NOT NULL, "
         "FOREIGN KEY (pid) REFERENCES fk_base(id))"}) {

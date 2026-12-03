@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -364,7 +365,7 @@ class Memo {
   [[nodiscard]] static std::string GroupKey(
       const std::vector<std::string>& relations);
 
-  std::vector<Group> groups_;
+  std::deque<Group> groups_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   std::vector<Expression> conjuncts_;
@@ -877,6 +878,9 @@ class SearchEngine {
   [[nodiscard]] std::optional<BestPlan> OptimizeGroup(
       GroupId group, const PhysicalProperties& properties,
       const Implement& implement, const RuleContext& context);
+  [[nodiscard]] std::optional<BestPlan> OptimizeGroupImpl(
+      GroupId group, const PhysicalProperties& properties,
+      const Implement& implement, const RuleContext& context, bool* hit_cycle);
 
   Memo memo_;
   const RuleSet* rules_;

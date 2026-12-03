@@ -487,6 +487,11 @@ class TransactionManager {
   // TINYLAMB_DISABLE_INDEX_RESERVATION): 0=on, 1=off, 2=no shared map,
   // 3=no per-transaction vector.
   static int ReservationBisectMode();
+  static constexpr size_t kIndexMutationShardCount = 256;
+  [[nodiscard]] static size_t IndexMutationShardIndex(page_id_t root) {
+    return static_cast<size_t>(root * 11400714819323198485ULL) %
+           kIndexMutationShardCount;
+  }
   // Bytes on |pid| that transactions OTHER than |self| may still claim for
   // their undo. Admission checks subtract this from free_size_ (a hash hit
   // only shrinks usable space; it can never grant space that is not there).
@@ -736,7 +741,6 @@ class TransactionManager {
   void MoveActiveTransaction(Transaction* from, Transaction* to);
 
   static constexpr size_t kVersionShardCount = 256;
-  static constexpr size_t kIndexMutationShardCount = 256;
 
   struct VersionShard {
     mutable std::mutex mutex;
@@ -747,10 +751,6 @@ class TransactionManager {
   [[nodiscard]] static size_t VersionShardIndex(const RowPosition& rp) {
     return static_cast<size_t>((rp.page_id * 131ULL) + rp.slot) %
            kVersionShardCount;
-  }
-  [[nodiscard]] static size_t IndexMutationShardIndex(page_id_t root) {
-    return static_cast<size_t>(root * 11400714819323198485ULL) %
-           kIndexMutationShardCount;
   }
   static constexpr size_t kPageChainShardCount = 256;
   [[nodiscard]] static size_t PageChainShardIndex(page_id_t pid) {
@@ -1028,7 +1028,7 @@ class TransactionManager {
   bool FindPendingLsmWriteViaWal(const Transaction& txn, page_id_t root,
                                  std::string_view key, std::string* value,
                                  bool* deleted) const;
-  void ForEachPendingLsmWriteViaWal(
+  Status ForEachPendingLsmWriteViaWal(
       const Transaction& txn, page_id_t root, std::string_view key,
       const std::function<void(const LogRecord&)>& fn) const;
 

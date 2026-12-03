@@ -15,13 +15,17 @@
 #include <utility>
 #include <vector>
 
+#include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "query/statement.hpp"
 #include "type/row.hpp"
@@ -296,6 +300,142 @@ TEST(ParameterSlotTest, SamePrintedExpressionKeepsDistinctSubqueriesDistinct) {
   EXPECT_FALSE(
       SamePrintedExpression(UnaryExpressionExp(e1, UnaryOperation::kNot),
                             UnaryExpressionExp(e2, UnaryOperation::kNot)));
+}
+
+TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
+  const Value plain_int(int64_t{5});
+  const Value unsigned_int = Value(int64_t{5}).WithUnsigned();
+  const Value interval_str = Value("0-0 1 0:0:0").WithInterval();
+  const Value plain_str("0-0 1 0:0:0");
+  const Value ci_str = Value("0-0 1 0:0:0").WithCollation(2);
+
+  EXPECT_FALSE(SameQuerySubtrees(ConstantValueExp(plain_int),
+                                 ConstantValueExp(unsigned_int)));
+  EXPECT_FALSE(SameQuerySubtrees(ConstantValueExp(interval_str),
+                                 ConstantValueExp(plain_str)));
+  EXPECT_FALSE(
+      SameQuerySubtrees(ConstantValueExp(plain_str), ConstantValueExp(ci_str)));
+  EXPECT_FALSE(SameQuerySubtrees(
+      std::make_shared<ConstantValue>(Value(std::string("2026-01-01")),
+                                      TextDomain::kTimestamp),
+      std::make_shared<ConstantValue>(Value(std::string("2026-01-01")),
+                                      TextDomain::kString)));
+
+  auto build_agg = [](const Expression& trailing,
+                      const Expression& where_expr) {
+    auto a = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("x"), true);
+    a->SetIgnoreNulls(true);
+    a->SetSecondaryArg(ColumnValueExp("sep"));
+    a->SetTrailingArgs({trailing});
+    a->SetWhereFilter(where_expr);
+    a->SetHaving(AggregateHavingModifier::kMax, ColumnValueExp("h"));
+    a->SetInnerOrderBy({WindowOrderTerm{ColumnValueExp("o"), false, true}});
+    a->SetInnerLimit(size_t{3});
+    a->SetInnerGroupBy({ColumnValueExp("g")});
+    return a;
+  };
+  const Expression agg1 =
+      build_agg(ConstantValueExp(Value(1)), ConstantValueExp(Value(true)));
+  const Expression agg2 =
+      build_agg(ConstantValueExp(Value(1)), ConstantValueExp(Value(true)));
+  const Expression agg_diff =
+      build_agg(ConstantValueExp(Value(2.0)), ConstantValueExp(Value(true)));
+  EXPECT_TRUE(SameQuerySubtrees(agg1, agg2));
+  EXPECT_FALSE(SameQuerySubtrees(agg1, agg_diff));
+
+  auto build_win = [](const Expression& offset) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = "SUM";
+    w->args = {ColumnValueExp("x")};
+    w->partition_by = {ColumnValueExp("p")};
+    w->order_by = {WindowOrderTerm{ColumnValueExp("o"), true, false}};
+    w->has_frame = true;
+    w->frame_start = {WindowFrameBoundType::kOffsetPreceding, offset};
+    w->frame_end = {WindowFrameBoundType::kCurrentRow, nullptr};
+    w->where_filter = ColumnValueExp("f");
+    w->respect_nulls = true;
+    return Expression(std::move(w));
+  };
+  EXPECT_TRUE(SameQuerySubtrees(build_win(ConstantValueExp(Value(1))),
+                                build_win(ConstantValueExp(Value(1)))));
+  EXPECT_FALSE(SameQuerySubtrees(build_win(ConstantValueExp(Value(1))),
+                                 build_win(ConstantValueExp(Value(2.0)))));
+
+  const Expression arr1 =
+      ArrayExpressionExp({ConstantValueExp(Value(1))}, "INT64");
+  const Expression arr2 =
+      ArrayExpressionExp({ConstantValueExp(Value(2.0))}, "DOUBLE");
+  EXPECT_FALSE(SameQuerySubtrees(arr1, arr2));
+
+  std::vector<Expression> collected;
+  Expression slot = std::make_shared<ParameterSlot>(0, Value(1));
+  Expression agg_with_slot = build_agg(slot, ConstantValueExp(Value(true)));
+  EXPECT_TRUE(ContainsParameterSlot(agg_with_slot));
+  CollectParameterSlots(&agg_with_slot, &collected);
+  EXPECT_EQ(collected.size(), 1U);
+  auto pv = std::make_shared<const PreparedValues>(
+      std::vector<Value>{Value(int64_t{99})});
+  const Expression rebound =
+      static_cast<const ParameterSlot*>(slot.get())->Rebind(pv);
+  EXPECT_EQ(rebound->Evaluate(Row({}), Schema()), Value(int64_t{99}));
+
+  const Expression agg_literal = build_agg(ConstantValueExp(Value(int64_t{7})),
+                                           ConstantValueExp(Value(int64_t{1})));
+  size_t slot_cursor = 0;
+  bool ok = true;
+  std::vector<Expression> agg_slots;
+  const Expression slotized =
+      SlotizeLiterals(agg_literal, &slot_cursor, &ok, nullptr, &agg_slots);
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(slot_cursor, 2U);
+  EXPECT_TRUE(ContainsParameterSlot(slotized));
+
+  const Expression full_tree = CaseExpressionExp(
+      {{InExpressionExp(ColumnValueExp("i"),
+                        {ConstantValueExp(Value(int64_t{1})),
+                         ConstantValueExp(Value(int64_t{2}))}),
+        FunctionCallExp("concat",
+                        {ColumnValueExp("s"), ConstantValueExp(Value("z"))})}},
+      ArrayExpressionExp({ConstantValueExp(Value(int64_t{3})),
+                          IntervalExpressionExp(1, "day")},
+                         ""));
+  size_t c2 = 0;
+  bool ok2 = true;
+  const std::vector<Value> expected2 = {Value(int64_t{1}), Value(int64_t{2}),
+                                        Value("z"), Value(int64_t{3})};
+  std::vector<Expression> slots2;
+  const Expression s2 =
+      SlotizeLiterals(full_tree, &c2, &ok2, &expected2, &slots2);
+  ASSERT_TRUE(ok2);
+  ASSERT_EQ(slots2.size(), 4U);
+  std::vector<Expression> collected2;
+  AppendParameterSlots(s2, &collected2);
+  EXPECT_EQ(collected2.size(), slots2.size());
+
+  size_t c_cast = 0;
+  bool ok_cast = true;
+  (void)SlotizeLiterals(
+      CastExpressionExp(ConstantValueExp(Value(int64_t{1})), "INT64"), &c_cast,
+      &ok_cast);
+  EXPECT_FALSE(ok_cast);
+
+  auto win_with_slot = std::make_shared<WindowFunctionCallExpression>();
+  win_with_slot->function = "SUM";
+  win_with_slot->args = {slots2.front()};
+  win_with_slot->partition_by = {ColumnValueExp("p")};
+  win_with_slot->inner_order_by = {
+      WindowOrderTerm{slots2.front(), true, false}};
+  win_with_slot->order_by = {WindowOrderTerm{slots2.front(), true, false}};
+  win_with_slot->where_filter = slots2.front();
+  win_with_slot->frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                                slots2.front()};
+  win_with_slot->frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                              slots2.front()};
+  Expression win_expr = std::move(win_with_slot);
+  std::vector<Expression> win_slots;
+  CollectParameterSlots(&win_expr, &win_slots);
+  EXPECT_EQ(win_slots.size(), 6U);
 }
 
 }  // namespace tinylamb

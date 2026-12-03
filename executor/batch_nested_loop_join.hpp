@@ -66,6 +66,7 @@ class BatchNestedLoopJoin : public ExecutorBase, public PipelineBreaker {
   void ExecuteBlockJoin();
   [[nodiscard]] bool TryExecuteDisjunctiveHashJoin(
       const std::vector<std::pair<Row, RowPosition>>& right_rows);
+  [[nodiscard]] StatusOr<bool> EvaluateScratchPredicate();
   [[nodiscard]] StatusOr<bool> EvaluatePredicate(const Row& left,
                                                  const Row& right);
 

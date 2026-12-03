@@ -1047,11 +1047,11 @@ EncodedCol EncDeltaFp(const std::vector<int64_t>& vals, size_t budget) {
   deltas.reserve(vals.size() - 1);
   uint64_t maxd = 0;
   for (size_t i = 1; i < vals.size(); ++i) {
-    const uint64_t d =
-        static_cast<uint64_t>(vals[i]) - static_cast<uint64_t>(vals[i - 1]);
-    if (static_cast<int64_t>(d) < 0) {
+    if (vals[i] < vals[i - 1]) {
       return {};  // not ascending
     }
+    const uint64_t d =
+        static_cast<uint64_t>(vals[i]) - static_cast<uint64_t>(vals[i - 1]);
     deltas.push_back(d);
     maxd = std::max(maxd, d);
   }
@@ -1405,19 +1405,16 @@ EncodedCol EncPBitSI64(const std::vector<int64_t>& vals, size_t budget,
       break;
     }
     // The smallest frame that still beats the incumbent: a partial-frame
-    // region costs 11 + width*stride + stride + (n - in_frame)*10, so a
-    // frame below F_req cannot win and the walk can stop the moment every
-    // remaining start is too late to host one. Zero when even a full frame
-    // plus the exception terms cannot get under best_bytes -- only then a
-    // full frame (left 0, right == n) can win, which the first step checks.
-    size_t frame_need = 1;
-    {
-      const size_t denom =
-          best_bytes - 11 - (static_cast<size_t>(width) * stride) - stride;
-      frame_need = denom >= (n - 1) * 10
-                       ? 1
-                       : n - (denom / 10) + 1;  // strictly-winning floor
+    // region costs fixed + (n - in_frame)*10, where fixed = 11 +
+    // width*stride + stride. Any partial frame >= best_bytes cannot win, and
+    // if best_bytes <= fixed even a full frame costs more than best_bytes.
+    const size_t fixed = 11 + (static_cast<size_t>(width) * stride) + stride;
+    if (best_bytes <= fixed) {
+      continue;
     }
+    const size_t avail = best_bytes - fixed;
+    const size_t max_exc = (avail - 1) / 10;
+    const size_t frame_need = (max_exc >= n - 1) ? 1 : (n - max_exc);
     size_t left = 0;
     size_t right = 0;
     size_t max_frame = 0;
@@ -1746,6 +1743,9 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
     });
   }
   const auto nsym = static_cast<uint32_t>(top.size());
+  if (nsym == 0) {
+    return {};
+  }
   std::sort_heap(top.begin(), top.end(), cand_better);
   // Encode each string into a code vector: longest symbol match wins. The
   // symbol table is probed by u64 key instead of a linear scan over 254
@@ -3529,7 +3529,7 @@ EncodedCol EncLaneI64(const std::vector<int64_t>& vals, size_t budget) {
       step[l] = v[i] - cur[l];
       cur[l] = v[i];
     }
-    const uint32_t lim = n / 2U;
+    const uint32_t lim = (n + 1U) / 2U;
     uint32_t exc = 0;
 #ifdef __AVX2__
     if constexpr ((ND & (ND - 1U)) == 0U && ND >= 4U) {
@@ -3981,18 +3981,20 @@ EncodedCol EncAnsForI64(const std::vector<int64_t>& vals, size_t budget) {
         continue;
       }
       ++used_syms;
-      total_bits += (static_cast<uint64_t>(cnt[s]) *
-                     static_cast<uint64_t>(kAnsPrec + 1)) -
-                    static_cast<uint64_t>(31 - __builtin_clz(f[s]));
+      // Exact Shannon lower bound per symbol:
+      // log2(M / f[s]) = kAnsPrec - log2(f[s]) >= kAnsPrec - (floor_log2 + 1).
+      const uint32_t sym_upper_log2 =
+          static_cast<uint32_t>(31 - __builtin_clz(f[s])) + 1U;
+      if (sym_upper_log2 < kAnsPrec) {
+        total_bits += static_cast<uint64_t>(cnt[s]) *
+                      static_cast<uint64_t>(kAnsPrec - sym_upper_log2);
+      }
     }
     const uint32_t ncp = (n + kAnsCkptRows - 1) / kAnsCkptRows;
     const uint64_t floor_bytes = (total_bits >> 3) + 18U +
                                  (3U * static_cast<uint64_t>(used_syms)) +
                                  (8U * static_cast<uint64_t>(ncp));
-    // Slack: the <1 bit/symbol floor-log2 underestimate (n/8 bytes), plus
-    // boundary slack so a candidate within a few bytes of the budget still
-    // encodes and ties exactly as before.
-    if (floor_bytes + (n >> 3) + 72 > budget) {
+    if (floor_bytes > budget) {
       return {};
     }
   }
@@ -4820,6 +4822,19 @@ EncodedCol EncFastPforI64(const std::vector<int64_t>& vals, size_t budget) {
     bp.nexc = static_cast<uint16_t>(
         best_w >= 64 ? 0 : suf[best_w]);  // offsets >= 2^w
   }
+  if (budget != kNoEncodeBudget) {
+    size_t planned_bytes = static_cast<size_t>(nblk) * kFastPforMetaBytes;
+    for (uint32_t b = 0; b < nblk; ++b) {
+      const uint32_t start = b * kFastPforBlockRows;
+      const uint32_t rows = std::min(kFastPforBlockRows, n - start);
+      planned_bytes += ((rows + 7U) / 8U) +
+                       (((static_cast<size_t>(rows) * plan[b].w) + 7) / 8) +
+                       (static_cast<size_t>(plan[b].nexc) * 8);
+      if (planned_bytes > budget) {
+        return {};
+      }
+    }
+  }
   EncodedCol e;
   e.scheme = Scheme::kFastPfor;
   e.param = nblk;
@@ -5010,6 +5025,21 @@ EncodedCol EncDeltaFastPforI64(const std::vector<int64_t>& vals,
     bp.w = static_cast<uint32_t>(best_w);
     bp.nexc = static_cast<uint16_t>(
         best_w >= 64 ? 0 : suf[best_w]);  // (d - dmin) >= 2^w
+  }
+  if (budget != kNoEncodeBudget) {
+    size_t planned_bytes = static_cast<size_t>(nblk) * kDeltaFastPforMetaBytes;
+    for (uint32_t b = 0; b < nblk; ++b) {
+      const uint32_t start = b * kDeltaFastPforBlockRows;
+      const uint32_t rows = std::min(kDeltaFastPforBlockRows, n - start);
+      const uint32_t deltas_n = rows - 1U;
+      planned_bytes +=
+          ((deltas_n + 7U) / 8U) +
+          (((static_cast<size_t>(deltas_n) * plan[b].w) + 7) / 8) +
+          (static_cast<size_t>(plan[b].nexc) * 8);
+      if (planned_bytes > budget) {
+        return {};
+      }
+    }
   }
   EncodedCol e;
   e.scheme = Scheme::kDeltaFastPfor;
@@ -5635,7 +5665,7 @@ EncodedCol EncSforF64(const std::vector<uint64_t>& bits, size_t budget) {
     gmsb.clear();
     gbase.clear();
     gwidth.clear();
-    size_t total = 0;
+    size_t total = 3;
     for (size_t i = 0; i < n;) {
       // Full-width msb: truncating to 32 bits both corrupted the stored
       // directory (a value with bits >> s >= 2^32 decoded with its high
@@ -5655,7 +5685,7 @@ EncodedCol EncSforF64(const std::vector<uint64_t>& bits, size_t budget) {
       gmsb.push_back(msb);
       gbase.push_back(base);
       gwidth.push_back(width);
-      total += 3 + kSforDirEntry + (((i - start) * width + 7) / 8);
+      total += kSforDirEntry + (((i - start) * width + 7) / 8);
     }
     if (total < best_bytes) {
       best_bytes = total;
@@ -5666,12 +5696,10 @@ EncodedCol EncSforF64(const std::vector<uint64_t>& bits, size_t budget) {
       best_width = gwidth;
     }
   }
-  const auto ng = static_cast<uint32_t>(best_start.size());
-  const size_t payload =
-      best_bytes - (static_cast<size_t>(ng) * (3 + kSforDirEntry));
-  if (3 + (static_cast<size_t>(ng) * kSforDirEntry) + payload > budget) {
+  if (best_bytes > budget) {
     return {};
   }
+  const auto ng = static_cast<uint32_t>(best_start.size());
   EncodedCol e;
   e.scheme = Scheme::kSfor;
   e.param = best_s;  // the split, echoed for ValidateWalk's pin
@@ -7154,6 +7182,7 @@ EncodedCol EncAlpRdTansF64(const std::vector<uint64_t>& bits) {
   if (best.buf.empty()) {
     return {};
   }
+#ifndef NDEBUG
   AlpRdTansRegion parsed;
   if (!ParseAlpRdTansRegion(best.buf.data(), static_cast<uint32_t>(bits.size()),
                             block_count, best.buf.data() + best.buf.size(),
@@ -7161,10 +7190,12 @@ EncodedCol EncAlpRdTansF64(const std::vector<uint64_t>& bits) {
       !AlpRdTansMetadataMatches(parsed)) {
     return {};
   }
+#endif
   return best;
 }
 
-EncodedCol EncPatasF64(const std::vector<uint64_t>& bits) {
+EncodedCol EncPatasF64WithBudget(const std::vector<uint64_t>& bits,
+                                 size_t budget) {
   if (bits.empty() || bits.size() > PaxChunk::kRowGroupSize) {
     return {};
   }
@@ -7179,7 +7210,14 @@ EncodedCol EncPatasF64(const std::vector<uint64_t>& bits) {
   };
   const auto n = static_cast<uint32_t>(bits.size());
   const uint32_t block_count = (n + kPatasBlockRows - 1U) / kPatasBlockRows;
+  const uint64_t header_and_desc =
+      static_cast<uint64_t>(kPatasHeaderBytes) +
+      (static_cast<uint64_t>(block_count) * kPatasDescriptorBytes);
+  if (budget != kNoEncodeBudget && header_and_desc > budget) {
+    return {};
+  }
   std::vector<CandidateBlock> candidates(block_count);
+  uint64_t running_bytes = header_and_desc;
   for (uint32_t block = 0; block < block_count; ++block) {
     const size_t start = static_cast<size_t>(block) * kPatasBlockRows;
     const uint32_t rows = static_cast<uint32_t>(
@@ -7275,6 +7313,10 @@ EncodedCol EncPatasF64(const std::vector<uint64_t>& bits) {
     candidate.minimum = minimum;
     candidate.maximum = maximum;
     candidate.sum = sum;
+    running_bytes += candidate.meta.size() + candidate.payload.size();
+    if (budget != kNoEncodeBudget && running_bytes > budget) {
+      return {};
+    }
   }
   uint64_t meta_total = 0;
   for (const CandidateBlock& candidate : candidates) {
@@ -7354,16 +7396,23 @@ EncodedCol EncPatasF64(const std::vector<uint64_t>& bits) {
     meta_cursor += candidate.meta.size();
     payload_cursor += candidate.payload.size();
   }
-  if (encoded.buf.size() >= static_cast<size_t>(n) * 8U) {
+  if (encoded.buf.size() >= static_cast<size_t>(n) * 8U ||
+      encoded.buf.size() > budget) {
     return {};
   }
+#ifndef NDEBUG
   PatasRegion parsed;
   if (!ParsePatasRegion(encoded.buf.data(), n, block_count,
                         encoded.buf.data() + encoded.buf.size(), &parsed) ||
       !PatasMetadataMatches(parsed)) {
     return {};
   }
+#endif
   return encoded;
+}
+
+EncodedCol EncPatasF64(const std::vector<uint64_t>& bits) {
+  return EncPatasF64WithBudget(bits, kNoEncodeBudget);
 }
 
 // Fused single-pass row-group profiler. One row-major sweep over group_rows
@@ -8919,7 +8968,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           return 0.35;
         }
         if (s == Scheme::kAlpRdTans) {
-          return 0.03;
+          return 0.40;
         }
         if (s == Scheme::kPatas) {
           return 0.50;
@@ -9025,7 +9074,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           return 0.85;
         }
         if (s == Scheme::kRleDelta) {
-          return 4.00;
+          return 0.90;
         }
         // A filtered SUM over a sorted run column folds sum(v*len) over the
         // predicate's run window only; an unpredicated SUM folds all runs.
@@ -9039,7 +9088,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
           return 0.40;
         }
         if (s == Scheme::kAlpRdTans) {
-          return 0.03;
+          return 0.40;
         }
         if (s == Scheme::kPatas) {
           return 0.50;
@@ -9329,10 +9378,8 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
                                                      : std::ceil(limit));
   };
   // kAlp (ALP) and kAlpRdTans sizes are cross-checked here; kAlp is always
-  // generated before kAlpRdTans, so the running-incumbent form of the
-  // original two-pass code is exact.
+  // generated before kAlpRdTans.
   size_t alp_size = SIZE_MAX;
-  EncodedCol alprdtans_cand;
   auto consider = [&](EncodedCol cand) {
     if (cand.buf.empty()) {
       return;
@@ -9344,9 +9391,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     }
     if (cand.scheme == Scheme::kAlp) {
       alp_size = cand.buf.size();
-    }
-    if (cand.scheme == Scheme::kAlpRdTans) {
-      alprdtans_cand = cand;
     }
     if (cand.scheme == Scheme::kWaveletR) {
       return;
@@ -9965,7 +10009,7 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     consider(
         EncHuffDictI64(vals, budget_for(Scheme::kHuffDict), distinct_hint));
   }
-  if (!is_double) {
+  if (!is_double && prof.mono) {
     consider(EncDeltaFp(vals, budget_for(Scheme::kDeltaFp)));
   }
   // Opt-out for environments whose readers lack the WASM decoders for
@@ -10151,23 +10195,17 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     }
   }
   if (is_double && !prof.has_null &&
-      ((forced_scheme != nullptr &&
-        std::strcmp(forced_scheme, "ALPRDTANS") == 0) ||
+      ((forced_known && forced_kind == Scheme::kAlpRdTans) ||
        alp_rd_tans_applicable)) {
     EncodedCol alp_rd_tans = EncAlpRdTansF64(ubits);
-    if (forced_scheme != nullptr ||
+    if ((forced_known && forced_kind == Scheme::kAlpRdTans) ||
         (!alp_rd_tans.buf.empty() && alp_rd_tans.buf.size() >= 6 &&
          static_cast<uint8_t>(alp_rd_tans.buf[5]) <= 2)) {
       consider(std::move(alp_rd_tans));
     }
   }
-  const bool force_patas =
-      forced_scheme != nullptr && std::strcmp(forced_scheme, "PATAS") == 0;
-  if (is_double && !prof.has_null && (force_patas || !kNoNewSchemes)) {
-    EncodedCol patas = EncPatasF64(ubits);
-    if (force_patas || !patas.buf.empty()) {
-      consider(std::move(patas));
-    }
+  if (is_double && !prof.has_null && !kNoNewSchemes) {
+    consider(EncPatasF64WithBudget(ubits, budget_for(Scheme::kPatas)));
   }
 
   // Test/benchmark hook: force a specific scheme regardless of size so every
@@ -10192,14 +10230,6 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
       LOG(WARN) << "TINYLAMB_FORCE_SCHEME=" << forced_scheme
                 << " not applicable to this column; keeping the adaptive"
                    " choice";
-    }
-  }
-  if ((hint == AccessHint::kFilter || hint == AccessHint::kAggregate) &&
-      distinct_hint == 2) {
-    if (!alprdtans_cand.buf.empty() &&
-        alprdtans_cand.buf.size() < plain_cand.buf.size() &&
-        (alp_size == SIZE_MAX || alprdtans_cand.buf.size() < alp_size)) {
-      return alprdtans_cand;
     }
   }
   return best;
@@ -10665,6 +10695,10 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
   const char* const region_end = region + block.bytes.size();
 
   if (block.scheme == Scheme::kRle) {
+    if (region + 4 > region_end) {
+      std::fill(output.begin(), output.begin() + n, 0);
+      return;
+    }
     uint32_t row = 0;
     const char* p = region + 4;
     for (uint32_t run = 0; run < block.param && row < n; ++run) {
@@ -10673,7 +10707,8 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
       }
       const auto value = static_cast<int64_t>(ReadBE64(p));
       const uint32_t len = ReadBE32(p + 8);
-      const uint32_t end = std::min<uint32_t>(n, row + len);
+      const auto end = static_cast<uint32_t>(
+          std::min<uint64_t>(n, static_cast<uint64_t>(row) + len));
       std::fill(output.begin() + row, output.begin() + end, value);
       row = end;
       p += 12;
@@ -10735,7 +10770,8 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
                       : static_cast<int64_t>(
                             ReadBE64(dict + (static_cast<size_t>(code) * 8)));
       const uint32_t len = ReadBE32(q + cb);
-      const uint32_t end = std::min<uint32_t>(n, row + len);
+      const auto end = static_cast<uint32_t>(
+          std::min<uint64_t>(n, static_cast<uint64_t>(row) + len));
       std::fill(output.begin() + row, output.begin() + end, value);
       row = end;
       q += static_cast<size_t>(cb) + 4;
@@ -10745,6 +10781,14 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
   }
 
   if (block.scheme == Scheme::kXorFor) {
+    const auto avail = static_cast<size_t>(region_end - region);
+    const size_t packed_bytes =
+        ((static_cast<size_t>(n) - 1) * static_cast<size_t>(block.param) + 7) /
+        8;
+    if (block.param > 64 || avail < 8 || packed_bytes > avail - 8) {
+      std::fill(output.begin(), output.begin() + n, 0);
+      return;
+    }
     uint64_t value = ReadBE64(region);
     output[0] = static_cast<int64_t>(value);
     for (uint32_t i = 1; i < n; ++i) {
@@ -10945,6 +10989,10 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
   }
 
   if (block.scheme == Scheme::kGorilla) {
+    if (region + 8 > region_end) {
+      std::fill(output.begin(), output.begin() + n, 0);
+      return;
+    }
     uint64_t previous = ReadBE64(region);
     output[0] = static_cast<int64_t>(previous);
     BitReader reader(region + 8, region_end);
@@ -10962,6 +11010,10 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
   }
 
   if (block.scheme == Scheme::kChimp) {
+    if (region + 8 > region_end) {
+      std::fill(output.begin(), output.begin() + n, 0);
+      return;
+    }
     uint64_t previous = ReadBE64(region);
     output[0] = static_cast<int64_t>(previous);
     int previous_leading = 0;
