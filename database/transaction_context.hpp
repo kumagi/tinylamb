@@ -208,7 +208,8 @@ class TransactionContext {
     // vanished state. Skip when the TransactionManager has already detached
     // this transaction during Database teardown/crash-reopen, because the raw
     // catalog_ pointer is no longer live.
-    if (catalog_dirty && manager_attached && catalog_ != nullptr && !catalog_alive_.expired()) {
+    if (catalog_dirty && manager_attached && catalog_ != nullptr &&
+        !catalog_alive_.expired()) {
       catalog_->BumpCatalogEpoch();
     }
   }

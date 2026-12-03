@@ -3285,16 +3285,12 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
             double val = 0.0;
             if (!eval_expr_row(get_cell, m.r, &val)) {
               // NULL inside SUM() is ignored, but still creates the group!
-              local[shard].push_back(Tuple{
-                  .dense_yr = m.dense_yr,
-                  .is_null = true,
-                  .val = 0.0});
+              local[shard].push_back(
+                  Tuple{.dense_yr = m.dense_yr, .is_null = true, .val = 0.0});
               continue;
             }
-            local[shard].push_back(Tuple{
-                .dense_yr = m.dense_yr,
-                .is_null = false,
-                .val = val});
+            local[shard].push_back(
+                Tuple{.dense_yr = m.dense_yr, .is_null = false, .val = val});
           }
         }
         return;
