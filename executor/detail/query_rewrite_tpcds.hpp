@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "executor/detail/query_rewrite_tpch.hpp"
 
 namespace tinylamb::query_rewrites {
@@ -78,8 +79,8 @@ FilterSalesByPositivePriorYear(
 [[nodiscard]] inline bool ComparePositiveDenominatorRatios(int64_t a, int64_t b,
                                                            int64_t c,
                                                            int64_t d) noexcept {
-  return (static_cast<__int128>(a) * static_cast<__int128>(d)) >
-         (static_cast<__int128>(c) * static_cast<__int128>(b));
+  return (static_cast<platform::Int128>(a) * static_cast<platform::Int128>(d)) >
+         (static_cast<platform::Int128>(c) * static_cast<platform::Int128>(b));
 }
 
 // Q14: HavingFilteredNullableRollup.Goal
@@ -156,16 +157,18 @@ CandidateRestrictedNullAwareAntijoin(
 // Q17: ShiftedVarianceNumerator.Goal
 // Computes `n * sum(x^2) - (sum x)^2` shifted by `origin` (`d = x - origin`),
 // which is algebraically identical while keeping intermediate products small.
-[[nodiscard]] inline __int128 ShiftedVarianceNumerator(
+[[nodiscard]] inline platform::Int128 ShiftedVarianceNumerator(
     std::span<const int64_t> values, int64_t origin) noexcept {
-  __int128 sum_d = 0;
-  __int128 sum_d2 = 0;
+  platform::Int128 sum_d = 0;
+  platform::Int128 sum_d2 = 0;
   for (const int64_t x : values) {
-    const __int128 d = static_cast<__int128>(x) - static_cast<__int128>(origin);
+    const platform::Int128 d = static_cast<platform::Int128>(x) -
+                               static_cast<platform::Int128>(origin);
     sum_d += d;
     sum_d2 += d * d;
   }
-  return (static_cast<__int128>(values.size()) * sum_d2) - (sum_d * sum_d);
+  return (static_cast<platform::Int128>(values.size()) * sum_d2) -
+         (sum_d * sum_d);
 }
 
 // Q21: EligibleItemRangeBlockPruning.Goal
@@ -272,9 +275,11 @@ template <typename CatalogLookupFn>
   if (non_null_count == 0) {
     return false;
   }
-  return (static_cast<__int128>(5) * static_cast<__int128>(non_null_count) *
-          static_cast<__int128>(v)) >
-         (static_cast<__int128>(6) * static_cast<__int128>(state_sum));
+  return (static_cast<platform::Int128>(5) *
+          static_cast<platform::Int128>(non_null_count) *
+          static_cast<platform::Int128>(v)) >
+         (static_cast<platform::Int128>(6) *
+          static_cast<platform::Int128>(state_sum));
 }
 
 // Q35: StoreCustomerRestrictedExistenceMarks.Goal
@@ -779,11 +784,14 @@ PrefixCommonThreeChannelTopK(std::span<const uint64_t> sr,
   if (n <= 0 || sum <= 0) {
     return false;
   }
-  const __int128 ten_n = static_cast<__int128>(10) * static_cast<__int128>(n);
-  return (static_cast<__int128>(9) * static_cast<__int128>(sum) <=
-          ten_n * static_cast<__int128>(lo)) &&
-         (ten_n * static_cast<__int128>(hi) <=
-          static_cast<__int128>(11) * static_cast<__int128>(sum));
+  const platform::Int128 ten_n =
+      static_cast<platform::Int128>(10) * static_cast<platform::Int128>(n);
+  return (static_cast<platform::Int128>(9) *
+              static_cast<platform::Int128>(sum) <=
+          ten_n * static_cast<platform::Int128>(lo)) &&
+         (ten_n * static_cast<platform::Int128>(hi) <=
+          static_cast<platform::Int128>(11) *
+              static_cast<platform::Int128>(sum));
 }
 
 // Q90: WeightedTimeBandJoinCounts.Goal

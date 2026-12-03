@@ -90,6 +90,7 @@ class QueryMemoryGrant {
 
     [[nodiscard]] bool Reserve(size_t bytes);
     void Release(size_t bytes);
+    void FlushUnusedCache();
     void ReleaseAll();
     [[nodiscard]] size_t CachedBytes() const noexcept { return cached_bytes_; }
     [[nodiscard]] size_t HeldBytes() const noexcept { return held_bytes_; }
@@ -144,6 +145,7 @@ class QueryMemoryGrant {
     return ActiveConsumerGuard(this);
   }
   [[nodiscard]] std::weak_ptr<const bool> LifetimeToken() const noexcept {
+    token_issued_.store(true, std::memory_order_release);
     return alive_token_;
   }
 
@@ -158,6 +160,7 @@ class QueryMemoryGrant {
   void RecordPeak(size_t used) noexcept;
 
   std::shared_ptr<const bool> alive_token_{std::make_shared<const bool>(true)};
+  mutable std::atomic<bool> token_issued_{false};
   ProcessMemoryBudget* budget_{nullptr};
   std::atomic<size_t> granted_bytes_{0};
   std::atomic<size_t> used_bytes_{0};

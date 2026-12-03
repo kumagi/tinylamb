@@ -1961,4 +1961,180 @@ TEST_F(TableTest, CleanPageDirectoryCachesMorselsAndInvalidatesOnInsert) {
   }
 }
 
+TEST_F(TableTest, InsertAndUpdateCanonicalizeIntSignInIndexes) {
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(ctx, Schema("IntSignIdx",
+                                   {Column("id", ValueType::kInt64,
+                                           Constraint(Constraint::kPrimaryKey)),
+                                    Column("v", ValueType::kVarChar)})));
+  ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{10}), Value("ten")}))
+                     .GetStatus());
+  ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{5}).WithUnsigned(),
+                                           Value("five")}))
+                     .GetStatus());
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  {
+    TransactionContext ro = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, read_tbl,
+                                ro.GetTable("IntSignIdx"));
+    std::vector<int64_t> seen;
+    {
+      Iterator idx =
+          read_tbl->BeginIndexScan(ro.txn_, read_tbl->GetIndex(0),
+                                   std::vector<Value>{}, std::vector<Value>{});
+      while (idx.IsValid()) {
+        seen.push_back((*idx)[0].value.int_value);
+        ++idx;
+      }
+      ASSERT_SUCCESS(idx.GetStatus());
+    }
+
+    EXPECT_EQ(seen, (std::vector<int64_t>{5, 10}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  {
+    TransactionContext upd = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, mut_tbl,
+                                upd.GetTable("IntSignIdx"));
+    RowPosition ten_pos;
+    {
+      Iterator find_ten =
+          mut_tbl->BeginIndexScan(upd.txn_, mut_tbl->GetIndex(0),
+                                  Value(int64_t{10}), Value(int64_t{10}));
+      ASSERT_TRUE(find_ten.IsValid());
+      ten_pos = find_ten.Position();
+    }
+    ASSERT_SUCCESS(
+        mut_tbl
+            ->Update(upd.txn_, ten_pos,
+                     Row({Value(int64_t{2}).WithUnsigned(), Value("two")}))
+            .GetStatus());
+    ASSERT_SUCCESS(upd.PreCommit());
+  }
+
+  {
+    TransactionContext ro2 = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, check_tbl,
+                                ro2.GetTable("IntSignIdx"));
+    std::vector<int64_t> after;
+    {
+      Iterator idx2 =
+          check_tbl->BeginIndexScan(ro2.txn_, check_tbl->GetIndex(0),
+                                    std::vector<Value>{}, std::vector<Value>{});
+      while (idx2.IsValid()) {
+        after.push_back((*idx2)[0].value.int_value);
+        ++idx2;
+      }
+      ASSERT_SUCCESS(idx2.GetStatus());
+    }
+    EXPECT_EQ(after, (std::vector<int64_t>{2, 5}));
+    ASSERT_SUCCESS(ro2.PreCommit());
+  }
+}
+
+TEST_F(TableTest, UpdateBeforeImageHintRelocationAndUniqueInsertRollback) {
+  Schema schema("upd_reloc", {Column("id", ValueType::kInt64),
+                              Column("uniq_a", ValueType::kInt64),
+                              Column("pad", ValueType::kVarChar)});
+  RowPosition target_pos;
+  Row initial_row;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "upd_reloc", IndexSchema("idx_id", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "upd_reloc", IndexSchema("idx_ua", {1}, {}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "upd_reloc"));
+
+    // First insert succeeds; second violates uniq_a after idx_id succeeded,
+    // exercising insert rollback across both index delete and heap delete.
+    initial_row = Row{Value(int64_t{1}), Value(int64_t{100}), Value("tiny")};
+    ASSIGN_OR_ASSERT_FAIL(RowPosition, p0, tbl.Insert(ctx.txn_, initial_row));
+    target_pos = p0;
+    const Row dup_ua{Value(int64_t{2}), Value(int64_t{100}), Value("dup")};
+    EXPECT_EQ(tbl.Insert(ctx.txn_, dup_ua).GetStatus(), Status::kDuplicates);
+
+    // Fill the first page until the table overflows onto a second page so
+    // replacing target_pos with a larger payload forces relocation.
+    for (int64_t i = 10; i < 200; ++i) {
+      const Row pad_row{Value(i), Value(i + 1000),
+                        Value(std::string(1024, 'x'))};
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, p_pad, tbl.Insert(ctx.txn_, pad_row));
+      if (p_pad.page_id != target_pos.page_id) {
+        break;
+      }
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "upd_reloc"));
+    // Matching caller before-image hint fast path.
+    const Row hinted_next{Value(int64_t{1}), Value(int64_t{100}),
+                          Value("small2")};
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, rp1,
+        tbl.Update(ctx.txn_, target_pos, hinted_next, initial_row));
+    EXPECT_EQ(rp1, target_pos);
+
+    // Stale caller before-image hint falls back to decoding actual slot.
+    const Row next2{Value(int64_t{1}), Value(int64_t{100}), Value("small3")};
+    ASSIGN_OR_ASSERT_FAIL(RowPosition, rp2,
+                          tbl.Update(ctx.txn_, target_pos, next2, initial_row));
+    EXPECT_EQ(rp2, target_pos);
+
+    // Relocate row onto another page when updated payload outgrows free space.
+    const Row wide_row{Value(int64_t{1}), Value(int64_t{200}),
+                       Value(std::string(2400, 'w'))};
+    ASSIGN_OR_ASSERT_FAIL(RowPosition, rp3,
+                          tbl.Update(ctx.txn_, target_pos, wide_row, next2));
+    EXPECT_NE(rp3.page_id, target_pos.page_id);
+
+    // Relocation that violates uniq_a after deleting old keys rolls back
+    // cleanly. Grow payload from small to wide while occupying rp3's page so it
+    // relocates again during the failing unique update.
+    ASSERT_EQ(tbl.Update(ctx.txn_, rp3,
+                         Row{Value(int64_t{1}), Value(int64_t{200}),
+                             Value("small_on_p2")},
+                         wide_row)
+                  .Value(),
+              rp3);
+    for (int64_t j = 300; j < 400; ++j) {
+      const Row fill_p2{Value(j), Value(j + 1000),
+                        Value(std::string(1200, 'f'))};
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, fp, tbl.Insert(ctx.txn_, fill_p2));
+      if (fp.page_id != rp3.page_id) {
+        break;
+      }
+    }
+    const Row conflict_wide{Value(int64_t{1}), Value(int64_t{1010}),
+                            Value(std::string(2400, 'c'))};
+    EXPECT_EQ(tbl.Update(ctx.txn_, rp3, conflict_wide).GetStatus(),
+              Status::kDuplicates);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(TableTest, CreateIndexRejectsOutOfRangeIncludeColumn) {
+  Schema schema("idx_inc_oob", {Column("id", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "idx_inc_oob"));
+  ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(1), Value(2)}).HasValue());
+
+  const Status bad_inc = rs_->CreateIndex(
+      ctx, "idx_inc_oob",
+      IndexSchema("bad_inc", {0}, {99}, IndexMode::kNonUnique));
+
+  EXPECT_EQ(bad_inc.GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

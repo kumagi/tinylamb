@@ -120,8 +120,9 @@ bool IsStrictOnQualifiers(const Expression& expression,
 // NULL-padded rows of an outer join therefore never survive a WHERE conjunct
 // with this property, which makes the outer join reducible to an inner join.
 // Lean proof: lean/TinylambOpt/BagRel.lean (outer_to_inner_join_sound) &
-//   lean/TinylambOpt/NullRejectionAndGroupRewrites.lean (repairedRejectsAndNeverFalse_sound,
-//   cpp_empty_in_isFalse_bug, cpp_neverFalse_sub_and_bitNot_bug)
+//   lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
+//   (repairedRejectsAndNeverFalse_sound, cpp_empty_in_isFalse_bug,
+//   cpp_neverFalse_sub_and_bitNot_bug)
 bool RejectsNulls(const Expression& expression,
                   const std::unordered_set<std::string>& qualifiers) {
   if (!expression) {
@@ -370,7 +371,8 @@ bool QualifyExpressionWithCatalog(  // NOLINT(misc-no-recursion)
     // ArrayElementSqlType would silently drop the group-context state if this
     // guard were ever relaxed.
     if (agg.NeedsGroupContext() || agg.HasWhereFilter() ||
-        !agg.InnerGroupBy().empty() || agg.Having() != AggregateHavingModifier::kNone ||
+        !agg.InnerGroupBy().empty() ||
+        agg.Having() != AggregateHavingModifier::kNone ||
         !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
         agg.SecondaryArg() || !agg.TrailingArgs().empty()) {
       return false;
@@ -681,6 +683,21 @@ bool ReduceOuterJoins(SelectStatement* statement, TransactionContext* ctx) {
   if (sources.empty()) {
     return false;
   }
+  bool has_outer_join = false;
+  for (size_t i = 1; i < sources.size(); ++i) {
+    const SelectSource& src = sources[i];
+    if ((src.join_type == JoinType::kLeft ||
+         src.join_type == JoinType::kRight ||
+         src.join_type == JoinType::kFull) &&
+        src.query == nullptr && src.unnest == nullptr &&
+        !src.from_nested_join) {
+      has_outer_join = true;
+      break;
+    }
+  }
+  if (!has_outer_join) {
+    return false;
+  }
 
   const auto source_name = [&](const SelectSource& source) {
     return source.alias.empty() ? source.table : source.alias;
@@ -703,8 +720,8 @@ bool ReduceOuterJoins(SelectStatement* statement, TransactionContext* ctx) {
         // statement. Do not swallow the diagnostic, though: a corrupt catalog
         // or an I/O error is a real failure that the later planning path must
         // report, and the log gives the operator a reason for the fallback.
-        LOG(WARN) << "ReduceOuterJoins: GetTable(" << src.table << ") failed: "
-                  << ToString(tbl.GetStatus()) << " ("
+        LOG(WARN) << "ReduceOuterJoins: GetTable(" << src.table
+                  << ") failed: " << ToString(tbl.GetStatus()) << " ("
                   << tbl.GetStatus().GetMessage() << ")";
         catalog_complete = false;
         break;

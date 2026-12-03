@@ -386,7 +386,8 @@ TEST_F(TpcdsQueryTest, LeanProvenTpcdsRewritesMatchRelationalFallback) {
       for (const Row& opt : opt_rows) {
         bool matched = false;
         for (size_t j = 0; j < ref_rows.size(); ++j) {
-          if ((ref_used[j] != 0) || opt.values_.size() != ref_rows[j].values_.size()) {
+          if ((ref_used[j] != 0) ||
+              opt.values_.size() != ref_rows[j].values_.size()) {
             continue;
           }
           bool same = true;
@@ -436,7 +437,8 @@ TEST(TpcdsFixtureDeterminismTest, ValueStreamsArePinned) {
   EXPECT_EQ(column_sum(fixture.customer, 0), 2001000LL);
   EXPECT_EQ(fixture.date_dim.size(), 2191U);
   EXPECT_EQ(column_sum(fixture.date_dim, 0), 5372134810LL);
-  // 1998-01-01 = official TPC-DS Julian surrogate key 2450815 (Thursday, dow 4).
+  // 1998-01-01 = official TPC-DS Julian surrogate key 2450815 (Thursday, dow
+  // 4).
   EXPECT_EQ(tpcds::DateSkFromCivil(1998, 1, 1), 2450815);
   EXPECT_EQ(tpcds::DateSkFromCivil(2000, 1, 1), 2451545);
   EXPECT_EQ(fixture.date_dim[0].values_[0].value.int_value, 2450815);

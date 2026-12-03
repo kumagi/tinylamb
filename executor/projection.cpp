@@ -17,6 +17,7 @@
 #include "projection.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,16 +30,20 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/encoder.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/case_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
@@ -112,8 +117,101 @@ bool Affine(  // NOLINT(misc-no-recursion)
   return false;
 }
 
+bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
+    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
+    tinylamb::Encoder* encoder) {
+  if (!expression) {
+    return false;
+  }
+  *encoder << static_cast<uint32_t>(expression->Type());
+  switch (expression->Type()) {
+    case tinylamb::TypeTag::kColumnValue: {
+      const auto& col_name = expression->AsColumnValue().GetColumnName();
+      const int offset = schema.Offset(col_name);
+      if (offset < 0) {
+        return false;
+      }
+      const tinylamb::Column& col =
+          schema.GetColumn(static_cast<size_t>(offset));
+      if (col.IsUnsigned() || col.IsInterval()) {
+        return false;
+      }
+      *encoder << static_cast<uint64_t>(offset)
+               << static_cast<uint8_t>(col.GetTextDomain());
+      return true;
+    }
+    case tinylamb::TypeTag::kConstantValue: {
+      const auto& constant = expression->AsConstantValue();
+      const tinylamb::Value& val = constant.GetValue();
+      if (val.IsUnsigned() || val.IsInterval() || val.Collation() != 0) {
+        return false;
+      }
+      *encoder << val.IsNull() << static_cast<uint8_t>(val.type)
+               << static_cast<uint8_t>(val.Collation())
+               << static_cast<uint8_t>(constant.GetTextDomain());
+      if (val.IsNull()) {
+        return true;
+      }
+      switch (val.type) {
+        case tinylamb::ValueType::kInt64:
+        case tinylamb::ValueType::kDate:
+          *encoder << val.value.int_value;
+          return true;
+        case tinylamb::ValueType::kDouble:
+          *encoder << std::bit_cast<uint64_t>(val.value.double_value);
+          return true;
+        case tinylamb::ValueType::kVarChar:
+          if (val.value.varchar_value.size() > 16384) {
+            return false;
+          }
+          *encoder << val.value.varchar_value;
+          return true;
+        default:
+          return false;
+      }
+    }
+    case tinylamb::TypeTag::kBinaryExp: {
+      const auto& binary = expression->AsBinaryExpression();
+      *encoder << static_cast<uint32_t>(binary.Op());
+      return TryEncodeCseSubtree(binary.Left(), schema, encoder) &&
+             TryEncodeCseSubtree(binary.Right(), schema, encoder);
+    }
+    case tinylamb::TypeTag::kUnaryExp: {
+      const auto& unary = expression->AsUnaryExpression();
+      *encoder << static_cast<uint32_t>(unary.Op());
+      return TryEncodeCseSubtree(unary.Child(), schema, encoder);
+    }
+    case tinylamb::TypeTag::kCaseExp: {
+      const auto& conditional = expression->AsCaseExpression();
+      *encoder << conditional.IsFromIf()
+               << static_cast<uint64_t>(conditional.when_clauses_.size());
+      for (const auto& [cond, then_expr] : conditional.when_clauses_) {
+        if (!TryEncodeCseSubtree(cond, schema, encoder) ||
+            !TryEncodeCseSubtree(then_expr, schema, encoder)) {
+          return false;
+        }
+      }
+      return TryEncodeCseSubtree(conditional.else_clause_, schema, encoder);
+    }
+    default:
+      return false;
+  }
+}
+
+std::optional<std::string> BuildCseKey(const tinylamb::Expression& expression,
+                                       const tinylamb::Schema& schema) {
+  std::string key;
+  key.reserve(64);
+  tinylamb::Encoder encoder(key);
+  if (!TryEncodeCseSubtree(expression, schema, &encoder) ||
+      encoder.GetStatus() != tinylamb::Status::kSuccess) {
+    return std::nullopt;
+  }
+  return key;
+}
+
 void CountCseCandidates(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression,
+    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
     std::unordered_map<std::string, size_t>* counts,
     std::unordered_map<std::string, tinylamb::Expression>* samples) {
   if (!expression) {
@@ -121,9 +219,10 @@ void CountCseCandidates(  // NOLINT(misc-no-recursion)
   }
   if (expression->Type() == tinylamb::TypeTag::kBinaryExp ||
       expression->Type() == tinylamb::TypeTag::kCaseExp) {
-    const std::string key = expression->ToString();
-    ++(*counts)[key];
-    samples->try_emplace(key, expression);
+    if (const auto key = BuildCseKey(expression, schema); key.has_value()) {
+      ++(*counts)[*key];
+      samples->try_emplace(*key, expression);
+    }
   }
   // Only expressions reached on every row may be evaluated ahead of the
   // projection. A CASE arm or a lazy function argument may never be read.
@@ -131,7 +230,7 @@ void CountCseCandidates(  // NOLINT(misc-no-recursion)
     const auto& binary = expression->AsBinaryExpression();
     if (binary.Op() == tinylamb::BinaryOperation::kAnd ||
         binary.Op() == tinylamb::BinaryOperation::kOr) {
-      CountCseCandidates(binary.Left(), counts, samples);
+      CountCseCandidates(binary.Left(), schema, counts, samples);
       return;
     }
   } else if (expression->Type() != tinylamb::TypeTag::kUnaryExp) {
@@ -139,7 +238,7 @@ void CountCseCandidates(  // NOLINT(misc-no-recursion)
   }
   for (const tinylamb::Expression& child :
        tinylamb::ExpressionChildren(expression)) {
-    CountCseCandidates(child, counts, samples);
+    CountCseCandidates(child, schema, counts, samples);
   }
 }
 
@@ -157,39 +256,26 @@ size_t CountCaseNodes(  // NOLINT(misc-no-recursion)
 }
 
 bool IsCseSafe(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression) {
-  if (!expression) {
-    return false;
-  }
-  switch (expression->Type()) {
-    case tinylamb::TypeTag::kColumnValue:
-    case tinylamb::TypeTag::kConstantValue:
-      return true;
-    case tinylamb::TypeTag::kBinaryExp:
-    case tinylamb::TypeTag::kCaseExp:
-    case tinylamb::TypeTag::kUnaryExp:
-      return std::ranges::all_of(tinylamb::ExpressionChildren(expression),
-                                 IsCseSafe);
-    default:
-      return false;
-  }
+    const tinylamb::Expression& expression, const tinylamb::Schema& schema) {
+  return BuildCseKey(expression, schema).has_value();
 }
 
 tinylamb::Expression RewriteCse(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression,
+    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
     const std::unordered_map<std::string, std::string>& slots) {
   if (!expression) {
     return nullptr;
   }
-  const auto it = slots.find(expression->ToString());
-  if (it != slots.end()) {
-    return tinylamb::ColumnValueExp(tinylamb::ColumnName("", it->second));
+  if (const auto key = BuildCseKey(expression, schema); key.has_value()) {
+    if (const auto it = slots.find(*key); it != slots.end()) {
+      return tinylamb::ColumnValueExp(tinylamb::ColumnName("", it->second));
+    }
   }
   std::vector<tinylamb::Expression> children =
       tinylamb::ExpressionChildren(expression);
   bool changed = false;
   for (tinylamb::Expression& child : children) {
-    tinylamb::Expression rewritten = RewriteCse(child, slots);
+    tinylamb::Expression rewritten = RewriteCse(child, schema, slots);
     changed |= rewritten.get() != child.get();
     child = std::move(rewritten);
   }
@@ -222,12 +308,12 @@ Projection::Projection(std::vector<NamedExpression> expressions,
   std::unordered_map<std::string, size_t> counts;
   std::unordered_map<std::string, Expression> samples;
   for (const NamedExpression& expression : expressions_) {
-    CountCseCandidates(expression.expression, &counts, &samples);
+    CountCseCandidates(expression.expression, input_schema_, &counts, &samples);
   }
   std::vector<std::string> keys;
   keys.reserve(counts.size());
   for (const auto& [key, count] : counts) {
-    if (count >= 2 && IsCseSafe(samples.at(key))) {
+    if (count >= 2 && IsCseSafe(samples.at(key), input_schema_)) {
       keys.push_back(key);
     }
   }
@@ -238,12 +324,16 @@ Projection::Projection(std::vector<NamedExpression> expressions,
   for (size_t i = 0; i < input_schema_.ColumnCount(); ++i) {
     augmented_columns.push_back(input_schema_.GetColumn(i));
   }
-  for (size_t i = 0; i < keys.size(); ++i) {
-    const std::string slot = "$cse" + std::to_string(i);
-    slots.emplace(keys[i], slot);
+  size_t next_slot_id = 0;
+  for (const std::string& key : keys) {
+    std::string slot;
+    do {
+      slot = "$cse" + std::to_string(next_slot_id++);
+    } while (input_schema_.Offset(ColumnName("", slot)) >= 0);
+    slots.emplace(key, slot);
     cse_names_.push_back(slot);
-    cse_use_counts_.push_back(counts.at(keys[i]));
-    cse_expressions_.push_back(samples.at(keys[i]));
+    cse_use_counts_.push_back(counts.at(key));
+    cse_expressions_.push_back(samples.at(key));
     std::optional<BytecodeProgram> program =
         BytecodeEnabled()
             ? BytecodeCompiler::Compile(cse_expressions_.back(), input_schema_)
@@ -252,7 +342,7 @@ Projection::Projection(std::vector<NamedExpression> expressions,
       cse_names_.pop_back();
       cse_use_counts_.pop_back();
       cse_expressions_.pop_back();
-      slots.erase(keys[i]);
+      slots.erase(key);
       continue;
     }
     augmented_columns.emplace_back(ColumnName("", slot), program->ResultType());
@@ -263,7 +353,8 @@ Projection::Projection(std::vector<NamedExpression> expressions,
   cse_input_batch_.Initialize(augmented_schema_);
   bytecodes_.reserve(expressions_.size());
   for (const NamedExpression& expression : expressions_) {
-    const Expression rewritten = RewriteCse(expression.expression, slots);
+    const Expression rewritten =
+        RewriteCse(expression.expression, input_schema_, slots);
     bytecodes_.push_back(BytecodeEnabled() ? BytecodeCompiler::Compile(
                                                  rewritten, augmented_schema_)
                                            : std::nullopt);
@@ -445,10 +536,6 @@ size_t Projection::ProjectChunk(const DataChunk& input,
       } catch (const std::logic_error&) {
         // Unchecked kernel fallback (checked unavailable): verify with
         // scalar overflow checks to preserve AST throw semantics.
-        jit.kernel->Project(
-            expression_input->ColumnAt(jit.column).IntegerData().data(),
-            jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
-            jit.addend);
         const auto& inputs =
             expression_input->ColumnAt(jit.column).IntegerData();
         for (size_t r = 0; r < inputs.size(); ++r) {
@@ -569,7 +656,7 @@ void Projection::DumpHeader(std::ostream& o, int indent,
   std::unordered_map<std::string, Expression> dump_cse_samples;
   size_t case_count = 0;
   for (const NamedExpression& expression : expressions_) {
-    CountCseCandidates(expression.expression, &dump_cse_counts,
+    CountCseCandidates(expression.expression, input_schema_, &dump_cse_counts,
                        &dump_cse_samples);
     case_count += CountCaseNodes(expression.expression);
   }

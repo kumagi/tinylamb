@@ -80,6 +80,9 @@ BitmapHeapScan::BitmapHeapScan(Transaction& txn, const Table& table,
 
 size_t BitmapHeapScan::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset(schema_, max_rows);
+  if (!ok() || max_rows == 0) {
+    return 0;
+  }
   while (destination->Size() < max_rows && offset_ < positions_.size()) {
     const RowPosition pos = positions_[offset_++];
     StatusOr<Row> row_or = table_->Read(*txn_, pos);

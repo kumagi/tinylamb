@@ -1376,13 +1376,19 @@ Status Logger::TruncateTo(lsn_t valid_end) {
     // which freezes buffered_lsn_ at a finite target -- the drain is bounded
     // by one flush pass rather than chasing a moving target. On wake we
     // re-check failed_/finish_ and the LSNs from scratch below.
-    NotifyWorker();
     std::unique_lock work_lk(work_mu_);
+    // Register in full_buffer_waiters_ so LoggerWork notifies work_cv_ after
+    // draining buffered bytes (otherwise LoggerWork skips notify_all when
+    // full_buffer_waiters_ == 0 and TruncateTo waits forever).
+    ++full_buffer_waiters_;
+    work_cv_.notify_all();
     work_cv_.wait(work_lk, [&] {
       return failed_.load(std::memory_order_acquire) ||
+             finish_.load(std::memory_order_acquire) ||
              flushed_lsn_.load(std::memory_order_acquire) >=
                  buffered_lsn_.load(std::memory_order_acquire);
     });
+    --full_buffer_waiters_;
   }
   if (finish_.load(std::memory_order_acquire)) {
     return StatusError(StatusCode::kRuntimeError, "logger is finished");

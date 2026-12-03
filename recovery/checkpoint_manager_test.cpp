@@ -16,6 +16,7 @@
 
 #include "recovery/checkpoint_manager.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -25,6 +26,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -644,6 +647,166 @@ TEST(CheckpointManagerRecycleValidatorTest,
   ASSERT_TRUE(result.HasValue());
   EXPECT_GT(result.Value(), 4096U);
   EXPECT_EQ(logger->LowestRetainedLSN(), 0U);
+}
+
+TEST(CheckpointManagerNullTest, WriteCheckpointWithoutPageManagerReturnsError) {
+  const std::string prefix = "null_pm_ckpt-" + RandomString();
+  auto logger = Logger::Create(prefix + ".log").MoveValue();
+  RecoveryManager rm(prefix + ".log", nullptr, logger->SegmentSize());
+  rm.SetLogger(logger.get());
+  TransactionManager tm(nullptr, logger.get(), &rm);
+  CheckpointManager manager(prefix, &tm, nullptr, 0);
+
+  const auto result = manager.WriteCheckpoint();
+
+  ASSERT_FALSE(result.HasValue());
+  EXPECT_EQ(result.GetStatus(), Status::kInvalidArgument);
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(CheckpointManagerTest, WriteCheckpointMapsThrowingHookToRuntimeError) {
+  {
+    Transaction t = tm_->Begin();
+    ASSERT_SUCCESS(t.AllocatePageLog(1, PageType::kRowPage).GetStatus());
+    ASSERT_SUCCESS(t.PreCommit());
+  }
+
+  const auto std_err = cm_->WriteCheckpoint(
+      []() { throw std::runtime_error("injected std exception"); });
+  ASSERT_FALSE(std_err.HasValue());
+  EXPECT_EQ(std_err.GetStatus(), Status::kRuntimeError);
+
+  const auto unknown_err = cm_->WriteCheckpoint([]() { throw 42; });
+  ASSERT_FALSE(unknown_err.HasValue());
+  EXPECT_EQ(unknown_err.GetStatus(), Status::kRuntimeError);
+}
+
+TEST_F(CheckpointManagerTest, RequestCompactionBeforeStartRunsOnceStarted) {
+  const std::string prefix = prefix_ + "_worker";
+  auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  auto logger = Logger::Create(prefix + ".log").MoveValue();
+  auto rm = std::make_unique<RecoveryManager>(prefix + ".log", pm->GetPool(),
+                                              logger->SegmentSize());
+  rm->SetLogger(logger.get());
+  auto tm =
+      std::make_unique<TransactionManager>(pm.get(), logger.get(), rm.get());
+  auto cm =
+      std::make_unique<CheckpointManager>(prefix, tm.get(), pm->GetPool(), 1);
+
+  {
+    Transaction t = tm->Begin();
+    ASSERT_SUCCESS(t.AllocatePageLog(1, PageType::kRowPage).GetStatus());
+    ASSERT_SUCCESS(t.PreCommit());
+  }
+  cm->SetWalLagCheckpointBytesForTest(12345);
+  EXPECT_EQ(cm->WalLagCheckpointBytes(), 12345U);
+  cm->SetWalLagCheckpointBytesForTest(0);
+  EXPECT_GT(cm->WalLagCheckpointBytes(), 0U);
+  std::ostringstream oss;
+  oss << *cm;
+  EXPECT_NE(oss.str().find("CheckpointManager("), std::string::npos);
+
+  cm->RequestCompaction();
+  cm->Start();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (cm->WorkerCheckpointsForTest() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_GE(cm->WorkerCheckpointsForTest(), 1U);
+
+  cm->Stop();
+  cm->Start();
+  cm->Stop();
+  cm.reset();
+  tm.reset();
+  rm.reset();
+  logger.reset();
+  pm.reset();
+  std::ignore = std::remove((prefix + ".db").c_str());
+  std::ignore = std::remove((prefix + ".db.ckpt").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(CheckpointManagerTest, DisabledZeroIntervalAndIdleWithoutLogger) {
+  cm_->Start();
+  cm_->Stop();
+
+  const std::string idle_prefix = "idle_ckpt-" + RandomString();
+  auto idle_cm =
+      std::make_unique<CheckpointManager>(idle_prefix, nullptr, pm_.get(), 1);
+  idle_cm->Start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+  idle_cm->Stop();
+  idle_cm->Start();
+  idle_cm->Stop();
+}
+
+TEST_F(CheckpointManagerTest,
+       WalRetentionWarnWithNoActiveTxnAndBackgroundFailureBackoff) {
+  {
+    Transaction t = tm_->Begin();
+    ASSERT_SUCCESS(t.AllocatePageLog(1, PageType::kRowPage).GetStatus());
+    ASSERT_SUCCESS(t.PreCommit());
+  }
+  cm_->SetWalRetentionWarnBytesForTest(1);
+
+  const auto warn_ckpt = cm_->WriteCheckpoint();
+
+  ASSERT_TRUE(warn_ckpt.HasValue());
+  EXPECT_GE(cm_->WalRetentionWarnCountForTest(), 1U);
+
+  const std::string fail_prefix = "fail_worker_ckpt-" + RandomString();
+  auto fail_logger = Logger::Create(fail_prefix + ".log").MoveValue();
+  RecoveryManager fail_rm(fail_prefix + ".log", nullptr,
+                          fail_logger->SegmentSize());
+  fail_rm.SetLogger(fail_logger.get());
+  TransactionManager fail_tm(nullptr, fail_logger.get(), &fail_rm);
+  CheckpointManager fail_cm(fail_prefix, &fail_tm, nullptr, 1);
+
+  fail_cm.RequestCompaction();
+  fail_cm.Start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  fail_cm.Stop();
+  EXPECT_EQ(fail_cm.WorkerCheckpointsForTest(), 0U);
+  RemoveLogAndSegments(fail_prefix + ".log");
+}
+
+TEST_F(CheckpointManagerTest,
+       WriteCheckpointHandlesEmptyWalNullPmAndHookErrors) {
+  const auto empty_res = cm_->WriteCheckpoint();
+  ASSERT_TRUE(empty_res.HasValue());
+  EXPECT_EQ(empty_res.Value(), 0U);
+
+  {
+    Transaction t = tm_->Begin();
+    ASSERT_SUCCESS(t.AllocatePageLog(1, PageType::kRowPage).GetStatus());
+    ASSERT_SUCCESS(t.PreCommit());
+  }
+
+  const auto std_err = cm_->WriteCheckpoint(
+      []() { throw std::runtime_error("injected std error"); });
+  EXPECT_EQ(std_err.GetStatus().GetCode(), StatusCode::kRuntimeError);
+
+  const auto unknown_err = cm_->WriteCheckpoint([]() { throw 42; });
+  EXPECT_EQ(unknown_err.GetStatus().GetCode(), StatusCode::kRuntimeError);
+
+  CheckpointManager no_logger_cm(prefix_, nullptr, pm_.get(), 0);
+  EXPECT_EQ(no_logger_cm.WriteCheckpoint().GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+
+  CheckpointManager no_pm_cm(prefix_, tm_.get(), nullptr, 0);
+  EXPECT_EQ(no_pm_cm.WriteCheckpoint().GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+
+  struct HookGuard {
+    ~HookGuard() { Logger::SetBeforeSyncHookForTest({}); }
+  } hook_guard;
+  Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
+  std::ignore = logger_->AddLog("fail_ckpt");
+  std::ignore = logger_->WaitForDurable(logger_->BufferedLSN());
+  EXPECT_EQ(cm_->WriteCheckpoint().GetStatus(), Status::kIOError);
 }
 
 }  // namespace

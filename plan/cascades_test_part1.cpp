@@ -454,7 +454,8 @@ TEST(CascadesTest, OptimizeWithOrderingPropertyKeysOrderingColumns) {
   const GroupId root = memo.Build({"a"});
   SearchEngine search(std::move(memo), RuleSet::Default());
   ImplementationRuleSet implementation_rules;
-  PhysicalProperties unordered{.require_row_position = false};
+  PhysicalProperties unordered{};
+  unordered.require_row_position = false;
   PhysicalProperties properties{.require_row_position = false,
                                 .ordering = {ColumnName("a")}};
 
@@ -1104,7 +1105,8 @@ TEST(CascadesTest, RequiredChildPropertiesDropJoinAndAggregationRequirements) {
       SearchEngine::RequiredChildProperties(scan, required);
 
   // Assert: joins and aggregations drop row-position/ordering requirements;
-  // Selection passes them through; scans have no children.
+  // Selection passes row-position and ordering through (while clearing
+  // limit_hint so LIMIT stays above the filter); scans have no children.
   EXPECT_EQ(join_children.size(), 2U);
   EXPECT_FALSE(join_children[0].require_row_position);
   EXPECT_TRUE(join_children[0].ordering.empty());
@@ -1113,7 +1115,8 @@ TEST(CascadesTest, RequiredChildPropertiesDropJoinAndAggregationRequirements) {
   EXPECT_EQ(selection_children.size(), 1U);
   EXPECT_TRUE(selection_children[0].require_row_position);
   EXPECT_EQ(selection_children[0].ordering.size(), 1U);
-  EXPECT_EQ(selection_children[0].limit_hint, 5U);
+  EXPECT_EQ(selection_children[0].limit_hint,
+            std::numeric_limits<size_t>::max());
   EXPECT_EQ(aggregation_children.size(), 1U);
   EXPECT_FALSE(aggregation_children[0].require_row_position);
   EXPECT_TRUE(scan_children.empty());
@@ -1385,9 +1388,9 @@ TEST(CascadesTest, ProjectionIsPushedThroughUnionBranches) {
   (void)memo.Build({"a", "b"});
   const GroupId left = memo.EnsureGroup({"a"});
   const GroupId right = memo.EnsureGroup({"b"});
-  const GroupId setop = memo.EnsureDerivedGroup({"a", "b"}, "union");
+  const GroupId setop = memo.EnsureDerivedGroup({"a", "b"}, "union_all");
   ASSERT_TRUE(memo.AddExpression(
-      setop, LogicalExpression{.operation = LogicalOperator::kUnion,
+      setop, LogicalExpression{.operation = LogicalOperator::kUnionAll,
                                .children = {left, right}}));
   const GroupId root = memo.EnsureDerivedGroup({"a", "b"}, "project");
   const std::vector<NamedExpression> target_list = {
@@ -1402,7 +1405,7 @@ TEST(CascadesTest, ProjectionIsPushedThroughUnionBranches) {
   EXPECT_TRUE(std::ranges::any_of(
       search.GetMemo().Get(root).expressions,
       [&](const LogicalExpression& expression) {
-        if (expression.operation != LogicalOperator::kUnion ||
+        if (expression.operation != LogicalOperator::kUnionAll ||
             expression.children.size() != 2) {
           return false;
         }
@@ -1414,6 +1417,30 @@ TEST(CascadesTest, ProjectionIsPushedThroughUnionBranches) {
                                      });
         });
       }));
+
+  // UNION (distinct) must not push Projection down because projection can
+  // collapse distinct input tuples before deduplication.
+  Memo distinct_memo;
+  (void)distinct_memo.Build({"a", "b"});
+  const GroupId dl = distinct_memo.EnsureGroup({"a"});
+  const GroupId dr = distinct_memo.EnsureGroup({"b"});
+  const GroupId dsetop =
+      distinct_memo.EnsureDerivedGroup({"a", "b"}, "union_distinct");
+  ASSERT_TRUE(distinct_memo.AddExpression(
+      dsetop, LogicalExpression{.operation = LogicalOperator::kUnion,
+                                .children = {dl, dr}}));
+  const GroupId droot = distinct_memo.EnsureDerivedGroup({"a", "b"}, "project");
+  ASSERT_TRUE(distinct_memo.AddExpression(
+      droot, LogicalExpression{.operation = LogicalOperator::kProjection,
+                               .children = {dsetop},
+                               .target_list = target_list}));
+  SearchEngine dsearch(std::move(distinct_memo), RuleSet::Default());
+  dsearch.Explore(droot);
+  EXPECT_FALSE(std::ranges::any_of(dsearch.GetMemo().Get(droot).expressions,
+                                   [](const LogicalExpression& expression) {
+                                     return expression.operation ==
+                                            LogicalOperator::kUnion;
+                                   }));
 }
 
 TEST(CascadesTest, ProjectionIsPushedThroughInnerJoinWithRequiredColumns) {

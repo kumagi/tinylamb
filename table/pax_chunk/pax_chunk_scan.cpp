@@ -394,7 +394,11 @@ uint32_t PaxChunk::PBitSNullAwareCount(const char* region, uint32_t param,
 int64_t PaxChunk::PBitSFilteredSum(const char* region, uint32_t param,
                                    uint32_t n, const char* region_end,
                                    const uint8_t* null_bmp,
-                                   const uint64_t* sel_bits) {
+                                   const uint64_t* sel_bits,
+                                   platform::Int128* sum128_out) {
+  if (sum128_out != nullptr) {
+    *sum128_out = 0;
+  }
   PBitSRegion p;
   if (!ParsePBitSRegion(region, n, param, region_end, &p)) {
     return 0;
@@ -402,17 +406,8 @@ int64_t PaxChunk::PBitSFilteredSum(const char* region, uint32_t param,
   const std::vector<uint8_t> active = PBitSActiveBytes(p, null_bmp, sel_bits);
   uint64_t normal_count = 0;
   for (uint32_t i = 0; i < p.n; ++i) {
-    if ((active[i >> 3] & (0x80U >> (i & 7U))) == 0) {
-      continue;
-    }
-    ++normal_count;
-    uint64_t q = 0;
-    for (uint32_t b = 0; b < p.width; ++b) {
-      const unsigned char* plane =
-          p.planes + (static_cast<size_t>(b) * p.stride);
-      q = (q << 1) |
-          static_cast<uint64_t>(
-              (static_cast<unsigned>(plane[i >> 3]) >> (7U - (i & 7U))) & 1U);
+    if ((active[i >> 3] & (0x80U >> (i & 7U))) != 0) {
+      ++normal_count;
     }
   }
   const platform::Int128 base_extended =
@@ -446,6 +441,9 @@ int64_t PaxChunk::PBitSFilteredSum(const char* region, uint32_t param,
       continue;
     }
     sum += static_cast<int64_t>(ReadBE64(entry + 2) ^ (1ULL << 63));
+  }
+  if (sum128_out != nullptr) {
+    *sum128_out = sum;
   }
   return static_cast<int64_t>(sum);
 }
@@ -1838,11 +1836,23 @@ bool OpDictRangeFold(const EncodedBlock& block, int64_t low, int64_t high,
 
 StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
     const char* region, Scheme s, uint32_t param, uint32_t n,
-    const uint8_t* null_bmp, CompareOp op, int64_t lit) {
+    const uint8_t* null_bmp, CompareOp op, int64_t lit,
+    const char* region_end) {
+  if (n == 0) {
+    return 0;
+  }
+  if (region == nullptr || (region_end != nullptr && region >= region_end)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "ByteSliceNullAwareCount received null or empty region");
+  }
   // BSI fast path: slice-parallel mask + popcount, no value materialization.
-  if (s == Scheme::kByteSlice && n > 0 && n <= 1024) {
+  if (s == Scheme::kByteSlice && n <= 1024) {
     const auto w = static_cast<uint8_t>(region[0]);
-    if (w != 0 && w <= 64 && w == static_cast<uint8_t>(param)) {
+    const size_t stride = (static_cast<size_t>(n) + 7) / 8;
+    const size_t need_bytes = 1 + (static_cast<size_t>(w) * stride);
+    if (w != 0 && w <= 64 && w == static_cast<uint8_t>(param) &&
+        (region_end == nullptr ||
+         static_cast<size_t>(region_end - region) >= need_bytes)) {
       std::array<uint64_t, 16> bits{};
       ByteSliceCompareMask(region, n, op, lit, null_bmp, bits.data());
       uint64_t cnt = 0;
@@ -1856,9 +1866,9 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
   // Simple-8b fast path: word-level range skip + zero-word range sets, no
   // per-value decode for pruned words. Null rows fall back to the generic
   // loop below (the word fold has no per-row null gate).
-  if (s == Scheme::kSimple8b && n > 0 && null_bmp == nullptr) {
+  if (s == Scheme::kSimple8b && null_bmp == nullptr) {
     uint64_t cnt = 0;
-    if (Simple8bRegionCountSum(region, n, param, nullptr, op, lit, &cnt,
+    if (Simple8bRegionCountSum(region, n, param, region_end, op, lit, &cnt,
                                nullptr)) {
       return static_cast<uint32_t>(cnt);
     }
@@ -1867,9 +1877,9 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
   // contiguous window, so COUNT is a restart-index difference over two binary
   // searches -- no per-row decode. Null rows fall back to the generic loop
   // below (the run fold has no per-row null gate).
-  if (s == Scheme::kRleIdx && n > 0 && null_bmp == nullptr) {
+  if (s == Scheme::kRleIdx && null_bmp == nullptr) {
     uint64_t cnt = 0;
-    if (RleIdxRegionCountSum(region, n, param, nullptr, op, lit, &cnt,
+    if (RleIdxRegionCountSum(region, n, param, region_end, op, lit, &cnt,
                              nullptr)) {
       return static_cast<uint32_t>(cnt);
     }
@@ -1878,9 +1888,9 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
   // form over the d symbols -- zero bitstream reads, zero row decode, no
   // run/progression structure required. Null rows fall back to the generic
   // loop below (the histogram fold has no per-row null gate).
-  if (s == Scheme::kHuffDict && n > 0 && null_bmp == nullptr) {
+  if (s == Scheme::kHuffDict && null_bmp == nullptr) {
     uint64_t cnt = 0;
-    if (HuffDictRegionCountSum(region, n, param, nullptr, op, lit, &cnt,
+    if (HuffDictRegionCountSum(region, n, param, region_end, op, lit, &cnt,
                                nullptr)) {
       return static_cast<uint32_t>(cnt);
     }
@@ -1893,9 +1903,9 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
   // null rows, so the null rows are subtracted exactly when raw 0 matches the
   // literal. (The generic loop below cannot serve this scheme with a null
   // region_end: the Rice stream has no self-described length.)
-  if (s == Scheme::kPostings && n > 0) {
+  if (s == Scheme::kPostings) {
     uint64_t cnt = 0;
-    if (PostingsRegionCountSum(region, n, param, nullptr, op, lit, &cnt,
+    if (PostingsRegionCountSum(region, n, param, region_end, op, lit, &cnt,
                                nullptr)) {
       if (null_bmp != nullptr) {
         uint64_t nulls = 0;
@@ -1938,9 +1948,9 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
   // tile costs nothing, a wholly-inside tile is its row count with zero
   // code reads, a straddling tile walks <= 6-bit codes. Null rows fall
   // back to the generic loop below (the fold has no per-row null gate).
-  if (s == Scheme::kTileDict && n > 0 && null_bmp == nullptr) {
+  if (s == Scheme::kTileDict && null_bmp == nullptr) {
     uint64_t cnt = 0;
-    if (TileDictRegionCountSum(region, n, param, nullptr, op, lit, &cnt,
+    if (TileDictRegionCountSum(region, n, param, region_end, op, lit, &cnt,
                                nullptr)) {
       return static_cast<uint32_t>(cnt);
     }
@@ -1950,7 +1960,7 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
     if (null_bmp != nullptr && ((null_bmp[i >> 3] >> (7 - (i & 7)) & 1) != 0)) {
       continue;
     }
-    const int64_t v = Int64RegionAt(region, s, param, n, i, nullptr);
+    const int64_t v = Int64RegionAt(region, s, param, n, i, region_end);
     bool hit = false;
     switch (op) {
       case CompareOp::kEq:
@@ -2266,12 +2276,12 @@ inline void Xor8HashBucketsAvx512(const uint64_t* keys, size_t n, uint32_t seed,
     if (hash_out != nullptr) {
       _mm512_storeu_si512(reinterpret_cast<__m512i*>(hash_out + k), h);
     }
-    std::array<uint32_t, 16> t0{};
-    std::array<uint32_t, 16> t1{};
-    std::array<uint32_t, 16> t2{};  // 64B stores need the full register
-    _mm512_storeu_si512(reinterpret_cast<__m512i*>(t0.data()), b0);
-    _mm512_storeu_si512(reinterpret_cast<__m512i*>(t1.data()), b1);
-    _mm512_storeu_si512(reinterpret_cast<__m512i*>(t2.data()), b2);
+    alignas(64) std::array<uint32_t, 16> t0{};
+    alignas(64) std::array<uint32_t, 16> t1{};
+    alignas(64) std::array<uint32_t, 16> t2{};  // 64B stores need the full register
+    _mm512_storeu_si512(static_cast<void*>(t0.data()), b0);
+    _mm512_storeu_si512(static_cast<void*>(t1.data()), b1);
+    _mm512_storeu_si512(static_cast<void*>(t2.data()), b2);
     for (size_t j = 0; j < 8; ++j) {
       // vpmuludq/vpmullq results live in the LOW 32 bits of each 64-bit lane.
       const uint32_t v0 = t0[j * 2], v1 = t1[j * 2], v2 = t2[j * 2];
@@ -2542,15 +2552,6 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
         // Encode this row group: for each column, append contiguous array.
         footer.column_offsets.reserve(footer.column_offsets.size() +
                                       static_cast<size_t>(footer.column_count));
-        // Footer offsets are uint32: a chunk whose data region crossed
-        // 4 GiB would silently wrap every subsequent column_offset and
-        // produce a self-consistent-looking but unreadable chunk. Return
-        // an error before publishing any wrapped offsets.
-        if (data.size() >
-            static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
-          return StatusError(StatusCode::kCorrupt,
-                             "PAX chunk exceeds uint32 data offset limit");
-        }
         // Fused single-pass profile: every encoder input and footer-section
         // accumulator for this row group comes out of one row-major sweep
         // (no later stage re-walks Row objects).
@@ -2558,6 +2559,13 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
                         col_mode_cnt, pgm_keys, pgm_usable,
                         use_soa ? &soa : nullptr, mode_front);
         for (slot_t c = 0; c < footer.column_count; ++c) {
+          // Footer offsets are uint32: check before every column offset so a
+          // large earlier column in the same row group cannot wrap later ones.
+          if (data.size() >
+              static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            return StatusError(StatusCode::kCorrupt,
+                               "PAX chunk exceeds uint32 data offset limit");
+          }
           auto col_off = static_cast<uint32_t>(data.size());
           footer.column_offsets.push_back(col_off);
           EncodedCol enc = EncodeColumnAdaptive(c, sc, live_rows, prof[c], env,
@@ -2824,7 +2832,7 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
               // computes the exclusive prefix: both walk buckets in
               // ascending order, and the peel only consumes the finished
               // stack after the scatter below, so fusing them is invisible.
-              stack.reserve(m);
+              stack.resize(m);
               uint32_t* const stk = stack.data();
               uint32_t sp = 0;
               uint32_t cursor = 0;
@@ -2856,7 +2864,7 @@ StatusOr<PaxChunk> PaxChunk::BuildFromSortedRun(const SortedRun& run,
               // after the first cell; push order (and therefore the emitted
               // table bytes, which depend on peel order) is unchanged.
               // (The stack was already seeded by the fused prefix pass.)
-              order.reserve(keys.size());
+              order.resize(keys.size());
               size_t* const ord = order.data();
               uint32_t osz = 0;
               // Grow-only, same convention as keylist: the peel stamps
@@ -3509,6 +3517,7 @@ void PaxChunk::BuildNullBitmapSummary() {
   uint64_t total = 0;
   uint64_t first_stride = 0;
   uint32_t uniform_groups = 0;
+  bool still_uniform = true;
   for (uint32_t g = 0; g < footer_.row_group_count; ++g) {
     const uint64_t stride =
         static_cast<uint64_t>(footer_.column_count) *
@@ -3517,10 +3526,10 @@ void PaxChunk::BuildNullBitmapSummary() {
     if (g == 0) {
       first_stride = stride;
       uniform_groups = 1;
-    } else if (uniform_groups != 0 && stride == first_stride) {
+    } else if (still_uniform && stride == first_stride) {
       ++uniform_groups;
     } else {
-      uniform_groups = 0;
+      still_uniform = false;
     }
   }
   if (total != footer_.null_bitmaps.size()) {
@@ -3902,8 +3911,9 @@ bool DecodeVarcharColumnRgInto(const PaxChunk& chunk, uint32_t g, slot_t c,
     if (region_end == nullptr || region_end <= region) {
       region_end = region;
     }
-  } else if (chunk.Data().size() > f.footer_size + 4) {
-    region_end = chunk.Data().data() + chunk.Data().size() - f.footer_size - 4;
+  } else if (const size_t trailer = static_cast<size_t>(f.footer_size) + 4;
+             chunk.Data().size() > trailer) {
+    region_end = chunk.Data().data() + chunk.Data().size() - trailer;
   } else {
     region_end = region;
   }
@@ -4616,9 +4626,9 @@ StatusOr<Value> ReadColumnValueIn(const PaxChunk& chunk, uint32_t g,
     if (region_end == nullptr || region_end <= region) {
       region_end = region;
     }
-  } else if (chunk.Data().size() > footer.footer_size + 4) {
-    region_end =
-        chunk.Data().data() + chunk.Data().size() - footer.footer_size - 4;
+  } else if (const size_t trailer = static_cast<size_t>(footer.footer_size) + 4;
+             chunk.Data().size() > trailer) {
+    region_end = chunk.Data().data() + chunk.Data().size() - trailer;
   } else {
     region_end = region;
   }
@@ -5689,6 +5699,15 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     trace(999, 1376);
     return w;
   }
+  if (fmtver >= 2 && footer_size < 38) {
+    trace(999, 4208);
+    return w;
+  }
+  // In format v2, the trailing 8 bytes of the footer are the data/footer
+  // CRC32C words; optional and mandatory sections must end before sections_end
+  // so no hostile section can overlap the CRC trailer.
+  const uint64_t sections_end =
+      (fmtver >= 2) ? (footer_size - 8) : footer_size;
   const uint64_t rg = rd(footer_off + 12, 4);
   const uint64_t cc = rd(footer_off + 16, 2);
   const uint64_t kci = rd(footer_off + 18, 2);
@@ -5696,15 +5715,15 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     trace(999, 1607);
     return w;
   }
-  // Mandatory section sizes must fit within footer_size (u64 math).
+  // Mandatory section sizes must fit within sections_end (u64 math).
   uint64_t need = 30;
   need += static_cast<uint64_t>(rg) * 2;
-  if (need > footer_size) {
+  if (need > sections_end) {
     trace(999, 1775);
     return w;
   }
   const uint64_t co_end = need + (static_cast<uint64_t>(rg) * cc * 4);
-  if (co_end > footer_size) {
+  if (co_end > sections_end) {
     trace(999, 1882);
     return w;
   }
@@ -5716,7 +5735,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   uint64_t pos = co_end;
   if (zm_flag != 0) {
     pos += static_cast<uint64_t>(rg) * 16;
-    if (pos > footer_size) {
+    if (pos > sections_end) {
       trace(999, 2089);
       return w;
     }
@@ -5724,12 +5743,12 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // encodings + params (mandatory)
   const uint64_t enc_pos = pos;
   pos += static_cast<uint64_t>(rg) * cc;
-  if (pos > footer_size) {
+  if (pos > sections_end) {
     trace(999, 2205);
     return w;
   }
   pos += static_cast<uint64_t>(rg) * cc * 4;
-  if (pos > footer_size) {
+  if (pos > sections_end) {
     trace(999, 2285);
     return w;
   }
@@ -6253,7 +6272,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             const uint64_t base = rd(ent + 2, 8);
             const uint64_t rs = rd(ent + 10, 2);
             const uint64_t gw = rd(ent + 12, 1);
-            if (gkey > 0xffe || base > (UINT64_C(1) << 52) - 1 || gw > 52) {
+            if (gkey == 0 || gkey > 0xffe || base > (UINT64_C(1) << 52) - 1 ||
+                gw > 52) {
               trace(160, gw);
               return w;
             }
@@ -6341,6 +6361,10 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
               static_cast<uint64_t>(BitsNeeded(static_cast<uint64_t>(n) - 1));
           if (rd(off + 1, 1) != wrw) {
             trace(162, rd(off + 1, 1));
+            return w;
+          }
+          if (have < 2 + wnb) {
+            trace(162, have);
             return w;
           }
           uint64_t gap_bytes = 0;
@@ -8959,7 +8983,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // declared payload must fit.
   const auto section = [&](uint64_t payload_per_unit, uint64_t units,
                            const char* what) -> bool {
-    if (pos >= footer_size) {
+    if (pos >= sections_end) {
       trace(70, pos);
       return false;
     }
@@ -8971,7 +8995,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     ++pos;
     if (flag != 0) {
       pos += units * payload_per_unit;
-      if (pos > footer_size) {
+      if (pos > sections_end) {
         trace(72, pos);
         if (dbg) {
           std::cerr << "validate: overflow in " << what << "\n";
@@ -9003,7 +9027,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     return w;
   }  // HLL sketches
   // Hash index (v9): [flag][log2 u8][keys 8B x sz][rows 4B x sz]
-  if (pos >= footer_size) {
+  if (pos >= sections_end) {
     trace(999, 3453);
     return w;
   }
@@ -9015,7 +9039,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     }
     ++pos;
     if (hi_flag != 0) {
-      if (pos >= footer_size) {
+      if (pos >= sections_end) {
         trace(999, 3638);
         return w;
       }
@@ -9027,7 +9051,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
       }
       const uint64_t sz = 1ULL << log2v;
       pos += sz * 12;
-      if (pos > footer_size) {
+      if (pos > sections_end) {
         trace(999, 3860);
         return w;
       }
@@ -9036,7 +9060,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // Null bitmaps (v11): [present u8][concatenated rg*col bitmaps, each
   // ceil(rc_g/8) bytes in RG-major, col-minor order].
   {
-    if (pos >= footer_size) {
+    if (pos >= sections_end) {
       trace(999, 4810);
       return w;
     }
@@ -9053,14 +9077,14 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             rd(footer_off + 30 + (static_cast<size_t>(g) * 2), 2);
         const uint64_t cell = (rc + 7) / 8;
         // Guard against overflow in total + ensure it fits.
-        if (cell > (footer_size - pos) / cc) {
+        if (cell > (sections_end - pos) / cc) {
           trace(99, cell);
           return w;
         }
         total += cell * cc;
       }
       pos += total;
-      if (pos > footer_size) {
+      if (pos > sections_end) {
         trace(999, 4830);
         return w;
       }
@@ -9068,7 +9092,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   }
   // Extended column stats (v12): [flag u8][cc x (5*8 + HIST_BINS*8) bytes].
   {
-    if (pos >= footer_size) {
+    if (pos >= sections_end) {
       trace(999, 4840);
       return w;
     }
@@ -9082,7 +9106,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
       const uint64_t per_col =
           (5 * 8) + (PaxChunk::Footer::ColumnStats::HIST_BINS * 8);
       pos += cc * per_col;
-      if (pos > footer_size) {
+      if (pos > sections_end) {
         trace(999, 4860);
         return w;
       }
@@ -9091,7 +9115,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // Inverted secondary index (v13): absent (no room for the flag) on older
   // chunks; otherwise [flag u8][ncell u32][cells...]. Every count, container
   // tag, and row id is gated; row ids must fall inside their row group.
-  if (pos < footer_size) {
+  if (pos < sections_end) {
     const uint64_t iv_flag = rd(footer_off + static_cast<size_t>(pos), 1);
     if (iv_flag > 1) {
       trace(999, 4870);
@@ -9099,7 +9123,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     }
     ++pos;
     if (iv_flag != 0) {
-      if (pos + 4 > footer_size) {
+      if (pos + 4 > sections_end) {
         trace(999, 4871);
         return w;
       }
@@ -9110,7 +9134,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
         return w;
       }
       for (uint64_t ci = 0; ci < ncell; ++ci) {
-        if (pos + 12 > footer_size) {
+        if (pos + 12 > sections_end) {
           trace(999, 4873);
           return w;
         }
@@ -9125,7 +9149,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
         const uint64_t rc =
             rd(footer_off + 30 + (static_cast<size_t>(gg) * 2), 2);
         for (uint64_t vi = 0; vi < nval; ++vi) {
-          if (pos + 9 > footer_size) {
+          if (pos + 9 > sections_end) {
             trace(999, 4875);
             return w;
           }
@@ -9137,13 +9161,13 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           pos += 9;
           if (ctype == 0) {  // array
-            if (pos + 2 > footer_size) {
+            if (pos + 2 > sections_end) {
               trace(999, 4877);
               return w;
             }
             const uint64_t k = rd(footer_off + static_cast<size_t>(pos), 2);
             pos += 2;
-            if (k > 1024 || pos + (2 * k) > footer_size) {
+            if (k > 1024 || pos + (2 * k) > sections_end) {
               trace(999, 4878);
               return w;
             }
@@ -9156,13 +9180,13 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             }
             pos += 2 * k;
           } else if (ctype == 2) {  // run
-            if (pos + 2 > footer_size) {
+            if (pos + 2 > sections_end) {
               trace(999, 4880);
               return w;
             }
             const uint64_t nr = rd(footer_off + static_cast<size_t>(pos), 2);
             pos += 2;
-            if (nr > 1024 || pos + (4 * nr) > footer_size) {
+            if (nr > 1024 || pos + (4 * nr) > sections_end) {
               trace(999, 4881);
               return w;
             }
@@ -9178,7 +9202,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             }
             pos += 4 * nr;
           } else {  // bitmap: 16 x u64
-            if (pos + 128 > footer_size) {
+            if (pos + 128 > sections_end) {
               trace(999, 4883);
               return w;
             }
@@ -9206,7 +9230,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // Xor8 pre-filter (v14): absent (no room for the flag) on older chunks;
   // otherwise [flag u8][ncell u32][cells...]. Table sizes are capped so a
   // hostile m cannot walk the reader past the footer.
-  if (pos < footer_size) {
+  if (pos < sections_end) {
     const uint64_t xf_flag = rd(footer_off + static_cast<size_t>(pos), 1);
     if (xf_flag > 1) {
       trace(999, 4890);
@@ -9214,7 +9238,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     }
     ++pos;
     if (xf_flag != 0) {
-      if (pos + 4 > footer_size) {
+      if (pos + 4 > sections_end) {
         trace(999, 4891);
         return w;
       }
@@ -9225,7 +9249,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
         return w;
       }
       for (uint64_t ci = 0; ci < ncell; ++ci) {
-        if (pos + 16 > footer_size) {
+        if (pos + 16 > sections_end) {
           trace(999, 4893);
           return w;
         }
@@ -9237,7 +9261,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           trace(999, 4894);
           return w;
         }
-        if (pos + m > footer_size) {
+        if (pos + m > sections_end) {
           trace(999, 4895);
           return w;
         }
@@ -9248,7 +9272,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // PGM learned index (v15): absent (no room for the flag) on older chunks;
   // otherwise [flag u8][eps u32][nseg u32][segments...]. Segments must be
   // key-ordered with positions inside the table.
-  if (pos < footer_size) {
+  if (pos < sections_end) {
     const uint64_t pg_flag = rd(footer_off + static_cast<size_t>(pos), 1);
     if (pg_flag > 1) {
       trace(999, 4900);
@@ -9256,7 +9280,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     }
     ++pos;
     if (pg_flag != 0) {
-      if (pos + 8 > footer_size) {
+      if (pos + 8 > sections_end) {
         trace(999, 4901);
         return w;
       }
@@ -9267,7 +9291,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
         trace(999, 4902);
         return w;
       }
-      if (pos + (nseg * 24) > footer_size) {
+      if (pos + (nseg * 24) > sections_end) {
         trace(999, 4903);
         return w;
       }

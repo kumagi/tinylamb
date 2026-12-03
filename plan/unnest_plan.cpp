@@ -80,10 +80,9 @@ UnnestPlan::UnnestPlan(
   unnest_section_ = std::move(built.second);
   schema_ = std::move(built.first);
   const size_t child_rows = child_ ? child_->EmitRowCount() : 1;
-  const size_t estimated =
-      child_rows > std::numeric_limits<size_t>::max() / 10
-          ? std::numeric_limits<size_t>::max()
-          : child_rows * 10;
+  const size_t estimated = child_rows > std::numeric_limits<size_t>::max() / 10
+                               ? std::numeric_limits<size_t>::max()
+                               : child_rows * 10;
   stats_ = MakeStats(schema_, estimated);
 }
 

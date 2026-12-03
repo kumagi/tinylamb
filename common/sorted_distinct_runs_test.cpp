@@ -129,4 +129,21 @@ TEST(SortedDistinctRunsTest,
   ASSERT_SUCCESS(runs.ForEach([&](uint64_t v) { actual.push_back(v); }));
   EXPECT_EQ(actual, (std::vector<uint64_t>{1, 2, 3, 4}));
 }
+
+TEST(SortedDistinctRunsTest, MultiLevelCarryMergeFailurePreservesLowerLevels) {
+  SortedDistinctRuns runs;
+  ASSERT_SUCCESS(runs.Add(std::array<uint64_t, 2>{1, 5}));
+  ASSERT_SUCCESS(runs.Add(std::array<uint64_t, 2>{2, 6}));
+  ASSERT_SUCCESS(runs.Add(std::array<uint64_t, 2>{3, 7}));
+  runs.SetFailNextMergeForTest(true);
+
+  const Status failed = runs.Add(std::array<uint64_t, 2>{4, 8});
+
+  runs.SetFailNextMergeForTest(false);
+  EXPECT_FALSE(failed.ok());
+  std::vector<uint64_t> actual;
+  ASSERT_SUCCESS(runs.ForEach([&](uint64_t v) { actual.push_back(v); }));
+  EXPECT_EQ(actual, (std::vector<uint64_t>{1, 2, 3, 5, 6, 7}));
+}
+
 }  // namespace tinylamb

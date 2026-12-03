@@ -963,4 +963,53 @@ TEST(ZoneMapTest, BlockKleenePrunesCompoundDisjunctionsNullsAndAllPass) {
   EXPECT_EQ(EvaluateBlockKleene(d_eq_3, schema, proj_blk), kKleeneAll);
 }
 
+TEST(DataChunkTest, HasLayoutRejectsHeterogeneousColumns) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+
+  DataChunk mixed_sign;
+  mixed_sign.Append(Row({Value(int64_t{1})}));
+  EXPECT_TRUE(mixed_sign.HasLayout(schema));
+  mixed_sign.Append(Row({Value(uint64_t{2}).WithUnsigned()}));
+  EXPECT_TRUE(mixed_sign.ColumnAt(0).IsHeterogeneous());
+  EXPECT_FALSE(mixed_sign.HasLayout(schema));
+
+  DataChunk mixed_type;
+  mixed_type.Append(Row({Value(int64_t{1})}));
+  mixed_type.Append(Row({Value("str")}));
+  EXPECT_TRUE(mixed_type.ColumnAt(0).IsHeterogeneous());
+  EXPECT_FALSE(mixed_type.HasLayout(schema));
+}
+
+TEST(DataChunkTest, AggregateBitOperatorsHandleAllNullAndHeterogeneous) {
+  ColumnVector all_null;
+  all_null.AppendNullBatch(3);
+
+  EXPECT_TRUE(all_null.AggregateBitAnd().IsNull());
+  EXPECT_TRUE(all_null.AggregateBitOr().IsNull());
+  EXPECT_TRUE(all_null.AggregateBitXor().IsNull());
+
+  ColumnVector hetero;
+  hetero.Append(Value(int64_t{6}));
+  hetero.Append(Value(3ULL).WithUnsigned());
+  hetero.Append(Value());
+
+  EXPECT_EQ(hetero.AggregateBitAnd().value.int_value, 2);
+  EXPECT_EQ(hetero.AggregateBitOr().value.int_value, 7);
+  EXPECT_EQ(hetero.AggregateBitXor().value.int_value, 5);
+}
+
+TEST(DataChunkTest, AppendStringViewBatchTracksCollation) {
+  ColumnVector vec;
+  const std::array<std::string_view, 2> raw = {"Alpha", "Beta"};
+  const std::array<uint8_t, 2> nulls = {0, 0};
+
+  vec.AppendStringViewBatch(raw.data(), nulls.data(), 2);
+  vec.Append(Value("alpha").WithCollation(2));
+
+  EXPECT_TRUE(vec.IsHeterogeneous());
+  EXPECT_EQ(vec.ValueAt(0).Collation(), 0U);
+  EXPECT_EQ(vec.ValueAt(1).Collation(), 0U);
+  EXPECT_EQ(vec.ValueAt(2).Collation(), 2U);
+}
+
 }  // namespace tinylamb

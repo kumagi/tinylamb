@@ -18,7 +18,6 @@
 #define TINYLAMB_CRC32C_HPP
 
 #include <array>
-#include "common/platform/process.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -26,10 +25,16 @@
 #include <span>
 #include <vector>
 
+#include "common/platform/process.hpp"
+
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #elif defined(__aarch64__)
 #include <arm_acle.h>
+#if defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace tinylamb {
@@ -65,11 +70,13 @@ struct AdvanceMatrix {
 [[gnu::target("sse4.2")]] [[nodiscard]] inline uint32_t
 Crc32CRawHardwareChained(uint32_t crc, const uint8_t* p, size_t n) {
   size_t i = 0;
+#ifdef __x86_64__
   for (; i + 8 <= n; i += 8) {
     uint64_t chunk = 0;
     std::memcpy(&chunk, p + i, sizeof(chunk));
     crc = static_cast<uint32_t>(_mm_crc32_u64(crc, chunk));
   }
+#endif
   for (; i + 4 <= n; i += 4) {
     uint32_t chunk = 0;
     std::memcpy(&chunk, p + i, sizeof(chunk));
@@ -324,13 +331,33 @@ struct AdvanceByteTable {
 }
 #endif
 
+[[nodiscard]] inline bool HasHardwareCrc32() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+  static const bool supported = __builtin_cpu_supports("sse4.2");
+  return supported;
+#else
+  return true;
+#endif
+#elif defined(__aarch64__) && defined(__linux__) && defined(HWCAP_CRC32)
+  static const bool supported = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+  return supported;
+#else
+  return false;
+#endif
+}
+
 }  // namespace detail
 
 // Castagnoli CRC-32C (reflected poly 0x82F63B78). Uses the hardware crc32
 // instruction on x86-64 (SSE4.2) with a software bit-by-bit fallback.
 // Known vector: Crc32C("123456789") == 0xe3069283.
+
 [[nodiscard]] inline uint32_t Crc32C(std::span<const uint8_t> data) {
-  return detail::Crc32CRawHardware(0xffffffffU, data) ^ 0xffffffffU;
+  const uint32_t raw = detail::HasHardwareCrc32()
+                           ? detail::Crc32CRawHardware(0xffffffffU, data)
+                           : detail::Crc32CRawSoftware(0xffffffffU, data);
+  return raw ^ 0xffffffffU;
 }
 
 [[nodiscard]] inline uint32_t Crc32C(const void* data, size_t length) {
@@ -343,8 +370,10 @@ struct AdvanceByteTable {
 // `raw ^ 0xffffffffu`.
 [[nodiscard]] inline uint32_t Crc32CExtend(uint32_t raw, const void* data,
                                            size_t length) {
-  return detail::Crc32CRawHardware(
-      raw, std::span<const uint8_t>(static_cast<const uint8_t*>(data), length));
+  const std::span<const uint8_t> span(static_cast<const uint8_t*>(data),
+                                      length);
+  return detail::HasHardwareCrc32() ? detail::Crc32CRawHardware(raw, span)
+                                    : detail::Crc32CRawSoftware(raw, span);
 }
 
 // PAX chunk checksum accumulator. Finalize/Crc32cOf intentionally

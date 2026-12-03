@@ -165,9 +165,8 @@ TEST_F(FullScanMvccFastPathTest, DirectUpdateWaitDoesNotHoldThePageLatch) {
           table.Update(context.txn_, position,
                        Row({Value(0), Value("contender"), Value(2.0)}));
       const Status abort_status = context.Abort();
-      completed.set_value(abort_status == Status::kSuccess
-                              ? update.GetStatus()
-                              : abort_status);
+      completed.set_value(abort_status == Status::kSuccess ? update.GetStatus()
+                                                           : abort_status);
     } catch (...) {
       completed.set_value(Status::kRuntimeError);
     }

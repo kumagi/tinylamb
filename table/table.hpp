@@ -210,7 +210,7 @@ class Table {
   // `const Table&`) use the `Refill*`/`Note*` variants, which name the
   // shared-state write instead of hiding it behind `const`.
   [[nodiscard]] std::shared_ptr<const LSTableStore> GetLSTableStore() const;
-  void SetLSTableStore(std::shared_ptr<const LSTableStore> store) const;
+  void SetLSTableStore(std::shared_ptr<const LSTableStore> store);
   void RefillLSTableStore(std::shared_ptr<const LSTableStore> store) const;
   [[nodiscard]] std::shared_ptr<const LSTableStore> GetProjectedLSTableStore()
       const;
@@ -239,11 +239,12 @@ class Table {
   [[nodiscard]] size_t EvictIdleColumnarHeadroom(size_t target_bytes) const;
   [[nodiscard]] size_t CachedColumnCountForTest() const;
   [[nodiscard]] std::shared_ptr<const TlcsFile> GetBackingTlcsStore() const;
-  void SetBackingTLCSStore(std::shared_ptr<const TlcsFile> store) const;
+  void SetBackingTLCSStore(std::shared_ptr<const TlcsFile> store);
   void RefillBackingTLCSStore(std::shared_ptr<const TlcsFile> store) const;
   [[nodiscard]] std::shared_ptr<const TablePageDirectory>
   GetCleanPageDirectory() const;
-  void SetCleanPageDirectory(
+  void SetCleanPageDirectory(std::shared_ptr<const TablePageDirectory> dir);
+  void RefillCleanPageDirectory(
       std::shared_ptr<const TablePageDirectory> dir) const;
   [[nodiscard]] uint64_t BackingColumnarRowCount() const;
   Status EnsurePageHydratedIfStub(Transaction& txn, page_id_t pid) const;
@@ -252,7 +253,10 @@ class Table {
            incarnation_state_->LSTableCapacityRejectedGeneration() ==
                generation;
   }
-  void RejectLSTableCapacity(uint64_t generation) const {
+  void
+  RejectLSTableCapacity(  // NOLINT(readability-make-member-function-const):
+                          // explicit mutation API
+      uint64_t generation) {
     NoteLSTableCapacityRejected(generation);
   }
   void NoteLSTableCapacityRejected(uint64_t generation) const {

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "plan/plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
@@ -26,6 +27,20 @@ class UnnestPlan final : public PlanBase {
   ~UnnestPlan() override = default;
 
   Executor EmitExecutor(TransactionContext& ctx) const override;
+  [[nodiscard]] bool ContainsParameterSlots() const override {
+    return (child_ && child_->ContainsParameterSlots()) ||
+           ContainsParameterSlot(unnest_expr_);
+  }
+  bool InstallParameterSlots(const std::vector<Value>& parameters,
+                             size_t* cursor,
+                             std::vector<Expression>* slots) override {
+    if (child_ && !child_->InstallParameterSlots(parameters, cursor, slots)) {
+      return false;
+    }
+    static_cast<void>(parameters);
+    static_cast<void>(cursor);
+    return !unnest_expr_ || CollectParameterSlots(&unnest_expr_, slots);
+  }
 
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

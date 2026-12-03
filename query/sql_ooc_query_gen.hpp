@@ -42,8 +42,8 @@ class OocRng {
     if (hi <= lo) {
       return lo;
     }
-    const uint64_t span = static_cast<uint64_t>(hi) -
-                          static_cast<uint64_t>(lo) + 1;
+    const uint64_t span =
+        static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) + 1;
     // A zero span represents the entire INT64 domain (2^64 values). A 64-bit
     // draw is required to cover that domain (and any span wider than 2^32);
     // a single 32-bit draw would only ever reach [lo, lo + 2^32).
@@ -61,7 +61,8 @@ class OocRng {
   // (pinned by OocRngTest.EmptyChoicesRaiseAndSingletonReturnsMember).
   template <typename T>
   const T& OneOf(const std::vector<T>& v) {
-    return v.at(static_cast<size_t>(Pick(0, static_cast<int64_t>(v.size()) - 1)));
+    return v.at(
+        static_cast<size_t>(Pick(0, static_cast<int64_t>(v.size()) - 1)));
   }
 
  private:

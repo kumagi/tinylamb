@@ -25,8 +25,9 @@ class MergeAppendExecutor final : public ExecutorBase {
         schemas_(std::move(schemas)),
         output_schema_(std::move(output_schema)),
         keys_(std::move(keys)) {
-    for (const auto& key : keys_) { key_orders_.push_back(MakeSortKeyOrder(key));
-}
+    for (const auto& key : keys_) {
+      key_orders_.push_back(MakeSortKeyOrder(key));
+    }
   }
 
   size_t NextBatch(DataChunk* destination,

@@ -39,6 +39,11 @@ void ParallelScan::SetRowFilter(
     std::vector<Expression> conjuncts,
     relational_detail::CompiledScanFilter filter,
     relational_detail::WorkerScanFilterPrograms programs) {
+  if (projection_.has_value()) {
+    FailWith(StatusError(StatusCode::kInvalidArgument,
+                         "SetRowFilter requires an unprojected ParallelScan"));
+    return;
+  }
   if (!projection_) {
     const auto peeks = relational_detail::BuildIntegerPeeks(
         filter, nullptr, table_->GetSchema());
@@ -524,7 +529,7 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
                           !col_def.IsUnsigned() && pred.int_payload &&
                           !pred.constant.IsUnsigned();
       const bool ok_string =
-          col_def.Type() == ValueType::kVarChar &&
+          col_def.Type() == ValueType::kVarChar && !col_def.IsInterval() &&
           pred.constant.type == ValueType::kVarChar &&
           !pred.constant.IsCaseInsensitive() &&
           (pred.plain_string_payload || pred.op == BinaryOperation::kLike ||
@@ -620,6 +625,10 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
       // NOLINTNEXTLINE(modernize-avoid-c-arrays)
       std::unique_ptr<uint32_t[]> simple_matches;
       size_t simple_capacity = 0;
+      const char* disable_kleene =
+          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
+      const bool kleene_enabled =
+          disable_kleene == nullptr || disable_kleene[0] != '1';
       for (size_t b = b_begin; b < b_end; ++b) {
         if (failed.load(std::memory_order_acquire)) {
           return;
@@ -633,9 +642,7 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
         }
         bool kleene_all_pass = !row_filter_conjuncts_.empty();
         if (!row_filter_conjuncts_.empty()) {
-          const char* disable_kleene =
-              ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
-          if (disable_kleene == nullptr || disable_kleene[0] != '1') {
+          if (kleene_enabled) {
             // Lean proof: lean/TinylambOpt/BlockKleene.lean
             //   (aeval_contains_ceval, block_kleene_sound,
             //   block_all_pass_sound)
@@ -666,9 +673,11 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
               break;
             }
             const LSTableColumnBlock& pcol = blk.columns[pred.column];
-            if (pcol.has_null || !pcol.has_min_max ||
-                !MatchIntegerCompare(pcol.min_int, pred.op, pred.constant) ||
-                !MatchIntegerCompare(pcol.max_int, pred.op, pred.constant) ||
+            if (pcol.is_unsigned || pcol.has_null || !pcol.has_min_max ||
+                !MatchIntegerCompare(pcol.min_int, pred.op, pred.constant,
+                                     pcol.is_unsigned) ||
+                !MatchIntegerCompare(pcol.max_int, pred.op, pred.constant,
+                                     pcol.is_unsigned) ||
                 (pred.op == BinaryOperation::kNotEquals &&
                  pcol.min_int <= pred.constant &&
                  pred.constant <= pcol.max_int)) {
@@ -987,7 +996,8 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
             for (const IntegerPeekCompare& pred : *peek_ptr) {
               const LSTableColumnBlock& pcol = blk.columns[pred.column];
               if (pcol.IsNull(r) ||
-                  !MatchIntegerCompare(pcol.IntAt(r), pred.op, pred.constant)) {
+                  !MatchIntegerCompare(pcol.IntAt(r), pred.op, pred.constant,
+                                       pcol.is_unsigned)) {
                 peek_ok = false;
                 break;
               }
@@ -1308,6 +1318,10 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
             row_filter_->prebuilt_membership.empty() &&
             row_filter_->prebuilt_scalar_compare.empty() &&
             row_filter_->residual.empty();
+        const char* disable_kleene =
+            ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
+        const bool kleene_enabled =
+            disable_kleene == nullptr || disable_kleene[0] != '1';
 
         for (const page_id_t pid : morsels_[morsel_index]) {
           if (cancelled_.load(std::memory_order_relaxed)) {
@@ -1325,9 +1339,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
           }
           bool kleene_all_pass = !row_filter_conjuncts_.empty();
           if (!row_filter_conjuncts_.empty()) {
-            const char* disable_kleene =
-                ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BLOCK_KLEENE");
-            if (disable_kleene == nullptr || disable_kleene[0] != '1') {
+            if (kleene_enabled) {
               // Lean proof: lean/TinylambOpt/BlockKleene.lean
               //   (aeval_contains_ceval, block_kleene_sound,
               //    block_all_pass_sound)
@@ -1473,8 +1485,8 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
               for (const IntegerPeekCompare& pred : *peek_ptr) {
                 const LSTableColumnBlock& pcol = blk->columns[pred.column];
                 if (pcol.IsNull(r) ||
-                    !MatchIntegerCompare(pcol.IntAt(r), pred.op,
-                                         pred.constant)) {
+                    !MatchIntegerCompare(pcol.IntAt(r), pred.op, pred.constant,
+                                         pcol.is_unsigned)) {
                   peek_ok = false;
                   break;
                 }
@@ -1757,8 +1769,10 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
     destination->Reset();
     return 0;
   }
-  max_rows = std::max<size_t>(1, max_rows);
   destination->Reset();
+  if (max_rows == 0) {
+    return 0;
+  }
 
   // Workers use a fixed chunk size; per-consumer max_rows is absorbed by the
   // pending_ split below so the first caller cannot dictate global capacity.

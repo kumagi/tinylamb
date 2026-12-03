@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/incarnation.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
@@ -1760,6 +1761,289 @@ TEST_F(TransactionCoverageRecoveryTest, AbortStopsUndoWhenCompensationFails) {
   ForceWalFailure(l_.get());
   EXPECT_NE(txn.Abort(), Status::kSuccess);
   EXPECT_TRUE(txn.IsFinished());
+}
+
+TEST_F(TransactionCoverageRecoveryTest,
+       StatementTimeoutShortCircuitsWriteIntentWaitAndLsmPendingWalkWorks) {
+  const RowPosition rp(777, 1);
+  Transaction holder = tm_->Begin();
+  ASSERT_TRUE(holder.AddWriteSet(rp));
+
+  Transaction expired_waiter = tm_->Begin();
+  expired_waiter.SetStatementTimeout(std::chrono::milliseconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const auto start = std::chrono::steady_clock::now();
+  const Status wait_st = tm_->WaitForRowWriteIntent(expired_waiter, rp);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_NE(wait_st, Status::kSuccess);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+  ASSERT_SUCCESS(expired_waiter.Abort());
+  ASSERT_SUCCESS(holder.Abort());
+
+  Transaction lsm_txn = tm_->Begin();
+  ASSERT_TRUE(lsm_txn.LsmPutLog(12, "alpha", "v1").HasValue());
+  ASSERT_TRUE(lsm_txn.LsmDeleteLog(12, "alpha", "v1").HasValue());
+  size_t seen_records = 0;
+  ASSERT_EQ(lsm_txn.ForEachPendingLsmWrite(
+                12, "alpha", [&](const LogRecord&) { ++seen_records; }),
+            Status::kSuccess);
+  EXPECT_EQ(seen_records, 2U);
+  ASSERT_SUCCESS(lsm_txn.PreCommit());
+
+  Transaction ro = tm_->Begin(/*read_only=*/true);
+  ro.SweepCommittedVersionChains();
+  EXPECT_TRUE(ro.IsReadOnly());
+  EXPECT_TRUE(ro.WriteSetEmpty());
+  EXPECT_FALSE(tm_->FailStopped());
+  EXPECT_FALSE(ro.HasAnyPageVersionChains());
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(TransactionCoverageRecoveryTest,
+       ExternalDurabilityTargetAndLayoutGenerationConflictPaths) {
+  auto inc = std::make_shared<TableIncarnation>();
+  const uint64_t initial_gen = inc->LayoutGeneration();
+
+  Transaction writer = tm_->Begin();
+  writer.NoteMutatedTableIncarnation(inc);
+  ASSERT_TRUE(writer.AddWriteSet(RowPosition(810, 0)));
+  writer.RegisterVersionWrite(RowPosition(810, 0), std::nullopt, "v1");
+  ASSIGN_OR_ASSERT_FAIL(lsn_t, writer_durable_target,
+                        writer.PrepareCommitForDurableReply());
+  EXPECT_GT(writer_durable_target, 0U);
+  ASSERT_SUCCESS(tm_->WaitForWalDurable(writer_durable_target));
+
+  Transaction reader = tm_->Begin(/*read_only=*/true);
+  reader.RecordPublishedCommitDurabilityDependence();
+  ASSIGN_OR_ASSERT_FAIL(lsn_t, reader_target,
+                        reader.PrepareCommitForDurableReply());
+  if (reader_target > 0) {
+    ASSERT_SUCCESS(tm_->WaitForWalDurable(reader_target));
+  }
+
+  Transaction ddl = tm_->Begin();
+  ddl.AddLayoutGenerationCheck(inc, initial_gen);
+  ddl.AdvanceOwnLayoutGenerationCheck(inc, 0);
+  ASSERT_TRUE(ddl.AllocatePageLog(12, PageType::kRowPage).HasValue());
+  EXPECT_EQ(ddl.PreCommit(), Status::kConflicts);
+
+  TransactionManager no_log_tm(nullptr, nullptr, nullptr);
+  Transaction no_log_tx = no_log_tm.Begin();
+  ASSERT_TRUE(no_log_tx.AddWriteSet(RowPosition(811, 0)));
+  EXPECT_NE(no_log_tx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(TransactionCoverageRecoveryTest,
+       LsmPendingLookupVersionCacheRetirementAndPolicies) {
+  Transaction lsm_mem = tm_->Begin();
+  ASSERT_TRUE(lsm_mem.LsmPutLog(21, "k1", "v1").HasValue());
+  ASSERT_TRUE(lsm_mem.LsmPutLog(21, "k2", "v2").HasValue());
+  ASSERT_TRUE(lsm_mem.LsmDeleteLog(21, "k2", "v2").HasValue());
+  std::string out_val;
+  bool out_del = false;
+  EXPECT_TRUE(lsm_mem.FindPendingLsmWrite(21, "k1", &out_val, &out_del));
+  EXPECT_FALSE(out_del);
+  EXPECT_EQ(out_val, "v1");
+  EXPECT_TRUE(lsm_mem.FindPendingLsmWrite(21, "k2", &out_val, &out_del));
+  EXPECT_TRUE(out_del);
+  EXPECT_FALSE(lsm_mem.FindPendingLsmWrite(21, "missing", &out_val, &out_del));
+  ASSERT_SUCCESS(lsm_mem.Abort());
+
+  tm_->SetWalRereadThresholdBytesForTest(1);
+  Transaction lsm_wal = tm_->Begin();
+  ASSERT_TRUE(lsm_wal.LsmPutLog(22, "w1", "val1").HasValue());
+  ASSERT_TRUE(lsm_wal.LsmDeleteLog(22, "w2", "val2").HasValue());
+  EXPECT_TRUE(lsm_wal.IsWalRereadMode());
+  EXPECT_TRUE(lsm_wal.FindPendingLsmWrite(22, "w1", &out_val, &out_del));
+  EXPECT_FALSE(out_del);
+  EXPECT_EQ(out_val, "val1");
+  EXPECT_TRUE(lsm_wal.FindPendingLsmWrite(22, "w2", &out_val, &out_del));
+  EXPECT_TRUE(out_del);
+  EXPECT_FALSE(lsm_wal.FindPendingLsmWrite(22, "absent", &out_val, &out_del));
+  ASSERT_SUCCESS(lsm_wal.Abort());
+
+  const RowPosition rp(820, 0);
+  Transaction writer = tm_->Begin();
+  ASSERT_TRUE(writer.AddWriteSet(rp));
+  writer.RegisterVersionWrite(rp, std::nullopt, "first_ver");
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, v1,
+                        writer.ReadVersion(rp, std::nullopt));
+  EXPECT_EQ(v1, "first_ver");
+  writer.RegisterVersionWrite(rp, std::nullopt, "second_ver");
+  writer.InvalidateVersionReadCache();
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, v2,
+                        writer.ReadVersion(rp, std::nullopt));
+  EXPECT_EQ(v2, "second_ver");
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  tm_->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWaitDie);
+  Transaction old_holder = tm_->Begin();
+  Transaction young_waiter = tm_->Begin();
+  ASSERT_TRUE(old_holder.AddWriteSet(RowPosition(822, 0)));
+  EXPECT_FALSE(young_waiter.AddWriteSet(RowPosition(822, 0)));
+  ASSERT_SUCCESS(old_holder.Abort());
+  ASSERT_SUCCESS(young_waiter.Abort());
+
+  tm_->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kNoWait);
+  Transaction holder2 = tm_->Begin();
+  Transaction nowait_txn = tm_->Begin();
+  ASSERT_TRUE(holder2.AddWriteSet(RowPosition(823, 0)));
+  EXPECT_FALSE(nowait_txn.AddWriteSet(RowPosition(823, 0)));
+  ASSERT_SUCCESS(holder2.Abort());
+  ASSERT_SUCCESS(nowait_txn.Abort());
+
+  TransactionManager no_rec_tm(pm_.get(), nullptr, nullptr);
+  Transaction no_rec_tx = no_rec_tm.Begin();
+  ASSERT_TRUE(no_rec_tx.AddWriteSet(RowPosition(824, 0)));
+  EXPECT_SUCCESS(no_rec_tx.Abort());
+
+  // Exercise CommitRecycledPageAllocation clearing mixed chains on a recycled
+  // page.
+  const page_id_t recycled_pid = 825;
+  Transaction foreign_tx = tm_->Begin();
+  ASSERT_TRUE(foreign_tx.AddWriteSet(RowPosition(recycled_pid, 0)));
+  foreign_tx.RegisterVersionWrite(RowPosition(recycled_pid, 0), std::nullopt,
+                                  "foreign_v");
+  ASSERT_SUCCESS(foreign_tx.PreCommit());
+
+  Transaction recycler = tm_->Begin();
+  ASSERT_TRUE(recycler.AddWriteSet(RowPosition(recycled_pid, 1)));
+  recycler.RegisterVersionWrite(RowPosition(recycled_pid, 1), std::nullopt,
+                                "recycler_v");
+  tm_->CommitRecycledPageAllocation(recycler, recycled_pid);
+  ASSERT_SUCCESS(recycler.PreCommit());
+
+  // Exercise DebugDumpAllIndexReservations during an intent wait timeout.
+  tm_->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kLegacy);
+  tm_->SetWriteIntentWaitLimit(std::chrono::milliseconds(15));
+  Transaction idx_holder = tm_->Begin();
+  ASSERT_SUCCESS(idx_holder.ReserveIndexUndoBytes(826, 64));
+  ASSERT_TRUE(idx_holder.AddWriteSet(RowPosition(826, 0)));
+  Transaction idx_waiter = tm_->Begin();
+  EXPECT_FALSE(idx_waiter.AddWriteSet(RowPosition(826, 0)));
+  ASSERT_SUCCESS(idx_waiter.Abort());
+  ASSERT_SUCCESS(idx_holder.Abort());
+}
+
+TEST_F(TransactionCoverageRecoveryTest,
+       FailStopAbortCoversReadOnlyAndReadWrite) {
+  const std::string prefix = "tx_failstop-" + RandomString();
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 512, 60'000, 4096, false).MoveValue();
+    logger->SetCommitDrivenSync(true);
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), 4096);
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    Transaction rw = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                          pm->AllocateNewPage(rw, PageType::kRowPage));
+    const page_id_t pid = p->PageID();
+    ASSERT_TRUE(p->Insert(rw, "init").HasValue());
+    p.PageUnlock();
+    rw.RegisterVersionWrite(RowPosition(pid, 0), std::nullopt, "init");
+
+    Transaction rw2 = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p_rw2,
+                          pm->AllocateNewPage(rw2, PageType::kRowPage));
+    const page_id_t pid2 = p_rw2->PageID();
+    ASSERT_TRUE(p_rw2->Insert(rw2, "init2").HasValue());
+    p_rw2.PageUnlock();
+    rw2.RegisterVersionWrite(RowPosition(pid2, 0), std::nullopt, "init2");
+
+    Transaction ro = tm.Begin(/*read_only=*/true);
+    EXPECT_TRUE(ro.AddReadSet(RowPosition(pid, 0)));
+
+    struct HookGuard {
+      ~HookGuard() { Logger::SetBeforeSyncHookForTest({}); }
+    } hook_guard;
+    Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
+
+    Transaction failing = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p2,
+                          pm->AllocateNewPage(failing, PageType::kRowPage));
+    p2.PageUnlock();
+    EXPECT_NE(failing.PreCommit(), Status::kSuccess);
+    EXPECT_NE(rw.Abort(), Status::kSuccess);
+    EXPECT_TRUE(tm.FailStopped());
+
+    EXPECT_EQ(ro.Abort(), Status::kIOError);
+    EXPECT_EQ(rw2.Abort(), Status::kIOError);
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(TransactionCoverageTest,
+       DestructorAutoAbortsStagedWritesAndReadCacheEpochRefresh) {
+  const RowPosition rp(77, 0);
+
+  {
+    Transaction seed = tm_->Begin();
+    ASSERT_TRUE(seed.AddWriteSet(rp, "before"));
+    ASSERT_SUCCESS(seed.RegisterVersionWrite(rp, std::nullopt, "v1"));
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+
+  Transaction writer = tm_->Begin();
+  ASSERT_TRUE(writer.AddWriteSet(rp, "v1"));
+  ASSERT_SUCCESS(writer.RegisterVersionWrite(rp, std::string("v1"), "v2"));
+
+  Transaction ro = tm_->Begin(/*read_only=*/true);
+  ASSERT_SUCCESS_AND_EQ(ro.ReadVersion(rp, std::string_view("phys")), "v1");
+  ro.InvalidateVersionReadCache();
+  ASSERT_SUCCESS_AND_EQ(ro.ReadVersion(rp, std::string_view("phys")), "v1");
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  EXPECT_EQ(writer.Abort(), Status::kSuccess);
+
+  const std::string prefix = "txn_dtor_staged-" + RandomString();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, pm,
+                          PageManager::Create(prefix + ".db", 64, false));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::unique_ptr<Logger>, local_logger,
+        Logger::Create(prefix + ".log", 4096, 1, 1024 * 1024, false));
+    RecoveryManager rm(prefix + ".log", pm->GetPool(),
+                       local_logger->SegmentSize());
+    rm.SetLogger(local_logger.get());
+    page_id_t pid = 0;
+    {
+      TransactionManager init_tm(pm.get(), local_logger.get(), nullptr);
+      Transaction init = init_tm.Begin();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, p0,
+                            pm->AllocateNewPage(init, PageType::kRowPage));
+      pid = p0->PageID();
+      p0.PageUnlock();
+      ASSERT_SUCCESS(init.PreCommit());
+    }
+    TransactionManager local_tm(pm.get(), local_logger.get(), nullptr);
+    {
+      Transaction explicit_abort = local_tm.Begin();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, p1, pm->GetPage(pid));
+      ASSERT_TRUE(p1->Insert(explicit_abort, "abort_row").HasValue());
+      p1.PageUnlock();
+      EXPECT_EQ(explicit_abort.Abort(), Status::kRuntimeError);
+    }
+    TransactionManager local_tm2(pm.get(), local_logger.get(), nullptr);
+    {
+      Transaction auto_abort = local_tm2.Begin();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, p2, pm->GetPage(pid));
+      ASSERT_TRUE(p2->Insert(auto_abort, "staged_row").HasValue());
+      p2.PageUnlock();
+      EXPECT_TRUE(auto_abort.HasLogRecord());
+    }
+    TransactionManager local_tm3(pm.get(), local_logger.get(), nullptr);
+    {
+      Transaction alloc_abort = local_tm3.Begin();
+      ASSIGN_OR_ASSERT_FAIL(
+          PageRef, p3, pm->AllocateNewPage(alloc_abort, PageType::kRowPage));
+      p3.PageUnlock();
+      EXPECT_EQ(alloc_abort.Abort().GetCode(), StatusCode::kRuntimeError);
+    }
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
 }
 
 }  // namespace tinylamb

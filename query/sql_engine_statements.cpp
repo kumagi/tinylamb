@@ -3046,6 +3046,25 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       }
     }
   }
+  const auto maybe_create_composite_pk = [&](const Table& table) -> Status {
+    if (create.PrimaryKeyColumns().size() <= 1) {
+      return Status::kSuccess;
+    }
+    std::vector<slot_t> pk_slots;
+    pk_slots.reserve(create.PrimaryKeyColumns().size());
+    for (const std::string& col_name : create.PrimaryKeyColumns()) {
+      const int offset = table.GetSchema().Offset(ColumnName(col_name));
+      if (offset < 0) {
+        last_error_ = "PRIMARY KEY column not found: " + col_name;
+        return Status::kInvalidArgument;
+      }
+      pk_slots.push_back(static_cast<slot_t>(offset));
+    }
+    return database_->CreateIndex(
+        ctx, create.TableName(),
+        IndexSchema("__pk_" + create.TableName(), std::move(pk_slots), {},
+                    IndexMode::kUnique));
+  };
   if (create.IsAsSelect()) {
     // Materialize through the relational engine so the star-expanded
     // output schema is available: a raw select list still holds the
@@ -3060,40 +3079,57 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     RETURN_IF_FAIL(materialized.ForEachRow(
         [&rows](const Row& row) { rows.push_back(row); }));
     std::vector<Column> columns;
-    columns.reserve(materialized.schema.ColumnCount());
-    for (size_t i = 0; i < materialized.schema.ColumnCount(); ++i) {
-      const Column& schema_column = materialized.schema.GetColumn(i);
-      std::string col_name = schema_column.Name().name;
-      if (col_name.empty() || col_name == "*") {
-        col_name = "col_" + std::to_string(i);
+    if (!create.Columns().empty()) {
+      if (materialized.schema.ColumnCount() != create.Columns().size()) {
+        last_error_ = "CREATE TABLE column count (" +
+                      std::to_string(create.Columns().size()) +
+                      ") does not match SELECT column count (" +
+                      std::to_string(materialized.schema.ColumnCount()) + ")";
+        return Status::kInvalidArgument;
       }
-      ValueType vtype = schema_column.Type();
-      if (vtype == ValueType::kNull) {
-        vtype = ValueType::kVarChar;
-        for (const auto& row : rows) {
-          if (i < row.Count() && !row[i].IsNull() &&
-              row[i].type != ValueType::kNull) {
-            vtype = row[i].type;
-            break;
+      columns = create.Columns();
+      if (CompliancePrimaryKeyMode() && !columns.empty() &&
+          columns[0].GetConstraint().ctype == Constraint::kNothing) {
+        columns[0] =
+            columns[0].WithConstraint(Constraint(Constraint::kPrimaryKey));
+      }
+    } else {
+      columns.reserve(materialized.schema.ColumnCount());
+      for (size_t i = 0; i < materialized.schema.ColumnCount(); ++i) {
+        const Column& schema_column = materialized.schema.GetColumn(i);
+        std::string col_name = schema_column.Name().name;
+        if (col_name.empty() || col_name == "*") {
+          col_name = "col_" + std::to_string(i);
+        }
+        ValueType vtype = schema_column.Type();
+        if (vtype == ValueType::kNull) {
+          vtype = ValueType::kVarChar;
+          for (const auto& row : rows) {
+            if (i < row.Count() && !row[i].IsNull() &&
+                row[i].type != ValueType::kNull) {
+              vtype = row[i].type;
+              break;
+            }
           }
         }
-      }
-      const Constraint constraint = CompliancePrimaryKeyMode() && i == 0
-                                        ? Constraint(Constraint::kPrimaryKey)
-                                        : Constraint();
-      columns.emplace_back(col_name, vtype, constraint);
-      columns.back().SetIntegerBits(schema_column.IntegerBits());
-      columns.back().SetUnsigned(schema_column.IsUnsigned());
-      columns.back().SetTextDomain(schema_column.GetTextDomain());
-      columns.back().SetInterval(schema_column.IsInterval() ||
-                                 std::ranges::any_of(rows, [i](const Row& row) {
-                                   return i < row.Count() &&
-                                          row[i].IsInterval();
-                                 }));
-      if (std::ranges::any_of(rows, [i](const Row& row) {
-            return i < row.Count() && row[i].IsUnsigned();
-          })) {
-        columns.back().SetUnsigned(true);
+        const Constraint constraint = CompliancePrimaryKeyMode() && i == 0
+                                          ? Constraint(Constraint::kPrimaryKey)
+                                          : Constraint();
+        columns.emplace_back(col_name, vtype, constraint);
+        columns.back().SetIntegerBits(schema_column.IntegerBits());
+        columns.back().SetUnsigned(schema_column.IsUnsigned());
+        columns.back().SetTextDomain(schema_column.GetTextDomain());
+        columns.back().SetCollation(schema_column.GetCollation());
+        columns.back().SetInterval(
+            schema_column.IsInterval() ||
+            std::ranges::any_of(rows, [i](const Row& row) {
+              return i < row.Count() && row[i].IsInterval();
+            }));
+        if (std::ranges::any_of(rows, [i](const Row& row) {
+              return i < row.Count() && row[i].IsUnsigned();
+            })) {
+          columns.back().SetUnsigned(true);
+        }
       }
     }
     if (drop_existing_before_create) {
@@ -3105,6 +3141,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     ASSIGN_OR_RETURN(
         Table, table,
         database_->CreateTable(ctx, Schema(create.TableName(), columns)));
+    RETURN_IF_FAIL(maybe_create_composite_pk(table));
     for (auto& row : rows) {
       // Coerce materialized values to the declared column types: the
       // SELECT output may carry narrower types (e.g. INT64 literals in
@@ -3134,22 +3171,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
   ASSIGN_OR_RETURN(Table, table,
                    database_->CreateTable(
                        ctx, Schema(create.TableName(), create.Columns())));
-  if (create.PrimaryKeyColumns().size() > 1) {
-    std::vector<slot_t> pk_slots;
-    pk_slots.reserve(create.PrimaryKeyColumns().size());
-    for (const std::string& col_name : create.PrimaryKeyColumns()) {
-      const int offset = table.GetSchema().Offset(ColumnName(col_name));
-      if (offset < 0) {
-        last_error_ = "PRIMARY KEY column not found: " + col_name;
-        return Status::kInvalidArgument;
-      }
-      pk_slots.push_back(static_cast<slot_t>(offset));
-    }
-    RETURN_IF_FAIL(database_->CreateIndex(
-        ctx, create.TableName(),
-        IndexSchema("__pk_" + create.TableName(), std::move(pk_slots), {},
-                    IndexMode::kUnique)));
-  }
+  RETURN_IF_FAIL(maybe_create_composite_pk(table));
   return Executor(std::make_shared<ConstantExecutor>(
       Row({Value("CREATE TABLE"), Value(0)})));
 }
@@ -4024,7 +4046,9 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
                      DecorateDmlWhere(ctx, decorated_where));
     decorated_where = std::move(folded_where);
   }
-  bool has_remaining_subquery = ExprContainsQuery(decorated_where);
+  bool has_remaining_subquery =
+      ExprContainsQuery(decorated_where) &&
+      !CanDecorrelateWhereClause(decorated_where, {update.TableName()});
   if (!has_remaining_subquery) {
     for (const NamedExpression& entry : output) {
       if (ExprContainsQuery(entry.expression)) {
@@ -4242,7 +4266,8 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
   }
   ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
                    (ResolveReferencedByChecks(database_, ctx, *table)));
-  if (ExprContainsQuery(decorated_where)) {
+  if (ExprContainsQuery(decorated_where) &&
+      !CanDecorrelateWhereClause(decorated_where, {remove.TableName()})) {
     Executor source_exec(std::make_shared<RelationalDmlSourceExecutor>(
         ctx, table, remove.Alias(), std::move(decorated_where),
         std::vector<NamedExpression>{}, /*wait_for_write_intent=*/false));
@@ -4853,19 +4878,19 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
   }
   OocQueryMetrics ooc_metrics;
   const auto planning_start = std::chrono::steady_clock::now();
-  StatusOr<Executor> prepared(Status::kUnknown);
-  {
+  StatusOr<Executor> prepared = [&]() -> StatusOr<Executor> {
     OocQueryScope ooc_scope(&ooc_metrics);
     // Planning is part of EXPLAIN ANALYZE's statement budget: without a
     // deadline guard here, a complex plan could consume the whole timeout
     // before the drain loop below ever checks it.
     Transaction::ScopedThreadStatementDeadline deadline_guard(
         ctx.txn_.StatementDeadlineNs());
-    prepared = PrepareStatement(ctx, std::move(statement));
+    StatusOr<Executor> result = PrepareStatement(ctx, std::move(statement));
     if (ctx.txn_.HasStatementTimeout()) {
       RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     }
-  }
+    return result;
+  }();
   const auto planning_end = std::chrono::steady_clock::now();
   if (!prepared.HasValue()) {
     return prepared.GetStatus();

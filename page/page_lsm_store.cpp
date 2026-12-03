@@ -848,9 +848,8 @@ Status MergeLsmSourcesToFd(
   bool mem_valid = next_mem_entry ? next_mem_entry(&mem_cur) : false;
 
   struct HeapItem {
-    std::string key;
+    std::string_view key;
     size_t source_id{0};
-    LsmRunEntry entry;
   };
   // Min-heap by key ascending; on equal keys, HIGHEST source_id (newest) first.
   auto cmp = [](const HeapItem& a, const HeapItem& b) {
@@ -864,52 +863,48 @@ Status MergeLsmSourcesToFd(
 
   for (size_t i = 0; i < cursors.size(); ++i) {
     if (cursors[i].Valid()) {
-      LsmRunEntry e = cursors[i].Current();
-      pq.push(HeapItem{.key = e.key, .source_id = i, .entry = std::move(e)});
+      pq.push(HeapItem{.key = cursors[i].Current().key, .source_id = i});
     }
   }
   if (mem_valid) {
-    pq.push(HeapItem{.key = mem_cur.key,
-                     .source_id = mem_source_id,
-                     .entry = std::move(mem_cur)});
+    pq.push(HeapItem{.key = mem_cur.key, .source_id = mem_source_id});
   }
 
   LsmRunStreamWriter writer(out_fd, out_file_mu, out_append_offset, blocks_out);
 
-  // NOLINTNEXTLINE(bugprone-use-after-move): next_mem_entry overwrites mem_cur.
   auto advance_source = [&](size_t src_id) -> Status {
     if (src_id == mem_source_id) {
       mem_valid = next_mem_entry(&mem_cur);
       if (mem_valid) {
-        pq.push(HeapItem{.key = mem_cur.key,
-                         .source_id = mem_source_id,
-                         .entry = std::move(mem_cur)});
+        pq.push(HeapItem{.key = mem_cur.key, .source_id = mem_source_id});
       }
       return Status::kSuccess;
     }
     RETURN_IF_FAIL(cursors[src_id].Next());
     if (cursors[src_id].Valid()) {
-      LsmRunEntry e = cursors[src_id].Current();
       pq.push(
-          HeapItem{.key = e.key, .source_id = src_id, .entry = std::move(e)});
+          HeapItem{.key = cursors[src_id].Current().key, .source_id = src_id});
     }
     return Status::kSuccess;
   };
 
   while (!pq.empty()) {
-    HeapItem winner = pq.top();
+    const size_t winner_src = pq.top().source_id;
     pq.pop();
-    const std::string cur_key = winner.key;
-    // Drain all older duplicates for the same key and advance their cursors.
-    while (!pq.empty() && pq.top().key == cur_key) {
+    LsmRunEntry winner_entry = winner_src == mem_source_id
+                                   ? std::move(mem_cur)
+                                   : cursors[winner_src].Current();
+    // Drain all older duplicates for the same key and advance their cursors
+    // (all losers have source_id < winner_src <= mem_source_id).
+    while (!pq.empty() && pq.top().key == winner_entry.key) {
       const size_t loser_src = pq.top().source_id;
       pq.pop();
       RETURN_IF_FAIL(advance_source(loser_src));
     }
-    RETURN_IF_FAIL(advance_source(winner.source_id));
+    RETURN_IF_FAIL(advance_source(winner_src));
 
-    if (!drop_tombstones || !winner.entry.deleted) {
-      RETURN_IF_FAIL(writer.Add(winner.entry));
+    if (!drop_tombstones || !winner_entry.deleted) {
+      RETURN_IF_FAIL(writer.Add(winner_entry));
     }
   }
   return writer.Finish(entry_count_out, has_tombstones_out);

@@ -63,6 +63,14 @@ Status ComputeOneWindow(TransactionContext& context,
                         const Scope* outer, const CteMap& ctes,
                         std::vector<Value>* out);
 
+// Evaluates a single row's window value (`current_rel` inside `rows` over the
+// pre-resolved inclusive frame `[lo, hi]`) in O(hi - lo + 1) work without
+// recomputing the surrounding deque rows.
+StatusOr<Value> ComputeWindowSingleRowFrame(
+    TransactionContext& context, const WindowFunctionCallExpression& window,
+    const std::vector<Row>& rows, const Schema& schema, size_t lo, size_t hi,
+    size_t current_rel);
+
 // Batch entry point: evaluates every call over the same `rows` in one pass.
 // Calls whose PARTITION BY / ORDER BY shape AND layout-detail requirements
 // (order_values / peer_end) agree share one built WindowOrderLayout, so N

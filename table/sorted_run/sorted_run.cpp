@@ -110,13 +110,13 @@ bool SortedRun::Entry::BuildRowInto(const std::vector<char>& blob,
   }
   // DeserializeBounded clears *out's cells and refills them; a caller
   // feeding rows of a stable shape in a loop therefore reuses the cell
-  // buffer (and its capacity) instead of allocating per row.
-  Row saved = *out;
+  // buffer (and its capacity) instead of allocating per row. On failure,
+  // clear *out so no half-decoded row is exposed.
   try {
     out->DeserializeBounded(blob.data() + row_offset_,
                             blob.size() - row_offset_, sc);
   } catch (const std::exception&) {
-    *out = std::move(saved);  // do not expose a half-decoded row
+    out->Clear();
     return false;
   }
   return true;

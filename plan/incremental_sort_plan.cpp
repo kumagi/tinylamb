@@ -10,10 +10,25 @@
 
 #include "common/constants.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "plan/plan.hpp"
 #include "plan/sort_plan.hpp"
 
 namespace tinylamb {
+
+namespace {
+
+const ExpressionBase* UnwrapCollateKey(const Expression& expr) {
+  if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
+      return fn.Args()[0].get();
+    }
+  }
+  return expr.get();
+}
+
+}  // namespace
 
 Collation IncrementalSortPlan::OrderCollation() const {
   Collation resolved = Collation::kNone;
@@ -35,22 +50,7 @@ IncrementalSortPlan::IncrementalSortPlan(Plan child,
 bool IncrementalSortPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending) const {
-  if (expressions.size() != ascending.size() ||
-      expressions.size() != prefix_keys_.size() + suffix_keys_.size()) {
-    return false;
-  }
-  size_t offset = 0;
-  for (const std::vector<SortKey>* key : {&prefix_keys_, &suffix_keys_}) {
-    for (const SortKey& sort_key : *key) {
-      if (!expressions[offset] || !sort_key.expression ||
-          expressions[offset]->ToString() != sort_key.expression->ToString() ||
-          ascending[offset] != sort_key.ascending) {
-        return false;
-      }
-      ++offset;
-    }
-  }
-  return true;
+  return IsOrderedBy(expressions, ascending, {});
 }
 
 bool IncrementalSortPlan::IsOrderedBy(
@@ -58,14 +58,18 @@ bool IncrementalSortPlan::IsOrderedBy(
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
   if (expressions.size() != ascending.size() ||
-      expressions.size() != prefix_keys_.size() + suffix_keys_.size()) {
+      expressions.size() > prefix_keys_.size() + suffix_keys_.size()) {
     return false;
   }
   size_t offset = 0;
   for (const std::vector<SortKey>* key : {&prefix_keys_, &suffix_keys_}) {
     for (const SortKey& sort_key : *key) {
+      if (offset >= expressions.size()) {
+        return true;
+      }
       if (!expressions[offset] || !sort_key.expression ||
-          expressions[offset]->ToString() != sort_key.expression->ToString() ||
+          UnwrapCollateKey(expressions[offset])->ToString() !=
+              UnwrapCollateKey(sort_key.expression)->ToString() ||
           ascending[offset] != sort_key.ascending) {
         return false;
       }

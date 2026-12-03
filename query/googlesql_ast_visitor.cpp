@@ -2930,10 +2930,52 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
             "expansion");
       }
       for (const std::string& field : *fields) {
-        projections.emplace_back(
-            field, FunctionCallExp(
-                       "__get_field_safe",
-                       {base, ConstantValueExp(Value(std::string(field)))}));
+        Expression projected;
+        if (base->Type() == TypeTag::kFunctionCallExp &&
+            base->AsFunctionCallExpression().FuncName() == "__struct_json__") {
+          const auto& sargs = base->AsFunctionCallExpression().Args();
+          for (size_t si = 0; si + 2 < sargs.size(); si += 3) {
+            if (!sargs[si] || sargs[si]->Type() != TypeTag::kConstantValue ||
+                !sargs[si + 1] || !sargs[si + 2] ||
+                sargs[si + 2]->Type() != TypeTag::kConstantValue) {
+              continue;
+            }
+            const std::string_view key =
+                sargs[si]->AsConstantValue().GetValue().AsStringView();
+            if (key.size() == field.size() &&
+                std::equal(
+                    key.begin(), key.end(), field.begin(),
+                    [](char lhs, char rhs) {
+                      return std::tolower(static_cast<unsigned char>(lhs)) ==
+                             std::tolower(static_cast<unsigned char>(rhs));
+                    })) {
+              const int64_t flag =
+                  sargs[si + 2]->AsConstantValue().GetValue().value.int_value;
+              if (sargs[si + 1]->Type() != TypeTag::kConstantValue ||
+                  flag != 0) {
+                projected = sargs[si + 1];
+              } else {
+                Value parsed;
+                if (JsonTextToValue(sargs[si + 1]
+                                        ->AsConstantValue()
+                                        .GetValue()
+                                        .AsStringView(),
+                                    &parsed)) {
+                  projected = ConstantValueExp(std::move(parsed));
+                } else {
+                  projected = sargs[si + 1];
+                }
+              }
+              break;
+            }
+          }
+        }
+        if (!projected) {
+          projected = FunctionCallExp(
+              "__get_field_safe",
+              {base, ConstantValueExp(Value(std::string(field)))});
+        }
+        projections.emplace_back(field, std::move(projected));
         projection_nodes.push_back(expression_node);
       }
       continue;

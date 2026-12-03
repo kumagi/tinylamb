@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 
 #include "common/status_or.hpp"
@@ -33,6 +34,9 @@ class CatalogReader {
   // serve stale entries.
   [[nodiscard]] uint64_t CatalogInstanceId() const noexcept {
     return instance_id_;
+  }
+  [[nodiscard]] std::weak_ptr<const uint8_t> AliveToken() const noexcept {
+    return alive_token_;
   }
 
   [[nodiscard]] virtual uint64_t CatalogEpoch() const noexcept = 0;
@@ -67,6 +71,7 @@ class CatalogReader {
   }
 
   uint64_t instance_id_;
+  std::shared_ptr<const uint8_t> alive_token_{std::make_shared<uint8_t>(0)};
 };
 
 }  // namespace tinylamb

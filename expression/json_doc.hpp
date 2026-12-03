@@ -754,10 +754,14 @@ inline std::optional<double> ParseNumberText(std::string_view text) {
   if (trimmed.empty()) {
     return std::nullopt;
   }
+  if (trimmed.size() >= 2 && trimmed[0] == '0' &&
+      (trimmed[1] == 'x' || trimmed[1] == 'X')) {
+    return std::nullopt;
+  }
   std::string buffer(trimmed);
   char* parse_end = nullptr;
   const double value = std::strtod(buffer.c_str(), &parse_end);
-  if (parse_end == nullptr || *parse_end != '\0') {
+  if (parse_end == nullptr || *parse_end != '\0' || !std::isfinite(value)) {
     return std::nullopt;
   }
   return value;

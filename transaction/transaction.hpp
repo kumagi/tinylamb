@@ -537,6 +537,7 @@ class Transaction final {
     int64_t prev_deadline_ns_{0};
   };
   [[nodiscard]] static Status CheckThreadStatementTimeout() noexcept;
+  [[nodiscard]] static int64_t ThreadStatementDeadlineNs() noexcept;
 
   [[nodiscard]] txn_id_t ID() const { return txn_id_; }
   [[nodiscard]] uint64_t SnapshotTimestamp() const { return snapshot_ts_; }
@@ -865,7 +866,7 @@ class Transaction final {
   bool FindPendingLsmWrite(page_id_t root, std::string_view key,
                            std::string* value, bool* deleted) const;
 
-  void ForEachPendingLsmWrite(
+  Status ForEachPendingLsmWrite(
       page_id_t root, std::string_view key,
       const std::function<void(const LogRecord&)>& fn) const;
 

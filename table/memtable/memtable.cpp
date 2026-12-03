@@ -218,7 +218,9 @@ std::vector<std::pair<std::string, RowEntry>> MemTable::SnapshotShard(
       }
     }
     if (visible != nullptr) {
-      out.emplace_back(std::string(it.Key()), *visible);
+      out.emplace_back(std::string(it.Key()),
+                       RowEntry(visible->row, visible->is_deleted,
+                                visible->version));
     }
     it.Next();
     if (dupes_other) {

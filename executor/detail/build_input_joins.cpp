@@ -20,9 +20,9 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
@@ -745,6 +745,9 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
                            const std::vector<slot_t>& columns) {
     return std::ranges::all_of(relation.rows, [&](const Row& row) {
       return std::ranges::all_of(columns, [&](slot_t column) {
+        if (column >= row.Count()) {
+          return false;
+        }
         const Value& value = row[column];
         if (value.IsNull()) {
           return true;
@@ -834,10 +837,10 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
       output.AddRow(std::move(row));
     }
   };
-  const size_t workers =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_ANTI_PROBE") != nullptr
-          ? 1
-          : ParallelWorkerCount(left.rows.size() / 16384);
+  const size_t workers = ::tinylamb::platform::GetEnv(
+                             "TINYLAMB_DISABLE_PARALLEL_ANTI_PROBE") != nullptr
+                             ? 1
+                             : ParallelWorkerCount(left.rows.size() / 16384);
   if (workers == 1) {
     probe(result, 0, left.rows.size());
   } else {

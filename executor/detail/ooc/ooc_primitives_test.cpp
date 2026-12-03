@@ -1404,5 +1404,160 @@ TEST(OocPrimitivesSorterTest,
   EXPECT_FALSE(end.Value());
 }
 
+TEST(ChunkCodecTest, DecodeRejectsCorruptFallbackTypeMismatch) {
+  DataChunk chunk;
+  chunk.Append(Row({Value(int64_t{7})}));
+  chunk.Append(Row({Value("mismatch")}));
+  chunk.ColumnAt(0).SetAllowHeterogeneous(true);
+
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+  ASSERT_GT(encoded.size(), 11U);
+  // Header layout: row_count (4) + col_count (4) + has_positions (1) +
+  // type (1) + flags (1). Clearing kFlagHeterogeneous (0x02) turns the fallback
+  // column into typed non-hetero while leaving a VARCHAR Value in row 1.
+  encoded[10] = static_cast<char>(static_cast<uint8_t>(encoded[10]) & ~0x02U);
+
+  std::string_view src(encoded);
+  DataChunk decoded;
+  const Status status = DecodeDataChunk(&src, &decoded);
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kCorrupt);
+}
+
+TEST(OocPrimitivesSorterTest, MissingColumnAndPresentNullCompareAsEqualPeers) {
+  TempDirGuard dir("ooc_sorter_missing_null_peer");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  ExternalSorter sorter(ExternalSorter::Options{
+      .spill_store = &store,
+      .memory_budget_bytes = 256ULL,
+      .keys =
+          {
+              OocSortKey{
+                  .column_index = 1, .ascending = true, .nulls_first = true},
+              OocSortKey{.column_index = 0, .ascending = true},
+          },
+      .limit = std::nullopt,
+      .force_spill = true,
+  });
+
+  ASSERT_EQ(sorter.AddRow(Row({Value(int64_t{2})})), Status::kSuccess);
+  ASSERT_EQ(sorter.AddRow(Row({Value(int64_t{1}), Value()})), Status::kSuccess);
+  ASSERT_EQ(sorter.AddRow(Row({Value(int64_t{0}), Value(int64_t{99})})),
+            Status::kSuccess);
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+
+  std::vector<int64_t> order;
+  Row out;
+  while (true) {
+    auto next = sorter.NextRow(&out);
+    ASSERT_TRUE(next.HasValue()) << next.GetStatus();
+    if (!next.Value()) {
+      break;
+    }
+    order.push_back(out[0].AsInt64());
+  }
+  EXPECT_EQ(order, (std::vector<int64_t>{1, 2, 0}));
+}
+
+TEST(OocPrimitivesPartitionerTest, WriteFailureRollsBackPartitionStatsCleanly) {
+  TempDirGuard dir("ooc_part_write_rollback");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  ProcessMemoryBudget::Global().SetTestTempLimitBytes(256);
+
+  RecursivePartitioner partitioner(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = 64ULL << 10,
+          .force_spill = true,
+      },
+      [](const Row& r) -> uint64_t {
+        return static_cast<uint64_t>(r[0].AsInt64());
+      });
+
+  const std::string payload(512, 'Z');
+  Status add_status = Status::kSuccess;
+  for (int i = 0; i < 8; ++i) {
+    add_status = partitioner.AddRow(
+        Row({Value(int64_t{i}), Value(std::string(payload))}));
+    if (add_status != Status::kSuccess) {
+      break;
+    }
+  }
+  PartitionLeafSet leaves;
+  if (add_status == Status::kSuccess) {
+    add_status = partitioner.Finalize(&leaves);
+  }
+  ProcessMemoryBudget::Global().ResetTestKnobs();
+
+  EXPECT_EQ(add_status.GetCode(), StatusCode::kNoSpace);
+}
+
+TEST(ChunkCodecTest, ValidatesNullDstAndCorruptHeaders) {
+  DataChunk empty;
+  EXPECT_EQ(EncodeDataChunk(empty, nullptr).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  std::string valid;
+  DataChunk one;
+  one.Append(Row({Value(int64_t{7})}), RowPosition(1, 0));
+  ASSERT_EQ(EncodeDataChunk(one, &valid), Status::kSuccess);
+
+  // Corrupt col_count to exceed frame bytes.
+  {
+    std::string bad = valid;
+    bad[4] = '\x7f';
+    bad[5] = '\x7f';
+    std::string_view sv(bad);
+    DataChunk dec;
+    EXPECT_EQ(DecodeDataChunk(&sv, &dec).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Corrupt row_count to exceed kMaxFrameRows.
+  {
+    std::string bad = valid;
+    bad[0] = '\xff';
+    bad[1] = '\xff';
+    bad[2] = '\xff';
+    bad[3] = '\x7f';
+    std::string_view sv(bad);
+    DataChunk dec;
+    EXPECT_EQ(DecodeDataChunk(&sv, &dec).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Corrupt has_positions flag (> 1).
+  {
+    std::string bad = valid;
+    bad[8] = 9;
+    std::string_view sv(bad);
+    DataChunk dec;
+    EXPECT_EQ(DecodeDataChunk(&sv, &dec).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Corrupt ValueType (> kArray).
+  {
+    std::string no_pos;
+    DataChunk ch;
+    ch.Append(Row({Value(int64_t{7})}));
+    ASSERT_EQ(EncodeDataChunk(ch, &no_pos), Status::kSuccess);
+    std::string bad_vt = no_pos;
+    bad_vt[9] = 99;
+    std::string_view sv(bad_vt);
+    DataChunk dec;
+    EXPECT_EQ(DecodeDataChunk(&sv, &dec).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Idempotent Seal() and ResetCursor() on SpillableStore.
+  TempDirGuard dir("ooc_spill_seal");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  SpillableStore sstore(SpillableStore::Options{.spill_store = &store,
+                                                .memory_budget_bytes = 128});
+  ASSERT_EQ(sstore.AppendRow(Row({Value(std::string(200, 'a'))})),
+            Status::kSuccess);
+  ASSERT_EQ(sstore.Seal(), Status::kSuccess);
+  EXPECT_EQ(sstore.Seal(), Status::kSuccess);
+  EXPECT_EQ(sstore.ResetCursor(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb

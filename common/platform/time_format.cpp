@@ -618,6 +618,9 @@ const char* PortableStrptime(const char* rp, const char* fmt, struct tm* tm,
 }  // namespace
 
 const char* ParseTime(const char* input, const char* format, struct tm* tm) {
+  if (tm != nullptr) {
+    SetTmGmtoff(tm, 0);
+  }
   // Hand everything except "%z"/"%Z" to PortableStrptime piecewise while
   // carrying %p/%I/%C state across "%z"/"%Z" splits.
   std::string piece;

@@ -133,7 +133,14 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
         return false;
       }
     }
-    spill_tail_.push_back(value);
+    try {
+      spill_tail_.push_back(value);
+    } catch (const std::bad_alloc&) {
+      if (error_out != nullptr) {
+        *error_out = Status::kMemoryLimitExceeded;
+      }
+      return false;
+    }
     ++total_count_;
     return true;
   }
@@ -274,7 +281,15 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
       }
       return false;
     }
-    spill_.insert(value);
+    try {
+      spill_.insert(value);
+    } catch (const std::bad_alloc&) {
+      mem_charge_.Release(kEntryChargeBytes);
+      if (error_out != nullptr) {
+        *error_out = Status::kMemoryLimitExceeded;
+      }
+      return false;
+    }
     ++total_count_;
     return true;
   }
@@ -287,7 +302,14 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
   const size_t small_cap =
       std::min(kSmallCapacity, std::max<size_t>(1, max_in_memory_entries));
   if (small_.size() < small_cap) {
-    small_.insert(position, value);
+    try {
+      small_.insert(position, value);
+    } catch (const std::bad_alloc&) {
+      if (error_out != nullptr) {
+        *error_out = Status::kMemoryLimitExceeded;
+      }
+      return false;
+    }
     ++total_count_;
     return true;
   }
@@ -307,13 +329,21 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     }
     return false;
   }
-  std::unordered_set<RowPosition> replacement;
-  replacement.reserve(small_.size() + 1);
-  for (const RowPosition& entry : small_) {
-    replacement.insert(entry);
+  try {
+    std::unordered_set<RowPosition> replacement;
+    replacement.reserve(small_.size() + 1);
+    for (const RowPosition& entry : small_) {
+      replacement.insert(entry);
+    }
+    replacement.insert(value);
+    spill_.swap(replacement);
+  } catch (const std::bad_alloc&) {
+    mem_charge_.Release(need_bytes);
+    if (error_out != nullptr) {
+      *error_out = Status::kMemoryLimitExceeded;
+    }
+    return false;
   }
-  replacement.insert(value);
-  spill_.swap(replacement);
   std::vector<RowPosition>().swap(small_);
   spilled_ = true;
   ++total_count_;
@@ -462,7 +492,7 @@ bool Transaction::FindPendingLsmWrite(page_id_t root, std::string_view key,
                                                          value, deleted);
 }
 
-void Transaction::ForEachPendingLsmWrite(
+Status Transaction::ForEachPendingLsmWrite(
     page_id_t root, std::string_view key,
     const std::function<void(const LogRecord&)>& fn) const {
   bool reread = false;
@@ -477,12 +507,14 @@ void Transaction::ForEachPendingLsmWrite(
           fn(record);
         }
       }
-      return;
+      return Status::kSuccess;
     }
   }
   if (transaction_manager_ != nullptr) {
-    transaction_manager_->ForEachPendingLsmWriteViaWal(*this, root, key, fn);
+    return transaction_manager_->ForEachPendingLsmWriteViaWal(*this, root, key,
+                                                              fn);
   }
+  return Status::kSuccess;
 }
 
 std::ostream& operator<<(std::ostream& o, const TransactionStatus& t) {
@@ -1261,8 +1293,8 @@ bool Transaction::CancelStagedVersion(const RowPosition& rp) {
         shard.write_intent_released.notify_all();
         canceled = true;
         if (found->second.committed.empty()) {
-          transaction_manager_->ForgetVersionChain(rp);
           shard.versions.erase(found);
+          transaction_manager_->ForgetVersionChain(rp);
         }
       }
     }
@@ -1653,6 +1685,10 @@ Transaction::ScopedThreadStatementDeadline::~ScopedThreadStatementDeadline() {
 
 Status Transaction::CheckThreadStatementTimeout() noexcept {
   return CheckDeadlineNs(tl_statement_deadline_ns);
+}
+
+int64_t Transaction::ThreadStatementDeadlineNs() noexcept {
+  return tl_statement_deadline_ns;
 }
 
 }  // namespace tinylamb

@@ -28,6 +28,7 @@
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/regex_guard.hpp"
@@ -2210,8 +2211,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                        tlcs->GetDirGroup(g));
       dir_groups[g] = std::move(grp);
     }
-    __int128 max_pos_sum = 0;
-    __int128 min_neg_sum = 0;
+    platform::Int128 max_pos_sum = 0;
+    platform::Int128 min_neg_sum = 0;
     for (const uint32_t bidx : candidate_blocks) {
       const auto& blk = dir_groups[bidx / dg_size]->blocks[bidx % dg_size];
       const auto& meta = blk.columns[full_col];
@@ -2223,18 +2224,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         return false;
       }
       if (meta.max_int > 0) {
-        max_pos_sum += static_cast<__int128>(meta.max_int) *
-                       static_cast<__int128>(blk.row_count);
-        if (max_pos_sum >
-            static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+        max_pos_sum += static_cast<platform::Int128>(meta.max_int) *
+                       static_cast<platform::Int128>(blk.row_count);
+        if (max_pos_sum > static_cast<platform::Int128>(
+                              std::numeric_limits<int64_t>::max())) {
           return false;
         }
       }
       if (meta.min_int < 0) {
-        min_neg_sum += static_cast<__int128>(meta.min_int) *
-                       static_cast<__int128>(blk.row_count);
-        if (min_neg_sum <
-            static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+        min_neg_sum += static_cast<platform::Int128>(meta.min_int) *
+                       static_cast<platform::Int128>(blk.row_count);
+        if (min_neg_sum < static_cast<platform::Int128>(
+                              std::numeric_limits<int64_t>::min())) {
           return false;
         }
       }
@@ -2256,7 +2257,6 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           Stage1BlockFilterMemo* filter_memo_out = nullptr,
           const HavingBucketCertificate* certificate =
               nullptr) -> StatusOr<std::optional<Relation>> {
-    const SelectStatement& stmt = plan_stmt;
     bool plan_any_byte_len = false;
     bool plan_any_distinct = false;
     bool plan_any_varchar_distinct = false;
@@ -2362,8 +2362,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         key_specs[0].kind == ColKeyKind::kUtcTimestampTrunc &&
         plan_having.empty() && !plan_any_distinct &&
         plan_agg_specs.size() == 1 &&
-        plan_agg_specs[0].kind == ColAggKind::kCountStar && stmt.HasLimit() &&
-        plan_order.size() == 1 &&
+        plan_agg_specs[0].kind == ColAggKind::kCountStar &&
+        plan_stmt.HasLimit() && plan_order.size() == 1 &&
         plan_order[0].binding.kind == OutputSlotBinding::Kind::kKey &&
         plan_order[0].binding.index == 0 &&
         plan_order[0].order.KeyCollation() != Collation::kCaseInsensitive &&
@@ -2375,8 +2375,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                              b.kind == OutputSlotBinding::Kind::kConstValue;
                     })) {
       const size_t cap =
-          stmt.Offset() <= std::numeric_limits<size_t>::max() - stmt.Limit()
-              ? stmt.Offset() + stmt.Limit()
+          plan_stmt.Offset() <=
+                  std::numeric_limits<size_t>::max() - plan_stmt.Limit()
+              ? plan_stmt.Offset() + plan_stmt.Limit()
               : std::numeric_limits<size_t>::max();
       // Serial sorted-block cutoff wins when `cap` buckets seal within the
       // first few blocks (`cap <= candidate_blocks * 16` — e.g. ~32 distinct
@@ -2614,13 +2615,15 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     // materializing multi-million-entry hash tables (e.g. TPC-H Q18's 60M-row,
     // 15M-group `lineitem` scan).
     const size_t mono_topk_cap =
-        stmt.HasLimit() ? (stmt.Offset() <= std::numeric_limits<size_t>::max() -
-                                                stmt.Limit()
-                               ? stmt.Offset() + stmt.Limit()
-                               : std::numeric_limits<size_t>::max())
-                        : 0;
-    const bool mono_bounded_topk = stmt.HasLimit() && !plan_order.empty() &&
-                                   mono_topk_cap > 0 && mono_topk_cap <= 4096;
+        plan_stmt.HasLimit()
+            ? (plan_stmt.Offset() <=
+                       std::numeric_limits<size_t>::max() - plan_stmt.Limit()
+                   ? plan_stmt.Offset() + plan_stmt.Limit()
+                   : std::numeric_limits<size_t>::max())
+            : 0;
+    const bool mono_bounded_topk = plan_stmt.HasLimit() &&
+                                   !plan_order.empty() && mono_topk_cap > 0 &&
+                                   mono_topk_cap <= 4096;
     // COUNT(DISTINCT int/date/double) folds per run like any other
     // aggregate (TPC-H Q21's `GROUP BY l_orderkey HAVING COUNT(DISTINCT
     // l_suppkey)` subqueries); the VARCHAR variant interns into the block
@@ -2654,8 +2657,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       std::vector<MonoBlockMeta> mblocks;
       bool blocks_mono = dir_ok;
       bool any_int_sum_risk = false;
-      __int128 pos_int_sum_bound = 0;
-      __int128 neg_int_sum_bound = 0;
+      platform::Int128 pos_int_sum_bound = 0;
+      platform::Int128 neg_int_sum_bound = 0;
       if (blocks_mono) {
         mblocks.reserve(candidate_blocks.size());
         for (const uint32_t bidx : candidate_blocks) {
@@ -2683,18 +2686,20 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 any_int_sum_risk = true;
               } else {
                 if (am.max_int > 0) {
-                  pos_int_sum_bound += static_cast<__int128>(am.max_int) *
-                                       static_cast<__int128>(blk.row_count);
+                  pos_int_sum_bound +=
+                      static_cast<platform::Int128>(am.max_int) *
+                      static_cast<platform::Int128>(blk.row_count);
                 }
                 if (am.min_int < 0) {
-                  neg_int_sum_bound += static_cast<__int128>(am.min_int) *
-                                       static_cast<__int128>(blk.row_count);
+                  neg_int_sum_bound +=
+                      static_cast<platform::Int128>(am.min_int) *
+                      static_cast<platform::Int128>(blk.row_count);
                 }
                 if (pos_int_sum_bound >
-                        static_cast<__int128>(
+                        static_cast<platform::Int128>(
                             std::numeric_limits<int64_t>::max()) ||
                     neg_int_sum_bound <
-                        static_cast<__int128>(
+                        static_cast<platform::Int128>(
                             std::numeric_limits<int64_t>::min())) {
                   any_int_sum_risk = true;
                 }
@@ -2732,8 +2737,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         const bool mono_key_only_minmax_fast =
             plan_emit.size() == 1 &&
             plan_emit[0].kind == OutputSlotBinding::Kind::kKey &&
-            plan_order.empty() && !stmt.HasLimit() && stmt.Offset() == 0 &&
-            plan_having.size() == 1 && plan_having[0].rhs_is_agg &&
+            plan_order.empty() && !plan_stmt.HasLimit() &&
+            plan_stmt.Offset() == 0 && plan_having.size() == 1 &&
+            plan_having[0].rhs_is_agg &&
             (plan_having[0].op == BinaryOperation::kLessThan ||
              plan_having[0].op == BinaryOperation::kEquals) &&
             plan_agg_specs.size() == 2 &&
@@ -3346,7 +3352,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                                cmp_survivors);
               } else {
                 const size_t ecap =
-                    stmt.HasLimit()
+                    plan_stmt.HasLimit()
                         ? std::min(final_survivors.size(), mono_topk_cap)
                         : final_survivors.size();
                 if (ecap < final_survivors.size() &&
@@ -3362,7 +3368,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               }
             }
             size_t emit_count = final_survivors.size();
-            if (stmt.HasLimit()) {
+            if (plan_stmt.HasLimit()) {
               emit_count = std::min(emit_count, mono_topk_cap);
             }
             if (plan_publish_marker && plan_runtime != nullptr) {
@@ -3454,7 +3460,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                                    !grouped_admitted || computed_unadmitted ||
                                    high_key_multi;
     const PartitionedColumnarAggRequest part_req{
-        .stmt = stmt,
+        .stmt = plan_stmt,
         .tlcs = tlcs,
         .qualified_schema = qualified_schema,
         .table_schema = table_schema,
@@ -3632,7 +3638,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     std::vector<std::vector<uint8_t>> direct_seen;
     if (single_int_key && !packed_int32_pair && certificate == nullptr &&
         !plan_any_distinct && plan_having.empty() && plan_order.empty() &&
-        !stmt.HasLimit() && stmt.Offset() == 0 &&
+        !plan_stmt.HasLimit() && plan_stmt.Offset() == 0 &&
         (key_specs[0].kind == ColKeyKind::kColInt64 ||
          key_specs[0].kind == ColKeyKind::kColDate) &&
         !table_schema.GetColumn(key_specs[0].full_col).IsUnsigned() &&
@@ -3924,15 +3930,17 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               // kAvgDouble over non-null INT64: if block values stay safely
               // within exact 53-bit double integer sum, accumulate int64 first!
               const auto& cm = blk_meta.columns[as.full_col];
-              const __int128 max_abs =
+              const platform::Int128 max_abs =
                   cm.has_min_max
-                      ? std::max<__int128>(
-                            cm.min_int < 0 ? -static_cast<__int128>(cm.min_int)
-                                           : static_cast<__int128>(cm.min_int),
-                            cm.max_int < 0 ? -static_cast<__int128>(cm.max_int)
-                                           : static_cast<__int128>(cm.max_int))
-                      : (static_cast<__int128>(1) << 60);
-              if (max_abs * b_rows < (static_cast<__int128>(1) << 52)) {
+                      ? std::max<platform::Int128>(
+                            cm.min_int < 0
+                                ? -static_cast<platform::Int128>(cm.min_int)
+                                : static_cast<platform::Int128>(cm.min_int),
+                            cm.max_int < 0
+                                ? -static_cast<platform::Int128>(cm.max_int)
+                                : static_cast<platform::Int128>(cm.max_int))
+                      : (static_cast<platform::Int128>(1) << 60);
+              if (max_abs * b_rows < (static_cast<platform::Int128>(1) << 52)) {
                 int64_t bsum = 0;
                 for (uint32_t r = 0; r < b_rows; ++r) {
                   bsum += cells[r];
@@ -4717,10 +4725,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                          .gid = UINT32_MAX});
       }
       size_t emit_count = items.size();
-      if (stmt.HasLimit()) {
+      if (plan_stmt.HasLimit()) {
         const size_t cap =
-            stmt.Offset() <= std::numeric_limits<size_t>::max() - stmt.Limit()
-                ? stmt.Offset() + stmt.Limit()
+            plan_stmt.Offset() <=
+                    std::numeric_limits<size_t>::max() - plan_stmt.Limit()
+                ? plan_stmt.Offset() + plan_stmt.Limit()
                 : std::numeric_limits<size_t>::max();
         emit_count = std::min(emit_count, cap);
       }
@@ -4988,13 +4997,14 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       return std::tie(probe.shard, probe.gid) < std::tie(row.shard, row.gid);
     };
 
-    const bool bounded_topk = stmt.HasLimit() && !plan_order.empty();
+    const bool bounded_topk = plan_stmt.HasLimit() && !plan_order.empty();
     const size_t topk_cap =
-        stmt.HasLimit() ? (stmt.Offset() <= std::numeric_limits<size_t>::max() -
-                                                stmt.Limit()
-                               ? stmt.Offset() + stmt.Limit()
-                               : std::numeric_limits<size_t>::max())
-                        : 0;
+        plan_stmt.HasLimit()
+            ? (plan_stmt.Offset() <=
+                       std::numeric_limits<size_t>::max() - plan_stmt.Limit()
+                   ? plan_stmt.Offset() + plan_stmt.Limit()
+                   : std::numeric_limits<size_t>::max())
+            : 0;
 
     std::vector<uint8_t> needed_agg_before_emit(plan_agg_specs.size(), 0);
     for (const PositionalHaving& clause : plan_having) {
@@ -5269,7 +5279,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                              .order_offset = offset});
         } else {
           out_vec.push_back({.shard = static_cast<uint32_t>(s), .gid = g});
-          if (stmt.HasLimit() && out_vec.size() >= topk_cap) {
+          if (plan_stmt.HasLimit() && out_vec.size() >= topk_cap) {
             break;
           }
         }
@@ -5325,7 +5335,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     }
 
     size_t emit_count = survivors.size();
-    if (stmt.HasLimit()) {
+    if (plan_stmt.HasLimit()) {
       emit_count = std::min(emit_count, topk_cap);
     }
     if (!plan_order.empty() && !survivors.empty()) {
@@ -6156,7 +6166,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 p2_blocks.size() >= 512 &&
                 tlcs->DictionaryKind(km.phys_specs[0].full_col) !=
                     TlcsDictKind::kCompleteNarrow &&
-                static_cast<__int128>(win_p0_max) - win_p0_min >= (1 << 20);
+                static_cast<platform::Int128>(win_p0_max) - win_p0_min >=
+                    (1 << 20);
             std::array<uint64_t, 64> key_fence{};
             const auto fence_bit = [](int64_t value) {
               const auto bits = static_cast<uint64_t>(value);
@@ -6534,10 +6545,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                         const uint64_t cnt = wc[c];
                         const uint64_t len = vch->dict->StringEntryAt(c).size();
                         if (ls.kind == ColAggKind::kSumByteLen) {
-                          const __int128 prod = static_cast<__int128>(cnt) *
-                                                static_cast<__int128>(len);
-                          const __int128 next =
-                              static_cast<__int128>(st.int_val) + prod;
+                          const platform::Int128 prod =
+                              static_cast<platform::Int128>(cnt) *
+                              static_cast<platform::Int128>(len);
+                          const platform::Int128 next =
+                              static_cast<platform::Int128>(st.int_val) + prod;
                           if (next > std::numeric_limits<int64_t>::max()) {
                             p2_status[tid] =
                                 StatusError(StatusCode::kIsInfinity,

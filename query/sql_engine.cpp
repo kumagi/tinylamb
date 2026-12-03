@@ -570,125 +570,7 @@ bool CanUseDecorrelatedSubqueryOptimizer(const SelectStatement& statement) {
     return false;
   }
 
-  bool found_correlated = false;
-  for (const Expression& conjunct : SplitConjuncts(statement.WhereClause())) {
-    if (!conjunct || conjunct->Type() != TypeTag::kQueryExp) {
-      if (ContainsQueryExpression(conjunct)) {
-        return false;
-      }
-      continue;
-    }
-    const QueryExpression& query = conjunct->AsQueryExpression();
-    // Non-equality quantifiers are not membership tests; the keyed
-    // semi/anti rewrite cannot express them (see TryDecorrelate), so the
-    // statement stays on the scope-aware relational evaluator.
-    if (query.Mode() != QuantifierMode::kIn &&
-        (query.Mode() != QuantifierMode::kAny ||
-         query.Op() != BinaryOperation::kEquals)) {
-      return false;
-    }
-    if (query.Query() == nullptr ||
-        (!query.Exists() && query.Test() == nullptr) ||
-        query.Query()->Sources().size() != 1 ||
-        query.Query()->Sources()[0].query ||
-        query.Query()->Sources()[0].unnest ||
-        query.Query()->Sources()[0].sample.has_value() ||
-        query.Query()->Sources()[0].join_condition ||
-        !query.Query()->GroupBy().empty() || query.Query()->Having() ||
-        query.Query()->Qualify() || query.Query()->HasLimit() ||
-        query.Query()->Offset() != 0 || query.Query()->Distinct() ||
-        ContainsQueryExpression(query.Query()->WhereClause())) {
-      return false;
-    }
-    const SelectSource& inner_source = query.Query()->Sources()[0];
-    std::unordered_set<std::string> inner_names{inner_source.table};
-    if (!inner_source.alias.empty()) {
-      inner_names.insert(inner_source.alias);
-    }
-    if (inner_source.table.empty()) {
-      return false;
-    }
-    for (const Expression& inner_conjunct :
-         SplitConjuncts(query.Query()->WhereClause())) {
-      bool references_outer = false;
-      for (const ColumnName& column : inner_conjunct->TouchedColumns()) {
-        if (!column.schema.empty() && outer_names.contains(column.schema) &&
-            !inner_names.contains(column.schema)) {
-          references_outer = true;
-          break;
-        }
-      }
-      if (!references_outer) {
-        continue;
-      }
-      // Mirror TryDecorrelate: a NOT IN whose subquery carries its own
-      // correlation equality has tuple-valued UNKNOWN semantics the
-      // null-aware anti join does not model, so the optimizer keeps that
-      // conjunct as a plain filter -- which has no subquery evaluation
-      // context and fails at run time ("query expression requires
-      // relational evaluation").  Keep the statement on the scope-aware
-      // relational evaluator instead.
-      if (!query.Exists() && query.Negated()) {
-        return false;
-      }
-      // The QueryData decorrelator intentionally accepts only column-to-column
-      // equality keys. Expressions such as `outer.k + 1 = inner.k` must stay
-      // on the scope-aware evaluator rather than becoming a residual filter
-      // with no evaluation context.
-      if (inner_conjunct->Type() != TypeTag::kBinaryExp ||
-          inner_conjunct->AsBinaryExpression().Op() !=
-              BinaryOperation::kEquals ||
-          inner_conjunct->AsBinaryExpression().Left()->Type() !=
-              TypeTag::kColumnValue ||
-          inner_conjunct->AsBinaryExpression().Right()->Type() !=
-              TypeTag::kColumnValue) {
-        return false;
-      }
-      // ...and the key must cross the scopes: exactly one operand outer.
-      // An outer-only equality (`x.a = x.b` inside the subquery) is rejected
-      // by TryDecorrelate and would otherwise be stranded on a context-free
-      // physical filter.
-      const auto is_outer = [&](const Expression& operand) {
-        const ColumnName& column = operand->AsColumnValue().GetColumnName();
-        return !column.schema.empty() && outer_names.contains(column.schema) &&
-               !inner_names.contains(column.schema);
-      };
-      if (is_outer(inner_conjunct->AsBinaryExpression().Left()) ==
-          is_outer(inner_conjunct->AsBinaryExpression().Right())) {
-        return false;
-      }
-    }
-    bool correlated = false;
-    for (const ColumnName& column :
-         query.Query()->WhereClause()
-             ? query.Query()->WhereClause()->TouchedColumns()
-             : std::unordered_set<ColumnName>{}) {
-      if (!column.schema.empty() && outer_names.contains(column.schema) &&
-          !inner_names.contains(column.schema)) {
-        correlated = true;
-      }
-    }
-    // The keyed semi/anti rewrite probes with a single column. A composite
-    // test (the deferred struct a row-value `(a, b) IN (...)` lowers to)
-    // cannot become a probe key; declaring such a conjunct correlated here
-    // would strand it on a context-free physical filter, so the statement
-    // stays on the scope-aware relational evaluator.
-    if (!query.Exists() && query.Test()->Type() != TypeTag::kColumnValue) {
-      return false;
-    }
-    if (!query.Exists()) {
-      const ColumnName& test_column =
-          query.Test()->AsColumnValue().GetColumnName();
-      correlated = correlated || (!test_column.schema.empty() &&
-                                  outer_names.contains(test_column.schema) &&
-                                  !inner_names.contains(test_column.schema));
-    }
-    if (!correlated) {
-      return false;
-    }
-    found_correlated = true;
-  }
-  return found_correlated;
+  return CanDecorrelateWhereClause(statement.WhereClause(), outer_names);
 }
 
 // Post-rewrite routing predicate (M4/M5/M6): whether the CURRENT statement
@@ -1508,6 +1390,130 @@ std::optional<Executor> ServeCompiledSelect(TransactionContext& ctx,
 
 Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan) {
   return std::make_shared<RetainedExecutor>(std::move(executor), plan);
+}
+
+bool CanDecorrelateWhereClause(
+    const Expression& where_clause,
+    const std::unordered_set<std::string>& outer_names) {
+  bool found_correlated = false;
+  for (const Expression& conjunct : SplitConjuncts(where_clause)) {
+    if (!conjunct || conjunct->Type() != TypeTag::kQueryExp) {
+      if (ContainsQueryExpression(conjunct)) {
+        return false;
+      }
+      continue;
+    }
+    const QueryExpression& query = conjunct->AsQueryExpression();
+    // Non-equality quantifiers are not membership tests; the keyed
+    // semi/anti rewrite cannot express them (see TryDecorrelate), so the
+    // statement stays on the scope-aware relational evaluator.
+    if (query.Mode() != QuantifierMode::kIn &&
+        (query.Mode() != QuantifierMode::kAny ||
+         query.Op() != BinaryOperation::kEquals)) {
+      return false;
+    }
+    if (query.Query() == nullptr ||
+        (!query.Exists() && query.Test() == nullptr) ||
+        query.Query()->Sources().size() != 1 ||
+        query.Query()->Sources()[0].query ||
+        query.Query()->Sources()[0].unnest ||
+        query.Query()->Sources()[0].sample.has_value() ||
+        query.Query()->Sources()[0].join_condition ||
+        !query.Query()->GroupBy().empty() || query.Query()->Having() ||
+        query.Query()->Qualify() || query.Query()->HasLimit() ||
+        query.Query()->Offset() != 0 || query.Query()->Distinct() ||
+        ContainsQueryExpression(query.Query()->WhereClause())) {
+      return false;
+    }
+    const SelectSource& inner_source = query.Query()->Sources()[0];
+    std::unordered_set<std::string> inner_names{inner_source.table};
+    if (!inner_source.alias.empty()) {
+      inner_names.insert(inner_source.alias);
+    }
+    if (inner_source.table.empty()) {
+      return false;
+    }
+    for (const Expression& inner_conjunct :
+         SplitConjuncts(query.Query()->WhereClause())) {
+      bool references_outer = false;
+      for (const ColumnName& column : inner_conjunct->TouchedColumns()) {
+        if (!column.schema.empty() && outer_names.contains(column.schema) &&
+            !inner_names.contains(column.schema)) {
+          references_outer = true;
+          break;
+        }
+      }
+      if (!references_outer) {
+        continue;
+      }
+      // Mirror TryDecorrelate: a NOT IN whose subquery carries its own
+      // correlation equality has tuple-valued UNKNOWN semantics the
+      // null-aware anti join does not model, so the optimizer keeps that
+      // conjunct as a plain filter -- which has no subquery evaluation
+      // context and fails at run time ("query expression requires
+      // relational evaluation").  Keep the statement on the scope-aware
+      // relational evaluator instead.
+      if (!query.Exists() && query.Negated()) {
+        return false;
+      }
+      // The QueryData decorrelator intentionally accepts only column-to-column
+      // equality keys. Expressions such as `outer.k + 1 = inner.k` must stay
+      // on the scope-aware evaluator rather than becoming a residual filter
+      // with no evaluation context.
+      if (inner_conjunct->Type() != TypeTag::kBinaryExp ||
+          inner_conjunct->AsBinaryExpression().Op() !=
+              BinaryOperation::kEquals ||
+          inner_conjunct->AsBinaryExpression().Left()->Type() !=
+              TypeTag::kColumnValue ||
+          inner_conjunct->AsBinaryExpression().Right()->Type() !=
+              TypeTag::kColumnValue) {
+        return false;
+      }
+      // ...and the key must cross the scopes: exactly one operand outer.
+      // An outer-only equality (`x.a = x.b` inside the subquery) is rejected
+      // by TryDecorrelate and would otherwise be stranded on a context-free
+      // physical filter.
+      const auto is_outer = [&](const Expression& operand) {
+        const ColumnName& column = operand->AsColumnValue().GetColumnName();
+        return !column.schema.empty() && outer_names.contains(column.schema) &&
+               !inner_names.contains(column.schema);
+      };
+      if (is_outer(inner_conjunct->AsBinaryExpression().Left()) ==
+          is_outer(inner_conjunct->AsBinaryExpression().Right())) {
+        return false;
+      }
+    }
+    bool correlated = false;
+    for (const ColumnName& column :
+         query.Query()->WhereClause()
+             ? query.Query()->WhereClause()->TouchedColumns()
+             : std::unordered_set<ColumnName>{}) {
+      if (!column.schema.empty() && outer_names.contains(column.schema) &&
+          !inner_names.contains(column.schema)) {
+        correlated = true;
+      }
+    }
+    // The keyed semi/anti rewrite probes with a single column. A composite
+    // test (the deferred struct a row-value `(a, b) IN (...)` lowers to)
+    // cannot become a probe key; declaring such a conjunct correlated here
+    // would strand it on a context-free physical filter, so the statement
+    // stays on the scope-aware relational evaluator.
+    if (!query.Exists() && query.Test()->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    if (!query.Exists()) {
+      const ColumnName& test_column =
+          query.Test()->AsColumnValue().GetColumnName();
+      correlated = correlated || (!test_column.schema.empty() &&
+                                  outer_names.contains(test_column.schema) &&
+                                  !inner_names.contains(test_column.schema));
+    }
+    if (!correlated) {
+      return false;
+    }
+    found_correlated = true;
+  }
+  return found_correlated;
 }
 
 namespace {
@@ -2823,15 +2829,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           opt_rel.HasValue() && opt_rel.Value() ? opt_rel.Value() : core_plan;
       ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
                        TryLowerGroupedStatementToPipeline(
-                           *statement, core_plan, ctx,
-                           [explain_target]() {
-                             std::ostringstream oss;
-                             if (explain_target != nullptr) {
-                               explain_target->Dump(oss, 0);
-                             }
-                             return oss.str();
-                           },
-                           substitute_aliases));
+                           *statement, core_plan, ctx, {}, substitute_aliases));
       if (grouped_graph.has_value()) {
         Executor exec =
             std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));

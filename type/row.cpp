@@ -17,6 +17,7 @@
 #include "type/row.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -133,6 +134,10 @@ StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
       if (columns[i].IsInterval() && !values_[i].IsNull()) {
         values_[i].SetInterval();
       }
+      if (columns[i].GetCollation() != 0 &&
+          values_[i].type == ValueType::kVarChar && !values_[i].IsNull()) {
+        values_[i].SetCollation(columns[i].GetCollation());
+      }
     }
   } else {
     for (slot_t i = 0; i < count; ++i) {
@@ -147,6 +152,10 @@ StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
       }
       if (columns[i].IsInterval() && !values_[i].IsNull()) {
         values_[i].SetInterval();
+      }
+      if (columns[i].GetCollation() != 0 &&
+          values_[i].type == ValueType::kVarChar && !values_[i].IsNull()) {
+        values_[i].SetCollation(columns[i].GetCollation());
       }
     }
   }
@@ -222,7 +231,11 @@ StatusOr<size_t> Row::TryDeserializeProjected(
           [[likely]] {
         uint64_t bits = 0;
         src += DeserializeU64(src, &bits);
-        value.value.int_value = static_cast<int64_t>(bits);
+        if (type == ValueType::kDouble) {
+          value.value.double_value = std::bit_cast<double>(bits);
+        } else {
+          value.value.int_value = static_cast<int64_t>(bits);
+        }
         value.type = type;
         value.SetCollation(0);
         src += fixed - sizeof(int64_t);
@@ -238,6 +251,10 @@ StatusOr<size_t> Row::TryDeserializeProjected(
       }
       if (schema_columns[i].IsInterval() && !value.IsNull()) {
         value.SetInterval();
+      }
+      if (schema_columns[i].GetCollation() != 0 &&
+          value.type == ValueType::kVarChar && !value.IsNull()) {
+        value.SetCollation(schema_columns[i].GetCollation());
       }
       ++projection;
     } else {
@@ -262,7 +279,11 @@ StatusOr<size_t> Row::TryDeserializeProjected(
           [[likely]] {
         uint64_t bits = 0;
         src += DeserializeU64(src, &bits);
-        value.value.int_value = static_cast<int64_t>(bits);
+        if (type == ValueType::kDouble) {
+          value.value.double_value = std::bit_cast<double>(bits);
+        } else {
+          value.value.int_value = static_cast<int64_t>(bits);
+        }
         value.type = type;
         value.SetCollation(0);
         src += fixed - sizeof(int64_t);
@@ -278,6 +299,10 @@ StatusOr<size_t> Row::TryDeserializeProjected(
       }
       if (schema_columns[i].IsInterval() && !value.IsNull()) {
         value.SetInterval();
+      }
+      if (schema_columns[i].GetCollation() != 0 &&
+          value.type == ValueType::kVarChar && !value.IsNull()) {
+        value.SetCollation(schema_columns[i].GetCollation());
       }
       ++projection;
     } else {
@@ -464,6 +489,15 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
   // null bitmap has every cell present, so the kept slots also sit at
   // constant payload offsets (independent loads instead of a cursor chain).
   if (plan.all_fixed && !plan.has_unsigned) {
+    const auto assign_fixed = [](Value& dst, ValueType vt, uint64_t bits) {
+      if (vt == ValueType::kDouble) {
+        dst.value.double_value = std::bit_cast<double>(bits);
+      } else {
+        dst.value.int_value = static_cast<int64_t>(bits);
+      }
+      dst.type = vt;
+      dst.SetCollation(0);
+    };
     Value* const out = values_.data();
     if (!has_null) [[likely]] {
       if (kept_count == plan.stored_count) {
@@ -471,9 +505,7 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
           uint64_t bits = 0;
           std::memcpy(&bits, src, sizeof(bits));
           src += sizeof(bits);
-          out[i].value.int_value = static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
-          out[i].type = types[i];
-          out[i].SetCollation(0);
+          assign_fixed(out[i], types[i], TINYLAMB_BSWAP64(bits));
         }
       } else {
         const char* const payload = src;
@@ -484,10 +516,7 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
           }
           uint64_t bits = 0;
           std::memcpy(&bits, payload + (i * sizeof(bits)), sizeof(bits));
-          out[slot].value.int_value =
-              static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
-          out[slot].type = types[i];
-          out[slot].SetCollation(0);
+          assign_fixed(out[slot], types[i], TINYLAMB_BSWAP64(bits));
         }
         src = payload + (static_cast<size_t>(count) * sizeof(uint64_t));
       }
@@ -508,10 +537,7 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
       std::memcpy(&bits, src, sizeof(bits));
       src += sizeof(bits);
       if (slot != RowDecodePlan::kNoSlot) {
-        out[slot].value.int_value =
-            static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
-        out[slot].type = types[i];
-        out[slot].SetCollation(0);
+        assign_fixed(out[slot], types[i], TINYLAMB_BSWAP64(bits));
       }
     }
     return static_cast<size_t>(src - original_offset);

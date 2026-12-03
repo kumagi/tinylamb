@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include "common/crc32c.hpp"
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -521,6 +523,588 @@ TEST(LogRecordDumpTest, RendersTypeNameAndSuppressesSentinelLocation) {
       static_cast<LogType>(
           200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
   EXPECT_EQ(oss.str(), "{prev:5 txn:6 type:kInvalid}");
+
+  for (const LogRecord& rec : {
+           LogRecord::CommitLogRecord(1, 2),
+           LogRecord::AbortLogRecord(1, 2),
+           LogRecord::BeginCheckpointLogRecord(),
+           LogRecord(0, 0, LogType::kEndCheckpoint),
+           LogRecord::AllocatePageLogRecord(1, 2, 10, PageType::kRowPage),
+           LogRecord::DestroyPageLogRecord(1, 2, 10),
+           LogRecord::CompensateUpdatingLogRecord(1, 2, 10, 1, "r"),
+           LogRecord::DeletingLogRecord(1, 2, 10, 1, "u"),
+           LogRecord::SetRowPageNextLogRecord(1, 2, 10, 11, 0),
+           LogRecord::SetRowPagePrevLogRecord(1, 2, 10, 9, 0),
+           LogRecord::LsmPutLogRecord(1, 2, 5, "k", "v", "", false),
+           LogRecord::LsmDeleteLogRecord(1, 2, 5, "k", "v"),
+           LogRecord::LsmDestroyLogRecord(1, 2, 5),
+       }) {
+    std::ostringstream rec_oss;
+    rec_oss << rec;
+    EXPECT_FALSE(rec_oss.str().empty());
+  }
+}
+
+TEST_F(RecoveryManagerTest,
+       MissingWalAndNonEmptySnapshotAreRejectedOrAccepted) {
+  const std::string prefix = "missing_wal_test-" + RandomString();
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), 4096);
+    TransactionManager tm(pm.get(), nullptr, &rm);
+    EXPECT_EQ(rm.RecoverFrom(0, &tm), Status::kSuccess);
+
+    {
+      std::ofstream out(prefix + ".db", std::ios::binary | std::ios::trunc);
+      out << "non_empty_snapshot";
+    }
+    EXPECT_EQ(rm.RecoverFrom(0, &tm), Status::kCorrupt);
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+}
+
+TEST_F(RecoveryManagerTest, ZeroSegmentSizeAndCorruptMetaRejectOperations) {
+  const std::string prefix = "rm_err_test-" + RandomString();
+  auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  RecoveryManager zero_rm(prefix + ".log", pm->GetPool(), 0);
+  TransactionManager tm(pm.get(), nullptr, &zero_rm);
+
+  EXPECT_EQ(zero_rm.RecoverFrom(0, &tm), Status::kInvalidArgument);
+  EXPECT_EQ(zero_rm.LogStart(), 0U);
+  EXPECT_FALSE(zero_rm.LogEndStatus().HasValue());
+  LogRecord unused_rec;
+  EXPECT_FALSE(zero_rm.ReadLog(0, &unused_rec));
+  EXPECT_EQ(zero_rm.ValidLogEnd(0), 0U);
+  std::ostringstream rm_oss;
+  rm_oss << zero_rm;
+  EXPECT_NE(rm_oss.str().find("RecoveryManager("), std::string::npos);
+
+  {
+    std::ofstream bad_meta(Logger::SegmentMetadataPath(prefix + ".log"),
+                           std::ios::binary | std::ios::trunc);
+    bad_meta << "CORRUPT_META_BYTES";
+  }
+  RecoveryManager bad_meta_rm(prefix + ".log", pm->GetPool(), 4096);
+  EXPECT_EQ(bad_meta_rm.LogStart(), 0U);
+  EXPECT_FALSE(bad_meta_rm.LogEndStatus().HasValue());
+  EXPECT_EQ(bad_meta_rm.RecoverFrom(0, &tm), Status::kCorrupt);
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest, SegmentFdCacheEvictsOldestAcrossManySegments) {
+  const std::string prefix = "rm_fdcache-" + RandomString();
+  constexpr size_t kSeg = 1024;
+  auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  auto logger = Logger::Create(prefix + ".log", 64, 1, kSeg, true).MoveValue();
+  std::vector<lsn_t> lsns;
+  for (int i = 0; i < 40; ++i) {
+    LogRecord rec =
+        LogRecord::InsertingLogRecord(0, 1, 1, i, std::string(320, 'x'));
+    ASSIGN_OR_ASSERT_FAIL(lsn_t, lsn, logger->AddLog(rec.Serialize()));
+    lsns.push_back(lsn);
+  }
+  ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+  logger.reset();
+
+  RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+  EXPECT_NE(rm.DebugReadStatusFor(lsns.back() + 100000), 0U);
+  for (const lsn_t lsn : lsns) {
+    LogRecord out;
+    ASSERT_TRUE(rm.ReadLog(lsn, &out));
+  }
+  LogRecord first_again;
+  ASSERT_TRUE(rm.ReadLog(lsns.front(), &first_again));
+
+  lsn_t next_lsn = 0;
+  LogRecord fwd;
+  EXPECT_EQ(rm.ReadWalRecordForward(lsns.front(), &fwd, &next_lsn),
+            RecoveryManager::WalScanStep::kRecord);
+  EXPECT_EQ(next_lsn, lsns.front() + fwd.Size());
+
+  // Advance through records to hit a fixed-segment pre-roll padding skip.
+  bool saw_padding_skip = false;
+  lsn_t cursor = 0;
+  for (int steps = 0; steps < 64; ++steps) {
+    lsn_t step_next = 0;
+    LogRecord step_rec;
+    const auto step = rm.ReadWalRecordForward(cursor, &step_rec, &step_next);
+    if (step == RecoveryManager::WalScanStep::kPaddingSkip) {
+      saw_padding_skip = true;
+      EXPECT_GT(step_next, cursor);
+      break;
+    }
+    if (step != RecoveryManager::WalScanStep::kRecord) {
+      break;
+    }
+    cursor = step_next;
+  }
+  EXPECT_TRUE(saw_padding_skip);
+
+  const auto log_end = rm.LogEndStatus();
+  ASSERT_TRUE(log_end.HasValue());
+  EXPECT_EQ(rm.ReadWalRecordForward(log_end.Value() + 1024, &fwd, &next_lsn),
+            RecoveryManager::WalScanStep::kUnavailable);
+  EXPECT_EQ(rm.ValidLogEnd(0), log_end.Value());
+
+  // Overwrite middle bytes in segment 0 with junk and confirm kCorrupt step.
+  {
+    std::fstream seg0(Logger::SegmentPath(prefix + ".log", 0),
+                      std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(seg0.good());
+    seg0.seekp(static_cast<std::streamoff>(lsns[1]));
+    const std::string garbage(16, '\x7f');
+    seg0.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+  }
+  RecoveryManager corrupt_rm(prefix + ".log", pm->GetPool(), kSeg);
+  EXPECT_EQ(corrupt_rm.ReadWalRecordForward(lsns[1], &fwd, &next_lsn),
+            RecoveryManager::WalScanStep::kCorrupt);
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest, MultiSegmentSpanningRecordAndDestroyLogRecovery) {
+  const std::string prefix = "rm_multiseg-" + RandomString();
+  constexpr size_t kSeg = 512;
+  page_id_t pid1 = 0;
+  page_id_t pid2 = 0;
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 128, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    Transaction t1 = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p1,
+                          pm->AllocateNewPage(t1, PageType::kRowPage));
+    pid1 = p1->PageID();
+    ASSERT_TRUE(p1->Insert(t1, std::string(20, 'a')).HasValue());
+    p1.PageUnlock();
+    // Verify oversized record exceeds segment_size, then append records that
+    // roll across multiple 512-byte segments via pre-roll padding.
+    EXPECT_EQ(t1.InsertLog(pid1, 0, std::string(1100, 'z')).GetStatus(),
+              Status::kTooBigData);
+    for (int k = 0; k < 4; ++k) {
+      ASSERT_TRUE(t1.InsertLog(pid1, 0, std::string(300, 'a' + k)).HasValue());
+    }
+    ASSERT_SUCCESS(t1.PreCommit());
+
+    Transaction t2 = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p2,
+                          pm->AllocateNewPage(t2, PageType::kRowPage));
+    pid2 = p2->PageID();
+    Page* raw_p2 = &*p2;
+    p2.PageReleaseLatch();
+    ASSERT_SUCCESS(pm->DestroyPage(t2, raw_p2));
+    ASSERT_SUCCESS(t2.PreCommit());
+    EXPECT_GT(pid2, 0U);
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+  }
+
+  auto pm2 = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  RecoveryManager rm2(prefix + ".log", pm2->GetPool(), kSeg);
+  TransactionManager tm2(pm2.get(), nullptr, &rm2);
+  ASSERT_SUCCESS(rm2.RecoverFrom(0, &tm2));
+
+  // Verify legacy log migration to segmented log via Logger::Create.
+  const std::string leg_prefix = "rm_legacy_mig-" + RandomString();
+  {
+    auto leg_log =
+        Logger::Create(leg_prefix + ".log", 64, 1, 2048, false).MoveValue();
+    ASSERT_TRUE(leg_log->AddLog(LogRecord::CommitLogRecord(0, 1).Serialize())
+                    .HasValue());
+    ASSERT_SUCCESS(leg_log->Finish());
+  }
+  std::ignore = std::remove(
+      Logger::SegmentMetadataPath(leg_prefix + ".log").string().c_str());
+  {
+    auto reopened =
+        Logger::Create(leg_prefix + ".log", 64, 1, 512, false).MoveValue();
+    EXPECT_GE(reopened->BufferedLSN(), 0U);
+    EXPECT_NE(reopened->TruncateTo(reopened->BufferedLSN() + 100),
+              Status::kSuccess);
+    EXPECT_FALSE(reopened->ConfirmRecoveryEnd(0));
+    ASSERT_SUCCESS(reopened->Finish());
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+  RemoveLogAndSegments(leg_prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest, TornTailRejectionAndLoggerTruncationRepair) {
+  const std::string prefix = "rm_torn_repair-" + RandomString();
+  constexpr size_t kSeg = 2048;
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 512, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    Transaction tx = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                          pm->AllocateNewPage(tx, PageType::kRowPage));
+    p.PageUnlock();
+    ASSERT_SUCCESS(tx.PreCommit());
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    EXPECT_TRUE(logger->Finish().ok());
+  }
+
+  {
+    std::ofstream app(prefix + ".log", std::ios::binary | std::ios::app);
+    ASSERT_TRUE(app.good());
+    const std::string garbage(40, '\x5a');
+    app.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+  }
+
+  RecoveryManager::SetTornTailTruncationAllowed(false);
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    TransactionManager tm(pm.get(), nullptr, &rm);
+    EXPECT_EQ(rm.RecoverFrom(0, &tm), Status::kCorrupt);
+  }
+
+  RecoveryManager::SetTornTailTruncationAllowed(true);
+  struct ResetTornFlag {
+    ~ResetTornFlag() { RecoveryManager::SetTornTailTruncationAllowed(false); }
+  } reset_flag;
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    TransactionManager tm(pm.get(), nullptr, &rm);
+    EXPECT_EQ(rm.RecoverFrom(0, &tm), Status::kCorrupt);
+  }
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 512, 1, kSeg, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &tm));
+    EXPECT_TRUE(rm.RecoveryTornTailTruncated());
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest, RejectsInvalidCheckpointAnchorsAndSuspectTornTail) {
+  const std::string prefix = "recovery_anchor_test-" + RandomString();
+  constexpr size_t kSeg = 256;
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 512, 1, kSeg, false).MoveValue();
+    ASSERT_SUCCESS(logger->Finish());
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    TransactionManager tm(pm.get(), nullptr, &rm);
+
+    EXPECT_EQ(rm.RecoverFrom(16, &tm), Status::kCorrupt);
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 512, 1, kSeg, false).MoveValue();
+    lsn_t end_lsn = 0;
+    {
+      TransactionManager tm(pm.get(), logger.get(), nullptr);
+      Transaction t = tm.Begin();
+      for (int i = 0; i < 6; ++i) {
+        ASSERT_SUCCESS(t.InsertLog(1, i, std::string(40, 'r')).GetStatus());
+      }
+      ASSERT_SUCCESS(t.PreCommit());
+      end_lsn = logger->BufferedLSN();
+      ASSERT_SUCCESS(logger->WaitForDurable(end_lsn));
+    }
+    logger->AdviseOldBytesDurable(kSeg);
+    ASSERT_GE(logger->RecycleUpTo(kSeg), 1U);
+    ASSERT_SUCCESS(logger->Finish());
+    logger.reset();
+
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    TransactionManager rec_tm(pm.get(), nullptr, &rm);
+    EXPECT_EQ(rm.RecoverFrom(0, &rec_tm), Status::kCorrupt);
+    EXPECT_EQ(rm.RecoverFrom(1, &rec_tm), Status::kCorrupt);
+    EXPECT_EQ(rm.RecoverFrom(end_lsn + 64, &rec_tm), Status::kCorrupt);
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(prefix + ".log", 512, 1, kSeg, false).MoveValue();
+    {
+      TransactionManager tm(pm.get(), logger.get(), nullptr);
+      Transaction t = tm.Begin();
+      ASSERT_SUCCESS(t.InsertLog(1, 0, "seed").GetStatus());
+      ASSERT_SUCCESS(t.PreCommit());
+      ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    }
+    ASSERT_SUCCESS(logger->Finish());
+    logger.reset();
+
+    // Craft a short-header torn record whose trailing bytes hide another
+    // valid LogRecord, forcing ClassifyTailDamage to classify kSuspect.
+    const LogRecord hidden = LogRecord::BeginCheckpointLogRecord();
+    const std::string hidden_bytes = hidden.Serialize();
+    LogRecord big =
+        LogRecord::InsertingLogRecord(0, 1, 1, 0, std::string(80, 't'));
+    const std::string big_bytes = big.Serialize();
+    {
+      std::ofstream app(prefix + ".log", std::ios::binary | std::ios::app);
+      ASSERT_TRUE(app.good());
+      app.write(big_bytes.data(), 12);
+      app.write(hidden_bytes.data(),
+                static_cast<std::streamsize>(hidden_bytes.size()));
+    }
+
+    RecoveryManager::SetTornTailTruncationAllowed(true);
+    struct ResetTornFlag {
+      ~ResetTornFlag() { RecoveryManager::SetTornTailTruncationAllowed(false); }
+    } reset_flag;
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
+    TransactionManager rec_tm(pm.get(), nullptr, &rm);
+    EXPECT_EQ(rm.RecoverFrom(0, &rec_tm), Status::kCorrupt);
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest,
+       RejectsTruncatedCrcValidRecordsAndUsesEmergencyRecoveryBudget) {
+  auto resign_crc = [](std::string buf) {
+    const auto total = static_cast<uint32_t>(buf.size());
+    std::memcpy(buf.data() + 4, &total, sizeof(total));
+    const uint32_t crc = Crc32C(buf.data(), buf.size() - sizeof(uint32_t));
+    std::memcpy(buf.data() + buf.size() - sizeof(uint32_t), &crc, sizeof(crc));
+    return buf;
+  };
+
+  const std::vector<LogRecord> samples = {
+      LogRecord::AllocatePageLogRecord(0, 1, 2, PageType::kRowPage),
+      LogRecord::SetRowPageNextLogRecord(0, 1, 2, 3, 4),
+      LogRecord::InsertingLogRecord(0, 1, 2, 3, "redo"),
+      LogRecord::DeletingLogRecord(0, 1, 2, 3, "undo"),
+      LogRecord::UpdatingLogRecord(0, 1, 2, 3, "redo", "undo"),
+      LogRecord::LsmPutLogRecord(0, 1, 2, "key", "val", "prev", true),
+      LogRecord::LsmDeleteLogRecord(0, 1, 2, "key", "prev"),
+  };
+  for (const LogRecord& sample : samples) {
+    const std::string valid = sample.Serialize();
+    const size_t body_len = valid.size() - sizeof(uint32_t);
+    for (size_t trunc_len = 8; trunc_len < body_len; ++trunc_len) {
+      std::string malformed = valid.substr(0, trunc_len);
+      malformed.append(sizeof(uint32_t), '\0');
+      malformed = resign_crc(std::move(malformed));
+      LogRecord parsed;
+      EXPECT_EQ(parsed.Deserialize(malformed.data(), malformed.size()), 0U);
+    }
+  }
+
+  const std::string base_begin = LogRecord::BeginLogRecord(0, 1).Serialize();
+  ASSERT_GE(base_begin.size(), 10U);
+  {
+    std::string bad_zero = base_begin;
+    bad_zero[bad_zero.size() - 6] = 0;
+    LogRecord parsed;
+    EXPECT_EQ(parsed.Deserialize(resign_crc(bad_zero).data(), bad_zero.size()),
+              0U);
+  }
+  {
+    std::string bad_high = base_begin;
+    bad_high[bad_high.size() - 6] = 99;
+    LogRecord parsed;
+    EXPECT_EQ(parsed.Deserialize(resign_crc(bad_high).data(), bad_high.size()),
+              0U);
+  }
+  {
+    std::string bad_flags = base_begin;
+    bad_flags[bad_flags.size() - 5] = 0x10;
+    LogRecord parsed;
+    EXPECT_EQ(
+        parsed.Deserialize(resign_crc(bad_flags).data(), bad_flags.size()), 0U);
+  }
+  {
+    std::string trailing = base_begin.substr(0, base_begin.size() - 4);
+    trailing.push_back('\x01');
+    trailing.append(sizeof(uint32_t), '\0');
+    trailing = resign_crc(std::move(trailing));
+    LogRecord parsed;
+    EXPECT_EQ(parsed.Deserialize(trailing.data(), trailing.size()), 0U);
+  }
+
+  const std::string prefix = "rm_emerg-" + RandomString();
+  page_id_t destroyed_pid = 0;
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger = Logger::Create(prefix + ".log").MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+    Transaction t1 = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p1,
+                          pm->AllocateNewPage(t1, PageType::kRowPage));
+    destroyed_pid = p1->PageID();
+    ASSERT_TRUE(p1->Insert(t1, "row").HasValue());
+    p1.PageUnlock();
+    ASSERT_SUCCESS(
+        t1.DestroyPageLog(destroyed_pid, PageType::kRowPage, "").GetStatus());
+    ASSERT_SUCCESS(t1.PreCommit());
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  {
+    struct ResetMem {
+      ~ResetMem() {
+        ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(0);
+      }
+    } reset_mem;
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), 16ULL << 20);
+    TransactionManager rec_tm(pm.get(), nullptr, &rm);
+    ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(1);
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &rec_tm));
+  }
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest, AutoTruncatesZeroPaddedWalTailWithinSegment) {
+  const std::string prefix = "rm_zerotail-" + RandomString();
+  lsn_t valid_end = 0;
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger = Logger::Create(prefix + ".log").MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+    Transaction t1 = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p1,
+                          pm->AllocateNewPage(t1, PageType::kRowPage));
+    ASSERT_TRUE(p1->Insert(t1, "row").HasValue());
+    p1.PageUnlock();
+    ASSERT_SUCCESS(t1.PreCommit());
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    valid_end = logger->BufferedLSN();
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  {
+    std::ofstream pad(prefix + ".log", std::ios::binary | std::ios::app);
+    ASSERT_TRUE(pad.good());
+    const std::string zeros(64, '\0');
+    pad.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  }
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    auto logger = Logger::Create(prefix + ".log").MoveValue();
+    RecoveryManager rm(prefix + ".log", pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &tm));
+    EXPECT_EQ(logger->BufferedLSN(), valid_end);
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest,
+       HandlesEmptyLogStartSpanningTrailingCommitPreRollAndMaxTxnId) {
+  const std::string missing_log = "rm_missing-" + RandomString() + ".log";
+  RecoveryManager empty_rm(missing_log, nullptr, 4096);
+  EXPECT_EQ(empty_rm.LogStart(), 0U);
+  EXPECT_EQ(empty_rm.RecoverFrom(0, nullptr), Status::kSuccess);
+
+  const std::string span_prefix = "rm_span-" + RandomString();
+  {
+    const std::string rec1 =
+        LogRecord::UpdatingLogRecord(0, 1, 2, 3, std::string(140, 'r'),
+                                     std::string(140, 'u'))
+            .Serialize();
+    const std::string rec2 = LogRecord::CommitLogRecord(0, 1).Serialize();
+    const std::string rec3 = LogRecord::BeginLogRecord(0, 2).Serialize();
+    const std::string rec4 = LogRecord::CommitLogRecord(0, 2).Serialize();
+    std::ofstream raw(span_prefix + ".log", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(raw.good());
+    raw.write(rec1.data(), static_cast<std::streamsize>(rec1.size()));
+    raw.write(rec2.data(), static_cast<std::streamsize>(rec2.size()));
+    raw.write(rec3.data(), static_cast<std::streamsize>(rec3.size()));
+    raw.write(rec4.data(), static_cast<std::streamsize>(rec4.size()));
+  }
+  {
+    auto logger =
+        Logger::Create(span_prefix + ".log", 1024, 1, 128, false).MoveValue();
+    RecoveryManager rm(span_prefix + ".log", nullptr, logger->SegmentSize());
+    rm.SetLogger(logger.get());
+
+    ASSERT_SUCCESS(rm.RecoverFrom(0, nullptr));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  RemoveLogAndSegments(span_prefix + ".log");
+
+  const std::string preroll_prefix = "rm_preroll-" + RandomString();
+  {
+    auto pm =
+        PageManager::Create(preroll_prefix + ".db", 64, false).MoveValue();
+    auto logger =
+        Logger::Create(preroll_prefix + ".log", 1024, 1, 128, true).MoveValue();
+    const std::string r1 =
+        LogRecord::UpdatingLogRecord(0, 1, 0, 0, std::string(30, 'a'),
+                                     std::string(20, 'b'))
+            .Serialize();
+    ASSERT_GE(r1.size(), 70U);
+    ASSERT_LT(r1.size(), 128U);
+    ASSERT_TRUE(logger->AddLog(r1).HasValue());
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    ASSERT_TRUE(logger->AddLog(r1).HasValue());
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  {
+    auto pm =
+        PageManager::Create(preroll_prefix + ".db", 64, false).MoveValue();
+    auto logger = Logger::Create(preroll_prefix + ".log", 1024, 1, 128, false)
+                      .MoveValue();
+    RecoveryManager rm(preroll_prefix + ".log", pm->GetPool(), 128);
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &tm));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  std::ignore = std::remove((preroll_prefix + ".db").c_str());
+  RemoveLogAndSegments(preroll_prefix + ".log");
+
+  const std::string max_prefix = "rm_maxtxn-" + RandomString();
+  {
+    auto logger =
+        Logger::Create(max_prefix + ".log", 1024, 1, 4096, false).MoveValue();
+    const std::string max_rec =
+        LogRecord::CommitLogRecord(0, std::numeric_limits<txn_id_t>::max())
+            .Serialize();
+    ASSERT_TRUE(logger->AddLog(max_rec).HasValue());
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  {
+    RecoveryManager rm(max_prefix + ".log", nullptr, 4096);
+    EXPECT_EQ(rm.RecoverFrom(0, nullptr).GetCode(), StatusCode::kCorrupt);
+  }
+  RemoveLogAndSegments(max_prefix + ".log");
 }
 
 }  // namespace

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "executor/executor_base.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -52,6 +53,7 @@ class DistinctExecutor : public ExecutorBase {
   // T1793: measured counters, surfaced by Dump only after a drain.
   size_t input_rows_{0};
   size_t emitted_rows_{0};
+  QueryMemoryCharge charge_;
   DistinctRowSet seen_;
   DistinctRowSet seen_keys_;
 };

@@ -156,22 +156,16 @@ StatusOr<bool> LegacySource::NextBatch(PipelineContext* ctx, DataChunk* out,
     out->Reset();
     return false;
   }
-  // Timing a legacy batch costs two vDSO clock reads plus a shared atomic
-  // RMW. Make that diagnostic opt-in so ordinary queries do not pay it.
-  static const bool kTimeLegacySource =
-      ::tinylamb::platform::GetEnv("TINYLAMB_PIPELINE_METRICS") != nullptr;
-  const bool time_it = ctx != nullptr && kTimeLegacySource;
-  const auto t0 = time_it ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
+  const auto t0 = ctx != nullptr ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
   const size_t n = exec_->NextBatch(out, max_rows);
-  if (time_it) {
+  if (ctx != nullptr) {
     const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
-    if (dt > 0) {
-      ctx->legacy_source_ns.fetch_add(static_cast<uint64_t>(dt),
-                                      std::memory_order_relaxed);
-    }
+    ctx->legacy_source_ns.fetch_add(
+        static_cast<uint64_t>(std::max<int64_t>(1, dt)),
+        std::memory_order_relaxed);
   }
   if (exec_->GetStatus() != Status::kSuccess) {
     return exec_->GetStatus();
@@ -479,13 +473,25 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
 bool PipelineExecutor::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
-  if (root_source_ && root_source_->AttachRuntimeFilter(group, column, type)) {
-    return true;
+  auto operators_preserve_slots =
+      [](const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
+        return std::ranges::none_of(ops, [](const auto& op) {
+          return op != nullptr && op->Describe() == "Projection";
+        });
+      };
+  if (root_source_ != nullptr) {
+    return graph_.stages.size() <= 1 && operators_preserve_slots(root_ops_) &&
+           root_source_->AttachRuntimeFilter(group, column, type);
   }
-  return std::ranges::any_of(graph_.stages, [&](PipelineStage& stage) {
-    return stage.source &&
-           stage.source->AttachRuntimeFilter(group, column, type);
-  });
+  if (graph_.stages.size() != 1) {
+    return false;
+  }
+  PipelineStage& only = graph_.stages.front();
+  if (only.sink != nullptr || !only.source ||
+      !operators_preserve_slots(only.operators)) {
+    return false;
+  }
+  return only.source->AttachRuntimeFilter(group, column, type);
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {

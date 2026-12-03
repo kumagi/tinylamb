@@ -2001,10 +2001,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       const auto nb_count = static_cast<uint32_t>(prep.blocks.size());
       uint32_t cur_nb = 0;
       for (size_t b = 0; b < PreparedDeferredPkLookup::kDirBuckets; ++b) {
-        const auto delta = static_cast<__int128>(
+        const auto delta = static_cast<platform::Int128>(
             (span_u128 * b) >> PreparedDeferredPkLookup::kDirShift);
-        const auto b_min =
-            static_cast<int64_t>(static_cast<__int128>(prep.min_k) + delta);
+        const auto b_min = static_cast<int64_t>(
+            static_cast<platform::Int128>(prep.min_k) + delta);
         while (cur_nb + 1 < nb_count && prep.blk_max_keys[cur_nb] < b_min) {
           ++cur_nb;
         }
@@ -8344,19 +8344,19 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       // `int64_t` slices, then sort+dedup each tiny slice in L1 cache instead
       // of sorting 16-byte `(gid, val)` pairs across the whole partition.
       const size_t n_local = (pre_group_count + workers - 1) / workers;
-      std::vector<uint32_t> offsets(n_local + 1, 0);
+      std::vector<uint32_t> local_offsets(n_local + 1, 0);
       for (size_t w = 0; w < workers; ++w) {
         for (const GidValPair& pair : cd_worker_parts[w][p]) {
-          ++offsets[(pair.gid / workers) + 1];
+          ++local_offsets[(pair.gid / workers) + 1];
         }
       }
       for (size_t i = 1; i <= n_local; ++i) {
-        offsets[i] += offsets[i - 1];
+        local_offsets[i] += local_offsets[i - 1];
       }
       std::vector<int64_t> vals(total_pairs);
       std::vector<uint32_t> cursor(
-          offsets.begin(),
-          offsets.begin() + static_cast<std::ptrdiff_t>(n_local));
+          local_offsets.begin(),
+          local_offsets.begin() + static_cast<std::ptrdiff_t>(n_local));
       for (size_t w = 0; w < workers; ++w) {
         auto& vec = cd_worker_parts[w][p];
         for (const GidValPair& pair : vec) {
@@ -8365,8 +8365,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         std::vector<GidValPair>().swap(vec);
       }
       for (size_t lg = 0; lg < n_local; ++lg) {
-        const uint32_t b = offsets[lg];
-        const uint32_t e = offsets[lg + 1];
+        const uint32_t b = local_offsets[lg];
+        const uint32_t e = local_offsets[lg + 1];
         if (b == e) {
           continue;
         }

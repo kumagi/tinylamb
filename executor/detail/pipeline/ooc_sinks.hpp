@@ -263,7 +263,7 @@ struct OocHashJoinContext {
   ~OocHashJoinContext();
 
   SpillStore* spill_store{nullptr};
-  std::weak_ptr<const bool> spill_store_alive;
+  SpillStore::LifetimeTokenHandle spill_store_alive;
   uint64_t build_total_rows{0};
 
   // Semi-reduction runtime state (only used when spec.semi_reduction holds).
@@ -297,6 +297,7 @@ struct OocHashJoinContext {
   std::vector<Row> build_rows;
   std::vector<RowPosition> build_positions;
   std::vector<uint8_t> build_matched;
+  std::vector<uint8_t> build_key_ci;
   std::vector<OocBuildSpillBucket> build_buckets;
   std::string build_explain_snapshot;
   std::string probe_explain_snapshot;
@@ -730,6 +731,7 @@ class OocSetOpCoordinator {
   Schema output_schema_;
   size_t num_sources_{0};
   std::vector<ValueType> common_types_;
+  std::vector<bool> col_has_ci_;
   Status common_type_status_{Status::kSuccess};
   std::optional<size_t> width_;
 
@@ -879,6 +881,9 @@ class OocBitmapScanSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override {
     return is_and_ ? "BitmapAnd" : "BitmapOr";
   }
@@ -926,6 +931,9 @@ class OocMultiIndexCoveringSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override {
     return "MultiIndexCoveringScan";
   }
@@ -975,6 +983,9 @@ class OocMergeJoinSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override { return "MergeJoin"; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
@@ -1041,10 +1052,14 @@ class OocBandJoinSource final : public PipelineSource {
                     BinaryOperation comparison, Expression predicate,
                     Schema residual_schema, JoinKind kind, size_t left_width,
                     size_t right_width, Schema output_schema);
+  ~OocBandJoinSource() override;
 
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override { return "BandJoin"; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
@@ -1073,6 +1088,10 @@ class OocBandJoinSource final : public PipelineSource {
   bool have_prev_left_key_{false};
   int64_t prev_left_key_{0};
   std::vector<uint64_t> right_matched_bits_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  size_t left_block_charged_bytes_{0};
+  size_t right_bits_charged_bytes_{0};
 
   // Left block + right pass streaming state:
   struct LeftEntry {
@@ -1163,6 +1182,9 @@ class
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override;
   void DumpExplain(std::ostream& out, int indent) const override;
 
@@ -1191,6 +1213,14 @@ class
   size_t in_left_idx_{0};
   std::vector<LeftEntry> left_block_;
   std::vector<uint64_t> right_matched_bits_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  size_t left_block_charged_bytes_{0};
+  size_t right_bits_charged_bytes_{0};
+  std::vector<DataChunk> right_cache_;
+  size_t right_cache_bytes_{0};
+  bool right_cached_{false};
+  size_t right_cache_chunk_idx_{0};
 
   bool scanning_right_{false};
   DataChunk cur_right_chunk_;
@@ -1220,6 +1250,9 @@ class OocRecursiveCteSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override {
     return "RecursiveUnion";
   }
@@ -1253,6 +1286,9 @@ class OocApplySource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
   [[nodiscard]] std::string Describe() const override { return "Apply"; }
   void DumpExplain(std::ostream& out, int indent) const override;
 

@@ -84,10 +84,11 @@ class SqlScalarCoverageTest : public ::testing::Test {
 
 // ------------------------------------------------------------- timestamps ---
 
-TEST_F(SqlScalarCoverageTest, CoalesceResolvesNumericTypeWithoutEvaluatingLaterArguments) {
-  for (const char* sql : {"SELECT COALESCE(1, 2.5)",
-                          "SELECT COALESCE(CAST(NULL AS FLOAT64), 1)",
-                          "SELECT COALESCE(1, CAST(1 / 0 AS FLOAT64))"}) {
+TEST_F(SqlScalarCoverageTest,
+       CoalesceResolvesNumericTypeWithoutEvaluatingLaterArguments) {
+  for (const char* sql :
+       {"SELECT COALESCE(1, 2.5)", "SELECT COALESCE(CAST(NULL AS FLOAT64), 1)",
+        "SELECT COALESCE(1, CAST(1 / 0 AS FLOAT64))"}) {
     SCOPED_TRACE(sql);
     const Value value = Scalar(sql);
     EXPECT_EQ(value.type, ValueType::kDouble);
@@ -121,9 +122,8 @@ TEST_F(SqlScalarCoverageTest, TimestampParsingHandlesFractionsAndTimeOnly) {
 // A format string that produces no output yields an empty string (the
 // GoogleSQL contract); the AST and batch evaluators agree on it.
 TEST_F(SqlScalarCoverageTest, FormatTimestampEmptyFormatIsEmpty) {
-  ExpectValue(
-      "SELECT FORMAT_TIMESTAMP('', TIMESTAMP '2020-01-01 00:00:00+00')",
-      Value(std::string("")));
+  ExpectValue("SELECT FORMAT_TIMESTAMP('', TIMESTAMP '2020-01-01 00:00:00+00')",
+              Value(std::string("")));
 }
 
 // PARSE_TIMESTAMP must default unspecified fields from 1970-01-01 (like

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -371,37 +372,37 @@ Expression UnwrapBoundParameterSlots(  // NOLINT(misc-no-recursion)
 //   lean/TinylambOpt/ResearchProofs/StorageExecution/DerivedZonesB.lean
 //     (WrappedSum: SoundInterval, SkipRange)
 struct Int128Interval {
-  __int128 lo{0};
-  __int128 hi{0};
+  platform::Int128 lo{0};
+  platform::Int128 hi{0};
 };
 
 Int128Interval ComputeDerivedIntInterval(DerivedZoneCompare::Kernel kernel,
                                          int64_t a_lo, int64_t a_hi,
                                          int64_t b_lo, int64_t b_hi) noexcept {
-  const auto al = static_cast<__int128>(a_lo);
-  const auto ah = static_cast<__int128>(a_hi);
-  const auto bl = static_cast<__int128>(b_lo);
-  const auto bh = static_cast<__int128>(b_hi);
+  const auto al = static_cast<platform::Int128>(a_lo);
+  const auto ah = static_cast<platform::Int128>(a_hi);
+  const auto bl = static_cast<platform::Int128>(b_lo);
+  const auto bh = static_cast<platform::Int128>(b_hi);
   switch (kernel) {
     case DerivedZoneCompare::Kernel::kAdd:
       return {.lo = al + bl, .hi = ah + bh};
     case DerivedZoneCompare::Kernel::kSub:
       return {.lo = al - bh, .hi = ah - bl};
     case DerivedZoneCompare::Kernel::kMul: {
-      const __int128 p0 = al * bl;
-      const __int128 p1 = al * bh;
-      const __int128 p2 = ah * bl;
-      const __int128 p3 = ah * bh;
+      const platform::Int128 p0 = al * bl;
+      const platform::Int128 p1 = al * bh;
+      const platform::Int128 p2 = ah * bl;
+      const platform::Int128 p3 = ah * bh;
       return {.lo = std::min({p0, p1, p2, p3}),
               .hi = std::max({p0, p1, p2, p3})};
     }
     case DerivedZoneCompare::Kernel::kAbsDiff: {
       // Distance.SoundInterval: gapMin = max(0, max(a.lo - b.hi, b.lo - a.hi)),
       // gapMax = max(a.hi - b.lo, b.hi - a.lo).
-      const __int128 d1 = al - bh;
-      const __int128 d2 = bl - ah;
-      const auto lo = std::max<__int128>({0, d1, d2});
-      const __int128 hi = std::max(ah - bl, bh - al);
+      const platform::Int128 d1 = al - bh;
+      const platform::Int128 d2 = bl - ah;
+      const auto lo = std::max<platform::Int128>({0, d1, d2});
+      const platform::Int128 hi = std::max(ah - bl, bh - al);
       return {.lo = lo, .hi = hi};
     }
     case DerivedZoneCompare::Kernel::kFloorDiv: {
@@ -422,8 +423,8 @@ Int128Interval ComputeDerivedIntInterval(DerivedZoneCompare::Kernel kernel,
       const uint64_t mask =
           (w >= 64U) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1ULL);
       const uint64_t base = (ua_lo ^ ub_lo) & ~mask;
-      return {.lo = static_cast<__int128>(base),
-              .hi = static_cast<__int128>(base | mask)};
+      return {.lo = static_cast<platform::Int128>(base),
+              .hi = static_cast<platform::Int128>(base | mask)};
     }
     case DerivedZoneCompare::Kernel::kMin:
       // CappedPair.SoundInterval: LEAST(a, b) in [min(a.lo, b.lo), min(a.hi,
@@ -436,8 +437,8 @@ Int128Interval ComputeDerivedIntInterval(DerivedZoneCompare::Kernel kernel,
     case DerivedZoneCompare::Kernel::kSaturatingSub:
       // SaturatingLoss.SoundInterval: GREATEST(a - b, 0) in
       // [max(0, a.lo - b.hi), max(0, a.hi - b.lo)].
-      return {.lo = std::max<__int128>(0, al - bh),
-              .hi = std::max<__int128>(0, ah - bl)};
+      return {.lo = std::max<platform::Int128>(0, al - bh),
+              .hi = std::max<platform::Int128>(0, ah - bl)};
   }
   return {};
 }
@@ -446,9 +447,9 @@ bool AllBlocksIntDerivedOverflowFree(const TlcsFile& tlcs, slot_t col_a,
                                      slot_t col_b,
                                      DerivedZoneCompare::Kernel kernel) {
   constexpr auto kMinSafe =
-      static_cast<__int128>(std::numeric_limits<int64_t>::min()) + 1;
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) + 1;
   constexpr auto kMaxSafe =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
   const uint32_t groups = tlcs.DirGroupCount();
   for (uint32_t g = 0; g < groups; ++g) {
     auto grp = tlcs.GetDirGroup(g);
@@ -929,11 +930,11 @@ bool TryCompileDistanceBandPredicate(const Expression& predicate,
     return false;
   }
   constexpr auto kMinSafe =
-      static_cast<__int128>(std::numeric_limits<int64_t>::min()) + 1;
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) + 1;
   constexpr auto kMaxSafe =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
-  const auto center = static_cast<__int128>(ctr_v.value.int_value);
-  const auto radius = static_cast<__int128>(rad_v.value.int_value);
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  const auto center = static_cast<platform::Int128>(ctr_v.value.int_value);
+  const auto radius = static_cast<platform::Int128>(rad_v.value.int_value);
   // Verify `col - center` cannot overflow int64_t on any TLCS block.
   const uint32_t groups = tlcs.DirGroupCount();
   for (uint32_t g = 0; g < groups; ++g) {
@@ -952,8 +953,10 @@ bool TryCompileDistanceBandPredicate(const Expression& predicate,
       if (!m.has_min_max || m.is_unsigned) {
         return false;
       }
-      const __int128 d_lo = static_cast<__int128>(m.min_int) - center;
-      const __int128 d_hi = static_cast<__int128>(m.max_int) - center;
+      const platform::Int128 d_lo =
+          static_cast<platform::Int128>(m.min_int) - center;
+      const platform::Int128 d_hi =
+          static_cast<platform::Int128>(m.max_int) - center;
       if (d_lo < kMinSafe || d_lo > kMaxSafe || d_hi < kMinSafe ||
           d_hi > kMaxSafe) {
         return false;
@@ -974,9 +977,9 @@ bool TryCompileDistanceBandPredicate(const Expression& predicate,
                     .int_constant = 0});
     return true;
   }
-  const __int128 lo = center - radius;
-  const __int128 hi = center + radius;
-  if (lo < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+  const platform::Int128 lo = center - radius;
+  const platform::Int128 hi = center + radius;
+  if (lo < static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
       hi > kMaxSafe) {
     return false;
   }
@@ -1086,10 +1089,10 @@ bool TryCompileQuotientBandPredicate(const Expression& predicate,
       }
     }
   }
-  const auto d = static_cast<__int128>(d_v.value.int_value);
-  const auto q = static_cast<__int128>(q_v.value.int_value);
+  const auto d = static_cast<platform::Int128>(d_v.value.int_value);
+  const auto q = static_cast<platform::Int128>(q_v.value.int_value);
   constexpr auto kMaxI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
   auto emit_impossible = [&]() {
     out->push_back({.left = full_col,
                     .op = BinaryOperation::kGreaterThanEquals,
@@ -1107,12 +1110,12 @@ bool TryCompileQuotientBandPredicate(const Expression& predicate,
       emit_impossible();
       return true;
     }
-    const __int128 lo = q * d;
+    const platform::Int128 lo = q * d;
     if (lo > kMaxI64) {
       emit_impossible();
       return true;
     }
-    const __int128 hi_inc = ((q + 1) * d) - 1;
+    const platform::Int128 hi_inc = ((q + 1) * d) - 1;
     out->push_back({.left = full_col,
                     .op = BinaryOperation::kGreaterThanEquals,
                     .is_double = false,
@@ -1129,7 +1132,8 @@ bool TryCompileQuotientBandPredicate(const Expression& predicate,
   }
   if (op == BinaryOperation::kGreaterThanEquals ||
       op == BinaryOperation::kGreaterThan) {
-    const __int128 eff_q = (op == BinaryOperation::kGreaterThan) ? (q + 1) : q;
+    const platform::Int128 eff_q =
+        (op == BinaryOperation::kGreaterThan) ? (q + 1) : q;
     if (eff_q <= 0) {
       // Every non-null x >= 0 satisfies DIV(x, d) >= 0; keep a non-null check
       // via `x >= 0`.
@@ -1140,7 +1144,7 @@ bool TryCompileQuotientBandPredicate(const Expression& predicate,
                       .int_constant = 0});
       return true;
     }
-    const __int128 lo = eff_q * d;
+    const platform::Int128 lo = eff_q * d;
     if (lo > kMaxI64) {
       emit_impossible();
       return true;
@@ -1153,12 +1157,13 @@ bool TryCompileQuotientBandPredicate(const Expression& predicate,
     return true;
   }
   // kLessThan / kLessThanEquals
-  const __int128 eff_q = (op == BinaryOperation::kLessThan) ? (q - 1) : q;
+  const platform::Int128 eff_q =
+      (op == BinaryOperation::kLessThan) ? (q - 1) : q;
   if (eff_q < 0) {
     emit_impossible();
     return true;
   }
-  const __int128 hi_inc = ((eff_q + 1) * d) - 1;
+  const platform::Int128 hi_inc = ((eff_q + 1) * d) - 1;
   if (hi_inc > kMaxI64) {
     out->push_back({.left = full_col,
                     .op = BinaryOperation::kGreaterThanEquals,
@@ -2117,7 +2122,7 @@ bool MayTlcsBlockMatch(const TlcsFile::BlockDirEntry& blk,
     }
     const Int128Interval iv = ComputeDerivedIntInterval(
         dc.kernel, ma.min_int, ma.max_int, mb.min_int, mb.max_int);
-    const auto c = static_cast<__int128>(dc.int_constant);
+    const auto c = static_cast<platform::Int128>(dc.int_constant);
     switch (dc.op) {
       case BinaryOperation::kEquals:
         if (c < iv.lo || c > iv.hi) {
@@ -2372,7 +2377,7 @@ bool BlockSatisfiesAllColumnarPredicates(
       }
       const Int128Interval iv = ComputeDerivedIntInterval(
           dc.kernel, ca.min_int, ca.max_int, cb.min_int, cb.max_int);
-      const auto c = static_cast<__int128>(dc.int_constant);
+      const auto c = static_cast<platform::Int128>(dc.int_constant);
       const bool ok =
           (dc.op == BinaryOperation::kEquals && iv.lo == c && iv.hi == c) ||
           (dc.op == BinaryOperation::kNotEquals && (iv.hi < c || c < iv.lo)) ||

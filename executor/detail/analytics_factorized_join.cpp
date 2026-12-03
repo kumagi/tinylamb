@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/runtime_filter.hpp"
@@ -81,9 +82,9 @@ enum class SimpleAggKind : uint8_t {
 
 struct AggSlotState {
   uint64_t count{0};
-  __int128 sum_i128{0};
-  __int128 pos_i128{0};
-  __int128 neg_i128{0};
+  platform::Int128 sum_i128{0};
+  platform::Int128 pos_i128{0};
+  platform::Int128 neg_i128{0};
   double sum_dbl{0.0};
   Value extremum;
   bool has_extremum{false};
@@ -107,8 +108,8 @@ inline bool AddCheckedScaledCount(AggSlotState* st, uint64_t count,
                                   uint64_t scale) noexcept {
   constexpr uint64_t kMaxInt64 =
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-  const unsigned __int128 prod = static_cast<unsigned __int128>(count) *
-                                 static_cast<unsigned __int128>(scale);
+  const platform::UInt128 prod = static_cast<platform::UInt128>(count) *
+                                 static_cast<platform::UInt128>(scale);
   if (prod > kMaxInt64) {
     st->invalid = true;
     return false;
@@ -139,8 +140,9 @@ inline bool AddValueWithWeight(AggSlotState* st, SimpleAggKind kind,
         st->invalid = true;
         return false;
       }
-      const __int128 prod = static_cast<__int128>(val.value.int_value) *
-                            static_cast<__int128>(weight);
+      const platform::Int128 prod =
+          static_cast<platform::Int128>(val.value.int_value) *
+          static_cast<platform::Int128>(weight);
       st->sum_i128 += prod;
       if (prod > 0) {
         st->pos_i128 += prod;
@@ -229,8 +231,8 @@ inline bool AddEntryCellWithWeight(AggSlotState* st, SimpleAggKind kind,
         st->invalid = true;
         return false;
       }
-      const __int128 prod =
-          static_cast<__int128>(iv) * static_cast<__int128>(weight);
+      const platform::Int128 prod = static_cast<platform::Int128>(iv) *
+                                    static_cast<platform::Int128>(weight);
       st->sum_i128 += prod;
       if (prod > 0) {
         st->pos_i128 += prod;
@@ -296,7 +298,7 @@ inline bool MergeAggSlot(AggSlotState* dst, const AggSlotState& src,
       return false;
     }
     if (src.numeric_mode == 1) {
-      const auto sc = static_cast<__int128>(scale);
+      const auto sc = static_cast<platform::Int128>(scale);
       dst->sum_i128 += src.sum_i128 * sc;
       dst->pos_i128 += src.pos_i128 * sc;
       dst->neg_i128 += src.neg_i128 * sc;
@@ -363,8 +365,8 @@ inline bool FinishAggSlot(const AggSlotState& st, SimpleAggKind kind,
         return true;
       }
       if (st.numeric_mode == 1) {
-        const __int128 max64 = std::numeric_limits<int64_t>::max();
-        const __int128 min64 = std::numeric_limits<int64_t>::min();
+        const platform::Int128 max64 = std::numeric_limits<int64_t>::max();
+        const platform::Int128 min64 = std::numeric_limits<int64_t>::min();
         if (st.pos_i128 > max64 || st.neg_i128 < min64 || st.sum_i128 > max64 ||
             st.sum_i128 < min64) {
           return false;
@@ -387,7 +389,7 @@ inline bool FinishAggSlot(const AggSlotState& st, SimpleAggKind kind,
         // Canonical AVG accumulates INT64 values in IEEE-754 double, which is
         // bit-exact only while partial sums stay within [-2^53, 2^53]. Beyond
         // that, fall back to the canonical path to avoid 1-ULP divergence.
-        constexpr __int128 kMaxExactDouble = __int128{1} << 53;
+        constexpr platform::Int128 kMaxExactDouble = platform::Int128{1} << 53;
         if (st.pos_i128 > kMaxExactDouble || st.neg_i128 < -kMaxExactDouble ||
             st.sum_i128 > kMaxExactDouble || st.sum_i128 < -kMaxExactDouble) {
           return false;
@@ -3116,9 +3118,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
   struct DenseIntSumSlot {
     uint64_t row_count{0};
     uint64_t agg_count{0};
-    __int128 sum_i128{0};
-    __int128 pos_i128{0};
-    __int128 neg_i128{0};
+    platform::Int128 sum_i128{0};
+    platform::Int128 pos_i128{0};
+    platform::Int128 neg_i128{0};
   };
   struct SubtreeSummary {
     ValueType key_type{ValueType::kInt64};
@@ -3833,7 +3835,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     Value child_key_tmp;
     ForEachRelationEntry(rel, [&](const ColumnarChunk* chunk, const Row* r,
                                   size_t ri) {
-      __int128 w = 1;
+      platform::Int128 w = 1;
       for (const TreeChildLink& ch : children) {
         bool found = false;
         uint64_t cw = 0;
@@ -3847,7 +3849,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         if (!found) {
           return true;  // semi-pruned by empty child
         }
-        w *= static_cast<__int128>(cw);
+        w *= static_cast<platform::Int128>(cw);
         if (std::cmp_greater(w, std::numeric_limits<uint64_t>::max())) {
           invalid = true;
           return false;
@@ -3861,8 +3863,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         return true;
       }
       const auto wu = static_cast<uint64_t>(w);
-      __int128 next_cnt =
-          static_cast<__int128>(sum.counts[*sid]) + static_cast<__int128>(wu);
+      platform::Int128 next_cnt =
+          static_cast<platform::Int128>(sum.counts[*sid]) +
+          static_cast<platform::Int128>(wu);
       if (std::cmp_greater(next_cnt, std::numeric_limits<uint64_t>::max())) {
         invalid = true;
         return false;
@@ -4040,7 +4043,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             target.invalid = true;
             return false;
           }
-          const auto sc = static_cast<__int128>(w_other);
+          const auto sc = static_cast<platform::Int128>(w_other);
           target.sum_i128 += ds.sum_i128 * sc;
           target.pos_i128 += ds.pos_i128 * sc;
           target.neg_i128 += ds.neg_i128 * sc;
@@ -4141,7 +4144,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         }
         if (all_decoded) {
           for (size_t ri = 0; ri < chunk.rows; ++ri) {
-            __int128 w_total = 1;
+            platform::Int128 w_total = 1;
             bool matched = true;
             for (size_t ci = 0; ci < n_rc; ++ci) {
               const DecodedIntColumnView& cv = child_views[ci];
@@ -4157,7 +4160,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 matched = false;
                 break;
               }
-              w_total *= static_cast<__int128>(cw[ci]);
+              w_total *= static_cast<platform::Int128>(cw[ci]);
               if (std::cmp_greater(w_total,
                                    std::numeric_limits<uint64_t>::max())) {
                 wl.invalid = true;
@@ -4198,7 +4201,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           }
         } else {
           for (size_t ri = 0; ri < chunk.rows; ++ri) {
-            __int128 w_total = 1;
+            platform::Int128 w_total = 1;
             bool matched = true;
             for (size_t ci = 0; ci < n_rc; ++ci) {
               bool found = false;
@@ -4212,7 +4215,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 matched = false;
                 break;
               }
-              w_total *= static_cast<__int128>(cw[ci]);
+              w_total *= static_cast<platform::Int128>(cw[ci]);
               if (std::cmp_greater(w_total,
                                    std::numeric_limits<uint64_t>::max())) {
                 wl.invalid = true;
@@ -4269,7 +4272,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           Value child_key_tmp;
           iter_fn([&](const ColumnarChunk* chunk, const Row* r,
                       size_t ri) -> bool {
-            __int128 w_total = 1;
+            platform::Int128 w_total = 1;
             for (size_t ci = 0; ci < n_rc; ++ci) {
               bool found = false;
               summaries[root_children[ci].child_ar].Lookup(
@@ -4277,7 +4280,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                   &found, &cw[ci], &csid[ci], &wl.invalid);
               if (wl.invalid) return false;
               if (!found || cw[ci] == 0) return true;
-              w_total *= static_cast<__int128>(cw[ci]);
+              w_total *= static_cast<platform::Int128>(cw[ci]);
               if (std::cmp_greater(w_total,
                                    std::numeric_limits<uint64_t>::max())) {
                 wl.invalid = true;

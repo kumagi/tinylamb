@@ -8,8 +8,8 @@
 
 #include "common/status_or.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/query_memory.hpp"
 #include "executor/join_kind.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"

@@ -26,8 +26,8 @@ TEST_F(QueryTest, InnerPrefixPullupFiresForSafeUsingJoin) {
       "SELECT k, v, w, u FROM ba LEFT JOIN bb USING(k) "
       "JOIN bc ON bc.u = 100 ORDER BY k;";
   StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
-  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess)
-      << sql << "\n" << engine.LastError();
+  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine.LastError();
   std::vector<Row> rows;
   Row row;
   while (prepared.Value()->Next(&row, nullptr)) {
@@ -57,8 +57,8 @@ TEST_F(QueryTest, InnerPrefixPullupRefusesUsingColumnReadAcrossSwap) {
       "SELECT v, w, u FROM ba LEFT JOIN bb USING(k) "
       "JOIN bc ON bc.u = 100 ORDER BY v;";
   StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
-  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess)
-      << sql << "\n" << engine.LastError();
+  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine.LastError();
   std::vector<Row> rows;
   Row row;
   while (prepared.Value()->Next(&row, nullptr)) {

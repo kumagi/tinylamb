@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/exception_status.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/cpu_affinity.hpp"
 #include "common/query_parallelism.hpp"
 
@@ -60,6 +61,7 @@ struct TaskBatch {
   size_t next{1};  // guarded by the pool mutex
   std::atomic<size_t> remaining;
   QueryParallelismBudget budget{query_parallelism_budget};
+  OocQueryScope* ooc_scope{OocQueryScope::CurrentScope()};
   // One sched_getaffinity snapshot per submission (P67): helper threads
   // inherit the submitter's affinity; the per-batch check in Work() is the
   // fixed-size memcmp contract from common/platform/cpu_affinity.hpp.
@@ -160,6 +162,7 @@ class ParallelPool {
       const auto budget = batch->budget;
       ScopedQueryParallelismBudget scope(budget.outstanding, budget.cpu_slots,
                                          budget.snapshot_reads);
+      InheritedOocQueryScope ooc_scope(batch->ooc_scope);
       const Status task_error = Invoke(batch->task, index);
       if (error.ok()) {
         error = task_error;

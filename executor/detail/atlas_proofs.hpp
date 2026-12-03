@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -633,8 +635,8 @@ struct PlanChoice {
   std::vector<PlanChoice> sorted(choices.begin(), choices.end());
   std::stable_sort(sorted.begin(), sorted.end(),
                    [](const PlanChoice& a, const PlanChoice& b) {
-                     return static_cast<unsigned __int128>(a.benefit) * b.cost >
-                            static_cast<unsigned __int128>(b.benefit) * a.cost;
+                     return static_cast<platform::UInt128>(a.benefit) * b.cost >
+                            static_cast<platform::UInt128>(b.benefit) * a.cost;
                    });
   std::vector<size_t> ids;
   ids.reserve(sorted.size());

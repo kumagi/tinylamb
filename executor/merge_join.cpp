@@ -60,13 +60,14 @@ MergeJoin::MergeJoin(Executor left, std::vector<slot_t> left_columns,
   const bool keys_valid =
       !left_columns_.empty() && left_columns_.size() == right_columns_.size();
   CHECK_MSG(keys_valid, "MergeJoin requires equally-sized non-empty keys");
-  // The emit path only knows inner/left/right/semi/anti; a null-aware-anti or
-  // mark join here would silently fall through to the inner path and emit
-  // combined-width rows. Fail loudly, like the relational factory does.
+  // The emit path only knows inner/left/right/semi/anti; a null-aware-anti,
+  // mark, or single join here would silently fall through to the inner path
+  // and emit wrong rows. Fail loudly, like the relational factory does.
   // NOLINTBEGIN(readability-simplify-boolean-expr): CHECK_MSG negates
   // condition.
-  CHECK_MSG(kind != JoinKind::kNullAwareAnti && kind != JoinKind::kMark,
-            "MergeJoin does not support null-aware anti / mark joins");
+  CHECK_MSG(kind != JoinKind::kNullAwareAnti && kind != JoinKind::kMark &&
+                kind != JoinKind::kSingle,
+            "MergeJoin does not support null-aware anti / mark / single joins");
   // NOLINTEND(readability-simplify-boolean-expr)
 }
 
@@ -85,20 +86,36 @@ int MergeJoin::CompareKeys(const Row& left, const Row& right) const {
     if (JoinValueEqual(lhs, rhs)) {
       continue;
     }
-    // The inputs arrive ordered by SortExecutor's memcomparable keys, whose
-    // cross-type order is the ValueType tag order (INT64 < VARCHAR < DOUBLE
-    // < DATE < ARRAY). CompareForOrderBy ranks DOUBLE before VARCHAR; walking
-    // with that order against tag-ordered input skips matching runs. Steer
-    // the cursors by the same order the inputs were sorted in.  For
-    // case-insensitive VARCHAR pairs that order is the folded order
-    // (CompareUnderCollation), not the raw byte order of CompareForOrderBy --
-    // otherwise a CI pair like "B" vs "a" steers the wrong cursor and drops a
-    // matching run (P342).
-    if (!lhs.IsNull() && !rhs.IsNull() && lhs.type != rhs.type) {
+    if (lhs.IsNull() || rhs.IsNull()) {
+      if (lhs.IsNull() && rhs.IsNull()) {
+        continue;
+      }
+      return lhs.IsNull() ? -1 : 1;
+    }
+    const bool cross_numeric =
+        (lhs.type == ValueType::kInt64 && rhs.type == ValueType::kDouble) ||
+        (lhs.type == ValueType::kDouble && rhs.type == ValueType::kInt64);
+    if (cross_numeric) {
+      if (JoinValueUnmatchable(lhs) || JoinValueUnmatchable(rhs)) {
+        if (JoinValueUnmatchable(lhs) && JoinValueUnmatchable(rhs)) {
+          continue;
+        }
+        return JoinValueUnmatchable(lhs) ? -1 : 1;
+      }
+      const auto lt = TryEvaluateBinary(BinaryOperation::kLessThan, lhs, rhs);
+      if (lt.HasValue() && !lt.Value().IsNull()) {
+        return lt.Value().Truthy() ? -1 : 1;
+      }
+    }
+    // Non-numeric mixed types arrive ordered by SortExecutor's ValueType tag
+    // order (INT64 < VARCHAR < DOUBLE < DATE < ARRAY).
+    if (lhs.type != rhs.type) {
       return static_cast<int>(lhs.type) < static_cast<int>(rhs.type) ? -1 : 1;
     }
-    return CompareUnderCollation(lhs, rhs, ResolveCollation(lhs, rhs)) < 0 ? -1
-                                                                           : 1;
+    const int cmp = CompareUnderCollation(lhs, rhs, ResolveCollation(lhs, rhs));
+    if (cmp != 0) {
+      return cmp < 0 ? -1 : 1;
+    }
   }
   return 0;
 }

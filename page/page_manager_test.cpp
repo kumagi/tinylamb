@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -1994,6 +1995,222 @@ TEST(RowPageReservationTest, RepeatedUpdateAndDeletePreserveShrinkReservation) {
   EXPECT_EQ(rp.HoleReservationForTest(slot), 60U);
   EXPECT_TRUE(rp.ApplyCommittedSlot(slot, std::string(40, 'e'), 10));
   EXPECT_EQ(rp.HoleReservationForTest(slot), 0U);
+}
+
+TEST_F(PageManagerTest, PageDumpAndPageTypeCodecRoundTrip) {
+  Transaction txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                        pm_->AllocateNewPage(txn, PageType::kRowPage));
+  ASSERT_TRUE(page->Insert(txn, "dump_row").HasValue());
+  std::ostringstream page_oss;
+  page->Dump(page_oss, 0);
+  EXPECT_NE(page_oss.str().find("RowPageType"), std::string::npos);
+  page.PageUnlock();
+  ASSERT_SUCCESS(txn.PreCommit());
+
+  std::ostringstream type_oss;
+  type_oss << PageType::kUnknown << " " << PageType::kRowPage << " "
+           << static_cast<PageType>(
+                  99);  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+  EXPECT_EQ(type_oss.str(), "UnknownPageType RowPageType (unknown)");
+
+  std::stringstream wire;
+  Encoder enc(wire);
+  enc << PageType::kRowPage << PageType::kUnknown;
+  Decoder dec(wire);
+  PageType out1 = PageType::kUnknown;
+  PageType out2 = PageType::kRowPage;
+  dec >> out1 >> out2;
+  EXPECT_FALSE(dec.Failed());
+  EXPECT_EQ(out1, PageType::kRowPage);
+  EXPECT_EQ(out2, PageType::kUnknown);
+
+  std::stringstream bad_wire;
+  Encoder bad_enc(bad_wire);
+  bad_enc << uint64_t{999};
+  Decoder bad_dec(bad_wire);
+  PageType invalid_out = PageType::kRowPage;
+  bad_dec >> invalid_out;
+  EXPECT_TRUE(bad_dec.Failed());
+}
+
+TEST_F(PageManagerTest,
+       LoadFuzzyCheckpointRejectsUnsortedFreeRangesAndDuplicateIds) {
+  for (int mode = 0; mode < 3; ++mode) {
+    std::string bytes("TLSMCKP1", 8);
+    const auto append = [&]<typename T>(T value) {
+      bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    append(uint32_t{4});   // kFuzzyCheckpointVersion
+    append(uint64_t{0});   // replay_lsn
+    append(uint64_t{0});   // persisted_max_txn
+    append(uint32_t{0});   // has_blocks_file
+    append(uint64_t{0});   // ckpt_blocks_gen
+    append(uint32_t{0});   // has_lsm_file
+    append(uint64_t{0});   // ckpt_lsm_gen
+    append(uint64_t{20});  // max_pid
+    if (mode == 0) {
+      // Overlapping / unsorted free ranges must be rejected.
+      append(uint32_t{2});
+      append(uint64_t{4});
+      append(uint64_t{6});
+      append(uint64_t{5});
+      append(uint64_t{7});
+      append(uint32_t{0});  // chunk_count
+      append(uint32_t{0});  // num_trees
+    } else if (mode == 1) {
+      // Duplicate pid across resident chunks must be rejected.
+      append(uint32_t{0});  // free_range_count
+      append(uint32_t{2});  // chunk_count
+      for (int c = 0; c < 2; ++c) {
+        append(uint64_t{3});  // duplicate pid
+        append(uint32_t{0});  // tag=0, nslots=0
+        append(uint64_t{0});  // prev_pid
+        append(uint64_t{0});  // next_pid
+        append(uint64_t{0});  // link_lsn
+        append(uint64_t{0});  // page_lsn
+        append(uint64_t{0});  // rec_lsn
+      }
+      append(uint32_t{0});  // num_trees
+    } else {
+      // Duplicate tree id must be rejected.
+      append(uint32_t{0});  // free_range_count
+      append(uint32_t{0});  // chunk_count
+      append(uint32_t{2});  // num_trees
+      for (int t = 0; t < 2; ++t) {
+        append(uint64_t{7});  // duplicate tid
+        append(uint8_t{0});   // kLsmTreeStorageInline
+        append(uint32_t{0});  // nentries
+      }
+    }
+    append(Crc32C(bytes.data(), bytes.size()));
+
+    const std::string bad_path = prefix_ + ".db.dup." + std::to_string(mode);
+    {
+      std::ofstream output(bad_path, std::ios::binary | std::ios::trunc);
+      output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(output.good());
+    }
+    auto corrupt_pm = PageManager::Create(bad_path, 64, false).MoveValue();
+    bool loaded = true;
+    EXPECT_EQ(corrupt_pm->LoadFuzzyCheckpoint(nullptr, &loaded),
+              Status::kCorrupt);
+    EXPECT_FALSE(loaded);
+    corrupt_pm.reset();
+    std::ignore = std::remove(bad_path.c_str());
+  }
+}
+
+TEST_F(PageManagerTest, DestroyEvictedPageRemovesPageAndMissingBlockFails) {
+  std::vector<page_id_t> pids;
+  for (int i = 0; i < 16; ++i) {
+    Transaction setup = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                          pm_->AllocateNewPage(setup, PageType::kRowPage));
+    ASSERT_TRUE(p->Insert(setup, std::string(1200, 'x')).HasValue());
+    pids.push_back(p->PageID());
+    p.PageUnlock();
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  ASSERT_SUCCESS(pm_->EvictColdPagesForTest(0));
+  ASSERT_GE(pm_->EvictedPageCount(), 2U);
+
+  {
+    Transaction destroy_txn = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, p0, pm_->GetPage(pids[0]));
+    ASSERT_SUCCESS(pm_->DestroyPage(destroy_txn, p0.get()));
+    ASSERT_SUCCESS(destroy_txn.PreCommit());
+    EXPECT_EQ(pm_->GetPage(pids[0]).GetStatus(), Status::kNotExists);
+  }
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
+  tm_.reset();
+  rm_.reset();
+  logger_.reset();
+  pm_.reset();
+
+  std::error_code ec;
+  std::filesystem::remove(prefix_ + ".db.blocks", ec);
+  for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+    const std::string fname = entry.path().filename().string();
+    if (fname.starts_with(prefix_ + ".db.blocks.")) {
+      std::filesystem::remove(entry.path(), ec);
+    }
+  }
+  auto reopened = PageManager::Create(prefix_ + ".db", 64, false).MoveValue();
+  const Status load_st = reopened->LoadFuzzyCheckpoint(nullptr);
+  if (load_st == Status::kSuccess) {
+    bool saw_error = false;
+    for (size_t i = 1; i < pids.size(); ++i) {
+      auto res = reopened->GetPage(pids[i]);
+      if (!res.HasValue()) {
+        saw_error = true;
+        EXPECT_EQ(res.GetStatus(), Status::kCorrupt);
+      } else {
+        res.Value().PageUnlock();
+      }
+    }
+    EXPECT_TRUE(saw_error);
+  } else {
+    EXPECT_EQ(load_st, Status::kCorrupt);
+  }
+}
+
+TEST_F(PageManagerTest, PageRefAndRowPageErrorAndFormatCoverage) {
+  Transaction setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  EXPECT_TRUE(p->IsValid());
+  EXPECT_TRUE(p->IsExclusivelyOwnedByCurrentThread());
+  EXPECT_NE(p->Latch(), nullptr);
+  p->SetEvicted(true);
+  EXPECT_TRUE(p->IsEvicted());
+  p->SetEvicted(false);
+  p->SetPageLSN(42);
+  EXPECT_EQ(p->PageLSN(), 42U);
+
+  RowPosition def_pos;
+  RowPosition rp_pos(1, 2);
+  EXPECT_FALSE(def_pos.IsValid());
+  EXPECT_NE(def_pos, rp_pos);
+  std::ostringstream pos_oss;
+  pos_oss << rp_pos;
+  EXPECT_EQ(pos_oss.str(), "{1: 2}");
+
+  RowPage& rp = p.GetRowPage();
+  std::ostringstream oss;
+  oss << p << *p;
+  EXPECT_NE(oss.str().find("PageID"), std::string::npos);
+
+  const std::string huge(70000, 'x');
+  EXPECT_EQ(rp.InsertRow(huge).GetStatus(), Status::kNoSpace);
+  ASSIGN_OR_ASSERT_FAIL(slot_t, s0, rp.InsertRow("alpha"));
+  ASSIGN_OR_ASSERT_FAIL(slot_t, s1, rp.InsertRow("beta"));
+  EXPECT_EQ(rp.InsertRowAt(s0, "dup").GetStatus(), Status::kConflicts);
+  rp.DeleteRow(s0);
+  ASSIGN_OR_ASSERT_FAIL(slot_t, s0_reused, rp.InsertRow("gamma"));
+  EXPECT_EQ(s0_reused, s0);
+
+  EXPECT_EQ(rp.Update(p->PageID(), setup, s1 + 10, "missing"),
+            Status::kNotExists);
+  EXPECT_EQ(rp.Update(p->PageID(), setup, s1, huge), Status::kNoSpace);
+
+  EXPECT_EQ(rp.SetPrevPage(p->PageID(), setup, 11), Status::kSuccess);
+  EXPECT_EQ(rp.SetNextPage(p->PageID(), setup, 22), Status::kSuccess);
+  EXPECT_EQ(rp.Read(p->PageID(), setup, s1 + 10).GetStatus(),
+            Status::kNotExists);
+  EXPECT_EQ(rp.Delete(p->PageID(), setup, s1 + 10), Status::kNotExists);
+
+  std::ostringstream rp_dump;
+  rp.Dump(rp_dump, 0);
+  EXPECT_NE(rp_dump.str().find("RowCount"), std::string::npos);
+
+  p.PageUnlock();
+  EXPECT_TRUE(p.IsNull());
+  std::ostringstream null_ref;
+  null_ref << p;
+  EXPECT_EQ(null_ref.str(), "PageRef(NULL)");
+  EXPECT_EQ(setup.Abort(), Status::kSuccess);
 }
 
 }  // namespace

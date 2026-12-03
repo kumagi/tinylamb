@@ -61,12 +61,11 @@ Type WindowResultType(std::string_view function,
       fn == "NTILE" || fn == "COUNT" || fn == "COUNTIF") {
     return {TypeTag::kBigInt};
   }
-  if (fn == "PERCENT_RANK" || fn == "CUME_DIST" ||
-      fn == "PERCENTILE_CONT" || fn == "AVG" || fn == "STDDEV_SAMP" ||
-      fn == "STDDEV_POP" || fn == "VAR_SAMP" || fn == "VAR_POP" ||
-      fn == "STDDEV" || fn == "VARIANCE" || fn == "COVAR_SAMP" ||
-      fn == "COVAR_POP" || fn == "CORR" ||
-      (fn.starts_with("REGR_") && fn != "REGR_COUNT")) {
+  if (fn == "PERCENT_RANK" || fn == "CUME_DIST" || fn == "PERCENTILE_CONT" ||
+      fn == "AVG" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
+      fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "STDDEV" ||
+      fn == "VARIANCE" || fn == "COVAR_SAMP" || fn == "COVAR_POP" ||
+      fn == "CORR" || (fn.starts_with("REGR_") && fn != "REGR_COUNT")) {
     return {TypeTag::kDouble};
   }
   if (fn == "APPROX_COUNT_DISTINCT" || fn == "REGR_COUNT" ||
@@ -80,10 +79,9 @@ Type WindowResultType(std::string_view function,
     return {TypeTag::kArray};
   }
   if (fn == "LAG" || fn == "LEAD" || fn == "FIRST_VALUE" ||
-      fn == "LAST_VALUE" || fn == "NTH_VALUE" || fn == "MIN" ||
-      fn == "MAX" || fn == "SUM" || fn == "ANY_VALUE" ||
-      fn == "PERCENTILE_DISC" || fn == "MODE" || fn == "BIT_AND" ||
-      fn == "BIT_OR" || fn == "BIT_XOR") {
+      fn == "LAST_VALUE" || fn == "NTH_VALUE" || fn == "MIN" || fn == "MAX" ||
+      fn == "SUM" || fn == "ANY_VALUE" || fn == "PERCENTILE_DISC" ||
+      fn == "MODE" || fn == "BIT_AND" || fn == "BIT_OR" || fn == "BIT_XOR") {
     if (!args.empty() && args.front()) {
       return result_type_of(args.front());
     }
@@ -117,7 +115,7 @@ Type WindowFunctionCallExpression::ResultType(const Schema& schema) const {
 }
 
 Type WindowFunctionCallExpression::ResultType(const Schema& left,
-                                               const Schema& right) const {
+                                              const Schema& right) const {
   return WindowResultType(function, args, [&](const Expression& argument) {
     return argument->ResultType(left, right);
   });
@@ -211,6 +209,14 @@ std::string WindowFunctionCallExpression::ToString() const {
       case WindowFrameExclusion::kNone:
         break;
     }
+  }
+  if (respect_nulls) {
+    out << " RESPECT NULLS";
+  } else if (ignore_nulls) {
+    out << " IGNORE NULLS";
+  }
+  if (where_filter) {
+    out << " FILTER (WHERE " << where_filter->ToString() << ")";
   }
   out << ")";
   return out.str();

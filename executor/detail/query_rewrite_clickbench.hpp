@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::query_rewrites {
 
 // ============================================================================
@@ -399,9 +401,9 @@ AttachDerivedIpKeysAfterGrouping(std::span<const int64_t> ips) {
 [[nodiscard]] inline bool MustBeInTitleCandidatesByPageCap(
     uint64_t per_page_non_candidate_cap, uint64_t page_count,
     uint64_t global_count) noexcept {
-  return (static_cast<unsigned __int128>(per_page_non_candidate_cap) *
-          static_cast<unsigned __int128>(page_count)) <
-         static_cast<unsigned __int128>(global_count);
+  return (static_cast<platform::UInt128>(per_page_non_candidate_cap) *
+          static_cast<platform::UInt128>(page_count)) <
+         static_cast<platform::UInt128>(global_count);
 }
 
 // Q39: OffsetSelectionByCountBuckets.Goal

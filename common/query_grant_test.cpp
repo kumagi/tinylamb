@@ -45,8 +45,9 @@ TEST(QueryGrantTest, ReclaimHooksExecuteInOrderOnPressure) {
   ProcessMemoryBudget& b = ProcessMemoryBudget::Global();
   // ASSERT below must not strand the 800 bytes reserved on the global budget:
   // a later test would then start with an unexpectedly depleted allowance.
-  struct ResetBudgetOnExit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                              // scope-owned cleanup.
+  struct
+      ResetBudgetOnExit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                           // scope-owned cleanup.
     ProcessMemoryBudget& budget;
     ~ResetBudgetOnExit() { budget.ResetForTest(0); }
   } reset{b};

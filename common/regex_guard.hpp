@@ -291,9 +291,9 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       if (negated) {
         ++i;
       }
-      bool first_item = true;
-      while (i < n && (pattern[i] != ']' || first_item)) {
-        first_item = false;
+      // ECMAScript character classes allow empty `[]` and negated `[^]`;
+      // a leading `]` closes the class rather than being treated literally.
+      while (i < n && pattern[i] != ']') {
         if (pattern[i] == '\\' && i + 1 < n) {
           const CharSet esc = regex_guard_detail::EscapeCharSet(pattern[i + 1]);
           if (i + 2 < n && pattern[i + 2] == '-' && i + 3 < n &&

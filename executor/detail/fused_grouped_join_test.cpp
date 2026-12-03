@@ -703,8 +703,8 @@ TEST_P(StreamGroupedJoinTest, DeferredMonotonicGroupsApplyPostHaving) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Storage, StreamGroupedJoinTest, ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                           return info.param ? "Tlcs" : "Heap";
+                         [](const ::testing::TestParamInfo<bool>& param_info) {
+                           return param_info.param ? "Tlcs" : "Heap";
                          });
 
 TEST_P(StreamGroupedJoinTest, CompositeKeysAndResidualPreserveBuildFanout) {

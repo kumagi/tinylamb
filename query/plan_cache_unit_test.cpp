@@ -248,9 +248,9 @@ TEST(PlanCacheParameterSlotTest, CloneWithPreparedValuesRewritesSlotsInPlace) {
   Expression cloned = CloneWithPreparedValues(binary, values);
   EXPECT_EQ(cloned->Evaluate(row, schema), Value(int64_t{43}));
 
-  Expression unary = UnaryExpressionExp(slot(), UnaryOperation::kNot);
+  Expression unary = UnaryExpressionExp(slot(), UnaryOperation::kMinus);
   EXPECT_EQ(CloneWithPreparedValues(unary, values)->Evaluate(row, schema),
-            Value(int64_t{0}));
+            Value(int64_t{-42}));
 
   Expression aggregate =
       AggregateExpressionExp(AggregationType::kSum, slot(), false);

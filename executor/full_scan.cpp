@@ -56,6 +56,7 @@ FullScan::FullScan(Transaction& txn, const Table& table, size_t max_rows,
         }
         return Schema(table.GetSchema().Name(), std::move(columns));
       }()),
+      projection_(std::move(projection)),
       clustered_order_(std::move(clustered_order)) {}
 
 bool FullScan::AttachRuntimeFilter(
@@ -65,8 +66,15 @@ bool FullScan::AttachRuntimeFilter(
   if (started_ || group == nullptr || group->empty()) {
     return false;
   }
+  slot_t table_column = column;
+  if (projection_.has_value()) {
+    if (column >= projection_->size()) {
+      return false;
+    }
+    table_column = (*projection_)[column];
+  }
   const Schema& schema = table_->GetSchema();
-  if (column >= schema.ColumnCount()) {
+  if (table_column >= schema.ColumnCount()) {
     return false;
   }
   // The filter is built over the build side's int64 key domain. A DATE column
@@ -75,7 +83,7 @@ bool FullScan::AttachRuntimeFilter(
   // incomparable values. A group that rejects unconditionally has no domain to
   // match, so the build side's type (unknown when it had no comparable key at
   // all) does not constrain the binding.
-  const ValueType declared = schema.GetColumn(column).Type();
+  const ValueType declared = schema.GetColumn(table_column).Type();
   if (declared != ValueType::kInt64 && declared != ValueType::kDate) {
     return false;
   }
@@ -83,7 +91,7 @@ bool FullScan::AttachRuntimeFilter(
     return false;
   }
   runtime_filter_ = group;
-  runtime_filter_column_ = column;
+  runtime_filter_column_ = table_column;
   iter_.SetRuntimeFilter(runtime_filter_.get(), runtime_filter_column_, type);
   return true;
 }

@@ -1,4 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
 #include "type/collation.hpp"
@@ -3855,9 +3856,9 @@ std::vector<size_t> CheckedSlimSumMeasures(const TypedAggregationPlan& plan) {
 }
 
 struct CheckedSumRangeStats {
-  __int128 sum{0};
-  __int128 prefix_min{0};
-  __int128 prefix_max{0};
+  platform::Int128 sum{0};
+  platform::Int128 prefix_min{0};
+  platform::Int128 prefix_max{0};
   int64_t count{0};
 };
 
@@ -3975,8 +3976,8 @@ Status CollectCheckedSumRangeStats(
           out->clear();  // not a plain int64 column; fall back to serial
           return Status::kSuccess;
         }
-        const __int128 next =
-            stats.sum + static_cast<__int128>(col.IntAt(lr2 + t));
+        const platform::Int128 next =
+            stats.sum + static_cast<platform::Int128>(col.IntAt(lr2 + t));
         stats.sum = next;
         stats.prefix_min = std::min(stats.prefix_min, next);
         stats.prefix_max = std::max(stats.prefix_max, next);
@@ -4005,10 +4006,11 @@ Status MergeCheckedSumRanges(
     const std::vector<std::vector<size_t>>& carry_gid, size_t total_groups,
     const std::vector<size_t>& checked_idx,
     std::vector<std::vector<CheckedSumCarry>>* carry_out) {
-  constexpr __int128 kMin = -static_cast<__int128>(1) << 63;
-  constexpr __int128 kMax = (static_cast<__int128>(1) << 63) - 1;
+  constexpr platform::Int128 kMin = -static_cast<platform::Int128>(1) << 63;
+  constexpr platform::Int128 kMax =
+      (static_cast<platform::Int128>(1) << 63) - 1;
   const size_t n = checked_idx.size();
-  std::vector<__int128> carry(total_groups * n, 0);
+  std::vector<platform::Int128> carry(total_groups * n, 0);
   std::vector<int64_t> count(total_groups * n, 0);
   for (size_t w = 0; w < workers; ++w) {
     const auto& stats = per_range[w];
@@ -4017,7 +4019,7 @@ Status MergeCheckedSumRanges(
       for (size_t i = 0; i < n; ++i) {
         const size_t a = checked_idx[i];
         const CheckedSumRangeStats& s = stats[g][a];
-        const __int128 before = carry[base_idx + i];
+        const platform::Int128 before = carry[base_idx + i];
         if (before + s.prefix_min < kMin || before + s.prefix_max > kMax) {
           return StatusError(StatusCode::kIsInfinity,
                              "integer overflow in SUM");

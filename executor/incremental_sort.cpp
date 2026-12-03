@@ -33,12 +33,13 @@ namespace {
 // the group, and one lookahead row is returned to the outer streaming cursor.
 class PrefixRun final : public ExecutorBase {
  public:
-  PrefixRun(Executor source, Row first, RowPosition position,
+  PrefixRun(std::function<StatusOr<bool>(Row*, RowPosition*)> pull_row,
+            Row first, RowPosition position,
             std::vector<std::pair<Row, RowPosition>> buffered,
             std::function<StatusOr<bool>(const Row&, const Row&)> peers,
             std::function<void(Row, RowPosition)> next_group,
             std::function<void()> exhausted)
-      : source_(std::move(source)),
+      : pull_row_(std::move(pull_row)),
         first_(std::move(first)),
         position_(position),
         buffered_(std::move(buffered)),
@@ -58,15 +59,19 @@ class PrefixRun final : public ExecutorBase {
         destination->Append(std::move(entry.first), entry.second);
         continue;
       }
-      DataChunk candidate_chunk;
-      if (source_->NextBatch(&candidate_chunk, 1) == 0) {
+      Row candidate;
+      RowPosition candidate_position;
+      const StatusOr<bool> pulled = pull_row_(&candidate, &candidate_position);
+      if (!pulled.HasValue()) {
+        done_ = true;
+        FailWith(pulled.GetStatus());
+        return 0;
+      }
+      if (!pulled.Value()) {
         done_ = true;
         exhausted_();
-        FailWithChildOf(*source_);
         break;
       }
-      Row candidate = candidate_chunk.RowAt(0);
-      const RowPosition candidate_position = candidate_chunk.PositionAt(0);
       auto equal = peers_(first_, candidate);
       if (!equal.HasValue()) {
         done_ = true;
@@ -87,7 +92,7 @@ class PrefixRun final : public ExecutorBase {
   }
 
  private:
-  Executor source_;
+  std::function<StatusOr<bool>(Row*, RowPosition*)> pull_row_;
   Row first_;
   RowPosition position_;
   std::vector<std::pair<Row, RowPosition>> buffered_;
@@ -134,6 +139,57 @@ Status IncrementalSortExecutor::ObserveSingleton(const Row& row) {
   return Status::kSuccess;
 }
 
+Status IncrementalSortExecutor::ObserveSuffixRow(const Row& row) {
+  for (size_t i = 0; i < suffix_keys_.size(); ++i) {
+    ASSIGN_OR_RETURN(Value, v,
+                     suffix_keys_[i].expression->TryEvaluate(row, schema_));
+    RETURN_IF_FAIL((*suffix_orders_)[i].Observe(v));
+  }
+  return Status::kSuccess;
+}
+
+Status IncrementalSortExecutor::PullSourceRow(Row* dst, RowPosition* rp,
+                                              bool* got_row) {
+  if (source_offset_ >= source_chunk_.Size()) {
+    source_offset_ = 0;
+    if (!source_ || source_->NextBatch(&source_chunk_, 1) == 0) {
+      *got_row = false;
+      if (source_ != nullptr && source_->GetStatus() != Status::kSuccess) {
+        return source_->GetStatus();
+      }
+      return Status::kSuccess;
+    }
+  }
+  *dst = source_chunk_.RowAt(source_offset_);
+  *rp = source_chunk_.PositionAt(source_offset_);
+  ++source_offset_;
+  *got_row = true;
+  return Status::kSuccess;
+}
+
+Status IncrementalSortExecutor::PullGroupSortRow(Row* dst, RowPosition* rp,
+                                                 bool* got_row) {
+  if (group_sort_offset_ >= group_sort_chunk_.Size()) {
+    group_sort_offset_ = 0;
+    if (!group_sort_ ||
+        group_sort_->NextBatch(&group_sort_chunk_, kDefaultVectorSize) == 0) {
+      *got_row = false;
+      if (group_sort_ != nullptr &&
+          group_sort_->GetStatus() != Status::kSuccess) {
+        return group_sort_->GetStatus();
+      }
+      return Status::kSuccess;
+    }
+  }
+  *dst = group_sort_chunk_.RowAt(group_sort_offset_);
+  if (rp != nullptr) {
+    *rp = group_sort_chunk_.PositionAt(group_sort_offset_);
+  }
+  ++group_sort_offset_;
+  *got_row = true;
+  return Status::kSuccess;
+}
+
 bool IncrementalSortExecutor::ArePrefixEqual(const Row& a, const Row& b) {
   // Evaluate every key: an error in a later key must not be hidden by an
   // earlier unequal key short-circuiting the comparison (the AST is the
@@ -176,16 +232,13 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
   }
   for (;;) {
     if (group_sort_) {
-      DataChunk group_chunk;
-      if (group_sort_->NextBatch(&group_chunk, 1) != 0) {
-        *dst = group_chunk.RowAt(0);
-        if (rp != nullptr) {
-          *rp = group_chunk.PositionAt(0);
-        }
-        return true;
+      bool got_group_row = false;
+      const Status gs = PullGroupSortRow(dst, rp, &got_group_row);
+      if (!gs.ok()) {
+        return FailWith(gs);
       }
-      if (FailWithChildOf(*group_sort_)) {
-        return false;
+      if (got_group_row) {
+        return true;
       }
       group_sort_.reset();
     }
@@ -193,17 +246,21 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
       if (input_exhausted_ || !source_) {
         return false;
       }
-      DataChunk pending_chunk;
-      if (source_->NextBatch(&pending_chunk, 1) == 0) {
+      bool got_source_row = false;
+      const Status st =
+          PullSourceRow(&pending_row_, &pending_position_, &got_source_row);
+      if (!st.ok()) {
         input_exhausted_ = true;
-        FailWithChildOf(*source_);
+        return FailWith(st);
+      }
+      if (!got_source_row) {
+        input_exhausted_ = true;
         return false;
       }
-      pending_row_ = pending_chunk.RowAt(0);
-      pending_position_ = pending_chunk.PositionAt(0);
     }
     has_pending_ = false;
     std::vector<std::pair<Row, RowPosition>> buffered;
+    QueryMemoryCharge skip_charge;
     // Lean proof:
     //   lean/TinylambOpt/ResearchProofs/EngineDecisions/Goal_Exec_RunOffset.lean
     //     (RunOffset.Goal)
@@ -212,52 +269,77 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
     if (remaining_skip_ > 0) {
       Row first = std::move(pending_row_);
       const RowPosition first_position = pending_position_;
-      bool run_ended = false;
-      while (1 + buffered.size() <= remaining_skip_) {
-        DataChunk candidate_chunk;
-        if (source_->NextBatch(&candidate_chunk, 1) == 0) {
-          input_exhausted_ = true;
-          if (FailWithChildOf(*source_)) {
-            return false;
+      if (skip_charge.TryAdd(EstimateRowBytesFast(first) +
+                             sizeof(RowPosition))) {
+        bool run_ended = false;
+        while (1 + buffered.size() <= remaining_skip_) {
+          Row candidate;
+          RowPosition candidate_position;
+          bool got_candidate = false;
+          const Status st =
+              PullSourceRow(&candidate, &candidate_position, &got_candidate);
+          if (!st.ok()) {
+            input_exhausted_ = true;
+            return FailWith(st);
           }
-          run_ended = true;
-          break;
+          if (!got_candidate) {
+            input_exhausted_ = true;
+            run_ended = true;
+            break;
+          }
+          const bool equal = ArePrefixEqual(first, candidate);
+          if (sort_error_ != Status::kSuccess) {
+            return FailWith(sort_error_);
+          }
+          if (!equal) {
+            pending_row_ = std::move(candidate);
+            pending_position_ = candidate_position;
+            has_pending_ = true;
+            run_ended = true;
+            break;
+          }
+          if (!skip_charge.TryAdd(EstimateRowBytesFast(candidate) +
+                                  sizeof(RowPosition))) {
+            buffered.emplace_back(std::move(candidate), candidate_position);
+            break;
+          }
+          buffered.emplace_back(std::move(candidate), candidate_position);
         }
-        Row candidate = candidate_chunk.RowAt(0);
-        const RowPosition candidate_position = candidate_chunk.PositionAt(0);
-        const bool equal = ArePrefixEqual(first, candidate);
-        if (sort_error_ != Status::kSuccess) {
-          return FailWith(sort_error_);
+        if (run_ended) {
+          if (const Status obs = ObserveSuffixRow(first); !obs.ok()) {
+            return FailWith(obs);
+          }
+          for (const auto& entry : buffered) {
+            if (const Status obs = ObserveSuffixRow(entry.first); !obs.ok()) {
+              return FailWith(obs);
+            }
+          }
+          remaining_skip_ -= (1 + buffered.size());
+          ++skipped_runs_;
+          continue;
         }
-        if (!equal) {
-          pending_row_ = std::move(candidate);
-          pending_position_ = candidate_position;
-          has_pending_ = true;
-          run_ended = true;
-          break;
-        }
-        buffered.emplace_back(std::move(candidate), candidate_position);
-      }
-      if (run_ended) {
-        remaining_skip_ -= (1 + buffered.size());
-        ++skipped_runs_;
-        continue;
       }
       pending_row_ = std::move(first);
       pending_position_ = first_position;
+      skip_charge.ReleaseAll();
     }
-    if (remaining_skip_ == 0 && singleton_passthrough_ &&
+    if (remaining_skip_ == 0 && buffered.empty() && singleton_passthrough_ &&
         pending_row_.Count() == schema_.ColumnCount()) {
       Row first = std::move(pending_row_);
       const RowPosition first_position = pending_position_;
-      DataChunk candidate_chunk;
-      if (source_->NextBatch(&candidate_chunk, 1) == 0) {
+      Row candidate;
+      RowPosition candidate_position;
+      bool got_candidate = false;
+      const Status st =
+          PullSourceRow(&candidate, &candidate_position, &got_candidate);
+      if (!st.ok()) {
         input_exhausted_ = true;
-        if (FailWithChildOf(*source_)) {
-          return false;
-        }
-        if (const Status st = ObserveSingleton(first); !st.ok()) {
-          return FailWith(st);
+        return FailWith(st);
+      }
+      if (!got_candidate) {
+        input_exhausted_ = true;
+        if (const Status obs = ObserveSingleton(first); !obs.ok()) {
+          return FailWith(obs);
         }
         *dst = std::move(first);
         if (rp != nullptr) {
@@ -266,8 +348,6 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
         ++singleton_runs_;
         return true;
       }
-      Row candidate = candidate_chunk.RowAt(0);
-      const RowPosition candidate_position = candidate_chunk.PositionAt(0);
       const bool equal = ArePrefixEqual(first, candidate);
       if (sort_error_ != Status::kSuccess) {
         return FailWith(sort_error_);
@@ -276,8 +356,8 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
         pending_row_ = std::move(candidate);
         pending_position_ = candidate_position;
         has_pending_ = true;
-        if (const Status st = ObserveSingleton(first); !st.ok()) {
-          return FailWith(st);
+        if (const Status obs = ObserveSingleton(first); !obs.ok()) {
+          return FailWith(obs);
         }
         *dst = std::move(first);
         if (rp != nullptr) {
@@ -291,8 +371,12 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
       buffered.emplace_back(std::move(candidate), candidate_position);
     }
     auto run = std::make_shared<PrefixRun>(
-        source_, std::move(pending_row_), pending_position_,
-        std::move(buffered),
+        [this](Row* out_row, RowPosition* out_pos) -> StatusOr<bool> {
+          bool got = false;
+          RETURN_IF_FAIL(PullSourceRow(out_row, out_pos, &got));
+          return got;
+        },
+        std::move(pending_row_), pending_position_, std::move(buffered),
         [this](const Row& a, const Row& b) -> StatusOr<bool> {
           const bool equal = ArePrefixEqual(a, b);
           if (sort_error_ != Status::kSuccess) {
@@ -312,18 +396,22 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
     options.collation_domains = suffix_orders_;
     group_sort_ = std::make_shared<SortExecutor>(run, schema_, suffix_keys_, 1,
                                                  std::move(options));
+    group_sort_chunk_.Reset();
+    group_sort_offset_ = 0;
     while (remaining_skip_ > 0) {
-      DataChunk skip_chunk;
-      const size_t skipped =
-          group_sort_->NextBatch(&skip_chunk, remaining_skip_);
-      if (skipped == 0) {
-        if (FailWithChildOf(*group_sort_)) {
-          return false;
-        }
+      Row skipped_row;
+      RowPosition skipped_pos;
+      bool got_skipped = false;
+      const Status gs =
+          PullGroupSortRow(&skipped_row, &skipped_pos, &got_skipped);
+      if (!gs.ok()) {
+        return FailWith(gs);
+      }
+      if (!got_skipped) {
         group_sort_.reset();
         break;
       }
-      remaining_skip_ -= skipped;
+      --remaining_skip_;
     }
   }
 }

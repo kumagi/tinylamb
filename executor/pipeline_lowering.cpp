@@ -14,10 +14,12 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/batch_nested_loop_join.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/full_scan.hpp"
+#include "executor/hash_join.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/index_scan.hpp"
 #include "executor/late_materialization_join.hpp"
@@ -779,6 +781,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     out->operators.push_back(std::make_shared<LimitOp>(
         lim->LimitCount(), lim->LimitOffset(), has_limit));
     out->schema = lim->GetSchema();
+    out->scan_origin.reset();
     return Status::kSuccess;
   }
 
@@ -995,6 +998,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     std::vector<slot_t> right_slots;
     const bool is_equi_hash =
         prod->Right() != nullptr && !prod->Lookup().has_value() &&
+        prod->Kind() != JoinKind::kSingle && prod->Kind() != JoinKind::kMark &&
         !prod->LeftKeys().empty() && !prod->RightKeys().empty() &&
         ResolveKeyOffsets(prod->Left()->GetSchema(), prod->LeftKeys(),
                           &left_slots) &&
@@ -1107,7 +1111,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     // 11b. Non-equi / Cross Join / Block Nested Loop (`ProductPlan` with empty
     // join keys and no lookup seek).
     if (prod->Right() != nullptr && !prod->Lookup().has_value() &&
-        prod->LeftKeys().empty() && prod->RightKeys().empty()) {
+        prod->Kind() != JoinKind::kMark && prod->LeftKeys().empty() &&
+        prod->RightKeys().empty()) {
       LoweredStream left_stream;
       RETURN_IF_FAIL(
           LowerNode(prod->Left(), ctx, custom_hook, graph, &left_stream));
@@ -1193,6 +1198,10 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           const Index* ridx = prod->RightIndex();
           out->source = std::make_shared<LazyAdaptedPipelineSource>(
               [lsrc = std::move(lsrc), lops = std::move(lops),
+               lkeys = std::move(lkeys), rkeys = std::move(rkeys),
+               kind = prod->Kind(), key_null_safe = prod->KeyNullSafe(),
+               residual = prod->ResidualNote(),
+               left_schema = prod->Left()->GetSchema(),
                probe_left = std::move(probe_left), rtbl, ridx,
                probe_right = std::move(probe_right),
                range_pos = seek.range_position, range_op = seek.range_operation,
@@ -1202,6 +1211,27 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                     pctx->txn->txn_.AcquireIndexReadGuard(ridx->Root());
                 Executor left_exec = std::make_shared<PipelineStreamExecutor>(
                     pctx, lsrc, lops, "PipelineLeft");
+                if (!guard.HoldsLock() ||
+                    pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
+                  guard = TransactionManager::IndexReadGuard{};
+                  const Schema& right_schema = rtbl->GetSchema();
+                  auto full_right =
+                      std::make_shared<FullScan>(pctx->txn->txn_, *rtbl);
+                  const size_t workers = std::min<size_t>(
+                      16,
+                      std::max<size_t>(1, std::thread::hardware_concurrency()));
+                  auto join = std::make_shared<HashJoin>(
+                      std::move(left_exec), lkeys, std::move(full_right), rkeys,
+                      HashJoinMode::kInMemory, kind, workers,
+                      right_schema.ColumnCount(), left_schema.ColumnCount());
+                  join->SetJoinAnnotations(key_null_safe, residual);
+                  if (residual && (kind == JoinKind::kLeftOuter ||
+                                   kind == JoinKind::kRightOuter ||
+                                   kind == JoinKind::kFullOuter)) {
+                    join->SetJoinResidual(residual, left_schema + right_schema);
+                  }
+                  return Executor(std::move(join));
+                }
                 return Executor(std::make_shared<LookupJoin>(
                     pctx->txn->txn_, std::move(left_exec), probe_left, *rtbl,
                     *ridx, probe_right, range_pos, range_op, second_range_col,
@@ -1636,8 +1666,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
            lcols = std::move(lcols), rcols = std::move(rcols),
            ident = lm->Identity(), rowid = lm->RowId(),
            rproj = lm->RightProjection(), pred = lm->Predicate(),
-           unique = lm->UniqueWinner(), out_schema = lm->GetSchema()](
-              PipelineContext* pctx) -> StatusOr<Executor> {
+           unique = lm->UniqueWinner(), left_schema = lm->Left()->GetSchema(),
+           out_schema =
+               lm->GetSchema()](PipelineContext* pctx) -> StatusOr<Executor> {
             Executor left_exec = std::make_shared<PipelineStreamExecutor>(
                 pctx, lsrc, lops, "PipelineLeft");
             if (ident == LateMaterializationIdentity::kRowId) {
@@ -1646,6 +1677,33 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                   rowid, rproj, pred));
             }
             auto guard = pctx->txn->txn_.AcquireIndexReadGuard(ridx->Root());
+            if (!guard.HoldsLock() ||
+                pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
+              guard = TransactionManager::IndexReadGuard{};
+              const Schema& right_phys = rtbl->GetSchema();
+              std::vector<Column> rcols_def;
+              rcols_def.reserve(out_schema.ColumnCount() -
+                                left_schema.ColumnCount());
+              for (size_t i = left_schema.ColumnCount();
+                   i < out_schema.ColumnCount(); ++i) {
+                rcols_def.push_back(out_schema.GetColumn(i));
+              }
+              const Schema right_out("", std::move(rcols_def));
+              Executor right_scan =
+                  std::make_shared<FullScan>(pctx->txn->txn_, *rtbl);
+              std::vector<NamedExpression> proj_items;
+              proj_items.reserve(right_out.ColumnCount());
+              for (size_t i = 0; i < right_out.ColumnCount(); ++i) {
+                proj_items.emplace_back(
+                    right_out.GetColumn(i).Name().ToString(),
+                    ColumnValueExp(right_phys.GetColumn(rproj[i]).Name()));
+              }
+              right_scan = std::make_shared<Projection>(
+                  std::move(proj_items), right_phys, std::move(right_scan));
+              return Executor(std::make_shared<BatchNestedLoopJoin>(
+                  std::move(left_exec), left_schema, std::move(right_scan),
+                  right_out, pred, JoinKind::kInner));
+            }
             return Executor(std::make_shared<LateMaterializationJoin>(
                 pctx->txn->txn_, std::move(left_exec), lcols, *rtbl, *ridx,
                 rcols, out_schema, pred, unique, rproj, std::move(guard)));
@@ -1861,7 +1919,10 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   });
   graph.output_schema = std::move(stream.schema);
 
-  const bool has_blocking_stage = graph.stages.size() > 1;
+  const bool has_blocking_stage =
+      graph.stages.size() > 1 ||
+      (!graph.stages.empty() && graph.stages.back().source != nullptr &&
+       graph.stages.back().source->RequiresBufferMemoryGrant());
   if (has_blocking_stage) {
     const size_t raw_est = EstimatePlanMemoryBytes(plan);
     graph.estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);

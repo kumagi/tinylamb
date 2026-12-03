@@ -93,10 +93,18 @@ std::filesystem::path ResolveTempDir(const SpillStoreOptions& options) {
 }  // namespace
 
 SpillStore::SpillStore(SpillStoreOptions options)
-    : options_(std::move(options)) {}
+    : options_(std::move(options)) {
+  if (alive_anchor_) {
+    alive_anchor_->store = this;
+  }
+}
 
 SpillStore::~SpillStore() {
-  alive_token_.reset();
+  if (alive_anchor_) {
+    std::scoped_lock anchor_lk(alive_anchor_->mu);
+    alive_anchor_->store = nullptr;
+  }
+  alive_anchor_.reset();
   std::unique_lock lk(mu_);
   // A Read() or Append() that dropped mu_ for PreadAll/PwriteAll still needs
   // mu_, segments_ and fd_ to finish. Wait for those in-flight operations
@@ -801,7 +809,7 @@ SpillStoreStats SpillStore::Stats() const {
 SpillSegmentWriter::SpillSegmentWriter(SpillStore* store, size_t buffer_bytes)
     : store_(store),
       store_alive_(store != nullptr ? store->LifetimeToken()
-                                    : std::weak_ptr<const bool>{}),
+                                    : SpillStore::LifetimeTokenHandle{}),
       buffer_capacity_(buffer_bytes) {}
 
 SpillSegmentWriter::~SpillSegmentWriter() { Abort(); }
@@ -841,9 +849,9 @@ Status SpillSegmentWriter::EnsureOpen() {
   if (id_ != kInvalidSpillSegmentId) {
     return Status::kSuccess;
   }
-  if (store_ == nullptr) {
+  if (store_ == nullptr || store_alive_.expired()) {
     return StatusError(StatusCode::kInvalidArgument,
-                       "SpillSegmentWriter has null SpillStore");
+                       "SpillSegmentWriter has null or expired SpillStore");
   }
   ASSIGN_OR_RETURN(SpillSegmentId, allocated, store_->AllocateSegment());
   id_ = allocated;
@@ -855,6 +863,10 @@ Status SpillSegmentWriter::Write(const void* data, size_t len) {
   if (finished_) {
     return StatusError(StatusCode::kInvalidArgument,
                        "write to finished SpillSegmentWriter");
+  }
+  if (store_ == nullptr || store_alive_.expired()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "write to expired SpillStore");
   }
   if (data == nullptr && len != 0) {
     return StatusError(StatusCode::kInvalidArgument, "null spill write buffer");
@@ -906,8 +918,12 @@ Status SpillSegmentWriter::Write(const void* data, size_t len) {
 }
 
 Status SpillSegmentWriter::Flush() {
-  if (buffer_.empty() || store_ == nullptr || id_ == kInvalidSpillSegmentId) {
+  if (buffer_.empty() || id_ == kInvalidSpillSegmentId) {
     return Status::kSuccess;
+  }
+  if (store_ == nullptr || store_alive_.expired()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "flush to expired SpillStore");
   }
   RETURN_IF_FAIL(store_->Append(id_, buffer_.data(), buffer_.size()));
   bytes_written_ += buffer_.size();
@@ -954,7 +970,7 @@ SpillSegmentReader::SpillSegmentReader(const SpillStore* store,
                                        SpillSegmentId id, size_t buffer_bytes)
     : store_(store),
       store_alive_(store != nullptr ? store->LifetimeToken()
-                                    : std::weak_ptr<const bool>{}),
+                                    : SpillStore::LifetimeTokenHandle{}),
       id_(id),
       buffer_capacity_(buffer_bytes) {}
 
@@ -1005,6 +1021,10 @@ Status SpillSegmentReader::Refill() {
     buf_pos_ = 0;
     buf_len_ = 0;
     return Status::kSuccess;
+  }
+  if (store_ == nullptr || store_alive_.expired()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "read from expired SpillStore");
   }
   if (buffer_capacity_ == 0) {
     return Status::kSuccess;
@@ -1057,6 +1077,10 @@ Status SpillSegmentReader::ReadExact(void* dst, size_t len) {
       continue;
     }
     if (buffer_capacity_ == 0 || rem >= buffer_capacity_) {
+      if (store_ == nullptr || store_alive_.expired()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "read from expired SpillStore");
+      }
       RETURN_IF_FAIL(store_->Read(id_, cursor_, out, rem));
       cursor_ += rem;
       const uint64_t completed_boundary =

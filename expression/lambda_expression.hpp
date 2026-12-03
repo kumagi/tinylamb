@@ -32,8 +32,8 @@ class LambdaExpression : public ExpressionBase {
       const Schema& /*unused*/) const override {
     return {TypeTag::kInvalid};
   }
-  [[nodiscard]] tinylamb::Type ResultType(const Schema& /*left*/,
-                                          const Schema& /*right*/) const override {
+  [[nodiscard]] tinylamb::Type ResultType(
+      const Schema& /*left*/, const Schema& /*right*/) const override {
     return {TypeTag::kInvalid};
   }
   [[nodiscard]] std::string ToString() const override;

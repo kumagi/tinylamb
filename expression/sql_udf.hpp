@@ -61,7 +61,8 @@ struct SqlUdfBinding {
 };
 
 [[nodiscard]] StatusOr<SqlUdfBinding> BindSqlUdfArguments(
-    const SqlScalarFunction& function, std::vector<Value> arguments);
+    const SqlScalarFunction& function, std::vector<Value> arguments,
+    EvaluationContext* context = nullptr);
 
 // RAII invocation-depth accounting shared by every evaluation path so a
 // recursive UDF fails with a diagnostic instead of exhausting the C++ stack.

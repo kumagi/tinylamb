@@ -183,6 +183,9 @@ void CheckpointManager::WorkerThreadTask() {
       requested = compaction_requested_;
       consumed_generation = request_generation_;
     }
+    if (!start_.load(std::memory_order_acquire)) {
+      continue;
+    }
     if (!requested) {
       // Periodic watchdog pass: only checkpoint when the retained (durable
       // but not yet recycled) WAL has grown past the lag threshold. An

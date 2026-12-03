@@ -67,7 +67,8 @@ TEST(RowSchemaExtraTest, ConstraintsSurviveSchemaSerialization) {
   ASSERT_FALSE(decoder.Failed());
   ASSERT_EQ(restored.ColumnCount(), 3U);
   EXPECT_TRUE(restored.GetColumn(0).GetConstraint().IsUnique());
-  EXPECT_EQ(restored.GetColumn(0).GetConstraint().ctype, Constraint::kPrimaryKey);
+  EXPECT_EQ(restored.GetColumn(0).GetConstraint().ctype,
+            Constraint::kPrimaryKey);
   EXPECT_EQ(restored.GetColumn(1).GetConstraint().ctype, Constraint::kUnique);
   EXPECT_TRUE(restored.GetColumn(2).GetConstraint().IsNothing());
 }

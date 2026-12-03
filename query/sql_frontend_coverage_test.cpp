@@ -33,10 +33,11 @@ std::vector<Row> RunSql(SqlEngine* engine, TransactionContext* ctx,
       prepared = engine->Prepare(*ctx, sql);
     }
     if (!prepared.HasValue()) {
-      const std::string last = engine->LastError();  // NOLINT(performance-unnecessary-copy-initialization)
-      throw std::runtime_error(last.empty()
-                                   ? "Prepare failed with no diagnostic: " + sql
-                                   : last);
+      const std::string last =
+          engine
+              ->LastError();  // NOLINT(performance-unnecessary-copy-initialization)
+      throw std::runtime_error(
+          last.empty() ? "Prepare failed with no diagnostic: " + sql : last);
     }
   }
   std::vector<Row> rows;
@@ -362,7 +363,8 @@ TEST_F(SqlFrontendCoverageTest, UdfExpansionChainHonorsFrameDepthCap) {
   for (int i = 1; i <= 8; ++i) {
     const std::string name = "layer" + std::to_string(i);
     ExpectQuery(
-        "CREATE FUNCTION " + name + "(x INT64) AS (" + prev + "(x) + 1)",  // NOLINT(performance-inefficient-string-concatenation)
+        "CREATE FUNCTION " + name + "(x INT64) AS (" + prev +
+            "(x) + 1)",  // NOLINT(performance-inefficient-string-concatenation)
         {Row({Value(0)})});
     prev = name;
   }

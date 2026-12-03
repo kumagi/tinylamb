@@ -502,11 +502,21 @@ StatusOr<CivilTime> TryValueToCivilTime(const Value& val) {
         "invalid DATE, DATETIME or TIMESTAMP value: " + std::string(s));
   }
   if (s.size() > 10) {
-    for (size_t i = 10; i < s.size(); ++i) {
-      if ((s[i] == '+' || s[i] == '-') && i + 1 < s.size() &&
-          std::isdigit(static_cast<unsigned char>(s[i + 1])) != 0) {
-        ASSIGN_OR_RETURN(int, offset, (ParseTimeZoneOffset(s.substr(i), &ct)));
-        return ShiftCivilTimeSeconds(ct, -int64_t{offset});
+    size_t lead_ws = 0;
+    while (lead_ws < s.size() &&
+           std::isspace(static_cast<unsigned char>(s[lead_ws])) != 0) {
+      ++lead_ws;
+    }
+    const std::string_view trimmed = s.substr(lead_ws);
+    if (trimmed.size() > 10) {
+      for (size_t i = 10; i < trimmed.size(); ++i) {
+        if ((trimmed[i] == '+' || trimmed[i] == '-') &&
+            i + 1 < trimmed.size() &&
+            std::isdigit(static_cast<unsigned char>(trimmed[i + 1])) != 0) {
+          ASSIGN_OR_RETURN(int, offset,
+                           (ParseTimeZoneOffset(trimmed.substr(i), &ct)));
+          return ShiftCivilTimeSeconds(ct, -int64_t{offset});
+        }
       }
     }
   }
@@ -1100,7 +1110,8 @@ bool IsDefaultInitcapDelimiter(uint32_t code_point) {
     }
   }
   const auto& facet = std::use_facet<std::ctype<wchar_t>>(UnicodeLocale());
-  return facet.is(std::ctype_base::space, static_cast<wchar_t>(code_point));
+  return facet.is(std::ctype_base::space | std::ctype_base::punct,
+                  static_cast<wchar_t>(code_point));
 }
 
 enum class UnicodeCaseMode { kUpper, kLower, kInitcap };
@@ -1249,20 +1260,17 @@ StatusOr<Value> FormatFunction(const std::string& name,
   if (arguments[0].IsNull()) {
     return Value();
   }
-  // FORMAT propagates NULL from a value or a dynamic width/precision
-  // argument; rendering it as the literal text "NULL" changes the result
-  // from SQL NULL to a non-null STRING.
-  for (size_t i = 1; i < arguments.size(); ++i) {
-    if (arguments[i].IsNull()) {
-      return Value();
-    }
-  }
   const std::string fmt = raw_str(arguments[0]);
   constexpr int64_t kMaxFormatWidthOrPrecision = 1'000'000;
   constexpr size_t kMaxFormatOutputBytes = 1'000'000;
   std::string result;
   size_t arg_idx = 1;
+  bool saw_null = false;
   for (size_t i = 0; i < fmt.size(); ++i) {
+    if (fmt[i] == '%' && i + 1 >= fmt.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FORMAT: trailing '%' in format string");
+    }
     if (fmt[i] == '%' && i + 1 < fmt.size()) {
       ++i;
       if (fmt[i] == '%') {
@@ -1319,9 +1327,8 @@ StatusOr<Value> FormatFunction(const std::string& name,
         }
         const Value& width_arg = arguments[arg_idx++];
         if (width_arg.IsNull()) {
-          return Value();
-        }
-        if (width_arg.type != ValueType::kInt64) {
+          saw_null = true;
+        } else if (width_arg.type != ValueType::kInt64) {
           return StatusError(StatusCode::kInvalidArgument,
                              "FORMAT: dynamic width must be an integer");
         }
@@ -1356,9 +1363,8 @@ StatusOr<Value> FormatFunction(const std::string& name,
           }
           const Value& precision_arg = arguments[arg_idx++];
           if (precision_arg.IsNull()) {
-            return Value();
-          }
-          if (precision_arg.type != ValueType::kInt64) {
+            saw_null = true;
+          } else if (precision_arg.type != ValueType::kInt64) {
             return StatusError(StatusCode::kInvalidArgument,
                                "FORMAT: dynamic precision must be an integer");
           }
@@ -1391,7 +1397,8 @@ StatusOr<Value> FormatFunction(const std::string& name,
         }
       }
       if (i >= fmt.size()) {
-        break;
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FORMAT: incomplete format specifier");
       }
       char spec = fmt[i];
 
@@ -1403,7 +1410,7 @@ StatusOr<Value> FormatFunction(const std::string& name,
       std::string formatted_item;
       if (spec == 'T' || spec == 't') {
         if (arg.IsNull()) {
-          formatted_item = "NULL";
+          saw_null = true;
         } else if (arg.type == ValueType::kVarChar && spec == 't') {
           // %t is the printable form: a STRING renders as its raw text.
           formatted_item = raw_str(arg);
@@ -1445,14 +1452,14 @@ StatusOr<Value> FormatFunction(const std::string& name,
         }
       } else if (spec == 's') {
         if (arg.IsNull()) {
-          formatted_item = "NULL";
+          saw_null = true;
         } else {
           formatted_item = raw_str(arg);
         }
       } else if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' ||
                  spec == 'X' || spec == 'o') {
         if (arg.IsNull()) {
-          formatted_item = "NULL";
+          saw_null = true;
         } else if (arg.type == ValueType::kInt64 ||
                    arg.type == ValueType::kDouble) {
           int64_t int_val = 0;
@@ -1480,19 +1487,22 @@ StatusOr<Value> FormatFunction(const std::string& name,
           if (spec == 'x') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
-            snprintf(buf.data(), buf.size(), hash_flag ? "0x%lx" : "%lx",
+            snprintf(buf.data(), buf.size(),
+                     (hash_flag && int_val != 0) ? "0x%lx" : "%lx",
                      static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'X') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
-            snprintf(buf.data(), buf.size(), hash_flag ? "0X%lX" : "%lX",
+            snprintf(buf.data(), buf.size(),
+                     (hash_flag && int_val != 0) ? "0X%lX" : "%lX",
                      static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'o') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
-            snprintf(buf.data(), buf.size(), hash_flag ? "0%lo" : "%lo",
+            snprintf(buf.data(), buf.size(),
+                     (hash_flag && int_val != 0) ? "0%lo" : "%lo",
                      static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'u' || is_unsigned) {
@@ -1508,7 +1518,7 @@ StatusOr<Value> FormatFunction(const std::string& name,
       } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' ||
                  spec == 'e' || spec == 'E') {
         if (arg.IsNull()) {
-          formatted_item = "NULL";
+          saw_null = true;
         } else if (arg.type == ValueType::kDouble) {
           formatted_item = FormatFloatingForPrintf(arg.value.double_value, spec,
                                                    static_cast<int>(precision));
@@ -1620,6 +1630,9 @@ StatusOr<Value> FormatFunction(const std::string& name,
   if (arg_idx < arguments.size()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "FORMAT: too many arguments for format string");
+  }
+  if (saw_null) {
+    return Value();
   }
   return Value(std::move(result));
 }
@@ -2181,7 +2194,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "IFNULL requires 2 arguments");
     }
-    return !values[0].IsNull() ? values[0] : values[1];
+    TypeTag common = TypeTag::kInvalid;
+    for (const Value& argument : values) {
+      if (argument.IsNull()) {
+        continue;
+      }
+      RETURN_IF_FAIL(MergeCoalesceType(
+          ConstantValue::TypeForValue(argument.type).GetType(), &common));
+    }
+    if (!values[0].IsNull()) {
+      return NormalizeIfBranch(values[0], common == TypeTag::kDouble);
+    }
+    if (!values[1].IsNull()) {
+      return NormalizeIfBranch(values[1], common == TypeTag::kDouble);
+    }
+    return Value();
   }
   if (name_view == "greatest" || name_view == "least") {
     if (values.empty()) {
@@ -3030,16 +3057,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     ASSIGN_OR_RETURN(double, v,
                      to_numeric_double(values[0], std::string(name_view)));
-    const double h = name_view == "sech" ? std::cosh(v) : std::sinh(v);
-    if (std::isinf(h) && !std::isinf(v)) {
-      return StatusError(
-          StatusCode::kIsInfinity,
-          "Floating point overflow in function: " + std::string(name_view));
+    if (name_view == "coth") {
+      if (v == 0.0) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero");
+      }
+      return Value(1.0 / std::tanh(v));
     }
+    const double h = name_view == "sech" ? std::cosh(v) : std::sinh(v);
     if (h == 0.0) {
       return StatusError(StatusCode::kIsInfinity, "division by zero");
     }
-    return Value(name_view == "coth" ? std::cosh(v) / h : 1.0 / h);
+    if (std::isinf(h)) {
+      return Value(name_view == "csch" && std::signbit(v) ? -0.0 : 0.0);
+    }
+    return Value(1.0 / h);
   }
   if (name_view == "tanh") {
     if (values.size() != 1) {
@@ -3335,16 +3366,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (t_cps == 0) {
       return Value(InstrEmptyTargetPosition(s_cps, position, occurrence));
     }
-    std::vector<size_t> matches;
-    matches.reserve(s_cps + 1);
+    size_t match_count = 0;
     if (position > 0) {
       auto start_cp = static_cast<size_t>(position - 1);
       for (size_t cp = start_cp; cp + t_cps <= s_cps; ++cp) {
         const size_t b_start = s_offsets[cp];
         const size_t b_end = s_offsets[cp + t_cps];
-        // compare() avoids materializing a candidate substring per window.
         if (source.compare(b_start, b_end - b_start, target) == 0) {
-          matches.push_back(cp + 1);
+          ++match_count;
+          if (match_count == static_cast<size_t>(occurrence)) {
+            return Value(static_cast<int64_t>(cp + 1));
+          }
         }
       }
     } else {
@@ -3356,15 +3388,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             const size_t b_start = s_offsets[static_cast<size_t>(cp)];
             const size_t b_end = s_offsets[static_cast<size_t>(cp) + t_cps];
             if (source.compare(b_start, b_end - b_start, target) == 0) {
-              matches.push_back(static_cast<size_t>(cp) + 1);
+              ++match_count;
+              if (match_count == static_cast<size_t>(occurrence)) {
+                return Value(static_cast<int64_t>(cp + 1));
+              }
             }
           }
         }
       }
-    }
-    if (static_cast<size_t>(occurrence) <= matches.size()) {
-      return Value(
-          static_cast<int64_t>(matches[static_cast<size_t>(occurrence) - 1]));
     }
     return Value(int64_t{0});
   }
@@ -3797,95 +3828,64 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return Value(utf8_substr(s, start_cp, static_cast<size_t>(len)));
   }
 
-  if (name_view == "ascii") {
+  if (name_view == "ascii" || name_view == "unicode") {
     if (values.size() != 1) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "ASCII requires 1 argument");
+                         (name_view == "ascii" ? std::string("ASCII")
+                                               : std::string("UNICODE")) +
+                             " requires 1 argument");
     }
     if (values[0].IsNull()) {
       return Value();
     }
     if (values[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "ASCII requires a STRING argument");
+                         (name_view == "ascii" ? std::string("ASCII")
+                                               : std::string("UNICODE")) +
+                             " requires a STRING argument");
     }
-    const std::string s = raw_str(values[0]);
-    if (s.empty()) {
+    std::string tmp_storage;
+    const std::string_view sv = raw_view(values[0], tmp_storage);
+    size_t i = 0;
+    while (i < sv.size() &&
+           (static_cast<unsigned char>(sv[i]) & 0xC0) == 0x80) {
+      ++i;
+    }
+    if (i >= sv.size()) {
       return Value(int64_t{0});
     }
-    // GoogleSQL ASCII/UNICODE both return the first Unicode code point, not
-    // the first byte: decoding a lead byte (0xC3 for 'é') gave 195 instead of
-    // 233. Use the same UTF-8 walk as the UNICODE arm below.
-    const auto offsets = utf8_offsets(s);
-    if (offsets.size() < 2) {
-      return Value(int64_t{0});
+    const auto lead = static_cast<unsigned char>(sv[i]);
+    size_t seq_len = 1;
+    if ((lead & 0x80) == 0) {
+      seq_len = 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+      seq_len = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+      seq_len = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+      seq_len = 4;
     }
-    const size_t char_start = offsets[0];
-    const size_t first_len = offsets[1] - char_start;
+    if (i + seq_len > sv.size()) {
+      seq_len = 1;
+    }
     uint32_t code = 0;
-    if (first_len == 1) {
-      code = static_cast<unsigned char>(s[char_start]);
-    } else if (first_len == 2) {
+    if (seq_len == 1) {
+      code = lead;
+    } else if (seq_len == 2) {
       code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x1F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 1]) & 0x3F));
-    } else if (first_len == 3) {
+          ((lead & 0x1FU) << 6U) |
+          (static_cast<unsigned char>(sv[i + 1]) & 0x3FU));
+    } else if (seq_len == 3) {
       code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x0F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 2]) & 0x3F));
-    } else if (first_len == 4) {
+          ((lead & 0x0FU) << 12U) |
+          ((static_cast<unsigned char>(sv[i + 1]) & 0x3FU) << 6U) |
+          (static_cast<unsigned char>(sv[i + 2]) & 0x3FU));
+    } else {
       code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x07) << 18) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 2]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 3]) & 0x3F));
-    }
-    return Value(static_cast<int64_t>(code));
-  }
-
-  if (name_view == "unicode") {
-    if (values.size() != 1) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "UNICODE requires 1 argument");
-    }
-    if (values[0].IsNull()) {
-      return Value();
-    }
-    if (values[0].type != ValueType::kVarChar) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "UNICODE requires a STRING argument");
-    }
-    const std::string s = raw_str(values[0]);
-    if (s.empty()) {
-      return Value(int64_t{0});
-    }
-    const auto offsets = utf8_offsets(s);
-    // utf8_offsets skips orphan continuation bytes, so the first character
-    // can start past byte 0 and an all-orphan string has no characters.
-    if (offsets.size() < 2) {
-      return Value(int64_t{0});
-    }
-    const size_t char_start = offsets[0];
-    const size_t first_len = offsets[1] - char_start;
-    uint32_t code = 0;
-    if (first_len == 1) {
-      code = static_cast<unsigned char>(s[char_start]);
-    } else if (first_len == 2) {
-      code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x1F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 1]) & 0x3F));
-    } else if (first_len == 3) {
-      code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x0F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 2]) & 0x3F));
-    } else if (first_len == 4) {
-      code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x07) << 18) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 2]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 3]) & 0x3F));
+          ((lead & 0x07U) << 18U) |
+          ((static_cast<unsigned char>(sv[i + 1]) & 0x3FU) << 12U) |
+          ((static_cast<unsigned char>(sv[i + 2]) & 0x3FU) << 6U) |
+          (static_cast<unsigned char>(sv[i + 3]) & 0x3FU));
     }
     return Value(static_cast<int64_t>(code));
   }
@@ -4133,41 +4133,30 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const size_t src_len = src_offsets.size() - 1;
     const size_t dst_len = dst_offsets.size() - 1;
 
-    std::vector<std::string> src_chars;
-    src_chars.reserve(src_len);
-    std::unordered_set<std::string> source_seen;
-    source_seen.reserve(src_len);
+    std::unordered_map<std::string_view, std::string_view> mapping;
+    mapping.reserve(src_len);
     for (size_t i = 0; i < src_len; ++i) {
-      std::string source_char =
-          src.substr(src_offsets[i], src_offsets[i + 1] - src_offsets[i]);
-      if (!source_seen.insert(source_char).second) {
+      const std::string_view source_char(src.data() + src_offsets[i],
+                                         src_offsets[i + 1] - src_offsets[i]);
+      const std::string_view dst_char =
+          i < dst_len ? std::string_view(dst.data() + dst_offsets[i],
+                                         dst_offsets[i + 1] - dst_offsets[i])
+                      : std::string_view{};
+      if (!mapping.emplace(source_char, dst_char).second) {
         return StatusError(StatusCode::kInvalidArgument,
                            "TRANSLATE source contains duplicate characters");
       }
-      src_chars.push_back(std::move(source_char));
-    }
-    std::vector<std::string> dst_chars;
-    dst_chars.reserve(dst_len);
-    for (size_t i = 0; i < dst_len; ++i) {
-      dst_chars.push_back(
-          dst.substr(dst_offsets[i], dst_offsets[i + 1] - dst_offsets[i]));
     }
 
     std::string res;
+    res.reserve(s.size());
     for (size_t i = 0; i < s_len; ++i) {
-      std::string ch = s.substr(s_offsets[i], s_offsets[i + 1] - s_offsets[i]);
-      bool replaced = false;
-      for (size_t j = 0; j < src_chars.size(); ++j) {
-        if (ch == src_chars[j]) {
-          if (j < dst_chars.size()) {
-            res += dst_chars[j];
-          }
-          replaced = true;
-          break;
-        }
-      }
-      if (!replaced) {
-        res += ch;
+      const std::string_view ch(s.data() + s_offsets[i],
+                                s_offsets[i + 1] - s_offsets[i]);
+      if (const auto it = mapping.find(ch); it != mapping.end()) {
+        res.append(it->second);
+      } else {
+        res.append(ch);
       }
     }
     return Value(std::move(res));
@@ -4958,30 +4947,44 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(static_cast<int64_t>(static_cast<unsigned>(date.day())));
     }
-    // STRING input: validate the calendar date exactly like CAST(... AS
-    // DATE) does instead of slicing fixed columns (which mis-read 5-digit
-    // and negative years and accepted month 13 / day 45). A DATETIME /
-    // TIMESTAMP text contributes its date part.
-    const std::string_view text = values[0].value.varchar_value;
-    const size_t date_end = text.find_first_of(" Tt");
-    const std::string_view date_part =
-        date_end == std::string_view::npos ? text : text.substr(0, date_end);
-    StatusOr<int64_t> days_or = TryParseDateDays(date_part);
-    if (!days_or.HasValue()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "invalid DATE value: " + std::string(text));
+    // STRING input: honor full zoned/civil strings when time or offset text
+    // is present, while plain dates keep signed/wide year parsing.
+    std::string_view text = values[0].value.varchar_value;
+    while (!text.empty() &&
+           std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+      text.remove_prefix(1);
     }
-    const std::chrono::year_month_day ymd{std::chrono::sys_days{
-        std::chrono::days{static_cast<int>(days_or.Value())}}};
-    int64_t part = 0;
-    if (name_view == "extract_year") {
-      part = static_cast<int>(ymd.year());
-    } else if (name_view == "extract_month") {
-      part = static_cast<unsigned>(ymd.month());
-    } else {
-      part = static_cast<unsigned>(ymd.day());
+    while (!text.empty() &&
+           std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+      text.remove_suffix(1);
     }
-    return Value(part);
+    StatusOr<int64_t> days_or = TryParseDateDays(text);
+    if (days_or.HasValue()) {
+      const std::chrono::year_month_day ymd{std::chrono::sys_days{
+          std::chrono::days{static_cast<int>(days_or.Value())}}};
+      int64_t part = 0;
+      if (name_view == "extract_year") {
+        part = static_cast<int>(ymd.year());
+      } else if (name_view == "extract_month") {
+        part = static_cast<unsigned>(ymd.month());
+      } else {
+        part = static_cast<unsigned>(ymd.day());
+      }
+      return Value(part);
+    }
+    if (text.find_first_of(" Tt") != std::string_view::npos) {
+      ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
+      if (name_view == "extract_year") {
+        return Value(static_cast<int64_t>(ct.year));
+      }
+      if (name_view == "extract_month") {
+        return Value(static_cast<int64_t>(ct.month));
+      }
+      return Value(static_cast<int64_t>(ct.day));
+    }
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "invalid DATE value: " + std::string(values[0].value.varchar_value));
   }
   if (name_view.starts_with("extract_")) {
     if (values.empty() || values.size() > 2) {
@@ -5359,8 +5362,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                              tz_str, &ct, name_view == "format_timestamp")));
         tz_offset_sec = parsed_offset;
       }
-    } else if (name_view == "format_datetime" ||
-               name_view == "format_timestamp") {
+    } else if (name_view == "format_timestamp") {
       {
         ASSIGN_OR_RETURN(
             int, parsed_offset,
@@ -5551,6 +5553,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       } else {
         ct.minute = total_m;
       }
+    }
+    if (ct.second == 60) {
+      ct.second = 59;
+      ct = ShiftCivilTimeSeconds(ct, 1);
+    }
+    if (ct.year < 1 || ct.year > 9999) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIMESTAMP result out of range for: " + input);
     }
     return Value(FormatCivilTime(ct) + "+00");
   }
@@ -6180,27 +6190,28 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                 "GENERATE_SERIES UINT64 bounds must be nonnegative");
           }
         }
-        const uint64_t begin =  // NOLINT(modernize-use-auto)
-            static_cast<uint64_t>(values[0].value.int_value);
-        const uint64_t end =                 // NOLINT(modernize-use-auto)
-            static_cast<uint64_t>(           // NOLINT(modernize-use-auto)
-                values[1].value.int_value);  // NOLINT(modernize-use-auto)
-        const uint64_t step =                // NOLINT(modernize-use-auto)
-            static_cast<uint64_t>(           // NOLINT(modernize-use-auto)
-                values.size() == 3 ? values[2].value.int_value : int64_t{1});
+        const Value step_val = values.size() == 3 ? values[2] : Value(1);
+        const bool descending =
+            !step_val.IsUnsigned() && step_val.value.int_value < 0;
+        const auto begin = static_cast<uint64_t>(values[0].value.int_value);
+        const auto end = static_cast<uint64_t>(values[1].value.int_value);
+        const auto step = static_cast<uint64_t>(step_val.value.int_value);
         if (step == 0) {
           return StatusError(StatusCode::kInvalidArgument,
                              "GENERATE_SERIES step must be non-zero");
         }
-        if (begin > end) {
+        if ((!descending && begin > end) || (descending && begin < end)) {
           return Value::Array({}, "UINT64");
         }
-        if ((end - begin) / step >= kMaxGeneratedElements) {
+        const uint64_t diff = descending ? (begin - end) : (end - begin);
+        const uint64_t abs_step = descending ? (uint64_t{0} - step) : step;
+        if (abs_step != 0 && diff / abs_step >= kMaxGeneratedElements) {
           return StatusError(StatusCode::kInvalidArgument,
                              "GENERATE_SERIES generated too many elements");
         }
         std::vector<Value> elements;
-        for (uint64_t current = begin;;) {
+        uint64_t current = begin;
+        while (descending ? current >= end : current <= end) {
           if (elements.size() == kMaxGeneratedElements) {
             return StatusError(StatusCode::kInvalidArgument,
                                "GENERATE_SERIES generated too many elements");
@@ -6212,13 +6223,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             break;
           }
           uint64_t next = 0;
-          if (__builtin_add_overflow(current, step, &next)) {
+          const bool overflow =
+              descending ? __builtin_sub_overflow(current, abs_step, &next)
+                         : __builtin_add_overflow(current, step, &next);
+          if (overflow) {
             break;
           }
           current = next;
-          if (current > end) {
-            break;
-          }
         }
         return Value::Array(std::move(elements), "UINT64");
       }
@@ -6295,8 +6306,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if ((step > 0 && begin > end) || (step < 0 && begin < end)) {
       return Value::Array({}, "DOUBLE");
     }
-    std::vector<Value> elements;
     constexpr size_t kMaxGeneratedElements = 1'000'000;
+    if (begin != end && (begin + step) == begin) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "GENERATE_SERIES generated too many elements");
+    }
+    std::vector<Value> elements;
     // Repeated addition (not start + i*step) is the observable contract;
     // an integer-bound rewrite changes accumulated FP results.
     for (double current = begin; (step > 0 ? current <= end : current >= end);
@@ -6306,7 +6321,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "GENERATE_SERIES generated too many elements");
       }
       elements.emplace_back(current);
-      if (!std::isfinite(current + step)) {
+      if (current == end || !std::isfinite(current + step) ||
+          (current + step) == current) {
         break;
       }
     }
@@ -6664,9 +6680,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   // SQL scalar UDFs registered by CREATE FUNCTION: evaluate the body against
   // a synthetic single-row scope holding the argument values.
   if (std::optional<SqlScalarFunction> udf = FindSqlScalarFunction(name)) {
-    ASSIGN_OR_RETURN(SqlUdfBinding, binding, BindSqlUdfArguments(*udf, values));
     RETURN_IF_FAIL(SqlUdfDepthGuard::CheckAvailable());
     SqlUdfDepthGuard depth_guard;
+    ASSIGN_OR_RETURN(SqlUdfBinding, binding,
+                     BindSqlUdfArguments(*udf, values, context));
     if (context != nullptr) {
       return udf->body->TryEvaluate(binding.row, binding.schema, *context);
     }
@@ -6867,6 +6884,12 @@ std::vector<std::pair<std::string, std::string>> SplitJsonObjectMembers(
                                             ? std::string_view{}
                                             : member.substr(colon + 1);
     if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
+      if (std::optional<std::string> decoded =
+              json_text::DecodeJsonString(key)) {
+        members.emplace_back(std::move(*decoded), TrimJson(value_text));
+        current.clear();
+        return;
+      }
       key = key.substr(1, key.size() - 2);
     }
     members.emplace_back(key, TrimJson(value_text));
@@ -7471,24 +7494,30 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
       return StatusError(StatusCode::kInvalidArgument,
                          "IF requires 3 arguments");
     }
-    const bool as_double = IfBranchesPromoteToDouble(args_, schema, 1);
     ASSIGN_OR_RETURN(Value, condition, args_[0]->TryEvaluate(row, schema));
     ASSIGN_OR_RETURN(
         Value, taken,
         args_[condition.Truthy() ? 1 : 2]->TryEvaluate(row, schema));
-    return NormalizeIfBranch(std::move(taken), as_double);
+    if (taken.IsNull() || taken.type != ValueType::kInt64) {
+      return taken;
+    }
+    return NormalizeIfBranch(std::move(taken),
+                             IfBranchesPromoteToDouble(args_, schema, 1));
   }
   if (func_name_ == "iferror") {
     if (args_.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "IFERROR requires 2 arguments");
     }
-    const bool as_double = IfBranchesPromoteToDouble(args_, schema, 0);
     auto primary = args_[0]->TryEvaluate(row, schema);
     ASSIGN_OR_RETURN(Value, taken,
                      primary.HasValue() ? std::move(primary)
                                         : args_[1]->TryEvaluate(row, schema));
-    return NormalizeIfBranch(std::move(taken), as_double);
+    if (taken.IsNull() || taken.type != ValueType::kInt64) {
+      return taken;
+    }
+    return NormalizeIfBranch(std::move(taken),
+                             IfBranchesPromoteToDouble(args_, schema, 0));
   }
   if (func_name_ == "iserror") {
     if (args_.size() != 1) {
@@ -7772,27 +7801,36 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
       return StatusError(StatusCode::kInvalidArgument,
                          "IF requires 3 arguments");
     }
-    const bool as_double = IfBranchesPromoteToDouble(args_, schema, 1);
     ASSIGN_OR_RETURN(Value, condition,
                      (args_[0]->TryEvaluate(row, schema, context)));
     ASSIGN_OR_RETURN(
         Value, branch,
         (args_[condition.Truthy() ? 1 : 2]->TryEvaluate(row, schema, context)));
-    return NormalizeIfBranch(std::move(branch), as_double);
+    if (branch.IsNull() || branch.type != ValueType::kInt64) {
+      return branch;
+    }
+    return NormalizeIfBranch(std::move(branch),
+                             IfBranchesPromoteToDouble(args_, schema, 1));
   }
   if (func_name_ == "iferror") {
     if (args_.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "IFERROR requires 2 arguments");
     }
-    const bool as_double = IfBranchesPromoteToDouble(args_, schema, 0);
+    Value taken;
     if (auto attempt = args_[0]->TryEvaluate(row, schema, context);
         attempt.HasValue()) {
-      return NormalizeIfBranch(attempt.MoveValue(), as_double);
+      taken = attempt.MoveValue();
+    } else {
+      ASSIGN_OR_RETURN(Value, fallback,
+                       args_[1]->TryEvaluate(row, schema, context));
+      taken = std::move(fallback);
     }
-    ASSIGN_OR_RETURN(Value, fallback,
-                     args_[1]->TryEvaluate(row, schema, context));
-    return NormalizeIfBranch(std::move(fallback), as_double);
+    if (taken.IsNull() || taken.type != ValueType::kInt64) {
+      return taken;
+    }
+    return NormalizeIfBranch(std::move(taken),
+                             IfBranchesPromoteToDouble(args_, schema, 0));
   }
   if (func_name_ == "iserror") {
     if (args_.size() != 1) {
@@ -7921,36 +7959,12 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     }
     return first_valid;
   }
-  if (func_name_ == "coalesce") {
+  if (func_name_ == "coalesce" || func_name_ == "ifnull") {
     const auto common = CoalesceType(schema);
     return common.HasValue() ? common.Value() : TypeTag::kInvalid;
   }
-  if (func_name_ == "nullif" || func_name_ == "ifnull") {
+  if (func_name_ == "nullif") {
     if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    if (func_name_ == "ifnull") {
-      // These return the first non-NULL argument. Skip statically-NULL
-      // constants (including typed ones such as CAST(NULL AS INT64)) and
-      // arguments whose type cannot be resolved here: ColumnValue::ResultType
-      // throws for an unbound/correlated column in schema-free Cascades
-      // rewrites, and that exception must not escape a Type query.
-      // For non-constant nullable arguments this remains a best-effort static
-      // type -- the runtime value's type is only knowable per row.
-      for (const auto& arg : args_) {
-        if (!arg || (arg->Type() == TypeTag::kConstantValue &&
-                     arg->AsConstantValue().GetValue().IsNull())) {
-          continue;
-        }
-        try {
-          const tinylamb::Type candidate = arg->ResultType(schema);
-          if (candidate.GetType() != TypeTag::kInvalid) {
-            return candidate;
-          }
-        } catch (const std::runtime_error&) {
-          continue;
-        }
-      }
       return {TypeTag::kInvalid};
     }
     if (!args_[0]) {
@@ -8102,13 +8116,13 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "ends_with" || func_name_ == "ascii" ||
       func_name_ == "unicode" || func_name_ == "regexp_contains" ||
       func_name_ == "regexp_match" || func_name_ == "byte_regexp_match" ||
-      func_name_ == "regexp_instr" || func_name_ == "div" ||
-      func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
-      func_name_ == "is_nan" || func_name_ == "is_inf" ||
-      func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
-      func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
-      func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
-      func_name_ == "__between") {
+      func_name_ == "regexp_instr" || func_name_ == "byte_regexp_instr" ||
+      func_name_ == "div" || func_name_ == "array_length" ||
+      func_name_ == "farm_fingerprint" || func_name_ == "is_nan" ||
+      func_name_ == "is_inf" || func_name_.starts_with("extract_") ||
+      func_name_ == "__bit_and" || func_name_ == "__bit_or" ||
+      func_name_ == "__bit_xor" || func_name_ == "__shift_left" ||
+      func_name_ == "__shift_right" || func_name_ == "__between") {
     return {TypeTag::kBigInt};
   }
 
@@ -8226,32 +8240,12 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     }
     return first_valid;
   }
-  if (func_name_ == "coalesce") {
+  if (func_name_ == "coalesce" || func_name_ == "ifnull") {
     const auto common = CoalesceType(left, &right);
     return common.HasValue() ? common.Value() : TypeTag::kInvalid;
   }
-  if (func_name_ == "nullif" || func_name_ == "ifnull") {
+  if (func_name_ == "nullif") {
     if (args_.empty()) {
-      return {TypeTag::kInvalid};
-    }
-    if (func_name_ == "ifnull") {
-      // Mirror of the single-schema arm: skip statically-NULL arguments and
-      // swallow ResultType's exception for an unbound/correlated column, and
-      // prefer the first resolvable non-NULL type over args_[0].
-      for (const auto& arg : args_) {
-        if (!arg || (arg->Type() == TypeTag::kConstantValue &&
-                     arg->AsConstantValue().GetValue().IsNull())) {
-          continue;
-        }
-        try {
-          const tinylamb::Type candidate = arg->ResultType(left, right);
-          if (candidate.GetType() != TypeTag::kInvalid) {
-            return candidate;
-          }
-        } catch (const std::exception&) {
-          continue;
-        }
-      }
       return {TypeTag::kInvalid};
     }
     if (!args_[0]) {
@@ -8396,13 +8390,13 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "ends_with" || func_name_ == "ascii" ||
       func_name_ == "unicode" || func_name_ == "regexp_contains" ||
       func_name_ == "regexp_match" || func_name_ == "byte_regexp_match" ||
-      func_name_ == "regexp_instr" || func_name_ == "div" ||
-      func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
-      func_name_ == "is_nan" || func_name_ == "is_inf" ||
-      func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
-      func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
-      func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
-      func_name_ == "__between") {
+      func_name_ == "regexp_instr" || func_name_ == "byte_regexp_instr" ||
+      func_name_ == "div" || func_name_ == "array_length" ||
+      func_name_ == "farm_fingerprint" || func_name_ == "is_nan" ||
+      func_name_ == "is_inf" || func_name_.starts_with("extract_") ||
+      func_name_ == "__bit_and" || func_name_ == "__bit_or" ||
+      func_name_ == "__bit_xor" || func_name_ == "__shift_left" ||
+      func_name_ == "__shift_right" || func_name_ == "__between") {
     return {TypeTag::kBigInt};
   }
 

@@ -192,8 +192,9 @@ void Database::RemoveCreatedDatabaseFiles(
     // files, the WAL segment series, the checkpoint marker and its stranded
     // temp sibling. Missing entries are the norm and simply ignored.
     all_ok &= remove_path(name + ".db");
-    // The snapshot temp is <db>.tmp (page_manager.cpp); the old .db.ckpt
-    // names are kept only to clean up files from retired versions.
+    // The snapshot temp is <db>.db.tmp (page_manager.cpp); the bare .tmp and
+    // old .db.ckpt names are kept only to clean up files from retired versions.
+    all_ok &= remove_path(name + ".db.tmp");
     all_ok &= remove_path(name + ".tmp");
     all_ok &= remove_path(name + ".db.ckpt");
     all_ok &= remove_path(name + ".db.ckpt.tmp");

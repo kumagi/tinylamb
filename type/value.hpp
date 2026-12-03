@@ -105,7 +105,16 @@ inline size_t EncodeMemcomparableFormatUint64To(char* dst, uint64_t in) {
 inline size_t EncodeMemcomparableFormatDoubleTo(char* dst, double in) {
   dst[0] = static_cast<char>(ValueType::kDouble);
   if (std::isnan(in)) {
-    in = std::numeric_limits<double>::quiet_NaN();
+    // Match CompareForOrderBy / Value::TryLess: NULL < NaN < numbers
+    // (including -inf). Encoding canonical negative quiet NaN
+    // (0xfff8000000000000) via ~bits yields 0x0007ffffffffffff, strictly
+    // before -inf (0x000fffffffffffff) and after NULL, and decodes to qNaN.
+    in = -std::numeric_limits<double>::quiet_NaN();
+    uint64_t bits = 0;
+    std::memcpy(&bits, &in, sizeof(bits));
+    const uint64_t be = htobe64(~bits);
+    std::memcpy(dst + 1, &be, 8);
+    return 9;
   }
   uint64_t bits = 0;
   std::memcpy(&bits, &in, sizeof(bits));

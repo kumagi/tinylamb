@@ -890,4 +890,305 @@ TEST(PostgresProtocolTest, TryRowDescriptionRejectsColumnCountAboveUint16Max) {
   EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(PostgresProtocolTest,
+     BindSqlParametersAvoidsCommentPasteSupportsBinaryFloat4AndRejectsGarbage) {
+  const auto neg_sub =
+      BindSqlParameters("SELECT 10-$1, -$1", {20}, {0}, {"-5"});
+  ASSERT_TRUE(neg_sub.HasValue()) << neg_sub.GetStatus();
+  EXPECT_EQ(neg_sub.Value(), "SELECT 10-(-5), -(-5)");
+
+  const auto trimmed = BindSqlParameters("SELECT $1, $2", {23, 701}, {0, 0},
+                                         {" 42 ", "\t1.5\n"});
+  ASSERT_TRUE(trimmed.HasValue()) << trimmed.GetStatus();
+  EXPECT_EQ(trimmed.Value(), "SELECT 42, 1.5");
+
+  const uint32_t f32_bits = std::bit_cast<uint32_t>(2.5F);
+  std::string bin_f4(4, '\0');
+  bin_f4[0] = static_cast<char>((f32_bits >> 24U) & 0xFFU);
+  bin_f4[1] = static_cast<char>((f32_bits >> 16U) & 0xFFU);
+  bin_f4[2] = static_cast<char>((f32_bits >> 8U) & 0xFFU);
+  bin_f4[3] = static_cast<char>(f32_bits & 0xFFU);
+  const auto f4_res = BindSqlParameters("SELECT $1", {700}, {1}, {bin_f4});
+  ASSERT_TRUE(f4_res.HasValue()) << f4_res.GetStatus();
+  EXPECT_EQ(f4_res.Value(), "SELECT 2.5");
+
+  const auto bad_int = BindSqlParameters("SELECT $1", {23}, {0}, {"abc"});
+  const auto bad_flt = BindSqlParameters("SELECT $1", {701}, {0}, {"xyz"});
+  EXPECT_FALSE(bad_int.HasValue());
+  EXPECT_EQ(bad_int.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_FALSE(bad_flt.HasValue());
+  EXPECT_EQ(bad_flt.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
+  auto be16 = [](int16_t v) {
+    const auto u = std::bit_cast<uint16_t>(v);
+    std::string s(2, '\0');
+    s[0] = static_cast<char>((u >> 8U) & 0xFFU);
+    s[1] = static_cast<char>(u & 0xFFU);
+    return s;
+  };
+  auto be32 = [](int32_t v) {
+    const auto u = std::bit_cast<uint32_t>(v);
+    std::string s(4, '\0');
+    s[0] = static_cast<char>((u >> 24U) & 0xFFU);
+    s[1] = static_cast<char>((u >> 16U) & 0xFFU);
+    s[2] = static_cast<char>((u >> 8U) & 0xFFU);
+    s[3] = static_cast<char>(u & 0xFFU);
+    return s;
+  };
+  auto be64 = [](uint64_t u) {
+    std::string s(8, '\0');
+    for (int i = 0; i < 8; ++i) {
+      s[static_cast<size_t>(i)] =
+          static_cast<char>((u >> (56 - 8 * i)) & 0xFFU);
+    }
+    return s;
+  };
+
+  const auto bin_ok =
+      BindSqlParameters("SELECT `a\\`b`, $1, $2, $3, $4, $5, $6, $7",
+                        {20, 23, 21, 701, 1082, 16, 16}, {1, 1, 1, 1, 1, 1, 1},
+                        {be64(std::bit_cast<uint64_t>(int64_t{-42})), be32(123),
+                         be16(-7), be64(std::bit_cast<uint64_t>(3.5)), be32(0),
+                         std::string(1, '\x00'), std::string(1, '\x01')});
+  ASSERT_TRUE(bin_ok.HasValue()) << bin_ok.GetStatus();
+  EXPECT_NE(bin_ok.Value().find("-42"), std::string::npos);
+  EXPECT_NE(bin_ok.Value().find("DATE '2000-01-01'"), std::string::npos);
+  EXPECT_NE(bin_ok.Value().find("FALSE, TRUE"), std::string::npos);
+
+  EXPECT_FALSE(BindSqlParameters("SELECT $1", {1082}, {1},
+                                 {be32(std::numeric_limits<int32_t>::max())})
+                   .HasValue());
+  EXPECT_FALSE(BindSqlParameters("SELECT $1", {1082}, {1}, {be32(100000000)})
+                   .HasValue());
+  EXPECT_FALSE(
+      BindSqlParameters("SELECT $1", {16}, {1}, {std::string(1, '\x02')})
+          .HasValue());
+  EXPECT_FALSE(BindSqlParameters("SELECT $1", {9999}, {1}, {"x"}).HasValue());
+  EXPECT_FALSE(BindSqlParameters("SELECT $1", {20}, {1}, {"short"}).HasValue());
+
+  std::string bad_parse = std::string("s\0SELECT 1\0", 11);
+  AppendUint16(&bad_parse, 2);  // Missing 8 bytes of param OIDs.
+  EXPECT_FALSE(ParseParseMessage(bad_parse).HasValue());
+
+  std::string trunc_fmt = std::string("p\0s\0", 4);
+  AppendUint16(&trunc_fmt, 3);  // Missing format codes.
+  EXPECT_FALSE(ParseBindMessage(trunc_fmt).HasValue());
+
+  std::string bad_fmt = std::string("p\0s\0", 4);
+  AppendUint16(&bad_fmt, 1);
+  AppendUint16(&bad_fmt, 2);  // Unsupported format code 2.
+  EXPECT_FALSE(ParseBindMessage(bad_fmt).HasValue());
+
+  std::string mismatch_fmt = std::string("p\0s\0", 4);
+  AppendUint16(&mismatch_fmt, 2);
+  AppendUint16(&mismatch_fmt, 0);
+  AppendUint16(&mismatch_fmt, 0);
+  AppendUint16(&mismatch_fmt, 1);  // param_count != 2.
+  EXPECT_FALSE(ParseBindMessage(mismatch_fmt).HasValue());
+
+  std::string trunc_param = std::string("p\0s\0", 4);
+  AppendUint16(&trunc_param, 0);
+  AppendUint16(&trunc_param, 1);
+  AppendUint32(&trunc_param, 100);
+  trunc_param += "ab";
+  EXPECT_FALSE(ParseBindMessage(trunc_param).HasValue());
+
+  std::string bad_res_fmt = std::string("p\0s\0", 4);
+  AppendUint16(&bad_res_fmt, 0);
+  AppendUint16(&bad_res_fmt, 1);
+  AppendUint32(&bad_res_fmt, std::numeric_limits<uint32_t>::max());  // NULL
+  AppendUint16(&bad_res_fmt, 2);
+  AppendUint16(&bad_res_fmt, 0);  // Missing second result format code.
+  EXPECT_FALSE(ParseBindMessage(bad_res_fmt).HasValue());
+
+  std::string valid_null_bind = std::string("p\0s\0", 4);
+  AppendUint16(&valid_null_bind, 0);
+  AppendUint16(&valid_null_bind, 1);
+  AppendUint32(&valid_null_bind, std::numeric_limits<uint32_t>::max());
+  AppendUint16(&valid_null_bind, 0);
+  ASSERT_TRUE(ParseBindMessage(valid_null_bind).HasValue());
+
+  DataChunk empty_chunk;
+  std::string wire;
+  EXPECT_EQ(AppendDataRowFromChunk(&wire, empty_chunk, 0, {}).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  DataChunk chunk;
+  chunk.Append(Row({Value("str")}));
+  chunk.Append(Row({Value(2.5)}));
+  chunk.Append(Row({Value::DateFromDays(1)}));
+  chunk.Append(Row({Value(int64_t{-1}).WithUnsigned()}));
+  EXPECT_EQ(AppendDataRowFromChunk(&wire, chunk, 3, {1}).GetCode(),
+            StatusCode::kIsInfinity);
+  EXPECT_EQ(AppendDataRowFromChunk(&wire, chunk, 0, {0, 0}).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(AppendDataRowFromChunk(&wire, chunk, 0, {1}), Status::kSuccess);
+  EXPECT_EQ(AppendDataRowFromChunk(&wire, chunk, 1, {1}), Status::kSuccess);
+  EXPECT_EQ(AppendDataRowFromChunk(&wire, chunk, 2, {1}), Status::kSuccess);
+
+  const Row arr_row({Value::Array({Value(int64_t{1})}, "INT64")});
+  EXPECT_TRUE(TryDataRow(arr_row, {1}).HasValue());
+
+  DataChunk special_chunk;
+  special_chunk.Append(Row({Value(std::numeric_limits<double>::infinity()),
+                            Value(std::string("a\0b", 3))}));
+  special_chunk.Append(
+      Row({Value(-std::numeric_limits<double>::infinity()), Value("ok")}));
+  std::string special_wire;
+  EXPECT_EQ(AppendDataRowFromChunk(&special_wire, special_chunk, 0, {0, 0}),
+            Status::kSuccess);
+  EXPECT_EQ(AppendDataRowFromChunk(&special_wire, special_chunk, 1, {0, 0}),
+            Status::kSuccess);
+  EXPECT_NE(special_wire.find("Infinity"), std::string::npos);
+  EXPECT_NE(special_wire.find("-Infinity"), std::string::npos);
+  EXPECT_NE(special_wire.find("a b"), std::string::npos);
+
+  size_t written = 0;
+  EXPECT_EQ(
+      AppendDataRowsFromChunk(nullptr, special_chunk, 0, 1, 0, {}, &written)
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(AppendDataRowsFromChunk(&special_wire, special_chunk, 0, 0, 0, {},
+                                    &written),
+            Status::kSuccess);
+  EXPECT_EQ(AppendDataRowsFromChunk(&special_wire, special_chunk, 0, 1, 0,
+                                    {0, 0, 0}, &written)
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+
+  std::string bad_res_code = std::string("p\0s\0", 4);
+  AppendUint16(&bad_res_code, 0);
+  AppendUint16(&bad_res_code, 0);
+  AppendUint16(&bad_res_code, 1);
+  AppendUint16(&bad_res_code, 2);
+  EXPECT_FALSE(ParseBindMessage(bad_res_code).HasValue());
+
+  EXPECT_FALSE(ParseDescribeMessage("S").HasValue());
+  EXPECT_FALSE(ParseDescribeMessage("Xname\0").HasValue());
+  EXPECT_FALSE(
+      ParseDescribeMessage(std::string("Sname\0extra", 11)).HasValue());
+
+  EXPECT_FALSE(ParseExecuteMessage(std::string("p\0ab", 4)).HasValue());
+
+  EXPECT_FALSE(ParseCloseMessage("P").HasValue());
+  EXPECT_FALSE(ParseCloseMessage("Xname\0").HasValue());
+  EXPECT_FALSE(ParseCloseMessage(std::string("Pname\0extra", 11)).HasValue());
+
+  EXPECT_EQ(BindSqlParameters("SELECT $1", {21}, {0}, {"40000"})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(BindSqlParameters("SELECT $1", {23}, {0}, {"3000000000"})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      BindSqlParameters("SELECT $1", {20}, {0}, {"999999999999999999999999"})
+          .GetStatus()
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(BindSqlParameters("SELECT $1", {20}, {0}, {"notnum"})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(BindSqlParameters("SELECT $1", {701}, {0}, {"+1.5"}).Value(),
+            "SELECT 1.5");
+  EXPECT_EQ(BindSqlParameters("SELECT $1", {701}, {0}, {"+.5"}).Value(),
+            "SELECT .5");
+  EXPECT_EQ(BindSqlParameters("SELECT $1", {25}, {0}, {std::string("a\0b", 3)})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+
+  EXPECT_TRUE(
+      TryDataRow(Row({Value(), Value::Array({Value(1), Value(2)}, "INT64")}),
+                 {1, 1})
+          .HasValue());
+  EXPECT_TRUE(
+      TryDataRow(Row({Value::Array({Value(1)}, "INT64")}), {0}).HasValue());
+  EXPECT_FALSE(
+      RowDescription({{"arr", ValueType::kArray}, {"nul", ValueType::kNull}})
+          .empty());
+  EXPECT_EQ(AppendDataRowFromChunk(&special_wire, special_chunk, 0, {1, 1}),
+            Status::kSuccess);
+  std::string startup_err;
+  EXPECT_FALSE(
+      ParseStartupPacket(std::string("abc", 3), &startup_err).has_value());
+  EXPECT_FALSE(
+      ParseStartupPacket(std::string("ab", 2), &startup_err).has_value());
+
+  const auto append_u64 = [](std::string* out, uint64_t v) {
+    AppendUint32(out, static_cast<uint32_t>(v >> 32U));
+    AppendUint32(out, static_cast<uint32_t>(v & 0xffffffffULL));
+  };
+  std::string bin_nan;
+  std::string bin_inf;
+  std::string bin_ninf;
+  append_u64(&bin_nan,
+             std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN()));
+  append_u64(&bin_inf,
+             std::bit_cast<uint64_t>(std::numeric_limits<double>::infinity()));
+  append_u64(&bin_ninf,
+             std::bit_cast<uint64_t>(-std::numeric_limits<double>::infinity()));
+  EXPECT_EQ(BindSqlParameters("$1,$2,$3", {701, 701, 701}, {1, 1, 1},
+                              {bin_nan, bin_inf, bin_ninf})
+                .Value(),
+            "CAST('NaN' AS FLOAT64),CAST('Infinity' AS FLOAT64),"
+            "CAST('-Infinity' AS FLOAT64)");
+  EXPECT_EQ(
+      BindSqlParameters("$1,$2,$3", {701, 701, 25}, {0, 0, 0},
+                        {"infinity", "-infinity", "a\\b"})
+          .Value(),
+      "CAST('Infinity' AS FLOAT64),CAST('-Infinity' AS FLOAT64),'a\\\\b'");
+
+  EXPECT_FALSE(ParseParseMessage("no_nul").HasValue());
+  EXPECT_FALSE(ParseParseMessage(std::string("s\0no_nul", 8)).HasValue());
+  EXPECT_FALSE(ParseBindMessage("no_nul").HasValue());
+  EXPECT_FALSE(ParseDescribeMessage("Sno_nul").HasValue());
+  EXPECT_FALSE(ParseExecuteMessage("no_nul").HasValue());
+  EXPECT_FALSE(ParseCloseMessage("Sno_nul").HasValue());
+  EXPECT_TRUE(SplitSqlStatements("SELECT 'a\\\\b';").HasValue());
+
+  SqlStatement stmt{.text = "SELECT 1", .position = 1};
+  EXPECT_FALSE(SqlErrorPosition("err [at 1:1", stmt, 0).has_value());
+  EXPECT_FALSE(SqlErrorPosition("err [at 123]", stmt, 0).has_value());
+  EXPECT_FALSE(
+      SqlErrorPosition("err [at 1:1]", {.text = "\xff", .position = 1}, 0)
+          .has_value());
+  EXPECT_FALSE(SqlErrorPosition("err [at 5:1]", stmt, 0).has_value());
+
+  DataChunk null_bin_chunk;
+  null_bin_chunk.Append(Row({Value()}));
+  EXPECT_EQ(AppendDataRowFromChunk(&special_wire, null_bin_chunk, 0, {1}),
+            Status::kSuccess);
+  EXPECT_EQ(
+      AppendDataRowsFromChunk(&special_wire, chunk, 3, 4, 1024, {1}, &written)
+          .GetCode(),
+      StatusCode::kIsInfinity);
+  DataChunk ninf_chunk;
+  ninf_chunk.Append(Row({Value(-std::numeric_limits<double>::infinity())}));
+  EXPECT_EQ(AppendDataRowFromChunk(&special_wire, ninf_chunk, 0, {0}),
+            Status::kSuccess);
+
+  EXPECT_FALSE(BindSqlParameters("$1", {700}, {1}, {"12"}).HasValue());
+  EXPECT_FALSE(BindSqlParameters("$1", {21}, {1}, {"1"}).HasValue());
+  EXPECT_FALSE(BindSqlParameters("$1", {23}, {1}, {"12"}).HasValue());
+  EXPECT_FALSE(BindSqlParameters("$1", {1082}, {1}, {"12"}).HasValue());
+  EXPECT_FALSE(ParseParseMessage(std::string("s\0q\0", 4)).HasValue());
+  EXPECT_FALSE(ParseParseMessage(std::string("s\0q\0\x00\x01", 6)).HasValue());
+  EXPECT_FALSE(ParseBindMessage(std::string("p\0no_nul", 8)).HasValue());
+  EXPECT_FALSE(ParseBindMessage(std::string("p\0s\0", 4)).HasValue());
+  EXPECT_FALSE(ParseBindMessage(std::string("p\0s\0\x00\x01", 6)).HasValue());
+  EXPECT_FALSE(ParseBindMessage(std::string("p\0s\0\x00\x00", 6)).HasValue());
+  EXPECT_FALSE(
+      ParseBindMessage(std::string("p\0s\0\x00\x00\x00\x01", 8)).HasValue());
+  EXPECT_FALSE(
+      ParseBindMessage(std::string("p\0s\0\x00\x00\x00\x00", 8)).HasValue());
+  EXPECT_FALSE(
+      ParseBindMessage(std::string("p\0s\0\x00\x00\x00\x00\x00\x01", 10))
+          .HasValue());
+}
+
 }  // namespace tinylamb::pgwire

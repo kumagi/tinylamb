@@ -482,9 +482,12 @@ std::optional<lsn_t> RecoveryManager::PreRollPaddingEnd(
   }
   const size_t segment = Logger::SegmentIndex(lsn, segment_size_);
   if (fixed_size_segments_) {
+    const bool allow_torn = TornTailTruncationAllowedForInstance();
     const auto logical =
-        Logger::SegmentLogicalSize(log_name_, segment, segment_size_,
-                                   TornTailTruncationAllowedForInstance());
+        logger_ != nullptr
+            ? logger_->ReadSegmentLogicalSize(segment, allow_torn)
+            : Logger::SegmentLogicalSize(log_name_, segment, segment_size_,
+                                         allow_torn);
     if (!logical.HasValue() || lsn % segment_size_ != logical.Value()) {
       return std::nullopt;
     }

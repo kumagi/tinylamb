@@ -144,8 +144,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
         return rm_raw->ReadLog(lsn, &probe);
       });
   storage->rm_->SetLogger(storage->logger_.get());
-  storage->pm_->SetDurableWaiter([logger = storage->logger_.get()](lsn_t lsn) {
-    return logger->WaitForDurable(lsn);
+  storage->pm_->SetDurableWaiter([tm = storage->tm_.get()](lsn_t lsn) {
+    return tm->WaitForWalDurable(lsn);
   });
   std::error_code db_size_error;
   const auto db_size =
@@ -187,15 +187,29 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
                 StatusCode::kIOError,
                 "cannot enumerate TLCS recovery directory: " + ec.message());
           }
-          for (const auto& entry : it) {
+          const std::filesystem::directory_iterator end;
+          while (it != end) {
+            const std::filesystem::directory_entry& entry = *it;
             const std::string fname = entry.path().filename().string();
             if (!fname.starts_with(prefix)) {
+              it.increment(ec);
+              if (ec) {
+                return StatusError(
+                    StatusCode::kIOError,
+                    "cannot iterate TLCS recovery directory: " + ec.message());
+              }
               continue;
             }
             const std::string suffix = fname.substr(prefix.size());
             if (suffix.empty() || !std::ranges::all_of(suffix, [](char c) {
                   return c >= '0' && c <= '9';
                 })) {
+              it.increment(ec);
+              if (ec) {
+                return StatusError(
+                    StatusCode::kIOError,
+                    "cannot iterate TLCS recovery directory: " + ec.message());
+              }
               continue;
             }
             Schema file_schema;
@@ -211,6 +225,12 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
               LOG(LogLevel::kWarn)
                   << "recovery: cannot open TLCS file " << entry.path().string()
                   << ": " << opened.GetStatus();
+            }
+            it.increment(ec);
+            if (ec) {
+              return StatusError(
+                  StatusCode::kIOError,
+                  "cannot iterate TLCS recovery directory: " + ec.message());
             }
           }
         }

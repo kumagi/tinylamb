@@ -412,4 +412,98 @@ TEST(RegexGuardTest, CheckedRegexContainsMatchesReferenceAcrossPatterns) {
   EXPECT_FALSE(CheckedRegexContains("abc", "([unclosed").HasValue());
 }
 
+TEST(RegexGuardTest, EcmascriptEmptyAndUniversalCharClassesMatchStdRegex) {
+  struct FastRegexGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ~FastRegexGuard() { SetFastRegexDisabledForTest(false); }
+  } guard;
+  const std::vector<std::string> patterns{
+      "[]", "[^]", "[]a]", "[^]a]", "[]*", "[^]+", "[](a)]",
+  };
+  const std::vector<std::string> inputs{
+      "", "a", "b", "a]", "aa]", "\n", "猫",
+  };
+
+  for (const std::string& pat : patterns) {
+    const std::regex re(pat);
+    for (const std::string& in : inputs) {
+      SCOPED_TRACE(pat);
+      SCOPED_TRACE(in);
+      const bool expected = std::regex_search(in.begin(), in.end(), re);
+      SetFastRegexDisabledForTest(true);
+      auto off = CheckedRegexContains(in, pat);
+      ASSERT_TRUE(off.HasValue());
+      EXPECT_EQ(off.Value(), expected);
+      SetFastRegexDisabledForTest(false);
+      auto on = CheckedRegexContains(in, pat);
+      ASSERT_TRUE(on.HasValue());
+      EXPECT_EQ(on.Value(), expected);
+
+      auto replaced = ReplaceCheckedRegex(in, pat, "X");
+      ASSERT_TRUE(replaced.HasValue());
+      EXPECT_EQ(replaced.Value(), std::regex_replace(in, re, "X"));
+    }
+  }
+
+  auto captured = ReplaceCheckedRegex("a]", "[](a)]", R"(\1)");
+  auto universal_capture = ReplaceCheckedRegex("xa]", "[^](a)]", R"(\1)");
+  auto nested_after_empty = RegexPatternHasNestedRepetition("[](a+)+");
+
+  ASSERT_TRUE(captured.HasValue());
+  EXPECT_EQ(captured.Value(), "a]");
+  ASSERT_TRUE(universal_capture.HasValue());
+  EXPECT_EQ(universal_capture.Value(), "a");
+  EXPECT_TRUE(nested_after_empty);
+}
+
+TEST(RegexGuardTest, Utf8PatternPreservesDotAfterPosixBracketClass) {
+  const std::string pattern = "[[:digit:].]";
+  const std::string trailing_dot = "[[:digit:].].";
+
+  auto match_dot = CheckedRegexContains(".", pattern);
+  auto match_digit = CheckedRegexContains("7", pattern);
+  auto match_letter = CheckedRegexContains("a", pattern);
+  auto pos_dot = CheckedRegexPosition("x.", pattern, 1, 1, 0, false);
+  auto utf8_after = CheckedRegexPosition("5猫", trailing_dot, 1, 1, 1, false);
+  auto replaced = ReplaceCheckedRegex("a.3b", pattern, "_");
+
+  ASSERT_TRUE(match_dot.HasValue());
+  EXPECT_TRUE(match_dot.Value());
+  ASSERT_TRUE(match_digit.HasValue());
+  EXPECT_TRUE(match_digit.Value());
+  ASSERT_TRUE(match_letter.HasValue());
+  EXPECT_FALSE(match_letter.Value());
+  ASSERT_TRUE(pos_dot.HasValue());
+  EXPECT_EQ(pos_dot.Value(), 2);
+  ASSERT_TRUE(utf8_after.HasValue());
+  EXPECT_EQ(utf8_after.Value(), 3);
+  ASSERT_TRUE(replaced.HasValue());
+  EXPECT_EQ(replaced.Value(), "a__b");
+}
+
+TEST(RegexGuardTest, CheckedRegexPositionHonorsPreviousCharForAnchors) {
+  for (bool byte_mode : {false, true}) {
+    SCOPED_TRACE(byte_mode ? "bytes" : "utf8");
+
+    auto bol_mid = CheckedRegexPosition("abc", "^b", 2, 1, 0, byte_mode);
+    auto bol_after_nl = CheckedRegexPosition("a\nb", "^b", 3, 1, 0, byte_mode);
+    auto bow_mid_word =
+        CheckedRegexPosition("abc", R"(\bb)", 2, 1, 0, byte_mode);
+    auto bow_after_space =
+        CheckedRegexPosition("a b", R"(\bb)", 3, 1, 0, byte_mode);
+    auto non_bow_mid_word =
+        CheckedRegexPosition("abc", R"(\Bb)", 2, 1, 0, byte_mode);
+
+    ASSERT_TRUE(bol_mid.HasValue());
+    EXPECT_EQ(bol_mid.Value(), 0);
+    ASSERT_TRUE(bol_after_nl.HasValue());
+    EXPECT_EQ(bol_after_nl.Value(), 0);
+    ASSERT_TRUE(bow_mid_word.HasValue());
+    EXPECT_EQ(bow_mid_word.Value(), 0);
+    ASSERT_TRUE(bow_after_space.HasValue());
+    EXPECT_EQ(bow_after_space.Value(), 3);
+    ASSERT_TRUE(non_bow_mid_word.HasValue());
+    EXPECT_EQ(non_bow_mid_word.Value(), 2);
+  }
+}
+
 }  // namespace tinylamb

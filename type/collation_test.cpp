@@ -343,4 +343,22 @@ TEST(CollationTest, MakeSortKeyOrderMatchesAnyKeyShape) {
   EXPECT_LT(order.Compare(Ci("B"), Ci("a")), 0);
 }
 
+TEST(CollationTest, IntervalIgnoresCaseInsensitiveCollationFolding) {
+  const Value interval = Value("1 Year 2 Months").WithInterval();
+  const Value interval_same_eq = Value("1 year 2 months").WithInterval();
+
+  const Value applied = ApplyCollation(interval, Collation::kCaseInsensitive);
+  const bool equal_diff_case = EqualUnderCollation(
+      interval, Value("1 year 2 months").WithInterval().WithCollation(2));
+  const bool equal_diff_case_plain = EqualUnderCollation(
+      Ci("1 Year 2 Months"), Value("1 year 2 months").WithInterval());
+
+  EXPECT_TRUE(applied.IsInterval());
+  EXPECT_EQ(applied.AsStringView(), "1 Year 2 Months");
+  EXPECT_FALSE(equal_diff_case);
+  EXPECT_FALSE(equal_diff_case_plain);
+  EXPECT_TRUE(EqualUnderCollation(interval, interval));
+  EXPECT_NE(interval.AsStringView(), interval_same_eq.AsStringView());
+}
+
 }  // namespace tinylamb

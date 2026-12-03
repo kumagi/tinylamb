@@ -1266,7 +1266,7 @@ TEST_F(RelationalRegressionTest,
     }
   }
   RelationalRun(*rs_, ins);
-  for (const std::string& sql : {
+  for (const std::string sql : {
            "SELECT k, COUNT(*) AS c, AVG(v) AS av, MIN(tag) AS mn "
            "FROM hfp_t GROUP BY k HAVING COUNT(*) > 10 ORDER BY k",
            "SELECT k, COUNT(*) AS c, AVG(v) AS av, MAX(tag) AS mx "

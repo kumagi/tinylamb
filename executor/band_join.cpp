@@ -12,6 +12,7 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
@@ -289,20 +290,30 @@ BandJoin::PostingBandSpec BandJoin::CompilePostingBandSpec(
   // looser offsets discarded by tightening, otherwise SQL raises overflow).
   if (all_covered && any_nonzero_offset) {
     constexpr auto kMinI64 =
-        static_cast<__int128>(std::numeric_limits<int64_t>::min());
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
     constexpr auto kMaxI64 =
-        static_cast<__int128>(std::numeric_limits<int64_t>::max());
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
     for (const auto& left_item : left_rows_) {
+      if (left_slot >= left_item.first.values_.size()) {
+        all_covered = false;
+        break;
+      }
       const Value& v = left_item.first[left_slot];
       if (v.IsNull() || v.type != ValueType::kInt64) {
         continue;
       }
-      const auto lv = static_cast<__int128>(v.value.int_value);
+      const auto lv = static_cast<platform::Int128>(v.value.int_value);
       if (lv + min_offset < kMinI64 || lv + max_offset > kMaxI64) {
         all_covered = false;
         break;
       }
     }
+  }
+  if (!all_covered) {
+    // Overflow (or uncovered arithmetic) requires PairPasses to run cleanly on
+    // every candidate rather than letting CandidateRange prune to {0, 0}.
+    spec.has_lower = false;
+    spec.has_upper = false;
   }
   spec.covers_all_conjuncts = all_covered;
   return spec;
@@ -317,29 +328,31 @@ std::pair<size_t, size_t> BandJoin::CandidateRange(
   //   lean/TinylambOpt/ResearchProofs/StorageExecution/PostingJoinsA.lean
   //     (Following.OrderedProbe, Following.PruneExtent)
   if (spec.has_lower || spec.has_upper) {
-    const auto lv = static_cast<__int128>(value);
-    const auto r_min = static_cast<__int128>(right_keys_.front().value);
-    const auto r_max = static_cast<__int128>(right_keys_.back().value);
+    const auto lv = static_cast<platform::Int128>(value);
+    const auto r_min = static_cast<platform::Int128>(right_keys_.front().value);
+    const auto r_max = static_cast<platform::Int128>(right_keys_.back().value);
     size_t begin = 0;
     size_t end = right_keys_.size();
     if (spec.has_lower) {
-      const __int128 lo = lv + static_cast<__int128>(spec.lower_offset);
+      const platform::Int128 lo =
+          lv + static_cast<platform::Int128>(spec.lower_offset);
       if (spec.lower_inclusive ? (r_max < lo) : (r_max <= lo)) {
         return {0, 0};
       }
       if (spec.lower_inclusive ? (r_min < lo) : (r_min <= lo)) {
-        const auto it =
-            std::lower_bound(right_keys_.begin(), right_keys_.end(), lo,
-                             [inclusive = spec.lower_inclusive](
-                                 const RightKey& key, __int128 bound) {
-                               const auto kv = static_cast<__int128>(key.value);
-                               return inclusive ? (kv < bound) : (kv <= bound);
-                             });
+        const auto it = std::lower_bound(
+            right_keys_.begin(), right_keys_.end(), lo,
+            [inclusive = spec.lower_inclusive](const RightKey& key,
+                                               platform::Int128 bound) {
+              const auto kv = static_cast<platform::Int128>(key.value);
+              return inclusive ? (kv < bound) : (kv <= bound);
+            });
         begin = static_cast<size_t>(it - right_keys_.begin());
       }
     }
     if (spec.has_upper) {
-      const __int128 hi = lv + static_cast<__int128>(spec.upper_offset);
+      const platform::Int128 hi =
+          lv + static_cast<platform::Int128>(spec.upper_offset);
       if (spec.upper_inclusive ? (r_min > hi) : (r_min >= hi)) {
         return {0, 0};
       }
@@ -348,8 +361,8 @@ std::pair<size_t, size_t> BandJoin::CandidateRange(
             right_keys_.begin() + static_cast<std::ptrdiff_t>(begin),
             right_keys_.end(), hi,
             [inclusive = spec.upper_inclusive](const RightKey& key,
-                                               __int128 bound) {
-              const auto kv = static_cast<__int128>(key.value);
+                                               platform::Int128 bound) {
+              const auto kv = static_cast<platform::Int128>(key.value);
               return inclusive ? (kv <= bound) : (kv < bound);
             });
         end = static_cast<size_t>(it - right_keys_.begin());
@@ -373,10 +386,12 @@ Status BandJoin::Materialize() {
   output_.clear();
   output_offset_ = 0;
 
-  auto append = [&](std::vector<PositionedRow>& target, Row row,
-                    RowPosition pos, size_t metadata = 0) -> Status {
-    if (!materialized_charge_.TryAdd(EstimateRowBytesFast(row) +
-                                     sizeof(RowPosition) + metadata)) {
+  QueryMemoryCharge input_charge;
+  auto append_charged = [&](QueryMemoryCharge* charge,
+                            std::vector<PositionedRow>& target, Row row,
+                            RowPosition pos, size_t metadata = 0) -> Status {
+    if (!charge->TryAdd(EstimateRowBytesFast(row) + sizeof(RowPosition) +
+                        metadata)) {
       return StatusError(
           StatusCode::kMemoryLimitExceeded,
           "BandJoin materialization exceeds query memory budget");
@@ -392,7 +407,8 @@ Status BandJoin::Materialize() {
       return st;
     }
     for (size_t i = 0; i < batch.Size(); ++i) {
-      RETURN_IF_FAIL(append(left_rows_, batch.RowAt(i), batch.PositionAt(i)));
+      RETURN_IF_FAIL(append_charged(&input_charge, left_rows_, batch.RowAt(i),
+                                    batch.PositionAt(i)));
     }
   }
   if (left_->GetStatus() != Status::kSuccess) {
@@ -410,8 +426,8 @@ Status BandJoin::Materialize() {
       // index) and the one-byte right_matched flag; those allocations live in
       // their own vectors and are not otherwise charged. Dropping this charge
       // would undercount them, not remove a duplicate.
-      RETURN_IF_FAIL(append(right_rows_, batch.RowAt(i), batch.PositionAt(i),
-                            sizeof(RightKey) + 1));
+      RETURN_IF_FAIL(append_charged(&input_charge, right_rows_, batch.RowAt(i),
+                                    batch.PositionAt(i), sizeof(RightKey) + 1));
     }
   }
   if (right_->GetStatus() != Status::kSuccess) {
@@ -493,17 +509,20 @@ Status BandJoin::Materialize() {
   const Row null_right{std::vector<Value>(right_width_)};
   const auto emit_combined = [&](const PositionedRow& left_item,
                                  const PositionedRow& right_item) {
-    return append(output_, left_item.first + right_item.first,
-                  left_item.second);
+    return append_charged(&materialized_charge_, output_,
+                          left_item.first + right_item.first, left_item.second);
   };
   const auto emit_left_only = [&](const PositionedRow& left_item) {
-    return append(output_, left_item.first, left_item.second);
+    return append_charged(&materialized_charge_, output_, left_item.first,
+                          left_item.second);
   };
   const auto emit_left_padded = [&](const PositionedRow& left_item) {
-    return append(output_, left_item.first + null_right, left_item.second);
+    return append_charged(&materialized_charge_, output_,
+                          left_item.first + null_right, left_item.second);
   };
   const auto emit_right_padded = [&](const PositionedRow& right_item) {
-    return append(output_, null_left + right_item.first, right_item.second);
+    return append_charged(&materialized_charge_, output_,
+                          null_left + right_item.first, right_item.second);
   };
 
   const PostingBandSpec posting_spec = CompilePostingBandSpec(key_type);
@@ -597,10 +616,10 @@ void BandJoin::EnsureMaterialized() {
   }
   materialized_ = true;
   materialize_error_ = Materialize();
+  decltype(left_rows_){}.swap(left_rows_);
+  decltype(right_rows_){}.swap(right_rows_);
+  decltype(right_keys_){}.swap(right_keys_);
   if (!materialize_error_.ok()) {
-    decltype(left_rows_){}.swap(left_rows_);
-    decltype(right_rows_){}.swap(right_rows_);
-    decltype(right_keys_){}.swap(right_keys_);
     decltype(output_){}.swap(output_);
     materialized_charge_.ReleaseAll();
   }
@@ -610,21 +629,29 @@ size_t BandJoin::NextBatch(DataChunk* destination, size_t max_rows) {
   if (destination == nullptr || max_rows == 0) {
     return 0;
   }
-  if (output_schema_.ColumnCount() == 0) {
+  EnsureMaterialized();
+  if (materialize_error_ != Status::kSuccess) {
+    destination->Reset();
+    FailWith(materialize_error_);
+    return 0;
+  }
+  if (output_offset_ >= output_.size()) {
+    if (output_schema_.ColumnCount() == 0) {
+      destination->Reset();
+    } else {
+      destination->Reset(output_schema_, max_rows);
+    }
+    return 0;
+  }
+  const size_t row_width = output_[output_offset_].first.Count();
+  if (output_schema_.ColumnCount() == 0 ||
+      output_schema_.ColumnCount() != row_width) {
     destination->Reset();
     if (max_rows > kDefaultVectorSize) {
       destination->Reserve(max_rows);
     }
   } else {
     destination->Reset(output_schema_, max_rows);
-  }
-  EnsureMaterialized();
-  if (materialize_error_ != Status::kSuccess) {
-    FailWith(materialize_error_);
-    return 0;
-  }
-  if (output_offset_ >= output_.size()) {
-    return 0;
   }
   const size_t count = std::min(max_rows, output_.size() - output_offset_);
   for (size_t i = 0; i < count; ++i) {

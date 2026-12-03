@@ -17,6 +17,7 @@
 #include "executor/executor_base.hpp"
 #include "executor/grouped_aggregate.hpp"
 #include "executor/merge_append.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/sort.hpp"
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
@@ -254,6 +255,40 @@ TEST(ExecutorDumpCountersTest, AggregateDumpsHideUnexecutedCounters) {
   append.Dump(m_analyzed, 0);
   EXPECT_NE(m_analyzed.str().find(" rows=2"), std::string::npos)
       << m_analyzed.str();
+}
+
+TEST(DistinctExecutorTest, RespectsQueryMemoryBudgetAndFoldsCaseInsensitive) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const std::vector<Row> rows{
+      Row({Value("Hello").WithCollation(2)}),
+      Row({Value("hello")}),
+      Row({Value("World")}),
+  };
+  DistinctExecutor ci_distinct(std::make_shared<FakeSource>(rows), schema);
+  std::vector<Row> kept;
+  Row row;
+
+  while (ci_distinct.Next(&row, nullptr)) {
+    kept.push_back(row);
+  }
+
+  ASSERT_EQ(ci_distinct.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(kept.size(), 2U);
+
+  struct BudgetGuard {
+    ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(0); }
+  } guard;
+  QueryMemoryBudget::Global().ResetForTest(64);
+  std::vector<Row> many_rows;
+  for (int64_t i = 0; i < 64; ++i) {
+    many_rows.push_back(Row({Value(std::string("key_") + std::to_string(i))}));
+  }
+  DistinctExecutor tight_distinct(std::make_shared<FakeSource>(many_rows),
+                                  schema);
+  DataChunk chunk;
+  while (tight_distinct.NextBatch(&chunk, 64) != 0) {
+  }
+  EXPECT_EQ(tight_distinct.GetStatus(), Status::kMemoryLimitExceeded);
 }
 
 }  // namespace

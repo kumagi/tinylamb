@@ -16,6 +16,7 @@
 
 #include "index_scan_iterator.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -1420,6 +1421,165 @@ TEST_F(IndexScanIteratorTest,
 
   ASSERT_EQ(scan.GetStatus(), Status::kSuccess);
   EXPECT_EQ(seen, (std::vector<int64_t>{10, 20, 30}));
+}
+
+TEST_F(IndexScanIteratorTest, CompositeEndBoundWithTrailingNullIncludesPrefix) {
+  const std::string table_name = "comp_end_" + RandomString();
+  auto writer = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, created,
+      db_->CreateTable(writer,
+                       Schema(table_name, {Column("a", ValueType::kInt64),
+                                           Column("b", ValueType::kInt64)})));
+  ASSERT_SUCCESS(
+      created.Insert(writer.txn_, Row({Value(5), Value(10)})).GetStatus());
+  ASSERT_SUCCESS(
+      created.Insert(writer.txn_, Row({Value(6), Value(1)})).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      writer, table_name,
+      IndexSchema("ab_idx", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              reader.GetTable(table_name));
+  IndexScanIterator scan(*table, table->GetIndex(0), reader.txn_,
+                         std::vector<Value>{Value(5), Value()},
+                         std::vector<Value>{Value(5), Value()},
+                         /*ascending=*/true);
+  std::vector<std::pair<int64_t, int64_t>> seen;
+  for (; scan.IsValid(); ++scan) {
+    seen.emplace_back((*scan)[0].AsInt64(), (*scan)[1].AsInt64());
+  }
+
+  ASSERT_EQ(scan.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(seen, (std::vector<std::pair<int64_t, int64_t>>{{5, 10}}));
+}
+
+TEST_F(IndexScanIteratorTest,
+       ResolveHeadDeleteFromDuplicateListVisitsShiftedNeighbor) {
+  const std::string table_name = "rh_del_" + RandomString();
+  auto writer = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, created,
+      db_->CreateTable(writer,
+                       Schema(table_name, {Column("id", ValueType::kInt64),
+                                           Column("k", ValueType::kInt64)})));
+  for (int64_t id : {1, 2, 3}) {
+    ASSERT_SUCCESS(
+        created.Insert(writer.txn_, Row({Value(id), Value(7)})).GetStatus());
+  }
+  ASSERT_SUCCESS(
+      db_->CreateIndex(writer, table_name,
+                       IndexSchema("k_idx", {1}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto dml = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              dml.GetTable(table_name));
+  IndexScanIterator scan(*table, table->GetIndex(0), dml.txn_,
+                         std::vector<Value>{Value(7)},
+                         std::vector<Value>{Value(7)}, /*ascending=*/true,
+                         /*resolve_head=*/true);
+  std::vector<int64_t> seen_ids;
+  while (scan.IsValid()) {
+    const RowPosition pos = scan.Position();
+    const Row row = *scan;
+    seen_ids.push_back(row[0].AsInt64());
+    ASSERT_SUCCESS(table->Delete(dml.txn_, pos));
+    ++scan;
+  }
+
+  ASSERT_EQ(scan.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(seen_ids.size(), 3U);
+  std::ranges::sort(seen_ids);
+  EXPECT_EQ(seen_ids, (std::vector<int64_t>{1, 2, 3}));
+  ASSERT_SUCCESS(dml.PreCommit());
+}
+
+TEST_F(IndexScanIteratorTest, EqualityDumpProjectionOverlapAndReverseStepping) {
+  const std::string table_name = "idx_cov_ext_" + RandomString();
+  auto writer = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, created,
+      db_->CreateTable(writer,
+                       Schema(table_name, {Column("id", ValueType::kInt64),
+                                           Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kVarChar)})));
+  for (int64_t i = 0; i < 6; ++i) {
+    ASSERT_SUCCESS(
+        created
+            .Insert(writer.txn_, Row({Value(i), Value(i * 10),
+                                      Value("v" + std::to_string(i))}))
+            .GetStatus());
+  }
+  ASSERT_SUCCESS(
+      db_->CreateIndex(writer, table_name,
+                       IndexSchema("k_inc_idx", {1}, {2}, IndexMode::kUnique)));
+  ASSERT_SUCCESS(db_->CreateIndex(
+      writer, table_name,
+      IndexSchema("v_ret_idx", {2}, {}, IndexMode::kVersionedUnique)));
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto reader = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              reader.GetTable(table_name));
+  const Index& idx = table->GetIndex(0);
+  const std::string encoded_mid = Value(30).EncodeMemcomparableFormat();
+  EXPECT_TRUE(IndexScanIterator::EncodedKeyMayOverlap(
+      idx, encoded_mid, {Value(10)}, {Value(40)}));
+  EXPECT_FALSE(IndexScanIterator::EncodedKeyMayOverlap(
+      idx, encoded_mid, {Value(40)}, {Value(50)}));
+
+  IndexScanIterator a(*table, idx, reader.txn_, std::vector<Value>{Value(10)},
+                      std::vector<Value>{Value(40)}, /*ascending=*/true);
+  IndexScanIterator b(*table, idx, reader.txn_, std::vector<Value>{Value(10)},
+                      std::vector<Value>{Value(40)}, /*ascending=*/true);
+  EXPECT_EQ(a, b);
+  ASSERT_EQ(a.SetProjection({0, 2}), Status::kSuccess);
+  EXPECT_NE(a, b);
+  ASSERT_TRUE(a.IsValid());
+  EXPECT_EQ(a.GetKey()[0], Value(10));
+  EXPECT_EQ(a.Include()[0], Value("v1"));
+  EXPECT_FALSE(a.GetValue().empty());
+  std::ostringstream oss;
+  a.Dump(oss, 0);
+  EXPECT_FALSE(oss.str().empty());
+  ++a;
+  EXPECT_EQ(a.GetKey()[0], Value(20));
+  --a;
+  EXPECT_EQ(a.GetKey()[0], Value(10));
+  a.Clear();
+  EXPECT_FALSE(a.IsValid());
+
+  IndexScanIterator desc(*table, idx, reader.txn_,
+                         std::vector<Value>{Value(10)},
+                         std::vector<Value>{Value(40)}, /*ascending=*/false);
+  std::vector<int64_t> keys;
+  while (desc.IsValid()) {
+    keys.push_back(desc.GetKey()[0].AsInt64());
+    ++desc;
+  }
+  EXPECT_EQ(keys, (std::vector<int64_t>{40, 30, 20, 10}));
+
+  IndexScanIterator empty_range(*table, idx, reader.txn_,
+                                std::vector<Value>{Value(999)},
+                                std::vector<Value>{Value(1000)},
+                                /*ascending=*/true);
+  EXPECT_FALSE(empty_range.IsValid());
+  EXPECT_EQ(empty_range.Position(), RowPosition());
+
+  const Index& ret_idx = table->GetIndex(1);
+  IndexScanIterator ret_scan(*table, ret_idx, reader.txn_,
+                             std::vector<Value>{Value("v0")},
+                             std::vector<Value>{Value("v5")},
+                             /*ascending=*/true);
+  EXPECT_EQ(ret_scan.SetProjection({0}), Status::kInvalidArgument);
+  while (ret_scan.IsValid()) {
+    EXPECT_EQ((*ret_scan).Count(), 3U);
+    ++ret_scan;
+  }
+  ASSERT_SUCCESS(reader.PreCommit());
 }
 
 }  // namespace tinylamb

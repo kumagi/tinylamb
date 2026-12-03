@@ -519,8 +519,9 @@ TEST(SpillStoreTest, ExplicitlyEmptyTempDirBeatsEnvironmentFallback) {
         EXPECT_EQ(platform::UnsetEnv("TINYLAMB_TEMP_DIR"), 0);
       }
     }
-  } restore{.had=saved != nullptr,
-            .value=saved_copy};  // NOLINT(modernize-use-designated-initializers)
+  } restore{
+      .had = saved != nullptr,
+      .value = saved_copy};  // NOLINT(modernize-use-designated-initializers)
   ASSERT_EQ(platform::SetEnv("TINYLAMB_TEMP_DIR", "/nonexistent_t2066_dir", 1),
             0);
 
@@ -545,6 +546,194 @@ TEST(SpillStoreTest, ExplicitlyEmptyTempDirBeatsEnvironmentFallback) {
     ASSERT_EQ(writer.EnsureOpen(), Status::kSuccess);
     EXPECT_NE(writer.Write(data.data(), data.size()), Status::kSuccess);
   }
+}
+
+TEST(SpillStoreTest, ExpiredStoreGuardsWriterReaderAndAbortDropSafely) {
+  TempDirGuard dir("spill_store_expired_guard");
+  std::unique_ptr<SpillSegmentWriter> dangling_writer;
+  std::unique_ptr<SpillSegmentReader> dangling_reader;
+  std::unique_ptr<SpillSegmentReader> unbuffered_dangling_reader;
+  SpillSegmentId finished_seg = kInvalidSpillSegmentId;
+
+  {
+    SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+    dangling_writer = std::make_unique<SpillSegmentWriter>(&store, 64);
+    ASSERT_EQ(dangling_writer->Write("part1", 5), Status::kSuccess);
+
+    SpillSegmentWriter w2(&store, 64);
+    ASSERT_EQ(w2.Write("hello world", 11), Status::kSuccess);
+    auto seg_or = w2.Finish();
+    ASSERT_EQ(seg_or.GetStatus(), Status::kSuccess);
+    finished_seg = seg_or.Value();
+
+    dangling_reader =
+        std::make_unique<SpillSegmentReader>(&store, finished_seg, 64);
+    char first_byte = 0;
+    ASSERT_EQ(dangling_reader->ReadExact(&first_byte, 1), Status::kSuccess);
+    EXPECT_EQ(first_byte, 'h');
+
+    unbuffered_dangling_reader =
+        std::make_unique<SpillSegmentReader>(&store, finished_seg, 4);
+    ASSERT_EQ(unbuffered_dangling_reader->Open(), Status::kSuccess);
+  }
+
+  EXPECT_EQ(dangling_writer->Write("more", 4).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(dangling_writer->Flush().GetCode(), StatusCode::kInvalidArgument);
+  char buf[8]{};
+  EXPECT_EQ(dangling_reader->Seek(6), Status::kSuccess);
+  EXPECT_EQ(dangling_reader->Seek(20).GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(dangling_reader->ReadExact(buf, 5), Status::kSuccess);
+  EXPECT_EQ(std::string(buf, 5), "world");
+  EXPECT_EQ(unbuffered_dangling_reader->ReadExact(buf, 6).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  SpillSegmentReader unopened_expired(nullptr, finished_seg, 0);
+  EXPECT_EQ(unopened_expired.Open().GetCode(), StatusCode::kInvalidArgument);
+
+  dangling_writer.reset();
+}
+
+TEST(SpillStoreTest, WriterReaderEdgeCasesAndSeekReadUpTo) {
+  TempDirGuard dir("spill_store_rw_edges");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path,
+                                     .temp_limit_bytes = size_t{1} << 20});
+
+  EXPECT_EQ(store.EffectiveTempLimitBytes(), size_t{1} << 20);
+  SpillSegmentWriter w1(&store, 16);
+  EXPECT_EQ(w1.Write("abcd", 4), Status::kSuccess);
+  SpillSegmentWriter w2(std::move(w1));
+  EXPECT_EQ(w2.Write("efghijklmnop", 12), Status::kSuccess);
+  SpillSegmentWriter w3(&store, 16);
+  w3 = std::move(w2);
+  auto empty_or = w1.Finish(/*keep_empty=*/false);
+  ASSERT_TRUE(empty_or.HasValue());
+  EXPECT_EQ(empty_or.Value(), kInvalidSpillSegmentId);
+  auto id_or = w3.Finish();
+  ASSERT_TRUE(id_or.HasValue());
+
+  SpillSegmentReader r(&store, id_or.Value(), 8);
+  ASSERT_EQ(r.Open(), Status::kSuccess);
+  EXPECT_EQ(r.TotalSize(), 16U);
+  EXPECT_FALSE(r.Eof());
+  EXPECT_EQ(r.Remaining(), 16U);
+  char out[16]{};
+  auto up_to = r.ReadUpTo(out, 6);
+  ASSERT_TRUE(up_to.HasValue());
+  EXPECT_EQ(up_to.Value(), 6U);
+  EXPECT_EQ(std::string(out, 6), "abcdef");
+  ASSERT_EQ(r.Seek(2), Status::kSuccess);
+  ASSERT_EQ(r.ReadExact(out, 4), Status::kSuccess);
+  EXPECT_EQ(std::string(out, 4), "cdef");
+  ASSERT_EQ(r.Seek(10), Status::kSuccess);
+  EXPECT_EQ(r.ReadExact(out, 8).GetCode(), StatusCode::kInvalidArgument);
+  up_to = r.ReadUpTo(out, 20);
+  ASSERT_TRUE(up_to.HasValue());
+  EXPECT_EQ(up_to.Value(), 6U);
+  EXPECT_TRUE(r.Eof());
+  EXPECT_EQ(store.Read(99999, 0, out, 4).GetCode(), StatusCode::kNotExists);
+
+  store.Clear();
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+}
+
+TEST(SpillStoreTest, MultiBlockReleaseSegmentPageCacheUsesStackAndHeapPaths) {
+  TempDirGuard dir("spill_store_page_cache");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+
+  constexpr size_t kLargeBytes = (66 * SpillStore::kBlockSize) + 128;
+  std::string payload(kLargeBytes, '\0');
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>((i * 131U) & 0xffU);
+  }
+  SpillSegmentWriter writer(&store, /*buffer_bytes=*/4096);
+  ASSERT_EQ(writer.Write(payload.data(), 100), Status::kSuccess);
+  ASSERT_EQ(writer.Write(payload.data() + 100, payload.size() - 100),
+            Status::kSuccess);
+  auto id_or = writer.Finish(/*keep_empty=*/true);
+  ASSERT_TRUE(id_or.HasValue());
+  const SpillSegmentId seg_id = id_or.Value();
+
+  auto seg_size = store.SegmentSize(seg_id);
+  ASSERT_TRUE(seg_size.HasValue());
+  EXPECT_EQ(seg_size.Value(), kLargeBytes);
+  EXPECT_EQ(store.SegmentSize(kInvalidSpillSegmentId).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(store.SegmentSize(999999).GetStatus().GetCode(),
+            StatusCode::kNotExists);
+
+  store.ReleaseSegmentPageCache(kInvalidSpillSegmentId,
+                                2 * SpillStore::kBlockSize);
+  store.ReleaseSegmentPageCache(seg_id, 2 * SpillStore::kBlockSize);
+  store.ReleaseSegmentPageCache(seg_id, 66 * SpillStore::kBlockSize);
+
+  SpillSegmentReader reader(&store, seg_id, 4096);
+  std::string actual(kLargeBytes, '\0');
+  ASSERT_EQ(reader.ReadExact(actual.data(), 50), Status::kSuccess);
+  ASSERT_EQ(reader.ReadExact(actual.data() + 50, actual.size() - 50),
+            Status::kSuccess);
+  EXPECT_EQ(actual, payload);
+
+  SpillSegmentWriter empty_writer(&store, /*buffer_bytes=*/0);
+  auto empty_kept = empty_writer.Finish(/*keep_empty=*/true);
+  ASSERT_TRUE(empty_kept.HasValue());
+  EXPECT_NE(empty_kept.Value(), kInvalidSpillSegmentId);
+  auto empty_kept_size = store.SegmentSize(empty_kept.Value());
+  ASSERT_TRUE(empty_kept_size.HasValue());
+  EXPECT_EQ(empty_kept_size.Value(), 0U);
+}
+
+TEST(SpillStoreTest, RejectsInvalidArgumentsAndRecoversBlocksOnDrop) {
+  TempDirGuard dir("spill_store_errors");
+  SpillStore store(SpillStoreOptions{
+      .temp_dir = dir.path,
+      .temp_limit_bytes = 2 * SpillStore::kBlockSize,
+      .use_global_temp_limit = false,
+  });
+
+  const char dummy = 'x';
+  char out[16]{};
+
+  EXPECT_EQ(store.Append(kInvalidSpillSegmentId, &dummy, 1).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(store.Append(999999, nullptr, 0).GetCode(), StatusCode::kNotExists);
+  EXPECT_EQ(store.Append(999999, &dummy, 1).GetCode(), StatusCode::kNotExists);
+
+  auto seg1_or = store.AllocateSegment();
+  ASSERT_TRUE(seg1_or.HasValue());
+  const SpillSegmentId seg1 = seg1_or.Value();
+  EXPECT_EQ(store.Append(seg1, nullptr, 0), Status::kSuccess);
+  EXPECT_EQ(store.Append(seg1, nullptr, 1).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  EXPECT_EQ(store.Read(kInvalidSpillSegmentId, 0, out, 1).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(store.Read(seg1, 0, nullptr, 0), Status::kSuccess);
+  EXPECT_EQ(store.Read(seg1, 0, nullptr, 1).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(store.Read(seg1, 10, out, 1).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  std::string one_block(SpillStore::kBlockSize, 'a');
+  ASSERT_EQ(store.Append(seg1, one_block.data(), one_block.size()),
+            Status::kSuccess);
+
+  auto seg2_or = store.AllocateSegment();
+  ASSERT_TRUE(seg2_or.HasValue());
+  const SpillSegmentId seg2 = seg2_or.Value();
+  std::string two_blocks(2 * SpillStore::kBlockSize, 'b');
+  EXPECT_EQ(store.Append(seg2, two_blocks.data(), two_blocks.size()).GetCode(),
+            StatusCode::kNoSpace);
+
+  store.DropSegment(kInvalidSpillSegmentId);
+  store.DropSegment(seg1);
+  store.DropSegment(seg1);
+  EXPECT_EQ(store.Append(seg1, nullptr, 0).GetCode(), StatusCode::kNotExists);
+
+  ASSERT_EQ(store.Append(seg2, two_blocks.data(), two_blocks.size()),
+            Status::kSuccess);
+  EXPECT_EQ(store.Stats().live_segments, 1U);
+  store.DropSegment(seg2);
 }
 
 }  // namespace

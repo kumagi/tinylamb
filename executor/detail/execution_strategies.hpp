@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::execution_strategies {
 
 // ============================================================================
@@ -524,10 +526,12 @@ struct RangeTombstoneMark {
 // overflows `int64_t`.
 [[nodiscard]] inline std::optional<int64_t> ComplementGroupSum(
     int64_t grand_total, int64_t minority_sum) noexcept {
-  const __int128 diff =
-      static_cast<__int128>(grand_total) - static_cast<__int128>(minority_sum);
-  if (diff < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
-      diff > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+  const platform::Int128 diff = static_cast<platform::Int128>(grand_total) -
+                                static_cast<platform::Int128>(minority_sum);
+  if (diff <
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
+      diff >
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
     return std::nullopt;
   }
   return static_cast<int64_t>(diff);
