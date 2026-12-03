@@ -4091,18 +4091,32 @@ TEST(PostgresServerExtraTest,
   ASSERT_TRUE(
       SendAll(c1, QueryMessage("CREATE TABLE wc_t (id INT64, pad VARCHAR);")));
   ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
-  std::string ins = "BEGIN;";
-  for (int i = 0; i < 3000; ++i) {
-    ins += "INSERT INTO wc_t VALUES (" + std::to_string(i) + ", '" +
-           std::string(350, 'q') + "');";
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  for (int first = 0; first < 3000; first += 100) {
+    std::string ins = "INSERT INTO wc_t VALUES ";
+    for (int i = first; i < first + 100; ++i) {
+      if (i != first) {
+        ins += ", ";
+      }
+      ins += "(" + std::to_string(i) + ", '" + std::string(350, 'q') + "')";
+    }
+    ASSERT_TRUE(SendAll(c1, QueryMessage(ins)));
+    const std::string inserted = ReadUntilReady(c1);
+    ASSERT_EQ(ReadyForQueryStatus(inserted), 'T');
+    ASSERT_NE(inserted.find("INSERT 0 100"), std::string::npos);
   }
-  ins += "COMMIT;";
-  ASSERT_TRUE(SendAll(c1, QueryMessage(ins)));
+  ASSERT_TRUE(SendAll(c1, QueryMessage("COMMIT")));
   ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
 
-  // Trigger a large active stream with unread small socket buffer, then cancel.
-  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN; SELECT id, pad FROM wc_t;")));
-  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  // Wait for the first response bytes. The result exceeds the socket buffers,
+  // so the stream remains active until this connection starts draining it.
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+  ASSERT_TRUE(
+      SendAll(c1, QueryMessage("SELECT id, REPEAT(pad, 32) FROM wc_t")));
+  pollfd ready{.fd = c1, .events = POLLIN, .revents = 0};
+  ASSERT_GT(poll(&ready, 1, 5000), 0);
   {
     const int c_cancel = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
     ASSERT_GE(c_cancel, 0);
@@ -4119,6 +4133,10 @@ TEST(PostgresServerExtraTest,
     pgwire::AppendUint32(&cancel_pkt, pid1);
     pgwire::AppendUint32(&cancel_pkt, secret1);
     ASSERT_TRUE(SendAll(c_cancel, cancel_pkt));
+    pollfd done{.fd = c_cancel, .events = POLLIN, .revents = 0};
+    ASSERT_GT(poll(&done, 1, 5000), 0);
+    char ignored;
+    ASSERT_EQ(recv(c_cancel, &ignored, 1, 0), 0);
   }
   const std::string canceled_stream = ReadUntilReady(c1);
   EXPECT_EQ(ReadyForQueryStatus(canceled_stream), 'E');

@@ -707,18 +707,19 @@ int main(int argc, char** argv) {
     try {
       client_threads.reserve(client_threads.size() + 1);
       auto done = std::make_shared<std::atomic<bool>>(false);
-      std::thread worker([cfd, token = expected_token, shm_root, job_timeout_sec, done] {
-        try {
-          HandleClient(cfd, token, shm_root, job_timeout_sec);
-        } catch (const std::exception& error) {
-          std::cerr << "distcomp worker: " << error.what() << '\n';
-          ::close(cfd);
-        } catch (...) {
-          ::close(cfd);
-        }
-        g_active_connections.fetch_sub(1);
-        done->store(true, std::memory_order_release);
-      });
+      std::thread worker(
+          [cfd, token = expected_token, shm_root, job_timeout_sec, done] {
+            try {
+              HandleClient(cfd, token, shm_root, job_timeout_sec);
+            } catch (const std::exception& error) {
+              std::cerr << "distcomp worker: " << error.what() << '\n';
+              ::close(cfd);
+            } catch (...) {
+              ::close(cfd);
+            }
+            g_active_connections.fetch_sub(1);
+            done->store(true, std::memory_order_release);
+          });
       client_threads.push_back(
           ClientThread{std::move(done), std::move(worker)});
     } catch (const std::exception& error) {

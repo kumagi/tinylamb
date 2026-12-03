@@ -37,11 +37,11 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/platform/endian.hpp"
 #include "common/exc_shim.hpp"
 #include "common/exception_status.hpp"
 #include "common/join_hash.hpp"
 #include "common/join_kind.hpp"
+#include "common/platform/endian.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/engine_decisions.hpp"
 #include "executor/executor_base.hpp"
@@ -1746,9 +1746,9 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
   const bool any_null_safe_key =
       std::ranges::any_of(key_null_safe_, [](bool ns) { return ns; });
   auto tuple_anti_compatible = [&]() -> bool {
-    if (null_aware == false || left_cols_.size() != 2 ||
-        right_cols_.size() != 2 || semi_reduction_active_ || s.left.Spilled() ||
-        s.right.Spilled() || residual_predicate_ || any_null_safe_key) {
+    if (!null_aware || left_cols_.size() != 2 || right_cols_.size() != 2 ||
+        semi_reduction_active_ || s.left.Spilled() || s.right.Spilled() ||
+        residual_predicate_ || any_null_safe_key) {
       return false;
     }
     for (size_t k = 0; k < 2; ++k) {
@@ -1826,32 +1826,7 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         return Status::kSuccess;
       }
     }
-    // TupleAntiIndex exceeded QueryMemoryBudget. When the build side has no
-    // NULL keys we can fall through to the generic resident/hash anti path
-    // below; when partial NULL keys are present, evaluate exact 3VL 2-column
-    // NOT IN directly without extra index memory.
-    if (build.has_null_key) {
-      for (const PositionedRow& probe : s.left.rows) {
-        const Value& a = probe.first[lc0];
-        const Value& b = probe.first[lc1];
-        bool keep = true;
-        for (const PositionedRow& br : s.right.rows) {
-          const Value& x = br.first[rc0];
-          const Value& y = br.first[rc1];
-          const bool ne0 = !a.IsNull() && !x.IsNull() && !(a == x);
-          const bool ne1 = !b.IsNull() && !y.IsNull() && !(b == y);
-          if (!ne0 && !ne1) {
-            keep = false;
-            break;
-          }
-        }
-        if (keep) {
-          emit_probe(probe);
-        }
-      }
-      output_charge_.Add(output_bytes);
-      return Status::kSuccess;
-    }
+    // Fall back to the same three-valued comparison as spilled partitions.
   }
 
   // General exact 3VL fallback for multi-column kNullAwareAnti (spilled,
@@ -1895,14 +1870,15 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     };
     auto visit_batches = [](SpillFile& file, auto&& visit) -> Status {
       std::vector<PositionedRow> batch;
-      RETURN_IF_FAIL(file.ForEachPositioned([&](Row& row, RowPosition pos) -> Status {
-        batch.emplace_back(std::move(row), pos);
-        if (batch.size() == kDefaultVectorSize) {
-          RETURN_IF_FAIL(visit(batch));
-          batch.clear();
-        }
-        return Status::kSuccess;
-      }));
+      RETURN_IF_FAIL(
+          file.ForEachPositioned([&](Row& row, RowPosition pos) -> Status {
+            batch.emplace_back(std::move(row), pos);
+            if (batch.size() == kDefaultVectorSize) {
+              RETURN_IF_FAIL(visit(batch));
+              batch.clear();
+            }
+            return Status::kSuccess;
+          }));
       return visit(batch);
     };
     auto filter_probes =

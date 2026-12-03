@@ -1381,8 +1381,8 @@ TEST(HashJoinTest, MultiColNullAwareAntiHandlesNullsNaNAndSemiReduction) {
   };
 
   for (bool enable_semi_red : {false, true}) {
-    HashJoin join(Src(left_rows), {0, 1}, Src(right_rows), {0, 1}, HashJoinMode::kInMemory,
-                  JoinKind::kNullAwareAnti, 2, 2, 2);
+    HashJoin join(Src(left_rows), {0, 1}, Src(right_rows), {0, 1},
+                  HashJoinMode::kInMemory, JoinKind::kNullAwareAnti, 2, 2, 2);
     if (enable_semi_red) {
       join.EnableSemiReduction();
     }
@@ -1408,8 +1408,8 @@ TEST(HashJoinTest, MultiColNullAwareAntiHandlesNullsNaNAndSemiReduction) {
 
 TEST(HashJoinTest, DynamicFilterSkipsNonIntegerKeysAndDumpLabelsMarkSingle) {
   HashJoin dyn_str(Src({Row({Value("a")}), Row({Value("b")})}), {0},
-                   Src({Row({Value("b")}), Row({Value("c")})}), {0}, HashJoinMode::kInMemory,
-                   JoinKind::kInner, 1);
+                   Src({Row({Value("b")}), Row({Value("c")})}), {0},
+                   HashJoinMode::kInMemory, JoinKind::kInner, 1);
   dyn_str.EnableDynamicFilter(false);
 
   const std::vector<Row> dyn_out = Drain(&dyn_str);
@@ -1417,10 +1417,10 @@ TEST(HashJoinTest, DynamicFilterSkipsNonIntegerKeysAndDumpLabelsMarkSingle) {
   ASSERT_EQ(dyn_out.size(), 1U);
   EXPECT_EQ(dyn_out[0], Row({Value("b"), Value("b")}));
 
-  HashJoin mark_join(Src({IRow(1)}), {0}, Src({IRow(1)}), {0}, HashJoinMode::kInMemory,
-                     JoinKind::kMark, 1);
-  HashJoin single_join(Src({IRow(1)}), {0}, Src({IRow(1)}), {0}, HashJoinMode::kInMemory,
-                       JoinKind::kSingle, 1);
+  HashJoin mark_join(Src({IRow(1)}), {0}, Src({IRow(1)}), {0},
+                     HashJoinMode::kInMemory, JoinKind::kMark, 1);
+  HashJoin single_join(Src({IRow(1)}), {0}, Src({IRow(1)}), {0},
+                       HashJoinMode::kInMemory, JoinKind::kSingle, 1);
   std::ostringstream mark_dump;
   std::ostringstream single_dump;
   mark_join.Dump(mark_dump, 0);
