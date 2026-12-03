@@ -861,7 +861,7 @@ TEST_F(SelectRewritesTest,
 
   // The gate is carrier-wide: WHERE, ORDER BY and join/unnest arguments get
   // the same protection, and an uncorrelated subquery stays conservative.
-  for (const std::string& sql : {
+  for (const char* sql : {
            "SELECT d.id FROM (SELECT id, price FROM items) AS d "
            "WHERE d.id IN (SELECT id FROM items)",
            "SELECT d.id FROM (SELECT id, price FROM items) AS d "

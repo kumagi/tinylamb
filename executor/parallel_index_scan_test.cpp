@@ -232,4 +232,40 @@ TEST_F(ParallelIndexScanTest, BatchPathMatchesSerialScan) {
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }
 
+TEST_F(ParallelIndexScanTest, DescendingScanMatchesSerialReverseScan) {
+  TransactionContext ctx = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              ctx.GetTable("ParallelIdx"));
+  const Index& index = table->GetIndex(0);
+  const std::vector<Value> begin{Value(int64_t{50})};
+  const std::vector<Value> end{Value(int64_t{450})};
+
+  IndexScan serial_scan(ctx.txn_, *table, index, begin, end, false,
+                        Expression(), table->GetSchema());
+  std::vector<std::pair<Row, RowPosition>> serial;
+  Row s_row;
+  RowPosition s_pos;
+  while (serial_scan.Next(&s_row, &s_pos)) {
+    serial.emplace_back(s_row, s_pos);
+  }
+  ASSERT_EQ(serial_scan.GetStatus(), Status::kSuccess);
+
+  ParallelIndexScan parallel_scan(ctx.txn_, *table, index, begin, end, false,
+                                  /*worker_count=*/4, /*leaves_per_morsel=*/1);
+  std::vector<std::pair<Row, RowPosition>> parallel;
+  Row p_row;
+  RowPosition p_pos;
+  while (parallel_scan.Next(&p_row, &p_pos)) {
+    parallel.emplace_back(p_row, p_pos);
+  }
+  ASSERT_EQ(parallel_scan.GetStatus(), Status::kSuccess);
+
+  ASSERT_EQ(parallel.size(), serial.size());
+  for (size_t i = 0; i < serial.size(); ++i) {
+    EXPECT_EQ(parallel[i].first, serial[i].first) << "row " << i;
+    EXPECT_EQ(parallel[i].second, serial[i].second) << "row " << i;
+  }
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
 }  // namespace tinylamb

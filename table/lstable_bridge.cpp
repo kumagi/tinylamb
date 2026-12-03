@@ -63,11 +63,14 @@ namespace {
 #define TINYLAMB_LST_BSWAP64(x) __builtin_bswap64(x)
 #else
 inline uint64_t LstSwap64Portable(uint64_t v) {
-  v = ((v >> 1) & 0x5555555555555555ULL) | ((v & 0x5555555555555555ULL) << 1);
-  v = ((v >> 2) & 0x3333333333333333ULL) | ((v & 0x3333333333333333ULL) << 2);
-  v = ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((v & 0x0F0F0F0F0F0F0F0FULL) << 4);
-  return ((v >> 8) & 0x00FF00FF00FF00FFULL) |
-         ((v & 0x00FF00FF00FF00FFULL) << 8);
+  return ((v >> 56) & 0x00000000000000FFULL) |
+         ((v >> 40) & 0x000000000000FF00ULL) |
+         ((v >> 24) & 0x0000000000FF0000ULL) |
+         ((v >> 8) & 0x00000000FF000000ULL) |
+         ((v & 0x00000000FF000000ULL) << 8) |
+         ((v & 0x0000000000FF0000ULL) << 24) |
+         ((v & 0x000000000000FF00ULL) << 40) |
+         ((v & 0x00000000000000FFULL) << 56);
 }
 #define TINYLAMB_LST_BSWAP64(x) LstSwap64Portable(x)
 #endif
@@ -804,7 +807,7 @@ bool LSTablePageBlock::MatchesZoneMaps(
   }
   if (peek_compares != nullptr) {
     for (const IntegerPeekCompare& cmp : *peek_compares) {
-      if (cmp.column >= columns.size()) {
+      if (!columns.Contains(cmp.column)) {
         continue;
       }
       const LSTableColumnBlock& col = columns[cmp.column];
@@ -859,12 +862,13 @@ bool LSTablePageBlock::MatchesZoneMaps(
     }
   }
   if (runtime_filter != nullptr && runtime_filter_column.has_value() &&
-      *runtime_filter_column < columns.size()) {
+      columns.Contains(*runtime_filter_column)) {
     if (runtime_filter->RejectsAll()) {
       return false;
     }
     const LSTableColumnBlock& col = columns[*runtime_filter_column];
-    if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+    if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
+        !col.is_unsigned) {
       if (!col.has_min_max) {
         return false;
       }
@@ -1288,7 +1292,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     }
 
     if (row_page.IsColumnarStub()) {
-      if (backing_tlcs == nullptr) {
+      if (backing_tlcs == nullptr || has_chains || !txn.IsReadOnly()) {
         return nullptr;
       }
       page_or.Value().PageUnlock();
@@ -1324,10 +1328,8 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     } else {
       store->uncommitted_owner_txn = txn.ID();
       for (slot_t slot = 0; slot < row_max; ++slot) {
-        if (row_page.GetRow(slot).empty()) {
-          continue;
-        }
-        StatusOr<std::string_view> visible = page->Read(txn, slot);
+        StatusOr<std::string_view> visible =
+            page->Read(txn, slot, /*resolve_head=*/false);
         if (visible.GetStatus() == Status::kNotExists) {
           continue;
         }
@@ -2149,11 +2151,14 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     }
   }
 
-  // Also build a PaxChunk for up to one row group (1024 rows) so
-  // native PaxChunk metadata / codecs are materialized on the store.
+  // Build a native PaxChunk only when the entire table fits in a single row
+  // group (LSTableStore::ExecuteFragment rejects pax_chunk when TotalRowCount
+  // differs from store->total_rows).
   try {
     std::optional<Schema> lst_schema = ConvertToLSTableSchema(schema);
-    if (lst_schema.has_value() && projection == nullptr) {
+    constexpr size_t kMaxPaxSampleRows = PaxChunk::kRowGroupSize;
+    if (lst_schema.has_value() && projection == nullptr &&
+        store->total_rows <= kMaxPaxSampleRows) {
       store->lstable_schema = *lst_schema;
       for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
         store->has_unsigned_column =
@@ -2161,7 +2166,6 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       }
       MemTable mem(*lst_schema);
       int64_t row_id = 0;
-      constexpr size_t kMaxPaxSampleRows = PaxChunk::kRowGroupSize;
       for (const LSTablePageBlock& blk : store->blocks) {
         if (std::cmp_greater_equal(row_id, kMaxPaxSampleRows)) {
           break;
@@ -2220,8 +2224,15 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
           SortedRun run(std::move(blob), std::move(entries), gen);
           auto chunk = PaxChunk::BuildFromSortedRun(run, *lst_schema, false);
           if (chunk.HasValue()) {
-            store->pax_chunk =
-                std::make_shared<const PaxChunk>(chunk.MoveValue());
+            const size_t pax_bytes = chunk.Value().Data().size();
+            if (store->memory_charge->TryAddWithReclaim(pax_bytes)) {
+              store->pax_chunk =
+                  std::make_shared<const PaxChunk>(chunk.MoveValue());
+            } else {
+              LOG(WARN) << "PaxChunk sample construction skipped: memory budget"
+                           " declined "
+                        << pax_bytes << " bytes";
+            }
           } else {
             LOG(WARN) << "PaxChunk sample construction skipped: "
                       << chunk.GetStatus();
@@ -2380,6 +2391,7 @@ const LSTablePageBlock* LSTableStore::MaterializeBlockView(
   if (scratch == nullptr) {
     return nullptr;
   }
+  scratch->transient.clear();
   const LSTablePageBlock& src_b = blocks[bi];
   LSTablePageBlock& dst_b = scratch->block;
   dst_b.page_id = src_b.page_id;
@@ -2579,25 +2591,6 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
   if (generation == 0) {
     return nullptr;
   }
-  std::shared_ptr<const LSTableStore> current = table.GetLSTableStore();
-  if (current != nullptr && current->layout_generation == generation &&
-      current->first_pid == table.FirstPageId() &&
-      (allow_block_lazy || !current->is_block_lazy)) {
-    if (current->uncommitted_owner_txn == 0 ||
-        current->uncommitted_owner_txn == txn.ID()) {
-      return current;
-    }
-    txn.SweepCommittedVersionChains();
-    if (!txn.HasAnyPageVersionChains() &&
-        (txn.IsReadOnly() || txn.WriteSetEmpty())) {
-      if (auto rebuilt = BuildLSTableStore(txn, table);
-          rebuilt != nullptr &&
-          rebuilt->layout_generation == table.LayoutGeneration()) {
-        return rebuilt;
-      }
-    }
-    return nullptr;
-  }
   // A cached physical image is only safe when this snapshot can do a physical
   // read: with registered MVCC version chains the txn's logical view differs
   // from any physical store, so every cached-store return below must pass
@@ -2607,6 +2600,24 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
     return !txn.HasAnyPageVersionChains() &&
            (txn.IsReadOnly() || txn.WriteSetEmpty());
   };
+  std::shared_ptr<const LSTableStore> current = table.GetLSTableStore();
+  if (current != nullptr && current->layout_generation == generation &&
+      current->first_pid == table.FirstPageId() &&
+      (allow_block_lazy || !current->is_block_lazy)) {
+    if ((current->uncommitted_owner_txn == 0 ||
+         current->uncommitted_owner_txn == txn.ID()) &&
+        physical_snapshot_safe()) {
+      return current;
+    }
+    if (physical_snapshot_safe()) {
+      if (auto rebuilt = BuildLSTableStore(txn, table);
+          rebuilt != nullptr &&
+          rebuilt->layout_generation == table.LayoutGeneration()) {
+        return rebuilt;
+      }
+    }
+    return nullptr;
+  }
   const Schema& schema = table.GetSchema();
   const slot_t col_count = schema.ColumnCount();
   std::vector<uint32_t> req_cols;

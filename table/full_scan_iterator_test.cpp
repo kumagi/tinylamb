@@ -561,7 +561,7 @@ TEST_F(FullScanIteratorTest,
   auto& budget = ProcessMemoryBudget::Global();
   // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result)
   // operands bounded
-  constexpr auto cap = static_cast<const size_t>(
+  constexpr auto cap = static_cast<size_t>(
       2 * 1024 *
       1024);  // NOLINT(bugprone-implicit-widening-of-multiplication-result)
   ASSERT_LT(budget.ColumnarUsed(), cap - 65536);
@@ -1755,6 +1755,311 @@ TEST_F(FullScanIteratorTest,
   ASSERT_SUCCESS(reader.PreCommit());
 
   EXPECT_EQ(seen, kRows);
+}
+
+TEST_F(FullScanIteratorTest,
+       ExtraRuntimeFiltersAndCompactedSingleByteVarcharBatchScan) {
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema(
+        "ScanExtraRf",
+        {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+         Column("k3", ValueType::kInt64), Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "ScanExtraRf"));
+    const std::array<const char*, 4> tags = {"a", "b", "c", "d"};
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(table
+                         .Insert(setup.txn_,
+                                 Row({Value(i), Value(i % 8), Value(i * 10),
+                                      Value(tags[static_cast<size_t>(i % 4)])}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const std::vector<int64_t> dense_keys = {1, 3, 5, 7, 15, 25};
+  std::vector<std::unique_ptr<RuntimeFilter>> dense_parts;
+  dense_parts.push_back(
+      std::make_unique<ExactSetRuntimeFilter>(dense_keys, true));
+  RuntimeFilterGroup rf_dense(std::move(dense_parts), &dense_keys);
+
+  const std::vector<int64_t> extra1_keys = {1, 5, 7};
+  std::vector<std::unique_ptr<RuntimeFilter>> extra1_parts;
+  extra1_parts.push_back(
+      std::make_unique<ExactSetRuntimeFilter>(extra1_keys, true));
+  RuntimeFilterGroup rf_extra1(std::move(extra1_parts), &extra1_keys);
+
+  std::vector<std::unique_ptr<RuntimeFilter>> extra2_parts;
+  extra2_parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
+      std::vector<int64_t>{10, 50}, true));
+  RuntimeFilterGroup rf_extra2(std::move(extra2_parts), nullptr);
+
+  // Exercise uncompacted RowPage batch path with primary + multiple extra RFs.
+  {
+    auto ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(ro, "ScanExtraRf"));
+    TableScanOptions opt;
+    opt.projection = std::vector<slot_t>{0, 1, 2};
+    Iterator it = table.BeginFullScan(ro.txn_, opt);
+    it.SetRuntimeFilter(&rf_dense, 0, ValueType::kInt64);
+    it.AddExtraRuntimeFilter(&rf_extra1, 1, ValueType::kInt64);
+    it.AddExtraRuntimeFilter(&rf_extra2, 2, ValueType::kInt64);
+
+    TypedCellBatch batch;
+    batch.Configure(3,
+                    {ValueType::kInt64, ValueType::kInt64, ValueType::kInt64},
+                    {false, false, false});
+    const size_t n = it.DecodeNextTypedBatch(&batch, 64);
+    EXPECT_EQ(n, 2U);
+    EXPECT_EQ(batch.cells[0], 1);
+    EXPECT_EQ(batch.cells[3], 5);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Compact to TLCS and exercise single-byte varchar batch + capture_positions.
+  {
+    auto comp = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(comp, "ScanExtraRf"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+
+  {
+    auto ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(ro, "ScanExtraRf"));
+    TableScanOptions opt;
+    opt.projection = std::vector<slot_t>{0, 3};
+    Iterator it = table.BeginFullScan(ro.txn_, opt);
+    it.SetRuntimeFilter(&rf_dense, 0, ValueType::kInt64);
+    it.AddExtraRuntimeFilter(&rf_extra1, 1, ValueType::kInt64);
+
+    TypedCellBatch batch;
+    batch.Configure(2, {ValueType::kInt64, ValueType::kVarChar},
+                    {false, false});
+    size_t total = 0;
+    while (const size_t got = it.DecodeNextTypedBatch(&batch, 16)) {
+      total += got;
+    }
+    EXPECT_EQ(total, 5U);
+
+    Iterator pos_it = table.BeginFullScan(ro.txn_, opt);
+    TypedCellBatch pos_batch;
+    pos_batch.Configure(2, {ValueType::kInt64, ValueType::kVarChar},
+                        {false, false});
+    pos_batch.capture_positions = true;
+    EXPECT_EQ(pos_it.DecodeNextTypedBatch(&pos_batch, 8), 8U);
+    EXPECT_EQ(pos_batch.positions.size(), 8U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST(FullScanIteratorStandaloneTest,
+     StatementTimeoutAndPeekWithVariableSkipAndNullFallback) {
+  const std::string prefix = "fsi_timeout_peek_" + RandomString();
+  Schema schema("peek_tbl", {Column("tag", ValueType::kVarChar),
+                             Column("k", ValueType::kInt64),
+                             Column("val", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "peek_tbl"));
+    const Row null_prefix{Value(), Value(int64_t{5}), Value("first")};
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, null_prefix).HasValue());
+    for (int64_t i = 1; i <= 320; ++i) {
+      const Row row{Value("tag_" + std::to_string(i % 10)), Value(i),
+                    Value("payload_" + std::to_string(i))};
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, row).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "peek_tbl"));
+    const std::vector<int64_t> rf_keys = {5, 100, 250};
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<ExactSetRuntimeFilter>(rf_keys, true));
+    RuntimeFilterGroup rf_group(std::move(parts), &rf_keys);
+
+    size_t matched = 0;
+    {
+      Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+      it.SetRuntimeFilter(&rf_group, 1, ValueType::kInt64);
+      while (it.IsValid()) {
+        ++matched;
+        ++it;
+      }
+      ASSERT_SUCCESS(it.GetStatus());
+    }
+    EXPECT_EQ(matched, 4U);
+
+    // Expired statement timeout cancels operator++ after 256 steps and also
+    // stops DecodeNextTypedBatch cleanly.
+    ro.txn_.SetStatementTimeout(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    {
+      Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+      while (it.IsValid()) {
+        ++it;
+      }
+      EXPECT_EQ(it.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+    }
+    {
+      Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+      TypedCellBatch batch;
+      batch.Configure(
+          3, {ValueType::kVarChar, ValueType::kInt64, ValueType::kVarChar},
+          {false, false, false});
+      while (it.DecodeNextTypedBatch(&batch, 32) > 0) {
+      }
+      EXPECT_EQ(it.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+    }
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  db->DeleteAll();
+}
+
+TEST_F(FullScanIteratorTest,
+       AllFixedNonNullRuntimeFiltersSingleByteVarcharAndMixedStubTail) {
+  const std::string prefix = "fsi_extra_cov-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+
+  // 1) All-fixed NOT NULL RowPage scan with dense primary RF + dense/hash
+  // extra RFs.
+  Schema fixed_schema(
+      "FixedRfTbl",
+      {Column("k1", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("k2", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("k3", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, fixed_schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "FixedRfTbl"));
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 10), Value(i % 5)}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+  db = Database::Create(prefix).MoveValue();
+  {
+    const std::vector<int64_t> k1_keys = {0, 1, 5, 10, 15, 25, 35};
+    std::vector<std::unique_ptr<RuntimeFilter>> p1;
+    p1.push_back(std::make_unique<ExactSetRuntimeFilter>(k1_keys, true));
+    RuntimeFilterGroup rf1(std::move(p1), &k1_keys);
+
+    const std::vector<int64_t> k2_keys = {1, 5};
+    std::vector<std::unique_ptr<RuntimeFilter>> p2;
+    p2.push_back(std::make_unique<ExactSetRuntimeFilter>(k2_keys, true));
+    RuntimeFilterGroup rf2(std::move(p2), &k2_keys);
+
+    std::vector<std::unique_ptr<RuntimeFilter>> p3;
+    p3.push_back(
+        std::make_unique<ExactSetRuntimeFilter>(std::vector<int64_t>{0}, true));
+    RuntimeFilterGroup rf3(std::move(p3), nullptr);
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "FixedRfTbl"));
+    Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+    it.SetRuntimeFilter(&rf1, 0, ValueType::kInt64);
+    it.AddExtraRuntimeFilter(&rf2, 1, ValueType::kInt64);
+    it.AddExtraRuntimeFilter(&rf3, 2, ValueType::kInt64);
+
+    TypedCellBatch batch;
+    batch.Configure(3,
+                    {ValueType::kInt64, ValueType::kInt64, ValueType::kInt64},
+                    {false, false, false});
+    EXPECT_EQ(it.DecodeNextTypedBatch(&batch, 32), 4U);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 2) >255 distinct 1-byte VARCHAR strings compacted to TLCS (non-dict
+  // single-byte fast path) + trailing RowPage after compaction.
+  Schema sb_schema("SingleByteTbl", {Column("id", ValueType::kInt64),
+                                     Column("ch", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, sb_schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "SingleByteTbl"));
+    for (int64_t i = 0; i < 270; ++i) {
+      uint64_t h = static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ULL;
+      h ^= (h >> 30);
+      std::string one(1, static_cast<char>(1 + (h % 255)));
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(one))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    ScopedEnvVar no_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "SingleByteTbl"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+  {
+    TransactionContext tail = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tail, "SingleByteTbl"));
+    for (int64_t i = 270; i < 275; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(tail.txn_, Row({Value(i), Value("z")})).HasValue());
+    }
+    ASSERT_SUCCESS(tail.PreCommit());
+  }
+  {
+    const std::vector<int64_t> sel = {1, 50, 260, 272};
+    std::vector<std::unique_ptr<RuntimeFilter>> p_sel;
+    p_sel.push_back(std::make_unique<ExactSetRuntimeFilter>(sel, true));
+    RuntimeFilterGroup rf_sel(std::move(p_sel), &sel);
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "SingleByteTbl"));
+    Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+    it.SetRuntimeFilter(&rf_sel, 0, ValueType::kInt64);
+    TypedCellBatch batch;
+    batch.Configure(2, {ValueType::kInt64, ValueType::kVarChar},
+                    {false, false});
+    size_t got_total = 0;
+    while (const size_t n = it.DecodeNextTypedBatch(&batch, 16)) {
+      got_total += n;
+    }
+    EXPECT_EQ(got_total, 4U);
+
+    // Row-by-row scan over mixed stub + heap table with peek_compares and
+    // primary + extra runtime filters to exercise StubRowMatches and
+    // EnsureStubRowMaterialized.
+    const std::vector<IntegerPeekCompare> peeks{
+        {0, BinaryOperation::kGreaterThanEquals, 0}};
+    TableScanOptions row_opts;
+    row_opts.peek_compares = &peeks;
+    Iterator row_it = tbl.BeginFullScan(ro.txn_, row_opts);
+    row_it.SetRuntimeFilter(&rf_sel, 0, ValueType::kInt64);
+    row_it.AddExtraRuntimeFilter(&rf_sel, 0, ValueType::kInt64);
+    size_t row_count = 0;
+    while (row_it.IsValid()) {
+      const Row& r = *row_it;
+      EXPECT_FALSE(r[0].IsNull());
+      ++row_count;
+      ++row_it;
+    }
+    EXPECT_EQ(row_count, 4U);
+
+    // Also test FullScanIterator::operator-- on mixed stub + heap table.
+    Iterator bwd = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+    ASSERT_TRUE(bwd.IsValid());
+    ++bwd;
+    ASSERT_TRUE(bwd.IsValid());
+    --bwd;
+    EXPECT_FALSE(bwd.IsValid());
+    EXPECT_EQ(bwd.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

@@ -149,14 +149,15 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
                                             const Schema& schema) const {
   StatusOr<Value> picked =
       TryPickBranch(when_clauses_, else_clause_.get(), row, schema);
-  if (!picked.HasValue()) {
+  if (!picked.HasValue() || picked.Value().IsNull() ||
+      picked.Value().type != ValueType::kInt64) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
   try {
     result_type = ResultType(schema);
-  } catch (const std::exception& e) {
-    return StatusError(StatusCode::kInvalidArgument, e.what());
+  } catch (const std::exception&) {
+    return picked;
   }
   return CoerceCaseBranch(std::move(picked), result_type);
 }
@@ -168,14 +169,15 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row* left,
   StatusOr<Value> picked =
       TryPickBranch(when_clauses_, else_clause_.get(), left, left_schema, right,
                     right_schema);
-  if (!picked.HasValue()) {
+  if (!picked.HasValue() || picked.Value().IsNull() ||
+      picked.Value().type != ValueType::kInt64) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
   try {
     result_type = ResultType(left_schema, right_schema);
-  } catch (const std::exception& e) {
-    return StatusError(StatusCode::kInvalidArgument, e.what());
+  } catch (const std::exception&) {
+    return picked;
   }
   return CoerceCaseBranch(std::move(picked), result_type);
 }
@@ -187,14 +189,15 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
                                             EvaluationContext& context) const {
   StatusOr<Value> picked =
       TryPickBranch(when_clauses_, else_clause_.get(), row, schema, context);
-  if (!picked.HasValue()) {
+  if (!picked.HasValue() || picked.Value().IsNull() ||
+      picked.Value().type != ValueType::kInt64) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
   try {
     result_type = ResultType(schema);
-  } catch (const std::exception& e) {
-    return StatusError(StatusCode::kInvalidArgument, e.what());
+  } catch (const std::exception&) {
+    return picked;
   }
   return CoerceCaseBranch(std::move(picked), result_type);
 }

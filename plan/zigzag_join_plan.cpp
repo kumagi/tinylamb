@@ -89,13 +89,7 @@ size_t ZigZagJoinPlan::EmitRowCount() const { return stats_.Rows(); }
 
 bool ZigZagJoinPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                  const std::vector<bool>& ascending) const {
-  if (expressions.size() != 1 || ascending.size() != 1 || !ascending.front() ||
-      !expressions.front() ||
-      expressions.front()->Type() != TypeTag::kColumnValue ||
-      expressions.front()->AsColumnValue().GetColumnName() != left_key_) {
-    return false;
-  }
-  return left_->IsOrderedBy(expressions, ascending);
+  return IsOrderedBy(expressions, ascending, {});
 }
 
 bool ZigZagJoinPlan::IsOrderedBy(

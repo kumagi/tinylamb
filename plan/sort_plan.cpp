@@ -34,19 +34,7 @@ const ExpressionBase* UnwrapCollateKey(const Expression& expr) {
 
 bool SortPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                            const std::vector<bool>& ascending) const {
-  if (expressions.size() > keys_.size() ||
-      ascending.size() != expressions.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (keys_[i].ascending != ascending[i] || !keys_[i].expression ||
-        !expressions[i] ||
-        UnwrapCollateKey(keys_[i].expression)->ToString() !=
-            UnwrapCollateKey(expressions[i])->ToString()) {
-      return false;
-    }
-  }
-  return true;
+  return IsOrderedBy(expressions, ascending, {});
 }
 
 bool SortPlan::IsOrderedBy(

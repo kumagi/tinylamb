@@ -196,10 +196,17 @@ class DataChunk {
     // CHECK is active in release builds; assert() vanishes under NDEBUG and
     // leaves the vector subscript unchecked.
     CHECK_MSG(row_index < size_, "DataChunk::PositionAt out of range");
+    if (row_index >= positions_.size()) {
+      static const RowPosition kInvalidPos{};
+      return kInvalidPos;
+    }
     return positions_[row_index];
   }
   void SetPositionAt(size_t row_index, RowPosition pos) {
     CHECK_MSG(row_index < size_, "DataChunk::SetPositionAt out of range");
+    if (positions_.size() < size_) {
+      positions_.resize(size_);
+    }
     positions_[row_index] = pos;
   }
   [[nodiscard]] size_t Size() const { return size_; }

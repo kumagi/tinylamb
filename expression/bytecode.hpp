@@ -68,10 +68,10 @@ enum class BytecodeOp : uint8_t {
   kDup,
   // Applies CastSpec casts_[operand] to the stack top.
   kCast,
-  // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean (in_const_set_3vl_sound)
-  // Pops one uncollated VARCHAR value and pushes 3VL membership
-  // (TRUE/FALSE/NULL) against StringSetSpec string_sets_[operand] in O(1) flat
-  // hash lookup.
+  // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
+  // (in_const_set_3vl_sound) Pops one uncollated VARCHAR value and pushes 3VL
+  // membership (TRUE/FALSE/NULL) against StringSetSpec string_sets_[operand] in
+  // O(1) flat hash lookup.
   kInStringSet,
   // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
   //   (ascii_substr_1based_slice_sound)

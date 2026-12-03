@@ -1,9 +1,9 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 // Parser/AST-visitor coverage sweep: literal forms (hex, bytes, raw and
-// escaped strings), a representative set of expression nodes the visitor lowers, nested
-// query shapes, ordinal ORDER/GROUP BY, multi-column USING, and the
-// diagnostics for malformed input.  Expectations were pinned against the
+// escaped strings), a representative set of expression nodes the visitor
+// lowers, nested query shapes, ordinal ORDER/GROUP BY, multi-column USING, and
+// the diagnostics for malformed input.  Expectations were pinned against the
 // engine's ground truth.
 
 #include <gtest/gtest.h>

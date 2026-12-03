@@ -426,9 +426,8 @@ TEST_F(DynamicFilterJoinTest, NullSafeEquiJoinStillMatchesNullToNull) {
   {
     TransactionContext writer = database_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim, writer.GetTable("dim"));
-    ASSERT_SUCCESS(
-        dim->Insert(writer.txn_, Row({Value(), Value(int64_t{99})}))
-            .GetStatus());
+    ASSERT_SUCCESS(dim->Insert(writer.txn_, Row({Value(), Value(int64_t{99})}))
+                       .GetStatus());
     ASSERT_SUCCESS(writer.txn_.PreCommit());
   }
   std::vector<Row> rows;
@@ -438,9 +437,8 @@ TEST_F(DynamicFilterJoinTest, NullSafeEquiJoinStillMatchesNullToNull) {
       Run("SELECT f.v, d.tag FROM fact f JOIN dim d "
           "ON f.k IS NOT DISTINCT FROM d.k ORDER BY f.v",
           &rows));
-  EXPECT_EQ(Text(rows),
-            (std::vector<std::string>{"100|10", "101|10", "200|20",
-                                      "9000|99"}));
+  EXPECT_EQ(Text(rows), (std::vector<std::string>{"100|10", "101|10", "200|20",
+                                                  "9000|99"}));
 }
 
 TEST_F(DynamicFilterJoinTest, ErrorInTheJoinPredicateStillSurfaces) {

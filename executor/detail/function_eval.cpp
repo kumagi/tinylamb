@@ -2942,13 +2942,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                     .substr(kDateMarker.size()))));
             parsed = std::move(date_decoded);
           }
-          if (parsed.type == ValueType::kVarChar &&
-              (field_name == "amin" || field_name == "amax") &&
-              object.find("ARRAY<DATE>") != std::string::npos) {
-            ASSIGN_OR_RETURN(Value, date_decoded,
-                             (Value::TryDate(parsed.value.varchar_value)));
-            parsed = std::move(date_decoded);
-          }
           return parsed;
         }
       }

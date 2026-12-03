@@ -2,16 +2,16 @@
 
 #include "query/griffin_fuzzer.hpp"
 
-#include <filesystem>
-#include <system_error>
 #include <dirent.h>
 
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -70,12 +70,12 @@ TEST(GriffinFuzzer, SeededIterationsHoldOracles) {
   RunSeededGriffinRange(0, end_seed);
 }
 
-#define TINYLAMB_GRIFFIN_SHARD(idx, lo, hi)                          \
-  TEST(GriffinFuzzer, SeededIterationsHoldOraclesShard##idx) {       \
-    if (GriffinItersEnvValid()) {                                    \
-      GTEST_SKIP() << "overridden by TINYLAMB_FUZZ_ITERS";           \
-    }                                                                \
-    RunSeededGriffinRange(lo, hi);                                   \
+#define TINYLAMB_GRIFFIN_SHARD(idx, lo, hi)                    \
+  TEST(GriffinFuzzer, SeededIterationsHoldOraclesShard##idx) { \
+    if (GriffinItersEnvValid()) {                              \
+      GTEST_SKIP() << "overridden by TINYLAMB_FUZZ_ITERS";     \
+    }                                                          \
+    RunSeededGriffinRange(lo, hi);                             \
   }
 TINYLAMB_GRIFFIN_SHARD(1, 8, 16)
 TINYLAMB_GRIFFIN_SHARD(2, 16, 24)
@@ -134,7 +134,8 @@ TEST(GriffinFuzzer, BytecodeDisabledPathStillExecutes) {
   // Snapshot both *presence* and value: an inherited `=0` must be restored as
   // `0`, not unset. Copy the value before SetEnv may invalidate getenv's
   // pointer.
-  const char* prior_disable = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BYTECODE");
+  const char* prior_disable =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BYTECODE");
   const std::string prior_value =
       prior_disable == nullptr ? std::string() : std::string(prior_disable);
   platform::SetEnv("TINYLAMB_DISABLE_BYTECODE", "1");
@@ -175,7 +176,8 @@ std::vector<std::string> ListTestFiles(const std::string& dir) {
 // under TINYLAMB_GRIFFIN_REGRESSION_DIR (mirrors the sql_oracle/session
 // regression-replay tests).  With no directory set the test skips.
 TEST(GriffinFuzzer, ReplayCommittedRegressionFiles) {
-  const char* dir = ::tinylamb::platform::GetEnv("TINYLAMB_GRIFFIN_REGRESSION_DIR");
+  const char* dir =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GRIFFIN_REGRESSION_DIR");
   if (dir == nullptr) {
     GTEST_SKIP() << "skipped";
   }
@@ -192,8 +194,8 @@ TEST(GriffinFuzzer, ReplayCommittedRegressionFiles) {
     bool skipped = false;
     EXPECT_EQ(ReplayGriffinTrace(trace, false, &skipped), "")
         << "regression " << path << " still reproduces";
-    EXPECT_FALSE(skipped)
-        << "regression " << path << " replay skipped (DB could not open)";
+    EXPECT_FALSE(skipped) << "regression " << path
+                          << " replay skipped (DB could not open)";
   }
 }
 

@@ -104,9 +104,8 @@ float U128ToF32(tu128 u) {
   } else {
     mantissa = u << (23 - exponent);
   }
-  const uint32_t bits =
-      (static_cast<uint32_t>(exponent + 127) << 23) |
-      (static_cast<uint32_t>(mantissa) & ((1U << 23) - 1));
+  const uint32_t bits = (static_cast<uint32_t>(exponent + 127) << 23) |
+                        (static_cast<uint32_t>(mantissa) & ((1U << 23) - 1));
   float result;
   std::memcpy(&result, &bits, sizeof(result));
   return result;
@@ -123,6 +122,46 @@ float I128ToF32(ti128 value) {
   bits |= uint32_t{1} << 31;
   std::memcpy(&result, &bits, sizeof(result));
   return result;
+}
+
+// --- integer helpers (non-recursive for 32-bit targets) --------------------
+
+tu128 MulU128(tu128 a, tu128 b) {
+  tu128 res = 0;
+  while (b != 0) {
+    if (b & 1U) {
+      res += a;
+    }
+    a <<= 1;
+    b >>= 1;
+  }
+  return res;
+}
+
+void DivModU128(tu128 n, tu128 d, tu128* q_out, tu128* r_out) {
+  if (d == 0) {
+    *q_out = 0;
+    *r_out = 0;
+    return;
+  }
+  if (n < d) {
+    *q_out = 0;
+    *r_out = n;
+    return;
+  }
+  const int shift = Clz128(d) - Clz128(n);
+  d <<= shift;
+  tu128 q = 0;
+  for (int i = 0; i <= shift; ++i) {
+    q <<= 1;
+    if (n >= d) {
+      n -= d;
+      q |= 1U;
+    }
+    d >>= 1;
+  }
+  *q_out = q;
+  *r_out = n;
 }
 
 }  // namespace
@@ -158,14 +197,47 @@ tu128 __fixunssfti(float f) { return __fixunsdfti(f); }
 
 // --- integer entry points (normally inlined; kept as fallbacks) -----------
 
-ti128 __multi3(ti128 a, ti128 b) { return a * b; }
-ti128 __divti3(ti128 a, ti128 b) { return a / b; }
-ti128 __modti3(ti128 a, ti128 b) { return a % b; }
-tu128 __udivti3(tu128 a, tu128 b) { return a / b; }
-tu128 __umodti3(tu128 a, tu128 b) { return a % b; }
-ti128 __negti2(ti128 a) { return -a; }
-ti128 __ashlti3(ti128 a, int b) { return a << b; }
-ti128 __ashrti3(ti128 a, int b) { return a >> b; }
+ti128 __multi3(ti128 a, ti128 b) {
+  return static_cast<ti128>(
+      MulU128(static_cast<tu128>(a), static_cast<tu128>(b)));
+}
+tu128 __udivti3(tu128 a, tu128 b) {
+  tu128 q = 0, r = 0;
+  DivModU128(a, b, &q, &r);
+  return q;
+}
+tu128 __umodti3(tu128 a, tu128 b) {
+  tu128 q = 0, r = 0;
+  DivModU128(a, b, &q, &r);
+  return r;
+}
+ti128 __divti3(ti128 a, ti128 b) {
+  const bool neg = (a < 0) != (b < 0);
+  const tu128 ua = a < 0 ? -static_cast<tu128>(a) : static_cast<tu128>(a);
+  const tu128 ub = b < 0 ? -static_cast<tu128>(b) : static_cast<tu128>(b);
+  tu128 q = 0, r = 0;
+  DivModU128(ua, ub, &q, &r);
+  return neg ? static_cast<ti128>(-q) : static_cast<ti128>(q);
+}
+ti128 __modti3(ti128 a, ti128 b) {
+  const bool neg = a < 0;
+  const tu128 ua = a < 0 ? -static_cast<tu128>(a) : static_cast<tu128>(a);
+  const tu128 ub = b < 0 ? -static_cast<tu128>(b) : static_cast<tu128>(b);
+  tu128 q = 0, r = 0;
+  DivModU128(ua, ub, &q, &r);
+  return neg ? static_cast<ti128>(-r) : static_cast<ti128>(r);
+}
+ti128 __negti2(ti128 a) { return static_cast<ti128>(-static_cast<tu128>(a)); }
+ti128 __ashlti3(ti128 a, int b) {
+  return static_cast<ti128>(static_cast<tu128>(a) << b);
+}
+ti128 __ashrti3(ti128 a, int b) {
+  if (a >= 0 || b == 0) {
+    return static_cast<ti128>(static_cast<tu128>(a) >> b);
+  }
+  const tu128 ua = static_cast<tu128>(a);
+  return static_cast<ti128>((ua >> b) | (~tu128{0} << (128 - b)));
+}
 tu128 __lshrti3(tu128 a, int b) { return a >> b; }
 
 }  // extern "C"

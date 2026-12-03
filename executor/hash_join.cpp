@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/env_endian.hpp"
 #include "common/exc_shim.hpp"
 #include "common/exception_status.hpp"
 #include "common/join_hash.hpp"
@@ -47,7 +48,9 @@
 #include "executor/hash_join_mode.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
+#include "expression/binary_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -83,17 +86,7 @@ void PrefetchProbeRow(const std::vector<PositionedRow>& rows, size_t index) {
   }
 }
 
-uint64_t BSwap64(uint64_t v) {
-#if defined(__GNUC__) || defined(__clang__)
-  return __builtin_bswap64(v);
-#else
-  v = ((v >> 1) & 0x5555555555555555ULL) | ((v & 0x5555555555555555ULL) << 1);
-  v = ((v >> 2) & 0x3333333333333333ULL) | ((v & 0x3333333333333333ULL) << 2);
-  v = ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((v & 0x0F0F0F0F0F0F0F0FULL) << 4);
-  return ((v >> 8) & 0x00FF00FF00FF00FFULL) |
-         ((v & 0x00FF00FF00FF00FFULL) << 8);
-#endif
-}
+uint64_t BSwap64(uint64_t v) { return htobe64(v); }
 
 uint64_t HashInt64Key(int64_t key) {
   return MixJoinHash(static_cast<uint64_t>(key));
@@ -942,6 +935,9 @@ bool HashJoin::MaterializeOrThrow() {
 
 size_t HashJoin::NextBatch(DataChunk* destination, size_t max_rows) try {
   destination->Reset();
+  if (!ok()) {
+    return 0;
+  }
   if (materialize_failed_) {
     FailWith(materialize_error_);
     return 0;
@@ -978,9 +974,11 @@ size_t HashJoin::NextBatch(DataChunk* destination, size_t max_rows) try {
       }
       destination->Append(row, position);
     }
-    if (state_ && state_->spill_error != Status::kSuccess) {
+    if (!ok() || (state_ && state_->spill_error != Status::kSuccess)) {
       destination->Reset();
-      FailWith(state_->spill_error);
+      if (ok()) {
+        FailWith(state_->spill_error);
+      }
       return 0;
     }
     return destination->Size();
@@ -1036,7 +1034,7 @@ Status HashJoin::Materialize() {
     const bool existence_only =
         semi_reduction_ &&
         (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti ||
-         kind_ == JoinKind::kNullAwareAnti);
+         (kind_ == JoinKind::kNullAwareAnti && left_cols_.size() == 1));
     if (existence_only) {
       RETURN_IF_FAIL(MaterializeSemiAntiReduced());
     } else {
@@ -1662,13 +1660,59 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
   };
 
   // EngineDecisions.Optimizer.TupleAnti: for 2-column `WHERE (x, y) NOT IN
-  // (...)` with resident build side and no residual predicate or null-safe
+  // (...)` with resident build side, no semi-reduction, homogeneous non-NaN
+  // binary-collated primitive columns, and no residual predicate or null-safe
   // keys, partition the build side by NULL pattern for exact 3VL O(1) probes.
   const bool any_null_safe_key =
       std::ranges::any_of(key_null_safe_, [](bool ns) { return ns; });
-  if (null_aware && left_cols_.size() == 2 && right_cols_.size() == 2 &&
-      !s.left.Spilled() && !s.right.Spilled() && !residual_predicate_ &&
-      !any_null_safe_key) {
+  auto tuple_anti_compatible = [&]() -> bool {
+    if (null_aware == false || left_cols_.size() != 2 ||
+        right_cols_.size() != 2 || semi_reduction_active_ || s.left.Spilled() ||
+        s.right.Spilled() || residual_predicate_ || any_null_safe_key) {
+      return false;
+    }
+    for (size_t k = 0; k < 2; ++k) {
+      std::optional<ValueType> dom_type;
+      bool dom_unsigned = false;
+      auto accept = [&](const Row& row, slot_t col) -> bool {
+        if (col >= row.values_.size()) {
+          return false;
+        }
+        const Value& v = row[col];
+        if (v.IsNull()) {
+          return true;
+        }
+        if (v.type == ValueType::kArray) {
+          return false;
+        }
+        if (v.type == ValueType::kDouble && std::isnan(v.value.double_value)) {
+          return false;
+        }
+        if (v.type == ValueType::kVarChar &&
+            (v.Collation() != 0 || v.IsInterval())) {
+          return false;
+        }
+        if (!dom_type.has_value()) {
+          dom_type = v.type;
+          dom_unsigned = v.IsUnsigned();
+          return true;
+        }
+        return *dom_type == v.type && dom_unsigned == v.IsUnsigned();
+      };
+      for (const PositionedRow& br : s.right.rows) {
+        if (!accept(br.first, right_cols_[k])) {
+          return false;
+        }
+      }
+      for (const PositionedRow& pr : s.left.rows) {
+        if (!accept(pr.first, left_cols_[k])) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (tuple_anti_compatible()) {
     engine_decisions::TupleAntiIndex tuple_anti;
     const slot_t rc0 = right_cols_[0];
     const slot_t rc1 = right_cols_[1];
@@ -1680,6 +1724,99 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     for (const PositionedRow& probe : s.left.rows) {
       if (tuple_anti.Keep(probe.first[lc0], probe.first[lc1])) {
         emit_probe(probe);
+      }
+    }
+    output_charge_.Add(output_bytes);
+    return Status::kSuccess;
+  }
+
+  // General exact 3VL fallback for multi-column kNullAwareAnti (spilled,
+  // >= 3 columns, residual predicates, or NaN / cross-type / CI keys).
+  if (null_aware && left_cols_.size() >= 2) {
+    auto eval_tuple_match = [&](const Row& probe_row,
+                                const Row& build_row) -> StatusOr<int> {
+      bool all_true = true;
+      for (size_t c = 0; c < left_cols_.size(); ++c) {
+        const Value& pv = probe_row[left_cols_[c]];
+        const Value& bv = build_row[right_cols_[c]];
+        if (c < key_null_safe_.size() && key_null_safe_[c]) {
+          ASSIGN_OR_RETURN(
+              Value, eq,
+              TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, pv, bv));
+          if (eq.IsNull() || !eq.Truthy()) {
+            return 0;
+          }
+          continue;
+        }
+        if (!pv.IsNull() && !bv.IsNull()) {
+          ASSIGN_OR_RETURN(Value, eq,
+                           TryEvaluateBinary(BinaryOperation::kEquals, pv, bv));
+          if (eq.IsNull() || !eq.Truthy()) {
+            return 0;
+          }
+        } else {
+          all_true = false;
+        }
+      }
+      if (!residual_predicate_) {
+        return all_true ? 1 : -1;
+      }
+      ASSIGN_OR_RETURN(Value, res,
+                       residual_predicate_->TryEvaluate(probe_row + build_row,
+                                                        residual_schema_));
+      if (!res.IsNull() && !res.Truthy()) {
+        return 0;
+      }
+      return (all_true && !res.IsNull() && res.Truthy()) ? 1 : -1;
+    };
+    auto filter_probes =
+        [&](const std::vector<PositionedRow>& probes) -> Status {
+      if (probes.empty()) {
+        return Status::kSuccess;
+      }
+      std::vector<uint8_t> keep(probes.size(), 1);
+      auto check_against =
+          [&](const std::vector<PositionedRow>& builds) -> Status {
+        for (size_t i = 0; i < probes.size(); ++i) {
+          if (keep[i] == 0) {
+            continue;
+          }
+          for (const PositionedRow& br : builds) {
+            ASSIGN_OR_RETURN(int, st,
+                             eval_tuple_match(probes[i].first, br.first));
+            if (st != 0) {
+              keep[i] = 0;
+              break;
+            }
+          }
+        }
+        return Status::kSuccess;
+      };
+      if (!s.right.Spilled()) {
+        RETURN_IF_FAIL(check_against(s.right.rows));
+      } else {
+        for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
+          ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
+                           (s.right.spills[p].ReadAllPositioned()));
+          if (!right_part.empty()) {
+            RETURN_IF_FAIL(check_against(right_part));
+          }
+        }
+      }
+      for (size_t i = 0; i < probes.size(); ++i) {
+        if (keep[i] != 0) {
+          emit_probe(probes[i]);
+        }
+      }
+      return Status::kSuccess;
+    };
+    if (!s.left.Spilled()) {
+      RETURN_IF_FAIL(filter_probes(s.left.rows));
+    } else {
+      for (SpillFile& part : s.left.spills) {
+        ASSIGN_OR_RETURN(std::vector<PositionedRow>, left_part,
+                         (part.ReadAllPositioned()));
+        RETURN_IF_FAIL(filter_probes(left_part));
       }
     }
     output_charge_.Add(output_bytes);
@@ -1827,9 +1964,22 @@ Status HashJoin::IntakeBothSides() {
   JoinState& s = *state_;
   s.left.null_safe = NullSafeArg();
   s.right.null_safe = NullSafeArg();
-  std::jthread left_thread(
-      [&] { JoinState::Consume(left_.get(), left_cols_, &s.left); });
-  JoinState::Consume(right_.get(), right_cols_, &s.right);
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::jthread left_thread([&] {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    try {
+      JoinState::Consume(left_.get(), left_cols_, &s.left);
+    } catch (...) {
+      s.left.child_status =
+          StatusFromCurrentException("hash join left intake worker failed");
+    }
+  });
+  try {
+    JoinState::Consume(right_.get(), right_cols_, &s.right);
+  } catch (...) {
+    s.right.child_status =
+        StatusFromCurrentException("hash join right intake worker failed");
+  }
   left_thread.join();
   if (s.left.child_status != Status::kSuccess) {
     return s.left.child_status;
@@ -2380,9 +2530,7 @@ Status HashJoin::MaterializeDynamicFilter() {
 
   // 1) Drain the build side first: the filter must describe its COMPLETE key
   //    domain before a single probe row is tested against it.
-  std::jthread build_thread(
-      [&] { JoinState::Consume(build_child.get(), build_cols, &build); });
-  build_thread.join();
+  JoinState::Consume(build_child.get(), build_cols, &build);
   if (build.child_status != Status::kSuccess) {
     return build.child_status;
   }
@@ -2396,18 +2544,23 @@ Status HashJoin::MaterializeDynamicFilter() {
   ValueType key_type = ValueType::kNull;
   if (!build.Spilled()) {
     RuntimeFilterBuilder builder;
+    bool unsupported_key_type = false;
     for (const PositionedRow& item : build.rows) {
       const Value& key = item.first[build_cols[0]];
       if (key.IsNull()) {
         builder.ObserveNull();
         continue;
       }
+      if (key.type != ValueType::kInt64 && key.type != ValueType::kDate) {
+        unsupported_key_type = true;
+        break;
+      }
       if (key_type == ValueType::kNull) {
         key_type = key.type;
       } else if (key_type != key.type) {
         // A build side mixing INT64 and DATE keys has no single int64
         // comparison domain; leave the probe side unfiltered.
-        key_type = ValueType::kNull;
+        unsupported_key_type = true;
         break;
       }
       builder.Observe(key.value.int_value);
@@ -2417,10 +2570,12 @@ Status HashJoin::MaterializeDynamicFilter() {
     // everything instead of decoding rows that cannot match. Such a group has
     // no comparison domain, so it is publishable even when no build key ever
     // revealed the column's type.
-    group = builder.Build(/*allow_reject_all=*/true);
-    if (group != nullptr && !group->RejectsAll() &&
-        key_type != ValueType::kInt64 && key_type != ValueType::kDate) {
-      group.reset();
+    if (!unsupported_key_type) {
+      group = builder.Build(/*allow_reject_all=*/true);
+      if (group != nullptr && !group->RejectsAll() &&
+          key_type != ValueType::kInt64 && key_type != ValueType::kDate) {
+        group.reset();
+      }
     }
   }
   if (group != nullptr && !group->empty()) {
@@ -2658,6 +2813,8 @@ bool HashJoin::EmitNextMatch(Row* dst, RowPosition* rp) {
         // probing too expensive; build the hash index and continue indexed.
         const Status build_status = BuildShards();
         if (build_status != Status::kSuccess) {
+          materialize_failed_ = true;
+          materialize_error_ = build_status;
           FailWith(build_status);
           return false;
         }
@@ -2892,6 +3049,12 @@ void HashJoin::Dump(std::ostream& o, int indent) const {
       << Indent(static_cast<size_t>(indent) + 2);
   } else if (kind_ == JoinKind::kFullOuter) {
     o << "FullHashJoin" << tags.str() << tail << ": " << ss.str() << "\n"
+      << Indent(static_cast<size_t>(indent) + 2);
+  } else if (kind_ == JoinKind::kMark) {
+    o << "MarkHashJoin" << tags.str() << tail << ": " << ss.str() << "\n"
+      << Indent(static_cast<size_t>(indent) + 2);
+  } else if (kind_ == JoinKind::kSingle) {
+    o << "SingleHashJoin" << tags.str() << tail << ": " << ss.str() << "\n"
       << Indent(static_cast<size_t>(indent) + 2);
   } else if (mode_ == HashJoinMode::kHybrid) {
     o << "HybridHashJoin" << tags.str() << tail << " (" << worker_count_

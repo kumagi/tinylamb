@@ -192,9 +192,9 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
         combined.insert(combined.end(), key.values_.begin(), key.values_.end());
         for (slot_t offset : include_offsets_) {
           if (offset >= heap_row.Count()) {
-            return fail_batch(StatusError(
-                StatusCode::kInvalidArgument,
-                "index only scan INCLUDE offset out of range"));
+            return fail_batch(
+                StatusError(StatusCode::kInvalidArgument,
+                            "index only scan INCLUDE offset out of range"));
           }
           combined.push_back(heap_row[offset]);
         }

@@ -77,6 +77,8 @@ ValueType ValueTypeFor(const Type& type) {
       return ValueType::kVarChar;
     case TypeTag::kDate:
       return ValueType::kDate;
+    case TypeTag::kArray:
+      return ValueType::kArray;
     default:
       return ValueType::kNull;
   }
@@ -172,28 +174,12 @@ StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
     return StatusError(StatusCode::kInvalidArgument,
                        "EXTRACT requires DATE or STRING");
   }
-  // STRING input: validate the calendar date exactly like CAST(... AS DATE)
-  // does instead of slicing fixed columns (which mis-read 5-digit and
-  // negative years and accepted month 13 / day 45). A DATETIME / TIMESTAMP
-  // text contributes its date part.
-  const std::string_view text(value.value.varchar_value);
-  const size_t date_end = text.find_first_of(" Tt");
-  const std::string_view date_part =
-      date_end == std::string_view::npos ? text : text.substr(0, date_end);
-  StatusOr<int64_t> days_or = TryParseDateDays(date_part);
-  if (!days_or.HasValue()) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "invalid DATE value: " + std::string(text));
-  }
-  const std::chrono::year_month_day ymd{std::chrono::sys_days{
-      std::chrono::days{static_cast<int>(days_or.Value())}}};
-  if (part == 0) {
-    return Value(static_cast<int64_t>(static_cast<int>(ymd.year())));
-  }
-  if (part == 1) {
-    return Value(static_cast<int64_t>(static_cast<unsigned>(ymd.month())));
-  }
-  return Value(static_cast<int64_t>(static_cast<unsigned>(ymd.day())));
+  // Delegate STRING input to the AST evaluator so zoned timestamps, leading
+  // whitespace, trailing garbage, and signed/wide years stay 100% aligned.
+  return ExecuteFunction(part == 0   ? "extract_year"
+                         : part == 1 ? "extract_month"
+                                     : "extract_day",
+                         {value});
 }
 
 inline bool EnvDisabled(const char* name) noexcept {
@@ -272,17 +258,99 @@ Collation StaticCollationOf(const Expression& expr) {
   return CollationOf(expr->AsConstantValue().GetValue().Collation());
 }
 
-bool StaticMayBeInterval(const Expression& expr) {
+bool StaticMayBeInterval(  // NOLINT(misc-no-recursion)
+    const Expression& expr) {
   if (!expr) {
     return false;
   }
-  if (expr->Type() == TypeTag::kIntervalExp) {
-    return true;
+  switch (expr->Type()) {
+    case TypeTag::kIntervalExp:
+      return true;
+    case TypeTag::kConstantValue:
+      return expr->AsConstantValue().GetValue().IsInterval();
+    case TypeTag::kCastExp: {
+      const std::string& target = expr->AsCastExpression().TargetTypeName();
+      if (target.size() == 8) {
+        constexpr std::string_view kInterval = "interval";
+        bool match = true;
+        for (size_t i = 0; i < 8; ++i) {
+          if (std::tolower(static_cast<unsigned char>(target[i])) !=
+              kInterval[i]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& call = expr->AsFunctionCallExpression();
+      const std::string& name = call.FuncName();
+      if (name == "make_interval" || name == "justify_days" ||
+          name == "justify_hours" || name == "justify_interval") {
+        return true;
+      }
+      if (name == "coalesce" || name == "ifnull" || name == "if" ||
+          name == "iferror" || name == "nullif") {
+        return std::ranges::any_of(call.Args(), StaticMayBeInterval);
+      }
+      return false;
+    }
+    case TypeTag::kBinaryExp:
+    case TypeTag::kCaseExp:
+      return std::ranges::any_of(ExpressionChildren(expr), StaticMayBeInterval);
+    default:
+      return false;
   }
-  if (expr->Type() == TypeTag::kConstantValue) {
-    return expr->AsConstantValue().GetValue().IsInterval();
+}
+
+bool IsGuaranteedBooleanDomain(const Expression& expr) {
+  if (!expr) {
+    return false;
   }
-  return false;
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue: {
+      const Value& v = expr->AsConstantValue().GetValue();
+      return v.IsNull() || (v.type == ValueType::kInt64 &&
+                            v.value.int_value >= 0 && v.value.int_value <= 1);
+    }
+    case TypeTag::kUnaryExp: {
+      const UnaryOperation op = expr->AsUnaryExpression().Op();
+      return op == UnaryOperation::kNot || op == UnaryOperation::kIsNull ||
+             op == UnaryOperation::kIsNotNull ||
+             op == UnaryOperation::kIsTrue ||
+             op == UnaryOperation::kIsNotTrue ||
+             op == UnaryOperation::kIsFalse ||
+             op == UnaryOperation::kIsNotFalse;
+    }
+    case TypeTag::kBinaryExp: {
+      switch (expr->AsBinaryExpression().Op()) {
+        case BinaryOperation::kEquals:
+        case BinaryOperation::kNotEquals:
+        case BinaryOperation::kLessThan:
+        case BinaryOperation::kLessThanEquals:
+        case BinaryOperation::kGreaterThan:
+        case BinaryOperation::kGreaterThanEquals:
+        case BinaryOperation::kIsDistinctFrom:
+        case BinaryOperation::kIsNotDistinctFrom:
+        case BinaryOperation::kLike:
+        case BinaryOperation::kNotLike:
+        case BinaryOperation::kAnd:
+        case BinaryOperation::kOr:
+        case BinaryOperation::kXor:
+          return true;
+        default:
+          return false;
+      }
+    }
+    case TypeTag::kInExp:
+      return true;
+    default:
+      return false;
+  }
 }
 
 }  // namespace
@@ -297,6 +365,10 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
   if (!expr) {
     return false;
   }
+  const auto is_null_literal = [](const Expression& e) {
+    return e && e->Type() == TypeTag::kConstantValue &&
+           e->AsConstantValue().GetValue().IsNull();
+  };
   switch (expr->Type()) {
     case TypeTag::kColumnValue:
       return schema.Offset(expr->AsColumnValue().GetColumnName()) >= 0;
@@ -304,8 +376,14 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
       return true;
     case TypeTag::kUnaryExp: {
       const UnaryExpression& unary = expr->AsUnaryExpression();
-      if (unary.Op() != UnaryOperation::kNot &&
-          unary.Op() != UnaryOperation::kIsNull &&
+      if (unary.Op() == UnaryOperation::kNot) {
+        if (!IsGuaranteedBooleanDomain(unary.Child())) {
+          return false;
+        }
+        return IsErrorFreePredicateForOrdering(unary.Child(), schema,
+                                               allow_volatile);
+      }
+      if (unary.Op() != UnaryOperation::kIsNull &&
           unary.Op() != UnaryOperation::kIsNotNull) {
         return false;
       }
@@ -329,8 +407,15 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
                                                allow_volatile)) {
             return false;
           }
+          if (is_null_literal(bin.Left()) || is_null_literal(bin.Right())) {
+            return true;
+          }
           const ValueType lt = ValueTypeFor(bin.Left()->ResultType(schema));
           const ValueType rt = ValueTypeFor(bin.Right()->ResultType(schema));
+          if (lt == ValueType::kArray || rt == ValueType::kArray ||
+              lt == ValueType::kNull || rt == ValueType::kNull) {
+            return false;
+          }
           // A VARCHAR pair with conflicting explicit collations errors at
           // evaluation (HaveConflictingCollations in binary_expression.cpp).
           // It is NOT error-free: reordering it ahead of a FALSE conjunct
@@ -355,13 +440,13 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
               return false;
             }
           }
-          if (lt == rt && lt != ValueType::kArray) {
+          if (lt == rt) {
             return true;
           }
           const bool both_num =
               (lt == ValueType::kInt64 || lt == ValueType::kDouble) &&
               (rt == ValueType::kInt64 || rt == ValueType::kDouble);
-          return both_num || lt == ValueType::kNull || rt == ValueType::kNull;
+          return both_num;
         }
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
@@ -381,18 +466,35 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           if (lt != ValueType::kVarChar || rt != ValueType::kVarChar) {
             return false;
           }
-          // A LIKE pattern ending in an unescaped backslash raises an error.
-          // Only treat constant patterns without a trailing unescaped
-          // backslash as error-free so reordering cannot surface a hidden
-          // error ahead of a FALSE conjunct.
+          // A LIKE pattern ending in an unescaped backslash raises an error,
+          // and a collated operand with an unescaped '_' wildcard raises an
+          // error. Only treat constant patterns proven free of both as
+          // error-free so reordering cannot surface a hidden error ahead of a
+          // FALSE conjunct.
           if (!bin.Right() || bin.Right()->Type() != TypeTag::kConstantValue) {
             return false;
           }
           const Value& pat = bin.Right()->AsConstantValue().GetValue();
-          if (!pat.IsNull() &&
-              (pat.type != ValueType::kVarChar ||
-               HasTrailingUnescapedBackslash(pat.value.varchar_value))) {
-            return false;
+          if (!pat.IsNull()) {
+            if (pat.type != ValueType::kVarChar ||
+                HasTrailingUnescapedBackslash(pat.value.varchar_value)) {
+              return false;
+            }
+            const Collation lcol = StaticCollationOf(bin.Left());
+            const Collation rcol = StaticCollationOf(bin.Right());
+            if (lcol != Collation::kNone && rcol != Collation::kNone &&
+                lcol != rcol) {
+              return false;
+            }
+            const bool left_has_cols = !bin.Left()->TouchedColumns().empty();
+            if (left_has_cols && rcol != Collation::kNone) {
+              return false;
+            }
+            if (HasUnescapedLikeUnderscore(pat.value.varchar_value) &&
+                (left_has_cols || lcol != Collation::kNone ||
+                 rcol != Collation::kNone)) {
+              return false;
+            }
           }
           return IsErrorFreePredicateForOrdering(bin.Left(), schema,
                                                  allow_volatile);
@@ -407,6 +509,10 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
         return false;
       }
       const ValueType ct = ValueTypeFor(in.child_->ResultType(schema));
+      if (ct == ValueType::kArray ||
+          (ct == ValueType::kNull && !is_null_literal(in.child_))) {
+        return false;
+      }
       for (const Expression& cand : in.list_) {
         if (!cand || cand->Type() != TypeTag::kConstantValue) {
           return false;
@@ -870,7 +976,8 @@ bool TryExtractRowInMask(const InExpression& in, const Schema& schema,
              vv.type == ValueType::kVarChar && vv.Collation() == 0 &&
              !vv.IsInterval() && vv.value.varchar_value == "null")) {
           parsed_row[c] = std::nullopt;
-        } else if (vv.type == ValueType::kInt64 && !vv.IsUnsigned()) {
+        } else if (!is_quoted_text && vv.type == ValueType::kInt64 &&
+                   !vv.IsUnsigned()) {
           parsed_row[c] = vv.value.int_value;
         } else {
           return false;
@@ -1233,14 +1340,13 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       // reject a statically collated child so case-insensitive comparisons
       // stay on the general IN path.
       if (ValueTypeFor(child_decl_type) == ValueType::kVarChar &&
-          StaticCollationOf(in.child_) == Collation::kNone) {
+          StaticCollationOf(in.child_) == Collation::kNone &&
+          !StaticMayBeInterval(in.child_)) {
         auto safe_plain_const_string = [](std::string_view text) noexcept {
           if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {
             return false;
           }
-          if (text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-              (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
-              text[16] == ':') {
+          if (LooksLikeTimestampText(text)) {
             return false;
           }
           return true;
@@ -1692,9 +1798,16 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
         return out;
       };
       const std::string upper_target = to_upper(cast.TargetTypeName());
+      const bool is_compound_temporal =
+          (upper_target.starts_with("STRUCT") ||
+           upper_target.starts_with("ARRAY")) &&
+          (upper_target.find("TIMESTAMP") != std::string::npos ||
+           upper_target.find("DATETIME") != std::string::npos ||
+           upper_target.find("TIME") != std::string::npos ||
+           upper_target.find("DATE") != std::string::npos);
       const bool timezone_sensitive =
           upper_target == "TIMESTAMP" || upper_target == "DATETIME" ||
-          upper_target == "TIME" ||
+          upper_target == "TIME" || is_compound_temporal ||
           (upper_target == "DATE" &&
            (!cast.Child() || cast.Child()->Type() != TypeTag::kConstantValue ||
             (!cast.Child()->AsConstantValue().GetValue().IsNull() &&
@@ -2246,8 +2359,15 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
       for (char& c : upper_target) {
         c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
       }
+      const bool is_compound_temporal =
+          (upper_target.starts_with("STRUCT") ||
+           upper_target.starts_with("ARRAY")) &&
+          (upper_target.find("TIMESTAMP") != std::string::npos ||
+           upper_target.find("DATETIME") != std::string::npos ||
+           upper_target.find("TIME") != std::string::npos ||
+           upper_target.find("DATE") != std::string::npos);
       if (upper_target == "TIMESTAMP" || upper_target == "DATETIME" ||
-          upper_target == "TIME") {
+          upper_target == "TIME" || is_compound_temporal) {
         return false;
       }
       if (upper_target == "DATE" && cast.Child() &&
@@ -2294,7 +2414,8 @@ std::optional<std::string> ScalarExpressionCacheKey(
   std::string key;
   key.reserve(512);
   Encoder encoder(key);
-  encoder << schema << static_cast<uint64_t>(expressions.size());
+  encoder << schema << GetDefaultTimeZone()
+          << static_cast<uint64_t>(expressions.size());
   size_t nodes = 0;
   // EncodeCompileTree may evaluate constant-shaped nodes to build the cache
   // key; TryEvaluate is the no-throw contract, but Encoder allocations
@@ -2340,7 +2461,8 @@ std::optional<BytecodeProgram> BytecodeCompiler::CompileRowCached(
   std::string key;
   key.reserve(512);
   Encoder encoder(key);
-  encoder << static_cast<uint8_t>(context) << BytecodeOptToggleBits() << schema;
+  encoder << static_cast<uint8_t>(context) << BytecodeOptToggleBits()
+          << GetDefaultTimeZone() << schema;
   size_t nodes = 0;
   // EncodeCompileTree may evaluate constant-shaped nodes to build the key
   // (see ScalarExpressionCacheKey above). TryEvaluate is the no-throw
@@ -3504,7 +3626,9 @@ FastEvalStatus ExecuteFastProgram(
               TryEvaluateBinary(instruction.binary, FastValueFromSlot(left),
                                 FastValueFromSlot(right));
           if (!combined.HasValue()) {
-            *error = combined.GetStatus();
+            if (error != nullptr) {
+              *error = combined.GetStatus();
+            }
             return FastEvalStatus::kError;
           }
           bool result_unsupported = false;
@@ -3729,7 +3853,9 @@ FastEvalStatus ExecuteFastProgram(
             TryCastValue(FastValueFromSlot(top), spec.target_type_name,
                          spec.target_value_type, spec.return_null_on_error);
         if (!casted.HasValue()) {
-          *error = casted.GetStatus();
+          if (error != nullptr) {
+            *error = casted.GetStatus();
+          }
           return FastEvalStatus::kError;
         }
         if (casted.Value().type == ValueType::kVarChar) {
@@ -3831,7 +3957,9 @@ FastEvalStatus ExecuteFastProgram(
         StatusOr<std::string_view> sub_or =
             TryEvalSubstrView(str_s.text, start_s.bits, opt_len);
         if (!sub_or.HasValue()) {
-          *error = sub_or.GetStatus();
+          if (error != nullptr) {
+            *error = sub_or.GetStatus();
+          }
           return FastEvalStatus::kError;
         }
         stack.push_back(FastSlot{
@@ -4036,6 +4164,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
   const bool orig_has_null = sink->has_null;
   const bool orig_borrowed = sink->may_borrow_constant_strings;
   size_t sink_rows = sink->initial_rows;
+  bool demoted = false;
 
   const auto rollback = [&]() {
     sink->type = orig_type;
@@ -4505,18 +4634,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     }
     sink->is_uniform = false;
     sink->has_null = false;
-    if (sink->nulls) {
-      std::vector<uint8_t>().swap(*sink->nulls);
-    }
-    if (sink->ints) {
-      std::vector<int64_t>().swap(*sink->ints);
-    }
-    if (sink->doubles) {
-      std::vector<double>().swap(*sink->doubles);
-    }
-    if (sink->strings) {
-      std::vector<std::string_view>().swap(*sink->strings);
-    }
+    demoted = true;
     *sink->fallback = std::move(out);
     return true;
   };
@@ -4746,6 +4864,20 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
         return FastEval::kUnsupported;
     }
     ++sink_rows;
+  }
+  if (demoted) {
+    if (sink->nulls) {
+      std::vector<uint8_t>().swap(*sink->nulls);
+    }
+    if (sink->ints) {
+      std::vector<int64_t>().swap(*sink->ints);
+    }
+    if (sink->doubles) {
+      std::vector<double>().swap(*sink->doubles);
+    }
+    if (sink->strings) {
+      std::vector<std::string_view>().swap(*sink->strings);
+    }
   }
   return FastEval::kDone;
 }

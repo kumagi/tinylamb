@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/encoder.hpp"
 #include "common/join_kind.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -53,6 +54,9 @@ ApplyExecutor::ApplyExecutor(TransactionContext& context, Schema outer_schema,
 }
 
 bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
+  if (!ok()) {
+    return false;
+  }
   DataChunk outer_batch;
   while (true) {
     if (!has_outer_row_) {
@@ -69,21 +73,28 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
 
       if (inner_query_ != nullptr) {
         // EngineDecisions.Executor.DemandCache: for pure correlated SEMI/ANTI
-        // filters without residual predicate, memoize the verdict (including
-        // deterministic errors) per demanded outer row so repeated outer keys
-        // avoid re-executing the correlated subquery while preserving exact
-        // LIMIT prefix and first-demanded fault ordering.
+        // filters without residual predicate or volatile calls, memoize the
+        // verdict (including deterministic errors) per demanded outer row so
+        // repeated outer keys avoid re-executing the correlated subquery while
+        // preserving exact LIMIT prefix and first-demanded fault ordering.
         const bool use_demand_cache =
             !predicate_ &&
-            (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti);
+            (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) &&
+            !relational_detail::StatementContainsVolatileFunctionCached(
+                context_.execution_runtime(), *inner_query_);
         std::string demand_key;
         if (use_demand_cache) {
-          demand_key.resize(current_outer_row_.Size());
-          current_outer_row_.Serialize(demand_key.data());
+          Encoder encoder(demand_key);
+          encoder << current_outer_row_;
+          if (encoder.GetStatus() != Status::kSuccess) {
+            has_outer_row_ = false;
+            return FailWith(encoder.GetStatus());
+          }
           const auto cit = demand_cache_.find(demand_key);
           if (cit != demand_cache_.end()) {
             ++demand_cache_hits_;
             if (cit->second.status != Status::kSuccess) {
+              has_outer_row_ = false;
               return FailWith(cit->second.status);
             }
             has_outer_row_ = false;
@@ -111,6 +122,7 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
                                   DemandVerdict{.status = executed.GetStatus(),
                                                 .matched = false});
           }
+          has_outer_row_ = false;
           return FailWith(executed.GetStatus());
         }
         relational_detail::Relation rel = executed.MoveValue();
@@ -129,6 +141,7 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
                 std::move(demand_key),
                 DemandVerdict{.status = copied, .matched = false});
           }
+          has_outer_row_ = false;
           return FailWith(copied);
         }
         if (rel.GetStatus() != Status::kSuccess) {
@@ -137,6 +150,7 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
                 std::move(demand_key),
                 DemandVerdict{.status = rel.GetStatus(), .matched = false});
           }
+          has_outer_row_ = false;
           return FailWith(rel.GetStatus());
         }
         if (use_demand_cache) {
@@ -168,6 +182,7 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
             }
           }
           if (inner_exec_->GetStatus() != Status::kSuccess) {
+            has_outer_row_ = false;
             return FailWith(inner_exec_->GetStatus());
           }
           static_inner_cached_ = true;
@@ -191,6 +206,7 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
         StatusOr<Value> res =
             predicate_->TryEvaluate(combined, combined_schema_);
         if (!res.HasValue()) {
+          has_outer_row_ = false;
           return FailWith(res.GetStatus());
         }
         match = !res.Value().IsNull() && res.Value().Truthy();
@@ -248,13 +264,17 @@ bool ApplyExecutor::NextRow(Row* dst, RowPosition* rp) {
 
 size_t ApplyExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
-  if (max_rows == 0) {
+  if (!ok() || max_rows == 0) {
     return 0;
   }
   Row row;
   RowPosition rp;
   while (destination->Size() < max_rows && NextRow(&row, &rp)) {
     destination->Append(std::move(row), rp);
+  }
+  if (!ok()) {
+    destination->Reset();
+    return 0;
   }
   return destination->Size();
 }

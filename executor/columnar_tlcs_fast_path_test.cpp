@@ -952,8 +952,8 @@ TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Selection, TlcsBlockAggregateTest, ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                           return info.param ? "Sparse" : "All";
+                         [](const ::testing::TestParamInfo<bool>& param_info) {
+                           return param_info.param ? "Sparse" : "All";
                          });
 
 struct BudgetResetGuard {
@@ -1677,24 +1677,26 @@ TEST(ColumnarTlcsFastPathTest, InListsApplyExactMembershipAndRejectNullRows) {
       "t", {Column("i", ValueType::kInt64), Column("x", ValueType::kDouble),
             Column("s", ValueType::kVarChar)});
   const TlcsFile tlcs;
-  const TlcsFile::DecodedColumnChunk ints{.type = ValueType::kInt64,
-                                          .has_null = true,
-                                          .row_count = 3,
-                                          .nulls = {0, 0, 1},
-                                          .int_cells = {3, 4, 3}};
-  const TlcsFile::DecodedColumnChunk doubles{
-      .type = ValueType::kDouble,
-      .has_null = true,
-      .row_count = 3,
-      .nulls = {0, 0, 1},
-      .int_cells = {std::bit_cast<int64_t>(1.5), std::bit_cast<int64_t>(2.5),
-                    std::bit_cast<int64_t>(1.5)}};
-  const TlcsFile::DecodedColumnChunk strings{.type = ValueType::kVarChar,
-                                             .has_null = true,
-                                             .row_count = 3,
-                                             .nulls = {0, 0, 1},
-                                             .varchar_bytes = {'a', 'b', 'a'},
-                                             .varchar_ends = {1, 2, 3}};
+  TlcsFile::DecodedColumnChunk ints;
+  ints.type = ValueType::kInt64;
+  ints.has_null = true;
+  ints.row_count = 3;
+  ints.nulls = {0, 0, 1};
+  ints.int_cells = {3, 4, 3};
+  TlcsFile::DecodedColumnChunk doubles;
+  doubles.type = ValueType::kDouble;
+  doubles.has_null = true;
+  doubles.row_count = 3;
+  doubles.nulls = {0, 0, 1};
+  doubles.int_cells = {std::bit_cast<int64_t>(1.5), std::bit_cast<int64_t>(2.5),
+                       std::bit_cast<int64_t>(1.5)};
+  TlcsFile::DecodedColumnChunk strings;
+  strings.type = ValueType::kVarChar;
+  strings.has_null = true;
+  strings.row_count = 3;
+  strings.nulls = {0, 0, 1};
+  strings.varchar_bytes = {'a', 'b', 'a'};
+  strings.varchar_ends = {1, 2, 3};
   const std::vector<const TlcsFile::DecodedColumnChunk*> columns{
       &ints, &doubles, &strings};
   const std::array memberships{

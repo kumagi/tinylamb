@@ -914,6 +914,10 @@ const std::chrono::time_zone* FindZoneCached(std::string_view name) {
       // so discard it and start over against the new one.
       continue;
     }
+    constexpr size_t kMaxCachedUnknownZones = 1024;
+    if (zone == nullptr && cache.size() >= kMaxCachedUnknownZones) {
+      return nullptr;
+    }
     return cache.emplace(std::string(name), zone).first->second;
   }
 }

@@ -2149,4 +2149,45 @@ TEST(ValueTest, HashMatchesEqualityAcrossCollationTags) {
   EXPECT_EQ(unique_values.size(), 1U);
 }
 
+TEST(ValueTest, EncodeMemcomparableDoubleOrdersNullBeforeNaNBeforeNegInf) {
+  const Value null_v;
+  const Value nan_v(std::numeric_limits<double>::quiet_NaN());
+  const Value neg_inf(-std::numeric_limits<double>::infinity());
+  const Value finite(-1.5);
+  const Value pos_inf(std::numeric_limits<double>::infinity());
+
+  const std::string enc_null = null_v.EncodeMemcomparableFormat();
+  const std::string enc_nan = nan_v.EncodeMemcomparableFormat();
+  const std::string enc_neg_inf = neg_inf.EncodeMemcomparableFormat();
+  const std::string enc_finite = finite.EncodeMemcomparableFormat();
+  const std::string enc_pos_inf = pos_inf.EncodeMemcomparableFormat();
+  Value decoded_nan;
+  decoded_nan.DecodeMemcomparableFormat(enc_nan);
+
+  EXPECT_LT(enc_null, enc_nan);
+  EXPECT_LT(enc_nan, enc_neg_inf);
+  EXPECT_LT(enc_neg_inf, enc_finite);
+  EXPECT_LT(enc_finite, enc_pos_inf);
+  EXPECT_TRUE(std::isnan(decoded_nan.value.double_value));
+}
+
+TEST(ValueTest, CopyAndMovePreserveOwnedVarcharSubslices) {
+  std::string raw(64, 'a');
+  raw.replace(5, 5, "slice");
+  Value src(std::move(raw));
+  const std::string_view full = src.owned_data;
+  src.value.varchar_value = full.substr(5, 5);
+
+  Value copied(src);
+  Value assigned;
+  assigned = src;
+  Value moved(std::move(src));
+  Value move_assigned;
+  move_assigned = std::move(copied);
+
+  EXPECT_EQ(assigned.AsStringView(), "slice");
+  EXPECT_EQ(moved.AsStringView(), "slice");
+  EXPECT_EQ(move_assigned.AsStringView(), "slice");
+}
+
 }  // namespace tinylamb

@@ -25,8 +25,8 @@ class SimdComparisonKernel {
                             ValidityBitmap* out_mask);
 
   static void CompareString(const std::string_view* data, size_t count,
-                                  BinaryOperation op, std::string_view target,
-                                  ValidityBitmap* out_mask);
+                            BinaryOperation op, std::string_view target,
+                            ValidityBitmap* out_mask);
 
   // Vector-vector comparisons
   static void CompareInt64Vectors(const int64_t* lhs, const int64_t* rhs,

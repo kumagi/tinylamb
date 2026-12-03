@@ -54,10 +54,13 @@ bool IsIdentityDerived(const SelectStatement& statement) {
   if (statement.Sources().size() != 1 || statement.Sources()[0].query ||
       statement.Sources()[0].unnest || statement.Sources()[0].table.empty() ||
       statement.WhereClause() || statement.Having() || statement.Qualify() ||
-      !statement.GroupBy().empty() || !statement.OrderBy().empty() ||
-      !statement.UnionAll().empty() || statement.Distinct() ||
-      statement.HasLimit() || statement.Offset() != 0 ||
-      statement.SelectList().empty()) {
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      !statement.OrderBy().empty() || !statement.UnionAll().empty() ||
+      statement.UnionDistinct() || statement.GetSetOperationTree() != nullptr ||
+      !statement.WithQueries().empty() || statement.Distinct() ||
+      statement.HasDistinctOn() || statement.HasLimit() ||
+      statement.Offset() != 0 || statement.SelectList().empty() ||
+      HasWindowFunctions(statement)) {
     return false;
   }
   return std::ranges::all_of(
@@ -94,8 +97,11 @@ bool IsFlattenableProjection(const SelectStatement& statement) {
   if (statement.Sources().size() != 1 || statement.Sources()[0].unnest ||
       (!statement.Sources()[0].query && statement.Sources()[0].table.empty()) ||
       statement.WhereClause() || statement.Having() || statement.Qualify() ||
-      !statement.GroupBy().empty() || !statement.UnionAll().empty() ||
-      statement.Distinct() || !statement.OrderBy().empty() ||
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      !statement.UnionAll().empty() || statement.UnionDistinct() ||
+      statement.GetSetOperationTree() != nullptr ||
+      !statement.WithQueries().empty() || statement.Distinct() ||
+      statement.HasDistinctOn() || !statement.OrderBy().empty() ||
       statement.HasLimit() || statement.Offset() != 0 ||
       statement.SelectList().empty() || HasWindowFunctions(statement)) {
     return false;
@@ -252,8 +258,11 @@ std::shared_ptr<SelectStatement> FlattenProjectionBoundary(
     const SelectStatement& derived) {
   if (!IsFlattenableProjection(derived) || (statement.Sources().size() != 1) ||
       statement.Having() || statement.Qualify() ||
-      !statement.GroupBy().empty() || !statement.UnionAll().empty() ||
-      statement.Distinct() || HasWindowFunctions(statement)) {
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      !statement.UnionAll().empty() || statement.UnionDistinct() ||
+      statement.GetSetOperationTree() != nullptr || statement.Distinct() ||
+      statement.HasDistinctOn() || HasWindowFunctions(statement) ||
+      StatementContainsVolatileFunction(statement)) {
     return nullptr;
   }
   const std::string derived_alias = source.alias.empty() ? "d" : source.alias;
@@ -284,10 +293,11 @@ std::shared_ptr<SelectStatement> FlattenProjectionBoundary(
     if (!expression) {
       return nullptr;
     }
-    order_by.push_back(
-        SelectStatement::OrderByTerm{.expression = std::move(expression),
-                                     .ascending = term.ascending,
-                                     .nulls_first = term.nulls_first});
+    order_by.push_back(SelectStatement::OrderByTerm{
+        .expression = std::move(expression),
+        .ascending = term.ascending,
+        .nulls_first = term.nulls_first,
+        .ordinal_resolved = term.ordinal_resolved});
   }
 
   auto rewritten = std::make_shared<SelectStatement>(statement);
@@ -301,7 +311,8 @@ std::shared_ptr<SelectStatement> FlattenProjectionBoundary(
   if (source.sample) {
     merged.sample = source.sample;
   }
-  merged.alias = source.alias.empty() ? merged.alias : source.alias;
+  // Preserve merged.alias because SubstituteProjectionColumns already rewrote
+  // outer references to derived's underlying column expressions.
   merged.join_type = source.join_type;
   merged.join_condition = source.join_condition;
   rewritten->SetSources({std::move(merged)});
@@ -378,7 +389,8 @@ bool PredicateCanEnterDerived(const Expression& predicate,
                                    !source.using_columns.empty();
                           }) ||
       derived.Having() || derived.Qualify() || !derived.GroupBy().empty() ||
-      !derived.OrderBy().empty() || derived.Distinct() || derived.HasLimit() ||
+      derived.IsGroupAll() || !derived.OrderBy().empty() ||
+      derived.Distinct() || derived.HasDistinctOn() || derived.HasLimit() ||
       derived.Offset() != 0 || derived.SelectList().empty() ||
       HasWindowFunctions(derived) ||
       StatementContainsVolatileFunction(derived)) {
@@ -431,7 +443,9 @@ bool PredicateCanEnterDerived(const Expression& predicate,
 bool IsFlattenableJoinedProjection(const SelectStatement& statement) {
   if (statement.Sources().empty() || statement.Having() ||
       statement.Qualify() || !statement.GroupBy().empty() ||
-      !statement.UnionAll().empty() || statement.Distinct() ||
+      statement.IsGroupAll() || !statement.UnionAll().empty() ||
+      statement.UnionDistinct() || statement.GetSetOperationTree() != nullptr ||
+      statement.Distinct() || statement.HasDistinctOn() ||
       statement.HasLimit() || statement.Offset() != 0 ||
       statement.SelectList().empty() || HasWindowFunctions(statement) ||
       !statement.WithQueries().empty()) {
@@ -468,6 +482,8 @@ std::shared_ptr<SelectStatement> FlattenGroupedDerivedBoundary(
     const SelectStatement& derived) {
   if (statement.Sources().size() != 1 || statement.Having() ||
       statement.Qualify() || !statement.UnionAll().empty() ||
+      statement.UnionDistinct() || statement.GetSetOperationTree() != nullptr ||
+      statement.IsGroupAll() || statement.HasDistinctOn() ||
       HasWindowFunctions(statement) ||
       StatementContainsVolatileFunction(statement) ||
       !IsFlattenableJoinedProjection(derived)) {
@@ -551,10 +567,11 @@ std::shared_ptr<SelectStatement> FlattenGroupedDerivedBoundary(
     if (!expression) {
       return nullptr;
     }
-    order_by.push_back(
-        SelectStatement::OrderByTerm{.expression = std::move(expression),
-                                     .ascending = term.ascending,
-                                     .nulls_first = term.nulls_first});
+    order_by.push_back(SelectStatement::OrderByTerm{
+        .expression = std::move(expression),
+        .ascending = term.ascending,
+        .nulls_first = term.nulls_first,
+        .ordinal_resolved = term.ordinal_resolved});
   }
   // The derived's own conjuncts move up unchanged (same base sources); the
   // parent's conjuncts are re-bound to the derived outputs first.
@@ -920,12 +937,12 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
        inherited_ctes.contains(inner_source.table))) {
     return nullptr;
   }
-  // Note: scalar aggregate pushdown through UNION ALL (lines 6436+) only
-  // fires when UnionBranchesAgreeForScalarPushdown verifies that every column
-  // referenced by pushed aggregates resolves to the exact same static
-  // (ValueType, is_unsigned, is_interval) across all branches. Mixed types
-  // (e.g. INT64 vs DOUBLE promotion before arithmetic) remain unpushed so the
-  // UNION widens types before outer arithmetic runs.
+  // Note: scalar aggregate pushdown through UNION ALL below only fires when
+  // UnionBranchesAgreeForScalarPushdown verifies that every column referenced
+  // by pushed aggregates resolves to the exact same static (ValueType,
+  // is_unsigned, is_interval) across all branches. Mixed types (e.g. INT64 vs
+  // DOUBLE promotion before arithmetic) remain unpushed so the UNION widens
+  // types before outer arithmetic runs.
   auto rewritten = std::make_shared<SelectStatement>(statement);
 
   // Flatten SELECT column-list FROM one-table derived tables.  This is
@@ -1123,12 +1140,15 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
 
   std::vector<Expression> pushable;
   std::vector<Expression> remaining;
-  for (const Expression& conjunct : SplitConjuncts(statement.WhereClause())) {
-    (PredicateCanEnterDerived(conjunct, derived,
-                              source.alias.empty() ? "u" : source.alias)
-         ? pushable
-         : remaining)
-        .push_back(conjunct);
+  const std::string outer_derived_alias =
+      source.alias.empty() ? "u" : source.alias;
+  if (!source.sample) {
+    for (const Expression& conjunct : SplitConjuncts(statement.WhereClause())) {
+      (PredicateCanEnterDerived(conjunct, derived, outer_derived_alias)
+           ? pushable
+           : remaining)
+          .push_back(conjunct);
+    }
   }
   // UNION ALL and UNION DISTINCT both distribute a local predicate over
   // their branches (filtering before or after the dedup is equivalent), so
@@ -1142,74 +1162,133 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
                             return kind == SetOperationKind::kUnionAll ||
                                    kind == SetOperationKind::kUnion;
                           });
-  if (is_union) {
+  if (is_union && !pushable.empty()) {
     // UNION ALL / UNION DISTINCT have no row-changing boundary before the outer
     // filter. Push a local predicate into every branch, then retain any
     // non-local predicates above the set operation.
+    auto branch_accepts_predicate = [&](const SelectStatement& branch,
+                                        size_t branch_idx,
+                                        const Expression& pred) -> Expression {
+      if (!branch.UnionAll().empty() || branch.UnionDistinct() ||
+          branch.GetSetOperationTree() != nullptr ||
+          !branch.WithQueries().empty() || branch.Sources().empty() ||
+          std::ranges::any_of(branch.Sources(),
+                              [](const auto& src) {
+                                return src.query || src.unnest ||
+                                       src.table.empty() || src.is_lateral ||
+                                       !src.using_columns.empty();
+                              }) ||
+          branch.Having() || branch.Qualify() || !branch.GroupBy().empty() ||
+          branch.IsGroupAll() || !branch.OrderBy().empty() ||
+          branch.Distinct() || branch.HasDistinctOn() || branch.HasLimit() ||
+          branch.Offset() != 0 ||
+          branch.SelectList().size() != derived.SelectList().size() ||
+          HasWindowFunctions(branch) ||
+          StatementContainsVolatileFunction(branch)) {
+        return nullptr;
+      }
+      const SetOperationMatch m = derived.MatchFor(branch_idx);
+      if (m.by_name || m.corresponding || !m.columns.empty()) {
+        return nullptr;
+      }
+      auto rebind_positional = [&](auto& self,
+                                   const Expression& expr) -> Expression {
+        if (!expr) {
+          return nullptr;
+        }
+        switch (expr->Type()) {
+          case TypeTag::kColumnValue: {
+            const ColumnName& col = expr->AsColumnValue().GetColumnName();
+            if (!col.schema.empty() && col.schema != outer_derived_alias) {
+              return expr;
+            }
+            std::optional<size_t> head_idx;
+            for (size_t i = 0; i < derived.SelectList().size(); ++i) {
+              if (ProjectionName(derived.SelectList()[i], i) == col.name) {
+                if (head_idx.has_value()) {
+                  return nullptr;
+                }
+                head_idx = i;
+              }
+            }
+            if (!head_idx.has_value()) {
+              return nullptr;
+            }
+            const NamedExpression& b_item = branch.SelectList()[*head_idx];
+            if (!b_item.expression ||
+                b_item.expression->Type() != TypeTag::kColumnValue ||
+                b_item.expression->AsColumnValue().GetColumnName().name ==
+                    "*") {
+              return nullptr;
+            }
+            return b_item.expression;
+          }
+          case TypeTag::kBinaryExp: {
+            const auto& bin = expr->AsBinaryExpression();
+            Expression l = self(self, bin.Left());
+            Expression r = self(self, bin.Right());
+            return l && r ? BinaryExpressionExp(std::move(l), bin.Op(),
+                                                std::move(r))
+                          : nullptr;
+          }
+          case TypeTag::kUnaryExp: {
+            const auto& un = expr->AsUnaryExpression();
+            Expression ch = self(self, un.Child());
+            return ch ? UnaryExpressionExp(std::move(ch), un.Op()) : nullptr;
+          }
+          default:
+            return expr->TouchedColumns().empty() ? expr : nullptr;
+        }
+      };
+      return rebind_positional(rebind_positional, pred);
+    };
+
     SelectStatement pushed = derived;
     std::vector<Expression> head_where = SplitConjuncts(pushed.WhereClause());
     for (const Expression& predicate : pushable) {
-      if (Expression rebound = RebindDerivedPredicate(
-              predicate, pushed, source.alias.empty() ? "u" : source.alias)) {
+      if (Expression rebound =
+              RebindDerivedPredicate(predicate, pushed, outer_derived_alias)) {
         head_where.push_back(std::move(rebound));
       } else {
         return nullptr;
       }
     }
-    if (!pushable.empty()) {
-      pushed.SetWhereClause(CombineConjuncts(head_where));
-    }
+    pushed.SetWhereClause(CombineConjuncts(head_where));
     std::vector<std::shared_ptr<SelectStatement>> branches;
     branches.reserve(derived.UnionAll().size());
-    for (const auto& branch : derived.UnionAll()) {
+    for (size_t bi = 0; bi < derived.UnionAll().size(); ++bi) {
+      const auto& branch = derived.UnionAll()[bi];
       if (!branch) {
-        continue;
+        return nullptr;
       }
       auto copied = std::make_shared<SelectStatement>(*branch);
       std::vector<Expression> branch_where =
           SplitConjuncts(copied->WhereClause());
       for (const Expression& predicate : pushable) {
-        if (!PredicateCanEnterDerived(
-                predicate, *copied,
-                source.alias.empty() ? "u" : source.alias)) {
+        Expression rebound = branch_accepts_predicate(*copied, bi, predicate);
+        if (!rebound) {
           return nullptr;
         }
-        if (Expression rebound = RebindDerivedPredicate(
-                predicate, *copied,
-                source.alias.empty() ? "u" : source.alias)) {
-          branch_where.push_back(std::move(rebound));
-        } else {
-          return nullptr;
-        }
+        branch_where.push_back(std::move(rebound));
       }
-      if (!pushable.empty()) {
-        copied->SetWhereClause(CombineConjuncts(branch_where));
-      }
+      copied->SetWhereClause(CombineConjuncts(branch_where));
       branches.push_back(std::move(copied));
     }
-    if (!pushable.empty()) {
-      for (const auto& branch : branches) {
-        if (branch == nullptr ||
-            branch->SelectList().size() != pushed.SelectList().size()) {
-          return nullptr;
-        }
-      }
-      const std::vector<SetOperationKind> kinds = derived.SetOperationKinds();
-      const std::vector<SetOperationMatch> matches = derived.Matches();
-      pushed.ClearUnionAll();
-      pushed.SetSetOperationTree(nullptr);
-      for (size_t i = 0; i < branches.size(); ++i) {
-        pushed.AddSetOperation(
-            i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
-            branches[i], i < matches.size() ? matches[i] : SetOperationMatch{});
-      }
-      SelectSource updated = source;
-      updated.query = std::make_shared<SelectStatement>(std::move(pushed));
-      rewritten->SetSources({std::move(updated)});
-      rewritten->SetWhereClause(
-          remaining.empty() ? Expression{} : CombineConjuncts(remaining));
-      return rewritten;
+    const std::vector<SetOperationKind> kinds = derived.SetOperationKinds();
+    const std::vector<SetOperationMatch> matches = derived.Matches();
+    pushed.ClearUnionAll();
+    pushed.SetSetOperationTree(nullptr);
+    for (size_t i = 0; i < branches.size(); ++i) {
+      pushed.AddSetOperation(
+          i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+          branches[i], i < matches.size() ? matches[i] : SetOperationMatch{});
     }
+    SelectSource updated = source;
+    updated.query = std::make_shared<SelectStatement>(std::move(pushed));
+    rewritten->SetSources({std::move(updated)});
+    rewritten->SetWhereClause(remaining.empty() ? Expression{}
+                                                : CombineConjuncts(remaining));
+    return rewritten;
   }
 
   if (!pushable.empty() && derived.UnionAll().empty() &&
@@ -1236,15 +1315,31 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
   // For UNION ALL without a pushed predicate, a finite outer LIMIT still
   // bounds how many rows each append branch can contribute.  The final outer
   // LIMIT remains authoritative, including OFFSET semantics.
-  if (is_union && statement.OrderBy().empty() && statement.HasLimit() &&
-      statement.Limit() > 0 && statement.Offset() == 0 &&
-      !derived.UnionDistinct() &&
+  const bool has_outer_aggregate =
+      std::ranges::any_of(statement.SelectList(),
+                          [](const NamedExpression& item) {
+                            return ContainsAggregate(item.expression);
+                          }) ||
+      ContainsAggregate(statement.Qualify()) ||
+      ContainsAggregate(statement.Having()) ||
+      std::ranges::any_of(statement.OrderBy(),
+                          [](const SelectStatement::OrderByTerm& term) {
+                            return ContainsAggregate(term.expression);
+                          });
+  if (is_union && !source.sample && !statement.WhereClause() &&
+      !statement.Distinct() && !statement.HasDistinctOn() &&
+      statement.GroupBy().empty() && !statement.IsGroupAll() &&
+      !statement.Having() && !statement.Qualify() &&
+      !HasWindowFunctions(statement) && !has_outer_aggregate &&
+      statement.OrderBy().empty() && !statement.WithTies() &&
+      statement.HasLimit() && statement.Limit() > 0 &&
+      statement.Offset() == 0 && !derived.UnionDistinct() &&
       std::ranges::all_of(derived.SetOperationKinds(),
                           [](SetOperationKind kind) {
                             return kind == SetOperationKind::kUnionAll;
                           })) {
     const size_t cap = statement.Limit();
-    const bool head_needs_cap = !derived.HasLimit();
+    const bool head_needs_cap = !derived.HasLimit() && derived.Offset() == 0;
     const bool branch_needs_cap = std::ranges::any_of(
         derived.UnionAll(), [](const std::shared_ptr<SelectStatement>& branch) {
           return branch && !branch->HasLimit() && branch->Offset() == 0;
@@ -1281,9 +1376,9 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
   }
 
   // Scalar aggregate pushdown through UNION ALL: rewrite ungrouped scalar
-  // COUNT/SUM/AVG/MIN/MAX over a pure positional UNION ALL so each branch
-  // reduces rows in place (often hitting fused grouped/scalar columnar scans)
-  // before combining partial results at the outer node.
+  // COUNT/SUM/MIN/MAX over a pure positional UNION ALL so each branch reduces
+  // rows in place (often hitting fused grouped/scalar columnar scans) before
+  // combining partial results at the outer node.
   if (is_union && statement.WithQueries().empty() &&
       statement.UnionAll().empty() && !statement.UnionDistinct() &&
       !statement.GetSetOperationTree() && !statement.WhereClause() &&
@@ -1431,6 +1526,10 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
             }
             const bool count_star =
                 (op == AggregationType::kCount) && IsCountStar(agg);
+            if (!count_star &&
+                (!agg.Child() || !self(self, agg.Child(), true))) {
+              return false;
+            }
             if (!agg_to_idx.contains(&agg)) {
               const size_t idx = pushed_aggs.size();
               agg_to_idx.emplace(&agg, idx);
@@ -1509,16 +1608,21 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
             std::vector<Expression> rewritten_children;
             rewritten_children.reserve(children.size());
             for (const Expression& ch : children) {
-              rewritten_children.push_back(self(self, ch, branch));
+              Expression rewritten_child = self(self, ch, branch);
+              if (!rewritten_child) {
+                return nullptr;
+              }
+              rewritten_children.push_back(std::move(rewritten_child));
             }
             return WithExpressionChildren(node, std::move(rewritten_children));
           };
-          auto build_branch = [&](const SelectStatement& src_branch) {
+          auto build_branch = [&](const SelectStatement& src_branch)
+              -> std::optional<SelectStatement> {
             SelectStatement out(src_branch);
             out.ClearUnionAll();
             out.SetSetOperationTree(nullptr);
             std::vector<NamedExpression> b_select;
-            b_select.reserve(pushed_aggs.size() * 2);
+            b_select.reserve(pushed_aggs.size());
             for (const PushedAgg& pa : pushed_aggs) {
               if (pa.count_star) {
                 b_select.emplace_back(
@@ -1527,86 +1631,76 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
               } else {
                 Expression rebound =
                     rebind_for_branch(rebind_for_branch, pa.child, src_branch);
-                if (pa.op == AggregationType::kAvg) {
-                  b_select.emplace_back(
-                      pa.col_a,
-                      AggregateExpressionExp(AggregationType::kAvg, rebound));
-                  b_select.emplace_back(
-                      pa.col_c, AggregateExpressionExp(AggregationType::kCount,
-                                                       std::move(rebound)));
-                } else {
-                  b_select.emplace_back(
-                      pa.col_a,
-                      AggregateExpressionExp(pa.op, std::move(rebound)));
+                if (!rebound) {
+                  return std::nullopt;
                 }
+                b_select.emplace_back(pa.col_a, AggregateExpressionExp(
+                                                    pa.op, std::move(rebound)));
               }
             }
             out.SetSelectList(std::move(b_select));
             return out;
           };
-          SelectStatement new_derived = build_branch(head_branch);
-          for (size_t i = 1; i < branches.size(); ++i) {
-            new_derived.AddUnionAll(
-                std::make_shared<SelectStatement>(build_branch(*branches[i])));
-          }
-          auto rebuild_outer = [&](auto& self,
-                                   const Expression& node) -> Expression {
-            if (!node) {
-              return nullptr;
-            }
-            if (node->Type() == TypeTag::kAggregateExp) {
-              const PushedAgg& pa =
-                  pushed_aggs[agg_to_idx.at(&node->AsAggregateExpression())];
-              if (pa.op == AggregationType::kAvg) {
-                Expression ref_a = ColumnValueExp(pa.col_a);
-                Expression ref_c = ColumnValueExp(pa.col_c);
-                Expression sum_c =
-                    AggregateExpressionExp(AggregationType::kSum, ref_c);
-                Expression sum_ac = AggregateExpressionExp(
-                    AggregationType::kSum,
-                    BinaryExpressionExp(ref_a, BinaryOperation::kMultiply,
-                                        ref_c));
-                Expression zero_cond =
-                    BinaryExpressionExp(sum_c, BinaryOperation::kEquals,
-                                        ConstantValueExp(Value(int64_t{0})));
-                return CaseExpressionExp(
-                    {{std::move(zero_cond), ConstantValueExp(Value())}},
-                    BinaryExpressionExp(std::move(sum_ac),
-                                        BinaryOperation::kDivide,
-                                        std::move(sum_c)));
+          std::optional<SelectStatement> new_derived_opt =
+              build_branch(head_branch);
+          if (new_derived_opt.has_value()) {
+            SelectStatement new_derived = std::move(*new_derived_opt);
+            bool all_branches_rebound = true;
+            for (size_t i = 1; i < branches.size(); ++i) {
+              std::optional<SelectStatement> branch_out =
+                  build_branch(*branches[i]);
+              if (!branch_out.has_value()) {
+                all_branches_rebound = false;
+                break;
               }
-              const AggregationType combine_op =
-                  (pa.op == AggregationType::kCount) ? AggregationType::kSum
-                                                     : pa.op;
-              return AggregateExpressionExp(combine_op,
-                                            ColumnValueExp(pa.col_a));
+              new_derived.AddUnionAll(
+                  std::make_shared<SelectStatement>(std::move(*branch_out)));
             }
-            const std::vector<Expression> children = ExpressionChildren(node);
-            if (children.empty()) {
-              return node;
+            if (all_branches_rebound) {
+              auto rebuild_outer = [&](auto& self,
+                                       const Expression& node) -> Expression {
+                if (!node) {
+                  return nullptr;
+                }
+                if (node->Type() == TypeTag::kAggregateExp) {
+                  const PushedAgg& pa = pushed_aggs[agg_to_idx.at(
+                      &node->AsAggregateExpression())];
+                  const AggregationType combine_op =
+                      (pa.op == AggregationType::kCount) ? AggregationType::kSum
+                                                         : pa.op;
+                  return AggregateExpressionExp(combine_op,
+                                                ColumnValueExp(pa.col_a));
+                }
+                const std::vector<Expression> children =
+                    ExpressionChildren(node);
+                if (children.empty()) {
+                  return node;
+                }
+                std::vector<Expression> rewritten_children;
+                rewritten_children.reserve(children.size());
+                for (const Expression& ch : children) {
+                  rewritten_children.push_back(self(self, ch));
+                }
+                return WithExpressionChildren(node,
+                                              std::move(rewritten_children));
+              };
+              std::vector<NamedExpression> outer_select;
+              outer_select.reserve(statement.SelectList().size());
+              for (size_t si = 0; si < statement.SelectList().size(); ++si) {
+                const NamedExpression& item = statement.SelectList()[si];
+                const std::string out_name =
+                    item.name.empty() ? ProjectionName(item, si) : item.name;
+                outer_select.emplace_back(
+                    out_name, rebuild_outer(rebuild_outer, item.expression));
+              }
+              SelectSource updated = source;
+              updated.query =
+                  std::make_shared<SelectStatement>(std::move(new_derived));
+              rewritten->SetSources({std::move(updated)});
+              rewritten->SetSelectList(std::move(outer_select));
+              return rewritten;
             }
-            std::vector<Expression> rewritten_children;
-            rewritten_children.reserve(children.size());
-            for (const Expression& ch : children) {
-              rewritten_children.push_back(self(self, ch));
-            }
-            return WithExpressionChildren(node, std::move(rewritten_children));
-          };
-          std::vector<NamedExpression> outer_select;
-          outer_select.reserve(statement.SelectList().size());
-          for (size_t si = 0; si < statement.SelectList().size(); ++si) {
-            const NamedExpression& item = statement.SelectList()[si];
-            const std::string out_name =
-                item.name.empty() ? ProjectionName(item, si) : item.name;
-            outer_select.emplace_back(
-                out_name, rebuild_outer(rebuild_outer, item.expression));
           }
-          rewritten->SetSelectList(std::move(outer_select));
-          SelectSource updated = source;
-          updated.query =
-              std::make_shared<SelectStatement>(std::move(new_derived));
-          rewritten->SetSources({std::move(updated)});
-          return rewritten;
         }
       }
     }

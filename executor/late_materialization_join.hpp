@@ -73,6 +73,7 @@ class LateMaterializationJoin final : public ExecutorBase {
   // from construction, never as a side-effect-free check.
   bool InitializeAndValidate();
   bool LoadNextIdentity();
+  bool LoadNextEquiCandidateChunk();
   bool LoadEquiCandidates(const Row& left_row);
   bool LoadRowIdCandidate(const Row& left_row);
   [[nodiscard]] bool KeyMatches(const Row& left_key,
@@ -98,6 +99,8 @@ class LateMaterializationJoin final : public ExecutorBase {
   LateMaterializationRowIdBinding rowid_{};
   TransactionManager::IndexReadGuard index_read_guard_;
   std::unique_ptr<IndexScanIterator> right_iterator_;
+  DataChunk left_batch_;
+  size_t left_batch_offset_{0};
   Row hold_left_;
   RowPosition hold_left_position_;
   std::vector<Candidate> candidates_;

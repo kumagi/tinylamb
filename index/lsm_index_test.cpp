@@ -22,20 +22,24 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#endif
 
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
+#include "index/index.hpp"
+#include "index/index_schema.hpp"
 #include "page/page_manager.hpp"
 #include "recovery/logger.hpp"
 #include "recovery/recovery_manager.hpp"
 #include "transaction/transaction.hpp"
 #include "transaction/transaction_manager.hpp"
+#include "type/row.hpp"
+#include "type/value.hpp"
 
 namespace tinylamb {
 namespace {
@@ -195,7 +199,6 @@ TEST_F(LsmIndexTest, MemTableFlushAndCompactionWithPartitionBoundaries) {
   ASSERT_SUCCESS(txn.PreCommit());
 }
 
-#if defined(__unix__) || defined(__APPLE__)
 TEST_F(LsmIndexTest, PartitionBoundariesPropagateScanFailure) {
   pm_->SetBufferPoolLimitBytesForTest(1U << 20);
   auto writer = tm_->Begin();
@@ -206,26 +209,21 @@ TEST_F(LsmIndexTest, PartitionBoundariesPropagateScanFailure) {
   }
   ASSERT_SUCCESS(writer.PreCommit());
   pm_->FlushLsmBuffersForTest(idx.Root());
+  bool truncated_lsm = false;
+  for (const auto& entry : std::filesystem::directory_iterator(".")) {
+    const std::string fname = entry.path().filename().string();
+    if (fname.rfind(prefix_ + ".db.lsm.", 0) == 0) {
+      std::filesystem::resize_file(entry.path(), 0);
+      truncated_lsm = true;
+    }
+  }
+  ASSERT_TRUE(truncated_lsm);
+
   auto reader = tm_->Begin();
-  struct rlimit original{};
-  ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &original), 0);
-  // The descriptor limit is process-global. Restore it by RAII so an ASSERT
-  // or early return while it is lowered cannot poison every later test in
-  // this binary (no fd can be opened at all).
-  struct LimitGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
-                       // scope-owned cleanup.
-    explicit LimitGuard(const struct rlimit& saved) : saved_(saved) {}
-    ~LimitGuard() { setrlimit(RLIMIT_NOFILE, &saved_); }
-    struct rlimit saved_;
-  } limit_guard(original);
-  struct rlimit limited = original;
-  limited.rlim_cur = 0;
-  ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limited), 0);
   auto boundaries = idx.ScanPartitionBoundaries(reader, "", "", 1);
-  EXPECT_EQ(boundaries.GetStatus(), Status::kIOError);
+  EXPECT_EQ(boundaries.GetStatus(), Status::kCorrupt);
   ASSERT_SUCCESS(reader.Abort());
 }
-#endif
 
 TEST_F(LsmIndexTest, AbortRevertsUncommittedMutations) {
   page_id_t root = 0;
@@ -295,6 +293,88 @@ TEST_F(LsmIndexTest, ReadVisibleEmptyKeyDoesNotReturnFirstEntry) {
   ASSERT_SUCCESS(index.Delete(txn, ""));
   EXPECT_EQ(index.ReadVisible(txn, "").GetStatus(), Status::kNotExists);
   ASSERT_SUCCESS(txn.PreCommit());
+}
+
+TEST_F(LsmIndexTest, CursorNavigationSeekBeforeStreamAndDestroy) {
+  auto txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(LsmIndex, index, LsmIndex::Open(txn));
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_SUCCESS(
+        index.Insert(txn, "k" + std::to_string(i), "v" + std::to_string(i)));
+  }
+
+  auto desc = index.Begin(txn, "k0", "k9", /*ascending=*/false);
+  ASSERT_TRUE(desc.IsValid());
+  std::ostringstream oss_valid;
+  oss_valid << desc;
+  EXPECT_NE(oss_valid.str().find("LsmIndexIterator"), std::string::npos);
+  EXPECT_TRUE(desc.SeekBefore("k5"));
+  EXPECT_EQ(desc.Key(), "k4");
+  --desc;
+  EXPECT_EQ(desc.Key(), "k3");
+  EXPECT_FALSE(desc.SeekBefore("k0"));
+  EXPECT_FALSE(desc.IsValid());
+
+  auto moved_it = std::move(desc);
+  EXPECT_FALSE(moved_it.IsValid());
+  std::ostringstream oss_invalid;
+  oss_invalid << moved_it;
+  EXPECT_EQ(oss_invalid.str(), "<invalid LsmIndexIterator>");
+
+  auto asc = index.Begin(txn, "k0", "k9", /*ascending=*/true);
+  ASSERT_TRUE(asc.IsValid());
+  ++asc;
+  EXPECT_EQ(asc.Key(), "k1");
+  --asc;
+  EXPECT_EQ(asc.Key(), "k0");
+  --asc;
+  EXPECT_FALSE(asc.IsValid());
+  asc.Clear();
+  EXPECT_EQ(asc.Key(), "");
+  EXPECT_EQ(asc.Value(), "");
+
+  ASSERT_SUCCESS(index.Destroy(txn));
+  ASSERT_SUCCESS(txn.PreCommit());
+}
+
+TEST_F(LsmIndexTest, IndexAndIndexSchemaMetadataOperations) {
+  IndexSchema schema("idx_meta", {0, 2}, {1, 2, 1, 3},
+                     IndexMode::kVersionedUnique);
+  schema.NormalizeInclude();
+  EXPECT_EQ(schema.include_, (std::vector<slot_t>{1, 3}));
+
+  Index idx("idx_meta", {0, 2}, 42, {1, 2, 1, 3}, IndexMode::kVersionedUnique);
+  idx.sc_.NormalizeInclude();
+  EXPECT_EQ(idx.CoveredColumns(), (std::unordered_set<slot_t>{0, 1, 2, 3}));
+
+  std::ostringstream oss_idx;
+  oss_idx << idx;
+  EXPECT_NE(oss_idx.str().find("VersionedUnique"), std::string::npos);
+  EXPECT_NE(oss_idx.str().find("Include: {1, 3}"), std::string::npos);
+  EXPECT_NE(oss_idx.str().find("Root: 42"), std::string::npos);
+
+  const Value arr = Value::Array({Value(10), Value(), Value(20)}, "INT64");
+  const Row row({Value("alpha_beta_gamma"), Value(int64_t{7}), arr});
+  const std::string key = idx.GenerateKey(row);
+  EXPECT_FALSE(key.empty());
+
+  IndexSchema missing_col_schema("idx_missing", {0, 99}, {},
+                                 IndexMode::kNonUnique);
+  EXPECT_FALSE(missing_col_schema.GenerateKey(row).empty());
+
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << idx;
+  Decoder dec(ss);
+  Index decoded_idx;
+  dec >> decoded_idx;
+  EXPECT_FALSE(dec.Failed());
+  EXPECT_EQ(decoded_idx.pid_, 42U);
+
+  std::ostringstream oss_bad_mode;
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  oss_bad_mode << static_cast<IndexMode>(99);
+  EXPECT_EQ(oss_bad_mode.str(), "Invalid(99)");
 }
 
 }  // namespace

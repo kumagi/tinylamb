@@ -215,6 +215,16 @@ size_t Selection::NextBatch(DataChunk* destination, size_t max_rows) {
 }
 
 void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
+  auto gather_matching = [&](const uint32_t* indices, size_t count) {
+    for (size_t c = 0;
+         c < destination->ColumnCount() && c < input.ColumnCount(); ++c) {
+      if (input.ColumnAt(c).IsHeterogeneous()) {
+        destination->ColumnAt(c).SetAllowHeterogeneous(true);
+      }
+    }
+    rows_selected_ += count;
+    destination->AppendGather(input, indices, count);
+  };
   if (!BatchMayMatch(exp_, schema_, input)) {
     ++skipped_batches_;
     return;
@@ -233,9 +243,8 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
           simd_filter_.operation, simd_filter_.constant, &mask);
       mask.ToSelectionVector(&simd_selection_vector_);
       if (!simd_selection_vector_.Empty()) {
-        rows_selected_ += simd_selection_vector_.Size();
-        destination->AppendGather(input, simd_selection_vector_.Data(),
-                                  simd_selection_vector_.Size());
+        gather_matching(simd_selection_vector_.Data(),
+                        simd_selection_vector_.Size());
       }
       return;
     }
@@ -346,9 +355,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
     }
     ++jit_batches_;
     if (!selection_vector_.empty()) {
-      rows_selected_ += selection_vector_.size();
-      destination->AppendGather(input, selection_vector_.data(),
-                                selection_vector_.size());
+      gather_matching(selection_vector_.data(), selection_vector_.size());
     }
     return;
   }
@@ -403,9 +410,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
         }
         ++jit_batches_;
         if (!selection_vector_.empty()) {
-          rows_selected_ += selection_vector_.size();
-          destination->AppendGather(input, selection_vector_.data(),
-                                    selection_vector_.size());
+          gather_matching(selection_vector_.data(), selection_vector_.size());
         }
         return;
       }
@@ -501,9 +506,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
       selection_vector_.swap(scratch_indices_);
     }
     if (!selection_vector_.empty()) {
-      rows_selected_ += selection_vector_.size();
-      destination->AppendGather(input, selection_vector_.data(),
-                                selection_vector_.size());
+      gather_matching(selection_vector_.data(), selection_vector_.size());
     }
     return;
   }
@@ -540,9 +543,7 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
   }
   // Gather-append the surviving rows in one bulk copy.
   if (!selection_vector_.empty()) {
-    rows_selected_ += selection_vector_.size();
-    destination->AppendGather(input, selection_vector_.data(),
-                              selection_vector_.size());
+    gather_matching(selection_vector_.data(), selection_vector_.size());
   }
 }
 

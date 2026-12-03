@@ -195,18 +195,21 @@ class LsmBlockCache {
     std::shared_ptr<const DecodedLsmBlock> block;
     size_t bytes{0};
     size_t emergency_bytes{0};
+    size_t untracked_bytes{0};
     std::list<CacheKey>::iterator lru_it;
   };
 
-  static void ReserveStorageBytes(size_t bytes, size_t* emergency_out) noexcept;
-  static void ReleaseStorageBytes(size_t bytes,
-                                  size_t emergency_bytes) noexcept;
+  static void ReserveStorageBytes(size_t bytes, size_t* emergency_out,
+                                  size_t* untracked_out) noexcept;
+  static void ReleaseStorageBytes(size_t bytes, size_t emergency_bytes,
+                                  size_t untracked_bytes) noexcept;
 
   mutable std::mutex mu_;
   std::list<CacheKey> lru_;
   std::unordered_map<CacheKey, Entry, CacheKeyHash> map_;
   std::atomic<size_t> cached_bytes_{0};
   size_t emergency_bytes_{0};
+  size_t untracked_bytes_{0};
 };
 
 // Streaming cursor over one disk-backed SSTable run (~32 KiB of encoded block

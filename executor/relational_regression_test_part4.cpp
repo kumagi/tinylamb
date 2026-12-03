@@ -407,7 +407,8 @@ TEST_F(RelationalRegressionTest, LargeUniqueBuildKeepsDirectAggregateGroups) {
       const bool direct_scan = mode != 0;
       // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
       // is non-copyable by design
-      struct RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions): local scope guard.
+      struct RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                                     // local scope guard.
         size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
         ~RestoreColumnarLimit() {
           ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);
@@ -476,7 +477,8 @@ TEST_F(RelationalRegressionTest, LargeUniqueBuildKeepsDirectAggregateGroups) {
         ++rows;
         // NOLINTNEXTLINE(readability-math-missing-parentheses) precedence is
         // unambiguous
-        const int64_t i = ((row[0].value.int_value - key_bias) / 4) - probe_begin;
+        const int64_t i =
+            ((row[0].value.int_value - key_bias) / 4) - probe_begin;
         EXPECT_EQ(row[2], Value(i == 1 ? 50.0 : 25.0));
       }));
       EXPECT_EQ(rows, 888U);
@@ -1264,9 +1266,9 @@ TEST_F(RelationalRegressionTest, ScalarRangeSelectionKeepsNullsAndInt64Bounds) {
         "k BETWEEN " +
         std::to_string(lo) + " AND " + std::to_string(hi) +
         " AND j BETWEEN 1 AND 3 AND (v BETWEEN 0 AND 1 OR v BETWEEN 4 AND 6)";
-    const Row expected({(count != 0) ? Value(sum / static_cast<double>(count)) : Value(),
-                        Value(count),
-                        Value(static_cast<int64_t>(distinct.size()))});
+    const Row expected(
+        {(count != 0) ? Value(sum / static_cast<double>(count)) : Value(),
+         Value(count), Value(static_cast<int64_t>(distinct.size()))});
     EXPECT_EQ(RelationalRun(*rs_, branch), std::vector<Row>({expected}));
     std::string reversed = branch;
     const auto pos = reversed.find("v BETWEEN 0 AND 1");
@@ -1453,7 +1455,8 @@ TEST_F(RelationalRegressionTest, IndexedRuntimeFilterKeepsRunsAndResiduals) {
     for (bool allow_index : {false, true}) {
       // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
       // is non-copyable by design
-      struct RestoreLimit {  // NOLINT(cppcoreguidelines-special-member-functions): local scope guard.
+      struct RestoreLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                             // local scope guard.
         size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
         ~RestoreLimit() {
           ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);

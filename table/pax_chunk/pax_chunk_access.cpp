@@ -2155,18 +2155,22 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
       }
       uint64_t acc = 0;
       for (uint32_t i = 0; i < runs; ++i) {
-        const auto len = static_cast<uint64_t>(Int64RegionAt(
-            creg, static_cast<Scheme>(cs), cparam, runs, i, region_end));
-        if (static_cast<uint64_t>(idx) < acc + len) {
+        const int64_t raw_len = Int64RegionAt(
+            creg, static_cast<Scheme>(cs), cparam, runs, i, region_end);
+        if (raw_len < 0) {
+          return 0;
+        }
+        const auto len = static_cast<uint64_t>(raw_len);
+        if (static_cast<uint64_t>(idx) - acc < len) {
           // The values region is exactly vlen bytes: pass its own end so a
           // hostile inner header cannot reach into the counts stream.
           return Int64RegionAt(vreg, static_cast<Scheme>(vs), vparam, runs, i,
                                creg);
         }
-        acc += len;
-        if (acc >= n) {
+        if (len >= n - acc) {
           break;  // tail rows decode as 0, matching kRle
         }
+        acc += len;
       }
       return 0;
     }
@@ -2227,7 +2231,8 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
         return 0;
       }
       // Header/footer agreement and the nexc == 0 layout (no inner bytes).
-      if (nexc != param || (nexc > 0 && !InnerSchemeOk(ischeme))) {
+      if (nexc != param || nexc > n ||
+          (nexc > 0 && !InnerSchemeOk(ischeme))) {
         return 0;
       }
       const auto bit = static_cast<uint8_t>(
@@ -2380,7 +2385,7 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
       const auto ischeme = static_cast<uint8_t>(hdr[0]);
       const uint32_t iparam = ReadBE32(hdr + 1);
       const uint32_t nexc = ReadBE16(hdr + 5);
-      if (nexc != 0 && !InnerSchemeOk(ischeme)) {
+      if (nexc > n || (nexc != 0 && !InnerSchemeOk(ischeme))) {
         return 0;
       }
       // First segment whose exclusive end is past idx.
@@ -3467,8 +3472,13 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
     }
     uint64_t row = 0;
     for (uint32_t i = 0; i < runs && row < n; ++i) {
+      if (run_lens[i] < 0) {
+        zero();
+        return true;
+      }
       const auto len = static_cast<uint64_t>(run_lens[i]);
-      const uint32_t e = (row + len > n) ? n : static_cast<uint32_t>(row + len);
+      const uint32_t e =
+          (len >= n - row) ? n : static_cast<uint32_t>(row + len);
       std::fill(out + row, out + e, run_vals[i]);
       row = e;
     }
@@ -3942,16 +3952,29 @@ const char* RegionStartAt(const PaxChunk::Footer& f, uint32_t g, uint32_t col,
 // Popcount of selection bits on [start, end).
 uint64_t SelPopcountRange(const PaxSelectionVector& sel, uint32_t start,
                           uint32_t end) {
+  if (start >= end) {
+    return 0;
+  }
   uint64_t cnt = 0;
   uint32_t i = start;
+  if ((i & 63U) != 0) {
+    const uint32_t head_end = std::min(end, (i | 63U) + 1U);
+    uint64_t w = sel.bits[i >> 6] >> (i & 63U);
+    const uint32_t bits = head_end - i;
+    if (bits < 64U) {
+      w &= (uint64_t{1} << bits) - 1ULL;
+    }
+    cnt += static_cast<uint64_t>(__builtin_popcountll(w));
+    i = head_end;
+  }
   while (i + 64 <= end) {
     cnt += static_cast<uint64_t>(__builtin_popcountll(sel.bits[i >> 6]));
     i += 64;
   }
-  for (; i < end; ++i) {
-    if (((sel.bits[i >> 6] >> (i & 63)) & 1ULL) != 0U) {
-      ++cnt;
-    }
+  if (i < end) {
+    const uint64_t w =
+        sel.bits[i >> 6] & ((uint64_t{1} << (end - i)) - 1ULL);
+    cnt += static_cast<uint64_t>(__builtin_popcountll(w));
   }
   return cnt;
 }
@@ -5493,6 +5516,10 @@ bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
         *pos = 0;
         return false;
       }
+      if (region_end != nullptr && r + 8 > region_end) {
+        *pos = n;
+        return false;
+      }
       // Sequential Chimp walk (mirrors the kGorilla case below).
       uint64_t prev = ReadBE64(r);
       const auto sp0 = static_cast<int64_t>(prev);
@@ -5538,6 +5565,10 @@ bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
       // region with no rows (see kDeltaFp).
       if (n == 0) {
         *pos = 0;
+        return false;
+      }
+      if (region_end != nullptr && r + 8 > region_end) {
+        *pos = n;
         return false;
       }
       uint64_t prev = ReadBE64(r);

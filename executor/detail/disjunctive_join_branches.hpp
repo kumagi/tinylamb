@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
@@ -217,7 +217,8 @@ inline bool PlainHashableVarChar(const Value& v) noexcept {
 }  // namespace disjunctive_detail
 
 inline bool DisjunctiveOrBranchesDisabled() noexcept {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_OUTER_OR_BRANCHES");
+  const char* env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_OUTER_OR_BRANCHES");
   return env != nullptr && env[0] == '1';
 }
 
@@ -278,8 +279,8 @@ ExtractDisjunctiveJoinBranches(const Expression& predicate,
               left_width + static_cast<size_t>(r2)) {
         l_slot = static_cast<size_t>(l1);
         r_slot = static_cast<size_t>(r2);
-      } else if (l2 >= 0 && std::cmp_less(l2, left_width) &&
-                 c2_comb == l2 && r1 >= 0 &&
+      } else if (l2 >= 0 && std::cmp_less(l2, left_width) && c2_comb == l2 &&
+                 r1 >= 0 &&
                  static_cast<size_t>(c1_comb) ==
                      left_width + static_cast<size_t>(r1)) {
         l_slot = static_cast<size_t>(l2);

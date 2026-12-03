@@ -231,7 +231,8 @@ TEST_F(SqlAstFunctionSweepTest, NullArgumentsPropagatePerContract) {
   // d is NULL on row 3: functions either propagate NULL or fail cleanly.
   // abs() keeps ln's argument inside its domain (GoogleSQL ln errors on
   // x <= 0, T3885) so the NULL-propagation contract stays under test.
-  const auto rows = RunLocal("SELECT ln(abs(d)), d + 1, d * 2 FROM f ORDER BY id");
+  const auto rows =
+      RunLocal("SELECT ln(abs(d)), d + 1, d * 2 FROM f ORDER BY id");
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_TRUE(rows[2][0].IsNull());
   EXPECT_TRUE(rows[2][1].IsNull());

@@ -27,10 +27,10 @@
 #include <sstream>
 #include <string>
 
-#include "common/platform/process.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 #include "gtest/gtest.h"
 #include "serdes.hpp"
 

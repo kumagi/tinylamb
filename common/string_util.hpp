@@ -25,9 +25,8 @@ namespace tinylamb {
   if (position == 0 || occurrence <= 0) {
     return 0;
   }
-  const uint64_t start =
-      position > 0 ? static_cast<uint64_t>(position - 1)
-                   : static_cast<uint64_t>(-(position + 1));
+  const uint64_t start = position > 0 ? static_cast<uint64_t>(position - 1)
+                                      : static_cast<uint64_t>(-(position + 1));
   const auto extra = static_cast<uint64_t>(occurrence - 1);
   if (start > length || extra > length - start) {
     return 0;

@@ -6,9 +6,16 @@
 
 #include <cstdint>
 #include <limits>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
+#include "type/date.hpp"
+#include "type/function.hpp"
+#include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
@@ -132,6 +139,168 @@ TEST(ValueExtraTest, CorruptMemcomparableArrayPresenceAndPaddingRejected) {
       "a\x01\x00\x00\x00\x00\x00\x00\x01",
       10);
   EXPECT_FALSE(out.TryDecodeMemcomparableFormat(corrupt_varchar).HasValue());
+}
+
+TEST(ValueExtraTest, DateParseFormatIntervalsAndTimeZones) {
+  auto parsed = TryParseDateDays("2024-01-31");
+  ASSERT_TRUE(parsed.HasValue());
+  auto formatted = TryFormatDateDays(parsed.Value());
+  ASSERT_TRUE(formatted.HasValue());
+  EXPECT_EQ(formatted.Value(), "2024-01-31");
+
+  auto plus_month = TryAddDateIntervalDays(parsed.Value(), 1, "month");
+  ASSERT_TRUE(plus_month.HasValue());
+  EXPECT_EQ(FormatDateDays(plus_month.Value()), "2024-02-29");
+
+  auto minus_month = TryAddDateIntervalDays(plus_month.Value(), -13, "months");
+  ASSERT_TRUE(minus_month.HasValue());
+  EXPECT_EQ(FormatDateDays(minus_month.Value()), "2023-01-29");
+
+  auto plus_days = TryAddDateIntervalDays(parsed.Value(), 5, "days");
+  ASSERT_TRUE(plus_days.HasValue());
+  EXPECT_EQ(FormatDateDays(plus_days.Value()), "2024-02-05");
+
+  auto plus_weeks = TryAddDateIntervalDays(parsed.Value(), 2, "weeks");
+  ASSERT_TRUE(plus_weeks.HasValue());
+  EXPECT_EQ(FormatDateDays(plus_weeks.Value()), "2024-02-14");
+
+  auto plus_quarter = TryAddDateIntervalDays(parsed.Value(), 1, "quarter");
+  ASSERT_TRUE(plus_quarter.HasValue());
+  EXPECT_EQ(FormatDateDays(plus_quarter.Value()), "2024-04-30");
+
+  auto plus_year = TryAddDateIntervalDays(plus_month.Value(), 1, "years");
+  ASSERT_TRUE(plus_year.HasValue());
+  EXPECT_EQ(FormatDateDays(plus_year.Value()), "2025-02-28");
+
+  EXPECT_EQ(ParseDateDays("2024-1-1"), TryParseDateDays("2024-01-01").Value());
+  EXPECT_EQ(AddDateIntervalDays(parsed.Value(), 1, "day"), parsed.Value() + 1);
+
+  EXPECT_FALSE(TryParseDateDays("").HasValue());
+  EXPECT_FALSE(TryParseDateDays("0000-01-01").HasValue());
+  EXPECT_FALSE(TryParseDateDays("2024-13-01").HasValue());
+  EXPECT_FALSE(TryParseDateDays("2024-02-30").HasValue());
+  EXPECT_FALSE(TryParseDateDays("2024-01-01xyz").HasValue());
+  EXPECT_FALSE(TryParseDateDays("123456-01-01").HasValue());
+  EXPECT_FALSE(TryFormatDateDays(kDateMaxDays + 1).HasValue());
+  EXPECT_FALSE(TryFormatDateDays(-719528).HasValue());  // year <= 0
+  EXPECT_FALSE(TryAddDateIntervalDays(0, 1, "millennia").HasValue());
+  EXPECT_FALSE(
+      TryAddDateIntervalDays(0, std::numeric_limits<int64_t>::max(), "days")
+          .HasValue());
+  EXPECT_FALSE(
+      TryAddDateIntervalDays(0, std::numeric_limits<int64_t>::max(), "weeks")
+          .HasValue());
+  EXPECT_FALSE(TryAddDateIntervalDays(0, 40000, "years").HasValue());
+
+  auto tz_utc = TryTimeZoneOffsetAtLocalTime("UTC", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_utc.HasValue());
+  EXPECT_EQ(tz_utc.Value(), 0);
+  auto tz_plus =
+      TryTimeZoneOffsetAtLocalTime("UTC+09:00", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_plus.HasValue());
+  EXPECT_EQ(tz_plus.Value(), 9 * 3600);
+  auto tz_compact =
+      TryTimeZoneOffsetAtLocalTime("GMT-0530", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_compact.HasValue());
+  EXPECT_EQ(tz_compact.Value(), -(5 * 3600 + 30 * 60));
+  auto tz_lmt = TryTimeZoneOffsetAtLocalTime("+09:18:59", 1900, 1, 1, 0, 0, 0);
+  ASSERT_TRUE(tz_lmt.HasValue());
+  EXPECT_EQ(tz_lmt.Value(), 9 * 3600 + 18 * 60 + 59);
+  auto tz_iana = TryTimeZoneOffsetAtLocalTime("NZ-CHAT", 2024, 6, 1, 12, 0, 0);
+  ASSERT_TRUE(tz_iana.HasValue());
+  EXPECT_FALSE(
+      TryTimeZoneOffsetAtLocalTime("", 2024, 6, 1, 12, 0, 0).HasValue());
+  EXPECT_FALSE(
+      TryTimeZoneOffsetAtLocalTime("+14:01", 2024, 6, 1, 12, 0, 0).HasValue());
+  EXPECT_FALSE(
+      TryTimeZoneOffsetAtLocalTime("No/Such_Zone", 2024, 6, 1, 12, 0, 0)
+          .HasValue());
+
+  const std::string saved_tz = GetDefaultTimeZone();
+  SetDefaultTimeZone("Asia/Tokyo");
+  EXPECT_EQ(GetDefaultTimeZone(), "Asia/Tokyo");
+  SetDefaultTimeZone("");
+  EXPECT_EQ(GetDefaultTimeZone(), "UTC");
+  SetDefaultTimeZone(saved_tz);
+}
+
+TEST(ValueExtraTest, TypeMetadataValueTypeLabelsAndFunctionCodec) {
+  EXPECT_EQ(Type(TypeTag::kInteger).Size(), sizeof(int32_t));
+  EXPECT_EQ(Type(TypeTag::kBigInt).Size(), sizeof(int64_t));
+  EXPECT_EQ(Type(TypeTag::kDouble).Size(), sizeof(double));
+  EXPECT_EQ(Type(TypeTag::kVarChar).Size(), 0U);
+  EXPECT_EQ(Type(TypeTag::kDate).Size(), sizeof(int64_t));
+  EXPECT_EQ(Type(TypeTag::kArray).Size(), 0U);
+  EXPECT_EQ(Type(TypeTag::kInvalid).Size(), 0U);
+
+  for (const TypeTag tag : {
+           TypeTag::kInvalid,         TypeTag::kInteger,
+           TypeTag::kBigInt,          TypeTag::kDouble,
+           TypeTag::kVarChar,         TypeTag::kDate,
+           TypeTag::kArray,           TypeTag::kBinaryExp,
+           TypeTag::kColumnValue,     TypeTag::kConstantValue,
+           TypeTag::kUnaryExp,        TypeTag::kAggregateExp,
+           TypeTag::kCaseExp,         TypeTag::kInExp,
+           TypeTag::kFunctionCallExp, TypeTag::kQueryExp,
+           TypeTag::kIntervalExp,     TypeTag::kArrayExp,
+           TypeTag::kCastExp,         TypeTag::kWindowFunctionExp,
+           TypeTag::kLambdaExp,
+       }) {
+    EXPECT_FALSE(Type(tag).ToString().empty());
+  }
+
+  EXPECT_EQ(ValueTypeToString(ValueType::kNull), "(null)");
+  EXPECT_EQ(ValueTypeToString(ValueType::kDate), "Date");
+  EXPECT_EQ(ValueTypeToString(ValueType::kArray), "Array");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kInt64), "INT64");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kNull), "");
+  std::hash<ValueType> vt_hasher;
+  EXPECT_NE(vt_hasher(ValueType::kInt64), vt_hasher(ValueType::kDate));
+
+  EXPECT_THROW(Function("bad", -1), std::invalid_argument);
+  Function arity_only("f_arity", 2);
+  Function typed("f_typed", {Type(TypeTag::kBigInt), Type(TypeTag::kVarChar)},
+                 Type(TypeTag::kDouble));
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << arity_only << typed;
+  Decoder dec(ss);
+  Function decoded_arity;
+  Function decoded_typed;
+  dec >> decoded_arity >> decoded_typed;
+  EXPECT_FALSE(dec.Failed());
+
+  std::stringstream bad_ss;
+  Encoder bad_enc(bad_ss);
+  bad_enc << std::string("neg") << std::vector<Type>{} << Type(TypeTag::kBigInt)
+          << int64_t{-3};
+  Decoder bad_dec(bad_ss);
+  Function decoded_bad;
+  bad_dec >> decoded_bad;
+  EXPECT_TRUE(bad_dec.Failed());
+}
+
+TEST(ValueExtraTest, AggregationTypeClassificationAndResultKinds) {
+  for (uint8_t raw = static_cast<uint8_t>(AggregationType::kCount);
+       raw <= static_cast<uint8_t>(AggregationType::kRegrSxy); ++raw) {
+    const auto agg = static_cast<AggregationType>(raw);
+    EXPECT_FALSE(ToString(agg).empty());
+    std::ostringstream oss;
+    oss << agg;
+    EXPECT_EQ(oss.str(), ToString(agg));
+    std::ignore = IsStatisticalAggregate(agg);
+    std::ignore = IsTwoInputStatAggregate(agg);
+    std::ignore = IsSketchAggregate(agg);
+    std::ignore = CanonicalAggregateResultKind(agg);
+    std::ignore = IsExtendedAggregate(agg);
+  }
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  const auto unknown = static_cast<AggregationType>(250);
+  EXPECT_EQ(ToString(unknown), "UNKNOWN");
+  EXPECT_FALSE(IsStatisticalAggregate(unknown));
+  EXPECT_FALSE(IsTwoInputStatAggregate(unknown));
+  EXPECT_FALSE(IsSketchAggregate(unknown));
+  EXPECT_FALSE(CanonicalAggregateResultKind(unknown).has_value());
 }
 
 }  // namespace tinylamb

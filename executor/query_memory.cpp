@@ -22,7 +22,8 @@ constexpr size_t kDefaultQueryMemoryBytes = size_t{8} << 30;  // 8 GiB
 size_t QueryMemoryBudget::LimitFromEnv() {
   const size_t proc_lim = ProcessMemoryBudget::Global().Limit();
   const size_t default_bytes =
-      proc_lim == 0 ? kDefaultQueryMemoryBytes : proc_lim;
+      proc_lim == 0 ? kDefaultQueryMemoryBytes
+                    : std::min(kDefaultQueryMemoryBytes, proc_lim);
   const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
   if (env == nullptr || env[0] == '\0') {
     return default_bytes;

@@ -57,6 +57,8 @@ std::optional<Expression> ResolveHavingThroughOutputs(
 
 bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
 
+bool SafePlannerExpression(const Memo& memo, const Expression& expression);
+
 std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
                                                const ColumnName& col);
 

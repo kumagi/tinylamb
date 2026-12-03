@@ -113,7 +113,7 @@ ExternalSorter::ExternalSorter(Options options)
     : options_(std::move(options)),
       spill_store_alive_(options_.spill_store != nullptr
                              ? options_.spill_store->LifetimeToken()
-                             : std::weak_ptr<const bool>{}) {
+                             : SpillStore::LifetimeTokenHandle{}) {
   key_orders_.reserve(options_.keys.size());
   for (const OocSortKey& k : options_.keys) {
     key_orders_.push_back(MakeSortKeyOrder(k));
@@ -148,8 +148,10 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
     const size_t col_idx = options_.keys[i].column_index;
     const bool lhs_ok = col_idx < lhs.Count();
     const bool rhs_ok = col_idx < rhs.Count();
-    if (!lhs_ok || !rhs_ok) {
-      if (lhs_ok == rhs_ok) {
+    const bool lhs_null = !lhs_ok || lhs[col_idx].IsNull();
+    const bool rhs_null = !rhs_ok || rhs[col_idx].IsNull();
+    if (lhs_null || rhs_null) {
+      if (lhs_null == rhs_null) {
         continue;
       }
       // A missing column is the NULL peer of a present one, so place it by
@@ -158,7 +160,7 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
       // NULL-valued cell).  Upstream normally supplies one schema, but a
       // spilled and a resident run can disagree after a projection change.
       const bool nulls_first = key_orders_[i].NullsFirst();
-      return nulls_first ? (lhs_ok ? 1 : -1) : (lhs_ok ? -1 : 1);
+      return nulls_first ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
     }
     const int cmp = key_orders_[i].Compare(lhs[col_idx], rhs[col_idx]);
     if (cmp != 0) {
@@ -323,14 +325,16 @@ int ExternalSorter::CompareKeyCells(const MergeStream& lhs,
   for (size_t i = 0; i < key_orders_.size(); ++i) {
     const bool lhs_ok = lhs.key_present[i] != 0;
     const bool rhs_ok = rhs.key_present[i] != 0;
-    if (!lhs_ok || !rhs_ok) {
-      if (lhs_ok == rhs_ok) {
+    const bool lhs_null = !lhs_ok || lhs.key_cells[i].IsNull();
+    const bool rhs_null = !rhs_ok || rhs.key_cells[i].IsNull();
+    if (lhs_null || rhs_null) {
+      if (lhs_null == rhs_null) {
         continue;
       }
-      // Mirror CompareRows: a missing cache cell is the NULL peer of a
-      // present one and follows the key's NULLS FIRST/LAST placement.
+      // Mirror CompareRows and ShouldSkipTopKChunkRow: a missing cache cell is
+      // the NULL peer of a present one and follows NULLS FIRST/LAST placement.
       const bool nulls_first = key_orders_[i].NullsFirst();
-      return nulls_first ? (lhs_ok ? 1 : -1) : (lhs_ok ? -1 : 1);
+      return nulls_first ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
     }
     const int cmp = key_orders_[i].Compare(lhs.key_cells[i], rhs.key_cells[i]);
     if (cmp != 0) {
@@ -1136,19 +1140,23 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
   // retry must emit again (#12636).
   Row emitted = std::move(stream.block_rows[stream.row_idx]);
   ++stream.row_idx;
-  Status advance = AdvanceMergeStream(&stream);
-  if (advance != Status::kSuccess) {
-    // AdvanceMergeStream may already have cleared and partially refilled the
-    // block; prepend the consumed row and point the cursor back at it. The
-    // tree/key cells were left untouched, so the stream is consistent again.
+  auto rollback_emitted = [&]() {
     try {
-      stream.block_rows.insert(stream.block_rows.begin(), std::move(emitted));
-      stream.row_idx = 0;
+      if (stream.row_idx > 0 && stream.row_idx <= stream.block_rows.size()) {
+        stream.block_rows[--stream.row_idx] = std::move(emitted);
+      } else {
+        stream.block_rows.insert(stream.block_rows.begin(), std::move(emitted));
+        stream.row_idx = 0;
+        stream.eof = false;
+      }
     } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the
                                        // primary failure.
-      // Best effort: even if the row cannot be restored, report the real
-      // failure instead of leaking an exception across this Status path.
+      // Best effort: report the real failure instead of leaking an exception.
     }
+  };
+  Status advance = AdvanceMergeStream(&stream);
+  if (advance != Status::kSuccess) {
+    rollback_emitted();
     return advance;
   }
   // Refresh the loser key before publishing the emitted row. On failure the
@@ -1156,13 +1164,7 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
   // roll the stream cursor back and let a retry emit it again — the same
   // contract the advance-failure path above maintains.
   if (const Status key_status = RefreshStreamKey(&stream); !key_status.ok()) {
-    try {
-      stream.block_rows.insert(stream.block_rows.begin(), std::move(emitted));
-      stream.row_idx = 0;
-    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the
-                                       // primary failure.
-      // Best effort, as above: report the real failure either way.
-    }
+    rollback_emitted();
     return key_status;
   }
   *row_out = std::move(emitted);

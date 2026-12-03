@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "expression/proto_schema.hpp"
 #include "expression/proto_text.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
@@ -621,6 +622,48 @@ TEST(ProtoTextParseTest, GetFieldPathDescendsNestedMessages) {
       TryProtoTextGetFieldPath("repeated_num: 3", {"repeated_num"}, &flat)
           .MoveValue());
   EXPECT_TRUE(flat.IsArray());
+}
+
+TEST(ProtoTextParseTest, CaseInsensitiveSchemaLookupAndRequiredValidation) {
+  const std::vector<ProtoFieldSchema>* fields =
+      FindProtoMessageFields("GOOGLESQL_TEST.KITCHENSINKPB");
+  ASSERT_NE(fields, nullptr);
+  EXPECT_FALSE(fields->empty());
+
+  const auto missing_required = TryConstructProtoText(
+      "googlesql_test.KitchenSinkPB", {{"string_val", Value("abc")}});
+  EXPECT_FALSE(missing_required.HasValue());
+  EXPECT_EQ(missing_required.GetStatus(), StatusCode::kInvalidArgument);
+
+  EXPECT_TRUE(IsKnownEnum("testenum"));
+  EXPECT_FALSE(EnumIsOpen("TESTENUM"));
+  int64_t ordinal = -99;
+  EXPECT_TRUE(EnumValueForMember("testenum", "TESTENUM1", &ordinal));
+  EXPECT_EQ(ordinal, 1);
+  EXPECT_EQ(EnumMemberForValue("testenum", 1),
+            std::optional<std::string>("TESTENUM1"));
+  EXPECT_EQ(OrdinalForEnumMemberName("TESTENUM1"), std::optional<int64_t>(1));
+}
+
+TEST(ProtoTextParseTest, EscapesAbsentTypedDefaultsAndExtensionsCoverBranches) {
+  std::vector<ProtoTextEntry> entries;
+  ParseOrDie(R"(s: "a\n\t\r\a\b\f\v\\\'\"\x41\xZZ")", &entries);
+  ASSERT_EQ(entries.size(), 1U);
+  const Value decoded_s = DecodeProtoTextScalarToken(entries[0].text);
+  EXPECT_NE(decoded_s.AsStringView().find("A"), std::string::npos);
+  EXPECT_NE(decoded_s.AsStringView().find("xZZ"), std::string::npos);
+
+  for (const char* field :
+       {"ts_seconds", "ts_millis", "ts_micros", "date_days", "date_decimal",
+        "[googlesql_test.repeated_ext]", "[googlesql_test.nested_msg_ext]",
+        "[googlesql_test.string_ext]", "[googlesql_test.bool_ext]",
+        "[googlesql_test.double_ext]", "[googlesql_test.int32_ext]",
+        "optional_string", "optional_bool", "optional_double",
+        "optional_nested_message", "test_enum"}) {
+    Value val;
+    const auto hit = TryProtoTextExtractField("int64_key_1: 1", field, &val);
+    EXPECT_TRUE(hit.HasValue()) << field;
+  }
 }
 
 }  // namespace tinylamb

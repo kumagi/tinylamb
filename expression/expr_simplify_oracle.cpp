@@ -1310,12 +1310,20 @@ std::string SerializeSql(const Expression& expr, GenType type) {
       } else if (bin.Op() == BinaryOperation::kLike ||
                  bin.Op() == BinaryOperation::kNotLike) {
         element = GenType::kString;
-      } else if (bin.Op() != BinaryOperation::kEquals &&
-                 bin.Op() != BinaryOperation::kNotEquals &&
-                 bin.Op() != BinaryOperation::kLessThan &&
-                 bin.Op() != BinaryOperation::kLessThanEquals &&
-                 bin.Op() != BinaryOperation::kGreaterThan &&
-                 bin.Op() != BinaryOperation::kGreaterThanEquals) {
+      } else if (bin.Op() == BinaryOperation::kEquals ||
+                 bin.Op() == BinaryOperation::kNotEquals ||
+                 bin.Op() == BinaryOperation::kLessThan ||
+                 bin.Op() == BinaryOperation::kLessThanEquals ||
+                 bin.Op() == BinaryOperation::kGreaterThan ||
+                 bin.Op() == BinaryOperation::kGreaterThanEquals) {
+        GenType lt = InferType(bin.Left());
+        GenType rt = InferType(bin.Right());
+        if (lt != GenType::kInt) {
+          element = lt;
+        } else if (rt != GenType::kInt) {
+          element = rt;
+        }
+      } else {
         element = InferType(expr);
       }
       return "(" + SerializeSql(bin.Left(), element) + " " +
@@ -1395,7 +1403,8 @@ std::string SerializeSql(const Expression& expr, GenType type) {
         return out + ")";
       }
       if (fname == "length" || fname == "char_length" ||
-          fname == "character_length" || fname == "byte_length") {
+          fname == "character_length" || fname == "byte_length" ||
+          fname == "ascii" || fname == "unicode") {
         return Upper(fname) + "(" +
                SerializeSql(call.Args()[0], GenType::kString) + ")";
       }
@@ -1434,6 +1443,9 @@ std::string SerializeSql(const Expression& expr, GenType type) {
           out += ", ";
         }
         GenType arg_type = element;
+        if (fname == "chr") {
+          arg_type = GenType::kInt;
+        }
         if ((fname == "round" || fname == "trunc" || fname == "truncate") &&
             i == 1) {
           arg_type = GenType::kInt;

@@ -120,23 +120,28 @@ class SpillStore {
   [[nodiscard]] uint64_t AdviseDontNeedCalls() const noexcept {
     return advise_calls_.load(std::memory_order_relaxed);
   }
-  [[nodiscard]] std::weak_ptr<const bool> LifetimeToken() const noexcept {
-    return alive_token_;
+  struct LifetimeAnchor {
+    mutable std::mutex mu;
+    SpillStore* store{nullptr};
+  };
+  using LifetimeTokenHandle = std::weak_ptr<const LifetimeAnchor>;
+
+  [[nodiscard]] LifetimeTokenHandle LifetimeToken() const noexcept {
+    return alive_anchor_;
   }
   static void DropSegmentIfAlive(SpillStore* store,
-                                 const std::weak_ptr<const bool>& token,
+                                 const LifetimeTokenHandle& token,
                                  SpillSegmentId id) noexcept {
-    if (store != nullptr && id != kInvalidSpillSegmentId) {
-      // A live token from a *different* store must not authorize dropping a
-      // segment in this one with a coincidentally equal id.
-      const auto live = token.lock();
-      if (!live) {
-        return;
-      }
-      const auto& own = store->alive_token_;
-      if (own && live == own) {
-        store->DropSegment(id);
-      }
+    if (store == nullptr || id == kInvalidSpillSegmentId) {
+      return;
+    }
+    const auto anchor = token.lock();
+    if (!anchor) {
+      return;
+    }
+    std::scoped_lock lk(anchor->mu);
+    if (anchor->store == store) {
+      store->DropSegment(id);
     }
   }
 
@@ -197,7 +202,8 @@ class SpillStore {
   uint64_t segments_created_{0};
   uint64_t segments_dropped_{0};
   uint64_t blocks_reused_{0};
-  std::shared_ptr<const bool> alive_token_{std::make_shared<const bool>(true)};
+  std::shared_ptr<LifetimeAnchor> alive_anchor_{
+      std::make_shared<LifetimeAnchor>()};
 };
 
 // Buffered sequential writer onto one `SpillStore` segment.
@@ -254,7 +260,7 @@ class SpillSegmentWriter {
 
  private:
   SpillStore* store_{nullptr};
-  std::weak_ptr<const bool> store_alive_;
+  SpillStore::LifetimeTokenHandle store_alive_;
   size_t buffer_capacity_{SpillStore::kBlockSize};
   SpillSegmentId id_{kInvalidSpillSegmentId};
   std::vector<uint8_t> buffer_;
@@ -294,7 +300,7 @@ class SpillSegmentReader {
 
   const SpillStore* store_{nullptr};
   // Guard against outliving the store (the writer has the same token).
-  std::weak_ptr<const bool> store_alive_;
+  SpillStore::LifetimeTokenHandle store_alive_;
   SpillSegmentId id_{kInvalidSpillSegmentId};
   size_t buffer_capacity_{SpillStore::kBlockSize};
   uint64_t total_size_{0};

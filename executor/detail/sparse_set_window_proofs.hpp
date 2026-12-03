@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -88,13 +90,15 @@ struct RankPageMeta {
     return {};
   }
   const auto n = static_cast<int64_t>(sorted_totals.size());
-  const auto it = std::upper_bound(
-      sorted_totals.begin(), sorted_totals.end(), total_sum,
-      [n](int64_t s, int64_t x) {
-        return static_cast<__int128>(5) * static_cast<__int128>(n) *
-                   static_cast<__int128>(x) >
-               static_cast<__int128>(6) * static_cast<__int128>(s);
-      });
+  const auto it =
+      std::upper_bound(sorted_totals.begin(), sorted_totals.end(), total_sum,
+                       [n](int64_t s, int64_t x) {
+                         return static_cast<platform::Int128>(5) *
+                                    static_cast<platform::Int128>(n) *
+                                    static_cast<platform::Int128>(x) >
+                                static_cast<platform::Int128>(6) *
+                                    static_cast<platform::Int128>(s);
+                       });
   return sorted_totals.subspan(static_cast<size_t>(it - sorted_totals.begin()));
 }
 
@@ -145,13 +149,13 @@ template <typename HourFn>
 [[nodiscard]] inline std::vector<uint64_t> FilterShiftedWeekHalo(
     std::span<const uint64_t> right_weeks, uint64_t lo, uint64_t hi,
     uint64_t shift) {
-  const unsigned __int128 lo_shifted = static_cast<unsigned __int128>(lo) +
-                                       static_cast<unsigned __int128>(shift);
-  const unsigned __int128 hi_shifted = static_cast<unsigned __int128>(hi) +
-                                       static_cast<unsigned __int128>(shift);
+  const platform::UInt128 lo_shifted = static_cast<platform::UInt128>(lo) +
+                                       static_cast<platform::UInt128>(shift);
+  const platform::UInt128 hi_shifted = static_cast<platform::UInt128>(hi) +
+                                       static_cast<platform::UInt128>(shift);
   std::vector<uint64_t> kept;
   for (const uint64_t w : right_weeks) {
-    const unsigned __int128 w128 = static_cast<unsigned __int128>(w);
+    const platform::UInt128 w128 = static_cast<platform::UInt128>(w);
     if (w128 >= lo_shifted && w128 <= hi_shifted) {
       kept.push_back(w);
     }
@@ -165,9 +169,9 @@ template <typename HourFn>
 [[nodiscard]] inline bool CanAbandonNonPositivePriorYearGroup(
     int64_t seen_sum, size_t pending_rows,
     int64_t per_row_upper_bound) noexcept {
-  return static_cast<__int128>(seen_sum) +
-             (static_cast<__int128>(pending_rows) *
-              static_cast<__int128>(per_row_upper_bound)) <=
+  return static_cast<platform::Int128>(seen_sum) +
+             (static_cast<platform::Int128>(pending_rows) *
+              static_cast<platform::Int128>(per_row_upper_bound)) <=
          0;
 }
 

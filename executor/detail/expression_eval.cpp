@@ -464,7 +464,6 @@ bool JsonExtractField(std::string_view json, std::string_view key, Value* out) {
       if (bracket == std::string_view::npos) {
         return false;
       }
-      raw_begin = bracket;
       scan = bracket;
     }
     const char open = json[scan];

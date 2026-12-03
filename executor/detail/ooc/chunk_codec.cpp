@@ -373,6 +373,12 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
       }
       for (uint32_t r = 0; r < row_count; ++r) {
         ASSIGN_OR_RETURN(Value, v, DecodeSpillValue(src));
+        if (!is_hetero && !v.IsNull() &&
+            (v.type != vt ||
+             (vt == ValueType::kInt64 && v.IsUnsigned() != is_unsigned))) {
+          return StatusError(StatusCode::kCorrupt,
+                             "fallback value type mismatch in DataChunk frame");
+        }
         col.Append(v);
         zm->Add(v);
       }

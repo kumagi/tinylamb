@@ -20,7 +20,6 @@
 
 #ifndef TINYLAMB_LOGGER_FUZZER_HPP
 #define TINYLAMB_LOGGER_FUZZER_HPP
-#include "common/digest.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +34,7 @@
 
 #include "common/byte_stream.hpp"
 #include "common/constants.hpp"
+#include "common/digest.hpp"
 #include "common/log_message.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"

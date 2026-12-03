@@ -8,15 +8,34 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "common/constants.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/json_doc.hpp"
+#include "expression/lambda_expression.hpp"
+#include "expression/query_expression.hpp"
+#include "expression/sql_udf.hpp"
+#include "expression/table_sample_spec.hpp"
+#include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -122,6 +141,897 @@ TEST(ExprExtraTest, VarcharComparisonFollowsByteOrder) {
       BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLessThan,
                           ConstantValueExp(Value()));
   EXPECT_TRUE(Eval(against_null).IsNull());
+}
+
+TEST(ExprExtraTest, CollationHelpersCoverOrdinalApplyReapplyAndOrdering) {
+  const Expression col = ColumnValueExp("s");
+  const Expression applied = ApplyCollationSpec(col, "und:ci");
+  const Expression ordinal_ok =
+      ApplyCollationSpec(ConstantValueExp(Value(int64_t{2})), "binary");
+  const Expression ordinal_bad_type =
+      ApplyCollationSpec(ConstantValueExp(Value("x")), "und:ci");
+
+  const std::optional<CollatedOrdinal> parsed = AsCollatedOrdinal(ordinal_ok);
+  const std::optional<CollatedOrdinal> rejected =
+      AsCollatedOrdinal(ordinal_bad_type);
+  const Expression reapplied = ReapplyCollation(ColumnValueExp("r"), applied);
+  const Expression untouched = ReapplyCollation(ColumnValueExp("r"), col);
+  const Collation ord_coll = CollationOfOrdering({col, applied, col});
+
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->ordinal, 2);
+  EXPECT_EQ(parsed->spec, "binary");
+  EXPECT_FALSE(rejected.has_value());
+  EXPECT_FALSE(AsCollatedOrdinal(col).has_value());
+  EXPECT_EQ(CollationOfExpression(reapplied), Collation::kCaseInsensitive);
+  EXPECT_EQ(untouched->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(ord_coll, Collation::kCaseInsensitive);
+}
+
+TEST(ExprExtraTest, LambdaExpressionAndTableSampleSpecCoverContracts) {
+  const auto body =
+      BinaryExpressionExp(ColumnValueExp("e"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  const LambdaExpression lambda({"e", "idx"}, body);
+  const LambdaExpression null_body({"x"}, nullptr);
+  std::ostringstream lambda_out;
+  std::ostringstream sample_out;
+
+  TableSampleSpec spec;
+  spec.method = TableSampleMethod::kReservoir;
+  spec.unit = TableSampleUnit::kRows;
+  spec.size = ConstantValueExp(Value(int64_t{50}));
+  spec.partition_by = {ColumnValueExp("dept"), ColumnValueExp("region")};
+  spec.repeatable_seed = ConstantValueExp(Value(int64_t{7}));
+  spec.with_weight = true;
+  spec.weight_alias = "w";
+
+  lambda.Dump(lambda_out);
+  spec.Dump(sample_out);
+
+  EXPECT_EQ(lambda.NodeKind(), TypeTag::kLambdaExp);
+  EXPECT_EQ(lambda.Parameters().size(), 2U);
+  EXPECT_TRUE(lambda.Body() != nullptr);
+  EXPECT_EQ(lambda.ResultType(MixedSchema()).GetType(), TypeTag::kInvalid);
+  EXPECT_EQ(lambda.ResultType(MixedSchema(), MixedSchema()).GetType(),
+            TypeTag::kInvalid);
+  EXPECT_TRUE(lambda.TouchedColumns().empty());
+  EXPECT_FALSE(lambda.TryEvaluate(Row({}), Schema()).HasValue());
+  EXPECT_THROW((void)lambda.Evaluate(Row({}), Schema()), std::runtime_error);
+  EXPECT_EQ(lambda_out.str(), "(e, idx) -> (e = 1)");
+  EXPECT_EQ(null_body.ToString(), "(x) -> <null>");
+  EXPECT_EQ(TableSampleMethodName(TableSampleMethod::kBernoulli),
+            std::string_view("BERNOULLI"));
+  EXPECT_EQ(TableSampleMethodName(TableSampleMethod::kSystem),
+            std::string_view("SYSTEM"));
+  EXPECT_EQ(TableSampleUnitName(TableSampleUnit::kPercent),
+            std::string_view("PERCENT"));
+  EXPECT_NE(
+      sample_out.str().find("RESERVOIR(50 ROWS PARTITION BY dept, region"),
+      std::string::npos);
+  EXPECT_NE(sample_out.str().find("REPEATABLE(7) WITH WEIGHT AS w"),
+            std::string::npos);
+}
+
+TEST(ExprExtraTest, AggregateAndWindowNodesCoverMetadataAndFormatting) {
+  AggregateExpression agg(AggregationType::kSum, ColumnValueExp("i"), true);
+  agg.SetIgnoreNulls(true);
+  agg.SetSecondaryArg(ColumnValueExp("s"));
+  agg.SetExtraArgs({ConstantValueExp(Value(int64_t{3}))});
+  agg.SetWhereFilter(BinaryExpressionExp(ColumnValueExp("j"),
+                                         BinaryOperation::kGreaterThan,
+                                         ConstantValueExp(Value(0))));
+  agg.SetHaving(AggregateHavingModifier::kMax, ColumnValueExp("k"));
+  agg.SetInnerOrderBy({WindowOrderTerm{ColumnValueExp("i"), false, true}});
+  agg.SetInnerLimit(size_t{4});
+  agg.SetInnerGroupBy({ColumnValueExp("grp")});
+  agg.SetArrayElementSqlType("INT64");
+  std::ostringstream agg_out;
+  agg.Dump(agg_out);
+
+  AggregateExpression count_star(AggregationType::kCount, nullptr, false);
+  EXPECT_TRUE(count_star.TouchedColumns().empty());
+  EXPECT_EQ(count_star.ResultType(MixedSchema()).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(count_star.ResultType(MixedSchema(), MixedSchema()).GetType(),
+            TypeTag::kBigInt);
+  EXPECT_EQ(agg.TouchedColumns().size(), 5U);
+  EXPECT_EQ(agg.ResultType(MixedSchema()).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(agg.ResultType(MixedSchema(), MixedSchema()).GetType(),
+            TypeTag::kBigInt);
+  EXPECT_FALSE(agg.TryEvaluate(Row({}), Schema()).HasValue());
+  EXPECT_THROW((void)agg.Evaluate(Row({}), Schema()), std::runtime_error);
+  EXPECT_NE(agg_out.str().find("IGNORE NULLS"), std::string::npos);
+  EXPECT_NE(agg_out.str().find("LIMIT 4"), std::string::npos);
+
+  WindowFunctionCallExpression win;
+  win.function = "FIRST_VALUE";
+  win.distinct = true;
+  win.args = {ColumnValueExp("i"), nullptr};
+  win.inner_order_by = {WindowOrderTerm{ColumnValueExp("j"), true, false}};
+  win.inner_limit = size_t{2};
+  win.partition_by = {ColumnValueExp("s"), nullptr};
+  win.order_by = {WindowOrderTerm{ColumnValueExp("i"), false, true}};
+  win.has_frame = true;
+  win.frame_unit = WindowFrameUnit::kGroups;
+  win.frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                     ConstantValueExp(Value(1))};
+  win.frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                   ConstantValueExp(Value(2))};
+  win.exclusion = WindowFrameExclusion::kGroup;
+  win.respect_nulls = true;
+  win.where_filter = ColumnValueExp("f");
+  const std::string printed = win.ToString();
+
+  EXPECT_EQ(win.TouchedColumns().size(), 4U);
+  EXPECT_EQ(win.ResultType(MixedSchema()).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(win.ResultType(MixedSchema(), MixedSchema()).GetType(),
+            TypeTag::kBigInt);
+  EXPECT_FALSE(win.TryEvaluate(Row({}), Schema()).HasValue());
+  EXPECT_THROW((void)win.Evaluate(Row({}), Schema()), std::runtime_error);
+  EXPECT_NE(printed.find("RESPECT NULLS"), std::string::npos);
+  EXPECT_NE(printed.find("FILTER (WHERE f)"), std::string::npos);
+  EXPECT_NE(printed.find("EXCLUDE GROUP"), std::string::npos);
+  EXPECT_NE(printed.find("NULLS FIRST"), std::string::npos);
+}
+
+TEST(ExprExtraTest, QueryUdfArrayCaseAndBinaryBugfixes) {
+  QueryExpression null_query(nullptr, nullptr, false, false);
+  null_query.SetArrayResult(true);
+  EXPECT_EQ(null_query.ToString(), "ARRAY_SUBQUERY(...)");
+  EXPECT_FALSE(null_query.TryEvaluate(Row({}), Schema()).HasValue());
+
+  const auto q_ci = TryEvaluateQuantifiedComparison(
+      BinaryOperation::kEquals, QuantifierMode::kAny,
+      Value(std::string("ABC")).WithCollation(2), {Value(std::string("abc"))});
+  ASSERT_TRUE(q_ci.HasValue());
+  EXPECT_EQ(q_ci.Value(), Value(true));
+
+  SqlScalarFunction fn;
+  fn.name = "test_udf";
+  fn.params = {"a", "b"};
+  fn.defaults = {nullptr,
+                 BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                                     ConstantValueExp(Value(10)))};
+  const auto bound = BindSqlUdfArguments(fn, {Value(int64_t{5})});
+  ASSERT_TRUE(bound.HasValue());
+  EXPECT_EQ(bound.Value().row.values_[1], Value(int64_t{15}));
+  EXPECT_FALSE(BindSqlUdfArguments(fn, {}).HasValue());
+
+  const ArrayExpression mixed_num(
+      {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(2.5))}, "");
+  const Value arr_val = mixed_num.Evaluate(Row({}), Schema());
+  ASSERT_TRUE(arr_val.IsArray());
+  EXPECT_EQ(arr_val.ArrayElements()[0].type, ValueType::kDouble);
+  const ArrayExpression int8_arr({ConstantValueExp(Value("bad"))}, "INT8");
+  EXPECT_FALSE(int8_arr.TryEvaluate(Row({}), Schema()).HasValue());
+  const ArrayExpression iv_arr({ConstantValueExp(Value("not-an-interval"))},
+                               "INTERVAL");
+  EXPECT_FALSE(iv_arr.TryEvaluate(Row({}), Schema()).HasValue());
+
+  const CaseExpression str_case(
+      {{BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value("abc"))),
+        ConstantValueExp(Value())},
+       {ConstantValueExp(Value(false)), ColumnValueExp("missing_col")}},
+      ConstantValueExp(Value("ok")));
+  const auto case_res = str_case.TryEvaluate(
+      Row({Value(1), Value(2), Value("abc")}), MixedSchema());
+  ASSERT_TRUE(case_res.HasValue());
+  EXPECT_TRUE(case_res.Value().IsNull());
+
+  const Expression uadd = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{5})), BinaryOperation::kAdd,
+      ConstantValueExp(Value(int64_t{6}).WithUnsigned()));
+  EXPECT_EQ(uadd->Evaluate(Row({}), Schema()),
+            Value(int64_t{11}).WithUnsigned());
+  const Expression bad_scale = BinaryExpressionExp(
+      ConstantValueExp(Value("0-0 1 0:0:0").WithInterval()),
+      BinaryOperation::kMultiply, ConstantValueExp(Value(-1).WithUnsigned()));
+  EXPECT_FALSE(bad_scale->TryEvaluate(Row({}), Schema()).HasValue());
+  const Expression date_diff_const = BinaryExpressionExp(
+      ConstantValueExp(Value::Date("2026-01-10")), BinaryOperation::kSubtract,
+      ConstantValueExp(Value("2026-01-01")));
+  EXPECT_EQ(date_diff_const->ResultType(Schema()).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(date_diff_const->Evaluate(Row({}), Schema()), Value(int64_t{9}));
+}
+
+TEST(ExprExtraTest, FunctionCastAndJsonEdgeBugfixes) {
+  const Value huge(1000.0);
+  EXPECT_DOUBLE_EQ(FunctionCallExp("sech", {ConstantValueExp(huge)})
+                       ->Evaluate(Row({}), Schema())
+                       .value.double_value,
+                   0.0);
+  EXPECT_DOUBLE_EQ(FunctionCallExp("csch", {ConstantValueExp(huge)})
+                       ->Evaluate(Row({}), Schema())
+                       .value.double_value,
+                   0.0);
+  EXPECT_DOUBLE_EQ(
+      FunctionCallExp(
+          "coth",
+          {ConstantValueExp(Value(std::numeric_limits<double>::infinity()))})
+          ->Evaluate(Row({}), Schema())
+          .value.double_value,
+      1.0);
+
+  EXPECT_EQ(FunctionCallExp("format", {ConstantValueExp(Value("%#x")),
+                                       ConstantValueExp(Value(int64_t{0}))})
+                ->Evaluate(Row({}), Schema()),
+            Value("0"));
+  EXPECT_EQ(FunctionCallExp("format", {ConstantValueExp(Value("%#o")),
+                                       ConstantValueExp(Value(int64_t{0}))})
+                ->Evaluate(Row({}), Schema()),
+            Value("0"));
+  EXPECT_FALSE(FunctionCallExp("format", {ConstantValueExp(Value("abc%")),
+                                          ConstantValueExp(Value(int64_t{1}))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_FALSE(FunctionCallExp("format", {ConstantValueExp(Value("%q")),
+                                          ConstantValueExp(Value())})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+
+  const Expression desc_u = FunctionCallExp(
+      "generate_series", {ConstantValueExp(Value(int64_t{5}).WithUnsigned()),
+                          ConstantValueExp(Value(int64_t{1}).WithUnsigned()),
+                          ConstantValueExp(Value(int64_t{-2}))});
+  const Value u_series = desc_u->Evaluate(Row({}), Schema());
+  ASSERT_TRUE(u_series.IsArray());
+  EXPECT_EQ(u_series.ArrayElements().size(), 3U);
+
+  const Expression nested_struct_cast(CastExpressionExp(
+      ConstantValueExp(Value(R"({"inner":{"a":1},"s":"hi"})")),
+      "STRUCT<inner STRUCT<a INT64>, s STRING>"));
+  EXPECT_TRUE(nested_struct_cast->TryEvaluate(Row({}), Schema()).HasValue());
+
+  const Expression arity_mismatch_struct(CastExpressionExp(
+      ConstantValueExp(Value("(1)")), "STRUCT<a INT64, b INT64>"));
+  EXPECT_FALSE(
+      arity_mismatch_struct->TryEvaluate(Row({}), Schema()).HasValue());
+
+  const Expression safe_bad_arr(CastExpressionExp(
+      ConstantValueExp(Value::Array({Value("123"), Value("abc")}, "STRING")),
+      "ARRAY<INT64>", true));
+  EXPECT_TRUE(safe_bad_arr->Evaluate(Row({}), Schema()).IsNull());
+
+  const Expression len_checked_arr(CastExpressionExp(
+      ConstantValueExp(Value::Array({Value("toolong")}, "STRING")),
+      "ARRAY<STRING(3)>", false));
+  EXPECT_FALSE(len_checked_arr->TryEvaluate(Row({}), Schema()).HasValue());
+
+  EXPECT_TRUE(json_doc::family::IsJsonFamilyFunction("JSON_SET"));
+  EXPECT_EQ(json_doc::family::Evaluate("lax_float64",
+                                       {Value(std::string("{\"a\":1}"))})
+                .MoveValue(),
+            Value());
+  EXPECT_FALSE(json_doc::lax::ParseNumberText("0x10").has_value());
+  EXPECT_FALSE(json_doc::lax::ParseNumberText("Infinity").has_value());
+  const auto doc = json_doc::ParseDocument("{\"a\":1}");
+  ASSERT_TRUE(doc.has_value());
+  EXPECT_EQ(json_doc::LaxToDouble(*doc->obj[0].second), Value(1.0));
+  EXPECT_EQ(json_doc::family::Evaluate(
+                "json_set", {Value("{}"), Value("$.a.b"), Value(int64_t{7})})
+                .MoveValue(),
+            Value("{\"a\":{\"b\":7}}"));
+  EXPECT_EQ(json_doc::family::Evaluate(
+                "json_remove", {Value("{\"a\":1,\"b\":2}"), Value("$.a")})
+                .MoveValue(),
+            Value("{\"b\":2}"));
+  EXPECT_TRUE(
+      json_doc::family::Evaluate("json_keys", {Value("{\"a\":1,\"b\":2}")})
+          .MoveValue()
+          .IsArray());
+  EXPECT_EQ(json_doc::family::Evaluate("json_array_length", {Value("[1,2,3]")})
+                .MoveValue(),
+            Value(int64_t{3}));
+  EXPECT_EQ(
+      json_doc::family::Evaluate("json_type", {Value("true")}).MoveValue(),
+      Value("boolean"));
+
+  const Value proto_payload(
+      "# comment line\nouter { nested: \"abc\" } val: \"hi\\\"there\" "
+      "NUM: 42");
+  EXPECT_EQ(FunctionCallExp("get_field", {ConstantValueExp(proto_payload),
+                                          ConstantValueExp(Value("num"))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{42}));
+  EXPECT_EQ(
+      FunctionCallExp(
+          "get_field",
+          {ConstantValueExp(Value::Array(
+               {Value("{\"a\":1}"), Value("{\"a\":2}")}, "STRUCT<a INT64>")),
+           ConstantValueExp(Value("a"))})
+          ->Evaluate(Row({}), Schema())
+          .ArrayElements()
+          .size(),
+      2U);
+
+  const Value vt =
+      FunctionCallExp(
+          "__proto_new",
+          {ConstantValueExp(Value("googlesql_test.TestExtraPB")),
+           ConstantValueExp(Value(int64_t{7})),
+           ConstantValueExp(Value("int32_val1")), ConstantValueExp(Value("hi")),
+           ConstantValueExp(Value("str_value"))})
+          ->Evaluate(Row({}), Schema());
+  EXPECT_EQ(vt.type, ValueType::kVarChar);
+  EXPECT_TRUE(
+      FunctionCallExp("__value_table_proto",
+                      {ConstantValueExp(Value("googlesql_test.TestExtraPB")),
+                       ConstantValueExp(vt)})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_TRUE(
+      FunctionCallExp("__value_table_proto_existing",
+                      {ConstantValueExp(Value("googlesql_test.TestExtraPB")),
+                       ConstantValueExp(vt)})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_EQ(FunctionCallExp("__value_table_value", {ConstantValueExp(Value(9))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{9}));
+
+  EXPECT_EQ(FunctionCallExp(
+                "concat", {ConstantValueExp(Value::Array({Value(1)}, "INT64")),
+                           ConstantValueExp(Value::Array({Value(2)}, "INT64"))})
+                ->Evaluate(Row({}), Schema())
+                .ArrayElements()
+                .size(),
+            2U);
+  EXPECT_FALSE(
+      FunctionCallExp("concat",
+                      {ConstantValueExp(Value::Array({Value(1)}, "INT64")),
+                       ConstantValueExp(Value::Array({Value("x")}, "STRING"))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+
+  EXPECT_TRUE(CastExpressionExp(ConstantValueExp(Value("TESTENUM1000")),
+                                "googlesql_test.TestEnum", true)
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(CastExpressionExp(ConstantValueExp(Value("42")),
+                                 "googlesql_test.TestEnum", false)
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_FALSE(CastExpressionExp(ConstantValueExp(Value("testenum1")),
+                                 "googlesql_test.TestEnum", false)
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+}
+
+TEST(ExprExtraTest, Utf8AsciiUnicodeChrNormalizeAbsAndSignEdges) {
+  EXPECT_TRUE(FunctionCallExp("ascii", {ConstantValueExp(Value())})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(FunctionCallExp("unicode", {ConstantValueExp(Value(int64_t{1}))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_EQ(FunctionCallExp("ascii",
+                            {ConstantValueExp(Value(std::string("\x80\x81")))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{0}));
+  EXPECT_EQ(
+      FunctionCallExp("unicode", {ConstantValueExp(Value(std::string("A")))})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{65}));
+  EXPECT_EQ(FunctionCallExp("unicode",
+                            {ConstantValueExp(Value(std::string("\xC3\xA9")))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{0xE9}));
+  EXPECT_EQ(
+      FunctionCallExp("unicode",
+                      {ConstantValueExp(Value(std::string("\xE3\x81\x82")))})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{0x3042}));
+  EXPECT_EQ(
+      FunctionCallExp(
+          "unicode", {ConstantValueExp(Value(std::string("\xF0\x9F\x98\x80")))})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{0x1F600}));
+
+  EXPECT_TRUE(FunctionCallExp("chr", {ConstantValueExp(Value())})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(FunctionCallExp("chr", {ConstantValueExp(Value("x"))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_EQ(FunctionCallExp("chr", {ConstantValueExp(Value(int64_t{65}))})
+                ->Evaluate(Row({}), Schema()),
+            Value("A"));
+  EXPECT_EQ(FunctionCallExp("chr", {ConstantValueExp(Value(int64_t{0xE9}))})
+                ->Evaluate(Row({}), Schema()),
+            Value(std::string("\xC3\xA9")));
+  EXPECT_EQ(FunctionCallExp("chr", {ConstantValueExp(Value(int64_t{0x3042}))})
+                ->Evaluate(Row({}), Schema()),
+            Value(std::string("\xE3\x81\x82")));
+  EXPECT_EQ(FunctionCallExp("chr", {ConstantValueExp(Value(int64_t{0x1F600}))})
+                ->Evaluate(Row({}), Schema()),
+            Value(std::string("\xF0\x9F\x98\x80")));
+  EXPECT_EQ(FunctionCallExp(
+                "chr", {ConstantValueExp(Value(int64_t{66}).WithUnsigned())})
+                ->Evaluate(Row({}), Schema()),
+            Value("B"));
+  EXPECT_FALSE(
+      FunctionCallExp("chr",
+                      {ConstantValueExp(Value(int64_t{0xD800}).WithUnsigned())})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_FALSE(FunctionCallExp("chr", {ConstantValueExp(Value(int64_t{-1}))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+
+  EXPECT_TRUE(FunctionCallExp("normalize", {ConstantValueExp(Value())})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(
+      FunctionCallExp("normalize", {ConstantValueExp(Value(int64_t{1}))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_FALSE(
+      FunctionCallExp("normalize", {ConstantValueExp(Value("a")),
+                                    ConstantValueExp(Value(int64_t{1}))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_FALSE(FunctionCallExp("normalize", {ConstantValueExp(Value("a")),
+                                             ConstantValueExp(Value("NFD"))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_FALSE(
+      FunctionCallExp("normalize",
+                      {ConstantValueExp(Value(std::string("e\xCC\x81"))),
+                       ConstantValueExp(Value("NFC"))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_EQ(FunctionCallExp("normalize", {ConstantValueExp(Value("Cafe")),
+                                          ConstantValueExp(Value("NFKC"))})
+                ->Evaluate(Row({}), Schema()),
+            Value("Cafe"));
+  EXPECT_EQ(FunctionCallExp("normalize_and_casefold",
+                            {ConstantValueExp(Value("Cafe")),
+                             ConstantValueExp(Value("NFC"))})
+                ->Evaluate(Row({}), Schema()),
+            Value("cafe"));
+
+  EXPECT_TRUE(FunctionCallExp("abs", {ConstantValueExp(Value())})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_EQ(FunctionCallExp(
+                "abs", {ConstantValueExp(Value(int64_t{42}).WithUnsigned())})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{42}).WithUnsigned());
+  EXPECT_FALSE(
+      FunctionCallExp(
+          "abs", {ConstantValueExp(Value(std::numeric_limits<int64_t>::min()))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_DOUBLE_EQ(FunctionCallExp("abs", {ConstantValueExp(Value(-3.25))})
+                       ->Evaluate(Row({}), Schema())
+                       .value.double_value,
+                   3.25);
+  EXPECT_FALSE(FunctionCallExp("abs", {ConstantValueExp(Value("nope"))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_EQ(FunctionCallExp(
+                "sign", {ConstantValueExp(Value(int64_t{0}).WithUnsigned())})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{0}));
+  EXPECT_EQ(FunctionCallExp(
+                "sign", {ConstantValueExp(Value(int64_t{9}).WithUnsigned())})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{1}));
+}
+
+TEST(ExprExtraTest, TwoSchemaLazyConditionalsCoverJoinAndShortCircuitPaths) {
+  const Schema left_schema("l", {Column("l_id", ValueType::kInt64),
+                                 Column("l_flt", ValueType::kDouble)});
+  const Schema right_schema("r", {Column("r_id", ValueType::kInt64)});
+  const Row left_row({Value(int64_t{2}), Value()});
+  const Row right_row({Value(int64_t{5})});
+  const Expression err_expr =
+      BinaryExpressionExp(ColumnValueExp("l_id"), BinaryOperation::kModulo,
+                          ConstantValueExp(Value(int64_t{0})));
+
+  const Expression if_expr = FunctionCallExp(
+      "if",
+      {BinaryExpressionExp(ColumnValueExp("l_id"), BinaryOperation::kLessThan,
+                           ColumnValueExp("r_id")),
+       ColumnValueExp("l_id"), err_expr});
+  EXPECT_EQ(
+      if_expr->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+          .Value(),
+      Value(int64_t{2}));
+
+  const Expression if_double =
+      FunctionCallExp("if", {BinaryExpressionExp(ColumnValueExp("l_id"),
+                                                 BinaryOperation::kGreaterThan,
+                                                 ColumnValueExp("r_id")),
+                             ColumnValueExp("l_flt"), ColumnValueExp("r_id")});
+  const Value if_dbl_val =
+      if_double->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+          .Value();
+  EXPECT_EQ(if_dbl_val.type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(if_dbl_val.value.double_value, 5.0);
+
+  const Expression iferror_expr =
+      FunctionCallExp("iferror", {err_expr, ColumnValueExp("r_id")});
+  EXPECT_EQ(iferror_expr
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(int64_t{5}));
+
+  EXPECT_EQ(FunctionCallExp("iserror", {err_expr})
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(int64_t{1}));
+  EXPECT_TRUE(
+      FunctionCallExp("nulliferror", {err_expr})
+          ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+          .Value()
+          .IsNull());
+  EXPECT_EQ(FunctionCallExp("nulliferror", {ColumnValueExp("r_id")})
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(int64_t{5}));
+
+  EXPECT_EQ(FunctionCallExp("coalesce", {ColumnValueExp("l_flt"),
+                                         ColumnValueExp("r_id"), err_expr})
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(5.0));
+  EXPECT_EQ(FunctionCallExp("ifnull",
+                            {ColumnValueExp("l_flt"), ColumnValueExp("r_id")})
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(5.0));
+  EXPECT_EQ(FunctionCallExp("__between", {ColumnValueExp("l_id"),
+                                          ColumnValueExp("r_id"), err_expr})
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(int64_t{0}));
+  EXPECT_EQ(FunctionCallExp("__between",
+                            {ColumnValueExp("r_id"), ColumnValueExp("l_id"),
+                             ConstantValueExp(Value(int64_t{10}))})
+                ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+                .Value(),
+            Value(int64_t{1}));
+  EXPECT_EQ(
+      FunctionCallExp("least", {ColumnValueExp("l_id"), ColumnValueExp("r_id")})
+          ->TryEvaluate(&left_row, left_schema, &right_row, right_schema)
+          .Value(),
+      Value(int64_t{2}));
+}
+
+TEST(ExprExtraTest, ProtoWireEncodeAndDecodeRoundTripsAllModeledMessages) {
+  const auto cast_to_bytes = [](const std::string& text) {
+    return CastExpressionExp(ConstantValueExp(Value(std::string(text))),
+                             "BYTES", false)
+        ->TryEvaluate(Row({}), Schema());
+  };
+
+  auto packed_bytes = cast_to_bytes(
+      "repeated_bool_packed: true\nrepeated_bool_packed: "
+      "false\nrepeated_bool_packed: 1");
+  ASSERT_TRUE(packed_bytes.HasValue());
+  EXPECT_EQ(CastExpressionExp(ConstantValueExp(packed_bytes.Value()),
+                              "googlesql_test.PackedRepeatablePB", false)
+                ->TryEvaluate(Row({}), Schema())
+                .Value()
+                .type,
+            ValueType::kVarChar);
+
+  for (const std::string& encode_only : std::vector<std::string>{
+           "value: 77",
+           "value: 2026-01-15",
+           "value: TESTENUM2",
+           "# type: googlesql_test.TestExtraPB\nint32_val1: 4\nint32_val2: "
+           "5\nstr_value: \"ok\"",
+       }) {
+    auto encoded = cast_to_bytes(encode_only);
+    ASSERT_TRUE(encoded.HasValue()) << encode_only;
+    EXPECT_FALSE(encoded.Value().value.varchar_value.empty()) << encode_only;
+  }
+
+  for (const auto& [text, target] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"int64_key_1: 10\nint64_key_2: 20\ndouble_val: 1.5\n"
+            "nested_value: { nested_int64: 5 nested_repeated_int64: 9 }\n"
+            "optional_group: { int64_val: 3 string_val: \"hi\" }",
+            "googlesql_test.KitchenSinkPB"},
+           {"required_test_enum: TESTENUM1\n2: 7",
+            "googlesql_test.KitchenSinkEnumPB"},
+           {"test_enum: ENUM1", "googlesql_test.Proto3KitchenSink"},
+       }) {
+    auto encoded = cast_to_bytes(text);
+    ASSERT_TRUE(encoded.HasValue()) << text;
+    auto decoded =
+        CastExpressionExp(ConstantValueExp(encoded.Value()), target, false)
+            ->TryEvaluate(Row({}), Schema());
+    EXPECT_TRUE(decoded.HasValue()) << target;
+  }
+
+  EXPECT_FALSE(cast_to_bytes("int64_key_1: bad").HasValue());
+  EXPECT_FALSE(
+      CastExpressionExp(ConstantValueExp(Value(std::string("\x80\x81"))),
+                        "googlesql_test.KitchenSinkPB", false)
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_TRUE(
+      CastExpressionExp(ConstantValueExp(Value(std::string("\x80\x81"))),
+                        "googlesql_test.KitchenSinkPB", true)
+          ->Evaluate(Row({}), Schema())
+          .IsNull());
+}
+
+TEST(ExprExtraTest, AdditionalFunctionBranchesCoverMathArrayAndEditDistance) {
+  for (std::string fn : {"csc", "sec", "cot", "sech", "csch", "coth"}) {
+    EXPECT_TRUE(FunctionCallExp(std::string(fn), {ConstantValueExp(Value())})
+                    ->Evaluate(Row({}), Schema())
+                    .IsNull());
+    EXPECT_TRUE(FunctionCallExp(std::string(fn), {ConstantValueExp(Value(1.0))})
+                    ->TryEvaluate(Row({}), Schema())
+                    .HasValue());
+    EXPECT_FALSE(FunctionCallExp(std::string(fn), {})
+                     ->TryEvaluate(Row({}), Schema())
+                     .HasValue());
+  }
+  EXPECT_FALSE(FunctionCallExp("csc", {ConstantValueExp(Value(0.0))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_FALSE(FunctionCallExp("cot", {ConstantValueExp(Value(0.0))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_FALSE(FunctionCallExp("coth", {ConstantValueExp(Value(0.0))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+
+  const Value dv = Value::DateFromDays(20494);
+  EXPECT_EQ(FunctionCallExp(
+                "array_to_string",
+                {ConstantValueExp(Value::Array({Value(int64_t{5})}, "INT64")),
+                 ConstantValueExp(Value(","))})
+                ->Evaluate(Row({}), Schema()),
+            Value("5"));
+  EXPECT_EQ(FunctionCallExp("array_to_string",
+                            {ConstantValueExp(Value::Array(
+                                 {Value(int64_t{9}).WithUnsigned()}, "UINT64")),
+                             ConstantValueExp(Value(","))})
+                ->Evaluate(Row({}), Schema()),
+            Value("9"));
+  EXPECT_EQ(
+      FunctionCallExp(
+          "array_to_string",
+          {ConstantValueExp(Value::Array(
+               {Value(std::numeric_limits<double>::quiet_NaN()),
+                Value(std::numeric_limits<double>::infinity()),
+                Value(-std::numeric_limits<double>::infinity()), Value(1.5)},
+               "FLOAT64")),
+           ConstantValueExp(Value("|"))})
+          ->Evaluate(Row({}), Schema()),
+      Value("nan|inf|-inf|1.5"));
+  EXPECT_EQ(FunctionCallExp("array_to_string",
+                            {ConstantValueExp(Value::Array({dv}, "DATE")),
+                             ConstantValueExp(Value(","))})
+                ->Evaluate(Row({}), Schema()),
+            Value("2026-02-10"));
+  EXPECT_FALSE(
+      FunctionCallExp(
+          "array_to_string",
+          {ConstantValueExp(Value::Array(
+               {Value::Array({Value(int64_t{1})}, "INT64")}, "ARRAY<INT64>")),
+           ConstantValueExp(Value(","))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+
+  EXPECT_TRUE(FunctionCallExp("collate", {ConstantValueExp(Value()),
+                                          ConstantValueExp(Value("und:ci"))})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(
+      FunctionCallExp("collate", {ConstantValueExp(Value("a")),
+                                  ConstantValueExp(Value("invalid_spec"))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_EQ(FunctionCallExp("collate", {ConstantValueExp(Value("Abc")),
+                                        ConstantValueExp(Value("und:ci"))})
+                ->Evaluate(Row({}), Schema())
+                .Collation(),
+            2U);
+
+  EXPECT_TRUE(FunctionCallExp("bit_count", {ConstantValueExp(Value())})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(FunctionCallExp("bit_count", {ConstantValueExp(Value("x"))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_EQ(FunctionCallExp("bit_count", {ConstantValueExp(Value(int64_t{7}))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{3}));
+
+  EXPECT_TRUE(FunctionCallExp("to_code_points", {ConstantValueExp(Value())})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(
+      FunctionCallExp("to_code_points", {ConstantValueExp(Value(int64_t{1}))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_EQ(FunctionCallExp("to_code_points", {ConstantValueExp(Value("AB"))})
+                ->Evaluate(Row({}), Schema())
+                .ArrayElements()
+                .size(),
+            2U);
+
+  EXPECT_TRUE(FunctionCallExp("edit_distance", {ConstantValueExp(Value()),
+                                                ConstantValueExp(Value("abc"))})
+                  ->Evaluate(Row({}), Schema())
+                  .IsNull());
+  EXPECT_FALSE(
+      FunctionCallExp("edit_distance", {ConstantValueExp(Value(int64_t{1})),
+                                        ConstantValueExp(Value("a"))})
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_FALSE(FunctionCallExp(
+                   "edit_distance",
+                   {ConstantValueExp(Value("a")), ConstantValueExp(Value("b")),
+                    ConstantValueExp(Value("not_int"))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_FALSE(FunctionCallExp(
+                   "edit_distance",
+                   {ConstantValueExp(Value("a")), ConstantValueExp(Value("b")),
+                    ConstantValueExp(Value(int64_t{-1}))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+  EXPECT_EQ(
+      FunctionCallExp("edit_distance",
+                      {ConstantValueExp(Value("kitten")),
+                       ConstantValueExp(Value("sitting")),
+                       ConstantValueExp(Value(int64_t{1}).WithUnsigned())})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{2}));
+  EXPECT_EQ(
+      FunctionCallExp("edit_distance", {ConstantValueExp(Value("kitten")),
+                                        ConstantValueExp(Value("sitting"))})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{3}));
+}
+
+TEST(ExprExtraTest, GetFieldProtoShimAndUnregisteredEnumCastsCoverBranches) {
+  const std::string proto_cell =
+      "# comment\nnested { x: 1 y: \"hi\\\"!\" }\nfoo: 42\nrep: 10\nrep: 20\n";
+  EXPECT_EQ(FunctionCallExp("get_field",
+                            {ConstantValueExp(Value(std::string(proto_cell))),
+                             ConstantValueExp(Value("has_foo"))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{1}));
+  EXPECT_EQ(FunctionCallExp("get_field",
+                            {ConstantValueExp(Value(std::string(proto_cell))),
+                             ConstantValueExp(Value("has_absent"))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{0}));
+  EXPECT_TRUE(FunctionCallExp("get_field",
+                              {ConstantValueExp(Value(std::string(proto_cell))),
+                               ConstantValueExp(Value("nested"))})
+                  ->TryEvaluate(Row({}), Schema())
+                  .HasValue());
+  EXPECT_EQ(FunctionCallExp("get_field",
+                            {ConstantValueExp(Value(std::string(proto_cell))),
+                             ConstantValueExp(Value("foo"))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{42}));
+  EXPECT_EQ(FunctionCallExp("get_field",
+                            {ConstantValueExp(Value(std::string(proto_cell))),
+                             ConstantValueExp(Value("rep"))})
+                ->Evaluate(Row({}), Schema())
+                .ArrayElements()
+                .size(),
+            2U);
+
+  const Expression arr_get_field = FunctionCallExp(
+      "get_field",
+      {ConstantValueExp(Value::Array({Value(std::string(R"({"a":1})")), Value(),
+                                      Value(std::string(R"({"a":2})"))},
+                                     "STRUCT<a INT64>")),
+       ConstantValueExp(Value("a"))});
+  EXPECT_EQ(arr_get_field->Evaluate(Row({}), Schema()).ArrayElements().size(),
+            3U);
+
+  EXPECT_EQ(
+      CastExpressionExp(ConstantValueExp(Value("MYENUM1")), "MyEnum", false)
+          ->Evaluate(Row({}), Schema()),
+      Value("MYENUM1"));
+  EXPECT_FALSE(
+      CastExpressionExp(ConstantValueExp(Value("MYENUM1000")), "MyEnum", false)
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_TRUE(
+      CastExpressionExp(ConstantValueExp(Value("MYENUM1000")), "MyEnum", true)
+          ->Evaluate(Row({}), Schema())
+          .IsNull());
+  EXPECT_FALSE(
+      CastExpressionExp(ConstantValueExp(Value(" -42 ")), "MyEnum", false)
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_TRUE(
+      CastExpressionExp(ConstantValueExp(Value(" -42 ")), "MyEnum", true)
+          ->Evaluate(Row({}), Schema())
+          .IsNull());
+  EXPECT_FALSE(
+      CastExpressionExp(ConstantValueExp(Value("myenum1")), "MyEnum", false)
+          ->TryEvaluate(Row({}), Schema())
+          .HasValue());
+  EXPECT_TRUE(
+      CastExpressionExp(ConstantValueExp(Value("myenum1")), "MyEnum", true)
+          ->Evaluate(Row({}), Schema())
+          .IsNull());
+
+  // __get_field_safe exercises ProtoTextExtractFieldShim (brace blocks,
+  // comments, escaped strings, repeated fields, has_ prefix) and JSON
+  // single-member struct extraction.
+  const std::string raw_proto =
+      "# header\nnested { x: 1 y: \"hi\\\"!\" }\nfoo: 42\nrep: 10\nrep: 20\n";
+  for (const char* key : {"has_foo", "has_absent", "nested", "foo", "rep"}) {
+    EXPECT_TRUE(
+        FunctionCallExp("__get_field_safe",
+                        {ConstantValueExp(Value(std::string(raw_proto))),
+                         ConstantValueExp(Value(key))})
+            ->TryEvaluate(Row({}), Schema())
+            .HasValue())
+        << key;
+  }
+
+  // Typed ArrayExpression construction with canonical nested element tags.
+  EXPECT_EQ(ArrayExpressionExp(
+                {ConstantValueExp(Value::Array({Value(int64_t{1})}, "BIGINT"))},
+                "ARRAY<INT64>")
+                ->Evaluate(Row({}), Schema())
+                .ArrayElements()[0]
+                .ArrayElements()[0]
+                .type,
+            ValueType::kInt64);
+  EXPECT_EQ(
+      ArrayExpressionExp({ConstantValueExp(Value::Array({Value(1.5)}, "REAL"))},
+                         "ARRAY<FLOAT64>")
+          ->Evaluate(Row({}), Schema())
+          .ArrayElements()[0]
+          .ArrayElements()[0]
+          .type,
+      ValueType::kDouble);
+  EXPECT_EQ(ArrayExpressionExp(
+                {ConstantValueExp(Value::Array({Value("a")}, "VARCHAR"))},
+                "ARRAY<STRING>")
+                ->Evaluate(Row({}), Schema())
+                .ArrayElements()[0]
+                .ArrayElements()[0]
+                .type,
+            ValueType::kVarChar);
+  EXPECT_FALSE(ArrayExpressionExp(
+                   {ConstantValueExp(Value::Array({Value("x")}, "STRING"))},
+                   "ARRAY<INT64>")
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
+
+  const std::string struct_with_typed_arrays =
+      R"({"u":ARRAY<UINT64>[1, 99999999999999999999999999, "bad_end"],"d":ARRAY<DATE>[2026-01-01, bad],"m":ARRAY<DOUBLE>[1, 18446744073709551615, 1.5, word, null],"e":ARRAY<INT64>[]})";
+  for (const char* k : {"u", "d", "m", "e"}) {
+    EXPECT_TRUE(
+        FunctionCallExp(
+            "__get_field_safe",
+            {ConstantValueExp(Value(std::string(struct_with_typed_arrays))),
+             ConstantValueExp(Value(k))})
+            ->TryEvaluate(Row({}), Schema())
+            .HasValue())
+        << k;
+  }
+
+  EXPECT_EQ(FunctionCallExp("__between", {ConstantValueExp(Value(int64_t{1})),
+                                          ConstantValueExp(Value(int64_t{5})),
+                                          ConstantValueExp(Value(int64_t{9}))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{0}));
+  EXPECT_TRUE(
+      FunctionCallExp("rand", {})->TryEvaluate(Row({}), Schema()).HasValue());
+  EXPECT_FALSE(FunctionCallExp("rand", {ConstantValueExp(Value(int64_t{1}))})
+                   ->TryEvaluate(Row({}), Schema())
+                   .HasValue());
 }
 
 }  // namespace tinylamb

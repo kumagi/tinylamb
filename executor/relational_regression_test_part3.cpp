@@ -1408,7 +1408,7 @@ TEST_F(RelationalRegressionTest,
     ASSERT_SUCCESS(setup.PreCommit());
   }
 
-  for (const std::string& dim_table : {"SurrItem", "SurrItemDup"}) {
+  for (const std::string dim_table : {"SurrItem", "SurrItemDup"}) {
     for (const int month_filter : {1, 999}) {
       const std::string from_where =
           " FROM SurrInv, SurrDate, " + dim_table +

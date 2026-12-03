@@ -257,7 +257,10 @@ RuntimeFilterGroup::RuntimeFilterGroup(
     if (lo_ <= hi_) {
       const uint64_t span =
           static_cast<uint64_t>(hi_) - static_cast<uint64_t>(lo_);
-      if (span <= kMaxDenseSpan) {
+      const size_t max_dense_bytes =
+          std::max<size_t>(4096, candidate_keys->size() * 128);
+      if (span <= kMaxDenseSpan &&
+          ((span >> 6) + 1) <= max_dense_bytes / sizeof(uint64_t)) {
         const auto words = static_cast<size_t>((span >> 6) + 1);
         dense_bits_.assign(words, 0);
         // dense_bits_ replaces the parts_ scan in Reject()/RejectRange(), so
@@ -451,7 +454,9 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
   if (lo_ <= hi_) {
     const uint64_t span =
         static_cast<uint64_t>(hi_) - static_cast<uint64_t>(lo_);
-    if (span <= RuntimeFilterGroup::kMaxDenseSpan && keys_.size() > 64) {
+    const size_t max_dense_bytes = std::max<size_t>(4096, keys_.size() * 128);
+    if (span <= RuntimeFilterGroup::kMaxDenseSpan && keys_.size() > 64 &&
+        ((span >> 6) + 1) <= max_dense_bytes / sizeof(uint64_t)) {
       const auto words = static_cast<size_t>((span >> 6) + 1);
       std::vector<uint64_t> dense_bits(words, 0);
       size_t distinct_count = 0;

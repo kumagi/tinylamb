@@ -29,8 +29,7 @@ namespace {
 
 TEST(MergeJoinExtraTest, RightMaterializationChecksStatementDeadline) {
   auto left = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-  auto right = std::make_shared<ConstantExecutor>(
-      Row({Value(1)}));
+  auto right = std::make_shared<ConstantExecutor>(Row({Value(1)}));
   MergeJoin join(left, {0}, right, {0});
   const Transaction::ScopedThreadStatementDeadline expired(-1);
   ASSERT_EQ(Transaction::CheckThreadStatementTimeout(),
@@ -40,7 +39,8 @@ TEST(MergeJoinExtraTest, RightMaterializationChecksStatementDeadline) {
   EXPECT_EQ(join.GetStatus(), StatusCode::kQueryCanceled);
 }
 
-TEST(BatchNestedLoopJoinExtraTest, MaterializeReportsPredicateErrorImmediately) {
+TEST(BatchNestedLoopJoinExtraTest,
+     MaterializeReportsPredicateErrorImmediately) {
   const Schema left_schema("l", {Column("a", ValueType::kInt64)});
   const Schema right_schema("r", {Column("b", ValueType::kInt64)});
   auto left = std::make_shared<ConstantExecutor>(Row({Value(1)}));

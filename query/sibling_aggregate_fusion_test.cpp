@@ -299,29 +299,32 @@ TEST_F(SiblingAggregateFusionTest, ThreeSiblingsFuseAndKeepEveryAggregate) {
 TEST_F(SiblingAggregateFusionTest, CrossJoinMembersAreNotFused) {
   // An unconditional CROSS JOIN of two grouped subqueries is not key-bound;
   // fusion would collapse the cross product into one row per group.
-  const auto rows = RunSql(engine_.get(), context_.get(),
-                           "SELECT a.g, a.n, b.total FROM "
-                           "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a, "
-                           "(SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
-                           "ORDER BY a.g, b.total;");
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a.g, a.n, b.total FROM "
+             "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a, "
+             "(SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+             "ORDER BY a.g, b.total;");
   EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 0U);
   // Ground truth: the unfused cross product in the requested order.
   EXPECT_EQ(
-      rows, RunSql(engine_.get(), context_.get(),
-                   "SELECT a.g, a.n, b.total FROM "
-                   "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a CROSS JOIN "
-                   "(SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
-                   "ORDER BY a.g, b.total;"));
+      rows,
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a.g, a.n, b.total FROM "
+             "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a CROSS JOIN "
+             "(SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+             "ORDER BY a.g, b.total;"));
 }
 
 TEST_F(SiblingAggregateFusionTest, NonKeyJoinMembersAreNotFused) {
   // ON a.n = b.total equates aggregate outputs, not GROUP BY keys; fusion
   // would rebind them to the same fused row and change the matched pairs.
-  const auto rows = RunSql(engine_.get(), context_.get(),
-                           "SELECT a.g, a.n, b.g, b.total FROM "
-                           "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
-                           "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
-                           "ON a.n = b.total;");
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a.g, a.n, b.g, b.total FROM "
+             "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
+             "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+             "ON a.n = b.total;");
   EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 0U);
   ExpectSameMultiset(
       rows, RunSql(engine_.get(), context_.get(),

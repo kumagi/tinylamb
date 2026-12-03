@@ -31,7 +31,7 @@ TEST(SqlPlanCacheFuzzer, SeededPhasesAgree) {
   }
   for (uint32_t seed = 0; std::cmp_less(seed, kIterations); ++seed) {
     std::mt19937 rng(seed);
-    PlanCacheStats stats;
+    PlanCacheFuzzStats stats;
     std::string report = RunPlanCacheIteration(rng, false, &stats);
     ASSERT_EQ(report, "") << "failing seed=" << seed << "\n" << report;
     compared += stats.queries_compared;

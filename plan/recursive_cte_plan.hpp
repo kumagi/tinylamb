@@ -34,6 +34,18 @@ class RecursiveCtePlan final : public PlanBase {
   ~RecursiveCtePlan() override = default;
 
   Executor EmitExecutor(TransactionContext& ctx) const override;
+  [[nodiscard]] bool ContainsParameterSlots() const override {
+    return (child_ && child_->ContainsParameterSlots()) ||
+           (recursive_child_ && recursive_child_->ContainsParameterSlots());
+  }
+  bool InstallParameterSlots(const std::vector<Value>& parameters,
+                             size_t* cursor,
+                             std::vector<Expression>* slots) override {
+    return (!child_ ||
+            child_->InstallParameterSlots(parameters, cursor, slots)) &&
+           (!recursive_child_ ||
+            recursive_child_->InstallParameterSlots(parameters, cursor, slots));
+  }
 
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {

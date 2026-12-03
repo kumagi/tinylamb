@@ -20,6 +20,7 @@
 
 #include "common/constants.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -565,7 +566,7 @@ StatusOr<std::optional<Relation>> TryExecuteRadixPacked2x32JoinCount(
         cur_gen = 0;
       }
       if (++cur_gen == 0) {
-        std::memset(table.data(), 0, table.size() * sizeof(GenSlot));
+        std::ranges::fill(table, GenSlot{});
         cur_gen = 1;
       }
       const size_t mask = cap - 1;
@@ -1075,10 +1076,10 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
     Kind kind{Kind::kCountStar};
     size_t col{0};
     std::vector<int64_t> r_cnt_prefix;
-    std::vector<__int128> r_int_prefix;
+    std::vector<platform::Int128> r_int_prefix;
     std::vector<double> r_dbl_prefix;
     int64_t count_acc{0};
-    __int128 int_sum_acc{0};
+    platform::Int128 int_sum_acc{0};
     double dbl_sum_acc{0.0};
     bool has_value{false};
   };
@@ -1150,9 +1151,9 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
   // path.
   if (any_nonzero_off || uses_abs_diff) {
     constexpr auto kMinI64 =
-        static_cast<__int128>(std::numeric_limits<int64_t>::min());
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
     constexpr auto kMaxI64 =
-        static_cast<__int128>(std::numeric_limits<int64_t>::max());
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
     int64_t l_min = std::numeric_limits<int64_t>::max();
     int64_t l_max = std::numeric_limits<int64_t>::min();
     bool any_l = false;
@@ -1165,7 +1166,7 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
       l_min = std::min(l_min, raw);
       l_max = std::max(l_max, raw);
       any_l = true;
-      const auto lv = static_cast<__int128>(raw);
+      const auto lv = static_cast<platform::Int128>(raw);
       if ((has_lower &&
            (lv + lower_off < kMinI64 || lv + lower_off > kMaxI64)) ||
           (has_upper &&
@@ -1181,9 +1182,9 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
         if (v.IsNull()) {
           continue;
         }
-        const auto rv = static_cast<__int128>(v.value.int_value);
-        const __int128 d1 = rv - static_cast<__int128>(l_min);
-        const __int128 d2 = rv - static_cast<__int128>(l_max);
+        const auto rv = static_cast<platform::Int128>(v.value.int_value);
+        const platform::Int128 d1 = rv - static_cast<platform::Int128>(l_min);
+        const platform::Int128 d2 = rv - static_cast<platform::Int128>(l_max);
         if (d1 <= kMinI64 || d1 > kMaxI64 || d2 <= kMinI64 || d2 > kMaxI64) {
           return std::optional<Relation>{};
         }
@@ -1243,8 +1244,8 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
             item.r_cnt_prefix[i] + static_cast<int64_t>(!v.IsNull());
         item.r_int_prefix[i + 1] =
             item.r_int_prefix[i] +
-            (v.IsNull() ? __int128{0}
-                        : static_cast<__int128>(v.value.int_value));
+            (v.IsNull() ? platform::Int128{0}
+                        : static_cast<platform::Int128>(v.value.int_value));
       }
     } else if (item.kind == AggItem::Kind::kSumRightDouble) {
       item.r_cnt_prefix.assign(n_r + 1, 0);
@@ -1322,44 +1323,46 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
       size_t cache_slot = 0;
       bool cache_hit = false;
       if (use_range_fingers) {
-        const auto lv = static_cast<__int128>(raw_key);
+        const auto lv = static_cast<platform::Int128>(raw_key);
         size_t begin = 0;
         size_t end = n_r;
         if (bucket_mode != BucketJoinMode::kNone) {
-          const auto bw = static_cast<__int128>(bucket_width);
-          const __int128 lo = (bucket_mode == BucketJoinMode::kSameBucket)
-                                  ? ((lv / bw) * bw)
-                                  : (lv * bw);
-          const __int128 hi = lo + bw - 1;
+          const auto bw = static_cast<platform::Int128>(bucket_width);
+          const platform::Int128 lo =
+              (bucket_mode == BucketJoinMode::kSameBucket) ? ((lv / bw) * bw)
+                                                           : (lv * bw);
+          const platform::Int128 hi = lo + bw - 1;
           while (finger_lo < n_r &&
-                 static_cast<__int128>(r_sorted[finger_lo].key) < lo) {
+                 static_cast<platform::Int128>(r_sorted[finger_lo].key) < lo) {
             ++finger_lo;
           }
           while (finger_hi < n_r &&
-                 static_cast<__int128>(r_sorted[finger_hi].key) <= hi) {
+                 static_cast<platform::Int128>(r_sorted[finger_hi].key) <= hi) {
             ++finger_hi;
           }
           begin = finger_lo;
           end = finger_hi;
         } else {
           if (has_lower) {
-            const __int128 lo = lv + static_cast<__int128>(lower_off);
+            const platform::Int128 lo =
+                lv + static_cast<platform::Int128>(lower_off);
             while (finger_lo < n_r &&
-                   (lower_inc
-                        ? (static_cast<__int128>(r_sorted[finger_lo].key) < lo)
-                        : (static_cast<__int128>(r_sorted[finger_lo].key) <=
-                           lo))) {
+                   (lower_inc ? (static_cast<platform::Int128>(
+                                     r_sorted[finger_lo].key) < lo)
+                              : (static_cast<platform::Int128>(
+                                     r_sorted[finger_lo].key) <= lo))) {
               ++finger_lo;
             }
             begin = finger_lo;
           }
           if (has_upper) {
-            const __int128 hi = lv + static_cast<__int128>(upper_off);
-            while (
-                finger_hi < n_r &&
-                (upper_inc
-                     ? (static_cast<__int128>(r_sorted[finger_hi].key) <= hi)
-                     : (static_cast<__int128>(r_sorted[finger_hi].key) < hi))) {
+            const platform::Int128 hi =
+                lv + static_cast<platform::Int128>(upper_off);
+            while (finger_hi < n_r &&
+                   (upper_inc ? (static_cast<platform::Int128>(
+                                     r_sorted[finger_hi].key) <= hi)
+                              : (static_cast<platform::Int128>(
+                                     r_sorted[finger_hi].key) < hi))) {
               ++finger_hi;
             }
             end = finger_hi;
@@ -1382,26 +1385,26 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
         }
       }
       if (!cache_hit) {
-        const auto lv = static_cast<__int128>(raw_key);
-        const auto r_min = static_cast<__int128>(r_sorted.front().key);
-        const auto r_max = static_cast<__int128>(r_sorted.back().key);
+        const auto lv = static_cast<platform::Int128>(raw_key);
+        const auto r_min = static_cast<platform::Int128>(r_sorted.front().key);
+        const auto r_max = static_cast<platform::Int128>(r_sorted.back().key);
         size_t begin = 0;
         size_t end = n_r;
         bool pruned = false;
         if (bucket_mode != BucketJoinMode::kNone) {
-          const auto bw = static_cast<__int128>(bucket_width);
-          const __int128 lo = (bucket_mode == BucketJoinMode::kSameBucket)
-                                  ? ((lv / bw) * bw)
-                                  : (lv * bw);
-          const __int128 hi = lo + bw - 1;
+          const auto bw = static_cast<platform::Int128>(bucket_width);
+          const platform::Int128 lo =
+              (bucket_mode == BucketJoinMode::kSameBucket) ? ((lv / bw) * bw)
+                                                           : (lv * bw);
+          const platform::Int128 hi = lo + bw - 1;
           if (r_max < lo || r_min > hi) {
             pruned = true;
           } else {
             if (r_min < lo) {
               const auto it = std::lower_bound(
                   r_sorted.begin(), r_sorted.end(), lo,
-                  [](const PostingEntry& e, __int128 bound) {
-                    return static_cast<__int128>(e.key) < bound;
+                  [](const PostingEntry& e, platform::Int128 bound) {
+                    return static_cast<platform::Int128>(e.key) < bound;
                   });
               begin = static_cast<size_t>(it - r_sorted.begin());
             }
@@ -1409,37 +1412,39 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
               const auto it = std::lower_bound(
                   r_sorted.begin() + static_cast<std::ptrdiff_t>(begin),
                   r_sorted.end(), hi,
-                  [](const PostingEntry& e, __int128 bound) {
-                    return static_cast<__int128>(e.key) <= bound;
+                  [](const PostingEntry& e, platform::Int128 bound) {
+                    return static_cast<platform::Int128>(e.key) <= bound;
                   });
               end = static_cast<size_t>(it - r_sorted.begin());
             }
           }
         } else {
           if (has_lower) {
-            const __int128 lo = lv + static_cast<__int128>(lower_off);
+            const platform::Int128 lo =
+                lv + static_cast<platform::Int128>(lower_off);
             if (lower_inc ? (r_max < lo) : (r_max <= lo)) {
               pruned = true;
             } else if (lower_inc ? (r_min < lo) : (r_min <= lo)) {
               const auto it = std::lower_bound(
                   r_sorted.begin(), r_sorted.end(), lo,
-                  [lower_inc](const PostingEntry& e, __int128 bound) {
-                    const auto kv = static_cast<__int128>(e.key);
+                  [lower_inc](const PostingEntry& e, platform::Int128 bound) {
+                    const auto kv = static_cast<platform::Int128>(e.key);
                     return lower_inc ? (kv < bound) : (kv <= bound);
                   });
               begin = static_cast<size_t>(it - r_sorted.begin());
             }
           }
           if (!pruned && has_upper) {
-            const __int128 hi = lv + static_cast<__int128>(upper_off);
+            const platform::Int128 hi =
+                lv + static_cast<platform::Int128>(upper_off);
             if (upper_inc ? (r_min > hi) : (r_min >= hi)) {
               pruned = true;
             } else if (upper_inc ? (r_max > hi) : (r_max >= hi)) {
               const auto it = std::lower_bound(
                   r_sorted.begin() + static_cast<std::ptrdiff_t>(begin),
                   r_sorted.end(), hi,
-                  [upper_inc](const PostingEntry& e, __int128 bound) {
-                    const auto kv = static_cast<__int128>(e.key);
+                  [upper_inc](const PostingEntry& e, platform::Int128 bound) {
+                    const auto kv = static_cast<platform::Int128>(e.key);
                     return upper_inc ? (kv <= bound) : (kv < bound);
                   });
               end = static_cast<size_t>(it - r_sorted.begin());
@@ -1453,13 +1458,15 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
             // Annulus.TwoSlices: split [begin, end) around excluded hole
             // [lv - hole_radius, lv + hole_radius] (when hole_inc) or
             // (lv - hole_radius, lv + hole_radius) (when !hole_inc).
-            const __int128 h_lo = lv - static_cast<__int128>(hole_radius);
-            const __int128 h_hi = lv + static_cast<__int128>(hole_radius);
+            const platform::Int128 h_lo =
+                lv - static_cast<platform::Int128>(hole_radius);
+            const platform::Int128 h_hi =
+                lv + static_cast<platform::Int128>(hole_radius);
             const auto it_left = std::lower_bound(
                 r_sorted.begin() + static_cast<std::ptrdiff_t>(begin),
                 r_sorted.begin() + static_cast<std::ptrdiff_t>(end), h_lo,
-                [hole_inc](const PostingEntry& e, __int128 bound) {
-                  const auto kv = static_cast<__int128>(e.key);
+                [hole_inc](const PostingEntry& e, platform::Int128 bound) {
+                  const auto kv = static_cast<platform::Int128>(e.key);
                   return hole_inc ? (kv < bound) : (kv <= bound);
                 });
             const auto left_end =
@@ -1470,8 +1477,8 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
             const auto it_right = std::lower_bound(
                 r_sorted.begin() + static_cast<std::ptrdiff_t>(left_end),
                 r_sorted.begin() + static_cast<std::ptrdiff_t>(end), h_hi,
-                [hole_inc](const PostingEntry& e, __int128 bound) {
-                  const auto kv = static_cast<__int128>(e.key);
+                [hole_inc](const PostingEntry& e, platform::Int128 bound) {
+                  const auto kv = static_cast<platform::Int128>(e.key);
                   return hole_inc ? (kv <= bound) : (kv < bound);
                 });
             const auto right_beg =
@@ -1512,8 +1519,8 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
         case AggItem::Kind::kSumLeftInt:
           if (!lr[item.col].IsNull()) {
             item.int_sum_acc +=
-                static_cast<__int128>(left_mult) *
-                static_cast<__int128>(lr[item.col].value.int_value);
+                static_cast<platform::Int128>(left_mult) *
+                static_cast<platform::Int128>(lr[item.col].value.int_value);
             item.has_value = true;
           }
           break;
@@ -1567,9 +1574,9 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
 
   // Materialize single output row with exact SQL overflow checks.
   constexpr auto kMinI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::min());
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
   constexpr auto kMaxI64 =
-      static_cast<__int128>(std::numeric_limits<int64_t>::max());
+      static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
   Relation out(context.execution_runtime());
   std::vector<Column> out_cols;
   std::vector<Value> out_vals;

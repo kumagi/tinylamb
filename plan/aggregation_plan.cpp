@@ -17,7 +17,9 @@
 #include "plan/aggregation_plan.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -182,10 +184,14 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
         input_rows == 0
             ? estimated_groups_
             : std::min(estimated_groups_, static_cast<double>(input_rows));
-    // estimated_groups_ may be +inf (unmeasured stats); casting a non-finite
-    // double to size_t is UB, so saturate like RowEstimate does.
-    rows = std::isfinite(capped) ? static_cast<size_t>(capped)
-                                 : std::numeric_limits<size_t>::max();
+    // estimated_groups_ may be +inf or exceed SIZE_MAX (static_cast<double>(
+    // SIZE_MAX) rounds up to 2^64); casting >= 2^64 to size_t is UB, so
+    // saturate.
+    constexpr double kSizeMaxUpperBound =
+        static_cast<double>(std::numeric_limits<size_t>::max());
+    rows = (!std::isfinite(capped) || capped >= kSizeMaxUpperBound)
+               ? std::numeric_limits<size_t>::max()
+               : static_cast<size_t>(capped);
   }
   if (rows == 0 && group_keys_.empty()) {
     rows = 1;
@@ -284,6 +290,9 @@ Schema AggregationPlan::GenerateSchema() const {
             // output schema from the value the executor produces.
             type = ValueType::kDate;
             break;
+          case TypeTag::kArray:
+            type = ValueType::kArray;
+            break;
           default:
             type = ValueType::kInt64;
             break;
@@ -318,6 +327,9 @@ Schema AggregationPlan::GenerateSchema() const {
             break;
           case TypeTag::kDate:
             type = ValueType::kDate;
+            break;
+          case TypeTag::kArray:
+            type = ValueType::kArray;
             break;
           default:
             break;
@@ -370,6 +382,9 @@ bool AggregationPlan::InstallParameterSlots(
 }
 
 Collation AggregationPlan::OrderCollation() const {
+  if (strategy_ == AggregationStrategy::kHash) {
+    return Collation::kNone;
+  }
   // A shape that delivers an order compares its group keys left to right, so
   // the delivered ordering is case-insensitive as soon as one key asks for it
   // -- the same rule a SortPlan reports. Without keys there is no order at all.

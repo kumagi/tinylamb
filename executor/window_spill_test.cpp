@@ -175,19 +175,17 @@ TEST_F(WindowSpillTest, MixedTypeOrderKeysFollowOrderByRanking) {
   // CASE WHEN k < 10 THEN k ELSE s END: INT64 keys for one group, VARCHAR
   // keys for the other, physically interleaved.
   std::vector<Row> rows{
-      Row({Value(1), Value("z")}),  Row({Value(50), Value("a")}),
-      Row({Value(2), Value("y")}),  Row({Value(51), Value("b")}),
-      Row({Value(3), Value("x")}),  Row({Value(52), Value("c")})};
+      Row({Value(1), Value("z")}), Row({Value(50), Value("a")}),
+      Row({Value(2), Value("y")}), Row({Value(51), Value("b")}),
+      Row({Value(3), Value("x")}), Row({Value(52), Value("c")})};
   WindowFunctionCallExpression rank;
   rank.function = "ROW_NUMBER";
-  rank.order_by = {
-      {.expression =
-           CaseExpressionExp(
-               {{BinaryExpressionExp(ColumnValueExp("k"),
-                                     BinaryOperation::kLessThan,
-                                     ConstantValueExp(Value(int64_t{10}))),
-                 ColumnValueExp("k")}},
-               ColumnValueExp("s"))}};
+  rank.order_by = {{.expression = CaseExpressionExp(
+                        {{BinaryExpressionExp(
+                              ColumnValueExp("k"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{10}))),
+                          ColumnValueExp("k")}},
+                        ColumnValueExp("s"))}};
   std::vector<Value> result;
   ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, rank, rows, schema,
                                                 nullptr, {}, &result),
@@ -320,8 +318,9 @@ TEST_F(WindowSpillTest, BothShapesRejectAnOutputSchemaNarrowerThanTheCalls) {
     SCOPED_TRACE(spill);
     auto window = std::make_shared<WindowExecutor>(
         *context_, std::make_shared<ValuesExecutor>(InputRows()), Schema(),
-        outputs, WindowExecutor::Options{.memory_budget_bytes = spill ? 1U : 0U,
-                                         .spill_partition_count = 4});
+        outputs,
+        WindowExecutor::Options{.memory_budget_bytes = spill ? 1U : 0U,
+                                .spill_partition_count = 4});
     EXPECT_EQ(window->SpillEnabled(), spill);
     DataChunk output;
     EXPECT_EQ(window->NextBatch(&output), 0U);

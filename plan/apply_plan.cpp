@@ -36,7 +36,8 @@ size_t EstimatedRows(const Plan& child, JoinKind kind) {
   constexpr size_t kMaxRows = std::numeric_limits<size_t>::max();
   const size_t multiplier = ApplyPlan::RowsPerOuterRowEstimate(kind);
   const size_t child_rows = child ? child->EmitRowCount() : 1;
-  return child_rows > kMaxRows / multiplier ? kMaxRows : child_rows * multiplier;
+  return child_rows > kMaxRows / multiplier ? kMaxRows
+                                            : child_rows * multiplier;
 }
 
 Schema BuildApplySchema(const Plan& child, const Plan& inner_child,

@@ -97,6 +97,9 @@ ParallelIndexScan::ParallelIndexScan(
   tail.end_key = end_key;
   tail.exclusive_end = false;
   morsels_.push_back(std::move(tail));
+  if (!ascending_) {
+    std::reverse(morsels_.begin(), morsels_.end());
+  }
   morsel_chunk_.resize(morsels_.size());
   morsels_done_.assign(morsels_.size(), false);
   worker_count_ = std::min(std::max<size_t>(1, worker_count),
@@ -197,6 +200,9 @@ void ParallelIndexScan::RunWorker(size_t batch_size, size_t worker_index) {
         for (size_t i = 0; i < batch.Size(); ++i) {
           Row row = batch.RowAt(i);
           if (morsel.exclusive_end && KeyEqualsBoundary(row, morsel.end_key)) {
+            if (!ascending_) {
+              continue;
+            }
             reached_boundary = true;
             break;
           }

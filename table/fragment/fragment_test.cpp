@@ -475,5 +475,374 @@ TEST_F(FragmentAuditTest, TopKFastPathUsesArtifactSchema) {
   EXPECT_TRUE(result.Value().top_k.empty());
 }
 
+TEST_F(FragmentAuditTest,
+       RejectsUnsupportedAggregateOrResidualCombinedWithTerminalOp) {
+  auto artifacts = Artifacts();
+  Fragment wasm_distinct;
+  wasm_distinct.aggregate = Aggregate{
+      .kind = AggregateKind::kApproxCountDistinct, .col = 1, .terms = {}};
+
+  const CostReport est = Estimate(Runtime::kWasm, {artifacts[0]}, wasm_distinct);
+  const StatusOr<ExecResult> exec =
+      Execute(Runtime::kWasm, {artifacts[0]}, wasm_distinct, schema_);
+
+  EXPECT_EQ(est.coverage, Coverage::kNone);
+  ASSERT_TRUE(exec.HasValue());
+  EXPECT_TRUE(exec.Value().rejected);
+  EXPECT_EQ(exec.Value().coverage, Coverage::kNone);
+  EXPECT_EQ(exec.Value().status.GetCode(), StatusCode::kNotImplemented);
+
+  Fragment residual_limit;
+  residual_limit.conjuncts.push_back({.kind = ConjunctKind::kCompare,
+                                      .col = 0,
+                                      .op = CompareOp::kEq,
+                                      .literal_kind = LiteralKind::kDoubleBits,
+                                      .int64_literal = 0,
+                                      .bytes_literal = {},
+                                      .in_literals = {},
+                                      .bytes_literal_hi = {}});
+  residual_limit.limit_rows = 2;
+
+  EXPECT_EQ(Estimate(Runtime::kNative, {artifacts[0]}, residual_limit).coverage,
+            Coverage::kNone);
+  const StatusOr<ExecResult> res_exec =
+      Execute(Runtime::kNative, {artifacts[0]}, residual_limit, schema_);
+  ASSERT_TRUE(res_exec.HasValue());
+  EXPECT_TRUE(res_exec.Value().rejected);
+  EXPECT_EQ(res_exec.Value().coverage, Coverage::kNone);
+}
+
+TEST_F(FragmentAuditTest,
+       RejectsNullGroupKeysTopKOrProjectionAndCorruptRunsInsteadOfDropping) {
+  auto artifacts = Artifacts();
+
+  Fragment null_group;
+  null_group.group_cols = {1};
+  null_group.aggregate =
+      Aggregate{.kind = AggregateKind::kCountStar, .col = 0, .terms = {}};
+  const StatusOr<ExecResult> g_res =
+      Execute(Runtime::kNative, {artifacts[0]}, null_group, schema_);
+  ASSERT_TRUE(g_res.HasValue());
+  EXPECT_TRUE(g_res.Value().rejected);
+
+  Fragment null_topk;
+  null_topk.top_k = TopKSpec{.col = 1, .k = 2, .descending = true};
+  const StatusOr<ExecResult> t_res =
+      Execute(Runtime::kNative, {artifacts[0]}, null_topk, schema_);
+  ASSERT_TRUE(t_res.HasValue());
+  EXPECT_TRUE(t_res.Value().rejected);
+
+  Fragment null_proj;
+  null_proj.projection = {1};
+  const StatusOr<ExecResult> p_res =
+      Execute(Runtime::kNative, {artifacts[0]}, null_proj, schema_);
+  ASSERT_TRUE(p_res.HasValue());
+  EXPECT_TRUE(p_res.Value().rejected);
+
+  const SortedRun bad_run({0, 0, 0, 10}, {SortedRun::Entry(0, 0, false)}, 1);
+  ArtifactRef bad_art{.kind = ArtifactRef::Kind::kRun,
+                      .run = &bad_run,
+                      .generation = 1,
+                      .schema = &schema_};
+  Fragment scan_frag;
+  const StatusOr<ExecResult> bad_exec =
+      Execute(Runtime::kNative, {bad_art}, scan_frag, schema_);
+  const StatusOr<KeyValueRows> bad_kv =
+      MaterializeKeyValue(Runtime::kNative, {bad_art}, scan_frag, schema_, 1);
+
+  ASSERT_TRUE(bad_exec.HasValue());
+  EXPECT_TRUE(bad_exec.Value().rejected);
+  EXPECT_EQ(bad_exec.Value().status.GetCode(), StatusCode::kCorruption);
+  EXPECT_FALSE(bad_kv.HasValue());
+  EXPECT_EQ(bad_kv.GetStatus().GetCode(), StatusCode::kCorruption);
+}
+
+TEST_F(FragmentAuditTest,
+       QuoteAndDedupHonorLiteralKindNonModeStatsAndArtifactGeneration) {
+  PaxChunk::Footer footer;
+  footer.row_group_count = 1;
+  footer.column_count = 3;
+  footer.row_counts = {4};
+  footer.column_offsets = {0, 8, 16, 24};
+  footer.encodings = {0, 0, 0};
+  footer.params = {0, 0, 0};
+  footer.ext_stats_present = true;
+  footer.col_mins = {1, 0, 0};
+  footer.col_maxs = {10, 5, 0};
+  footer.col_modes = {5, 5, 0};
+  PaxChunk chunk(std::vector<char>(32, 0), std::move(footer));
+  ArtifactRef art{.kind = ArtifactRef::Kind::kChunk,
+                  .chunk = &chunk,
+                  .schema = &schema_};
+
+  Conjunct str_eq{.kind = ConjunctKind::kCompare,
+                  .col = 2,
+                  .op = CompareOp::kEq,
+                  .literal_kind = LiteralKind::kBytes,
+                  .int64_literal = 0,
+                  .bytes_literal = "zero",
+                  .in_literals = {},
+                  .bytes_literal_hi = {}};
+  Conjunct mode_eq{.kind = ConjunctKind::kCompare,
+                   .col = 0,
+                   .op = CompareOp::kEq,
+                   .literal_kind = LiteralKind::kInt64,
+                   .int64_literal = 5,
+                   .bytes_literal = {},
+                   .in_literals = {},
+                   .bytes_literal_hi = {}};
+  const std::vector<ConjunctQuote> quotes =
+      Quote(Runtime::kNative, {art}, {str_eq, mode_eq});
+
+  ASSERT_EQ(quotes.size(), 2U);
+  EXPECT_NE(quotes[0].klass, QuoteClass::kMetadata);
+  EXPECT_NE(quotes[1].klass, QuoteClass::kMetadata);
+
+  const SortedRun old_run =
+      fuzz::MakeRun({Row({Value(1), Value(10), Value("old")})}, schema_, 1);
+  const SortedRun new_run =
+      fuzz::MakeRun({Row({Value(1), Value(99), Value("new")})}, schema_, 1);
+  const std::vector<ArtifactRef> gen_arts{
+      {.kind = ArtifactRef::Kind::kRun,
+       .run = &old_run,
+       .generation = 1,
+       .schema = &schema_},
+      {.kind = ArtifactRef::Kind::kRun,
+       .run = &new_run,
+       .generation = 2,
+       .schema = &schema_}};
+  Fragment agg_frag;
+  agg_frag.aggregate =
+      Aggregate{.kind = AggregateKind::kSum, .col = 1, .terms = {}};
+
+  const StatusOr<ExecResult> res =
+      Execute(Runtime::kNative, gen_arts, agg_frag, schema_);
+
+  ASSERT_TRUE(res.HasValue());
+  EXPECT_EQ(res.Value().scalar_value, 99);
+}
+
+TEST_F(FragmentAuditTest, EstimateAndMultiColumnProjectionCoverArtifactKinds) {
+  auto artifacts = Artifacts();
+  Fragment range_proj;
+  range_proj.access = AccessMode::kKeyRange;
+  range_proj.range_lo = 2;
+  range_proj.range_hi = 3;
+  range_proj.projection = {0, 1};
+  range_proj.limit_rows = 1;
+
+  const CostReport est_all = Estimate(Runtime::kNative, artifacts, range_proj);
+  const StatusOr<ExecResult> exec =
+      Execute(Runtime::kNative, {artifacts[0]}, range_proj, schema_);
+
+  EXPECT_EQ(est_all.coverage, Coverage::kFull);
+  EXPECT_EQ(est_all.output_rows, 1U);
+  ASSERT_TRUE(exec.HasValue());
+  EXPECT_EQ(exec.Value().projected_width, 2U);
+  EXPECT_EQ(exec.Value().output_rows, 1U);
+
+  Fragment point_frag;
+  point_frag.access = AccessMode::kPoint;
+  point_frag.point_key = 3;
+  point_frag.top_k = TopKSpec{.col = 0, .k = 1, .descending = false};
+  const CostReport point_est = Estimate(Runtime::kNative, artifacts, point_frag);
+  EXPECT_EQ(point_est.coverage, Coverage::kFull);
+  EXPECT_EQ(point_est.output_kind, OutputKind::kTopK);
+}
+
+TEST_F(FragmentAuditTest,
+       CoversComparisonsVarcharRangesNullChecksAggregatesAndEstimate) {
+  auto artifacts = Artifacts();
+  ASSERT_EQ(artifacts.size(), 3U);
+
+  const Schema mixed("m", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64),
+                           Column("s", ValueType::kVarChar)});
+  const std::vector<Row> rows{
+      Row({Value(1), Value(10), Value("alpha")}),
+      Row({Value(2), Value(), Value("beta")}),
+      Row({Value(3), Value(30), Value("prefix_x")}),
+      Row({Value(4), Value(40), Value()}),
+  };
+  const SortedRun run = fuzz::MakeRun(rows, mixed, 1);
+  auto chunk_or = PaxChunk::BuildFromSortedRun(run, mixed, false);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = std::move(chunk_or.Value());
+  MemTable memtable(mixed);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    ASSERT_EQ(memtable.Put(rows[i]), Status::kSuccess);
+  }
+  auto mem_rows = memtable.Snapshot();
+  for (size_t i = 0; i < mem_rows.size(); ++i) {
+    mem_rows[i].second.version = static_cast<txn_id_t>(i + 1);
+  }
+  const std::vector<ArtifactRef> mixed_arts{
+      {.kind = ArtifactRef::Kind::kChunk, .chunk = &chunk, .schema = &mixed},
+      {.kind = ArtifactRef::Kind::kRun, .run = &run, .schema = &mixed},
+      {.kind = ArtifactRef::Kind::kMemSnapshot,
+       .mem_rows = &mem_rows,
+       .schema = &mixed},
+  };
+
+  for (const CompareOp op : {CompareOp::kEq, CompareOp::kNe, CompareOp::kLt,
+                             CompareOp::kLe, CompareOp::kGt, CompareOp::kGe}) {
+    Fragment int_cmp;
+    Conjunct c;
+    c.kind = ConjunctKind::kCompare;
+    c.col = 1;
+    c.op = op;
+    c.literal_kind = LiteralKind::kInt64;
+    c.int64_literal = 30;
+    int_cmp.conjuncts.push_back(std::move(c));
+    Aggregate agg;
+    agg.kind = AggregateKind::kCountCol;
+    agg.col = 1;
+    int_cmp.aggregate = std::move(agg);
+    const CostReport rep = Estimate(Runtime::kNative, mixed_arts, int_cmp);
+    EXPECT_EQ(rep.coverage, Coverage::kFull);
+    for (const ArtifactRef& art : mixed_arts) {
+      const StatusOr<ExecResult> res =
+          Execute(Runtime::kNative, {art}, int_cmp, mixed);
+      ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+      EXPECT_EQ(res.Value().coverage, Coverage::kFull);
+    }
+  }
+
+  for (const CompareOp op :
+       {CompareOp::kEq, CompareOp::kNe, CompareOp::kLt, CompareOp::kLe,
+        CompareOp::kGt, CompareOp::kGe, CompareOp::kPrefix}) {
+    Fragment str_cmp;
+    Conjunct c;
+    c.kind = ConjunctKind::kCompare;
+    c.col = 2;
+    c.op = op;
+    c.literal_kind = LiteralKind::kBytes;
+    c.bytes_literal = "prefix";
+    str_cmp.conjuncts.push_back(std::move(c));
+    Aggregate agg;
+    agg.kind = AggregateKind::kCountStar;
+    str_cmp.aggregate = std::move(agg);
+    for (const ArtifactRef& art : mixed_arts) {
+      const StatusOr<ExecResult> res =
+          Execute(Runtime::kNative, {art}, str_cmp, mixed);
+      ASSERT_TRUE(res.HasValue());
+      EXPECT_EQ(res.Value().coverage, Coverage::kFull);
+    }
+  }
+
+  Fragment extreme_bounds;
+  {
+    Conjunct c1;
+    c1.kind = ConjunctKind::kCompare;
+    c1.col = 1;
+    c1.op = CompareOp::kLt;
+    c1.literal_kind = LiteralKind::kInt64;
+    c1.int64_literal = std::numeric_limits<int64_t>::min();
+    extreme_bounds.conjuncts.push_back(std::move(c1));
+    Conjunct c2;
+    c2.kind = ConjunctKind::kCompare;
+    c2.col = 1;
+    c2.op = CompareOp::kGt;
+    c2.literal_kind = LiteralKind::kInt64;
+    c2.int64_literal = std::numeric_limits<int64_t>::max();
+    extreme_bounds.conjuncts.push_back(std::move(c2));
+    Conjunct c3;
+    c3.kind = ConjunctKind::kIn;
+    c3.col = 1;
+    c3.literal_kind = LiteralKind::kInt64;
+    extreme_bounds.conjuncts.push_back(std::move(c3));
+  }
+  {
+    Aggregate agg;
+    agg.kind = AggregateKind::kCountStar;
+    extreme_bounds.aggregate = std::move(agg);
+  }
+  for (const ArtifactRef& art : mixed_arts) {
+    const StatusOr<ExecResult> empty_res =
+        Execute(Runtime::kNative, {art}, extreme_bounds, mixed);
+    ASSERT_TRUE(empty_res.HasValue());
+    EXPECT_EQ(empty_res.Value().scalar_value, 0);
+  }
+
+  Fragment null_agg;
+  {
+    Conjunct c;
+    c.kind = ConjunctKind::kIsNull;
+    c.col = 1;
+    c.negated = false;
+    null_agg.conjuncts.push_back(std::move(c));
+    Aggregate agg;
+    agg.kind = AggregateKind::kCountStar;
+    null_agg.aggregate = std::move(agg);
+  }
+  for (const ArtifactRef& art : mixed_arts) {
+    const StatusOr<ExecResult> res =
+        Execute(Runtime::kNative, {art}, null_agg, mixed);
+    ASSERT_TRUE(res.HasValue());
+    EXPECT_EQ(res.Value().scalar_count, 1U);
+  }
+
+  Fragment not_null_min;
+  {
+    Conjunct c;
+    c.kind = ConjunctKind::kIsNull;
+    c.col = 1;
+    c.negated = true;
+    not_null_min.conjuncts.push_back(std::move(c));
+    Aggregate agg;
+    agg.kind = AggregateKind::kMin;
+    agg.col = 1;
+    not_null_min.aggregate = std::move(agg);
+  }
+  for (const ArtifactRef& art : mixed_arts) {
+    const StatusOr<ExecResult> res =
+        Execute(Runtime::kNative, {art}, not_null_min, mixed);
+    ASSERT_TRUE(res.HasValue());
+    EXPECT_EQ(res.Value().scalar_value, 10);
+  }
+
+  Fragment max_frag;
+  {
+    Aggregate agg;
+    agg.kind = AggregateKind::kMax;
+    agg.col = 1;
+    max_frag.aggregate = std::move(agg);
+  }
+  Fragment acd_frag;
+  {
+    Aggregate agg;
+    agg.kind = AggregateKind::kApproxCountDistinct;
+    agg.col = 1;
+    acd_frag.aggregate = std::move(agg);
+  }
+  Fragment kv_frag;
+  kv_frag.access = AccessMode::kKeyRange;
+  kv_frag.range_lo = 1;
+  kv_frag.range_hi = 3;
+  kv_frag.projection = {0, 1};
+  for (const ArtifactRef& art : mixed_arts) {
+    EXPECT_EQ(
+        Execute(Runtime::kNative, {art}, max_frag, mixed).Value().scalar_value,
+        40);
+    EXPECT_GE(
+        Execute(Runtime::kNative, {art}, acd_frag, mixed).Value().scalar_count,
+        1U);
+    const auto kv =
+        MaterializeKeyValue(Runtime::kNative, {art}, kv_frag, mixed, 1);
+    ASSERT_TRUE(kv.HasValue());
+    EXPECT_EQ(kv.Value().keys.size(), 3U);
+  }
+
+  Fragment mvcc_bound;
+  mvcc_bound.read_version = 2;
+  {
+    Aggregate agg;
+    agg.kind = AggregateKind::kCountStar;
+    mvcc_bound.aggregate = std::move(agg);
+  }
+  const CostReport mvcc_est = Estimate(Runtime::kNative, mixed_arts, mvcc_bound);
+  EXPECT_EQ(mvcc_est.coverage, Coverage::kFull);
+}
+
 }  // namespace
 }  // namespace tinylamb

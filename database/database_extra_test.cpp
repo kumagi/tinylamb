@@ -48,6 +48,7 @@
 #include "common/test_util.hpp"
 #include "common/unwind_guard.hpp"
 #include "database/database.hpp"
+#include "database/database_files.hpp"
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
@@ -682,6 +683,635 @@ TEST_F(DatabaseExtraTest,
     ASSERT_EQ(rows.size(), 1U);
     EXPECT_EQ(rows[0][0], Value(int64_t{0}));
     ASSERT_SUCCESS(verify.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       AbortedCreateTableRestoresIncarnationAndIsolatesViewsAndStats) {
+  const Schema s1("rebind_tbl", {Column("k", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(ctx, s1).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  std::shared_ptr<TableIncarnation> original_inc;
+  {
+    TransactionContext reader = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(reader, "rebind_tbl"));
+    original_inc = tbl.IncarnationState();
+    ASSERT_SUCCESS(reader.PreCommit());
+  }
+
+  // Rolling back DROP TABLE + CREATE TABLE must restore the original
+  // incarnation binding rather than leaving the aborted CreateTable's object.
+  {
+    TransactionContext txn = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(txn, "rebind_tbl"));
+    const Schema s2("rebind_tbl", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(txn, s2).GetStatus());
+    ASSERT_SUCCESS(txn.Abort());
+  }
+  {
+    TransactionContext reader = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(reader, "rebind_tbl"));
+    EXPECT_EQ(tbl.IncarnationState(), original_inc);
+    EXPECT_EQ(tbl.GetSchema().ColumnCount(), 1U);
+    EXPECT_TRUE(db_->IsCurrentIncarnation("rebind_tbl", original_inc));
+    ASSERT_SUCCESS(reader.PreCommit());
+  }
+
+  // Uncommitted views, functions, and dirty statistics must not leak across
+  // same-snapshot transactions via Read() or ThreadStatsCache.
+  {
+    TransactionContext writer = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->PutViewDefinition(writer, "uncommitted_v", "SELECT 1", false));
+    ASSERT_SUCCESS(db_->PutMaterializedViewDefinition(writer, "uncommitted_mv",
+                                                      "SELECT 2"));
+    ASSERT_SUCCESS(
+        db_->GetOrAddFunction(writer, "uncommitted_fn", 1).GetStatus());
+    TableStatistics dirty_stats(s1);
+    dirty_stats.Assign(777, {ColumnStats(ValueType::kInt64)}, 0);
+    ASSERT_SUCCESS(db_->UpdateStatistics(writer, "rebind_tbl", dirty_stats));
+
+    TransactionContext peer = db_->BeginReadOnlyContext();
+    EXPECT_EQ(db_->GetViewDefinition(peer, "uncommitted_v").GetStatus(),
+              Status::kNotExists);
+    EXPECT_EQ(
+        db_->GetMaterializedViewDefinition(peer, "uncommitted_mv").GetStatus(),
+        Status::kNotExists);
+    const auto list = db_->ListViewDefinitions(peer);
+    ASSERT_TRUE(list.HasValue());
+    EXPECT_TRUE(list.Value().empty());
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, peer_stats,
+                          db_->GetStatistics(peer, "rebind_tbl"));
+    EXPECT_EQ(peer_stats.Rows(), 0U);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, writer_stats,
+                          writer.GetStats("rebind_tbl"));
+    EXPECT_EQ(writer_stats->Rows(), 777U);
+
+    ASSERT_SUCCESS(peer.PreCommit());
+    ASSERT_SUCCESS(writer.Abort());
+  }
+}
+
+TEST_F(DatabaseExtraTest, CompactAllTablesToTlcsRenameAndRecoveryEnvPaths) {
+  SqlEngine engine(*db_);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "CREATE TABLE compact_a (k INT64, v INT64);"));
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx, "CREATE INDEX idx_a ON compact_a (v);"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "INSERT INTO compact_a VALUES (1, 10), (2, 20);"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "CREATE TABLE compact_b (k INT64, s VARCHAR);"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "INSERT INTO compact_b VALUES (3, 'hello');"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSERT_SUCCESS(db_->CompactAllTablesToTlcs());
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    EXPECT_EQ(db_->RenameTable(ctx, "compact_a", ""), Status::kInvalidArgument);
+    EXPECT_EQ(db_->RenameTable(ctx, "compact_a", "COMPACT_A"),
+              Status::kSuccess);
+    EXPECT_EQ(db_->RenameTable(ctx, "compact_a", "compact_b"),
+              Status::kAlreadyExists);
+    ASSERT_SUCCESS(db_->RenameTable(ctx, "compact_b", "compact_c"));
+    ASSERT_SUCCESS(db_->RenameColumn(ctx, "compact_c", "s", "label"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "compact_a"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext check = db_->BeginReadOnlyContext();
+    std::vector<Row> rows;
+    ASSERT_TRUE(RunStatement(&engine, &check,
+                             "SELECT k, v FROM compact_a ORDER BY k;", &rows));
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    std::vector<Row> renamed;
+    ASSERT_TRUE(RunStatement(&engine, &check, "SELECT k, label FROM compact_c;",
+                             &renamed));
+    ASSERT_EQ(renamed.size(), 1U);
+    EXPECT_EQ(renamed[0][1], Value("hello"));
+    ASSERT_SUCCESS(check.PreCommit());
+  }
+
+  const char* prev =
+      ::tinylamb::platform::GetEnv("TINYLAMB_CHECKPOINT_SECONDS");
+  const std::optional<std::string> saved =
+      prev == nullptr ? std::nullopt : std::optional<std::string>(prev);
+  const UnwindGuard restore_env([&] {
+    if (saved) {
+      (void)platform::SetEnv("TINYLAMB_CHECKPOINT_SECONDS", saved->c_str(), 1);
+    } else {
+      (void)platform::UnsetEnv("TINYLAMB_CHECKPOINT_SECONDS");
+    }
+  });
+  for (const char* setting : {"-5", "not_a_number", "0"}) {
+    ASSERT_EQ(platform::SetEnv("TINYLAMB_CHECKPOINT_SECONDS", setting, 1), 0);
+    const std::string env_db = "db_extra_ckpt-" + RandomString();
+    auto db_or = Database::Create(env_db);
+    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+    EXPECT_SUCCESS(db_or.Value()->TryDeleteAll());
+  }
+
+  const std::string corrupt_base = "db_extra_emptywal-" + RandomString();
+  {
+    std::ofstream db_out(corrupt_base + ".db", std::ios::binary);
+    db_out << "nonempty-page-header";
+    std::ofstream log_out(corrupt_base + ".log", std::ios::binary);
+  }
+  const StatusOr<std::unique_ptr<Database>> corrupt_res =
+      Database::Create(corrupt_base);
+  EXPECT_FALSE(corrupt_res.HasValue());
+  EXPECT_EQ(corrupt_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  const std::string scratch_base = "db_extra_cleanup-" + RandomString();
+  {
+    std::ofstream f1(scratch_base + ".db.tmp");
+    std::ofstream f2(scratch_base + ".blocks.0");
+    std::ofstream f3(scratch_base + ".log.1");
+    f1 << "x";
+    f2 << "y";
+    f3 << "z";
+  }
+  database_files::RegisterCreated(scratch_base);
+  Database::RemoveCreatedDatabaseFiles(
+      std::unordered_set<std::string>{prefix_});
+  EXPECT_FALSE(std::filesystem::exists(scratch_base + ".db.tmp"));
+  EXPECT_FALSE(std::filesystem::exists(scratch_base + ".log.1"));
+  EXPECT_TRUE(database_files::RemoveWalSegmentFiles(scratch_base + ".log"));
+  EXPECT_TRUE(database_files::RemoveCompanionStorageFiles(scratch_base));
+}
+
+TEST_F(DatabaseExtraTest, TransactionContextStandaloneAndCatalogReaderPaths) {
+  Transaction no_cat_txn = db_->BeginContext().txn_;
+  (void)no_cat_txn.Abort();
+
+  const std::string tbl_name = "StandaloneTbl";
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(ctx,
+                         Schema(tbl_name, {Column("id", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db_->BeginContext();
+  EXPECT_EQ(ctx.execution_runtime(), nullptr);
+  {
+    auto* fake_rt =
+        reinterpret_cast<relational_detail::ExecutionRuntime*>(uintptr_t{1});
+    TransactionContext::ScopedRuntimeOverride override_guard(ctx, fake_rt);
+    EXPECT_EQ(ctx.execution_runtime(), fake_rt);
+  }
+  EXPECT_EQ(ctx.execution_runtime(), nullptr);
+  EXPECT_TRUE(ctx.TableExists(tbl_name).Value());
+  ASSERT_TRUE(ctx.GetTable(tbl_name).HasValue());
+  EXPECT_TRUE(ctx.TableExists(tbl_name).Value());
+  ASSERT_TRUE(ctx.GetStats(tbl_name).HasValue());
+
+  CatalogReader& reader = *db_;
+  EXPECT_EQ(reader.CatalogEpoch(), db_->SchemaEpoch());
+  EXPECT_NE(reader.CatalogInstanceId(), 0U);
+  EXPECT_TRUE(reader.TableExists(ctx, tbl_name).Value());
+  EXPECT_TRUE(reader.GetTable(ctx, tbl_name).HasValue());
+  EXPECT_TRUE(reader.GetStatistics(ctx, tbl_name).HasValue());
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext dirty_lhs = db_->BeginContext();
+  ASSERT_SUCCESS(
+      db_->PutViewDefinition(dirty_lhs, "dirty_move_view", "SELECT 1", false));
+  const uint64_t epoch_before_move = db_->SchemaEpoch();
+  TransactionContext fresh_rhs = db_->BeginReadOnlyContext();
+  dirty_lhs = std::move(fresh_rhs);
+  EXPECT_GT(db_->SchemaEpoch(), epoch_before_move);
+  ASSERT_SUCCESS(dirty_lhs.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, ViewSqlTokenizerStorageEnvAndCatalogLifecyclePaths) {
+  struct EnvGuard {
+    const char* name;
+    std::optional<std::string> prev;
+    explicit EnvGuard(const char* n, const char* v) : name(n) {
+      if (const char* cur = ::tinylamb::platform::GetEnv(n)) {
+        prev = cur;
+      }
+      if (v != nullptr) {
+        ::tinylamb::platform::SetEnv(n, v, 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(n);
+      }
+    }
+    EnvGuard(const EnvGuard&) = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        ::tinylamb::platform::SetEnv(name, prev->c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(name);
+      }
+    }
+  };
+
+  for (const char* seg_val : {"-1", "+10", " 10", "bad", "128", "1048576"}) {
+    EnvGuard seg_guard("TINYLAMB_LOG_SEGMENT_BYTES", seg_val);
+    EnvGuard ckpt_guard("TINYLAMB_CHECKPOINT_SECONDS", "0");
+    EnvGuard tlcs_guard("TINYLAMB_AUTO_TLCS", "off");
+    const std::string p = "db_extra_seg-" + RandomString();
+    auto ps_or = PageStorage::Create(p, 1, false);
+    ASSERT_TRUE(ps_or.HasValue()) << ps_or.GetStatus();
+    auto& ps = *ps_or.Value();
+    EXPECT_EQ(ps.DBName(), p + ".db");
+    EXPECT_EQ(ps.LogName(), p + ".log");
+    EXPECT_EQ(ps.MasterRecordName(), p + ".last_checkpoint");
+    std::ostringstream oss;
+    oss << ps;
+    EXPECT_FALSE(oss.str().empty());
+    Transaction ro = ps.BeginReadOnly();
+    ASSERT_SUCCESS(ro.PreCommit());
+    ps_or.Value().reset();
+    EXPECT_TRUE(database_files::RemoveWalSegmentFiles(p + ".log"));
+    EXPECT_TRUE(database_files::RemoveCompanionStorageFiles(p + ".db"));
+    std::error_code ec;
+    std::filesystem::remove(p + ".db", ec);
+    std::filesystem::remove(p + ".log", ec);
+    std::filesystem::remove(p + ".last_checkpoint", ec);
+  }
+
+  SqlEngine engine(*db_);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        engine
+            .Execute(ctx,
+                     "CREATE TABLE dep_base (id INT64, v DOUBLE, s STRING)")
+            .HasValue());
+    ASSERT_TRUE(engine.Execute(ctx, "CREATE INDEX idx_dep_v ON dep_base (v)")
+                    .HasValue());
+    ASSERT_TRUE(
+        engine
+            .Execute(ctx,
+                     "INSERT INTO dep_base VALUES (1, 1.5, 'a'), (2, 2.5, 'b')")
+            .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string rich_view_sql =
+      "/* leading comment */ WITH cte_shadow AS (SELECT id FROM dep_base) "
+      "-- line cmt ref dep_fake\n"
+      "# hash cmt ref dep_fake2\n"
+      "SELECT \"id\", `v`, 'it\\'s''dep_base' AS lit, 0x10 AS hx, 1.5e-2 AS fl "
+      "FROM `dep_base` JOIN cte_shadow USING (id) WHERE id >= 0";
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->PutViewDefinition(ctx, "v_rich_dep", rich_view_sql, false));
+    auto got = db_->GetViewDefinition(ctx, "v_rich_dep");
+    ASSERT_TRUE(got.HasValue());
+    EXPECT_EQ(got.Value(), rich_view_sql);
+    auto views = db_->ListViewDefinitions(ctx);
+    ASSERT_TRUE(views.HasValue());
+    EXPECT_FALSE(views.Value().empty());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    EXPECT_EQ(db_->RenameTable(ctx, "dep_base", "dep_blocked").GetCode(),
+              StatusCode::kConflicts);
+    EXPECT_EQ(db_->RenameColumn(ctx, "dep_base", "id", "id2").GetCode(),
+              StatusCode::kConflicts);
+    (void)ctx.Abort();
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->PutViewDefinition(ctx, "v_tmp_cov", "SELECT 1 AS c", false));
+    ASSERT_SUCCESS(
+        db_->PutViewDefinition(ctx, "v_tmp_cov", "SELECT 2 AS c", true));
+    (void)ctx.Abort();
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DeleteViewDefinition(ctx, "v_rich_dep"));
+    (void)ctx.Abort();
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DeleteViewDefinition(ctx, "v_rich_dep"));
+    auto gone = db_->GetViewDefinition(ctx, "v_rich_dep");
+    EXPECT_FALSE(gone.HasValue());
+    ASSERT_SUCCESS(db_->RenameColumn(ctx, "dep_base", "id", "id2"));
+    ASSERT_SUCCESS(db_->RenameTable(ctx, "dep_base", "dep_renamed"));
+    ASSERT_SUCCESS(db_->DropTable(ctx, "dep_renamed"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->PutMaterializedViewDefinition(ctx, "mv_cov", "SELECT 1 AS a"));
+    EXPECT_EQ(db_->GetMaterializedViewDefinition(ctx, "mv_cov").Value(),
+              "SELECT 1 AS a");
+    ASSERT_SUCCESS(db_->DeleteMaterializedViewDefinition(ctx, "mv_cov"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        engine.Execute(ctx, "CREATE TABLE tlcs_reopen_cov (id INT64, s STRING)")
+            .HasValue());
+    const std::string payload(300, 't');
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_TRUE(engine
+                      .Execute(ctx, "INSERT INTO tlcs_reopen_cov VALUES (" +
+                                        std::to_string(i) + ", '" + payload +
+                                        "')")
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_reopen_cov", true, true));
+    // Re-compacting an unchanged table exercises the up-to-date fast return.
+    ASSERT_SUCCESS(
+        db_->CompactTableToTlcs(ctx, "tlcs_reopen_cov", false, false));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  EXPECT_GE(db_->CacheHits() + db_->CacheMisses() + db_->PinnedPageCount(),
+            uint64_t{0});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        engine.Execute(ctx, "CREATE TABLE wal_post_tlcs (k INT64)").HasValue());
+    ASSERT_TRUE(
+        engine.Execute(ctx, "INSERT INTO wal_post_tlcs VALUES (1)").HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+  ASSERT_NE(db_, nullptr);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(ctx, "tlcs_reopen_cov"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       TlcsStubHydrationDuringWalRecoveryAndDatabaseFilesCleanupPaths) {
+  SqlEngine engine(*db_);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "CREATE TABLE tlcs_hyd_cov (id INT64, s STRING)"));
+    const std::string payload(300, 'h');
+    for (int i = 0; i < 45; ++i) {
+      ASSERT_TRUE(RunStatement(&engine, &ctx,
+                               "INSERT INTO tlcs_hyd_cov VALUES (" +
+                                   std::to_string(i) + ", '" + payload + "')"));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "tlcs_hyd_cov", true, true));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx,
+                     "UPDATE tlcs_hyd_cov SET s = 'updated_hyd' WHERE id = 1"));
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx, "DELETE FROM tlcs_hyd_cov WHERE id = 2"));
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx,
+                     "INSERT INTO tlcs_hyd_cov VALUES (999, 'inserted_hyd')"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string bad_tlcs_sibling = prefix_ + ".db.tlcs.notanint";
+  const std::string corrupt_tlcs_num = prefix_ + ".db.tlcs.999";
+  const UnwindGuard remove_bad_sibling([&] {
+    std::error_code ec;
+    std::filesystem::remove(bad_tlcs_sibling, ec);
+    std::filesystem::remove(corrupt_tlcs_num, ec);
+  });
+  {
+    std::ofstream bad_file(bad_tlcs_sibling,
+                           std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(bad_file.good());
+    bad_file << "ignored";
+    std::ofstream corrupt_tlcs(corrupt_tlcs_num,
+                               std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(corrupt_tlcs.good());
+    corrupt_tlcs << "not_a_valid_tlcs_header";
+  }
+
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+  ASSERT_NE(db_, nullptr);
+
+  {
+    SqlEngine reopened_engine(*db_);
+    TransactionContext ctx = db_->BeginContext();
+    std::vector<Row> count_rows;
+    ASSERT_TRUE(RunStatement(&reopened_engine, &ctx,
+                             "SELECT COUNT(*) FROM tlcs_hyd_cov", &count_rows));
+    ASSERT_EQ(count_rows.size(), size_t{1});
+    EXPECT_EQ(count_rows[0][0].AsInt64(), 45);
+    std::vector<Row> updated_rows;
+    ASSERT_TRUE(RunStatement(&reopened_engine, &ctx,
+                             "SELECT s FROM tlcs_hyd_cov WHERE id = 1",
+                             &updated_rows));
+    ASSERT_EQ(updated_rows.size(), size_t{1});
+    EXPECT_EQ(updated_rows[0][0].AsStringView(), "updated_hyd");
+    std::vector<Row> inserted_rows;
+    ASSERT_TRUE(RunStatement(&reopened_engine, &ctx,
+                             "SELECT s FROM tlcs_hyd_cov WHERE id = 999",
+                             &inserted_rows));
+    ASSERT_EQ(inserted_rows.size(), size_t{1});
+    EXPECT_EQ(inserted_rows[0][0].AsStringView(), "inserted_hyd");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db_->SetTransactionMetricsEnabled(true);
+  db_->SetDeadlockPolicy(Database::DeadlockPolicy::kWaitDie);
+  EXPECT_EQ(db_->GetDeadlockPolicy(), Database::DeadlockPolicy::kWaitDie);
+  EXPECT_FALSE(db_->FailStopped());
+  (void)db_->TransactionStats();
+  {
+    TransactionContext ctx = db_->BeginContext();
+    EXPECT_FALSE(
+        db_->AutoCompactTableForAnalyze(ctx, "nonexistent_tlcs_table"));
+    EXPECT_FALSE(db_->AutoCompactTableForAnalyze(ctx, "tlcs_hyd_cov"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_SUCCESS(db_->CompactAllTablesToTlcs());
+  ASSERT_SUCCESS(db_->WriteCheckpoint(false).GetStatus());
+
+  const std::string missing_dir =
+      "/tmp/tinylamb_missing_" + RandomString() + "/db";
+  EXPECT_TRUE(database_files::RemoveWalSegmentFiles(missing_dir + ".log"));
+  EXPECT_TRUE(database_files::RemoveCompanionStorageFiles(missing_dir + ".db"));
+
+  const std::string temp_dir = "/tmp/tinylamb_dbfiles_" + RandomString();
+  std::filesystem::create_directories(temp_dir);
+  const UnwindGuard cleanup_temp_dir([&] {
+    std::error_code ec;
+    std::filesystem::permissions(temp_dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    std::filesystem::remove_all(temp_dir, ec);
+  });
+  const std::string fake_prefix = temp_dir + "/dbbase";
+  for (const char* suffix :
+       {".log.000001", ".log.bad", ".db.blocks.0", ".db.lsm.1", ".db.tlcs",
+        ".db.tlcs.2", ".blocks.3", ".lsm.4", ".tlcs", ".tlcs.5", ".other"}) {
+    std::ofstream out(fake_prefix + suffix, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out << "x";
+  }
+  EXPECT_TRUE(database_files::RemoveWalSegmentFiles(fake_prefix + ".log"));
+  EXPECT_TRUE(database_files::RemoveCompanionStorageFiles(fake_prefix + ".db"));
+  EXPECT_TRUE(std::filesystem::exists(fake_prefix + ".log.bad"));
+  EXPECT_TRUE(std::filesystem::exists(fake_prefix + ".other"));
+  EXPECT_FALSE(std::filesystem::exists(fake_prefix + ".log.000001"));
+  EXPECT_FALSE(std::filesystem::exists(fake_prefix + ".db.tlcs.2"));
+  EXPECT_TRUE(std::filesystem::exists(fake_prefix + ".tlcs.5"));
+}
+
+TEST_F(DatabaseExtraTest, CatalogReaderDefaultsAndViewRenameDependencyPaths) {
+  SqlEngine engine(*db_);
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "CREATE TABLE vr_base (id INT64, v INT64)"));
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx, "CREATE TABLE vr_aux (id INT64, w INT64)"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "INSERT INTO vr_base VALUES (1, 10), (2, 20)"));
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx, "INSERT INTO vr_aux VALUES (1, 100)"));
+    ASSERT_TRUE(RunStatement(
+        &engine, &ctx,
+        "CREATE VIEW vr_view AS "
+        "WITH cte AS (SELECT b.id, b.v FROM vr_base AS b) "
+        "SELECT cte.*, a.w FROM cte JOIN vr_aux a ON cte.id = a.id"));
+    EXPECT_FALSE(RunStatement(&engine, &ctx,
+                              "ALTER TABLE vr_base RENAME TO vr_base_new"));
+    EXPECT_FALSE(RunStatement(&engine, &ctx,
+                              "ALTER TABLE vr_base RENAME COLUMN v TO v2"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx, "DROP VIEW vr_view"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "ALTER TABLE vr_base RENAME TO vr_base_new"));
+    EXPECT_EQ(db_->RenameTable(ctx, "vr_base_new", ""),
+              Status::kInvalidArgument);
+    EXPECT_EQ(db_->RenameTable(ctx, "vr_base_new", "VR_BASE_NEW"),
+              Status::kSuccess);
+    EXPECT_EQ(db_->RenameTable(ctx, "vr_base_new", "vr_aux"),
+              Status::kAlreadyExists);
+    EXPECT_EQ(db_->RenameColumn(ctx, "vr_base_new", "v", ""),
+              Status::kInvalidArgument);
+    EXPECT_EQ(db_->RenameColumn(ctx, "vr_base_new", "missing", "x"),
+              Status::kNotExists);
+    EXPECT_EQ(db_->RenameColumn(ctx, "vr_base_new", "v", "id"),
+              Status::kAlreadyExists);
+    ASSERT_TRUE(RunStatement(
+        &engine, &ctx, "CREATE VIEW vr_conflict AS SELECT id FROM vr_aux"));
+    EXPECT_EQ(db_->RenameTable(ctx, "vr_base_new", "vr_conflict"),
+              Status::kAlreadyExists);
+    EXPECT_EQ(db_->DropTable(ctx, "no_such_tbl"), Status::kNotExists);
+    EXPECT_EQ(db_->GetViewDefinition(ctx, "no_such_view").GetStatus(),
+              Status::kNotExists);
+    EXPECT_EQ(db_->GetMaterializedViewDefinition(ctx, "no_such_mv").GetStatus(),
+              Status::kNotExists);
+    EXPECT_EQ(db_->DeleteViewDefinition(ctx, "no_such_view"), Status::kSuccess);
+    EXPECT_EQ(db_->DeleteMaterializedViewDefinition(ctx, "no_such_mv"),
+              Status::kSuccess);
+    ASSERT_TRUE(RunStatement(&engine, &ctx, "DROP VIEW vr_conflict"));
+
+    CatalogReader& reader = *db_;
+    reader.BumpCatalogEpoch();
+    const auto ex_yes = reader.CatalogReader::TableExists(ctx, "vr_base_new");
+    ASSERT_TRUE(ex_yes.HasValue());
+    EXPECT_TRUE(ex_yes.Value());
+    const auto ex_no = reader.CatalogReader::TableExists(ctx, "no_such_tbl");
+    ASSERT_TRUE(ex_no.HasValue());
+    EXPECT_FALSE(ex_no.Value());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  const std::string tag = RandomString(8);
+  const std::string non_dir =
+      (std::filesystem::temp_directory_path() / ("tl_nondir_" + tag)).string();
+  {
+    std::ofstream f(non_dir, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(f.good());
+    f << "regular_file";
+  }
+  EXPECT_FALSE(database_files::RemoveWalSegmentFiles(non_dir + "/wal.log"));
+  EXPECT_FALSE(
+      database_files::RemoveCompanionStorageFiles(non_dir + "/test.db"));
+  std::error_code ec;
+  std::filesystem::remove(non_dir, ec);
+
+  const std::string keep_db = "keep_db_cov_" + RandomString();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db_keep,
+                          Database::Create(keep_db));
+    EXPECT_NE(db_keep, nullptr);
+  }
+  Database::RemoveCreatedDatabaseFiles({keep_db});
+  EXPECT_TRUE(std::filesystem::exists(keep_db + ".db"));
+  Database::RemoveCreatedDatabaseFiles();
+}
+
+TEST_F(DatabaseExtraTest, ViewCteUnnestWildcardAndIdempotentCompactPaths) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    ASSERT_TRUE(
+        RunStatement(&engine, &ctx, "CREATE TABLE cmp_t (id INT64, v INT64)"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx,
+                             "INSERT INTO cmp_t VALUES (1, 10), (2, 20)"));
+    ASSERT_TRUE(RunStatement(
+        &engine, &ctx,
+        "CREATE VIEW cmp_v AS WITH RECURSIVE cte AS (SELECT DISTINCT * FROM "
+        "cmp_t) SELECT * FROM cte"));
+    EXPECT_FALSE(
+        RunStatement(&engine, &ctx, "ALTER TABLE cmp_t RENAME TO cmp_t2"));
+    ASSERT_TRUE(RunStatement(&engine, &ctx, "DROP VIEW cmp_v"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "cmp_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "cmp_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
   }
 }
 

@@ -1,8 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
-
-#include "common/log_message.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -11,6 +8,9 @@
 #include <limits>
 #include <string>
 #include <utility>
+
+#include "common/log_message.hpp"
+#include "common/platform/process.hpp"
 
 namespace tinylamb {
 namespace {
@@ -36,6 +36,14 @@ size_t ReadGrantEnvU64(const char* name, size_t fallback) noexcept {
     return fallback;
   }
   return static_cast<size_t>(parsed);
+}
+
+std::shared_ptr<const bool> MakeFreshAliveToken() noexcept {
+  try {
+    return std::make_shared<const bool>(true);
+  } catch (...) {
+    return {};
+  }
 }
 
 }  // namespace
@@ -131,6 +139,16 @@ void QueryMemoryGrant::LocalBatchCache::Release(size_t bytes) {
   }
 }
 
+void QueryMemoryGrant::LocalBatchCache::FlushUnusedCache() {
+  const size_t cached = cached_bytes_;
+  cached_bytes_ = 0;
+  if (cached > 0 && grant_ != nullptr) {
+    if (const auto live = alive_.lock()) {
+      grant_->ReleaseConsumed(cached);
+    }
+  }
+}
+
 void QueryMemoryGrant::LocalBatchCache::ReleaseAll() {
   const size_t total = held_bytes_ + cached_bytes_;
   held_bytes_ = 0;
@@ -151,7 +169,7 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
       wait_ns_(wait_ns) {}
 
 QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
-    : alive_token_(std::move(other.alive_token_)),
+    : alive_token_(nullptr),
       budget_(other.budget_),
       granted_bytes_(other.granted_bytes_.load(std::memory_order_acquire)),
       used_bytes_(other.used_bytes_.load(std::memory_order_acquire)),
@@ -168,6 +186,16 @@ QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
   // Moving a grant with live consumers is therefore forbidden.
   CHECK_MSG(other.active_consumers_.load(std::memory_order_acquire) == 0,
             "moving a QueryMemoryGrant with active consumers is unsafe");
+  // Never transfer an observed alive_token_ to a different object address:
+  // LocalBatchCache / LifetimeToken() holders retain a raw pointer to `other`
+  // and must see expiration once `other` is moved-from or destroyed.
+  if (!other.token_issued_.exchange(false, std::memory_order_acq_rel) &&
+      other.alive_token_ != nullptr) {
+    alive_token_ = std::move(other.alive_token_);
+  } else {
+    other.alive_token_.reset();
+    alive_token_ = MakeFreshAliveToken();
+  }
   other.budget_ = nullptr;
   other.granted_bytes_.store(0, std::memory_order_release);
   other.used_bytes_.store(0, std::memory_order_release);
@@ -182,13 +210,27 @@ QueryMemoryGrant& QueryMemoryGrant::operator=(
     // Both sides must be free of ActiveConsumerGuards: guards on `other`
     // would keep updating the moved-from counters, and guards on `this`
     // would keep updating counters we are about to overwrite.
-    CHECK_MSG(active_consumers_.load(std::memory_order_acquire) == 0,
-              "assigning to a QueryMemoryGrant with active consumers is unsafe");
+    CHECK_MSG(
+        active_consumers_.load(std::memory_order_acquire) == 0,
+        "assigning to a QueryMemoryGrant with active consumers is unsafe");
     CHECK_MSG(other.active_consumers_.load(std::memory_order_acquire) == 0,
               "moving a QueryMemoryGrant with active consumers is unsafe");
-    alive_token_.reset();
+    const bool this_issued =
+        token_issued_.exchange(false, std::memory_order_acq_rel);
+    const bool other_issued =
+        other.token_issued_.exchange(false, std::memory_order_acq_rel);
+    if (this_issued) {
+      alive_token_.reset();
+    }
     ReleaseGrant();
-    alive_token_ = std::move(other.alive_token_);
+    if (!other_issued && other.alive_token_ != nullptr) {
+      alive_token_ = std::move(other.alive_token_);
+    } else {
+      other.alive_token_.reset();
+      if (alive_token_ == nullptr) {
+        alive_token_ = MakeFreshAliveToken();
+      }
+    }
     budget_ = other.budget_;
     granted_bytes_.store(other.granted_bytes_.load(std::memory_order_acquire),
                          std::memory_order_release);
@@ -223,7 +265,17 @@ size_t QueryMemoryGrant::OperatorBudgetBytes(size_t b_min) const noexcept {
     if (limited_) {
       return b_min;
     }
-    const size_t ceiling = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+    size_t ceiling = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+    if (ceiling == 0) {
+      // TINYLAMB_QUERY_MEMORY_BYTES=0 means "unlimited per-query env cap", not
+      // a 0-byte operator cap. Fall back to the query pool's effective ceiling
+      // (or kDefaultMaxGrantBytes when the process budget is also unlimited).
+      const ProcessMemoryBudget& pb =
+          budget_ != nullptr ? *budget_ : ProcessMemoryBudget::Global();
+      ceiling = pb.Unlimited()
+                    ? QueryMemoryCoordinator::kDefaultMaxGrantBytes
+                    : pb.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+    }
     return b_min == 0 ? ceiling : std::max(b_min, ceiling);
   }
   const size_t active =
@@ -275,10 +327,9 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
     // accounting; saturate instead of wrapping around SIZE_MAX.
     size_t prev = used_bytes_.load(std::memory_order_acquire);
     while (true) {
-      const size_t next =
-          bytes > std::numeric_limits<size_t>::max() - prev
-              ? std::numeric_limits<size_t>::max()
-              : prev + bytes;
+      const size_t next = bytes > std::numeric_limits<size_t>::max() - prev
+                              ? std::numeric_limits<size_t>::max()
+                              : prev + bytes;
       if (used_bytes_.compare_exchange_weak(prev, next,
                                             std::memory_order_acq_rel,
                                             std::memory_order_acquire)) {

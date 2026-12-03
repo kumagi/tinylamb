@@ -30,6 +30,55 @@ namespace {
 std::atomic<uint64_t> g_job_seq{0};
 constexpr unsigned kMaxConnections = 256;
 std::atomic<unsigned> g_active_connections{0};
+std::atomic<bool> g_stop_requested{false};
+
+void OnShutdownSignal(int /*sig*/) {
+  g_stop_requested.store(true, std::memory_order_release);
+}
+
+struct UniqueFd {
+  int fd = -1;
+  ~UniqueFd() { Reset(); }
+  void Reset() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+  int Release() {
+    const int out = fd;
+    fd = -1;
+    return out;
+  }
+};
+
+struct TempFileGuard {
+  std::string path;
+  ~TempFileGuard() {
+    if (!path.empty()) {
+      ::unlink(path.c_str());
+    }
+  }
+};
+
+struct ChildReaper {
+  pid_t pid = -1;
+  ~ChildReaper() {
+    if (pid > 0) {
+      int status = 0;
+      pid_t waited = -1;
+      do {
+        waited = ::waitpid(pid, &status, 0);
+      } while (waited < 0 && errno == EINTR);
+      pid = -1;
+    }
+  }
+  pid_t Release() {
+    const pid_t out = pid;
+    pid = -1;
+    return out;
+  }
+};
 
 // std::stoi throws on malformed input and silently wraps values outside the
 // uint16_t range (--port -1 used to listen on 65535). Fail closed instead.
@@ -190,8 +239,10 @@ void HandleClient(int client_fd, const std::string& expected_token,
 
     uint64_t seq = g_job_seq.fetch_add(1, std::memory_order_relaxed);
     std::string shm_prefix = shm_root + "/job_" + std::to_string(seq);
-    std::string tmp_o = shm_prefix + ".o";
-    std::string tmp_d = shm_prefix + ".d";
+    TempFileGuard tmp_o_guard{shm_prefix + ".o"};
+    TempFileGuard tmp_d_guard{shm_prefix + ".d"};
+    const std::string& tmp_o = tmp_o_guard.path;
+    const std::string& tmp_d = tmp_d_guard.path;
 
     bool has_o = false;
     bool has_d = false;
@@ -311,15 +362,21 @@ void HandleClient(int client_fd, const std::string& expected_token,
 
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
+    ChildReaper child_reaper{pid};
+    UniqueFd out_read_fd{out_pipe[0]};
+    UniqueFd err_read_fd{err_pipe[0]};
 
     std::string out_str;
     std::string err_str;
-    ReadTwoPipes(out_pipe[0], err_pipe[0], &out_str, &err_str);
+    ReadTwoPipes(out_read_fd.fd, err_read_fd.fd, &out_str, &err_str);
+    out_read_fd.Reset();
+    err_read_fd.Reset();
 
     int status = 0;
     pid_t waited;
+    const pid_t child_pid = child_reaper.Release();
     do {
-      waited = ::waitpid(pid, &status, 0);
+      waited = ::waitpid(child_pid, &status, 0);
     } while (waited < 0 && errno == EINTR);
     int32_t exit_code = 1;
     if (waited < 0) {
@@ -344,8 +401,6 @@ void HandleClient(int client_fd, const std::string& expected_token,
         exit_code = 1;
       }
     }
-    ::unlink(tmp_o.c_str());
-    ::unlink(tmp_d.c_str());
 
     std::string resp;
     resp.reserve(32 + out_str.size() + err_str.size() + o_bytes.size() +
@@ -454,17 +509,50 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  struct sigaction sa{};
+  sa.sa_handler = OnShutdownSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // Wake accept4() on SIGINT/SIGTERM without SA_RESTART.
+  ::sigaction(SIGINT, &sa, nullptr);
+  ::sigaction(SIGTERM, &sa, nullptr);
+
   std::cout << "distcomp_worker listening on " << bind_ip << ":" << port
             << std::endl;
+  struct ClientThread {
+    std::shared_ptr<std::atomic<bool>> done;
+    std::thread thread;
+  };
+  std::vector<ClientThread> client_threads;
+  auto reap_finished = [&]() {
+    size_t out = 0;
+    for (size_t i = 0; i < client_threads.size(); ++i) {
+      if (client_threads[i].done->load(std::memory_order_acquire)) {
+        if (client_threads[i].thread.joinable()) {
+          client_threads[i].thread.join();
+        }
+      } else {
+        if (out != i) {
+          client_threads[out] = std::move(client_threads[i]);
+        }
+        ++out;
+      }
+    }
+    client_threads.resize(out);
+  };
+
   int exit_code = 0;
-  for (;;) {
+  while (!g_stop_requested.load(std::memory_order_acquire)) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        if (g_stop_requested.load(std::memory_order_acquire)) break;
+        continue;
+      }
       std::perror("accept");
       exit_code = 1;
       break;
     }
+    reap_finished();
     // Account for connections before authentication, including idle ones.
     if (g_active_connections.fetch_add(1) >= kMaxConnections) {
       g_active_connections.fetch_sub(1);
@@ -472,7 +560,9 @@ int main(int argc, char** argv) {
       continue;
     }
     try {
-      std::thread([cfd, token = expected_token, shm_root] {
+      client_threads.reserve(client_threads.size() + 1);
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      std::thread worker([cfd, token = expected_token, shm_root, done] {
         try {
           HandleClient(cfd, token, shm_root);
         } catch (const std::exception& error) {
@@ -482,7 +572,10 @@ int main(int argc, char** argv) {
           ::close(cfd);
         }
         g_active_connections.fetch_sub(1);
-      }).detach();
+        done->store(true, std::memory_order_release);
+      });
+      client_threads.push_back(
+          ClientThread{std::move(done), std::move(worker)});
     } catch (const std::exception& error) {
       g_active_connections.fetch_sub(1);
       ::close(cfd);
@@ -491,5 +584,9 @@ int main(int argc, char** argv) {
     }
   }
   ::close(srv);
+  // Join active compile handlers before ShmDirGuard removes shm_root.
+  for (ClientThread& entry : client_threads) {
+    if (entry.thread.joinable()) entry.thread.join();
+  }
   return exit_code;
 }

@@ -64,7 +64,8 @@ bool ContainsUnmatchableNaN(const Value& value) {
 
 uint64_t BSwap64(uint64_t v) { return __builtin_bswap64(v); }
 
-void AppendJoinComparableValue(const Value& v, std::string* out) {
+void AppendJoinComparableValue(const Value& v, std::string* out,
+                               bool force_ci = false) {
   switch (v.type) {
     case ValueType::kInt64: {
       const bool negative = !v.IsUnsigned() && v.value.int_value < 0;
@@ -89,7 +90,7 @@ void AppendJoinComparableValue(const Value& v, std::string* out) {
       std::string folded;
       std::string_view s(v.value.varchar_value.data(),
                          v.value.varchar_value.size());
-      if (v.IsCaseInsensitive()) {
+      if ((force_ci || v.IsCaseInsensitive()) && !v.IsInterval()) {
         folded = FoldCaseForCollation(s);
         s = folded;
       }
@@ -149,11 +150,12 @@ struct ExtractedJoinKey {
   int64_t int_key{0};
 };
 
-ExtractedJoinKey ExtractJoinKey(const Row& row, const std::vector<slot_t>& cols,
-                                JoinHashIndex::KeyMode mode, ValueType int_type,
-                                std::string* byte_out,
-                                const std::vector<bool>* null_safe,
-                                bool any_null_safe) {
+ExtractedJoinKey ExtractJoinKey(
+    const Row& row, const std::vector<slot_t>& cols,
+    JoinHashIndex::KeyMode mode, ValueType int_type, std::string* byte_out,
+    const std::vector<bool>* null_safe, bool any_null_safe,
+    const std::vector<uint8_t>* force_ci_cols = nullptr,
+    bool force_all_varchar_ci = false) {
   ExtractedJoinKey res;
   if (mode == JoinHashIndex::KeyMode::kInt64 && !any_null_safe &&
       cols.size() == 1) {
@@ -214,7 +216,11 @@ ExtractedJoinKey ExtractJoinKey(const Row& row, const std::vector<slot_t>& cols,
       byte_out->append(Value(std::numeric_limits<double>::quiet_NaN())
                            .EncodeMemcomparableFormat());
     } else {
-      AppendJoinComparableValue(v, byte_out);
+      const bool force_ci =
+          force_all_varchar_ci ||
+          (force_ci_cols != nullptr && i < force_ci_cols->size() &&
+           (*force_ci_cols)[i] != 0U);
+      AppendJoinComparableValue(v, byte_out, force_ci);
     }
   }
   if (saw_non_safe_null) {
@@ -233,9 +239,9 @@ uint64_t PartitionHashForRow(const Row& row, const std::vector<slot_t>& cols,
                              const std::vector<bool>* null_safe,
                              bool any_null_safe, std::string* scratch,
                              bool* has_non_safe_null = nullptr) {
-  const ExtractedJoinKey k =
-      ExtractJoinKey(row, cols, JoinHashIndex::KeyMode::kBytes,
-                     ValueType::kNull, scratch, null_safe, any_null_safe);
+  const ExtractedJoinKey k = ExtractJoinKey(
+      row, cols, JoinHashIndex::KeyMode::kBytes, ValueType::kNull, scratch,
+      null_safe, any_null_safe, nullptr, /*force_all_varchar_ci=*/true);
   if (has_non_safe_null != nullptr && k.has_non_safe_null) {
     *has_non_safe_null = true;
   }
@@ -656,9 +662,12 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* /*ctx*/,
 
   for (size_t r = 0; r < input.Size(); ++r) {
     const Row row = input.RowAt(r);
+    // Over-approximate VARCHAR keys via case folding so an uncollated build key
+    // matching a CI probe key still hits semi_probe_domain.
     const ExtractedJoinKey k = ExtractJoinKey(
         row, probe_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
-        &key_scratch_, ns, join_ctx_->any_null_safe);
+        &key_scratch_, ns, join_ctx_->any_null_safe, nullptr,
+        /*force_all_varchar_ci=*/true);
     if (!k.valid) {
       continue;
     }
@@ -670,9 +679,14 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* /*ctx*/,
         budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_ / 2, 32768)
                           : std::numeric_limits<size_t>::max();
     if (domain_keys_ >= max_domain_keys_ ||
-        domain_bytes_ + est > domain_cap_bytes) {
+        domain_bytes_ + est > domain_cap_bytes ||
+        (grant_cache_.has_value() && !grant_cache_->Reserve(est))) {
       domain_capped_ = true;
       domain_.reset();
+      domain_bytes_ = 0;
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+      }
       break;
     }
     domain_->Insert(k.hash, 0, key_scratch_, domain_keys_);
@@ -821,6 +835,9 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
                                               : join_ctx_->spec.right_cols;
   const std::vector<bool>* ns =
       join_ctx_->any_null_safe ? &join_ctx_->spec.key_null_safe : nullptr;
+  if (join_ctx_->build_key_ci.size() != build_cols.size()) {
+    join_ctx_->build_key_ci.assign(build_cols.size(), 0);
+  }
   const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   if (!spilled_ && always_spill) {
     RETURN_IF_FAIL(TransitionToSpill(ctx));
@@ -830,6 +847,12 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
     Row row = input.RowAt(r);
     const RowPosition pos = input.PositionAt(r);
     ++join_ctx_->build_total_rows;
+    for (size_t i = 0; i < build_cols.size(); ++i) {
+      const slot_t c = build_cols[i];
+      if (c < row.Count() && !row[c].IsNull() && row[c].IsCaseInsensitive()) {
+        join_ctx_->build_key_ci[i] = 1;
+      }
+    }
 
     // Detect non-safe NULL build keys for NullAwareAnti (NOT IN) short-circuit.
     if (!join_ctx_->any_null_safe && !join_ctx_->build_has_null_key) {
@@ -843,15 +866,16 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 
     if (join_ctx_->semi_intake_completed) {
       ++join_ctx_->semi_build_rows;
-      const ExtractedJoinKey sk = ExtractJoinKey(
-          row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
-          &key_scratch_, ns, join_ctx_->any_null_safe);
-      if (!sk.valid) {
-        continue;
-      }
       if (join_ctx_->semi_probe_domain != nullptr) {
+        const ExtractedJoinKey domain_sk = ExtractJoinKey(
+            row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
+            &key_scratch_, ns, join_ctx_->any_null_safe, nullptr,
+            /*force_all_varchar_ci=*/true);
+        if (!domain_sk.valid) {
+          continue;
+        }
         const size_t entry =
-            join_ctx_->semi_probe_domain->Find(sk.hash, 0, key_scratch_);
+            join_ctx_->semi_probe_domain->Find(domain_sk.hash, 0, key_scratch_);
         if (entry == JoinHashIndex::kNil) {
           continue;
         }
@@ -861,22 +885,33 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
           continue;
         }
         join_ctx_->semi_kept_ordinals[ordinal] = 1;
-      } else if (!semi_seen_capped_ && semi_seen_keys_ != nullptr) {
-        if (semi_seen_keys_->Find(sk.hash, 0, key_scratch_) !=
-            JoinHashIndex::kNil) {
-          ++join_ctx_->semi_duplicate_keys_pruned;
+      } else {
+        const ExtractedJoinKey sk = ExtractJoinKey(
+            row, build_cols, JoinHashIndex::KeyMode::kBytes, ValueType::kInt64,
+            &key_scratch_, ns, join_ctx_->any_null_safe);
+        if (!sk.valid) {
           continue;
         }
-        const size_t est = key_scratch_.size() + 32;
-        if (budget_bytes_ > 0 &&
-            semi_seen_bytes_ + est >
-                std::max<size_t>(budget_bytes_ / 2, 32768)) {
-          semi_seen_capped_ = true;
-          semi_seen_keys_.reset();
-        } else {
-          // Membership set. No caller reads the index payload.
-          semi_seen_keys_->Insert(sk.hash, 0, key_scratch_, 0);
-          semi_seen_bytes_ += est;
+        if (!semi_seen_capped_ && semi_seen_keys_ != nullptr) {
+          if (semi_seen_keys_->Find(sk.hash, 0, key_scratch_) !=
+              JoinHashIndex::kNil) {
+            ++join_ctx_->semi_duplicate_keys_pruned;
+            continue;
+          }
+          const size_t est = key_scratch_.size() + 32;
+          if ((budget_bytes_ > 0 &&
+               semi_seen_bytes_ + est >
+                   std::max<size_t>(budget_bytes_ / 2, 32768)) ||
+              (join_ctx_->resident_grant_cache != nullptr &&
+               !join_ctx_->resident_grant_cache->Reserve(est))) {
+            semi_seen_capped_ = true;
+            semi_seen_keys_.reset();
+            semi_seen_bytes_ = 0;
+          } else {
+            // Membership set. No caller reads the index payload.
+            semi_seen_keys_->Insert(sk.hash, 0, key_scratch_, 0);
+            semi_seen_bytes_ += est;
+          }
         }
       }
       ++join_ctx_->semi_build_rows_kept;
@@ -928,7 +963,7 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
-    PipelineContext* /*ctx*/) {
+    PipelineContext* ctx) {
   const OocHashJoinSpec& spec = join_ctx_->spec;
   const std::vector<slot_t>& build_cols =
       spec.build_left ? spec.left_cols : spec.right_cols;
@@ -940,8 +975,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   if (join_ctx_->semi_intake_completed) {
     join_ctx_->semi_probe_domain.reset();
     join_ctx_->semi_kept_ordinals.clear();
+    if (join_ctx_->resident_grant_cache != nullptr && semi_seen_bytes_ > 0) {
+      join_ctx_->resident_grant_cache->Release(semi_seen_bytes_);
+      semi_seen_bytes_ = 0;
+    }
     semi_seen_keys_.reset();
     join_ctx_->semi_reduction_active = true;
+  }
+
+  if (!spilled_ && join_ctx_->resident_grant_cache != nullptr) {
+    const size_t est_index_bytes =
+        EstimateJoinHashIndexBytes(join_ctx_->build_rows.size());
+    if (!join_ctx_->resident_grant_cache->Reserve(est_index_bytes)) {
+      RETURN_IF_FAIL(TransitionToSpill(ctx));
+    }
   }
 
   if (spilled_) {
@@ -1042,7 +1089,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const Row& row = join_ctx_->build_rows[idx];
     const ExtractedJoinKey k = ExtractJoinKey(
         row, build_cols, join_ctx_->key_mode, join_ctx_->int_key_type,
-        &key_scratch_, ns, join_ctx_->any_null_safe);
+        &key_scratch_, ns, join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
     if (k.valid) {
       if (small_build_rf &&
           join_ctx_->hash_index.Find(k.hash, k.int_key, key_scratch_) ==
@@ -1091,13 +1138,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
 
   if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
     join_ctx_->build_matched.assign(join_ctx_->build_rows.size(), 0);
-  }
-  if (join_ctx_->resident_grant_cache != nullptr) {
-    if (!join_ctx_->resident_grant_cache->Reserve(
-            EstimateJoinHashIndexBytes(join_ctx_->build_rows.size()))) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "OOC hash join: resident hash index grant exhausted");
-    }
   }
   join_ctx_->resident_guard = std::move(consumer_guard_);
   return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
@@ -1217,7 +1257,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   GracePartitionCursor& operator=(GracePartitionCursor&&) = delete;
 
   SpillStore* spill_store{nullptr};
-  std::weak_ptr<const bool> spill_store_alive;
+  SpillStore::LifetimeTokenHandle spill_store_alive;
   const OocHashJoinSpec* spec{nullptr};
   uint64_t build_total_rows{0};
   size_t budget_bytes{0};
@@ -1229,7 +1269,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
 
   // Mode 1: Single build hash index (`<= budget_bytes`).
   // Mode 2: Skew chunked BNL slices (per-slice cap is
-  // `max(16 KiB, budget_bytes / 2)`, re-checked after each appended chunk).
+  // `max(1024, budget_bytes / 2)` when budget > 0, checked per row).
   std::unique_ptr<SpillSegmentReader> build_slice_reader;
   std::unique_ptr<SpillSegmentReader> probe_reader;
   size_t probe_row_in_chunk{0};
@@ -1240,6 +1280,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   std::vector<RowPosition> slice_build_positions;
   std::vector<uint8_t> slice_build_matched;
   std::vector<uint8_t> probe_matched_bits;
+  std::vector<uint8_t> slice_key_ci;
   std::string key_scratch;
   std::string codec_scratch;
   // Multi-slice skew match tracking across probe rows:
@@ -1418,12 +1459,21 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       }
     }
 
+    slice_key_ci.assign(build_cols.size(), 0);
+    for (const Row& r : slice_build_rows) {
+      for (size_t i = 0; i < build_cols.size(); ++i) {
+        const slot_t c = build_cols[i];
+        if (c < r.Count() && !r[c].IsNull() && r[c].IsCaseInsensitive()) {
+          slice_key_ci[i] = 1;
+        }
+      }
+    }
     slice_index.Init(key_mode, slice_build_rows.size());
     for (size_t i = slice_build_rows.size(); i > 0; --i) {
       const size_t idx = i - 1;
-      const ExtractedJoinKey k =
-          ExtractJoinKey(slice_build_rows[idx], build_cols, key_mode,
-                         int_key_type, &key_scratch, ns, any_null_safe);
+      const ExtractedJoinKey k = ExtractJoinKey(
+          slice_build_rows[idx], build_cols, key_mode, int_key_type,
+          &key_scratch, ns, any_null_safe, &slice_key_ci);
       if (k.valid) {
         slice_index.Insert(k.hash, k.int_key, key_scratch, idx);
       }
@@ -1642,9 +1692,34 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           probe_state.gidx = probe_global_idx++;
           ++probe_row_in_chunk;
 
-          const ExtractedJoinKey pk =
-              ExtractJoinKey(probe_state.row, probe_cols, key_mode,
-                             int_key_type, &key_scratch, ns, any_null_safe);
+          bool promoted_ci = false;
+          for (size_t i = 0; i < probe_cols.size(); ++i) {
+            const slot_t c = probe_cols[i];
+            if (i < slice_key_ci.size() && slice_key_ci[i] == 0U &&
+                c < probe_state.row.Count() && !probe_state.row[c].IsNull() &&
+                probe_state.row[c].IsCaseInsensitive()) {
+              slice_key_ci[i] = 1;
+              promoted_ci = true;
+            }
+          }
+          if (promoted_ci && key_mode == JoinHashIndex::KeyMode::kBytes) {
+            const std::vector<slot_t>& build_cols =
+                spec->build_left ? spec->left_cols : spec->right_cols;
+            slice_index.Init(key_mode, slice_build_rows.size());
+            for (size_t i = slice_build_rows.size(); i > 0; --i) {
+              const size_t idx = i - 1;
+              const ExtractedJoinKey bk = ExtractJoinKey(
+                  slice_build_rows[idx], build_cols, key_mode, int_key_type,
+                  &key_scratch, ns, any_null_safe, &slice_key_ci);
+              if (bk.valid) {
+                slice_index.Insert(bk.hash, bk.int_key, key_scratch, idx);
+              }
+            }
+          }
+
+          const ExtractedJoinKey pk = ExtractJoinKey(
+              probe_state.row, probe_cols, key_mode, int_key_type, &key_scratch,
+              ns, any_null_safe, &slice_key_ci);
           probe_state.active = true;
           probe_state.matched_any = false;
           probe_state.has_non_safe_null = pk.has_non_safe_null;
@@ -1724,7 +1799,6 @@ Status OocAdaptiveHashProbeSource::PullNextProbeChunk(PipelineContext* ctx,
       probe_eof_ = true;
       break;
     }
-    bool exhausted = false;
     DataChunk cur = std::move(raw);
     DataChunk next;
     for (size_t i = 0; i < probe_ops_.size(); ++i) {
@@ -1735,13 +1809,13 @@ Status OocAdaptiveHashProbeSource::PullNextProbeChunk(PipelineContext* ctx,
         break;
       }
       next.Reset();
-      RETURN_IF_FAIL(probe_ops_[i]->Process(ctx, cur, &next, &exhausted));
+      bool op_exhausted = false;
+      RETURN_IF_FAIL(probe_ops_[i]->Process(ctx, cur, &next, &op_exhausted));
       // Swap so `next` keeps the consumed chunk's storage for the next
       // operator's `Reset` reuse path instead of moving into a husk.
       std::swap(cur, next);
-      if (exhausted) {
+      if (op_exhausted) {
         probe_eof_ = true;
-        break;
       }
     }
     if (!cur.Empty()) {
@@ -2551,9 +2625,42 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
           active_probe_chunk_.PositionAt(active_probe_row_);
       ++active_probe_row_;
 
+      bool promoted_ci = false;
+      for (size_t i = 0; i < probe_cols.size(); ++i) {
+        const slot_t c = probe_cols[i];
+        if (i < join_ctx_->build_key_ci.size() &&
+            join_ctx_->build_key_ci[i] == 0U &&
+            c < active_probe_state_.row.Count() &&
+            !active_probe_state_.row[c].IsNull() &&
+            active_probe_state_.row[c].IsCaseInsensitive()) {
+          join_ctx_->build_key_ci[i] = 1;
+          promoted_ci = true;
+        }
+      }
+      if (promoted_ci &&
+          join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+          !join_ctx_->build_rows.empty()) {
+        const std::vector<slot_t>& build_cols =
+            spec.build_left ? spec.left_cols : spec.right_cols;
+        join_ctx_->hash_index.Init(join_ctx_->key_mode,
+                                   join_ctx_->build_rows.size());
+        for (size_t i = join_ctx_->build_rows.size(); i > 0; --i) {
+          const size_t idx = i - 1;
+          const ExtractedJoinKey bk = ExtractJoinKey(
+              join_ctx_->build_rows[idx], build_cols, join_ctx_->key_mode,
+              join_ctx_->int_key_type, &key_scratch_, ns,
+              join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+          if (bk.valid) {
+            join_ctx_->hash_index.Insert(bk.hash, bk.int_key, key_scratch_,
+                                         idx);
+          }
+        }
+      }
+
       const ExtractedJoinKey pk = ExtractJoinKey(
           active_probe_state_.row, probe_cols, join_ctx_->key_mode,
-          join_ctx_->int_key_type, &key_scratch_, ns, join_ctx_->any_null_safe);
+          join_ctx_->int_key_type, &key_scratch_, ns, join_ctx_->any_null_safe,
+          &join_ctx_->build_key_ci);
       active_probe_state_.active = true;
       active_probe_state_.matched_any = false;
       active_probe_state_.has_non_safe_null = pk.has_non_safe_null;

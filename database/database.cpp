@@ -41,6 +41,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include "common/platform/process.hpp"
 
@@ -542,7 +545,9 @@ bool FindViewTableReferences(const std::vector<ViewSqlTok>& toks,
               ? 0
               : cur.parent_block_id;
       const size_t new_block_id = blocks.size();
-      blocks.push_back(ViewQueryBlock{.parent = parent_id});
+      ViewQueryBlock new_block;
+      new_block.parent = parent_id;
+      blocks.push_back(std::move(new_block));
       cur.block_id = new_block_id;
       cur.in_select_list = true;
       cur.in_from = false;
@@ -991,15 +996,40 @@ std::string TlcsPathForTable(const std::string& db_file_path,
 
 using TableDropHookState = std::shared_ptr<std::atomic<bool>>;
 
+struct FileIdentity {
+  bool valid{false};
+  uint64_t dev{0};
+  uint64_t ino{0};
+};
+
+FileIdentity CaptureFileIdentity(const std::string& path) {
+  FileIdentity id;
+#ifndef _WIN32
+  if (path.empty()) {
+    return id;
+  }
+  struct stat st{};
+  if (::stat(path.c_str(), &st) == 0) {
+    id.valid = true;
+    id.dev = static_cast<uint64_t>(st.st_dev);
+    id.ino = static_cast<uint64_t>(st.st_ino);
+  }
+#else
+  (void)path;
+#endif
+  return id;
+}
+
 class TableDropFinishHook final : public TransactionFinishHook {
  public:
   TableDropFinishHook(std::shared_ptr<TableIncarnation> incarnation,
                       TableDropHookState state, std::string tlcs_path,
-                      Logger* logger,
+                      FileIdentity tlcs_id, Logger* logger,
                       std::function<void()> on_commit_erase = nullptr)
       : incarnation_(std::move(incarnation)),
         state_(std::move(state)),
         tlcs_path_(std::move(tlcs_path)),
+        tlcs_id_(tlcs_id),
         logger_(logger),
         on_commit_erase_(std::move(on_commit_erase)) {}
 
@@ -1035,8 +1065,22 @@ class TableDropFinishHook final : public TransactionFinishHook {
           }
         }
         if (durable) {
-          std::error_code ec;
-          std::filesystem::remove(tlcs_path_, ec);
+          // Verify the inode matches the file that existed when DROP ran so
+          // a recycled first_pid cannot delete a newly compacted table's file.
+          bool same_file = false;
+#ifdef _WIN32
+          same_file = true;
+#else
+          if (tlcs_id_.valid) {
+            const FileIdentity cur = CaptureFileIdentity(tlcs_path_);
+            same_file =
+                cur.valid && cur.dev == tlcs_id_.dev && cur.ino == tlcs_id_.ino;
+          }
+#endif
+          if (same_file) {
+            std::error_code ec;
+            std::filesystem::remove(tlcs_path_, ec);
+          }
         }
       }
     } else if (status == TransactionStatus::kAborted) {
@@ -1048,8 +1092,27 @@ class TableDropFinishHook final : public TransactionFinishHook {
   std::shared_ptr<TableIncarnation> incarnation_;
   TableDropHookState state_;
   std::string tlcs_path_;
+  FileIdentity tlcs_id_;
   Logger* logger_;
   std::function<void()> on_commit_erase_;
+};
+
+class CreateTableFinishHook final : public TransactionFinishHook {
+ public:
+  CreateTableFinishHook(std::function<void()> on_abort)
+      : on_abort_(std::move(on_abort)) {}
+
+  void OnTransactionFinished(TransactionStatus status) noexcept override {
+    if (status == TransactionStatus::kAborted && on_abort_) {
+      try {
+        on_abort_();
+      } catch (...) {
+      }
+    }
+  }
+
+ private:
+  std::function<void()> on_abort_;
 };
 
 class TableDropRollback {
@@ -1421,9 +1484,32 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
     // Lock order: CreateTable holds catalog_mu_, and the incarnation registry
     // is always taken below it (docs/lock_order.md rule 1a). No path acquires
     // these two in the reverse order.
-    std::scoped_lock incarnation_lock(table_incarnations_mu_);
-    table_incarnations_[std::string(schema.Name())] =
+    std::optional<std::shared_ptr<TableIncarnation>> previous_incarnation;
+    {
+      std::scoped_lock incarnation_lock(table_incarnations_mu_);
+      const auto existing_it = table_incarnations_.find(schema.Name());
+      if (existing_it != table_incarnations_.end()) {
+        previous_incarnation = existing_it->second;
+      }
+      table_incarnations_[std::string(schema.Name())] =
+          new_table.incarnation_state_;
+    }
+    const std::string created_name(schema.Name());
+    const std::shared_ptr<TableIncarnation> created_incarnation =
         new_table.incarnation_state_;
+    ctx.txn_.AddFinishHook(std::make_shared<CreateTableFinishHook>(
+        [this, created_name, created_incarnation, previous_incarnation]() {
+          std::scoped_lock incarnation_lock(table_incarnations_mu_);
+          auto it = table_incarnations_.find(created_name);
+          if (it != table_incarnations_.end() &&
+              it->second == created_incarnation) {
+            if (previous_incarnation.has_value()) {
+              it->second = *previous_incarnation;
+            } else {
+              table_incarnations_.erase(it);
+            }
+          }
+        }));
   }
   // Compiled plans may reference the previous catalog shape; drop them.
   // The catalog write is transaction-local until commit: an abort rolls it
@@ -1483,11 +1569,12 @@ Status Database::DropTable(TransactionContext& ctx,
         tbl.FirstPageId() != 0
             ? TlcsPathForTable(storage_->DBName(), tbl.FirstPageId())
             : std::string();
+    const FileIdentity tlcs_id = CaptureFileIdentity(tlcs_path);
     auto hook_state = std::make_shared<std::atomic<bool>>(true);
     rollback =
         std::make_unique<TableDropRollback>(&ctx.txn_, incarnation, hook_state);
     ctx.txn_.AddFinishHook(std::make_shared<TableDropFinishHook>(
-        incarnation, hook_state, tlcs_path, storage_->logger_.get(),
+        incarnation, hook_state, tlcs_path, tlcs_id, storage_->logger_.get(),
         [this, canonical, incarnation]() noexcept {
           std::scoped_lock incarnation_lock(table_incarnations_mu_);
           auto it = table_incarnations_.find(canonical);
@@ -1597,7 +1684,7 @@ Status Database::PutMaterializedViewDefinition(TransactionContext& ctx,
   const std::string key = MaterializedViewKey(name);
   // Re-putting an identical definition leaves every compiled plan valid, so
   // skip the catalog write (and the global plan-cache invalidation) for it.
-  StatusOr<std::string> previous = functions_.Read(ctx.txn_, key);
+  StatusOr<std::string> previous = functions_.ReadVisible(ctx.txn_, key);
   if (previous.GetStatus() != Status::kSuccess &&
       previous.GetStatus() != Status::kNotExists) {
     return previous.GetStatus();
@@ -1621,7 +1708,7 @@ Status Database::PutMaterializedViewDefinition(TransactionContext& ctx,
 StatusOr<std::string> Database::GetMaterializedViewDefinition(
     TransactionContext& ctx, std::string_view name) {
   StatusOr<std::string> value =
-      functions_.Read(ctx.txn_, MaterializedViewKey(name));
+      functions_.ReadVisible(ctx.txn_, MaterializedViewKey(name));
   if (value.GetStatus() != Status::kSuccess &&
       value.GetStatus() != Status::kNotExists) {
     return value.GetStatus();
@@ -1734,7 +1821,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
     return matview.GetStatus();
   }
   const std::string key = ViewKey(name);
-  const auto existing_view = functions_.Read(ctx.txn_, key);
+  const auto existing_view = functions_.ReadVisible(ctx.txn_, key);
   if (existing_view.HasValue()) {
     if (!replace_existing) {
       return StatusError(StatusCode::kAlreadyExists,
@@ -1749,7 +1836,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   }
   std::vector<std::string> names;
   StatusOr<std::string> index =
-      functions_.Read(ctx.txn_, std::string(kViewIndexKey));
+      functions_.ReadVisible(ctx.txn_, std::string(kViewIndexKey));
   std::optional<std::string_view> previous_index;
   if (index.HasValue()) {
     previous_index = index.Value();
@@ -1814,7 +1901,7 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
 
 StatusOr<std::string> Database::GetViewDefinition(TransactionContext& ctx,
                                                   std::string_view name) {
-  StatusOr<std::string> value = functions_.Read(ctx.txn_, ViewKey(name));
+  StatusOr<std::string> value = functions_.ReadVisible(ctx.txn_, ViewKey(name));
   if (value.GetStatus() != Status::kSuccess &&
       value.GetStatus() != Status::kNotExists) {
     return value.GetStatus();
@@ -1833,7 +1920,7 @@ Status Database::DeleteViewDefinition(TransactionContext& ctx,
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
   StatusOr<std::string> index =
-      functions_.Read(ctx.txn_, std::string(kViewIndexKey));
+      functions_.ReadVisible(ctx.txn_, std::string(kViewIndexKey));
   if (!index.HasValue() && index.GetStatus() != Status::kNotExists) {
     return index.GetStatus();
   }
@@ -1877,7 +1964,7 @@ Status Database::DeleteViewDefinition(TransactionContext& ctx,
 StatusOr<std::vector<std::string>> Database::ListViewDefinitions(
     TransactionContext& ctx) {
   StatusOr<std::string> index =
-      functions_.Read(ctx.txn_, std::string(kViewIndexKey));
+      functions_.ReadVisible(ctx.txn_, std::string(kViewIndexKey));
   if (index.GetStatus() == Status::kNotExists) {
     return std::vector<std::string>{};
   }
@@ -2265,7 +2352,7 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
   std::transform(
       canonical_name.begin(), canonical_name.end(), canonical_name.begin(),
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  StatusOr<std::string> val = functions_.Read(ctx.txn_, canonical_name);
+  StatusOr<std::string> val = functions_.ReadVisible(ctx.txn_, canonical_name);
   if (val.GetStatus() == Status::kNotExists) {
     BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
     for (; iter.IsValid(); ++iter) {
@@ -2275,7 +2362,7 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
                      [](unsigned char a, unsigned char b) {
                        return std::tolower(a) == std::tolower(b);
                      })) {
-        val = functions_.Read(ctx.txn_, key);
+        val = functions_.ReadVisible(ctx.txn_, key);
         break;
       }
     }
@@ -2431,30 +2518,36 @@ StatusOr<TableStatistics> Database::GetStatistics(
         entries;
   };
   thread_local ThreadStatsCache cache;
+  const bool allow_cache = !ctx.txn_.IsCatalogDirty();
   const uint64_t epoch = SchemaEpoch();
   const uint64_t snapshot = ctx.txn_.SnapshotTimestamp();
-  if (cache.owner != this || cache.epoch != epoch ||
-      cache.snapshot != snapshot) {
-    cache.owner = this;
-    cache.epoch = epoch;
-    cache.snapshot = snapshot;
-    cache.entries.clear();
-  }
-  if (const auto found = cache.entries.find(schema_name);
-      found != cache.entries.end()) {
-    return found->second;
+  if (allow_cache) {
+    if (cache.owner != this || cache.epoch != epoch ||
+        cache.snapshot != snapshot) {
+      cache.owner = this;
+      cache.epoch = epoch;
+      cache.snapshot = snapshot;
+      cache.entries.clear();
+    }
+    if (const auto found = cache.entries.find(schema_name);
+        found != cache.entries.end()) {
+      return found->second;
+    }
   }
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   // Statistics live under the canonical (declared) table name; a differently
   // cased reference used to miss the record and fail the whole lookup.
   const std::string canonical(tbl.GetSchema().Name());
-  ASSIGN_OR_RETURN(std::string, meta, statistics_.Read(ctx.txn_, canonical));
+  ASSIGN_OR_RETURN(std::string, meta,
+                   statistics_.ReadVisible(ctx.txn_, canonical));
   TableStatistics ts(tbl.GetSchema());
   if (PeekUint64(meta) != kStatisticsMetaMagic) {
     if (!Deserialize(meta, &ts)) {
       return Status::kCorrupt;
     }
-    cache.entries.emplace(schema_name, ts);
+    if (allow_cache) {
+      cache.entries.emplace(schema_name, ts);
+    }
     return ts;
   }
   uint64_t magic = 0;
@@ -2482,8 +2575,8 @@ StatusOr<TableStatistics> Database::GetStatistics(
     // Column keys live under the canonical name too; using the caller's raw
     // case missed every column record for a differently-cased reference and
     // silently substituted empty ColumnStats.
-    StatusOr<std::string> payload =
-        statistics_.Read(ctx.txn_, StatisticsColumnKey(canonical, column));
+    StatusOr<std::string> payload = statistics_.ReadVisible(
+        ctx.txn_, StatisticsColumnKey(canonical, column));
     if (!payload.HasValue()) {
       // Only a genuinely absent record means "no stats yet"; I/O or
       // corruption errors must not be papered over with empty ColumnStats.
@@ -2500,7 +2593,9 @@ StatusOr<TableStatistics> Database::GetStatistics(
     columns.push_back(std::move(stats));
   }
   ts.Assign(rows, std::move(columns), layout_generation);
-  cache.entries.emplace(schema_name, ts);
+  if (allow_cache) {
+    cache.entries.emplace(schema_name, ts);
+  }
   return ts;
 }
 
@@ -2523,6 +2618,10 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
     // the new epoch must be invalidated via the catalog-dirty rollback path
     // (same contract as CreateIndex / catalog writes).
     ctx.txn_.MarkCatalogDirty();
+    ctx.EraseCachedRelation(canonical);
+    if (!EqualsIgnoreCase(schema_name, canonical) || schema_name != canonical) {
+      ctx.EraseCachedRelation(schema_name);
+    }
   }
   return updated;
 }
@@ -2745,7 +2844,13 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
   const uint64_t before_gen = tbl.LayoutGeneration();
   const std::string final_path =
       TlcsPathForTable(storage_->DBName(), tbl.FirstPageId());
-  const std::string temp_path = final_path + ".tmp";
+  static std::atomic<uint64_t> compaction_temp_seq{0};
+  const uint64_t attempt_seq =
+      compaction_temp_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::string temp_path =
+      final_path + ".tmp." + std::to_string(attempt_seq);
+  const std::string backup_path =
+      final_path + ".bak." + std::to_string(attempt_seq);
 
   if (ctx.txn_.IsReadOnly() && tbl.IndexCount() > 0) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -2804,9 +2909,16 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
   // would erase that history and make pinned reads jump to the current
   // image.  Refuse this compaction round instead; the next one runs once the
   // chains retire.
+  bool swept_committed_chains = false;
   for (page_id_t chain_pid : pending.old_pids) {
     if (ctx.txn_.HasPageVersionChains(chain_pid)) {
-      return Status::kConflicts;
+      if (!non_blocking_quiescence && !swept_committed_chains) {
+        ctx.txn_.SweepCommittedVersionChains();
+        swept_committed_chains = true;
+      }
+      if (ctx.txn_.HasPageVersionChains(chain_pid)) {
+        return Status::kConflicts;
+      }
     }
   }
 
@@ -3006,6 +3118,55 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
 
   RETURN_IF_FAIL(
       FinalizeTlcsTempFile(pending, planned_stub_pids, before_gen + 1));
+
+  // Prepare secondary index rebuilds against the staged temp file BEFORE
+  // overwriting any live backing `.tlcs` file so an index-build failure never
+  // corrupts an existing stub chain's backing storage on disk.
+  std::optional<TransactionContext> compact_ctx;
+  std::shared_ptr<TlcsFile> temp_tlcs;
+  if (tbl.IndexCount() > 0) {
+    auto temp_tlcs_or = TlcsFile::Open(pending.temp_path, tbl.GetSchema());
+    if (!temp_tlcs_or.HasValue()) {
+      return temp_tlcs_or.GetStatus();
+    }
+    temp_tlcs = temp_tlcs_or.MoveValue();
+    compact_ctx.emplace(BeginContext());
+    RETURN_IF_FAIL(rebuild_indexes(compact_ctx->txn_, *temp_tlcs));
+  }
+
+  // Retain a hard link to any pre-existing `.tlcs` file across the rename so
+  // that if ReplaceTableChainWithColumnarStubs returns an error (e.g.
+  // kConflicts), the prior backing file is atomically restored on disk.
+  struct ExistingTlcsBackupGuard {
+    std::string final_path;
+    std::string backup_path;
+    bool has_backup{false};
+    bool committed{false};
+    ~ExistingTlcsBackupGuard() {
+      if (!has_backup) {
+        return;
+      }
+      std::error_code ec;
+      if (committed) {
+        std::filesystem::remove(backup_path, ec);
+      } else {
+        std::filesystem::rename(backup_path, final_path, ec);
+      }
+    }
+  } backup_guard{final_path, backup_path};
+  {
+    std::error_code exists_ec;
+    if (std::filesystem::exists(final_path, exists_ec)) {
+      std::error_code link_ec;
+      std::filesystem::remove(backup_path, link_ec);
+      link_ec.clear();
+      std::filesystem::create_hard_link(final_path, backup_path, link_ec);
+      if (!link_ec) {
+        backup_guard.has_backup = true;
+      }
+    }
+  }
+
   // Publish the finalized file BEFORE the page chain is replaced with
   // columnar stubs (for both in-place and growing compactions). A failed
   // finalize/rename leaves the existing row-page chain intact and never
@@ -3016,26 +3177,6 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
     return rename_st;
   }
 
-  // Always stage index rebuilds in a dedicated internal transaction BEFORE
-  // installing stubs, and commit it immediately AFTER
-  // ReplaceTableChainWithColumnarStubs succeeds. Running the rebuild on the
-  // caller's outer transaction would roll back the new (pid, slot) index
-  // entries if a later step (e.g. WriteCheckpoint) or the caller's outer
-  // transaction aborts, leaving old index entries pointing at the new stub
-  // layout. If stub installation fails (e.g. kConflicts), compact_ctx rolls
-  // back on exit so indexes and heap never diverge.
-  std::optional<TransactionContext> compact_ctx;
-  std::shared_ptr<TlcsFile> temp_tlcs;
-  if (tbl.IndexCount() > 0) {
-    auto temp_tlcs_or = TlcsFile::Open(final_path, tbl.GetSchema());
-    if (!temp_tlcs_or.HasValue()) {
-      return temp_tlcs_or.GetStatus();
-    }
-    temp_tlcs = temp_tlcs_or.MoveValue();
-    compact_ctx.emplace(BeginContext());
-    RETURN_IF_FAIL(rebuild_indexes(compact_ctx->txn_, *temp_tlcs));
-  }
-
   compaction_lsn = std::max(compaction_lsn, storage_->logger_->BufferedLSN());
   ASSIGN_OR_RETURN(
       std::vector<page_id_t>, stub_pids,
@@ -3043,6 +3184,7 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
           tbl.FirstPageId(), pending.old_pids, pending.block_row_counts,
           compaction_lsn, extra_stub_pids));
   (void)stub_pids;
+  backup_guard.committed = true;
   if (compact_ctx.has_value() && compact_ctx->txn_.HasLogRecord()) {
     Status commit_st = compact_ctx->txn_.PreCommit();
     for (int retry = 0;

@@ -96,6 +96,7 @@ class OocQueryScope {
   ~OocQueryScope();
 
   [[nodiscard]] static OocQueryMetrics* Current() noexcept;
+  [[nodiscard]] static OocQueryScope* CurrentScope() noexcept;
   [[nodiscard]] OocQueryMetrics* Metrics() const noexcept { return metrics_; }
   [[nodiscard]] OocQueryScope* PrevScope() const noexcept {
     return prev_scope_;
@@ -103,6 +104,23 @@ class OocQueryScope {
 
  private:
   OocQueryMetrics* metrics_{nullptr};
+  OocQueryScope* prev_scope_{nullptr};
+};
+
+// Temporarily installs a submitting thread's OocQueryScope chain onto a worker
+// thread whose execution is strictly bounded within the submitter's stack
+// frame (e.g. RunParallelTasks). Any nested OocQueryScope pushed on the worker
+// chains onto the inherited head and restores it on exit.
+class InheritedOocQueryScope {
+ public:
+  explicit InheritedOocQueryScope(OocQueryScope* parent_head) noexcept;
+  InheritedOocQueryScope(const InheritedOocQueryScope&) = delete;
+  InheritedOocQueryScope& operator=(const InheritedOocQueryScope&) = delete;
+  InheritedOocQueryScope(InheritedOocQueryScope&&) = delete;
+  InheritedOocQueryScope& operator=(InheritedOocQueryScope&&) = delete;
+  ~InheritedOocQueryScope();
+
+ private:
   OocQueryScope* prev_scope_{nullptr};
 };
 
@@ -442,6 +460,9 @@ class ProcessMemoryBudget {
   [[nodiscard]] size_t PoolLimitFor(MemoryPoolKind pool) const noexcept;
   [[nodiscard]] size_t ProtectedFloorForOthers(
       MemoryPoolKind pool) const noexcept;
+  size_t InvokeReclaimStageUnlocked(ReclaimStage stage,
+                                    size_t target_bytes) noexcept;
+  size_t InvokeReclaimStage(ReclaimStage stage, size_t target_bytes) noexcept;
   size_t InvokeReclaimHooks(size_t target_bytes) noexcept;
   void NotifyReleaseListeners();
   // Rebuild the lock-free listener snapshot; caller must hold hooks_mu_.

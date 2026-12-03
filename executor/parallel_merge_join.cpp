@@ -120,14 +120,36 @@ int ParallelMergeJoin::CompareKeys(const Row& left,
     if (JoinValueEqual(lv, rv)) {
       continue;
     }
-    // Match the SortExecutor's cross-type key order (ValueType tag order);
-    // see MergeJoin::CompareKeys.  For case-insensitive VARCHAR pairs that
-    // order is the folded order (CompareUnderCollation), not the raw byte
-    // order of CompareForOrderBy (P342).
-    if (!lv.IsNull() && !rv.IsNull() && lv.type != rv.type) {
+    if (lv.IsNull() || rv.IsNull()) {
+      if (lv.IsNull() && rv.IsNull()) {
+        continue;
+      }
+      return lv.IsNull() ? -1 : 1;
+    }
+    const bool cross_numeric =
+        (lv.type == ValueType::kInt64 && rv.type == ValueType::kDouble) ||
+        (lv.type == ValueType::kDouble && rv.type == ValueType::kInt64);
+    if (cross_numeric) {
+      if (JoinValueUnmatchable(lv) || JoinValueUnmatchable(rv)) {
+        if (JoinValueUnmatchable(lv) && JoinValueUnmatchable(rv)) {
+          continue;
+        }
+        return JoinValueUnmatchable(lv) ? -1 : 1;
+      }
+      const auto lt = TryEvaluateBinary(BinaryOperation::kLessThan, lv, rv);
+      if (lt.HasValue() && !lt.Value().IsNull()) {
+        return lt.Value().Truthy() ? -1 : 1;
+      }
+    }
+    // Non-numeric mixed types match SortExecutor's ValueType tag order;
+    // see MergeJoin::CompareKeys.
+    if (lv.type != rv.type) {
       return static_cast<int>(lv.type) < static_cast<int>(rv.type) ? -1 : 1;
     }
-    return CompareUnderCollation(lv, rv, ResolveCollation(lv, rv)) < 0 ? -1 : 1;
+    const int cmp = CompareUnderCollation(lv, rv, ResolveCollation(lv, rv));
+    if (cmp != 0) {
+      return cmp < 0 ? -1 : 1;
+    }
   }
   return 0;
 }
@@ -466,6 +488,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
       residual_error_ =
           StatusError(StatusCode::kInvalidArgument,
                       "ParallelMergeJoin does not support this join kind");
+      FailWith(residual_error_);
       materialized_ = true;
       return;
   }
@@ -482,61 +505,49 @@ void ParallelMergeJoin::EnsureMaterialized() {
     right_rows_.shrink_to_fit();
     input_charge.ReleaseAll();
   };
-  const auto charge_batch = [&](const DataChunk& chunk) -> bool {
-    size_t batch_bytes = 0;
-    for (size_t i = 0; i < chunk.Size(); ++i) {
-      const size_t row_bytes = EstimateRowBytesFast(chunk.RowAt(i)) +
-                               sizeof(std::pair<Row, RowPosition>);
-      if (__builtin_add_overflow(batch_bytes, row_bytes, &batch_bytes)) {
+  const auto consume_input =
+      [&](const Executor& child,
+          std::vector<std::pair<Row, RowPosition>>& target) -> bool {
+    DataChunk batch;
+    while (child && child->NextBatch(&batch) != 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        release_inputs();
+        FailWith(st);
+        materialized_ = true;
+        return false;
+      }
+      size_t batch_bytes = 0;
+      const size_t base = target.size();
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        Row row = batch.RowAt(i);
+        const size_t row_bytes =
+            EstimateRowBytesFast(row) + sizeof(std::pair<Row, RowPosition>);
+        if (__builtin_add_overflow(batch_bytes, row_bytes, &batch_bytes)) {
+          target.resize(base);
+          release_inputs();
+          FailWith(StatusError(
+              StatusCode::kMemoryLimitExceeded,
+              "ParallelMergeJoin input exceeds query memory budget"));
+          materialized_ = true;
+          return false;
+        }
+        target.emplace_back(std::move(row), batch.PositionAt(i));
+      }
+      if (!input_charge.TryAdd(batch_bytes)) {
+        release_inputs();
+        FailWith(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "ParallelMergeJoin input exceeds query memory budget"));
+        materialized_ = true;
         return false;
       }
     }
-    return input_charge.TryAdd(batch_bytes);
+    return true;
   };
-
-  DataChunk batch;
-  while (left_ && left_->NextBatch(&batch) != 0) {
-    if (const Status st = Transaction::CheckThreadStatementTimeout();
-        st != Status::kSuccess) {
-      release_inputs();
-      FailWith(st);
-      materialized_ = true;
-      return;
-    }
-    if (!charge_batch(batch)) {
-      release_inputs();
-      FailWith(
-          StatusError(StatusCode::kMemoryLimitExceeded,
-                      "ParallelMergeJoin input exceeds query memory budget"));
-      materialized_ = true;
-      return;
-    }
-    // No reserve: reserve(size()+batch) exhausts capacity every batch and
-    // copies all materialized rows; push_back growth is already amortized.
-    for (size_t i = 0; i < batch.Size(); ++i) {
-      left_rows_.emplace_back(batch.RowAt(i), batch.PositionAt(i));
-    }
-  }
-  while (right_ && right_->NextBatch(&batch) != 0) {
-    if (const Status st = Transaction::CheckThreadStatementTimeout();
-        st != Status::kSuccess) {
-      release_inputs();
-      FailWith(st);
-      materialized_ = true;
-      return;
-    }
-    if (!charge_batch(batch)) {
-      release_inputs();
-      FailWith(
-          StatusError(StatusCode::kMemoryLimitExceeded,
-                      "ParallelMergeJoin input exceeds query memory budget"));
-      materialized_ = true;
-      return;
-    }
-    // No reserve: same anti-pattern as the left side above.
-    for (size_t i = 0; i < batch.Size(); ++i) {
-      right_rows_.emplace_back(batch.RowAt(i), batch.PositionAt(i));
-    }
+  if (!consume_input(left_, left_rows_) ||
+      !consume_input(right_, right_rows_)) {
+    return;
   }
   // NULL-padding needs the full right row width; rows can only supply it
   // when the right side is non-empty, so constructors may pass it explicitly
@@ -558,6 +569,7 @@ void ParallelMergeJoin::EnsureMaterialized() {
     release_inputs();
     residual_error_ = StatusError(StatusCode::kInvalidArgument,
                                   "outer join requires the empty input width");
+    FailWith(residual_error_);
     materialized_ = true;
     return;
   }

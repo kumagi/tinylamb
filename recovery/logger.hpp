@@ -349,7 +349,8 @@ class Logger final {
   int full_buffer_waiters_{0};
   ProcessMemoryCharge wal_buffer_charge_{MemoryPoolKind::kTx};
   bool wal_buffer_emergency_{false};
-  std::string buffer_;
+  std::vector<uint8_t> buffer_;
+  std::vector<uint8_t> worker_io_buf_;
   std::chrono::milliseconds sync_interval_{1};
   std::atomic<bool> commit_driven_sync_{false};
   int dst_ = -1;

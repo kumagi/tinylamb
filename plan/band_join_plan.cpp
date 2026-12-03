@@ -110,7 +110,8 @@ bool BandJoinPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
+  if (IsLeftOuterJoinKind(kind_) || IsRightOuterJoinKind(kind_) ||
+      IsFullOuterJoinKind(kind_) || kind_ == JoinKind::kSingle ||
       expressions.size() != 1 || ascending.size() != 1 || !ascending.front() ||
       !expressions.front() ||
       expressions.front()->Type() != TypeTag::kColumnValue ||

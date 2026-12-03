@@ -1935,9 +1935,9 @@ std::optional<ExactIntegerGroupingSets> PlanExactIntegerGroupingSets(
       if (e->Type() == TypeTag::kQueryExp) {
         return false;
       }
-      return std::ranges::any_of(ExpressionChildren(e), [&](const Expression& sub) {
-        return self(self, sub);
-      });
+      return std::ranges::any_of(
+          ExpressionChildren(e),
+          [&](const Expression& sub) { return self(self, sub); });
     };
     return !has_win(has_win, ch);
   };

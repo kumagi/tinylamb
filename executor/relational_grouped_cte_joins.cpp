@@ -1723,7 +1723,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       statement.Distinct() || statement.HasDistinctOn() ||
       statement.Offset() != 0 || statement.Qualify() || statement.WithTies() ||
       statement.AsStruct() || statement.ForUpdate() ||
-      HasWindowFunctions(statement) || statement.SelectList().empty()) {
+      HasWindowFunctions(statement) ||
+      StatementContainsVolatileFunction(statement) ||
+      statement.SelectList().empty()) {
     return std::optional<Relation>{};
   }
   const size_t n_sources = statement.Sources().size();
@@ -1751,6 +1753,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
     if (src.query != nullptr || src.table.empty() || src.unnest ||
         src.is_lateral || src.sample.has_value() ||
         !src.using_columns.empty() || src.from_nested_join ||
+        src.join_condition != nullptr ||
         (src.join_type != JoinType::kCross &&
          src.join_type != JoinType::kInner)) {
       return std::optional<Relation>{};
@@ -1799,7 +1802,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
     }
     if (e->Type() == TypeTag::kConstantValue) {
       const Value& v = e->AsConstantValue().GetValue();
-      if (v.IsNull() ||
+      if (v.IsNull() || v.IsUnsigned() ||
           (v.type != ValueType::kInt64 && v.type != ValueType::kDouble)) {
         return std::nullopt;
       }
@@ -1812,8 +1815,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         return std::nullopt;
       }
       if (ue.Op() == UnaryOperation::kMinus) {
-        return c->type == ValueType::kInt64 ? Value(-c->value.int_value)
-                                            : Value(-c->value.double_value);
+        if (c->type == ValueType::kInt64) {
+          if (c->value.int_value == std::numeric_limits<int64_t>::min()) {
+            return std::nullopt;
+          }
+          return Value(-c->value.int_value);
+        }
+        return Value(-c->value.double_value);
       }
       return std::nullopt;
     }
@@ -1836,16 +1844,32 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
                             : (r->type == ValueType::kInt64
                                    ? static_cast<double>(r->value.int_value)
                                    : r->value.double_value);
+      int64_t iv = 0;
       switch (be.Op()) {
         case BinaryOperation::kAdd:
-          return both_int ? Value(l->value.int_value + r->value.int_value)
-                          : Value(ld + rd);
+          if (both_int) {
+            return __builtin_add_overflow(l->value.int_value,
+                                          r->value.int_value, &iv)
+                       ? std::nullopt
+                       : std::optional<Value>(Value(iv));
+          }
+          return Value(ld + rd);
         case BinaryOperation::kSubtract:
-          return both_int ? Value(l->value.int_value - r->value.int_value)
-                          : Value(ld - rd);
+          if (both_int) {
+            return __builtin_sub_overflow(l->value.int_value,
+                                          r->value.int_value, &iv)
+                       ? std::nullopt
+                       : std::optional<Value>(Value(iv));
+          }
+          return Value(ld - rd);
         case BinaryOperation::kMultiply:
-          return both_int ? Value(l->value.int_value * r->value.int_value)
-                          : Value(ld * rd);
+          if (both_int) {
+            return __builtin_mul_overflow(l->value.int_value,
+                                          r->value.int_value, &iv)
+                       ? std::nullopt
+                       : std::optional<Value>(Value(iv));
+          }
+          return Value(ld * rd);
         case BinaryOperation::kDivide:
           return rd != 0.0 ? std::optional<Value>(Value(ld / rd))
                            : std::nullopt;
@@ -1924,7 +1948,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       const SelectSource& s = body.Sources()[i];
       if (s.query != nullptr || s.table.empty() || s.unnest || s.is_lateral ||
           s.sample.has_value() || !s.using_columns.empty() ||
-          s.from_nested_join ||
+          s.from_nested_join || s.join_condition != nullptr ||
           (s.join_type != JoinType::kCross &&
            s.join_type != JoinType::kInner) ||
           statement.WithQueries().contains(s.table)) {
@@ -2085,8 +2109,18 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           if (cte_yr_col && *cte_yr_col != *col_ref) {
             return std::optional<Relation>{};
           }
-          cte_yr_col = col_ref;
-          cte_yr_vals = std::move(vals);
+          if (cte_yr_col) {
+            std::vector<int64_t> intersected;
+            for (const int64_t existing : cte_yr_vals) {
+              if (std::ranges::find(vals, existing) != vals.end()) {
+                intersected.push_back(existing);
+              }
+            }
+            cte_yr_vals = std::move(intersected);
+          } else {
+            cte_yr_col = col_ref;
+            cte_yr_vals = std::move(vals);
+          }
           continue;
         }
         return std::optional<Relation>{};
@@ -2112,8 +2146,18 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         if (cte_yr_col && *cte_yr_col != *cr) {
           return std::optional<Relation>{};
         }
-        cte_yr_col = cr;
-        cte_yr_vals = std::move(vals);
+        if (cte_yr_col) {
+          std::vector<int64_t> intersected;
+          for (const int64_t existing : cte_yr_vals) {
+            if (std::ranges::find(vals, existing) != vals.end()) {
+              intersected.push_back(existing);
+            }
+          }
+          cte_yr_vals = std::move(intersected);
+        } else {
+          cte_yr_col = cr;
+          cte_yr_vals = std::move(vals);
+        }
         continue;
       }
       return std::optional<Relation>{};
@@ -2158,6 +2202,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       } else if (ne.expression->Type() == TypeTag::kAggregateExp) {
         const auto& ae = ne.expression->AsAggregateExpression();
         if (ae.GetType() != AggregationType::kSum || ae.Distinct() ||
+            ae.IgnoreNulls() || ae.Having() != AggregateHavingModifier::kNone ||
+            ae.HavingCondition() || !ae.InnerOrderBy().empty() ||
+            ae.InnerLimit().has_value() || ae.SecondaryArg() ||
+            ae.HasInnerGroupBy() || !ae.TrailingArgs().empty() ||
             ae.WhereFilter() || !ae.Child() || sum_expr.has_value()) {
           return std::optional<Relation>{};
         }
@@ -2331,8 +2379,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         if (!cr || cr->first != fact_si) {
           return -1;
         }
-        const ValueType vt = cs.fact_schema.GetColumn(cr->second).Type();
-        if (vt != ValueType::kDouble && vt != ValueType::kInt64) {
+        const Column& fcol = cs.fact_schema.GetColumn(cr->second);
+        const ValueType vt = fcol.Type();
+        if ((vt != ValueType::kDouble && vt != ValueType::kInt64) ||
+            fcol.IsUnsigned()) {
           return -1;
         }
         size_t pos = 0;
@@ -2346,6 +2396,9 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         } else {
           pos = static_cast<size_t>(std::distance(cs.expr_cols.begin(), it));
         }
+        if (cs.expr_ops.size() >= 32) {
+          return -1;
+        }
         const auto id = static_cast<int16_t>(cs.expr_ops.size());
         cs.expr_ops.push_back(
             FactExprOp{.kind = FactExprOp::Kind::kCol,
@@ -2355,8 +2408,11 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       }
       if (e->Type() == TypeTag::kConstantValue) {
         const Value& v = e->AsConstantValue().GetValue();
-        if (v.IsNull() ||
+        if (v.IsNull() || v.IsUnsigned() ||
             (v.type != ValueType::kInt64 && v.type != ValueType::kDouble)) {
+          return -1;
+        }
+        if (cs.expr_ops.size() >= 32) {
           return -1;
         }
         const double d = v.type == ValueType::kDouble
@@ -2380,15 +2436,12 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           case BinaryOperation::kMultiply:
             k = FactExprOp::Kind::kMul;
             break;
-          case BinaryOperation::kDivide:
-            k = FactExprOp::Kind::kDiv;
-            break;
           default:
             return -1;
         }
         const int16_t l = self(be.Left(), self);
         const int16_t r = self(be.Right(), self);
-        if (l < 0 || r < 0) {
+        if (l < 0 || r < 0 || cs.expr_ops.size() >= 32) {
           return -1;
         }
         const auto id = static_cast<int16_t>(cs.expr_ops.size());
@@ -2819,7 +2872,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   for (const auto& [dsk, tag] : date_pairs) {
     const size_t pos = static_cast<size_t>(static_cast<uint64_t>(dsk) -
                                            static_cast<uint64_t>(d_min));
-    if (date_to_yr[pos] != 0 && date_to_yr[pos] != tag) {
+    if (date_to_yr[pos] != 0) {
       return std::optional<Relation>{};  // Duplicate date_sk -> fallback.
     }
     date_to_yr[pos] = tag;
@@ -2828,10 +2881,20 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   // Step 2: Parallel 64-shard scan of `dim_tbl` to verify runtime uniqueness
   // of both `dim_pk` and non-null `join_col`, and build `sk_to_loc`.
   const slot_t join_col_slot = out_dim_col_to_slot.at(*join_col_name);
-  const ValueType join_col_type = dim_schema.GetColumn(join_col_slot).Type();
-  if (join_col_type != ValueType::kVarChar &&
-      join_col_type != ValueType::kInt64) {
+  const Column& join_col = dim_schema.GetColumn(join_col_slot);
+  const ValueType join_col_type = join_col.Type();
+  if ((join_col_type != ValueType::kVarChar &&
+       join_col_type != ValueType::kInt64) ||
+      join_col.IsUnsigned() || join_col.IsInterval() ||
+      join_col.GetTextDomain() == TextDomain::kTimestamp) {
     return std::optional<Relation>{};
+  }
+  for (const ProjCol& pc : proj_cols) {
+    const Column& pcol = dim_schema.GetColumn(pc.dim_slot);
+    if (pcol.IsUnsigned() || pcol.IsInterval() ||
+        pcol.GetTextDomain() == TextDomain::kTimestamp) {
+      return std::optional<Relation>{};
+    }
   }
   std::vector<slot_t> dim_need{dim_pk, join_col_slot};
   for (const ProjCol& pc : proj_cols) {
@@ -3029,9 +3092,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       active_sks.push_back(sk_min + static_cast<int64_t>(pos));
     }
   }
-  // Per-channel (y1_sum, y2_sum) aligned to `active_sks`.
+  // Per-channel (y1_sum, y2_sum, y2_valid) aligned to `active_sks`.
   std::vector<std::vector<double>> saved_y1(num_channels);
   std::vector<std::vector<double>> saved_y2(num_channels);
+  std::vector<std::vector<uint8_t>> saved_y2_valid(num_channels);
 
   for (size_t oi = 0; oi < num_channels; ++oi) {
     const size_t ch = ch_order[oi];
@@ -3048,6 +3112,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
 
     struct Tuple {
       uint32_t dense_yr{0};  // (dense_id << 1) | (yr_tag - 1)
+      bool is_null{false};
       double val{0.0};
     };
     std::vector<std::array<std::vector<Tuple>, kShards>> w_buckets(nw);
@@ -3179,11 +3244,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
               // NULL inside SUM() is ignored, but still creates the group!
               local[did & kShardMask].push_back(Tuple{
                   .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
-                  .val = std::numeric_limits<double>::quiet_NaN()});
+                  .is_null = true,
+                  .val = 0.0});
               continue;
             }
             local[did & kShardMask].push_back(Tuple{
                 .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
+                .is_null = false,
                 .val = val});
           }
         }
@@ -3243,11 +3310,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           if (!eval_expr_row(get_cell, r, &val)) {
             local[did & kShardMask].push_back(Tuple{
                 .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
-                .val = std::numeric_limits<double>::quiet_NaN()});
+                .is_null = true,
+                .val = 0.0});
             continue;
           }
           local[did & kShardMask].push_back(Tuple{
               .dense_yr = (did << 1U) | static_cast<uint32_t>(yr_tag - 1U),
+              .is_null = false,
               .val = val});
         }
       }
@@ -3268,15 +3337,14 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         for (const Tuple& t : w_buckets[w][s]) {
           const uint32_t did = t.dense_yr >> 1U;
           const uint32_t yr = t.dense_yr & 1U;
-          const bool is_null = std::isnan(t.val);
           if (yr == 0) {
-            if (!is_null) {
+            if (!t.is_null) {
               cur_y1[did] += t.val;
               cur_y1_has[did] = 1;
             }
           } else {
             cur_y2_has[did] = 1;
-            if (!is_null) {
+            if (!t.is_null) {
               cur_y2[did] += t.val;
               cur_y2_nonnull[did] = 1;
             }
@@ -3312,22 +3380,28 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       const size_t pch = ch_order[prev_oi];
       std::vector<double> ny1(keep_old_did.size());
       std::vector<double> ny2(keep_old_did.size());
+      std::vector<uint8_t> nv(keep_old_did.size());
       for (size_t j = 0; j < keep_old_did.size(); ++j) {
         ny1[j] = saved_y1[pch][keep_old_did[j]];
         ny2[j] = saved_y2[pch][keep_old_did[j]];
+        nv[j] = saved_y2_valid[pch][keep_old_did[j]];
       }
       saved_y1[pch] = std::move(ny1);
       saved_y2[pch] = std::move(ny2);
+      saved_y2_valid[pch] = std::move(nv);
     }
-    saved_y1[ch].resize(keep_old_did.size());
-    saved_y2[ch].resize(keep_old_did.size());
+    std::vector<double> ny1(keep_old_did.size());
+    std::vector<double> ny2(keep_old_did.size());
+    std::vector<uint8_t> nvalid(keep_old_did.size(), 0);
     for (size_t j = 0; j < keep_old_did.size(); ++j) {
       const uint32_t od = keep_old_did[j];
-      saved_y1[ch][j] = cur_y1[od];
-      saved_y2[ch][j] = cur_y2_nonnull[od] != 0
-                            ? cur_y2[od]
-                            : std::numeric_limits<double>::quiet_NaN();
+      ny1[j] = cur_y1[od];
+      ny2[j] = cur_y2[od];
+      nvalid[j] = cur_y2_nonnull[od];
     }
+    saved_y1[ch] = std::move(ny1);
+    saved_y2[ch] = std::move(ny2);
+    saved_y2_valid[ch] = std::move(nvalid);
     active_sks = std::move(next_sks);
   }
 
@@ -3337,12 +3411,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   for (size_t j = 0; j < active_sks.size(); ++j) {
     bool pass = true;
     for (const RatioCmp& rc : ratios) {
-      const double ly2 = saved_y2[rc.lhs_ch][j];
-      const double ry2 = saved_y2[rc.rhs_ch][j];
-      if (std::isnan(ly2) || std::isnan(ry2)) {
+      if (saved_y2_valid[rc.lhs_ch][j] == 0 ||
+          saved_y2_valid[rc.rhs_ch][j] == 0) {
         pass = false;
         break;
       }
+      const double ly2 = saved_y2[rc.lhs_ch][j];
+      const double ry2 = saved_y2[rc.rhs_ch][j];
       const double lv = (ly2 * rc.lhs_scale) / saved_y1[rc.lhs_ch][j];
       const double rv = (ry2 * rc.rhs_scale) / saved_y1[rc.rhs_ch][j];
       const bool ok =
@@ -3406,7 +3481,15 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           const int64_t bb = cb.IntAt(b.ri);
           std::memcpy(&va, &ba, sizeof(double));
           std::memcpy(&vb, &bb, sizeof(double));
-          cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+          const bool a_nan = std::isnan(va);
+          const bool b_nan = std::isnan(vb);
+          if (a_nan != b_nan) {
+            cmp = a_nan ? -1 : 1;
+          } else if (a_nan) {
+            cmp = 0;
+          } else {
+            cmp = (va < vb) ? -1 : (va > vb ? 1 : 0);
+          }
         }
         if (cmp != 0) {
           return os.asc ? (cmp < 0) : (cmp > 0);

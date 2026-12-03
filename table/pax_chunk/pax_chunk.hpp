@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "table/sorted_run/sorted_run.hpp"
 #include "type/row.hpp"
@@ -1578,7 +1579,8 @@ class PaxChunk final {
   // bounds-checked row path on failure.
   [[nodiscard]] static StatusOr<uint32_t> ByteSliceNullAwareCount(
       const char* region, Scheme s, uint32_t param, uint32_t n,
-      const uint8_t* null_bmp, CompareOp op, int64_t lit);
+      const uint8_t* null_bmp, CompareOp op, int64_t lit,
+      const char* region_end = nullptr);
 
   // BSI slice-parallel predicate mask (Direct Operation on Compressed Data).
   // ORs bit i into out_bits[(n+63)/64 words] when row i of a ByteSlice
@@ -1608,11 +1610,10 @@ class PaxChunk final {
                                const char* region_end, CompareOp op,
                                int64_t lit, const uint8_t* null_bmp,
                                uint64_t* out_bits);
-  [[nodiscard]] static int64_t PBitSFilteredSum(const char* region,
-                                                uint32_t param, uint32_t n,
-                                                const char* region_end,
-                                                const uint8_t* null_bmp,
-                                                const uint64_t* sel_bits);
+  [[nodiscard]] static int64_t PBitSFilteredSum(
+      const char* region, uint32_t param, uint32_t n, const char* region_end,
+      const uint8_t* null_bmp, const uint64_t* sel_bits,
+      platform::Int128* sum128_out = nullptr);
 
   PaxChunk() = default;
   PaxChunk(std::vector<char> data, Footer footer)
@@ -2208,7 +2209,8 @@ bool DictCodeHistogram(const char* region, uint32_t n, uint32_t param,
                        const char* region_end, std::vector<uint64_t>* freq_out);
 
 // Decode-free SUM over one int64 DICT region: Σ dict[d]·freq[d] in a single
-// code pass (LowCardinality-style). Two's-complement truncation to 64 bits.
+// code pass (LowCardinality-style). Rejects overflow outside int64_t and
+// returns false so callers fall back to the exact decode path.
 bool DictColumnSum(const char* region, uint32_t n, uint32_t param,
                    const char* region_end, int64_t* sum_out);
 

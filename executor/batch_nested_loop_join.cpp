@@ -43,21 +43,13 @@ BatchNestedLoopJoin::BatchNestedLoopJoin(Executor left, Schema left_schema,
       block_size_(std::max<size_t>(16, block_size)),
       combined_schema_(left_schema_ + right_schema_) {}
 
-StatusOr<bool> BatchNestedLoopJoin::EvaluatePredicate(const Row& left,
-                                                      const Row& right) {
+StatusOr<bool> BatchNestedLoopJoin::EvaluateScratchPredicate() {
   if (!predicate_) {
     return true;
   }
   // Predicate errors (e.g. division by zero) must propagate to the caller:
   // swallowing them as FALSE corrupts Anti-join output (a failed match would
   // emit the outer row instead of erroring).
-  predicate_scratch_.values_.clear();
-  predicate_scratch_.values_.reserve(left.values_.size() +
-                                     right.values_.size());
-  predicate_scratch_.values_.insert(predicate_scratch_.values_.end(),
-                                    left.values_.begin(), left.values_.end());
-  predicate_scratch_.values_.insert(predicate_scratch_.values_.end(),
-                                    right.values_.begin(), right.values_.end());
   const Row& combined = predicate_scratch_;
   if (kind_ == JoinKind::kInner) {
     // An inner-join predicate is a WHERE-level filter: conjuncts may have
@@ -73,6 +65,21 @@ StatusOr<bool> BatchNestedLoopJoin::EvaluatePredicate(const Row& left,
     return res.GetStatus();
   }
   return !res.Value().IsNull() && res.Value().Truthy();
+}
+
+StatusOr<bool> BatchNestedLoopJoin::EvaluatePredicate(const Row& left,
+                                                      const Row& right) {
+  if (!predicate_) {
+    return true;
+  }
+  predicate_scratch_.values_.clear();
+  predicate_scratch_.values_.reserve(left.values_.size() +
+                                     right.values_.size());
+  predicate_scratch_.values_.insert(predicate_scratch_.values_.end(),
+                                    left.values_.begin(), left.values_.end());
+  predicate_scratch_.values_.insert(predicate_scratch_.values_.end(),
+                                    right.values_.begin(), right.values_.end());
+  return EvaluateScratchPredicate();
 }
 
 bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
@@ -92,6 +99,12 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
 
   // Lean proof: lean/TinylambOpt/OuterOrBranches.lean (outer_or_branches_sound)
   const size_t branch_count = specs->size();
+  QueryMemoryCharge bucket_charge;
+  const size_t per_bucket_bytes =
+      right_rows.size() * sizeof(uint32_t) * branch_count;
+  if (!bucket_charge.TryAdd(per_bucket_bytes)) {
+    return false;
+  }
   std::vector<relational_detail::DisjunctiveBranchBuckets> buckets;
   buckets.reserve(branch_count);
   for (size_t b = 0; b < branch_count; ++b) {
@@ -159,7 +172,7 @@ bool BatchNestedLoopJoin::TryExecuteDisjunctiveHashJoin(
             return Status::kSuccess;
           }
         }
-        StatusOr<bool> exact_match = EvaluatePredicate(l_row, r_row);
+        StatusOr<bool> exact_match = EvaluateScratchPredicate();
         if (!exact_match.HasValue()) {
           return exact_match.GetStatus();
         }
@@ -229,8 +242,9 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     return true;
   };
 
-  // Materialize right side rows
+  // Materialize right side rows under query memory accounting.
   std::vector<std::pair<Row, RowPosition>> right_rows;
+  QueryMemoryCharge right_charge;
   DataChunk batch;
   while (right_ && right_->NextBatch(&batch) != 0) {
     if (!check_timeout()) {
@@ -240,7 +254,16 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     // full reallocation+copy of every materialized Row on the next batch.
     // push_back's geometric growth is already amortized.
     for (size_t i = 0; i < batch.Size(); ++i) {
-      right_rows.emplace_back(batch.RowAt(i), batch.PositionAt(i));
+      Row r = batch.RowAt(i);
+      const size_t row_bytes =
+          EstimateRowBytesFast(r) + sizeof(std::pair<Row, RowPosition>);
+      if (!right_charge.TryAdd(row_bytes)) {
+        FailWith(StatusError(
+            StatusCode::kMemoryLimitExceeded,
+            "BatchNestedLoopJoin right input exceeds query memory budget"));
+        return;
+      }
+      right_rows.emplace_back(std::move(r), batch.PositionAt(i));
     }
   }
   if (right_ != nullptr && FailWithChildOf(*right_)) {

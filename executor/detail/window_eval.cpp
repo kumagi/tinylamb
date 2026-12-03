@@ -4470,9 +4470,10 @@ static StatusOr<bool> TryComputeSlidingRetractableRows(
   }
 
   if (is_sum && elem_type == ValueType::kInt64) {
-    const __int128 worst =
-        static_cast<__int128>(max_abs_int) * static_cast<__int128>(m);
-    if (worst > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+    const platform::Int128 worst = static_cast<platform::Int128>(max_abs_int) *
+                                   static_cast<platform::Int128>(m);
+    if (worst >
+        static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
       return false;
     }
   }
@@ -4480,7 +4481,7 @@ static StatusOr<bool> TryComputeSlidingRetractableRows(
   size_t cur_lo = 1;
   size_t cur_hi = 0;
   int64_t non_null_cnt = 0;
-  __int128 sum_acc = 0;
+  platform::Int128 sum_acc = 0;
   int64_t ext_val = 0;
   bool ext_valid = false;
 
@@ -4499,7 +4500,7 @@ static StatusOr<bool> TryComputeSlidingRetractableRows(
     }
     ++non_null_cnt;
     if (is_sum || is_avg) {
-      sum_acc += static_cast<__int128>(v.value.int_value);
+      sum_acc += static_cast<platform::Int128>(v.value.int_value);
     } else if (is_min || is_max) {
       const int64_t iv = v.value.int_value;
       if (!ext_valid) {
@@ -4517,7 +4518,7 @@ static StatusOr<bool> TryComputeSlidingRetractableRows(
     }
     --non_null_cnt;
     if (is_sum || is_avg) {
-      sum_acc -= static_cast<__int128>(v.value.int_value);
+      sum_acc -= static_cast<platform::Int128>(v.value.int_value);
     } else if (is_min || is_max) {
       // FrameRetractions.Minimum/Maximum.FastRetraction:
       // keep ext_val in O(1) whenever expired value is strictly non-extremal.
@@ -4725,6 +4726,141 @@ static StatusOr<bool> TryComputeRangeDistinctIndex(
     (*out)[ordered[k]] = Value(static_cast<int64_t>(distinct_cnt));
   }
   return true;
+}
+
+StatusOr<Value> EvalFrameNavigationAt(
+    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
+    std::span<const size_t> ordered, const WindowOrderValues& order_values,
+    WindowRuntime& runtime, size_t k, size_t lo, size_t hi) {
+  if (hi < lo || lo >= ordered.size()) {
+    return Value();
+  }
+  const size_t safe_hi = std::min(hi, ordered.size() - 1);
+  auto excluded = [&](size_t candidate) {
+    if (window.exclusion == WindowFrameExclusion::kCurrentRow) {
+      return candidate == k;
+    }
+    if (window.exclusion == WindowFrameExclusion::kNone) {
+      return false;
+    }
+    if (window.order_by.empty()) {
+      return window.exclusion == WindowFrameExclusion::kGroup || candidate != k;
+    }
+    if (k >= order_values.row_count || candidate >= order_values.row_count ||
+        order_values[k].empty()) {
+      return window.exclusion == WindowFrameExclusion::kGroup ? candidate == k
+                                                              : false;
+    }
+    bool peer = order_values[candidate].size() == order_values[k].size();
+    for (size_t t = 0; peer && t < order_values[k].size(); ++t) {
+      peer = ValuesEqual(order_values[candidate][t], order_values[k][t]);
+    }
+    return window.exclusion == WindowFrameExclusion::kGroup
+               ? peer
+               : (peer && candidate != k);
+  };
+  const std::string& fn = window.function;
+  size_t target = lo;
+  bool found = false;
+  Value selected;
+  if (fn == "FIRST_VALUE") {
+    for (size_t candidate = lo; candidate <= safe_hi; ++candidate) {
+      if (excluded(candidate)) {
+        continue;
+      }
+      if (window.ignore_nulls) {
+        ASSIGN_OR_RETURN(
+            Value, candidate_value,
+            (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
+        if (candidate_value.IsNull()) {
+          continue;
+        }
+        selected = std::move(candidate_value);
+      }
+      target = candidate;
+      found = true;
+      break;
+    }
+  } else if (fn == "LAST_VALUE") {
+    size_t candidate = safe_hi;
+    for (;;) {
+      if (!excluded(candidate)) {
+        if (window.ignore_nulls) {
+          ASSIGN_OR_RETURN(
+              Value, candidate_value,
+              (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
+          if (candidate_value.IsNull()) {
+            if (candidate == lo) {
+              break;
+            }
+            --candidate;
+            continue;
+          }
+          selected = std::move(candidate_value);
+        }
+        target = candidate;
+        found = true;
+        break;
+      }
+      if (candidate == lo) {
+        break;
+      }
+      --candidate;
+    }
+  } else {
+    if (window.args.size() < 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "NTH_VALUE requires two arguments");
+    }
+    ASSIGN_OR_RETURN(Value, nth_value,
+                     (runtime.EvalAt(window.args[1], rows, ordered[k])));
+    if (nth_value.IsNull()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "The N value for the NthValue function must not be NULL");
+    }
+    if (nth_value.type != ValueType::kInt64) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "The N value for the NthValue function must be an integer");
+    }
+    const int64_t nth = nth_value.value.int_value;
+    if (nth <= 0) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "The N value for the NthValue function must be positive");
+    }
+    size_t seen = 0;
+    for (size_t candidate = lo; candidate <= safe_hi; ++candidate) {
+      if (excluded(candidate)) {
+        continue;
+      }
+      if (window.ignore_nulls) {
+        ASSIGN_OR_RETURN(
+            Value, candidate_value,
+            (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
+        if (candidate_value.IsNull()) {
+          continue;
+        }
+        selected = std::move(candidate_value);
+      }
+      ++seen;
+      if (std::cmp_equal(seen, nth)) {
+        target = candidate;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) {
+    return Value();
+  }
+  if (!window.ignore_nulls) {
+    ASSIGN_OR_RETURN(Value, selected_value,
+                     (runtime.EvalAt(window.args[0], rows, ordered[target])));
+    selected = std::move(selected_value);
+  }
+  return selected;
 }
 
 Status ComputeOneWindowImpl(TransactionContext& context,
@@ -4958,136 +5094,10 @@ Status ComputeOneWindowImpl(TransactionContext& context,
             FrameBounds, frame_bounds,
             (WindowRuntime::ResolveFrame(window, rows, ordered, order_values, k,
                                          peer_end, group_ends)));
-        const size_t lo = frame_bounds.first;
-        const size_t hi = frame_bounds.second;
-        if (hi < lo) {
-          continue;
-        }
-        auto excluded = [&](size_t candidate) {
-          if (window.exclusion == WindowFrameExclusion::kCurrentRow) {
-            return candidate == k;
-          }
-          if (window.exclusion == WindowFrameExclusion::kNone) {
-            return false;
-          }
-          if (window.order_by.empty()) {
-            return window.exclusion == WindowFrameExclusion::kGroup ||
-                   candidate != k;
-          }
-          if (order_values.empty() || order_values[k].empty()) {
-            return window.exclusion == WindowFrameExclusion::kGroup
-                       ? candidate == k
-                       : false;
-          }
-          bool peer = order_values[candidate].size() == order_values[k].size();
-          for (size_t t = 0; peer && t < order_values[k].size(); ++t) {
-            peer = ValuesEqual(order_values[candidate][t], order_values[k][t]);
-          }
-          return window.exclusion == WindowFrameExclusion::kGroup
-                     ? peer
-                     : peer && candidate != k;
-        };
-        size_t target = lo;
-        bool found = false;
-        Value selected;
-        if (fn == "FIRST_VALUE") {
-          for (size_t candidate = lo; candidate <= hi; ++candidate) {
-            if (excluded(candidate)) {
-              continue;
-            }
-            if (window.ignore_nulls) {
-              ASSIGN_OR_RETURN(
-                  Value, candidate_value,
-                  (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-              if (candidate_value.IsNull()) {
-                continue;
-              }
-              selected = std::move(candidate_value);
-            }
-            target = candidate;
-            found = true;
-            break;
-          }
-        } else if (fn == "LAST_VALUE") {
-          size_t candidate = hi;
-          for (;;) {
-            if (!excluded(candidate)) {
-              if (window.ignore_nulls) {
-                ASSIGN_OR_RETURN(
-                    Value, candidate_value,
-                    (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-                if (candidate_value.IsNull()) {
-                  if (candidate == lo) {
-                    break;
-                  }
-                  --candidate;
-                  continue;
-                }
-                selected = std::move(candidate_value);
-              }
-              target = candidate;
-              found = true;
-              break;
-            }
-            if (candidate == lo) {
-              break;
-            }
-            --candidate;
-          }
-        } else {
-          if (window.args.size() < 2) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "NTH_VALUE requires two arguments");
-          }
-          ASSIGN_OR_RETURN(Value, nth_value,
-                           (runtime.EvalAt(window.args[1], rows, ordered[k])));
-          if (nth_value.IsNull()) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "The N value for the NthValue function must not be NULL");
-          }
-          if (nth_value.type != ValueType::kInt64) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "The N value for the NthValue function must be an integer");
-          }
-          int64_t nth = nth_value.value.int_value;
-          if (nth <= 0) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "The N value for the NthValue function must be positive");
-          }
-          size_t seen = 0;
-          for (size_t candidate = lo; candidate <= hi; ++candidate) {
-            if (excluded(candidate)) {
-              continue;
-            }
-            if (window.ignore_nulls) {
-              ASSIGN_OR_RETURN(
-                  Value, candidate_value,
-                  (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-              if (candidate_value.IsNull()) {
-                continue;
-              }
-              selected = std::move(candidate_value);
-            }
-            ++seen;
-            if (std::cmp_equal(seen, nth)) {
-              target = candidate;
-              found = true;
-              break;
-            }
-          }
-        }
-        if (!found) {
-          continue;
-        }
-        if (!window.ignore_nulls) {
-          ASSIGN_OR_RETURN(
-              Value, selected_value,
-              (runtime.EvalAt(window.args[0], rows, ordered[target])));
-          selected = std::move(selected_value);
-        }
+        ASSIGN_OR_RETURN(Value, selected,
+                         (EvalFrameNavigationAt(
+                             window, rows, ordered, order_values, runtime, k,
+                             frame_bounds.first, frame_bounds.second)));
         (*out)[ordered[k]] = std::move(selected);
       }
       continue;
@@ -5322,6 +5332,53 @@ Status ComputeOneWindow(TransactionContext& context,
                         std::vector<Value>* out) {
   return ComputeOneWindowImpl(context, window, rows, schema, outer, ctes, out,
                               nullptr);
+}
+
+StatusOr<Value> ComputeWindowSingleRowFrame(
+    TransactionContext& context, const WindowFunctionCallExpression& window,
+    const std::vector<Row>& rows, const Schema& schema, size_t lo, size_t hi,
+    size_t current_rel) {
+  const std::string& fn = window.function;
+  if (rows.empty() || hi < lo || hi >= rows.size() ||
+      current_rel >= rows.size()) {
+    if (fn == "COUNT" || fn == "COUNTIF") {
+      return Value(int64_t{0});
+    }
+    return Value();
+  }
+  static const CteMap kEmptyCtes;
+  WindowRuntime runtime{.context = context,
+                        .outer = nullptr,
+                        .ctes = &kEmptyCtes,
+                        .schema = &schema,
+                        .uniform_cell_types = false};
+  std::vector<size_t> ordered(rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    ordered[i] = i;
+  }
+  WindowOrderValues order_values;
+  if ((window.exclusion == WindowFrameExclusion::kGroup ||
+       window.exclusion == WindowFrameExclusion::kTies) &&
+      !window.order_by.empty()) {
+    order_values = WindowOrderValues(rows.size(), window.order_by.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      for (size_t t = 0; t < window.order_by.size(); ++t) {
+        ASSIGN_OR_RETURN(
+            Value, kv, runtime.EvalAt(window.order_by[t].expression, rows, i));
+        order_values[i][t] = std::move(kv);
+      }
+    }
+  }
+  if (fn == "FIRST_VALUE" || fn == "LAST_VALUE" || fn == "NTH_VALUE") {
+    if (window.args.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         fn + " requires at least one argument");
+    }
+    return EvalFrameNavigationAt(window, rows, ordered, order_values, runtime,
+                                 current_rel, lo, hi);
+  }
+  return runtime.AggregateOverFrame(window, rows, ordered, order_values,
+                                    current_rel, lo, hi);
 }
 
 Status ComputeWindowColumns(

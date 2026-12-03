@@ -6410,8 +6410,9 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
     if (!ok || !expr_i) {
       return changed;
     }
-    auto sum_agg =
-        std::make_shared<AggregateExpression>(AggregationType::kSum, expr_i);
+    auto sum_agg = std::make_shared<AggregateExpression>(
+        AggregationType::kSum,
+        std::make_shared<CastExpression>(expr_i, "FLOAT64"));
     auto cnt_agg =
         std::make_shared<AggregateExpression>(AggregationType::kCount, expr_i);
     auto new_br = std::make_shared<SelectStatement>(*br);

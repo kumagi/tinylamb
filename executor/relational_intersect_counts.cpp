@@ -84,12 +84,14 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   }
   if (!statement.WithQueries().empty() || !statement.UnionAll().empty() ||
       statement.GetSetOperationTree() != nullptr || statement.WhereClause() ||
-      !statement.GroupBy().empty() || statement.Having() ||
-      statement.Distinct() || statement.HasDistinctOn() ||
-      statement.Offset() != 0 ||
+      !statement.GroupBy().empty() || statement.IsGroupAll() ||
+      statement.Having() || statement.Qualify() || statement.Distinct() ||
+      statement.HasDistinctOn() || statement.WithTies() ||
+      statement.AsStruct() || statement.Offset() != 0 ||
       (statement.HasLimit() && statement.Limit() == 0) ||
       statement.SelectList().size() != 1 || statement.Sources().size() != 1 ||
-      HasWindowFunctions(statement)) {
+      HasWindowFunctions(statement) ||
+      StatementContainsVolatileFunction(statement)) {
     return std::optional<Relation>{};
   }
   // Outer SELECT must be COUNT(*) or COUNT(1).
@@ -99,6 +101,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   }
   const auto& cagg = s0->AsAggregateExpression();
   if (cagg.GetType() != AggregationType::kCount || cagg.Distinct() ||
+      cagg.IgnoreNulls() || cagg.Having() != AggregateHavingModifier::kNone ||
+      cagg.HavingCondition() || !cagg.InnerOrderBy().empty() ||
+      cagg.InnerLimit().has_value() || cagg.SecondaryArg() ||
+      cagg.HasInnerGroupBy() || !cagg.TrailingArgs().empty() ||
       cagg.WhereFilter() ||
       (cagg.Child() &&
        (cagg.Child()->Type() != TypeTag::kConstantValue ||
@@ -123,15 +129,22 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   std::vector<const SelectStatement*> branches;
   auto collect_set_branches = [&](const SelectStatement& node,
                                   auto& self) -> bool {
-    if (!node.WithQueries().empty() || node.HasLimit() || node.Offset() != 0) {
+    if (!node.WithQueries().empty() || node.HasLimit() || node.Offset() != 0 ||
+        node.Qualify() || !node.GroupBy().empty() || node.IsGroupAll() ||
+        node.Having() || !node.OrderBy().empty() || node.UnionByName() ||
+        node.AsStruct() || node.WithTies()) {
       return false;
     }
+    const auto is_positional_match = [](const SetOperationMatch& m) {
+      return !m.by_name && !m.corresponding && m.columns.empty();
+    };
     if (const auto& tree = node.GetSetOperationTree()) {
       if (!tree->first || tree->branches.empty() ||
           tree->kinds.size() != tree->branches.size()) {
         return false;
       }
-      for (SetOperationKind k : tree->kinds) {
+      for (size_t ti = 0; ti < tree->kinds.size(); ++ti) {
+        const SetOperationKind k = tree->kinds[ti];
         if (k != SetOperationKind::kIntersect &&
             k != SetOperationKind::kExcept) {
           return false;
@@ -166,7 +179,11 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       if (node.SetOperationKinds().size() != node.UnionAll().size()) {
         return false;
       }
-      for (SetOperationKind k : node.SetOperationKinds()) {
+      for (size_t ui = 0; ui < node.SetOperationKinds().size(); ++ui) {
+        if (!is_positional_match(node.MatchFor(ui))) {
+          return false;
+        }
+        const SetOperationKind k = node.SetOperationKinds()[ui];
         if (k != SetOperationKind::kIntersect &&
             k != SetOperationKind::kExcept) {
           return false;
@@ -226,9 +243,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
   for (size_t bi = 0; bi < branches.size(); ++bi) {
     const SelectStatement& br = *branches[bi];
     if (!br.WithQueries().empty() || !br.GroupBy().empty() || br.IsGroupAll() ||
-        br.Having() || br.HasLimit() || br.Offset() != 0 ||
-        HasWindowFunctions(br) || br.SelectList().size() != 3 ||
-        br.Sources().size() != 3) {
+        br.Having() || br.Qualify() || br.HasDistinctOn() || br.WithTies() ||
+        br.AsStruct() || br.HasLimit() || br.Offset() != 0 ||
+        HasWindowFunctions(br) || StatementContainsVolatileFunction(br) ||
+        br.SelectList().size() != 3 || br.Sources().size() != 3) {
       return std::optional<Relation>{};
     }
     std::vector<std::shared_ptr<Table>> btbls(3);
@@ -860,11 +878,16 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       key_buf.clear();
       key_buf.push_back(val1.IsNull() ? '\0' : '\1');
       if (!val1.IsNull()) {
+        const uint32_t len1 =
+            static_cast<uint32_t>(val1.value.varchar_value.size());
+        key_buf.append(reinterpret_cast<const char*>(&len1), sizeof(len1));
         key_buf.append(val1.value.varchar_value);
       }
-      key_buf.push_back('\x1f');
       key_buf.push_back(val2.IsNull() ? '\0' : '\1');
       if (!val2.IsNull()) {
+        const uint32_t len2 =
+            static_cast<uint32_t>(val2.value.varchar_value.size());
+        key_buf.append(reinterpret_cast<const char*>(&len2), sizeof(len2));
         key_buf.append(val2.value.varchar_value);
       }
       auto [it, ins] = pair_to_id.emplace(key_buf, next_name_id);

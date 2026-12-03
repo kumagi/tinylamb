@@ -1088,6 +1088,12 @@ KnownEnumFields() {
       {"googlesql_test.kitchensinkpb/test_enum",
        {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
         "TESTENUMNEGATIVE"}},
+      {"googlesql_test.kitchensinkpb/repeated_test_enum",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
+      {"googlesql_test.kitchensinkpb/repeated_enum_packed",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
       {"googlesql_test.kitchensinkenumpb/required_test_enum",
        {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
         "TESTENUMNEGATIVE"}},
@@ -1095,6 +1101,9 @@ KnownEnumFields() {
        {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
         "TESTENUMNEGATIVE"}},
       {"googlesql_test.kitchensinkenumpb/repeated_test_enum",
+       {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
+        "TESTENUMNEGATIVE"}},
+      {"googlesql_test.kitchensinkenumpb/repeated_enum_packed",
        {"TESTENUM0", "TESTENUM1", "TESTENUM2", "TESTENUM2147483647",
         "TESTENUMNEGATIVE"}},
       {"googlesql_test.proto3kitchensink/test_enum",
@@ -1596,9 +1605,18 @@ StatusOr<std::optional<std::string>> SetFieldInBody(
                                      type_name, canonical_target, element)});
         }
       }
-    } else if (value_to_store.type == ValueType::kVarChar &&
-               (LooksLikeProtoText(RawTextOfValue(value_to_store)) ||
-                RawTextOfValue(value_to_store).empty())) {
+    } else if (value_to_store.type == ValueType::kVarChar && ([&]() {
+                 if (const auto* fields = FindProtoMessageFields(type_name);
+                     fields != nullptr) {
+                   for (const ProtoFieldSchema& field : *fields) {
+                     if (NameEquals(field.name, target)) {
+                       return field.is_message;
+                     }
+                   }
+                 }
+                 return LooksLikeProtoText(RawTextOfValue(value_to_store)) ||
+                        RawTextOfValue(value_to_store).empty();
+               })()) {
       // Message-looking strings nest; an empty string constructs an empty
       // submessage.
       replacement.push_back({canonical_target, true,
@@ -1862,8 +1880,17 @@ StatusOr<std::string> TryConstructProtoText(
                    false);
       continue;
     }
-    if (value.type == ValueType::kVarChar &&
-        (LooksLikeProtoText(text) || text.empty())) {
+    if (value.type == ValueType::kVarChar && ([&]() {
+          if (const auto* schema_fields = FindProtoMessageFields(type_name);
+              schema_fields != nullptr) {
+            for (const ProtoFieldSchema& field : *schema_fields) {
+              if (NameEquals(field.name, field_name)) {
+                return field.is_message;
+              }
+            }
+          }
+          return LooksLikeProtoText(text) || text.empty();
+        })()) {
       // Message-looking strings nest; an empty string constructs an empty
       // submessage (NEW X.Nested() with all-NULL fields).
       append_entry(field_name, NormalizeProtoText(text).value_or(text), true);
@@ -1874,20 +1901,15 @@ StatusOr<std::string> TryConstructProtoText(
     }
   }
 
-  // Required-field presence validation for the modelled protos.
-  static const std::unordered_map<std::string, std::vector<std::string>>
-      kRequiredTypes = {
-          {"googlesql_test.kitchensinkpb", {"int64_key_1", "int64_key_2"}},
-      };
-  const std::string lower_type = ToLowerCopy(type_name);
-  const auto req_it = kRequiredTypes.find(lower_type);
-  if (req_it != kRequiredTypes.end()) {
-    for (const std::string& required : req_it->second) {
-      if (!ProtoTextHasField(out, required)) {
+  // Required-field presence validation for modelled protos.
+  if (const auto* schema_fields = FindProtoMessageFields(type_name);
+      schema_fields != nullptr) {
+    for (const ProtoFieldSchema& field : *schema_fields) {
+      if (field.required && !ProtoTextHasField(out, field.name)) {
         std::string message = "Cannot construct proto ";
         message += type_name;
         message += " because required field ";
-        message += required;
+        message += field.name;
         message += " is missing";
         return StatusError(StatusCode::kInvalidArgument, message);
       }

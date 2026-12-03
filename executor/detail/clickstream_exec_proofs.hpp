@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+
 namespace tinylamb::benchmark_rematch {
 
 // ============================================================================
@@ -53,20 +55,20 @@ struct ClockProbeResult {
       return {.matched = (lo <= slot.payload && slot.payload < hi),
               .decoded_dependent = true};
     case ClockSlotKind::kDelta: {
-      const __int128 lo128 = lo;
-      const __int128 hi128 = hi;
-      const __int128 min_v =
-          static_cast<__int128>(base) + static_cast<__int128>(dmin);
-      const __int128 max_v =
-          static_cast<__int128>(base) + static_cast<__int128>(dmax);
+      const platform::Int128 lo128 = lo;
+      const platform::Int128 hi128 = hi;
+      const platform::Int128 min_v = static_cast<platform::Int128>(base) +
+                                     static_cast<platform::Int128>(dmin);
+      const platform::Int128 max_v = static_cast<platform::Int128>(base) +
+                                     static_cast<platform::Int128>(dmax);
       if (max_v < lo128 || hi128 <= min_v) {
         return {.matched = false, .decoded_dependent = false};
       }
       if (lo128 <= min_v && max_v < hi128) {
         return {.matched = true, .decoded_dependent = false};
       }
-      const __int128 v =
-          static_cast<__int128>(base) + static_cast<__int128>(slot.payload);
+      const platform::Int128 v = static_cast<platform::Int128>(base) +
+                                 static_cast<platform::Int128>(slot.payload);
       return {.matched = (lo128 <= v && v < hi128), .decoded_dependent = true};
     }
   }

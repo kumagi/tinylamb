@@ -589,9 +589,11 @@ ProductPlan::ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
       right_ts_(nullptr),
       hash_mode_(HashJoinMode::kInMemory),
       kind_(kind),
-      output_schema_(left_src_->GetSchema() + right_src_->GetSchema()),
+      output_schema_(IsSemiOrAnti(kind)
+                         ? left_src_->GetSchema()
+                         : left_src_->GetSchema() + right_src_->GetSchema()),
       stats_(
-          IsOuter(kind)
+          (IsOuter(kind) || IsSemiOrAnti(kind) || estimated_rows.has_value())
               ? JoinStats(left_src_->GetStats(), right_src_->GetStats(), kind_,
                           EstimatedJoinRowCount(
                               kind_, left_src_->EmitRowCount(),

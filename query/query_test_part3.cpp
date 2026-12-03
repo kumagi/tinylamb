@@ -3582,4 +3582,50 @@ TEST_F(QueryTest, TemplateCacheDoesNotReplayStaleViewBody) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, DotStarCreateTableColsAsSelectAndMinMaxInt64Pk) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  RunPrepared(&engine, &ctx,
+              "CREATE TABLE collated_as(id INT64, ci STRING COLLATE 'und:ci', "
+              "bin STRING COLLATE 'binary') AS "
+              "SELECT 1, 'a', 'a' UNION ALL SELECT 2, 'A', 'A'");
+  RunPrepared(&engine, &ctx,
+              "CREATE TABLE pk_sales(sale_id INT64 PRIMARY KEY, amt INT64) AS "
+              "SELECT 30, 3 UNION ALL SELECT 10, 1 UNION ALL SELECT 20, 2");
+  RunPrepared(&engine, &ctx,
+              "CREATE TEMP AGGREGATE FUNCTION ArgStats(a ANY TYPE) AS ("
+              "STRUCT(ARRAY_AGG(a) AS arr, MIN(a) AS mn, MAX(a) AS mx))");
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  ctx = db_->BeginContext();
+  auto grouped_ci =
+      RunPrepared(&engine, &ctx, "SELECT COUNT(DISTINCT ci) FROM collated_as");
+  ASSERT_EQ(grouped_ci.size(), 1U);
+  EXPECT_EQ(grouped_ci[0][0], Value(int64_t{1}));
+
+  auto uda_rows = RunPrepared(&engine, &ctx,
+                              "SELECT ArgStats(CAST(d AS DATE)).* "
+                              "FROM UNNEST(['2020-01-01', '2000-02-02']) AS d");
+  ASSERT_EQ(uda_rows.size(), 1U);
+  EXPECT_EQ(uda_rows[0][0].type, ValueType::kArray);
+  EXPECT_EQ(uda_rows[0][0].ArrayElementSqlType(), "DATE");
+  EXPECT_EQ(uda_rows[0][1].type, ValueType::kDate);
+  EXPECT_EQ(uda_rows[0][2].type, ValueType::kDate);
+
+  auto min_plan_rows =
+      RunPrepared(&engine, &ctx, "EXPLAIN SELECT MIN(sale_id) FROM pk_sales");
+  bool saw_minmax = false;
+  for (const Row& r : min_plan_rows) {
+    if (r[0].AsStringView().find("MinMaxIndex") != std::string::npos) {
+      saw_minmax = true;
+    }
+  }
+  EXPECT_TRUE(saw_minmax);
+  EXPECT_EQ(RunPrepared(&engine, &ctx,
+                        "SELECT MIN(sale_id), MAX(sale_id) FROM pk_sales"),
+            (std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{30})})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

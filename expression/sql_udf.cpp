@@ -58,7 +58,8 @@ std::optional<SqlScalarFunction> FindSqlScalarFunction(
 }
 
 StatusOr<SqlUdfBinding> BindSqlUdfArguments(const SqlScalarFunction& function,
-                                            std::vector<Value> arguments) {
+                                            std::vector<Value> arguments,
+                                            EvaluationContext* context) {
   const size_t required = function.RequiredArgs();
   if (arguments.size() < required ||
       arguments.size() > function.params.size()) {
@@ -84,8 +85,11 @@ StatusOr<SqlUdfBinding> BindSqlUdfArguments(const SqlScalarFunction& function,
     const Row scope_row(arguments);
     const Schema scope_schema("", std::move(scope_columns));
     ASSIGN_OR_RETURN(Value, evaluated,
-                     function.defaults[position]->TryEvaluate(scope_row,
-                                                              scope_schema));
+                     context != nullptr
+                         ? function.defaults[position]->TryEvaluate(
+                               scope_row, scope_schema, *context)
+                         : function.defaults[position]->TryEvaluate(
+                               scope_row, scope_schema));
     arguments.push_back(std::move(evaluated));
   }
   std::vector<Column> columns;

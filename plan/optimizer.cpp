@@ -1750,6 +1750,10 @@ bool PropagateEqualityConstants(std::vector<Expression>* conjuncts,
     if (binary.Op() != BinaryOperation::kEquals ||
         binary.Left()->Type() == TypeTag::kConstantValue ||
         binary.Right()->Type() == TypeTag::kConstantValue ||
+        !SafeDeterministicExpression(binary.Left()) ||
+        !SafeDeterministicExpression(binary.Right()) ||
+        !ExpressionCannotThrowForPlanner(binary.Left()) ||
+        !ExpressionCannotThrowForPlanner(binary.Right()) ||
         ExpressionsHaveDifferentTypesInSchema(binary.Left(), binary.Right(),
                                               input_schema)) {
       continue;
@@ -1887,7 +1891,9 @@ std::optional<SimpleComparison> ExtractSimpleComparison(
     return std::nullopt;
   }
   if (binary.Left()->Type() == TypeTag::kConstantValue ||
-      binary.Right()->Type() != TypeTag::kConstantValue) {
+      binary.Right()->Type() != TypeTag::kConstantValue ||
+      !SafeDeterministicExpression(binary.Left()) ||
+      !ExpressionCannotThrowForPlanner(binary.Left())) {
     return std::nullopt;
   }
   const Value constant = binary.Right()->AsConstantValue().GetValue();
@@ -3756,7 +3762,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
         continue;
       }
       if (!is_full_outer && relations.size() == 1 &&
-          *relations.begin() == preserved_rel) {
+          *relations.begin() == preserved_rel &&
+          SafeToReduceEvaluationCount(conjunct)) {
         conjuncts.push_back({conjunct, {relations.begin(), relations.end()}});
       }
     }
@@ -3776,7 +3783,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
         continue;
       }
       if (!is_full_outer && relations.size() == 1 &&
-          *relations.begin() == null_supplying_rel) {
+          *relations.begin() == null_supplying_rel &&
+          SafeToReduceEvaluationCount(conjunct)) {
         conjuncts.push_back({conjunct, {relations.begin(), relations.end()}});
       }
     }
@@ -4233,7 +4241,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
           CollationName(CollationOfOrdering(query.order_expressions_)));
     }
   }
-  if (query.limit_count_ != 0 || query.limit_offset_ != 0) {
+  if (query.limit_count_ != 0) {
     properties.limit_hint =
         query.limit_offset_ >
                 std::numeric_limits<size_t>::max() - query.limit_count_

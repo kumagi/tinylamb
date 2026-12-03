@@ -49,6 +49,31 @@ namespace {
 std::mutex sync_hook_mutex;
 std::function<int(int)> before_sync_hook;
 
+void AtomicZeroRing(std::vector<uint8_t>& ring, size_t offset, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    std::atomic_ref<uint8_t>(ring[offset + i])
+        .store(0, std::memory_order_relaxed);
+  }
+}
+
+void AtomicWriteRing(std::vector<uint8_t>& ring, size_t offset, const char* src,
+                     size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    std::atomic_ref<uint8_t>(ring[offset + i])
+        .store(static_cast<uint8_t>(src[i]), std::memory_order_relaxed);
+  }
+}
+
+void AtomicReadRing(const std::vector<uint8_t>& ring, size_t offset, char* dst,
+                    size_t len) {
+  auto* mutable_ring = const_cast<uint8_t*>(ring.data());
+  for (size_t i = 0; i < len; ++i) {
+    dst[i] =
+        static_cast<char>(std::atomic_ref<uint8_t>(mutable_ring[offset + i])
+                              .load(std::memory_order_relaxed));
+  }
+}
+
 StatusOr<int> CreateFile(const std::filesystem::path& path) {
   std::error_code ec;
   if (path.has_parent_path()) {
@@ -1376,13 +1401,19 @@ Status Logger::TruncateTo(lsn_t valid_end) {
     // which freezes buffered_lsn_ at a finite target -- the drain is bounded
     // by one flush pass rather than chasing a moving target. On wake we
     // re-check failed_/finish_ and the LSNs from scratch below.
-    NotifyWorker();
     std::unique_lock work_lk(work_mu_);
+    // Register in full_buffer_waiters_ so LoggerWork notifies work_cv_ after
+    // draining buffered bytes (otherwise LoggerWork skips notify_all when
+    // full_buffer_waiters_ == 0 and TruncateTo waits forever).
+    ++full_buffer_waiters_;
+    work_cv_.notify_all();
     work_cv_.wait(work_lk, [&] {
       return failed_.load(std::memory_order_acquire) ||
+             finish_.load(std::memory_order_acquire) ||
              flushed_lsn_.load(std::memory_order_acquire) >=
                  buffered_lsn_.load(std::memory_order_acquire);
     });
+    --full_buffer_waiters_;
   }
   if (finish_.load(std::memory_order_acquire)) {
     return StatusError(StatusCode::kRuntimeError, "logger is finished");
@@ -1512,7 +1543,7 @@ bool Logger::TryCopyBuffered(lsn_t lsn, char* dst, size_t len) const {
   size_t done = 0;
   while (done < len) {
     const size_t chunk = std::min(len - done, cap - pos);
-    std::memcpy(dst + done, buffer_.data() + pos, chunk);
+    AtomicReadRing(buffer_, pos, dst + done, chunk);
     done += chunk;
     pos += chunk;
     if (pos == cap) {
@@ -1840,7 +1871,7 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
       size_t rem = to_zero;
       while (rem > 0) {
         const size_t chunk = std::min(rem, cap - pos);
-        std::memset(buffer_.data() + pos, 0, chunk);
+        AtomicZeroRing(buffer_, pos, chunk);
         rem -= chunk;
         pos = (pos + chunk) % cap;
       }
@@ -1904,7 +1935,7 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
         flushed <= buffered
             ? std::min(payload.size(), buffer_.size() - buffered)
             : std::min(payload.size(), flushed - buffered);
-    memcpy(buffer_.data() + buffered, payload.data(), write_size);
+    AtomicWriteRing(buffer_, buffered, payload.data(), write_size);
 
     // Forward buffer pointer.
     buffered_lsn_.store(buffered_lsn + write_size, std::memory_order_release);
@@ -2047,14 +2078,19 @@ void Logger::LoggerWork() {
             return;
           }
         }
+        if (worker_io_buf_.size() < span) {
+          worker_io_buf_.resize(span);
+        }
+        AtomicReadRing(buffer_, flushed_off,
+                       reinterpret_cast<char*>(worker_io_buf_.data()), span);
         ssize_t flushed_size = 0;
         do {
           flushed_size =
               fixed_size_segments_
                   ? platform::Pwrite(
-                        dst_, buffer_.data() + flushed_off, span,
+                        dst_, worker_io_buf_.data(), span,
                         static_cast<int64_t>(flushed % segment_size_))
-                  : platform::Write(dst_, buffer_.data() + flushed_off, span);
+                  : platform::Write(dst_, worker_io_buf_.data(), span);
         } while (flushed_size < 0 && errno == EINTR);
         if (flushed_size < 0) {
           const int saved = errno;

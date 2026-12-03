@@ -26,8 +26,8 @@ TEST_F(QueryTest, SharedGroupedCteTakesGroupingKeyRestriction) {
       "SELECT x.total, y.total FROM c x JOIN c y ON x.k = y.k "
       "WHERE x.k = 1 AND y.k = 1;";
   StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
-  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess)
-      << sql << "\n" << engine.LastError();
+  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine.LastError();
   std::vector<Row> rows;
   Row row;
   while (prepared.Value()->Next(&row, nullptr)) {
@@ -52,8 +52,8 @@ TEST_F(QueryTest, SharedGroupedCteRefusesAggregateOutputRestriction) {
       "SELECT x.k, y.k FROM c x JOIN c y ON x.k = y.k "
       "WHERE x.total > 25 AND y.total > 25;";
   StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
-  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess)
-      << sql << "\n" << engine.LastError();
+  ASSERT_EQ(prepared.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                    << engine.LastError();
   std::vector<Row> rows;
   Row row;
   while (prepared.Value()->Next(&row, nullptr)) {

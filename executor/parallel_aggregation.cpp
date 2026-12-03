@@ -400,19 +400,24 @@ Status ParallelAggregationExecutor::Accumulate(PartialState* state,
         !lhs.IsHeterogeneous() && !rhs.IsHeterogeneous()) {
       RETURN_IF_FAIL(AccumulateDoubleBinaryColumn(state, index, lhs, rhs,
                                                   input.binary_op));
-    } else if (lhs.Type() != ValueType::kNull &&
-               rhs.Type() != ValueType::kNull) {
-      generic_scratch.push_back(index);
+    } else {
+      const bool all_null_operand =
+          (lhs.Type() == ValueType::kNull && !lhs.IsHeterogeneous()) ||
+          (rhs.Type() == ValueType::kNull && !rhs.IsHeterogeneous());
+      if (!all_null_operand) {
+        generic_scratch.push_back(index);
+      }
     }
   }
   for (const size_t index : stat_column_indices_) {
     const AggregateInput& input = inputs_[index];
     const ColumnVector& child = chunk.ColumnAt(input.column);
     const ValueType child_type = child.Type();
-    if (child_type != ValueType::kInt64 && child_type != ValueType::kDouble) {
+    if (child.IsHeterogeneous() ||
+        (child_type != ValueType::kInt64 && child_type != ValueType::kDouble)) {
       // An all-null kNull column contributes nothing (paired semantics keep
-      // the result NULL); any other layout defers to the per-row loop.
-      if (child_type != ValueType::kNull) {
+      // the result NULL); heterogeneous and other layouts defer to generic.
+      if (child.IsHeterogeneous() || child_type != ValueType::kNull) {
         generic_scratch.push_back(index);
       }
       continue;
@@ -424,9 +429,10 @@ Status ParallelAggregationExecutor::Accumulate(PartialState* state,
              .empty()) {
       trailing = &chunk.ColumnAt(input.trailing_column);
       const ValueType trailing_type = trailing->Type();
-      if (trailing_type != ValueType::kInt64 &&
-          trailing_type != ValueType::kDouble) {
-        if (trailing_type != ValueType::kNull) {
+      if (trailing->IsHeterogeneous() ||
+          (trailing_type != ValueType::kInt64 &&
+           trailing_type != ValueType::kDouble)) {
+        if (trailing->IsHeterogeneous() || trailing_type != ValueType::kNull) {
           generic_scratch.push_back(index);
         }
         continue;
@@ -519,8 +525,21 @@ Status ParallelAggregationExecutor::AccumulateGeneric(
             trailing_values.push_back(std::move(trailing_value));
           }
         }
-        if (aggregate.Distinct() && !state->InsertDistinct(index, value)) {
-          continue;
+        if (aggregate.Distinct()) {
+          if (IsTwoInputStatAggregate(aggregate.GetType())) {
+            if (trailing_values.empty() || trailing_values[0].IsNull()) {
+              continue;
+            }
+            const Value pair = Value::Array(
+                {relational_detail::CanonicalDistinctValue(value),
+                 relational_detail::CanonicalDistinctValue(trailing_values[0])},
+                "ANY");
+            if (!state->InsertDistinct(index, pair)) {
+              continue;
+            }
+          } else if (!state->InsertDistinct(index, value)) {
+            continue;
+          }
         }
         RETURN_IF_FAIL(
             AccumulateStatValue(state, index, value, trailing_values));
@@ -1382,12 +1401,31 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
       // counted once globally.  Single-input statistical aggregates keep
       // long-double partial sums, so they replay through AccumulateStatValue
       // with the same (empty-trailing) shape the per-row path uses.
-      // Two-input DISTINCT statistics (CORR/COVAR) never reach this executor
-      // (AggregationPlan routes them to the serial path: their pairs cannot
-      // be reconstructed from deduped leading values alone).
+      // Two-input DISTINCT statistics force worker_count_ = 1, so only one
+      // partial state can hold pair accumulators.
       if (IsStatisticalAggregate(aggregate.GetType())) {
-        for (const Value& value : source.distinct_values[index]) {
-          RETURN_IF_FAIL(AccumulateStatValue(destination, index, value, {}));
+        if (IsTwoInputStatAggregate(aggregate.GetType())) {
+          if (source.counts[index] == 0) {
+            continue;
+          }
+          if (destination->counts[index] > 0) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "cannot merge two-input DISTINCT statistics "
+                               "across workers");
+          }
+          destination->stat_sx[index] = source.stat_sx[index];
+          destination->stat_sxx[index] = source.stat_sxx[index];
+          destination->stat_sy[index] = source.stat_sy[index];
+          destination->stat_syy[index] = source.stat_syy[index];
+          destination->stat_sxy[index] = source.stat_sxy[index];
+          destination->counts[index] = source.counts[index];
+        } else {
+          for (const Value& value : source.distinct_values[index]) {
+            if (!destination->InsertDistinct(index, value)) {
+              continue;
+            }
+            RETURN_IF_FAIL(AccumulateStatValue(destination, index, value, {}));
+          }
         }
       } else {
         for (const Value& value : source.distinct_values[index]) {

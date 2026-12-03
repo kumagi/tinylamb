@@ -489,6 +489,7 @@ struct ScanState {
   uint64_t rows_unknown = 0;
   uint64_t rows_decoded = 0;
   uint64_t bytes_touched = 0;
+  bool decode_corrupt = false;
   // False when the key is not an int64: the LSM resolution cannot fold the
   // artifacts together, so duplicate_elimination stays NotAccounted.
   bool key_dedup_possible = true;
@@ -541,7 +542,7 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
                const std::vector<Conjunct>& eval,
                const std::vector<Conjunct>& varchar_eval,
                const std::vector<slot_t>& needed, uint32_t artifact_index,
-               ScanState* state) {
+               uint64_t generation, ScanState* state) {
   const PaxChunk::Footer& footer = chunk.GetFooter();
   const uint32_t groups = footer.row_group_count;
   if (groups == 0) {
@@ -674,6 +675,7 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
       try {
         chunk.DecodeInt64ColumnRg(col, g, column_values[ci].data());
       } catch (const std::exception&) {
+        state->decode_corrupt = true;
         decodable = false;
         break;
       }
@@ -828,7 +830,7 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
         row_nulls[ci] = column_nulls[ci][r];
       }
       SurvivingRow row;
-      row.generation = footer.generation;
+      row.generation = generation;
       row.artifact_index = artifact_index;
       row.row_index = global_row;
       row.passed_filter = passes;
@@ -850,7 +852,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
              const std::vector<Conjunct>& eval,
              const std::vector<Conjunct>& varchar_eval,
              const std::vector<slot_t>& needed, uint32_t artifact_index,
-             ScanState* state) {
+             uint64_t generation, ScanState* state) {
   const slot_t key_col = sc.KeyColumnIndex();
   const int key_idx = NeededIndex(needed, key_col);
   std::vector<int64_t> row_values;  // one surviving row's values
@@ -877,6 +879,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
               : run.LowerBound(MemcomparableInt64KeyOf(*frag.point_key + 1));
   }
   state->bytes_touched += run.Blob().size();
+  Row decoded;
   for (size_t i = begin; i < end && i < run.Size(); ++i) {
     state->rows_in += 1;
     if (run.GetEntry(i).IsDeleted()) {
@@ -884,7 +887,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
       // still has to shadow the older layers.
       SurvivingRow row;
       row.deleted = true;
-      row.generation = run.Generation();
+      row.generation = generation;
       row.artifact_index = artifact_index;
       row.row_index = i;
       const std::string_view key = run.GetEntry(i).KeyView(run.Blob());
@@ -894,8 +897,8 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
       state->rows.push_back(row);
       continue;
     }
-    Row decoded;
     if (!run.GetEntry(i).BuildRowInto(run.Blob(), sc, &decoded)) {
+      state->decode_corrupt = true;
       state->rows_unknown += 1;
       continue;
     }
@@ -974,7 +977,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
       }
     }
     SurvivingRow row;
-    row.generation = run.Generation();
+    row.generation = generation;
     row.artifact_index = artifact_index;
     row.row_index = i;
     row.passed_filter = passes;
@@ -1495,10 +1498,10 @@ void ScanArtifacts(const ArtifactSet& artifacts, const Fragment& frag,
     const Schema& art_sc = (a.schema != nullptr) ? *a.schema : sc;
     if (a.kind == ArtifactRef::Kind::kChunk && a.chunk != nullptr) {
       ScanChunk(*a.chunk, art_sc, frag, eval, varchar_eval, needed,
-                artifact_index, state);
+                artifact_index, a.generation, state);
     } else if (a.kind == ArtifactRef::Kind::kRun && a.run != nullptr) {
       ScanRun(*a.run, art_sc, frag, eval, varchar_eval, needed, artifact_index,
-              state);
+              a.generation, state);
     } else if (a.kind == ArtifactRef::Kind::kMemSnapshot &&
                a.mem_rows != nullptr) {
       ScanMemSnapshot(*a.mem_rows, art_sc, frag, eval, varchar_eval, needed,
@@ -1626,14 +1629,10 @@ std::vector<ConjunctQuote> Quote(Runtime runtime, const ArtifactSet& artifacts,
             FindInvertedCell(footer, 0, c.col) != nullptr) {
           is_index = true;
         }
-        // A metadata answer: the extended statistics know the column's
-        // minimum, maximum and mode.
-        if (footer.ext_stats_present && c.col < footer.col_modes.size() &&
-            c.kind == ConjunctKind::kCompare) {
-          if (c.op == CompareOp::kEq &&
-              c.int64_literal == footer.col_modes[c.col]) {
-            is_metadata = true;
-          }
+        // A metadata answer: the extended statistics know the integer column's
+        // minimum and maximum (strictly non-overlapping bounds can skip 100%).
+        if (footer.ext_stats_present && c.kind == ConjunctKind::kCompare &&
+            c.literal_kind == LiteralKind::kInt64) {
           if (c.col < footer.col_mins.size() &&
               c.col < footer.col_maxs.size()) {
             const int64_t mn = footer.col_mins[c.col];
@@ -1739,6 +1738,23 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
     }
   }
   report.residual_conjuncts = residual;
+  const bool aggregate_pushed =
+      !fragment.aggregate.has_value() ||
+      AggregateSupported(caps, *fragment.aggregate);
+  const bool group_pushed =
+      fragment.group_cols.empty() ||
+      (fragment.group_cols.size() == 1 ? caps.group_by_single_column
+                                       : caps.group_by_multi_column);
+  const bool order_limit_pushed =
+      !fragment.top_k.has_value() || caps.order_limit_single_column;
+  const bool has_terminal_op =
+      fragment.aggregate.has_value() || !fragment.group_cols.empty() ||
+      fragment.top_k.has_value() || fragment.limit_rows.has_value();
+  if (!aggregate_pushed || !group_pushed || !order_limit_pushed ||
+      (!residual.empty() && has_terminal_op)) {
+    report.coverage = Coverage::kNone;
+    return report;
+  }
 
   const std::vector<Conjunct> eval = [&] {
     std::vector<Conjunct> out;
@@ -1917,6 +1933,7 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
       break;
     case OutputKind::kGroups:
     case OutputKind::kProjectedBatch:
+    case OutputKind::kRowBatch:
     case OutputKind::kSelection:
       report.output_rows = surviving_rows;
       if (fragment.limit_rows.has_value() &&
@@ -1969,22 +1986,52 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   }
   result.residual_conjuncts = residual;
 
-  // The aggregate and the group-by must be pushable.
-  bool aggregate_pushed = true;
-  if (fragment.aggregate.has_value()) {
-    aggregate_pushed = AggregateSupported(caps, *fragment.aggregate);
-  }
+  // The aggregate, group-by, and top-k capabilities must be pushable, and
+  // terminal operators cannot execute over un-evaluated residual conjuncts.
+  const bool aggregate_pushed =
+      !fragment.aggregate.has_value() ||
+      AggregateSupported(caps, *fragment.aggregate);
   const bool group_pushed =
       fragment.group_cols.empty() ||
       (fragment.group_cols.size() == 1 ? caps.group_by_single_column
                                        : caps.group_by_multi_column);
+  const bool order_limit_pushed =
+      !fragment.top_k.has_value() || caps.order_limit_single_column;
+  const bool has_terminal_op =
+      fragment.aggregate.has_value() || !fragment.group_cols.empty() ||
+      fragment.top_k.has_value() || fragment.limit_rows.has_value();
+  if (!aggregate_pushed || !group_pushed || !order_limit_pushed ||
+      (!residual.empty() && has_terminal_op)) {
+    result.rejected = true;
+    result.coverage = Coverage::kNone;
+    result.status = StatusError(
+        StatusCode::kNotImplemented,
+        "fragment operator unsupported or paired with residual conjuncts");
+    return result;
+  }
+
+  auto chunk_col_has_null = [](const PaxChunk& chunk, slot_t col) -> bool {
+    const PaxChunk::Footer& f = chunk.GetFooter();
+    for (uint32_t g = 0; g < f.row_group_count; ++g) {
+      bool truncated = false;
+      const uint8_t* bits = chunk.CellNullBits(g, col, &truncated);
+      if (truncated) {
+        return true;
+      }
+      if (bits != nullptr && g < f.row_counts.size()) {
+        const size_t bytes = (static_cast<size_t>(f.row_counts[g]) + 7U) / 8U;
+        for (size_t i = 0; i < bytes; ++i) {
+          if (bits[i] != 0) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
 
   // The Top-K fast path: a single chunk, no filter, no aggregate and no
-  // group by. The chunk's Top-K kernel prunes the row groups whose
-  // zone-map range cannot improve the current threshold, so the SCAN is
-  // skipped entirely: collecting every surviving row first (as the
-  // generic path does) would throw the pruning away and decode the whole
-  // column for nothing.
+  // group by.
   if (fragment.top_k.has_value() && fragment.conjuncts.empty() &&
       fragment.access == AccessMode::kFilterScan &&
       !fragment.aggregate.has_value() && fragment.group_cols.empty() &&
@@ -1992,12 +2039,65 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
       artifacts[0].chunk != nullptr &&
       artifacts[0].generation <= fragment.read_version) {
     const TopKSpec& spec = *fragment.top_k;
+    if (chunk_col_has_null(*artifacts[0].chunk, spec.col)) {
+      result.rejected = true;
+      result.coverage = Coverage::kNone;
+      result.status = StatusError(
+          StatusCode::kNotImplemented,
+          "TopK fragment output cannot represent NULL ordering key");
+      return result;
+    }
     const Schema& art_sc =
         (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
     const std::vector<TopKEntry> entries = TopKColumn(
         *artifacts[0].chunk, spec.col, spec.k, spec.descending, &art_sc);
     result.top_k = entries;
     result.output_rows = entries.size();
+    result.coverage = Coverage::kFull;
+    return result;
+  }
+
+  // The single-chunk GROUP BY fast path: runs before ScanArtifacts so it
+  // avoids decoding the full chunk first.
+  if (!fragment.group_cols.empty() && group_pushed &&
+      !fragment.top_k.has_value() && fragment.conjuncts.empty() &&
+      fragment.access == AccessMode::kFilterScan &&
+      artifacts.size() == 1 && artifacts[0].kind == ArtifactRef::Kind::kChunk &&
+      artifacts[0].chunk != nullptr &&
+      artifacts[0].generation <= fragment.read_version &&
+      fragment.aggregate.has_value() &&
+      fragment.aggregate->kind == AggregateKind::kSum &&
+      fragment.aggregate->coeff == 1 && fragment.aggregate->terms.empty()) {
+    for (slot_t gcol : fragment.group_cols) {
+      if (chunk_col_has_null(*artifacts[0].chunk, gcol)) {
+        result.rejected = true;
+        result.coverage = Coverage::kNone;
+        result.status = StatusError(
+            StatusCode::kNotImplemented,
+            "GROUP BY fragment output cannot represent NULL group keys");
+        return result;
+      }
+    }
+    const Schema& art_sc =
+        (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
+    ASSIGN_OR_RETURN(
+        std::vector<GroupByEntryN>, entries,
+        GroupBySumColumns(*artifacts[0].chunk, fragment.group_cols,
+                          fragment.aggregate->col, &art_sc));
+    for (const GroupByEntryN& e : entries) {
+      GroupOutput out;
+      out.key = e.key;
+      out.sum = e.sum;
+      out.count = e.count;
+      result.groups.push_back(std::move(out));
+    }
+    if (fragment.limit_rows.has_value() &&
+        result.groups.size() > *fragment.limit_rows) {
+      result.groups.resize(*fragment.limit_rows);
+    }
+    result.output_rows = result.groups.size();
+    result.scalar_count = result.groups.size();
+    result.rows_proved_pass = artifacts[0].chunk->TotalRowCount();
     result.coverage = Coverage::kFull;
     return result;
   }
@@ -2009,6 +2109,13 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
       state.key_dedup_possible && artifacts.size() > 1;
   ScanArtifacts(artifacts, fragment, schema, eval, varchar_eval, needed,
                 &state);
+  if (state.decode_corrupt) {
+    result.rejected = true;
+    result.coverage = Coverage::kNone;
+    result.status = StatusError(StatusCode::kCorruption,
+                                "fragment scan encountered corrupt row data");
+    return result;
+  }
   // A tombstone hides its whole key group. Without an int64 key the scan
   // state carries no comparable key for those rows, so we cannot know which
   // older live rows it shadows. Serving them (or the tombstone itself) as a
@@ -2055,42 +2162,22 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     rows.resize(*fragment.limit_rows);
   }
 
-  // The GROUP BY. A single chunk artifact goes through the chunk's own
-  // N-key GROUP BY kernel; several artifacts are accumulated here.
+  // The GROUP BY over multiple/residual-free filtered artifacts.
   if (!fragment.group_cols.empty() && group_pushed) {
-    // The single-chunk fast path: the chunk kernel owns the per-scheme
-    // folding (DICT interning, RLE runs) and the composite key table.
-    if (artifacts.size() == 1 &&
-        artifacts[0].kind == ArtifactRef::Kind::kChunk &&
-        artifacts[0].chunk != nullptr && fragment.conjuncts.empty() &&
-        fragment.aggregate.has_value() &&
-        fragment.aggregate->kind == AggregateKind::kSum &&
-        fragment.aggregate->coeff == 1 && fragment.aggregate->terms.empty() &&
-        rows.size() == artifacts[0].chunk->TotalRowCount()) {
-      ASSIGN_OR_RETURN(
-          std::vector<GroupByEntryN>, entries,
-          GroupBySumColumns(*artifacts[0].chunk, fragment.group_cols,
-                            fragment.aggregate->col, &schema));
-      for (const GroupByEntryN& e : entries) {
-        GroupOutput out;
-        out.key = e.key;
-        out.sum = e.sum;
-        out.count = e.count;
-        result.groups.push_back(std::move(out));
-      }
-      if (fragment.limit_rows.has_value() &&
-          result.groups.size() > *fragment.limit_rows) {
-        result.groups.resize(*fragment.limit_rows);
-      }
-      result.output_rows = result.groups.size();
-      result.scalar_count = result.groups.size();
-      result.rows_proved_pass = rows.size();
-      return result;
-    }
     const RowReader reader(&state.values, &state.nulls, &needed,
                            schema.ColumnCount());
     std::map<std::vector<int64_t>, Accumulator> groups;
     for (const SurvivingRow& row : rows) {
+      for (slot_t gcol : fragment.group_cols) {
+        if (reader.IsNull(row, gcol)) {
+          result.rejected = true;
+          result.coverage = Coverage::kNone;
+          result.status = StatusError(
+              StatusCode::kNotImplemented,
+              "GROUP BY fragment output cannot represent NULL group keys");
+          return result;
+        }
+      }
       const std::vector<int64_t> key =
           GroupKeyOf(row, fragment.group_cols, reader);
       Accumulator& acc = groups[key];
@@ -2140,30 +2227,6 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   // ORDER BY <col> LIMIT k.
   if (fragment.top_k.has_value()) {
     const TopKSpec& spec = *fragment.top_k;
-    // The single-chunk fast path: the chunk's Top-K kernel prunes the row
-    // groups whose zone-map range cannot improve the current threshold, so
-    // it reads less than the whole column.  Mirror the first Top-K fast
-    // path's gates: filter-scan access only, no aggregate/group-by, and the
-    // chunk's generation must not be newer than the fragment read version,
-    // otherwise future rows leak past the generation filter and keys outside
-    // the access range leak past the access filter.  Report kFull coverage
-    // so the executor trusts the result.
-    if (fragment.top_k.has_value() &&
-        fragment.access == AccessMode::kFilterScan &&
-        !fragment.aggregate.has_value() && fragment.group_cols.empty() &&
-        artifacts.size() == 1 &&
-        artifacts[0].kind == ArtifactRef::Kind::kChunk &&
-        artifacts[0].chunk != nullptr && fragment.conjuncts.empty() &&
-        artifacts[0].generation <= fragment.read_version) {
-      const Schema& art_sc =
-          (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
-      const std::vector<TopKEntry> entries = TopKColumn(
-          *artifacts[0].chunk, spec.col, spec.k, spec.descending, &art_sc);
-      result.top_k = entries;
-      result.output_rows = entries.size();
-      result.coverage = Coverage::kFull;
-      return result;
-    }
     const RowReader reader(&state.values, &state.nulls, &needed,
                            schema.ColumnCount());
     std::vector<uint64_t> artifact_base(artifacts.size(), 0);
@@ -2185,6 +2248,14 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     std::vector<TopKEntry> entries;
     entries.reserve(rows.size());
     for (const SurvivingRow& row : rows) {
+      if (reader.IsNull(row, spec.col)) {
+        result.rejected = true;
+        result.coverage = Coverage::kNone;
+        result.status = StatusError(
+            StatusCode::kNotImplemented,
+            "TopK fragment output cannot represent NULL ordering key");
+        return result;
+      }
       TopKEntry e;
       e.value = reader.Value(row, spec.col);
       e.row = artifact_base[row.artifact_index] + row.row_index;
@@ -2210,6 +2281,15 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
                            schema.ColumnCount());
     for (const auto& row : rows) {
       for (slot_t col : fragment.projection) {
+        if (reader.IsNull(row, col)) {
+          result.rejected = true;
+          result.coverage = Coverage::kNone;
+          result.projected_values.clear();
+          result.status = StatusError(
+              StatusCode::kNotImplemented,
+              "projection fragment output cannot represent NULL values");
+          return result;
+        }
         result.projected_values.push_back(reader.Value(row, col));
       }
     }
@@ -2268,6 +2348,10 @@ StatusOr<KeyValueRows> MaterializeKeyValue(Runtime runtime,
       state.key_dedup_possible && artifacts.size() > 1;
   ScanArtifacts(artifacts, fragment, schema, eval, varchar_eval, needed,
                 &state);
+  if (state.decode_corrupt) {
+    return StatusError(StatusCode::kCorruption,
+                       "MaterializeKeyValue encountered corrupt row data");
+  }
   if (!state.key_dedup_possible &&
       std::any_of(state.rows.begin(), state.rows.end(),
                   [](const SurvivingRow& r) { return r.deleted; })) {

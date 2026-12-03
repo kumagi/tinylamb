@@ -15,8 +15,8 @@ waiting on an outer one.
    holds `catalog_mu_` and takes `tlcs_attach_mu_` in a short nested scope;
    `MaybeAttachBackingTlcs` takes `tlcs_attach_mu_` alone. No path takes
    `tlcs_attach_mu_` before `catalog_mu_`.
-2. PageManager `blocks_mu_` (short map lookup/insert) → `Page` content latch
-   (`PageRef`)
+2. `Page` content latch (`PageRef`) → PageManager `blocks_mu_` (short map
+   lookup/update; never acquire `Page::Latch()` while holding `blocks_mu_`)
 2a. Layout-commit gate (`TransactionManager::layout_commit_mu_`): acquired at
    the top of `PreCommit` (unique lock for DDL layout-generation checks such
    as `CREATE INDEX`, shared lock for DML commits that mutate table
@@ -96,11 +96,11 @@ rule 6; the reverse acquisition remains forbidden.
   `TransactionManager::version_spill_mu_` are leaf mutexes; never acquire
   `blocks_mu_` or any `PageRef` latch while holding them, and never acquire
   `Page` latches while holding `blocks_mu_`.
-- **Uncommitted page overlay spill (`ADR 0007`)**: `EvictBatch` snapshots live
-  page state under `Page::Latch()` (`try_to_lock`) + `blocks_mu_`, then writes
-  to `uncommitted_spill_store_` after releasing both latches; final eviction
-  commit re-acquires `Page::Latch()` (`try_to_lock`) -> `blocks_mu_` and
-  verifies `live_seq_` / `committed_seq_`.
+- **Uncommitted page overlay spill (`ADR 0007`)**: `EvictBatch` locks
+  `blocks_mu_`, acquires `Page::Latch()` via `try_to_lock` to snapshot live
+  page state, releases both before writing to `uncommitted_spill_store_`, and
+  re-acquires `blocks_mu_` -> `Page::Latch()` (`try_to_lock`) to commit the
+  eviction after verifying `live_seq_` / `committed_seq_`.
 - **Table-tail ownership is a leaf lock**: `PageManager` may inspect or update
   table-tail state while holding a page content latch, but it must release that
   page latch before waiting on `table_tails_cv_`. Never hold `table_tails_mu_`
@@ -136,7 +136,7 @@ workflow's `lock-order` job does this (advisory until its baseline is clean).
   `ReserveEmergency` for unavoidable small metadata).
 - Reclaim callbacks registered on `ProcessMemoryBudget` (`ReclaimStage::kColumnar`
   on the `TlcsFile` decoded-block cache, `ReclaimStage::kCleanStorage` on
-  `PageManager`'s evicted-page table; `ReclaimStage::kSpillableQuery` exists in
+  `PageManager`'s resident clean row pages and `LsmBlockCache`; `ReclaimStage::kSpillableQuery` exists in
   the enum but currently registers no hook -- query-side release goes through
   the `QueryMemoryCoordinator` grant path) **must never block**: `ProcessMemoryBudget::hooks_mu_`
   snapshots hooks before invoking callbacks outside the lock, and `QueryMemoryCoordinator::mu_`

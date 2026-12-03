@@ -170,7 +170,8 @@ struct Range {
     // Without this guard the min/max narrowing below runs Value::operator<
     // (ExcShim) with a NULL bound and planning aborts with
     // "Different type cannot be compared." on e.g. `WHERE a > NULL`.
-    if (value.IsNull() || value.IsCaseInsensitive()) {
+    if (value.IsNull() || value.IsCaseInsensitive() ||
+        value.type == ValueType::kArray) {
       return;
     }
     switch (operation) {
@@ -842,8 +843,43 @@ std::vector<PlanAlternative> ScanAlternatives(
   // Materialized CTE singletons (M4) carry a stray kScan alongside their
   // kValues leaf; with no catalog objects the scan offers no alternative
   // (the kValues implementation wins by default).
-  const auto table_it = context.tables.find(logical.table);
-  const auto statistics_it = context.statistics.find(logical.table);
+  std::string relation = logical.table;
+  if (const auto& tag = memo.Get(group).tag;
+      tag.starts_with("self_join_win_base:")) {
+    constexpr std::string_view kPrefix = "self_join_win_base:";
+    const size_t colon1 = tag.find(':', kPrefix.size());
+    if (colon1 != std::string::npos) {
+      size_t rel_len = 0;
+      bool valid_len = colon1 > kPrefix.size();
+      for (size_t i = kPrefix.size(); i < colon1 && valid_len; ++i) {
+        if (tag[i] < '0' || tag[i] > '9') {
+          valid_len = false;
+        } else {
+          rel_len = rel_len * 10 + static_cast<size_t>(tag[i] - '0');
+        }
+      }
+      if (valid_len && colon1 + 1 + rel_len <= tag.size()) {
+        relation = tag.substr(colon1 + 1, rel_len);
+      }
+    }
+  }
+  auto table_it = context.tables.find(relation);
+  auto statistics_it = context.statistics.find(relation);
+  if (table_it == context.tables.end() ||
+      statistics_it == context.statistics.end()) {
+    for (const std::string& rel : memo.Get(group).relations) {
+      const auto cand_tbl = context.tables.find(rel);
+      const auto cand_stats = context.statistics.find(rel);
+      if (cand_tbl != context.tables.end() &&
+          cand_stats != context.statistics.end() &&
+          cand_tbl->second->GetSchema().Name() == logical.table) {
+        relation = rel;
+        table_it = cand_tbl;
+        statistics_it = cand_stats;
+        break;
+      }
+    }
+  }
   if (table_it == context.tables.end() ||
       statistics_it == context.statistics.end()) {
     return {};
@@ -851,7 +887,6 @@ std::vector<PlanAlternative> ScanAlternatives(
   const Table& table = *table_it->second;
   const TableStatistics& statistics = *statistics_it->second;
   const Schema& schema = table.GetSchema();
-  const std::string& relation = logical.table;
   const std::string_view physical = schema.Name();
   // The group filter carries the single-relation conjuncts of the WHERE
   // clause; it must be applied in full because the root
@@ -975,7 +1010,8 @@ std::vector<PlanAlternative> ScanAlternatives(
           // 'und:ci'))` must still match 'ABC'. Leave the conjunct to the
           // residual predicate instead.
           if (point.type != column_type || point.IsCaseInsensitive() ||
-              point.IsUnsigned() != column_unsigned) {
+              point.IsUnsigned() != column_unsigned ||
+              column_type == ValueType::kArray) {
             indexable = false;
             break;
           }
@@ -1061,7 +1097,8 @@ std::vector<PlanAlternative> ScanAlternatives(
       const Column& col = schema.GetColumn(static_cast<size_t>(offset));
       if (constant->GetValue().type != col.Type() ||
           constant->GetValue().IsCaseInsensitive() ||
-          constant->GetValue().IsUnsigned() != col.IsUnsigned()) {
+          constant->GetValue().IsUnsigned() != col.IsUnsigned() ||
+          col.Type() == ValueType::kArray) {
         continue;
       }
       ranges[static_cast<slot_t>(offset)].Update(
@@ -1363,8 +1400,15 @@ std::vector<PlanAlternative> ScanAlternatives(
       if (points != point_sets.end() &&
           (!ranges.contains(point_key_slot) || can_prefilter_conjunction)) {
         std::vector<Value> values = points->second;
-        std::ranges::sort(values);
-        values.erase(std::ranges::unique(values).begin(), values.end());
+        std::ranges::sort(values, [](const Value& a, const Value& b) {
+          return CompareForOrderBy(a, b) < 0;
+        });
+        values.erase(std::ranges::unique(values,
+                                         [](const Value& a, const Value& b) {
+                                           return CompareForOrderBy(a, b) == 0;
+                                         })
+                         .begin(),
+                     values.end());
         if (!values.empty()) {
           std::vector<std::pair<std::vector<Value>, std::vector<Value>>>
               scan_ranges;
@@ -2024,8 +2068,10 @@ bool SamePhysicalJoinType(const Schema& left_schema, const ColumnName& left,
   if (left_offset < 0 || right_offset < 0) {
     return false;
   }
-  return left_schema.GetColumn(static_cast<size_t>(left_offset)).Type() ==
-         right_schema.GetColumn(static_cast<size_t>(right_offset)).Type();
+  const Column& lcol = left_schema.GetColumn(static_cast<size_t>(left_offset));
+  const Column& rcol =
+      right_schema.GetColumn(static_cast<size_t>(right_offset));
+  return lcol.Type() == rcol.Type() && lcol.IsUnsigned() == rcol.IsUnsigned();
 }
 
 bool HasNullSafeCrossJoinEquality(const Expression& predicate, const Plan& left,
@@ -2529,10 +2575,17 @@ std::vector<PlanAlternative> JoinAlternatives(
         local_cost += (r_rows - l_rows) * 0.5;
       }
       const double build_bytes = r_rows * kHashJoinRowBytesEstimate;
-      // r_rows can be non-finite (unmeasured/divergent stats); double->size_t
-      // on NaN/inf is UB, so only feed finite estimates to the byte compare.
-      if (mode == HashJoinMode::kInMemory && std::isfinite(build_bytes) &&
-          PreferHybridHashJoin(static_cast<size_t>(build_bytes))) {
+      // r_rows can be non-finite (unmeasured/divergent stats) or exceed
+      // SIZE_MAX; double->size_t on NaN/inf/>=2^64 is UB, so clamp first.
+      constexpr double kMaxSizeDouble =
+          static_cast<double>(std::numeric_limits<size_t>::max());
+      const size_t clamped_build_bytes =
+          (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)
+              ? std::numeric_limits<size_t>::max()
+              : (build_bytes <= 0.0 ? size_t{0}
+                                    : static_cast<size_t>(build_bytes));
+      if (mode == HashJoinMode::kInMemory && !std::isnan(build_bytes) &&
+          PreferHybridHashJoin(clamped_build_bytes)) {
         local_cost += r_rows * 3;
       }
       if (auto* pp = dynamic_cast<ProductPlan*>(join.get())) {
@@ -2968,10 +3021,19 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
     return {};
   }
   std::string right_relation;
-  for (const auto& [relation, table] : context.tables) {
-    if (table.get() == right_table) {
-      right_relation = relation;
-      break;
+  if (const auto* rename =
+          dynamic_cast<const RelationRenamePlan*>(right.plan.get())) {
+    right_relation = rename->RelationName();
+  } else if (!equalities.empty() && !equalities.front().second.schema.empty()) {
+    right_relation = equalities.front().second.schema;
+  }
+  if (right_relation.empty() || !context.statistics.contains(right_relation)) {
+    right_relation.clear();
+    for (const auto& [relation, table] : context.tables) {
+      if (table.get() == right_table) {
+        right_relation = relation;
+        break;
+      }
     }
   }
   const auto statistics = context.statistics.find(right_relation);
@@ -3623,7 +3685,8 @@ std::vector<PlanAlternative> BatchNestedLoopFor(
   Plan join;
   if (!kind.has_value()) {
     join = std::make_shared<ProductPlan>(left.plan, right.plan);
-  } else if (IsSemiJoinKind(*kind) || IsAntiJoinKind(*kind)) {
+  } else if (IsSemiJoinKind(*kind) || IsAntiJoinKind(*kind) ||
+             IsNullAwareAntiJoinKind(*kind)) {
     join = std::make_shared<ProductPlan>(left.plan, std::vector<ColumnName>{},
                                          right.plan, std::vector<ColumnName>{},
                                          HashJoinMode::kInMemory, *kind);
@@ -3831,17 +3894,18 @@ StatusOr<Plan> OptimizeMinMaxIndex(
       if (target_slot >= 0) {
         const Column& target_column =
             schema.GetColumn(static_cast<size_t>(target_slot));
-        // Index keys are stored in raw memcomparable byte order, which only
-        // agrees with MIN/MAX's Value::TryLess comparator for DATE columns:
+        // Index keys are stored in raw memcomparable byte order, which agrees
+        // with MIN/MAX's Value::TryLess comparator for DATE and uniform INT64
+        // columns (Table::Insert/Update canonicalize INT64 signedness to match
+        // Column::IsUnsigned()):
         // - VARCHAR columns may carry per-value COLLATE('und:ci') or ENUM tags
         //   whose comparator order differs from raw byte order.
-        // - INT64 columns may carry mixed signed/unsigned tags (encoded under
-        //   distinct memcomparable prefixes, sorting signed before unsigned).
         // - DOUBLE columns poison both MIN and MAX on NaN, which an endpoint
         //   scan on one end of the index cannot observe.
         // - ARRAY columns can carry NULL elements / non-total order.
         const bool index_order_matches_minmax =
-            target_column.Type() == ValueType::kDate;
+            target_column.Type() == ValueType::kDate ||
+            target_column.Type() == ValueType::kInt64;
         const auto& column_constraint = target_column.GetConstraint();
         const bool non_null =
             column_constraint.ctype == Constraint::kNotNull ||
@@ -4343,10 +4407,12 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           if (const auto* inner =
                   dynamic_cast<const SelectionPlan*>(already_filtered.get());
-              inner != nullptr && SameFilterIgnoringQualifier(
-                                      inner->Predicate(), *logical.predicate,
-                                      already_filtered->GetSchema(),
-                                      children[0].plan->GetSchema())) {
+              inner != nullptr && !ContainsVolatileCall(*logical.predicate) &&
+              !ContainsVolatileCall(inner->Predicate()) &&
+              SameFilterIgnoringQualifier(inner->Predicate(),
+                                          *logical.predicate,
+                                          already_filtered->GetSchema(),
+                                          children[0].plan->GetSchema())) {
             Plan merged = children[0].plan;
             return std::vector<PlanAlternative>{
                 PlanAlternative{.plan = std::move(merged),
@@ -4683,7 +4749,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           // all three shape costs, the not-null rewrite always ties its
           // original and can never be selected by the memo.
           double count_argument_cost = 0.0;
-          for (const auto& target : logical.target_list) {
+          for (const auto& target : effective_targets) {
             if (target.expression &&
                 target.expression->Type() == TypeTag::kAggregateExp) {
               const auto& aggregate =
@@ -5382,13 +5448,21 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           const bool explicit_sort =
               std::dynamic_pointer_cast<SortPlan>(children[0].plan) != nullptr;
-          if (needs_ordering && !explicit_sort &&
-              !children[0].plan->IsOrderedBy(context.query->order_expressions_,
-                                             context.query->order_ascending_)) {
-            return std::vector<PlanAlternative>{
-                PlanAlternative{.plan = children[0].plan,
-                                .local_cost = 0,
-                                .estimated_rows = children[0].estimated_rows}};
+          if (needs_ordering && !explicit_sort) {
+            PhysicalProperties expected_order;
+            expected_order.collation = std::string(CollationName(
+                CollationOfOrdering(context.query->order_expressions_)));
+            if (!cascades::SatisfiesOrderingCollation(children[0].plan,
+                                                      expected_order) ||
+                !children[0].plan->IsOrderedBy(
+                    context.query->order_expressions_,
+                    context.query->order_ascending_,
+                    context.query->order_nulls_first_)) {
+              return std::vector<PlanAlternative>{PlanAlternative{
+                  .plan = children[0].plan,
+                  .local_cost = 0,
+                  .estimated_rows = children[0].estimated_rows}};
+            }
           }
           const double rows =
               LimitReadRows(children[0].estimated_rows, logical.limit_count,
