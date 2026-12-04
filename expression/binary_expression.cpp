@@ -378,7 +378,7 @@ bool PlainStringComparable(std::string_view s) {
     // Only interval-shaped text (leading digit / sign) or timestamp-shaped
     // text (YYYY-MM-DD ...) can coerce on comparison; ordinary multi-word
     // strings such as "Center Fielder" compare purely by bytes.
-    const unsigned char c0 = static_cast<unsigned char>(s.front());
+    const auto c0 = static_cast<unsigned char>(s.front());
     if (std::isdigit(c0) != 0 || c0 == '-' || c0 == '+') {
       return false;
     }

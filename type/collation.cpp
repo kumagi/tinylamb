@@ -215,8 +215,8 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
       return false;
     }
     for (size_t i = 0; i < lhs.size(); ++i) {
-      const unsigned char lc = static_cast<unsigned char>(lhs[i]);
-      const unsigned char rc = static_cast<unsigned char>(rhs[i]);
+      const auto lc = static_cast<unsigned char>(lhs[i]);
+      const auto rc = static_cast<unsigned char>(rhs[i]);
       const unsigned char lf = (lc >= 'A' && lc <= 'Z') ? lc - 'A' + 'a' : lc;
       const unsigned char rf = (rc >= 'A' && rc <= 'Z') ? rc - 'A' + 'a' : rc;
       if (lf != rf) {

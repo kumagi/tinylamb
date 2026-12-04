@@ -4844,23 +4844,23 @@ Value PaxChunk::ReadVarcharCellRg(slot_t col, uint32_t g,
                                   uint32_t local) const {
   if (g >= footer_.row_group_count || col >= footer_.column_count ||
       g >= footer_.row_counts.size() || local >= footer_.row_counts[g]) {
-    return Value();
+    return {};
   }
   const uint32_t rc = footer_.row_counts[g];
   const size_t off_idx = (static_cast<size_t>(g) * footer_.column_count) + col;
   if (off_idx >= footer_.column_offsets.size() ||
       off_idx >= footer_.encodings.size() || off_idx >= footer_.params.size() ||
       data_.size() <= static_cast<size_t>(footer_.footer_size) + 4) {
-    return Value();
+    return {};
   }
   if (footer_.null_present &&
       CellIsNull(footer_, g, static_cast<uint32_t>(col), local)) {
-    return Value();
+    return {};
   }
   const size_t data_end = data_.size() - footer_.footer_size - 4;
   const size_t off = footer_.column_offsets[off_idx];
   if (off > data_end) {
-    return Value();
+    return {};
   }
   const char* region = data_.data() + off;
   const char* region_end =

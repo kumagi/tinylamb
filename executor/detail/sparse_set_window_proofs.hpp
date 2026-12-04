@@ -155,7 +155,7 @@ template <typename HourFn>
                                        static_cast<platform::UInt128>(shift);
   std::vector<uint64_t> kept;
   for (const uint64_t w : right_weeks) {
-    const platform::UInt128 w128 = static_cast<platform::UInt128>(w);
+    const auto w128 = static_cast<platform::UInt128>(w);
     if (w128 >= lo_shifted && w128 <= hi_shifted) {
       kept.push_back(w);
     }

@@ -61,10 +61,10 @@ std::shared_ptr<SelectStatement> ParseSelect(std::string_view sql) {
   EXPECT_TRUE(ast.HasValue());
   auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
   EXPECT_TRUE(stmt.HasValue()) << sql << ": " << stmt.GetStatus();
-  auto* raw = dynamic_cast<SelectStatement*>(stmt.Value().get());
-  EXPECT_NE(raw, nullptr);
-  (void)stmt.MoveValue().release();
-  return std::shared_ptr<SelectStatement>(raw);
+  auto select = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr(stmt.MoveValue()));
+  EXPECT_NE(select, nullptr);
+  return select;
 }
 
 TEST(QueryDirectCoverageTest, SelectStatementFingerprintAndDumpCoverage) {
@@ -81,8 +81,12 @@ TEST(QueryDirectCoverageTest, SelectStatementFingerprintAndDumpCoverage) {
                                           ConstantValueExp(Value(0))));
   agg->SetSecondaryArg(ConstantValueExp(Value(",")));
   agg->SetTrailingArgs({ConstantValueExp(Value(10))});
-  agg->SetInnerOrderBy({WindowOrderTerm{Col("t", "id"), false, true},
-                        WindowOrderTerm{Col("t", "w"), true, std::nullopt}});
+  agg->SetInnerOrderBy({WindowOrderTerm{.expression = Col("t", "id"),
+                                        .ascending = false,
+                                        .nulls_first = true},
+                        WindowOrderTerm{.expression = Col("t", "w"),
+                                        .ascending = true,
+                                        .nulls_first = std::nullopt}});
   agg->SetInnerLimit(5);
   agg->SetArrayElementSqlType("STRING");
   agg->SetInnerGroupBy({Col("t", "g")});
@@ -91,7 +95,8 @@ TEST(QueryDirectCoverageTest, SelectStatementFingerprintAndDumpCoverage) {
   win->function = "FIRST_VALUE";
   win->args = {Col("t", "s")};
   win->partition_by = {Col("t", "g")};
-  win->order_by = {WindowOrderTerm{Col("t", "id"), true, false}};
+  win->order_by = {WindowOrderTerm{
+      .expression = Col("t", "id"), .ascending = true, .nulls_first = false}};
   win->respect_nulls = true;
   win->ignore_nulls = false;
   win->where_filter = BinaryExpressionExp(
@@ -105,7 +110,8 @@ TEST(QueryDirectCoverageTest, SelectStatementFingerprintAndDumpCoverage) {
 
   auto star_mod = std::make_shared<StarModifiers>();
   star_mod->except_columns = {"secret"};
-  star_mod->replace_items = {StarReplaceItem{"v", ConstantValueExp(Value(42))}};
+  star_mod->replace_items = {StarReplaceItem{
+      .column = "v", .expression = ConstantValueExp(Value(42))}};
   NamedExpression star_item("*", ColumnValueExp("*"));
   star_item.star_modifiers = star_mod;
 
@@ -143,10 +149,15 @@ TEST(QueryDirectCoverageTest, SelectStatementFingerprintAndDumpCoverage) {
   stmt.SetWhereClause(BinaryExpressionExp(Col("b", "id"),
                                           BinaryOperation::kGreaterThan,
                                           ConstantValueExp(Value(0))));
-  stmt.SetOrderBy(
-      {SelectStatement::OrderByTerm{Col("b", "id"), true, true},
-       SelectStatement::OrderByTerm{Col("b", "x"), false, false},
-       SelectStatement::OrderByTerm{Expression{}, true, std::nullopt}});
+  stmt.SetOrderBy({SelectStatement::OrderByTerm{.expression = Col("b", "id"),
+                                                .ascending = true,
+                                                .nulls_first = true},
+                   SelectStatement::OrderByTerm{.expression = Col("b", "x"),
+                                                .ascending = false,
+                                                .nulls_first = false},
+                   SelectStatement::OrderByTerm{.expression = Expression{},
+                                                .ascending = true,
+                                                .nulls_first = std::nullopt}});
   stmt.SetLimit(10);
   stmt.SetOffset(2);
   stmt.SetDistinctOn({Col("b", "id"), Expression{}});
@@ -435,7 +446,9 @@ TEST(QueryDirectCoverageTest,
     exec_ok(ctx, "CREATE TABLE skip_t (c INT64, pad STRING)");
     std::string items_ins = "INSERT INTO items VALUES ";
     for (int64_t i = 0; i < 12; ++i) {
-      if (i > 0) items_ins += ", ";
+      if (i > 0) {
+        items_ins += ", ";
+      }
       items_ins += "(" + std::to_string(i) + ", " + std::to_string(i % 4) +
                    ", " + std::to_string(i * 10) + ", 'ex_" +
                    std::to_string(i) + "')";
@@ -506,7 +519,7 @@ TEST(QueryDirectCoverageTest,
     if (r_bad.HasValue()) {
       (void)r_bad.Value().Collect();
     }
-    tvf_ctx.Abort();
+    EXPECT_EQ(tvf_ctx.Abort(), Status::kSuccess);
   }
 
   {
@@ -729,7 +742,7 @@ TEST(QueryDirectCoverageTest,
           "(" + std::to_string(i) + ", '" + (i % 2 == 0 ? "A" : "B") + "')";
       j_ins += "(" + std::to_string(i) +
                ", JSON '{\"a\":" + std::to_string(i * 2) +
-               ",\"nested\":{\"k\":" + std::to_string(i) + "}}')";
+               R"(,"nested":{"k":)" + std::to_string(i) + "}}')";
     }
     exec_ok(ctx, m_ins);
     exec_ok(ctx, d_ins);
@@ -847,13 +860,13 @@ TEST(QueryDirectCoverageTest,
                         Expression{});
     upd.SetAlias("tu");
     upd.SetAssertRowsModified(1);
-    upd.SetNestedItems({NestedDmlItem{NestedDmlItem::Kind::kUpdate,
-                                      "arr",
-                                      nullptr,
-                                      Expression{},
-                                      {},
-                                      {},
-                                      1}});
+    upd.SetNestedItems({NestedDmlItem{.kind = NestedDmlItem::Kind::kUpdate,
+                                      .target_path = "arr",
+                                      .predicate = nullptr,
+                                      .set_value = Expression{},
+                                      .insert_values = {},
+                                      .insert_query = {},
+                                      .assert_rows_modified = 1}});
     std::ostringstream upd_oss;
     upd.Dump(upd_oss);
     UpdateStatement upd2(
@@ -941,7 +954,7 @@ TEST(QueryDirectCoverageTest,
             "(JSON '{\"a\": 2, \"b\": \"yo\"}')");
     exec_ok(ctx, "CREATE TABLE st_tbl (id INT64, st JSON)");
     exec_ok(ctx,
-            "INSERT INTO st_tbl VALUES (1, JSON '{\"a\": 10, \"b\": \"x\"}')");
+            R"(INSERT INTO st_tbl VALUES (1, JSON '{"a": 10, "b": "x"}'))");
     exec_ok(ctx,
             "CREATE VIEW v_cmt AS SELECT /* blk */ 1 AS a, '-- not' AS b, "
             "\"# ok\" AS c -- line\n");
@@ -1267,11 +1280,15 @@ TEST(QueryDirectCoverageTest, DdlAlterMergeAndMaterializedViewCoverage) {
   {
     std::ostringstream doss;
     AlterTableStatement alt1(
-        "t1",
-        AlterTableAction{AlterTableAction::Kind::kRenameTo, "t2", "", false});
+        "t1", AlterTableAction{.kind = AlterTableAction::Kind::kRenameTo,
+                               .new_name = "t2",
+                               .old_column = "",
+                               .if_exists = false});
     AlterTableStatement alt2(
-        "t1", AlterTableAction{AlterTableAction::Kind::kRenameColumn, "c2",
-                               "c1", false});
+        "t1", AlterTableAction{.kind = AlterTableAction::Kind::kRenameColumn,
+                               .new_name = "c2",
+                               .old_column = "c1",
+                               .if_exists = false});
     alt1.Dump(doss);
     alt2.Dump(doss);
 

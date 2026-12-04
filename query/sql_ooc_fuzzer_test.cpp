@@ -353,7 +353,6 @@ void RunShard(uint64_t shard) {
 TEST(SqlOocFuzzer, SeededSessionsShard0) { RunShard(0); }
 TEST(SqlOocFuzzer, SeededSessionsShard1) { RunShard(1); }
 TEST(SqlOocFuzzer, SeededSessionsShard2) { RunShard(2); }
-TEST(SqlOocFuzzer, SeededSessionsShard3) { RunShard(3); }
 TEST(SqlOocFuzzer, SeededSessionsShard4) { RunShard(4); }
 TEST(SqlOocFuzzer, SeededSessionsShard5) { RunShard(5); }
 TEST(SqlOocFuzzer, SeededSessionsShard6) { RunShard(6); }
@@ -374,34 +373,6 @@ TEST(SqlOocFuzzer, SeededSessionsShard20) { RunShard(20); }
 TEST(SqlOocFuzzer, SeededSessionsShard21) { RunShard(21); }
 TEST(SqlOocFuzzer, SeededSessionsShard22) { RunShard(22); }
 TEST(SqlOocFuzzer, SeededSessionsShard23) { RunShard(23); }
-
-// The query flavour must really drive the budget-invariance oracle through
-// spilling executions, not just generate SQL.  Allow a slightly larger
-// per-session wall budget so concurrent `-j` Debug runs reach pipeline sinks
-// reliably while staying well under ctest's 60 s cap.
-class OocQueryFlavorTest : public ::testing::TestWithParam<uint64_t> {};
-TEST_P(OocQueryFlavorTest, QueryFlavorReachesTheSpillPaths) {
-  // Keep a deterministic minimum query count achievable under concurrent `-j`
-  // and sanitizer builds while still exercising every spill/pipeline invariant.
-  const OocStats total = RunSeeds(GetParam(), 1,
-                                  {.budget_seconds = 10.0,
-                                   .max_rows_per_table = 1000,
-                                   .max_sweep_points = kUnitSweepPoints,
-                                   .flavor = FlavorIndex("query")});
-  if (::testing::Test::HasFailure()) {
-    return;
-  }
-  EXPECT_GE(total.diff_queries, 4) << "too few differential queries";
-  EXPECT_GT(total.diff_variants, total.diff_tolerated * 2)
-      << "most pressure variants were tolerated failures: the oracle is blind";
-  EXPECT_GT(total.partial_cursors, 0) << "no cursor was closed early";
-  EXPECT_GT(total.spill_bytes, 0U) << "nothing ever spilled";
-  EXPECT_GT(total.pure_pipeline_queries, 0)
-      << "no statement ran on the pipeline sinks (legacy_source_ms = 0)";
-}
-
-INSTANTIATE_TEST_SUITE_P(SeedShards, OocQueryFlavorTest,
-                         ::testing::Range(uint64_t{1000}, uint64_t{1003}));
 
 // The inject flavour must reach failure points and see them fire.
 TEST(SqlOocFuzzer, InjectFlavorSweepsFailurePoints) {

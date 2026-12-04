@@ -228,7 +228,7 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
   int fd = -1;
   do {
     tmpl = (target_dir / "tinylamb_tmp_XXXXXX").string();
-#if defined(__linux__)
+#ifdef __linux__
     // Apply O_CLOEXEC atomically so a concurrent platform::RunProcess
     // (posix_spawn) in another thread cannot inherit the unlinked temp fd
     // between open and fcntl(F_SETFD).
@@ -247,7 +247,7 @@ int OpenUnlinkedTempFile(const std::filesystem::path& dir) {
 #endif
     return -1;
   }
-#if !defined(__linux__)
+#ifndef __linux__
   // T2623: the header promises a non-inheritable descriptor (the O_TMPFILE
   // path passes O_CLOEXEC, Windows passes _O_NOINHERIT); a failed
   // F_SETFD must fail the call, not leak an inheritable temp fd.

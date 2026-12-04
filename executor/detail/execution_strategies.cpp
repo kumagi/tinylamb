@@ -590,7 +590,7 @@ int64_t SquaredDistanceSum(const std::vector<int64_t>& xs,
   // |x - y| > floor(sqrt(INT64_MAX)) already exceeds INT64_MAX.
   constexpr platform::Int128 kMaxSingleDiff = 3037000499;
   constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
-  constexpr platform::Int128 kMaxInt128 = static_cast<platform::Int128>(
+  constexpr auto kMaxInt128 = static_cast<platform::Int128>(
       (static_cast<platform::UInt128>(1) << 127) - 1);
   const platform::Int128 origin = xs[0];
   platform::Int128 sy = 0;
@@ -621,8 +621,8 @@ int64_t SquaredDistanceSum(const std::vector<int64_t>& xs,
     }
     sx2 += d2;
   }
-  const platform::Int128 n = static_cast<platform::Int128>(xs.size());
-  const platform::Int128 m = static_cast<platform::Int128>(ys.size());
+  const auto n = static_cast<platform::Int128>(xs.size());
+  const auto m = static_cast<platform::Int128>(ys.size());
   if (sx2 > 0 && m > kMaxInt128 / sx2) {
     return kMaxInt64;
   }

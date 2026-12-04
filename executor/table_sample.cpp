@@ -390,7 +390,7 @@ size_t TableSampleExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           // dropped.  The decision is a hash of the page id (mixed with the
           // REPEATABLE seed when present), so repeated scans of the same
           // page are cached for the duration of the scan.
-          const uint64_t page_key = static_cast<uint64_t>(position.page_id);
+          const auto page_key = static_cast<uint64_t>(position.page_id);
           auto iterator = page_decisions_.find(page_key);
           if (iterator == page_decisions_.end()) {
             constexpr size_t kPageDecisionEntryBytes = 64;

@@ -11575,7 +11575,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
       cursor += slen;
     }
     if (static_cast<size_t>(region_end - cursor) <
-        static_cast<size_t>(n) * 4 + stream_len) {
+        (static_cast<size_t>(n) * 4) + stream_len) {
       return false;
     }
     const char* offsets = cursor;
@@ -11891,7 +11891,7 @@ PaxNativeBlock EncodePaxNativeNumericBlock(ValueType type, bool is_unsigned,
         fast_enc = codec_benchmark::EncodeInt64Block(hint->scheme, fast_i64);
       }
       if (fast_enc.has_value() && !fast_enc->bytes.empty() &&
-          fast_enc->bytes.size() <= static_cast<size_t>(chunk_n) * 8 + 16) {
+          fast_enc->bytes.size() <= (static_cast<size_t>(chunk_n) * 8) + 16) {
         ++hint->blocks_since_probe;
         RecordPaxNativeSchemeUse(fast_enc->scheme);
         PaxNativeSubRegion sub;

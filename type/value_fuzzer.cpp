@@ -141,7 +141,7 @@ Value MakeValue(Stream& s, bool biased) {
       constexpr int64_t kSpan =
           tinylamb::kDateMaxDays - tinylamb::kDateMinDays + 1;
       const int64_t day =
-          tinylamb::kDateMinDays + (bits % kSpan + kSpan) % kSpan;
+          tinylamb::kDateMinDays + ((bits % kSpan + kSpan) % kSpan);
       // Bias a fraction of inputs to the exact boundaries.
       switch (s.Next() % 5) {
         case 0:
@@ -296,8 +296,8 @@ void CheckTrichotomy(const Value& a, const Value& b) {
              static_cast<int>(eq) ==
          1);
   // Derived operators must agree with the primitives.
-  assert(a <= b == (lt.Value() || eq));
-  assert(a >= b == (gt.Value() || eq));
+  assert((a <= b) == (lt.Value() || eq));
+  assert((a >= b) == (gt.Value() || eq));
 }
 
 void CheckOrderByTotal(const Value& a, const Value& b, const Value& c) {

@@ -22,8 +22,51 @@ struct PaxJitStats {
   uint64_t rgs_pruned_empty{0};
   uint64_t rgs_pruned_full{0};
   uint64_t rgs_jit_executed{0};
+  uint64_t rgs_jit_direct_compressed{0};
+  uint64_t rgs_jit_decompressed{0};
   uint64_t rgs_fallback{0};
+  uint64_t decompressed_rows{0};
+  uint64_t decompressed_bytes{0};
   double compile_ms{0.0};
+
+  void Merge(const PaxJitStats& other) noexcept {
+    rgs_total += other.rgs_total;
+    rgs_pruned_empty += other.rgs_pruned_empty;
+    rgs_pruned_full += other.rgs_pruned_full;
+    rgs_jit_executed += other.rgs_jit_executed;
+    rgs_jit_direct_compressed += other.rgs_jit_direct_compressed;
+    rgs_jit_decompressed += other.rgs_jit_decompressed;
+    rgs_fallback += other.rgs_fallback;
+    decompressed_rows += other.decompressed_rows;
+    decompressed_bytes += other.decompressed_bytes;
+    compile_ms += other.compile_ms;
+  }
+};
+
+enum class PaxJitOpKind : uint8_t {
+  kFilterIntMask = 0,
+  kFilterDoubleMask = 1,
+  kFilterVarcharInMask = 2,
+  kFilterCountSumInt = 3,
+  kFilterCountSumDouble = 4,
+  kFusedDoubleAgg = 5,
+  kCount = 6,
+};
+
+struct PaxJitSchemeOpCounters {
+  uint64_t direct_compressed_rgs{0};
+  uint64_t decompressed_jit_rgs{0};
+  uint64_t fallback_rgs{0};
+  uint64_t decompressed_rows{0};
+  uint64_t decompressed_bytes{0};
+};
+
+struct PaxJitDecompressionTelemetry {
+  std::array<std::array<PaxJitSchemeOpCounters,
+                        static_cast<size_t>(PaxJitOpKind::kCount)>,
+             kPaxSchemeCount>
+      by_scheme_op{};
+  PaxJitSchemeOpCounters totals{};
 };
 
 // Range predicate on an INT64 column:
@@ -502,6 +545,10 @@ class PaxCompressedJit {
   [[nodiscard]] static bool FusedTemplateSingleKeyAggBlock(
       uint32_t row_count, const TemplateSingleKeyAggSpec& spec,
       TemplateSingleKeyAggState* state);
+
+  [[nodiscard]] static PaxJitDecompressionTelemetry
+  GetDecompressionTelemetry() noexcept;
+  static void ResetDecompressionTelemetry() noexcept;
 };
 
 }  // namespace tinylamb

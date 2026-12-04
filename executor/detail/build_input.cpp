@@ -1992,7 +1992,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       bool all_others_small_dim = true;
       bool any_other_unloaded = false;
       for (size_t other : load_order) {
-        if (other == index) continue;
+        if (other == index) {
+          continue;
+        }
         const size_t dim_cap =
             local_predicates[other].empty() ? 250000U : 2500000U;
         if (!base_sources[other] || deferred_derived[other] ||
@@ -5032,7 +5034,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       bool all_others_loaded = true;
       size_t active_cnt = 0;
       for (size_t r = 0; r < relations.size(); ++r) {
-        if (r < absorbed.size() && absorbed[r] != 0U) continue;
+        if (r < absorbed.size() && absorbed[r] != 0U) {
+          continue;
+        }
         ++active_cnt;
         if (r != idx && !loaded[r]) {
           all_others_loaded = false;
@@ -7153,7 +7157,9 @@ run_zero_payload_first:
             const size_t ncols = relations[large_i].schema.ColumnCount();
             bool types_ok = true;
             for (const auto& ch : large_tbl.chunks) {
-              if (ch.rows == 0) continue;
+              if (ch.rows == 0) {
+                continue;
+              }
               if (ch.columns.size() != ncols) {
                 types_ok = false;
                 break;
@@ -7167,7 +7173,9 @@ run_zero_payload_first:
                   break;
                 }
               }
-              if (!types_ok) break;
+              if (!types_ok) {
+                break;
+              }
             }
             if (types_ok) {
               struct PairSlot {
@@ -7176,7 +7184,9 @@ run_zero_payload_first:
                 uint8_t occ{0};
               };
               size_t cap = 64;
-              while (cap < n_small * 2) cap <<= 1U;
+              while (cap < n_small * 2) {
+                cap <<= 1U;
+              }
               const size_t mask = cap - 1;
               std::vector<PairSlot> ht(cap);
               auto hash_pair = [](int64_t a, int64_t b) noexcept -> size_t {
@@ -7187,16 +7197,22 @@ run_zero_payload_first:
                 return static_cast<size_t>(h ^ (h >> 31U));
               };
               for (const auto& ch : small_tbl.chunks) {
-                if (ch.rows == 0) continue;
+                if (ch.rows == 0) {
+                  continue;
+                }
                 const auto& c0 = ch.columns[sc0];
                 const auto& c1 = ch.columns[sc1];
                 for (size_t r = 0; r < ch.rows; ++r) {
-                  if (c0.IsNull(r) || c1.IsNull(r)) continue;
+                  if (c0.IsNull(r) || c1.IsNull(r)) {
+                    continue;
+                  }
                   const int64_t k0 = c0.IntAt(r);
                   const int64_t k1 = c1.IntAt(r);
                   size_t slot = hash_pair(k0, k1) & mask;
                   while (ht[slot].occ != 0) {
-                    if (ht[slot].k0 == k0 && ht[slot].k1 == k1) break;
+                    if (ht[slot].k0 == k0 && ht[slot].k1 == k1) {
+                      break;
+                    }
                     slot = (slot + 1) & mask;
                   }
                   if (ht[slot].occ == 0) {
@@ -7206,12 +7222,16 @@ run_zero_payload_first:
               }
               auto out_tbl = std::make_shared<ColumnarTable>();
               for (const auto& ch : large_tbl.chunks) {
-                if (ch.rows == 0) continue;
+                if (ch.rows == 0) {
+                  continue;
+                }
                 const auto& c0 = ch.columns[lc0];
                 const auto& c1 = ch.columns[lc1];
                 std::vector<uint32_t> sel;
                 for (size_t r = 0; r < ch.rows; ++r) {
-                  if (c0.IsNull(r) || c1.IsNull(r)) continue;
+                  if (c0.IsNull(r) || c1.IsNull(r)) {
+                    continue;
+                  }
                   const int64_t k0 = c0.IntAt(r);
                   const int64_t k1 = c1.IntAt(r);
                   size_t slot = hash_pair(k0, k1) & mask;
@@ -7223,7 +7243,9 @@ run_zero_payload_first:
                     slot = (slot + 1) & mask;
                   }
                 }
-                if (sel.empty()) continue;
+                if (sel.empty()) {
+                  continue;
+                }
                 ColumnarChunk out_ch;
                 out_ch.rows = sel.size();
                 out_ch.columns.resize(ncols);

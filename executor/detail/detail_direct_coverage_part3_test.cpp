@@ -59,13 +59,10 @@ std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
     return nullptr;
   }
   auto stmt = stmt_or.MoveValue();
-  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  auto sel = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr(std::move(stmt)));
   EXPECT_NE(sel, nullptr);
-  if (sel == nullptr) {
-    return nullptr;
-  }
-  stmt.release();
-  return std::shared_ptr<SelectStatement>(sel);
+  return sel;
 }
 
 void ExecSql(SqlEngine& engine, TransactionContext& ctx, std::string_view sql) {
@@ -110,6 +107,7 @@ TEST(ExecutorDetailDirectPart3Test, ColumnarJoinAndWindowFallbackCoverage) {
   const Schema js = ls + rs;
   std::vector<Row> one_row{Row({Value(int64_t{7}), Value("only")})};
   std::vector<Row> many_rows;
+  many_rows.reserve(64);
   for (int64_t i = 0; i < 64; ++i) {
     many_rows.push_back(Row({Value(i), Value("val_" + std::to_string(i % 9))}));
   }
@@ -298,7 +296,9 @@ TEST(ExecutorDetailDirectPart3Test,
 
     std::string r_sql = "INSERT INTO dim_r VALUES ";
     for (int64_t i = 0; i < 80; ++i) {
-      if (i > 0) r_sql += ", ";
+      if (i > 0) {
+        r_sql += ", ";
+      }
       r_sql += "(" + std::to_string(i) + ", 'grp_" + std::to_string(i % 12) +
                "', " + std::to_string(static_cast<double>(i) * 0.5) + ", " +
                std::to_string(i * 3) + ")";
@@ -307,7 +307,9 @@ TEST(ExecutorDetailDirectPart3Test,
 
     std::string d2_sql = "INSERT INTO dim_2k VALUES ";
     for (int64_t i = 0; i < 80; ++i) {
-      if (i > 0) d2_sql += ", ";
+      if (i > 0) {
+        d2_sql += ", ";
+      }
       d2_sql += "(" + std::to_string(i) + ", " + std::to_string(i % 15) +
                 ", 'ptag_" + std::to_string(i % 6) + "')";
     }
@@ -319,7 +321,9 @@ TEST(ExecutorDetailDirectPart3Test,
             "INSERT INTO s_d2 VALUES (0, 'x'), (1, 'y'), (2, 'z')");
     std::string sf_sql = "INSERT INTO s_f VALUES ";
     for (int64_t i = 0; i < 120; ++i) {
-      if (i > 0) sf_sql += ", ";
+      if (i > 0) {
+        sf_sql += ", ";
+      }
       sf_sql += "(" + std::to_string(i % 4) + ", " + std::to_string(i % 3) +
                 ", " + std::to_string(i) + ")";
     }
@@ -327,7 +331,9 @@ TEST(ExecutorDetailDirectPart3Test,
 
     std::string sp_sql = "INSERT INTO dim_sparse VALUES ";
     for (int64_t i = 0; i < 100; ++i) {
-      if (i > 0) sp_sql += ", ";
+      if (i > 0) {
+        sp_sql += ", ";
+      }
       sp_sql +=
           "(" + std::to_string(i * 25000) + ", " + std::to_string(i + 10) + ")";
     }
@@ -489,12 +495,16 @@ TEST(ExecutorDetailDirectPart3Test, PipelineOocAlwaysSpillMatrixCoverage) {
     std::string a_sql = "INSERT INTO a VALUES ";
     std::string b_sql = "INSERT INTO b VALUES ";
     for (int64_t i = 0; i < 320; ++i) {
-      if (i > 0) a_sql += ", ";
+      if (i > 0) {
+        a_sql += ", ";
+      }
       a_sql += "(" + std::to_string(i) + ", " + std::to_string(i % 40) + ", " +
                std::to_string(i % 12) + ", 's_" + std::to_string(i % 25) +
                "', " + std::to_string(static_cast<double>(i % 50)) + ")";
       if (i < 120) {
-        if (i > 0) b_sql += ", ";
+        if (i > 0) {
+          b_sql += ", ";
+        }
         b_sql += "(" + std::to_string(i) + ", " + std::to_string((i * 2) % 45) +
                  ", 't_" + std::to_string(i % 8) + "')";
       }
@@ -557,7 +567,7 @@ TEST(ExecutorDetailDirectPart3Test, DirectFunctionEvalEdgeAndErrorPaths) {
   Scope scope{.row = &empty_row, .schema = &empty_schema, .outer = nullptr};
 
   auto call_fn = [&](std::string name,
-                     std::vector<Value> vals) -> StatusOr<Value> {
+                     const std::vector<Value>& vals) -> StatusOr<Value> {
     std::vector<Expression> args;
     args.reserve(vals.size());
     for (const Value& v : vals) {
@@ -618,7 +628,7 @@ TEST(ExecutorDetailDirectPart3Test, DirectFunctionEvalEdgeAndErrorPaths) {
   EXPECT_EQ(call_fn("get_field", {Value("{\"x\": [}"), Value("x")}).GetStatus(),
             Status::kInvalidArgument);
   (void)call_fn("get_field",
-                {Value("{\"value\": \"42\", \"count\": 99}"), Value("value")});
+                {Value(R"({"value": "42", "count": 99})"), Value("value")});
   (void)call_fn("get_field", {Value("{42, 99}"), Value("value")});
   (void)call_fn("get_field", {Value("{42, 99}"), Value("count")});
   (void)call_fn("get_field", {Value("{42, 99}"), Value("sum")});
@@ -899,10 +909,12 @@ TEST(ExecutorDetailDirectPart3Test, RowJoinStreamIsRightAndResidualsCoverage) {
       "r", {Column("id", ValueType::kInt64), Column("d", ValueType::kDouble)});
   std::vector<Row> small_rows;
   std::vector<Row> big_rows;
+  small_rows.reserve(400);
   for (int64_t i = 0; i < 400; ++i) {
     small_rows.push_back(Row({i % 37 == 0 ? Value() : Value(i % 250),
                               Value(static_cast<double>(i))}));
   }
+  big_rows.reserve(17000);
   for (int64_t i = 0; i < 17000; ++i) {
     big_rows.push_back(Row({i % 97 == 0 ? Value() : Value(i % 350),
                             Value(static_cast<double>(i % 80))}));

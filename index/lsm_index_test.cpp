@@ -212,7 +212,7 @@ TEST_F(LsmIndexTest, PartitionBoundariesPropagateScanFailure) {
   bool truncated_lsm = false;
   for (const auto& entry : std::filesystem::directory_iterator(".")) {
     const std::string fname = entry.path().filename().string();
-    if (fname.rfind(prefix_ + ".db.lsm.", 0) == 0) {
+    if (fname.starts_with(prefix_ + ".db.lsm.")) {
       std::filesystem::resize_file(entry.path(), 0);
       truncated_lsm = true;
     }

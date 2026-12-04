@@ -338,7 +338,7 @@ TEST(PostgresProtocolTest, SplitSqlStatementsHandlesTripleQuotedStrings) {
   EXPECT_EQ(single_triple[1], "SELECT 2");
 
   const std::vector<std::string> double_triple =
-      Split("SELECT \"\"\"a\";b\"\"\"; SELECT 3;");
+      Split(R"(SELECT """a";b"""; SELECT 3;)");
 
   ASSERT_EQ(double_triple.size(), 2U);
   EXPECT_EQ(double_triple[0], "SELECT \"\"\"a\";b\"\"\"");
@@ -821,7 +821,7 @@ TEST(PostgresProtocolTest, BinaryDataRowRejectsUnsignedInt64Overflow) {
 }
 
 TEST(PostgresProtocolTest, BindSqlParametersIntegralFloatPreservesFloat64Type) {
-  const uint64_t one_bits = std::bit_cast<uint64_t>(1.0);
+  const auto one_bits = std::bit_cast<uint64_t>(1.0);
   std::string bin_one(8, '\0');
   for (size_t i = 0; i < 8; ++i) {
     bin_one[i] =
@@ -902,7 +902,7 @@ TEST(PostgresProtocolTest,
   ASSERT_TRUE(trimmed.HasValue()) << trimmed.GetStatus();
   EXPECT_EQ(trimmed.Value(), "SELECT 42, 1.5");
 
-  const uint32_t f32_bits = std::bit_cast<uint32_t>(2.5F);
+  const auto f32_bits = std::bit_cast<uint32_t>(2.5F);
   std::string bin_f4(4, '\0');
   bin_f4[0] = static_cast<char>((f32_bits >> 24U) & 0xFFU);
   bin_f4[1] = static_cast<char>((f32_bits >> 16U) & 0xFFU);

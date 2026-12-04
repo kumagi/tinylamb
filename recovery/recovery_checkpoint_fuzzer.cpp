@@ -197,8 +197,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       auto& tbl = *tbl_res.Value();
 
       for (int b = 0; b < batch && fdp.remaining_bytes() > 0; ++b) {
-        const int64_t id = fdp.ConsumeIntegralInRange<int64_t>(0, 15);
-        const int64_t v = fdp.ConsumeIntegralInRange<int64_t>(-1000, 1000);
+        const auto id = fdp.ConsumeIntegralInRange<int64_t>(0, 15);
+        const auto v = fdp.ConsumeIntegralInRange<int64_t>(-1000, 1000);
         const std::string tag = fdp.ConsumeRandomLengthString(12);
         auto it = staged_model.find(id);
         if (it == staged_model.end()) {
@@ -253,7 +253,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         TransactionContext loser = scoped->BeginContext();
         auto tbl_res = loser.GetTable("t");
         assert(tbl_res.HasValue());
-        const int64_t id = fdp.ConsumeIntegralInRange<int64_t>(100, 120);
+        const auto id = fdp.ConsumeIntegralInRange<int64_t>(100, 120);
         auto pos = tbl_res.Value()->Insert(
             loser.txn_, MakeRow(id, 9999, fdp.ConsumeRandomLengthString(8)));
         assert(pos.HasValue());

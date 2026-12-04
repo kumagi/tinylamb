@@ -87,7 +87,9 @@ class StreamGroupedJoinTest : public ::testing::TestWithParam<bool> {
   }
 
   void TearDown() override {
-    if (database_) database_->DeleteAll();
+    if (database_) {
+      database_->DeleteAll();
+    }
   }
 
   void CreateTables() {
@@ -593,7 +595,7 @@ TEST_P(StreamGroupedJoinTest, DeferredDistinctPreservesPeersAcrossKeyLayouts) {
     auto table = database_->CreateTable(writer, schema);
     ASSERT_TRUE(table.HasValue()) << table.GetStatus();
     for (int64_t i = 0; i < 193; ++i) {
-      const Value value = i % 5 == 0 ? Value() : Value(i % 5 - 3);
+      const Value value = i % 5 == 0 ? Value() : Value((i % 5) - 3);
       const Value filter = i % 11 == 0 ? Value() : Value(i % 4);
       ASSERT_SUCCESS(table.Value()
                          .Insert(writer.txn_, Row({Value(i), value, filter,
@@ -966,11 +968,11 @@ TEST_P(StreamGroupedJoinTest, DeferredBuildCaseKeepsFalseAndNullGroups) {
   const auto net =
       BinaryExpressionExp(price, BinaryOperation::kMultiply, discount);
   const auto aggregate_case = [&](AggregationType kind, Expression argument,
-                                  Value otherwise) {
+                                  const Value& otherwise) {
     const Expression conditional = std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{
             {condition, std::move(argument)}},
-        ConstantValueExp(std::move(otherwise)));
+        ConstantValueExp(otherwise));
     return AggregateExpressionExp(kind, conditional);
   };
   auto statement = JoinStatement(JoinType::kInner);
@@ -1015,7 +1017,7 @@ TEST_P(StreamGroupedJoinTest, SparseBuildBitmapRanksKeysAcrossProbeRuns) {
       ASSERT_SUCCESS(probe.Value()
                          .Insert(writer.txn_,
                                  Row({Value(i), Value((i / 2) * (kKeyStep / 2)),
-                                      Value(static_cast<double>(i % 8 + 1))}))
+                                      Value(static_cast<double>((i % 8) + 1))}))
                          .GetStatus());
     }
     ASSERT_SUCCESS(writer.PreCommit());
@@ -1061,7 +1063,7 @@ TEST_P(StreamGroupedJoinTest, SparseBuildBitmapRanksKeysAcrossProbeRuns) {
   for (int64_t i = 204; i < kProbeRows; i += 4) {
     expected.emplace_back(
         std::vector<Value>{Value((i / 4) * kKeyStep),
-                           Value(static_cast<double>(2 * (i % 8) + 3))});
+                           Value(static_cast<double>((2 * (i % 8)) + 3))});
   }
 
   auto result = relational_detail::TryFusedGroupedJoin(
@@ -1080,7 +1082,7 @@ TEST_P(StreamGroupedJoinTest, SparseBuildBitmapRanksKeysAcrossProbeRuns) {
   auto bucket_fusion = relational_detail::BuildGroupedJoinFusionSpec(by_bucket);
   std::array<double, 3> totals{};
   for (const auto& row : expected) {
-    const size_t index = static_cast<size_t>(row[0].AsInt64() / kKeyStep % 3);
+    const auto index = static_cast<size_t>(row[0].AsInt64() / kKeyStep % 3);
     totals[index] += row[1].AsDouble();
   }
   const std::vector<Row> expected_buckets{Row({Value(0), Value(totals[0])}),
@@ -1125,13 +1127,13 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
     }
     for (int64_t p = 0; p < kObservedPairs; ++p) {
       for (int64_t j : {0, 1}) {
-        ASSERT_SUCCESS(
-            sales.Value()
-                .Insert(writer.txn_, Row({Value(p * 2 + j), Value(p),
-                                          Value((p * 3 + 1) % kDimensionSize),
-                                          Value(static_cast<double>(p % 8 + j)),
-                                          Value(0.5)}))
-                .GetStatus());
+        ASSERT_SUCCESS(sales.Value()
+                           .Insert(writer.txn_,
+                                   Row({Value((p * 2) + j), Value(p),
+                                        Value((p * 3 + 1) % kDimensionSize),
+                                        Value(static_cast<double>((p % 8) + j)),
+                                        Value(0.5)}))
+                           .GetStatus());
       }
     }
     ASSERT_SUCCESS(sales.Value()
@@ -1190,7 +1192,7 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
           BinaryExpressionExp(difference, BinaryOperation::kSubtract, fee),
           BinaryOperation::kAdd, amount),
       BinaryOperation::kDivide, ConstantValueExp(Value(2.0)));
-  const auto conditional = [&](Value otherwise) -> Expression {
+  const auto conditional = [&](const Value& otherwise) -> Expression {
     auto equals = BinaryExpressionExp(code, BinaryOperation::kEquals,
                                       ConstantValueExp(Value(-396)));
     return std::make_shared<CaseExpression>(
@@ -1224,7 +1226,9 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
         {"product", code},
         {"total", sum},
         {"currency", ConstantValueExp(Value("USD"))}};
-    if (group_by_product_id) items.emplace_back("product_id", product_id);
+    if (group_by_product_id) {
+      items.emplace_back("product_id", product_id);
+    }
     items.insert(items.end(), extra.begin(), extra.end());
     SelectStatement statement(std::move(items), {"sales", "regions"}, nullptr);
     statement.SetGroupBy(group_by_product_id
@@ -1240,8 +1244,8 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
     std::vector<Row> result;
     for (int64_t p = 0; p < rows; ++p) {
       result.emplace_back(std::vector<Value>{
-          Value(p), Value((p * 3 + 1) % kDimensionSize - 400),
-          Value(static_cast<double>((p % 8) * 2 + 1) * scale + offset),
+          Value(p), Value(((p * 3 + 1) % kDimensionSize) - 400),
+          Value((static_cast<double>(((p % 8) * 2) + 1) * scale) + offset),
           Value("USD")});
     }
     return result;
@@ -1256,14 +1260,19 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
   auto only_code = expected(32, 1.0, -1.0);
   auto only_code_or_zero = only_code;
   for (auto& row : only_code) {
-    if (row[1] != Value(-396)) row.values_[2] = Value();
+    if (row[1] != Value(-396)) {
+      row.values_[2] = Value();
+    }
   }
   for (auto& row : only_code_or_zero) {
-    if (row[1] != Value(-396)) row.values_[2] = Value(0.0);
+    if (row[1] != Value(-396)) {
+      row.values_[2] = Value(0.0);
+    }
   }
   auto integer_totals = few;
-  for (auto& row : integer_totals)
+  for (auto& row : integer_totals) {
     row.values_[2] = Value(2 * (row[1].AsInt64() + 400));
+  }
   auto dense = run(32, amount);
   auto wide = run(kDimensionSize, amount);
   auto arithmetic = run(kDimensionSize, half);
@@ -1284,8 +1293,9 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
       run(kDimensionSize, nullptr, AggregationType::kCount, true);
   auto expected_arithmetic = net;
   auto expected_counts = net;
-  for (auto& row : expected_arithmetic)
+  for (auto& row : expected_arithmetic) {
     row.values_.emplace_back(row[1].AsInt64() + 400);
+  }
   for (auto& row : expected_counts) {
     row.values_.emplace_back(row[1].AsInt64() + 400);
     row.values_[2] = Value(2);
@@ -1391,15 +1401,17 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
         ConstantValueExp(Value(0))));
   }
   std::vector<NamedExpression> histogram;
-  for (size_t b = 1; b < buckets.size(); ++b)
+  for (size_t b = 1; b < buckets.size(); ++b) {
     histogram.emplace_back("bucket" + std::to_string(b), sum(buckets[b]));
+  }
   auto expected_histogram = expected(96, 1.0, 0.0);
   for (auto& row : expected_histogram) {
     const int64_t delta = row[1].AsInt64() + 400 - row[0].AsInt64();
     const int64_t bucket = std::clamp<int64_t>((delta - 1) / 30, 0, 4);
     row.values_[2] = Value(bucket == 0 ? 2 : 0);
-    for (int64_t b = 1; b < 5; ++b)
+    for (int64_t b = 1; b < 5; ++b) {
       row.values_.emplace_back(bucket == b ? 2 : 0);
+    }
   }
 
   auto histogram_result = run(96, buckets[0], Agg::kSum, false, histogram);
@@ -1431,11 +1443,11 @@ TEST(FusedGroupedJoinTest, LargeColumnarJoinKeepsMatchedGroupsAcrossWorkers) {
     relational_detail::ColumnarChunk chunk;
     chunk.InitFromSchema(left.schema, kChunkRows);
     chunk.rows = kChunkRows;
-    chunk.columns[1].ints.assign(kChunkRows, index % 4 - 2);
+    chunk.columns[1].ints.assign(kChunkRows, (index % 4) - 2);
     for (int64_t i = 0; i < kChunkRows; ++i) {
       chunk.columns[0].ints.push_back(i % kJoinSpan);
       chunk.columns[2].ints.push_back(i % 4);
-      chunk.columns[3].doubles.push_back(static_cast<double>(i % 4 + 1));
+      chunk.columns[3].doubles.push_back(static_cast<double>((i % 4) + 1));
       chunk.columns[4].ints.push_back((i / 4) % 2 == 0 ? -2 : 6);
     }
     columnar->AppendChunk(std::move(chunk));
@@ -1524,12 +1536,14 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
     cells[1].push_back(r % 2);
     cells[2].push_back(r % 3);
     cells[3].push_back(std::bit_cast<int64_t>(static_cast<double>(r % 7)));
-    nulls[0].push_back(r % 101 == 0);
-    nulls[1].push_back(r % 113 == 0);
-    nulls[2].push_back(r % 127 == 0);
-    nulls[3].push_back(r % 5 == 0);
+    nulls[0].push_back(static_cast<uint8_t>(r % 101 == 0));
+    nulls[1].push_back(static_cast<uint8_t>(r % 113 == 0));
+    nulls[2].push_back(static_cast<uint8_t>(r % 127 == 0));
+    nulls[3].push_back(static_cast<uint8_t>(r % 5 == 0));
   }
-  for (uint32_t r = 0; r < rows; ++r) cells[4].push_back(r);
+  for (uint32_t r = 0; r < rows; ++r) {
+    cells[4].push_back(r);
+  }
   auto store = std::make_shared<LSTableStore>();
   store->total_rows = rows;
   store->column_has_null = {1, 1, 1, 1, 0};
@@ -1567,7 +1581,9 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
   left.schema = probe;
   right.schema = Schema("d", {JoinColumn("d", "k", ValueType::kInt64)});
   for (int64_t k = 0; k < 96; ++k) {
-    if (k != 7) right.rows.emplace_back(std::vector<Value>{Value(k)});
+    if (k != 7) {
+      right.rows.emplace_back(std::vector<Value>{Value(k)});
+    }
   }
   const auto a = JoinCell("p", "a");
   const auto b = JoinCell("p", "b");
@@ -1588,15 +1604,21 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
   std::atomic<size_t> active{0};
   const ScopedQueryParallelismBudget workers(&active, 2);
   RuntimeFilterBuilder sparse, range, selected;
-  constexpr uint32_t first = block_rows * 147 + 121;
-  constexpr uint32_t last = first + block_rows * 3 + 19;
+  constexpr uint32_t first = (block_rows * 147) + 121;
+  constexpr uint32_t last = first + (block_rows * 3) + 19;
   for (uint32_t i = first; i <= last; ++i) {
     range.Observe(i);
-    if (i % 499 < 61) selected.Observe(i);
+    if (i % 499 < 61) {
+      selected.Observe(i);
+    }
   }
-  for (int n = 0; n < 64; ++n)
-    for (int64_t k = 0; k < 96; ++k)
-      if (k % 3 != 0) sparse.Observe(k);
+  for (int n = 0; n < 64; ++n) {
+    for (int64_t k = 0; k < 96; ++k) {
+      if (k % 3 != 0) {
+        sparse.Observe(k);
+      }
+    }
+  }
   const auto sparse_group = sparse.Build(false, 0);
   const auto range_group = range.Build(false, 0);
   const auto selected_group = selected.Build(false, 0);
@@ -1620,12 +1642,15 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
     deferred.null_peeks.clear();
     const bool sparse_filter = variant == 1 || variant == 3;
     const bool extra_filter = variant == 3;
-    if (sparse_filter)
+    if (sparse_filter) {
       deferred.runtime_filter = {.group = sparse_group, .column = 0};
-    if (variant == 2)
+    }
+    if (variant == 2) {
       deferred.runtime_filter = {.group = range_group, .column = 4};
-    if (variant == 4)
+    }
+    if (variant == 4) {
       deferred.runtime_filter = {.group = selected_group, .column = 4};
+    }
     if (extra_filter) {
       deferred.runtime_filter.extra = {
           {.group = RuntimeFilterBuilder::FromKeys({0, 2}), .column = 2}};
@@ -1641,23 +1666,27 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
     for (uint32_t i = 0; i < rows; ++i) {
       const uint32_t r = i % block_rows;
       const int64_t key = cells[0][r];
-      if (nulls[0][r] || key == 7 || key >= 96 ||
+      if ((nulls[0][r] != 0U) || key == 7 || key >= 96 ||
           (sparse_filter && key % 3 == 0) ||
           (variant == 2 && (i < first || i > last)) ||
           (variant == 4 && (i < first || i > last || i % 499 >= 61)) ||
-          (extra_filter &&
-           (nulls[2][r] || cells[2][r] == 1 || nulls[3][r] || i >= last)))
+          (extra_filter && ((nulls[2][r] != 0U) || cells[2][r] == 1 ||
+                            (nulls[3][r] != 0U) || i >= last))) {
         continue;
-      auto& group = reference[nulls[1][r] ? 2 : cells[1][r]]
-                             [nulls[2][r] ? 3 : cells[2][r]];
+      }
+      auto& group = reference[(nulls[1][r] != 0U) ? 2 : cells[1][r]]
+                             [(nulls[2][r] != 0U) ? 3 : cells[2][r]];
       group.seen = true;
-      const bool present = !nulls[3][r];
-      const double value = std::bit_cast<double>(cells[3][r]);
+      const bool present = nulls[3][r] == 0U;
+      const auto value = std::bit_cast<double>(cells[3][r]);
       if (count) {
-        if (present && (variant != 8 || !nulls[1][r])) ++group.count;
+        if (present && (variant != 8 || (nulls[1][r] == 0U))) {
+          ++group.count;
+        }
       } else if (variant == 6) {
-        group.sum = group.sum.value_or(0) +
-                    (present && !nulls[1][r] ? value * cells[1][r] : 0.0);
+        group.sum =
+            group.sum.value_or(0) +
+            (present && (nulls[1][r] == 0U) ? value * cells[1][r] : 0.0);
       } else if (present) {
         group.sum =
             group.sum.value_or(0) + (variant == 5 ? (value + 1.0) / 2 : value);
@@ -1667,12 +1696,13 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
     for (int64_t i = 0; i < 3; ++i) {
       for (int64_t j = 0; j < 4; ++j) {
         const auto& group = reference[i][j];
-        if (group.seen)
+        if (group.seen) {
           expected.emplace_back(std::vector<Value>{
               i == 2 ? Value() : Value(i), j == 3 ? Value() : Value(j),
               count       ? Value(group.count)
               : group.sum ? Value(*group.sum)
                           : Value()});
+        }
       }
     }
     auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
@@ -2286,7 +2316,7 @@ TEST_P(StreamGroupedJoinTest, GenericGroupedMeasuresUseCaseAndDateSemantics) {
   const auto is_live =
       BinaryExpressionExp(label, Op::kLike, ConstantValueExp(Value("act%")));
   const auto choose = [](Expression cond, Expression yes,
-                         Value no) -> Expression {
+                         const Value& no) -> Expression {
     return std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{{cond, yes}},
         ConstantValueExp(no));
@@ -2400,7 +2430,7 @@ TEST_P(StreamGroupedJoinTest, DeferredBuildCaseCachesRangeAndTextConditions) {
       label, Op::kEquals, ConstantValueExp(Value("archived")));
   const auto recognized = BinaryExpressionExp(active, Op::kOr, archived);
   const auto tally = [](Agg type, const Expression& cond, Expression value,
-                        Value other) {
+                        const Value& other) {
     const Expression branch = std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{{cond, value}},
         ConstantValueExp(other));
@@ -2499,7 +2529,7 @@ TEST_P(StreamGroupedJoinTest,
       ASSERT_SUCCESS(
           fact.Value()
               .Insert(writer.txn_,
-                      Row({Value(i / per_group - 8), Value(i % 4), Value(3.0),
+                      Row({Value((i / per_group) - 8), Value(i % 4), Value(3.0),
                            Value(2), Value(i % shuffled_period)}))
               .GetStatus());
     }
@@ -2571,7 +2601,7 @@ TEST_P(StreamGroupedJoinTest,
             Value(g), Value(g % 4 == 0 ? "even-0" : "even-2"), Value(4)});
       }
     }
-    for (int64_t g = -8; !shuffled && g < fact_rows / per_group - 8; ++g) {
+    for (int64_t g = -8; !shuffled && g < (fact_rows / per_group) - 8; ++g) {
       if (count_by_label) {
         expected.emplace_back(
             std::vector<Value>{Value(g), Value("even-0"), Value(250)});
@@ -2833,7 +2863,7 @@ TEST_P(StreamGroupedJoinTest, BuildGroupsPreserveConditionalDistinctAndStats) {
   const auto price = JoinCell("p", "price");
   const auto keep = BinaryExpressionExp(JoinCell("b", "eligible"), Op::kEquals,
                                         ConstantValueExp(Value(1)));
-  const auto conditional = [&](Value other) -> Expression {
+  const auto conditional = [&](const Value& other) -> Expression {
     return std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{{keep, qty}},
         ConstantValueExp(other));
@@ -2975,7 +3005,7 @@ TEST_P(StreamJoinDataTest,
   std::vector<Row> facts;
   for (int64_t i = 0; i < input_rows; ++i) {
     facts.emplace_back(
-        std::vector<Value>{Value(i % 8 - 2), Value(i), Value(1)});
+        std::vector<Value>{Value((i % 8) - 2), Value(i), Value(1)});
   }
   ASSERT_NO_FATAL_FAILURE(LoadPair(probe, build, facts, dimension));
   auto context = database_->BeginReadOnlyContext();
@@ -2993,12 +3023,23 @@ TEST_P(StreamJoinDataTest,
     int64_t end;
   };
   const std::array cases{
-      FilterCase{"kind", Op::kEquals, 1, input_rows},
-      FilterCase{"kind", Op::kNotEquals, 2, input_rows},
-      FilterCase{"seq", Op::kLessThan, 16, 16},
-      FilterCase{"seq", Op::kLessThanEquals, 511, 512},
-      FilterCase{"seq", Op::kGreaterThan, -1, input_rows},
-      FilterCase{"seq", Op::kGreaterThanEquals, 0, input_rows}};
+      FilterCase{
+          .column = "kind", .op = Op::kEquals, .limit = 1, .end = input_rows},
+      FilterCase{.column = "kind",
+                 .op = Op::kNotEquals,
+                 .limit = 2,
+                 .end = input_rows},
+      FilterCase{.column = "seq", .op = Op::kLessThan, .limit = 16, .end = 16},
+      FilterCase{
+          .column = "seq", .op = Op::kLessThanEquals, .limit = 511, .end = 512},
+      FilterCase{.column = "seq",
+                 .op = Op::kGreaterThan,
+                 .limit = -1,
+                 .end = input_rows},
+      FilterCase{.column = "seq",
+                 .op = Op::kGreaterThanEquals,
+                 .limit = 0,
+                 .end = input_rows}};
   for (const auto& filter : cases) {
     SCOPED_TRACE(static_cast<int>(filter.op));
     SelectStatement statement({{"day", group}, {"n", count}}, {}, nullptr);
@@ -3011,6 +3052,7 @@ TEST_P(StreamJoinDataTest,
                             ConstantValueExp(Value(filter.limit))));
     auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
     std::vector<Row> expected;
+    expected.reserve(dimension.size());
     for (const auto& row : dimension) {
       expected.emplace_back(std::vector<Value>{row[1], Value(filter.end / 8)});
     }
@@ -3131,7 +3173,7 @@ TEST_P(StreamJoinDataTest, DeferredDistinctEmitsPackedAndWideKeysThroughSink) {
     const Value day = g % 17 == 0 ? Value() : Value::DateFromDays(g - 8000);
     const Value tag = g % 19 == 0 ? Value(wide + g) : Value(g);
     for (int64_t repeat = 0; repeat < 2; ++repeat) {
-      const Value key = g % 13 == 0 ? Value() : Value(g % 3 + 1);
+      const Value key = g % 13 == 0 ? Value() : Value((g % 3) + 1);
       facts.emplace_back(std::vector<Value>{key, day, tag, Value(g % 4)});
     }
     if (g % 13 != 0 && g % 3 != 2 && g % 4 != 1) {
@@ -3149,7 +3191,9 @@ TEST_P(StreamJoinDataTest, DeferredDistinctEmitsPackedAndWideKeysThroughSink) {
   ASSERT_NE(deferred.store, nullptr);
   RuntimeFilterBuilder filter;
   for (size_t i = 0; i < 32; ++i) {
-    for (const int64_t batch : {0, 2, 3}) filter.Observe(batch);
+    for (const int64_t batch : {0, 2, 3}) {
+      filter.Observe(batch);
+    }
   }
   const auto batches = filter.Build();
   ASSERT_TRUE(batches->has_dense_bits());
@@ -3230,7 +3274,7 @@ TEST_P(StreamJoinDataTest,
   for (int64_t i = 0; i < groups; ++i) {
     const int64_t day = i - 20000;
     facts.emplace_back(std::vector<Value>{
-        Value(i % 4 + 1), Value::DateFromDays(static_cast<int32_t>(day)),
+        Value((i % 4) + 1), Value::DateFromDays(static_cast<int32_t>(day)),
         Value(i % 5), i % 3 == 0 ? Value() : Value(1), Value(i)});
     if (i >= selected_start && i % 4 < 2 && (i % 5 == 0 || i % 5 == 3) &&
         i % 3 == 0) {
@@ -3260,7 +3304,7 @@ TEST_P(StreamJoinDataTest,
     }
   }
   deferred.runtime_filter = {
-      .group = RuntimeFilterBuilder::FromKeys(std::move(group_filter)),
+      .group = RuntimeFilterBuilder::FromKeys(group_filter),
       .column = 1,
       .type = ValueType::kDate,
       .extra = {
@@ -3332,7 +3376,9 @@ TEST_P(StreamJoinDataTest,
           const int64_t high = narrow ? 2 : 12;
           RuntimeFilterBuilder filter;
           for (size_t i = 0; i < 32; ++i) {
-            for (int64_t v = 0; v <= high; ++v) filter.Observe(v);
+            for (int64_t v = 0; v <= high; ++v) {
+              filter.Observe(v);
+            }
           }
           const auto keep = filter.Build();
           ASSERT_TRUE(keep->has_dense_bits());
@@ -3340,7 +3386,9 @@ TEST_P(StreamJoinDataTest,
               .group = keep, .column = nullable_filter ? slot_t{3} : slot_t{2}};
           if (bounded) {
             std::vector<int64_t> bounds;
-            for (int64_t v = -400; v <= 400; ++v) bounds.push_back(v);
+            for (int64_t v = -400; v <= 400; ++v) {
+              bounds.push_back(v);
+            }
             deferred.runtime_filter.extra = {
                 {.group = RuntimeFilterBuilder::FromKeys(bounds),
                  .column = nullable_key ? slot_t{1} : slot_t{0}}};
@@ -3354,7 +3402,9 @@ TEST_P(StreamJoinDataTest,
           bool any_null = false;
           std::vector<Row> expected;
           for (int64_t i = 0; i < size; ++i) {
-            if ((nullable_filter && i % 7 == 0) || i % 13 > high) continue;
+            if ((nullable_filter && i % 7 == 0) || i % 13 > high) {
+              continue;
+            }
             if (nullable_key && i % 17 == 0) {
               any_null |= !bounded;
               continue;
@@ -3363,15 +3413,22 @@ TEST_P(StreamJoinDataTest,
               expected.emplace_back(std::vector<Value>{Value(i - 500)});
             }
           }
-          if (any_null) expected.insert(expected.begin(), Row({Value()}));
+          if (any_null) {
+            expected.insert(expected.begin(), Row({Value()}));
+          }
 
           using Op = BinaryOperation;
           const std::array peeks{
-              IntegerPeekCompare{2, Op::kNotEquals, -1},
-              IntegerPeekCompare{2, Op::kLessThan, 13},
-              IntegerPeekCompare{2, Op::kLessThanEquals, 12},
-              IntegerPeekCompare{2, Op::kGreaterThan, -1},
-              IntegerPeekCompare{2, Op::kGreaterThanEquals, 0}};
+              IntegerPeekCompare{
+                  .column = 2, .op = Op::kNotEquals, .constant = -1},
+              IntegerPeekCompare{
+                  .column = 2, .op = Op::kLessThan, .constant = 13},
+              IntegerPeekCompare{
+                  .column = 2, .op = Op::kLessThanEquals, .constant = 12},
+              IntegerPeekCompare{
+                  .column = 2, .op = Op::kGreaterThan, .constant = -1},
+              IntegerPeekCompare{
+                  .column = 2, .op = Op::kGreaterThanEquals, .constant = 0}};
           if (bounded && (nullable_key || nullable_filter)) {
             const size_t idx = (nullable_key ? 3U : 0U) +
                                (nullable_filter ? (narrow ? 2U : 1U) : 0U);
@@ -3395,8 +3452,9 @@ TEST_P(StreamJoinDataTest,
               if (worker != 0 || first != received.size()) {
                 return Status::kInvalidArgument;
               }
-              for (const auto& value : values)
+              for (const auto& value : values) {
                 received.emplace_back(Row({value}));
+              }
               return Status::kSuccess;
             };
             fusion.output_sink = &sink;
@@ -3448,7 +3506,9 @@ TEST_P(StreamGroupedJoinTest, DistinctPairsPreserveNullsWithSparseBuildKeys) {
     relational_detail::Relation right;
     right.schema = Schema("b", {JoinColumn("b", "k", ValueType::kInt64)});
     right.rows = {Row({Value(high)}), Row({Value(-high)})};
-    if (duplicate) right.rows.push_back(right.rows.back());
+    if (duplicate) {
+      right.rows.push_back(right.rows.back());
+    }
     relational_detail::GroupedJoinFusionSpec fusion;
     fusion.eligible = true;
     fusion.group_keys = {group, day};
@@ -3522,8 +3582,9 @@ TEST_P(StreamJoinDataTest, DistinctBitmapIntersectsSortedJoinAndFilterRanges) {
     facts.emplace_back(
         std::vector<Value>{Value(i), i % 7 == 0 ? Value() : Value(i), Value(i),
                            i % 13 == 0 ? Value() : Value(i)});
-    if (i >= first_build_key && i <= last_build_key)
+    if (i >= first_build_key && i <= last_build_key) {
       dimension.emplace_back(std::vector<Value>{Value(i)});
+    }
   }
   ASSERT_NO_FATAL_FAILURE(LoadPair(probe, build, facts, dimension));
   auto context = database_->BeginReadOnlyContext();
@@ -3538,8 +3599,12 @@ TEST_P(StreamJoinDataTest, DistinctBitmapIntersectsSortedJoinAndFilterRanges) {
   RuntimeFilterBuilder sparse, extra, reject_all;
   for (int64_t i = 4102; i <= 12287; ++i) {
     keep.Observe(i);
-    if (i % 3 != 0) sparse.Observe(i);
-    if (i >= 5500 && i % 5 != 0) extra.Observe(i);
+    if (i % 3 != 0) {
+      sparse.Observe(i);
+    }
+    if (i >= 5500 && i % 5 != 0) {
+      extra.Observe(i);
+    }
   }
   const auto contiguous_filter = keep.Build();
   const auto sparse_filter = sparse.Build();
@@ -3568,17 +3633,20 @@ TEST_P(StreamJoinDataTest, DistinctBitmapIntersectsSortedJoinAndFilterRanges) {
   relational_detail::GroupedOutputSink sink;
   sink.begin = [&](const Schema& schema, size_t count,
                    size_t) -> StatusOr<bool> {
-    if (schema.ColumnCount() != 2) return Status::kInvalidArgument;
+    if (schema.ColumnCount() != 2) {
+      return Status::kInvalidArgument;
+    }
     received.resize(count);
     return true;
   };
   sink.push = [&](size_t, size_t first, std::span<const Value> values) {
     const size_t count = values.size() / 2;
     if (values.size() % 2 != 0 || first > received.size() ||
-        count > received.size() - first)
+        count > received.size() - first) {
       return Status::kInvalidArgument;
+    }
     for (size_t i = 0; i < count; ++i) {
-      received[first + i] = Row({values[2 * i], values[2 * i + 1]});
+      received[first + i] = Row({values[2 * i], values[(2 * i) + 1]});
     }
     return Status::kSuccess;
   };
@@ -3609,20 +3677,27 @@ TEST_P(StreamJoinDataTest, DistinctBitmapIntersectsSortedJoinAndFilterRanges) {
                                 relational_detail::kInvalidRightIdx);
     for (const Row& row : dimension) {
       const int64_t key = row[0].value.int_value;
-      if (hole && key % 4 == 1) continue;
+      if (hole && key % 4 == 1) {
+        continue;
+      }
       dense[key - first_build_key] = static_cast<uint32_t>(right.rows.size());
       right.rows.push_back(row);
     }
     std::vector<Row> expected;
-    if (!filtered && !empty)
+    if (!filtered && !empty) {
       expected.emplace_back(Row({Value(), Value("accepted")}));
+    }
     for (int64_t i = 4102; !empty && i <= 12287; ++i) {
-      if (hole && (i + bias) % 4 == 1) continue;
-      if (filtered && (i % 3 == 0 || i < 5500 || i % 5 == 0 || i % 13 == 0 ||
-                       i == 5601 || i >= 11000))
+      if (hole && (i + bias) % 4 == 1) {
         continue;
-      if (i % 7 != 0)
+      }
+      if (filtered && (i % 3 == 0 || i < 5500 || i % 5 == 0 || i % 13 == 0 ||
+                       i == 5601 || i >= 11000)) {
+        continue;
+      }
+      if (i % 7 != 0) {
         expected.emplace_back(std::vector<Value>{Value(i), Value("accepted")});
+      }
     }
     joined.schema = left.schema + right.schema;
     received.clear();
@@ -3681,10 +3756,11 @@ TEST_P(StreamJoinDataTest, GroupMeasuresKeepNullsAndBuildConditions) {
                                    Row({Value(2), Value(), Value()}),
                                    Row({Value(3), Value(1), Value(2.0)})};
   std::vector<Row> facts;
+  facts.reserve(8192);
   for (int64_t i = 0; i < 8192; ++i) {
     facts.emplace_back(std::vector<Value>{
-        i % 19 == 0 ? Value() : Value(i % 5), Value(i / 5 % 4 - 2),
-        i % 7 == 0 ? Value() : Value(i % 9 - 4),
+        i % 19 == 0 ? Value() : Value(i % 5), Value((i / 5 % 4) - 2),
+        i % 7 == 0 ? Value() : Value((i % 9) - 4),
         i % 3 == 0 ? Value() : Value(static_cast<double>(i % 8) * 2.0),
         i % 11 == 0 ? Value() : Value(0.25), Value(1.0),
         i % 17 == 0 ? Value() : Value(2.0)});
@@ -3735,7 +3811,8 @@ TEST_P(StreamJoinDataTest, GroupMeasuresKeepNullsAndBuildConditions) {
       Op::kDivide, JoinCell("b", "rate"));
   const auto condition =
       BinaryExpressionExp(kind, Op::kEquals, ConstantValueExp(Value(1)));
-  const auto choose = [&](const Expression& value, Value other) -> Expression {
+  const auto choose = [&](const Expression& value,
+                          const Value& other) -> Expression {
     return std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{{condition, value}},
         ConstantValueExp(other));
@@ -3798,19 +3875,23 @@ TEST_P(StreamJoinDataTest, GroupMeasuresKeepNullsAndBuildConditions) {
       stmt.SetGroupBy(keys);
       const size_t groups = by_period ? (by_class ? 12 : 4) : 3;
       const auto group_id = [&](size_t period_idx, size_t class_idx) {
-        return by_period ? (by_class ? period_idx * 3 + class_idx : period_idx)
-                         : class_idx;
+        return by_period
+                   ? (by_class ? (period_idx * 3) + class_idx : period_idx)
+                   : class_idx;
       };
       std::vector<std::vector<AggregateAccumulator>> reference(groups);
       for (auto& group : reference) {
-        for (const auto& measure : *measures)
+        for (const auto& measure : *measures) {
           group.emplace_back(&measure.expression->AsAggregateExpression());
+        }
       }
       for (const auto& row : facts) {
-        if (row[0].IsNull() || row[0].AsInt64() >= 4) continue;
+        if (row[0].IsNull() || row[0].AsInt64() >= 4) {
+          continue;
+        }
         const auto& dim = dimension[row[0].AsInt64()];
         const Row joined = row + dim;
-        const size_t period_idx = static_cast<size_t>(row[1].AsInt64() + 2);
+        const auto period_idx = static_cast<size_t>(row[1].AsInt64() + 2);
         const size_t class_idx =
             dim[1].IsNull() ? 2 : static_cast<size_t>(dim[1].AsInt64());
         auto& group = reference[group_id(period_idx, class_idx)];
@@ -3909,12 +3990,15 @@ TEST_P(StreamJoinDataTest, DeferredSparseLookupsRetainNullablePayloads) {
                        JoinColumn("codes", "cost", ValueType::kDouble)});
   const std::vector<Value> ids{
       Value(0),           Value(step),        Value(2 * step),
-      Value(2 * step),    Value(16 * step),   Value(17 * step + 1),
+      Value(2 * step),    Value(16 * step),   Value((17 * step) + 1),
       Value(48 * step),   Value(1000 * step), Value(1010 * step),
       Value(1000 * step), Value(3 * step),    Value(),
       Value(-1),          Value(count * step)};
   std::vector<Row> facts;
-  for (const auto& id : ids) facts.emplace_back(Row({Value(1), id}));
+  facts.reserve(ids.size());
+  for (const auto& id : ids) {
+    facts.emplace_back(Row({Value(1), id}));
+  }
   std::vector<Row> codes;
   for (int64_t i = 0; i < count; ++i) {
     codes.emplace_back(std::vector<Value>{
@@ -3991,7 +4075,9 @@ TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
     SCOPED_TRACE(static_cast<int>(keys));
     const bool text = keys == Keys::kText;
     const auto to_key = [&](int64_t n) {
-      if (text) return Value("key-" + std::to_string(n));
+      if (text) {
+        return Value("key-" + std::to_string(n));
+      }
       return Value(n * (keys == Keys::kSparse ? int64_t{1} << 34 : 1));
     };
     const auto type = text ? ValueType::kVarChar : ValueType::kInt64;
@@ -4008,8 +4094,9 @@ TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
                            Row({to_key(3), Value(), Value(2)}),
                            Row({Value(), Value(1), Value(4)})};
     right.rows = {Row({to_key(0), Value(2)}), Row({to_key(2), Value(1)})};
-    if (keys == Keys::kFanout || text)
+    if (keys == Keys::kFanout || text) {
       right.rows.emplace_back(Row({to_key(0), Value(5)}));
+    }
     const auto build = right.rows;
     left.rows.assign(facts.begin(), facts.end());
     if (GetParam()) {
@@ -4031,8 +4118,12 @@ TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
       const bool anti_join = variant >= 4;
       const bool count_matches = variant == 2 || variant == 3;
       std::vector<NamedExpression> select{{"g", key}, {"n", count}};
-      if (variant != 0) select.emplace_back("s", sum);
-      if (count_matches) select.emplace_back("matches", count_build);
+      if (variant != 0) {
+        select.emplace_back("s", sum);
+      }
+      if (count_matches) {
+        select.emplace_back("matches", count_build);
+      }
       SelectStatement stmt(std::move(select), {"p", "b"}, nullptr);
       stmt.SetGroupBy({key});
       auto fusion = relational_detail::BuildGroupedJoinFusionSpec(stmt);
@@ -4046,10 +4137,13 @@ TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
         int64_t matches = 0;
         for (const auto& dim : build) {
           if (!fact[0].IsNull() && fact[0] == dim[0] &&
-              (!check_limit || fact[2].AsInt64() < dim[1].AsInt64()))
+              (!check_limit || fact[2].AsInt64() < dim[1].AsInt64())) {
             ++matches;
+          }
         }
-        if (anti_join && matches != 0) continue;
+        if (anti_join && matches != 0) {
+          continue;
+        }
         const int64_t copies = std::max<int64_t>(1, matches);
         auto& group = totals[fact[1].IsNull() ? 2 : fact[1].AsInt64()];
         group.rows += copies;
@@ -4058,11 +4152,17 @@ TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
       }
       std::vector<Row> expected;
       for (int64_t i = 0; i < 3; ++i) {
-        if (totals[i].rows == 0) continue;
+        if (totals[i].rows == 0) {
+          continue;
+        }
         std::vector<Value> row{i == 2 ? Value() : Value(i),
                                Value(totals[i].rows)};
-        if (variant != 0) row.emplace_back(totals[i].sum);
-        if (count_matches) row.emplace_back(totals[i].matches);
+        if (variant != 0) {
+          row.emplace_back(totals[i].sum);
+        }
+        if (count_matches) {
+          row.emplace_back(totals[i].matches);
+        }
         expected.emplace_back(std::move(row));
       }
 
@@ -4147,7 +4247,7 @@ TEST(FusedGroupedJoinTest, DenseStringGroupsKeepNullKeysAndConditionalSums) {
   const auto sum = [](Expression arg) {
     return AggregateExpressionExp(AggregationType::kSum, std::move(arg));
   };
-  const auto conditional = [&](Expression cond, Value otherwise) {
+  const auto conditional = [&](Expression cond, const Value& otherwise) {
     return sum(std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{
             {std::move(cond), amount}},
@@ -4232,7 +4332,7 @@ TEST(FusedGroupedJoinTest, CompactRadixMergesWorkerValuesAndRetainsNullGroups) {
   const std::vector<EqualityKey> equality_keys;
   const std::vector<PreparedDeferredPkLookup> lookups;
   const std::vector<PreparedDeferredPkGroup> groups;
-  std::array<int8_t, 16> lookup_slots;
+  std::array<int8_t, 16> lookup_slots{};
   lookup_slots.fill(-1);
   const auto pack = [](int32_t key, int32_t day) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(key)) << 32U) |
@@ -4364,7 +4464,7 @@ TEST(FusedGroupedJoinTest, CompactRadixGathersRightRepresentatives) {
       EqualityKey{.left = 0, .right = 0}};
   const std::vector<PreparedDeferredPkLookup> lookups;
   const std::vector<PreparedDeferredPkGroup> groups;
-  std::array<int8_t, 16> lookup_slots;
+  std::array<int8_t, 16> lookup_slots{};
   lookup_slots.fill(-1);
   std::shared_ptr<QueryMemoryCharge> charge;
   std::vector<FusedWorkerLocal> workers(2);
@@ -4442,7 +4542,9 @@ TEST_P(StreamGroupedJoinTest, PackedGroupsKeepGatheredKeysAndUnmatchedRows) {
     auto keys = std::make_shared<ColumnarTable>();
     ColumnarChunk dictionary;
     dictionary.InitFromSchema(left.schema);
-    for (const auto& row : sample) dictionary.AppendRow(row);
+    for (const auto& row : sample) {
+      dictionary.AppendRow(row);
+    }
     keys->AppendChunk(std::move(dictionary));
     auto table = std::make_shared<ColumnarTable>();
     for (int64_t block = 0; block < 4; ++block) {
@@ -4467,8 +4569,9 @@ TEST_P(StreamGroupedJoinTest, PackedGroupsKeepGatheredKeysAndUnmatchedRows) {
     left.SetColumnarTable(std::move(table), true);
     ASSERT_NO_FATAL_FAILURE(MakeJoinInputColumnar(&right));
   } else {
-    for (int64_t r = 0; r < repeats; ++r)
+    for (int64_t r = 0; r < repeats; ++r) {
       left.rows.insert(left.rows.end(), sample.begin(), sample.end());
+    }
   }
   const auto tag = JoinCell("p", "tag");
   const auto day = JoinCell("p", "day");
@@ -4484,7 +4587,9 @@ TEST_P(StreamGroupedJoinTest, PackedGroupsKeepGatheredKeysAndUnmatchedRows) {
   for (const bool outer : {false, true}) {
     SCOPED_TRACE(outer);
     std::vector<NamedExpression> items{{"tag", tag}, {"day", day}};
-    if (!outer) items.emplace_back("site", site);
+    if (!outer) {
+      items.emplace_back("site", site);
+    }
     items.insert(
         items.end(),
         {{"s", total}, {"units", units}, {"n", count}, {"known", known}});
@@ -4566,11 +4671,13 @@ TEST_P(StreamGroupedJoinTest, SpilledGroupedProbeKeepsAllJoinKeyComponents) {
     auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
     std::vector<Expression> clauses{
         BinaryExpressionExp(k, Op::kEquals, JoinCell("b", "k"))};
-    if (parts >= 2)
+    if (parts >= 2) {
       clauses.push_back(BinaryExpressionExp(part, Op::kEquals, right_key));
-    if (parts == 3)
+    }
+    if (parts == 3) {
       clauses.push_back(
           BinaryExpressionExp(day, Op::kEquals, JoinCell("b", "day")));
+    }
     const std::array<int64_t, 3> matched{20, 13, 4};
     const int64_t matched_rows = 4 - parts;
     const int64_t total = 38;
@@ -4621,7 +4728,10 @@ TEST(FusedGroupedJoinTest, ProbeCountsSkipNullAndMissingJoinKeys) {
   const Relation* right_ptr = &right;
   const bool right_columnar = false;
   const Value null;
-  const FusedRightCellReader reader{locator, right_ptr, right_columnar, null};
+  const FusedRightCellReader reader{.right_locator = locator,
+                                    .right_ptr = right_ptr,
+                                    .right_col_only = right_columnar,
+                                    .kNullCell = null};
   const std::array<int64_t, 9> cells{1, 1, 2, 3, 5, -10, 4, 3, 0};
   const std::array<uint8_t, 9> nulls{0, 0, 0, 0, 0, 0, 0, 0, 1};
   const std::array<int64_t, 9> group_values{0, 0, 1, 1, 0, 1, 1, 1, 0};
@@ -4667,7 +4777,9 @@ TEST(FusedGroupedJoinTest, ProbeCountsSkipNullAndMissingJoinKeys) {
       auto table = std::make_shared<ColumnarTable>();
       ColumnarChunk values;
       values.InitFromSchema(probe);
-      for (size_t r = 0; r + 1 < facts.size(); ++r) values.AppendRow(facts[r]);
+      for (size_t r = 0; r + 1 < facts.size(); ++r) {
+        values.AppendRow(facts[r]);
+      }
       table->AppendChunk(std::move(values));
       ColumnarChunk missing;
       missing.InitFromSchema(probe);
@@ -4778,11 +4890,13 @@ TEST(FusedGroupedJoinTest, ProbeCountsSkipNullAndMissingJoinKeys) {
         int64_t present = 0;
         int64_t missing = 0;
         for (const auto& local : locals) {
-          if (const auto* group = local.int_offsets.Find(1))
+          if (const auto* group = local.int_offsets.Find(1)) {
             present += local.groups[*group].raw_count;
+          }
           const auto found = local.offsets.find(Row({Value()}));
-          if (found != local.offsets.end())
+          if (found != local.offsets.end()) {
             missing += local.groups[found->second].raw_count;
+          }
         }
         EXPECT_EQ(present, 3);
         EXPECT_EQ(missing, 2);

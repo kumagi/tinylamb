@@ -3298,7 +3298,7 @@ TEST(ExpressionTest, CastStringToFloat64RejectsNonGoogleSqlSpellings) {
 }
 
 TEST(ExpressionTest, CollatedLikeAllowsEscapedUnderscoreAndRejectsUnescaped) {
-  const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
   const Value lhs = Value("Foo_").WithCollation(ci);
   const Value escaped_pat = Value("%foo\\_%").WithCollation(ci);
   const Value unescaped_pat = Value("%f_o%").WithCollation(ci);

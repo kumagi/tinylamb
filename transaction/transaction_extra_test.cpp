@@ -149,9 +149,10 @@ TEST(CommitPublicationTest, ReaderNeverSeesLaterCommitWithoutEarlierOne) {
   auto commit_value = [&](const RowPosition& rp, const std::string& value) {
     Transaction writer = tm.Begin();
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(
-        rp, std::nullopt,
-        std::optional<std::string_view>(std::string_view(value)));
+    EXPECT_EQ(writer.RegisterVersionWrite(
+                  rp, std::nullopt,
+                  std::optional<std::string_view>(std::string_view(value))),
+              Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   };
 
@@ -262,7 +263,8 @@ TEST(CommitPublicationTest, SnapshotIsRepeatableAcrossConcurrentCommits) {
   {
     Transaction writer = tm.Begin();
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(rp, std::nullopt, "base");
+    EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "base"),
+              Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   }
 
@@ -274,8 +276,10 @@ TEST(CommitPublicationTest, SnapshotIsRepeatableAcrossConcurrentCommits) {
     for (int i = 0; i < 50; ++i) {
       Transaction writer = tm.Begin();
       ASSERT_TRUE(writer.AddWriteSet(rp));
-      writer.RegisterVersionWrite(rp, std::optional<std::string_view>("base"),
-                                  std::optional<std::string_view>("update"));
+      EXPECT_EQ(writer.RegisterVersionWrite(
+                    rp, std::optional<std::string_view>("base"),
+                    std::optional<std::string_view>("update")),
+                Status::kSuccess);
       ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
     }
   });
@@ -814,8 +818,9 @@ TEST(DurabilityBarrierTest, WriteCapableReaderKeepsDependencyWithoutOwnWal) {
   const RowPosition row(19, 1);
   auto writer = tm.Begin();
   ASSERT_TRUE(writer.AddWriteSet(row));
-  writer.RegisterVersionWrite(row, std::nullopt,
-                              std::optional<std::string_view>("A"));
+  EXPECT_EQ(writer.RegisterVersionWrite(row, std::nullopt,
+                                        std::optional<std::string_view>("A")),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   const lsn_t commit_end = logger->BufferedLSN();
   ASSERT_GT(commit_end, 0U);
@@ -844,8 +849,9 @@ TEST(DurabilityBarrierTest, DeferredReplyCarriesOwnAndObservedCommitTargets) {
   const RowPosition a(11, 1), b(12, 1);
   auto writer = tm.Begin();
   ASSERT_TRUE(writer.AddWriteSet(a));
-  writer.RegisterVersionWrite(a, std::nullopt,
-                              std::optional<std::string_view>("A"));
+  EXPECT_EQ(writer.RegisterVersionWrite(a, std::nullopt,
+                                        std::optional<std::string_view>("A")),
+            Status::kSuccess);
   auto own = writer.PrepareCommitForDurableReply();
   ASSERT_TRUE(own.HasValue());
   EXPECT_GT(own.Value(), writer.PrevLSN());
@@ -861,8 +867,9 @@ TEST(DurabilityBarrierTest, DeferredReplyCarriesOwnAndObservedCommitTargets) {
   ASSERT_SUCCESS_AND_EQ(tm.ReadVersion(chained, a, std::nullopt),
                         std::optional<std::string>("A"));
   ASSERT_TRUE(chained.AddWriteSet(b));
-  chained.RegisterVersionWrite(b, std::nullopt,
-                               std::optional<std::string_view>("B"));
+  EXPECT_EQ(chained.RegisterVersionWrite(b, std::nullopt,
+                                         std::optional<std::string_view>("B")),
+            Status::kSuccess);
   auto target = chained.PrepareCommitForDurableReply();
   ASSERT_TRUE(target.HasValue());
   EXPECT_EQ(target.Value(), own.Value());  // async own commit still keeps D4.
@@ -887,8 +894,10 @@ TEST(DurabilityBarrierTest, ReadOnlyReaderWaitsForObservedCommitLSN) {
   {
     Transaction writer = tm.Begin();
     ASSERT_TRUE(writer.AddWriteSet(row));
-    writer.RegisterVersionWrite(row, std::nullopt,
-                                std::optional<std::string_view>("committed"));
+    EXPECT_EQ(
+        writer.RegisterVersionWrite(
+            row, std::nullopt, std::optional<std::string_view>("committed")),
+        Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   }
 
@@ -940,8 +949,9 @@ TEST(DurabilityBarrierTest, ChainedWriterDependsOnEarlierCommit) {
   {
     Transaction t1 = tm.Begin();
     ASSERT_TRUE(t1.AddWriteSet(a));
-    t1.RegisterVersionWrite(a, std::nullopt,
-                            std::optional<std::string_view>("A"));
+    EXPECT_EQ(t1.RegisterVersionWrite(a, std::nullopt,
+                                      std::optional<std::string_view>("A")),
+              Status::kSuccess);
     ASSERT_EQ(t1.PreCommit(), Status::kSuccess);
     // T1's commit record ends at BufferedLSN() at commit time; the version
     // stamps that durable point (any byte offset above the record start).
@@ -951,8 +961,9 @@ TEST(DurabilityBarrierTest, ChainedWriterDependsOnEarlierCommit) {
     // T2 reads T1's committed A, then writes B and commits.
     Transaction t2 = tm.Begin();
     ASSERT_TRUE(t2.AddWriteSet(b));
-    t2.RegisterVersionWrite(b, std::nullopt,
-                            std::optional<std::string_view>("B"));
+    EXPECT_EQ(t2.RegisterVersionWrite(b, std::nullopt,
+                                      std::optional<std::string_view>("B")),
+              Status::kSuccess);
     ASSERT_SUCCESS_AND_EQ(tm.ReadVersion(t2, a, std::nullopt),
                           std::optional<std::string>("A"));
     // T2 must carry a durability dependency from reading T1's version: the

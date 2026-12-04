@@ -3,8 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <map>
 #include <string>
 #include <utility>
@@ -44,7 +46,7 @@ SortedRun MakeSortedRun(const std::vector<Row>& rows, const Schema& sc) {
     blob.insert(blob.end(), row_buf.begin(), row_buf.end());
     index.emplace_back(key_off, row_off, false);
   }
-  return SortedRun(std::move(blob), std::move(index), 1);
+  return {std::move(blob), std::move(index), 1};
 }
 
 Schema MakeLineitemLikeSchema() {
@@ -59,12 +61,12 @@ Schema MakeLineitemLikeSchema() {
   cols.emplace_back(ColumnName("l_returnflag"), ValueType::kVarChar);
   cols.emplace_back(ColumnName("l_linestatus"), ValueType::kVarChar);
   cols.emplace_back(ColumnName("l_const_flag"), ValueType::kInt64);
-  return Schema("lineitem_test", std::move(cols), 0, 1);
+  return {"lineitem_test", std::move(cols), 0, 1};
 }
 
 std::vector<Row> GenerateRows(size_t n) {
-  static constexpr const char* kFlags[3] = {"A", "N", "R"};
-  static constexpr const char* kStatus[2] = {"F", "O"};
+  static constexpr std::array<const char*, 3> kFlags = {"A", "N", "R"};
+  static constexpr std::array<const char*, 2> kStatus = {"F", "O"};
   std::vector<Row> rows;
   rows.reserve(n);
   uint64_t rng = 0x123456789abcdef0ULL;
@@ -72,11 +74,11 @@ std::vector<Row> GenerateRows(size_t n) {
     rng ^= rng << 13;
     rng ^= rng >> 7;
     rng ^= rng << 17;
-    const int64_t orderkey = static_cast<int64_t>(i / 4 + 1);
+    const auto orderkey = static_cast<int64_t>((i / 4) + 1);
     const int64_t qty = static_cast<int64_t>((rng % 50) + 1) * 100;
     const int64_t ext = static_cast<int64_t>((rng >> 8) % 9000000) + 100000;
-    const int64_t disc = static_cast<int64_t>((rng >> 24) % 11);
-    const int64_t tax = static_cast<int64_t>((rng >> 32) % 9);
+    const auto disc = static_cast<int64_t>((rng >> 24) % 11);
+    const auto tax = static_cast<int64_t>((rng >> 32) % 9);
     const int64_t shipdate = 8000 + static_cast<int64_t>((rng >> 40) % 2500);
     std::string rf = kFlags[(rng >> 52) % 3];
     std::string ls = kStatus[(rng >> 56) % 2];
@@ -285,8 +287,8 @@ TEST(PaxCompressedJitTest, AlpDoubleFilterAndTpchQ1ParallelMatchScalar) {
   cols.emplace_back(ColumnName("l_linestatus"), ValueType::kVarChar);
   const Schema sc("lineitem_dbl_test", std::move(cols), 0, 1);
 
-  static constexpr const char* kFlags[3] = {"A", "N", "R"};
-  static constexpr const char* kStatus[2] = {"F", "O"};
+  static constexpr std::array<const char*, 3> kFlags = {"A", "N", "R"};
+  static constexpr std::array<const char*, 2> kStatus = {"F", "O"};
   std::vector<Row> rows;
   constexpr size_t kN = 20000;
   rows.reserve(kN);
@@ -295,7 +297,7 @@ TEST(PaxCompressedJitTest, AlpDoubleFilterAndTpchQ1ParallelMatchScalar) {
     rng ^= rng << 13;
     rng ^= rng >> 7;
     rng ^= rng << 17;
-    const double qty = static_cast<double>((rng % 50) + 1);
+    const auto qty = static_cast<double>((rng % 50) + 1);
     const double ext =
         static_cast<double>(((rng >> 8) % 9000000) + 100000) / 100.0;
     const double disc = static_cast<double>((rng >> 24) % 11) / 100.0;
@@ -370,19 +372,19 @@ TEST(PaxCompressedJitTest, AlpDoubleFilterAndTpchQ1ParallelMatchScalar) {
       chunk, 5, kQ1Limit, 6, 7, 1, 2, 3, 4, /*threads=*/4);
 
   EXPECT_EQ(got_q6.count, exp_q6_cnt);
-  EXPECT_NEAR(got_q6.sum, exp_q6_sum, std::abs(exp_q6_sum) * 1e-11 + 1e-7);
+  EXPECT_NEAR(got_q6.sum, exp_q6_sum, (std::abs(exp_q6_sum) * 1e-11) + 1e-7);
   ASSERT_EQ(got_q1.groups.size(), exp_q1.size());
   for (const auto& g : got_q1.groups) {
     const auto& e = exp_q1.at({g.returnflag, g.linestatus});
     EXPECT_EQ(g.count_order, e.count_order);
-    EXPECT_NEAR(g.sum_qty, e.sum_qty, std::abs(e.sum_qty) * 1e-11 + 1e-7);
+    EXPECT_NEAR(g.sum_qty, e.sum_qty, (std::abs(e.sum_qty) * 1e-11) + 1e-7);
     EXPECT_NEAR(g.sum_base_price, e.sum_base_price,
-                std::abs(e.sum_base_price) * 1e-11 + 1e-7);
+                (std::abs(e.sum_base_price) * 1e-11) + 1e-7);
     EXPECT_NEAR(g.sum_disc_price, e.sum_disc_price,
-                std::abs(e.sum_disc_price) * 1e-11 + 1e-7);
+                (std::abs(e.sum_disc_price) * 1e-11) + 1e-7);
     EXPECT_NEAR(g.sum_charge, e.sum_charge,
-                std::abs(e.sum_charge) * 1e-11 + 1e-7);
-    EXPECT_NEAR(g.sum_disc, e.sum_disc, std::abs(e.sum_disc) * 1e-11 + 1e-7);
+                (std::abs(e.sum_charge) * 1e-11) + 1e-7);
+    EXPECT_NEAR(g.sum_disc, e.sum_disc, (std::abs(e.sum_disc) * 1e-11) + 1e-7);
   }
   if (PaxCompressedJit::IsAvailable()) {
     EXPECT_EQ(got_q6.stats.rgs_fallback, 0U);
@@ -400,10 +402,10 @@ TEST(PaxCompressedJitTest, FilterRowIndicesMatchesScalarInParallel) {
   cols.emplace_back(ColumnName("l_shipinstruct"), ValueType::kVarChar);
   const Schema sc("lineitem_prefilter_test", std::move(cols), 0, 1);
 
-  static constexpr const char* kModes[7] = {"REG AIR", "AIR",  "RAIL", "SHIP",
-                                            "TRUCK",   "MAIL", "FOB"};
-  static constexpr const char* kInstr[4] = {"DELIVER IN PERSON", "COLLECT COD",
-                                            "NONE", "TAKE BACK RETURN"};
+  static constexpr std::array<const char*, 7> kModes = {
+      "REG AIR", "AIR", "RAIL", "SHIP", "TRUCK", "MAIL", "FOB"};
+  static constexpr std::array<const char*, 4> kInstr = {
+      "DELIVER IN PERSON", "COLLECT COD", "NONE", "TAKE BACK RETURN"};
   std::vector<Row> rows;
   constexpr size_t kN = 20000;
   rows.reserve(kN);
@@ -412,7 +414,7 @@ TEST(PaxCompressedJitTest, FilterRowIndicesMatchesScalarInParallel) {
     rng ^= rng << 13;
     rng ^= rng >> 7;
     rng ^= rng << 17;
-    const double qty = static_cast<double>((rng % 50) + 1);
+    const auto qty = static_cast<double>((rng % 50) + 1);
     const int64_t sd = 8000 + static_cast<int64_t>((rng >> 16) % 2500);
     std::string mode = kModes[(rng >> 32) % 7];
     std::string instr = kInstr[(rng >> 40) % 4];
@@ -464,15 +466,21 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
   std::vector<int64_t> two_val(kN);
   std::vector<int64_t> skewed(kN);
   std::vector<int64_t> lanes(kN);
+  std::vector<int64_t> pla_vals(kN);
+  std::vector<int64_t> mod_vals(kN);
   std::vector<int64_t> sparse_vals(kN, 0);
   std::vector<uint8_t> sparse_nulls(kN, 1);
   for (uint32_t i = 0; i < kN; ++i) {
-    mono[i] = 1000 + static_cast<int64_t>(i) * 3;
-    runs[i] = 50 + static_cast<int64_t>(i / 16) * 7;
+    mono[i] = 1000 + (static_cast<int64_t>(i) * 3);
+    runs[i] = 50 + (static_cast<int64_t>(i / 16) * 7);
     two_val[i] = (i % 5 == 0) ? 10 : 20;
     skewed[i] = (i % 17 == 0) ? (200 + static_cast<int64_t>(i % 7)) : 42;
-    lanes[i] = (i % 2 == 0) ? (100 + static_cast<int64_t>(i / 2) * 5)
-                            : (5000 + static_cast<int64_t>(i / 2) * 11);
+    lanes[i] = (i % 2 == 0) ? (100 + (static_cast<int64_t>(i / 2) * 5))
+                            : (5000 + (static_cast<int64_t>(i / 2) * 11));
+    pla_vals[i] = (i < kN / 2)
+                      ? (100 + (static_cast<int64_t>(i) * 3))
+                      : (4000 + (static_cast<int64_t>(i - kN / 2) * 11));
+    mod_vals[i] = (7 + (static_cast<int64_t>(i) * 11)) % 53;
     if (i % 12 == 0) {
       sparse_vals[i] = 100 + static_cast<int64_t>(i);
       sparse_nulls[i] = 0;
@@ -480,14 +488,21 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
   }
   const std::vector<int64_t> const_vals(kN, 777);
 
+  std::array<bool, kPaxSchemeCount> covered_ids{};
+
   auto check_int_scheme =
-      [&](const char* name, const std::vector<int64_t>& vals,
-          std::span<const uint8_t> nulls, int64_t lo, int64_t hi) {
+      [&](const char* name, PaxChunk::Scheme expected_scheme,
+          const std::vector<int64_t>& vals, std::span<const uint8_t> nulls,
+          int64_t lo, int64_t hi) {
         setenv("TINYLAMB_FORCE_SCHEME", name, 1);
         const PaxNativeBlock blk =
             EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, nulls);
         unsetenv("TINYLAMB_FORCE_SCHEME");
         ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
+        EXPECT_EQ(blk.subs[0].scheme, expected_scheme)
+            << "forced scheme=" << name
+            << " actually stored id=" << static_cast<int>(blk.subs[0].scheme);
+        covered_ids[static_cast<size_t>(blk.subs[0].scheme)] = true;
 
         uint64_t exp_cnt = 0;
         __int128 exp_sum = 0;
@@ -514,47 +529,111 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
         EXPECT_EQ(mst.rgs_fallback, 0U) << "mask scheme=" << name;
       };
 
-  for (const char* name :
-       {"PLAIN",     "FORBP",     "DICT",        "DELTAFP",       "BITWEAVE",
-        "ELIASFANO", "WAVELET",   "DELTAFOR",    "DELTABITWEAVE", "BYTESLICE",
-        "PFOR",      "DDRICE",    "DELTAVARINT", "OPDICT",        "RLEDICT",
-        "RLEX",      "DICTX",     "ARITH",       "ANSFOR",        "OPRLE",
-        "PBITS",     "INTERP",    "RLEBP",       "DELTAPFOR",     "WAVELETR",
-        "QPP",       "BP128",     "RLE8",        "RLEDELTA",      "PLA",
-        "SIMPLE8B",  "RLEIDX",    "STREAMVBYTE", "HUFFDICT",      "D2PFOR",
-        "SIMDFOR",   "DELTASIMD", "S4",          "MOD",           "TILEDICT",
-        "SORTDICT",  "POSTINGS",  "FASTPFOR",    "DELTAFASTPFOR"}) {
-    check_int_scheme(name, mono, {}, 1200, 2000);
+  const std::vector<std::pair<const char*, PaxChunk::Scheme>> mono_schemes = {
+      {"PLAIN", PaxChunk::Scheme::kPlain},
+      {"FORBP", PaxChunk::Scheme::kForBp},
+      {"DICT", PaxChunk::Scheme::kDict},
+      {"DELTAFP", PaxChunk::Scheme::kDeltaFp},
+      {"BITWEAVE", PaxChunk::Scheme::kBitWeave},
+      {"ELIASFANO", PaxChunk::Scheme::kEliasFano},
+      {"WAVELET", PaxChunk::Scheme::kWavelet},
+      {"DELTAFOR", PaxChunk::Scheme::kDeltaFor},
+      {"DELTABITWEAVE", PaxChunk::Scheme::kDeltaBitweave},
+      {"BYTESLICE", PaxChunk::Scheme::kByteSlice},
+      {"PFOR", PaxChunk::Scheme::kPfor},
+      {"DDRICE", PaxChunk::Scheme::kDdRice},
+      {"DELTAVARINT", PaxChunk::Scheme::kDeltaVarint},
+      {"OPDICT", PaxChunk::Scheme::kOpDict},
+      {"RLEDICT", PaxChunk::Scheme::kRleDict},
+      {"RLEX", PaxChunk::Scheme::kRleX},
+      {"DICTX", PaxChunk::Scheme::kDictX},
+      {"ARITH", PaxChunk::Scheme::kArith},
+      {"ANSFOR", PaxChunk::Scheme::kAnsFor},
+      {"PBITS", PaxChunk::Scheme::kPBitS},
+      {"INTERP", PaxChunk::Scheme::kInterp},
+      {"DELTAPFOR", PaxChunk::Scheme::kDeltaPfor},
+      {"WAVELETR", PaxChunk::Scheme::kWaveletR},
+      {"QPP", PaxChunk::Scheme::kQpp},
+      {"BP128", PaxChunk::Scheme::kBp128},
+      {"RLE8", PaxChunk::Scheme::kRle8},
+      {"RLEDELTA", PaxChunk::Scheme::kRleDelta},
+      {"SIMPLE8B", PaxChunk::Scheme::kSimple8b},
+      {"RLEIDX", PaxChunk::Scheme::kRleIdx},
+      {"STREAMVBYTE", PaxChunk::Scheme::kStreamVByte},
+      {"HUFFDICT", PaxChunk::Scheme::kHuffDict},
+      {"D2PFOR", PaxChunk::Scheme::kD2Pfor},
+      {"SIMDFOR", PaxChunk::Scheme::kSimdFor},
+      {"DELTASIMD", PaxChunk::Scheme::kDeltaSimd},
+      {"S4", PaxChunk::Scheme::kS4},
+      {"TILEDICT", PaxChunk::Scheme::kTileDict},
+      {"SORTDICT", PaxChunk::Scheme::kSortDict},
+      {"FASTPFOR", PaxChunk::Scheme::kFastPfor},
+      {"DELTAFASTPFOR", PaxChunk::Scheme::kDeltaFastPfor},
+  };
+  for (const auto& [name, scheme] : mono_schemes) {
+    check_int_scheme(name, scheme, mono, {}, 1200, 2000);
   }
-  check_int_scheme("CONST", const_vals, {}, 700, 800);
-  check_int_scheme("RLE", runs, {}, 60, 150);
-  check_int_scheme("BITMAP", two_val, {}, 10, 15);
-  check_int_scheme("WAH", two_val, {}, 15, 25);
-  check_int_scheme("FREQ", skewed, {}, 40, 205);
-  check_int_scheme("TOPK", skewed, {}, 40, 205);
-  check_int_scheme("LANES", lanes, {}, 150, 5500);
-  check_int_scheme("SPARSE", sparse_vals, sparse_nulls, 100, 500);
+  check_int_scheme("CONST", PaxChunk::Scheme::kConst, const_vals, {}, 700, 800);
+  check_int_scheme("RLE", PaxChunk::Scheme::kRle, runs, {}, 60, 150);
+  check_int_scheme("OPRLE", PaxChunk::Scheme::kOpRle, runs, {}, 60, 150);
+  check_int_scheme("RLEBP", PaxChunk::Scheme::kRleBp, runs, {}, 60, 150);
+  check_int_scheme("PLA", PaxChunk::Scheme::kPla, pla_vals, {}, 200, 5000);
+  check_int_scheme("MOD", PaxChunk::Scheme::kMod, mod_vals, {}, 10, 35);
+  check_int_scheme("POSTINGS", PaxChunk::Scheme::kPostings, skewed, {}, 40,
+                   205);
+  check_int_scheme("BITMAP", PaxChunk::Scheme::kBitmap, two_val, {}, 10, 15);
+  check_int_scheme("WAH", PaxChunk::Scheme::kWah, two_val, {}, 15, 25);
+  check_int_scheme("FREQ", PaxChunk::Scheme::kFreq, skewed, {}, 40, 205);
+  check_int_scheme("TOPK", PaxChunk::Scheme::kTopk, skewed, {}, 40, 205);
+  check_int_scheme("LANES", PaxChunk::Scheme::kLane, lanes, {}, 150, 5500);
+  check_int_scheme("SPARSE", PaxChunk::Scheme::kSparse, sparse_vals,
+                   sparse_nulls, 100, 500);
 
   std::vector<int64_t> dbl_bits(kN);
+  std::vector<int64_t> sfor_dbl_bits(kN);
   for (uint32_t i = 0; i < kN; ++i) {
     const double d = static_cast<double>(100 + (i % 97)) / 10.0;
     std::memcpy(&dbl_bits[i], &d, sizeof(d));
+    const double sd = 1024.0 + static_cast<double>((i / 64) * 64) +
+                      (static_cast<double>(i % 64) * 0.0001);
+    std::memcpy(&sfor_dbl_bits[i], &sd, sizeof(sd));
   }
-  for (const char* name :
-       {"PLAIN", "XORFOR", "GORILLA", "CHIMP", "ALP", "XORFORC", "GORILLAC",
-        "CHIMPC", "CHIMP128", "ALPRDTANS", "PATAS", "SFOR", "EXPFOR"}) {
+  const std::vector<std::pair<const char*, PaxChunk::Scheme>> dbl_schemes = {
+      {"PLAIN", PaxChunk::Scheme::kPlain},
+      {"XORFOR", PaxChunk::Scheme::kXorFor},
+      {"GORILLA", PaxChunk::Scheme::kGorilla},
+      {"CHIMP", PaxChunk::Scheme::kChimp},
+      {"ALP", PaxChunk::Scheme::kAlp},
+      {"XORFORC", PaxChunk::Scheme::kXorForC},
+      {"GORILLAC", PaxChunk::Scheme::kGorillaC},
+      {"CHIMPC", PaxChunk::Scheme::kChimpC},
+      {"CHIMP128", PaxChunk::Scheme::kChimp128},
+      {"ALPRDTANS", PaxChunk::Scheme::kAlpRdTans},
+      {"PATAS", PaxChunk::Scheme::kPatas},
+      {"SFOR", PaxChunk::Scheme::kSfor},
+      {"EXPFOR", PaxChunk::Scheme::kExpFor},
+  };
+  for (const auto& [name, scheme] : dbl_schemes) {
+    const auto& use_bits =
+        (scheme == PaxChunk::Scheme::kSfor) ? sfor_dbl_bits : dbl_bits;
+    const double dlo = (scheme == PaxChunk::Scheme::kSfor) ? 1080.0 : 12.0;
+    const double dhi = (scheme == PaxChunk::Scheme::kSfor) ? 1300.0 : 16.5;
     setenv("TINYLAMB_FORCE_SCHEME", name, 1);
     const PaxNativeBlock blk =
-        EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
+        EncodePaxNativeNumericBlock(ValueType::kDouble, false, use_bits, {});
     unsetenv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "dbl scheme=" << name;
+    EXPECT_EQ(blk.subs[0].scheme, scheme)
+        << "forced dbl scheme=" << name
+        << " actually stored id=" << static_cast<int>(blk.subs[0].scheme);
+    covered_ids[static_cast<size_t>(blk.subs[0].scheme)] = true;
 
     uint64_t exp_cnt = 0;
     double exp_sum = 0.0;
     for (uint32_t i = 0; i < kN; ++i) {
       double d = 0.0;
-      std::memcpy(&d, &dbl_bits[i], sizeof(d));
-      if (d >= 12.0 && d <= 16.5) {
+      std::memcpy(&d, &use_bits[i], sizeof(d));
+      if (d >= dlo && d <= dhi) {
         ++exp_cnt;
         exp_sum += d;
       }
@@ -562,10 +641,10 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
     const PaxDoubleRangePred dpred{.col = 0,
                                    .has_lo = true,
                                    .lo_inclusive = true,
-                                   .lo = 12.0,
+                                   .lo = dlo,
                                    .has_hi = true,
                                    .hi_inclusive = true,
-                                   .hi = 16.5};
+                                   .hi = dhi};
     const auto res = PaxCompressedJit::FilterCountSumDoubleBlock(blk, dpred);
     EXPECT_EQ(res.count, exp_cnt) << "dbl scheme=" << name;
     EXPECT_NEAR(res.sum, exp_sum, 1e-9) << "dbl scheme=" << name;
@@ -602,17 +681,35 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
       ++exp_vc_cnt;
     }
   }
-  for (const char* name : {"PLAIN", "DICT", "OPDICT", "FSST", "FRONTCODE",
-                           "DICTX", "TEMPLATE", "DSTREAM"}) {
+  const std::vector<std::pair<const char*, PaxChunk::Scheme>> vc_schemes = {
+      {"PLAIN", PaxChunk::Scheme::kPlain},
+      {"DICT", PaxChunk::Scheme::kDict},
+      {"OPDICT", PaxChunk::Scheme::kOpDict},
+      {"FSST", PaxChunk::Scheme::kFsst},
+      {"FRONTCODE", PaxChunk::Scheme::kFrontCode},
+      {"DICTX", PaxChunk::Scheme::kDictX},
+      {"TEMPLATE", PaxChunk::Scheme::kTemplate},
+      {"DSTREAM", PaxChunk::Scheme::kDStream},
+  };
+  for (const auto& [name, scheme] : vc_schemes) {
     setenv("TINYLAMB_FORCE_SCHEME", name, 1);
     const PaxNativeBlock blk =
         EncodePaxNativeVarcharBlock(vc_bytes, vc_ends, {}, kN);
     unsetenv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "vc scheme=" << name;
+    EXPECT_EQ(blk.subs[0].scheme, scheme)
+        << "forced vc scheme=" << name
+        << " actually stored id=" << static_cast<int>(blk.subs[0].scheme);
+    covered_ids[static_cast<size_t>(blk.subs[0].scheme)] = true;
 
     const auto res = PaxCompressedJit::FilterCountVarcharInBlock(blk, spred);
     EXPECT_EQ(res.count, exp_vc_cnt) << "vc scheme=" << name;
     EXPECT_EQ(res.stats.rgs_fallback, 0U) << "vc scheme=" << name;
+  }
+
+  for (size_t id = 0; id < kPaxSchemeCount; ++id) {
+    EXPECT_TRUE(covered_ids[id])
+        << "Missing real-ID coverage for scheme " << id;
   }
 }
 
@@ -791,17 +888,23 @@ TEST(PaxCompressedJitTest, FusedStar4Dim4AggMatchesScalar) {
   constexpr int64_t kMin0 = 2451545;
   constexpr uint64_t kSpan0 = 64;
   std::vector<uint64_t> bits0((kSpan0 + 63) / 64, 0ULL);
-  for (uint64_t o = 0; o < kSpan0; o += 3) bits0[o >> 6] |= 1ULL << (o & 63);
+  for (uint64_t o = 0; o < kSpan0; o += 3) {
+    bits0[o >> 6] |= 1ULL << (o & 63);
+  }
 
   constexpr int64_t kMin1 = 1;
   constexpr uint64_t kSpan1 = 20000;
   std::vector<uint64_t> bits1((kSpan1 + 63) / 64, 0ULL);
-  for (uint64_t o = 0; o < kSpan1; o += 7) bits1[o >> 6] |= 1ULL << (o & 63);
+  for (uint64_t o = 0; o < kSpan1; o += 7) {
+    bits1[o >> 6] |= 1ULL << (o & 63);
+  }
 
   constexpr int64_t kMin2 = 1;
   constexpr uint64_t kSpan2 = 500;
   std::vector<uint64_t> bits2((kSpan2 + 63) / 64, 0ULL);
-  for (uint64_t o = 0; o < kSpan2; o += 2) bits2[o >> 6] |= 1ULL << (o & 63);
+  for (uint64_t o = 0; o < kSpan2; o += 2) {
+    bits2[o >> 6] |= 1ULL << (o & 63);
+  }
 
   constexpr int64_t kMin3 = 1;
   constexpr uint64_t kSpan3 = 1000;
@@ -827,9 +930,16 @@ TEST(PaxCompressedJitTest, FusedStar4Dim4AggMatchesScalar) {
   spec.span1 = kSpan1;
   spec.bits1 = bits1.data();
   spec.num_extra_dims = 2;
-  spec.extra_dims[0] = {make_ref(raw_fk2), kMin2, kSpan2, nullptr,
-                        bits2.data()};
-  spec.extra_dims[1] = {make_ref(raw_fk3), kMin3, kSpan3, lut3.data(), nullptr};
+  spec.extra_dims[0] = {.fk = make_ref(raw_fk2),
+                        .min_pk = kMin2,
+                        .span = kSpan2,
+                        .lut = nullptr,
+                        .bits = bits2.data()};
+  spec.extra_dims[1] = {.fk = make_ref(raw_fk3),
+                        .min_pk = kMin3,
+                        .span = kSpan3,
+                        .lut = lut3.data(),
+                        .bits = nullptr};
   spec.num_aggs = 4;
   spec.agg_kind = {2, 3, 3, 3};
   spec.agg_cols = {make_ref(raw_a0), make_ref(raw_a1), make_ref(raw_a2),
@@ -860,20 +970,27 @@ TEST(PaxCompressedJitTest, FusedStar4Dim4AggMatchesScalar) {
   std::vector<uint64_t> exp_cnt(kGroups, 0);
   std::vector<int64_t> exp_si(kGroups, 0);
   std::array<std::vector<double>, 3> exp_sd;
-  for (auto& v : exp_sd) v.assign(kGroups, 0.0);
+  for (auto& v : exp_sd) {
+    v.assign(kGroups, 0.0);
+  }
   uint64_t exp_matched = 0;
   for (uint32_t i = 0; i < kN; ++i) {
-    const uint64_t o0 = static_cast<uint64_t>(fk0[i] - kMin0);
-    const uint64_t o1 = static_cast<uint64_t>(fk1[i] - kMin1);
-    const uint64_t o2 = static_cast<uint64_t>(fk2[i] - kMin2);
-    const uint64_t o3 = static_cast<uint64_t>(fk3[i] - kMin3);
-    if (o0 >= kSpan0 || ((bits0[o0 >> 6] >> (o0 & 63)) & 1ULL) == 0ULL)
+    const auto o0 = static_cast<uint64_t>(fk0[i] - kMin0);
+    const auto o1 = static_cast<uint64_t>(fk1[i] - kMin1);
+    const auto o2 = static_cast<uint64_t>(fk2[i] - kMin2);
+    const auto o3 = static_cast<uint64_t>(fk3[i] - kMin3);
+    if (o0 >= kSpan0 || ((bits0[o0 >> 6] >> (o0 & 63)) & 1ULL) == 0ULL) {
       continue;
-    if (o1 >= kSpan1 || ((bits1[o1 >> 6] >> (o1 & 63)) & 1ULL) == 0ULL)
+    }
+    if (o1 >= kSpan1 || ((bits1[o1 >> 6] >> (o1 & 63)) & 1ULL) == 0ULL) {
       continue;
-    if (o2 >= kSpan2 || ((bits2[o2 >> 6] >> (o2 & 63)) & 1ULL) == 0ULL)
+    }
+    if (o2 >= kSpan2 || ((bits2[o2 >> 6] >> (o2 & 63)) & 1ULL) == 0ULL) {
       continue;
-    if (o3 >= kSpan3) continue;
+    }
+    if (o3 >= kSpan3) {
+      continue;
+    }
     const uint32_t g = lut3[o3];
     ++exp_matched;
     ++exp_cnt[g];
@@ -953,9 +1070,7 @@ TEST(PaxCompressedJitTest, FusedTemplateTwoKeyDoubleAggMatchesScalar) {
   for (uint32_t i = 0; i < kN; ++i) {
     k0_codes[i] = static_cast<uint8_t>(i % kDict0);
     const uint32_t sym_id = (i * 7) % 200;
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "SYM_%03u", sym_id);
-    const std::string_view sv(buf);
+    const std::string sv = std::format("SYM_{:03}", sym_id);
     k1_bytes.insert(k1_bytes.end(), sv.begin(), sv.end());
     k1_ends.push_back(static_cast<uint32_t>(k1_bytes.size()));
     seq_vals[i] = 100000 + static_cast<int64_t>(i);
@@ -1000,12 +1115,14 @@ TEST(PaxCompressedJitTest, FusedTemplateTwoKeyDoubleAggMatchesScalar) {
   EXPECT_EQ(st.lit1, "");
   EXPECT_EQ(st.width, 3U);
   EXPECT_EQ(st.matched_rows, 3000ULL);
-  std::vector<uint64_t> exp_cnt(kDict0 * 1000, 0);
-  std::vector<double> exp_sum(kDict0 * 1000, 0.0);
+  std::vector<uint64_t> exp_cnt(size_t{kDict0} * 1000, 0);
+  std::vector<double> exp_sum(size_t{kDict0} * 1000, 0.0);
   for (uint32_t i = 0; i < kN; ++i) {
-    if (seq_vals[i] < 100500 || seq_vals[i] > 103499) continue;
+    if (seq_vals[i] < 100500 || seq_vals[i] > 103499) {
+      continue;
+    }
     const size_t gid =
-        static_cast<size_t>(k0_codes[i]) * 1000 + ((i * 7) % 200);
+        (static_cast<size_t>(k0_codes[i]) * 1000) + ((i * 7) % 200);
     double d = 0.0;
     std::memcpy(&d, &bid_bits[i], sizeof(double));
     ++exp_cnt[gid];
@@ -1017,7 +1134,8 @@ TEST(PaxCompressedJitTest, FusedTemplateTwoKeyDoubleAggMatchesScalar) {
   }
 
   // Also test Key 0 encoded as `kPaxNativeVarChar` (as in 67-native TLCS).
-  const char* kVenues[kDict0] = {"NYSE", "NASDAQ", "BATS", "IEX", "ARCA"};
+  std::array<const char*, kDict0> kVenues = {"NYSE", "NASDAQ", "BATS", "IEX",
+                                             "ARCA"};
   std::vector<uint8_t> k0_str_bytes;
   std::vector<uint32_t> k0_str_ends;
   k0_str_ends.reserve(kN);
@@ -1046,12 +1164,14 @@ TEST(PaxCompressedJitTest, FusedTemplateTwoKeyDoubleAggMatchesScalar) {
   for (size_t c0 = 0; c0 < st_native.dict0_strings.size(); ++c0) {
     size_t orig_c0 = kDict0;
     for (size_t k = 0; k < kDict0; ++k) {
-      if (st_native.dict0_strings[c0] == kVenues[k]) orig_c0 = k;
+      if (st_native.dict0_strings[c0] == kVenues[k]) {
+        orig_c0 = k;
+      }
     }
     ASSERT_LT(orig_c0, kDict0);
     for (size_t v1 = 0; v1 < 1000; ++v1) {
-      const size_t got_g = c0 * 1000 + v1;
-      const size_t exp_g = orig_c0 * 1000 + v1;
+      const size_t got_g = (c0 * 1000) + v1;
+      const size_t exp_g = (orig_c0 * 1000) + v1;
       EXPECT_EQ(st_native.cnt[got_g], exp_cnt[exp_g]);
       EXPECT_NEAR(st_native.sum_d[got_g], exp_sum[exp_g], 1e-6);
     }
@@ -1068,9 +1188,7 @@ TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAggMatchesScalar) {
   std::vector<int64_t> exp_sum(2001, 0);
   for (uint32_t i = 0; i < kN; ++i) {
     const uint32_t pid = 1U + ((i * 13U) % 2000U);
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "page-%u", pid);
-    const std::string_view sv(buf);
+    const std::string sv = "page-" + std::to_string(pid);
     k0_bytes.insert(k0_bytes.end(), sv.begin(), sv.end());
     k0_ends.push_back(static_cast<uint32_t>(k0_bytes.size()));
     rev_vals[i] = static_cast<int64_t>(10 + (i % 500));
@@ -1122,9 +1240,7 @@ TEST(PaxCompressedJitTest, FusedTemplateAggOneSidedArithFilterDoesNotTruncate) {
   std::vector<int64_t> val_bits(kN);
   for (uint32_t i = 0; i < kN; ++i) {
     k0_codes[i] = static_cast<uint8_t>(i % kDict0);
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "SYM_%03u", (i * 7U) % 200U);
-    const std::string_view sv(buf);
+    const std::string sv = std::format("SYM_{:03}", (i * 7U) % 200U);
     k1_bytes.insert(k1_bytes.end(), sv.begin(), sv.end());
     k1_ends.push_back(static_cast<uint32_t>(k1_bytes.size()));
     seq_vals[i] = static_cast<int64_t>(i);
@@ -1205,9 +1321,7 @@ TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAlpLargeMantissaDoesNotWrap) {
   uint64_t expected_cnt = 0;
   for (uint32_t i = 0; i < kN; ++i) {
     const uint32_t pid = 1U + ((i * 7U) % 200U);
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "SYM_%03u", pid);
-    const std::string_view sv(buf);
+    const std::string sv = std::format("SYM_{:03}", pid);
     k0_bytes.insert(k0_bytes.end(), sv.begin(), sv.end());
     k0_ends.push_back(static_cast<uint32_t>(k0_bytes.size()));
     const double d = 2.0e15 + static_cast<double>((i % 4U) * 4U);
@@ -1251,10 +1365,10 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForEmptyRangeMatchesZeroRows) {
   constexpr uint32_t kGroups = 4;
   std::vector<uint8_t> fk0_bytes(kN, 0);
   std::vector<uint8_t> fk1_bytes(kN, 0);
-  std::vector<uint8_t> agg_bytes(kN * 2U, 0);
+  std::vector<uint8_t> agg_bytes(size_t{kN} * 2U, 0);
   for (uint32_t i = 0; i < kN; ++i) {
-    const uint16_t d = static_cast<uint16_t>(i * 10U);
-    std::memcpy(agg_bytes.data() + static_cast<size_t>(i) * 2U, &d, 2U);
+    const auto d = static_cast<uint16_t>(i * 10U);
+    std::memcpy(agg_bytes.data() + (static_cast<size_t>(i) * 2U), &d, 2U);
   }
   std::vector<uint32_t> lut0(2, 0U);
   std::vector<uint32_t> lut1(2, 0U);
@@ -1308,11 +1422,11 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForRejectsMalformedFkBuffers) {
   constexpr uint32_t kGroups = 2;
   std::vector<uint8_t> fk_ok(kN, 0);
   std::vector<uint8_t> fk_short(kN - 1, 0);
-  std::vector<uint8_t> fk_bad_width(kN * 3U, 0);
-  std::vector<uint8_t> agg_bytes(kN * 2U, 0);
+  std::vector<uint8_t> fk_bad_width(size_t{kN} * 3U, 0);
+  std::vector<uint8_t> agg_bytes(size_t{kN} * 2U, 0);
   std::vector<uint32_t> lut0(2, 0U);
   std::vector<uint32_t> lut1(2, 0U);
-  const int64_t dict_entries[1] = {0};
+  constexpr std::array<int64_t, 1> dict_entries{0};
 
   auto make_base_spec = [&]() {
     PaxCompressedJit::Star2DimAggSpec spec;
@@ -1362,7 +1476,7 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForRejectsMalformedFkBuffers) {
   auto spec_trunc_nd = make_base_spec();
   spec_trunc_nd.fk0.kind =
       PaxCompressedJit::CompressedColRef::Kind::kNarrowDict;
-  spec_trunc_nd.fk0.dict_entries = dict_entries;
+  spec_trunc_nd.fk0.dict_entries = dict_entries.data();
   spec_trunc_nd.fk0.dict_size = 1;
   spec_trunc_nd.fk0.raw_bytes = fk_short;
 
@@ -1394,7 +1508,7 @@ TEST(PaxCompressedJitTest,
     region.push_back(static_cast<char>(2));  // sym[0].len = 2
     region.append("ab");
     const uint32_t nconf = nrows - nexc;
-    const uint16_t ndir = static_cast<uint16_t>((nconf + 15U) / 16U);
+    const auto ndir = static_cast<uint16_t>((nconf + 15U) / 16U);
     region.push_back(static_cast<char>((ndir >> 8) & 0xFF));
     region.push_back(static_cast<char>(ndir & 0xFF));
     const uint32_t stream_len = nconf * 2U;
@@ -1428,7 +1542,7 @@ TEST(PaxCompressedJitTest,
 
   std::string valid_exc;
   const std::string_view match_str = "xx_needle_yy";
-  const uint32_t mlen = static_cast<uint32_t>(match_str.size());
+  const auto mlen = static_cast<uint32_t>(match_str.size());
   valid_exc.push_back(static_cast<char>((mlen >> 24) & 0xFF));
   valid_exc.push_back(static_cast<char>((mlen >> 16) & 0xFF));
   valid_exc.push_back(static_cast<char>((mlen >> 8) & 0xFF));
@@ -1451,6 +1565,152 @@ TEST(PaxCompressedJitTest,
   EXPECT_EQ(got_valid.size(), 1U);
   EXPECT_EQ(got_valid[std::string(match_str)], 1ULL);
   EXPECT_FALSE(ok_bad);
+}
+
+TEST(PaxCompressedJitTest,
+     DecompressionTelemetryDistinguishesDirectVsDecompressed) {
+  if (!PaxCompressedJit::IsAvailable()) {
+    GTEST_SKIP() << "LLVM ORC JIT not enabled";
+  }
+
+  constexpr uint32_t kN = 512;
+  std::vector<int64_t> mono(kN);
+  std::vector<int64_t> small_dict(kN);
+  std::vector<int64_t> alp_dbl_bits(kN);
+  std::vector<uint8_t> str_bytes;
+  std::vector<uint32_t> str_ends;
+  for (uint32_t i = 0; i < kN; ++i) {
+    mono[i] = 1000 + (static_cast<int64_t>(i) * 3);
+    small_dict[i] = 10 + static_cast<int64_t>(i % 8);
+    const double d = static_cast<double>(100 + (i % 50)) / 100.0;
+    int64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    alp_dbl_bits[i] = bits;
+    const std::string s = "prefix_item_" + std::to_string(i % 100);
+    str_bytes.insert(str_bytes.end(), s.begin(), s.end());
+    str_ends.push_back(static_cast<uint32_t>(str_bytes.size()));
+  }
+
+  PaxCompressedJit::ResetDecompressionTelemetry();
+
+  setenv("TINYLAMB_FORCE_SCHEME", "BITWEAVE", 1);
+  const PaxNativeBlock bw_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, mono, {});
+  setenv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B", 1);
+  const PaxNativeBlock s8_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, mono, {});
+  setenv("TINYLAMB_FORCE_SCHEME", "DICT", 1);
+  const PaxNativeBlock dict_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, small_dict, {});
+  setenv("TINYLAMB_FORCE_SCHEME", "FSST", 1);
+  const PaxNativeBlock fsst_blk =
+      EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN);
+  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  const PaxNativeBlock alp_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, alp_dbl_bits, {});
+  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  const PaxNativeBlock plain_dbl_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, alp_dbl_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+
+  ASSERT_EQ(bw_blk.subs.size(), 1U);
+  ASSERT_EQ(bw_blk.subs[0].scheme, PaxChunk::Scheme::kBitWeave);
+  ASSERT_EQ(s8_blk.subs.size(), 1U);
+  ASSERT_EQ(s8_blk.subs[0].scheme, PaxChunk::Scheme::kSimple8b);
+  ASSERT_EQ(dict_blk.subs.size(), 1U);
+  ASSERT_EQ(dict_blk.subs[0].scheme, PaxChunk::Scheme::kDict);
+  ASSERT_EQ(fsst_blk.subs.size(), 1U);
+  ASSERT_EQ(fsst_blk.subs[0].scheme, PaxChunk::Scheme::kFsst);
+  ASSERT_EQ(alp_blk.subs.size(), 1U);
+  ASSERT_EQ(alp_blk.subs[0].scheme, PaxChunk::Scheme::kAlp);
+  ASSERT_EQ(plain_dbl_blk.subs.size(), 1U);
+  ASSERT_EQ(plain_dbl_blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
+
+  const PaxIntRangePred int_pred{
+      .col = 0, .has_lo = true, .lo = 1200, .has_hi = true, .hi = 2000};
+  const auto bw_res = PaxCompressedJit::FilterCountSumBlock(bw_blk, int_pred);
+  const auto s8_res = PaxCompressedJit::FilterCountSumBlock(s8_blk, int_pred);
+
+  EXPECT_EQ(bw_res.count, s8_res.count);
+  EXPECT_EQ(bw_res.sum, s8_res.sum);
+  EXPECT_EQ(bw_res.stats.rgs_jit_direct_compressed, 1U);
+  EXPECT_EQ(bw_res.stats.rgs_jit_decompressed, 0U);
+  EXPECT_EQ(bw_res.stats.decompressed_rows, 0U);
+  EXPECT_EQ(s8_res.stats.rgs_fallback, 0U);
+  EXPECT_EQ(s8_res.stats.rgs_jit_direct_compressed, 0U);
+  EXPECT_EQ(s8_res.stats.rgs_jit_decompressed, 1U);
+  EXPECT_EQ(s8_res.stats.decompressed_rows, kN);
+  EXPECT_EQ(s8_res.stats.decompressed_bytes, kN * sizeof(int64_t));
+
+  alignas(64) std::array<uint64_t, 16> mask{};
+  PaxJitStats dict_st;
+  const PaxIntRangePred dict_pred{
+      .col = 0, .has_lo = true, .lo = 12, .has_hi = true, .hi = 15};
+  (void)PaxCompressedJit::FilterMaskSubRegion(dict_blk.subs[0], dict_pred,
+                                              false, mask.data(), &dict_st);
+  EXPECT_EQ(dict_st.rgs_jit_direct_compressed, 1U);
+  EXPECT_EQ(dict_st.rgs_jit_decompressed, 0U);
+  EXPECT_EQ(dict_st.decompressed_rows, 0U);
+
+  PaxJitStats fsst_st;
+  const PaxVarcharInPred str_pred{.col = 0, .values = {"prefix_item_7"}};
+  (void)PaxCompressedJit::FilterMaskVarcharSubRegion(
+      fsst_blk.subs[0], str_pred, false, mask.data(), &fsst_st);
+  EXPECT_EQ(fsst_st.rgs_fallback, 0U);
+  EXPECT_EQ(fsst_st.rgs_jit_direct_compressed, 0U);
+  EXPECT_EQ(fsst_st.rgs_jit_decompressed, 1U);
+  EXPECT_EQ(fsst_st.decompressed_rows, kN);
+  EXPECT_GT(fsst_st.decompressed_bytes, 0U);
+
+  // FusedDoubleFilterAggregateNativeGrid: ALP direct-compressed vs PLAIN decode
+  const uint32_t block_rows[1] = {kN};
+  const PaxNativeColBlockRef alp_cols[2] = {
+      {.raw_bytes = {}, .owned_block = &bw_blk},
+      {.raw_bytes = {}, .owned_block = &alp_blk},
+  };
+  const PaxNativeGrid alp_grid{.block_count = 1,
+                               .col_count = 2,
+                               .block_rows = block_rows,
+                               .cols = alp_cols};
+  const PaxNativeColBlockRef plain_cols[2] = {
+      {.raw_bytes = {}, .owned_block = &bw_blk},
+      {.raw_bytes = {}, .owned_block = &plain_dbl_blk},
+  };
+  const PaxNativeGrid plain_grid{.block_count = 1,
+                                 .col_count = 2,
+                                 .block_rows = block_rows,
+                                 .cols = plain_cols};
+  const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kSingleCol,
+                                  .col0 = 1};
+  const std::array<PaxIntRangePred, 1> ipreds = {int_pred};
+
+  const auto alp_agg = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      alp_grid, ipreds, {}, {}, agg_spec, 1);
+  const auto plain_agg = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      plain_grid, ipreds, {}, {}, agg_spec, 1);
+
+  EXPECT_EQ(alp_agg.count, plain_agg.count);
+  EXPECT_NEAR(alp_agg.sum, plain_agg.sum, 1e-6);
+  EXPECT_EQ(alp_agg.stats.decompressed_rows, 0U);
+  EXPECT_GE(alp_agg.stats.rgs_jit_direct_compressed, 2U);
+  EXPECT_EQ(plain_agg.stats.rgs_jit_decompressed, 1U);
+  EXPECT_EQ(plain_agg.stats.decompressed_rows, kN);
+  EXPECT_EQ(plain_agg.stats.decompressed_bytes, kN * sizeof(double));
+
+  const auto tel = PaxCompressedJit::GetDecompressionTelemetry();
+  EXPECT_GT(tel.totals.direct_compressed_rgs, 0U);
+  EXPECT_GT(tel.totals.decompressed_jit_rgs, 0U);
+  EXPECT_EQ(tel.totals.fallback_rgs, 0U);
+  EXPECT_EQ(
+      tel.by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kSimple8b)]
+                      [static_cast<size_t>(PaxJitOpKind::kFilterCountSumInt)]
+                          .decompressed_jit_rgs,
+      1U);
+  EXPECT_EQ(
+      tel.by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kBitWeave)]
+                      [static_cast<size_t>(PaxJitOpKind::kFilterCountSumInt)]
+                          .direct_compressed_rgs,
+      1U);
 }
 
 }  // namespace

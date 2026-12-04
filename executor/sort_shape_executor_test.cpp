@@ -724,6 +724,7 @@ TEST(SortShapeExecutorTest, ExternalMergeMaterializedBytesMatchesBuffered) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
   std::vector<Row> input;
+  input.reserve(20);
   for (int64_t i = 0; i < 20; ++i) {
     input.emplace_back(std::vector<Value>{
         Value(20 - i), Value(std::string("payload_") + std::to_string(i))});

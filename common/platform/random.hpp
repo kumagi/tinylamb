@@ -86,7 +86,7 @@ template <typename Engine>
 uint64_t NearlyDivisionless64(Engine& engine, uint64_t range) {
   Uint128 product = Mul64x64(static_cast<uint64_t>(engine()), range);
   if (product.lo < range) {
-    const uint64_t threshold = static_cast<uint64_t>(-range) % range;
+    const uint64_t threshold = (-range) % range;
     while (product.lo < threshold) {
       product = Mul64x64(static_cast<uint64_t>(engine()), range);
     }

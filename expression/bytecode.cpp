@@ -4869,16 +4869,16 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     ++sink_rows;
   }
   if (demoted) {
-    if (sink->nulls) {
+    if (sink->nulls != nullptr) {
       std::vector<uint8_t>().swap(*sink->nulls);
     }
-    if (sink->ints) {
+    if (sink->ints != nullptr) {
       std::vector<int64_t>().swap(*sink->ints);
     }
-    if (sink->doubles) {
+    if (sink->doubles != nullptr) {
       std::vector<double>().swap(*sink->doubles);
     }
-    if (sink->strings) {
+    if (sink->strings != nullptr) {
       std::vector<std::string_view>().swap(*sink->strings);
     }
   }

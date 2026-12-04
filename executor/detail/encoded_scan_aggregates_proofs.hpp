@@ -71,7 +71,7 @@ template <typename StepFn, typename StateT>
                                                int64_t base, StateT init,
                                                StepFn&& step) {
   for (const int64_t d : deltas) {
-    const int64_t reconstructed = static_cast<int64_t>(
+    const auto reconstructed = static_cast<int64_t>(
         static_cast<uint64_t>(base) + static_cast<uint64_t>(d));
     init = step(init, reconstructed);
   }

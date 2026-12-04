@@ -1134,6 +1134,75 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         join_ctx_->runtime_filter = std::move(rf);
       }
     }
+  } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
+             spec.kind == JoinKind::kInner && build_cols.size() > 1 &&
+             spec.runtime_filter_probe_target &&
+             !spec.runtime_filter_bindings.empty()) {
+    bool any_pushed = false;
+    size_t total_keys = 0;
+    std::string combined_desc;
+    for (const auto& binding : spec.runtime_filter_bindings) {
+      if (binding.key_index >= build_cols.size()) {
+        continue;
+      }
+      const slot_t bcol = build_cols[binding.key_index];
+      RuntimeFilterBuilder comp_builder;
+      comp_builder.Reserve(join_ctx_->build_rows.size());
+      ValueType comp_type = ValueType::kNull;
+      bool comp_compatible = true;
+      for (const Row& row : join_ctx_->build_rows) {
+        if (bcol >= row.Count()) {
+          comp_compatible = false;
+          break;
+        }
+        const Value& v = row[bcol];
+        if (v.IsNull()) {
+          comp_builder.ObserveNull();
+          continue;
+        }
+        if (v.IsUnsigned() ||
+            (v.type != ValueType::kInt64 && v.type != ValueType::kDate)) {
+          comp_compatible = false;
+          break;
+        }
+        if (comp_type == ValueType::kNull) {
+          comp_type = v.type;
+        } else if (v.type != comp_type) {
+          comp_compatible = false;
+          break;
+        }
+        comp_builder.Observe(v.value.int_value);
+      }
+      if (!comp_compatible) {
+        continue;
+      }
+      const ValueType effective_type =
+          comp_type != ValueType::kNull ? comp_type : binding.probe_type;
+      if (effective_type != binding.probe_type &&
+          comp_type != ValueType::kNull) {
+        continue;
+      }
+      std::shared_ptr<const RuntimeFilterGroup> rf =
+          comp_builder.Build(/*allow_reject_all=*/true);
+      if (rf != nullptr && !rf->empty() &&
+          (rf->RejectsAll() || effective_type == ValueType::kInt64 ||
+           effective_type == ValueType::kDate)) {
+        if (spec.runtime_filter_probe_target->AttachRuntimeFilter(
+                rf, binding.probe_leaf_col, effective_type)) {
+          any_pushed = true;
+          total_keys += rf->DistinctKeys();
+          if (!combined_desc.empty()) {
+            combined_desc += "+";
+          }
+          combined_desc += rf->Describe();
+        }
+      }
+    }
+    if (any_pushed) {
+      join_ctx_->dynamic_filter_published = true;
+      join_ctx_->dynamic_filter_keys = total_keys;
+      join_ctx_->dynamic_filter_description = std::move(combined_desc);
+    }
   }
 
   if (ShouldKeepBuildOnlyUnmatched(spec.kind, spec.build_left)) {
@@ -2096,7 +2165,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
         }
       }
     }
-  } probe_seg_guard{&ctx->spill_store, &finished_probe_segs};
+  } probe_seg_guard{.store = &ctx->spill_store, .segs = &finished_probe_segs};
 
   for (size_t b = 0; b < fanout; ++b) {
     RETURN_IF_FAIL(FlushGraceBucket(b, p_writers, p_chunks, p_chunk_bytes,

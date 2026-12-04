@@ -1156,7 +1156,9 @@ TEST_F(SkipScanDistinctTest, InvalidRowImageClearsTheWholeBatch) {
   std::string original(valid.Size(), '\0');
   ASSERT_EQ(valid.Serialize(original.data()), original.size());
   ASSERT_TRUE(context_->txn_.AddWriteSet(second.Value()));
-  context_->txn_.RegisterVersionWrite(second.Value(), original, header_only);
+  ASSERT_EQ(context_->txn_.RegisterVersionWrite(second.Value(), original,
+                                                header_only),
+            Status::kSuccess);
 
   table = database_->GetTable(*context_, schema.Name()).MoveValue();
   SkipScanDistinct scan(context_->txn_, table, table.GetIndex(0), Value(),

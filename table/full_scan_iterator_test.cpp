@@ -1396,7 +1396,7 @@ TEST_F(FullScanIteratorTest,
 TEST_F(FullScanIteratorTest, StringDictionaryKeepsModestEstimatedSavings) {
   // Choose cardinality so encoded_bytes falls in (0.8 * source_bytes,
   // source_bytes) across STL string layouts (libc++ 24, libstdc++ 32, MSVC 48).
-  constexpr int64_t cardinality =
+  constexpr auto cardinality =
       static_cast<int64_t>(48000 / (sizeof(std::string) + 16));
   constexpr int64_t rows = 3000;
   const auto text = [](int64_t i) {

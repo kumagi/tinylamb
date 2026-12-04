@@ -1411,7 +1411,7 @@ TEST_F(IndexScanIteratorTest,
   ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
                               reader.GetTable(table_name));
   IndexScanIterator scan(*table, table->GetIndex(0), reader.txn_,
-                         /*low=*/Value(), /*high=*/Value(),
+                         /*begin=*/Value(), /*end=*/Value(),
                          /*ascending=*/true);
   scan.SetDistinctKeysMode(true);
   std::vector<int64_t> seen;

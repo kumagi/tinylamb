@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef _WIN32
+#include <array>
 #include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -106,8 +107,8 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     EXPECT_EQ(WEXITSTATUS(st), 2);
   }
 
-  int pipefd[2]{-1, -1};
-  ASSERT_EQ(::pipe(pipefd), 0);
+  std::array<int, 2> pipefd{-1, -1};
+  ASSERT_EQ(::pipe(pipefd.data()), 0);
   const pid_t child = ::fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
@@ -150,10 +151,10 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     if (::poll(&pfd, 1, 200) <= 0) {
       continue;
     }
-    char buf[256];
-    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    std::array<char, 256> buf{};
+    const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
     if (n > 0) {
-      banner.append(buf, static_cast<size_t>(n));
+      banner.append(buf.data(), static_cast<size_t>(n));
     } else if (n == 0) {
       break;
     } else if (errno != EINTR) {

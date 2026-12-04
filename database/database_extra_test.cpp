@@ -18,7 +18,7 @@
 // concurrent commits and interleaved checkpoints, verified across a
 // simulated crash.
 
-#if !defined(_WIN32)
+#ifndef _WIN32
 #include <sys/stat.h>
 #endif
 
@@ -517,7 +517,7 @@ TEST_F(DatabaseExtraTest, CleanReopenSkipsNoOpEndOfRecoveryCheckpoint) {
       std::filesystem::last_write_time(db_path) - std::chrono::seconds(10);
   std::filesystem::last_write_time(db_path, backdated);
   const auto before_mtime = std::filesystem::last_write_time(db_path);
-#if !defined(_WIN32)
+#ifndef _WIN32
   struct stat before_stat{};
   ASSERT_EQ(::stat(db_path.c_str(), &before_stat), 0);
 #endif
@@ -529,7 +529,7 @@ TEST_F(DatabaseExtraTest, CleanReopenSkipsNoOpEndOfRecoveryCheckpoint) {
   db_ = Database::Create(prefix_).MoveValue();
   const auto after_mtime = std::filesystem::last_write_time(db_path);
   EXPECT_EQ(after_mtime, before_mtime);
-#if !defined(_WIN32)
+#ifndef _WIN32
   struct stat after_stat{};
   ASSERT_EQ(::stat(db_path.c_str(), &after_stat), 0);
   EXPECT_EQ(after_stat.st_dev, before_stat.st_dev);
@@ -867,7 +867,7 @@ TEST_F(DatabaseExtraTest, CompactAllTablesToTlcsRenameAndRecoveryEnvPaths) {
 
 TEST_F(DatabaseExtraTest, TransactionContextStandaloneAndCatalogReaderPaths) {
   Transaction no_cat_txn = db_->BeginContext().txn_;
-  (void)no_cat_txn.Abort();
+  EXPECT_EQ(no_cat_txn.Abort(), Status::kSuccess);
 
   const std::string tbl_name = "StandaloneTbl";
   {
@@ -1004,7 +1004,7 @@ TEST_F(DatabaseExtraTest, ViewSqlTokenizerStorageEnvAndCatalogLifecyclePaths) {
               StatusCode::kConflicts);
     EXPECT_EQ(db_->RenameColumn(ctx, "dep_base", "id", "id2").GetCode(),
               StatusCode::kConflicts);
-    (void)ctx.Abort();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   }
 
   {
@@ -1013,13 +1013,13 @@ TEST_F(DatabaseExtraTest, ViewSqlTokenizerStorageEnvAndCatalogLifecyclePaths) {
         db_->PutViewDefinition(ctx, "v_tmp_cov", "SELECT 1 AS c", false));
     ASSERT_SUCCESS(
         db_->PutViewDefinition(ctx, "v_tmp_cov", "SELECT 2 AS c", true));
-    (void)ctx.Abort();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   }
 
   {
     TransactionContext ctx = db_->BeginContext();
     ASSERT_SUCCESS(db_->DeleteViewDefinition(ctx, "v_rich_dep"));
-    (void)ctx.Abort();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   }
 
   {

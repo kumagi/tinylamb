@@ -143,8 +143,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
           tree->kinds.size() != tree->branches.size()) {
         return false;
       }
-      for (size_t ti = 0; ti < tree->kinds.size(); ++ti) {
-        const SetOperationKind k = tree->kinds[ti];
+      for (auto k : tree->kinds) {
         if (k != SetOperationKind::kIntersect &&
             k != SetOperationKind::kExcept) {
           return false;
@@ -810,7 +809,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
             const uint32_t base = shard_base[s];
             for (const ResolvedDimRow& rr : shard_rows[s]) {
               const uint32_t nid = base + rr.local_id;
-              const size_t pos = static_cast<size_t>(
+              const auto pos = static_cast<size_t>(
                   static_cast<uint64_t>(rr.pk) - static_cast<uint64_t>(dB_min));
               std::atomic_ref<uint32_t> slot(dimB_arr[pos]);
               uint32_t expected = 0;
@@ -878,14 +877,14 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
       key_buf.clear();
       key_buf.push_back(val1.IsNull() ? '\0' : '\1');
       if (!val1.IsNull()) {
-        const uint32_t len1 =
+        const auto len1 =
             static_cast<uint32_t>(val1.value.varchar_value.size());
         key_buf.append(reinterpret_cast<const char*>(&len1), sizeof(len1));
         key_buf.append(val1.value.varchar_value);
       }
       key_buf.push_back(val2.IsNull() ? '\0' : '\1');
       if (!val2.IsNull()) {
-        const uint32_t len2 =
+        const auto len2 =
             static_cast<uint32_t>(val2.value.varchar_value.size());
         key_buf.append(reinterpret_cast<const char*>(&len2), sizeof(len2));
         key_buf.append(val2.value.varchar_value);

@@ -3039,12 +3039,16 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
               ok = false;
               break;
           }
-          if (!ok) break;
+          if (!ok) {
+            break;
+          }
           // Merge with any existing predicate on the same column so BETWEEN /
           // [lo, hi) evaluates in a single compressed-domain pass!
           bool merged = false;
           for (auto& existing : dbl_preds) {
-            if (existing.col != dp.col) continue;
+            if (existing.col != dp.col) {
+              continue;
+            }
             if (dp.has_lo) {
               if (!existing.has_lo || dp.lo > existing.lo ||
                   (dp.lo == existing.lo && !dp.lo_inclusive)) {
@@ -3098,10 +3102,14 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
               ok = false;
               break;
           }
-          if (!ok) break;
+          if (!ok) {
+            break;
+          }
           bool merged = false;
           for (auto& existing : int_preds) {
-            if (existing.col != ip.col) continue;
+            if (existing.col != ip.col) {
+              continue;
+            }
             if (ip.has_lo) {
               if (!existing.has_lo || ip.lo > existing.lo ||
                   (ip.lo == existing.lo && !ip.lo_inclusive)) {
@@ -3216,9 +3224,15 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
           std::vector<slot_t> needed_pcols;
           needed_pcols.reserve(int_preds.size() + dbl_preds.size() +
                                str_preds.size() + 3);
-          for (const auto& p : int_preds) needed_pcols.push_back(p.col);
-          for (const auto& p : dbl_preds) needed_pcols.push_back(p.col);
-          for (const auto& p : str_preds) needed_pcols.push_back(p.col);
+          for (const auto& p : int_preds) {
+            needed_pcols.push_back(p.col);
+          }
+          for (const auto& p : dbl_preds) {
+            needed_pcols.push_back(p.col);
+          }
+          for (const auto& p : str_preds) {
+            needed_pcols.push_back(p.col);
+          }
           if (agg_spec.shape != PaxDoubleAggShape::kCountStar) {
             needed_pcols.push_back(agg_spec.col0);
             if (agg_spec.shape == PaxDoubleAggShape::kMulTwoCols ||
@@ -3247,13 +3261,15 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
             for (size_t bi = 0; bi < nblocks && all_native; ++bi) {
               const auto& blk = store.blocks[bi];
               block_rows[bi] = blk.row_count;
-              if (blk.row_count == 0) continue;
+              if (blk.row_count == 0) {
+                continue;
+              }
               for (const slot_t pcol : needed_pcols) {
                 if (pcol == 0) {
                   all_native = false;
                   break;
                 }
-                const size_t full_c = static_cast<size_t>(pcol - 1);
+                const auto full_c = static_cast<size_t>(pcol - 1);
                 if (!blk.columns.Contains(full_c)) {
                   all_native = false;
                   break;
@@ -3264,7 +3280,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
                   all_native = false;
                   break;
                 }
-                auto& ref = grid_cols[bi * stride + pcol];
+                auto& ref = grid_cols[(bi * stride) + pcol];
                 ref.raw_bytes = col.pax_native_bytes;
                 ref.owned_block = col.pax_native.get();
                 ref.has_null = col.has_null;
@@ -5454,9 +5470,10 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
   std::vector<Q1AggSlot> agg_map(plan.aggregates.size());
 
   // First pass: find (ext, disc, tax) from compound double expressions.
-  for (size_t i = 0; i < plan.aggregates.size(); ++i) {
-    const auto& a = plan.aggregates[i];
-    if (a.aggregate->Distinct()) return std::optional<Relation>{};
+  for (const auto& a : plan.aggregates) {
+    if (a.aggregate->Distinct()) {
+      return std::optional<Relation>{};
+    }
     if (a.double_expr.has_value()) {
       const auto& de = *a.double_expr;
       if (de.shape == TypedDoubleExprInput::Shape::kMulConstMinusCol &&
@@ -5574,7 +5591,7 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
         row_vals.emplace_back(item.index == 0 ? std::string(g.returnflag)
                                               : std::string(g.linestatus));
       } else {
-        const double cnt_d = static_cast<double>(g.count_order);
+        const auto cnt_d = static_cast<double>(g.count_order);
         switch (agg_map[item.index]) {
           case Q1AggSlot::kCountStar:
             row_vals.emplace_back(static_cast<int64_t>(g.count_order));

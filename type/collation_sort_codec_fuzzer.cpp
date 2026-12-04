@@ -72,7 +72,7 @@ struct Cursor {
     const uint8_t kind = NextU8() % (depth > 0 ? 8U : 7U);
     switch (kind) {
       case 0:
-        return Value();
+        return {};
       case 1:
         return Value(NextI64());
       case 2:
@@ -199,7 +199,7 @@ void FuzzCollationAndSortOrder(Cursor& c) {
   const std::optional<bool> nulls_first =
       (c.NextU8() & 1U) != 0 ? std::optional<bool>((c.NextU8() & 1U) != 0)
                              : std::nullopt;
-  const Collation key_col = static_cast<Collation>(c.NextU8() % 3U);
+  const auto key_col = static_cast<Collation>(c.NextU8() % 3U);
   SortKeyOrder order(asc, nulls_first, key_col);
 
   const Value a = c.NextValue(1);
@@ -339,7 +339,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 2 || size > 4096) {
     return 0;
   }
-  tinylamb::fuzz::Cursor c{data, size, 0};
+  tinylamb::fuzz::Cursor c{.data = data, .size = size, .pos = 0};
   switch (c.NextU8() % 3U) {
     case 0:
       tinylamb::fuzz::FuzzCollationAndSortOrder(c);

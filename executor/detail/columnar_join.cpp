@@ -1472,7 +1472,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
       };
       auto extract_coalesce_col = [&](const Expression& e,
                                       CoalesceRef* out) -> bool {
-        if (!e) return false;
+        if (!e) {
+          return false;
+        }
         Expression col_e = e;
         bool has_c = false;
         int64_t def_v = 0;
@@ -1502,7 +1504,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
         }
         const int off =
             result_schema.Offset(col_e->AsColumnValue().GetColumnName());
-        if (off < 0) return false;
+        if (off < 0) {
+          return false;
+        }
         const auto uoff = static_cast<size_t>(off);
         const bool on_left = uoff < left_width;
         const bool on_probe = flip ? !on_left : on_left;

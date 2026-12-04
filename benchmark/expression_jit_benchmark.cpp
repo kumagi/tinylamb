@@ -47,7 +47,6 @@ using tinylamb::PaxCompressedJit;
 using tinylamb::PaxIntRangePred;
 using tinylamb::PaxJitQ1Group;
 using tinylamb::PaxVarcharInPred;
-using tinylamb::Predicate;
 using tinylamb::Row;
 using tinylamb::ScanOp;
 using tinylamb::Schema;
@@ -233,12 +232,12 @@ int64_t ParseScaled2(std::string_view sv) {
     std::from_chars(sv.data(), sv.data() + dot, whole);
     std::string_view f = sv.substr(dot + 1);
     if (f.size() == 1) {
-      frac = (f[0] - '0') * 10;
+      frac = int64_t{f[0] - '0'} * 10;
     } else if (f.size() >= 2) {
-      frac = (f[0] - '0') * 10 + (f[1] - '0');
+      frac = ((f[0] - '0') * 10) + (f[1] - '0');
     }
   }
-  const int64_t res = whole * 100 + frac;
+  const int64_t res = (whole * 100) + frac;
   return neg ? -res : res;
 }
 
@@ -262,7 +261,7 @@ Schema BuildSchema(const TableSpec& spec) {
       cols.emplace_back(ColumnName(spec.cols[i].name), vt);
     }
   }
-  return Schema(spec.name, std::move(cols), pk, 1);
+  return {spec.name, std::move(cols), pk, 1};
 }
 
 struct LoadedTable {
@@ -300,14 +299,18 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
   vals.reserve(spec.cols.size());
   std::vector<char> row_buf;
   if (!use_cache) {
-    blob.reserve(64 * 1024 * 1024);
+    blob.reserve(size_t{64} * 1024 * 1024);
   }
 
   std::string line;
   size_t raw_bytes = 0;
   while (std::getline(ifs, line)) {
-    if (line.empty()) continue;
-    if (!use_cache) vals.clear();
+    if (line.empty()) {
+      continue;
+    }
+    if (!use_cache) {
+      vals.clear();
+    }
     size_t pos = 0;
     for (size_t c = 0; c < spec.cols.size(); ++c) {
       const size_t sep = line.find('|', pos);
@@ -320,28 +323,36 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
         case FieldKind::kInteger: {
           const int64_t v = ParseInt64(field);
           out.raw_ints[c].push_back(v);
-          if (!use_cache) vals.emplace_back(v);
+          if (!use_cache) {
+            vals.emplace_back(v);
+          }
           raw_bytes += 8;
           break;
         }
         case FieldKind::kScaled2: {
           const int64_t v = ParseScaled2(field);
           out.raw_ints[c].push_back(v);
-          if (!use_cache) vals.emplace_back(v);
+          if (!use_cache) {
+            vals.emplace_back(v);
+          }
           raw_bytes += 8;
           break;
         }
         case FieldKind::kDate: {
           const int64_t v = ParseDateDays(field);
           out.raw_ints[c].push_back(v);
-          if (!use_cache) vals.emplace_back(v);
+          if (!use_cache) {
+            vals.emplace_back(v);
+          }
           raw_bytes += 8;
           break;
         }
         case FieldKind::kString: {
           std::string s(field);
           out.raw_strs[c].push_back(s);
-          if (!use_cache) vals.emplace_back(std::move(s));
+          if (!use_cache) {
+            vals.emplace_back(std::move(s));
+          }
           raw_bytes += 4 + field.size();
           break;
         }
@@ -499,7 +510,9 @@ RawTpchQ1(const int64_t* shipdate, const std::string* rf, const std::string* ls,
           const int64_t* tax, size_t n, int64_t sd_le) {
   std::map<std::pair<std::string, std::string>, PaxJitQ1Group> groups;
   for (size_t i = 0; i < n; ++i) {
-    if (shipdate[i] > sd_le) continue;
+    if (shipdate[i] > sd_le) {
+      continue;
+    }
     auto& g = groups[{rf[i], ls[i]}];
     if (g.count_order == 0) {
       g.returnflag = rf[i];
@@ -527,7 +540,9 @@ AotPaxTpchQ1(const PaxChunk& chunk, const Schema& sc, int64_t sd_le) {
   std::vector<int64_t> sd, qty, ext, disc, tax;
   for (uint32_t g = 0; g < f.row_group_count; ++g) {
     const uint32_t n = f.row_counts[g];
-    if (n == 0) continue;
+    if (n == 0) {
+      continue;
+    }
     sd.resize(n);
     qty.resize(n);
     ext.resize(n);
@@ -540,7 +555,9 @@ AotPaxTpchQ1(const PaxChunk& chunk, const Schema& sc, int64_t sd_le) {
     chunk.DecodeInt64ColumnRg(7, g, tax.data());
     const size_t base_row = static_cast<size_t>(g) * PaxChunk::kRowGroupSize;
     for (uint32_t i = 0; i < n; ++i) {
-      if (sd[i] > sd_le) continue;
+      if (sd[i] > sd_le) {
+        continue;
+      }
       auto rf_v = chunk.ReadColumnValue(base_row + i, 8, sc).MoveValue();
       auto ls_v = chunk.ReadColumnValue(base_row + i, 9, sc).MoveValue();
       std::string rf_s(rf_v.value.varchar_value);
@@ -694,8 +711,8 @@ int main(int argc, char** argv) {
     const size_t enc_bytes = tbl.chunk.UncompressedRegionSize();
     total_raw += tbl.raw_bytes;
     total_enc += enc_bytes;
-    for (size_t i = 0; i < f.encodings.size(); ++i) {
-      global_schemes[static_cast<PaxChunk::Scheme>(f.encodings[i])]++;
+    for (unsigned char encoding : f.encodings) {
+      global_schemes[static_cast<PaxChunk::Scheme>(encoding)]++;
     }
     std::cout << std::left << std::setw(10) << tbl.name
               << " rows=" << std::right << std::setw(7)
@@ -722,7 +739,9 @@ int main(int argc, char** argv) {
   std::cout << "Selected schemes across all 8 tables: ";
   bool first = true;
   for (const auto& [s, cnt] : global_schemes) {
-    if (!first) std::cout << ", ";
+    if (!first) {
+      std::cout << ", ";
+    }
     first = false;
     std::cout << SchemeName(s) << "=" << cnt;
   }
@@ -1094,7 +1113,9 @@ int main(int argc, char** argv) {
     const PaxVarcharInPred pred{.col = 5, .values = {"1-URGENT"}};
     uint64_t raw_cnt = 0;
     for (const auto& s : ord.raw_strs[5]) {
-      if (s == "1-URGENT") ++raw_cnt;
+      if (s == "1-URGENT") {
+        ++raw_cnt;
+      }
     }
     const uint64_t aot_cnt = tinylamb::VarcharFilterCount(
         ord.chunk, 5, StrScanOp::kEq, "1-URGENT", &ord.schema);

@@ -805,6 +805,17 @@ struct LSTableStore {
   [[nodiscard]] std::array<uint64_t, kPaxSchemeCount> PaxNativeSchemeCounts()
       const noexcept;
 
+  struct FullPaxRebuildTelemetry {
+    uint64_t rebuild_count{0};
+    uint64_t cache_hit_count{0};
+    uint64_t existing_pax_reuse{0};
+    uint64_t rebuilt_rows{0};
+    uint64_t rebuilt_bytes{0};
+  };
+  [[nodiscard]] static FullPaxRebuildTelemetry
+  GetFullPaxRebuildTelemetry() noexcept;
+  static void ResetFullPaxRebuildTelemetry() noexcept;
+
  private:
   mutable std::mutex integer_runs_mutex_;
   mutable std::shared_ptr<const LSTableIntegerRuns> integer_runs_;

@@ -323,7 +323,7 @@ void ColumnVector::Append(Value&& value) {
         doubles_.push_back(value.value.double_value);
         break;
       case ValueType::kVarChar:
-        strings_.emplace_back(std::move(value.value.varchar_value));
+        strings_.emplace_back(value.value.varchar_value);
         break;
       case ValueType::kArray:
         nested_.push_back(std::move(value));
@@ -613,12 +613,8 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
     if (zone_map != nullptr && !want_unsigned) {
       mn = mx = values[0];
       for (size_t i = 1; i < count; ++i) {
-        if (values[i] < mn) {
-          mn = values[i];
-        }
-        if (values[i] > mx) {
-          mx = values[i];
-        }
+        mn = std::min(mn, values[i]);
+        mx = std::max(mx, values[i]);
       }
       non_null = count;
     } else if (zone_map != nullptr && want_unsigned) {
@@ -639,12 +635,8 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
           if (non_null == 0) {
             mn = mx = values[i];
           } else {
-            if (values[i] < mn) {
-              mn = values[i];
-            }
-            if (values[i] > mx) {
-              mx = values[i];
-            }
+            mn = std::min(mn, values[i]);
+            mx = std::max(mx, values[i]);
           }
         } else if (zone_map != nullptr && want_unsigned) {
           zone_map->Add(Value(values[i]).WithUnsigned());
@@ -708,12 +700,8 @@ void ColumnVector::AppendDoubleBatch(const double* values, const uint8_t* nulls,
       mn = mx = d;
       has_bounds = true;
     } else {
-      if (d < mn) {
-        mn = d;
-      }
-      if (d > mx) {
-        mx = d;
-      }
+      mn = std::min(mn, d);
+      mx = std::max(mx, d);
     }
     ++non_null;
   };
@@ -1247,6 +1235,51 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
       const ColumnVector& column = source.ColumnAt(c);
       columns_[c].AppendFrom(column, row_index);
       UpdateZoneMapFrom(column, row_index, &zone_maps_[c]);
+    }
+    positions_.push_back(source.PositionAt(row_index));
+    ++size_;
+  }
+}
+
+void DataChunk::AppendGatherProjected(const DataChunk& source,
+                                      const uint32_t* selection, size_t count,
+                                      std::span<const size_t> projected_cols) {
+  for (size_t i = 0; i < count; ++i) {
+    if (selection[i] >= source.Size()) {
+      CHECK_MSG(false, "data chunk append row out of range");
+    }
+  }
+  for (size_t src_col : projected_cols) {
+    if (src_col >= source.ColumnCount()) {
+      CHECK_MSG(false, "data chunk projected column out of range");
+    }
+  }
+  if (size_ == 0 && (columns_.empty() || rebind_on_first_row_)) {
+    std::vector<ValueType> types;
+    types.reserve(projected_cols.size());
+    for (size_t src_col : projected_cols) {
+      types.push_back(source.ColumnAt(src_col).Type());
+    }
+    Initialize(types);
+    for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
+      const ColumnVector& src_vec = source.ColumnAt(projected_cols[dst_c]);
+      columns_[dst_c].SetAllowHeterogeneous(true);
+      if (src_vec.IsUnsigned()) {
+        columns_[dst_c].SetUnsigned(true);
+      }
+    }
+    schema_fixed_ = false;
+    rebind_on_first_row_ = false;
+  }
+  if (ColumnCount() != projected_cols.size()) {
+    CHECK_MSG(false, "data chunk projected width mismatch");
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const size_t row_index = selection[i];
+    for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
+      const ColumnVector& column = source.ColumnAt(projected_cols[dst_c]);
+      columns_[dst_c].AppendFrom(column, row_index);
+      UpdateZoneMapFrom(column, row_index, &zone_maps_[dst_c]);
     }
     positions_.push_back(source.PositionAt(row_index));
     ++size_;

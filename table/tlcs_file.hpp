@@ -287,6 +287,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);
   }
+  [[nodiscard]] bool HasResidentMmapForTest() const noexcept {
+    std::scoped_lock lk(resident_mu_);
+    return resident_mmap_ != nullptr && resident_mmap_->IsValid();
+  }
   [[nodiscard]] slot_t ColumnCount() const noexcept { return column_count_; }
   [[nodiscard]] bool IsPaged() const noexcept {
     std::scoped_lock lk(resident_mu_);

@@ -669,8 +669,8 @@ TEST_F(FragmentAuditTest,
   ASSERT_TRUE(chunk_or.HasValue());
   const PaxChunk chunk = std::move(chunk_or.Value());
   MemTable memtable(mixed);
-  for (size_t i = 0; i < rows.size(); ++i) {
-    ASSERT_EQ(memtable.Put(rows[i]), Status::kSuccess);
+  for (const auto& row : rows) {
+    ASSERT_EQ(memtable.Put(row), Status::kSuccess);
   }
   auto mem_rows = memtable.Snapshot();
   for (size_t i = 0; i < mem_rows.size(); ++i) {

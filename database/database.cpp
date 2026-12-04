@@ -16,6 +16,7 @@
 
 #include "database.hpp"
 
+#include <array>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -174,7 +175,7 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
           }
         }
       }
-      toks.push_back(ViewSqlTok{ViewSqlTokKind::kLiteral, {}});
+      toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kLiteral, .text = {}});
       continue;
     }
     if (c == '"' || c == '`') {
@@ -194,8 +195,8 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
           ident.push_back(sql[i++]);
         }
       }
-      toks.push_back(
-          ViewSqlTok{ViewSqlTokKind::kQuotedIdent, std::move(ident)});
+      toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kQuotedIdent,
+                                .text = std::move(ident)});
       continue;
     }
     if ((c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') || c == '#') {
@@ -207,7 +208,7 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
     }
     if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
       i += 2;
-      while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
+      while (i + 1 < sql.size() && (sql[i] != '*' || sql[i + 1] != '/')) {
         ++i;
       }
       i = std::min(sql.size(), i + 2);
@@ -249,7 +250,7 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
           }
         }
       }
-      toks.push_back(ViewSqlTok{ViewSqlTokKind::kLiteral, {}});
+      toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kLiteral, .text = {}});
       continue;
     }
     if (is_word_start(static_cast<unsigned char>(c))) {
@@ -258,49 +259,66 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
              is_word_char(static_cast<unsigned char>(sql[i]))) {
         ++i;
       }
-      toks.push_back(ViewSqlTok{ViewSqlTokKind::kWord,
-                                std::string(sql.substr(start, i - start))});
+      toks.push_back(
+          ViewSqlTok{.kind = ViewSqlTokKind::kWord,
+                     .text = std::string(sql.substr(start, i - start))});
       continue;
     }
     if (c == ',' || c == '.' || c == '(' || c == ')' || c == ';' || c == '[' ||
         c == ']') {
-      toks.push_back(ViewSqlTok{ViewSqlTokKind::kPunct, std::string(1, c)});
+      toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kPunct,
+                                .text = std::string(1, c)});
       ++i;
       continue;
     }
-    toks.push_back(ViewSqlTok{ViewSqlTokKind::kOp, std::string(1, c)});
+    toks.push_back(
+        ViewSqlTok{.kind = ViewSqlTokKind::kOp, .text = std::string(1, c)});
     ++i;
   }
   return toks;
 }
 
 bool IsFromClauseTerminator(std::string_view word) {
-  static constexpr std::string_view kTerms[] = {
-      "WHERE",  "GROUP",     "HAVING", "ORDER",  "LIMIT",   "OFFSET",
-      "UNION",  "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "SELECT",
-      "VALUES", "SET",       "ON",     "USING",
-  };
-  for (std::string_view kw : kTerms) {
-    if (EqualsIgnoreCase(word, kw)) {
-      return true;
-    }
-  }
-  return false;
+  static constexpr auto kTerms = std::to_array<std::string_view>({
+      "WHERE",
+      "GROUP",
+      "HAVING",
+      "ORDER",
+      "LIMIT",
+      "OFFSET",
+      "UNION",
+      "INTERSECT",
+      "EXCEPT",
+      "WINDOW",
+      "QUALIFY",
+      "SELECT",
+      "VALUES",
+      "SET",
+      "ON",
+      "USING",
+  });
+  return std::ranges::any_of(kTerms, [word](std::string_view kw) {
+    return EqualsIgnoreCase(word, kw);
+  });
 }
 
 bool IsTableAliasStopWord(std::string_view word) {
   if (IsFromClauseTerminator(word)) {
     return true;
   }
-  static constexpr std::string_view kJoinWords[] = {
-      "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
-  };
-  for (std::string_view kw : kJoinWords) {
-    if (EqualsIgnoreCase(word, kw)) {
-      return true;
-    }
-  }
-  return false;
+  static constexpr auto kJoinWords = std::to_array<std::string_view>({
+      "JOIN",
+      "INNER",
+      "LEFT",
+      "RIGHT",
+      "FULL",
+      "OUTER",
+      "CROSS",
+      "NATURAL",
+  });
+  return std::ranges::any_of(kJoinWords, [word](std::string_view kw) {
+    return EqualsIgnoreCase(word, kw);
+  });
 }
 
 bool IsSelectListTerminator(std::string_view word);
@@ -642,36 +660,42 @@ bool ViewSqlReferencesTable(std::string_view sql, std::string_view table_name) {
 }
 
 bool IsSelectListTerminator(std::string_view word) {
-  static constexpr std::string_view kTerms[] = {
-      "FROM",  "WHERE",     "GROUP",  "HAVING", "ORDER",   "LIMIT",  "OFFSET",
-      "UNION", "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "VALUES", "SET",
-  };
-  for (std::string_view kw : kTerms) {
-    if (EqualsIgnoreCase(word, kw)) {
-      return true;
-    }
-  }
-  return false;
+  static constexpr auto kTerms = std::to_array<std::string_view>({
+      "FROM",
+      "WHERE",
+      "GROUP",
+      "HAVING",
+      "ORDER",
+      "LIMIT",
+      "OFFSET",
+      "UNION",
+      "INTERSECT",
+      "EXCEPT",
+      "WINDOW",
+      "QUALIFY",
+      "VALUES",
+      "SET",
+  });
+  return std::ranges::any_of(kTerms, [word](std::string_view kw) {
+    return EqualsIgnoreCase(word, kw);
+  });
 }
 
 bool IsBareAliasDisallowedKeyword(std::string_view word) {
-  static constexpr std::string_view kKeywords[] = {
+  static constexpr auto kKeywords = std::to_array<std::string_view>({
       "NULL",    "TRUE",   "FALSE", "UNKNOWN", "END",     "DISTINCT", "ALL",
       "AS",      "ASC",    "DESC",  "NULLS",   "FIRST",   "LAST",     "AND",
       "OR",      "NOT",    "IS",    "IN",      "BETWEEN", "LIKE",     "ILIKE",
       "RLIKE",   "REGEXP", "CASE",  "WHEN",    "THEN",    "ELSE",     "OVER",
       "COLLATE", "ESCAPE", "DIV",   "MOD",     "XOR",
-  };
-  for (std::string_view kw : kKeywords) {
-    if (EqualsIgnoreCase(word, kw)) {
-      return true;
-    }
-  }
-  return false;
+  });
+  return std::ranges::any_of(kKeywords, [word](std::string_view kw) {
+    return EqualsIgnoreCase(word, kw);
+  });
 }
 
 bool IsNonExprEndKeyword(std::string_view word) {
-  static constexpr std::string_view kKeywords[] = {
+  static constexpr auto kKeywords = std::to_array<std::string_view>({
       "SELECT",     "DISTINCT",  "ALL",      "AS",      "AND",
       "OR",         "NOT",       "XOR",      "IS",      "IN",
       "LIKE",       "ILIKE",     "RLIKE",    "REGEXP",  "SIMILAR",
@@ -685,13 +709,10 @@ bool IsNonExprEndKeyword(std::string_view word) {
       "PARTITION",  "ORDER",     "ROWS",     "RANGE",   "GROUPS",
       "PRECEDING",  "FOLLOWING", "FILTER",   "WITHIN",  "RESPECT",
       "IGNORE",     "NULLS",     "EXCEPT",   "REPLACE",
-  };
-  for (std::string_view kw : kKeywords) {
-    if (EqualsIgnoreCase(word, kw)) {
-      return true;
-    }
-  }
-  return false;
+  });
+  return std::ranges::any_of(kKeywords, [word](std::string_view kw) {
+    return EqualsIgnoreCase(word, kw);
+  });
 }
 
 enum class ViewSelectClause : uint8_t {
@@ -828,16 +849,20 @@ std::vector<bool> MarkSelectAliases(const std::vector<ViewSqlTok>& toks) {
 }
 
 bool IsTypeConstructorKeyword(std::string_view word) {
-  static constexpr std::string_view kKeywords[] = {
-      "DATE", "TIME",    "TIMESTAMP",  "DATETIME", "INTERVAL",
-      "JSON", "NUMERIC", "BIGNUMERIC", "RANGE",
-  };
-  for (std::string_view kw : kKeywords) {
-    if (EqualsIgnoreCase(word, kw)) {
-      return true;
-    }
-  }
-  return false;
+  static constexpr auto kKeywords = std::to_array<std::string_view>({
+      "DATE",
+      "TIME",
+      "TIMESTAMP",
+      "DATETIME",
+      "INTERVAL",
+      "JSON",
+      "NUMERIC",
+      "BIGNUMERIC",
+      "RANGE",
+  });
+  return std::ranges::any_of(kKeywords, [word](std::string_view kw) {
+    return EqualsIgnoreCase(word, kw);
+  });
 }
 
 bool ViewSqlReferencesColumn(std::string_view sql, std::string_view table_name,
@@ -3147,7 +3172,7 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
         std::filesystem::rename(backup_path, final_path, ec);
       }
     }
-  } backup_guard{final_path, backup_path};
+  } backup_guard{.final_path = final_path, .backup_path = backup_path};
   {
     std::error_code exists_ec;
     if (std::filesystem::exists(final_path, exists_ec)) {

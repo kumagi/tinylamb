@@ -2289,7 +2289,9 @@ TEST(PostgresServerExtraTest,
   };
   auto connect_authed = [&]() -> int {
     const int cfd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
-    if (cfd < 0) return -1;
+    if (cfd < 0) {
+      return -1;
+    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(server.BoundPort());
@@ -2624,7 +2626,7 @@ TEST(PostgresServerExtraTest,
       fd, QueryMessage("SELECT id, pad FROM cov_t ORDER BY id; SELECT 1;")));
   const std::string big_stream_r = ReadUntilReady(fd);
   EXPECT_EQ(big_stream_r.find("ERROR"), std::string::npos);
-  EXPECT_GT(big_stream_r.size(), size_t{128 * 1024});
+  EXPECT_GT(big_stream_r.size(), size_t{128} * 1024);
 
   ASSERT_TRUE(SendAll(
       fd,
@@ -2648,7 +2650,7 @@ TEST(PostgresServerExtraTest,
   ASSERT_TRUE(SendAll(fd, frame('P', parse_stream) + frame('B', bind_bin) +
                               frame('E', exec_all) + frame('S', {})));
   const std::string bin_stream_r = ReadUntilReady(fd);
-  EXPECT_GT(bin_stream_r.size(), size_t{128 * 1024});
+  EXPECT_GT(bin_stream_r.size(), size_t{128} * 1024);
 
   // Exercise PumpActiveStream directly inside an explicit BEGIN block (so
   // read workers are bypassed), both for full multi-chunk completion and for
@@ -2656,7 +2658,7 @@ TEST(PostgresServerExtraTest,
   ASSERT_TRUE(SendAll(
       fd, QueryMessage("BEGIN; SELECT id, pad FROM cov_t ORDER BY id;")));
   const std::string txn_stream_r = ReadUntilReady(fd);
-  EXPECT_GT(txn_stream_r.size(), size_t{128 * 1024});
+  EXPECT_GT(txn_stream_r.size(), size_t{128} * 1024);
   EXPECT_EQ(txn_stream_r.find("ERROR"), std::string::npos);
 
   std::string bind_text;
@@ -2724,7 +2726,7 @@ TEST(PostgresServerExtraTest,
   }
   ASSERT_TRUE(SendAll(
       ifd, QueryMessage("SELECT id, pad FROM inl_t ORDER BY id; SELECT 1;")));
-  EXPECT_GT(ReadUntilReady(ifd).size(), size_t{64 * 1024});
+  EXPECT_GT(ReadUntilReady(ifd).size(), size_t{64} * 1024);
   ASSERT_TRUE(SendAll(ifd, frame('X', {})));
   close(ifd);
   inline_srv.RequestStop();
@@ -2809,12 +2811,12 @@ TEST(PostgresServerExtraTest,
     std::string out;
     pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
     while (poll(&pfd, 1, timeout_ms) > 0) {
-      char buf[4096];
-      const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+      std::array<char, 4096> buf{};
+      const ssize_t n = recv(fd, buf.data(), buf.size(), 0);
       if (n <= 0) {
         break;
       }
-      out.append(buf, static_cast<size_t>(n));
+      out.append(buf.data(), static_cast<size_t>(n));
       timeout_ms = 20;
     }
     return out;
@@ -3047,7 +3049,9 @@ TEST(PostgresServerExtraTest,
 
   const auto connect_client = [&]() -> int {
     const int fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
-    if (fd < 0) return -1;
+    if (fd < 0) {
+      return -1;
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(server.BoundPort());
@@ -3105,7 +3109,9 @@ TEST(PostgresServerExtraTest,
   for (size_t pos = 0; pos + 5 <= startup_reply.size();) {
     const char tag = startup_reply[pos];
     const uint32_t len = parse_be_u32(startup_reply.data() + pos + 1);
-    if (len < 4 || pos + 1 + len > startup_reply.size()) break;
+    if (len < 4 || pos + 1 + len > startup_reply.size()) {
+      break;
+    }
     if (tag == 'K' && len == 12) {
       backend_pid = parse_be_u32(startup_reply.data() + pos + 5);
       backend_secret = parse_be_u32(startup_reply.data() + pos + 9);
@@ -3205,12 +3211,12 @@ TEST(PostgresServerExtraTest,
     if (rc <= 0) {
       break;
     }
-    char buf[4096];
-    const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    std::array<char, 4096> buf{};
+    const ssize_t n = recv(fd, buf.data(), buf.size(), 0);
     if (n <= 0) {
       break;
     }
-    partial_reply.append(buf, static_cast<size_t>(n));
+    partial_reply.append(buf.data(), static_cast<size_t>(n));
   }
   EXPECT_TRUE(has_frame(partial_reply, 's'));  // PortalSuspended
 
@@ -3290,7 +3296,9 @@ TEST(PostgresServerExtraTest,
   };
   const auto connect_to = [&](uint16_t port) -> int {
     const int fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
-    if (fd < 0) return -1;
+    if (fd < 0) {
+      return -1;
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -3846,12 +3854,12 @@ TEST(PostgresServerExtraTest,
     size_t cursor = 0;
     pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
     while (poll(&pfd, 1, timeout_ms) > 0) {
-      char buf[4096];
-      const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+      std::array<char, 4096> buf{};
+      const ssize_t n = recv(fd, buf.data(), buf.size(), 0);
       if (n <= 0) {
         break;
       }
-      out.append(buf, static_cast<size_t>(n));
+      out.append(buf.data(), static_cast<size_t>(n));
       while (cursor + 5 <= out.size()) {
         const char tag = out[cursor];
         const auto* u =
@@ -4135,7 +4143,7 @@ TEST(PostgresServerExtraTest,
     ASSERT_TRUE(SendAll(c_cancel, cancel_pkt));
     pollfd done{.fd = c_cancel, .events = POLLIN, .revents = 0};
     ASSERT_GT(poll(&done, 1, 5000), 0);
-    char ignored;
+    char ignored = 0;
     ASSERT_EQ(recv(c_cancel, &ignored, 1, 0), 0);
   }
   const std::string canceled_stream = ReadUntilReady(c1);
@@ -4567,7 +4575,7 @@ TEST(PostgresServerExtraTest,
       if (j > 0) {
         ins3 += ",";
       }
-      const int id = batch * 50 + j + 1;
+      const int id = (batch * 50) + j + 1;
       ins3 += "(" + std::to_string(id) + ",'" + pad400 + "')";
     }
     ins3 += ";";
@@ -4738,7 +4746,7 @@ TEST(PostgresServerExtraTest, WorkerLiteralRefreshZeroRowStreamAndDisconnect) {
       if (j > 0) {
         ins += ",";
       }
-      ins += "(" + std::to_string(batch * 50 + j + 1) + ",'" + pad400 + "')";
+      ins += "(" + std::to_string((batch * 50) + j + 1) + ",'" + pad400 + "')";
     }
     ins += ";";
     ASSERT_TRUE(SendAll(c1, QueryMessage(ins)));
@@ -4747,7 +4755,7 @@ TEST(PostgresServerExtraTest, WorkerLiteralRefreshZeroRowStreamAndDisconnect) {
   {
     const int c_drop = ConnectClient(server.BoundPort());
     ASSERT_GE(c_drop, 0);
-    const linger reset_linger{1, 0};
+    const linger reset_linger{.l_onoff = 1, .l_linger = 0};
     setsockopt(c_drop, SOL_SOCKET, SO_LINGER, &reset_linger,
                sizeof(reset_linger));
     ASSERT_TRUE(SendAll(
@@ -4813,7 +4821,8 @@ TEST(PostgresServerExtraTest, WorkerLiteralRefreshZeroRowStreamAndDisconnect) {
         if (j > 0) {
           ins += ",";
         }
-        ins += "(" + std::to_string(batch * 50 + j + 1) + ",'" + pad400 + "')";
+        ins +=
+            "(" + std::to_string((batch * 50) + j + 1) + ",'" + pad400 + "')";
       }
       ins += ";";
       ASSERT_TRUE(SendAll(ci, QueryMessage(ins)));

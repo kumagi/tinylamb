@@ -3229,7 +3229,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       if (single_int_key) {
         const Value& key_value = row[int_key_column];
         if (!key_value.IsNull() && key_value.type == int_key_type &&
-            !(key_value.IsUnsigned() && key_value.value.int_value < 0)) {
+            (!key_value.IsUnsigned() || key_value.value.int_value >= 0)) {
           bool emplaced = false;
           size_t* slot =
               int_offsets.TryEmplace(key_value.value.int_value, &emplaced);

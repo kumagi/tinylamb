@@ -41,7 +41,7 @@ struct ScopedDbCleanup {  // NOLINT(cppcoreguidelines-special-member-functions):
     std::scoped_lock lk(active_mu);
     active = this;
   }
-  void Cleanup() {
+  void Cleanup() const {
     std::error_code ec;
     const std::filesystem::path dir =
         std::filesystem::path(prefix).parent_path();

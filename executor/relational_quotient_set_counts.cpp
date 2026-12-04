@@ -602,7 +602,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
           uint8_t null_mask{0};
         };
         size_t cap = 16;
-        while (cap < dim_rel.TotalRows() * 2 + 16) {
+        while (cap < (dim_rel.TotalRows() * 2) + 16) {
           cap <<= 1U;
         }
         std::vector<StrPairSlot> table(cap);

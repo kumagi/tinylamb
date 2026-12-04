@@ -1106,9 +1106,52 @@ StatusOr<ExecResult> LSTableStore::ExecuteFragment(const Fragment& fragment,
   return Execute(runtime, artifacts, fragment, *lstable_schema);
 }
 
+namespace {
+
+struct AtomicFullPaxRebuildTelemetry {
+  std::atomic<uint64_t> rebuild_count{0};
+  std::atomic<uint64_t> cache_hit_count{0};
+  std::atomic<uint64_t> existing_pax_reuse{0};
+  std::atomic<uint64_t> rebuilt_rows{0};
+  std::atomic<uint64_t> rebuilt_bytes{0};
+};
+
+AtomicFullPaxRebuildTelemetry& FullPaxRebuildStats() noexcept {
+  static AtomicFullPaxRebuildTelemetry stats;
+  return stats;
+}
+
+}  // namespace
+
+LSTableStore::FullPaxRebuildTelemetry
+LSTableStore::GetFullPaxRebuildTelemetry() noexcept {
+  const auto& s = FullPaxRebuildStats();
+  return FullPaxRebuildTelemetry{
+      .rebuild_count = s.rebuild_count.load(std::memory_order_relaxed),
+      .cache_hit_count = s.cache_hit_count.load(std::memory_order_relaxed),
+      .existing_pax_reuse =
+          s.existing_pax_reuse.load(std::memory_order_relaxed),
+      .rebuilt_rows = s.rebuilt_rows.load(std::memory_order_relaxed),
+      .rebuilt_bytes = s.rebuilt_bytes.load(std::memory_order_relaxed),
+  };
+}
+
+void LSTableStore::ResetFullPaxRebuildTelemetry() noexcept {
+  auto& s = FullPaxRebuildStats();
+  s.rebuild_count.store(0, std::memory_order_relaxed);
+  s.cache_hit_count.store(0, std::memory_order_relaxed);
+  s.existing_pax_reuse.store(0, std::memory_order_relaxed);
+  s.rebuilt_rows.store(0, std::memory_order_relaxed);
+  s.rebuilt_bytes.store(0, std::memory_order_relaxed);
+}
+
 std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
     const Schema& table_schema) const {
   if (full_pax_ready_.load(std::memory_order_acquire)) {
+    if (full_pax_chunk_ != nullptr) {
+      FullPaxRebuildStats().cache_hit_count.fetch_add(
+          1, std::memory_order_relaxed);
+    }
     return full_pax_chunk_;
   }
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr) {
@@ -1116,6 +1159,8 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
   }
   if (pax_chunk != nullptr && pax_chunk->TotalRowCount() == total_rows &&
       loaded_columns.empty() && !has_unsigned_column) {
+    FullPaxRebuildStats().existing_pax_reuse.fetch_add(
+        1, std::memory_order_relaxed);
     return pax_chunk;
   }
   uint64_t max_full_pax_rows = 10000000;
@@ -1128,11 +1173,11 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
       has_unsigned_column) {
     return nullptr;
   }
-  std::lock_guard<std::mutex> lk(full_pax_mutex_);
+  std::scoped_lock lk(full_pax_mutex_);
   if (full_pax_ready_.load(std::memory_order_relaxed)) {
     return full_pax_chunk_;
   }
-  const slot_t col_count = static_cast<slot_t>(table_schema.ColumnCount());
+  const auto col_count = table_schema.ColumnCount();
   if (col_count == 0) {
     full_pax_ready_.store(true, std::memory_order_release);
     return nullptr;
@@ -1249,11 +1294,16 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
       }
     }
     if (static_cast<uint64_t>(row_id) == total_rows) {
+      const uint64_t serialized_bytes = blob.size();
       SortedRun run(std::move(blob), std::move(index),
                     layout_generation.load(std::memory_order_relaxed));
       auto chunk = PaxChunk::BuildFromSortedRun(run, lst_schema, false);
       if (chunk.HasValue()) {
         full_pax_chunk_ = std::make_shared<const PaxChunk>(chunk.MoveValue());
+        auto& s = FullPaxRebuildStats();
+        s.rebuild_count.fetch_add(1, std::memory_order_relaxed);
+        s.rebuilt_rows.fetch_add(total_rows, std::memory_order_relaxed);
+        s.rebuilt_bytes.fetch_add(serialized_bytes, std::memory_order_relaxed);
       }
     }
   } catch (...) {

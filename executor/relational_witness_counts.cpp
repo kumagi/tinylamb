@@ -1746,7 +1746,10 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         if (!lr || !rr || lr->first == rr->first) {
           return std::optional<Relation>{};
         }
-        edges.push_back(JoinEdge{lr->first, lr->second, rr->first, rr->second});
+        edges.push_back(JoinEdge{.a_src = lr->first,
+                                 .a_slot = lr->second,
+                                 .b_src = rr->first,
+                                 .b_slot = rr->second});
         continue;
       }
       if ((be.Left()->Type() == TypeTag::kColumnValue &&
@@ -1765,8 +1768,10 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
                 ValueType::kVarChar) {
           return std::optional<Relation>{};
         }
-        const_filters.push_back(EqConstFilter{
-            cr->first, cr->second, std::string(cv.value.varchar_value)});
+        const_filters.push_back(
+            EqConstFilter{.src = cr->first,
+                          .slot = cr->second,
+                          .val = std::string(cv.value.varchar_value)});
         continue;
       }
       return std::optional<Relation>{};
@@ -2401,12 +2406,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
           cur.all_max = v;
           cur.has_all = true;
         } else {
-          if (v < cur.all_min) {
-            cur.all_min = v;
-          }
-          if (v > cur.all_max) {
-            cur.all_max = v;
-          }
+          cur.all_min = std::min(cur.all_min, v);
+          cur.all_max = std::max(cur.all_max, v);
         }
         if (!(c_lo.has_null && c_lo.IsNull(r)) &&
             !(c_hi.has_null && c_hi.IsNull(r)) &&
@@ -2416,12 +2417,8 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
             cur.late_max = v;
             cur.has_late = true;
           } else {
-            if (v < cur.late_min) {
-              cur.late_min = v;
-            }
-            if (v > cur.late_max) {
-              cur.late_max = v;
-            }
+            cur.late_min = std::min(cur.late_min, v);
+            cur.late_max = std::max(cur.late_max, v);
           }
           ++cur.qual_late_cnt;
         }

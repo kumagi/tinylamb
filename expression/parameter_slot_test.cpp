@@ -330,7 +330,9 @@ TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
     a->SetTrailingArgs({trailing});
     a->SetWhereFilter(where_expr);
     a->SetHaving(AggregateHavingModifier::kMax, ColumnValueExp("h"));
-    a->SetInnerOrderBy({WindowOrderTerm{ColumnValueExp("o"), false, true}});
+    a->SetInnerOrderBy({WindowOrderTerm{.expression = ColumnValueExp("o"),
+                                        .ascending = false,
+                                        .nulls_first = true}});
     a->SetInnerLimit(size_t{3});
     a->SetInnerGroupBy({ColumnValueExp("g")});
     return a;
@@ -349,10 +351,14 @@ TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
     w->function = "SUM";
     w->args = {ColumnValueExp("x")};
     w->partition_by = {ColumnValueExp("p")};
-    w->order_by = {WindowOrderTerm{ColumnValueExp("o"), true, false}};
+    w->order_by = {WindowOrderTerm{.expression = ColumnValueExp("o"),
+                                   .ascending = true,
+                                   .nulls_first = false}};
     w->has_frame = true;
-    w->frame_start = {WindowFrameBoundType::kOffsetPreceding, offset};
-    w->frame_end = {WindowFrameBoundType::kCurrentRow, nullptr};
+    w->frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                      .offset = offset};
+    w->frame_end = {.type = WindowFrameBoundType::kCurrentRow,
+                    .offset = nullptr};
     w->where_filter = ColumnValueExp("f");
     w->respect_nulls = true;
     return Expression(std::move(w));
@@ -424,14 +430,15 @@ TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
   win_with_slot->function = "SUM";
   win_with_slot->args = {slots2.front()};
   win_with_slot->partition_by = {ColumnValueExp("p")};
-  win_with_slot->inner_order_by = {
-      WindowOrderTerm{slots2.front(), true, false}};
-  win_with_slot->order_by = {WindowOrderTerm{slots2.front(), true, false}};
+  win_with_slot->inner_order_by = {WindowOrderTerm{
+      .expression = slots2.front(), .ascending = true, .nulls_first = false}};
+  win_with_slot->order_by = {WindowOrderTerm{
+      .expression = slots2.front(), .ascending = true, .nulls_first = false}};
   win_with_slot->where_filter = slots2.front();
-  win_with_slot->frame_start = {WindowFrameBoundType::kOffsetPreceding,
-                                slots2.front()};
-  win_with_slot->frame_end = {WindowFrameBoundType::kOffsetFollowing,
-                              slots2.front()};
+  win_with_slot->frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                                .offset = slots2.front()};
+  win_with_slot->frame_end = {.type = WindowFrameBoundType::kOffsetFollowing,
+                              .offset = slots2.front()};
   Expression win_expr = std::move(win_with_slot);
   std::vector<Expression> win_slots;
   CollectParameterSlots(&win_expr, &win_slots);

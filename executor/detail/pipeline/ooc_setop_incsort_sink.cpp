@@ -1183,7 +1183,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
           sopts.force_spill = true;
           ready_store = std::make_unique<SpillableStore>(sopts);
           for (Row& rr : ready) {
-            RETURN_IF_FAIL(ready_store->AppendRow(std::move(rr)));
+            RETURN_IF_FAIL(ready_store->AppendRow(rr));
           }
           RETURN_IF_FAIL(ready_store->Seal());
           RETURN_IF_FAIL(ready_store->ResetCursor());

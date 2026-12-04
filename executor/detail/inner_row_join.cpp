@@ -157,7 +157,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
         RETURN_IF_FAIL(right.EnsureRowsMaterialized());
       }
       const size_t nleft = left.rows.size();
-      const size_t nw = std::min<size_t>(
+      const auto nw = std::min<size_t>(
           {size_t{8},
            QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
            std::max<size_t>(size_t{1}, nleft / 32)});

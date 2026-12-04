@@ -61,7 +61,7 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
       database_files::RemoveCompanionStorageFiles(name);
       database_files::RemoveWalSegmentFiles(name + ".log");
     }
-  } cleanup_guard{db_name, db};
+  } cleanup_guard{.name = db_name, .db_ref = db};
 
   auto db_or = Database::Create(db_name);
   if (!db_or.HasValue()) {

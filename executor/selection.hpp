@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "executor/selection_vector.hpp"
@@ -44,6 +45,9 @@ class Selection : public ExecutorBase {
   ~Selection() override = default;
 
   void AppendSelected(const DataChunk& input, DataChunk* destination);
+  void AppendSelectedProjected(const DataChunk& input,
+                               std::span<const size_t> projected_cols,
+                               DataChunk* destination);
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
 
@@ -52,8 +56,12 @@ class Selection : public ExecutorBase {
                   bool leading_indent = false) const;
   [[nodiscard]] size_t SkippedBatches() const { return skipped_batches_; }
   [[nodiscard]] size_t JitBatches() const { return jit_batches_; }
+  [[nodiscard]] size_t SimdBatches() const { return simd_batches_; }
 
  private:
+  void AppendSelectedImpl(const DataChunk& input,
+                          std::span<const size_t> projected_cols,
+                          bool use_projection, DataChunk* destination);
   Expression exp_;
   // Top-level conjuncts of `exp_`, kept so the row-wise fallback can apply
   // commutative WHERE semantics (executor/detail/scan_filter.hpp) when the
@@ -81,6 +89,7 @@ class Selection : public ExecutorBase {
   };
   SimdIntFilter simd_filter_;
   size_t jit_batches_{0};
+  size_t simd_batches_{0};
   size_t jit_threshold_rows_;
   size_t rows_seen_{0};
   size_t rows_selected_{0};

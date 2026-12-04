@@ -192,8 +192,9 @@ Status Relation::EnsureRowsMaterializedChecked() {
     }
   }
   const size_t avg_row = sampled_rows > 0 ? (sampled_bytes / sampled_rows) : 0;
-  const size_t budget_cap =
-      avg_row > 512 ? kMaxResidentRelationBytes : MaxResidentRelationBytes();
+  const size_t budget_cap = (avg_row > 512 && !HasAmpleMemoryBudget())
+                                ? kMaxResidentRelationBytes
+                                : MaxResidentRelationBytes();
   const size_t effective_cap =
       std::min(budget_cap, QueryMemoryBudget::Global().Remaining());
   if (avg_row > 0 && columnar->total_rows > effective_cap / avg_row) {

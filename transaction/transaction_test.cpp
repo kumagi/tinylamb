@@ -264,7 +264,8 @@ TEST_F(TransactionTest, RuntimeStatsReportsGaugesForLongUptime) {
   const RowPosition row(7, 1);
   Transaction publisher = tm_->Begin();
   ASSERT_TRUE(publisher.AddWriteSet(row, "before"));
-  publisher.RegisterVersionWrite(row, "before", "after");
+  EXPECT_EQ(publisher.RegisterVersionWrite(row, "before", "after"),
+            Status::kSuccess);
   ASSERT_EQ(publisher.PreCommit(), Status::kSuccess);
 
   Transaction writer = tm_->Begin();
@@ -391,7 +392,8 @@ TEST_F(TransactionTest, MvccVisibilityChain) {
   // Act 1 -- writer 1 publishes version "v1"
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "v1");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "v1"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   ASSERT_SUCCESS(writer.CommitWait());
 
@@ -404,7 +406,7 @@ TEST_F(TransactionTest, MvccVisibilityChain) {
     // open
     Transaction writer2 = tm_->Begin();
     ASSERT_TRUE(writer2.AddWriteSet(rp));
-    writer2.RegisterVersionWrite(rp, "v1", "v2");
+    EXPECT_EQ(writer2.RegisterVersionWrite(rp, "v1", "v2"), Status::kSuccess);
 
     // Assert 2 -- committed v1 stays visible; pending writes are not a plan
     // gate
@@ -428,7 +430,8 @@ TEST_F(TransactionTest, ReadVersionDeleteVisibleAsNotExists) {
   const RowPosition rp(9, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, "v", std::nullopt);
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, "v", std::nullopt),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   ASSERT_SUCCESS(writer.CommitWait());
 
@@ -463,7 +466,8 @@ TEST_F(TransactionTest, GcDropsRedundantLatestVersionBeforeDeleteIntentRead) {
   {
     Transaction writer = tm_->Begin();
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(rp, std::nullopt, "physical");
+    EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "physical"),
+              Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
     ASSERT_SUCCESS(writer.CommitWait());
   }
@@ -493,7 +497,7 @@ TEST_F(TransactionTest, MvccWriteIntentCanFollowACommittedWriter) {
   Transaction concurrent = tm_->Begin();
   ASSERT_TRUE(first.AddWriteSet(rp));
   EXPECT_FALSE(concurrent.AddWriteSet(rp));
-  first.RegisterVersionWrite(rp, "old", "new");
+  EXPECT_EQ(first.RegisterVersionWrite(rp, "old", "new"), Status::kSuccess);
   ASSERT_EQ(first.PreCommit(), Status::kSuccess);
 
   // Strict write locking lets the concurrently-started transaction proceed
@@ -666,7 +670,8 @@ TEST_F(TransactionTest, CancelStagedVersionReleasesPayloadAccounting) {
   const uint64_t baseline = tm_->RuntimeStats().version_payload_resident_bytes;
   Transaction txn = tm_->Begin();
   ASSERT_TRUE(txn.AddWriteSet(rp));
-  txn.RegisterVersionWrite(rp, std::nullopt, "staged-payload-value");
+  EXPECT_EQ(txn.RegisterVersionWrite(rp, std::nullopt, "staged-payload-value"),
+            Status::kSuccess);
   const uint64_t staged = tm_->RuntimeStats().version_payload_resident_bytes;
   ASSERT_GT(staged, baseline);
 
@@ -681,7 +686,8 @@ TEST_F(TransactionTest, CrossWorkerReadSeesOwnUncommittedWrite) {
   const RowPosition rp(31, 1);
   Transaction txn = tm_->Begin();
   ASSERT_TRUE(txn.AddWriteSet(rp));
-  txn.RegisterVersionWrite(rp, std::nullopt, "pending");
+  EXPECT_EQ(txn.RegisterVersionWrite(rp, std::nullopt, "pending"),
+            Status::kSuccess);
   EXPECT_EQ(txn.WriteEpoch(), 1U);
 
   // Act -- worker B (a different thread under the SAME transaction) re-reads
@@ -704,9 +710,9 @@ TEST_F(TransactionTest, WriteEpochBumpsPerVersionWrite) {
   Transaction txn = tm_->Begin();
   ASSERT_TRUE(txn.AddWriteSet(rp));
   const uint64_t before = txn.WriteEpoch();
-  txn.RegisterVersionWrite(rp, std::nullopt, "a");
+  EXPECT_EQ(txn.RegisterVersionWrite(rp, std::nullopt, "a"), Status::kSuccess);
   EXPECT_EQ(txn.WriteEpoch(), before + 1);
-  txn.RegisterVersionWrite(rp, "a", "b");
+  EXPECT_EQ(txn.RegisterVersionWrite(rp, "a", "b"), Status::kSuccess);
   EXPECT_EQ(txn.WriteEpoch(), before + 2);
 
   // A same-thread read after the writes observes the newest pending value.
@@ -720,7 +726,8 @@ TEST_F(TransactionTest, ReadOnlyCacheHitServesStableSnapshot) {
   const RowPosition rp(34, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "v1");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "v1"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   ASSERT_SUCCESS(writer.CommitWait());
 
@@ -736,7 +743,7 @@ TEST_F(TransactionTest, ReadOnlyCacheHitServesStableSnapshot) {
   {
     Transaction writer2 = tm_->Begin();
     ASSERT_TRUE(writer2.AddWriteSet(rp));
-    writer2.RegisterVersionWrite(rp, "v1", "v2");
+    EXPECT_EQ(writer2.RegisterVersionWrite(rp, "v1", "v2"), Status::kSuccess);
     ASSERT_EQ(writer2.PreCommit(), Status::kSuccess);
     ASSERT_SUCCESS(writer2.CommitWait());
   }
@@ -748,7 +755,8 @@ TEST_F(TransactionTest, PreCommitLoggerFailureLeavesAbortedNotHalfCommitted) {
   const RowPosition rp(33, 1);
   Transaction txn = tm_->Begin();
   ASSERT_TRUE(txn.AddWriteSet(rp));
-  txn.RegisterVersionWrite(rp, std::nullopt, "doomed");
+  EXPECT_EQ(txn.RegisterVersionWrite(rp, std::nullopt, "doomed"),
+            Status::kSuccess);
 
   // Point the WAL fd at /dev/full so the commit record can never persist and
   // WaitForDurable must surface a write error.
@@ -786,7 +794,8 @@ TEST(TransactionManagerTest, AbortedWriteIsNotVisibleToLaterReaders) {
     const RowPosition rp(1, 1);
     Transaction writer = tm.Begin();
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(rp, std::nullopt, "ghost");
+    EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "ghost"),
+              Status::kSuccess);
     ASSERT_SUCCESS(writer.Abort());
     ASSERT_TRUE(writer.IsFinished());
 
@@ -820,7 +829,8 @@ TEST(TransactionManagerTest, ReaderSeesRowWhileWriterHoldsUnstagedIntent) {
     // Seed a committed base version the way RegisterVersionWrite does.
     Transaction seeder = tm.Begin();
     ASSERT_TRUE(seeder.AddWriteSet(rp));
-    seeder.RegisterVersionWrite(rp, std::nullopt, "old");
+    EXPECT_EQ(seeder.RegisterVersionWrite(rp, std::nullopt, "old"),
+              Status::kSuccess);
     ASSERT_EQ(seeder.PreCommit(), Status::kSuccess);
 
     // A writer reserves its intent but has not staged a value yet.
@@ -858,7 +868,8 @@ TEST(TransactionManagerTest, AbortAfterPreCommitIsNoOp) {
     const RowPosition rp(3, 1);
     Transaction writer = tm.Begin();
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(rp, std::nullopt, "committed-value");
+    EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "committed-value"),
+              Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
     ASSERT_TRUE(writer.IsFinished());
 
@@ -898,7 +909,8 @@ TEST_F(TransactionTest, ConcurrentExplicitGcPreservesPinnedVersions) {
     for (uint64_t i = 0; i < kRows; ++i) {
       const RowPosition position(i + 100, 0);
       ASSERT_TRUE(writer.AddWriteSet(position, "before"));
-      writer.RegisterVersionWrite(position, "before", "after");
+      EXPECT_EQ(writer.RegisterVersionWrite(position, "before", "after"),
+                Status::kSuccess);
     }
     ASSERT_SUCCESS(writer.PreCommit());
     ASSERT_SUCCESS(writer.CommitWait());
@@ -933,7 +945,8 @@ TEST_F(TransactionTest, GcFinishesRotatingSweepWithoutAnotherWrite) {
     for (uint64_t i = 0; i < kRows; ++i) {
       const RowPosition position(i + 100, 0);
       ASSERT_TRUE(writer.AddWriteSet(position, "before"));
-      writer.RegisterVersionWrite(position, "before", "after");
+      EXPECT_EQ(writer.RegisterVersionWrite(position, "before", "after"),
+                Status::kSuccess);
     }
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   }
@@ -953,7 +966,8 @@ TEST_F(TransactionTest,
   {
     auto writer = tm_->Begin();
     ASSERT_TRUE(writer.AddWriteSet(position, "before"));
-    writer.RegisterVersionWrite(position, "before", "after");
+    EXPECT_EQ(writer.RegisterVersionWrite(position, "before", "after"),
+              Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   }
   // Let the first GC pass observe the pin and drain its writable-commit
@@ -983,7 +997,8 @@ TEST_F(TransactionTest, GcRearmsForSuccessiveQuietBursts) {
       rows.push_back(position);
       auto writer = tm_->Begin();
       ASSERT_TRUE(writer.AddWriteSet(position, "before"));
-      writer.RegisterVersionWrite(position, "before", "after");
+      EXPECT_EQ(writer.RegisterVersionWrite(position, "before", "after"),
+                Status::kSuccess);
       ASSERT_SUCCESS(writer.PreCommit());
     }
     for (const auto& position : rows) {
@@ -1283,7 +1298,8 @@ TEST_F(TransactionP6aTest,
     Transaction writer = tm_->Begin();
     for (size_t i = 0; i < kRows; ++i) {
       ASSERT_TRUE(writer.AddWriteSet(positions[i], "before"));
-      writer.RegisterVersionWrite(positions[i], "before", "after");
+      EXPECT_EQ(writer.RegisterVersionWrite(positions[i], "before", "after"),
+                Status::kSuccess);
     }
     EXPECT_TRUE(writer.IsWriteSetDiskSpilled());
     // Re-checking existing and missing entries in spilled mode is exact.
@@ -1315,7 +1331,8 @@ TEST_F(TransactionP6aTest,
     Transaction aborted = tm_->Begin();
     for (size_t i = 0; i < kRows; ++i) {
       ASSERT_TRUE(aborted.AddWriteSet(positions[i], "after"));
-      aborted.RegisterVersionWrite(positions[i], "after", "aborted");
+      EXPECT_EQ(aborted.RegisterVersionWrite(positions[i], "after", "aborted"),
+                Status::kSuccess);
     }
     EXPECT_TRUE(aborted.IsWriteSetDiskSpilled());
     ASSERT_SUCCESS(aborted.Abort());
@@ -1353,7 +1370,8 @@ TEST_F(TransactionP6aTest, ConcurrentVersionSpillPreservesCommittedPayloads) {
       for (size_t i = 0; i < kRows; ++i) {
         const RowPosition rp(first_page + i, 0);
         ASSERT_TRUE(txn.AddWriteSet(rp, before));
-        txn.RegisterVersionWrite(rp, before, after);
+        EXPECT_EQ(txn.RegisterVersionWrite(rp, before, after),
+                  Status::kSuccess);
       }
       ASSERT_SUCCESS(txn.PreCommit());
     };
@@ -1395,7 +1413,7 @@ TEST_F(TransactionP6aTest, ColdMvccVersionPayloadsSpillAndReadAcrossSnapshots) {
       const std::string v0 = make_payload('A', static_cast<int>(i));
       const std::string v1 = make_payload('B', static_cast<int>(i));
       ASSERT_TRUE(t.AddWriteSet(rps[i], v0));
-      t.RegisterVersionWrite(rps[i], v0, v1);
+      EXPECT_EQ(t.RegisterVersionWrite(rps[i], v0, v1), Status::kSuccess);
     }
     ASSERT_SUCCESS(t.PreCommit());
   }
@@ -1410,7 +1428,7 @@ TEST_F(TransactionP6aTest, ColdMvccVersionPayloadsSpillAndReadAcrossSnapshots) {
           make_payload(static_cast<char>(ver - 1), static_cast<int>(i));
       const std::string next = make_payload(ver, static_cast<int>(i));
       ASSERT_TRUE(t.AddWriteSet(rps[i], prev));
-      t.RegisterVersionWrite(rps[i], prev, next);
+      EXPECT_EQ(t.RegisterVersionWrite(rps[i], prev, next), Status::kSuccess);
     }
     ASSERT_SUCCESS(t.PreCommit());
   }
@@ -1463,7 +1481,8 @@ TEST_F(TransactionP6aTest,
       const std::string before = std::string(512, 'X') + std::to_string(i);
       const std::string after = std::string(512, 'Y') + std::to_string(i);
       ASSERT_TRUE(writer.AddWriteSet(rps[i], before));
-      writer.RegisterVersionWrite(rps[i], before, after);
+      EXPECT_EQ(writer.RegisterVersionWrite(rps[i], before, after),
+                Status::kSuccess);
     }
     const TransactionRuntimeStats stats = tm_->RuntimeStats();
     EXPECT_GT(stats.version_spills, 0U);
@@ -1535,7 +1554,7 @@ TEST_F(TransactionP6aTest,
     Transaction w = tm_->Begin();
     const RowPosition rp(500, static_cast<slot_t>(i));
     ASSERT_TRUE(w.AddWriteSet(rp, "v0"));
-    w.RegisterVersionWrite(rp, "v0", "v1");
+    EXPECT_EQ(w.RegisterVersionWrite(rp, "v0", "v1"), Status::kSuccess);
     ASSERT_SUCCESS(w.PreCommit());
   }
   const auto warn_deadline =
@@ -1772,7 +1791,8 @@ TEST_F(TransactionTest, ReadVersionCacheBoundedByBytesForWideRows) {
     const RowPosition rp(900, static_cast<slot_t>(i));
     std::string payload(kPayloadBytes, static_cast<char>('a' + (i % 26)));
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(rp, std::nullopt, payload);
+    EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, payload),
+              Status::kSuccess);
   }
   for (size_t i = 0; i < kRowCount; ++i) {
     const RowPosition rp(900, static_cast<slot_t>(i));

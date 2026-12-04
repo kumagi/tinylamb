@@ -660,7 +660,7 @@ TEST(ProtoTextParseTest, EscapesAbsentTypedDefaultsAndExtensionsCoverBranches) {
   ParseOrDie(R"(s: "a\n\t\r\a\b\f\v\\\'\"\x41\xZZ")", &entries);
   ASSERT_EQ(entries.size(), 1U);
   const Value decoded_s = DecodeProtoTextScalarToken(entries[0].text);
-  EXPECT_NE(decoded_s.AsStringView().find("A"), std::string::npos);
+  EXPECT_NE(decoded_s.AsStringView().find('A'), std::string::npos);
   EXPECT_NE(decoded_s.AsStringView().find("xZZ"), std::string::npos);
 
   for (const char* field :

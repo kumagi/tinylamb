@@ -103,7 +103,7 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     if (distinct_on_.empty() && key_cols_.empty()) {
       if (!seen_.contains(row)) {
         const size_t entry_bytes =
-            EstimateRowBytesFast(row) + sizeof(void*) * 2;
+            EstimateRowBytesFast(row) + (sizeof(void*) * 2);
         if (!charge_.TryAdd(entry_bytes)) {
           FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
                                "DistinctExecutor exceeds query memory budget"));
@@ -145,7 +145,7 @@ size_t DistinctExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       }
       if (!seen_keys_.contains(current_keys)) {
         const size_t entry_bytes =
-            EstimateRowBytesFast(current_keys) + sizeof(void*) * 2;
+            EstimateRowBytesFast(current_keys) + (sizeof(void*) * 2);
         if (!charge_.TryAdd(entry_bytes)) {
           FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
                                "DistinctExecutor exceeds query memory budget"));

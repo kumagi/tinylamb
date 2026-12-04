@@ -17,6 +17,7 @@
 #include "common/platform/time_zone.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -260,7 +261,7 @@ int64_t FloorDiv(int64_t a, int64_t b) noexcept {
 int YearFromUtcSeconds(int64_t utc_sec) noexcept {
   const int64_t z = FloorDiv(utc_sec, 86400) + 719468;
   const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-  const uint64_t doe = static_cast<uint64_t>(z - (era * 146097));
+  const auto doe = static_cast<uint64_t>(z - (era * 146097));
   const uint64_t yoe =
       (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365;
   int64_t y = static_cast<int64_t>(yoe) + (era * 400);
@@ -276,7 +277,7 @@ int YearFromUtcSeconds(int64_t utc_sec) noexcept {
 int64_t DaysFromCivil(int64_t y, unsigned m, unsigned d) noexcept {
   y -= (m <= 2) ? 1 : 0;
   const int64_t era = (y >= 0 ? y : y - 399) / 400;
-  const uint64_t yoe = static_cast<uint64_t>(y - (era * 400));
+  const auto yoe = static_cast<uint64_t>(y - (era * 400));
   const uint64_t doy = (((153 * (m + (m > 2 ? -3 : 9))) + 2) / 5) + d - 1;
   const uint64_t doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
   return (era * 146097) + static_cast<int64_t>(doe) - 719468;
@@ -287,8 +288,8 @@ bool IsLeapYear(int64_t y) noexcept {
 }
 
 unsigned DaysInMonth(int64_t y, unsigned m) noexcept {
-  static constexpr unsigned kDays[12] = {31, 28, 31, 30, 31, 30,
-                                         31, 31, 30, 31, 30, 31};
+  static constexpr std::array<unsigned, 12> kDays = {31, 28, 31, 30, 31, 30,
+                                                     31, 31, 30, 31, 30, 31};
   if (m == 2 && IsLeapYear(y)) {
     return 29;
   }
@@ -719,6 +720,30 @@ bool IsValidZoneName(std::string_view name) noexcept {
   return true;
 }
 
+std::string_view ResolveLegacyZoneAlias(std::string_view name) noexcept {
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 12>
+      kLegacyAliases = {{
+          {"US/Alaska", "America/Anchorage"},
+          {"US/Aleutian", "America/Adak"},
+          {"US/Arizona", "America/Phoenix"},
+          {"US/Central", "America/Chicago"},
+          {"US/East-Indiana", "America/Indiana/Indianapolis"},
+          {"US/Eastern", "America/New_York"},
+          {"US/Hawaii", "Pacific/Honolulu"},
+          {"US/Indiana-Starke", "America/Indiana/Knox"},
+          {"US/Michigan", "America/Detroit"},
+          {"US/Mountain", "America/Denver"},
+          {"US/Pacific", "America/Los_Angeles"},
+          {"US/Samoa", "Pacific/Pago_Pago"},
+      }};
+  for (const auto& [alias, canonical] : kLegacyAliases) {
+    if (name == alias) {
+      return canonical;
+    }
+  }
+  return {};
+}
+
 std::shared_ptr<const TzifZone> LoadTzifZone(std::string_view name) {
   if (!IsValidZoneName(name)) {
     return nullptr;
@@ -728,7 +753,16 @@ std::shared_ptr<const TzifZone> LoadTzifZone(std::string_view name) {
   path.append(name);
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec) || ec) {
-    return nullptr;
+    const std::string_view canonical = ResolveLegacyZoneAlias(name);
+    if (canonical.empty()) {
+      return nullptr;
+    }
+    path = "/usr/share/zoneinfo/";
+    path.append(canonical);
+    ec.clear();
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+      return nullptr;
+    }
   }
   constexpr uintmax_t kMaxTzifBytes = uintmax_t{1} << 20;
   const uintmax_t file_size = std::filesystem::file_size(path, ec);
@@ -780,7 +814,7 @@ std::shared_ptr<const TzifZone> FindTzifZoneCached(std::string_view name) {
       if (unknown.size() >= kMaxUnknownZones) {
         unknown.clear();
       }
-      unknown.emplace(std::string(name));
+      unknown.emplace(name);
     }
     return nullptr;
   }

@@ -855,7 +855,7 @@ std::vector<PlanAlternative> ScanAlternatives(
         if (tag[i] < '0' || tag[i] > '9') {
           valid_len = false;
         } else {
-          rel_len = rel_len * 10 + static_cast<size_t>(tag[i] - '0');
+          rel_len = (rel_len * 10) + static_cast<size_t>(tag[i] - '0');
         }
       }
       if (valid_len && colon1 + 1 + rel_len <= tag.size()) {
@@ -2577,7 +2577,7 @@ std::vector<PlanAlternative> JoinAlternatives(
       const double build_bytes = r_rows * kHashJoinRowBytesEstimate;
       // r_rows can be non-finite (unmeasured/divergent stats) or exceed
       // SIZE_MAX; double->size_t on NaN/inf/>=2^64 is UB, so clamp first.
-      constexpr double kMaxSizeDouble =
+      constexpr auto kMaxSizeDouble =
           static_cast<double>(std::numeric_limits<size_t>::max());
       const size_t clamped_build_bytes =
           (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)

@@ -730,7 +730,7 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(right_store_->Seal());
 
   if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
-    const size_t words =
+    const auto words =
         static_cast<size_t>((right_store_->RowCount() + 63) / 64);
     right_bits_charged_bytes_ = words * sizeof(uint64_t);
     if (grant_cache_.has_value() && right_bits_charged_bytes_ > 0 &&
@@ -1267,7 +1267,7 @@ Status OocCrossJoinProbeSource::Open(PipelineContext* ctx) try {
   }
   if (cross_ctx_->kind == JoinKind::kRightOuter ||
       cross_ctx_->kind == JoinKind::kFullOuter) {
-    const size_t words =
+    const auto words =
         static_cast<size_t>((cross_ctx_->right_store->RowCount() + 63) / 64);
     right_bits_charged_bytes_ = words * sizeof(uint64_t);
     if (grant_cache_.has_value() && right_bits_charged_bytes_ > 0 &&

@@ -164,10 +164,12 @@ uint32_t SelectIntegerRange(const LSTableColumnBlock& col, uint32_t count,
   if (!col.has_null) {
     for (uint32_t r = 0; r < count; ++r) {
       const uint64_t off = static_cast<uint64_t>(cells[r]) - lo_u;
-      if (off <= span_u && ((bits[off >> 6] >> (off & 63)) & 1ULL) != 0)
-          [[unlikely]] {
-        selection[selected++] = r;
-      }
+      const bool in_range = (off <= span_u);
+      const uint64_t safe_off = in_range ? off : 0;
+      const uint64_t hit = static_cast<uint64_t>(in_range) &
+                           ((bits[safe_off >> 6] >> (safe_off & 63)) & 1ULL);
+      selection[selected] = r;
+      selected += static_cast<uint32_t>(hit);
     }
   } else {
     for (uint32_t r = 0; r < count; ++r) {
@@ -854,7 +856,7 @@ bool TryParallelTableScan(
   // threads for each 10k-row outer/inner scan costs more than the selective
   // semi-join itself. Statistics choose scheduling only, never scan bounds.
   constexpr size_t kRowsPerScanWorker = 8192;
-  size_t row_workers = 16;
+  size_t row_workers = 64;
   auto stats = context.GetStats(table.GetSchema().Name());
   if (stats.HasValue() && stats.Value()->Rows() > 0) {
     row_workers =
@@ -1136,9 +1138,13 @@ bool TryParallelTableScan(
 
       // 1) Extract top-level conjunctive predicates.
       for (const auto& sp : scan_filter->simple) {
-        if (sp.column_payload || sp.constant.IsNull()) continue;
+        if (sp.column_payload || sp.constant.IsNull()) {
+          continue;
+        }
         const auto pcol = to_pax_col(sp.column);
-        if (!pcol) continue;
+        if (!pcol) {
+          continue;
+        }
         if (sp.plain_string_payload && sp.op == BinaryOperation::kEquals &&
             sp.constant.type == ValueType::kVarChar &&
             !sp.constant.IsCaseInsensitive()) {
@@ -1153,7 +1159,9 @@ bool TryParallelTableScan(
           continue;
         }
         const auto pcol = to_pax_col(pm.column);
-        if (!pcol) continue;
+        if (!pcol) {
+          continue;
+        }
         std::vector<std::string> vals(pm.string_values->begin(),
                                       pm.string_values->end());
         str_preds.push_back({.col = *pcol, .values = std::move(vals)});
@@ -1180,9 +1188,13 @@ bool TryParallelTableScan(
             slot_t, std::pair<std::optional<double>, std::optional<double>>>
             local_dbl;
         for (const auto& sp : br.simple) {
-          if (sp.column_payload || sp.constant.IsNull()) continue;
+          if (sp.column_payload || sp.constant.IsNull()) {
+            continue;
+          }
           const auto pcol = to_pax_col(sp.column);
-          if (!pcol) continue;
+          if (!pcol) {
+            continue;
+          }
           if (sp.plain_string_payload && sp.op == BinaryOperation::kEquals &&
               sp.constant.type == ValueType::kVarChar &&
               !sp.constant.IsCaseInsensitive()) {
@@ -1209,7 +1221,9 @@ bool TryParallelTableScan(
             continue;
           }
           const auto pcol = to_pax_col(pm.column);
-          if (!pcol) continue;
+          if (!pcol) {
+            continue;
+          }
           auto& s = local_str[*pcol];
           s.insert(pm.string_values->begin(), pm.string_values->end());
         }
@@ -1264,31 +1278,45 @@ bool TryParallelTableScan(
           }
           const auto& cv = static_cast<const ColumnValue&>(*expr);
           const int idx = result_schema.Offset(cv.GetColumnName());
-          if (idx < 0) return std::nullopt;
+          if (idx < 0) {
+            return std::nullopt;
+          }
           const auto pcol = to_pax_col(static_cast<slot_t>(idx));
-          if (!pcol) return std::nullopt;
+          if (!pcol) {
+            return std::nullopt;
+          }
           const slot_t full_c = *pcol - 1;
           return std::make_pair(*pcol, tschema.GetColumn(full_c).Type());
         };
         auto is_byte_eq_string = [](std::string_view s) {
-          if (PlainStringComparable(s)) return true;
+          if (PlainStringComparable(s)) {
+            return true;
+          }
           if (s.empty() ||
               std::isspace(static_cast<unsigned char>(s.front())) != 0 ||
               std::isspace(static_cast<unsigned char>(s.back())) != 0) {
             return false;
           }
-          if (s.front() == '{' || s.front() == '[') return false;
+          if (s.front() == '{' || s.front() == '[') {
+            return false;
+          }
           for (const unsigned char ch : s) {
-            if (std::isdigit(ch) != 0) return false;
+            if (std::isdigit(ch) != 0) {
+              return false;
+            }
           }
           return true;
         };
         auto eval_const = [](const Expression& expr) -> std::optional<Value> {
-          if (expr == nullptr) return std::nullopt;
+          if (expr == nullptr) {
+            return std::nullopt;
+          }
           if (expr->NodeKind() == TypeTag::kConstantValue) {
             const Value& v =
                 static_cast<const ConstantValue&>(*expr).GetValue();
-            if (v.IsNull()) return std::nullopt;
+            if (v.IsNull()) {
+              return std::nullopt;
+            }
             return v;
           }
           if (!expr->TouchedColumns().empty() || ContainsVolatileCall(expr) ||
@@ -1305,7 +1333,9 @@ bool TryParallelTableScan(
                            std::vector<Expression>&)>
             flatten_op = [&](const Expression& e, BinaryOperation op,
                              std::vector<Expression>& out) {
-              if (e == nullptr) return;
+              if (e == nullptr) {
+                return;
+              }
               if (e->NodeKind() == TypeTag::kBinaryExp) {
                 const auto& be = static_cast<const BinaryExpression&>(*e);
                 if (be.Op() == op) {
@@ -1323,7 +1353,9 @@ bool TryParallelTableScan(
           for (const Expression& conj : conjuncts) {
             std::vector<Expression> or_branches;
             flatten_op(conj, BinaryOperation::kOr, or_branches);
-            if (or_branches.empty() || or_branches.size() > 16) continue;
+            if (or_branches.empty() || or_branches.size() > 16) {
+              continue;
+            }
 
             const size_t rnb = or_branches.size();
             std::unordered_map<
@@ -1351,7 +1383,9 @@ bool TryParallelTableScan(
                   local_int;
 
               for (const Expression& atom : atoms) {
-                if (atom == nullptr) continue;
+                if (atom == nullptr) {
+                  continue;
+                }
                 if (atom->NodeKind() == TypeTag::kInExp) {
                   const auto& in_e = static_cast<const InExpression&>(*atom);
                   const auto col_info = resolve_ast_col(in_e.child_);
@@ -1404,7 +1438,9 @@ bool TryParallelTableScan(
                         break;
                     }
                   }
-                  if (!col_info || !cval) continue;
+                  if (!col_info || !cval) {
+                    continue;
+                  }
                   const slot_t pcol = col_info->first;
                   const ValueType vt = col_info->second;
                   if (vt == ValueType::kVarChar &&
@@ -1422,7 +1458,9 @@ bool TryParallelTableScan(
                         (cval->type == ValueType::kDouble)
                             ? cval->value.double_value
                             : static_cast<double>(cval->value.int_value);
-                    if (std::isnan(dv)) continue;
+                    if (std::isnan(dv)) {
+                      continue;
+                    }
                     auto& ld = local_dbl[pcol];
                     if (op == BinaryOperation::kGreaterThan ||
                         op == BinaryOperation::kGreaterThanEquals ||
@@ -1543,9 +1581,15 @@ bool TryParallelTableScan(
           std::vector<slot_t> needed_pcols;
           needed_pcols.reserve(int_preds.size() + dbl_preds.size() +
                                str_preds.size());
-          for (const auto& p : int_preds) needed_pcols.push_back(p.col);
-          for (const auto& p : dbl_preds) needed_pcols.push_back(p.col);
-          for (const auto& p : str_preds) needed_pcols.push_back(p.col);
+          for (const auto& p : int_preds) {
+            needed_pcols.push_back(p.col);
+          }
+          for (const auto& p : dbl_preds) {
+            needed_pcols.push_back(p.col);
+          }
+          for (const auto& p : str_preds) {
+            needed_pcols.push_back(p.col);
+          }
           std::sort(needed_pcols.begin(), needed_pcols.end());
           needed_pcols.erase(
               std::unique(needed_pcols.begin(), needed_pcols.end()),
@@ -1561,13 +1605,15 @@ bool TryParallelTableScan(
             for (size_t bi = 0; bi < nblocks && all_native; ++bi) {
               const auto& blk = lstable_store->blocks[bi];
               block_rows[bi] = blk.row_count;
-              if (blk.row_count == 0) continue;
+              if (blk.row_count == 0) {
+                continue;
+              }
               for (const slot_t pcol : needed_pcols) {
                 if (pcol == 0) {
                   all_native = false;
                   break;
                 }
-                const size_t full_c = static_cast<size_t>(pcol - 1);
+                const auto full_c = static_cast<size_t>(pcol - 1);
                 if (!blk.columns.Contains(full_c)) {
                   all_native = false;
                   break;
@@ -1578,7 +1624,7 @@ bool TryParallelTableScan(
                   all_native = false;
                   break;
                 }
-                auto& ref = grid_cols[bi * stride + pcol];
+                auto& ref = grid_cols[(bi * stride) + pcol];
                 ref.raw_bytes = col.pax_native_bytes;
                 ref.owned_block = col.pax_native.get();
                 ref.has_null = col.has_null;
@@ -1648,7 +1694,9 @@ bool TryParallelTableScan(
             auto mat_worker = [&](size_t wid) {
               const size_t begin = (wid * nsurv) / nmat_workers;
               const size_t end = ((wid + 1) * nsurv) / nmat_workers;
-              if (begin >= end) return;
+              if (begin >= end) {
+                return;
+              }
               auto& out_rows = shard_rows[wid];
               out_rows.reserve(end - begin);
               LSTableStore::LazyBlockScratch scratch;
@@ -1673,7 +1721,9 @@ bool TryParallelTableScan(
                        gi >= block_starts[bi + 1]) {
                   ++bi;
                 }
-                if (bi >= lstable_store->blocks.size()) break;
+                if (bi >= lstable_store->blocks.size()) {
+                  break;
+                }
                 if (cur_blk_idx != bi) {
                   cur_blk = lstable_store->is_block_lazy
                                 ? lstable_store->MaterializeBlockView(
@@ -1681,9 +1731,10 @@ bool TryParallelTableScan(
                                 : &lstable_store->blocks[bi];
                   cur_blk_idx = bi;
                 }
-                if (cur_blk == nullptr) continue;
-                const uint32_t lr =
-                    static_cast<uint32_t>(gi - block_starts[bi]);
+                if (cur_blk == nullptr) {
+                  continue;
+                }
+                const auto lr = static_cast<uint32_t>(gi - block_starts[bi]);
                 if (active_lstable_rf != nullptr &&
                     full_key_column.has_value()) {
                   const auto& kcol = cur_blk->columns[*full_key_column];
@@ -1741,12 +1792,16 @@ bool TryParallelTableScan(
 
             for (size_t w = 0; w < nmat_workers; ++w) {
               if (shard_err[w] != Status::kSuccess) {
-                if (error != nullptr) *error = shard_err[w];
+                if (error != nullptr) {
+                  *error = shard_err[w];
+                }
                 return true;
               }
             }
             size_t total_out = 0;
-            for (const auto& sr : shard_rows) total_out += sr.size();
+            for (const auto& sr : shard_rows) {
+              total_out += sr.size();
+            }
             result->schema = result_schema;
             result->rows.reserve(total_out);
             for (auto& sr : shard_rows) {
@@ -1786,7 +1841,7 @@ bool TryParallelTableScan(
   }
 
   std::vector<Table::ScanMorsel> morsels;
-  constexpr size_t kMaxParallelScanWorkers = 16;
+  constexpr size_t kMaxParallelScanWorkers = 64;
   size_t workers = 1;
   bool zm_pruned = false;
   size_t lstable_blocks_per_morsel = 8;
@@ -1964,8 +2019,9 @@ bool TryParallelTableScan(
         }
       }
     }
+    constexpr size_t kMaxPageScanWorkers = 16;
     workers = std::min<size_t>(
-        {kMaxParallelScanWorkers,
+        {kMaxPageScanWorkers,
          QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
          std::max<size_t>(1, morsels.size()), row_workers});
     if (!prefer_direct_tlcs_stream && !zm_pruned &&
@@ -3729,7 +3785,7 @@ bool TryParallelTableScan(
                     }
                     if (!and_mode) {
                       for (uint32_t wi = 0; wi < nw; ++wi) {
-                        const uint32_t rem = n - wi * 64;
+                        const uint32_t rem = n - (wi * 64);
                         mask_words[wi] =
                             (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
                       }
@@ -3764,9 +3820,11 @@ bool TryParallelTableScan(
                       uint64_t wmask = 0;
                       if (and_mode) {
                         uint64_t prev = mask_words[wi];
-                        if (prev == 0) continue;
+                        if (prev == 0) {
+                          continue;
+                        }
                         while (prev != 0) {
-                          const uint32_t bi =
+                          const auto bi =
                               static_cast<uint32_t>(std::countr_zero(prev));
                           prev &= prev - 1;
                           const uint64_t off =
@@ -3845,7 +3903,7 @@ bool TryParallelTableScan(
                     }
                     if (!and_mode) {
                       for (uint32_t wi = 0; wi < nw; ++wi) {
-                        const uint32_t rem = n - wi * 64;
+                        const uint32_t rem = n - (wi * 64);
                         mask_words[wi] =
                             (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
                       }
@@ -3900,7 +3958,9 @@ bool TryParallelTableScan(
                       uint64_t wmask = 0;
                       if (and_mode) {
                         uint64_t prev = mask_words[wi];
-                        if (prev == 0) continue;
+                        if (prev == 0) {
+                          continue;
+                        }
                         if (prev == ~uint64_t{0} && wlen == 64) {
                           for (uint32_t bi = 0; bi < 64; ++bi) {
                             const uint64_t off =
@@ -3913,7 +3973,7 @@ bool TryParallelTableScan(
                           }
                         } else {
                           while (prev != 0) {
-                            const uint32_t bi =
+                            const auto bi =
                                 static_cast<uint32_t>(std::countr_zero(prev));
                             prev &= prev - 1;
                             const uint64_t off =
@@ -3981,7 +4041,7 @@ bool TryParallelTableScan(
                     }
                     if (!and_mode) {
                       for (uint32_t wi = 0; wi < nw; ++wi) {
-                        const uint32_t rem = n - wi * 64;
+                        const uint32_t rem = n - (wi * 64);
                         mask_words[wi] =
                             (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
                       }
@@ -4003,7 +4063,9 @@ bool TryParallelTableScan(
                   bool any_pass = false;
                   const size_t nent = std::min<size_t>(entries.size(), 255);
                   for (size_t c = 0; c < nent; ++c) {
-                    if (c == LSTableColumnDictionary::kNullCode) continue;
+                    if (c == LSTableColumnDictionary::kNullCode) {
+                      continue;
+                    }
                     if (hit_v(entries[c])) {
                       pass_bits[c >> 6] |= (uint64_t{1} << (c & 63));
                       any_pass = true;
@@ -4022,9 +4084,11 @@ bool TryParallelTableScan(
                     uint64_t wmask = 0;
                     if (and_mode) {
                       uint64_t prev = mask_words[wi];
-                      if (prev == 0) continue;
+                      if (prev == 0) {
+                        continue;
+                      }
                       while (prev != 0) {
-                        const uint32_t bi =
+                        const auto bi =
                             static_cast<uint32_t>(std::countr_zero(prev));
                         prev &= prev - 1;
                         const uint8_t c = dp[rbase + bi];
@@ -4162,7 +4226,9 @@ bool TryParallelTableScan(
                     nwords = (rc + 63) / 64;
                     pax_mask_words.resize(nwords);
                     alive = rc;
-                    if (rc == 0) break;
+                    if (rc == 0) {
+                      break;
+                    }
                   }
                   const RuntimeFilterGroup* ef_rf = tlcs_extra_rfs[ei].second;
                   const int64_t elo = ef_rf->Lo();
@@ -4189,7 +4255,9 @@ bool TryParallelTableScan(
                       nwords = (rc + 63) / 64;
                       pax_mask_words.resize(nwords);
                       alive = rc;
-                      if (rc == 0) break;
+                      if (rc == 0) {
+                        break;
+                      }
                     }
                     ok_jit =
                         eval_col_range(s1_pax_cols[s1_i], merged_peek_preds[pi],
@@ -4216,7 +4284,7 @@ bool TryParallelTableScan(
                         uint64_t word = pax_mask_words[wi];
                         const uint32_t rbase = wi * 64;
                         while (word != 0) {
-                          const uint32_t bit =
+                          const auto bit =
                               static_cast<uint32_t>(std::countr_zero(word));
                           word &= word - 1;
                           sel.push_back(rbase + bit);
@@ -4228,7 +4296,9 @@ bool TryParallelTableScan(
                     bool null_ok = true;
                     auto apply_null_mask = [&](size_t s1_idx) {
                       const auto& mc = s1_pax_cols[s1_idx];
-                      if (!mc.has_null || sel.empty()) return;
+                      if (!mc.has_null || sel.empty()) {
+                        return;
+                      }
                       size_t out_n = 0;
                       if (mc.nulls_bytes.size() == rc) {
                         const uint8_t* np = mc.nulls_bytes.data();
@@ -4456,8 +4526,7 @@ bool TryParallelTableScan(
                   blk1.columns.resize(stage1_cols.size());
                   blk1.cached_columns.assign(stage1_cols.size(), nullptr);
                   bool has_sel = false;
-                  for (size_t ri = 0; ri < stage1_rfs_ordered.size(); ++ri) {
-                    const Stage1RfItem& item = stage1_rfs_ordered[ri];
+                  for (const auto& item : stage1_rfs_ordered) {
                     if (!has_sel) {
                       if (!decode_one_s1(item.s1_idx)) {
                         return;
@@ -6681,11 +6750,24 @@ bool TryParallelTableScan(
               shard_counts[w].out += nrows;
               continue;
             }
+            bool all_extra_rfs_dense_raw =
+                (lstable_extra_rfs.size() <= kMaxFastExtraRfs);
+            if (all_extra_rfs_dense_raw) {
+              for (size_t ei = 0; ei < fast_extra_rf_count; ++ei) {
+                const BlockExtraRf& erf = block_extra_rfs[ei];
+                if (erf.dense_bits == nullptr || !erf.col->HasRawIntCells() ||
+                    erf.hi < erf.lo) {
+                  all_extra_rfs_dense_raw = false;
+                  break;
+                }
+              }
+            }
             if (tuple_filter == nullptr && fast_in_memory_append &&
                 null_tests.empty() && rf_col != nullptr && rf_has_dense &&
                 rf_col->HasRawIntCells() && !rf_col_monotonic &&
-                fast_extra_rf_count == 0 && dict_all_pass && peek_all_pass &&
-                col_cmp_all_pass) {
+                all_extra_rfs_dense_raw && dict_all_pass && peek_all_pass &&
+                col_cmp_all_pass &&
+                (use_columnar_sink || fast_extra_rf_count == 0)) {
               const uint32_t nrows = blk->row_count;
               const int64_t* const rf_cells = rf_col->int_cells.data();
               const auto span_u =
@@ -6704,6 +6786,43 @@ bool TryParallelTableScan(
                   out_n = SelectDenseRuntimeKeys(
                       *rf_col, nrows, *active_lstable_rf,
                       DenseRfBitsAllSet(*active_lstable_rf), out_sel);
+                }
+                for (size_t ei = 0; ei < fast_extra_rf_count && out_n > 0;
+                     ++ei) {
+                  const BlockExtraRf& erf = block_extra_rfs[ei];
+                  const int64_t* __restrict__ ecells =
+                      erf.col->int_cells.data();
+                  const uint64_t* __restrict__ ebits = erf.dense_bits;
+                  const auto elo_u = static_cast<uint64_t>(erf.lo);
+                  const uint64_t espan_u =
+                      static_cast<uint64_t>(erf.hi) - elo_u;
+                  size_t refined = 0;
+                  if (!erf.has_null) {
+                    for (size_t i = 0; i < out_n; ++i) {
+                      const uint32_t r = out_sel[i];
+                      const uint64_t off =
+                          static_cast<uint64_t>(ecells[r]) - elo_u;
+                      const bool in_range = (off <= espan_u);
+                      const uint64_t safe_off = in_range ? off : 0;
+                      const uint64_t hit =
+                          static_cast<uint64_t>(in_range) &
+                          ((ebits[safe_off >> 6] >> (safe_off & 63)) & 1ULL);
+                      out_sel[refined] = r;
+                      refined += static_cast<size_t>(hit);
+                    }
+                  } else {
+                    for (size_t i = 0; i < out_n; ++i) {
+                      const uint32_t r = out_sel[i];
+                      const uint64_t off =
+                          static_cast<uint64_t>(ecells[r]) - elo_u;
+                      if (off <= espan_u &&
+                          ((ebits[off >> 6] >> (off & 63)) & 1ULL) != 0 &&
+                          !erf.col->IsNull(r)) {
+                        out_sel[refined++] = r;
+                      }
+                    }
+                  }
+                  out_n = refined;
                 }
                 sel_buf.resize(out_n);
                 matched_in_blk = static_cast<uint32_t>(sel_buf.size());

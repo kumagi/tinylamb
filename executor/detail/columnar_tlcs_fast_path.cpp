@@ -72,9 +72,13 @@ namespace {
 // `max_span` or `hi < lo`.
 bool TryInclusiveSpan(int64_t lo, int64_t hi, uint64_t max_span,
                       uint64_t* out_span) {
-  if (hi < lo || max_span == 0) return false;
+  if (hi < lo || max_span == 0) {
+    return false;
+  }
   const uint64_t diff = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
-  if (diff >= max_span) return false;
+  if (diff >= max_span) {
+    return false;
+  }
   *out_span = diff + 1ULL;
   return true;
 }
@@ -909,12 +913,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         }
         const auto& grp = *grp_or.Value();
         for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
-          const uint32_t bidx = g * dg_size + bi;
-          if (bidx >= nblocks) break;
+          const uint32_t bidx = (g * dg_size) + bi;
+          if (bidx >= nblocks) {
+            break;
+          }
           const auto& blk = grp.blocks[bi];
-          if (blk.row_count == 0) continue;
+          if (blk.row_count == 0) {
+            continue;
+          }
           const auto& cm = blk.columns[full_col];
-          if (cm.encoding == TlcsColumnEncoding::kConstNull) continue;
+          if (cm.encoding == TlcsColumnEncoding::kConstNull) {
+            continue;
+          }
           if (!cm.has_min_max || cm.is_unsigned) {
             stats_ok = false;
             break;
@@ -932,7 +942,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       if (stats_ok && span_ok) {
         int64_t distinct_cnt = 0;
         if (any_non_null && !non_null_blocks.empty()) {
-          const size_t n_words = static_cast<size_t>((span + 63ULL) >> 6U);
+          const auto n_words = static_cast<size_t>((span + 63ULL) >> 6U);
           const size_t n_workers = std::max<size_t>(
               1, std::min<size_t>({QueryParallelWorkerLimit(
                                        std::thread::hardware_concurrency()),
@@ -979,7 +989,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             }
           }));
           for (const Status& st : worker_st) {
-            if (st != Status::kSuccess) return st;
+            if (st != Status::kSuccess) {
+              return st;
+            }
           }
           auto& merged = worker_bits[0];
           for (size_t w = 1; w < n_workers; ++w) {
@@ -1081,7 +1093,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           binds_ok = false;
           break;
         }
-        ord_items.push_back(DenseOrdItem{b, !oi.ascending});
+        ord_items.push_back(DenseOrdItem{.bind = b, .desc = !oi.ascending});
       }
     }
     if (binds_ok) {
@@ -1107,10 +1119,14 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         }
         const auto& grp = *grp_or.Value();
         for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
-          const uint32_t bidx = g * dg_size + bi;
-          if (bidx >= nblocks) break;
+          const uint32_t bidx = (g * dg_size) + bi;
+          if (bidx >= nblocks) {
+            break;
+          }
           const auto& blk = grp.blocks[bi];
-          if (blk.row_count == 0) continue;
+          if (blk.row_count == 0) {
+            continue;
+          }
           const auto& km = blk.columns[key_col];
           const auto& dm = blk.columns[dist_col];
           if (km.has_null || km.encoding == TlcsColumnEncoding::kConstNull ||
@@ -1185,14 +1201,14 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               const int64_t* dvals = dc.int_cells.data();
               if (n_words == 0) {
                 for (size_t r = 0; r < nrows; ++r) {
-                  const size_t koff =
+                  const auto koff =
                       static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                           static_cast<uint64_t>(k_min));
                   seen[koff] = 1U;
                 }
               } else if (!dc.has_null || dc.nulls.empty()) {
                 for (size_t r = 0; r < nrows; ++r) {
-                  const size_t koff =
+                  const auto koff =
                       static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                           static_cast<uint64_t>(k_min));
                   seen[koff] = 1U;
@@ -1207,7 +1223,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               } else {
                 const uint8_t* dn = dc.nulls.data();
                 for (size_t r = 0; r < nrows; ++r) {
-                  const size_t koff =
+                  const auto koff =
                       static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                           static_cast<uint64_t>(k_min));
                   seen[koff] = 1U;
@@ -1225,7 +1241,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             }
           }));
           for (const Status& st : worker_st) {
-            if (st != Status::kSuccess) return st;
+            if (st != Status::kSuccess) {
+              return st;
+            }
           }
           std::vector<size_t> present_koffs;
           present_koffs.reserve(static_cast<size_t>(k_span));
@@ -1237,7 +1255,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 break;
               }
             }
-            if (any_w) present_koffs.push_back(k);
+            if (any_w) {
+              present_koffs.push_back(k);
+            }
           }
           struct GroupOut {
             int64_t key{0};
@@ -1410,7 +1430,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             binds_ok = false;
             break;
           }
-          ord_items.push_back(DictOrdItem{b, !oi.ascending});
+          ord_items.push_back(DictOrdItem{.bind = b, .desc = !oi.ascending});
         }
       }
       if (binds_ok) {
@@ -1436,14 +1456,20 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           }
           const auto& grp = *grp_or.Value();
           for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
-            const uint32_t bidx = g * dg_size + bi;
-            if (bidx >= nblocks) break;
+            const uint32_t bidx = (g * dg_size) + bi;
+            if (bidx >= nblocks) {
+              break;
+            }
             const auto& blk = grp.blocks[bi];
-            if (blk.row_count == 0) continue;
+            if (blk.row_count == 0) {
+              continue;
+            }
             const auto& km = blk.columns[key_col];
             const auto& dm = blk.columns[dist_col];
             if (km.encoding == TlcsColumnEncoding::kConstNull) {
-              if (has_excl) continue;
+              if (has_excl) {
+                continue;
+              }
               stats_ok = false;
               break;
             }
@@ -1482,7 +1508,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                                          std::thread::hardware_concurrency()),
                                      active_blocks.size(), size_t{16}}));
             std::vector<std::array<uint8_t, 256>> worker_seen(n_workers);
-            for (auto& ws : worker_seen) ws.fill(0U);
+            for (auto& ws : worker_seen) {
+              ws.fill(0U);
+            }
             std::vector<Status> worker_st(n_workers, Status::kSuccess);
             std::atomic<bool> dict_bail{false};
             std::atomic<size_t> next_idx{0};
@@ -1538,7 +1566,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               }
             }));
             for (const Status& st : worker_st) {
-              if (st != Status::kSuccess) return st;
+              if (st != Status::kSuccess) {
+                return st;
+              }
             }
             if (!dict_bail.load(std::memory_order_acquire)) {
               struct DictGroupOut {
@@ -1555,7 +1585,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                     break;
                   }
                 }
-                if (!any_w) continue;
+                if (!any_w) {
+                  continue;
+                }
                 uint64_t pop = 0;
                 if (n_words > 0) {
                   const uint64_t* wp = shared_bits.data() + (c * n_words);
@@ -1563,8 +1595,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                     pop += static_cast<uint64_t>(std::popcount(wp[wi]));
                   }
                 }
-                groups.push_back(DictGroupOut{gdict.StringEntryAt(c),
-                                              static_cast<int64_t>(pop)});
+                groups.push_back(
+                    DictGroupOut{.key = gdict.StringEntryAt(c),
+                                 .cnt = static_cast<int64_t>(pop)});
               }
               if (!ord_items.empty()) {
                 std::sort(
@@ -1636,9 +1669,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       stmt.SelectList().size() <= 6) {
     bool aggs_ok = true;
     for (const ColAggSpec& as : agg_specs) {
-      if (as.kind != ColAggKind::kSumDouble &&
-          as.kind != ColAggKind::kAvgDouble &&
-          as.kind != ColAggKind::kCountStar) {
+      if (as.double_arith != nullptr || (as.kind != ColAggKind::kSumDouble &&
+                                         as.kind != ColAggKind::kAvgDouble &&
+                                         as.kind != ColAggKind::kCountStar)) {
         aggs_ok = false;
         break;
       }
@@ -1739,7 +1772,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             binds_ok = false;
             break;
           }
-          ord_items.push_back(DenseDblOrd{b, !oi.ascending});
+          ord_items.push_back(DenseDblOrd{.bind = b, .desc = !oi.ascending});
         }
       }
       if (binds_ok) {
@@ -1763,16 +1796,24 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           }
           const auto& grp = *grp_or.Value();
           for (uint32_t bi = 0; bi < grp.blocks.size(); ++bi) {
-            const uint32_t bidx = g * dg_size + bi;
-            if (bidx >= nblocks) break;
+            const uint32_t bidx = (g * dg_size) + bi;
+            if (bidx >= nblocks) {
+              break;
+            }
             const auto& blk = grp.blocks[bi];
-            if (blk.row_count == 0) continue;
+            if (blk.row_count == 0) {
+              continue;
+            }
             bool blk_all_pass = true;
             if (has_eq_pred) {
               const auto& fm = blk.columns[flt_col];
-              if (fm.encoding == TlcsColumnEncoding::kConstNull) continue;
+              if (fm.encoding == TlcsColumnEncoding::kConstNull) {
+                continue;
+              }
               if (fm.has_min_max && !fm.is_unsigned) {
-                if (flt_val < fm.min_int || flt_val > fm.max_int) continue;
+                if (flt_val < fm.min_int || flt_val > fm.max_int) {
+                  continue;
+                }
                 blk_all_pass = (!fm.has_null && fm.min_int == flt_val &&
                                 fm.max_int == flt_val);
               } else {
@@ -1787,13 +1828,13 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             }
             k_min = std::min(k_min, km.min_int);
             k_max = std::max(k_max, km.max_int);
-            tasks.push_back(BlkTask{bidx, blk_all_pass});
+            tasks.push_back(BlkTask{.bidx = bidx, .all_pass = blk_all_pass});
           }
         }
         uint64_t k_span = 0;
         if (stats_ok && !tasks.empty() &&
             TryInclusiveSpan(k_min, k_max, 4096ULL, &k_span)) {
-          const size_t ks = static_cast<size_t>(k_span);
+          const auto ks = static_cast<size_t>(k_span);
           const size_t n_workers = std::max<size_t>(
               1, std::min<size_t>({QueryParallelWorkerLimit(
                                        std::thread::hardware_concurrency()),
@@ -1811,7 +1852,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
           std::vector<slot_t> cols_all{key_col};
           std::array<size_t, 4> agg_col_pos{0, 0, 0, 0};
           for (size_t a = 0; a < naggs; ++a) {
-            if (agg_specs[a].kind == ColAggKind::kCountStar) continue;
+            if (agg_specs[a].kind == ColAggKind::kCountStar) {
+              continue;
+            }
             const slot_t ac = agg_specs[a].full_col;
             auto it = std::ranges::find(cols_all, ac);
             if (it == cols_all.end()) {
@@ -1878,7 +1921,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   double* s1 = wa.sums[1].data();
                   int64_t* c1 = wa.cnts[1].data();
                   for (size_t r = 0; r < nrows; ++r) {
-                    const size_t koff =
+                    const auto koff =
                         static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                             static_cast<uint64_t>(k_min));
                     seen[koff] = 1U;
@@ -1889,7 +1932,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   }
                 } else {
                   for (size_t r = 0; r < nrows; ++r) {
-                    const size_t koff =
+                    const auto koff =
                         static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                             static_cast<uint64_t>(k_min));
                     seen[koff] = 1U;
@@ -1919,7 +1962,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   if ((fn != nullptr && fn[r] != 0U) || fvals[r] != flt_val) {
                     continue;
                   }
-                  const size_t koff =
+                  const auto koff =
                       static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                           static_cast<uint64_t>(k_min));
                   seen[koff] = 1U;
@@ -1942,7 +1985,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             }
           }));
           for (const Status& st : worker_st) {
-            if (st != Status::kSuccess) return st;
+            if (st != Status::kSuccess) {
+              return st;
+            }
           }
           struct DenseDblRow {
             int64_t key{0};
@@ -1958,7 +2003,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 break;
               }
             }
-            if (!any_w) continue;
+            if (!any_w) {
+              continue;
+            }
             DenseDblRow row;
             row.key = k_min + static_cast<int64_t>(k);
             for (size_t a = 0; a < naggs; ++a) {
@@ -1972,6 +2019,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 row.agg_vals[a] = Value(c);
               } else if (c == 0) {
                 row.agg_vals[a] = Value();
+              } else if (!std::isfinite(s)) {
+                // Fall back to the generic path to distinguish finite-input
+                // overflow (raises Status::kIsInfinity) from infinity inputs.
+                return std::optional<Relation>{};
               } else if (agg_specs[a].kind == ColAggKind::kAvgDouble) {
                 row.agg_vals[a] = Value(s / static_cast<double>(c));
               } else {
@@ -6111,7 +6162,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 }
                 const auto& cm =
                     grp_or.Value()->blocks[bidx % dg_sz_p2].columns[dcol];
-                if (cm.encoding == TlcsColumnEncoding::kConstNull) continue;
+                if (cm.encoding == TlcsColumnEncoding::kConstNull) {
+                  continue;
+                }
                 if (!cm.has_min_max || cm.is_unsigned) {
                   d_ok = false;
                   break;
@@ -6124,7 +6177,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
               if (d_ok && d_any &&
                   TryInclusiveSpan(dense_d_min, d_max, 8ULL * 1024ULL * 1024ULL,
                                    &d_span)) {
-                const size_t nw = static_cast<size_t>((d_span + 63ULL) >> 6U);
+                const auto nw = static_cast<size_t>((d_span + 63ULL) >> 6U);
                 const uint64_t tot_b = static_cast<uint64_t>(n_win) *
                                        static_cast<uint64_t>(nw) * 8ULL;
                 if (tot_b <= 32ULL * 1024ULL * 1024ULL &&

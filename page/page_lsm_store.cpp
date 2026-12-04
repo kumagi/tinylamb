@@ -891,9 +891,8 @@ Status MergeLsmSourcesToFd(
   while (!pq.empty()) {
     const size_t winner_src = pq.top().source_id;
     pq.pop();
-    LsmRunEntry winner_entry = winner_src == mem_source_id
-                                   ? std::move(mem_cur)
-                                   : cursors[winner_src].Current();
+    LsmRunEntry winner_entry =
+        winner_src == mem_source_id ? mem_cur : cursors[winner_src].Current();
     // Drain all older duplicates for the same key and advance their cursors
     // (all losers have source_id < winner_src <= mem_source_id).
     while (!pq.empty() && pq.top().key == winner_entry.key) {

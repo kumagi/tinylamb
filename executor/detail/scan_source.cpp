@@ -537,8 +537,7 @@ StatusOr<bool> TrySelectiveIndexSource(
     std::vector<Value> cand_end;
     double fraction = 1.0;
     bool has_bound = false;
-    for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
-      const slot_t key_col = index.sc_.key_[k];
+    for (unsigned short key_col : index.sc_.key_) {
       const Column& col_def = schema.GetColumn(key_col);
       if (col_def.IsUnsigned() ||
           (col_def.Type() != ValueType::kInt64 &&
@@ -782,12 +781,10 @@ StatusOr<bool> TrySelectiveIndexSource(
     const bool all_same_page = std::ranges::all_of(
         rows,
         [&](const SourceRow& r) { return r.position.page_id == first_page; });
-    if (all_same_page || rows.size() <= 64) {
+    if (all_same_page) {
       std::stable_sort(rows.begin(), rows.end(),
                        [](const auto& a, const auto& b) {
-                         return a.position.page_id != b.position.page_id
-                                    ? a.position.page_id < b.position.page_id
-                                    : a.position.slot < b.position.slot;
+                         return a.position.slot < b.position.slot;
                        });
     } else {
       std::unordered_map<page_id_t, size_t> page_order;
@@ -873,8 +870,7 @@ bool HasSelectiveIndexRange(TransactionContext& context, const Table& table,
     }
     double fraction = 1.0;
     bool has_bound = false;
-    for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
-      const slot_t key_col = index.sc_.key_[k];
+    for (unsigned short key_col : index.sc_.key_) {
       const Column& col_def = schema.GetColumn(key_col);
       if (col_def.IsUnsigned() ||
           (col_def.Type() != ValueType::kInt64 &&
@@ -926,8 +922,8 @@ bool HasSelectiveIndexRange(TransactionContext& context, const Table& table,
         break;
       }
       fraction *= std::clamp(col_frac, 0.0, 1.0);
-      if (!(lower && upper &&
-            lower->value.int_value == upper->value.int_value)) {
+      if (!lower || !upper ||
+          lower->value.int_value != upper->value.int_value) {
         break;
       }
     }

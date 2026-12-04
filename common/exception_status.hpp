@@ -25,7 +25,7 @@ namespace tinylamb {
   try {
     return StatusError(code, std::string(message));
   } catch (...) {
-    return Status(code);
+    return {code};
   }
 }
 

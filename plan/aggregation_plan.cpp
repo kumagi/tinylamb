@@ -187,7 +187,7 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
     // estimated_groups_ may be +inf or exceed SIZE_MAX (static_cast<double>(
     // SIZE_MAX) rounds up to 2^64); casting >= 2^64 to size_t is UB, so
     // saturate.
-    constexpr double kSizeMaxUpperBound =
+    constexpr auto kSizeMaxUpperBound =
         static_cast<double>(std::numeric_limits<size_t>::max());
     rows = (!std::isfinite(capped) || capped >= kSizeMaxUpperBound)
                ? std::numeric_limits<size_t>::max()

@@ -15,7 +15,7 @@
  */
 
 #include <fuzzer/FuzzedDataProvider.h>
-#if defined(__GLIBC__)
+#ifdef __GLIBC__
 #include <malloc.h>
 #endif
 
@@ -54,12 +54,12 @@ class VectorSource final : public PipelineSource {
   VectorSource(std::vector<ValueType> types, std::vector<Row> rows)
       : types_(std::move(types)), rows_(std::move(rows)) {}
 
-  Status Open(PipelineContext*) override {
+  Status Open(PipelineContext* /*ctx*/) override {
     idx_ = 0;
     return Status::kSuccess;
   }
 
-  StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
                            size_t max_rows) override {
     if (idx_ >= rows_.size()) {
       return false;
@@ -206,14 +206,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const int nrows = fdp.ConsumeIntegralInRange<int>(1, 300);
   const int key_domain = fdp.ConsumeIntegralInRange<int>(1, 20);
   const int payload_len = fdp.ConsumeIntegralInRange<int>(8, 180);
-  const size_t tight_budget =
-      fdp.ConsumeIntegralInRange<size_t>(16 * 1024, 64 * 1024);
-  const size_t batch_size = fdp.ConsumeIntegralInRange<size_t>(1, 32);
+  const auto tight_budget =
+      fdp.ConsumeIntegralInRange<size_t>(size_t{16} * 1024, size_t{64} * 1024);
+  const auto batch_size = fdp.ConsumeIntegralInRange<size_t>(1, 32);
 
   std::vector<Row> rows = GenRows(fdp, nrows, key_domain, payload_len);
 
   const size_t query_used_before = ProcessMemoryBudget::Global().QueryUsed();
-#if defined(__GLIBC__)
+#ifdef __GLIBC__
   const size_t heap_before = mallinfo2().uordblks;
 #endif
 
@@ -403,7 +403,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   assert(ProcessMemoryBudget::Global().QueryUsed() == query_used_before);
 
-#if defined(__GLIBC__)
+#ifdef __GLIBC__
   const size_t heap_after = mallinfo2().uordblks;
   if (heap_after > heap_before) {
     // Real heap delta after full cleanup must not leak megabytes.

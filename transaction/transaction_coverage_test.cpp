@@ -322,7 +322,8 @@ TEST_F(TransactionCoverageTest, ReleaseWriteIntentKeepsStagedIntent) {
   const RowPosition rp(9, 1);
   Transaction txn = tm_->Begin();
   ASSERT_TRUE(txn.AddWriteSet(rp));
-  txn.RegisterVersionWrite(rp, std::nullopt, "staged");
+  EXPECT_EQ(txn.RegisterVersionWrite(rp, std::nullopt, "staged"),
+            Status::kSuccess);
   // A staged write is real work, not a discardable reservation.
   EXPECT_FALSE(tm_->ReleaseWriteIntent(txn, rp));
   EXPECT_TRUE(tm_->HasVersionChain(rp));
@@ -398,7 +399,8 @@ TEST_F(TransactionCoverageTest, WriteSetSpillRevisitPublishesAllEntries) {
   ASSERT_TRUE(writer.TryAddWriteSet(rows[64]));
   for (size_t slot = 0; slot < rows.size(); ++slot) {
     const std::string value = "value-" + std::to_string(slot);
-    writer.RegisterVersionWrite(rows[slot], std::nullopt, value);
+    EXPECT_EQ(writer.RegisterVersionWrite(rows[slot], std::nullopt, value),
+              Status::kSuccess);
   }
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
 
@@ -445,7 +447,8 @@ TEST_F(TransactionCoverageTest, WriteSetSpillMovePreservesEntries) {
     ASSERT_TRUE(source.AddWriteSet(row));
   }
   Transaction moved(std::move(source));
-  moved.RegisterVersionWrite(rows[17], std::nullopt, "moved");
+  EXPECT_EQ(moved.RegisterVersionWrite(rows[17], std::nullopt, "moved"),
+            Status::kSuccess);
   ASSERT_EQ(moved.PreCommit(), Status::kSuccess);
 
   Transaction reader = tm_->Begin(true);
@@ -474,7 +477,8 @@ TEST_F(TransactionCoverageTest, WriteSetSpillReleaseErasesSameEntry) {
   ASSERT_EQ(tm_->Abort(contender), Status::kSuccess);
 
   ASSERT_TRUE(writer.TryAddWriteSet(rows[17]));
-  writer.RegisterVersionWrite(rows[17], std::nullopt, "reinserted");
+  EXPECT_EQ(writer.RegisterVersionWrite(rows[17], std::nullopt, "reinserted"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
 
   Transaction reader = tm_->Begin(true);
@@ -514,7 +518,8 @@ TEST_F(TransactionCoverageTest, ReadVersionServesOwnStagedValue) {
   const RowPosition rp(20, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "pending");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "pending"),
+            Status::kSuccess);
   ASSERT_SUCCESS_AND_EQ(tm_->ReadVersion(writer, rp, std::nullopt), "pending");
   ASSERT_EQ(tm_->Abort(writer), Status::kSuccess);
 }
@@ -523,7 +528,8 @@ TEST_F(TransactionCoverageTest, ReadVersionOwnStagedTombstoneIsNotExists) {
   const RowPosition rp(21, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, std::nullopt);
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, std::nullopt),
+            Status::kSuccess);
   EXPECT_EQ(tm_->ReadVersion(writer, rp, std::nullopt).GetStatus(),
             Status::kNotExists);
   ASSERT_EQ(tm_->Abort(writer), Status::kSuccess);
@@ -557,11 +563,11 @@ TEST_F(TransactionCoverageTest,
   const RowPosition rp(23, 1);
   Transaction w1 = tm_->Begin();
   ASSERT_TRUE(w1.AddWriteSet(rp));
-  w1.RegisterVersionWrite(rp, std::nullopt, "v1");
+  EXPECT_EQ(w1.RegisterVersionWrite(rp, std::nullopt, "v1"), Status::kSuccess);
   ASSERT_EQ(w1.PreCommit(), Status::kSuccess);
   Transaction w2 = tm_->Begin();
   ASSERT_TRUE(w2.AddWriteSet(rp));
-  w2.RegisterVersionWrite(rp, "v1", "v2");
+  EXPECT_EQ(w2.RegisterVersionWrite(rp, "v1", "v2"), Status::kSuccess);
   ASSERT_EQ(w2.PreCommit(), Status::kSuccess);
 
   // A writer that waited for the predecessors reserves an unstaged intent;
@@ -579,11 +585,11 @@ TEST_F(TransactionCoverageTest, OwnUnstagedIntentOnTombstoneIsNotExists) {
   const RowPosition rp(24, 1);
   Transaction w1 = tm_->Begin();
   ASSERT_TRUE(w1.AddWriteSet(rp));
-  w1.RegisterVersionWrite(rp, std::nullopt, "v1");
+  EXPECT_EQ(w1.RegisterVersionWrite(rp, std::nullopt, "v1"), Status::kSuccess);
   ASSERT_EQ(w1.PreCommit(), Status::kSuccess);
   Transaction w2 = tm_->Begin();
   ASSERT_TRUE(w2.AddWriteSet(rp));
-  w2.RegisterVersionWrite(rp, "v1", std::nullopt);
+  EXPECT_EQ(w2.RegisterVersionWrite(rp, "v1", std::nullopt), Status::kSuccess);
   ASSERT_EQ(w2.PreCommit(), Status::kSuccess);
 
   Transaction w3 = tm_->Begin();
@@ -598,7 +604,8 @@ TEST_F(TransactionCoverageTest,
   const RowPosition rp(25, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "committed");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "committed"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   ASSERT_SUCCESS(writer.CommitWait());
 
@@ -618,7 +625,8 @@ TEST_F(TransactionCoverageTest, SnapshotOlderThanEveryVersionSeesNothing) {
   Transaction reader = tm_->Begin(true);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "new");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "new"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
 
   EXPECT_EQ(tm_->ReadVersion(reader, rp, std::nullopt).GetStatus(),
@@ -642,7 +650,8 @@ TEST_F(TransactionCoverageTest, SnapshotSeesRowOwnStagedWriteIsFalse) {
   const RowPosition rp(31, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "mine");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "mine"),
+            Status::kSuccess);
   // Reusing this slot behind the own staged value would mask the write.
   EXPECT_FALSE(writer.SnapshotSeesRow(rp));
   ASSERT_EQ(tm_->Abort(writer), Status::kSuccess);
@@ -652,7 +661,8 @@ TEST_F(TransactionCoverageTest, SnapshotSeesRowVisibleValueAndTombstone) {
   const RowPosition rp(32, 1);
   Transaction w1 = tm_->Begin();
   ASSERT_TRUE(w1.AddWriteSet(rp));
-  w1.RegisterVersionWrite(rp, std::nullopt, "live");
+  EXPECT_EQ(w1.RegisterVersionWrite(rp, std::nullopt, "live"),
+            Status::kSuccess);
   ASSERT_EQ(w1.PreCommit(), Status::kSuccess);
   {
     Transaction reader = tm_->Begin(true);
@@ -661,7 +671,8 @@ TEST_F(TransactionCoverageTest, SnapshotSeesRowVisibleValueAndTombstone) {
   }
   Transaction w2 = tm_->Begin();
   ASSERT_TRUE(w2.AddWriteSet(rp));
-  w2.RegisterVersionWrite(rp, "live", std::nullopt);
+  EXPECT_EQ(w2.RegisterVersionWrite(rp, "live", std::nullopt),
+            Status::kSuccess);
   ASSERT_EQ(w2.PreCommit(), Status::kSuccess);
   {
     Transaction reader = tm_->Begin(true);
@@ -690,19 +701,22 @@ TEST_F(TransactionCoverageTest, DebugDumpVersionChainsRendersEveryShape) {
 
   Transaction w1 = tm_->Begin();
   ASSERT_TRUE(w1.AddWriteSet(committed));
-  w1.RegisterVersionWrite(committed, std::nullopt, "val");
+  EXPECT_EQ(w1.RegisterVersionWrite(committed, std::nullopt, "val"),
+            Status::kSuccess);
   ASSERT_EQ(w1.PreCommit(), Status::kSuccess);
 
   Transaction w2 = tm_->Begin();
   ASSERT_TRUE(w2.AddWriteSet(tombstoned));
-  w2.RegisterVersionWrite(tombstoned, std::nullopt, std::nullopt);
+  EXPECT_EQ(w2.RegisterVersionWrite(tombstoned, std::nullopt, std::nullopt),
+            Status::kSuccess);
   ASSERT_EQ(w2.PreCommit(), Status::kSuccess);
 
   Transaction w3 = tm_->Begin();
   ASSERT_TRUE(w3.AddWriteSet(unstaged, std::string_view("before")));
   Transaction w4 = tm_->Begin();
   ASSERT_TRUE(w4.AddWriteSet(staged));
-  w4.RegisterVersionWrite(staged, std::nullopt, "after");
+  EXPECT_EQ(w4.RegisterVersionWrite(staged, std::nullopt, "after"),
+            Status::kSuccess);
 
   const std::string dump = tm_->DebugDumpVersionChains(pid);
   SCOPED_TRACE(dump);
@@ -746,7 +760,8 @@ TEST_F(TransactionCoverageTest, InvalidatePageVersionsDropsChainsAndWriteSet) {
 
   Transaction seeder = tm_->Begin();
   ASSERT_TRUE(seeder.AddWriteSet(committed));
-  seeder.RegisterVersionWrite(committed, std::nullopt, "old-page");
+  EXPECT_EQ(seeder.RegisterVersionWrite(committed, std::nullopt, "old-page"),
+            Status::kSuccess);
   ASSERT_EQ(seeder.PreCommit(), Status::kSuccess);
 
   Transaction reclaimer = tm_->Begin();
@@ -838,7 +853,8 @@ TEST_F(TransactionCoverageTest, MetricsCountersObserveIntentAndCommitPath) {
   Transaction contender = tm_->Begin();
   EXPECT_FALSE(contender.TryAddWriteSet(rp));  // write_intent_conflicts
 
-  writer.RegisterVersionWrite(rp, std::nullopt, "v");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "v"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);  // wal_wait counters
   ASSERT_SUCCESS(writer.CommitWait());
 
@@ -875,7 +891,8 @@ TEST_F(TransactionCoverageTest, CommitWaitReturnsOnceRecordsAreFlushed) {
     const lsn_t data_end = writer.PrevRecordEndLSN();
     ASSERT_SUCCESS(slow->WaitForDurable(data_end));
     ASSERT_TRUE(writer.AddWriteSet(rp));
-    writer.RegisterVersionWrite(rp, std::nullopt, "pipelined");
+    EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "pipelined"),
+              Status::kSuccess);
     ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
     const lsn_t commit_end = slow->BufferedLSN();
     ASSERT_GT(commit_end, data_end);
@@ -894,7 +911,8 @@ TEST_F(TransactionCoverageTest, GcErasesChainOnceNoSnapshotNeedsIt) {
   const RowPosition rp(60, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "gone");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "gone"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   ASSERT_TRUE(tm_->HasVersionChain(rp));
 
@@ -909,11 +927,11 @@ TEST_F(TransactionCoverageTest, GcTrimsOldVersionsBehindPinnedSnapshot) {
   const RowPosition rp(61, 1);
   Transaction w1 = tm_->Begin();
   ASSERT_TRUE(w1.AddWriteSet(rp));
-  w1.RegisterVersionWrite(rp, std::nullopt, "v1");
+  EXPECT_EQ(w1.RegisterVersionWrite(rp, std::nullopt, "v1"), Status::kSuccess);
   ASSERT_EQ(w1.PreCommit(), Status::kSuccess);
   Transaction w2 = tm_->Begin();
   ASSERT_TRUE(w2.AddWriteSet(rp));
-  w2.RegisterVersionWrite(rp, "v1", "v2");
+  EXPECT_EQ(w2.RegisterVersionWrite(rp, "v1", "v2"), Status::kSuccess);
   ASSERT_EQ(w2.PreCommit(), Status::kSuccess);
 
   // Pin a snapshot that can still see v2 (but not v1).
@@ -922,7 +940,7 @@ TEST_F(TransactionCoverageTest, GcTrimsOldVersionsBehindPinnedSnapshot) {
 
   Transaction w3 = tm_->Begin();
   ASSERT_TRUE(w3.AddWriteSet(rp));
-  w3.RegisterVersionWrite(rp, "v2", "v3");
+  EXPECT_EQ(w3.RegisterVersionWrite(rp, "v2", "v3"), Status::kSuccess);
   ASSERT_EQ(w3.PreCommit(), Status::kSuccess);
 
   PumpGcCommits();
@@ -1442,7 +1460,8 @@ TEST_F(TransactionCoverageTest,
 
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "doomed");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "doomed"),
+            Status::kSuccess);
   // The commit record can never be appended: no version was published, so
   // the transaction reports aborted and its intents are released.
   EXPECT_NE(writer.PreCommit(), Status::kSuccess);
@@ -1452,7 +1471,8 @@ TEST_F(TransactionCoverageTest,
   EXPECT_TRUE(retry.AddWriteSet(rp));
   // Finishing |retry| would need the (dead) WAL for its terminator record;
   // its destructor releases the registry slot instead.
-  retry.RegisterVersionWrite(rp, "x", std::nullopt);
+  EXPECT_EQ(retry.RegisterVersionWrite(rp, "x", std::nullopt),
+            Status::kSuccess);
 }
 
 TEST_F(TransactionCoverageTest,
@@ -1460,7 +1480,8 @@ TEST_F(TransactionCoverageTest,
   const RowPosition rp(81, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "published");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "published"),
+            Status::kSuccess);
 
   // Redirect the WAL before the commit record is even appended: the append
   // still succeeds (buffered), the flush worker dies on it, and the
@@ -1484,7 +1505,8 @@ TEST_F(TransactionCoverageTest,
   const RowPosition rp(82, 1);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "v1");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "v1"),
+            Status::kSuccess);
   ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
   ASSERT_SUCCESS(writer.CommitWait());
 
@@ -1734,7 +1756,8 @@ TEST_F(TransactionCoverageRecoveryTest, RealStorageCommitFailureStopsNewWork) {
   ForceWalFailure(l_.get());
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "uncommittable");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "uncommittable"),
+            Status::kSuccess);
   EXPECT_NE(writer.PreCommit(), Status::kSuccess);
   EXPECT_TRUE(tm_->FailStopped());
 
@@ -1807,7 +1830,9 @@ TEST_F(TransactionCoverageRecoveryTest,
   Transaction writer = tm_->Begin();
   writer.NoteMutatedTableIncarnation(inc);
   ASSERT_TRUE(writer.AddWriteSet(RowPosition(810, 0)));
-  writer.RegisterVersionWrite(RowPosition(810, 0), std::nullopt, "v1");
+  EXPECT_EQ(
+      writer.RegisterVersionWrite(RowPosition(810, 0), std::nullopt, "v1"),
+      Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(lsn_t, writer_durable_target,
                         writer.PrepareCommitForDurableReply());
   EXPECT_GT(writer_durable_target, 0U);
@@ -1865,11 +1890,13 @@ TEST_F(TransactionCoverageRecoveryTest,
   const RowPosition rp(820, 0);
   Transaction writer = tm_->Begin();
   ASSERT_TRUE(writer.AddWriteSet(rp));
-  writer.RegisterVersionWrite(rp, std::nullopt, "first_ver");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "first_ver"),
+            Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::string_view, v1,
                         writer.ReadVersion(rp, std::nullopt));
   EXPECT_EQ(v1, "first_ver");
-  writer.RegisterVersionWrite(rp, std::nullopt, "second_ver");
+  EXPECT_EQ(writer.RegisterVersionWrite(rp, std::nullopt, "second_ver"),
+            Status::kSuccess);
   writer.InvalidateVersionReadCache();
   ASSIGN_OR_ASSERT_FAIL(std::string_view, v2,
                         writer.ReadVersion(rp, std::nullopt));
@@ -1902,14 +1929,16 @@ TEST_F(TransactionCoverageRecoveryTest,
   const page_id_t recycled_pid = 825;
   Transaction foreign_tx = tm_->Begin();
   ASSERT_TRUE(foreign_tx.AddWriteSet(RowPosition(recycled_pid, 0)));
-  foreign_tx.RegisterVersionWrite(RowPosition(recycled_pid, 0), std::nullopt,
-                                  "foreign_v");
+  EXPECT_EQ(foreign_tx.RegisterVersionWrite(RowPosition(recycled_pid, 0),
+                                            std::nullopt, "foreign_v"),
+            Status::kSuccess);
   ASSERT_SUCCESS(foreign_tx.PreCommit());
 
   Transaction recycler = tm_->Begin();
   ASSERT_TRUE(recycler.AddWriteSet(RowPosition(recycled_pid, 1)));
-  recycler.RegisterVersionWrite(RowPosition(recycled_pid, 1), std::nullopt,
-                                "recycler_v");
+  EXPECT_EQ(recycler.RegisterVersionWrite(RowPosition(recycled_pid, 1),
+                                          std::nullopt, "recycler_v"),
+            Status::kSuccess);
   tm_->CommitRecycledPageAllocation(recycler, recycled_pid);
   ASSERT_SUCCESS(recycler.PreCommit());
 
@@ -1942,7 +1971,9 @@ TEST_F(TransactionCoverageRecoveryTest,
     const page_id_t pid = p->PageID();
     ASSERT_TRUE(p->Insert(rw, "init").HasValue());
     p.PageUnlock();
-    rw.RegisterVersionWrite(RowPosition(pid, 0), std::nullopt, "init");
+    EXPECT_EQ(
+        rw.RegisterVersionWrite(RowPosition(pid, 0), std::nullopt, "init"),
+        Status::kSuccess);
 
     Transaction rw2 = tm.Begin();
     ASSIGN_OR_ASSERT_FAIL(PageRef, p_rw2,
@@ -1950,7 +1981,9 @@ TEST_F(TransactionCoverageRecoveryTest,
     const page_id_t pid2 = p_rw2->PageID();
     ASSERT_TRUE(p_rw2->Insert(rw2, "init2").HasValue());
     p_rw2.PageUnlock();
-    rw2.RegisterVersionWrite(RowPosition(pid2, 0), std::nullopt, "init2");
+    EXPECT_EQ(
+        rw2.RegisterVersionWrite(RowPosition(pid2, 0), std::nullopt, "init2"),
+        Status::kSuccess);
 
     Transaction ro = tm.Begin(/*read_only=*/true);
     EXPECT_TRUE(ro.AddReadSet(RowPosition(pid, 0)));

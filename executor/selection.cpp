@@ -215,7 +215,35 @@ size_t Selection::NextBatch(DataChunk* destination, size_t max_rows) {
 }
 
 void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
+  AppendSelectedImpl(input, {}, /*use_projection=*/false, destination);
+}
+
+void Selection::AppendSelectedProjected(const DataChunk& input,
+                                        std::span<const size_t> projected_cols,
+                                        DataChunk* destination) {
+  AppendSelectedImpl(input, projected_cols, /*use_projection=*/true,
+                     destination);
+}
+
+void Selection::AppendSelectedImpl(const DataChunk& input,
+                                   std::span<const size_t> projected_cols,
+                                   bool use_projection,
+                                   DataChunk* destination) {
   auto gather_matching = [&](const uint32_t* indices, size_t count) {
+    if (use_projection) {
+      for (size_t dst_c = 0;
+           dst_c < destination->ColumnCount() && dst_c < projected_cols.size();
+           ++dst_c) {
+        const size_t src_c = projected_cols[dst_c];
+        if (src_c < input.ColumnCount() &&
+            input.ColumnAt(src_c).IsHeterogeneous()) {
+          destination->ColumnAt(dst_c).SetAllowHeterogeneous(true);
+        }
+      }
+      rows_selected_ += count;
+      destination->AppendGatherProjected(input, indices, count, projected_cols);
+      return;
+    }
     for (size_t c = 0;
          c < destination->ColumnCount() && c < input.ColumnCount(); ++c) {
       if (input.ColumnAt(c).IsHeterogeneous()) {
@@ -233,14 +261,22 @@ void Selection::AppendSelected(const DataChunk& input, DataChunk* destination) {
   rows_seen_ += input.Size();
   if (simd_filter_.enabled && input.HasNamedLayout(schema_)) {
     const ColumnVector& simd_column = input.ColumnAt(simd_filter_.column);
-    const ZoneMap& simd_zone = input.ZoneMapAt(simd_filter_.column);
     if (simd_column.Type() == schema_.GetColumn(simd_filter_.column).Type() &&
-        !simd_column.IsUnsigned() && simd_zone.Initialized() &&
-        simd_zone.NullCount() == 0) {
+        !simd_column.IsUnsigned() && !simd_column.IsHeterogeneous() &&
+        simd_column.IntegerData().size() == simd_column.Size()) {
       ValidityBitmap mask;
       SimdComparisonKernel::CompareInt64(
           simd_column.IntegerData().data(), simd_column.Size(),
           simd_filter_.operation, simd_filter_.constant, &mask);
+      const auto& null_words = simd_column.NullBitmap();
+      if (!null_words.empty()) {
+        auto& mask_words = mask.Words();
+        const size_t nwords = std::min(mask_words.size(), null_words.size());
+        for (size_t w = 0; w < nwords; ++w) {
+          mask_words[w] &= ~null_words[w];
+        }
+      }
+      ++simd_batches_;
       mask.ToSelectionVector(&simd_selection_vector_);
       if (!simd_selection_vector_.Empty()) {
         gather_matching(simd_selection_vector_.Data(),

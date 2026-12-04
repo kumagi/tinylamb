@@ -2371,7 +2371,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
       keys.push_back(SortExecutor::Key{.expression = std::move(key),
                                        .ascending = term.ascending,
                                        .nulls_first = term.nulls_first,
-                                       .collation = std::move(collation)});
+                                       .collation = collation});
     }
     if (select.WithTies()) {
       const size_t ties_limit = select.HasLimit()
@@ -2384,7 +2384,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
             TopNExecutor::Key{.expression = std::move(key.expression),
                               .ascending = key.ascending,
                               .nulls_first = key.nulls_first,
-                              .collation = std::move(key.collation)});
+                              .collation = key.collation});
       }
       executor = std::make_shared<TopNExecutor>(
           std::move(executor), combined_schema, std::move(topn_keys),
@@ -2399,7 +2399,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
             TopNExecutor::Key{.expression = std::move(key.expression),
                               .ascending = key.ascending,
                               .nulls_first = key.nulls_first,
-                              .collation = std::move(key.collation)});
+                              .collation = key.collation});
       }
       return std::make_shared<TopNExecutor>(
           std::move(executor), combined_schema, std::move(topn_keys),

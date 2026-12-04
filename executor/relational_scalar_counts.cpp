@@ -1648,7 +1648,9 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     owned_dim.schema = dtbl.Value()->GetSchema();
     Iterator it = dtbl.Value()->BeginFullScan(context.txn_);
     while (it.IsValid()) {
-      if (owned_dim.TotalRows() >= 65536) return std::optional<Relation>{};
+      if (owned_dim.TotalRows() >= 65536) {
+        return std::optional<Relation>{};
+      }
       owned_dim.AddRow(*it);
       ++it;
     }
@@ -1662,12 +1664,18 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   auto find_col = [](const Schema& sc,
                      const ColumnName& cn) -> std::optional<slot_t> {
     const int off = sc.Offset(cn);
-    if (off >= 0) return static_cast<slot_t>(off);
-    if (!cn.schema.empty()) return std::nullopt;
+    if (off >= 0) {
+      return static_cast<slot_t>(off);
+    }
+    if (!cn.schema.empty()) {
+      return std::nullopt;
+    }
     int found = -1;
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
       if (sc.GetColumn(i).Name().name == cn.name) {
-        if (found >= 0) return std::nullopt;
+        if (found >= 0) {
+          return std::nullopt;
+        }
         found = static_cast<int>(i);
       }
     }
@@ -1717,12 +1725,18 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   slot_t fv_slot = 0;
   Expression weight_expr;
   auto match_fact_val = [&](const Expression& e) -> std::optional<slot_t> {
-    if (!e || e->Type() != TypeTag::kColumnValue) return std::nullopt;
+    if (!e || e->Type() != TypeTag::kColumnValue) {
+      return std::nullopt;
+    }
     const auto sl0 = find_col(s0, e->AsColumnValue().GetColumnName());
     const auto sl1 = find_col(s1, e->AsColumnValue().GetColumnName());
-    if (!sl0 || sl1) return std::nullopt;
+    if (!sl0 || sl1) {
+      return std::nullopt;
+    }
     const Column& cm = s0.GetColumn(*sl0);
-    if (cm.IsUnsigned() || cm.Type() != ValueType::kInt64) return std::nullopt;
+    if (cm.IsUnsigned() || cm.Type() != ValueType::kInt64) {
+      return std::nullopt;
+    }
     return sl0;
   };
   if (auto vl = match_fact_val(mul.Left())) {
@@ -1741,11 +1755,17 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   }
 
   auto count_col = [](const Schema& sc, const ColumnName& cn) -> size_t {
-    if (sc.Offset(cn) >= 0) return 1;
-    if (!cn.schema.empty()) return 0;
+    if (sc.Offset(cn) >= 0) {
+      return 1;
+    }
+    if (!cn.schema.empty()) {
+      return 0;
+    }
     size_t n = 0;
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
-      if (sc.GetColumn(i).Name().name == cn.name) ++n;
+      if (sc.GetColumn(i).Name().name == cn.name) {
+        ++n;
+      }
     }
     return n;
   };
@@ -1759,7 +1779,9 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     const auto sl0 = find_col(s0, cn);
     const auto sl1 = find_col(s1, cn);
     if (sl0) {
-      if (*sl0 != fk_slot) return std::optional<Relation>{};
+      if (*sl0 != fk_slot) {
+        return std::optional<Relation>{};
+      }
     } else if (!sl1) {
       return std::optional<Relation>{};
     }
@@ -1768,7 +1790,9 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   // Load `fact` LSTableStore for `{fk_slot, fv_slot}` and verify bounded key
   // span `<= 65536`.
   std::vector<slot_t> needed{fk_slot};
-  if (fv_slot != fk_slot) needed.push_back(fv_slot);
+  if (fv_slot != fk_slot) {
+    needed.push_back(fv_slot);
+  }
   auto fact_store =
       GetOrBuildLSTableStore(context.txn_, *fact_tbl.Value(), true, &needed);
   if (fact_store == nullptr ||
@@ -1798,11 +1822,11 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   if (k_span <= 0 || k_span > 65536) {
     return std::optional<Relation>{};
   }
-  const size_t span_sz = static_cast<size_t>(k_span);
+  const auto span_sz = static_cast<size_t>(k_span);
 
   // Index `dim_rel` by unique `dk_slot` (bail if duplicate non-null key!).
   std::unordered_map<int64_t, Row> dim_by_k;
-  dim_by_k.reserve(dim_rel->TotalRows() * 2 + 16);
+  dim_by_k.reserve((dim_rel->TotalRows() * 2) + 16);
   bool dim_ok = true;
   const Status dst_st = dim_rel->ForEachRow([&](const Row& r) {
     if (!dim_ok || dk_slot >= r.values_.size()) {
@@ -1810,7 +1834,9 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
       return;
     }
     const Value& kv = r.values_[dk_slot];
-    if (kv.IsNull()) return;
+    if (kv.IsNull()) {
+      return;
+    }
     if (kv.IsUnsigned() || kv.type != dk_col.Type()) {
       dim_ok = false;
       return;
@@ -1847,8 +1873,12 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     const int64_t k = min_k + static_cast<int64_t>(ki);
     const auto dit = dim_by_k.find(k);
     if (dit == dim_by_k.end()) {
-      if (!is_left) continue;
-      for (size_t j = 0; j < n1; ++j) probe_row.values_[n0 + j] = Value();
+      if (!is_left) {
+        continue;
+      }
+      for (size_t j = 0; j < n1; ++j) {
+        probe_row.values_[n0 + j] = Value();
+      }
     } else {
       for (size_t j = 0; j < n1; ++j) {
         probe_row.values_[n0 + j] = dit->second.values_[j];
@@ -1857,8 +1887,12 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     probe_row.values_[fk_slot] =
         (fk_col.Type() == ValueType::kDate) ? Value::DateFromDays(k) : Value(k);
     auto wv = TryEvaluate(weight_expr, scope, nullptr, context, ctes);
-    if (!wv.HasValue()) return std::optional<Relation>{};
-    if (wv.Value().IsNull()) continue;
+    if (!wv.HasValue()) {
+      return std::optional<Relation>{};
+    }
+    if (wv.Value().IsNull()) {
+      continue;
+    }
     if (wv.Value().IsUnsigned() || wv.Value().type != ValueType::kInt64) {
       return std::optional<Relation>{};
     }
@@ -1870,9 +1904,13 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
   bool null_k_present = false;
   if (is_left) {
     probe_row.values_[fk_slot] = Value();
-    for (size_t j = 0; j < n1; ++j) probe_row.values_[n0 + j] = Value();
+    for (size_t j = 0; j < n1; ++j) {
+      probe_row.values_[n0 + j] = Value();
+    }
     auto wv = TryEvaluate(weight_expr, scope, nullptr, context, ctes);
-    if (!wv.HasValue()) return std::optional<Relation>{};
+    if (!wv.HasValue()) {
+      return std::optional<Relation>{};
+    }
     if (!wv.Value().IsNull()) {
       if (wv.Value().IsUnsigned() || wv.Value().type != ValueType::kInt64) {
         return std::optional<Relation>{};
@@ -1901,7 +1939,9 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
     const int64_t* __restrict wp = weights.data();
     const uint8_t* __restrict wpres = weight_present.data();
     for (size_t bi = b_begin; bi < b_end; ++bi) {
-      if (w_err.load(std::memory_order_relaxed)) return;
+      if (w_err.load(std::memory_order_relaxed)) {
+        return;
+      }
       const LSTablePageBlock& blk = fact_store->blocks[bi];
       const uint32_t rn = blk.row_count;
       const auto& kcb = blk.columns[fk_slot];
@@ -1930,7 +1970,9 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
         }
       } else {
         for (uint32_t r = 0; r < rn; ++r) {
-          if (vcb.has_null && vcb.IsNull(r)) continue;
+          if (vcb.has_null && vcb.IsNull(r)) {
+            continue;
+          }
           if (kcb.has_null && kcb.IsNull(r)) {
             if (null_k_present) {
               int64_t prod = 0;
@@ -2075,7 +2117,7 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
         (agg.Child() == nullptr ||
          (agg.Child()->Type() == TypeTag::kColumnValue &&
           agg.Child()->AsColumnValue().GetColumnName().name == "*"))) {
-      aggs.push_back(AggSpec{true, 0});
+      aggs.push_back(AggSpec{.is_count_star = true, .col = 0});
     } else if (agg.GetType() == AggregationType::kSum &&
                agg.Child() != nullptr &&
                agg.Child()->Type() == TypeTag::kColumnValue) {
@@ -2089,12 +2131,15 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
           }
         }
       }
-      if (off < 0) return std::optional<Relation>{};
+      if (off < 0) {
+        return std::optional<Relation>{};
+      }
       const Column& cm = table_schema.GetColumn(static_cast<size_t>(off));
       if (cm.IsUnsigned() || cm.Type() != ValueType::kInt64) {
         return std::optional<Relation>{};
       }
-      aggs.push_back(AggSpec{false, static_cast<slot_t>(off)});
+      aggs.push_back(
+          AggSpec{.is_count_star = false, .col = static_cast<slot_t>(off)});
     } else {
       return std::optional<Relation>{};
     }
@@ -2148,14 +2193,20 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
 
   std::vector<slot_t> needed;
   auto add_need = [&](slot_t sl) {
-    if (std::ranges::find(needed, sl) == needed.end()) needed.push_back(sl);
+    if (std::ranges::find(needed, sl) == needed.end()) {
+      needed.push_back(sl);
+    }
   };
   for (const auto& a : aggs) {
-    if (!a.is_count_star) add_need(a.col);
+    if (!a.is_count_star) {
+      add_need(a.col);
+    }
   }
   for (const auto& sc : compiled.simple) {
     add_need(sc.column);
-    if (sc.column_payload) add_need(sc.right_column);
+    if (sc.column_payload) {
+      add_need(sc.right_column);
+    }
   }
   for (const auto& mp : compiled.prebuilt_membership) {
     add_need(mp.column);
@@ -2232,7 +2283,9 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
       std::array<char, 4> lany{};
 
       for (size_t bi = b_begin; bi < b_end; ++bi) {
-        if (w_err.load(std::memory_order_relaxed)) return;
+        if (w_err.load(std::memory_order_relaxed)) {
+          return;
+        }
         const LSTablePageBlock& blk = store->blocks[bi];
         const uint32_t rn = blk.row_count;
         for (slot_t sl : needed) {
@@ -2276,8 +2329,12 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
                   break;
                 }
               }
-              if (!pass) continue;
-              if (mset.Contains(mp_cells[r])) continue;
+              if (!pass) {
+                continue;
+              }
+              if (mset.Contains(mp_cells[r])) {
+                continue;
+              }
               for (size_t ai = 0; ai < naggs; ++ai) {
                 if (aggs[ai].is_count_star) {
                   ++lcnt[ai];
@@ -2317,11 +2374,15 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
               break;
             }
           }
-          if (!pass) continue;
+          if (!pass) {
+            continue;
+          }
           for (const auto& mp : compiled.prebuilt_membership) {
             const auto& mcb = blk.columns[mp.column];
             if (mp.negated) {
-              if (mp.values->Empty() && !mp.contains_null) continue;
+              if (mp.values->Empty() && !mp.contains_null) {
+                continue;
+              }
               if (mcb.has_null && mcb.IsNull(r)) {
                 pass = false;
                 break;
@@ -2341,7 +2402,9 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
               }
             }
           }
-          if (!pass) continue;
+          if (!pass) {
+            continue;
+          }
           for (size_t ai = 0; ai < naggs; ++ai) {
             if (aggs[ai].is_count_star) {
               ++lcnt[ai];
@@ -2376,7 +2439,9 @@ StatusOr<std::optional<Relation>> TryExecuteSingleTableMembershipScalarAgg(
       for (size_t ai = 0; ai < naggs; ++ai) {
         total_cnt[ai] += w_cnt[w][ai];
         total_sum[ai] += w_sum[w][ai];
-        if (w_any[w][ai] != 0) total_any[ai] = true;
+        if (w_any[w][ai] != 0) {
+          total_any[ai] = true;
+        }
       }
     }
   }

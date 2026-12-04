@@ -125,7 +125,7 @@ TEST_F(PageManagerTest, GetPageAccountingConcurrentWithPageWrites) {
         }
       }
     }
-  } readers_guard{done, readers};
+  } readers_guard{.stop = done, .threads = readers};
   for (int i = 0; i < 4; ++i) {
     readers.emplace_back([&] {
       while (!done.load(std::memory_order_relaxed)) {
@@ -476,7 +476,7 @@ TEST_F(PageManagerTest, CheckpointLsmRotationSerializesWithConcurrentFlushes) {
         worker.join();
       }
     }
-  } ckpter_guard{stop_ckpt, ckpter};
+  } ckpter_guard{.stop_flag = stop_ckpt, .worker = ckpter};
 
   for (int chunk = 0; chunk < kChunks; ++chunk) {
     auto txn = tm_->Begin();

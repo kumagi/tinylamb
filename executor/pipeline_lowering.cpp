@@ -103,7 +103,7 @@ void AttachJoinDynamicFilter(const ProductPlan& prod,
                              const std::vector<slot_t>& probe_cols,
                              const LoweredStream& probe_stream,
                              OocHashJoinSpec* spec) {
-  if (!prod.PrefersDynamicFilter() || probe_cols.size() != 1 ||
+  if (!prod.PrefersDynamicFilter() || probe_cols.empty() ||
       !probe_stream.scan_origin.has_value()) {
     return;
   }
@@ -118,32 +118,48 @@ void AttachJoinDynamicFilter(const ProductPlan& prod,
     return;
   }
 
-  // The size() != 1 guard above is what makes this index safe: probe_cols is
-  // exactly one element here, including when a dynamically built Join node
-  // passes an empty list (that case returns before reaching this line).
-  const slot_t pslot = probe_cols[0];
   const LoweredStream::ScanOrigin& origin = *probe_stream.scan_origin;
-  if (pslot >= origin.output_to_leaf_col.size()) {
-    return;
+  spec->runtime_filter_bindings.clear();
+  for (size_t ki = 0; ki < probe_cols.size(); ++ki) {
+    if (ki < spec->key_null_safe.size() && spec->key_null_safe[ki]) {
+      continue;
+    }
+    const slot_t pslot = probe_cols[ki];
+    if (pslot >= origin.output_to_leaf_col.size()) {
+      continue;
+    }
+    const ColumnName& leaf_col = origin.output_to_leaf_col[pslot];
+    if (leaf_col.name.empty()) {
+      continue;
+    }
+    const int leaf_off = origin.leaf_schema.Offset(leaf_col);
+    if (leaf_off < 0 ||
+        std::cmp_greater_equal(leaf_off, origin.leaf_schema.ColumnCount())) {
+      continue;
+    }
+    const Column& col_def =
+        origin.leaf_schema.GetColumn(static_cast<size_t>(leaf_off));
+    if (col_def.IsUnsigned() || (col_def.Type() != ValueType::kInt64 &&
+                                 col_def.Type() != ValueType::kDate)) {
+      continue;
+    }
+    spec->runtime_filter_bindings.push_back(
+        OocHashJoinSpec::RuntimeFilterBinding{
+            .key_index = ki,
+            .probe_leaf_col = static_cast<slot_t>(leaf_off),
+            .probe_type = col_def.Type(),
+        });
   }
-  const ColumnName& leaf_col = origin.output_to_leaf_col[pslot];
-  if (leaf_col.name.empty()) {
-    return;
-  }
-  const int leaf_off = origin.leaf_schema.Offset(leaf_col);
-  if (leaf_off < 0 ||
-      std::cmp_greater_equal(leaf_off, origin.leaf_schema.ColumnCount())) {
-    return;
-  }
-  const Column& col_def =
-      origin.leaf_schema.GetColumn(static_cast<size_t>(leaf_off));
-  if (col_def.IsUnsigned() || (col_def.Type() != ValueType::kInt64 &&
-                               col_def.Type() != ValueType::kDate)) {
+  if (spec->runtime_filter_bindings.empty()) {
     return;
   }
   spec->runtime_filter_probe_target = origin.leaf_source;
-  spec->runtime_filter_probe_col = static_cast<slot_t>(leaf_off);
-  spec->runtime_filter_probe_type = col_def.Type();
+  if (probe_cols.size() == 1) {
+    spec->runtime_filter_probe_col =
+        spec->runtime_filter_bindings[0].probe_leaf_col;
+    spec->runtime_filter_probe_type =
+        spec->runtime_filter_bindings[0].probe_type;
+  }
 }
 
 size_t EstimatePlanMemoryBytes(const Plan& plan) noexcept {
@@ -522,30 +538,55 @@ std::shared_ptr<PipelineSink> TryFuseFilterProjectSum(
   const auto* projection = dynamic_cast<const ProjectionPlan*>(input.get());
   const auto* selection = dynamic_cast<const SelectionPlan*>(
       (projection != nullptr ? projection->GetSource() : input).get());
-  const size_t tail = projection != nullptr ? 2 : 1;
-  if (selection == nullptr || stream->operators.size() < tail) {
+  if (selection == nullptr) {
     return nullptr;
   }
-  const size_t first = stream->operators.size() - tail;
-  const auto* filter_op =
-      dynamic_cast<const FilterOp*>(stream->operators[first].get());
-  if (filter_op == nullptr ||
-      filter_op->Predicate() != selection->Predicate()) {
-    return nullptr;
-  }
-
-  if (projection != nullptr) {
-    const auto* project_op =
-        dynamic_cast<const ProjectOp*>(stream->operators.back().get());
-    const auto same_expression = [](const auto& left, const auto& right) {
-      return left.expression == right.expression;
-    };
-    if (project_op == nullptr ||
-        !std::ranges::equal(project_op->Expressions(), projection->Columns(),
-                            same_expression)) {
-      return nullptr;
+  const auto same_expression = [](const auto& left, const auto& right) {
+    return left.expression == right.expression;
+  };
+  size_t tail = 0;
+  std::shared_ptr<PipelineOperator> fallback_filter_op;
+  std::shared_ptr<PipelineOperator> fallback_project_op;
+  if (projection != nullptr && !stream->operators.empty()) {
+    if (const auto* fused_fp = dynamic_cast<const FusedFilterProjectOp*>(
+            stream->operators.back().get());
+        fused_fp != nullptr &&
+        fused_fp->Predicate() == selection->Predicate() &&
+        std::ranges::equal(fused_fp->Expressions(), projection->Columns(),
+                           same_expression)) {
+      tail = 1;
+      fallback_filter_op = std::make_shared<FilterOp>(
+          selection->Predicate(), selection->Src()->GetSchema());
+      fallback_project_op = std::make_shared<ProjectOp>(
+          projection->Columns(), projection->GetSource()->GetSchema());
     }
   }
+  if (tail == 0) {
+    tail = projection != nullptr ? 2 : 1;
+    if (stream->operators.size() < tail) {
+      return nullptr;
+    }
+    const size_t first_idx = stream->operators.size() - tail;
+    const auto* filter_op =
+        dynamic_cast<const FilterOp*>(stream->operators[first_idx].get());
+    if (filter_op == nullptr ||
+        filter_op->Predicate() != selection->Predicate()) {
+      return nullptr;
+    }
+    if (projection != nullptr) {
+      const auto* project_op =
+          dynamic_cast<const ProjectOp*>(stream->operators.back().get());
+      if (project_op == nullptr ||
+          !std::ranges::equal(project_op->Expressions(), projection->Columns(),
+                              same_expression)) {
+        return nullptr;
+      }
+    }
+    fallback_filter_op = stream->operators[first_idx];
+    fallback_project_op =
+        projection != nullptr ? stream->operators.back() : nullptr;
+  }
+  const size_t first = stream->operators.size() - tail;
   const auto& raw_schema = selection->Src()->GetSchema();
   const auto predicate = relational_detail::TryCompileSimpleCompare(
       selection->Predicate(), raw_schema);
@@ -592,8 +633,7 @@ std::shared_ptr<PipelineSink> TryFuseFilterProjectSum(
   }
 
   auto sink = std::make_shared<FusedFilterProjectSumSink>(
-      stream->operators[first],
-      projection != nullptr ? stream->operators.back() : nullptr, raw_schema,
+      std::move(fallback_filter_op), std::move(fallback_project_op), raw_schema,
       input->GetSchema(), plan.GetSchema(), owner, *predicate, *affine);
   stream->operators.resize(first);
   return sink;
@@ -767,8 +807,48 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       next_origin.output_to_leaf_col = std::move(remapped);
       out->scan_origin = std::move(next_origin);
     }
-    out->operators.push_back(std::make_shared<ProjectOp>(
-        proj->Columns(), proj->GetSource()->GetSchema()));
+    const Schema& src_schema = proj->GetSource()->GetSchema();
+    bool fused_filter_project = false;
+    if (!out->operators.empty() &&
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT") ==
+            nullptr) {
+      if (const auto* filter_op =
+              dynamic_cast<const FilterOp*>(out->operators.back().get());
+          filter_op != nullptr &&
+          filter_op->InputSchema().ColumnCount() == src_schema.ColumnCount() &&
+          !proj->Columns().empty()) {
+        std::vector<size_t> proj_cols;
+        proj_cols.reserve(proj->Columns().size());
+        bool all_simple_cols = true;
+        for (const auto& named : proj->Columns()) {
+          if (!named.expression ||
+              named.expression->Type() != TypeTag::kColumnValue) {
+            all_simple_cols = false;
+            break;
+          }
+          const int off = src_schema.Offset(
+              named.expression->AsColumnValue().GetColumnName());
+          if (off < 0 ||
+              std::cmp_greater_equal(off, src_schema.ColumnCount())) {
+            all_simple_cols = false;
+            break;
+          }
+          proj_cols.push_back(static_cast<size_t>(off));
+        }
+        if (all_simple_cols) {
+          Expression pred = filter_op->Predicate();
+          Schema f_in_schema = filter_op->InputSchema();
+          out->operators.back() = std::make_shared<FusedFilterProjectOp>(
+              std::move(pred), proj->Columns(), std::move(proj_cols),
+              std::move(f_in_schema), proj->GetSchema());
+          fused_filter_project = true;
+        }
+      }
+    }
+    if (!fused_filter_project) {
+      out->operators.push_back(
+          std::make_shared<ProjectOp>(proj->Columns(), src_schema));
+    }
     out->schema = proj->GetSchema();
     return Status::kSuccess;
   }
@@ -1093,6 +1173,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           .output_binding = nullptr,
       });
 
+      const bool build_left = join_ctx->spec.build_left;
       if (use_semi_reduction) {
         out->source = std::make_shared<OocAdaptiveHashProbeSource>(
             std::move(join_ctx), nullptr,
@@ -1105,6 +1186,30 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->operators.clear();
       out->schema = prod->GetSchema();
       out->scan_origin.reset();
+      // Propagate the probe scan's origin through INNER/SEMI hash joins
+      // (without semi-reduction) so downstream joins in a 3+ table chain can
+      // push their own dynamic filters down to the same leaf probe scan.
+      // Outer/anti joins intentionally do NOT propagate scan_origin so
+      // preserved or unmatched rows are never dropped prematurely.
+      if (!use_semi_reduction && probe_stream.scan_origin.has_value() &&
+          (prod->Kind() == JoinKind::kInner ||
+           (prod->Kind() == JoinKind::kSemi && !build_left))) {
+        const LoweredStream::ScanOrigin& prev = *probe_stream.scan_origin;
+        LoweredStream::ScanOrigin next_origin;
+        next_origin.leaf_source = prev.leaf_source;
+        next_origin.leaf_schema = prev.leaf_schema;
+        next_origin.output_to_leaf_col.assign(out->schema.ColumnCount(),
+                                              ColumnName{});
+        const size_t probe_offset =
+            build_left ? prod->Left()->GetSchema().ColumnCount() : 0;
+        for (size_t i = 0; i < prev.output_to_leaf_col.size(); ++i) {
+          const size_t dst = probe_offset + i;
+          if (dst < next_origin.output_to_leaf_col.size()) {
+            next_origin.output_to_leaf_col[dst] = prev.output_to_leaf_col[i];
+          }
+        }
+        out->scan_origin = std::move(next_origin);
+      }
       return Status::kSuccess;
     }
 

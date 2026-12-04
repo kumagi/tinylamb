@@ -103,7 +103,9 @@ class TlcsRowsTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    if (database_) database_->DeleteAll();
+    if (database_) {
+      database_->DeleteAll();
+    }
   }
 
   void Load(const Schema& schema, std::span<const Row> rows) {
@@ -150,7 +152,9 @@ class TlcsBlockAggregateTest : public ::testing::TestWithParam<bool> {
   }
 
   void TearDown() override {
-    if (database_) database_->DeleteAll();
+    if (database_) {
+      database_->DeleteAll();
+    }
   }
 
   const Schema schema_{
@@ -252,10 +256,10 @@ TEST_P(TlcsBlockAggregateTest, DenseIntegerGroupsFoldSingleArithmeticMeasure) {
   };
   const int64_t scale = GetParam() ? 128 : 256;
   const auto sum_case = [scale](Expression argument, double even, double odd) {
-    return Case{
-        AggregateExpressionExp(AggregationType::kSum, std::move(argument)),
-        Value(even * static_cast<double>(scale)),
-        Value(odd * static_cast<double>(scale))};
+    return Case{.aggregate = AggregateExpressionExp(AggregationType::kSum,
+                                                    std::move(argument)),
+                .even = Value(even * static_cast<double>(scale)),
+                .odd = Value(odd * static_cast<double>(scale))};
   };
   const std::vector<Case> cases{
       sum_case(price, 18, 20),
@@ -376,6 +380,7 @@ TEST_P(TlcsBlockAggregateTest, ScalarAndDictionaryMeasuresShareNonNullInputs) {
       {"net", AggregateExpressionExp(Agg::kSum, net)},
       {"gross_avg", AggregateExpressionExp(Agg::kAvg, gross)}};
   std::vector<const AggregateExpression*> aggregates;
+  aggregates.reserve(metrics.size());
   for (const auto& item : metrics) {
     aggregates.push_back(&item.expression->AsAggregateExpression());
   }
@@ -439,7 +444,7 @@ TEST_F(TlcsRowsTest, ScalarMetadataFoldsConstantsDatesAndWideIntegers) {
   std::vector<Row> rows;
   double wide_sum = 0.0;
   for (int64_t i = 0; i < kRows; ++i) {
-    const int64_t value = wide + (i % 3) * 4;
+    const int64_t value = wide + ((i % 3) * 4);
     rows.emplace_back(
         std::vector<Value>{Value(-7), Value(i - 31), Value(value), Value(),
                            Value::DateFromDays(static_cast<int32_t>(i - 10))});
@@ -469,6 +474,7 @@ TEST_F(TlcsRowsTest, ScalarMetadataFoldsConstantsDatesAndWideIntegers) {
       {"first", agg(Agg::kMin, "day")},
       {"last", agg(Agg::kMax, "day")}};
   std::vector<const AggregateExpression*> aggregates;
+  aggregates.reserve(select.size());
   for (const auto& item : select) {
     aggregates.push_back(&item.expression->AsAggregateExpression());
   }
@@ -516,7 +522,7 @@ class SparseTlcsGroupsTest : public TlcsRowsTest {
       rows_.emplace_back(std::vector<Value>{
           key, Value(i),
           cycle % 7 == 0 ? Value() : Value(names[cycle % names.size()]),
-          Value(static_cast<double>(slot + cycle % 3) * 0.5)});
+          Value(static_cast<double>(slot + (cycle % 3)) * 0.5)});
     }
     ASSERT_NO_FATAL_FAILURE(Load(schema_, rows_));
   }
@@ -548,10 +554,22 @@ TEST_F(SparseTlcsGroupsTest, CountTopNOrdersNullsKeysAndCounts) {
     bool nulls_first;
     std::array<size_t, 3> indices;
   };
-  const std::array cases{OrderCase{key, true, true, {3, 0, 1}},
-                         OrderCase{key, false, false, {2, 1, 0}},
-                         OrderCase{count, false, false, {0, 1, 2}},
-                         OrderCase{count, true, true, {3, 2, 1}}};
+  const std::array cases{OrderCase{.order = key,
+                                   .ascending = true,
+                                   .nulls_first = true,
+                                   .indices = {3, 0, 1}},
+                         OrderCase{.order = key,
+                                   .ascending = false,
+                                   .nulls_first = false,
+                                   .indices = {2, 1, 0}},
+                         OrderCase{.order = count,
+                                   .ascending = false,
+                                   .nulls_first = false,
+                                   .indices = {0, 1, 2}},
+                         OrderCase{.order = count,
+                                   .ascending = true,
+                                   .nulls_first = true,
+                                   .indices = {3, 2, 1}}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.order->ToString());
     SCOPED_TRACE(test.ascending);
@@ -658,9 +676,22 @@ TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
     std::vector<size_t> groups;
   };
   const std::array cases{
-      OrderCase{date, false, false, {3}}, OrderCase{key, false, false, {3, 2}},
-      OrderCase{count, false, false, {0, 1, 2, 3}},
-      OrderCase{sum, true, true, {3, 2}}, OrderCase{key, false, true, {3, 2}}};
+      OrderCase{
+          .order = date, .ascending = false, .with_sum = false, .groups = {3}},
+      OrderCase{.order = key,
+                .ascending = false,
+                .with_sum = false,
+                .groups = {3, 2}},
+      OrderCase{.order = count,
+                .ascending = false,
+                .with_sum = false,
+                .groups = {0, 1, 2, 3}},
+      OrderCase{
+          .order = sum, .ascending = true, .with_sum = true, .groups = {3, 2}},
+      OrderCase{.order = key,
+                .ascending = false,
+                .with_sum = true,
+                .groups = {3, 2}}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.order->ToString());
     SCOPED_TRACE(test.with_sum);
@@ -669,7 +700,7 @@ TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
     std::vector<const AggregateExpression*> aggregates{
         &count->AsAggregateExpression()};
     if (test.with_sum) {
-      select.push_back({"sum", sum});
+      select.emplace_back("sum", sum);
       aggregates.push_back(&sum->AsAggregateExpression());
     }
     SelectStatement statement(std::move(select), {"date_keys"}, nullptr);
@@ -680,7 +711,7 @@ TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
     for (const size_t g : test.groups) {
       std::vector<Value> cells{days[g], keys[g], Value(counts[g])};
       if (test.with_sum) {
-        cells.push_back(Value(counts[g] * weights[g]));
+        cells.emplace_back(counts[g] * weights[g]);
       }
       expected.emplace_back(std::move(cells));
     }
@@ -720,7 +751,7 @@ TEST_F(TlcsRowsTest, TimestampGroupsKeepNullsAndFoldSecondsIntoMinutes) {
     for (int64_t i = 0; i < row_count; ++i) {
       const bool is_null = i % 13 == 0;
       const int64_t group = is_null ? 6 : i % 6;
-      const int64_t weight = i % 7 - 3;
+      const int64_t weight = (i % 7) - 3;
       const Value value = is_null
                               ? Value()
                               : Value(std::format("2024-01-02 12:{}:{:02}+00",
@@ -745,7 +776,7 @@ TEST_F(TlcsRowsTest, TimestampGroupsKeepNullsAndFoldSecondsIntoMinutes) {
         std::vector<const AggregateExpression*> aggregates{
             &count->AsAggregateExpression()};
         if (with_sum) {
-          select.push_back({"total", sum});
+          select.emplace_back("total", sum);
           aggregates.push_back(&sum->AsAggregateExpression());
         }
         SelectStatement statement(std::move(select), {table_name}, nullptr);
@@ -764,7 +795,7 @@ TEST_F(TlcsRowsTest, TimestampGroupsKeepNullsAndFoldSecondsIntoMinutes) {
           }
           std::vector<Value> values{std::move(key_value), Value(counts[g])};
           if (with_sum) {
-            values.push_back(Value(sums[g]));
+            values.emplace_back(sums[g]);
           }
           expected.emplace_back(std::move(values));
         }
@@ -816,8 +847,9 @@ TEST_F(SparseTlcsGroupsTest,
     int64_t bytes{0};
     int64_t non_null_names{0};
   };
-  std::array groups{ExpectedGroup{Value(-500000)}, ExpectedGroup{Value(17)},
-                    ExpectedGroup{Value(9000000)}, ExpectedGroup{Value()}};
+  std::array groups{
+      ExpectedGroup{.key = Value(-500000)}, ExpectedGroup{.key = Value(17)},
+      ExpectedGroup{.key = Value(9000000)}, ExpectedGroup{.key = Value()}};
   for (size_t i = 0; i < 812; ++i) {
     const auto& row = rows_[i];
     auto& group = *std::ranges::find(groups, row[0], &ExpectedGroup::key);
@@ -867,10 +899,10 @@ TEST_F(SparseTlcsGroupsTest,
 
 TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
   constexpr int64_t block_rows = RowPage::kMaxColumnarRows;
-  constexpr int64_t total_rows = 3 * block_rows + 128;
+  constexpr int64_t total_rows = (3 * block_rows) + 128;
   const Schema schema("ordered_runs", {Column("k", ValueType::kInt64),
                                        Column("weight", ValueType::kInt64)});
-  constexpr int64_t group_count = (total_rows + 16) / 41 + 1;
+  constexpr int64_t group_count = ((total_rows + 16) / 41) + 1;
   struct Group {
     int64_t count{0};
     int64_t total{0};
@@ -882,11 +914,11 @@ TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
     const int64_t block = i / block_rows;
     const int64_t offset = i % block_rows;
     const int64_t block_len =
-        std::min(block_rows, total_rows - block * block_rows);
-    const int64_t id =
-        block * block_rows + (block % 2 == 0 ? offset : block_len - 1 - offset);
+        std::min(block_rows, total_rows - (block * block_rows));
+    const int64_t id = (block * block_rows) +
+                       (block % 2 == 0 ? offset : block_len - 1 - offset);
     const int64_t key = (id + 17) / 41;
-    const int64_t weight = id % 7 + key % 11 - 2;
+    const int64_t weight = (id % 7) + (key % 11) - 2;
     rows.emplace_back(std::vector<Value>{Value(key), Value(weight)});
     ++groups[key].count;
     groups[key].total += weight;
@@ -936,6 +968,7 @@ TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
       ordered.resize(9);
     }
     std::vector<Row> expected;
+    expected.reserve(ordered.size());
     for (const int64_t k : ordered) {
       expected.emplace_back(std::vector<Value>{Value(k), Value(groups[k].count),
                                                Value(groups[k].total)});
@@ -1170,7 +1203,7 @@ void RunKeyFiberLimitTest(
                         r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
   }
   for (int64_t r = 0; r < kTailRows; ++r) {
-    const int64_t k = 100 + r % 16;
+    const int64_t k = 100 + (r % 16);
     rows.push_back(Row({Value(k), r % 3 == 0 ? Value() : Value("x"),
                         r % 7 == 0 ? Value(-1.0) : Value(1.5)}));
   }
@@ -1623,6 +1656,7 @@ TEST_F(TlcsRowsTest, NumericColumnComparisonPrunesOnlyImpossibleBlocks) {
   ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, slots, schema, &decoded));
   ASSERT_EQ(decoded.row_count, data.size());
   std::vector<const TlcsFile::DecodedColumnChunk*> columns;
+  columns.reserve(decoded.columns.size());
   for (const auto& column : decoded.columns) {
     columns.push_back(&column);
   }
@@ -1656,6 +1690,7 @@ TEST_F(TlcsRowsTest, NumericColumnComparisonPrunesOnlyImpossibleBlocks) {
             relational_detail::BlockSatisfiesAllColumnarPredicates(predicates,
                                                                    columns);
         std::vector<bool> row_matches;
+        row_matches.reserve(decoded.row_count);
         for (uint32_t row = 0; row < decoded.row_count; ++row) {
           row_matches.push_back(
               relational_detail::RowMatchesColPtrs(predicates, columns, row));
@@ -1762,6 +1797,7 @@ TEST_F(TlcsRowsTest, ArithmeticPredicatesKeepExactBoundsAndNullRejection) {
   ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, slots, schema, &decoded));
   ASSERT_EQ(decoded.row_count, rows.size());
   std::vector<const TlcsFile::DecodedColumnChunk*> columns;
+  columns.reserve(decoded.columns.size());
   for (const auto& column : decoded.columns) {
     columns.push_back(&column);
   }
@@ -1824,6 +1860,7 @@ TEST_F(TlcsRowsTest, ArithmeticPredicatesKeepExactBoundsAndNullRejection) {
         relational_detail::BlockSatisfiesAllColumnarPredicates(compiled,
                                                                columns);
     std::vector<bool> actual;
+    actual.reserve(decoded.row_count);
     for (uint32_t i = 0; i < decoded.row_count; ++i) {
       actual.push_back(
           relational_detail::RowMatchesColPtrs(compiled, columns, i));
@@ -1844,6 +1881,7 @@ TEST_F(TlcsRowsTest, DirectScanAppliesOffsetAndLimitedBatchesAfterFiltering) {
                                   Column("label", ValueType::kVarChar),
                                   Column("score", ValueType::kDouble)});
   std::vector<Row> rows;
+  rows.reserve(48);
   for (int64_t i = 0; i < 48; ++i) {
     rows.push_back(Row({Value(i), Value(i % 4), Value("r" + std::to_string(i)),
                         i % 2 == 0 ? Value(static_cast<double>(i)) : Value()}));

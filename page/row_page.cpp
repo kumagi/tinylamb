@@ -133,7 +133,7 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
       return inserted.GetStatus();
     }
     const RowPosition inserted_pos(page_id, inserted.Value());
-    const Status reg_status =
+    Status reg_status =
         txn.RegisterVersionWrite(inserted_pos, std::nullopt, record);
     if (reg_status != Status::kSuccess) {
       RestoreLiveSlot(inserted.Value(), {});
@@ -164,7 +164,7 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
     txn.ReleaseWriteIntent(pos);
     return inserted.GetStatus();
   }
-  const Status reg_status = txn.RegisterVersionWrite(pos, std::nullopt, record);
+  Status reg_status = txn.RegisterVersionWrite(pos, std::nullopt, record);
   if (reg_status != Status::kSuccess) {
     RestoreLiveSlot(inserted.Value(), {});
     (void)txn.CancelStagedVersion(pos);
@@ -257,9 +257,9 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
     }
   };
   RETURN_IF_FAIL(UpdateRow(pos.slot, record));
-  const Status reg_status = txn.RegisterVersionWrite(pos, prev_row, record);
+  Status reg_status = txn.RegisterVersionWrite(pos, prev_row, record);
   if (reg_status != Status::kSuccess) {
-    const Status rollback = UpdateRow(pos.slot, prev_row);
+    Status rollback = UpdateRow(pos.slot, prev_row);
     restore_hole_reservation();
     // RegisterVersionWrite failed before marking pending->staged = true, so
     // ReleaseWriteIntent cleanly drops the unstaged intent instead of
@@ -277,7 +277,7 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
   if (append != Status::kSuccess) {
     // Report a rollback failure rather than hiding it: otherwise the page
     // keeps the new image while the caller only sees the WAL error.
-    const Status rollback = UpdateRow(pos.slot, prev_row);
+    Status rollback = UpdateRow(pos.slot, prev_row);
     restore_hole_reservation();
     const bool cancel_ok = txn.CancelStagedVersion(pos);
     txn.MarkFailed();
@@ -377,8 +377,7 @@ Status RowPage::Delete(page_id_t page_id, Transaction& txn, slot_t slot) {
   if (head.Value() != previous) {
     return Status::kConflicts;
   }
-  const Status reg_status =
-      txn.RegisterVersionWrite(pos, previous, std::nullopt);
+  Status reg_status = txn.RegisterVersionWrite(pos, previous, std::nullopt);
   if (reg_status != Status::kSuccess) {
     (void)txn.CancelStagedVersion(pos);
     txn.MarkFailed();

@@ -75,7 +75,7 @@ struct ExactDecimalBigUInt {
     size = 0;
     if (v != 0) {
       limbs[size++] = static_cast<uint32_t>(v);
-      const uint32_t hi = static_cast<uint32_t>(v >> 32U);
+      const auto hi = static_cast<uint32_t>(v >> 32U);
       if (hi != 0) {
         limbs[size++] = hi;
       }
@@ -88,7 +88,7 @@ struct ExactDecimalBigUInt {
     }
     uint64_t carry = 0;
     for (size_t i = 0; i < size; ++i) {
-      const uint64_t prod = static_cast<uint64_t>(limbs[i]) * m + carry;
+      const uint64_t prod = (static_cast<uint64_t>(limbs[i]) * m) + carry;
       limbs[i] = static_cast<uint32_t>(prod);
       carry = prod >> 32U;
     }
@@ -248,7 +248,7 @@ inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
   // Decompose abs_val == mantissa * 2^exp2_val with odd mantissa < 2^53.
   int frexp_exp = 0;
   const double norm = std::frexp(abs_val, &frexp_exp);
-  uint64_t mantissa = static_cast<uint64_t>(std::ldexp(norm, 53));
+  auto mantissa = static_cast<uint64_t>(std::ldexp(norm, 53));
   const int tz = std::countr_zero(mantissa);
   mantissa >>= tz;
   const int exp2_val = frexp_exp - 53 + tz;

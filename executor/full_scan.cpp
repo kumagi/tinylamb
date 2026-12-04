@@ -90,9 +90,19 @@ bool FullScan::AttachRuntimeFilter(
   if (type != ValueType::kNull && declared != type) {
     return false;
   }
-  runtime_filter_ = group;
-  runtime_filter_column_ = table_column;
-  iter_.SetRuntimeFilter(runtime_filter_.get(), runtime_filter_column_, type);
+  if (runtime_filter_ == nullptr) {
+    runtime_filter_ = group;
+    runtime_filter_column_ = table_column;
+    iter_.SetRuntimeFilter(runtime_filter_.get(), runtime_filter_column_, type);
+    return true;
+  }
+  constexpr size_t kMaxExtraRuntimeFilters = 7;
+  if (extra_runtime_filters_.size() >= kMaxExtraRuntimeFilters) {
+    return false;
+  }
+  extra_runtime_filters_.push_back(group);
+  iter_.AddExtraRuntimeFilter(extra_runtime_filters_.back().get(), table_column,
+                              type);
   return true;
 }
 

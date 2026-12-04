@@ -932,7 +932,7 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
     }
     written.Value()->SetPageLSN(compensation_end.Value());
     written.Value()->SetRecLSN(txn.PrevLSN());
-    const Status reg_status = txn.RegisterVersionWrite(
+    Status reg_status = txn.RegisterVersionWrite(
         target_pos,
         target_was_inserted ? std::optional<std::string_view>(std::nullopt)
                             : std::optional<std::string_view>(original_image),
@@ -1292,8 +1292,7 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
     // restart.
     std::string image(original_row.Size(), '\0');
     original_row.Serialize(image.data());
-    const Status reg_status =
-        txn.RegisterVersionWrite(pos, image, std::nullopt);
+    Status reg_status = txn.RegisterVersionWrite(pos, image, std::nullopt);
     if (reg_status != Status::kSuccess) {
       txn.MarkFailed();
       return reg_status;
