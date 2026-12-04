@@ -250,9 +250,11 @@ TEST(ColumnarTableTest, ParallelCoalescePreservesNullsAndGatheredValues) {
     Value right;
   };
   const std::array domains{
-      Domain{Value(-3), Value(4)},
-      Domain{Value::Date("2000-01-01"), Value::Date("2000-01-02")},
-      Domain{Value(1.5), Value(2.5)}, Domain{Value("left"), Value("right")}};
+      Domain{.left = Value(-3), .right = Value(4)},
+      Domain{.left = Value::Date("2000-01-01"),
+             .right = Value::Date("2000-01-02")},
+      Domain{.left = Value(1.5), .right = Value(2.5)},
+      Domain{.left = Value("left"), .right = Value("right")}};
   std::atomic<size_t> active{0};
   const ScopedQueryParallelismBudget parallelism(&active, 4);
   const auto coalesce =
@@ -362,6 +364,12 @@ TEST(ColumnarTableTest, EstimatedBytesDeduplicatesMoreThanFourGatherIndices) {
 }
 
 TEST(ColumnarTableTest, EnsureRowsMaterializedStreamsWideGatheredTableToSpill) {
+  struct RestoreBudget {
+    size_t limit = QueryMemoryBudget::Global().Limit();
+    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
+  } restore_budget;
+  QueryMemoryBudget::Global().ResetForTest(size_t{32} << 20);
+
   constexpr size_t kWideBytes = 16384;
   constexpr size_t kFanOutRows = 5000;
   Schema schema("t", {Column("pad", ValueType::kVarChar)});

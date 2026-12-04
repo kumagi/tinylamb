@@ -222,7 +222,9 @@ TEST(ExprExtraTest, AggregateAndWindowNodesCoverMetadataAndFormatting) {
                                          BinaryOperation::kGreaterThan,
                                          ConstantValueExp(Value(0))));
   agg.SetHaving(AggregateHavingModifier::kMax, ColumnValueExp("k"));
-  agg.SetInnerOrderBy({WindowOrderTerm{ColumnValueExp("i"), false, true}});
+  agg.SetInnerOrderBy({WindowOrderTerm{.expression = ColumnValueExp("i"),
+                                       .ascending = false,
+                                       .nulls_first = true}});
   agg.SetInnerLimit(size_t{4});
   agg.SetInnerGroupBy({ColumnValueExp("grp")});
   agg.SetArrayElementSqlType("INT64");
@@ -247,16 +249,20 @@ TEST(ExprExtraTest, AggregateAndWindowNodesCoverMetadataAndFormatting) {
   win.function = "FIRST_VALUE";
   win.distinct = true;
   win.args = {ColumnValueExp("i"), nullptr};
-  win.inner_order_by = {WindowOrderTerm{ColumnValueExp("j"), true, false}};
+  win.inner_order_by = {WindowOrderTerm{.expression = ColumnValueExp("j"),
+                                        .ascending = true,
+                                        .nulls_first = false}};
   win.inner_limit = size_t{2};
   win.partition_by = {ColumnValueExp("s"), nullptr};
-  win.order_by = {WindowOrderTerm{ColumnValueExp("i"), false, true}};
+  win.order_by = {WindowOrderTerm{.expression = ColumnValueExp("i"),
+                                  .ascending = false,
+                                  .nulls_first = true}};
   win.has_frame = true;
   win.frame_unit = WindowFrameUnit::kGroups;
-  win.frame_start = {WindowFrameBoundType::kOffsetPreceding,
-                     ConstantValueExp(Value(1))};
-  win.frame_end = {WindowFrameBoundType::kOffsetFollowing,
-                   ConstantValueExp(Value(2))};
+  win.frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                     .offset = ConstantValueExp(Value(1))};
+  win.frame_end = {.type = WindowFrameBoundType::kOffsetFollowing,
+                   .offset = ConstantValueExp(Value(2))};
   win.exclusion = WindowFrameExclusion::kGroup;
   win.respect_nulls = true;
   win.where_filter = ColumnValueExp("f");

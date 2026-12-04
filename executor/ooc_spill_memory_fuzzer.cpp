@@ -141,8 +141,7 @@ Row MakeSyntheticRow(uint32_t seq, uint32_t seed, uint8_t skew_mode,
   } else if (skew_mode == 0) {
     k0 = Value(static_cast<int64_t>(42));  // 100% identical key (extreme skew)
   } else if (skew_mode == 1) {
-    k0 = Value(static_cast<int64_t>(
-        (r % 5U) == 0 ? 7 : static_cast<int64_t>(r % 1024U)));
+    k0 = Value(((r % 5U) == 0 ? 7 : static_cast<int64_t>(r % 1024U)));
   } else {
     k0 = Value(static_cast<int64_t>(r % 65536U) - 32768);
   }
@@ -566,7 +565,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 8 || size > 256) {
     return 0;
   }
-  tinylamb::fuzz::Cursor c{data, size, 0};
+  tinylamb::fuzz::Cursor c{.data = data, .size = size, .pos = 0};
   tinylamb::SpillStoreOptions store_opts;
   store_opts.use_global_temp_limit = false;
   tinylamb::SpillStore spill_store(store_opts);

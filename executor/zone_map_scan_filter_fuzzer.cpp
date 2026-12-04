@@ -196,7 +196,7 @@ Expression MakeAtom(Cursor& c) {
     case 7:  // i / const = 0 (can throw on divide by zero or INT64_MIN / -1)
     {
       const int64_t denom =
-          (c.NextU8() % 5U) == 0 ? 0 : ((c.NextU8() & 1U) ? -1 : 2);
+          (c.NextU8() % 5U) == 0 ? 0 : (((c.NextU8() & 1U) != 0U) ? -1 : 2);
       return BinaryExpressionExp(
           BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kDivide,
                               ConstantValueExp(Value(denom))),
@@ -258,7 +258,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 8 || size > 4096) {
     return 0;
   }
-  Cursor c{data, size, 0};
+  Cursor c{.data = data, .size = size, .pos = 0};
   const Schema schema = MakeSchema();
 
   const uint32_t row_count = 1U + (c.NextU8() % 20U);
@@ -311,7 +311,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       blk.has_any_null = true;
       zm_i.AddNull();
       bloom_a.AddNull();
-      keys_a.push_back(std::nullopt);
+      keys_a.emplace_back(std::nullopt);
     } else {
       const int64_t v = c.NextInterestingInt();
       vi = Value(v);
@@ -321,7 +321,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       col_i.has_min_max = true;
       zm_i.AddInt(v);
       bloom_a.AddInt64(v);
-      keys_a.push_back(v);
+      keys_a.emplace_back(v);
     }
 
     // Column 1: DOUBLE
@@ -388,11 +388,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     // Build second bloom signature for Oracle 4
     if ((c.NextU8() & 7U) == 0) {
       bloom_b.AddNull();
-      keys_b.push_back(std::nullopt);
+      keys_b.emplace_back(std::nullopt);
     } else {
       const int64_t kb = c.NextInterestingInt();
       bloom_b.AddInt64(kb);
-      keys_b.push_back(kb);
+      keys_b.emplace_back(kb);
     }
   }
 

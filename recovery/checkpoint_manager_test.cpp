@@ -460,7 +460,7 @@ TEST_F(CheckpointManagerTest,
     ASSERT_SUCCESS(
         t.UpdateLog(2, static_cast<slot_t>(i), "old", std::string(200, 'x'))
             .GetStatus());
-    t.RegisterVersionWrite(rp, "old", "new");
+    EXPECT_EQ(t.RegisterVersionWrite(rp, "old", "new"), Status::kSuccess);
     ASSERT_SUCCESS(t.PreCommit());
   }
 
@@ -493,7 +493,7 @@ TEST_F(CheckpointManagerTest,
     ASSERT_SUCCESS(
         t.UpdateLog(3, static_cast<slot_t>(i), "old", std::string(200, 'y'))
             .GetStatus());
-    t.RegisterVersionWrite(rp, "old", "new");
+    EXPECT_EQ(t.RegisterVersionWrite(rp, "old", "new"), Status::kSuccess);
     ASSERT_SUCCESS(t.PreCommit());
   }
   ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));
@@ -531,7 +531,7 @@ TEST_F(CheckpointManagerTest, StopThenStartRestartsWorker) {
     ASSERT_SUCCESS(
         t.UpdateLog(4, static_cast<slot_t>(i), "old", std::string(200, 'z'))
             .GetStatus());
-    t.RegisterVersionWrite(rp, "old", "new");
+    EXPECT_EQ(t.RegisterVersionWrite(rp, "old", "new"), Status::kSuccess);
     ASSERT_SUCCESS(t.PreCommit());
   }
   ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));

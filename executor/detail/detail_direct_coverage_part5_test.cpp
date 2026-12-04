@@ -1,4 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <array>
+#include <format>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -80,10 +82,10 @@ std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
   auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
   EXPECT_TRUE(stmt.HasValue());
   auto owned = stmt.MoveValue();
-  auto* sel = dynamic_cast<SelectStatement*>(owned.get());
+  auto sel = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr(std::move(owned)));
   EXPECT_NE(sel, nullptr);
-  owned.release();
-  return std::shared_ptr<SelectStatement>(sel);
+  return sel;
 }
 
 std::vector<Row> RunRelationalSql(TransactionContext& ctx,
@@ -307,9 +309,8 @@ TEST(ExecutorDetailDirectPart5Test, ColumnarSliceAppendValueAndStructCoverage) {
                                                   jf_scope, nullptr, ctx, {});
   };
   const std::string long_key(300, 'k');
-  auto jf_long =
-      eval_jf("{\"a\": {\"k\": \"x\\\"y\"}, \"" + long_key + "\": \"v_long\"}",
-              long_key);
+  auto jf_long = eval_jf(
+      R"({"a": {"k": "x\"y"}, ")" + long_key + R"(": "v_long"})", long_key);
   ASSERT_TRUE(jf_long.HasValue());
   EXPECT_EQ(jf_long.Value(), Value("v_long"));
   EXPECT_FALSE(eval_jf("{\"k\": ARRAY<INT64>", "k").HasValue());
@@ -357,7 +358,7 @@ TEST(ExecutorDetailDirectPart5Test,
       ExternalSorter topk(opts);
       auto make_v = [&](int64_t k, bool make_null) -> Value {
         if (make_null) {
-          return Value();
+          return {};
         }
         switch (kt) {
           case ValueType::kInt64:
@@ -595,7 +596,7 @@ TEST(ExecutorDetailDirectPart5Test,
           col_sflat.nulls.push_back(0);
           col_sflat.strings.push_back(
               arena->Store(i % 2 == 0 ? "pfx_f" : "no"));
-          col_snonu.fallback.push_back(Value(i % 2 == 0 ? "pfx_nu" : "no"));
+          col_snonu.fallback.emplace_back(i % 2 == 0 ? "pfx_nu" : "no");
         }
       }
       col_sdict.SetBorrowedNarrowDict(dict.get(), dict, ValueType::kVarChar,
@@ -987,7 +988,7 @@ TEST(ExecutorDetailDirectPart5Test,
         b2->data[i * 2] = static_cast<uint8_t>(i);
         (*b4)[i * 4] = static_cast<uint8_t>(i);
         (*b8)[i * 8] = static_cast<uint8_t>(i);
-        c_other.strings.push_back("s");
+        c_other.strings.emplace_back("s");
       }
       ch.columns = {std::move(kcol),     std::move(c_const), std::move(c_cnull),
                     std::move(c_flat_n), std::move(c_f0),    std::move(c_f1),
@@ -1331,7 +1332,7 @@ TEST(ExecutorDetailDirectPart5Test,
     EXPECT_EQ(arr_dbl.Value().ArrayElements().size(), 2U);
 
     auto arr_str = eval_get_field(
-        Value("{\"arr\": ARRAY<STRING>[\"alpha\", \"beta\"]}"), "arr");
+        Value(R"({"arr": ARRAY<STRING>["alpha", "beta"]})"), "arr");
     ASSERT_TRUE(arr_str.HasValue());
     ASSERT_EQ(arr_str.Value().type, ValueType::kArray);
     EXPECT_EQ(arr_str.Value().ArrayElements().size(), 2U);
@@ -1580,7 +1581,7 @@ TEST(ExecutorDetailDirectPart5Test,
       rel.schema = sc;
       rel.rows.reserve(n);
       for (size_t i = 0; i < n; ++i) {
-        const int64_t k = static_cast<int64_t>((i + offset) % 8000);
+        const auto k = static_cast<int64_t>((i + offset) % 8000);
         rel.rows.emplace_back(
             std::vector<Value>{i % 97 == 0 ? Value() : Value(k),
                                Value(static_cast<double>(i % 50) * 0.5),
@@ -1593,7 +1594,7 @@ TEST(ExecutorDetailDirectPart5Test,
       rel.schema = sc;
       rel.rows.reserve(n);
       for (size_t i = 0; i < n; ++i) {
-        const int64_t k = static_cast<int64_t>((i + offset) % 8000);
+        const auto k = static_cast<int64_t>((i + offset) % 8000);
         rel.rows.emplace_back(std::vector<Value>{
             Value(k), Value("key_" + std::to_string(k % 2000)),
             Value(static_cast<double>(i % 50) * 0.5)});
@@ -2921,10 +2922,18 @@ TEST(ExecutorDetailDirectPart5Test,
         ch.columns[2].ints[i] = static_cast<int64_t>((i % 97) - 20);
         ch.columns[3].doubles[i] = static_cast<double>(i % 71) * 1.25;
         if (with_nulls) {
-          if (i % 19 == 0) ch.columns[0].nulls[i] = 1;
-          if (i % 23 == 0) ch.columns[1].nulls[i] = 1;
-          if (i % 29 == 0) ch.columns[2].nulls[i] = 1;
-          if (i % 31 == 0) ch.columns[3].nulls[i] = 1;
+          if (i % 19 == 0) {
+            ch.columns[0].nulls[i] = 1;
+          }
+          if (i % 23 == 0) {
+            ch.columns[1].nulls[i] = 1;
+          }
+          if (i % 29 == 0) {
+            ch.columns[2].nulls[i] = 1;
+          }
+          if (i % 31 == 0) {
+            ch.columns[3].nulls[i] = 1;
+          }
         }
       }
       tab->AppendChunk(std::move(ch));
@@ -3335,7 +3344,7 @@ TEST(ExecutorDetailDirectPart5Test,
           vals.reserve(6);
         }
         vals.push_back((i % 97 == 0) ? Value() : Value(i % 80));
-        vals.push_back(Value(i % 30));
+        vals.emplace_back(i % 30);
         r.AddRow(Row(std::move(vals)));
       }
       Expression eq = BinaryExpressionExp(
@@ -3483,22 +3492,19 @@ TEST(ExecutorDetailDirectPart5Test,
               .GetStatus());
     }
     for (int64_t i = 0; i < 1600; ++i) {
-      char ts_buf[32];
-      std::snprintf(ts_buf, sizeof(ts_buf), "2024-05-01 %02lld:%02lld:%02lld",
-                    static_cast<long long>((i / 60) % 24),
-                    static_cast<long long>(i % 60),
-                    static_cast<long long>((i * 7) % 60));
+      std::string timestamp = std::format(
+          "2024-05-01 {:02}:{:02}:{:02}", (i / 60) % 24, i % 60, (i * 7) % 60);
       Value tag =
           (i % 31 == 0) ? Value() : Value("dict_" + std::to_string(i % 12));
       Value tag_raw =
           (i % 37 == 0)
               ? Value()
               : Value((i % 29 == 0) ? "" : "raw_" + std::to_string(i % 350));
-      ASSERT_SUCCESS(
-          tk.Insert(w.txn_,
-                    Row({Value(i), Value(i * 3), Value(ts_buf), std::move(tag),
-                         std::move(tag_raw), Value(i % 5 == 0 ? -1.0 : 2.0)}))
-              .GetStatus());
+      ASSERT_SUCCESS(tk.Insert(w.txn_, Row({Value(i), Value(i * 3),
+                                            Value(std::move(timestamp)),
+                                            std::move(tag), std::move(tag_raw),
+                                            Value(i % 5 == 0 ? -1.0 : 2.0)}))
+                         .GetStatus());
     }
     for (int64_t k = 1; k <= 32; ++k) {
       ASSERT_SUCCESS(
@@ -3590,7 +3596,7 @@ TEST(ExecutorDetailDirectPart5Test,
         .binding = make_slot(OutputSlotBinding::Kind::kAgg, 0),
         .order = SortKeyOrder(false, false, Collation::kNone)}};
 
-    auto run_topk = [&](std::vector<ColGroupKeySpec> ks,
+    auto run_topk = [&](const std::vector<ColGroupKeySpec>& ks,
                         const std::vector<uint32_t>& blocks,
                         const ColumnarPredicateSet& pset,
                         const SelectStatement& stmt,
@@ -3631,8 +3637,7 @@ TEST(ExecutorDetailDirectPart5Test,
         ks[0].kind = ColKeyKind::kColVarChar;
         ks[0].full_col = static_cast<slot_t>(col);
         ks[0].original_expr_str = (col == 3) ? "tag" : "tag_raw";
-        run_topk(std::move(ks), blk20,
-                 with_preds ? preds : ColumnarPredicateSet{}, stmt,
+        run_topk(ks, blk20, with_preds ? preds : ColumnarPredicateSet{}, stmt,
                  {make_slot(OutputSlotBinding::Kind::kKey, 0),
                   make_slot(OutputSlotBinding::Kind::kAgg, 0)});
       }
@@ -3651,8 +3656,7 @@ TEST(ExecutorDetailDirectPart5Test,
       ks[1].kind = ColKeyKind::kColInt64;
       ks[1].full_col = 1;
       ks[1].original_expr_str = "k2";
-      run_topk(std::move(ks), blk512,
-               with_preds ? preds : ColumnarPredicateSet{}, stmt,
+      run_topk(ks, blk512, with_preds ? preds : ColumnarPredicateSet{}, stmt,
                {make_slot(OutputSlotBinding::Kind::kKey, 0),
                 make_slot(OutputSlotBinding::Kind::kKey, 1),
                 make_slot(OutputSlotBinding::Kind::kAgg, 0)});
@@ -3678,7 +3682,7 @@ TEST(ExecutorDetailDirectPart5Test,
       ks[2].kind = ColKeyKind::kColVarChar;
       ks[2].full_col = 4;
       ks[2].original_expr_str = "tag_raw";
-      run_topk(std::move(ks), blk512, ColumnarPredicateSet{}, stmt,
+      run_topk(ks, blk512, ColumnarPredicateSet{}, stmt,
                {make_slot(OutputSlotBinding::Kind::kKey, 0),
                 make_slot(OutputSlotBinding::Kind::kKey, 1),
                 make_slot(OutputSlotBinding::Kind::kKey, 2),
@@ -4223,7 +4227,7 @@ TEST(ExecutorDetailDirectPart5Test,
     const Schema empty_schema;
     Scope empty_scope{.row = &empty_row, .schema = &empty_schema};
     for (std::string_view payload :
-         {"{'a, b', 42}", "{\"nested\": [1, 2], \"k\": 'x'}"}) {
+         {"{'a, b', 42}", R"({"nested": [1, 2], "k": 'x'})"}) {
       for (std::string_view fld : {"value", "count", "sum"}) {
         Expression gf = FunctionCallExp(
             "get_field", {ConstantValueExp(Value(std::string(payload))),

@@ -240,9 +240,15 @@ struct OocHashJoinSpec {
   bool semi_reduction{false};
   bool dynamic_filter{false};
   // Optional dynamic runtime filter target on the probe scan source.
+  struct RuntimeFilterBinding {
+    size_t key_index{0};
+    slot_t probe_leaf_col{0};
+    ValueType probe_type{ValueType::kNull};
+  };
   std::shared_ptr<PipelineSource> runtime_filter_probe_target;
   std::optional<slot_t> runtime_filter_probe_col;
   ValueType runtime_filter_probe_type{ValueType::kNull};
+  std::vector<RuntimeFilterBinding> runtime_filter_bindings;
 };
 
 struct OocBuildSpillBucket {

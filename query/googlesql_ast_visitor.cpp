@@ -2961,7 +2961,7 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                                         .GetValue()
                                         .AsStringView(),
                                     &parsed)) {
-                  projected = ConstantValueExp(std::move(parsed));
+                  projected = ConstantValueExp(parsed);
                 } else {
                   projected = sargs[si + 1];
                 }

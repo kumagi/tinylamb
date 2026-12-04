@@ -198,7 +198,7 @@ Status SpillFile::Append(const Row& row) {
   }
   Encoder enc(stream_);
   enc << row;
-  const Status encode_status = enc.GetStatus();
+  Status encode_status = enc.GetStatus();
   if (encode_status != Status::kSuccess) {
     finished_ = true;
     finish_error_ = encode_status;

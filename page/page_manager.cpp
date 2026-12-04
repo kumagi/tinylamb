@@ -3090,7 +3090,7 @@ PageManager::ReplaceTableChainWithColumnarStubs(
           return Status::kNotExists;
         }
         old_pages[i] = it->second;
-      } else if (!(evicted_pages_.Contains(pid) || i >= target_count)) {
+      } else if (!evicted_pages_.Contains(pid) && i < target_count) {
         return Status::kNotExists;
       }
     }
@@ -3125,7 +3125,7 @@ PageManager::ReplaceTableChainWithColumnarStubs(
         max_chain_lsn = std::max(
             max_chain_lsn, old_pages[i]->body.row_page.committed_max_lsn_);
       } else if ((it != blocks_.end() && it->second != nullptr) ||
-                 !(evicted_pages_.Contains(pid) || i >= target_count)) {
+                 (!evicted_pages_.Contains(pid) && i < target_count)) {
         return Status::kConflicts;
       }
     }
@@ -5420,8 +5420,8 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           std::scoped_lock lk(blocks_mu_);
           const RowPage& rp = item.page->body.row_page;
           if (rp.committed_allocated_ && !rp.evicted_ &&
-              !(rp.committed_columnar_row_count_ != 0 &&
-                rp.CommittedPacked().empty()) &&
+              (rp.committed_columnar_row_count_ == 0 ||
+               !rp.CommittedPacked().empty()) &&
               !rp.disk_dirty_ &&
               rp.disk_offset_ != RowPage::kInvalidDiskOffset) {
             read_bf = GetBlockFileHandle(rp.disk_file_gen_);

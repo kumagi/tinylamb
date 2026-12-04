@@ -1882,7 +1882,7 @@ TEST(ExecutorCoverageTest, RelationalFastPathsAndTlcsCoverage) {
       ASSIGN_OR_ASSERT_FAIL(
           std::unique_ptr<Statement>, stmt_u,
           GoogleSqlAstVisitor::Visit(*ast, parsed.source_sql));
-      auto* sel = dynamic_cast<const SelectStatement*>(stmt_u.get());
+      const auto* sel = dynamic_cast<const SelectStatement*>(stmt_u.get());
       ASSERT_NE(sel, nullptr);
       std::shared_ptr<Statement> owner(std::move(stmt_u));
       std::shared_ptr<const SelectStatement> stmt_sp(owner, sel);
@@ -2423,7 +2423,7 @@ TEST(ExecutorCoverageTest, RelationalFastPathsPart2Coverage) {
                           GoogleSqlAstParser::Parse(parsed.ast));
     ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Statement>, stmt_u,
                           GoogleSqlAstVisitor::Visit(*ast, parsed.source_sql));
-    auto* sel = dynamic_cast<const SelectStatement*>(stmt_u.get());
+    const auto* sel = dynamic_cast<const SelectStatement*>(stmt_u.get());
     ASSERT_NE(sel, nullptr);
     std::shared_ptr<Statement> owner(std::move(stmt_u));
     std::shared_ptr<const SelectStatement> stmt_sp(owner, sel);
@@ -2459,7 +2459,9 @@ TEST(ExecutorCoverageTest, DirectLegacyAndFkSpillCoverage) {
         AggregationType::kStringAgg, ColumnValueExp("s"), false);
     str_agg->SetSecondaryArg(ConstantValueExp(Value(",")));
     str_agg->SetInnerOrderBy(
-        {WindowOrderTerm{ColumnValueExp("id"), true, std::nullopt}});
+        {WindowOrderTerm{.expression = ColumnValueExp("id"),
+                         .ascending = true,
+                         .nulls_first = std::nullopt}});
     str_agg->SetWhereFilter(BinaryExpressionExp(
         ColumnValueExp("id"), BinaryOperation::kGreaterThanEquals,
         ConstantValueExp(Value(int64_t{1}))));
@@ -2517,15 +2519,18 @@ TEST(ExecutorCoverageTest, DirectLegacyAndFkSpillCoverage) {
     const Schema top_schema("t", {Column("k", ValueType::kInt64),
                                   Column("v", ValueType::kVarChar)});
     std::vector<Row> rows;
+    rows.reserve(20);
     for (int64_t i = 0; i < 20; ++i) {
       rows.push_back(Row({Value(i / 4), Value("v" + std::to_string(i))}));
     }
     TopNExecutor topn_expr(
         std::make_shared<ValuesExecutor>(rows), top_schema,
-        {TopNExecutor::Key{
-            BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kAdd,
-                                ConstantValueExp(Value(1))),
-            true, std::nullopt, Collation::kNone}},
+        {TopNExecutor::Key{.expression = BinaryExpressionExp(
+                               ColumnValueExp("k"), BinaryOperation::kAdd,
+                               ConstantValueExp(Value(1))),
+                           .ascending = true,
+                           .nulls_first = std::nullopt,
+                           .collation = Collation::kNone}},
         /*limit=*/3, /*offset=*/1, /*with_ties=*/true);
     std::ostringstream os;
     topn_expr.Dump(os, 0);
@@ -2855,7 +2860,9 @@ TEST(ExecutorCoverageTest, LargeStatsFastPathsAndParallelScanCoverage) {
 
     std::string dim_sql = "INSERT INTO ls_dim VALUES ";
     for (int i = 0; i < 30; ++i) {
-      if (i > 0) dim_sql += ", ";
+      if (i > 0) {
+        dim_sql += ", ";
+      }
       dim_sql += "(" + std::to_string(i) + ", 'CAT_" + std::to_string(i % 6) +
                  "', 'TAG_" + std::to_string(i % 3) + "', " +
                  std::to_string(i * 10) + ")";
@@ -3172,14 +3179,20 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
 
     // IncrementalSortPlan + SetOperationPlan (empty & ordered children).
     auto sort_k = std::make_shared<SortPlan>(
-        fsl, std::vector<SortKey>{SortKey{ColumnValueExp("k"), true,
-                                          std::nullopt, Collation::kNone}});
+        fsl, std::vector<SortKey>{SortKey{.expression = ColumnValueExp("k"),
+                                          .ascending = true,
+                                          .nulls_first = std::nullopt,
+                                          .collation = Collation::kNone}});
     auto inc_sort = std::make_shared<IncrementalSortPlan>(
         sort_k,
-        std::vector<SortKey>{
-            SortKey{ColumnValueExp("k"), true, std::nullopt, Collation::kNone}},
-        std::vector<SortKey>{SortKey{ColumnValueExp("id"), false, std::nullopt,
-                                     Collation::kNone}});
+        std::vector<SortKey>{SortKey{.expression = ColumnValueExp("k"),
+                                     .ascending = true,
+                                     .nulls_first = std::nullopt,
+                                     .collation = Collation::kNone}},
+        std::vector<SortKey>{SortKey{.expression = ColumnValueExp("id"),
+                                     .ascending = false,
+                                     .nulls_first = std::nullopt,
+                                     .collation = Collation::kNone}});
     EXPECT_EQ(run_plan(ro, inc_sort), 12U);
 
     auto empty_setop = std::make_shared<SetOperationPlan>(
@@ -3194,8 +3207,10 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
         true, Expression{}, std::vector<ColumnName>{ColumnName("k")});
     auto ordered_union = std::make_shared<SetOperationPlan>(
         std::vector<Plan>{ord_l, ord_l2}, SetOperationKind::kUnionAll,
-        std::vector<SortKey>{SortKey{ColumnValueExp("k"), true, std::nullopt,
-                                     Collation::kNone}});
+        std::vector<SortKey>{SortKey{.expression = ColumnValueExp("k"),
+                                     .ascending = true,
+                                     .nulls_first = std::nullopt,
+                                     .collation = Collation::kNone}});
     EXPECT_EQ(run_plan(ro, ordered_union), 24U);
 
     // MultiIndexCoveringScanPlan & BitmapScanPlan (AND / OR).

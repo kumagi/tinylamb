@@ -624,7 +624,8 @@ class Transaction final {
                                 uint64_t expected_generation) {
     if (inc != nullptr) {
       layout_generation_checks_.push_back(
-          LayoutGenerationCheck{std::move(inc), expected_generation});
+          LayoutGenerationCheck{.incarnation = std::move(inc),
+                                .expected_generation = expected_generation});
     }
   }
   // Accounts for layout-generation bumps performed by THIS transaction itself

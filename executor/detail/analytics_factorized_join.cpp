@@ -94,7 +94,7 @@ struct AggSlotState {
 };
 
 inline bool AddCheckedCount(AggSlotState* st, uint64_t delta) noexcept {
-  constexpr uint64_t kMaxInt64 =
+  constexpr auto kMaxInt64 =
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   if (delta > kMaxInt64 || st->count > kMaxInt64 - delta) {
     st->invalid = true;
@@ -106,7 +106,7 @@ inline bool AddCheckedCount(AggSlotState* st, uint64_t delta) noexcept {
 
 inline bool AddCheckedScaledCount(AggSlotState* st, uint64_t count,
                                   uint64_t scale) noexcept {
-  constexpr uint64_t kMaxInt64 =
+  constexpr auto kMaxInt64 =
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   const platform::UInt128 prod = static_cast<platform::UInt128>(count) *
                                  static_cast<platform::UInt128>(scale);
@@ -1513,7 +1513,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                  .IsUnsigned() &&
             build_rel.schema.GetColumn(agg_local_col[build_agg_indices[0]])
                     .Type() == ValueType::kInt64) {
-          const size_t span_n = static_cast<size_t>(span);
+          const auto span_n = static_cast<size_t>(span);
           const slot_t agg_col = agg_local_col[build_agg_indices[0]];
           struct SmallBuildSlot {
             uint64_t cnt{0};
@@ -1622,7 +1622,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                  .IsUnsigned() &&
             build_rel.schema.GetColumn(agg_local_col[build_agg_indices[0]])
                     .Type() == ValueType::kInt64) {
-          const size_t span_n = static_cast<size_t>(span);
+          const auto span_n = static_cast<size_t>(span);
           const slot_t agg_col = agg_local_col[build_agg_indices[0]];
           struct CompactBuildSlot {
             uint64_t cnt{0};
@@ -1790,7 +1790,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               return std::optional<Relation>{};
             }
           }
-          const size_t span_n = static_cast<size_t>(span);
+          const auto span_n = static_cast<size_t>(span);
           collapsed_cnt.assign(span_n, 0);
           if (n_build_aggs > 0) {
             collapsed_aggs.resize(span_n * n_build_aggs);
@@ -2536,7 +2536,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     }
   }
 
-  if (!fast_phase_b_done)
+  if (!fast_phase_b_done) {
     RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
         probe_rel, workers, [&](size_t w, auto&& iter_fn) {
           WorkerLocal& wl = locals[w];
@@ -2809,6 +2809,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
             return true;
           });
         }));
+  }
 
   uint64_t total_comparisons = 0;
   for (const WorkerLocal& wl : locals) {
@@ -3407,26 +3408,102 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       bool uniform = true;
       Value first_val;
       Value scratch_val;
-      ForEachRelationEntry(grel, [&](const ColumnarChunk* chunk, const Row* r,
-                                     size_t ri) {
-        ReadColValueOrRow(chunk, r, ri, g.orig_col, &scratch_val);
-        if (scratch_val.IsNull() || scratch_val.IsCaseInsensitive() ||
-            scratch_val.IsInterval() || (saw && !(scratch_val == first_val))) {
-          uniform = false;
-          return false;
-        }
-        if (!saw) {
-          first_val = scratch_val;
-          if (first_val.type == ValueType::kVarChar &&
-              first_val.owned_data.empty() &&
-              !first_val.value.varchar_value.empty()) {
-            first_val.owned_data.assign(first_val.value.varchar_value);
-            first_val.value.varchar_value = first_val.owned_data;
+      if (grel.HasColumnarOnly()) {
+        const auto& chunks = grel.columnar->chunks;
+        // First grab the first non-empty chunk's first value.
+        for (const ColumnarChunk& ch : chunks) {
+          if (ch.rows == 0) {
+            continue;
           }
-          saw = true;
+          ReadColValueOrRow(&ch, nullptr, 0, g.orig_col, &first_val);
+          if (first_val.IsNull() || first_val.IsCaseInsensitive() ||
+              first_val.IsInterval()) {
+            uniform = false;
+          } else {
+            if (first_val.type == ValueType::kVarChar &&
+                first_val.owned_data.empty() &&
+                !first_val.value.varchar_value.empty()) {
+              first_val.owned_data.assign(first_val.value.varchar_value);
+              first_val.value.varchar_value = first_val.owned_data;
+            }
+            saw = true;
+          }
+          break;
         }
-        return true;
-      });
+        if (saw && uniform) {
+          const auto check_chunk = [&](const ColumnarChunk& ch) -> bool {
+            if (ch.rows == 0) {
+              return true;
+            }
+            const ColumnarColumn& col = ch.columns[g.orig_col];
+            if (col.encoding == ColumnarColumn::Encoding::kConstant) {
+              Value v;
+              ReadColValueOrRow(&ch, nullptr, 0, g.orig_col, &v);
+              return !v.IsNull() && !v.IsCaseInsensitive() && !v.IsInterval() &&
+                     (v == first_val);
+            }
+            Value tmp;
+            for (size_t ri = 0; ri < ch.rows; ++ri) {
+              ReadColValueOrRow(&ch, nullptr, ri, g.orig_col, &tmp);
+              if (tmp.IsNull() || tmp.IsCaseInsensitive() || tmp.IsInterval() ||
+                  !(tmp == first_val)) {
+                return false;
+              }
+            }
+            return true;
+          };
+          const size_t nchunks = chunks.size();
+          const size_t ck_workers =
+              (nchunks >= 2 && grel.TotalRows() >= 65536)
+                  ? std::min<size_t>(
+                        ParallelWorkerCount(grel.TotalRows() / 32768), nchunks)
+                  : 1;
+          if (ck_workers <= 1) {
+            for (size_t ci = 0; ci < nchunks; ++ci) {
+              if (!check_chunk(chunks[ci])) {
+                uniform = false;
+                break;
+              }
+            }
+          } else {
+            std::atomic<bool> ok{true};
+            RETURN_IF_FAIL(RunParallelTasks(ck_workers, [&](size_t w) {
+              const size_t cb = (nchunks * w) / ck_workers;
+              const size_t ce = (nchunks * (w + 1)) / ck_workers;
+              for (size_t ci = cb;
+                   ci < ce && ok.load(std::memory_order_relaxed); ++ci) {
+                if (!check_chunk(chunks[ci])) {
+                  ok.store(false, std::memory_order_relaxed);
+                  return;
+                }
+              }
+            }));
+            uniform = ok.load(std::memory_order_relaxed);
+          }
+        }
+      } else {
+        ForEachRelationEntry(
+            grel, [&](const ColumnarChunk* chunk, const Row* r, size_t ri) {
+              ReadColValueOrRow(chunk, r, ri, g.orig_col, &scratch_val);
+              if (scratch_val.IsNull() || scratch_val.IsCaseInsensitive() ||
+                  scratch_val.IsInterval() ||
+                  (saw && !(scratch_val == first_val))) {
+                uniform = false;
+                return false;
+              }
+              if (!saw) {
+                first_val = scratch_val;
+                if (first_val.type == ValueType::kVarChar &&
+                    first_val.owned_data.empty() &&
+                    !first_val.value.varchar_value.empty()) {
+                  first_val.owned_data.assign(first_val.value.varchar_value);
+                  first_val.value.varchar_value = first_val.owned_data;
+                }
+                saw = true;
+              }
+              return true;
+            });
+      }
       if (!saw || !uniform) {
         every_const = false;
         break;
@@ -3724,52 +3801,96 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       int64_t bmax = std::numeric_limits<int64_t>::min();
       bool bad = false;
       if (rel.HasColumnarOnly()) {
-        std::vector<int64_t> key_scratch;
-        std::vector<uint8_t> null_scratch;
-        for (const ColumnarChunk& chunk : rel.columnar->chunks) {
-          if (chunk.rows == 0) {
-            continue;
-          }
-          const DecodedIntColumnView kv_view =
-              DecodeIntColumnChunk(chunk.columns[up_col], chunk.rows,
-                                   sum.key_type, &key_scratch, &null_scratch);
-          if (kv_view.ok) {
-            if (kv_view.all_null) {
+        const auto& chunks = rel.columnar->chunks;
+        const size_t nchunks = chunks.size();
+        const size_t mm_workers =
+            (allow_inner_parallel && rel.TotalRows() >= 65536 && nchunks >= 2)
+                ? std::min<size_t>(ParallelWorkerCount(rel.TotalRows() / 32768),
+                                   nchunks)
+                : 1;
+        auto scan_minmax_range = [&](size_t c_begin, size_t c_end,
+                                     int64_t* out_min,
+                                     int64_t* out_max) -> bool {
+          int64_t lmin = std::numeric_limits<int64_t>::max();
+          int64_t lmax = std::numeric_limits<int64_t>::min();
+          bool lbad = false;
+          std::vector<int64_t> key_scratch;
+          std::vector<uint8_t> null_scratch;
+          for (size_t chi = c_begin; chi < c_end; ++chi) {
+            const ColumnarChunk& chunk = chunks[chi];
+            if (chunk.rows == 0) {
               continue;
             }
-            if (kv_view.is_const) {
-              bmin = std::min(bmin, kv_view.const_val);
-              bmax = std::max(bmax, kv_view.const_val);
-            } else if (kv_view.nulls == nullptr) {
-              const int64_t* vals = kv_view.values;
-              for (size_t ri = 0; ri < chunk.rows; ++ri) {
-                const int64_t v = vals[ri];
-                bmin = std::min(v, bmin);
-                bmax = std::max(v, bmax);
+            const DecodedIntColumnView kv_view =
+                DecodeIntColumnChunk(chunk.columns[up_col], chunk.rows,
+                                     sum.key_type, &key_scratch, &null_scratch);
+            if (kv_view.ok) {
+              if (kv_view.all_null) {
+                continue;
+              }
+              if (kv_view.is_const) {
+                lmin = std::min(lmin, kv_view.const_val);
+                lmax = std::max(lmax, kv_view.const_val);
+              } else if (kv_view.nulls == nullptr) {
+                const int64_t* vals = kv_view.values;
+                for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                  const int64_t v = vals[ri];
+                  lmin = std::min(v, lmin);
+                  lmax = std::max(v, lmax);
+                }
+              } else {
+                const int64_t* vals = kv_view.values;
+                const uint8_t* nulls = kv_view.nulls;
+                for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                  if (nulls[ri] == 0) {
+                    const int64_t v = vals[ri];
+                    lmin = std::min(v, lmin);
+                    lmax = std::max(v, lmax);
+                  }
+                }
               }
             } else {
-              const int64_t* vals = kv_view.values;
-              const uint8_t* nulls = kv_view.nulls;
               for (size_t ri = 0; ri < chunk.rows; ++ri) {
-                if (nulls[ri] == 0) {
-                  const int64_t v = vals[ri];
-                  bmin = std::min(v, bmin);
-                  bmax = std::max(v, bmax);
+                int64_t kv = 0;
+                if (ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col,
+                                        sum.key_type, &kv, &lbad)) {
+                  lmin = std::min(kv, lmin);
+                  lmax = std::max(kv, lmax);
+                }
+                if (lbad) {
+                  return false;
                 }
               }
             }
-          } else {
-            for (size_t ri = 0; ri < chunk.rows; ++ri) {
-              int64_t kv = 0;
-              if (ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col, sum.key_type,
-                                      &kv, &bad)) {
-                bmin = std::min(kv, bmin);
-                bmax = std::max(kv, bmax);
-              }
-              if (bad) {
-                return false;
-              }
+          }
+          *out_min = lmin;
+          *out_max = lmax;
+          return true;
+        };
+        if (mm_workers <= 1) {
+          if (!scan_minmax_range(0, nchunks, &bmin, &bmax)) {
+            return false;
+          }
+        } else {
+          std::vector<int64_t> w_min(mm_workers,
+                                     std::numeric_limits<int64_t>::max());
+          std::vector<int64_t> w_max(mm_workers,
+                                     std::numeric_limits<int64_t>::min());
+          std::vector<uint8_t> w_ok(mm_workers, 0);
+          const Status pst = RunParallelTasks(mm_workers, [&](size_t w) {
+            const size_t cb = (nchunks * w) / mm_workers;
+            const size_t ce = (nchunks * (w + 1)) / mm_workers;
+            w_ok[w] = scan_minmax_range(cb, ce, &w_min[w], &w_max[w]) ? 1U : 0U;
+          });
+          if (!pst.ok()) {
+            return false;
+          }
+          for (size_t w = 0; w < mm_workers; ++w) {
+            if (w_ok[w] == 0U) {
+              return false;
             }
+            bmin = std::min(bmin, w_min[w]);
+            bmax = std::max(bmax, w_max[w]);
           }
         }
       } else {
@@ -3807,61 +3928,156 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         rel.HasColumnarOnly()) {
       sum.use_dense_counts_only = true;
       sum.dense_counts.assign(static_cast<size_t>(span), 0);
-      uint64_t* dc = sum.dense_counts.data();
       const auto dmin = static_cast<uint64_t>(sum.dense_min);
-      uint64_t local_cnt = 0;
-      bool bad = false;
-      std::vector<int64_t> key_scratch;
-      std::vector<uint8_t> null_scratch;
-      for (const ColumnarChunk& chunk : rel.columnar->chunks) {
-        if (chunk.rows == 0) {
-          continue;
-        }
-        const DecodedIntColumnView kv_view =
-            DecodeIntColumnChunk(chunk.columns[up_col], chunk.rows,
-                                 sum.key_type, &key_scratch, &null_scratch);
-        if (kv_view.ok) {
-          if (kv_view.all_null) {
+      const auto& chunks = rel.columnar->chunks;
+      const size_t nchunks = chunks.size();
+      const size_t leaf_workers =
+          (allow_inner_parallel && rel.TotalRows() >= 65536 && nchunks >= 2)
+              ? std::min<size_t>(ParallelWorkerCount(rel.TotalRows() / 32768),
+                                 nchunks)
+              : 1;
+      auto run_leaf_range = [&](size_t c_begin, size_t c_end,
+                                uint64_t* __restrict__ dc, bool use_atomic,
+                                uint64_t* local_cnt_out) -> bool {
+        uint64_t local_cnt = 0;
+        bool bad = false;
+        std::vector<int64_t> key_scratch;
+        std::vector<uint8_t> null_scratch;
+        const auto add_count = [&](size_t off, uint64_t delta) noexcept {
+          if (use_atomic) {
+            std::atomic_ref<uint64_t>(dc[off]).fetch_add(
+                delta, std::memory_order_relaxed);
+          } else {
+            dc[off] += delta;
+          }
+        };
+        for (size_t chi = c_begin; chi < c_end; ++chi) {
+          const ColumnarChunk& chunk = chunks[chi];
+          if (chunk.rows == 0) {
             continue;
           }
-          if (kv_view.is_const) {
-            const auto off = static_cast<size_t>(
-                static_cast<uint64_t>(kv_view.const_val) - dmin);
-            dc[off] += chunk.rows;
-            local_cnt += chunk.rows;
-          } else if (kv_view.nulls == nullptr) {
-            const int64_t* vals = kv_view.values;
-            for (size_t ri = 0; ri < chunk.rows; ++ri) {
-              ++dc[static_cast<size_t>(static_cast<uint64_t>(vals[ri]) - dmin)];
+          const DecodedIntColumnView kv_view =
+              DecodeIntColumnChunk(chunk.columns[up_col], chunk.rows,
+                                   sum.key_type, &key_scratch, &null_scratch);
+          if (kv_view.ok) {
+            if (kv_view.all_null) {
+              continue;
             }
-            local_cnt += chunk.rows;
+            if (kv_view.is_const) {
+              const auto off = static_cast<size_t>(
+                  static_cast<uint64_t>(kv_view.const_val) - dmin);
+              add_count(off, chunk.rows);
+              local_cnt += chunk.rows;
+            } else if (kv_view.nulls == nullptr) {
+              const int64_t* vals = kv_view.values;
+              if (use_atomic) {
+                for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                  std::atomic_ref<uint64_t>(
+                      dc[static_cast<size_t>(static_cast<uint64_t>(vals[ri]) -
+                                             dmin)])
+                      .fetch_add(1ULL, std::memory_order_relaxed);
+                }
+              } else {
+                for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                  ++dc[static_cast<size_t>(static_cast<uint64_t>(vals[ri]) -
+                                           dmin)];
+                }
+              }
+              local_cnt += chunk.rows;
+            } else {
+              const int64_t* vals = kv_view.values;
+              const uint8_t* nulls = kv_view.nulls;
+              for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                if (nulls[ri] == 0) {
+                  add_count(static_cast<size_t>(
+                                static_cast<uint64_t>(vals[ri]) - dmin),
+                            1ULL);
+                  ++local_cnt;
+                }
+              }
+            }
           } else {
-            const int64_t* vals = kv_view.values;
-            const uint8_t* nulls = kv_view.nulls;
             for (size_t ri = 0; ri < chunk.rows; ++ri) {
-              if (nulls[ri] == 0) {
-                ++dc[static_cast<size_t>(static_cast<uint64_t>(vals[ri]) -
-                                         dmin)];
+              int64_t kv = 0;
+              if (ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col, sum.key_type,
+                                      &kv, &bad)) {
+                add_count(static_cast<size_t>(static_cast<uint64_t>(kv) - dmin),
+                          1ULL);
                 ++local_cnt;
+              }
+              if (bad) {
+                return false;
               }
             }
           }
-        } else {
-          for (size_t ri = 0; ri < chunk.rows; ++ri) {
-            int64_t kv = 0;
-            if (ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col, sum.key_type,
-                                    &kv, &bad)) {
-              ++dc[static_cast<size_t>(static_cast<uint64_t>(kv) - dmin)];
-              ++local_cnt;
-            }
-            if (bad) {
-              return false;
-            }
+        }
+        *local_cnt_out = local_cnt;
+        return true;
+      };
+      uint64_t total_local = 0;
+      if (leaf_workers <= 1) {
+        if (!run_leaf_range(0, nchunks, sum.dense_counts.data(),
+                            /*use_atomic=*/false, &total_local)) {
+          return false;
+        }
+      } else if (span > 65536ULL) {
+        std::vector<uint8_t> w_ok(leaf_workers, 0);
+        std::vector<uint64_t> w_cnt(leaf_workers, 0);
+        const Status pst = RunParallelTasks(leaf_workers, [&](size_t w) {
+          const size_t cb = (nchunks * w) / leaf_workers;
+          const size_t ce = (nchunks * (w + 1)) / leaf_workers;
+          w_ok[w] = run_leaf_range(cb, ce, sum.dense_counts.data(),
+                                   /*use_atomic=*/true, &w_cnt[w])
+                        ? 1U
+                        : 0U;
+        });
+        if (!pst.ok()) {
+          return false;
+        }
+        for (size_t w = 0; w < leaf_workers; ++w) {
+          if (w_ok[w] == 0U) {
+            return false;
+          }
+          total_local += w_cnt[w];
+        }
+      } else {
+        std::vector<std::vector<uint64_t>> w_dc(leaf_workers);
+        std::vector<uint8_t> w_ok(leaf_workers, 0);
+        std::vector<uint64_t> w_cnt(leaf_workers, 0);
+        const Status pst = RunParallelTasks(leaf_workers, [&](size_t w) {
+          const size_t cb = (nchunks * w) / leaf_workers;
+          const size_t ce = (nchunks * (w + 1)) / leaf_workers;
+          uint64_t* target_dc = nullptr;
+          if (w == 0) {
+            target_dc = sum.dense_counts.data();
+          } else {
+            w_dc[w].assign(static_cast<size_t>(span), 0);
+            target_dc = w_dc[w].data();
+          }
+          w_ok[w] =
+              run_leaf_range(cb, ce, target_dc, /*use_atomic=*/false, &w_cnt[w])
+                  ? 1U
+                  : 0U;
+        });
+        if (!pst.ok()) {
+          return false;
+        }
+        for (size_t w = 0; w < leaf_workers; ++w) {
+          if (w_ok[w] == 0U) {
+            return false;
+          }
+          total_local += w_cnt[w];
+        }
+        uint64_t* dst = sum.dense_counts.data();
+        for (size_t w = 1; w < leaf_workers; ++w) {
+          const uint64_t* src = w_dc[w].data();
+          for (size_t i = 0; i < static_cast<size_t>(span); ++i) {
+            dst[i] += src[i];
           }
         }
       }
-      sum.has_any_entry = (local_cnt > 0);
-      *comparisons_out = local_cnt;
+      sum.has_any_entry = (total_local > 0);
+      *comparisons_out = total_local;
       return true;
     }
 
@@ -3879,14 +4095,12 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       const auto& chunks = rel.columnar->chunks;
       const size_t nchunks = chunks.size();
       const size_t inner_workers =
-          (allow_inner_parallel && rel.TotalRows() >= 65536 &&
-           span <= 524288ULL && nchunks >= 2)
-              ? std::min<size_t>(ParallelWorkerCount(std::min<size_t>(
-                                     4, rel.TotalRows() / 32768)),
+          (allow_inner_parallel && rel.TotalRows() >= 65536 && nchunks >= 2)
+              ? std::min<size_t>(ParallelWorkerCount(rel.TotalRows() / 32768),
                                  nchunks)
               : 1;
       auto run_chain_range = [&](size_t c_begin, size_t c_end,
-                                 uint64_t* __restrict__ dc,
+                                 uint64_t* __restrict__ dc, bool use_atomic,
                                  uint64_t* local_cnt_out) -> bool {
         uint64_t local_cnt = 0;
         bool bad = false;
@@ -3894,6 +4108,19 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         std::vector<uint8_t> up_null_scratch;
         std::vector<int64_t> ch_scratch;
         std::vector<uint8_t> ch_null_scratch;
+        const auto add_weight = [&](size_t off, uint64_t cw) noexcept -> bool {
+          if (use_atomic) {
+            const uint64_t prev = std::atomic_ref<uint64_t>(dc[off]).fetch_add(
+                cw, std::memory_order_relaxed);
+            return prev <= std::numeric_limits<uint64_t>::max() - cw;
+          }
+          uint64_t next_cnt = 0;
+          if (__builtin_add_overflow(dc[off], cw, &next_cnt)) [[unlikely]] {
+            return false;
+          }
+          dc[off] = next_cnt;
+          return true;
+        };
         for (size_t chi = c_begin; chi < c_end; ++chi) {
           const ColumnarChunk& chunk = chunks[chi];
           if (chunk.rows == 0) {
@@ -3923,12 +4150,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 }
                 const auto off = static_cast<size_t>(
                     static_cast<uint64_t>(uvals[ri]) - dmin);
-                uint64_t next_cnt = 0;
-                if (__builtin_add_overflow(dc[off], cw, &next_cnt))
-                    [[unlikely]] {
+                if (!add_weight(off, cw)) [[unlikely]] {
                   return false;
                 }
-                dc[off] = next_cnt;
                 ++local_cnt;
               }
             } else {
@@ -3950,12 +4174,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                     up_view.is_const ? up_view.const_val : up_view.values[ri];
                 const auto off =
                     static_cast<size_t>(static_cast<uint64_t>(ukv) - dmin);
-                uint64_t next_cnt = 0;
-                if (__builtin_add_overflow(dc[off], cw, &next_cnt))
-                    [[unlikely]] {
+                if (!add_weight(off, cw)) [[unlikely]] {
                   return false;
                 }
-                dc[off] = next_cnt;
                 ++local_cnt;
               }
             }
@@ -3986,11 +4207,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
               }
               const auto off =
                   static_cast<size_t>(static_cast<uint64_t>(ukv) - dmin);
-              uint64_t next_cnt = 0;
-              if (__builtin_add_overflow(dc[off], cw, &next_cnt)) [[unlikely]] {
+              if (!add_weight(off, cw)) [[unlikely]] {
                 return false;
               }
-              dc[off] = next_cnt;
               ++local_cnt;
             }
           }
@@ -4001,8 +4220,28 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       uint64_t total_local = 0;
       if (inner_workers <= 1) {
         if (!run_chain_range(0, nchunks, sum.dense_counts.data(),
-                             &total_local)) {
+                             /*use_atomic=*/false, &total_local)) {
           return false;
+        }
+      } else if (span > 65536ULL) {
+        std::vector<uint8_t> w_ok(inner_workers, 0);
+        std::vector<uint64_t> w_cnt(inner_workers, 0);
+        const Status pst = RunParallelTasks(inner_workers, [&](size_t w) {
+          const size_t cb = (nchunks * w) / inner_workers;
+          const size_t ce = (nchunks * (w + 1)) / inner_workers;
+          w_ok[w] = run_chain_range(cb, ce, sum.dense_counts.data(),
+                                    /*use_atomic=*/true, &w_cnt[w])
+                        ? 1U
+                        : 0U;
+        });
+        if (!pst.ok()) {
+          return false;
+        }
+        for (size_t w = 0; w < inner_workers; ++w) {
+          if (w_ok[w] == 0U) {
+            return false;
+          }
+          total_local += w_cnt[w];
         }
       } else {
         std::vector<std::vector<uint64_t>> w_dc(inner_workers);
@@ -4018,7 +4257,10 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             w_dc[w].assign(static_cast<size_t>(span), 0);
             target_dc = w_dc[w].data();
           }
-          w_ok[w] = run_chain_range(cb, ce, target_dc, &w_cnt[w]) ? 1U : 0U;
+          w_ok[w] = run_chain_range(cb, ce, target_dc, /*use_atomic=*/false,
+                                    &w_cnt[w])
+                        ? 1U
+                        : 0U;
         });
         if (!pst.ok()) {
           return false;
@@ -4051,14 +4293,261 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       return true;
     }
 
-    // Fast path 2: dense single INT64 SUM/AVG leaf (e.g. AVG(p.score) on
-    // `posts p` in STATS-CEB C3). Stores (row_count, agg_count, sum/pos/neg) in
-    // one cache-line-sized POD slot per key — zero indirect slot table, zero
-    // Value destructor overhead.
+    bool all_children_int = true;
+    for (const TreeChildLink& ch : children) {
+      if (!summaries[ch.child_ar].is_int) {
+        all_children_int = false;
+        break;
+      }
+    }
+
+    // Fast path 1c: dense count-only multi-child node (e.g. `movie_companies`
+    // joining `company_name` + `company_type` in JOB J1). Decodes parent-join
+    // key and all child-join keys once per chunk and accumulates weights in
+    // parallel.
+    if (sum.use_dense && n_owned == 0 && children.size() >= 2 &&
+        all_children_int && rel.HasColumnarOnly()) {
+      sum.use_dense_counts_only = true;
+      sum.dense_counts.assign(static_cast<size_t>(span), 0);
+      const auto dmin = static_cast<uint64_t>(sum.dense_min);
+      const auto& chunks = rel.columnar->chunks;
+      const size_t nchunks = chunks.size();
+      const size_t nch = children.size();
+      const size_t inner_workers =
+          (allow_inner_parallel && rel.TotalRows() >= 65536 && nchunks >= 2)
+              ? std::min<size_t>(ParallelWorkerCount(rel.TotalRows() / 32768),
+                                 nchunks)
+              : 1;
+      auto run_multi_range = [&](size_t c_begin, size_t c_end,
+                                 uint64_t* __restrict__ dc, bool use_atomic,
+                                 uint64_t* local_cnt_out) -> bool {
+        uint64_t local_cnt = 0;
+        bool bad = false;
+        std::vector<int64_t> up_scratch;
+        std::vector<uint8_t> up_null_scratch;
+        std::vector<std::vector<int64_t>> ch_scratches(nch);
+        std::vector<std::vector<uint8_t>> ch_null_scratches(nch);
+        std::vector<DecodedIntColumnView> ch_views(nch);
+        const auto add_weight = [&](size_t off, uint64_t cw) noexcept -> bool {
+          if (use_atomic) {
+            const uint64_t prev = std::atomic_ref<uint64_t>(dc[off]).fetch_add(
+                cw, std::memory_order_relaxed);
+            return prev <= std::numeric_limits<uint64_t>::max() - cw;
+          }
+          uint64_t next_cnt = 0;
+          if (__builtin_add_overflow(dc[off], cw, &next_cnt)) [[unlikely]] {
+            return false;
+          }
+          dc[off] = next_cnt;
+          return true;
+        };
+        for (size_t chi = c_begin; chi < c_end; ++chi) {
+          const ColumnarChunk& chunk = chunks[chi];
+          if (chunk.rows == 0) {
+            continue;
+          }
+          const DecodedIntColumnView up_view =
+              DecodeIntColumnChunk(chunk.columns[up_col], chunk.rows,
+                                   sum.key_type, &up_scratch, &up_null_scratch);
+          bool all_dec = up_view.ok;
+          bool any_all_null = up_view.ok && up_view.all_null;
+          if (all_dec && !any_all_null) {
+            for (size_t ci = 0; ci < nch; ++ci) {
+              ch_views[ci] = DecodeIntColumnChunk(
+                  chunk.columns[children[ci].parent_col], chunk.rows,
+                  summaries[children[ci].child_ar].key_type, &ch_scratches[ci],
+                  &ch_null_scratches[ci]);
+              if (!ch_views[ci].ok) {
+                all_dec = false;
+                break;
+              }
+              if (ch_views[ci].all_null) {
+                any_all_null = true;
+                break;
+              }
+            }
+          }
+          if (all_dec && any_all_null) {
+            continue;
+          }
+          if (all_dec) {
+            for (size_t ri = 0; ri < chunk.rows; ++ri) {
+              if (up_view.nulls != nullptr && up_view.nulls[ri] != 0) {
+                continue;
+              }
+              platform::Int128 w = 1;
+              bool matched = true;
+              for (size_t ci = 0; ci < nch; ++ci) {
+                const DecodedIntColumnView& cv = ch_views[ci];
+                if (cv.nulls != nullptr && cv.nulls[ri] != 0) {
+                  matched = false;
+                  break;
+                }
+                const int64_t ckv = cv.is_const ? cv.const_val : cv.values[ri];
+                bool found = false;
+                uint64_t cw = 0;
+                uint32_t dummy_sid = 0;
+                summaries[children[ci].child_ar].LookupInt(ckv, &found, &cw,
+                                                           &dummy_sid);
+                if (!found || cw == 0) {
+                  matched = false;
+                  break;
+                }
+                w *= static_cast<platform::Int128>(cw);
+                if (std::cmp_greater(w, std::numeric_limits<uint64_t>::max())) {
+                  return false;
+                }
+              }
+              if (!matched) {
+                continue;
+              }
+              const int64_t ukv =
+                  up_view.is_const ? up_view.const_val : up_view.values[ri];
+              const auto off =
+                  static_cast<size_t>(static_cast<uint64_t>(ukv) - dmin);
+              if (!add_weight(off, static_cast<uint64_t>(w))) [[unlikely]] {
+                return false;
+              }
+              ++local_cnt;
+            }
+          } else {
+            for (size_t ri = 0; ri < chunk.rows; ++ri) {
+              platform::Int128 w = 1;
+              bool matched = true;
+              for (size_t ci = 0; ci < nch; ++ci) {
+                int64_t ckv = 0;
+                if (!ReadIntKeyFromEntry(
+                        &chunk, nullptr, ri, children[ci].parent_col,
+                        summaries[children[ci].child_ar].key_type, &ckv,
+                        &bad)) {
+                  if (bad) {
+                    return false;
+                  }
+                  matched = false;
+                  break;
+                }
+                bool found = false;
+                uint64_t cw = 0;
+                uint32_t dummy_sid = 0;
+                summaries[children[ci].child_ar].LookupInt(ckv, &found, &cw,
+                                                           &dummy_sid);
+                if (!found || cw == 0) {
+                  matched = false;
+                  break;
+                }
+                w *= static_cast<platform::Int128>(cw);
+                if (std::cmp_greater(w, std::numeric_limits<uint64_t>::max())) {
+                  return false;
+                }
+              }
+              if (!matched) {
+                continue;
+              }
+              int64_t ukv = 0;
+              if (!ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col,
+                                       sum.key_type, &ukv, &bad)) {
+                if (bad) {
+                  return false;
+                }
+                continue;
+              }
+              const auto off =
+                  static_cast<size_t>(static_cast<uint64_t>(ukv) - dmin);
+              if (!add_weight(off, static_cast<uint64_t>(w))) [[unlikely]] {
+                return false;
+              }
+              ++local_cnt;
+            }
+          }
+        }
+        *local_cnt_out = local_cnt;
+        return true;
+      };
+      uint64_t total_local = 0;
+      if (inner_workers <= 1) {
+        if (!run_multi_range(0, nchunks, sum.dense_counts.data(),
+                             /*use_atomic=*/false, &total_local)) {
+          return false;
+        }
+      } else if (span > 65536ULL) {
+        std::vector<uint8_t> w_ok(inner_workers, 0);
+        std::vector<uint64_t> w_cnt(inner_workers, 0);
+        const Status pst = RunParallelTasks(inner_workers, [&](size_t w) {
+          const size_t cb = (nchunks * w) / inner_workers;
+          const size_t ce = (nchunks * (w + 1)) / inner_workers;
+          w_ok[w] = run_multi_range(cb, ce, sum.dense_counts.data(),
+                                    /*use_atomic=*/true, &w_cnt[w])
+                        ? 1U
+                        : 0U;
+        });
+        if (!pst.ok()) {
+          return false;
+        }
+        for (size_t w = 0; w < inner_workers; ++w) {
+          if (w_ok[w] == 0U) {
+            return false;
+          }
+          total_local += w_cnt[w];
+        }
+      } else {
+        std::vector<std::vector<uint64_t>> w_dc(inner_workers);
+        std::vector<uint8_t> w_ok(inner_workers, 0);
+        std::vector<uint64_t> w_cnt(inner_workers, 0);
+        const Status pst = RunParallelTasks(inner_workers, [&](size_t w) {
+          const size_t cb = (nchunks * w) / inner_workers;
+          const size_t ce = (nchunks * (w + 1)) / inner_workers;
+          uint64_t* target_dc = nullptr;
+          if (w == 0) {
+            target_dc = sum.dense_counts.data();
+          } else {
+            w_dc[w].assign(static_cast<size_t>(span), 0);
+            target_dc = w_dc[w].data();
+          }
+          w_ok[w] = run_multi_range(cb, ce, target_dc, /*use_atomic=*/false,
+                                    &w_cnt[w])
+                        ? 1U
+                        : 0U;
+        });
+        if (!pst.ok()) {
+          return false;
+        }
+        for (size_t w = 0; w < inner_workers; ++w) {
+          if (w_ok[w] == 0U) {
+            return false;
+          }
+          total_local += w_cnt[w];
+        }
+        uint64_t* __restrict__ dst = sum.dense_counts.data();
+        const auto span_sz = static_cast<size_t>(span);
+        for (size_t w = 1; w < inner_workers; ++w) {
+          const uint64_t* __restrict__ src = w_dc[w].data();
+          for (size_t i = 0; i < span_sz; ++i) {
+            if (src[i] == 0) {
+              continue;
+            }
+            uint64_t next_cnt = 0;
+            if (__builtin_add_overflow(dst[i], src[i], &next_cnt))
+                [[unlikely]] {
+              return false;
+            }
+            dst[i] = next_cnt;
+          }
+        }
+      }
+      sum.has_any_entry = (total_local > 0);
+      *comparisons_out = total_local;
+      return true;
+    }
+
+    // Fast path 2: dense single INT64 SUM/AVG leaf or int-child node (e.g.
+    // AVG(p.score) on `posts p` in STATS-CEB C3, or AVG(t.production_year) on
+    // `title t -> kind_type kt` in JOB J3). Stores (row_count, agg_count,
+    // sum/pos/neg) in one cache-line-sized POD slot per key — zero indirect
+    // slot table, zero Value destructor overhead.
     const size_t dense_agg_cap = Relation::HasAmpleMemoryBudget()
                                      ? (8ULL * 1024ULL * 1024ULL)
                                      : (2ULL * 1024ULL * 1024ULL);
-    if (sum.use_dense && n_owned == 1 && children.empty() &&
+    if (sum.use_dense && n_owned == 1 && all_children_int &&
         rel.HasColumnarOnly() && span <= dense_agg_cap) {
       const size_t ai = sum.owned_aggs[0];
       if (agg_kinds[ai] == SimpleAggKind::kSum ||
@@ -4079,61 +4568,125 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         if (all_chunks_int64) {
           sum.use_dense_int_agg = true;
           sum.dense_int_aggs.resize(static_cast<size_t>(span));
-          DenseIntSumSlot* slots = sum.dense_int_aggs.data();
           const auto dmin = static_cast<uint64_t>(sum.dense_min);
-          uint64_t local_cnt = 0;
-          bool bad = false;
-          std::vector<int64_t> key_scratch;
-          std::vector<uint8_t> key_null_scratch;
-          std::vector<int64_t> agg_scratch;
-          std::vector<uint8_t> agg_null_scratch;
-          for (const ColumnarChunk& chunk : rel.columnar->chunks) {
-            if (chunk.rows == 0) {
-              continue;
+          const auto& chunks = rel.columnar->chunks;
+          const size_t nchunks = chunks.size();
+          const size_t nch = children.size();
+          const size_t agg_workers =
+              (allow_inner_parallel && rel.TotalRows() >= 65536 && nchunks >= 2)
+                  ? std::min<size_t>(
+                        ParallelWorkerCount(rel.TotalRows() / 32768), nchunks)
+                  : 1;
+          struct alignas(64) StripeLock {
+            std::atomic_flag flag = ATOMIC_FLAG_INIT;
+            void Lock() noexcept {
+              while (flag.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+              }
             }
-            const DecodedIntColumnView kv_view = DecodeIntColumnChunk(
-                chunk.columns[up_col], chunk.rows, sum.key_type, &key_scratch,
-                &key_null_scratch);
-            const DecodedIntColumnView av_view = DecodeIntColumnChunk(
-                chunk.columns[agg_col], chunk.rows, ValueType::kInt64,
-                &agg_scratch, &agg_null_scratch);
-            if (kv_view.ok && av_view.ok) {
-              if (kv_view.all_null) {
+            void Unlock() noexcept { flag.clear(std::memory_order_release); }
+          };
+          constexpr size_t kStripeCount = 4096;
+          std::unique_ptr<StripeLock[]> stripes;
+          if (agg_workers > 1 && span > 65536ULL) {
+            stripes = std::make_unique<StripeLock[]>(kStripeCount);
+          }
+          auto run_agg_range = [&](size_t c_begin, size_t c_end,
+                                   DenseIntSumSlot* slots, bool use_stripes,
+                                   uint64_t* local_cnt_out) -> bool {
+            uint64_t local_cnt = 0;
+            bool bad = false;
+            std::vector<int64_t> key_scratch;
+            std::vector<uint8_t> key_null_scratch;
+            std::vector<int64_t> agg_scratch;
+            std::vector<uint8_t> agg_null_scratch;
+            std::vector<std::vector<int64_t>> ch_scratches(nch);
+            std::vector<std::vector<uint8_t>> ch_null_scratches(nch);
+            std::vector<DecodedIntColumnView> ch_views(nch);
+            const auto update_slot = [&](size_t off, uint64_t wt, bool has_val,
+                                         int64_t v) noexcept -> bool {
+              if (use_stripes) {
+                stripes[off & (kStripeCount - 1)].Lock();
+              }
+              DenseIntSumSlot& st = slots[off];
+              uint64_t next_rc = 0;
+              if (__builtin_add_overflow(st.row_count, wt, &next_rc))
+                  [[unlikely]] {
+                if (use_stripes) {
+                  stripes[off & (kStripeCount - 1)].Unlock();
+                }
+                return false;
+              }
+              st.row_count = next_rc;
+              if (has_val) {
+                uint64_t next_ac = 0;
+                if (__builtin_add_overflow(st.agg_count, wt, &next_ac))
+                    [[unlikely]] {
+                  if (use_stripes) {
+                    stripes[off & (kStripeCount - 1)].Unlock();
+                  }
+                  return false;
+                }
+                st.agg_count = next_ac;
+                const platform::Int128 prod = static_cast<platform::Int128>(v) *
+                                              static_cast<platform::Int128>(wt);
+                st.sum_i128 += prod;
+                if (prod > 0) {
+                  st.pos_i128 += prod;
+                } else if (prod < 0) {
+                  st.neg_i128 += prod;
+                }
+              }
+              if (use_stripes) {
+                stripes[off & (kStripeCount - 1)].Unlock();
+              }
+              return true;
+            };
+            for (size_t chi = c_begin; chi < c_end; ++chi) {
+              const ColumnarChunk& chunk = chunks[chi];
+              if (chunk.rows == 0) {
                 continue;
               }
-              if (!kv_view.is_const && kv_view.nulls == nullptr &&
-                  !av_view.is_const && av_view.nulls == nullptr) {
-                const int64_t* kvals = kv_view.values;
-                const int64_t* avals = av_view.values;
-                for (size_t ri = 0; ri < chunk.rows; ++ri) {
-                  DenseIntSumSlot& st = slots[static_cast<size_t>(
-                      static_cast<uint64_t>(kvals[ri]) - dmin)];
-                  ++st.row_count;
-                  const int64_t v = avals[ri];
-                  ++st.agg_count;
-                  st.sum_i128 += v;
-                  if (v > 0) {
-                    st.pos_i128 += v;
-                  } else if (v < 0) {
-                    st.neg_i128 += v;
+              const DecodedIntColumnView kv_view = DecodeIntColumnChunk(
+                  chunk.columns[up_col], chunk.rows, sum.key_type, &key_scratch,
+                  &key_null_scratch);
+              const DecodedIntColumnView av_view = DecodeIntColumnChunk(
+                  chunk.columns[agg_col], chunk.rows, ValueType::kInt64,
+                  &agg_scratch, &agg_null_scratch);
+              bool all_dec = kv_view.ok && av_view.ok;
+              bool any_child_null = false;
+              if (all_dec && !kv_view.all_null) {
+                for (size_t ci = 0; ci < nch; ++ci) {
+                  ch_views[ci] = DecodeIntColumnChunk(
+                      chunk.columns[children[ci].parent_col], chunk.rows,
+                      summaries[children[ci].child_ar].key_type,
+                      &ch_scratches[ci], &ch_null_scratches[ci]);
+                  if (!ch_views[ci].ok) {
+                    all_dec = false;
+                    break;
+                  }
+                  if (ch_views[ci].all_null) {
+                    any_child_null = true;
+                    break;
                   }
                 }
-                local_cnt += chunk.rows;
-              } else {
-                for (size_t ri = 0; ri < chunk.rows; ++ri) {
-                  if (kv_view.nulls != nullptr && kv_view.nulls[ri] != 0) {
-                    continue;
-                  }
-                  const int64_t kv =
-                      kv_view.is_const ? kv_view.const_val : kv_view.values[ri];
-                  DenseIntSumSlot& st = slots[static_cast<size_t>(
-                      static_cast<uint64_t>(kv) - dmin)];
-                  ++st.row_count;
-                  ++local_cnt;
-                  if (!av_view.all_null &&
-                      (av_view.nulls == nullptr || av_view.nulls[ri] == 0)) {
-                    const int64_t v = av_view.is_const ? av_view.const_val
-                                                       : av_view.values[ri];
+              }
+              if (all_dec && (kv_view.all_null || any_child_null)) {
+                continue;
+              }
+              if (all_dec) {
+                if (nch == 0 && !use_stripes && !kv_view.is_const &&
+                    kv_view.nulls == nullptr && !av_view.is_const &&
+                    av_view.nulls == nullptr) {
+                  const int64_t* kvals = kv_view.values;
+                  const int64_t* avals = av_view.values;
+                  for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                    DenseIntSumSlot& st = slots[static_cast<size_t>(
+                        static_cast<uint64_t>(kvals[ri]) - dmin)];
+                    ++st.row_count;
+                    const int64_t v = avals[ri];
                     ++st.agg_count;
                     st.sum_i128 += v;
                     if (v > 0) {
@@ -4142,37 +4695,195 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                       st.neg_i128 += v;
                     }
                   }
+                  local_cnt += chunk.rows;
+                } else {
+                  for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                    if (kv_view.nulls != nullptr && kv_view.nulls[ri] != 0) {
+                      continue;
+                    }
+                    platform::Int128 w = 1;
+                    bool matched = true;
+                    for (size_t ci = 0; ci < nch; ++ci) {
+                      const DecodedIntColumnView& cv = ch_views[ci];
+                      if (cv.nulls != nullptr && cv.nulls[ri] != 0) {
+                        matched = false;
+                        break;
+                      }
+                      const int64_t ckv =
+                          cv.is_const ? cv.const_val : cv.values[ri];
+                      bool found = false;
+                      uint64_t cw = 0;
+                      uint32_t dummy_sid = 0;
+                      summaries[children[ci].child_ar].LookupInt(
+                          ckv, &found, &cw, &dummy_sid);
+                      if (!found || cw == 0) {
+                        matched = false;
+                        break;
+                      }
+                      w *= static_cast<platform::Int128>(cw);
+                      if (std::cmp_greater(
+                              w, std::numeric_limits<uint64_t>::max())) {
+                        return false;
+                      }
+                    }
+                    if (!matched) {
+                      continue;
+                    }
+                    const int64_t kv = kv_view.is_const ? kv_view.const_val
+                                                        : kv_view.values[ri];
+                    const auto off =
+                        static_cast<size_t>(static_cast<uint64_t>(kv) - dmin);
+                    const bool has_val =
+                        !av_view.all_null &&
+                        (av_view.nulls == nullptr || av_view.nulls[ri] == 0);
+                    const int64_t v =
+                        has_val ? (av_view.is_const ? av_view.const_val
+                                                    : av_view.values[ri])
+                                : 0;
+                    if (!update_slot(off, static_cast<uint64_t>(w), has_val,
+                                     v)) {
+                      return false;
+                    }
+                    ++local_cnt;
+                  }
                 }
-              }
-            } else {
-              for (size_t ri = 0; ri < chunk.rows; ++ri) {
-                int64_t kv = 0;
-                if (!ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col,
-                                         sum.key_type, &kv, &bad)) {
-                  if (bad) {
+              } else {
+                for (size_t ri = 0; ri < chunk.rows; ++ri) {
+                  platform::Int128 w = 1;
+                  bool matched = true;
+                  for (size_t ci = 0; ci < nch; ++ci) {
+                    int64_t ckv = 0;
+                    if (!ReadIntKeyFromEntry(
+                            &chunk, nullptr, ri, children[ci].parent_col,
+                            summaries[children[ci].child_ar].key_type, &ckv,
+                            &bad)) {
+                      if (bad) {
+                        return false;
+                      }
+                      matched = false;
+                      break;
+                    }
+                    bool found = false;
+                    uint64_t cw = 0;
+                    uint32_t dummy_sid = 0;
+                    summaries[children[ci].child_ar].LookupInt(ckv, &found, &cw,
+                                                               &dummy_sid);
+                    if (!found || cw == 0) {
+                      matched = false;
+                      break;
+                    }
+                    w *= static_cast<platform::Int128>(cw);
+                    if (std::cmp_greater(
+                            w, std::numeric_limits<uint64_t>::max())) {
+                      return false;
+                    }
+                  }
+                  if (!matched) {
+                    continue;
+                  }
+                  int64_t kv = 0;
+                  if (!ReadIntKeyFromEntry(&chunk, nullptr, ri, up_col,
+                                           sum.key_type, &kv, &bad)) {
+                    if (bad) {
+                      return false;
+                    }
+                    continue;
+                  }
+                  const auto off =
+                      static_cast<size_t>(static_cast<uint64_t>(kv) - dmin);
+                  int64_t v = 0;
+                  const bool has_val =
+                      chunk.columns[agg_col].TryReadNonNullInt(ri, &v);
+                  if (!update_slot(off, static_cast<uint64_t>(w), has_val, v)) {
                     return false;
                   }
-                  continue;
-                }
-                DenseIntSumSlot& st = slots[static_cast<size_t>(
-                    static_cast<uint64_t>(kv) - dmin)];
-                ++st.row_count;
-                ++local_cnt;
-                int64_t v = 0;
-                if (chunk.columns[agg_col].TryReadNonNullInt(ri, &v)) {
-                  ++st.agg_count;
-                  st.sum_i128 += v;
-                  if (v > 0) {
-                    st.pos_i128 += v;
-                  } else if (v < 0) {
-                    st.neg_i128 += v;
-                  }
+                  ++local_cnt;
                 }
               }
             }
+            *local_cnt_out = local_cnt;
+            return true;
+          };
+          uint64_t total_local = 0;
+          if (agg_workers <= 1) {
+            if (!run_agg_range(0, nchunks, sum.dense_int_aggs.data(),
+                               /*use_stripes=*/false, &total_local)) {
+              return false;
+            }
+          } else if (span > 65536ULL) {
+            std::vector<uint8_t> w_ok(agg_workers, 0);
+            std::vector<uint64_t> w_cnt(agg_workers, 0);
+            const Status pst = RunParallelTasks(agg_workers, [&](size_t w) {
+              const size_t cb = (nchunks * w) / agg_workers;
+              const size_t ce = (nchunks * (w + 1)) / agg_workers;
+              w_ok[w] = run_agg_range(cb, ce, sum.dense_int_aggs.data(),
+                                      /*use_stripes=*/true, &w_cnt[w])
+                            ? 1U
+                            : 0U;
+            });
+            if (!pst.ok()) {
+              return false;
+            }
+            for (size_t w = 0; w < agg_workers; ++w) {
+              if (w_ok[w] == 0U) {
+                return false;
+              }
+              total_local += w_cnt[w];
+            }
+          } else {
+            std::vector<std::vector<DenseIntSumSlot>> w_slots(agg_workers);
+            std::vector<uint8_t> w_ok(agg_workers, 0);
+            std::vector<uint64_t> w_cnt(agg_workers, 0);
+            const Status pst = RunParallelTasks(agg_workers, [&](size_t w) {
+              const size_t cb = (nchunks * w) / agg_workers;
+              const size_t ce = (nchunks * (w + 1)) / agg_workers;
+              DenseIntSumSlot* target = nullptr;
+              if (w == 0) {
+                target = sum.dense_int_aggs.data();
+              } else {
+                w_slots[w].resize(static_cast<size_t>(span));
+                target = w_slots[w].data();
+              }
+              w_ok[w] = run_agg_range(cb, ce, target, /*use_stripes=*/false,
+                                      &w_cnt[w])
+                            ? 1U
+                            : 0U;
+            });
+            if (!pst.ok()) {
+              return false;
+            }
+            for (size_t w = 0; w < agg_workers; ++w) {
+              if (w_ok[w] == 0U) {
+                return false;
+              }
+              total_local += w_cnt[w];
+            }
+            DenseIntSumSlot* dst = sum.dense_int_aggs.data();
+            const auto span_sz = static_cast<size_t>(span);
+            for (size_t w = 1; w < agg_workers; ++w) {
+              const DenseIntSumSlot* src = w_slots[w].data();
+              for (size_t i = 0; i < span_sz; ++i) {
+                if (src[i].row_count == 0) {
+                  continue;
+                }
+                uint64_t next_rc = 0;
+                uint64_t next_ac = 0;
+                if (__builtin_add_overflow(dst[i].row_count, src[i].row_count,
+                                           &next_rc) ||
+                    __builtin_add_overflow(dst[i].agg_count, src[i].agg_count,
+                                           &next_ac)) [[unlikely]] {
+                  return false;
+                }
+                dst[i].row_count = next_rc;
+                dst[i].agg_count = next_ac;
+                dst[i].sum_i128 += src[i].sum_i128;
+                dst[i].pos_i128 += src[i].pos_i128;
+                dst[i].neg_i128 += src[i].neg_i128;
+              }
+            }
           }
-          sum.has_any_entry = (local_cnt > 0);
-          *comparisons_out = local_cnt;
+          sum.has_any_entry = (total_local > 0);
+          *comparisons_out = total_local;
           return true;
         }
       }
@@ -4335,12 +5046,18 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       continue;
     }
     size_t level_rows = 0;
+    size_t max_rel_rows = 0;
     for (const size_t ar : level) {
-      level_rows += relations[active_rels[ar]].TotalRows();
+      const size_t r = relations[active_rels[ar]].TotalRows();
+      level_rows += r;
+      max_rel_rows = std::max(max_rel_rows, r);
     }
     std::vector<uint8_t> ok_flags(level.size(), 0);
     std::vector<uint64_t> comp_counts(level.size(), 0);
-    if (level.size() > 1 && level_rows >= 16384) {
+    const bool prefer_inner_parallel =
+        (max_rel_rows >= 65536 &&
+         ParallelWorkerCount(max_rel_rows / 32768) > level.size());
+    if (level.size() > 1 && level_rows >= 16384 && !prefer_inner_parallel) {
       RETURN_IF_FAIL(RunParallelTasks(level.size(), [&](size_t idx) {
         ok_flags[idx] =
             build_one_summary(level[idx], /*allow_inner_parallel=*/false,
@@ -4352,8 +5069,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       for (size_t idx = 0; idx < level.size(); ++idx) {
         ok_flags[idx] =
             build_one_summary(level[idx],
-                              /*allow_inner_parallel=*/(level.size() == 1),
-                              &comp_counts[idx])
+                              /*allow_inner_parallel=*/true, &comp_counts[idx])
                 ? 1U
                 : 0U;
       }
@@ -4426,10 +5142,21 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       break;
     }
   }
-  bool any_root_non_count_star_agg = false;
+  bool all_root_aggs_fast_int = true;
+  std::vector<size_t> root_int_sum_aggs;
   for (size_t ai = 0; ai < n_aggs; ++ai) {
-    if (agg_kinds[ai] != SimpleAggKind::kCountStar && agg_is_root[ai]) {
-      any_root_non_count_star_agg = true;
+    if (!agg_is_root[ai] || agg_kinds[ai] == SimpleAggKind::kCountStar) {
+      continue;
+    }
+    if ((agg_kinds[ai] == SimpleAggKind::kSum ||
+         agg_kinds[ai] == SimpleAggKind::kAvg) &&
+        root_rel.schema.GetColumn(agg_root_col[ai]).Type() ==
+            ValueType::kInt64 &&
+        !root_rel.schema.GetColumn(agg_root_col[ai]).IsUnsigned() &&
+        !root_rel.schema.GetColumn(agg_root_col[ai]).IsInterval()) {
+      root_int_sum_aggs.push_back(ai);
+    } else {
+      all_root_aggs_fast_int = false;
       break;
     }
   }
@@ -4524,12 +5251,14 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
   };
 
   if (root_rel.HasColumnarOnly() && all_root_children_int &&
-      (scalar_group || single_int_gk) && !any_root_non_count_star_agg) {
-    // Fast columnar chunk-batched root probe: decodes each child join key and
-    // optional single INT64/DATE group key once per chunk, avoiding per-row
-    // ColumnarColumn::IntAt dispatch and EncodeKeyTuple string allocations.
+      (scalar_group || single_int_gk) && all_root_aggs_fast_int) {
+    // Fast columnar chunk-batched root probe: decodes each child join key,
+    // optional single INT64/DATE group key, and any root INT64 SUM/AVG columns
+    // once per chunk, avoiding per-row ColumnarColumn::IntAt dispatch and
+    // EncodeKeyTuple string allocations.
     const auto& chunks = root_rel.columnar->chunks;
     const size_t chunk_count = chunks.size();
+    const size_t n_root_int_aggs = root_int_sum_aggs.size();
     const size_t actual_workers =
         std::min(workers, std::max<size_t>(1, chunk_count));
     const auto run_chunk_worker = [&](size_t w) {
@@ -4541,6 +5270,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
       std::vector<std::vector<int64_t>> child_val_scratch(n_rc);
       std::vector<std::vector<uint8_t>> child_null_scratch(n_rc);
       std::vector<DecodedIntColumnView> child_views(n_rc);
+      std::vector<std::vector<int64_t>> ragg_val_scratch(n_root_int_aggs);
+      std::vector<std::vector<uint8_t>> ragg_null_scratch(n_root_int_aggs);
+      std::vector<DecodedIntColumnView> ragg_views(n_root_int_aggs);
       std::vector<int64_t> gk_val_scratch;
       std::vector<uint8_t> gk_null_scratch;
       Value child_key_tmp;
@@ -4574,6 +5306,24 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                                          &gk_null_scratch);
           if (!gk_view.ok) {
             all_decoded = false;
+          }
+        }
+        if (all_decoded) {
+          for (size_t ri_a = 0; ri_a < n_root_int_aggs; ++ri_a) {
+            const size_t ai = root_int_sum_aggs[ri_a];
+            const ColumnarColumn& acc = chunk.columns[agg_root_col[ai]];
+            if (!acc.is_uniform || acc.is_unsigned || acc.is_interval ||
+                acc.type != ValueType::kInt64) {
+              all_decoded = false;
+              break;
+            }
+            ragg_views[ri_a] = DecodeIntColumnChunk(
+                acc, chunk.rows, ValueType::kInt64, &ragg_val_scratch[ri_a],
+                &ragg_null_scratch[ri_a]);
+            if (!ragg_views[ri_a].ok) {
+              all_decoded = false;
+              break;
+            }
           }
         }
         if (all_decoded) {
@@ -4628,6 +5378,32 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 }
               }
             }
+            for (size_t ri_a = 0; ri_a < n_root_int_aggs; ++ri_a) {
+              const DecodedIntColumnView& av = ragg_views[ri_a];
+              if (av.all_null || (av.nulls != nullptr && av.nulls[ri] != 0)) {
+                continue;
+              }
+              const int64_t iv = av.is_const ? av.const_val : av.values[ri];
+              AggSlotState& st = (*dst)[root_int_sum_aggs[ri_a]];
+              if (st.numeric_mode == 0) {
+                st.numeric_mode = 1;
+              } else if (st.numeric_mode != 1) {
+                wl.invalid = true;
+                return;
+              }
+              const platform::Int128 prod = static_cast<platform::Int128>(iv) *
+                                            static_cast<platform::Int128>(wt);
+              st.sum_i128 += prod;
+              if (prod > 0) {
+                st.pos_i128 += prod;
+              } else if (prod < 0) {
+                st.neg_i128 += prod;
+              }
+              if (!AddCheckedCount(&st, wt)) {
+                wl.invalid = true;
+                return;
+              }
+            }
             if (!merge_child_owned_aggs(dst, cw.data(), csid.data(), wt)) {
               wl.invalid = true;
               return;
@@ -4678,6 +5454,13 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             for (size_t ai = 0; ai < n_aggs; ++ai) {
               if (agg_kinds[ai] == SimpleAggKind::kCountStar) {
                 if (!AddCheckedCount(&(*dst)[ai], wt)) {
+                  wl.invalid = true;
+                  return;
+                }
+              } else if (agg_is_root[ai]) {
+                if (!AddEntryCellWithWeight(&(*dst)[ai], agg_kinds[ai], &chunk,
+                                            nullptr, ri, agg_root_col[ai],
+                                            wt)) {
                   wl.invalid = true;
                   return;
                 }
@@ -4945,7 +5728,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
     size_t total_worker_entries = 0;
     size_t max_worker_groups = 0;
     for (const auto& wl : locals) {
-      if (!wl.group_keys.empty()) any_overflow = true;
+      if (!wl.group_keys.empty()) {
+        any_overflow = true;
+      }
       total_worker_entries += wl.int_group_keys.size();
       max_worker_groups = std::max(max_worker_groups, wl.int_group_keys.size());
     }
@@ -4996,9 +5781,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             break;
           }
           if (matches_gk(*off, 0)) {
-            dcols.push_back(DirectCol{EmitSrc::kGk0, 0});
+            dcols.push_back(DirectCol{.src = EmitSrc::kGk0, .ai = 0});
           } else if (matches_gk(*off, 1)) {
-            dcols.push_back(DirectCol{EmitSrc::kGk1, 0});
+            dcols.push_back(DirectCol{.src = EmitSrc::kGk1, .ai = 0});
           } else {
             all_direct = false;
             break;
@@ -5016,7 +5801,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             all_direct = false;
             break;
           }
-          dcols.push_back(DirectCol{EmitSrc::kAgg, found_ai});
+          dcols.push_back(DirectCol{.src = EmitSrc::kAgg, .ai = found_ai});
         } else {
           all_direct = false;
           break;
@@ -5033,7 +5818,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         };
         std::array<std::vector<EntryRef>, kShards> shard_in;
         for (size_t s = 0; s < kShards; ++s) {
-          shard_in[s].reserve(total_worker_entries / kShards + 256);
+          shard_in[s].reserve((total_worker_entries / kShards) + 256);
         }
         for (size_t w = 0; w < locals.size(); ++w) {
           const auto& wl = locals[w];
@@ -5041,8 +5826,10 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             const int64_t pk = wl.int_group_keys[gi];
             uint64_t h = static_cast<uint64_t>(pk) * 0x9E3779B97F4A7C15ULL;
             h ^= h >> 33;
-            shard_in[h & kShardMask].push_back(EntryRef{
-                pk, static_cast<uint32_t>(w), static_cast<uint32_t>(gi)});
+            shard_in[h & kShardMask].push_back(
+                EntryRef{.packed = pk,
+                         .w = static_cast<uint32_t>(w),
+                         .gi = static_cast<uint32_t>(gi)});
           }
         }
 
@@ -5100,7 +5887,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
               for (size_t ci = 0; ci < ncols; ++ci) {
                 if (ctypes[ci] != ValueType::kNull) continue;
                 Value cell;
-                if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
+                if (!FinishAggSlot(saggs[(gi * n_aggs) + dcols[ci].ai],
                                    agg_kinds[dcols[ci].ai], &cell)) {
                   shard_fail.store(true, std::memory_order_relaxed);
                   return;
@@ -5161,7 +5948,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                     cc.ints[r] = k1;
                   } else {
                     Value cell;
-                    if (!FinishAggSlot(saggs[gi * n_aggs + dcols[ci].ai],
+                    if (!FinishAggSlot(saggs[(gi * n_aggs) + dcols[ci].ai],
                                        agg_kinds[dcols[ci].ai], &cell)) {
                       shard_fail.store(true, std::memory_order_relaxed);
                       return;
@@ -5195,7 +5982,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           bool types_ok = true;
           auto tbl = std::make_shared<ColumnarTable>();
           for (size_t s = 0; s < kShards; ++s) {
-            if (shard_rows[s] == 0) continue;
+            if (shard_rows[s] == 0) {
+              continue;
+            }
             if (final_types.empty()) {
               final_types = shard_types[s];
             } else if (shard_types[s] != final_types) {
@@ -6023,7 +6812,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
     bool aggs_fast_ok = true;
     std::array<bool, 2> agg_is_dbl{false, false};
     for (size_t ai = 0; ai < n_aggs; ++ai) {
-      if (fusion->count_star[ai]) continue;
+      if (fusion->count_star[ai]) {
+        continue;
+      }
       if (agg_sources[ai].ar != fact_ar) {
         aggs_fast_ok = false;
         break;
@@ -6050,7 +6841,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
       const slot_t fc1 = dims[d1].fact_col;
       bool all_flat = true;
       for (const ColumnarChunk& ch : fchunks) {
-        if (ch.rows == 0) continue;
+        if (ch.rows == 0) {
+          continue;
+        }
         const auto& c0 = ch.columns[fc0];
         const auto& c1 = ch.columns[fc1];
         if (c0.encoding != ColumnarColumn::Encoding::kFlat || !c0.is_uniform ||
@@ -6063,7 +6856,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
           break;
         }
         for (size_t ai = 0; ai < n_aggs; ++ai) {
-          if (fusion->count_star[ai]) continue;
+          if (fusion->count_star[ai]) {
+            continue;
+          }
           const auto& ac = ch.columns[agg_sources[ai].col];
           if (ac.encoding != ColumnarColumn::Encoding::kFlat ||
               !ac.is_uniform || ac.is_unsigned ||
@@ -6073,7 +6868,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
             break;
           }
         }
-        if (!all_flat) break;
+        if (!all_flat) {
+          break;
+        }
       }
       if (all_flat) {
         ran_fast_2dim_chunk = true;
@@ -6092,9 +6889,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
             lut1[i] = gk_dim_codes[1][ri];
           }
         }
-        const uint64_t min0_u = static_cast<uint64_t>(dims[d0].min_pk);
+        const auto min0_u = static_cast<uint64_t>(dims[d0].min_pk);
         const uint64_t span0 = dims[d0].span;
-        const uint64_t min1_u = static_cast<uint64_t>(dims[d1].min_pk);
+        const auto min1_u = static_cast<uint64_t>(dims[d1].min_pk);
         const uint64_t span1 = dims[d1].span;
         const uint32_t* __restrict p_lut0 = lut0.data();
         const uint32_t* __restrict p_lut1 = lut1.data();
@@ -6554,7 +7351,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   std::vector<size_t> active_rels;
   size_t fact_ar = 0;
   for (size_t i = 0; i < relations.size(); ++i) {
-    if (i < absorbed.size() && absorbed[i] != 0U) continue;
+    if (i < absorbed.size() && absorbed[i] != 0U) {
+      continue;
+    }
     if (i == fact_idx) {
       fact_ar = active_rels.size();
     } else if (relations[i].HasSpill()) {
@@ -6591,7 +7390,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   std::vector<DimEdge> dims;
   std::unordered_map<size_t, size_t> ar_to_dim;
   for (const PredicateInfo& p : predicates) {
-    if (!p.resolved || p.sources.size() < 2) continue;
+    if (!p.resolved || p.sources.size() < 2) {
+      continue;
+    }
     if (p.contains_query || p.sources.size() != 2 ||
         !IsColumnEqualityPredicate(p.expression) ||
         p.expression->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
@@ -6667,7 +7468,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   auto resolve_to_ar_col =
       [&](const ColumnName& cn) -> std::optional<std::pair<size_t, slot_t>> {
     const auto off = LocalColumnOffset(full_active_schema, cn);
-    if (!off.has_value()) return std::nullopt;
+    if (!off.has_value()) {
+      return std::nullopt;
+    }
     for (size_t ar = n_active; ar-- > 0;) {
       if (static_cast<size_t>(*off) >= ar_schema_offset[ar]) {
         return std::make_pair(ar,
@@ -6819,7 +7622,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     }
     const auto& blk0_cols = dg0_or.Value()->blocks[0].columns;
     auto col_enc_supported = [&](slot_t col) -> bool {
-      if (col >= blk0_cols.size()) return false;
+      if (col >= blk0_cols.size()) {
+        return false;
+      }
       const auto& cm = blk0_cols[col];
       if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric ||
           cm.encoding == TlcsColumnEncoding::kFor) {
@@ -6860,7 +7665,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
       // Empty dimension -> empty grouped result.
       std::vector<const Relation*> keep_rels;
       for (size_t ar = 0; ar < n_active; ++ar) {
-        if (ar != fact_ar) keep_rels.push_back(&relations[active_rels[ar]]);
+        if (ar != fact_ar) {
+          keep_rels.push_back(&relations[active_rels[ar]]);
+        }
       }
       auto empty_or = EmitGroupedProjectionRelation(
           context, full_active_schema, {}, {}, agg_kinds, std::nullopt, *fusion,
@@ -6908,7 +7715,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
           max_pk = std::max(max_pk, pk);
           de.pks.push_back(pk);
           if (single_varchar_gkey) {
-            ReadColValueOrRow(chunk, r, ri, de.gkey_dim_cols[0], &tuple[0]);
+            ReadColValueOrRow(chunk, r, ri, de.gkey_dim_cols[0], tuple.data());
             if (tuple[0].IsNull()) {
               if (str_null_code == kAbsent) {
                 str_null_code =
@@ -6987,8 +7794,8 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     } else {
       de.dense_row_idx.assign(static_cast<size_t>(span), kAbsent);
       for (size_t i = 0; i < de.pks.size(); ++i) {
-        const size_t off = static_cast<size_t>(
-            static_cast<uint64_t>(de.pks[i]) - static_cast<uint64_t>(min_pk));
+        const auto off = static_cast<size_t>(static_cast<uint64_t>(de.pks[i]) -
+                                             static_cast<uint64_t>(min_pk));
         if (de.dense_row_idx[off] != kAbsent) {
           return std::optional<Relation>{};  // duplicate PK
         }
@@ -7000,13 +7807,17 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   // Order dimensions by ascending selectivity (`pks.size() / span`, tie-break
   // smaller PK count) so the most selective filters evaluate first.
   std::vector<size_t> dim_order(n_dims);
-  for (size_t i = 0; i < n_dims; ++i) dim_order[i] = i;
+  for (size_t i = 0; i < n_dims; ++i) {
+    dim_order[i] = i;
+  }
   std::ranges::sort(dim_order, [&](size_t a, size_t b) {
     const double sa = static_cast<double>(dims[a].pks.size()) /
                       static_cast<double>(dims[a].span);
     const double sb = static_cast<double>(dims[b].pks.size()) /
                       static_cast<double>(dims[b].span);
-    if (sa != sb) return sa < sb;
+    if (sa != sb) {
+      return sa < sb;
+    }
     return dims[a].pks.size() < dims[b].pks.size();
   });
 
@@ -7069,7 +7880,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   if (active_blocks.empty()) {
     std::vector<const Relation*> keep_rels;
     for (size_t ar = 0; ar < n_active; ++ar) {
-      if (ar != fact_ar) keep_rels.push_back(&relations[active_rels[ar]]);
+      if (ar != fact_ar) {
+        keep_rels.push_back(&relations[active_rels[ar]]);
+      }
     }
     auto empty_or = EmitGroupedProjectionRelation(
         context, full_active_schema, {}, {}, agg_kinds, std::nullopt, *fusion,
@@ -7261,8 +8074,12 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   const bool use_compact_rep =
       fusion->having == nullptr &&
       std::ranges::all_of(fusion->select_items, [&](const Expression& item) {
-        if (!item) return false;
-        if (item->Type() == TypeTag::kAggregateExp) return true;
+        if (!item) {
+          return false;
+        }
+        if (item->Type() == TypeTag::kAggregateExp) {
+          return true;
+        }
         if (item->Type() == TypeTag::kColumnValue) {
           return LocalColumnOffset(compact_gkey_schema,
                                    item->AsColumnValue().GetColumnName())
@@ -7283,7 +8100,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   std::vector<const Relation*> keep_rels;
   keep_rels.reserve(n_dims);
   for (size_t ar = 0; ar < n_active; ++ar) {
-    if (ar != fact_ar) keep_rels.push_back(&relations[active_rels[ar]]);
+    if (ar != fact_ar) {
+      keep_rels.push_back(&relations[active_rels[ar]]);
+    }
   }
 
   // Zero-intermediate direct emission when every SELECT item is a bare group
@@ -7364,12 +8183,16 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
             break;
           }
         }
-        if (!any) continue;
+        if (!any) {
+          continue;
+        }
         for (size_t ai = 0; ai < n_aggs; ++ai) {
           merged[ai] = AggSlotState{};
         }
         for (const auto& wl : locals) {
-          if (wl.seen.empty() || wl.seen[gid] == 0U) continue;
+          if (wl.seen.empty() || wl.seen[gid] == 0U) {
+            continue;
+          }
           for (size_t ai = 0; ai < n_aggs; ++ai) {
             AggSlotState part;
             part.count = wl.cnt[ai][gid];
@@ -7460,10 +8283,14 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
         break;
       }
     }
-    if (!any) continue;
+    if (!any) {
+      continue;
+    }
     std::vector<AggSlotState> merged(n_aggs);
     for (const auto& wl : locals) {
-      if (wl.seen.empty() || wl.seen[gid] == 0U) continue;
+      if (wl.seen.empty() || wl.seen[gid] == 0U) {
+        continue;
+      }
       for (size_t ai = 0; ai < n_aggs; ++ai) {
         AggSlotState part;
         part.count = wl.cnt[ai][gid];

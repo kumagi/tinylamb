@@ -648,12 +648,12 @@ const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
         return nullptr;
       }
       uint64_t mag = 0;
-      constexpr uint64_t kMaxPos =
+      constexpr auto kMaxPos =
           static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
       constexpr uint64_t kMaxNeg = kMaxPos + 1;
       const uint64_t limit = neg ? kMaxNeg : kMaxPos;
       while (*rp >= '0' && *rp <= '9') {
-        const uint64_t digit = static_cast<uint64_t>(*rp - '0');
+        const auto digit = static_cast<uint64_t>(*rp - '0');
         if (mag > (limit - digit) / 10) {
           return nullptr;
         }
@@ -3605,11 +3605,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (fmt.empty()) {
       return Value(std::string{});
     }
-    constexpr size_t kMaxFormatTimeBufSize = 1024 * 1024;
+    constexpr size_t kMaxFormatTimeBufSize = size_t{1024} * 1024;
     size_t buf_size = std::max<size_t>(128, fmt.size() + 64);
-    if (buf_size > kMaxFormatTimeBufSize) {
-      buf_size = kMaxFormatTimeBufSize;
-    }
+    buf_size = std::min(buf_size, kMaxFormatTimeBufSize);
     std::vector<char> buf(buf_size);
     while (true) {
       const size_t formatted =
@@ -5101,7 +5099,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
     }
     std::string pad_str;
-    pad_str.reserve(full_repeats * pad.size() + tail.size());
+    pad_str.reserve((full_repeats * pad.size()) + tail.size());
     for (size_t i = 0; i < full_repeats; ++i) {
       pad_str += pad;
     }

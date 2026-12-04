@@ -715,7 +715,7 @@ TEST(ScanFilterTest, MorselMembershipPreservesNullAndSparseKeysWithStaleStats) {
     ProcessMemoryBudget& memory;
     size_t bytes;
     ~RestoreColumnarLimit() { memory.SetColumnarPoolLimitForTest(bytes); }
-  } restore{memory, memory.ColumnarPoolLimit()};
+  } restore{.memory = memory, .bytes = memory.ColumnarPoolLimit()};
   memory.SetColumnarPoolLimitForTest(1);
   std::atomic<size_t> active{0};
   const ScopedQueryParallelismBudget parallelism(&active, 4);
@@ -1193,7 +1193,7 @@ TEST(ScanFilterTest, LikeTrailingEscapeDoesNotBypassErrorInOrDisjunction) {
   const Schema schema("test", {Column(ColumnName("s"), ValueType::kVarChar)});
   const Expression bad_like =
       BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
-                          ConstantValueExp(Value(std::string("\\\\\\\\\\"))));
+                          ConstantValueExp(Value(std::string(R"(\\\\\)"))));
   const Expression always_true = BinaryExpressionExp(
       ColumnValueExp("s"), BinaryOperation::kGreaterThanEquals,
       ConstantValueExp(Value(std::string(""))));

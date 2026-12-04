@@ -173,7 +173,7 @@ void VerifyScan(LsmIndex& idx, Transaction& txn,
   // SeekBefore on descending scans.
   if (!want.empty() && fdp.ConsumeBool()) {
     LsmIndexIterator it2 = idx.Begin(txn, begin, end, ascending);
-    size_t steps =
+    auto steps =
         fdp.ConsumeIntegralInRange<size_t>(0, std::min<size_t>(want.size(), 5));
     for (size_t i = 0; i < steps && it2.IsValid(); ++i) {
       assert(it2.Key() == want[i].first);

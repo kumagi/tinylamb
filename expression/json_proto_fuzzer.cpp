@@ -62,7 +62,7 @@ struct Cursor {
   Value NextSqlValue() {
     switch (NextU8() % 6U) {
       case 0:
-        return Value();
+        return {};
       case 1:
         return Value(static_cast<int64_t>(static_cast<int8_t>(NextU8())));
       case 2:
@@ -70,7 +70,7 @@ struct Cursor {
       case 3:
         return Value(NextSlice(24));
       case 4:
-        return Value(std::string(NextU8() & 1U ? "true" : "false"));
+        return Value(std::string(((NextU8() & 1U) != 0U) ? "true" : "false"));
       default:
         return Value(std::string("{\"a\":[1,2]}"));
     }
@@ -110,7 +110,7 @@ void FuzzJson(const uint8_t* data, size_t size) {
   }
 
   // Exercise JSON function family
-  Cursor c{data, size, 0};
+  Cursor c{.data = data, .size = size, .pos = 0};
   const std::string doc_str =
       (c.NextU8() & 1U) != 0 ? std::string(raw) : c.NextSlice(128);
   const std::string path_str =
@@ -188,7 +188,7 @@ void FuzzProtoText(const uint8_t* data, size_t size) {
   (void)ParseTimestampTextNanos(raw);
   (void)ExtractProtoTypeMarker(raw);
 
-  Cursor c{data, size, 0};
+  Cursor c{.data = data, .size = size, .pos = 0};
   const std::string key = c.NextSlice(16);
   const std::string key2 = c.NextSlice(16);
   Value out;

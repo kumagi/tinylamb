@@ -1484,7 +1484,7 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     // the base out of the inner payload. The table extent gate below also
     // stops a hostile ncp from walking the checkpoint reads ~512KB past
     // the region (the gate used to run only AFTER the first ReadBE64).
-    if (ncp == 0 || (static_cast<uint32_t>(rc) - 1) / C >= ncp ||
+    if (ncp == 0 || (rc - 1) / C >= ncp ||
         ncp > static_cast<size_t>(reg_end - region - 2) / sizeof(int64_t)) {
       std::fill(out, out + rc, 0);
       return;
@@ -1647,7 +1647,7 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
           p = p - r1;
         } else {
           const uint32_t total_ones = c[wwords];
-          p = (static_cast<uint32_t>(rc) - total_ones) + r1;
+          p = (rc - total_ones) + r1;
         }
       }
       out[i] = static_cast<int64_t>(static_cast<uint64_t>(mn) + value);
@@ -8085,12 +8085,8 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     // on empty intervals (e.g. `x > INT64_MAX` yields plo = 2^63 > phi).
     // Without this guard, `(uint64_t)2^63 ^ 0x8000000000000000 == 0` would
     // wrap into the full [0, UINT64_MAX] key range and match every row.
-    if (plo < static_cast<platform::Int128>(INT64_MIN)) {
-      plo = static_cast<platform::Int128>(INT64_MIN);
-    }
-    if (phi > static_cast<platform::Int128>(INT64_MAX)) {
-      phi = static_cast<platform::Int128>(INT64_MAX);
-    }
+    plo = std::max(plo, static_cast<platform::Int128>(INT64_MIN));
+    phi = std::min(phi, static_cast<platform::Int128>(INT64_MAX));
     if (plo > phi) {
       return true;
     }

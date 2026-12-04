@@ -3660,7 +3660,15 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           static_cast<double>(total_left) * estimated_avg_depth);
     }
   }
-  const size_t workers =
+  const bool deferred_key_monotonic =
+      deferred_left_probe != nullptr && deferred_left_probe->store != nullptr &&
+      !left_columns.empty() &&
+      left_columns[0] < deferred_left_probe->projection.size() &&
+      deferred_left_probe->projection[left_columns[0]] <
+          deferred_left_probe->store->column_is_monotonic.size() &&
+      (deferred_left_probe->store->column_is_monotonic
+           [deferred_left_probe->projection[left_columns[0]]] != 0U);
+  const size_t raw_workers =
       left.HasSpill()
           ? 1
           : (estimated_fanout_pairs >= 65536 && estimated_avg_depth >= 2.0
@@ -3669,6 +3677,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                      !bulk_raw_count && total_left < 96000)
                         ? 1
                         : ParallelWorkerCount((total_left / 16384) + 1)));
+  const size_t workers =
+      deferred_key_monotonic ? std::min<size_t>(raw_workers, 16) : raw_workers;
   std::vector<FusedWorkerLocal> locals(workers);
   for (FusedWorkerLocal& l : locals) {
     l.raw_arena.has_stat = has_stat_raw_agg;
@@ -4485,10 +4495,13 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                   (has_stat_raw_agg ? 2 * sizeof(platform::ExtendedFloat)
                                     : 0)));
   size_t direct_group_limit = 524288;
+  const size_t direct_group_budget = Relation::HasAmpleMemoryBudget()
+                                         ? (size_t{2} << 30)
+                                         : (size_t{512} << 20);
   std::shared_ptr<QueryMemoryCharge> extended_direct_charge;
   if (layout.right_row_count > direct_group_limit && workers > 0 &&
       layout.right_row_count <=
-          (size_t{512} << 20) / workers / direct_state_bytes &&
+          direct_group_budget / workers / direct_state_bytes &&
       integer_key && build_int_keys_unique && right_only_group_keys &&
       all_direct_group_keys && !raw_aggregates.has_count_distinct) {
     extended_direct_charge = TryReserveQueryMemory(
@@ -4935,11 +4948,14 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   // single shared, input-ordered fold so the result is deterministic and
   // matches the canonical accumulator. `single_double_sum` below is the lone
   // SUM(double) special case; `has_double_raw_agg` covers AVG/multi-agg shapes.
+  const size_t private_partial_cap = Relation::HasAmpleMemoryBudget()
+                                         ? (size_t{512} << 20)
+                                         : (size_t{256} << 20);
   const bool private_partials =
       many_direct_groups && !has_double_raw_agg &&
       (!single_double_sum || deferred_left_probe != nullptr ||
        left.HasColumnarOnly()) &&
-      private_partial_bytes <= (size_t{256} << 20);
+      private_partial_bytes <= private_partial_cap;
   const bool use_shared_direct_gid = many_direct_groups && !private_partials;
   const size_t direct_gid_worker_count =
       use_direct_gid_agg ? (use_shared_direct_gid ? 1 : workers) : 0;
@@ -6024,8 +6040,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       fusion->topn_limit == 0 && !fusion->rollup_count_distribution &&
       (int_group_type == ValueType::kInt64 ||
        int_group_type == ValueType::kDate)) {
-    const size_t key_proj_col =
-        static_cast<size_t>(key_shapes[0].direct_column);
+    const auto key_proj_col = static_cast<size_t>(key_shapes[0].direct_column);
     const slot_t key_full_col = deferred_left_probe->projection[key_proj_col];
     const LSTableStore& store = *deferred_left_probe->store;
     const Column& lcol = left.schema.GetColumn(key_proj_col);
@@ -7392,6 +7407,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
     }
   }
+  const size_t probe_workers =
+      use_shared_direct_gid ? std::min<size_t>(workers, 16) : workers;
   FusedGroupProbe probe_task{
       .layout = layout,
       .raw_aggregates = raw_aggregates,
@@ -7414,7 +7431,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               .prepared_pk_lookups = prepared_pk_lookups,
               .def_pk_groups = def_pk_groups,
               .def_col_to_pk_lookup = def_col_to_pk_lookup,
-              .workers = workers,
+              .workers = probe_workers,
               .probe_chunk_rows = probe_chunk_rows,
               .chunk_count = chunk_count,
               .col_morsels = col_morsels,
@@ -7520,12 +7537,12 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   std::chrono::steady_clock::time_point phase_merge_done = join_begin;
   std::chrono::steady_clock::time_point phase_emit_begin = join_begin;
   phase_probe_begin = std::chrono::steady_clock::now();
-  if (locals.size() == 1) {
+  if (probe_workers == 1) {
     // Small grouped joins need no helper or transfer. Besides thread startup,
     // this preserves the caller's expression scratch capacity across queries.
     locals[0].error = probe_task.Run(0, locals[0], scratch_storage[0]);
   } else {
-    RETURN_IF_FAIL(RunParallelTasks(locals.size(), [&](size_t w) {
+    RETURN_IF_FAIL(RunParallelTasks(probe_workers, [&](size_t w) {
       locals[w].error = probe_task.Run(w, locals[w], scratch_storage[w]);
     }));
   }

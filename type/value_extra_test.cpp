@@ -202,10 +202,10 @@ TEST(ValueExtraTest, DateParseFormatIntervalsAndTimeZones) {
   auto tz_compact =
       TryTimeZoneOffsetAtLocalTime("GMT-0530", 2024, 6, 1, 12, 0, 0);
   ASSERT_TRUE(tz_compact.HasValue());
-  EXPECT_EQ(tz_compact.Value(), -(5 * 3600 + 30 * 60));
+  EXPECT_EQ(tz_compact.Value(), -((5 * 3600) + (30 * 60)));
   auto tz_lmt = TryTimeZoneOffsetAtLocalTime("+09:18:59", 1900, 1, 1, 0, 0, 0);
   ASSERT_TRUE(tz_lmt.HasValue());
-  EXPECT_EQ(tz_lmt.Value(), 9 * 3600 + 18 * 60 + 59);
+  EXPECT_EQ(tz_lmt.Value(), (9 * 3600) + (18 * 60) + 59);
   auto tz_iana = TryTimeZoneOffsetAtLocalTime("NZ-CHAT", 2024, 6, 1, 12, 0, 0);
   ASSERT_TRUE(tz_iana.HasValue());
   EXPECT_FALSE(
@@ -281,7 +281,7 @@ TEST(ValueExtraTest, TypeMetadataValueTypeLabelsAndFunctionCodec) {
 }
 
 TEST(ValueExtraTest, AggregationTypeClassificationAndResultKinds) {
-  for (uint8_t raw = static_cast<uint8_t>(AggregationType::kCount);
+  for (auto raw = static_cast<uint8_t>(AggregationType::kCount);
        raw <= static_cast<uint8_t>(AggregationType::kRegrSxy); ++raw) {
     const auto agg = static_cast<AggregationType>(raw);
     EXPECT_FALSE(ToString(agg).empty());

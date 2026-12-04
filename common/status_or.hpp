@@ -53,20 +53,20 @@
 
 #define TINYLAMB_ASSIGN_OR_RETURN_IMPL(tmp, type, value, expr) \
   StatusOr<type> tmp = expr;                                   \
-  if (tmp.GetStatus() != Status::kSuccess) {                   \
-    return tmp.GetStatus();                                    \
+  if ((tmp).GetStatus() != Status::kSuccess) {                 \
+    return (tmp).GetStatus();                                  \
   }                                                            \
-  type value(tmp.MoveValue())
+  type value((tmp).MoveValue())
 
 #define ASSIGN_OR_RETURN(type, value, expr)                                  \
   TINYLAMB_ASSIGN_OR_RETURN_IMPL(                                            \
       TINYLAMB_STATUS_OR_CONCAT(tinylamb_status_or_tmp_, __COUNTER__), type, \
       value, expr)
 
-#define TINYLAMB_ASSIGN_OR_ASSERT_FAIL_IMPL(tmp, type, value, expr) \
-  StatusOr<type> tmp = expr;                                        \
-  TINYLAMB_STATUS_OR_ASSERT_EQ(tmp.GetStatus(), Status::kSuccess);  \
-  type value(tmp.MoveValue())
+#define TINYLAMB_ASSIGN_OR_ASSERT_FAIL_IMPL(tmp, type, value, expr)  \
+  StatusOr<type> tmp = expr;                                         \
+  TINYLAMB_STATUS_OR_ASSERT_EQ((tmp).GetStatus(), Status::kSuccess); \
+  type value((tmp).MoveValue())
 
 #define ASSIGN_OR_ASSERT_FAIL(type, value, expr)                             \
   TINYLAMB_ASSIGN_OR_ASSERT_FAIL_IMPL(                                       \
@@ -77,9 +77,9 @@
 // temporary StatusOr so large values (Table, Row, TableStatistics, ...) are
 // not copied. Use only when `value` is never mutated afterwards.
 #define TINYLAMB_ASSIGN_OR_ASSERT_FAIL_CONST_IMPL(tmp, type, value, expr) \
-  auto tmp = expr;                                                        \
-  TINYLAMB_STATUS_OR_ASSERT_EQ(tmp.GetStatus(), Status::kSuccess);        \
-  const type& value(tmp.Value())
+  auto(tmp) = expr;                                                       \
+  TINYLAMB_STATUS_OR_ASSERT_EQ((tmp).GetStatus(), Status::kSuccess);      \
+  const type& value((tmp).Value())
 
 #define ASSIGN_OR_ASSERT_FAIL_CONST(type, value, expr)                       \
   TINYLAMB_ASSIGN_OR_ASSERT_FAIL_CONST_IMPL(                                 \
@@ -104,11 +104,11 @@
 
 #define TINYLAMB_ASSIGN_OR_CRASH_IMPL(tmp, type, value, expr) \
   StatusOr<type> tmp = expr;                                  \
-  if (UNLIKELY(tmp.GetStatus() != Status::kSuccess)) {        \
-    LOG(FATAL) << "Crashed: " << tmp.GetStatus();             \
+  if (UNLIKELY((tmp).GetStatus() != Status::kSuccess)) {      \
+    LOG(FATAL) << "Crashed: " << (tmp).GetStatus();           \
     abort();                                                  \
   }                                                           \
-  type value = tmp.MoveValue()
+  type value = (tmp).MoveValue()
 
 #define ASSIGN_OR_CRASH(type, value, expr)                                   \
   TINYLAMB_ASSIGN_OR_CRASH_IMPL(                                             \
@@ -119,9 +119,9 @@
 // temporary StatusOr so the value is not copied. Use only when `value` is
 // never mutated afterwards.
 #define TINYLAMB_ASSIGN_OR_CRASH_CONST_IMPL(tmp, type, value, expr) \
-  auto tmp = expr;                                                  \
-  if (UNLIKELY(tmp.GetStatus() != Status::kSuccess)) {              \
-    LOG(FATAL) << "Crashed: " << tmp.GetStatus();                   \
+  auto(tmp) = expr;                                                 \
+  if (UNLIKELY((tmp).GetStatus() != Status::kSuccess)) {            \
+    LOG(FATAL) << "Crashed: " << (tmp).GetStatus();                 \
     abort();                                                        \
   }                                                                 \
   /* NOLINTNEXTLINE(bugprone-macro-parentheses) */                  \

@@ -37,7 +37,7 @@ template <typename PriceFn>
   constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
   for (uint64_t id : required) {
     if (!avail.contains(id) && seen.insert(id).second) {
-      const uint64_t p = static_cast<uint64_t>(price(id));
+      const auto p = static_cast<uint64_t>(price(id));
       total = (p > kMax - total) ? kMax : (total + p);
     }
   }
@@ -57,7 +57,7 @@ template <typename PriceFn>
   uint64_t extra = 0;
   for (uint64_t id : a.builds) {
     if (!avail.contains(id) && seen.insert(id).second) {
-      const uint64_t p = static_cast<uint64_t>(price(id));
+      const auto p = static_cast<uint64_t>(price(id));
       if (p > budget - extra) {
         return false;
       }

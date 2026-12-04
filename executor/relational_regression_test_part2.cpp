@@ -1187,7 +1187,7 @@ TEST(ResidentSetOperationTest,
     result.schema = schema;
     for (int copy = 0; copy < copies; ++copy) {
       for (int64_t i = 0; i < kKeys; ++i) {
-        const int64_t key = first_key + (i * 13) % kKeys;
+        const int64_t key = first_key + ((i * 13) % kKeys);
         result.rows.push_back(Row({Value(key)}));
       }
       result.rows.push_back(Row({Value()}));
@@ -1202,10 +1202,18 @@ TEST(ResidentSetOperationTest,
     size_t left_only_count;
     size_t shared_count;
   };
-  const std::array cases{Case{SetOperationKind::kIntersect, 0, 1},
-                         Case{SetOperationKind::kIntersectAll, 0, 2},
-                         Case{SetOperationKind::kExcept, 1, 0},
-                         Case{SetOperationKind::kExceptAll, 7, 5}};
+  const std::array cases{Case{.kind = SetOperationKind::kIntersect,
+                              .left_only_count = 0,
+                              .shared_count = 1},
+                         Case{.kind = SetOperationKind::kIntersectAll,
+                              .left_only_count = 0,
+                              .shared_count = 2},
+                         Case{.kind = SetOperationKind::kExcept,
+                              .left_only_count = 1,
+                              .shared_count = 0},
+                         Case{.kind = SetOperationKind::kExceptAll,
+                              .left_only_count = 7,
+                              .shared_count = 5}};
 
   for (const auto& [kind, left_only_count, shared_count] : cases) {
     SCOPED_TRACE(static_cast<int>(kind));
@@ -1240,6 +1248,7 @@ TEST(ResidentSetOperationTest,
                                 : Value(static_cast<double>(key) * 0.5)});
   };
   std::vector<Row> rows;
+  rows.reserve(kRows);
   for (int64_t key = 0; key < kRows; ++key) {
     rows.push_back(make_row(key));
   }
@@ -1326,7 +1335,7 @@ TEST_F(RelationalRegressionTest,
   right->schema = schema;
   right->SetColumnarTable(std::move(rcols), true);
   const relational_detail::CteMap inputs{{"l", left}, {"r", right}};
-  const auto eq = [](ColumnName lhs, ColumnName rhs) {
+  const auto eq = [](const ColumnName& lhs, const ColumnName& rhs) {
     return BinaryExpressionExp(ColumnValueExp(lhs), BinaryOperation::kEquals,
                                ColumnValueExp(rhs));
   };

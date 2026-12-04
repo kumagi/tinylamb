@@ -1081,6 +1081,7 @@ TEST_F(RelationalRegressionTest,
             Column("tie", ValueType::kInt64), Column("n", ValueType::kInt64),
             Column("v", ValueType::kDouble), Column("day", ValueType::kDate)});
   std::vector<Row> rows;
+  rows.reserve(28);
   for (int64_t i = 0; i < 28; ++i) {
     rows.push_back(
         Row({Value(i), i % 2 == 0 ? Value(1) : Value(),
@@ -1088,7 +1089,7 @@ TEST_F(RelationalRegressionTest,
              i % 4 == 0 ? Value() : Value(static_cast<double>(i % 5)),
              Value(i % 3), i % 3 == 0 ? Value() : Value(i % 7),
              i % 3 == 0 ? Value() : Value(static_cast<double>(i % 7) * 0.5),
-             i % 5 == 0 ? Value() : Value::DateFromDays(i % 11 - 6)}));
+             i % 5 == 0 ? Value() : Value::DateFromDays((i % 11) - 6)}));
   }
   auto reader = rs_->BeginReadOnlyContext();
   std::vector<std::unique_ptr<WindowFunctionCallExpression>> calls;
@@ -1136,6 +1137,7 @@ TEST_F(RelationalRegressionTest,
   add("SUM", {n}, true, true);
   add("MIN", {v}, true, true);
   std::vector<const WindowFunctionCallExpression*> nodes;
+  nodes.reserve(calls.size());
   for (const auto& call : calls) {
     nodes.push_back(call.get());
   }

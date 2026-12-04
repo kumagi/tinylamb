@@ -1139,8 +1139,10 @@ Status FlushStagedBlock(const BlockStaging& stage,
           platform::GetEnv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING");
       return env == nullptr || std::strcmp(env, "0") == 0;
     }();
+    const bool force_pax_scheme =
+        use_pax_native && platform::GetEnv("TINYLAMB_FORCE_SCHEME") != nullptr;
     bool encoded_dict = false;
-    if (!online_dicts[c].Overflowed()) {
+    if (!force_pax_scheme && !online_dicts[c].Overflowed()) {
       if (sc.type == ValueType::kInt64 || sc.type == ValueType::kDate) {
         encoded_dict = online_dicts[c].TryEncodeBlockInts(
             sc.ints.data(), nulls_ptr, n, sc.has_null, &scratch_codes);
@@ -4163,7 +4165,7 @@ bool TlcsFile::TryGatherMmapFixedColumns(
       return false;
     }
     if (meta.encoding == TlcsColumnEncoding::kNarrowDict &&
-        !(meta.is_const_code && meta.data_size == 0) &&
+        (!meta.is_const_code || meta.data_size != 0) &&
         meta.data_size != static_cast<uint64_t>(n)) {
       return false;
     }
@@ -4335,7 +4337,7 @@ bool TlcsFile::TryGatherMmapFixedColumns(
         } else if (meta.type == ValueType::kDouble) {
           const auto entries = dicts_[cid].DoubleEntries();
           if (is_const) {
-            const uint8_t code = static_cast<uint8_t>(meta.const_code);
+            const auto code = static_cast<uint8_t>(meta.const_code);
             int64_t v = 0;
             if (code != LSTableColumnDictionary::kNullCode &&
                 code < entries.size()) {
@@ -4356,7 +4358,7 @@ bool TlcsFile::TryGatherMmapFixedColumns(
         } else {
           const auto entries = dicts_[cid].IntEntries();
           if (is_const) {
-            const uint8_t code = static_cast<uint8_t>(meta.const_code);
+            const auto code = static_cast<uint8_t>(meta.const_code);
             const int64_t v = (code == LSTableColumnDictionary::kNullCode ||
                                code >= entries.size())
                                   ? 0
@@ -5076,9 +5078,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       mix ^= (mix >> 31U);
       const uint64_t h1 = (mix >> 16U) & 4095ULL;
       const uint64_t h2 = (mix >> 32U) & 4095ULL;
-      const size_t w1 = static_cast<size_t>(h1 >> 6U);
+      const auto w1 = static_cast<size_t>(h1 >> 6U);
       const uint64_t m1 = uint64_t{1} << (h1 & 63U);
-      const size_t w2 = static_cast<size_t>(h2 >> 6U);
+      const auto w2 = static_cast<size_t>(h2 >> 6U);
       const uint64_t m2 = uint64_t{1} << (h2 & 63U);
       StreamCacheShard& shard = stream_cache_shards_[sidx];
       bool admit = false;
@@ -5089,7 +5091,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         if (!seen) {
           shard.seen_once[w1] |= m1;
           shard.seen_once[w2] |= m2;
-        } else if (shard.map.find(key) == shard.map.end()) {
+        } else if (!shard.map.contains(key)) {
           admit = true;
         }
       }
@@ -5104,7 +5106,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           bool inserted = false;
           {
             std::scoped_lock lk(shard.mu);
-            if (shard.map.find(key) == shard.map.end() &&
+            if (!shard.map.contains(key) &&
                 stream_cache_bytes_.load(std::memory_order_relaxed) + cbytes <=
                     stream_cache_limit) {
               shard.lru.push_back(key);
@@ -6778,8 +6780,8 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
              sm.encoding != TlcsColumnEncoding::kFor &&
              sm.encoding != TlcsColumnEncoding::kRawDouble &&
              sm.encoding != TlcsColumnEncoding::kConstNull &&
-             !(sm.encoding == TlcsColumnEncoding::kNarrowDict &&
-               dict_kinds_[col] != TlcsDictKind::kNone)) {
+             (sm.encoding != TlcsColumnEncoding::kNarrowDict ||
+              dict_kinds_[col] == TlcsDictKind::kNone)) {
     return false;
   }
 

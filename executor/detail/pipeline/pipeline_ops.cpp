@@ -195,6 +195,47 @@ void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
   }
 }
 
+FusedFilterProjectOp::FusedFilterProjectOp(
+    Expression predicate, std::vector<NamedExpression> expressions,
+    std::vector<size_t> projected_cols, Schema input_schema,
+    Schema output_schema)
+    : predicate_(std::move(predicate)),
+      expressions_(std::move(expressions)),
+      projected_cols_(std::move(projected_cols)),
+      input_schema_(std::move(input_schema)),
+      output_schema_(std::move(output_schema)),
+      selection_(
+          std::make_unique<Selection>(predicate_, input_schema_, nullptr)),
+      projection_(
+          std::make_unique<Projection>(expressions_, input_schema_, nullptr)) {}
+
+Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
+                                     const DataChunk& input, DataChunk* output,
+                                     bool* exhausted) {
+  (void)exhausted;
+  output->Reset();
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
+  output->Reset(output_schema_, input.Size());
+  selection_->AppendSelectedProjected(input, projected_cols_, output);
+  if (selection_->GetStatus() != Status::kSuccess) {
+    return selection_->GetStatus();
+  }
+  return Status::kSuccess;
+}
+
+void FusedFilterProjectOp::DumpExplain(std::ostream& out, int indent) const {
+  if (projection_ != nullptr) {
+    projection_->DumpHeader(out, indent, /*leading_indent=*/true);
+    out << "\n";
+  }
+  if (selection_ != nullptr) {
+    selection_->DumpHeader(out, indent + 2, /*leading_indent=*/true);
+    out << "\n";
+  }
+}
+
 void RenameOp::DumpExplain(std::ostream& out, int indent) const {
   out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
       << "Rename: ";

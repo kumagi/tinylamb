@@ -893,10 +893,10 @@ Status TransactionManager::PreCommit(Transaction& txn,
     }
     ForgetTransaction(txn);
     return Status::kSuccess;
-  } else {
-    if (txn.IsCatalogDirty()) {
-      NotifyCatalogCommitted(stable_timestamp_.load(std::memory_order_acquire));
-    }
+  }
+  if (txn.IsCatalogDirty()) {
+    NotifyCatalogCommitted(stable_timestamp_.load(std::memory_order_acquire));
+  }
     txn.SetStatus(TransactionStatus::kCommitted);
     // D4 also applies to a write-capable context with no persistent work.
     // A transaction that read a
@@ -928,7 +928,6 @@ Status TransactionManager::PreCommit(Transaction& txn,
     txn.DebugSetPhase(nullptr);
     ForgetTransaction(txn);
     return Status::kSuccess;
-  }
 }
 
 Status TransactionManager::Abort(Transaction& txn) {

@@ -951,7 +951,7 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
         const uint64_t rss = CachedRssBytes();
         const size_t rss_soft = RssWarnLimit();
         if (rss_soft > 0 && rss > rss_soft) {
-          const size_t rss_over = static_cast<size_t>(rss - rss_soft);
+          const auto rss_over = static_cast<size_t>(rss - rss_soft);
           const size_t need =
               rss_over > std::numeric_limits<size_t>::max() - bytes
                   ? std::numeric_limits<size_t>::max()

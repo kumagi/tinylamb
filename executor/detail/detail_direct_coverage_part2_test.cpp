@@ -82,13 +82,10 @@ std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
     return nullptr;
   }
   auto stmt = stmt_or.MoveValue();
-  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  auto sel = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr(std::move(stmt)));
   EXPECT_NE(sel, nullptr);
-  if (sel == nullptr) {
-    return nullptr;
-  }
-  stmt.release();
-  return std::shared_ptr<SelectStatement>(sel);
+  return sel;
 }
 
 void ExecSql(SqlEngine& engine, TransactionContext& ctx, std::string_view sql) {
@@ -110,7 +107,7 @@ TEST(ExecutorDetailDirectPart2Test, FusedGroupDictionaryParallelPaths) {
       0, 16, [](std::vector<uint64_t>&) { return Status::kSuccess; },
       [](size_t a, size_t b) { return a == b; }, &subgid, &out_count, nullptr,
       &reps));
-  EXPECT_EQ(out_count, 0u);
+  EXPECT_EQ(out_count, 0U);
   EXPECT_FALSE(BuildGroupDictionary(
       64, 16, [](std::vector<uint64_t>&) { return Status::kInvalidArgument; },
       [](size_t a, size_t b) { return a == b; }, &subgid, &out_count, nullptr,
@@ -136,8 +133,8 @@ TEST(ExecutorDetailDirectPart2Test, FusedGroupDictionaryParallelPaths) {
       },
       [&](size_t a, size_t b) { return keys_small[a] == keys_small[b]; },
       &subgid, &out_count, &active, &reps));
-  EXPECT_EQ(out_count, 12u);
-  EXPECT_EQ(reps.size(), 12u);
+  EXPECT_EQ(out_count, 12U);
+  EXPECT_EQ(reps.size(), 12U);
 
   // Worker local overflow (worker 0 alone sees > 16 keys).
   std::vector<uint32_t> keys_worker_ovf(kRows);
@@ -194,7 +191,7 @@ TEST(ExecutorDetailDirectPart2Test, FusedGroupDictionaryParallelPaths) {
       },
       [&](size_t a, size_t b) { return keys_radix[a] == keys_radix[b]; },
       &subgid, &out_count, &active, &reps));
-  EXPECT_EQ(out_count, 150u);
+  EXPECT_EQ(out_count, 150U);
 
   // Unbounded path with zero active rows.
   std::vector<uint8_t> none_active(kRows, 0);
@@ -206,7 +203,7 @@ TEST(ExecutorDetailDirectPart2Test, FusedGroupDictionaryParallelPaths) {
       },
       [](size_t a, size_t b) { return a == b; }, &subgid, &out_count,
       &none_active, &reps));
-  EXPECT_EQ(out_count, 0u);
+  EXPECT_EQ(out_count, 0U);
 }
 
 TEST(ExecutorDetailDirectPart2Test,
@@ -249,7 +246,7 @@ TEST(ExecutorDetailDirectPart2Test,
     col.AppendConstant(Value(int64_t{9}), 2, &arena, 0);
     col.AppendConstant(Value("mismatch"), 2, &arena, 2);
     EXPECT_FALSE(col.is_uniform);
-    EXPECT_EQ(col.fallback.size(), 4u);
+    EXPECT_EQ(col.fallback.size(), 4U);
   }
 
   // AppendSliceFrom over non-flat sources (kConstant NULL, non-null,
@@ -292,8 +289,8 @@ TEST(ExecutorDetailDirectPart2Test,
     gathered.SetGathered(gi, 1, ValueType::kVarChar, false, false, true, false);
     ColumnarColumn str_dst;
     str_dst.Init(ValueType::kVarChar, false, false, 0);
-    uint32_t sel[3] = {0, 1, 2};
-    str_dst.AppendSliceFrom(gathered, sel, 3, nullptr, 0);
+    constexpr std::array<uint32_t, 3> sel{0, 1, 2};
+    str_dst.AppendSliceFrom(gathered, sel.data(), sel.size(), nullptr, 0);
     EXPECT_EQ(str_dst.ValueAt(0).AsStringView(), "yy");
     EXPECT_TRUE(str_dst.ValueAt(1).IsNull());
 
@@ -301,7 +298,7 @@ TEST(ExecutorDetailDirectPart2Test,
     ColumnarColumn mismatch_dst;
     mismatch_dst.Init(ValueType::kDouble, false, false, 0);
     mismatch_dst.AppendConstant(Value(1.25), 1, &arena, 0);
-    mismatch_dst.AppendSliceFrom(gathered, sel, 3, &arena, 1);
+    mismatch_dst.AppendSliceFrom(gathered, sel.data(), sel.size(), &arena, 1);
     EXPECT_FALSE(mismatch_dst.is_uniform);
   }
 
@@ -330,12 +327,12 @@ TEST(ExecutorDetailDirectPart2Test,
   EXPECT_EQ(out_rows.size(), kParallelRows);
 
   auto sliced = SliceColumnarTable(*built, 4000, 1000);
-  EXPECT_EQ(sliced->total_rows, 1000u);
+  EXPECT_EQ(sliced->total_rows, 1000U);
   bool proj_uniform = false;
   std::vector<slot_t> proj_slots{0, 2, 99};
   auto projected =
       ProjectColumnarTableBySlots(*sliced, proj_slots, &proj_uniform);
-  EXPECT_EQ(projected->total_rows, 1000u);
+  EXPECT_EQ(projected->total_rows, 1000U);
 }
 
 TEST(ExecutorDetailDirectPart2Test, WindowEvalHaloAndColumnarAggs) {
@@ -367,7 +364,7 @@ TEST(ExecutorDetailDirectPart2Test, WindowEvalHaloAndColumnarAggs) {
       ch.columns[2].EnsureNullBitmap(120);
       ch.columns[3].EnsureNullBitmap(120);
       for (size_t r = 0; r < 120; ++r) {
-        const size_t g = static_cast<size_t>(ch_i) * 120 + r;
+        const size_t g = (static_cast<size_t>(ch_i) * 120) + r;
         ch.columns[0].ints.push_back(static_cast<int64_t>(g % 4));
         ch.columns[1].ints.push_back(static_cast<int64_t>(g));
         if (r % 5 == 0) {
@@ -407,8 +404,8 @@ TEST(ExecutorDetailDirectPart2Test, WindowEvalHaloAndColumnarAggs) {
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::WindowedInput, out_col,
         ApplyWindows(ctx, *halo_stmt, std::move(col_in), nullptr, {}, true));
-    EXPECT_LE(out_col.input.TotalRows(), 240u);
-    EXPECT_GT(out_col.input.TotalRows(), 0u);
+    EXPECT_LE(out_col.input.TotalRows(), 240U);
+    EXPECT_GT(out_col.input.TotalRows(), 0U);
   }
   {
     Relation row_in(ctx.execution_runtime());
@@ -422,8 +419,8 @@ TEST(ExecutorDetailDirectPart2Test, WindowEvalHaloAndColumnarAggs) {
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::WindowedInput, out_row,
         ApplyWindows(ctx, *halo_stmt, std::move(row_in), nullptr, {}, true));
-    EXPECT_LE(out_row.input.TotalRows(), 240u);
-    EXPECT_GT(out_row.input.TotalRows(), 0u);
+    EXPECT_LE(out_row.input.TotalRows(), 240U);
+    EXPECT_GT(out_row.input.TotalRows(), 0U);
   }
 
   // Columnar prefix aggregates (clean + INT64 overflow + NaN).
@@ -456,7 +453,7 @@ TEST(ExecutorDetailDirectPart2Test, WindowEvalHaloAndColumnarAggs) {
     ASSIGN_OR_ASSERT_FAIL(
         relational_detail::WindowedInput, out_p,
         ApplyWindows(ctx, *prefix_stmt, std::move(col_in), nullptr, {}, false));
-    EXPECT_EQ(out_p.input.TotalRows(), 240u);
+    EXPECT_EQ(out_p.input.TotalRows(), 240U);
   }
   {
     Relation col_ovf(ctx.execution_runtime());
@@ -630,7 +627,7 @@ TEST(ExecutorDetailDirectPart2Test, SubqueryRuntimeParallelPreaggCompares) {
         if (i > 0) {
           ins += ",";
         }
-        const int id = batch * 4200 + i;
+        const int id = (batch * 4200) + i;
         ins += "(" + std::to_string(id) + ", " + std::to_string((id % 4) + 1) +
                ", " + std::to_string(id % 10) + ", " +
                std::to_string((id + 3) % 10) + ", " +
@@ -775,10 +772,10 @@ TEST(ExecutorDetailDirectPart2Test,
       relational_detail::ColumnarChunk ch;
       ch.rows = 4500;
       ch.columns.resize(6);
-      for (size_t c : {0u, 1u, 4u}) {
+      for (size_t c : {0U, 1U, 4U}) {
         ch.columns[c].Init(ValueType::kInt64, false, false, 4500);
       }
-      for (size_t c : {2u, 3u, 5u}) {
+      for (size_t c : {2U, 3U, 5U}) {
         ch.columns[c].Init(ValueType::kDouble, false, false, 4500);
       }
       ch.columns[4].EnsureNullBitmap(4500);
@@ -836,7 +833,7 @@ TEST(ExecutorDetailDirectPart2Test,
         relational_detail::WindowedInput, wout,
         relational_detail::ApplyWindows(ctx, *unordered_stmt, std::move(wrel),
                                         nullptr, {}, false));
-    EXPECT_EQ(wout.input.TotalRows(), 9000u);
+    EXPECT_EQ(wout.input.TotalRows(), 9000U);
 
     auto big_tbl = relational_detail::SliceColumnarTable(*tbl, 100, 8800);
     auto big_combined = std::make_shared<relational_detail::ColumnarTable>();
@@ -859,7 +856,7 @@ TEST(ExecutorDetailDirectPart2Test,
         relational_detail::WindowedInput, bout,
         relational_detail::ApplyWindows(ctx, *ordered_stmt, std::move(brel),
                                         nullptr, {}, false));
-    EXPECT_EQ(bout.input.TotalRows(), 17800u);
+    EXPECT_EQ(bout.input.TotalRows(), 17800U);
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
@@ -913,8 +910,8 @@ TEST(ExecutorDetailDirectPart2Test,
                : (i % 10 == 0 ? ""
                               : "shared_prefix_other_" + std::to_string(i))) +
           "')";
-      const double disc = 0.05 + static_cast<double>(i % 3) * 0.01;
-      const double qty = 10.0 + static_cast<double>(i % 3) * 10.0;
+      const double disc = 0.05 + (static_cast<double>(i % 3) * 0.01);
+      const double qty = 10.0 + (static_cast<double>(i % 3) * 10.0);
       const std::string dt = (i % 2 == 0) ? "1994-06-15" : "1995-06-15";
       q6sql += "(" + std::to_string(i) + ", DATE '" + dt + "', " +
                std::to_string(disc) + ", " + std::to_string(qty) + ", " +
@@ -923,7 +920,7 @@ TEST(ExecutorDetailDirectPart2Test,
                std::to_string(i % 10) + ", " +
                std::to_string(50.0 + static_cast<double>(i)) + ", " +
                std::to_string(disc) + ", " +
-               std::to_string(0.02 + static_cast<double>(i % 4) * 0.01) + ")";
+               std::to_string(0.02 + (static_cast<double>(i % 4) * 0.01)) + ")";
     }
     ExecSql(engine, ctx, bsql);
     ExecSql(engine, ctx, q6sql);
@@ -1063,7 +1060,7 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
 
     std::vector<std::string> emitted;
     ASSERT_SUCCESS(spilled_bounded.EmitSorted([&](Row&& r) {
-      emitted.push_back(std::string(r[0].value.varchar_value));
+      emitted.emplace_back(r[0].value.varchar_value);
       return Status::kSuccess;
     }));
     EXPECT_EQ(emitted.size(), 4U);
@@ -1111,7 +1108,7 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
       const Value k = (i % 4 == 0) ? Value() : Value(200 - i);
       rows_a.push_back(
           Row({k, Value(i),
-               Value(std::string(300, static_cast<char>('a' + i % 10)))}));
+               Value(std::string(300, static_cast<char>('a' + (i % 10))))}));
       rows_b.push_back(
           Row({Value(i), Value(i + 1), Value(std::string(300, 'm'))}));
     }

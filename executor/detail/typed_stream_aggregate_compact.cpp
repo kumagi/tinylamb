@@ -4498,14 +4498,15 @@ StatusOr<std::optional<Relation>> TryCompactColumnarKeyedAggregate(
       } else {
         size_t total_groups = 0;
         std::vector<size_t> cursors(workers, 0);
-        std::array<size_t, 8> active_w{};
-        size_t active_n = 0;
+        std::vector<size_t> active_w;
+        active_w.reserve(workers);
         for (size_t w = 0; w < workers; ++w) {
           total_groups += partials[w].GroupCount();
           if (!first_rows[w].empty()) {
-            active_w[active_n++] = w;
+            active_w.push_back(w);
           }
         }
+        size_t active_n = active_w.size();
         groups.ReserveGroups(total_groups);
         groups.group_count = total_groups;
         if (borrow_keys) {
@@ -7089,13 +7090,14 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           finest.group_count = total_groups;
           finest.borrowed_key_rows.resize(total_groups);
           std::vector<size_t> cursors(finest_workers, 0);
-          std::array<size_t, 8> active_w{};
-          size_t active_n = 0;
+          std::vector<size_t> active_w;
+          active_w.reserve(finest_workers);
           for (size_t w = 0; w < finest_workers; ++w) {
             if (!first_rows[w].empty()) {
-              active_w[active_n++] = w;
+              active_w.push_back(w);
             }
           }
+          size_t active_n = active_w.size();
           for (size_t global = 0; global < total_groups; ++global) {
             size_t best_idx = 0;
             size_t best_r = first_rows[active_w[0]][cursors[active_w[0]]];
@@ -7269,13 +7271,14 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           groups[s].group_count = total_c;
           groups[s].borrowed_key_rows.resize(total_c);
           std::vector<size_t> c_cursors(cw, 0);
-          std::array<size_t, 8> c_active_w{};
-          size_t c_active_n = 0;
+          std::vector<size_t> c_active_w;
+          c_active_w.reserve(cw);
           for (size_t w = 0; w < cw; ++w) {
             if (!c_first[w].empty()) {
-              c_active_w[c_active_n++] = w;
+              c_active_w.push_back(w);
             }
           }
+          size_t c_active_n = c_active_w.size();
           for (size_t global = 0; global < total_c; ++global) {
             size_t best_idx = 0;
             size_t best_g = c_first[c_active_w[0]][c_cursors[c_active_w[0]]];

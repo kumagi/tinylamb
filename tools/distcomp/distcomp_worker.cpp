@@ -1,3 +1,4 @@
+#include <array>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/wait.h>
@@ -23,8 +24,6 @@
 
 #include "common/platform/process.hpp"
 #include "protocol.hpp"
-
-namespace fs = std::filesystem;
 
 namespace {
 
@@ -138,23 +137,31 @@ bool ParsePositiveU32(const char* text, uint32_t* out) {
 
 bool ReadFileToString(const std::string& path, std::string& out) {
   ScopedFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-  if (fd.fd < 0) return false;
+  if (fd.fd < 0) {
+    return false;
+  }
   char buf[65536];
   out.clear();
   for (;;) {
     ssize_t n = ::read(fd.fd, buf, sizeof(buf));
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        continue;
+      }
       return false;
     }
-    if (n == 0) break;
+    if (n == 0) {
+      break;
+    }
     out.append(buf, static_cast<size_t>(n));
   }
   return true;
 }
 
 void SetNonBlocking(int fd) {
-  if (fd < 0) return;
+  if (fd < 0) {
+    return;
+  }
   const int flags = ::fcntl(fd, F_GETFL, 0);
   if (flags >= 0) {
     ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -183,9 +190,9 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
   fds[1].events = POLLIN;
   fds[1].revents = 0;
 
-  ScopedFd* guards[2] = {&out_guard, &err_guard};
-  std::string* targets[2] = {out_str, err_str};
-  bool truncated[2] = {false, false};
+  const std::array<ScopedFd*, 2> guards = {&out_guard, &err_guard};
+  const std::array<std::string*, 2> targets = {out_str, err_str};
+  std::array<bool, 2> truncated = {false, false};
   int open_count = 2;
   char buf[16384];
 
@@ -203,20 +210,24 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
 
     const int ready = ::poll(fds, 2, poll_ms);
     if (ready < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        continue;
+      }
       break;
     }
     if (ready == 0) {
       continue;
     }
     for (int i = 0; i < 2; ++i) {
-      if (fds[i].fd < 0) continue;
+      if (fds[i].fd < 0) {
+        continue;
+      }
       if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
         continue;
       }
       const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
       if (n > 0) {
-        const size_t count = static_cast<size_t>(n);
+        const auto count = static_cast<size_t>(n);
         if (!truncated[i] && targets[i]->size() + count > kMaxCapturedBytes) {
           const size_t room = kMaxCapturedBytes - targets[i]->size();
           if (room != 0) {
@@ -293,7 +304,9 @@ void HandleClient(int client_fd, const std::string& expected_token,
     // argc comes from a frame and, even when authenticated, must not be
     // allowed to force an unbounded allocation before the fields are read.
     constexpr uint32_t kMaxArgv = 100000;
-    if (argc > kMaxArgv) break;
+    if (argc > kMaxArgv) {
+      break;
+    }
     std::vector<std::string> argv(argc);
     bool ok = true;
     for (uint32_t i = 0; i < argc; ++i) {
@@ -302,7 +315,9 @@ void HandleClient(int client_fd, const std::string& expected_token,
         break;
       }
     }
-    if (!ok || argv.empty()) break;
+    if (!ok || argv.empty()) {
+      break;
+    }
 
     uint64_t seq = g_job_seq.fetch_add(1, std::memory_order_relaxed);
     std::string shm_prefix = shm_root + "/job_" + std::to_string(seq);
@@ -321,8 +336,8 @@ void HandleClient(int client_fd, const std::string& expected_token,
         argv[i + 1] = tmp_o;
         has_o = true;
         ++i;
-      } else if (argv[i].rfind("-o", 0) == 0 && argv[i].size() > 2 &&
-                 argv[i].rfind("-opt-", 0) != 0 &&
+      } else if (argv[i].starts_with("-o") && argv[i].size() > 2 &&
+                 !argv[i].starts_with("-opt-") &&
                  argv[i].find('=') == std::string::npos &&
                  ([](const std::string& path) {
                    auto ends_with = [&](const char* suffix) {
@@ -342,7 +357,7 @@ void HandleClient(int client_fd, const std::string& expected_token,
         argv[i + 1] = tmp_d;
         has_d = true;
         ++i;
-      } else if (argv[i].rfind("-MF", 0) == 0 && argv[i].size() > 3) {
+      } else if (argv[i].starts_with("-MF") && argv[i].size() > 3) {
         argv[i] = "-MF" + tmp_d;
         has_d = true;
       } else if (argv[i] == "-MD" || argv[i] == "-MMD") {
@@ -351,19 +366,18 @@ void HandleClient(int client_fd, const std::string& expected_token,
                  i + 1 < argv.size()) {
         has_mt = true;
         ++i;
-      } else if ((argv[i].rfind("-MT", 0) == 0 ||
-                  argv[i].rfind("-MQ", 0) == 0) &&
+      } else if ((argv[i].starts_with("-MT") || argv[i].starts_with("-MQ")) &&
                  argv[i].size() > 3) {
         has_mt = true;
       }
     }
     if (has_md && !has_d) {
-      argv.push_back("-MF");
+      argv.emplace_back("-MF");
       argv.push_back(tmp_d);
       has_d = true;
     }
     if (has_md && !has_mt && !orig_o.empty()) {
-      argv.push_back("-MT");
+      argv.emplace_back("-MT");
       argv.push_back(std::move(orig_o));
     }
 
@@ -375,7 +389,9 @@ void HandleClient(int client_fd, const std::string& expected_token,
     // allocations in a multithreaded process after fork().
     std::vector<char*> c_args;
     c_args.reserve(argv.size() + 1);
-    for (auto& s : argv) c_args.push_back(s.data());
+    for (auto& s : argv) {
+      c_args.push_back(s.data());
+    }
     c_args.push_back(nullptr);
 
     int out_pipe[2];
@@ -455,7 +471,9 @@ void HandleClient(int client_fd, const std::string& expected_token,
           break;
         }
         if (waited < 0) {
-          if (errno == EINTR) continue;
+          if (errno == EINTR) {
+            continue;
+          }
           child_guard.MarkReaped();
           break;
         }
@@ -553,14 +571,15 @@ int main(int argc, char** argv) {
   uint32_t job_timeout_sec = kDefaultJobTimeoutSec;
   if (const char* timeout_env =
           ::tinylamb::platform::GetEnv("DISTCOMP_JOB_TIMEOUT_SEC");
-      timeout_env && *timeout_env) {
+      (timeout_env != nullptr) && (*timeout_env != 0)) {
     if (!ParsePositiveU32(timeout_env, &job_timeout_sec)) {
       std::cerr << "Invalid DISTCOMP_JOB_TIMEOUT_SEC: " << timeout_env << "\n";
       return 1;
     }
   }
   const char* token_env = ::tinylamb::platform::GetEnv("DISTCOMP_TOKEN");
-  std::string expected_token = (token_env && *token_env) ? token_env : "";
+  std::string expected_token =
+      ((token_env != nullptr) && (*token_env != 0)) ? token_env : "";
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--port") {
@@ -690,7 +709,9 @@ int main(int argc, char** argv) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
       if (errno == EINTR) {
-        if (g_stop_requested.load(std::memory_order_acquire)) break;
+        if (g_stop_requested.load(std::memory_order_acquire)) {
+          break;
+        }
         continue;
       }
       std::perror("accept");
@@ -721,7 +742,7 @@ int main(int argc, char** argv) {
             done->store(true, std::memory_order_release);
           });
       client_threads.push_back(
-          ClientThread{std::move(done), std::move(worker)});
+          ClientThread{.done = std::move(done), .thread = std::move(worker)});
     } catch (const std::exception& error) {
       g_active_connections.fetch_sub(1);
       ::close(cfd);
@@ -732,7 +753,9 @@ int main(int argc, char** argv) {
   ::close(srv);
   // Join active compile handlers before ShmDirGuard removes shm_root.
   for (ClientThread& entry : client_threads) {
-    if (entry.thread.joinable()) entry.thread.join();
+    if (entry.thread.joinable()) {
+      entry.thread.join();
+    }
   }
   return exit_code;
 }

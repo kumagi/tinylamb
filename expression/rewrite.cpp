@@ -5547,12 +5547,7 @@ std::optional<Expression> ExtractWindowCallsIn(
       if (node->Type() == TypeTag::kQueryExp) {
         return false;
       }
-      for (const Expression& ch : ExpressionChildren(node)) {
-        if (has_nested_window(ch)) {
-          return true;
-        }
-      }
-      return false;
+      return std::ranges::any_of(ExpressionChildren(node), has_nested_window);
     };
     for (const Expression& child : ExpressionChildren(expression)) {
       if (has_nested_window(child)) {

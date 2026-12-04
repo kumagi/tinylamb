@@ -1584,7 +1584,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
     auto try_star_join_fill = [&]() -> bool {
       const size_t nsrc = statement.Sources().size();
       auto extract_int_const = [](const Expression& e, int64_t* out) -> bool {
-        if (!e) return false;
+        if (!e) {
+          return false;
+        }
         if (e->Type() == TypeTag::kConstantValue) {
           const Value& v = e->AsConstantValue().GetValue();
           if (v.IsNull() || v.IsUnsigned() ||
@@ -1634,7 +1636,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         }
         if (context.txn_.HasAnyPageVersionChains()) {
           for (const page_id_t pid : st->page_ids) {
-            if (context.txn_.HasPageVersionChains(pid)) return false;
+            if (context.txn_.HasPageVersionChains(pid)) {
+              return false;
+            }
           }
         }
         return true;
@@ -1682,7 +1686,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         auto res2 = [&](const ColumnName& cn, int* os, slot_t* osl) -> bool {
           const auto o0 = LocalColumnOffset(sc[0], cn);
           const auto o1 = LocalColumnOffset(sc[1], cn);
-          if (o0.has_value() == o1.has_value()) return false;
+          if (o0.has_value() == o1.has_value()) {
+            return false;
+          }
           *os = o0.has_value() ? 0 : 1;
           *osl = static_cast<slot_t>(o0.has_value() ? *o0 : *o1);
           return true;
@@ -1704,20 +1710,26 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           }
         };
         for (const auto& item : dq.SelectList()) {
-          if (!item.expression) return false;
+          if (!item.expression) {
+            return false;
+          }
           OutProj op;
           op.name = item.name;
           if (item.expression->Type() == TypeTag::kColumnValue) {
             const ColumnName& cn =
                 item.expression->AsColumnValue().GetColumnName();
-            if (!res2(cn, &op.src, &op.slot)) return false;
+            if (!res2(cn, &op.src, &op.slot)) {
+              return false;
+            }
             const Column& cm = sc[op.src].GetColumn(op.slot);
             if (cm.IsUnsigned() || (cm.Type() != ValueType::kInt64 &&
                                     cm.Type() != ValueType::kDate)) {
               return false;
             }
             op.type = cm.Type();
-            if (op.name.empty()) op.name = cn.name;
+            if (op.name.empty()) {
+              op.name = cn.name;
+            }
           } else if (item.expression->Type() == TypeTag::kFunctionCallExp) {
             const auto& fn = item.expression->AsFunctionCallExpression();
             if ((fn.FuncName() != "coalesce" && fn.FuncName() != "ifnull") ||
@@ -1754,7 +1766,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           int64_t rval{0};
         };
         auto parse_c2 = [&](const Expression& e, Cmp2* out) -> bool {
-          if (!e || e->Type() != TypeTag::kBinaryExp) return false;
+          if (!e || e->Type() != TypeTag::kBinaryExp) {
+            return false;
+          }
           const auto& be = e->AsBinaryExpression();
           const BinaryOperation op = be.Op();
           if (op != BinaryOperation::kEquals &&
@@ -1783,7 +1797,13 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                  cm0.Type() != ValueType::kDate)) {
               return false;
             }
-            *out = Cmp2{ls, lsl, op, false, rs, rsl, 0};
+            *out = Cmp2{.ls = ls,
+                        .lsl = lsl,
+                        .op = op,
+                        .rhs_const = false,
+                        .rs = rs,
+                        .rsl = rsl,
+                        .rval = 0};
             return true;
           }
           if (lc && extract_int_const(be.Right(), &cv)) {
@@ -1792,7 +1812,13 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                                      cm0.Type() != ValueType::kDate)) {
               return false;
             }
-            *out = Cmp2{ls, lsl, op, true, 0, 0, cv};
+            *out = Cmp2{.ls = ls,
+                        .lsl = lsl,
+                        .op = op,
+                        .rhs_const = true,
+                        .rs = 0,
+                        .rsl = 0,
+                        .rval = cv};
             return true;
           }
           if (rc && extract_int_const(be.Left(), &cv)) {
@@ -1802,15 +1828,22 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               return false;
             }
             BinaryOperation fl = op;
-            if (op == BinaryOperation::kLessThan)
+            if (op == BinaryOperation::kLessThan) {
               fl = BinaryOperation::kGreaterThan;
-            else if (op == BinaryOperation::kLessThanEquals)
+            } else if (op == BinaryOperation::kLessThanEquals) {
               fl = BinaryOperation::kGreaterThanEquals;
-            else if (op == BinaryOperation::kGreaterThan)
+            } else if (op == BinaryOperation::kGreaterThan) {
               fl = BinaryOperation::kLessThan;
-            else if (op == BinaryOperation::kGreaterThanEquals)
+            } else if (op == BinaryOperation::kGreaterThanEquals) {
               fl = BinaryOperation::kLessThanEquals;
-            *out = Cmp2{rs, rsl, fl, true, 0, 0, cv};
+            }
+            *out = Cmp2{.ls = rs,
+                        .lsl = rsl,
+                        .op = fl,
+                        .rhs_const = true,
+                        .rs = 0,
+                        .rsl = 0,
+                        .rval = cv};
             return true;
           }
           return false;
@@ -1833,12 +1866,16 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           }
         }
         for (const auto& c : conjs) {
-          if (!c) continue;
+          if (!c) {
+            continue;
+          }
           Cmp2 a;
           if (parse_c2(c, &a)) {
             add_need(a.ls, a.lsl);
-            if (!a.rhs_const) add_need(a.rs, a.rsl);
-            preds.push_back(Pred2{false, a, {}});
+            if (!a.rhs_const) {
+              add_need(a.rs, a.rsl);
+            }
+            preds.push_back(Pred2{.is_or = false, .a = a, .b = {}});
             continue;
           }
           if (c->Type() == TypeTag::kBinaryExp &&
@@ -1847,18 +1884,22 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             if (parse_c2(c->AsBinaryExpression().Left(), &a) &&
                 parse_c2(c->AsBinaryExpression().Right(), &b)) {
               add_need(a.ls, a.lsl);
-              if (!a.rhs_const) add_need(a.rs, a.rsl);
+              if (!a.rhs_const) {
+                add_need(a.rs, a.rsl);
+              }
               add_need(b.ls, b.lsl);
-              if (!b.rhs_const) add_need(b.rs, b.rsl);
-              preds.push_back(Pred2{true, a, b});
+              if (!b.rhs_const) {
+                add_need(b.rs, b.rsl);
+              }
+              preds.push_back(Pred2{.is_or = true, .a = a, .b = b});
               continue;
             }
           }
           return false;
         }
 
-        auto st0 =
-            GetOrBuildLSTableStore(context.txn_, *t0.Value(), true, &need[0]);
+        auto st0 = GetOrBuildLSTableStore(context.txn_, *t0.Value(), true,
+                                          need.data());
         auto st1 =
             GetOrBuildLSTableStore(context.txn_, *t1.Value(), true, &need[1]);
         if (!valid_store(*t0.Value(), st0.get()) ||
@@ -1866,8 +1907,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             st1->total_rows > 8192) {
           return false;
         }
-        const uint32_t n0 = static_cast<uint32_t>(st0->total_rows);
-        const uint32_t n1 = static_cast<uint32_t>(st1->total_rows);
+        const auto n0 = static_cast<uint32_t>(st0->total_rows);
+        const auto n1 = static_cast<uint32_t>(st1->total_rows);
         // Load flat arrays for T0 and T1.
         std::array<std::vector<std::vector<int64_t>>, 2> vals;
         std::array<std::vector<std::vector<uint8_t>>, 2> nulls;
@@ -1883,7 +1924,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           for (const auto& blk : st.blocks) {
             for (size_t ci = 0; ci < need[ti].size(); ++ci) {
               const auto& cb = blk.columns[need[ti][ci]];
-              if (cb.int_cells.size() < blk.row_count) return false;
+              if (cb.int_cells.size() < blk.row_count) {
+                return false;
+              }
               std::memcpy(vals[ti][ci].data() + off, cb.int_cells.data(),
                           static_cast<size_t>(blk.row_count) * sizeof(int64_t));
               if (cb.has_null) {
@@ -1896,23 +1939,29 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           }
           return true;
         };
-        if (!load_tbl(0, *st0, n0) || !load_tbl(1, *st1, n1)) return false;
+        if (!load_tbl(0, *st0, n0) || !load_tbl(1, *st1, n1)) {
+          return false;
+        }
 
         auto find_ci = [&](int ti, slot_t sl) -> int {
           for (size_t i = 0; i < need[ti].size(); ++i) {
-            if (need[ti][i] == sl) return static_cast<int>(i);
+            if (need[ti][i] == sl) {
+              return static_cast<int>(i);
+            }
           }
           return -1;
         };
         // Remap Cmp2 and OutProj slots to local `need[ti]` indices.
         for (auto& p : preds) {
           p.a.lsl = static_cast<slot_t>(find_ci(p.a.ls, p.a.lsl));
-          if (!p.a.rhs_const)
+          if (!p.a.rhs_const) {
             p.a.rsl = static_cast<slot_t>(find_ci(p.a.rs, p.a.rsl));
+          }
           if (p.is_or) {
             p.b.lsl = static_cast<slot_t>(find_ci(p.b.ls, p.b.lsl));
-            if (!p.b.rhs_const)
+            if (!p.b.rhs_const) {
               p.b.rsl = static_cast<slot_t>(find_ci(p.b.rs, p.b.rsl));
+            }
           }
         }
         std::vector<int> proj_ci(projs.size());
@@ -1922,12 +1971,16 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
 
         auto eval_c2 = [&](const Cmp2& c, uint32_t r0, uint32_t r1) -> bool {
           const uint32_t lr = (c.ls == 0) ? r0 : r1;
-          if (nulls[c.ls][c.lsl][lr] != 0U) return false;
+          if (nulls[c.ls][c.lsl][lr] != 0U) {
+            return false;
+          }
           const int64_t lv = vals[c.ls][c.lsl][lr];
           int64_t rv = c.rval;
           if (!c.rhs_const) {
             const uint32_t rr = (c.rs == 0) ? r0 : r1;
-            if (nulls[c.rs][c.rsl][rr] != 0U) return false;
+            if (nulls[c.rs][c.rsl][rr] != 0U) {
+              return false;
+            }
             rv = vals[c.rs][c.rsl][rr];
           }
           return ComparePositional(c.op, lv, rv);
@@ -1942,7 +1995,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         std::vector<uint32_t> t1_global;
         std::unordered_map<int64_t, std::vector<uint32_t>> t1_buckets;
         for (const auto& p : preds) {
-          if (!p.is_or) continue;
+          if (!p.is_or) {
+            continue;
+          }
           const Cmp2* eq_cmp = nullptr;
           const Cmp2* cst_cmp = nullptr;
           if (!p.a.rhs_const && p.a.op == BinaryOperation::kEquals &&
@@ -1963,7 +2018,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               use_t1_bucket = true;
               bkt_c0 = c0;
               for (uint32_t r1 = 0; r1 < n1; ++r1) {
-                if (nulls[1][c1][r1] != 0U) continue;
+                if (nulls[1][c1][r1] != 0U) {
+                  continue;
+                }
                 const int64_t kv = vals[1][c1][r1];
                 if (kv == cst_cmp->rval) {
                   t1_global.push_back(r1);
@@ -1981,12 +2038,18 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         auto check_and_emit = [&](uint32_t r0, uint32_t r1) -> bool {
           for (const auto& p : preds) {
             if (!p.is_or) {
-              if (!eval_c2(p.a, r0, r1)) return true;
+              if (!eval_c2(p.a, r0, r1)) {
+                return true;
+              }
             } else {
-              if (!eval_c2(p.a, r0, r1) && !eval_c2(p.b, r0, r1)) return true;
+              if (!eval_c2(p.a, r0, r1) && !eval_c2(p.b, r0, r1)) {
+                return true;
+              }
             }
           }
-          if (out_data->nrows >= 524288) return false;
+          if (out_data->nrows >= 524288) {
+            return false;
+          }
           for (size_t j = 0; j < projs.size(); ++j) {
             const auto& pr = projs[j];
             const uint32_t rr = (pr.src == 0) ? r0 : r1;
@@ -2010,19 +2073,25 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         for (uint32_t r0 = 0; r0 < n0; ++r0) {
           if (use_t1_bucket) {
             for (uint32_t r1 : t1_global) {
-              if (!check_and_emit(r0, r1)) return false;
+              if (!check_and_emit(r0, r1)) {
+                return false;
+              }
             }
             if (nulls[0][bkt_c0][r0] == 0U) {
               if (auto it = t1_buckets.find(vals[0][bkt_c0][r0]);
                   it != t1_buckets.end()) {
                 for (uint32_t r1 : it->second) {
-                  if (!check_and_emit(r0, r1)) return false;
+                  if (!check_and_emit(r0, r1)) {
+                    return false;
+                  }
                 }
               }
             }
           } else {
             for (uint32_t r1 = 0; r1 < n1; ++r1) {
-              if (!check_and_emit(r0, r1)) return false;
+              if (!check_and_emit(r0, r1)) {
+                return false;
+              }
             }
           }
         }
@@ -2039,8 +2108,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
 
       for (size_t s = 0; s < nsrc; ++s) {
         const SelectSource& src = statement.Sources()[s];
-        if (s == 0 && src.join_condition != nullptr) return false;
-        if (s > 0 && src.join_type != JoinType::kInner) return false;
+        if (s == 0 && src.join_condition != nullptr) {
+          return false;
+        }
+        if (s > 0 && src.join_type != JoinType::kInner) {
+          return false;
+        }
         if (src.unnest || src.sample || src.is_lateral ||
             src.from_nested_join || !src.using_columns.empty()) {
           return false;
@@ -2052,19 +2125,27 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           }
           // Fallback: execute small derived-table dimension once via
           // `ExecuteCachedUncorrelated` and index it in L1/L2.
-          if (runtime == nullptr) return false;
+          if (runtime == nullptr) {
+            return false;
+          }
           RetainSubqueryStatement(runtime, src.query);
           const Relation* drel =
               ExecuteCachedUncorrelated(context, *src.query, ctes, false);
-          if (drel == nullptr || drel->TotalRows() > 65536) return false;
+          if (drel == nullptr || drel->TotalRows() > 65536) {
+            return false;
+          }
           derived_rels[s] = drel;
           schemas[s] = src.alias.empty()
                            ? drel->schema
                            : QualifySchema(drel->schema, src.alias);
         } else {
-          if (ctes.contains(src.table)) return false;
+          if (ctes.contains(src.table)) {
+            return false;
+          }
           StatusOr<std::shared_ptr<Table>> tbl = context.GetTable(src.table);
-          if (!tbl.HasValue() || tbl.Value() == nullptr) return false;
+          if (!tbl.HasValue() || tbl.Value() == nullptr) {
+            return false;
+          }
           tables[s] = tbl.Value();
           const std::string qual = src.alias.empty() ? src.table : src.alias;
           schemas[s] = qual.empty()
@@ -2079,12 +2160,16 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         for (size_t s = 0; s < nsrc; ++s) {
           const auto off = LocalColumnOffset(schemas[s], cn);
           if (off.has_value()) {
-            if (found_s >= 0) return false;  // ambiguous
+            if (found_s >= 0) {
+              return false;  // ambiguous
+            }
             found_s = static_cast<int>(s);
             found_slot = static_cast<slot_t>(*off);
           }
         }
-        if (found_s < 0) return false;
+        if (found_s < 0) {
+          return false;
+        }
         *out_src = found_s;
         *out_slot = found_slot;
         return true;
@@ -2109,7 +2194,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                        &fact_idx, &raw_out_slot)) {
         return false;
       }
-      if (tables[fact_idx] == nullptr) return false;
+      if (tables[fact_idx] == nullptr) {
+        return false;
+      }
       slot_t out_slot = 0;
       ValueType out_col_type = ValueType::kNull;
       if (!unwrap_plain_col(fact_idx, raw_out_slot, &out_slot, &out_col_type)) {
@@ -2124,7 +2211,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         int64_t sentinel{0};
       };
       auto extract_key_ref = [&](const Expression& e, KeyRef* out) -> bool {
-        if (!e) return false;
+        if (!e) {
+          return false;
+        }
         if (e->Type() == TypeTag::kColumnValue) {
           int s = -1;
           slot_t sl = 0;
@@ -2136,7 +2225,11 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                                   cm.Type() != ValueType::kDate)) {
             return false;
           }
-          *out = KeyRef{s, sl, cm.Type(), false, 0};
+          *out = KeyRef{.src = s,
+                        .slot = sl,
+                        .type = cm.Type(),
+                        .has_coalesce = false,
+                        .sentinel = 0};
           return true;
         }
         if (e->Type() == TypeTag::kFunctionCallExp) {
@@ -2157,7 +2250,11 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             if (!unwrap_plain_col(s, sl, &base_sl, &base_ty)) {
               return false;
             }
-            *out = KeyRef{s, base_sl, base_ty, true, sent};
+            *out = KeyRef{.src = s,
+                          .slot = base_sl,
+                          .type = base_ty,
+                          .has_coalesce = true,
+                          .sentinel = sent};
             return true;
           }
         }
@@ -2174,7 +2271,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         int64_t rhs_const{0};
       };
       auto parse_atomic_cmp = [&](const Expression& e, AtomicCmp* out) -> bool {
-        if (!e || e->Type() != TypeTag::kBinaryExp) return false;
+        if (!e || e->Type() != TypeTag::kBinaryExp) {
+          return false;
+        }
         const auto& be = e->AsBinaryExpression();
         const BinaryOperation op = be.Op();
         if (op != BinaryOperation::kEquals &&
@@ -2201,20 +2300,36 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               !unwrap_plain_col(rs, rsl, &rb, &rt) || lt != rt) {
             return false;
           }
-          *out = AtomicCmp{ls, lb, op, false, rs, rb, 0};
+          *out = AtomicCmp{.lhs_src = ls,
+                           .lhs_slot = lb,
+                           .op = op,
+                           .rhs_is_const = false,
+                           .rhs_src = rs,
+                           .rhs_slot = rb,
+                           .rhs_const = 0};
           return true;
         }
         if (lcol && extract_int_const(be.Right(), &cval)) {
           slot_t lb = 0;
           ValueType lt = ValueType::kNull;
-          if (!unwrap_plain_col(ls, lsl, &lb, &lt)) return false;
-          *out = AtomicCmp{ls, lb, op, true, -1, 0, cval};
+          if (!unwrap_plain_col(ls, lsl, &lb, &lt)) {
+            return false;
+          }
+          *out = AtomicCmp{.lhs_src = ls,
+                           .lhs_slot = lb,
+                           .op = op,
+                           .rhs_is_const = true,
+                           .rhs_src = -1,
+                           .rhs_slot = 0,
+                           .rhs_const = cval};
           return true;
         }
         if (rcol && extract_int_const(be.Left(), &cval)) {
           slot_t rb = 0;
           ValueType rt = ValueType::kNull;
-          if (!unwrap_plain_col(rs, rsl, &rb, &rt)) return false;
+          if (!unwrap_plain_col(rs, rsl, &rb, &rt)) {
+            return false;
+          }
           BinaryOperation flipped = op;
           if (op == BinaryOperation::kLessThan) {
             flipped = BinaryOperation::kGreaterThan;
@@ -2225,7 +2340,13 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           } else if (op == BinaryOperation::kGreaterThanEquals) {
             flipped = BinaryOperation::kLessThanEquals;
           }
-          *out = AtomicCmp{rs, rb, flipped, true, -1, 0, cval};
+          *out = AtomicCmp{.lhs_src = rs,
+                           .lhs_slot = rb,
+                           .op = flipped,
+                           .rhs_is_const = true,
+                           .rhs_src = -1,
+                           .rhs_slot = 0,
+                           .rhs_const = cval};
           return true;
         }
         return false;
@@ -2259,14 +2380,18 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       }
 
       for (const Expression& conj : all_conjs) {
-        if (!conj) continue;
+        if (!conj) {
+          continue;
+        }
         // Skip trivial constant true (`1 = 1`).
         if (conj->Type() == TypeTag::kBinaryExp &&
             conj->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
           int64_t lc = 0, rc = 0;
           if (extract_int_const(conj->AsBinaryExpression().Left(), &lc) &&
               extract_int_const(conj->AsBinaryExpression().Right(), &rc)) {
-            if (lc == rc) continue;
+            if (lc == rc) {
+              continue;
+            }
             return false;
           }
           KeyRef lk, rk;
@@ -2274,18 +2399,18 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               extract_key_ref(conj->AsBinaryExpression().Right(), &rk) &&
               lk.type == rk.type && lk.src != rk.src) {
             if (lk.src == fact_idx && dim_keys[rk.src].size() < 2) {
-              dim_keys[rk.src].push_back(JoinKeyPair{lk, rk});
+              dim_keys[rk.src].push_back(JoinKeyPair{.fact = lk, .dim = rk});
               continue;
             }
             if (rk.src == fact_idx && dim_keys[lk.src].size() < 2) {
-              dim_keys[lk.src].push_back(JoinKeyPair{rk, lk});
+              dim_keys[lk.src].push_back(JoinKeyPair{.fact = rk, .dim = lk});
               continue;
             }
           }
         }
         AtomicCmp a;
         if (parse_atomic_cmp(conj, &a)) {
-          residuals.push_back(ResidualConj{false, a, {}});
+          residuals.push_back(ResidualConj{.is_or = false, .a = a, .b = {}});
           continue;
         }
         if (conj->Type() == TypeTag::kBinaryExp &&
@@ -2293,7 +2418,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           AtomicCmp b;
           if (parse_atomic_cmp(conj->AsBinaryExpression().Left(), &a) &&
               parse_atomic_cmp(conj->AsBinaryExpression().Right(), &b)) {
-            residuals.push_back(ResidualConj{true, a, b});
+            residuals.push_back(ResidualConj{.is_or = true, .a = a, .b = b});
             continue;
           }
         }
@@ -2303,8 +2428,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       // Every non-fact source must have 1 or 2 join keys to `fact_idx`.
       std::vector<int> dim_srcs;
       for (size_t s = 0; s < nsrc; ++s) {
-        if (static_cast<int>(s) == fact_idx) continue;
-        if (dim_keys[s].empty() || dim_keys[s].size() > 2) return false;
+        if (static_cast<int>(s) == fact_idx) {
+          continue;
+        }
+        if (dim_keys[s].empty() || dim_keys[s].size() > 2) {
+          return false;
+        }
         dim_srcs.push_back(static_cast<int>(s));
       }
 
@@ -2312,7 +2441,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       std::vector<std::vector<slot_t>> needed(nsrc);
       auto add_needed = [&](int s, slot_t sl) {
         auto& v = needed[s];
-        if (std::ranges::find(v, sl) == v.end()) v.push_back(sl);
+        if (std::ranges::find(v, sl) == v.end()) {
+          v.push_back(sl);
+        }
       };
       add_needed(fact_idx, out_slot);
       for (int ds : dim_srcs) {
@@ -2323,19 +2454,27 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       }
       for (const auto& rc : residuals) {
         add_needed(rc.a.lhs_src, rc.a.lhs_slot);
-        if (!rc.a.rhs_is_const) add_needed(rc.a.rhs_src, rc.a.rhs_slot);
+        if (!rc.a.rhs_is_const) {
+          add_needed(rc.a.rhs_src, rc.a.rhs_slot);
+        }
         if (rc.is_or) {
           add_needed(rc.b.lhs_src, rc.b.lhs_slot);
-          if (!rc.b.rhs_is_const) add_needed(rc.b.rhs_src, rc.b.rhs_slot);
+          if (!rc.b.rhs_is_const) {
+            add_needed(rc.b.rhs_src, rc.b.rhs_slot);
+          }
         }
       }
 
       std::vector<std::shared_ptr<const LSTableStore>> stores(nsrc);
       for (size_t s = 0; s < nsrc; ++s) {
-        if (tiny_derived[s].valid || derived_rels[s] != nullptr) continue;
+        if (tiny_derived[s].valid || derived_rels[s] != nullptr) {
+          continue;
+        }
         stores[s] =
             GetOrBuildLSTableStore(context.txn_, *tables[s], true, &needed[s]);
-        if (!valid_store(*tables[s], stores[s].get())) return false;
+        if (!valid_store(*tables[s], stores[s].get())) {
+          return false;
+        }
       }
       const LSTableStore& fact_store = *stores[fact_idx];
       if (fact_store.total_rows < 4096 || fact_store.blocks.empty()) {
@@ -2347,7 +2486,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                 ? tiny_derived[ds].nrows
                 : (derived_rels[ds] != nullptr ? derived_rels[ds]->TotalRows()
                                                : stores[ds]->total_rows);
-        if (drows > 524288) return false;
+        if (drows > 524288) {
+          return false;
+        }
       }
 
       // Materialize small dim columns into flat arrays and build hash indexes.
@@ -2373,9 +2514,11 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         std::vector<slot_t> col_slots;
         std::vector<std::vector<int64_t>> col_vals;
         std::vector<std::vector<uint8_t>> col_nulls;
-        int FindColIdx(slot_t sl) const {
+        [[nodiscard]] int FindColIdx(slot_t sl) const {
           for (size_t i = 0; i < col_slots.size(); ++i) {
-            if (col_slots[i] == sl) return static_cast<int>(i);
+            if (col_slots[i] == sl) {
+              return static_cast<int>(i);
+            }
           }
           return -1;
         }
@@ -2413,14 +2556,18 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         di.nrows = static_cast<uint32_t>(drows);
         di.nkeys = static_cast<uint8_t>(dim_keys[ds].size());
         di.k0_fact = dim_keys[ds][0].fact;
-        if (di.nkeys == 2) di.k1_fact = dim_keys[ds][1].fact;
+        if (di.nkeys == 2) {
+          di.k1_fact = dim_keys[ds][1].fact;
+        }
         di.col_slots = needed[ds];
         di.col_vals.resize(di.col_slots.size());
         di.col_nulls.resize(di.col_slots.size());
         if (tiny_derived[ds].valid) {
           for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
             const slot_t sl = di.col_slots[ci];
-            if (sl >= tiny_derived[ds].col_vals.size()) return false;
+            if (sl >= tiny_derived[ds].col_vals.size()) {
+              return false;
+            }
             di.col_vals[ci] = tiny_derived[ds].col_vals[sl];
             di.col_nulls[ci] = tiny_derived[ds].col_nulls[sl];
           }
@@ -2433,7 +2580,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             uint32_t r = 0;
             bool rel_ok = true;
             const Status st = derived_rels[ds]->ForEachRow([&](const Row& row) {
-              if (!rel_ok || r >= di.nrows) return;
+              if (!rel_ok || r >= di.nrows) {
+                return;
+              }
               for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
                 const slot_t sl = di.col_slots[ci];
                 if (sl >= row.values_.size()) {
@@ -2455,15 +2604,18 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
               }
               ++r;
             });
-            if (st != Status::kSuccess || !rel_ok || r != di.nrows)
+            if (st != Status::kSuccess || !rel_ok || r != di.nrows) {
               return false;
+            }
           } else {
             const LSTableStore& dst = *stores[ds];
             uint32_t row_off = 0;
             for (const auto& blk : dst.blocks) {
               for (size_t ci = 0; ci < di.col_slots.size(); ++ci) {
                 const auto& cb = blk.columns[di.col_slots[ci]];
-                if (cb.int_cells.size() < blk.row_count) return false;
+                if (cb.int_cells.size() < blk.row_count) {
+                  return false;
+                }
                 std::memcpy(
                     di.col_vals[ci].data() + row_off, cb.int_cells.data(),
                     static_cast<size_t>(blk.row_count) * sizeof(int64_t));
@@ -2482,7 +2634,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         const int c0_idx = di.FindColIdx(dk0.slot);
         const int c1_idx =
             (di.nkeys == 2) ? di.FindColIdx(dim_keys[ds][1].dim.slot) : -1;
-        if (c0_idx < 0 || (di.nkeys == 2 && c1_idx < 0)) return false;
+        if (c0_idx < 0 || (di.nkeys == 2 && c1_idx < 0)) {
+          return false;
+        }
 
         // Collect valid (k0, k1, row_id) entries.
         struct KeyRow {
@@ -2497,7 +2651,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         for (uint32_t r = 0; r < di.nrows; ++r) {
           int64_t v0 = 0;
           if (di.col_nulls[c0_idx][r] != 0U) {
-            if (!dk0.has_coalesce) continue;
+            if (!dk0.has_coalesce) {
+              continue;
+            }
             v0 = dk0.sentinel;
           } else {
             v0 = di.col_vals[c0_idx][r];
@@ -2506,15 +2662,17 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           if (di.nkeys == 2) {
             const KeyRef& dk1 = dim_keys[ds][1].dim;
             if (di.col_nulls[c1_idx][r] != 0U) {
-              if (!dk1.has_coalesce) continue;
+              if (!dk1.has_coalesce) {
+                continue;
+              }
               v1 = dk1.sentinel;
             } else {
               v1 = di.col_vals[c1_idx][r];
             }
           }
-          if (v0 < min_k0) min_k0 = v0;
-          if (v0 > max_k0) max_k0 = v0;
-          entries.push_back(KeyRow{v0, v1, r});
+          min_k0 = std::min(min_k0, v0);
+          max_k0 = std::max(max_k0, v0);
+          entries.push_back(KeyRow{.k0 = v0, .k1 = v1, .row = r});
         }
         if (entries.empty()) {
           contains_null = false;
@@ -2525,7 +2683,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           // Presence-only 2-key dim hash set: O(N) direct insert without
           // sorting `entries` (major win on SF=30 Iceberg equality deletes!).
           size_t cap = 16;
-          while (cap < entries.size() * 2U) cap <<= 1U;
+          while (cap < entries.size() * 2U) {
+            cap <<= 1U;
+          }
           di.mask = static_cast<uint32_t>(cap - 1U);
           di.htab.resize(cap);
           di.packed_rows.push_back(0U);
@@ -2533,11 +2693,14 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             uint32_t pos =
                 static_cast<uint32_t>(hash_key(e.k0, e.k1, 2)) & di.mask;
             while (di.htab[pos].count != 0U) {
-              if (di.htab[pos].k0 == e.k0 && di.htab[pos].k1 == e.k1) break;
+              if (di.htab[pos].k0 == e.k0 && di.htab[pos].k1 == e.k1) {
+                break;
+              }
               pos = (pos + 1U) & di.mask;
             }
             if (di.htab[pos].count == 0U) {
-              di.htab[pos] = DimIndex::Slot{e.k0, e.k1, 0U, 1U};
+              di.htab[pos] = DimIndex::Slot{
+                  .k0 = e.k0, .k1 = e.k1, .start = 0U, .count = 1U};
             }
           }
           dims.push_back(std::move(di));
@@ -2576,7 +2739,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             }
           }
           size_t cap = 16;
-          while (cap < ndist * 2U) cap <<= 1U;
+          while (cap < ndist * 2U) {
+            cap <<= 1U;
+          }
           di.mask = static_cast<uint32_t>(cap - 1U);
           di.htab.resize(cap);
           di.packed_rows.reserve(entries.size());
@@ -2587,17 +2752,21 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                    entries[j].k1 == entries[i].k1) {
               ++j;
             }
-            const uint32_t start = static_cast<uint32_t>(di.packed_rows.size());
-            const uint32_t cnt = static_cast<uint32_t>(j - i);
+            const auto start = static_cast<uint32_t>(di.packed_rows.size());
+            const auto cnt = static_cast<uint32_t>(j - i);
             for (size_t p = i; p < j; ++p) {
               di.packed_rows.push_back(entries[p].row);
             }
             uint32_t pos = static_cast<uint32_t>(hash_key(
                                entries[i].k0, entries[i].k1, di.nkeys)) &
                            di.mask;
-            while (di.htab[pos].count != 0U) pos = (pos + 1U) & di.mask;
-            di.htab[pos] =
-                DimIndex::Slot{entries[i].k0, entries[i].k1, start, cnt};
+            while (di.htab[pos].count != 0U) {
+              pos = (pos + 1U) & di.mask;
+            }
+            di.htab[pos] = DimIndex::Slot{.k0 = entries[i].k0,
+                                          .k1 = entries[i].k1,
+                                          .start = start,
+                                          .count = cnt};
             i = j;
           }
         }
@@ -2606,8 +2775,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
 
       // Probe selective (2-key or non-dense hash) dims BEFORE dense-PK dims!
       std::ranges::stable_sort(dims, [](const DimIndex& a, const DimIndex& b) {
-        if (a.use_dense != b.use_dense) return !a.use_dense;
-        if (a.nkeys != b.nkeys) return a.nkeys > b.nkeys;
+        if (a.use_dense != b.use_dense) {
+          return !a.use_dense;
+        }
+        if (a.nkeys != b.nkeys) {
+          return a.nkeys > b.nkeys;
+        }
         return a.nrows < b.nrows;
       });
 
@@ -2636,7 +2809,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         out->lhs_col = (out->lhs_dim < 0)
                            ? static_cast<int>(ac.lhs_slot)
                            : dims[out->lhs_dim].FindColIdx(ac.lhs_slot);
-        if (out->lhs_col < 0) return false;
+        if (out->lhs_col < 0) {
+          return false;
+        }
         out->op = ac.op;
         out->rhs_is_const = ac.rhs_is_const;
         out->rhs_const = ac.rhs_const;
@@ -2645,7 +2820,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           out->rhs_col = (out->rhs_dim < 0)
                              ? static_cast<int>(ac.rhs_slot)
                              : dims[out->rhs_dim].FindColIdx(ac.rhs_slot);
-          if (out->rhs_col < 0) return false;
+          if (out->rhs_col < 0) {
+            return false;
+          }
         }
         return true;
       };
@@ -2654,8 +2831,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       for (const auto& r : residuals) {
         FastResidual fr;
         fr.is_or = r.is_or;
-        if (!compile_atomic(r.a, &fr.a)) return false;
-        if (r.is_or && !compile_atomic(r.b, &fr.b)) return false;
+        if (!compile_atomic(r.a, &fr.a)) {
+          return false;
+        }
+        if (r.is_or && !compile_atomic(r.b, &fr.b)) {
+          return false;
+        }
         fast_res.push_back(fr);
       }
       std::vector<int> res_fact_cols;
@@ -2672,7 +2853,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       };
       for (const auto& res : fast_res) {
         add_res_fact_col(res.a);
-        if (res.is_or) add_res_fact_col(res.b);
+        if (res.is_or) {
+          add_res_fact_col(res.b);
+        }
       }
 
       const size_t nblocks = fact_store.blocks.size();
@@ -2696,7 +2879,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         std::array<uint32_t, 3> cur_drow{};
 
         for (size_t bi = b_begin; bi < b_end; ++bi) {
-          if (worker_err.load(std::memory_order_relaxed)) return;
+          if (worker_err.load(std::memory_order_relaxed)) {
+            return;
+          }
           const LSTablePageBlock& blk = fact_store.blocks[bi];
           const uint32_t rn = blk.row_count;
           const auto& out_cb = blk.columns[out_slot];
@@ -2732,24 +2917,32 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             int64_t lv = 0;
             if (fa.lhs_dim < 0) {
               const auto& cb = blk.columns[fa.lhs_col];
-              if (cb.IsNull(fr)) return false;
+              if (cb.IsNull(fr)) {
+                return false;
+              }
               lv = cb.int_cells[fr];
             } else {
               const DimIndex& d = dims[fa.lhs_dim];
               const uint32_t dr = cur_drow[fa.lhs_dim];
-              if (d.col_nulls[fa.lhs_col][dr] != 0U) return false;
+              if (d.col_nulls[fa.lhs_col][dr] != 0U) {
+                return false;
+              }
               lv = d.col_vals[fa.lhs_col][dr];
             }
             int64_t rv = fa.rhs_const;
             if (!fa.rhs_is_const) {
               if (fa.rhs_dim < 0) {
                 const auto& cb = blk.columns[fa.rhs_col];
-                if (cb.IsNull(fr)) return false;
+                if (cb.IsNull(fr)) {
+                  return false;
+                }
                 rv = cb.int_cells[fr];
               } else {
                 const DimIndex& d = dims[fa.rhs_dim];
                 const uint32_t dr = cur_drow[fa.rhs_dim];
-                if (d.col_nulls[fa.rhs_col][dr] != 0U) return false;
+                if (d.col_nulls[fa.rhs_col][dr] != 0U) {
+                  return false;
+                }
                 rv = d.col_vals[fa.rhs_col][dr];
               }
             }
@@ -2759,7 +2952,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           auto check_residuals = [&](uint32_t fr) -> bool {
             for (const auto& res : fast_res) {
               if (!res.is_or) {
-                if (!eval_atomic(res.a, fr)) return false;
+                if (!eval_atomic(res.a, fr)) {
+                  return false;
+                }
               } else {
                 if (!eval_atomic(res.a, fr) && !eval_atomic(res.b, fr)) {
                   return false;
@@ -2821,7 +3016,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                 uint32_t start = 0;
                 while (true) {
                   const auto& sl = d.htab[pos];
-                  if (sl.count == 0U) break;
+                  if (sl.count == 0U) {
+                    break;
+                  }
                   if (sl.k0 == kv0 && (d.nkeys == 1 || sl.k1 == kv1)) {
                     start = sl.start;
                     cnt = sl.count;
@@ -2837,7 +3034,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
                 m_cnt[di] = cnt;
               }
             }
-            if (!all_hit) continue;
+            if (!all_hit) {
+              continue;
+            }
 
             bool matched = false;
             if (fast_res.empty()) {
@@ -2896,18 +3095,22 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           threads.emplace_back([&, w] { run_worker(w); });
         }
       }
-      if (worker_err.load(std::memory_order_relaxed)) return false;
+      if (worker_err.load(std::memory_order_relaxed)) {
+        return false;
+      }
 
       size_t total_k = 0;
       int64_t min_out = std::numeric_limits<int64_t>::max();
       int64_t max_out = std::numeric_limits<int64_t>::min();
       contains_null = false;
       for (size_t w = 0; w < nworkers; ++w) {
-        if (worker_saw_null[w] != 0) contains_null = true;
+        if (worker_saw_null[w] != 0) {
+          contains_null = true;
+        }
         total_k += worker_keys[w].size();
         for (int64_t k : worker_keys[w]) {
-          if (k < min_out) min_out = k;
-          if (k > max_out) max_out = k;
+          min_out = std::min(min_out, k);
+          max_out = std::max(max_out, k);
         }
       }
       if (total_k > 0) {

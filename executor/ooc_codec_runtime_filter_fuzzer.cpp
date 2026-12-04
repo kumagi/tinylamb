@@ -82,7 +82,7 @@ void FuzzRuntimeFilter(FuzzedDataProvider& fdp) {
   }
 
   // Test small max_exact_keys so both ExactSet and MinMax+Bloom paths trigger.
-  const size_t max_exact = fdp.ConsumeIntegralInRange<size_t>(0, 32);
+  const auto max_exact = fdp.ConsumeIntegralInRange<size_t>(0, 32);
   const bool allow_reject_all = fdp.ConsumeBool();
   auto group = builder.Build(allow_reject_all, max_exact);
 
@@ -110,14 +110,14 @@ void FuzzRuntimeFilter(FuzzedDataProvider& fdp) {
     // If exact set was chosen, there must be NO false positives either.
     if (group->Has(RuntimeFilterKind::kExactSet) && group->PartCount() == 1) {
       for (int p = 0; p < 16 && fdp.remaining_bytes() > 0; ++p) {
-        const int64_t probe = fdp.ConsumeIntegralInRange<int64_t>(-120, 120);
+        const auto probe = fdp.ConsumeIntegralInRange<int64_t>(-120, 120);
         assert(group->Reject(probe) == !observed.contains(probe));
       }
     }
     // Range rejection soundness over random intervals.
     for (int r = 0; r < 8 && fdp.remaining_bytes() > 0; ++r) {
-      int64_t a = fdp.ConsumeIntegralInRange<int64_t>(-150, 150);
-      int64_t b = fdp.ConsumeIntegralInRange<int64_t>(-150, 150);
+      auto a = fdp.ConsumeIntegralInRange<int64_t>(-150, 150);
+      auto b = fdp.ConsumeIntegralInRange<int64_t>(-150, 150);
       if (a > b) {
         std::swap(a, b);
       }
@@ -130,8 +130,8 @@ void FuzzRuntimeFilter(FuzzedDataProvider& fdp) {
   }
 
   // Also fuzz malformed BloomRuntimeFilter bit counts / word counts.
-  const size_t words = fdp.ConsumeIntegralInRange<size_t>(0, 8);
-  const size_t bit_count = fdp.ConsumeIntegralInRange<size_t>(0, 1024);
+  const auto words = fdp.ConsumeIntegralInRange<size_t>(0, 8);
+  const auto bit_count = fdp.ConsumeIntegralInRange<size_t>(0, 1024);
   std::vector<uint64_t> bits(words, fdp.ConsumeIntegral<uint64_t>());
   BloomRuntimeFilter bloom(std::move(bits), bit_count, observed.size());
   if (bloom.disabled()) {
@@ -306,7 +306,7 @@ void FuzzChunkCodecRoundTrip(FuzzedDataProvider& fdp) {
     opts.temp_dir_set = true;
     SpillStore store(opts);
     std::string scratch;
-    const size_t max_frame = fdp.ConsumeIntegralInRange<size_t>(0, 256);
+    const auto max_frame = fdp.ConsumeIntegralInRange<size_t>(0, 256);
     SpillSegmentId seg_id = kInvalidSpillSegmentId;
     {
       SpillSegmentWriter writer(&store);

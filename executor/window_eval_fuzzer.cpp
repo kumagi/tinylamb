@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <array>
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <algorithm>
@@ -64,11 +65,11 @@ bool SameValue(const Value& a, const Value& b) {
 }
 
 Expression MakeWindowCall(FuzzedDataProvider& fdp) {
-  const char* kCols[] = {"p", "o", "x", "d", "s"};
-  const char* kFuncs[] = {"ROW_NUMBER", "RANK",  "DENSE_RANK",   "NTILE",
-                          "LAG",        "LEAD",  "FIRST_VALUE",  "LAST_VALUE",
-                          "NTH_VALUE",  "COUNT", "SUM",          "AVG",
-                          "MIN",        "MAX",   "PERCENT_RANK", "CUME_DIST"};
+  constexpr std::array kCols = {"p", "o", "x", "d", "s"};
+  constexpr std::array kFuncs = {
+      "ROW_NUMBER",  "RANK",       "DENSE_RANK",   "NTILE",    "LAG", "LEAD",
+      "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE",    "COUNT",    "SUM", "AVG",
+      "MIN",         "MAX",        "PERCENT_RANK", "CUME_DIST"};
 
   const std::string fn = kFuncs[fdp.ConsumeIntegralInRange<size_t>(0, 15)];
   std::vector<Expression> args;
@@ -129,9 +130,9 @@ Expression MakeWindowCall(FuzzedDataProvider& fdp) {
 
   if (fdp.ConsumeBool() && !w->order_by.empty()) {
     w->has_frame = true;
-    const WindowFrameUnit units[] = {WindowFrameUnit::kRows,
-                                     WindowFrameUnit::kRange,
-                                     WindowFrameUnit::kGroups};
+    constexpr std::array units = {WindowFrameUnit::kRows,
+                                  WindowFrameUnit::kRange,
+                                  WindowFrameUnit::kGroups};
     w->frame_unit = units[fdp.ConsumeIntegralInRange<size_t>(0, 2)];
     const int s_kind = fdp.ConsumeIntegralInRange<int>(0, 2);
     if (s_kind == 0) {
@@ -165,8 +166,8 @@ Expression MakeWindowCall(FuzzedDataProvider& fdp) {
     if (w->frame_unit == WindowFrameUnit::kRange &&
         (w->frame_start.type == WindowFrameBoundType::kOffsetPreceding ||
          w->frame_end.type == WindowFrameBoundType::kOffsetFollowing) &&
-        !(w->order_by.size() == 1 &&
-          is_numeric_order(w->order_by[0].expression))) {
+        (w->order_by.size() != 1 ||
+         !is_numeric_order(w->order_by[0].expression))) {
       w->frame_unit = WindowFrameUnit::kRows;
     }
   }

@@ -1982,8 +1982,9 @@ TEST(BytecodeTest, ColumnarFastBatchHandlesRollbackSelectionAndNullErrorPtr) {
   const auto mul_prog = BytecodeCompiler::Compile(mul, schema);
   ASSERT_TRUE(mul_prog.has_value());
   col_b[1] = 4.0;
-  const uint32_t sel[] = {1};
-  EXPECT_EQ(mul_prog->TryEvaluateColumnarBatch(views, sel, 1, &sink, &err),
+  constexpr std::array<uint32_t, 1> sel{1};
+  EXPECT_EQ(mul_prog->TryEvaluateColumnarBatch(views, sel.data(), sel.size(),
+                                               &sink, &err),
             BytecodeProgram::FastEval::kDone);
   ASSERT_EQ(out_d.size(), 2U);
   EXPECT_DOUBLE_EQ(out_d[1], 80.0);

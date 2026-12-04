@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <array>
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <algorithm>
@@ -265,10 +266,10 @@ void FuzzTlcsRoundTrip(FuzzedDataProvider& fdp) {
   }
 
   // Zone-map no-false-negative invariant check on column 0 (INT64) and 3 (DATE)
-  const BinaryOperation kOps[] = {
-      BinaryOperation::kEquals,         BinaryOperation::kNotEquals,
-      BinaryOperation::kLessThan,       BinaryOperation::kLessThanEquals,
-      BinaryOperation::kGreaterThan,    BinaryOperation::kGreaterThanEquals};
+  constexpr std::array kOps = {
+      BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
+      BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals};
   std::vector<IntegerPeekCompare> peeks;
   const int npeeks = fdp.ConsumeIntegralInRange<int>(1, 3);
   for (int p = 0; p < npeeks; ++p) {

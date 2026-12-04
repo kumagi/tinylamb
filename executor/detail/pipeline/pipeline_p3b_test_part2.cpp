@@ -1343,14 +1343,15 @@ TEST(PipelineP3bTest, OocMergeJoinRespectsCaseInsensitiveVarcharCollation) {
                                 Column("rk", ValueType::kVarChar)});
   auto join = std::make_shared<OocMergeJoinSource>(
       OocSetOpInputStream{
-          std::make_shared<RowVectorSource>(std::vector<Row>{
+          .source = std::make_shared<RowVectorSource>(std::vector<Row>{
               Row({Value("alpha").WithCollation(2)}), Row({Value("beta")})}),
-          {},
-          ls},
-      OocSetOpInputStream{std::make_shared<RowVectorSource>(std::vector<Row>{
-                              Row({Value("ALPHA")}), Row({Value("gamma")})}),
-                          {},
-                          rs},
+          .operators = {},
+          .schema = ls},
+      OocSetOpInputStream{
+          .source = std::make_shared<RowVectorSource>(
+              std::vector<Row>{Row({Value("ALPHA")}), Row({Value("gamma")})}),
+          .operators = {},
+          .schema = rs},
       std::vector<slot_t>{0}, std::vector<slot_t>{0}, JoinKind::kInner, 1, 1,
       Expression(), out_schema, out_schema);
   PipelineGraph graph;
@@ -1390,9 +1391,10 @@ TEST(PipelineP3bTest, OocCrossJoinSingleModePadsNullsAndRejectsDuplicates) {
     auto build = std::make_shared<OocCrossJoinBuildSink>(cctx);
     auto binding = std::make_shared<DeferredPipelineSource>("BuildOut");
     auto probe = std::make_shared<OocCrossJoinProbeSource>(
-        cctx,
-        OocSetOpInputStream{
-            std::make_shared<RowVectorSource>(std::move(left_rows)), {}, side});
+        cctx, OocSetOpInputStream{.source = std::make_shared<RowVectorSource>(
+                                      std::move(left_rows)),
+                                  .operators = {},
+                                  .schema = side});
     PipelineGraph graph;
     graph.output_schema = out_schema;
     graph.stages.push_back(PipelineStage{
@@ -2262,13 +2264,13 @@ TEST(PipelineP3bTest, StreamingWindowAggAndApplySourceCoverage) {
            Value(i % 2), Value(1 + (i % 3)), Value(pad + std::to_string(i))}));
     }
 
-    auto with_ignore_nulls = [](Expression e) {
+    auto with_ignore_nulls = [](const Expression& e) {
       auto wc = std::dynamic_pointer_cast<WindowFunctionCallExpression>(
           std::const_pointer_cast<ExpressionBase>(e));
       wc->ignore_nulls = true;
       return Expression(wc);
     };
-    auto with_where = [&](Expression e) {
+    auto with_where = [&](const Expression& e) {
       auto wc = std::dynamic_pointer_cast<WindowFunctionCallExpression>(
           std::const_pointer_cast<ExpressionBase>(e));
       wc->where_filter = wf;
@@ -2381,11 +2383,13 @@ TEST(PipelineP3bTest, StreamingWindowAggAndApplySourceCoverage) {
                                Column("pad", ValueType::kVarChar)});
     const Schema comb_s = outer_s + inner_s;
     std::vector<Row> outer_rows;
+    outer_rows.reserve(6);
     for (int64_t i = 0; i < 6; ++i) {
       outer_rows.push_back(Row({Value(i)}));
     }
     const std::string wide_inner(2000, 'i');
     std::vector<Row> inner_rows;
+    inner_rows.reserve(20);
     for (int64_t j = 0; j < 20; ++j) {
       inner_rows.push_back(
           Row({Value(j % 4), Value(wide_inner + std::to_string(j))}));
@@ -2495,6 +2499,7 @@ TEST(PipelineP3bTest, PipelineOocEdgeCoercionAndExplainCoverage) {
                                  Column("p", ValueType::kVarChar)});
     std::vector<Row> drows;
     const std::string dpad(400, 'd');
+    drows.reserve(120);
     for (int64_t i = 0; i < 120; ++i) {
       drows.push_back(Row({Value(i % 15), Value(dpad + std::to_string(i))}));
     }
@@ -2524,9 +2529,11 @@ TEST(PipelineP3bTest, PipelineOocEdgeCoercionAndExplainCoverage) {
     const std::string spad(1200, 's');
     std::vector<Row> lrows;
     std::vector<Row> rrows;
+    lrows.reserve(60);
     for (int64_t i = 0; i < 60; ++i) {
       lrows.push_back(Row({Value(i), Value(spad + std::to_string(i))}));
     }
+    rrows.reserve(20);
     for (int64_t i = 0; i < 20; ++i) {
       rrows.push_back(Row(
           {Value(static_cast<double>(i)), Value(spad + std::to_string(i))}));
@@ -2796,7 +2803,9 @@ TEST(PipelineP3bTest, PipelineOocEdgeCoercionAndExplainCoverage) {
       std::string wq = "INSERT INTO lru_w VALUES ";
       const std::string wp(3000, 'w');
       for (int i = 0; i < 12; ++i) {
-        if (i > 0) wq += ", ";
+        if (i > 0) {
+          wq += ", ";
+        }
         wq += "(" + std::to_string(i) + ", '" + wp + "')";
       }
       wq += ";";
@@ -2956,6 +2965,7 @@ TEST(PipelineP3bTest, PipelineOocEdgeCoercionAndExplainCoverage) {
            Column("p", ValueType::kVarChar), Column("w", ValueType::kNull)});
       std::vector<Row> prows;
       const std::string ppad(300, 'p');
+      prows.reserve(6);
       for (int64_t i = 0; i < 6; ++i) {
         prows.push_back(Row({Value(int64_t{0}), Value(i), Value("sm")}));
       }
@@ -3324,6 +3334,224 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
     }
 
     EXPECT_EQ(txn.Abort(), Status::kSuccess);
+  }
+
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest,
+     PredicateTransferJoinShapesCompositeStringChainAndSafety) {
+  const std::string prefix = "p3b_pt_shapes_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine eng(*db);
+    ASSERT_TRUE(eng.Execute(ctx,
+                            "CREATE TABLE fact (id INT64, k1 INT64, k2 INT64, "
+                            "skey VARCHAR, payload INT64)")
+                    .HasValue());
+    ASSERT_TRUE(
+        eng.Execute(ctx,
+                    "CREATE TABLE dim_comp (k1 INT64, k2 INT64, skey VARCHAR, "
+                    "w INT64)")
+            .HasValue());
+    ASSERT_TRUE(
+        eng.Execute(ctx, "CREATE TABLE dim1 (id INT64, tag INT64)").HasValue());
+    ASSERT_TRUE(
+        eng.Execute(ctx, "CREATE TABLE dim2 (id INT64, tag INT64)").HasValue());
+    ASSERT_TRUE(eng.Execute(ctx, "CREATE TABLE t_null_a (id INT64, k INT64)")
+                    .HasValue());
+    ASSERT_TRUE(eng.Execute(ctx, "CREATE TABLE t_null_b (id INT64, k INT64)")
+                    .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  constexpr int64_t kFactRows = 2000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "fact"));
+    for (int64_t i = 0; i < kFactRows; ++i) {
+      const int64_t k1 = i % 100;
+      const int64_t k2 = i % 50;
+      const std::string skey = "key_" + std::to_string(i % 200);
+      ASSERT_EQ(
+          fact.Insert(ctx.txn_, Row({Value(i), Value(k1), Value(k2),
+                                     Value(std::string(skey)), Value(i * 3)}))
+              .GetStatus(),
+          Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, dim_comp, db->GetTable(ctx, "dim_comp"));
+    for (int64_t i = 0; i < 5; ++i) {
+      const std::string skey = "key_" + std::to_string(i);
+      ASSERT_EQ(
+          dim_comp
+              .Insert(ctx.txn_, Row({Value(i), Value(i),
+                                     Value(std::string(skey)), Value(10 + i)}))
+              .GetStatus(),
+          Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, dim1, db->GetTable(ctx, "dim1"));
+    for (int64_t i = 1; i <= 5; ++i) {
+      ASSERT_EQ(
+          dim1.Insert(ctx.txn_, Row({Value(i), Value(i * 10)})).GetStatus(),
+          Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, dim2, db->GetTable(ctx, "dim2"));
+    for (int64_t i = 1; i <= 4; ++i) {
+      ASSERT_EQ(
+          dim2.Insert(ctx.txn_, Row({Value(i), Value(i * 100)})).GetStatus(),
+          Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, na, db->GetTable(ctx, "t_null_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, nb, db->GetTable(ctx, "t_null_b"));
+    ASSERT_EQ(
+        na.Insert(ctx.txn_, Row({Value(int64_t{1}), Value()})).GetStatus(),
+        Status::kSuccess);
+    ASSERT_EQ(na.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{7})}))
+                  .GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(
+        nb.Insert(ctx.txn_, Row({Value(int64_t{10}), Value()})).GetStatus(),
+        Status::kSuccess);
+    ASSERT_EQ(nb.Insert(ctx.txn_, Row({Value(int64_t{20}), Value(int64_t{7})}))
+                  .GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  SqlEngine eng(*db);
+  auto run_scalar = [&](const std::string& sql) -> std::vector<Row> {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    auto qr = eng.Execute(rctx, sql);
+    EXPECT_TRUE(qr.HasValue()) << sql << " -> " << qr.GetStatus();
+    if (!qr.HasValue()) {
+      return {};
+    }
+    auto rows = qr.Value().Collect();
+    EXPECT_EQ(qr.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+
+  // 1. Composite-key inner join: (INT64, INT64) and mixed (INT64, VARCHAR)
+  {
+    int64_t want_cnt = 0;
+    int64_t want_sum = 0;
+    for (int64_t i = 0; i < kFactRows; ++i) {
+      const int64_t k1 = i % 100;
+      const int64_t k2 = i % 50;
+      if (k1 >= 0 && k1 < 5 && k2 == k1) {
+        ++want_cnt;
+        want_sum += (i * 3) + (10 + k1);
+      }
+    }
+    const auto rows = run_scalar(
+        "SELECT COUNT(*), SUM(f.payload + d.w) "
+        "FROM fact f INNER JOIN dim_comp d ON f.k1 = d.k1 AND f.k2 = d.k2");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].AsInt64(), want_cnt);
+    EXPECT_EQ(rows[0][1].AsInt64(), want_sum);
+
+    int64_t want_mixed_cnt = 0;
+    for (int64_t i = 0; i < kFactRows; ++i) {
+      const int64_t k1 = i % 100;
+      const int64_t s = i % 200;
+      if (k1 >= 0 && k1 < 5 && s == k1) {
+        ++want_mixed_cnt;
+      }
+    }
+    const auto mixed_rows = run_scalar(
+        "SELECT COUNT(*) FROM fact f INNER JOIN dim_comp d "
+        "ON f.k1 = d.k1 AND f.skey = d.skey");
+    ASSERT_EQ(mixed_rows.size(), 1U);
+    EXPECT_EQ(mixed_rows[0][0].AsInt64(), want_mixed_cnt);
+  }
+
+  // 2. String-key inner join
+  {
+    int64_t want_str_cnt = 0;
+    for (int64_t i = 0; i < kFactRows; ++i) {
+      if ((i % 200) < 5) {
+        ++want_str_cnt;
+      }
+    }
+    const auto rows = run_scalar(
+        "SELECT COUNT(*) FROM fact f INNER JOIN dim_comp d "
+        "ON f.skey = d.skey");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].AsInt64(), want_str_cnt);
+  }
+
+  // 3. 3-table chain join: (fact JOIN dim1) JOIN dim2
+  {
+    int64_t want_chain_cnt = 0;
+    int64_t want_chain_sum = 0;
+    for (int64_t i = 0; i < kFactRows; ++i) {
+      const int64_t k1 = i % 100;
+      const int64_t k2 = i % 50;
+      if (k1 >= 1 && k1 <= 5 && k2 >= 1 && k2 <= 4) {
+        ++want_chain_cnt;
+        want_chain_sum += (i * 3) + (k1 * 10) + (k2 * 100);
+      }
+    }
+    const auto rows = run_scalar(
+        "SELECT COUNT(*), SUM(f.payload + d1.tag + d2.tag) "
+        "FROM fact f "
+        "INNER JOIN dim1 d1 ON f.k1 = d1.id "
+        "INNER JOIN dim2 d2 ON f.k2 = d2.id");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].AsInt64(), want_chain_cnt);
+    EXPECT_EQ(rows[0][1].AsInt64(), want_chain_sum);
+  }
+
+  // 4a. Safety regression: Outer join preserved rows
+  {
+    const auto left_rows = run_scalar(
+        "SELECT COUNT(*), COUNT(d1.id) FROM fact f "
+        "LEFT OUTER JOIN dim1 d1 ON f.k1 = d1.id");
+    ASSERT_EQ(left_rows.size(), 1U);
+    EXPECT_EQ(left_rows[0][0].AsInt64(), kFactRows);
+    EXPECT_EQ(left_rows[0][1].AsInt64(), 100);
+
+    const auto right_rows = run_scalar(
+        "SELECT COUNT(*), COUNT(d1.id) FROM dim1 d1 "
+        "RIGHT OUTER JOIN fact f ON d1.id = f.k1");
+    ASSERT_EQ(right_rows.size(), 1U);
+    EXPECT_EQ(right_rows[0][0].AsInt64(), kFactRows);
+    EXPECT_EQ(right_rows[0][1].AsInt64(), 100);
+  }
+
+  // 4b. Safety regression: NULL-safe equality (IS NOT DISTINCT FROM)
+  {
+    const auto ns_rows = run_scalar(
+        "SELECT COUNT(*) FROM t_null_a a INNER JOIN t_null_b b "
+        "ON a.k IS NOT DISTINCT FROM b.k");
+    ASSERT_EQ(ns_rows.size(), 1U);
+    EXPECT_EQ(ns_rows[0][0].AsInt64(), 2);
+  }
+
+  // 4c. Safety regression: Aggregate error observability
+  {
+    // Surviving row has k1 = 3 -> division by zero MUST surface as an error.
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    auto err_qr = eng.Execute(rctx,
+                              "SELECT SUM(1 / (f.k1 - 3)) FROM fact f "
+                              "INNER JOIN dim1 d ON f.k1 = d.id");
+    if (err_qr.HasValue()) {
+      (void)err_qr.Value().Collect();
+      EXPECT_NE(err_qr.Value().GetStatus(), Status::kSuccess);
+    } else {
+      EXPECT_NE(err_qr.GetStatus(), Status::kSuccess);
+    }
+
+    // Zero-producing row k1 = 99 is NOT in dim1 (1..5) -> MUST NOT error.
+    const auto ok_rows = run_scalar(
+        "SELECT COUNT(1 / (f.k1 - 99)) FROM fact f "
+        "INNER JOIN dim1 d ON f.k1 = d.id");
+    ASSERT_EQ(ok_rows.size(), 1U);
+    EXPECT_EQ(ok_rows[0][0].AsInt64(), 100);
   }
 
   db->DeleteAll();

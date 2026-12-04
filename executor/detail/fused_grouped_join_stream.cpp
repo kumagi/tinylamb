@@ -984,7 +984,7 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     uint64_t count{0}, pairs{0};
   };
   const size_t width = arguments.size();
-  const size_t workers = ParallelWorkerCount(std::max<size_t>(
+  size_t workers = ParallelWorkerCount(std::max<size_t>(
       1,
       std::min<size_t>(morsels.size(), std::thread::hardware_concurrency())));
   bool direct_emit = true;
@@ -1035,25 +1035,41 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
       return decline();
     }
   }
-  size_t scan_bytes = 0, bytes = 0;
-  if (__builtin_mul_overflow(workers * 1024 * 9, probe_schema.ColumnCount(),
-                             &scan_bytes) ||
-      __builtin_add_overflow(partial_bytes, scan_bytes, &bytes)) {
+  auto compute_worker_bytes = [&](size_t w, size_t* out_bytes) -> bool {
+    size_t scan_bytes = 0;
+    size_t total = 0;
+    if (__builtin_mul_overflow(w * 1024 * 9, probe_schema.ColumnCount(),
+                               &scan_bytes) ||
+        __builtin_add_overflow(partial_bytes, scan_bytes, &total)) {
+      return false;
+    }
+    if (frequency_fold) {
+      size_t frequency_bytes = 0;
+      const size_t freq_per_row =
+          (probe_lstable_store != nullptr && dimension_rows <= 500000)
+              ? (w * sizeof(uint32_t))
+              : sizeof(uint64_t);
+      if (__builtin_mul_overflow(dimension_rows, freq_per_row,
+                                 &frequency_bytes) ||
+          __builtin_add_overflow(total, frequency_bytes, &total)) {
+        return false;
+      }
+    }
+    *out_bytes = total;
+    return true;
+  };
+  size_t bytes = 0;
+  if (!compute_worker_bytes(workers, &bytes)) {
     return decline();
   }
-  if (frequency_fold) {
-    size_t frequency_bytes = 0;
-    const size_t freq_per_row =
-        (probe_lstable_store != nullptr && dimension_rows <= 500000)
-            ? (workers * sizeof(uint32_t))
-            : sizeof(uint64_t);
-    if (__builtin_mul_overflow(dimension_rows, freq_per_row,
-                               &frequency_bytes) ||
-        __builtin_add_overflow(bytes, frequency_bytes, &bytes)) {
+  auto partial_charge = TryReserveQueryMemory(bytes);
+  while (!partial_charge && workers > 1) {
+    workers = std::max<size_t>(1, workers / 2);
+    if (!compute_worker_bytes(workers, &bytes)) {
       return decline();
     }
+    partial_charge = TryReserveQueryMemory(bytes);
   }
-  auto partial_charge = TryReserveQueryMemory(bytes);
   if (!partial_charge) {
     return decline();
   }

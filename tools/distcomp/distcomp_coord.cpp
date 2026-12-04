@@ -34,7 +34,9 @@ bool IsClientAlive(int ufd);
 // std::stoi throws on malformed input and wraps values outside the target
 // range. Command-line parsing must fail closed with a diagnostic instead.
 bool ParseIntArg(const char* text, int* out) {
-  if (text == nullptr || *text == '\0') return false;
+  if (text == nullptr || *text == '\0') {
+    return false;
+  }
   errno = 0;
   char* end = nullptr;
   const long value = std::strtol(text, &end, 10);
@@ -47,10 +49,12 @@ bool ParseIntArg(const char* text, int* out) {
 }
 
 void WaitClientClose(int fd) {
-  char dummy;
+  char dummy = 0;
   for (;;) {
     const ssize_t n = ::read(fd, &dummy, 1);
-    if (n > 0 || (n < 0 && errno == EINTR)) continue;
+    if (n > 0 || (n < 0 && errno == EINTR)) {
+      continue;
+    }
     return;
   }
 }
@@ -107,8 +111,10 @@ std::string JsonEsc(const std::string& s) {
 }
 
 void TraceEvent(const std::string& json) {
-  std::lock_guard lk(g_trace_mu);
-  if (!g_trace) return;
+  std::scoped_lock lk(g_trace_mu);
+  if (g_trace == nullptr) {
+    return;
+  }
   std::fwrite(json.data(), 1, json.size(), g_trace);
   std::fputc('\n', g_trace);
   std::fflush(g_trace);
@@ -117,8 +123,8 @@ void TraceEvent(const std::string& json) {
 // Flush and close the trace stream under the same lock TraceEvent uses, so a
 // still-running detached worker cannot write to a closed FILE* at shutdown.
 void CloseTrace() {
-  std::lock_guard lk(g_trace_mu);
-  if (g_trace) {
+  std::scoped_lock lk(g_trace_mu);
+  if (g_trace != nullptr) {
     std::fclose(g_trace);
     g_trace = nullptr;
   }
@@ -141,7 +147,7 @@ class Coordinator {
         remote_slots_(static_cast<size_t>(remote_cap)),
         local_busy_(static_cast<size_t>(local_cap)) {}
 
-  const std::string& Token() const { return token_; }
+  [[nodiscard]] const std::string& Token() const { return token_; }
 
   struct SlotAssign {
     bool local = true;
@@ -153,11 +159,13 @@ class Coordinator {
     for (int i = 0; i < remote_cap_; ++i) {
       threads.emplace_back([this, i] {
         int fd = ConnectRemote();
-        std::lock_guard lk(mu_);
+        std::scoped_lock lk(mu_);
         remote_slots_[static_cast<size_t>(i)].fd = fd;
       });
     }
-    for (auto& t : threads) t.join();
+    for (auto& t : threads) {
+      t.join();
+    }
   }
 
   // Acquire a numbered slot, preferring the machine that is proportionally
@@ -182,20 +190,20 @@ class Coordinator {
         if (idx >= 0) {
           remote_slots_[static_cast<size_t>(idx)].busy = true;
           ++remote_active_;
-          return SlotAssign{false, idx};
+          return SlotAssign{.local = false, .idx = idx};
         }
       }
       int lidx = FindFreeLocalLocked();
       if (lidx >= 0) {
         local_busy_[static_cast<size_t>(lidx)] = true;
         ++local_active_;
-        return SlotAssign{true, lidx};
+        return SlotAssign{.local = true, .idx = lidx};
       }
       int idx = FindFreeRemoteLocked();
       if (idx >= 0) {
         remote_slots_[static_cast<size_t>(idx)].busy = true;
         ++remote_active_;
-        return SlotAssign{false, idx};
+        return SlotAssign{.local = false, .idx = idx};
       }
       if (client_fd >= 0) {
         cv_any_.wait_for(lk, std::chrono::milliseconds(200));
@@ -230,8 +238,10 @@ class Coordinator {
   }
 
   void ReleaseLocal(int idx) {
-    if (idx < 0) return;
-    std::lock_guard lk(mu_);
+    if (idx < 0) {
+      return;
+    }
+    std::scoped_lock lk(mu_);
     local_busy_[static_cast<size_t>(idx)] = false;
     --local_active_;
     cv_local_.notify_one();
@@ -239,7 +249,7 @@ class Coordinator {
   }
 
   void ReleaseRemote(int idx, int new_fd) {
-    std::lock_guard lk(mu_);
+    std::scoped_lock lk(mu_);
     remote_slots_[static_cast<size_t>(idx)].fd = new_fd;
     remote_slots_[static_cast<size_t>(idx)].busy = false;
     --remote_active_;
@@ -247,13 +257,15 @@ class Coordinator {
   }
 
   int GetRemoteFd(int idx) {
-    std::lock_guard lk(mu_);
+    std::scoped_lock lk(mu_);
     return remote_slots_[static_cast<size_t>(idx)].fd;
   }
 
-  int ConnectRemote() const {
+  [[nodiscard]] int ConnectRemote() const {
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+      return -1;
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(remote_port_);
@@ -295,16 +307,20 @@ class Coordinator {
   }
 
  private:
-  int FindFreeRemoteLocked() const {
+  [[nodiscard]] int FindFreeRemoteLocked() const {
     for (size_t i = 0; i < remote_slots_.size(); ++i) {
-      if (!remote_slots_[i].busy) return static_cast<int>(i);
+      if (!remote_slots_[i].busy) {
+        return static_cast<int>(i);
+      }
     }
     return -1;
   }
 
-  int FindFreeLocalLocked() const {
+  [[nodiscard]] int FindFreeLocalLocked() const {
     for (size_t i = 0; i < local_busy_.size(); ++i) {
-      if (!local_busy_[i]) return static_cast<int>(i);
+      if (!local_busy_[i]) {
+        return static_cast<int>(i);
+      }
     }
     return -1;
   }
@@ -328,13 +344,21 @@ bool IsClientAlive(int ufd) {
   pfd.fd = ufd;
   pfd.events = POLLIN | POLLHUP | POLLERR;
   const int rc = ::poll(&pfd, 1, 0);
-  if (rc < 0) return false;
-  if (rc == 0) return true;
-  if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) return false;
+  if (rc < 0) {
+    return false;
+  }
+  if (rc == 0) {
+    return true;
+  }
+  if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+    return false;
+  }
   if ((pfd.revents & POLLIN) != 0) {
     char peek = 0;
     const ssize_t n = ::recv(ufd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n == 0) return false;
+    if (n == 0) {
+      return false;
+    }
   }
   return true;
 }
@@ -346,7 +370,9 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
   std::vector<char> name(tmpl.begin(), tmpl.end());
   name.push_back('\0');
   int fd = ::mkstemp(name.data());
-  if (fd < 0) return false;
+  if (fd < 0) {
+    return false;
+  }
   const std::string tmp(name.data());
   bool ok =
       bytes.empty() || distcomp::WriteAllFd(fd, bytes.data(), bytes.size());
@@ -383,7 +409,7 @@ bool HasSuffix(const std::string& s, const char* suffix) {
 }
 
 bool IsJoinedOutputArg(const std::string& a) {
-  if (a.size() <= 2 || a.rfind("-o", 0) != 0 || a.rfind("-opt-", 0) == 0 ||
+  if (a.size() <= 2 || !a.starts_with("-o") || a.starts_with("-opt-") ||
       a.find('=') != std::string::npos) {
     return false;
   }
@@ -403,7 +429,7 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
     if (a == "-c") {
       has_c = true;
     } else if (a == "-E" || a == "-S" || a == "-M" || a == "-MM" ||
-               a.rfind("@", 0) == 0 || a == "-x") {
+               a.starts_with("@") || a == "-x") {
       return false;
     } else if (a == "-o" && i + 1 < argv.size()) {
       o_path = argv[++i];
@@ -411,7 +437,7 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
       o_path = a.substr(2);
     } else if (a == "-MF" && i + 1 < argv.size()) {
       d_path = argv[++i];
-    } else if (a.rfind("-MF", 0) == 0 && a.size() > 3) {
+    } else if (a.starts_with("-MF") && a.size() > 3) {
       d_path = a.substr(3);
     } else if (a == "-MD" || a == "-MMD") {
       has_md = true;
@@ -473,22 +499,24 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   auto trace = [&](const char* kind, const char* mach, int slot,
                    int64_t t_acq_us, int64_t t_end_us, int exit_code,
                    int64_t o_bytes, const std::string& out, const char* note) {
-    std::string j = "{\"ev\":\"job\",\"kind\":\"";
+    std::string j = R"({"ev":"job","kind":")";
     j += kind;
-    j += "\",\"mach\":\"";
+    j += R"(","mach":")";
     j += mach;
-    j += "\",\"slot\":";
+    j += R"(","slot":)";
     j += std::to_string(slot);
-    j += ",\"cwd\":\"" + JsonEsc(cwd) + "\"";
-    j += ",\"out\":\"" + JsonEsc(out) + "\"";
-    j += ",\"src\":\"" + JsonEsc(src) + "\"";
+    j += R"(,"cwd":")" + JsonEsc(cwd) + "\"";
+    j += R"(,"out":")" + JsonEsc(out) + "\"";
+    j += R"(,"src":")" + JsonEsc(src) + "\"";
     j += ",\"recv_us\":" + std::to_string(t_recv_us);
     j += ",\"acq_us\":" + std::to_string(t_acq_us);
     j += ",\"end_us\":" + std::to_string(t_end_us);
     j += ",\"dur_us\":" + std::to_string(t_end_us - t_recv_us);
     j += ",\"exit\":" + std::to_string(exit_code);
     j += ",\"o_bytes\":" + std::to_string(o_bytes);
-    if (note) j += std::string(",\"note\":\"") + JsonEsc(note) + "\"";
+    if (note) {
+      j += std::string(R"(,"note":")") + JsonEsc(note) + "\"";
+    }
     j += "}";
     TraceEvent(j);
   };
@@ -738,15 +766,16 @@ int main(int argc, char** argv) {
   int remote_cap = 24;
   std::string trace_path;
   const char* token_env = ::tinylamb::platform::GetEnv("DISTCOMP_TOKEN");
-  std::string token = (token_env && *token_env) ? token_env : "";
+  std::string token =
+      ((token_env != nullptr) && (*token_env != 0)) ? token_env : "";
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--sock" && i + 1 < argc)
+    if (a == "--sock" && i + 1 < argc) {
       sock_path = argv[++i];
-    else if (a == "--remote-ip" && i + 1 < argc)
+    } else if (a == "--remote-ip" && i + 1 < argc) {
       remote_ip = argv[++i];
-    else if (a == "--remote-port" && i + 1 < argc) {
+    } else if (a == "--remote-port" && i + 1 < argc) {
       int parsed = 0;
       if (!ParseIntArg(argv[++i], &parsed) || parsed < 0 || parsed > 65535) {
         std::fprintf(stderr, "distcomp_coord: invalid --remote-port\n");
@@ -763,9 +792,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "distcomp_coord: invalid --remote-jobs\n");
         return 2;
       }
-    } else if (a == "--trace" && i + 1 < argc)
+    } else if (a == "--trace" && i + 1 < argc) {
       trace_path = argv[++i];
-    else {
+    } else {
       std::fprintf(stderr,
                    "distcomp_coord: unknown option or missing value: %s\n",
                    a.c_str());
@@ -790,15 +819,15 @@ int main(int argc, char** argv) {
 
   if (!trace_path.empty()) {
     g_trace = std::fopen(trace_path.c_str(), "w");
-    if (!g_trace) {
+    if (g_trace == nullptr) {
       std::perror("fopen --trace");
       return 1;
     }
-    TraceEvent("{\"ev\":\"hdr\",\"epoch_us\":" + std::to_string(NowUs()) +
+    TraceEvent(R"({"ev":"hdr","epoch_us":)" + std::to_string(NowUs()) +
                ",\"local_cap\":" + std::to_string(local_cap) +
                ",\"remote_cap\":" + std::to_string(remote_cap) +
-               ",\"remote_ip\":\"" + JsonEsc(remote_ip) +
-               "\",\"remote_port\":" + std::to_string(remote_port) + "}");
+               R"(,"remote_ip":")" + JsonEsc(remote_ip) +
+               R"(","remote_port":)" + std::to_string(remote_port) + "}");
   }
 
   if (remote_cap > 0 && token.empty()) {
@@ -879,7 +908,9 @@ int main(int argc, char** argv) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
       if (errno == EINTR) {
-        if (g_stop_requested.load(std::memory_order_acquire)) break;
+        if (g_stop_requested.load(std::memory_order_acquire)) {
+          break;
+        }
         continue;
       }
       std::perror("accept");
@@ -911,7 +942,7 @@ int main(int argc, char** argv) {
         done->store(true, std::memory_order_release);
       });
       client_threads.push_back(
-          ClientThread{std::move(done), std::move(worker)});
+          ClientThread{.done = std::move(done), .thread = std::move(worker)});
     } catch (const std::exception& error) {
       std::cerr << "distcomp_coord: failed to spawn client thread: "
                 << error.what() << "\n";
@@ -922,7 +953,9 @@ int main(int argc, char** argv) {
   // HandleLocalClient keeps a reference to coord and may still emit trace
   // events. Join every accepted request before either object leaves scope.
   for (ClientThread& entry : client_threads) {
-    if (entry.thread.joinable()) entry.thread.join();
+    if (entry.thread.joinable()) {
+      entry.thread.join();
+    }
   }
   CloseTrace();
   return exit_code;

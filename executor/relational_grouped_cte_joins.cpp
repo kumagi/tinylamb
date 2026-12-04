@@ -2870,8 +2870,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   }
   std::vector<uint8_t> date_to_yr(static_cast<size_t>(d_span) + 1, 0);
   for (const auto& [dsk, tag] : date_pairs) {
-    const size_t pos = static_cast<size_t>(static_cast<uint64_t>(dsk) -
-                                           static_cast<uint64_t>(d_min));
+    const auto pos = static_cast<size_t>(static_cast<uint64_t>(dsk) -
+                                         static_cast<uint64_t>(d_min));
     if (date_to_yr[pos] != 0) {
       return std::optional<Relation>{};  // Duplicate date_sk -> fallback.
     }
@@ -3022,8 +3022,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           }
           idx = (idx + 1) & mask;
         }
-        const size_t pos = static_cast<size_t>(static_cast<uint64_t>(dr.pk) -
-                                               static_cast<uint64_t>(sk_min));
+        const auto pos = static_cast<size_t>(static_cast<uint64_t>(dr.pk) -
+                                             static_cast<uint64_t>(sk_min));
         const uint64_t packed =
             (static_cast<uint64_t>(dr.bi) << 32U) | (dr.ri + 1U);
         std::atomic_ref<uint64_t> loc_ref(sk_to_loc[pos]);
@@ -3404,8 +3404,8 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
     keep_old_did.reserve(n_active / 2);
     for (size_t did = 0; did < n_active; ++did) {
       const int64_t sk = active_sks[did];
-      const size_t pos = static_cast<size_t>(static_cast<uint64_t>(sk) -
-                                             static_cast<uint64_t>(sk_min));
+      const auto pos = static_cast<size_t>(static_cast<uint64_t>(sk) -
+                                           static_cast<uint64_t>(sk_min));
       if (cur_y1_has[did] != 0 && cur_y1[did] > 0.0 && cur_y2_has[did] != 0) {
         sk_to_dense[pos] = static_cast<uint32_t>(next_sks.size());
         next_sks.push_back(sk);

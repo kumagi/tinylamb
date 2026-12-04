@@ -144,13 +144,10 @@ std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
     return nullptr;
   }
   auto stmt = stmt_or.MoveValue();
-  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  auto sel = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr(std::move(stmt)));
   EXPECT_NE(sel, nullptr);
-  if (sel == nullptr) {
-    return nullptr;
-  }
-  stmt.release();
-  return std::shared_ptr<SelectStatement>(sel);
+  return sel;
 }
 
 TEST(ExecutorRelationalDirectTest,
@@ -488,6 +485,7 @@ TEST(ExecutorRelationalDirectTest, UpdateEdgeCasesAndBnljOomCoverage) {
         Row({Value(99), Value(99)}),
     };
     std::vector<Row> rrows;
+    rrows.reserve(30);
     for (int i = 0; i < 30; ++i) {
       rrows.push_back(Row({Value(i % 5), Value(i * 10)}));
     }
@@ -548,6 +546,7 @@ TEST(ExecutorRelationalDirectTest, UpdateEdgeCasesAndBnljOomCoverage) {
     const Schema ws(
         "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
     std::vector<Row> wrows;
+    wrows.reserve(60);
     for (int i = 0; i < 60; ++i) {
       wrows.push_back(Row({Value(int64_t{i % 6}), Value(int64_t{i})}));
     }
@@ -621,7 +620,9 @@ TEST(ExecutorRelationalDirectTest,
     {
       std::string sql = "INSERT INTO ss_bkt VALUES ";
       for (int i = 1; i <= 40; ++i) {
-        if (i > 1) sql += ",";
+        if (i > 1) {
+          sql += ",";
+        }
         sql += "(" + std::to_string(i) + ", " + std::to_string(i * 1.5) + ", " +
                std::to_string(i * 2.5) + ")";
       }
@@ -1445,7 +1446,7 @@ TEST(ExecutorRelationalDirectTest,
       // ParallelScan directly over reopened TlcsFile + morsel walk.
       const Table& tl = *ro.GetTable("tl_big").Value();
       ParallelScan ps(ro.txn_, tl, 2, 1);
-      EXPECT_GE(ps.MorselCount(), 1u);
+      EXPECT_GE(ps.MorselCount(), 1U);
       (void)DrainExecutor(&ps);
 
       // SkipScanDistinct: ascending + descending + partial prefix on composite
@@ -1480,7 +1481,7 @@ TEST(ExecutorRelationalDirectTest,
       auto cj_r2 = std::make_shared<ConstantExecutor>(
           std::vector<Row>{{Value(int64_t{1})}, {Value(int64_t{2})}});
       CrossJoin cj2(cj_l, cj_r2);
-      EXPECT_EQ(DrainExecutor(&cj2).size(), 4u);
+      EXPECT_EQ(DrainExecutor(&cj2).size(), 4U);
 
       auto rec_stmt = ParseSelectStmt(
           "WITH RECURSIVE r AS ("
@@ -1496,15 +1497,17 @@ TEST(ExecutorRelationalDirectTest,
           ro, "r", rec_stmt->WithQueries().at("r"), depth_opt,
           Schema("", {Column("n", ValueType::kInt64)}));
       rec_exec.Dump(oss, 0);
-      EXPECT_EQ(DrainExecutor(&rec_exec).size(), 4u);
+      EXPECT_EQ(DrainExecutor(&rec_exec).size(), 4U);
 
       // MultiIndexCoveringScan fallback path & Product/LM stale-index fallback.
       const Table& mic_t = *ro.GetTable("mic_t").Value();
       const TableStatistics mic_stats = db->GetStatistics(ro, "mic_t").Value();
-      BitmapIndexRange r1{
-          &mic_t.GetIndex(0), {Value(int64_t{0})}, {Value(int64_t{10})}};
-      BitmapIndexRange r2{
-          &mic_t.GetIndex(1), {Value(int64_t{0})}, {Value(int64_t{20})}};
+      BitmapIndexRange r1{.index = &mic_t.GetIndex(0),
+                          .begin_key = {Value(int64_t{0})},
+                          .end_key = {Value(int64_t{10})}};
+      BitmapIndexRange r2{.index = &mic_t.GetIndex(1),
+                          .begin_key = {Value(int64_t{0})},
+                          .end_key = {Value(int64_t{20})}};
       auto mic_plan = std::make_shared<MultiIndexCoveringScanPlan>(
           mic_t, mic_stats, std::vector<BitmapIndexRange>{r1, r2},
           BinaryExpressionExp(ColumnValueExp(ColumnName("mic_t", "k1")),
@@ -1587,11 +1590,12 @@ TEST(ExecutorRelationalDirectTest,
   for (size_t i = 0; i < 67; ++i) {
     i_lhs[i] = static_cast<int64_t>(i) - 30;
     i_rhs[i] = static_cast<int64_t>((i * 3) % 67) - 30;
-    d_lhs[i] = static_cast<double>(i) * 0.5 - 10.0;
-    d_rhs[i] = static_cast<double>((i * 5) % 67) * 0.5 - 10.0;
+    d_lhs[i] = (static_cast<double>(i) * 0.5) - 10.0;
+    d_rhs[i] = (static_cast<double>((i * 5) % 67) * 0.5) - 10.0;
     s_backing.push_back("str_" + std::to_string(i % 11));
   }
   d_lhs[5] = std::numeric_limits<double>::quiet_NaN();
+  s_lhs.reserve(s_backing.size());
   for (const auto& str : s_backing) {
     s_lhs.emplace_back(str);
   }
@@ -1611,7 +1615,7 @@ TEST(ExecutorRelationalDirectTest,
                                                  op, &bm);
     }
   }
-  EXPECT_EQ(bm.Size(), 67u);
+  EXPECT_EQ(bm.Size(), 67U);
 }
 
 TEST(ExecutorRelationalDirectTest,
@@ -1788,13 +1792,14 @@ TEST(ExecutorRelationalDirectTest,
       for (int64_t i = 0; i < 4100; ++i) {
         b_rows.emplace_back(std::vector<Value>{Value(i), Value(i * 2)});
       }
+      p_rows.reserve(32);
       for (int64_t i = 0; i < 32; ++i) {
         p_rows.emplace_back(std::vector<Value>{Value(i * 100), Value(i)});
       }
       HashJoin hj(std::make_shared<ConstantExecutor>(std::move(p_rows)), {0},
                   std::make_shared<ConstantExecutor>(std::move(b_rows)), {0},
                   HashJoinMode::kInMemory, JoinKind::kInner, 4, 2, 2);
-      EXPECT_EQ(DrainExecutor(&hj).size(), 32u);
+      EXPECT_EQ(DrainExecutor(&hj).size(), 32U);
       EXPECT_EQ(hj.GetStatus(), Status::kSuccess);
     }
 
@@ -1956,12 +1961,14 @@ TEST(ExecutorRelationalDirectTest,
         ASSERT_SUCCESS(nm.Insert(ctx.txn_, Row(std::move(vals))).GetStatus());
       }
       auto ps_num = std::make_shared<ParallelScan>(ctx.txn_, nm, 2, 1);
-      TopNExecutor topn(
-          ps_num, nm.GetSchema(),
-          {TopNExecutor::Key{ColumnValueExp(ColumnName("num_morsel", "c1")),
-                             true, std::nullopt, Collation::kNone}},
-          10, 0);
-      EXPECT_EQ(DrainExecutor(&topn).size(), 10u);
+      TopNExecutor topn(ps_num, nm.GetSchema(),
+                        {TopNExecutor::Key{.expression = ColumnValueExp(
+                                               ColumnName("num_morsel", "c1")),
+                                           .ascending = true,
+                                           .nulls_first = std::nullopt,
+                                           .collation = Collation::kNone}},
+                        10, 0);
+      EXPECT_EQ(DrainExecutor(&topn).size(), 10U);
       EXPECT_EQ(topn.GetStatus(), Status::kSuccess);
     }
 
@@ -2102,21 +2109,25 @@ TEST(ExecutorRelationalDirectTest,
       EXPECT_EQ(exec.GetStatus(), Status::kSuccess) << sql;
     }
 
-    const Table& m2 = *wctx.GetTable("mic2").Value();
-    std::vector<BitmapIndexRange> m2_rngs{
-        {&m2.GetIndex(0), {Value(int64_t{0})}, {Value(int64_t{10})}},
-        {&m2.GetIndex(1), {Value(int64_t{0})}, {Value(int64_t{50})}},
-    };
-    std::vector<TransactionManager::IndexReadGuard> m2_guards;
-    m2_guards.push_back(wctx.txn_.AcquireIndexReadGuard(m2.GetIndex(0).Root()));
-    m2_guards.push_back(wctx.txn_.AcquireIndexReadGuard(m2.GetIndex(1).Root()));
-    MultiIndexCoveringScan mcs(
-        wctx.txn_, m2, std::move(m2_rngs), std::move(m2_guards),
-        BinaryExpressionExp(ColumnValueExp(ColumnName("mic2", "v")),
-                            BinaryOperation::kGreaterThan,
-                            ConstantValueExp(Value(int64_t{0}))),
-        std::vector<slot_t>{0, 1, 2}, m2.GetSchema());
-    (void)DrainExecutor(&mcs);
+    {
+      const Table& m2 = *wctx.GetTable("mic2").Value();
+      std::vector<BitmapIndexRange> m2_rngs{
+          {&m2.GetIndex(0), {Value(int64_t{0})}, {Value(int64_t{10})}},
+          {&m2.GetIndex(1), {Value(int64_t{0})}, {Value(int64_t{50})}},
+      };
+      std::vector<TransactionManager::IndexReadGuard> m2_guards;
+      m2_guards.push_back(
+          wctx.txn_.AcquireIndexReadGuard(m2.GetIndex(0).Root()));
+      m2_guards.push_back(
+          wctx.txn_.AcquireIndexReadGuard(m2.GetIndex(1).Root()));
+      MultiIndexCoveringScan mcs(
+          wctx.txn_, m2, std::move(m2_rngs), std::move(m2_guards),
+          BinaryExpressionExp(ColumnValueExp(ColumnName("mic2", "v")),
+                              BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{0}))),
+          std::vector<slot_t>{0, 1, 2}, m2.GetSchema());
+      (void)DrainExecutor(&mcs);
+    }
     ASSERT_SUCCESS(wctx.PreCommit());
   }
 
@@ -2128,13 +2139,14 @@ TEST(ExecutorRelationalDirectTest,
     for (int64_t i = 0; i < 16500; ++i) {
       b_rows.emplace_back(std::vector<Value>{Value(i), Value(i)});
     }
+    p_rows.reserve(64);
     for (int64_t i = 0; i < 64; ++i) {
       p_rows.emplace_back(std::vector<Value>{Value(i * 100), Value(i)});
     }
     HashJoin hj(std::make_shared<ConstantExecutor>(std::move(p_rows)), {0},
                 std::make_shared<ConstantExecutor>(std::move(b_rows)), {0},
                 HashJoinMode::kInMemory, JoinKind::kInner, 4, 2, 2);
-    EXPECT_EQ(DrainExecutor(&hj).size(), 64u);
+    EXPECT_EQ(DrainExecutor(&hj).size(), 64U);
     EXPECT_EQ(hj.GetStatus(), Status::kSuccess);
   }
 
@@ -2205,7 +2217,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
         ASSERT_SUCCESS(
             tw.Insert(ctx.txn_,
                       Row({Value(10 + (i % 50)), Value(100 + (i % 900)),
-                           Value(100000 + (i % 600) * 1000), Value(ic_val),
+                           Value(100000 + ((i % 600) * 1000)), Value(ic_val),
                            Value(dv), sv, Value(std::string(pad))}))
                 .GetStatus());
       }
@@ -2287,7 +2299,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
         ASSERT_SUCCESS(
             tu.Insert(
                   ctx.txn_,
-                  Row({Value(i), Value(int64_t{i * 10 + 1}).WithUnsigned()}))
+                  Row({Value(i), Value(int64_t{(i * 10) + 1}).WithUnsigned()}))
                 .GetStatus());
       }
       ASSIGN_OR_ASSERT_FAIL(Table, fp, db->GetTable(ctx, "fk_p"));
@@ -2315,16 +2327,21 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
       }
       SortExecutor::Options opts;
       opts.spill_mode = SortExecutor::SpillMode::kBuffered;
-      SortExecutor se(std::make_shared<ConstantExecutor>(std::move(sort_rows)),
-                      as_s,
-                      {SortExecutor::Key{ColumnValueExp(ColumnName("", "arr")),
-                                         true, std::nullopt, Collation::kNone},
-                       SortExecutor::Key{ColumnValueExp(ColumnName("", "d")),
-                                         true, std::nullopt, Collation::kNone}},
-                      2, opts);
+      SortExecutor se(
+          std::make_shared<ConstantExecutor>(std::move(sort_rows)), as_s,
+          {SortExecutor::Key{
+               .expression = ColumnValueExp(ColumnName("", "arr")),
+               .ascending = true,
+               .nulls_first = std::nullopt,
+               .collation = Collation::kNone},
+           SortExecutor::Key{.expression = ColumnValueExp(ColumnName("", "d")),
+                             .ascending = true,
+                             .nulls_first = std::nullopt,
+                             .collation = Collation::kNone}},
+          2, opts);
       std::ostringstream soss;
       se.Dump(soss, 0);
-      EXPECT_EQ(DrainExecutor(&se).size(), 600u);
+      EXPECT_EQ(DrainExecutor(&se).size(), 600U);
       EXPECT_EQ(se.GetStatus(), Status::kSuccess);
     }
 
@@ -2356,7 +2373,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
                                          BinaryOperation::kAdd,
                                          ConstantValueExp(Value(0.5))),
                                      true))});
-      EXPECT_EQ(DrainExecutor(&agg_ok).size(), 1u);
+      EXPECT_EQ(DrainExecutor(&agg_ok).size(), 1U);
       EXPECT_EQ(agg_ok.GetStatus(), Status::kSuccess);
 
       AggregationExecutor agg_bad_str(
@@ -2407,7 +2424,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
                                        ColumnValueExp(ColumnName("", "kr")));
       ZigZagJoin zz(zl, std::vector<slot_t>{0}, zr, std::vector<slot_t>{0},
                     BinaryOperation::kEquals, zpred, Schema{}, zout);
-      EXPECT_EQ(DrainExecutor(&zz).size(), 1u);
+      EXPECT_EQ(DrainExecutor(&zz).size(), 1U);
 
       // Invalid key column triggers 95-99 error boundary.
       auto zl_bad = std::make_shared<ConstantExecutor>(
@@ -2448,7 +2465,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
         2);
     auto u_out = DrainExecutor(&pa_u);
     EXPECT_EQ(pa_u.GetStatus(), Status::kSuccess);
-    ASSERT_EQ(u_out.size(), 1u);
+    ASSERT_EQ(u_out.size(), 1U);
     EXPECT_TRUE(u_out[0][0].IsUnsigned());
 
     auto u_ov_rows = std::make_shared<ConstantExecutor>(
@@ -2485,7 +2502,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
                                           ColumnValueExp(ColumnName("", "d")),
                                           false))},
         2);
-    EXPECT_EQ(DrainExecutor(&pa_d).size(), 1u);
+    EXPECT_EQ(DrainExecutor(&pa_d).size(), 1U);
     EXPECT_EQ(pa_d.GetStatus(), Status::kSuccess);
   }
 
@@ -2642,7 +2659,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
           ro_eng.Execute(ro, "SELECT INTERVAL 1 DAY, INTERVAL 2 MONTH");
       ASSERT_TRUE(iv_res.HasValue());
       auto iv_rows = iv_res.Value().Collect();
-      ASSERT_EQ(iv_rows.size(), 1u);
+      ASSERT_EQ(iv_rows.size(), 1U);
       EXPECT_FALSE(ForeignKeyString(iv_rows[0][0]).empty());
       EXPECT_FALSE(ForeignKeyString(iv_rows[0][1]).empty());
       EXPECT_FALSE(ForeignKeyString(Value("\x01raw_text")).empty());
@@ -2675,7 +2692,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
         ++seen_rows;
         return Status(Status::kSuccess);
       }));
-      EXPECT_EQ(seen_rows, 24u);
+      EXPECT_EQ(seen_rows, 24U);
 
       auto ref = FindReferencedParentKey(
           fc, ro.txn_, 0,
@@ -2727,7 +2744,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
             return Status::kSuccess;
           });
       EXPECT_SUCCESS(folded.GetStatus());
-      EXPECT_GT(hits, 0u);
+      EXPECT_GT(hits, 0U);
     }
 
     // CrossJoin empty right + max_rows==0 + Dump + timeout.
@@ -2739,8 +2756,8 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
       std::ostringstream coss;
       cj_empty.Dump(coss, 0);
       DataChunk chunk;
-      EXPECT_EQ(cj_empty.NextBatch(&chunk, 0), 0u);
-      EXPECT_EQ(cj_empty.NextBatch(&chunk, 10), 0u);
+      EXPECT_EQ(cj_empty.NextBatch(&chunk, 0), 0U);
+      EXPECT_EQ(cj_empty.NextBatch(&chunk, 10), 0U);
       EXPECT_EQ(cj_empty.GetStatus(), Status::kSuccess);
     }
 
@@ -2780,17 +2797,19 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
     // Version chain + uncovered output slot on MultiIndexCoveringScan.
     TransactionContext cctx = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, mt, db->GetTable(cctx, "mic_t"));
-    EXPECT_EQ(mt.IndexCount(), 2u);
+    EXPECT_EQ(mt.IndexCount(), 2U);
     // Insert one more uncommitted row to dirty the page (IndexKeysMayBeStale).
     ASSERT_SUCCESS(
         mt.Insert(cctx.txn_,
                   Row({Value(int64_t{3}), Value(int64_t{3}), Value("dirty")}))
             .GetStatus());
     std::vector<BitmapIndexRange> ranges{
-        BitmapIndexRange{
-            &mt.GetIndex(0), {Value(int64_t{0})}, {Value(int64_t{10})}},
-        BitmapIndexRange{
-            &mt.GetIndex(1), {Value(int64_t{2})}, {Value(int64_t{8})}},
+        BitmapIndexRange{.index = &mt.GetIndex(0),
+                         .begin_key = {Value(int64_t{0})},
+                         .end_key = {Value(int64_t{10})}},
+        BitmapIndexRange{.index = &mt.GetIndex(1),
+                         .begin_key = {Value(int64_t{2})},
+                         .end_key = {Value(int64_t{8})}},
     };
     std::vector<TransactionManager::IndexReadGuard> guards(2);
     Schema mic_out(
@@ -2803,7 +2822,7 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
                                std::move(guards), pred, {0, 1, 2}, mic_out);
     std::ostringstream moss;
     mic.Dump(moss, 0);
-    EXPECT_GE(DrainExecutor(&mic).size(), 5u);
+    EXPECT_GE(DrainExecutor(&mic).size(), 5U);
     EXPECT_EQ(mic.GetStatus(), Status::kSuccess);
     ASSERT_SUCCESS(cctx.PreCommit());
   }
@@ -2944,10 +2963,16 @@ TEST(ExecutorRelationalDirectTest,
   auto skip_plan = std::make_shared<IndexSkipScanPlan>(iscan);
   auto inc_plan = std::make_shared<IncrementalSortPlan>(
       fs,
-      std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("pl_t", "a")),
-                                   true, std::nullopt, Collation::kNone}},
-      std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("pl_t", "b")),
-                                   true, std::nullopt, Collation::kNone}});
+      std::vector<SortKey>{
+          SortKey{.expression = ColumnValueExp(ColumnName("pl_t", "a")),
+                  .ascending = true,
+                  .nulls_first = std::nullopt,
+                  .collation = Collation::kNone}},
+      std::vector<SortKey>{
+          SortKey{.expression = ColumnValueExp(ColumnName("pl_t", "b")),
+                  .ascending = true,
+                  .nulls_first = std::nullopt,
+                  .collation = Collation::kNone}});
   auto mm_plan = std::make_shared<MinMaxIndexPlan>(
       fs,
       NamedExpression(
@@ -2959,15 +2984,20 @@ TEST(ExecutorRelationalDirectTest,
       std::vector<Plan>{}, SetOperationKind::kUnionAll);
   auto set_merge = std::make_shared<SetOperationPlan>(
       std::vector<Plan>{fs, fs}, SetOperationKind::kUnionAll,
-      std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("pl_t", "a")),
-                                   true, std::nullopt, Collation::kNone}});
+      std::vector<SortKey>{
+          SortKey{.expression = ColumnValueExp(ColumnName("pl_t", "a")),
+                  .ascending = true,
+                  .nulls_first = std::nullopt,
+                  .collation = Collation::kNone}});
   auto set_inter = std::make_shared<SetOperationPlan>(
       std::vector<Plan>{fs, fs}, SetOperationKind::kIntersect);
   auto wcall = std::make_shared<WindowFunctionCallExpression>();
   wcall->function = "ROW_NUMBER";
   wcall->partition_by = {ColumnValueExp(ColumnName("pl_t", "a"))};
-  wcall->order_by = {WindowOrderTerm{ColumnValueExp(ColumnName("pl_t", "b")),
-                                     true, std::nullopt}};
+  wcall->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp(ColumnName("pl_t", "b")),
+                      .ascending = true,
+                      .nulls_first = std::nullopt}};
   auto win_plan = std::make_shared<WindowPlan>(
       fs, std::vector<NamedExpression>{NamedExpression("rn", wcall)},
       WindowMemoryPolicy{.memory_budget_bytes = 64,
@@ -3025,6 +3055,7 @@ TEST(ExecutorRelationalDirectTest,
   {
     Transaction::ScopedThreadStatementDeadline deadline_guard(1);
     std::vector<Row> many_rows;
+    many_rows.reserve(600);
     for (int64_t i = 0; i < 600; ++i) {
       many_rows.emplace_back(std::vector<Value>{Value(i)});
     }
@@ -3051,8 +3082,8 @@ TEST(ExecutorRelationalDirectTest, SimdFkTwoLevelSkipScanSpillAndQ03Coverage) {
     for (size_t i = 0; i < kN; ++i) {
       i1[i] = static_cast<int64_t>(i) - 20;
       i2[i] = static_cast<int64_t>((i * 3) % 50) - 25;
-      d1[i] = static_cast<double>(i) * 0.5 - 10.0;
-      d2[i] = static_cast<double>((i * 5) % 40) * 0.5 - 5.0;
+      d1[i] = (static_cast<double>(i) * 0.5) - 10.0;
+      d2[i] = (static_cast<double>((i * 5) % 40) * 0.5) - 5.0;
       sbuf[i] = "s_" + std::to_string(i % 19);
       sv[i] = sbuf[i];
     }
@@ -3097,7 +3128,7 @@ TEST(ExecutorRelationalDirectTest, SimdFkTwoLevelSkipScanSpillAndQ03Coverage) {
     EXPECT_NE(sp_pos.OpenRowReader().GetStatus(), Status::kSuccess);
     auto pr = sp_pos.ReadAllPositioned();
     ASSERT_TRUE(pr.HasValue());
-    EXPECT_EQ(pr.Value().size(), 1u);
+    EXPECT_EQ(pr.Value().size(), 1U);
   }
 
   const std::string db_name = "reldir_q03_" + RandomString();
@@ -3170,7 +3201,7 @@ TEST(ExecutorRelationalDirectTest, SimdFkTwoLevelSkipScanSpillAndQ03Coverage) {
       for (int64_t b = 1; b <= 3; ++b) {
         ExecSql(eng, ctx,
                 "INSERT INTO ssd_t VALUES (" + std::to_string(a) + ", " +
-                    std::to_string(b) + ", " + std::to_string(a * 10 + b) +
+                    std::to_string(b) + ", " + std::to_string((a * 10) + b) +
                     ")");
       }
     }
@@ -3189,9 +3220,9 @@ TEST(ExecutorRelationalDirectTest, SimdFkTwoLevelSkipScanSpillAndQ03Coverage) {
         std::ostringstream soss;
         ssd.Dump(soss, 0);
         DataChunk chunk;
-        EXPECT_EQ(ssd.NextBatch(nullptr, 10), 0u);
-        EXPECT_EQ(ssd.NextBatch(&chunk, 0), 0u);
-        EXPECT_GE(DrainExecutor(&ssd).size(), 2u);
+        EXPECT_EQ(ssd.NextBatch(nullptr, 10), 0U);
+        EXPECT_EQ(ssd.NextBatch(&chunk, 0), 0U);
+        EXPECT_GE(DrainExecutor(&ssd).size(), 2U);
         EXPECT_EQ(ssd.GetStatus(), Status::kSuccess);
       }
       ASSERT_SUCCESS(sctx.PreCommit());
@@ -3549,7 +3580,7 @@ TEST(ExecutorRelationalDirectTest,
                                           false))});
     auto out = DrainExecutor(&agg);
     EXPECT_EQ(agg.GetStatus(), Status::kSuccess);
-    ASSERT_EQ(out.size(), 1u);
+    ASSERT_EQ(out.size(), 1U);
     EXPECT_TRUE(out[0][3].IsUnsigned());
     EXPECT_TRUE(out[0][10].IsNull());
   }
@@ -3713,7 +3744,7 @@ TEST(ExecutorRelationalDirectTest,
         "         w_warehouse_name DESC NULLS FIRST, d1.d_week_seq DESC");
     ASSERT_NE(q72_nolim, nullptr);
     RelationalExecutor ex_nl(ctx, q72_nolim);
-    EXPECT_EQ(DrainExecutor(&ex_nl).size(), 3u);
+    EXPECT_EQ(DrainExecutor(&ex_nl).size(), 3U);
     EXPECT_EQ(ex_nl.GetStatus(), Status::kSuccess);
 
     // Compacted table for TryCreateDirectColumnarScanOrTopNExecutor chain.
@@ -3742,9 +3773,11 @@ TEST(ExecutorRelationalDirectTest,
                             ConstantValueExp(Value(int64_t{1}))),
         fs->GetStats());
     auto srt = std::make_shared<SortPlan>(
-        sel,
-        std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("tscan", "b")),
-                                     true, std::nullopt, Collation::kNone}});
+        sel, std::vector<SortKey>{
+                 SortKey{.expression = ColumnValueExp(ColumnName("tscan", "b")),
+                         .ascending = true,
+                         .nulls_first = std::nullopt,
+                         .collation = Collation::kNone}});
     auto dir_ex = TryCreateDirectColumnarScanOrTopNExecutor(
         srt, ro, false, {ColumnValueExp(ColumnName("tscan", "b"))}, {true},
         {std::nullopt},
@@ -3756,7 +3789,7 @@ TEST(ExecutorRelationalDirectTest,
         true, 2, 0, false, 2, 2, false);
     ASSERT_TRUE(dir_ex.HasValue());
     if (dir_ex.Value() != nullptr) {
-      EXPECT_EQ(DrainExecutor(dir_ex.Value().get()).size(), 2u);
+      EXPECT_EQ(DrainExecutor(dir_ex.Value().get()).size(), 2U);
     }
     ASSERT_SUCCESS(ro.PreCommit());
   }
@@ -3765,16 +3798,8 @@ TEST(ExecutorRelationalDirectTest,
 }  // namespace
 }  // namespace tinylamb
 
-#include "executor/delete.hpp"
 #include "executor/values.hpp"
-#include "expression/binary_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "plan/full_scan_plan.hpp"
-#include "plan/index_scan_plan.hpp"
-#include "plan/late_materialization_join_plan.hpp"
-#include "plan/multi_index_covering_scan_plan.hpp"
-#include "plan/product_plan.hpp"
-#include "plan/zigzag_join_plan.hpp"
 
 namespace tinylamb {
 namespace {
@@ -3857,7 +3882,7 @@ TEST(ExecutorRelationalDirectTest,
     EXPECT_NE(toss.str().find("Delete: p_fk"), std::string::npos);
 
     DataChunk out1;
-    EXPECT_EQ(del1.NextBatch(&out1, 1), 1u);
+    EXPECT_EQ(del1.NextBatch(&out1, 1), 1U);
     EXPECT_EQ(del1.GetStatus(), Status::kSuccess);
 
     auto pred2 = std::make_shared<BinaryExpression>(
@@ -3868,7 +3893,7 @@ TEST(ExecutorRelationalDirectTest,
         std::make_shared<FullScan>(ctx.txn_, *p_tbl));
     DeleteExecutor del2(ctx.txn_, *p_tbl, src2, -1, refs);
     DataChunk out2;
-    EXPECT_EQ(del2.NextBatch(&out2, 1), 0u);
+    EXPECT_EQ(del2.NextBatch(&out2, 1), 0U);
     EXPECT_EQ(del2.GetStatus().GetCode(), StatusCode::kConflicts);
     ASSERT_SUCCESS(ctx.txn_.Abort());
   }
@@ -3881,7 +3906,7 @@ TEST(ExecutorRelationalDirectTest,
     for (auto it = r_lm_tbl->BeginFullScan(ctx.txn_); it.IsValid(); ++it) {
       r_lm_positions.push_back(it.Position());
     }
-    ASSERT_EQ(r_lm_positions.size(), 3u);
+    ASSERT_EQ(r_lm_positions.size(), 3U);
     SqlEngine engine(*db);
     ExecSql(engine, ctx, "DELETE FROM r_lm WHERE id = 3");
     ASSERT_SUCCESS(ctx.PreCommit());
@@ -3919,7 +3944,7 @@ TEST(ExecutorRelationalDirectTest,
 
     auto rows = DrainExecutor(&lm);
     EXPECT_EQ(lm.GetStatus(), Status::kSuccess);
-    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows.size(), 1U);
     EXPECT_EQ(rows[0][3].value.int_value, 1);
 
     std::vector<Row> bad_rows{
@@ -3952,7 +3977,7 @@ TEST(ExecutorRelationalDirectTest,
     ASSIGN_OR_ASSERT_FAIL(
         Executor, lm_stale_exec,
         PipelineLowering::LowerToExecutor(lm_plan, stale_ctx, {}));
-    EXPECT_EQ(DrainExecutor(lm_stale_exec.get()).size(), 2u);
+    EXPECT_EQ(DrainExecutor(lm_stale_exec.get()).size(), 2U);
 
     auto l_idx_scan = std::make_shared<IndexScanPlan>(
         *ltbl, ltbl->GetIndex(0), lstats, std::vector<Value>{},
@@ -3969,7 +3994,7 @@ TEST(ExecutorRelationalDirectTest,
     ASSIGN_OR_ASSERT_FAIL(
         Executor, zz_stale_exec,
         PipelineLowering::LowerToExecutor(zz_plan, stale_ctx, {}));
-    EXPECT_EQ(DrainExecutor(zz_stale_exec.get()).size(), 2u);
+    EXPECT_EQ(DrainExecutor(zz_stale_exec.get()).size(), 2U);
     ASSERT_SUCCESS(stale_ctx.txn_.Abort());
   }
 
@@ -4011,7 +4036,7 @@ TEST(ExecutorRelationalDirectTest,
     ASSIGN_OR_ASSERT_FAIL(
         Executor, zz_clean_exec,
         PipelineLowering::LowerToExecutor(zz_plan, defer_ctx, {}));
-    EXPECT_EQ(DrainExecutor(zz_clean_exec.get()).size(), 2u);
+    EXPECT_EQ(DrainExecutor(zz_clean_exec.get()).size(), 2U);
 
     auto pslot = std::make_shared<ParameterSlot>(0, Value(int64_t{999}));
     auto mic_where = std::make_shared<BinaryExpression>(
@@ -4028,12 +4053,12 @@ TEST(ExecutorRelationalDirectTest,
     ASSIGN_OR_ASSERT_FAIL(
         Executor, mic_exec,
         PipelineLowering::LowerToExecutor(mic_plan, defer_ctx, {}));
-    EXPECT_EQ(DrainExecutor(mic_exec.get()).size(), 2u);
+    EXPECT_EQ(DrainExecutor(mic_exec.get()).size(), 2U);
 
     SqlEngine engine(*db);
     ExecSql(engine, defer_ctx, "INSERT INTO rtbl VALUES (3, 300, 30)");
-    EXPECT_EQ(DrainExecutor(lm_defer_exec.get()).size(), 2u);
-    EXPECT_EQ(DrainExecutor(prod_defer_exec.get()).size(), 2u);
+    EXPECT_EQ(DrainExecutor(lm_defer_exec.get()).size(), 2U);
+    EXPECT_EQ(DrainExecutor(prod_defer_exec.get()).size(), 2U);
     ASSERT_SUCCESS(defer_ctx.txn_.Abort());
   }
 }
@@ -4088,7 +4113,7 @@ TEST(ExecutorRelationalDirectTest, UpsertNonUniqueFkAndGroupedCteScalarAgg) {
                   std::make_shared<ValuesExecutor>(std::vector<Row>{
                       Row({Value(int64_t{1}), Value(int64_t{99})})}),
                   InsertExecutionMode::kUpsert, true, {1}, -1, {}, refs);
-    EXPECT_EQ(DrainExecutor(&ups_ok).size(), 1u);
+    EXPECT_EQ(DrainExecutor(&ups_ok).size(), 1U);
     EXPECT_EQ(ups_ok.GetStatus(), Status::kSuccess);
 
     Insert ups_bad_off(ctx.txn_, &up_p,
@@ -4137,8 +4162,6 @@ TEST(ExecutorRelationalDirectTest, UpsertNonUniqueFkAndGroupedCteScalarAgg) {
 
 }  // namespace
 }  // namespace tinylamb
-
-#include "executor/parallel_scan.hpp"
 
 namespace tinylamb {
 namespace {
@@ -4222,12 +4245,12 @@ TEST(ExecutorRelationalDirectTest,
     ASSERT_NE(fs.RebuildLSTableStore(ro.txn_), nullptr);
 
     auto run_fold = [&](const Table& tbl, const std::string& col,
-                        BinaryOperation op, Value rhs, bool double_pred,
+                        BinaryOperation op, const Value& rhs, bool double_pred,
                         bool fail_consume) {
       ParallelScan scan(ro.txn_, tbl, 2, 1);
       auto pred = std::make_shared<BinaryExpression>(
           ColumnValueExp(ColumnName(tbl.GetSchema().Name(), col)), op,
-          ConstantValueExp(std::move(rhs)));
+          ConstantValueExp(rhs));
       std::vector<Expression> conjs{pred};
       auto compiled =
           relational_detail::CompileScanFilter(conjs, tbl.GetSchema());
@@ -4252,19 +4275,19 @@ TEST(ExecutorRelationalDirectTest,
     EXPECT_GT(run_fold(ft, "f1", BinaryOperation::kEquals, Value(int64_t{15}),
                        false, false)
                   .second,
-              0u);
+              0U);
     EXPECT_GT(run_fold(ft, "f2", BinaryOperation::kEquals, Value(int64_t{1200}),
                        false, false)
                   .second,
-              0u);
+              0U);
     EXPECT_GT(run_fold(ft, "f4", BinaryOperation::kEquals,
                        Value(int64_t{120000}), false, false)
                   .second,
-              0u);
+              0U);
     EXPECT_GT(run_fold(fs, "f1", BinaryOperation::kEquals, Value(int64_t{50}),
                        false, false)
                   .second,
-              0u);
+              0U);
     auto err_res = run_fold(fs, "f1", BinaryOperation::kEquals,
                             Value(int64_t{50}), false, true);
     EXPECT_FALSE(err_res.first.HasValue());
@@ -4398,7 +4421,7 @@ TEST(ExecutorRelationalDirectTest,
           return Status::kSuccess;
         });
     ASSERT_TRUE(res.HasValue());
-    EXPECT_EQ(matched.load(), 599u);
+    EXPECT_EQ(matched.load(), 599U);
     ASSERT_SUCCESS(ro.PreCommit());
   }
 

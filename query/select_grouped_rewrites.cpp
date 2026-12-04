@@ -6436,8 +6436,8 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
     auto new_br = std::make_shared<SelectStatement>(*br);
     new_br->ClearUnionAll();
     std::vector<NamedExpression> br_sel;
-    br_sel.push_back(NamedExpression{"__ua_sum", std::move(sum_agg)});
-    br_sel.push_back(NamedExpression{"__ua_cnt", std::move(cnt_agg)});
+    br_sel.emplace_back("__ua_sum", std::move(sum_agg));
+    br_sel.emplace_back("__ua_cnt", std::move(cnt_agg));
     new_br->SetSelectList(std::move(br_sel));
     new_branches.push_back(std::move(new_br));
   }
@@ -6467,7 +6467,7 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
   auto ratio = BinaryExpressionExp(std::move(outer_sum),
                                    BinaryOperation::kDivide, std::move(denom));
   std::vector<NamedExpression> outer_sel;
-  outer_sel.push_back(NamedExpression{out_item.name, std::move(ratio)});
+  outer_sel.emplace_back(out_item.name, std::move(ratio));
   select->SetSelectList(std::move(outer_sel));
   return true;
 }

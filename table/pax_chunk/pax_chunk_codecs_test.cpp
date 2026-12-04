@@ -1411,7 +1411,7 @@ class PaxIntegerScanTest : public ::testing::TestWithParam<IntegerScanCodec> {
  protected:
   void SetUp() override {
     for (int64_t row = 0; row < 257; ++row) {
-      values_.push_back((std::min(row, int64_t{200}) / 9) * 3 +
+      values_.push_back(((std::min(row, int64_t{200}) / 9) * 3) +
                         (row >= 144 ? 1024 : 0));
     }
     auto encoded = GetParam().encode(values_);
@@ -1481,6 +1481,7 @@ TEST_P(PaxIntegerScanTest, RangeScansReturnCountAndSumForAllComparisons) {
   }
 
   std::vector<StatusOr<ScanResult>> scans;
+  scans.reserve(ops.size());
   for (auto op : ops) {
     scans.push_back(
         VectorizedScanColumn(*chunk_, 0, op, kPivot, false, 0, 1, &schema_));
@@ -1514,23 +1515,27 @@ TEST_P(PaxIntegerScanTest, InListDeduplicatesLiteralsAndIgnoresMissingValues) {
 TEST_P(PaxIntegerScanTest, ReductionsApplyRangeAndSignedCoefficients) {
   const std::vector<Predicate> range{{0, ScanOp::kGt, 21},
                                      {0, ScanOp::kLe, 39}};
-  const AggPlan plan{range, {{3, {0}}, {-1, {0, 0}}}};
+  const AggPlan plan{.preds = range, .terms = {{3, {0}}, {-1, {0, 0}}}};
   AggResult expected;
   for (int64_t value : values_) {
     if (value > 21 && value <= 39) {
       ++expected.count;
-      expected.sum += 3 * value - value * value;
+      expected.sum += (3 * value) - (value * value);
     }
   }
 
   const auto product =
       PaxChunk::ScanAggregate(*chunk_, plan, false, 0, 1, &schema_);
-  const auto minimum =
-      ReduceColumn(*chunk_, {AggOp::kMin, 0, 1, range}, false, 0, 1, &schema_);
-  const auto maximum =
-      ReduceColumn(*chunk_, {AggOp::kMax, 0, 1, range}, false, 0, 1, &schema_);
+  const auto minimum = ReduceColumn(
+      *chunk_, {.op = AggOp::kMin, .col = 0, .coeff = 1, .preds = range}, false,
+      0, 1, &schema_);
+  const auto maximum = ReduceColumn(
+      *chunk_, {.op = AggOp::kMax, .col = 0, .coeff = 1, .preds = range}, false,
+      0, 1, &schema_);
   const auto distinct = ReduceColumn(
-      *chunk_, {AggOp::kApproxDistinct, 0, 1, range}, false, 0, 1, &schema_);
+      *chunk_,
+      {.op = AggOp::kApproxDistinct, .col = 0, .coeff = 1, .preds = range},
+      false, 0, 1, &schema_);
 
   ASSERT_TRUE(product.HasValue()) << product.GetStatus();
   EXPECT_EQ(product.Value().sum, expected.sum);
@@ -1554,10 +1559,12 @@ TEST_P(PaxIntegerScanTest, FilteredSumAndGroupSumPreserveRowMultiplicity) {
     ++expected.back().count;
   }
 
-  const auto fused = PaxChunk::ScanAggregate(*chunk_, {equality, {{-2, {0}}}},
-                                             false, 0, 1, &schema_);
-  const auto reduced = ReduceColumn(*chunk_, {AggOp::kSum, 0, -2, equality},
-                                    false, 0, 1, &schema_);
+  const auto fused = PaxChunk::ScanAggregate(
+      *chunk_, {.preds = equality, .terms = {{-2, {0}}}}, false, 0, 1,
+      &schema_);
+  const auto reduced = ReduceColumn(
+      *chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -2, .preds = equality},
+      false, 0, 1, &schema_);
   const auto grouped = GroupBySumColumn(*chunk_, 0, 0, &schema_);
 
   ASSERT_TRUE(fused.HasValue()) << fused.GetStatus();
@@ -1620,6 +1627,7 @@ TEST_P(PaxDoubleScanTest, ScansKeepSignedValuesAndCanonicalNanOrder) {
   constexpr auto kNan = std::numeric_limits<double>::quiet_NaN();
   const std::array values{-3.0, 0.0, 1.25, 1.25, 5.0, kNan};
   std::vector<uint64_t> bits;
+  bits.reserve(257);
   for (size_t i = 0; i < 257; ++i) {
     bits.push_back(std::bit_cast<uint64_t>(values[i % values.size()]));
   }
@@ -1729,8 +1737,9 @@ TEST_P(PaxGeneratedScanTest, FullReductionPreservesExceptionsAndTail) {
     ++expected.count;
   }
 
-  const auto reduced =
-      ReduceColumn(*chunk_, {AggOp::kSum, 0, -3, {}}, false, 0, 1, &schema_);
+  const auto reduced = ReduceColumn(
+      *chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -3, .preds = {}}, false,
+      0, 1, &schema_);
 
   ASSERT_TRUE(reduced.valid);
   EXPECT_EQ(reduced.sum, expected.sum);
@@ -1759,7 +1768,9 @@ TEST_P(PaxGeneratedScanTest, ComparisonScansMatchTheGeneratedValues) {
     scans.push_back(
         VectorizedScanColumn(*chunk_, 0, op, pivot, false, 0, 1, &schema_));
     reductions.push_back(ReduceColumn(
-        *chunk_, {AggOp::kSum, 0, 1, {{0, op, pivot}}}, false, 0, 1, &schema_));
+        *chunk_,
+        {.op = AggOp::kSum, .col = 0, .coeff = 1, .preds = {{0, op, pivot}}},
+        false, 0, 1, &schema_));
   }
 
   for (size_t i = 0; i < ops.size(); ++i) {
@@ -1796,13 +1807,13 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         GeneratedScanCodec{
             ScanCodec<EncArithI64>("Arith"),
-            [](int64_t i) { return i == 17 ? int64_t{-35} : 5 * i - 700; },
+            [](int64_t i) { return i == 17 ? int64_t{-35} : (5 * i) - 700; },
             -35},
         GeneratedScanCodec{ScanCodec<EncPlaI64>("Pla"),
                            [](int64_t i) {
                              return i == 199  ? int64_t{-7}
-                                    : i < 120 ? 4 * i - 600
-                                              : 5 * i - 700;
+                                    : i < 120 ? (4 * i) - 600
+                                              : (5 * i) - 700;
                            },
                            -7},
         GeneratedScanCodec{
@@ -1811,14 +1822,14 @@ INSTANTIATE_TEST_SUITE_P(
         GeneratedScanCodec{ScanCodec<EncLaneI64>("Lane"),
                            [](int64_t i) {
                              return i == 135     ? int64_t{-4}
-                                    : i % 2 == 0 ? (i / 2) * 3 - 120
-                                                 : 240 - (i / 2) * 4;
+                                    : i % 2 == 0 ? ((i / 2) * 3) - 120
+                                                 : 240 - ((i / 2) * 4);
                            },
                            -4},
         GeneratedScanCodec{ScanCodec<EncQppI64>("Qpp"),
                            [](int64_t i) {
                              return i == 117 ? int64_t{50}
-                                             : (i - 120) * (i - 120) - 900;
+                                             : ((i - 120) * (i - 120)) - 900;
                            },
                            0},
         GeneratedScanCodec{ScanCodec<EncBitmap>("Bitmap"),
@@ -1834,10 +1845,11 @@ INSTANTIATE_TEST_SUITE_P(
                            },
                            -4},
         GeneratedScanCodec{ScanCodec<EncS4I64>("S4"),
-                           [](int64_t i) { return 3 * i + (i % 4) - 400; },
+                           [](int64_t i) { return (3 * i) + (i % 4) - 400; },
                            -13},
         GeneratedScanCodec{ScanCodec<EncDeltaFastPforI64>("DeltaFastPfor"),
-                           [](int64_t i) { return 4 * i + i / 5 - 450; }, -30}),
+                           [](int64_t i) { return (4 * i) + (i / 5) - 450; },
+                           -30}),
     [](const ::testing::TestParamInfo<GeneratedScanCodec>& info) {
       return info.param.codec.name;
     });
@@ -1858,11 +1870,11 @@ TEST(PaxChunkCodecsTest, NullablePostingsAndByteSlicesKeepRealZeros) {
     }
     const int64_t value = static_cast<int64_t>(i % 5) - 2;
     raw.push_back(value);
-    expected[0] += value == 0;
-    expected[1] += value <= 0;
-    expected[2] += value < 0;
-    expected[3] += value >= 0;
-    expected[4] += value > 0;
+    expected[0] += static_cast<uint32_t>(value == 0);
+    expected[1] += static_cast<uint32_t>(value <= 0);
+    expected[2] += static_cast<uint32_t>(value < 0);
+    expected[3] += static_cast<uint32_t>(value >= 0);
+    expected[4] += static_cast<uint32_t>(value > 0);
   }
   const std::array encodings{EncPostingsI64(raw), EncByteSliceI64(raw),
                              EncForBA(raw)};
@@ -1905,8 +1917,9 @@ TEST(PaxChunkCodecsTest, ModularReductionKeepsTheLargestSupportedModulus) {
       encoded.scheme, kRows, std::move(encoded.buf), encoded.param);
   const Schema schema("mod", {Column("v", ValueType::kInt64)});
 
-  const auto result =
-      ReduceColumn(chunk, {AggOp::kSum, 0, 1, {}}, false, 0, 1, &schema);
+  const auto result = ReduceColumn(
+      chunk, {.op = AggOp::kSum, .col = 0, .coeff = 1, .preds = {}}, false, 0,
+      1, &schema);
 
   ASSERT_TRUE(result.valid);
   EXPECT_EQ(result.count, kRows);
@@ -1938,14 +1951,14 @@ TEST(PaxChunkCodecsTest, PostingsSelectionKeepsSingleOccurrence) {
 TEST(PaxChunkCodecsTest, ParallelScanMergesFullSkippedAndPartialGroups) {
   const Schema schema("parallel_scan", {Column("id", ValueType::kInt64),
                                         Column("amount", ValueType::kInt64)});
-  constexpr int64_t kGroupRows = static_cast<int64_t>(PaxChunk::kRowGroupSize);
+  constexpr auto kGroupRows = static_cast<int64_t>(PaxChunk::kRowGroupSize);
   constexpr std::array<int64_t, 4> kMembers{31, kGroupRows, kGroupRows,
                                             2 * kGroupRows};
   std::vector<Row> rows;
   int64_t expected_keys = 0;
   int64_t expected_signed = 0;
-  for (int64_t id = 0; id < 2 * kGroupRows + 7; ++id) {
-    const int64_t amount = id % 13 - 6;
+  for (int64_t id = 0; id < (2 * kGroupRows) + 7; ++id) {
+    const int64_t amount = (id % 13) - 6;
     rows.emplace_back(std::vector<Value>{Value(id), Value(amount)});
     if (id >= kGroupRows) {
       expected_keys += id;
@@ -1971,7 +1984,7 @@ TEST(PaxChunkCodecsTest, ParallelScanMergesFullSkippedAndPartialGroups) {
   EXPECT_EQ(range.Value().hit_sum, expected_keys);
   ASSERT_TRUE(membership.HasValue()) << membership.GetStatus();
   EXPECT_EQ(membership.Value().hit_count, 3U);
-  EXPECT_EQ(membership.Value().hit_sum, 3 * kGroupRows + 31);
+  EXPECT_EQ(membership.Value().hit_sum, (3 * kGroupRows) + 31);
   ASSERT_TRUE(product.HasValue()) << product.GetStatus();
   EXPECT_EQ(product.Value().count, kGroupRows + 7);
   EXPECT_EQ(product.Value().sum, expected_signed);
@@ -2186,6 +2199,7 @@ TEST(PaxChunkCodecsTest, SelPopcountRangeAndExpForNegInfAndByteSliceBounds) {
 
   const Schema one_char_schema("ch", {Column("s", ValueType::kVarChar)});
   std::vector<Row> one_char_rows;
+  one_char_rows.reserve(32);
   for (int i = 0; i < 32; ++i) {
     one_char_rows.emplace_back(std::vector<Value>{Value(i < 16 ? "A" : "B")});
   }

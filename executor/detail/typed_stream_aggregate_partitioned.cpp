@@ -4626,7 +4626,8 @@ struct VarCharLocalGroupTable {
       while (long_slots[idx].gid != kEmptyLongSlot) {
         idx = (idx + 1) & mask;
       }
-      long_slots[idx] = LongSlot{h, static_cast<uint32_t>(new_gid)};
+      long_slots[idx] =
+          LongSlot{.hash = h, .gid = static_cast<uint32_t>(new_gid)};
       ++long_count;
     }
     keys.push_back(perm);
@@ -5967,8 +5968,8 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
       const TlcsColumnEncoding expected_k0_enc =
           k0_is_pax_native ? TlcsColumnEncoding::kPaxNativeVarChar
                            : TlcsColumnEncoding::kNarrowDict;
-      if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, dict_col, &mcols[0],
-                                               &ds[0], &ns[0], &rctx) ||
+      if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, dict_col, mcols.data(),
+                                               ds.data(), ns.data(), &rctx) ||
           mcols[0].encoding != expected_k0_enc ||
           !req.tlcs->TryGetMmapPaxNativeColumn(bidx, tpl_col, &mcols[1], &ds[1],
                                                &ns[1], &rctx) ||
@@ -6053,11 +6054,13 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
     size_t merged_d0 = dict0_sz;
     if (k0_is_pax_native) {
       for (size_t w = 0; w < workers_used; ++w) {
-        if (!workers[w].st.skeleton_initialized) continue;
+        if (!workers[w].st.skeleton_initialized) {
+          continue;
+        }
         const auto& wd = workers[w].st.dict0_strings;
         worker_c0_map[w].resize(wd.size());
         for (size_t lc = 0; lc < wd.size(); ++lc) {
-          uint32_t mc = static_cast<uint32_t>(merged_dict0.size());
+          auto mc = static_cast<uint32_t>(merged_dict0.size());
           for (uint32_t i = 0; i < merged_dict0.size(); ++i) {
             if (merged_dict0[i] == wd[lc]) {
               mc = i;
@@ -6076,7 +6079,9 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
     std::vector<uint64_t> merged_cnt(total_slots, 0ULL);
     std::vector<double> merged_sum_d(total_slots, 0.0);
     for (size_t w = 0; w < workers_used; ++w) {
-      if (!workers[w].st.skeleton_initialized) continue;
+      if (!workers[w].st.skeleton_initialized) {
+        continue;
+      }
       const auto& wst = workers[w].st;
       if (!k0_is_pax_native) {
         for (size_t gid = 0; gid < total_slots; ++gid) {
@@ -6107,7 +6112,9 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
 
     for (size_t gid = 0; gid < total_slots; ++gid) {
       const uint64_t cnt = merged_cnt[gid];
-      if (cnt == 0) continue;
+      if (cnt == 0) {
+        continue;
+      }
       const double sum_d = merged_sum_d[gid];
       if (!std::isfinite(sum_d)) {
         return std::optional<Relation>{};
@@ -6115,7 +6122,7 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
       ++total_groups;
 
       const size_t c0 = gid / sym_span;
-      const uint32_t v1 = static_cast<uint32_t>(gid % sym_span);
+      const auto v1 = static_cast<uint32_t>(gid % sym_span);
       const std::string_view sv0 = k0_is_pax_native
                                        ? std::string_view(merged_dict0[c0])
                                        : dict_ptr->StringEntryAt(c0);
@@ -6145,7 +6152,7 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
       SurvivorGroupRow row;
       RETURN_IF_FAIL(BuildSurvivorRowFromStates(
           req, fast_order_kind, kcs, &ast, &finished_aggs, &cached_keys, &row));
-      PushChargedSurvivor(&shard_survivors[0], &surv_batch, std::move(row));
+      PushChargedSurvivor(shard_survivors.data(), &surv_batch, std::move(row));
     }
   }
 
@@ -6332,8 +6339,8 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
     for (size_t bi = b_begin; bi < b_end; ++bi) {
       if (failed.load(std::memory_order_relaxed)) return;
       const uint32_t bidx = req.candidate_blocks[bi];
-      if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, key_col, &mcols[0], &ds[0],
-                                               &ns[0], &rctx) ||
+      if (!req.tlcs->TryGetMmapPaxNativeColumn(bidx, key_col, mcols.data(),
+                                               ds.data(), ns.data(), &rctx) ||
           mcols[0].encoding != TlcsColumnEncoding::kPaxNativeVarChar) {
         failed.store(true, std::memory_order_relaxed);
         return;
@@ -6421,11 +6428,17 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
              PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kSumDouble ||
          agg_kind ==
              PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kAvgDouble);
-    if (is_i64) merged_sum_i64.assign(max_slots, 0LL);
-    if (is_dbl) merged_sum_d.assign(max_slots, 0.0);
+    if (is_i64) {
+      merged_sum_i64.assign(max_slots, 0LL);
+    }
+    if (is_dbl) {
+      merged_sum_d.assign(max_slots, 0.0);
+    }
 
     for (size_t w = 0; w < workers_used; ++w) {
-      if (!workers[w].st.skeleton_initialized) continue;
+      if (!workers[w].st.skeleton_initialized) {
+        continue;
+      }
       const auto& wst = workers[w].st;
       const size_t n = wst.cnt.size();
       for (size_t v = 0; v < n; ++v) {
@@ -6472,10 +6485,13 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       entries.reserve(max_slots);
       for (size_t v = 0; v < max_slots; ++v) {
         const uint64_t cnt = merged_cnt[v];
-        if (cnt == 0) continue;
+        if (cnt == 0) {
+          continue;
+        }
         const int64_t aval =
             is_i64 ? merged_sum_i64[v] : static_cast<int64_t>(cnt);
-        entries.push_back(CompactEntry{aval, static_cast<uint32_t>(v)});
+        entries.push_back(
+            CompactEntry{.val = aval, .v = static_cast<uint32_t>(v)});
       }
       total_groups = entries.size();
       const bool asc = req.order_bindings[0].order.Ascending();
@@ -6506,7 +6522,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
             const size_t p = pairs[idx];
             const size_t lo = bounds[p];
             const size_t mid = bounds[p + step];
-            const size_t hi = bounds[std::min(nparts, p + step * 2)];
+            const size_t hi = bounds[std::min(nparts, p + (step * 2))];
             std::inplace_merge(
                 entries.begin() + static_cast<std::ptrdiff_t>(lo),
                 entries.begin() + static_cast<std::ptrdiff_t>(mid),
@@ -6614,7 +6630,9 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
 
     for (size_t v = 0; v < max_slots; ++v) {
       const uint64_t cnt = merged_cnt[v];
-      if (cnt == 0) continue;
+      if (cnt == 0) {
+        continue;
+      }
       if (is_dbl && !std::isfinite(merged_sum_d[v])) {
         return std::optional<Relation>{};
       }
@@ -6623,14 +6641,14 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       key_buf.assign(ref.lit0);
       char digits[16];
       if (width > 0) {
-        uint32_t tmp = static_cast<uint32_t>(v);
+        auto tmp = static_cast<uint32_t>(v);
         for (uint32_t d = width; d-- > 0;) {
           digits[d] = static_cast<char>('0' + (tmp % 10U));
           tmp /= 10U;
         }
         key_buf.append(digits, width);
       } else {
-        uint32_t tmp = static_cast<uint32_t>(v);
+        auto tmp = static_cast<uint32_t>(v);
         char* end = digits + sizeof(digits);
         char* cur = end;
         do {
@@ -6657,7 +6675,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       SurvivorGroupRow row;
       RETURN_IF_FAIL(BuildSurvivorRowFromStates(
           req, fast_order_kind, &kc, &ast, &finished_aggs, &cached_keys, &row));
-      PushChargedSurvivor(&shard_survivors[0], &surv_batch, std::move(row));
+      PushChargedSurvivor(shard_survivors.data(), &surv_batch, std::move(row));
     }
   }
 

@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "common/spill/spill_store.hpp"
 
+#include <array>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -580,12 +581,12 @@ TEST(SpillStoreTest, ExpiredStoreGuardsWriterReaderAndAbortDropSafely) {
   EXPECT_EQ(dangling_writer->Write("more", 4).GetCode(),
             StatusCode::kInvalidArgument);
   EXPECT_EQ(dangling_writer->Flush().GetCode(), StatusCode::kInvalidArgument);
-  char buf[8]{};
+  std::array<char, 8> buf{};
   EXPECT_EQ(dangling_reader->Seek(6), Status::kSuccess);
   EXPECT_EQ(dangling_reader->Seek(20).GetCode(), StatusCode::kInvalidArgument);
-  EXPECT_EQ(dangling_reader->ReadExact(buf, 5), Status::kSuccess);
-  EXPECT_EQ(std::string(buf, 5), "world");
-  EXPECT_EQ(unbuffered_dangling_reader->ReadExact(buf, 6).GetCode(),
+  EXPECT_EQ(dangling_reader->ReadExact(buf.data(), 5), Status::kSuccess);
+  EXPECT_EQ(std::string(buf.data(), 5), "world");
+  EXPECT_EQ(unbuffered_dangling_reader->ReadExact(buf.data(), 6).GetCode(),
             StatusCode::kInvalidArgument);
 
   SpillSegmentReader unopened_expired(nullptr, finished_seg, 0);
@@ -617,21 +618,22 @@ TEST(SpillStoreTest, WriterReaderEdgeCasesAndSeekReadUpTo) {
   EXPECT_EQ(r.TotalSize(), 16U);
   EXPECT_FALSE(r.Eof());
   EXPECT_EQ(r.Remaining(), 16U);
-  char out[16]{};
-  auto up_to = r.ReadUpTo(out, 6);
+  std::array<char, 16> out{};
+  auto up_to = r.ReadUpTo(out.data(), 6);
   ASSERT_TRUE(up_to.HasValue());
   EXPECT_EQ(up_to.Value(), 6U);
-  EXPECT_EQ(std::string(out, 6), "abcdef");
+  EXPECT_EQ(std::string(out.data(), 6), "abcdef");
   ASSERT_EQ(r.Seek(2), Status::kSuccess);
-  ASSERT_EQ(r.ReadExact(out, 4), Status::kSuccess);
-  EXPECT_EQ(std::string(out, 4), "cdef");
+  ASSERT_EQ(r.ReadExact(out.data(), 4), Status::kSuccess);
+  EXPECT_EQ(std::string(out.data(), 4), "cdef");
   ASSERT_EQ(r.Seek(10), Status::kSuccess);
-  EXPECT_EQ(r.ReadExact(out, 8).GetCode(), StatusCode::kInvalidArgument);
-  up_to = r.ReadUpTo(out, 20);
+  EXPECT_EQ(r.ReadExact(out.data(), 8).GetCode(), StatusCode::kInvalidArgument);
+  up_to = r.ReadUpTo(out.data(), 20);
   ASSERT_TRUE(up_to.HasValue());
   EXPECT_EQ(up_to.Value(), 6U);
   EXPECT_TRUE(r.Eof());
-  EXPECT_EQ(store.Read(99999, 0, out, 4).GetCode(), StatusCode::kNotExists);
+  EXPECT_EQ(store.Read(99999, 0, out.data(), 4).GetCode(),
+            StatusCode::kNotExists);
 
   store.Clear();
   EXPECT_EQ(store.Stats().live_segments, 0U);
@@ -692,7 +694,7 @@ TEST(SpillStoreTest, RejectsInvalidArgumentsAndRecoversBlocksOnDrop) {
   });
 
   const char dummy = 'x';
-  char out[16]{};
+  std::array<char, 16> out{};
 
   EXPECT_EQ(store.Append(kInvalidSpillSegmentId, &dummy, 1).GetCode(),
             StatusCode::kInvalidArgument);
@@ -706,12 +708,12 @@ TEST(SpillStoreTest, RejectsInvalidArgumentsAndRecoversBlocksOnDrop) {
   EXPECT_EQ(store.Append(seg1, nullptr, 1).GetCode(),
             StatusCode::kInvalidArgument);
 
-  EXPECT_EQ(store.Read(kInvalidSpillSegmentId, 0, out, 1).GetCode(),
+  EXPECT_EQ(store.Read(kInvalidSpillSegmentId, 0, out.data(), 1).GetCode(),
             StatusCode::kInvalidArgument);
   EXPECT_EQ(store.Read(seg1, 0, nullptr, 0), Status::kSuccess);
   EXPECT_EQ(store.Read(seg1, 0, nullptr, 1).GetCode(),
             StatusCode::kInvalidArgument);
-  EXPECT_EQ(store.Read(seg1, 10, out, 1).GetCode(),
+  EXPECT_EQ(store.Read(seg1, 10, out.data(), 1).GetCode(),
             StatusCode::kInvalidArgument);
 
   std::string one_block(SpillStore::kBlockSize, 'a');

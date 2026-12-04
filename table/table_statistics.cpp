@@ -1122,7 +1122,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
     double fraction = 0.0;
     if (std::isfinite(lower) && std::isfinite(upper) && std::isfinite(target) &&
         upper > lower) {
-      const double raw_fraction =
+      const auto raw_fraction =
           static_cast<double>((target - lower) / (upper - lower));
       if (std::isfinite(raw_fraction)) {
         fraction = std::clamp(raw_fraction, 0.0, 1.0);

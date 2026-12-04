@@ -883,8 +883,8 @@ StatusOr<Relation> Project(TransactionContext& context,
               break;
             }
             const Column& ccol = input.schema.GetColumn(*coff);
-            if (!((ccol.Type() == ValueType::kInt64 && !ccol.IsUnsigned()) ||
-                  ccol.Type() == ValueType::kDate)) {
+            if ((ccol.Type() != ValueType::kInt64 || ccol.IsUnsigned()) &&
+                ccol.Type() != ValueType::kDate) {
               mono_ok = false;
               break;
             }
@@ -1037,7 +1037,9 @@ StatusOr<Relation> Project(TransactionContext& context,
             bool have_prev = false;
             int64_t prev_last = 0;
             for (const auto& ch : chunks) {
-              if (ch.rows == 0) continue;
+              if (ch.rows == 0) {
+                continue;
+              }
               const auto& kc = ch.columns[mono_key_slot];
               if (!kc.is_uniform || kc.has_null) {
                 mono_ok = false;
@@ -1079,16 +1081,22 @@ StatusOr<Relation> Project(TransactionContext& context,
                     ++cnt;
                     break;
                   case MonoAggKind::kMinInt:
-                    if (cnt == 0 || v < val) val = v;
+                    if (cnt == 0 || v < val) {
+                      val = v;
+                    }
                     ++cnt;
                     break;
                   case MonoAggKind::kMaxInt:
-                    if (cnt == 0 || v > val) val = v;
+                    if (cnt == 0 || v > val) {
+                      val = v;
+                    }
                     ++cnt;
                     break;
                   case MonoAggKind::kCountDistinctInt:
                     for (uint8_t i = 0; i < nseen; ++i) {
-                      if (seen[i] == v) return;
+                      if (seen[i] == v) {
+                        return;
+                      }
                     }
                     if (nseen < 8) {
                       seen[nseen++] = v;
@@ -1110,11 +1118,15 @@ StatusOr<Relation> Project(TransactionContext& context,
                     cnt += o.cnt;
                     break;
                   case MonoAggKind::kMinInt:
-                    if (o.cnt > 0 && (cnt == 0 || o.val < val)) val = o.val;
+                    if (o.cnt > 0 && (cnt == 0 || o.val < val)) {
+                      val = o.val;
+                    }
                     cnt += o.cnt;
                     break;
                   case MonoAggKind::kMaxInt:
-                    if (o.cnt > 0 && (cnt == 0 || o.val > val)) val = o.val;
+                    if (o.cnt > 0 && (cnt == 0 || o.val > val)) {
+                      val = o.val;
+                    }
                     cnt += o.cnt;
                     break;
                   case MonoAggKind::kCountDistinctInt:
@@ -1122,7 +1134,9 @@ StatusOr<Relation> Project(TransactionContext& context,
                       Add(kind, o.seen[i]);
                     }
                     if (o.overflow) {
-                      for (int64_t x : *o.overflow) Add(kind, x);
+                      for (int64_t x : *o.overflow) {
+                        Add(kind, x);
+                      }
                     }
                     break;
                 }
@@ -1157,12 +1171,16 @@ StatusOr<Relation> Project(TransactionContext& context,
               for (const HavingCond& hc : hconds) {
                 const auto [v, is_null] =
                     slots[hc.lhs_agg].Finalize(mspecs[hc.lhs_agg].kind);
-                if (is_null) return false;
+                if (is_null) {
+                  return false;
+                }
                 int64_t rhs = hc.rhs_val;
                 if (hc.rhs_agg >= 0) {
                   const auto [rv, rnull] =
                       slots[hc.rhs_agg].Finalize(mspecs[hc.rhs_agg].kind);
-                  if (rnull) return false;
+                  if (rnull) {
+                    return false;
+                  }
                   rhs = rv;
                 }
                 bool pass = false;
@@ -1189,7 +1207,9 @@ StatusOr<Relation> Project(TransactionContext& context,
                     pass = false;
                     break;
                 }
-                if (!pass) return false;
+                if (!pass) {
+                  return false;
+                }
               }
               return true;
             };
@@ -1215,7 +1235,9 @@ StatusOr<Relation> Project(TransactionContext& context,
             auto emit_to_worker = [&](MonoWorker& mw_out, int64_t k,
                                       const std::array<MonoSlot, 4>& slots) {
               ++mw_out.formed_groups;
-              if (!eval_having(slots)) return;
+              if (!eval_having(slots)) {
+                return;
+              }
               for (size_t s = 0; s < nsel; ++s) {
                 if (sel_src[s] < 0) {
                   mw_out.out_ints[s].push_back(k);
@@ -1240,9 +1262,13 @@ StatusOr<Relation> Project(TransactionContext& context,
               OpenGroup cur;
               bool captured_first = false;
               for (size_t ci = cb; ci < ce; ++ci) {
-                if (abort_mono.load(std::memory_order_relaxed)) return;
+                if (abort_mono.load(std::memory_order_relaxed)) {
+                  return;
+                }
                 const auto& ch = chunks[ci];
-                if (ch.rows == 0) continue;
+                if (ch.rows == 0) {
+                  continue;
+                }
                 const auto& kc = ch.columns[mono_key_slot];
                 out.seen_rows += ch.rows;
                 for (size_t r = 0; r < ch.rows; ++r) {
@@ -1303,7 +1329,9 @@ StatusOr<Relation> Project(TransactionContext& context,
               boundary_out.out_nulls.resize(nsel);
               OpenGroup carry;
               auto push_open = [&](OpenGroup& og) {
-                if (!og.active) return;
+                if (!og.active) {
+                  return;
+                }
                 if (!carry.active) {
                   carry = std::move(og);
                   return;
@@ -1340,7 +1368,9 @@ StatusOr<Relation> Project(TransactionContext& context,
 
               auto out_tbl = std::make_shared<ColumnarTable>();
               auto append_worker_chunk = [&](MonoWorker& src) {
-                if (src.out_rows == 0) return;
+                if (src.out_rows == 0) {
+                  return;
+                }
                 ColumnarChunk ch;
                 ch.rows = src.out_rows;
                 ch.columns.resize(nsel);

@@ -22,10 +22,14 @@ inline bool WriteAll(int fd, const void* data, size_t len) {
   while (off < len) {
     ssize_t n = ::send(fd, p + off, len - off, MSG_NOSIGNAL);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        continue;
+      }
       return false;
     }
-    if (n == 0) return false;
+    if (n == 0) {
+      return false;
+    }
     off += static_cast<size_t>(n);
   }
   return true;
@@ -37,10 +41,14 @@ inline bool WriteAllFd(int fd, const void* data, size_t len) {
   while (off < len) {
     ssize_t n = ::write(fd, p + off, len - off);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        continue;
+      }
       return false;
     }
-    if (n == 0) return false;
+    if (n == 0) {
+      return false;
+    }
     off += static_cast<size_t>(n);
   }
   return true;
@@ -52,10 +60,14 @@ inline bool ReadExact(int fd, void* data, size_t len) {
   while (off < len) {
     ssize_t n = ::read(fd, p + off, len - off);
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        continue;
+      }
       return false;
     }
-    if (n == 0) return false;
+    if (n == 0) {
+      return false;
+    }
     off += static_cast<size_t>(n);
   }
   return true;
@@ -82,7 +94,9 @@ inline void AppendStr(std::string& buf, const std::string& s) {
 
 inline bool ReadU32(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
   // Signed compare: an inverted range (p > end) must fail, not wrap.
-  if (end - p < 4) return false;
+  if (end - p < 4) {
+    return false;
+  }
   uint32_t net = 0;
   std::memcpy(&net, p, 4);
   p += 4;
@@ -92,15 +106,21 @@ inline bool ReadU32(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
 
 inline bool ReadI32(const uint8_t*& p, const uint8_t* end, int32_t& out) {
   uint32_t u = 0;
-  if (!ReadU32(p, end, u)) return false;
+  if (!ReadU32(p, end, u)) {
+    return false;
+  }
   out = static_cast<int32_t>(u);
   return true;
 }
 
 inline bool ReadStr(const uint8_t*& p, const uint8_t* end, std::string& out) {
   uint32_t len = 0;
-  if (!ReadU32(p, end, len)) return false;
-  if (end - p < static_cast<std::ptrdiff_t>(len)) return false;
+  if (!ReadU32(p, end, len)) {
+    return false;
+  }
+  if (end - p < static_cast<std::ptrdiff_t>(len)) {
+    return false;
+  }
   out.assign(reinterpret_cast<const char*>(p), len);
   p += len;
   return true;
@@ -112,7 +132,9 @@ inline bool ReadStr(const uint8_t*& p, const uint8_t* end, std::string& out) {
 // early return on mismatch is fine; the byte compare itself must not leak a
 // prefix-match timing signal.
 inline bool SecretEquals(const std::string& a, const std::string& b) {
-  if (a.size() != b.size()) return false;
+  if (a.size() != b.size()) {
+    return false;
+  }
   unsigned diff = 0;
   for (size_t i = 0; i < a.size(); ++i) {
     diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
@@ -138,7 +160,9 @@ inline bool SendFrame(int fd, const std::string& payload,
 
 inline bool RecvFrame(int fd, std::string& payload) {
   uint32_t net_len = 0;
-  if (!ReadExact(fd, &net_len, sizeof(net_len))) return false;
+  if (!ReadExact(fd, &net_len, sizeof(net_len))) {
+    return false;
+  }
   uint32_t len = ntohl(net_len);
   if (len > kMaxFrameBytes) {
     return false;
@@ -154,7 +178,9 @@ inline bool RecvFrame(int fd, std::string& payload) {
   uint32_t remaining = len;
   while (remaining > 0) {
     const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-    if (!ReadExact(fd, chunk, want)) return false;
+    if (!ReadExact(fd, chunk, want)) {
+      return false;
+    }
     payload.append(chunk, want);
     remaining -= static_cast<uint32_t>(want);
   }

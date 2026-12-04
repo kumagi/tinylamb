@@ -613,7 +613,7 @@ TEST_F(LoggerTest, RingPrerollZeroingNeverServesZeroedBytes) {
         worker.join();
       }
     }
-  } tail_guard{stop, tail_scanner};
+  } tail_guard{.stop_flag = stop, .worker = tail_scanner};
   // 1500 rolls keep the race window dense (each record forces a pre-roll
   // with a 2288-byte gap) while holding the unit well under the 60 s
   // budget even when the box is saturated.

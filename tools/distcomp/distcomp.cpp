@@ -18,7 +18,9 @@ namespace {
   std::signal(SIGPIPE, SIG_DFL);
   std::vector<char*> args;
   args.reserve(static_cast<size_t>(argc));
-  for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
+  for (int i = 1; i < argc; ++i) {
+    args.push_back(argv[i]);
+  }
   args.push_back(nullptr);
   ::execvp(args[0], args.data());
   std::perror("execvp");
@@ -35,7 +37,9 @@ int main(int argc, char** argv) {
   }
 
   const char* sock_env = ::tinylamb::platform::GetEnv("DISTCOMP_SOCK");
-  std::string sock_path = (sock_env && *sock_env) ? sock_env : "/tmp/distcomp_coord.sock";
+  std::string sock_path = ((sock_env != nullptr) && (*sock_env != 0))
+                              ? sock_env
+                              : "/tmp/distcomp_coord.sock";
 
   sockaddr_un addr{};
   if (sock_path.size() >= sizeof(addr.sun_path)) {
@@ -46,7 +50,9 @@ int main(int argc, char** argv) {
   std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
 
   int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) ExecLocal(argc, argv);
+  if (fd < 0) {
+    ExecLocal(argc, argv);
+  }
 
   if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     ::close(fd);

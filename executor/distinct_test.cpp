@@ -280,6 +280,7 @@ TEST(DistinctExecutorTest, RespectsQueryMemoryBudgetAndFoldsCaseInsensitive) {
   } guard;
   QueryMemoryBudget::Global().ResetForTest(64);
   std::vector<Row> many_rows;
+  many_rows.reserve(64);
   for (int64_t i = 0; i < 64; ++i) {
     many_rows.push_back(Row({Value(std::string("key_") + std::to_string(i))}));
   }

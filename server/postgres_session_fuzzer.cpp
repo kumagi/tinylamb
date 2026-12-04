@@ -1031,11 +1031,12 @@ bool TryPostgresSession(const uint8_t* data, size_t size, bool verbose) {
       }
       if (!error_seen || !saw_protocol_error || malformed_ready_count != 0 ||
           !conn.IsPeerClosed()) {
-        (void)fprintf(stderr,
-                      "malformed frame contract failed (error=%d, 08P01=%d, "
-                      "ready=%zu, closed=%d)\n",
-                      error_seen, saw_protocol_error, malformed_ready_count,
-                      conn.IsPeerClosed());
+        (void)fprintf(
+            stderr,
+            "malformed frame contract failed (error=%d, 08P01=%d, "
+            "ready=%zu, closed=%d)\n",
+            static_cast<int>(error_seen), static_cast<int>(saw_protocol_error),
+            malformed_ready_count, static_cast<int>(conn.IsPeerClosed()));
         return false;
       }
       conn.Close();

@@ -461,7 +461,7 @@ std::optional<PreparedProbeKeys> TryPrepareProbeKeys(
   }
   const bool bytes_mode = out.mode == JoinHashIndex::KeyMode::kBytes;
   const size_t fixed_bytes =
-      rows.size() * (sizeof(uint8_t) + sizeof(int64_t) + sizeof(uint64_t)) +
+      (rows.size() * (sizeof(uint8_t) + sizeof(int64_t) + sizeof(uint64_t))) +
       (bytes_mode ? (rows.size() + 1) * sizeof(uint32_t) : 0);
   if (!out.charge.TryAdd(fixed_bytes)) {
     return std::nullopt;
@@ -516,10 +516,10 @@ size_t SumRowBytes(const Container& rows) {
 }  // namespace
 
 size_t JoinHashIndex::AllocatedBytes() const {
-  return slots_.capacity() * sizeof(size_t) +
-         slot_int_keys_.capacity() * sizeof(int64_t) +
-         slot_byte_keys_.capacity() * sizeof(std::pair<size_t, size_t>) +
-         entries_.capacity() * sizeof(Entry) + arena_.capacity();
+  return (slots_.capacity() * sizeof(size_t)) +
+         (slot_int_keys_.capacity() * sizeof(int64_t)) +
+         (slot_byte_keys_.capacity() * sizeof(std::pair<size_t, size_t>)) +
+         (entries_.capacity() * sizeof(Entry)) + arena_.capacity();
 }
 
 void JoinHashIndex::SyncCharge() {
@@ -1806,10 +1806,11 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
         const Value& v1 = br.first[rc1];
         const size_t est_bytes =
             (v0.IsNull() && v1.IsNull()) ? 0
-            : v0.IsNull()                ? (2 * EstimateValueBytes(v1) + 96)
+            : v0.IsNull()                ? ((2 * EstimateValueBytes(v1)) + 96)
             : v1.IsNull()
-                ? (2 * EstimateValueBytes(v0) + 96)
-                : (2 * (EstimateValueBytes(v0) + EstimateValueBytes(v1)) + 192);
+                ? ((2 * EstimateValueBytes(v0)) + 96)
+                : ((2 * (EstimateValueBytes(v0) + EstimateValueBytes(v1))) +
+                   192);
         if (est_bytes > 0 && !tuple_anti_charge.TryAdd(est_bytes)) {
           tuple_anti_fit = false;
           break;
@@ -2772,7 +2773,7 @@ bool HashJoin::EmitNextMatch(Row* dst, RowPosition* rp) {
         const uint64_t left_file_bytes = h.left_spills[p].FileBytes();
         const uint64_t right_file_bytes = h.right_spills[p].FileBytes();
         constexpr uint64_t kMaxSizeT = std::numeric_limits<size_t>::max();
-        const size_t est_bytes =
+        const auto est_bytes =
             static_cast<size_t>(left_file_bytes > kMaxSizeT - right_file_bytes
                                     ? kMaxSizeT
                                     : left_file_bytes + right_file_bytes);

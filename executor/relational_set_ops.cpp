@@ -1652,7 +1652,7 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
     std::unordered_map<LeafColKey, bool, LeafColKeyHash> verified_mid_cols;
     auto verify_flat_table_col = [&](const ColumnarTable* tbl,
                                      size_t col) -> bool {
-      const LeafColKey key{tbl, col};
+      const LeafColKey key{.table = tbl, .col = col};
       if (const auto it = verified_leaf_cols.find(key);
           it != verified_leaf_cols.end()) {
         return it->second;
@@ -1711,7 +1711,7 @@ std::vector<uint8_t> ClassifySetMaterializeColumns(
                    sc.gather_index->src_chunks.size() >= ch.rows) {
           const ColumnarTable* mtbl = sc.gather_index->source_table.get();
           const size_t mcol = sc.gather_col;
-          const LeafColKey mkey{mtbl, mcol};
+          const LeafColKey mkey{.table = mtbl, .col = mcol};
           if (const auto mit = verified_mid_cols.find(mkey);
               mit != verified_mid_cols.end()) {
             if (!mit->second) {

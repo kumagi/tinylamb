@@ -63,7 +63,7 @@ TEST(ExecutorDetailDirectPart4Test,
         dst_empty.AppendSubstringFrom(null_src, 0, nullptr, 3, 1, 2, true, 0));
     ColumnarColumn dst_str;
     dst_str.Init(ValueType::kVarChar, false, false, 1);
-    dst_str.strings.push_back("head");
+    dst_str.strings.emplace_back("head");
     EXPECT_TRUE(
         dst_str.AppendSubstringFrom(null_src, 0, nullptr, 2, 1, 2, true, 1));
     EXPECT_TRUE(dst_str.has_null);
@@ -72,9 +72,9 @@ TEST(ExecutorDetailDirectPart4Test,
   {
     ColumnarColumn mixed_src;
     mixed_src.is_uniform = false;
-    mixed_src.fallback.push_back(Value("abcdef"));
-    mixed_src.fallback.push_back(Value());
-    mixed_src.fallback.push_back(Value("あいうえお"));
+    mixed_src.fallback.emplace_back("abcdef");
+    mixed_src.fallback.emplace_back();
+    mixed_src.fallback.emplace_back("あいうえお");
     ColumnarColumn dst;
     EXPECT_TRUE(
         dst.AppendSubstringFrom(mixed_src, 0, nullptr, 3, 2, 2, true, 0));
@@ -83,7 +83,7 @@ TEST(ExecutorDetailDirectPart4Test,
 
     ColumnarColumn bad_src;
     bad_src.is_uniform = false;
-    bad_src.fallback.push_back(Value(int64_t{42}));
+    bad_src.fallback.emplace_back(int64_t{42});
     EXPECT_FALSE(
         dst.AppendSubstringFrom(bad_src, 0, nullptr, 1, 1, 1, true, 3));
   }
@@ -131,7 +131,7 @@ TEST(ExecutorDetailDirectPart4Test,
 
     ColumnarColumn col_mix;
     col_mix.is_uniform = false;
-    col_mix.fallback.push_back(Value(1));
+    col_mix.fallback.emplace_back(1);
     col_mix.AppendConstant(Value(2), 2, &arena, 1);
     EXPECT_EQ(col_mix.fallback.size(), 3U);
   }
@@ -199,8 +199,9 @@ TEST(ExecutorDetailDirectPart4Test, JsonArraysAggAccumulatorAndEvalCoverage) {
   Schema empty_schema("e", {});
   Scope scope{.row = &empty_row, .schema = &empty_schema, .outer = nullptr};
 
-  auto call_fn = [&](std::string name, std::vector<Value> vals) {
+  auto call_fn = [&](std::string name, const std::vector<Value>& vals) {
     std::vector<Expression> args;
+    args.reserve(vals.size());
     for (const Value& v : vals) {
       args.push_back(ConstantValueExp(v));
     }
@@ -212,14 +213,14 @@ TEST(ExecutorDetailDirectPart4Test, JsonArraysAggAccumulatorAndEvalCoverage) {
   // Hit JsonTextToValue ARRAY<...>[...] and nested [...] branches in
   // expression_eval.cpp plus __get_field_safe anonymous & proto-text branches.
   (void)call_fn("get_field",
-                {Value("{\"arr\": \"ARRAY<DATE>[2024-01-01, 2024-02-02]\"}"),
+                {Value(R"({"arr": "ARRAY<DATE>[2024-01-01, 2024-02-02]"})"),
                  Value("arr")});
   (void)call_fn(
       "get_field",
-      {Value("{\"arr\": [1, \"a,b\\\"\", [2, 3], {\"k\": 4}]}"), Value("arr")});
+      {Value(R"({"arr": [1, "a,b\"", [2, 3], {"k": 4}]})"), Value("arr")});
   (void)call_fn("get_field",
-                {Value::Array({Value("{\"a\": \"ARRAY<INT64>[1, 2]\"}"),
-                               Value("{\"a\": \"ARRAY<INT64>[3, 4]\"}")},
+                {Value::Array({Value(R"({"a": "ARRAY<INT64>[1, 2]"})"),
+                               Value(R"({"a": "ARRAY<INT64>[3, 4]"})")},
                               "STRUCT<a ARRAY<INT64>>"),
                  Value("a")});
   EXPECT_EQ(
@@ -337,7 +338,9 @@ TEST(ExecutorDetailDirectPart4Test, OocSorterSpillStorePartitionerAndCodec) {
     size_t read_cnt = 0;
     while (true) {
       ASSIGN_OR_ASSERT_FAIL(bool, got, spill_buf.NextRow(&r, &pos));
-      if (!got) break;
+      if (!got) {
+        break;
+      }
       ++read_cnt;
     }
     EXPECT_EQ(read_cnt, 61U);
@@ -346,7 +349,9 @@ TEST(ExecutorDetailDirectPart4Test, OocSorterSpillStorePartitionerAndCodec) {
     size_t chunk_rows = 0;
     while (true) {
       ASSIGN_OR_ASSERT_FAIL(bool, got, spill_buf.NextChunk(&out_c));
-      if (!got) break;
+      if (!got) {
+        break;
+      }
       chunk_rows += out_c.Size();
     }
     EXPECT_EQ(chunk_rows, 61U);
@@ -386,7 +391,9 @@ TEST(ExecutorDetailDirectPart4Test, OocSorterSpillStorePartitionerAndCodec) {
     size_t total_out = 0;
     while (true) {
       ASSIGN_OR_ASSERT_FAIL(bool, got, sorter.NextChunk(&sorted_chunk, 16));
-      if (!got) break;
+      if (!got) {
+        break;
+      }
       total_out += sorted_chunk.Size();
     }
     EXPECT_EQ(total_out, 120U);
@@ -464,11 +471,13 @@ TEST(ExecutorDetailDirectPart4Test, RowJoinInternalVariantsAndErrorResidual) {
 
   std::vector<Row> small_rows;
   std::vector<Row> big_rows;
+  small_rows.reserve(300);
   for (int64_t i = 0; i < 300; ++i) {
     small_rows.push_back(Row({Value(i % 150), Value(i % 7),
                               Value("k_" + std::to_string(i % 120)),
                               Value(static_cast<double>(i))}));
   }
+  big_rows.reserve(17000);
   for (int64_t i = 0; i < 17000; ++i) {
     big_rows.push_back(Row({Value(i % 220), Value(i % 7),
                             Value("k_" + std::to_string(i % 140)),
@@ -537,10 +546,10 @@ TEST(ExecutorDetailDirectPart4Test, SorterMergeRunHeapAndJsonArrayCoverage) {
   for (size_t i = 0; i < runs.size(); ++i) {
     for (int64_t j = 0; j < 3; ++j) {
       KeyedRow kr;
-      const int64_t k = static_cast<int64_t>(j * 40 + i);
+      const auto k = static_cast<int64_t>((j * 40) + i);
       kr.keys = {Value(k)};
       kr.row = Row({Value(k), Value("v_" + std::to_string(i))});
-      kr.sequence = i * 3 + static_cast<size_t>(j);
+      kr.sequence = (i * 3) + static_cast<size_t>(j);
       ASSERT_SUCCESS(runs[i].Append(EncodeKeyedRunRow(std::move(kr))));
     }
     ASSERT_SUCCESS(runs[i].FinishWriting());
@@ -630,10 +639,10 @@ TEST(ExecutorDetailDirectPart4Test,
     auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
     EXPECT_TRUE(stmt.HasValue());
     auto u = stmt.MoveValue();
-    auto* s = dynamic_cast<SelectStatement*>(u.get());
+    auto s = std::dynamic_pointer_cast<SelectStatement>(
+        std::shared_ptr(std::move(u)));
     EXPECT_NE(s, nullptr);
-    u.release();
-    return std::shared_ptr<SelectStatement>(s);
+    return s;
   };
   auto run_rel = [&](TransactionContext& c, std::string_view sql) {
     RelationalExecutor re(c, parse_select(sql));
@@ -713,7 +722,7 @@ TEST(ExecutorDetailDirectPart4Test,
     for (int64_t i = 0; i < 33600; ++i) {
       const int64_t k = i % 650;
       const int64_t d = 9000 + (i % 700);
-      const double v0 = static_cast<double>(i % 700) * 1.13 + 0.5;
+      const double v0 = (static_cast<double>(i % 700) * 1.13) + 0.5;
       const double v1 = static_cast<double>(i % 50) * 0.01;
       ASSERT_SUCCESS(
           big_fact
@@ -849,7 +858,7 @@ TEST(ExecutorDetailDirectPart4Test,
       c_v.Init(ValueType::kDouble, false, false, 80);
       for (int64_t i = 0; i < 80; ++i) {
         const int64_t k = 79 - i;
-        const double dv = static_cast<double>(i);
+        const auto dv = static_cast<double>(i);
         row_w.AddRow(Row({Value(k), Value(dv)}));
         c_id.ints.push_back(k);
         c_v.doubles.push_back(dv);

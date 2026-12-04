@@ -243,7 +243,7 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
     return false;
   };
   auto parse_fraction_and_tail = [&](bool allow_fraction) -> bool {
-    size_t pos = static_cast<size_t>(consumed);
+    auto pos = static_cast<size_t>(consumed);
     if (allow_fraction && pos < s.size() && s[pos] == '.') {
       size_t end_digits = pos + 1;
       while (end_digits < s.size() && s[end_digits] >= '0' &&
@@ -287,7 +287,7 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
         pos += 3;
       } else if ((s[pos] == '+' || s[pos] == '-') && pos + 3 <= s.size() &&
                  is_digit(s[pos + 1]) && is_digit(s[pos + 2])) {
-        const int tz_h = (s[pos + 1] - '0') * 10 + (s[pos + 2] - '0');
+        const int tz_h = ((s[pos + 1] - '0') * 10) + (s[pos + 2] - '0');
         if (tz_h > 23) {
           return false;
         }
@@ -297,7 +297,7 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
               !is_digit(s[pos + 2])) {
             return false;
           }
-          const int tz_m = (s[pos + 1] - '0') * 10 + (s[pos + 2] - '0');
+          const int tz_m = ((s[pos + 1] - '0') * 10) + (s[pos + 2] - '0');
           if (tz_m > 59) {
             return false;
           }
@@ -307,7 +307,7 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
                 !is_digit(s[pos + 2])) {
               return false;
             }
-            const int tz_s = (s[pos + 1] - '0') * 10 + (s[pos + 2] - '0');
+            const int tz_s = ((s[pos + 1] - '0') * 10) + (s[pos + 2] - '0');
             if (tz_s > 59) {
               return false;
             }
@@ -315,7 +315,7 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
           }
         } else if (pos + 2 <= s.size() && is_digit(s[pos]) &&
                    is_digit(s[pos + 1])) {
-          const int tz_m = (s[pos] - '0') * 10 + (s[pos + 1] - '0');
+          const int tz_m = ((s[pos] - '0') * 10) + (s[pos + 1] - '0');
           if (tz_m > 59) {
             return false;
           }
@@ -682,12 +682,12 @@ const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
         return nullptr;
       }
       uint64_t mag = 0;
-      constexpr uint64_t kMaxPos =
+      constexpr auto kMaxPos =
           static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
       constexpr uint64_t kMaxNeg = kMaxPos + 1;
       const uint64_t limit = neg ? kMaxNeg : kMaxPos;
       while (*rp >= '0' && *rp <= '9') {
-        const uint64_t digit = static_cast<uint64_t>(*rp - '0');
+        const auto digit = static_cast<uint64_t>(*rp - '0');
         if (mag > (limit - digit) / 10) {
           return nullptr;
         }
@@ -3382,7 +3382,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     } else {
       const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(position);
       if (neg_mag <= s_cps) {
-        const int64_t target_cp = static_cast<int64_t>(s_cps - neg_mag);
+        const auto target_cp = static_cast<int64_t>(s_cps - neg_mag);
         for (int64_t cp = target_cp; cp >= 0; --cp) {
           if (static_cast<size_t>(cp) + t_cps <= s_cps) {
             const size_t b_start = s_offsets[static_cast<size_t>(cp)];
@@ -3451,7 +3451,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
     }
     std::string pad_str;
-    pad_str.reserve(full_repeats * pad.size() + tail.size());
+    pad_str.reserve((full_repeats * pad.size()) + tail.size());
     for (size_t i = 0; i < full_repeats; ++i) {
       pad_str += pad;
     }
@@ -5395,11 +5395,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (fmt.empty()) {
       return Value(std::string{});
     }
-    constexpr size_t kMaxFormatTimeBufSize = 1024 * 1024;
+    constexpr size_t kMaxFormatTimeBufSize = size_t{1024} * 1024;
     size_t buf_size = std::max<size_t>(128, fmt.size() + 64);
-    if (buf_size > kMaxFormatTimeBufSize) {
-      buf_size = kMaxFormatTimeBufSize;
-    }
+    buf_size = std::min(buf_size, kMaxFormatTimeBufSize);
     std::vector<char> buf(buf_size);
     while (true) {
       // %z/%Z render from the struct (UTC here), never the host's zone.
@@ -6372,7 +6370,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       const Value& step = values[2];
       if (step.type == ValueType::kInt64) {
         if (step.IsUnsigned()) {
-          const uint64_t ustep = static_cast<uint64_t>(step.value.int_value);
+          const auto ustep = static_cast<uint64_t>(step.value.int_value);
           if (ustep == 0) {
             return StatusError(StatusCode::kIsInfinity,
                                "Sequence step cannot be 0.");

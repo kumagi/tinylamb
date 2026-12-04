@@ -57,24 +57,33 @@ LogLevel ParseLogLevelEnv() {
     }
     return s;
   }();
-  if (value == "TRACE")
+  if (value == "TRACE") {
     return LogLevel::kTrace;  // NOLINT(readability-braces-around-statements)
-  if (value == "DEBUG")
+  }
+  if (value == "DEBUG") {
     return LogLevel::kDebug;  // NOLINT(readability-braces-around-statements)
-  if (value == "USER")
+  }
+  if (value == "USER") {
     return LogLevel::kUser;  // NOLINT(readability-braces-around-statements)
-  if (value == "INFO")
+  }
+  if (value == "INFO") {
     return LogLevel::kInfo;  // NOLINT(readability-braces-around-statements)
-  if (value == "NOTICE")
+  }
+  if (value == "NOTICE") {
     return LogLevel::kNotice;  // NOLINT(readability-braces-around-statements)
-  if (value == "WARN" || value == "WARNING")
+  }
+  if (value == "WARN" || value == "WARNING") {
     return LogLevel::kWarn;  // NOLINT(readability-braces-around-statements)
-  if (value == "ERROR")
+  }
+  if (value == "ERROR") {
     return LogLevel::kError;  // NOLINT(readability-braces-around-statements)
-  if (value == "ALERT")
+  }
+  if (value == "ALERT") {
     return LogLevel::kAlert;  // NOLINT(readability-braces-around-statements)
-  if (value == "FATAL")
+  }
+  if (value == "FATAL") {
     return LogLevel::kFatal;  // NOLINT(readability-braces-around-statements)
+  }
   return LogLevel::kTrace;
 }
 

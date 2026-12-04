@@ -76,7 +76,9 @@ class ParallelTableScanTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    if (database_) database_->DeleteAll();
+    if (database_) {
+      database_->DeleteAll();
+    }
   }
 
   static constexpr int64_t kRows = 5000;
@@ -149,6 +151,7 @@ TEST_F(ParallelTableScanTest,
   Status error = Status::kSuccess;
   bool applied = false;
   std::vector<Row> expected;
+  expected.reserve(kRows);
   for (int64_t id = 0; id < kRows; id += 8) {
     expected.emplace_back(std::vector<Value>{Value(id + 1), Value("海")});
     expected.emplace_back(std::vector<Value>{Value(id + 7), Value()});
@@ -262,9 +265,10 @@ TEST_F(ParallelTableScanTest, PushedProjectionPreservesNullsAndDeferredRows) {
     const RuntimeFilterGroup* keys;
     const relational_detail::CompiledScanFilter* filter;
   };
-  const std::array cases{ScanCase{"all", nullptr, nullptr},
-                         ScanCase{"selected", keys.get(), nullptr},
-                         ScanCase{"disjunction", nullptr, &disjunction}};
+  const std::array cases{
+      ScanCase{.name = "all", .keys = nullptr, .filter = nullptr},
+      ScanCase{.name = "selected", .keys = keys.get(), .filter = nullptr},
+      ScanCase{.name = "disjunction", .keys = nullptr, .filter = &disjunction}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.name);
     relational_detail::Relation result;
@@ -345,19 +349,27 @@ TEST_F(ParallelColdTlcsScanTest,
     bool (*selects)(int64_t, int64_t);
   };
   const std::array cases{
-      FilterCase{Op::kEquals, 1204,
-                 [](int64_t a, int64_t b) { return a == b; }},
-      FilterCase{Op::kNotEquals, 1204,
-                 [](int64_t a, int64_t b) { return a != b; }},
-      FilterCase{Op::kLessThan, 1204,
-                 [](int64_t a, int64_t b) { return a < b; }},
-      FilterCase{Op::kLessThanEquals, 1204,
-                 [](int64_t a, int64_t b) { return a <= b; }},
-      FilterCase{Op::kGreaterThan, 1204,
-                 [](int64_t a, int64_t b) { return a > b; }},
-      FilterCase{Op::kGreaterThanEquals, 1204,
-                 [](int64_t a, int64_t b) { return a >= b; }},
-      FilterCase{Op::kLessThan, 0, [](int64_t a, int64_t b) { return a < b; }}};
+      FilterCase{.op = Op::kEquals,
+                 .boundary = 1204,
+                 .selects = [](int64_t a, int64_t b) { return a == b; }},
+      FilterCase{.op = Op::kNotEquals,
+                 .boundary = 1204,
+                 .selects = [](int64_t a, int64_t b) { return a != b; }},
+      FilterCase{.op = Op::kLessThan,
+                 .boundary = 1204,
+                 .selects = [](int64_t a, int64_t b) { return a < b; }},
+      FilterCase{.op = Op::kLessThanEquals,
+                 .boundary = 1204,
+                 .selects = [](int64_t a, int64_t b) { return a <= b; }},
+      FilterCase{.op = Op::kGreaterThan,
+                 .boundary = 1204,
+                 .selects = [](int64_t a, int64_t b) { return a > b; }},
+      FilterCase{.op = Op::kGreaterThanEquals,
+                 .boundary = 1204,
+                 .selects = [](int64_t a, int64_t b) { return a >= b; }},
+      FilterCase{.op = Op::kLessThan,
+                 .boundary = 0,
+                 .selects = [](int64_t a, int64_t b) { return a < b; }}};
   for (bool use_tlcs : {true, false}) {
     SCOPED_TRACE(use_tlcs);
     table_->SetBackingTLCSStore(use_tlcs ? backing_ : nullptr);
@@ -428,9 +440,9 @@ TEST_F(ParallelColdTlcsScanTest, ColdTlcsFiltersNullableRuntimeKeys) {
     const RuntimeFilterGroup* keys;
     const relational_detail::CompiledScanFilter* filter;
   };
-  const std::array cases{ScanCase{nullptr, &secondary},
-                         ScanCase{keys.get(), nullptr},
-                         ScanCase{wide_keys.get(), nullptr}};
+  const std::array cases{ScanCase{.keys = nullptr, .filter = &secondary},
+                         ScanCase{.keys = keys.get(), .filter = nullptr},
+                         ScanCase{.keys = wide_keys.get(), .filter = nullptr}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.keys != nullptr);
     SCOPED_TRACE(test.filter != nullptr);
@@ -479,9 +491,9 @@ TEST_F(ParallelTableScanTest,
     return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
                                std::move(b));
   };
-  const auto compare = [](Expression a, BinaryOperation op, Value value) {
-    return BinaryExpressionExp(std::move(a), op,
-                               ConstantValueExp(std::move(value)));
+  const auto compare = [](Expression a, BinaryOperation op,
+                          const Value& value) {
+    return BinaryExpressionExp(std::move(a), op, ConstantValueExp(value));
   };
   const auto early =
       both(compare(id, BinaryOperation::kLessThan, Value(80)),
@@ -661,21 +673,23 @@ class ParallelWideColumnScanTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    if (database_) database_->DeleteAll();
+    if (database_) {
+      database_->DeleteAll();
+    }
   }
 
   static Row InputRow(int64_t id) {
     const int64_t code = id % 512;
     const int64_t phase = (id / 1500) % 3;
     const int64_t offset =
-        phase == 0 ? -10000 : (phase == 1 ? 10000 : id % 3 - 1);
+        phase == 0 ? -10000 : (phase == 1 ? 10000 : (id % 3) - 1);
     return Row({Value(id), Value(id % 7),
                 id % 17 == 0 ? Value()
                              : Value((code < 256 ? "go-" : "stop-") +
                                      std::to_string(code)),
                 id % 11 == 0 ? Value() : Value(static_cast<double>(id) * 0.5),
-                Value(static_cast<double>(id + id % 3 - 1) * 0.5),
-                Value(id * 10), Value(id * 10 + offset)});
+                Value(static_cast<double>(id + (id % 3) - 1) * 0.5),
+                Value(id * 10), Value((id * 10) + offset)});
   }
 
   static constexpr int64_t kRows = 17000;
@@ -727,25 +741,29 @@ TEST_F(ParallelWideColumnScanTest,
     bool (*matches)(int64_t);
   };
   const std::array cases{
-      FilterCase{{go},
-                 false,
-                 [](int64_t id) { return id % 17 != 0 && id % 512 < 256; }},
-      FilterCase{{prefix},
-                 false,
-                 [](int64_t id) {
-                   const int64_t code = id % 512;
-                   return id % 17 != 0 &&
-                          (code == 1 || (code >= 10 && code <= 19) ||
-                           (code >= 100 && code <= 199) || code >= 256);
-                 }},
-      FilterCase{{binary(tag_null, Op::kOr, not_stop)},
-                 false,
-                 [](int64_t id) { return id % 17 == 0 || id % 512 < 256; }},
-      FilterCase{{binary(binary(go, Op::kAnd, key_one), Op::kOr,
-                         binary(prefix, Op::kAnd, key_one))},
-                 false,
-                 [](int64_t id) { return id % 17 != 0 && id % 7 == 1; }},
-      FilterCase{{}, true, [](int64_t id) {
+      FilterCase{
+          .predicates = {go},
+          .prebuilt = false,
+          .matches = [](int64_t id) { return id % 17 != 0 && id % 512 < 256; }},
+      FilterCase{.predicates = {prefix},
+                 .prebuilt = false,
+                 .matches =
+                     [](int64_t id) {
+                       const int64_t code = id % 512;
+                       return id % 17 != 0 &&
+                              (code == 1 || (code >= 10 && code <= 19) ||
+                               (code >= 100 && code <= 199) || code >= 256);
+                     }},
+      FilterCase{
+          .predicates = {binary(tag_null, Op::kOr, not_stop)},
+          .prebuilt = false,
+          .matches = [](int64_t id) { return id % 17 == 0 || id % 512 < 256; }},
+      FilterCase{
+          .predicates = {binary(binary(go, Op::kAnd, key_one), Op::kOr,
+                                binary(prefix, Op::kAnd, key_one))},
+          .prebuilt = false,
+          .matches = [](int64_t id) { return id % 17 != 0 && id % 7 == 1; }},
+      FilterCase{.predicates = {}, .prebuilt = true, .matches = [](int64_t id) {
                    return id % 17 != 0 && (id % 512 == 12 || id % 512 == 370);
                  }}};
   for (const auto& test : cases) {
@@ -790,14 +808,18 @@ TEST_F(ParallelWideColumnScanTest,
     bool (*matches)(double, double);
   };
   const std::array cases{
-      FilterCase{Op::kEquals, [](double a, double b) { return a == b; }},
-      FilterCase{Op::kNotEquals, [](double a, double b) { return a != b; }},
-      FilterCase{Op::kLessThan, [](double a, double b) { return a < b; }},
-      FilterCase{Op::kLessThanEquals,
-                 [](double a, double b) { return a <= b; }},
-      FilterCase{Op::kGreaterThan, [](double a, double b) { return a > b; }},
-      FilterCase{Op::kGreaterThanEquals,
-                 [](double a, double b) { return a >= b; }}};
+      FilterCase{.op = Op::kEquals,
+                 .matches = [](double a, double b) { return a == b; }},
+      FilterCase{.op = Op::kNotEquals,
+                 .matches = [](double a, double b) { return a != b; }},
+      FilterCase{.op = Op::kLessThan,
+                 .matches = [](double a, double b) { return a < b; }},
+      FilterCase{.op = Op::kLessThanEquals,
+                 .matches = [](double a, double b) { return a <= b; }},
+      FilterCase{.op = Op::kGreaterThan,
+                 .matches = [](double a, double b) { return a > b; }},
+      FilterCase{.op = Op::kGreaterThanEquals,
+                 .matches = [](double a, double b) { return a >= b; }}};
   constexpr double boundary = 1555.0;
   for (const auto& test : cases) {
     SCOPED_TRACE(static_cast<int>(test.op));
@@ -812,7 +834,7 @@ TEST_F(ParallelWideColumnScanTest,
       std::vector<Row> expected;
       for (int64_t id = 0; id < kRows; ++id) {
         const auto value = static_cast<double>(id) * 0.5;
-        const auto peer = static_cast<double>(id + id % 3 - 1) * 0.5;
+        const auto peer = static_cast<double>(id + (id % 3) - 1) * 0.5;
         if (id % 11 != 0 &&
             test.matches(value, compare_column ? peer : boundary)) {
           expected.push_back(InputRow(id));
@@ -851,14 +873,18 @@ TEST_F(ParallelWideColumnScanTest, IntegerColumnComparisonsRefineRangeMatches) {
     bool (*matches)(int64_t, int64_t);
   };
   const std::array cases{
-      FilterCase{Op::kEquals, [](int64_t a, int64_t b) { return a == b; }},
-      FilterCase{Op::kNotEquals, [](int64_t a, int64_t b) { return a != b; }},
-      FilterCase{Op::kLessThan, [](int64_t a, int64_t b) { return a < b; }},
-      FilterCase{Op::kLessThanEquals,
-                 [](int64_t a, int64_t b) { return a <= b; }},
-      FilterCase{Op::kGreaterThan, [](int64_t a, int64_t b) { return a > b; }},
-      FilterCase{Op::kGreaterThanEquals,
-                 [](int64_t a, int64_t b) { return a >= b; }}};
+      FilterCase{.op = Op::kEquals,
+                 .matches = [](int64_t a, int64_t b) { return a == b; }},
+      FilterCase{.op = Op::kNotEquals,
+                 .matches = [](int64_t a, int64_t b) { return a != b; }},
+      FilterCase{.op = Op::kLessThan,
+                 .matches = [](int64_t a, int64_t b) { return a < b; }},
+      FilterCase{.op = Op::kLessThanEquals,
+                 .matches = [](int64_t a, int64_t b) { return a <= b; }},
+      FilterCase{.op = Op::kGreaterThan,
+                 .matches = [](int64_t a, int64_t b) { return a > b; }},
+      FilterCase{.op = Op::kGreaterThanEquals,
+                 .matches = [](int64_t a, int64_t b) { return a >= b; }}};
   for (const auto& test : cases) {
     SCOPED_TRACE(static_cast<int>(test.op));
     for (bool bounded : {false, true}) {
@@ -907,6 +933,7 @@ TEST_F(ParallelWideColumnScanTest, RowOutputMergesLargeWorkerShards) {
   relational_detail::Relation result;
   Status error = Status::kSuccess;
   std::vector<Row> expected;
+  expected.reserve(kRows);
   for (int64_t id = 0; id < kRows; ++id) {
     expected.push_back(InputRow(id));
   }
@@ -943,7 +970,7 @@ TEST_P(ParallelPackedExistsTest, MatchesBothKeysAndRejectsNull) {
     ProcessMemoryBudget& pool;
     size_t limit;
     ~RestoreColumnarLimit() { pool.SetColumnarPoolLimitForTest(limit); }
-  } restore{pool, pool.ColumnarPoolLimit()};
+  } restore{.pool = pool, .limit = pool.ColumnarPoolLimit()};
   const bool use_tlcs = GetParam() == PackedExistsStorage::kTlcs;
   if (!use_tlcs) {
     pool.SetColumnarPoolLimitForTest(1);
@@ -1261,13 +1288,14 @@ TEST_F(ParallelTableScanTest, ScalarFoldComparisonsMatchRowEvaluator) {
                                   Op::kLessThan,    Op::kLessThanEquals,
                                   Op::kGreaterThan, Op::kGreaterThanEquals};
   struct Domain {
-    const char* name;
+    const char* name{};
     std::array<Value, 3> targets;
   };
   const std::array domains{
-      Domain{"k", {Value(-1), Value(3), Value(8)}},
-      Domain{"score", {Value(-1.0), Value(2.5), Value(6.0)}},
-      Domain{"label", {Value("a"), Value("a海b"), Value("z")}},
+      Domain{.name = "k", .targets = {Value(-1), Value(3), Value(8)}},
+      Domain{.name = "score", .targets = {Value(-1.0), Value(2.5), Value(6.0)}},
+      Domain{.name = "label",
+             .targets = {Value("a"), Value("a海b"), Value("z")}},
   };
   std::vector<Row> rows;
   rows.reserve(kRows);

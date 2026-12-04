@@ -171,7 +171,7 @@ std::string ErrnoMessage(std::string_view operation) {
 
 bool ConstantTimeEquals(std::string_view a, std::string_view b) {
   const size_t max_len = std::max(a.size(), b.size());
-  unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+  auto diff = static_cast<unsigned char>(a.size() != b.size());
   for (size_t i = 0; i < max_len; ++i) {
     const unsigned char ca =
         i < a.size() ? static_cast<unsigned char>(a[i]) : 0U;
@@ -193,7 +193,7 @@ std::string PeerIpKey(platform::SocketFd fd) {
     const auto* in4 = reinterpret_cast<const sockaddr_in*>(&peer);
     if (inet_ntop(AF_INET, static_cast<const void*>(&in4->sin_addr), buf.data(),
                   buf.size()) != nullptr) {
-      return std::string(buf.data());
+      return buf.data();
     }
   } else if (peer.ss_family == AF_INET6) {
     const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&peer);
@@ -212,12 +212,12 @@ std::string PeerIpKey(platform::SocketFd fd) {
       std::memcpy(&v4, raw.data() + 12, sizeof(v4));
       if (inet_ntop(AF_INET, static_cast<const void*>(&v4), buf.data(),
                     buf.size()) != nullptr) {
-        return std::string(buf.data());
+        return buf.data();
       }
     }
     if (inet_ntop(AF_INET6, static_cast<const void*>(&in6->sin6_addr),
                   buf.data(), buf.size()) != nullptr) {
-      return std::string(buf.data());
+      return buf.data();
     }
   }
   return {};
@@ -549,7 +549,7 @@ std::vector<std::string> TokenizeSqlWords(std::string_view sql) {
 struct ParsedTransactionModes {
   bool ok{true};
   bool unsupported{false};
-  std::string unsupported_reason;
+  std::string unsupported_reason{};
   TransactionAccessMode mode{TransactionAccessMode::kDefault};
 };
 
@@ -4900,12 +4900,16 @@ class PostgresServer::
       }
       if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
         i += 2;
-        while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') ++i;
+        while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
+          ++i;
+        }
         continue;
       }
       if (c == '#') {
         ++i;
-        while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') ++i;
+        while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
+          ++i;
+        }
         continue;
       }
       if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
@@ -4948,7 +4952,8 @@ class PostgresServer::
           const size_t close = sql.find(tag, i);
           i = (close == std::string_view::npos) ? sql.size()
                                                 : close + tag.size();
-          tokens.push_back(LockingTokenSpan{start, i, "__lit__"});
+          tokens.push_back(
+              LockingTokenSpan{.start = start, .end = i, .upper = "__lit__"});
           continue;
         }
       }
@@ -4971,7 +4976,8 @@ class PostgresServer::
           }
           ++i;
         }
-        tokens.push_back(LockingTokenSpan{start, i, "__lit__"});
+        tokens.push_back(
+            LockingTokenSpan{.start = start, .end = i, .upper = "__lit__"});
         continue;
       }
       if (std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_') {
@@ -4984,7 +4990,8 @@ class PostgresServer::
               std::toupper(static_cast<unsigned char>(sql[i]))));
           ++i;
         }
-        tokens.push_back(LockingTokenSpan{start, i, std::move(tok)});
+        tokens.push_back(LockingTokenSpan{
+            .start = start, .end = i, .upper = std::move(tok)});
         continue;
       }
       if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
@@ -4993,10 +5000,12 @@ class PostgresServer::
                std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
           ++i;
         }
-        tokens.push_back(LockingTokenSpan{start, i, "__num__"});
+        tokens.push_back(
+            LockingTokenSpan{.start = start, .end = i, .upper = "__num__"});
         continue;
       }
-      tokens.push_back(LockingTokenSpan{i, i + 1, std::string(1, c)});
+      tokens.push_back(LockingTokenSpan{
+          .start = i, .end = i + 1, .upper = std::string(1, c)});
       ++i;
     }
     return tokens;
@@ -5008,7 +5017,9 @@ class PostgresServer::
     // worker.
     const std::vector<LockingTokenSpan> tokens = TokenizeForLockingScan(sql);
     for (size_t t = 0; t + 1 < tokens.size(); ++t) {
-      if (tokens[t].upper != "FOR") continue;
+      if (tokens[t].upper != "FOR") {
+        continue;
+      }
       if (tokens[t + 1].upper == "UPDATE" || tokens[t + 1].upper == "SHARE") {
         return true;
       }
@@ -5031,7 +5042,9 @@ class PostgresServer::
     const std::vector<LockingTokenSpan> tokens = TokenizeForLockingScan(sql);
     std::string out(sql);
     for (size_t t = 0; t + 1 < tokens.size(); ++t) {
-      if (tokens[t].upper != "FOR") continue;
+      if (tokens[t].upper != "FOR") {
+        continue;
+      }
       size_t end_tok = t;
       if (tokens[t + 1].upper == "UPDATE" || tokens[t + 1].upper == "SHARE") {
         end_tok = t + 1;
@@ -5909,8 +5922,10 @@ class PostgresServer::
           } catch (...) {
           }
         }
-      } commit_guard{task.potential_commit, durability_mutex_,
-                     potential_commit_tasks_, durability_ready_};
+      } commit_guard{.active = task.potential_commit,
+                     .mutex = durability_mutex_,
+                     .counter = potential_commit_tasks_,
+                     .ready = durability_ready_};
       try {
         ReadCompletion completion{.client_fd = task.client_fd,
                                   .client_id = task.client_id,

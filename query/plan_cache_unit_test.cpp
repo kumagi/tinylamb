@@ -434,13 +434,13 @@ TEST(PlanCacheToggleInvalidationTest,
   const std::string fp = "SELECT * FROM mem_cache_test";
 
   const PlanMemorySettings settings_a{
-      .process_limit = 64U * 1024U * 1024U,
-      .operator_limit = 8U * 1024U * 1024U,
+      .process_limit = size_t{64} * 1024U * 1024U,
+      .operator_limit = size_t{8} * 1024U * 1024U,
       .always_spill = false,
   };
   const PlanMemorySettings settings_b{
-      .process_limit = 16U * 1024U * 1024U,
-      .operator_limit = 2U * 1024U * 1024U,
+      .process_limit = size_t{16} * 1024U * 1024U,
+      .operator_limit = size_t{2} * 1024U * 1024U,
       .always_spill = true,
   };
 

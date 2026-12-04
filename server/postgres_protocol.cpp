@@ -218,13 +218,13 @@ namespace {
 
 std::string FormatFloat64SqlLiteral(double d) {
   if (std::isnan(d)) {
-    return std::string("CAST('NaN' AS FLOAT64)");
+    return "CAST('NaN' AS FLOAT64)";
   }
   if (d == std::numeric_limits<double>::infinity()) {
-    return std::string("CAST('Infinity' AS FLOAT64)");
+    return "CAST('Infinity' AS FLOAT64)";
   }
   if (d == -std::numeric_limits<double>::infinity()) {
-    return std::string("CAST('-Infinity' AS FLOAT64)");
+    return "CAST('-Infinity' AS FLOAT64)";
   }
   std::string literal = FormatDoubleShortest(d);
   if (literal.find_first_of(".eE") == std::string::npos) {
@@ -295,7 +295,7 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     }
     if (param_oid == 1082 && bytes.size() == 4) {  // date
       ASSIGN_OR_RETURN(uint32_t, u, ReadUint32(bytes, 0));
-      const int32_t pg_days = std::bit_cast<int32_t>(u);
+      const auto pg_days = std::bit_cast<int32_t>(u);
       if (pg_days == std::numeric_limits<int32_t>::max() ||
           pg_days == std::numeric_limits<int32_t>::min()) {
         return StatusError(StatusCode::kInvalidArgument,
@@ -802,7 +802,7 @@ StatusOr<std::string> BindSqlParameters(
     if (ch == '"') {
       if (i + 2 < sql.size() && sql[i + 1] == '"' && sql[i + 2] == '"') {
         triple_quote = '"';
-        out.append("\"\"\"");
+        out.append(R"(""")");
         i += 2;
         continue;
       }

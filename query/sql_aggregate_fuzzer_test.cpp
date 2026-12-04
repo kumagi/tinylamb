@@ -42,7 +42,7 @@ void RunSeededAggregateRange(uint32_t begin_seed, uint32_t end_seed) {
   uint64_t window_queries = 0;
   uint64_t primary_key_group_queries = 0;
   uint64_t skipped = 0;
-  const uint64_t count = static_cast<uint64_t>(end_seed - begin_seed);
+  const auto count = static_cast<uint64_t>(end_seed - begin_seed);
   for (uint32_t seed = begin_seed; seed < end_seed; ++seed) {
     std::mt19937 rng(seed);
     AggStats stats;

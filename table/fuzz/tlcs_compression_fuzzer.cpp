@@ -17,6 +17,7 @@
 //   - Corrupt / truncated / bit-flipped decode resilience (must return false
 //   cleanly)
 
+#include <format>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -128,11 +129,11 @@ void BuildVarCharBlock(Cursor& c, uint32_t n, bool temporal_mode,
   nulls->assign(n, 0);
   // Small dictionary pool so front-coding and phrase tables get rich hits.
   std::array<std::string, 8> pool;
-  for (size_t i = 0; i < pool.size(); ++i) {
+  for (auto& i : pool) {
     const size_t len = c.NextU8() % 24U;
-    pool[i].resize(len);
+    i.resize(len);
     for (size_t j = 0; j < len; ++j) {
-      pool[i][j] = static_cast<char>(32 + (c.NextU8() % 95U));
+      i[j] = static_cast<char>(32 + (c.NextU8() % 95U));
     }
   }
 
@@ -145,16 +146,14 @@ void BuildVarCharBlock(Cursor& c, uint32_t n, bool temporal_mode,
     }
     std::string s;
     if (temporal_mode && (sel & 1U) == 0) {
-      char buf[32];
       const unsigned yr = 1970U + (c.NextU8() % 130U);
       const unsigned mo = 1U + (c.NextU8() % 12U);
       const unsigned dy = 1U + (c.NextU8() % 28U);
       const unsigned hh = c.NextU8() % 24U;
       const unsigned mm = c.NextU8() % 60U;
       const unsigned ss = c.NextU8() % 60U;
-      (void)std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u+00",
-                          yr, mo, dy, hh, mm, ss);
-      s.assign(buf, kTemporalTextAsciiBytes);
+      s = std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}+00", yr, mo, dy, hh,
+                      mm, ss);
     } else if ((sel & 3U) != 3U) {
       s = pool[sel % pool.size()];
       if ((sel & 4U) != 0) {
@@ -269,7 +268,7 @@ void FuzzVarCharCodecs(Cursor& c) {
   // 4. ZstdVarChar + ZstdFrame
   if (HasZstdSupport()) {
     std::vector<uint8_t> encoded;
-    const size_t max_bytes = bytes.size() + static_cast<size_t>(n) * 4U + 64U;
+    const size_t max_bytes = bytes.size() + (static_cast<size_t>(n) * 4U) + 64U;
     if (TryEncodeZstdVarChar(bytes, ends, nulls.data(), n, max_bytes, 1,
                              &encoded)) {
       std::vector<char> dec_bytes;
@@ -334,8 +333,8 @@ void FuzzBitPackedForAndXorDouble(Cursor& c) {
       continue;
     }
     const int64_t delta = static_cast<int64_t>(sel & 0x3FU) * stride;
-    const int64_t v = static_cast<int64_t>(static_cast<uint64_t>(base) +
-                                           static_cast<uint64_t>(delta));
+    const auto v = static_cast<int64_t>(static_cast<uint64_t>(base) +
+                                        static_cast<uint64_t>(delta));
     ints[i] = v;
     min_v = std::min(min_v, v);
     max_v = std::max(max_v, v);
@@ -470,7 +469,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 2 || size > 4096) {
     return 0;
   }
-  tinylamb::fuzz::Cursor c{data, size, 0};
+  tinylamb::fuzz::Cursor c{.data = data, .size = size, .pos = 0};
   const uint8_t mode = c.NextU8() % 4U;
   switch (mode) {
     case 0:

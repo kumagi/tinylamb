@@ -1,4 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <array>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -136,13 +137,10 @@ std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
     return nullptr;
   }
   auto stmt = stmt_or.MoveValue();
-  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  auto sel = std::dynamic_pointer_cast<SelectStatement>(
+      std::shared_ptr(std::move(stmt)));
   EXPECT_NE(sel, nullptr);
-  if (sel == nullptr) {
-    return nullptr;
-  }
-  stmt.release();
-  return std::shared_ptr<SelectStatement>(sel);
+  return sel;
 }
 
 TEST(ExecutorDirectCoverageTest, SimdComparisonKernelCoverage) {
@@ -410,6 +408,7 @@ TEST(ExecutorDirectCoverageTest, DirectTopNParallelAggPdqSortAndApplyCoverage) {
     Schema s("",
              {Column("a", ValueType::kInt64), Column("b", ValueType::kDouble)});
     std::vector<Row> rows;
+    rows.reserve(60);
     for (int i = 0; i < 60; ++i) {
       rows.push_back(
           Row({Value(i + 1), Value(static_cast<double>(i % 10) * 1.5)}));
@@ -575,7 +574,9 @@ TEST(ExecutorDirectCoverageTest, DirectRelationalFastPathsCoverage) {
             "USING LSTABLE");
     std::string dim_sql = "INSERT INTO ls_dim VALUES ";
     for (int i = 1; i <= 40; ++i) {
-      if (i > 1) dim_sql += ", ";
+      if (i > 1) {
+        dim_sql += ", ";
+      }
       dim_sql += "(" + std::to_string(i) + ", '" + (i % 2 == 0 ? "A" : "B") +
                  "', '" + (i % 3 == 0 ? "X" : "Y") + "', " +
                  std::to_string(i % 7) + ")";
@@ -1179,6 +1180,7 @@ TEST(ExecutorDirectCoverageTest, DirectTopNPipelinePlansAndScanCoverage) {
     Schema s("v",
              {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
     std::vector<Row> rows;
+    rows.reserve(40);
     for (int i = 0; i < 40; ++i) {
       rows.push_back(Row({Value(i % 5), Value(i)}));
     }
@@ -1383,13 +1385,13 @@ TEST(ExecutorDirectCoverageTest, DirectPlanEmittersLoweringAndSpillCoverage) {
     std::vector<BitmapIndexRange> ranges;
     BitmapIndexRange r0;
     r0.index = &parts.GetIndex(0);
-    r0.begin_key.emplace_back(Value(int64_t{10}));
-    r0.end_key.emplace_back(Value(int64_t{50}));
+    r0.begin_key.emplace_back(int64_t{10});
+    r0.end_key.emplace_back(int64_t{50});
     ranges.push_back(std::move(r0));
     BitmapIndexRange r1;
     r1.index = &parts.GetIndex(1);
-    r1.begin_key.emplace_back(Value(int64_t{10}));
-    r1.end_key.emplace_back(Value(int64_t{50}));
+    r1.begin_key.emplace_back(int64_t{10});
+    r1.end_key.emplace_back(int64_t{50});
     ranges.push_back(std::move(r1));
 
     // With ParameterSlot that fails rebind (missing bound equality/range) ->
@@ -1453,14 +1455,14 @@ TEST(ExecutorDirectCoverageTest,
   // 1. ColumnVector::AppendBoolBatch (null + unsigned paths).
   {
     ColumnVector bv(ValueType::kNull);
-    const uint8_t bits[8] = {0, 1, 0, 1, 1, 0, 1, 0};
-    bv.AppendBoolBatch(bits, 8);
+    constexpr std::array<uint8_t, 8> bits = {0, 1, 0, 1, 1, 0, 1, 0};
+    bv.AppendBoolBatch(bits.data(), 8);
     EXPECT_EQ(bv.Size(), 8U);
 
     ColumnVector uvec(ValueType::kInt64);
     uvec.SetUnsigned(true);
     uvec.Append(Value(int64_t{1}).WithUnsigned());
-    uvec.AppendBoolBatch(bits, 4);
+    uvec.AppendBoolBatch(bits.data(), 4);
     EXPECT_EQ(uvec.Size(), 5U);
   }
 
@@ -1485,14 +1487,16 @@ TEST(ExecutorDirectCoverageTest,
     {
       std::string sql = "INSERT INTO ls_agg2 VALUES ";
       for (int i = 0; i < 150; ++i) {
-        if (i > 0) sql += ",";
+        if (i > 0) {
+          sql += ",";
+        }
         if (i == 0) {
           sql += "(0, CAST('NaN' AS FLOAT64), 2.5, 10, 'alpha')";
         } else if (i % 15 == 0) {
           sql += "(" + std::to_string(i) + ", NULL, NULL, NULL, NULL)";
         } else {
           sql += "(" + std::to_string(i) + ", " + std::to_string(i * 1.25) +
-                 ", " + std::to_string((i % 7) * 0.5 + 1.0) + ", " +
+                 ", " + std::to_string(((i % 7) * 0.5) + 1.0) + ", " +
                  std::to_string(i * 3) + ", 'tag_" + std::to_string(i % 12) +
                  "')";
         }
@@ -1532,7 +1536,9 @@ TEST(ExecutorDirectCoverageTest,
         }
       }
       for (int i = 70; i < 200; ++i) {
-        if (i > 70) sql_r += ",";
+        if (i > 70) {
+          sql_r += ",";
+        }
         sql_r += "(" + std::to_string(i) + ", " + std::to_string(i * 1.5) +
                  ", 'row_" + std::to_string(i) + "')";
       }
@@ -1925,14 +1931,16 @@ TEST(ExecutorDirectCoverageTest,
 
   // 1. DataChunk / ColumnVector::AppendRange & AppendIntBatch coverage.
   {
-    const uint8_t ones[65] = {1, 0, 1, 0};
+    constexpr std::array<uint8_t, 65> ones = {1, 0, 1, 0};
     ColumnVector c_int(ValueType::kInt64);
     ColumnVector src_int(ValueType::kInt64);
     std::vector<int64_t> ivals(66);
     std::vector<uint8_t> inulls(66, 0);
     inulls[3] = 1;
     inulls[65] = 1;
-    for (size_t i = 0; i < 66; ++i) ivals[i] = static_cast<int64_t>(i);
+    for (size_t i = 0; i < 66; ++i) {
+      ivals[i] = static_cast<int64_t>(i);
+    }
     src_int.AppendIntBatch(ValueType::kInt64, false, ivals.data(),
                            inulls.data(), 66, nullptr);
     c_int.AppendRange(src_int);
@@ -1990,7 +1998,7 @@ TEST(ExecutorDirectCoverageTest,
                        nullptr);
     het.AppendIntBatch(ValueType::kDate, false, ivals.data(), inulls.data(), 2,
                        nullptr);
-    het.AppendBoolBatch(ones, 4);
+    het.AppendBoolBatch(ones.data(), 4);
     EXPECT_EQ(het.Size(), 11U);
   }
 
@@ -2296,7 +2304,9 @@ TEST(ExecutorDirectCoverageTest, QuotientParallelMergeZoneMapFKSpillCoverage) {
 
     std::string csql = "INSERT INTO q2_cust VALUES ";
     for (int i = 1; i <= 30; ++i) {
-      if (i > 1) csql += ",";
+      if (i > 1) {
+        csql += ",";
+      }
       csql += "(" + std::to_string(i) + ", 'Last_" + std::to_string(i % 10) +
               "', 'First_" + std::to_string(i % 6) + "')";
     }
@@ -2482,6 +2492,7 @@ TEST(ExecutorDirectCoverageTest, QuotientParallelMergeZoneMapFKSpillCoverage) {
     const Schema s("ts", {Column("p", ValueType::kInt64),
                           Column("v", ValueType::kVarChar)});
     std::vector<Row> rows;
+    rows.reserve(40);
     for (int i = 0; i < 40; ++i) {
       rows.push_back(
           Row({Value(int64_t{i % 4}), Value("val_" + std::to_string(i))}));
@@ -2544,7 +2555,7 @@ TEST(ExecutorDirectCoverageTest, QuotientParallelMergeZoneMapFKSpillCoverage) {
       SpillableRowPositionList spilled_list;
       for (uint32_t i = 0; i < 800; ++i) {
         EXPECT_EQ(spilled_list.PushBack(
-                      RowPosition(i / 32 + 1, static_cast<slot_t>(i % 32))),
+                      RowPosition((i / 32) + 1, static_cast<slot_t>(i % 32))),
                   Status::kSuccess);
       }
       EXPECT_TRUE(spilled_list.Spilled());

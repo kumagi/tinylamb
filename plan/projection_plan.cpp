@@ -261,19 +261,19 @@ bool ProjectionPlan::IsOrderedBy(
       // Allow ORDER BY referencing an aliased source column (e.g.
       // `SELECT Sc1.c1 AS key ORDER BY Sc1.c1`) or an unprojected,
       // unshadowed source column (e.g. `SELECT c1, c2 ORDER BY c3`).
-      for (size_t i = 0; i < columns_.size(); ++i) {
-        if (!columns_[i].expression ||
-            columns_[i].expression->Type() != TypeTag::kColumnValue) {
+      for (const auto& column : columns_) {
+        if (!column.expression ||
+            column.expression->Type() != TypeTag::kColumnValue) {
           continue;
         }
         const ColumnName& expr_col =
-            columns_[i].expression->AsColumnValue().GetColumnName();
+            column.expression->AsColumnValue().GetColumnName();
         if (column_matches_name(requested, expr_col, true)) {
           if (matched) {
             return false;
           }
           matched = true;
-          translated = columns_[i].expression;
+          translated = column.expression;
         }
       }
     }

@@ -27,7 +27,6 @@
 #include <string>
 
 #ifndef _WIN32
-#include <locale.h>
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
@@ -160,8 +159,8 @@ size_t StrftimeCLocale(char* out, size_t size, const char* format,
   }
 #else
   static const locale_t kCLocale =
-      ::newlocale(LC_ALL_MASK, "C", static_cast<locale_t>(0));
-  if (kCLocale != static_cast<locale_t>(0)) {
+      ::newlocale(LC_ALL_MASK, "C", static_cast<locale_t>(nullptr));
+  if (kCLocale != static_cast<locale_t>(nullptr)) {
     return ::strftime_l(out, size, format, tm, kCLocale);
   }
 #endif

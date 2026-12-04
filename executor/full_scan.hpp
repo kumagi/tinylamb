@@ -96,6 +96,7 @@ class FullScan : public ExecutorBase {
   // Owns the group so the iterator's raw pointer stays valid for its lifetime.
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter_;
   slot_t runtime_filter_column_{0};
+  std::vector<std::shared_ptr<const RuntimeFilterGroup>> extra_runtime_filters_;
   // Owned copy of the schema the projected iterator yields (the table schema
   // when no projection was requested); NextBatch resets chunks to this width.
   Schema output_schema_{Schema("", {})};

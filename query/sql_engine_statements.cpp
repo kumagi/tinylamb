@@ -3545,12 +3545,7 @@ bool ExprContainsQuery(  // NOLINT(misc-no-recursion)
   if (expression->Type() == TypeTag::kQueryExp) {
     return true;
   }
-  for (const Expression& child : ExpressionChildren(expression)) {
-    if (ExprContainsQuery(child)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(ExpressionChildren(expression), ExprContainsQuery);
 }
 
 Schema BuildDmlAliasSchema(const Schema& base, std::string_view alias) {
@@ -3561,7 +3556,7 @@ Schema BuildDmlAliasSchema(const Schema& base, std::string_view alias) {
     cols.emplace_back(ColumnName(std::string(alias), c.Name().name), c.Type(),
                       c.GetConstraint());
   }
-  return Schema(alias, std::move(cols));
+  return {alias, std::move(cols)};
 }
 
 // Locking DML source executor that evaluates predicates and projections through
@@ -4444,7 +4439,7 @@ void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
                              const std::string& lowered_name,
                              std::optional<StoredViewDefinition> prev_entry) {
   auto& hooks = TxnTempViewHooks();
-  const TempViewTxnKey txn_key{&txn, txn.ID()};
+  const TempViewTxnKey txn_key{.txn = &txn, .tid = txn.ID()};
   if (auto tit = hooks.find(txn_key); tit != hooks.end()) {
     if (auto kit = tit->second.find(lowered_name); kit != tit->second.end()) {
       if (!kit->second.expired()) {

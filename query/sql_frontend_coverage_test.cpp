@@ -33,9 +33,7 @@ std::vector<Row> RunSql(SqlEngine* engine, TransactionContext* ctx,
       prepared = engine->Prepare(*ctx, sql);
     }
     if (!prepared.HasValue()) {
-      const std::string last =
-          engine
-              ->LastError();  // NOLINT(performance-unnecessary-copy-initialization)
+      const std::string& last = engine->LastError();
       throw std::runtime_error(
           last.empty() ? "Prepare failed with no diagnostic: " + sql : last);
     }

@@ -549,9 +549,9 @@ namespace tinylamb::benchmark_rematch {
   if (band < 0) {
     return false;
   }
-  const platform::Int128 a128 = static_cast<platform::Int128>(a);
-  const platform::Int128 b128 = static_cast<platform::Int128>(b);
-  const platform::Int128 band128 = static_cast<platform::Int128>(band);
+  const auto a128 = static_cast<platform::Int128>(a);
+  const auto b128 = static_cast<platform::Int128>(b);
+  const auto band128 = static_cast<platform::Int128>(band);
   return a128 >= b128 - band128 && a128 <= b128 + band128;
 }
 

@@ -40,7 +40,7 @@ inline void CountAllocationIfActive() {
 
 }  // namespace
 
-#if defined(__has_feature)
+#ifdef __has_feature
 #define TINYLAMB_HAS_SANITIZER_FEATURE \
   (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
 #else

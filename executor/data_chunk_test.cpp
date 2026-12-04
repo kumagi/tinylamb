@@ -2,8 +2,10 @@
 #include "executor/data_chunk.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -11,6 +13,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/selection.hpp"
 #include "executor/selection_vector.hpp"
 #include "executor/simd_comparison.hpp"
 #include "executor/zone_map.hpp"
@@ -1010,6 +1014,171 @@ TEST(DataChunkTest, AppendStringViewBatchTracksCollation) {
   EXPECT_EQ(vec.ValueAt(0).Collation(), 0U);
   EXPECT_EQ(vec.ValueAt(1).Collation(), 0U);
   EXPECT_EQ(vec.ValueAt(2).Collation(), 2U);
+}
+
+TEST(DataChunkTest, NullableSimdSelectionMatchesScalarAcrossNullRatios) {
+  Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  constexpr size_t kRows = 1024;
+  constexpr int64_t kThreshold = 500;
+  const std::array<BinaryOperation, 6> ops = {
+      BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
+      BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals};
+
+  for (int null_pct : {0, 1, 10, 50, 100}) {
+    DataChunk input(schema, kRows);
+    std::vector<std::optional<int64_t>> expected_k;
+    expected_k.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      const bool is_null =
+          (null_pct == 100) ||
+          (null_pct > 0 && (static_cast<int>(i % 100) < null_pct));
+      const int64_t val = static_cast<int64_t>(i);
+      if (is_null) {
+        input.Append(Row({Value(), Value(val * 2)}));
+        expected_k.push_back(std::nullopt);
+      } else {
+        input.Append(Row({Value(val), Value(val * 2)}));
+        expected_k.push_back(val);
+      }
+    }
+
+    for (BinaryOperation op : ops) {
+      Expression pred = BinaryExpressionExp(
+          ColumnValueExp("k"), op, ConstantValueExp(Value(kThreshold)));
+      Selection sel(pred, schema, nullptr);
+      DataChunk out(schema, kRows);
+      sel.AppendSelected(input, &out);
+
+      std::vector<int64_t> want_rows;
+      for (size_t i = 0; i < kRows; ++i) {
+        if (!expected_k[i].has_value()) {
+          continue;
+        }
+        const int64_t v = *expected_k[i];
+        bool match = false;
+        switch (op) {
+          case BinaryOperation::kEquals:
+            match = (v == kThreshold);
+            break;
+          case BinaryOperation::kNotEquals:
+            match = (v != kThreshold);
+            break;
+          case BinaryOperation::kLessThan:
+            match = (v < kThreshold);
+            break;
+          case BinaryOperation::kLessThanEquals:
+            match = (v <= kThreshold);
+            break;
+          case BinaryOperation::kGreaterThan:
+            match = (v > kThreshold);
+            break;
+          case BinaryOperation::kGreaterThanEquals:
+            match = (v >= kThreshold);
+            break;
+          default:
+            break;
+        }
+        if (match) {
+          want_rows.push_back(v);
+        }
+      }
+
+      ASSERT_EQ(out.Size(), want_rows.size())
+          << "null_pct=" << null_pct << " op=" << static_cast<int>(op);
+      for (size_t i = 0; i < want_rows.size(); ++i) {
+        EXPECT_FALSE(out.ColumnAt(0).IsNull(i));
+        EXPECT_EQ(out.ColumnAt(0).ValueAt(i).AsInt64(), want_rows[i]);
+      }
+      if (null_pct < 100) {
+        EXPECT_EQ(sel.SimdBatches(), 1U)
+            << "Expected nullable SIMD path for null_pct=" << null_pct;
+      }
+    }
+  }
+}
+
+TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedAndSavesWideGather) {
+  std::vector<Column> cols;
+  cols.emplace_back("k", ValueType::kInt64);
+  for (int c = 1; c <= 14; ++c) {
+    cols.emplace_back("pad_" + std::to_string(c), ValueType::kVarChar);
+  }
+  cols.emplace_back("out_v", ValueType::kInt64);
+  Schema wide_schema("wide", std::move(cols));
+  Schema narrow_schema("narrow", {Column("k", ValueType::kInt64),
+                                  Column("out_v", ValueType::kInt64)});
+
+  constexpr size_t kRows = 1024;
+  DataChunk input(wide_schema, kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    std::vector<Value> row;
+    row.reserve(16);
+    if (i % 10 == 0) {
+      row.emplace_back();  // 10% NULLs
+    } else {
+      row.emplace_back(static_cast<int64_t>(i % 100));
+    }
+    for (int c = 1; c <= 14; ++c) {
+      row.emplace_back(std::string("wide_payload_column_") + std::to_string(c) +
+                       "_row_" + std::to_string(i));
+    }
+    row.emplace_back(static_cast<int64_t>(i * 7));
+    input.Append(Row(std::move(row)));
+  }
+
+  std::vector<NamedExpression> proj_exprs = {
+      NamedExpression("k", ColumnValueExp("k")),
+      NamedExpression("out_v", ColumnValueExp("out_v")),
+  };
+  const std::vector<size_t> proj_cols = {0, 15};
+
+  for (int sel_pct : {1, 10, 50, 90}) {
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp("k"), BinaryOperation::kLessThan,
+        ConstantValueExp(Value(static_cast<int64_t>(sel_pct))));
+
+    FilterOp filter_op(pred, wide_schema);
+    ProjectOp project_op(proj_exprs, wide_schema);
+    FusedFilterProjectOp fused_op(pred, proj_exprs, proj_cols, wide_schema,
+                                  narrow_schema);
+
+    DataChunk mid;
+    DataChunk unfused_out;
+    DataChunk fused_out;
+    bool exhausted = false;
+
+    constexpr int kIters = 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+      ASSERT_EQ(filter_op.Process(nullptr, input, &mid, &exhausted),
+                Status::kSuccess);
+      ASSERT_EQ(project_op.Process(nullptr, mid, &unfused_out, &exhausted),
+                Status::kSuccess);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+      ASSERT_EQ(fused_op.Process(nullptr, input, &fused_out, &exhausted),
+                Status::kSuccess);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(fused_out.Size(), unfused_out.Size()) << "sel_pct=" << sel_pct;
+    ASSERT_EQ(fused_out.ColumnCount(), 2U);
+    for (size_t r = 0; r < fused_out.Size(); ++r) {
+      EXPECT_EQ(fused_out.RowAt(r), unfused_out.RowAt(r));
+    }
+    const double unfused_us =
+        std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+    const double fused_us =
+        std::chrono::duration<double, std::micro>(t2 - t1).count() / kIters;
+    std::cerr << "[Step3 WideFilterProject 16->2 cols, 10% NULL, sel="
+              << sel_pct << "%] unfused=" << unfused_us
+              << " us, fused=" << fused_us
+              << " us, speedup=" << (unfused_us / std::max(fused_us, 0.001))
+              << "x\n";
+  }
 }
 
 }  // namespace tinylamb

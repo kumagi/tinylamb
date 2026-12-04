@@ -153,6 +153,43 @@ class ProjectOp final : public PipelineOperator {
   std::unique_ptr<Projection> projection_;
 };
 
+// Fused Selection + pure-column Projection operator: evaluates the predicate
+// over the input chunk and gathers only the projected columns directly into
+// the output chunk, avoiding an intermediate full-width DataChunk copy.
+class FusedFilterProjectOp final : public PipelineOperator {
+ public:
+  FusedFilterProjectOp(Expression predicate,
+                       std::vector<NamedExpression> expressions,
+                       std::vector<size_t> projected_cols, Schema input_schema,
+                       Schema output_schema);
+
+  Status Process(PipelineContext* ctx, const DataChunk& input,
+                 DataChunk* output, bool* exhausted) override;
+  [[nodiscard]] std::string Describe() const override {
+    return "FusedFilterProject";
+  }
+  [[nodiscard]] const Expression& Predicate() const noexcept {
+    return predicate_;
+  }
+  [[nodiscard]] const std::vector<NamedExpression>& Expressions()
+      const noexcept {
+    return expressions_;
+  }
+  [[nodiscard]] const Schema& InputSchema() const noexcept {
+    return input_schema_;
+  }
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  Expression predicate_;
+  std::vector<NamedExpression> expressions_;
+  std::vector<size_t> projected_cols_;
+  Schema input_schema_;
+  Schema output_schema_;
+  std::unique_ptr<Selection> selection_;
+  std::unique_ptr<Projection> projection_;
+};
+
 // Metadata pass-through preserving alias boundaries in EXPLAIN trees.
 // Copies the DataChunk (column buffers and payloads are deep-copied), so it
 // is not zero-copy; the copy is the price of handing downstream stages an

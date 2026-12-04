@@ -969,12 +969,7 @@ bool IsAllUntypedNull(const Expression& expr) {
       if (name != "coalesce" && name != "ifnull" && name != "nullif") {
         return false;
       }
-      for (const auto& arg : call.Args()) {
-        if (!IsAllUntypedNull(arg)) {
-          return false;
-        }
-      }
-      return true;
+      return std::ranges::all_of(call.Args(), IsAllUntypedNull);
     }
     default:
       return false;

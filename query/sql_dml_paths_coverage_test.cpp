@@ -245,7 +245,7 @@ TEST_F(SqlDmlPathsCoverageTest,
         engine.Execute(ctx, "INSERT INTO dt VALUES (1, 'not-a-date')");
     EXPECT_FALSE(res.HasValue());
     EXPECT_EQ(res.GetStatus(), Status::kInvalidArgument);
-    EXPECT_NE(engine.LastError().find("d"), std::string::npos)
+    EXPECT_NE(engine.LastError().find('d'), std::string::npos)
         << engine.LastError();
     ASSERT_EQ(ctx.Abort(), Status::kSuccess);
   }
@@ -267,7 +267,7 @@ TEST_F(SqlDmlPathsCoverageTest,
         engine.Execute(ctx, "INSERT INTO dt VALUES (2, '2026-13-45')");
     EXPECT_FALSE(cached_invalid.HasValue());
     EXPECT_EQ(cached_invalid.GetStatus(), Status::kInvalidArgument);
-    EXPECT_NE(engine.LastError().find("d"), std::string::npos)
+    EXPECT_NE(engine.LastError().find('d'), std::string::npos)
         << engine.LastError();
     ASSERT_EQ(ctx.Abort(), Status::kSuccess);
   }

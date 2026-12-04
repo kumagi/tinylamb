@@ -171,12 +171,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     auto tbl_res = ctx.GetTable("t");
     assert(tbl_res.HasValue());
     for (int64_t id = 0; id < init_rows; ++id) {
-      const int64_t v = fdp.ConsumeIntegralInRange<int64_t>(-100, 100);
+      const auto v = fdp.ConsumeIntegralInRange<int64_t>(-100, 100);
       const std::string tag = "init" + std::to_string(id);
       auto pos = tbl_res.Value()->Insert(
           ctx.txn_, Row({Value(id), Value(v), Value(std::string(tag))}));
       assert(pos.HasValue());
-      committed[id] = RowEntry{v, tag, pos.Value()};
+      committed[id] = RowEntry{.val = v, .tag = tag, .pos = pos.Value()};
     }
     assert(ctx.PreCommit() == Status::kSuccess);
   }
@@ -201,7 +201,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   const int max_ops = fdp.ConsumeIntegralInRange<int>(1, 36);
   for (int i = 0; i < max_ops && fdp.remaining_bytes() > 0; ++i) {
-    const size_t s = fdp.ConsumeIntegralInRange<size_t>(0, kNumSlots - 1);
+    const auto s = fdp.ConsumeIntegralInRange<size_t>(0, kNumSlots - 1);
     const int op = fdp.ConsumeIntegralInRange<int>(0, 6);
 
     if (op == 0) {
@@ -225,13 +225,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         auto tbl_res = slots[s].ctx->GetTable("t");
         assert(tbl_res.HasValue());
         const int64_t id = next_insert_id++;
-        const int64_t v = fdp.ConsumeIntegralInRange<int64_t>(-500, 500);
+        const auto v = fdp.ConsumeIntegralInRange<int64_t>(-500, 500);
         const std::string tag = fdp.ConsumeRandomLengthString(10);
         auto pos = tbl_res.Value()->Insert(
             slots[s].ctx->txn_,
             Row({Value(id), Value(v), Value(std::string(tag))}));
         if (pos.HasValue()) {
-          slots[s].staged[id] = RowEntry{v, tag, pos.Value()};
+          slots[s].staged[id] =
+              RowEntry{.val = v, .tag = tag, .pos = pos.Value()};
         }
       }
     } else if (op == 3) {
@@ -251,14 +252,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             // cleanly below.
             auto tbl_res = slots[s].ctx->GetTable("t");
             assert(tbl_res.HasValue());
-            const int64_t new_v =
-                fdp.ConsumeIntegralInRange<int64_t>(-500, 500);
+            const auto new_v = fdp.ConsumeIntegralInRange<int64_t>(-500, 500);
             const std::string new_tag = fdp.ConsumeRandomLengthString(10);
             auto pos = tbl_res.Value()->Update(
                 slots[s].ctx->txn_, it->second.pos,
                 Row({Value(id), Value(new_v), Value(std::string(new_tag))}));
             if (pos.HasValue()) {
-              slots[s].staged[id] = RowEntry{new_v, new_tag, pos.Value()};
+              slots[s].staged[id] =
+                  RowEntry{.val = new_v, .tag = new_tag, .pos = pos.Value()};
             } else {
               // Write-write conflict or stale version: abort cleanly!
               std::ignore = slots[s].ctx->Abort();

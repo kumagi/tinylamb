@@ -64,7 +64,7 @@ TEST(DetailDirectCoverageTest, WindowEvalPrefixAllModesTypesAndHaloCoverage) {
         } else if (i == 11) {
           dv = Value(std::numeric_limits<double>::quiet_NaN());
         } else {
-          dv = Value(static_cast<double>(i) * 1.25 - 10.0);
+          dv = Value((static_cast<double>(i) * 1.25) - 10.0);
         }
         const Value dt =
             (i % 8 == 0) ? Value() : Value::DateFromDays(19000 + (i % 20));

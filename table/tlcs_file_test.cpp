@@ -41,6 +41,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "index/index_schema.hpp"
+#include "query/sql_engine.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
@@ -1944,14 +1945,25 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
     EXPECT_EQ(gather_blk.columns[0].int_cells[1], 17);
     EXPECT_EQ(gather_blk.columns[1].int_cells[1], (17 * 7) ^ 0x5555);
 
+    EXPECT_TRUE(tlcs->HasResidentMmapForTest());
     EXPECT_GT(tlcs->EvictDecodedCacheForTest(size_t{1} << 40), 0U);
+    EXPECT_FALSE(tlcs->HasResidentMmapForTest());
+
+    budget.SetTestAlwaysSpill(true);
     EXPECT_FALSE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
                                                  &gather_blk));
+    EXPECT_FALSE(tlcs->HasResidentMmapForTest());
+    budget.SetTestAlwaysSpill(false);
 
     TlcsFile::DecodedBlock pread_blk;
     ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, proj, schema, &pread_blk));
     EXPECT_EQ(pread_blk.columns[0].int_cells[17], 17);
     EXPECT_EQ(pread_blk.columns[1].int_cells[500], (500 * 7) ^ 0x5555);
+
+    // Once pressure clears, TryGatherMmapFixedColumns lazily re-maps.
+    ASSERT_TRUE(tlcs->TryGatherMmapFixedColumns(0, proj, sample_rows, schema,
+                                                &gather_blk));
+    EXPECT_TRUE(tlcs->HasResidentMmapForTest());
   }
 
   // When fsize exceeds budget.Limit() / 2, Open skips resident_mmap_ and reads
@@ -2558,7 +2570,7 @@ TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
   std::vector<Row> expected;
   expected.reserve(kRows);
   for (int64_t i = 0; i < kRows; ++i) {
-    Value mono_id(100000 + i * 3);
+    Value mono_id(100000 + (i * 3));
     Value rle_bucket((i / 8) * 17);
     Value sparse_metric = (i % 8 == 0) ? Value(i * 1000) : Value();
     Value dt = Value::DateFromDays(18000 + (i / 4));
@@ -2575,7 +2587,7 @@ TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
     } else if (i % 19 == 0) {
       edge_dbl = Value();
     } else {
-      edge_dbl = Value(static_cast<double>(i) * 1.125 - 500.0);
+      edge_dbl = Value((static_cast<double>(i) * 1.125) - 500.0);
     }
     Value url_path("https://example.org/items/cat_" +
                    std::to_string((i / 4) % 300) + "/id_" + std::to_string(i));
@@ -2881,7 +2893,7 @@ TEST(TlcsFileTest, NonMmapReadsPartialFrozenDictsAndZstdCompressedStreams) {
           Value(i % 5),
           Value("dict_entry_" + std::to_string(i % 6)),
           Value(std::move(long_rep)),
-          Value(static_cast<double>(i) * 0.25 + 1.5),
+          Value((static_cast<double>(i) * 0.25) + 1.5),
           std::move(opt)};
       const Row row(row_vals);
       ASSIGN_OR_ASSERT_FAIL(RowPosition, rp, tbl.Insert(ctx.txn_, row));
@@ -2964,10 +2976,11 @@ TEST(TlcsFileTest,
     first_pid = tbl.FirstPageId();
     for (int64_t r = 0; r < 14; ++r) {
       std::string big(4500, '\0');
-      uint64_t state = static_cast<uint64_t>(r) * 6364136223846793005ULL + 1ULL;
-      for (size_t c = 0; c < big.size(); ++c) {
-        state = state * 2862933555777941757ULL + 3037000493ULL;
-        big[c] = static_cast<char>('a' + ((state >> 24U) % 26U));
+      uint64_t state =
+          (static_cast<uint64_t>(r) * 6364136223846793005ULL) + 1ULL;
+      for (char& c : big) {
+        state = (state * 2862933555777941757ULL) + 3037000493ULL;
+        c = static_cast<char>('a' + ((state >> 24U) % 26U));
       }
       const uint64_t raw_bits =
           0x3ff0000000000000ULL ^
@@ -3173,7 +3186,7 @@ TEST(TlcsFileTest,
       std::string raw_s;
       raw_s.reserve(96);
       for (int k = 0; k < 96; ++k) {
-        const uint64_t h = splitmix(static_cast<uint64_t>(r * 131 + k));
+        const uint64_t h = splitmix(static_cast<uint64_t>((r * 131) + k));
         raw_s.push_back(static_cast<char>(1 + (h % 255)));
       }
       const uint64_t bits =
@@ -3268,6 +3281,448 @@ TEST(TlcsFileTest,
 
   std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
   cleanup->DeleteAll();
+}
+
+TEST(TlcsFileTest, FullPaxRebuildTelemetryTracksColdVsWarmReuse) {
+  const std::string prefix = "tlcs_full_pax_tel_" + RandomString();
+  Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 128;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(static_cast<double>(i)),
+                                    Value("row_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  LSTableStore::ResetFullPaxRebuildTelemetry();
+
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "t"));
+  const std::vector<slot_t> proj = {0, 1};
+  std::shared_ptr<const LSTableStore> store =
+      BuildLSTableStore(rctx.txn_, tbl, &proj);
+  ASSERT_NE(store, nullptr);
+
+  auto cold = store->GetOrBuildFullPaxChunk(schema);
+  ASSERT_NE(cold, nullptr);
+  const auto after_cold = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_EQ(after_cold.rebuild_count, 1U);
+  EXPECT_EQ(after_cold.cache_hit_count, 0U);
+  EXPECT_EQ(after_cold.rebuilt_rows, static_cast<uint64_t>(kRows));
+  EXPECT_GT(after_cold.rebuilt_bytes, 0U);
+
+  auto warm = store->GetOrBuildFullPaxChunk(schema);
+  ASSERT_EQ(warm.get(), cold.get());
+  const auto after_warm = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_EQ(after_warm.rebuild_count, 1U);
+  EXPECT_EQ(after_warm.cache_hit_count, 1U);
+
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
+  const std::string prefix = "tlcs_all68_sql_" + RandomString();
+  constexpr uint32_t kN = 256;
+
+  std::vector<int64_t> mono(kN);
+  std::vector<int64_t> runs(kN);
+  std::vector<int64_t> two_val(kN);
+  std::vector<int64_t> skewed(kN);
+  std::vector<int64_t> lanes(kN);
+  std::vector<int64_t> pla_vals(kN);
+  std::vector<int64_t> mod_vals(kN);
+  std::vector<int64_t> sparse_vals(kN, 0);
+  std::vector<uint8_t> sparse_nulls(kN, 1);
+  std::vector<int64_t> const_vals(kN, 777);
+  std::vector<double> dbl_vals(kN);
+  std::vector<double> sfor_dbl_vals(kN);
+  std::vector<std::string> vc_vals(kN);
+
+  for (uint32_t i = 0; i < kN; ++i) {
+    mono[i] = 1000 + (static_cast<int64_t>(i) * 3);
+    runs[i] = 50 + (static_cast<int64_t>(i / 16) * 7);
+    two_val[i] = (i % 5 == 0) ? 10 : 20;
+    skewed[i] = (i % 17 == 0) ? (200 + static_cast<int64_t>(i % 7)) : 42;
+    lanes[i] = (i % 2 == 0) ? (100 + (static_cast<int64_t>(i / 2) * 5))
+                            : (5000 + (static_cast<int64_t>(i / 2) * 11));
+    pla_vals[i] = (i < kN / 2)
+                      ? (100 + (static_cast<int64_t>(i) * 3))
+                      : (4000 + (static_cast<int64_t>(i - kN / 2) * 11));
+    mod_vals[i] = (7 + (static_cast<int64_t>(i) * 11)) % 53;
+    if (i % 12 == 0) {
+      sparse_vals[i] = 100 + static_cast<int64_t>(i);
+      sparse_nulls[i] = 0;
+    }
+    dbl_vals[i] = static_cast<double>(100 + (i % 97)) / 10.0;
+    sfor_dbl_vals[i] = 1024.0 + static_cast<double>((i / 64) * 64) +
+                       (static_cast<double>(i % 64) * 0.0001);
+    vc_vals[i] = "https://example.org/order_" +
+                 std::to_string(1000 + (i % 120)) + "/item";
+  }
+
+  enum class DistKind : uint8_t {
+    kMono,
+    kConst,
+    kRuns,
+    kTwoVal,
+    kSkewed,
+    kLanes,
+    kPla,
+    kMod,
+    kSparse,
+    kDbl,
+    kSforDbl,
+    kVarChar,
+  };
+  struct SchemeCase {
+    const char* name;
+    PaxChunk::Scheme expected;
+    DistKind dist;
+  };
+  const std::vector<SchemeCase> cases = {
+      {"PLAIN", PaxChunk::Scheme::kPlain, DistKind::kMono},
+      {"CONST", PaxChunk::Scheme::kConst, DistKind::kConst},
+      {"RLE", PaxChunk::Scheme::kRle, DistKind::kRuns},
+      {"FORBP", PaxChunk::Scheme::kForBp, DistKind::kMono},
+      {"DICT", PaxChunk::Scheme::kDict, DistKind::kRuns},
+      {"DELTAFP", PaxChunk::Scheme::kDeltaFp, DistKind::kMono},
+      {"BITMAP", PaxChunk::Scheme::kBitmap, DistKind::kTwoVal},
+      {"XORFOR", PaxChunk::Scheme::kXorFor, DistKind::kDbl},
+      {"BITWEAVE", PaxChunk::Scheme::kBitWeave, DistKind::kMono},
+      {"ELIASFANO", PaxChunk::Scheme::kEliasFano, DistKind::kMono},
+      {"WAVELET", PaxChunk::Scheme::kWavelet, DistKind::kMono},
+      {"DELTAFOR", PaxChunk::Scheme::kDeltaFor, DistKind::kMono},
+      {"DELTABITWEAVE", PaxChunk::Scheme::kDeltaBitweave, DistKind::kMono},
+      {"BYTESLICE", PaxChunk::Scheme::kByteSlice, DistKind::kMono},
+      {"GORILLA", PaxChunk::Scheme::kGorilla, DistKind::kDbl},
+      {"FSST", PaxChunk::Scheme::kFsst, DistKind::kVarChar},
+      {"PFOR", PaxChunk::Scheme::kPfor, DistKind::kMono},
+      {"DDRICE", PaxChunk::Scheme::kDdRice, DistKind::kMono},
+      {"CHIMP", PaxChunk::Scheme::kChimp, DistKind::kDbl},
+      {"DELTAVARINT", PaxChunk::Scheme::kDeltaVarint, DistKind::kMono},
+      {"ALP", PaxChunk::Scheme::kAlp, DistKind::kDbl},
+      {"FRONTCODE", PaxChunk::Scheme::kFrontCode, DistKind::kVarChar},
+      {"OPDICT", PaxChunk::Scheme::kOpDict, DistKind::kRuns},
+      {"RLEDICT", PaxChunk::Scheme::kRleDict, DistKind::kRuns},
+      {"FREQ", PaxChunk::Scheme::kFreq, DistKind::kSkewed},
+      {"RLEX", PaxChunk::Scheme::kRleX, DistKind::kRuns},
+      {"DICTX", PaxChunk::Scheme::kDictX, DistKind::kRuns},
+      {"ARITH", PaxChunk::Scheme::kArith, DistKind::kMono},
+      {"SPARSE", PaxChunk::Scheme::kSparse, DistKind::kSparse},
+      {"ANSFOR", PaxChunk::Scheme::kAnsFor, DistKind::kMono},
+      {"OPRLE", PaxChunk::Scheme::kOpRle, DistKind::kRuns},
+      {"XORFORC", PaxChunk::Scheme::kXorForC, DistKind::kDbl},
+      {"GORILLAC", PaxChunk::Scheme::kGorillaC, DistKind::kDbl},
+      {"CHIMPC", PaxChunk::Scheme::kChimpC, DistKind::kDbl},
+      {"PBITS", PaxChunk::Scheme::kPBitS, DistKind::kMono},
+      {"INTERP", PaxChunk::Scheme::kInterp, DistKind::kMono},
+      {"RLEBP", PaxChunk::Scheme::kRleBp, DistKind::kRuns},
+      {"WAVELETR", PaxChunk::Scheme::kWaveletR, DistKind::kMono},
+      {"DELTAPFOR", PaxChunk::Scheme::kDeltaPfor, DistKind::kMono},
+      {"QPP", PaxChunk::Scheme::kQpp, DistKind::kMono},
+      {"BP128", PaxChunk::Scheme::kBp128, DistKind::kMono},
+      {"RLE8", PaxChunk::Scheme::kRle8, DistKind::kRuns},
+      {"RLEDELTA", PaxChunk::Scheme::kRleDelta, DistKind::kMono},
+      {"CHIMP128", PaxChunk::Scheme::kChimp128, DistKind::kDbl},
+      {"ALPRDTANS", PaxChunk::Scheme::kAlpRdTans, DistKind::kDbl},
+      {"PATAS", PaxChunk::Scheme::kPatas, DistKind::kDbl},
+      {"WAH", PaxChunk::Scheme::kWah, DistKind::kTwoVal},
+      {"PLA", PaxChunk::Scheme::kPla, DistKind::kPla},
+      {"SIMPLE8B", PaxChunk::Scheme::kSimple8b, DistKind::kMono},
+      {"RLEIDX", PaxChunk::Scheme::kRleIdx, DistKind::kRuns},
+      {"STREAMVBYTE", PaxChunk::Scheme::kStreamVByte, DistKind::kMono},
+      {"HUFFDICT", PaxChunk::Scheme::kHuffDict, DistKind::kRuns},
+      {"D2PFOR", PaxChunk::Scheme::kD2Pfor, DistKind::kMono},
+      {"SIMDFOR", PaxChunk::Scheme::kSimdFor, DistKind::kMono},
+      {"DELTASIMD", PaxChunk::Scheme::kDeltaSimd, DistKind::kMono},
+      {"TOPK", PaxChunk::Scheme::kTopk, DistKind::kSkewed},
+      {"S4", PaxChunk::Scheme::kS4, DistKind::kMono},
+      {"SFOR", PaxChunk::Scheme::kSfor, DistKind::kSforDbl},
+      {"MOD", PaxChunk::Scheme::kMod, DistKind::kMod},
+      {"TILEDICT", PaxChunk::Scheme::kTileDict, DistKind::kRuns},
+      {"EXPFOR", PaxChunk::Scheme::kExpFor, DistKind::kDbl},
+      {"SORTDICT", PaxChunk::Scheme::kSortDict, DistKind::kMono},
+      {"LANES", PaxChunk::Scheme::kLane, DistKind::kLanes},
+      {"POSTINGS", PaxChunk::Scheme::kPostings, DistKind::kSkewed},
+      {"TEMPLATE", PaxChunk::Scheme::kTemplate, DistKind::kVarChar},
+      {"DSTREAM", PaxChunk::Scheme::kDStream, DistKind::kVarChar},
+      {"FASTPFOR", PaxChunk::Scheme::kFastPfor, DistKind::kMono},
+      {"DELTAFASTPFOR", PaxChunk::Scheme::kDeltaFastPfor, DistKind::kMono},
+  };
+  ASSERT_EQ(cases.size(), kPaxSchemeCount);
+
+  struct ExpectedSql {
+    std::string table_name;
+    std::string sql;
+    int64_t expected_count{0};
+    bool check_int_sum{false};
+    int64_t expected_int_sum{0};
+    bool check_dbl_sum{false};
+    double expected_dbl_sum{0.0};
+  };
+  std::vector<ExpectedSql> sql_checks;
+  sql_checks.reserve(cases.size());
+
+  auto verify_stored_scheme = [](Database& db_ref, const std::string& tname,
+                                 const char* scheme_name,
+                                 PaxChunk::Scheme expected_scheme) {
+    TransactionContext rctx = db_ref.BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_ref.GetTable(rctx, tname));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr) << "scheme=" << scheme_name;
+    ASSERT_GT(tlcs->BlockCount(), 0U) << "scheme=" << scheme_name;
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(rctx.txn_, tbl);
+    ASSERT_NE(store, nullptr) << "scheme=" << scheme_name;
+    ASSERT_FALSE(store->blocks.empty()) << "scheme=" << scheme_name;
+    const LSTableColumnBlock& cb = store->blocks[0].columns[0];
+    PaxNativeBlock decoded;
+    if (!cb.pax_native_bytes.empty()) {
+      ASSERT_TRUE(DeserializePaxNativeBlock(cb.pax_native_bytes, &decoded))
+          << "scheme=" << scheme_name;
+    } else {
+      ASSERT_NE(cb.pax_native, nullptr) << "scheme=" << scheme_name;
+      decoded = *cb.pax_native;
+    }
+    ASSERT_FALSE(decoded.subs.empty()) << "scheme=" << scheme_name;
+    EXPECT_EQ(decoded.subs[0].scheme, expected_scheme)
+        << "scheme=" << scheme_name
+        << " persisted id=" << static_cast<int>(decoded.subs[0].scheme);
+  };
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    for (const SchemeCase& sc : cases) {
+      const int id = static_cast<int>(sc.expected);
+      const std::string tname = "t_s" + std::to_string(id);
+      const ValueType vt =
+          (sc.dist == DistKind::kDbl || sc.dist == DistKind::kSforDbl)
+              ? ValueType::kDouble
+              : (sc.dist == DistKind::kVarChar ? ValueType::kVarChar
+                                               : ValueType::kInt64);
+      Schema schema(tname, {Column("v", vt)});
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+        for (uint32_t i = 0; i < kN; ++i) {
+          Value v;
+          switch (sc.dist) {
+            case DistKind::kMono:
+              v = Value(mono[i]);
+              break;
+            case DistKind::kConst:
+              v = Value(const_vals[i]);
+              break;
+            case DistKind::kRuns:
+              v = Value(runs[i]);
+              break;
+            case DistKind::kTwoVal:
+              v = Value(two_val[i]);
+              break;
+            case DistKind::kSkewed:
+              v = Value(skewed[i]);
+              break;
+            case DistKind::kLanes:
+              v = Value(lanes[i]);
+              break;
+            case DistKind::kPla:
+              v = Value(pla_vals[i]);
+              break;
+            case DistKind::kMod:
+              v = Value(mod_vals[i]);
+              break;
+            case DistKind::kSparse:
+              v = (sparse_nulls[i] != 0) ? Value() : Value(sparse_vals[i]);
+              break;
+            case DistKind::kDbl:
+              v = Value(dbl_vals[i]);
+              break;
+            case DistKind::kSforDbl:
+              v = Value(sfor_dbl_vals[i]);
+              break;
+            case DistKind::kVarChar:
+              v = Value(std::string(vc_vals[i]));
+              break;
+          }
+          ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({v})).GetStatus());
+        }
+        ASSERT_SUCCESS(ctx.PreCommit());
+      }
+
+      setenv("TINYLAMB_FORCE_SCHEME", sc.name, 1);
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, tname));
+        ASSERT_SUCCESS(ctx.PreCommit());
+      }
+      unsetenv("TINYLAMB_FORCE_SCHEME");
+
+      verify_stored_scheme(*db, tname, sc.name, sc.expected);
+
+      ExpectedSql es;
+      es.table_name = tname;
+      if (vt == ValueType::kInt64) {
+        int64_t lo = 1100;
+        int64_t hi = 1600;
+        const std::vector<int64_t>* src = &mono;
+        bool has_nulls = false;
+        switch (sc.dist) {
+          case DistKind::kConst:
+            lo = 700;
+            hi = 800;
+            src = &const_vals;
+            break;
+          case DistKind::kRuns:
+            lo = 60;
+            hi = 130;
+            src = &runs;
+            break;
+          case DistKind::kTwoVal:
+            lo = 10;
+            hi = 15;
+            src = &two_val;
+            break;
+          case DistKind::kSkewed:
+            lo = 40;
+            hi = 205;
+            src = &skewed;
+            break;
+          case DistKind::kLanes:
+            lo = 150;
+            hi = 5500;
+            src = &lanes;
+            break;
+          case DistKind::kPla:
+            lo = 200;
+            hi = 4500;
+            src = &pla_vals;
+            break;
+          case DistKind::kMod:
+            lo = 10;
+            hi = 35;
+            src = &mod_vals;
+            break;
+          case DistKind::kSparse:
+            lo = 100;
+            hi = 300;
+            src = &sparse_vals;
+            has_nulls = true;
+            break;
+          default:
+            break;
+        }
+        es.check_int_sum = true;
+        for (uint32_t i = 0; i < kN; ++i) {
+          if (has_nulls && sparse_nulls[i] != 0) {
+            continue;
+          }
+          if ((*src)[i] >= lo && (*src)[i] <= hi) {
+            ++es.expected_count;
+            es.expected_int_sum += (*src)[i];
+          }
+        }
+        es.sql = "SELECT COUNT(*), SUM(v) FROM " + tname +
+                 " WHERE v >= " + std::to_string(lo) +
+                 " AND v <= " + std::to_string(hi);
+      } else if (vt == ValueType::kDouble) {
+        const bool is_sfor = (sc.dist == DistKind::kSforDbl);
+        const double lo = is_sfor ? 1080.0 : 12.0;
+        const double hi = is_sfor ? 1220.0 : 16.5;
+        const auto& src = is_sfor ? sfor_dbl_vals : dbl_vals;
+        es.check_dbl_sum = true;
+        for (uint32_t i = 0; i < kN; ++i) {
+          if (src[i] >= lo && src[i] <= hi) {
+            ++es.expected_count;
+            es.expected_dbl_sum += src[i];
+          }
+        }
+        es.sql = "SELECT COUNT(*), SUM(v) FROM " + tname +
+                 " WHERE v >= " + std::to_string(lo) +
+                 " AND v <= " + std::to_string(hi);
+      } else {
+        for (uint32_t i = 0; i < kN; ++i) {
+          if (vc_vals[i] == "https://example.org/order_1005/item" ||
+              vc_vals[i] == "https://example.org/order_1042/item") {
+            ++es.expected_count;
+          }
+        }
+        es.sql = "SELECT COUNT(*) FROM " + tname +
+                 " WHERE v IN ('https://example.org/order_1005/item', "
+                 "'https://example.org/order_1042/item')";
+      }
+      sql_checks.push_back(std::move(es));
+    }
+    ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
+  }
+
+  // Reopen the database and verify persisted real IDs + SQL query parity.
+  std::array<bool, kPaxSchemeCount> reopened_covered{};
+  {
+    std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+    SqlEngine engine(*reopened);
+    for (size_t idx = 0; idx < cases.size(); ++idx) {
+      const SchemeCase& sc = cases[idx];
+      const ExpectedSql& es = sql_checks[idx];
+      verify_stored_scheme(*reopened, es.table_name, sc.name, sc.expected);
+      reopened_covered[static_cast<size_t>(sc.expected)] = true;
+
+      TransactionContext rctx = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, engine.Execute(rctx, es.sql));
+      const std::vector<Row> rows = qr.Collect();
+      ASSERT_SUCCESS(qr.GetStatus()) << "scheme=" << sc.name;
+      ASSERT_EQ(rows.size(), 1U) << "scheme=" << sc.name;
+      EXPECT_EQ(rows[0][0].AsInt64(), es.expected_count)
+          << "scheme=" << sc.name;
+      if (es.check_int_sum) {
+        EXPECT_EQ(rows[0][1].AsInt64(), es.expected_int_sum)
+            << "scheme=" << sc.name;
+      } else if (es.check_dbl_sum) {
+        EXPECT_NEAR(rows[0][1].AsDouble(), es.expected_dbl_sum, 1e-6)
+            << "scheme=" << sc.name;
+      }
+    }
+    reopened->DeleteAll();
+  }
+
+  for (size_t id = 0; id < kPaxSchemeCount; ++id) {
+    EXPECT_TRUE(reopened_covered[id])
+        << "Missing reopened TLCS+SQL coverage for scheme " << id;
+  }
+}
+
+TEST(TlcsFileTest, AdaptiveSchemeSelectionExcludesWaveletR) {
+  constexpr uint32_t kN = 512;
+  std::vector<int64_t> mono(kN);
+  std::vector<int64_t> runs(kN);
+  std::vector<int64_t> skewed(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    mono[i] = 1000 + (static_cast<int64_t>(i) * 3);
+    runs[i] = 50 + (static_cast<int64_t>(i / 16) * 7);
+    skewed[i] = (i % 17 == 0) ? (200 + static_cast<int64_t>(i % 7)) : 42;
+  }
+
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  for (const auto* vals : {&mono, &runs, &skewed}) {
+    const PaxNativeBlock blk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, *vals, {});
+    ASSERT_EQ(blk.subs.size(), 1U);
+    EXPECT_NE(blk.subs[0].scheme, PaxChunk::Scheme::kWaveletR);
+  }
+
+  setenv("TINYLAMB_FORCE_SCHEME", "WAVELETR", 1);
+  const PaxNativeBlock forced_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, mono, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  ASSERT_EQ(forced_blk.subs.size(), 1U);
+  EXPECT_EQ(forced_blk.subs[0].scheme, PaxChunk::Scheme::kWaveletR);
 }
 
 }  // namespace

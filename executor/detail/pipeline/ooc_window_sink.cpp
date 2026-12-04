@@ -3189,9 +3189,7 @@ class SkewCallStream {
       }
       deque_lo_ = keep_lo;
     }
-    if (minmax_hi_pushed_ < deque_lo_) {
-      minmax_hi_pushed_ = deque_lo_;
-    }
+    minmax_hi_pushed_ = std::max(minmax_hi_pushed_, deque_lo_);
     const size_t max_deque_bytes =
         std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
     while (deque_hi_loaded_ <= keep_hi) {
@@ -3217,9 +3215,7 @@ class SkewCallStream {
 
   Status EvalMinMaxWindow(uint64_t target_lo, uint64_t target_hi,
                           Value* val_out) {
-    if (minmax_hi_pushed_ < target_lo) {
-      minmax_hi_pushed_ = target_lo;
-    }
+    minmax_hi_pushed_ = std::max(minmax_hi_pushed_, target_lo);
     while (minmax_hi_pushed_ <= target_hi &&
            minmax_hi_pushed_ < deque_hi_loaded_) {
       const auto d = static_cast<size_t>(minmax_hi_pushed_ - deque_lo_);
@@ -4437,7 +4433,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
         *dst = std::move(*cur);
       }
     }
-  } stage0_guard{&stage0_sorter_, &cur_sorter, &restore_stage0_on_exit};
+  } stage0_guard{.dst = &stage0_sorter_,
+                 .cur = &cur_sorter,
+                 .active = &restore_stage0_on_exit};
   if (cur_sorter->Spilled()) {
     runtime_spilled_->store(true, std::memory_order_relaxed);
   }

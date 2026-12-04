@@ -385,8 +385,8 @@ struct MemoryGrantTracker {
 // one NULL-padded output row instead of zero), so the output reservation upper
 // bound is `probe_rows` in both modes.
 [[nodiscard]] constexpr size_t ReserveUniqueJoinOutputRows(
-    size_t probe_rows, bool is_left_outer) noexcept {
-  return is_left_outer ? probe_rows : probe_rows;
+    size_t probe_rows, bool /*is_left_outer*/) noexcept {
+  return probe_rows;
 }
 
 [[nodiscard]] constexpr size_t BoundedMergeFanIn(size_t budget_bytes,

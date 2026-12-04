@@ -1459,9 +1459,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       return std::optional<Relation>{};
     }
     const Schema& ret_schema = tables[*ret_idx]->GetSchema();
-    const size_t ret_k1_pos = static_cast<size_t>(std::distance(
+    const auto ret_k1_pos = static_cast<size_t>(std::distance(
         ret_cols.begin(), std::ranges::find(ret_cols, ret_k1_slot)));
-    const size_t ret_k2_pos = static_cast<size_t>(std::distance(
+    const auto ret_k2_pos = static_cast<size_t>(std::distance(
         ret_cols.begin(), std::ranges::find(ret_cols, ret_k2_slot)));
     const size_t r_blocks =
         ret_use_tlcs ? ret_tlcs->BlockCount() : ret_store->blocks.size();
@@ -1620,9 +1620,9 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       const uint64_t total_bits = ispan * wspan;
       iw_bitset.assign(static_cast<size_t>((total_bits + 63ULL) >> 6U), 0ULL);
       for (const LiveSale& ls : live_sales) {
-        const uint64_t bit = (static_cast<uint64_t>(ls.week_seq) -
-                              static_cast<uint64_t>(live_wk_min)) *
-                                 iw_item_span +
+        const uint64_t bit = ((static_cast<uint64_t>(ls.week_seq) -
+                               static_cast<uint64_t>(live_wk_min)) *
+                              iw_item_span) +
                              (static_cast<uint64_t>(ls.item_sk) -
                               static_cast<uint64_t>(live_item_min));
         iw_bitset[static_cast<size_t>(bit >> 6U)] |= uint64_t{1} << (bit & 63U);
@@ -1732,7 +1732,7 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
       if (ioff >= iw_item_span || woff >= iw_wk_span) {
         return;
       }
-      const uint64_t bit = woff * iw_item_span + ioff;
+      const uint64_t bit = (woff * iw_item_span) + ioff;
       if (((iw_bitset[static_cast<size_t>(bit >> 6U)] >> (bit & 63U)) &
            uint64_t{1}) == 0) {
         return;
@@ -1945,37 +1945,144 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
   // Step 5: Merge across workers and finalize by (i_item_desc,
   // w_warehouse_name, d1_week_seq) to handle any duplicate item descriptions or
   // warehouse names.
-  struct OutGroupKey {
-    Value item_desc;
-    Value wh_name;
-    int64_t week_seq{0};
-    bool operator==(const OutGroupKey& o) const {
-      return week_seq == o.week_seq && item_desc == o.item_desc &&
-             wh_name == o.wh_name;
-    }
-  };
-  struct OutGroupKeyHash {
-    size_t operator()(const OutGroupKey& k) const noexcept {
-      size_t h = std::hash<Value>{}(k.item_desc);
-      h ^= std::hash<Value>{}(k.wh_name) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      h ^= std::hash<int64_t>{}(k.week_seq) + 0x9e3779b9 + (h << 6) + (h >> 2);
-      return h;
-    }
-  };
-  // Merge packed worker maps into worker 0 first so item/warehouse lookups
-  // and OutGroupKey hashing happen once per distinct (item_sk, wh_sk,
-  // week_seq).
-  bool merge_ok = true;
-  for (size_t wi = 1; wi < worker_groups.size(); ++wi) {
-    worker_groups[wi].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
-      if (!merge_ok) {
+  // Merge packed worker maps into worker 0 via parallel tree reduction so
+  // item/warehouse lookups and OutGroupKey hashing happen once per distinct
+  // (item_sk, wh_sk, week_seq).
+  std::atomic<bool> merge_ok{true};
+  for (size_t stride = 1; stride < worker_groups.size(); stride <<= 1U) {
+    const size_t pairs =
+        (worker_groups.size() + (stride << 1U) - 1) / (stride << 1U);
+    auto merge_pair = [&](size_t p) {
+      const size_t dst_w = p * (stride << 1U);
+      const size_t src_w = dst_w + stride;
+      if (src_w >= worker_groups.size() ||
+          !merge_ok.load(std::memory_order_relaxed)) {
         return;
       }
+      worker_groups[src_w].packed.ForEach(
+          [&](int64_t pk, const GroupCounts& gc) {
+            if (!merge_ok.load(std::memory_order_relaxed)) {
+              return;
+            }
+            bool inserted = false;
+            GroupCounts* dst = worker_groups[dst_w].packed.TryEmplaceCharged(
+                pk, worker_charges[dst_w], &inserted);
+            if (dst == nullptr) {
+              merge_ok.store(false, std::memory_order_relaxed);
+              return;
+            }
+            if (inserted) {
+              *dst = gc;
+            } else {
+              dst->no_promo += gc.no_promo;
+              dst->promo += gc.promo;
+              dst->total += gc.total;
+            }
+          });
+      const size_t freed_bytes = worker_groups[src_w].packed.AllocatedBytes();
+      worker_groups[src_w].packed = FlatIntKeyMap<GroupCounts>{};
+      worker_charges[src_w].Release(freed_bytes);
+    };
+    if (pairs > 1) {
+      if (RunParallelTasks(pairs, merge_pair) != Status::kSuccess) {
+        return std::optional<Relation>{};
+      }
+    } else {
+      merge_pair(0);
+    }
+    if (!merge_ok.load(std::memory_order_relaxed)) {
+      return std::optional<Relation>{};
+    }
+  }
+
+  // Deduplicate item descriptions and warehouse names to dense integer IDs
+  // upfront (O(|item| + |warehouse|)) so final grouping stays on packed integer
+  // keys instead of copying & hashing millions of OutGroupKey Value strings.
+  std::vector<uint32_t> item_row_to_desc(item_rel.rows.size(), 0);
+  std::vector<size_t> desc_to_item_row;
+  desc_to_item_row.reserve(item_rel.rows.size());
+  {
+    std::unordered_map<Value, uint32_t> desc_id_map;
+    desc_id_map.reserve(item_rel.rows.size());
+    for (size_t ir = 0; ir < item_rel.rows.size(); ++ir) {
+      auto [it, ins] =
+          desc_id_map.emplace(item_rel.rows[ir][*i_ds_o],
+                              static_cast<uint32_t>(desc_to_item_row.size()));
+      if (ins) {
+        desc_to_item_row.push_back(ir);
+      }
+      item_row_to_desc[ir] = it->second;
+    }
+  }
+  std::vector<uint32_t> wh_row_to_name(wh_rel.rows.size(), 0);
+  std::vector<size_t> name_to_wh_row;
+  name_to_wh_row.reserve(wh_rel.rows.size());
+  {
+    std::unordered_map<Value, uint32_t> wh_id_map;
+    wh_id_map.reserve(wh_rel.rows.size());
+    for (size_t wr = 0; wr < wh_rel.rows.size(); ++wr) {
+      auto [it, ins] =
+          wh_id_map.emplace(wh_rel.rows[wr][*w_nm_o],
+                            static_cast<uint32_t>(name_to_wh_row.size()));
+      if (ins) {
+        name_to_wh_row.push_back(wr);
+      }
+      wh_row_to_name[wr] = it->second;
+    }
+  }
+
+  bool any_overflow = false;
+  for (const auto& wm : worker_groups) {
+    if (!wm.overflow.empty()) {
+      any_overflow = true;
+      break;
+    }
+  }
+  const bool can_pack_final = !any_overflow &&
+                              desc_to_item_row.size() < (size_t{1} << 24) &&
+                              name_to_wh_row.size() < (size_t{1} << 16);
+
+  // Check if ORDER BY + LIMIT allows a Top-K threshold pre-filter on total_cnt
+  // DESC (col 5 DESC) so we only materialize ~LIMIT rows instead of millions.
+  bool topk_total_desc = false;
+  size_t topk_limit = 0;
+  if (can_pack_final && !statement.OrderBy().empty() && statement.HasLimit() &&
+      statement.Limit() > 0 && statement.Limit() <= 4096) {
+    const auto& term0 = statement.OrderBy()[0];
+    if (term0.expression && term0.expression->Type() == TypeTag::kColumnValue &&
+        !term0.ascending &&
+        AsciiToLower(term0.expression->AsColumnValue().GetColumnName().name) ==
+            AsciiToLower(out_cols[5].Name().name)) {
+      topk_total_desc = true;
+      topk_limit = static_cast<size_t>(statement.Limit());
+    }
+  }
+
+  std::vector<Row> rows;
+  if (can_pack_final && !worker_groups.empty()) {
+    FlatIntKeyMap<GroupCounts> final_packed;
+    QueryMemoryCharge final_packed_charge;
+    bool final_ok = true;
+    worker_groups[0].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
+      if (!final_ok) {
+        return;
+      }
+      const int64_t isk = pk >> 36;
+      const int64_t wsk = (pk >> 20) & 0xFFFF;
+      const int64_t wk = pk & 0xFFFFF;
+      const size_t* ir = item_map.Find(isk);
+      const size_t* wr = wh_map.Find(wsk);
+      if (ir == nullptr || wr == nullptr) {
+        return;
+      }
+      const int64_t fpk = (static_cast<int64_t>(item_row_to_desc[*ir]) << 36) |
+                          (static_cast<int64_t>(wh_row_to_name[*wr]) << 20) |
+                          wk;
       bool inserted = false;
-      GroupCounts* dst = worker_groups[0].packed.TryEmplaceCharged(
-          pk, worker_charges[0], &inserted);
+      GroupCounts* dst =
+          final_packed.TryEmplaceCharged(fpk, final_packed_charge, &inserted);
       if (dst == nullptr) {
-        merge_ok = false;
+        final_ok = false;
         return;
       }
       if (inserted) {
@@ -1986,79 +2093,144 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         dst->total += gc.total;
       }
     });
-    if (!merge_ok) {
+    if (!final_ok) {
       return std::optional<Relation>{};
     }
-    const size_t freed_bytes = worker_groups[wi].packed.AllocatedBytes();
-    worker_groups[wi].packed = FlatIntKeyMap<GroupCounts>{};
-    worker_charges[wi].Release(freed_bytes);
-  }
+    worker_groups.clear();
+    worker_charges.clear();
 
-  std::unordered_map<OutGroupKey, GroupCounts, OutGroupKeyHash> final_groups;
-  QueryMemoryCharge final_groups_charge;
-  auto emit_tri = [&](int64_t item_sk, int64_t wh_sk, int64_t week_seq,
-                      const GroupCounts& gc) -> bool {
-    const size_t* ir = item_map.Find(item_sk);
-    const size_t* wr = wh_map.Find(wh_sk);
-    if (ir == nullptr || wr == nullptr) {
-      return true;
-    }
-    OutGroupKey ok{.item_desc = item_rel.rows[*ir][*i_ds_o],
-                   .wh_name = wh_rel.rows[*wr][*w_nm_o],
-                   .week_seq = week_seq};
-    auto it = final_groups.find(ok);
-    if (it == final_groups.end()) {
-      const size_t entry_bytes = EstimateValueBytes(ok.item_desc) +
-                                 EstimateValueBytes(ok.wh_name) +
-                                 sizeof(int64_t) + sizeof(GroupCounts) + 64;
-      if (!final_groups_charge.TryAdd(entry_bytes)) {
-        return false;
+    int64_t total_threshold = std::numeric_limits<int64_t>::min();
+    if (topk_total_desc && final_packed.Size() > topk_limit) {
+      std::vector<int64_t> min_heap;
+      min_heap.reserve(topk_limit + 1);
+      final_packed.ForEach([&](int64_t, const GroupCounts& gc) {
+        if (min_heap.size() < topk_limit) {
+          min_heap.push_back(gc.total);
+          if (min_heap.size() == topk_limit) {
+            std::make_heap(min_heap.begin(), min_heap.end(),
+                           std::greater<int64_t>{});
+          }
+        } else if (gc.total > min_heap.front()) {
+          std::pop_heap(min_heap.begin(), min_heap.end(),
+                        std::greater<int64_t>{});
+          min_heap.back() = gc.total;
+          std::push_heap(min_heap.begin(), min_heap.end(),
+                         std::greater<int64_t>{});
+        }
+      });
+      if (min_heap.size() == topk_limit) {
+        total_threshold = min_heap.front();
       }
-      it = final_groups.emplace(std::move(ok), GroupCounts{}).first;
     }
-    GroupCounts& dst = it->second;
-    dst.no_promo += gc.no_promo;
-    dst.promo += gc.promo;
-    dst.total += gc.total;
-    return true;
-  };
-  bool final_ok = true;
-  if (!worker_groups.empty()) {
-    worker_groups[0].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
-      if (!final_ok) {
+    rows.reserve(topk_total_desc
+                     ? std::min<size_t>(final_packed.Size(), topk_limit * 4)
+                     : final_packed.Size());
+    final_packed.ForEach([&](int64_t fpk, const GroupCounts& gc) {
+      if (gc.total < total_threshold) {
         return;
       }
-      const int64_t isk = pk >> 36;
-      const int64_t wsk = (pk >> 20) & 0xFFFF;
-      const int64_t wk = pk & 0xFFFFF;
-      if (!emit_tri(isk, wsk, wk, gc)) {
-        final_ok = false;
-      }
+      const auto did = static_cast<size_t>(fpk >> 36);
+      const auto wid = static_cast<size_t>((fpk >> 20) & 0xFFFF);
+      const int64_t wk = fpk & 0xFFFFF;
+      rows.emplace_back(std::vector<Value>{
+          item_rel.rows[desc_to_item_row[did]][*i_ds_o],
+          wh_rel.rows[name_to_wh_row[wid]][*w_nm_o], Value(wk),
+          Value(gc.no_promo), Value(gc.promo), Value(gc.total)});
     });
-  }
-  for (const auto& wm : worker_groups) {
-    if (!final_ok) {
-      break;
+  } else {
+    struct OutGroupKey {
+      Value item_desc;
+      Value wh_name;
+      int64_t week_seq{0};
+      bool operator==(const OutGroupKey& o) const {
+        return week_seq == o.week_seq && item_desc == o.item_desc &&
+               wh_name == o.wh_name;
+      }
+    };
+    struct OutGroupKeyHash {
+      size_t operator()(const OutGroupKey& k) const noexcept {
+        size_t h = std::hash<Value>{}(k.item_desc);
+        h ^= std::hash<Value>{}(k.wh_name) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^=
+            std::hash<int64_t>{}(k.week_seq) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+      }
+    };
+    std::unordered_map<OutGroupKey, GroupCounts, OutGroupKeyHash> final_groups;
+    QueryMemoryCharge final_groups_charge;
+    size_t final_charge_slack = 0;
+    constexpr size_t kFinalChargeBatchBytes = 2ULL << 20;
+    auto emit_tri = [&](int64_t item_sk, int64_t wh_sk, int64_t week_seq,
+                        const GroupCounts& gc) -> bool {
+      const size_t* ir = item_map.Find(item_sk);
+      const size_t* wr = wh_map.Find(wh_sk);
+      if (ir == nullptr || wr == nullptr) {
+        return true;
+      }
+      OutGroupKey ok{.item_desc = item_rel.rows[*ir][*i_ds_o],
+                     .wh_name = wh_rel.rows[*wr][*w_nm_o],
+                     .week_seq = week_seq};
+      auto it = final_groups.find(ok);
+      if (it == final_groups.end()) {
+        const size_t entry_bytes = EstimateValueBytes(ok.item_desc) +
+                                   EstimateValueBytes(ok.wh_name) +
+                                   sizeof(int64_t) + sizeof(GroupCounts) + 64;
+        if (entry_bytes > final_charge_slack) {
+          const size_t batch = std::max(entry_bytes, kFinalChargeBatchBytes);
+          if (final_groups_charge.TryAdd(batch)) {
+            final_charge_slack += batch;
+          } else if (final_groups_charge.TryAdd(entry_bytes)) {
+            final_charge_slack += entry_bytes;
+          } else {
+            return false;
+          }
+        }
+        final_charge_slack -= entry_bytes;
+        it = final_groups.emplace(std::move(ok), GroupCounts{}).first;
+      }
+      GroupCounts& dst = it->second;
+      dst.no_promo += gc.no_promo;
+      dst.promo += gc.promo;
+      dst.total += gc.total;
+      return true;
+    };
+    bool final_ok = true;
+    if (!worker_groups.empty()) {
+      worker_groups[0].packed.ForEach([&](int64_t pk, const GroupCounts& gc) {
+        if (!final_ok) {
+          return;
+        }
+        const int64_t isk = pk >> 36;
+        const int64_t wsk = (pk >> 20) & 0xFFFF;
+        const int64_t wk = pk & 0xFFFFF;
+        if (!emit_tri(isk, wsk, wk, gc)) {
+          final_ok = false;
+        }
+      });
     }
-    for (const auto& [tk, gc] : wm.overflow) {
-      if (!emit_tri(tk.item_sk, tk.wh_sk, tk.week_seq, gc)) {
-        final_ok = false;
+    for (const auto& wm : worker_groups) {
+      if (!final_ok) {
         break;
       }
+      for (const auto& [tk, gc] : wm.overflow) {
+        if (!emit_tri(tk.item_sk, tk.wh_sk, tk.week_seq, gc)) {
+          final_ok = false;
+          break;
+        }
+      }
     }
-  }
-  if (!final_ok) {
-    return std::optional<Relation>{};
-  }
-  worker_groups.clear();
-  worker_charges.clear();
+    if (!final_ok) {
+      return std::optional<Relation>{};
+    }
+    worker_groups.clear();
+    worker_charges.clear();
 
-  std::vector<Row> rows;
-  rows.reserve(final_groups.size());
-  for (const auto& [k, gc] : final_groups) {
-    rows.emplace_back(std::vector<Value>{k.item_desc, k.wh_name,
-                                         Value(k.week_seq), Value(gc.no_promo),
-                                         Value(gc.promo), Value(gc.total)});
+    rows.reserve(final_groups.size());
+    for (const auto& [k, gc] : final_groups) {
+      rows.emplace_back(std::vector<Value>{
+          k.item_desc, k.wh_name, Value(k.week_seq), Value(gc.no_promo),
+          Value(gc.promo), Value(gc.total)});
+    }
   }
 
   // Apply ORDER BY (must reference output columns 0..5) + LIMIT.

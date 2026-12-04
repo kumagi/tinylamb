@@ -57,7 +57,9 @@ class CompactAggregateTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    if (database_) database_->DeleteAll();
+    if (database_) {
+      database_->DeleteAll();
+    }
   }
 
   std::unique_ptr<Database> database_;
@@ -74,8 +76,8 @@ class ResidentAggregateTest : public CompactAggregateTest {
     for (int64_t id = 0; id < kRows; ++id) {
       const int64_t group = id / 32;
       rows_.emplace_back(std::vector<Value>{
-          Value(id), Value(group), Value(id % 8 - 3), Value(id % 4 + 2),
-          Value(static_cast<double>(id % 8 + group % 5) * 0.5),
+          Value(id), Value(group), Value((id % 8) - 3), Value((id % 4) + 2),
+          Value(static_cast<double>((id % 8) + (group % 5)) * 0.5),
           Value(static_cast<double>(id % 4) * 0.125),
           Value(static_cast<double>(id % 2) * 0.25),
           Value(id % 2 == 0 ? "東京" : "north"),
@@ -169,11 +171,27 @@ TEST_F(ResidentAggregateTest, ScalarSumsFoldMultipleNumericShapesTogether) {
     const relational_detail::PrebuiltMembershipPredicate* members;
   };
   const std::array cases{
-      FoldCase{0, 1, 0, kRows, nullptr},    FoldCase{1, 2, 0, kRows, nullptr},
-      FoldCase{2, 3, 0, kRows, nullptr},    FoldCase{0, 1, 0, 81, nullptr},
-      FoldCase{1, 2, 0, 81, nullptr},       FoldCase{2, 3, 0, 81, nullptr},
-      FoldCase{0, 8, 0, kRows, nullptr},    FoldCase{0, 8, 40, 81, nullptr},
-      FoldCase{0, 8, 0, kRows, &membership}};
+      FoldCase{
+          .first = 0, .last = 1, .begin = 0, .end = kRows, .members = nullptr},
+      FoldCase{
+          .first = 1, .last = 2, .begin = 0, .end = kRows, .members = nullptr},
+      FoldCase{
+          .first = 2, .last = 3, .begin = 0, .end = kRows, .members = nullptr},
+      FoldCase{
+          .first = 0, .last = 1, .begin = 0, .end = 81, .members = nullptr},
+      FoldCase{
+          .first = 1, .last = 2, .begin = 0, .end = 81, .members = nullptr},
+      FoldCase{
+          .first = 2, .last = 3, .begin = 0, .end = 81, .members = nullptr},
+      FoldCase{
+          .first = 0, .last = 8, .begin = 0, .end = kRows, .members = nullptr},
+      FoldCase{
+          .first = 0, .last = 8, .begin = 40, .end = 81, .members = nullptr},
+      FoldCase{.first = 0,
+               .last = 8,
+               .begin = 0,
+               .end = kRows,
+               .members = &membership}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.first);
     SCOPED_TRACE(test.last);
@@ -184,7 +202,7 @@ TEST_F(ResidentAggregateTest, ScalarSumsFoldMultipleNumericShapesTogether) {
     for (size_t i = test.first; i < test.last; ++i) {
       auto sum = AggregateExpressionExp(AggregationType::kSum, arguments[i]);
       aggregates.push_back(&sum->AsAggregateExpression());
-      select.push_back({"sum_" + std::to_string(i), std::move(sum)});
+      select.emplace_back("sum_" + std::to_string(i), std::move(sum));
     }
     const SelectStatement stmt(std::move(select), {"resident"}, nullptr, {}, 1);
     std::vector<Expression> predicates;
@@ -210,7 +228,7 @@ TEST_F(ResidentAggregateTest, ScalarSumsFoldMultipleNumericShapesTogether) {
       const double measure = row[8].AsDouble();
       integer[0] += left;
       integer[1] += left * right;
-      integer[2] += left * right + right;
+      integer[2] += (left * right) + right;
       floating[0] += price;
       floating[1] += measure * rate;
       floating[2] += price * (1.0 - rate);
@@ -258,20 +276,30 @@ TEST_F(ResidentAggregateTest, ResidentCountsAndAveragesRespectIntegerBounds) {
     bool (*matches)(int64_t, int64_t);
   };
   const std::array cases{
-      FilterCase{Op::kEquals, 5, [](int64_t a, int64_t b) { return a == b; }},
-      FilterCase{Op::kNotEquals, 5,
-                 [](int64_t a, int64_t b) { return a != b; }},
-      FilterCase{Op::kLessThan, 5, [](int64_t a, int64_t b) { return a < b; }},
-      FilterCase{Op::kLessThanEquals, 5,
-                 [](int64_t a, int64_t b) { return a <= b; }},
-      FilterCase{Op::kGreaterThan, 5,
-                 [](int64_t a, int64_t b) { return a > b; }},
-      FilterCase{Op::kGreaterThanEquals, 5,
-                 [](int64_t a, int64_t b) { return a >= b; }},
-      FilterCase{Op::kLessThan, std::numeric_limits<int64_t>::min(),
-                 [](int64_t a, int64_t b) { return a < b; }},
-      FilterCase{Op::kGreaterThan, std::numeric_limits<int64_t>::max(),
-                 [](int64_t a, int64_t b) { return a > b; }}};
+      FilterCase{.op = Op::kEquals,
+                 .bound = 5,
+                 .matches = [](int64_t a, int64_t b) { return a == b; }},
+      FilterCase{.op = Op::kNotEquals,
+                 .bound = 5,
+                 .matches = [](int64_t a, int64_t b) { return a != b; }},
+      FilterCase{.op = Op::kLessThan,
+                 .bound = 5,
+                 .matches = [](int64_t a, int64_t b) { return a < b; }},
+      FilterCase{.op = Op::kLessThanEquals,
+                 .bound = 5,
+                 .matches = [](int64_t a, int64_t b) { return a <= b; }},
+      FilterCase{.op = Op::kGreaterThan,
+                 .bound = 5,
+                 .matches = [](int64_t a, int64_t b) { return a > b; }},
+      FilterCase{.op = Op::kGreaterThanEquals,
+                 .bound = 5,
+                 .matches = [](int64_t a, int64_t b) { return a >= b; }},
+      FilterCase{.op = Op::kLessThan,
+                 .bound = std::numeric_limits<int64_t>::min(),
+                 .matches = [](int64_t a, int64_t b) { return a < b; }},
+      FilterCase{.op = Op::kGreaterThan,
+                 .bound = std::numeric_limits<int64_t>::max(),
+                 .matches = [](int64_t a, int64_t b) { return a > b; }}};
   const auto id = ColumnValueExp("id");
   for (const auto& test : cases) {
     SCOPED_TRACE(static_cast<int>(test.op));
@@ -288,7 +316,7 @@ TEST_F(ResidentAggregateTest, ResidentCountsAndAveragesRespectIntegerBounds) {
       if (test.matches(row[0].AsInt64(), test.bound)) {
         ++n;
         sum += row[4].AsDouble();
-        n_conjoined += row[2].AsInt64() >= 0;
+        n_conjoined += static_cast<int64_t>(row[2].AsInt64() >= 0);
       }
     }
     const Value mean = n == 0 ? Value() : Value(sum / static_cast<double>(n));
@@ -329,7 +357,7 @@ TEST_F(CompactAggregateTest,
     for (int64_t row = 0; row < kRows; ++row) {
       const int64_t group = row / kRun;
       const double small = static_cast<double>(group % 7) + 0.5;
-      const double wide = static_cast<double>(row) * 0.125 + 0.25;
+      const double wide = (static_cast<double>(row) * 0.125) + 0.25;
       ASSERT_SUCCESS(table.Value()
                          .Insert(writer.txn_,
                                  Row({Value(group), Value(small), Value(wide)}))
@@ -355,14 +383,18 @@ TEST_F(CompactAggregateTest,
     bool (*matches)(double, double);
   };
   const std::array cases{
-      HavingCase{Op::kEquals, [](double a, double b) { return a == b; }},
-      HavingCase{Op::kNotEquals, [](double a, double b) { return a != b; }},
-      HavingCase{Op::kLessThan, [](double a, double b) { return a < b; }},
-      HavingCase{Op::kLessThanEquals,
-                 [](double a, double b) { return a <= b; }},
-      HavingCase{Op::kGreaterThan, [](double a, double b) { return a > b; }},
-      HavingCase{Op::kGreaterThanEquals,
-                 [](double a, double b) { return a >= b; }}};
+      HavingCase{.op = Op::kEquals,
+                 .matches = [](double a, double b) { return a == b; }},
+      HavingCase{.op = Op::kNotEquals,
+                 .matches = [](double a, double b) { return a != b; }},
+      HavingCase{.op = Op::kLessThan,
+                 .matches = [](double a, double b) { return a < b; }},
+      HavingCase{.op = Op::kLessThanEquals,
+                 .matches = [](double a, double b) { return a <= b; }},
+      HavingCase{.op = Op::kGreaterThan,
+                 .matches = [](double a, double b) { return a > b; }},
+      HavingCase{.op = Op::kGreaterThanEquals,
+                 .matches = [](double a, double b) { return a >= b; }}};
   const auto key = ColumnValueExp("k");
   for (const auto& test : cases) {
     SCOPED_TRACE(static_cast<int>(test.op));
@@ -422,7 +454,7 @@ TEST_F(CompactAggregateTest,
     for (int64_t i = 0; i < 512; ++i) {
       input.emplace_back(std::vector<Value>{
           i % 7 == 0 ? Value() : Value(i % 3),
-          i % 13 == 0 ? Value() : Value(i % 5 - 2), Value(i % 4 + 1),
+          i % 13 == 0 ? Value() : Value((i % 5) - 2), Value((i % 4) + 1),
           i % 11 == 0 ? Value() : Value(static_cast<double>(i % 4) * 0.5),
           Value(static_cast<double>(i % 5) * 0.25),
           i % 17 == 0 ? Value() : Value(tags[i % tags.size()])});
@@ -518,9 +550,9 @@ TEST_F(CompactAggregateTest,
     }
     auto& g = groups[row[0].IsNull() ? 3 : row[0].AsInt64()];
     ++g.count;
-    g.qualifying += right >= 3;
+    g.qualifying += static_cast<int64_t>(right >= 3);
     g.conditional_sum += left > 0 ? right : 2;
-    g.positives += left > 0;
+    g.positives += static_cast<int64_t>(left > 0);
     g.xy += price * row[4].AsDouble();
     g.ab += left * right;
   }
@@ -590,7 +622,7 @@ TEST_F(ResidentAggregateTest, GroupedExpressionsHonorTypedColumnComparisons) {
                          const Expression& right) {
     return BinaryExpressionExp(left, op, right);
   };
-  const auto constant = [](Value v) { return ConstantValueExp(std::move(v)); };
+  const auto constant = [](const Value& v) { return ConstantValueExp(v); };
   const auto integer =
       binary(binary(a, Op::kAdd, constant(Value(7))), Op::kMultiply,
              binary(b, Op::kSubtract, constant(Value(3))));
@@ -615,22 +647,31 @@ TEST_F(ResidentAggregateTest, GroupedExpressionsHonorTypedColumnComparisons) {
     bool (*matches)(double, double);
   };
   const std::array compares{
-      Compare{Op::kEquals, [](double l, double r) { return l == r; }},
-      Compare{Op::kNotEquals, [](double l, double r) { return l != r; }},
-      Compare{Op::kLessThan, [](double l, double r) { return l < r; }},
-      Compare{Op::kLessThanEquals, [](double l, double r) { return l <= r; }},
-      Compare{Op::kGreaterThan, [](double l, double r) { return l > r; }},
-      Compare{Op::kGreaterThanEquals,
-              [](double l, double r) { return l >= r; }}};
+      Compare{.op = Op::kEquals,
+              .matches = [](double l, double r) { return l == r; }},
+      Compare{.op = Op::kNotEquals,
+              .matches = [](double l, double r) { return l != r; }},
+      Compare{.op = Op::kLessThan,
+              .matches = [](double l, double r) { return l < r; }},
+      Compare{.op = Op::kLessThanEquals,
+              .matches = [](double l, double r) { return l <= r; }},
+      Compare{.op = Op::kGreaterThan,
+              .matches = [](double l, double r) { return l > r; }},
+      Compare{.op = Op::kGreaterThanEquals,
+              .matches = [](double l, double r) { return l >= r; }}};
   struct OperandCase {
     Expression left;
     Expression right;
     slot_t left_slot;
     std::optional<slot_t> right_slot;
   };
-  const auto operands =
-      std::array{OperandCase{raw, constant(Value(10.0)), 8, std::nullopt},
-                 OperandCase{raw, x, 8, 4}, OperandCase{a, by, 2, 1}};
+  const auto operands = std::array{
+      OperandCase{.left = raw,
+                  .right = constant(Value(10.0)),
+                  .left_slot = 8,
+                  .right_slot = std::nullopt},
+      OperandCase{.left = raw, .right = x, .left_slot = 8, .right_slot = 4},
+      OperandCase{.left = a, .right = by, .left_slot = 2, .right_slot = 1}};
   const auto numeric = [](const Value& v) {
     return v.type == ValueType::kDouble ? v.AsDouble()
                                         : static_cast<double>(v.AsInt64());
@@ -709,31 +750,48 @@ TEST_F(ResidentAggregateTest, BoundedGroupsKeepDenseAndSparseArithmeticTotals) {
     double (*value)(const Row&);
   };
   const std::array measures{
-      Measure{nullptr, false, nullptr},
-      Measure{b, false,
+      Measure{.expr = nullptr, .is_double = false, .value = nullptr},
+      Measure{
+          .expr = b,
+          .is_double = false,
+          .value =
               [](const Row& r) { return static_cast<double>(r[3].AsInt64()); }},
-      Measure{mul(key, b), false,
-              [](const Row& r) {
-                return static_cast<double>(r[2].AsInt64() * r[3].AsInt64());
-              }},
-      Measure{BinaryExpressionExp(mul(key, b), Op::kAdd, b), false,
-              [](const Row& r) {
-                return static_cast<double>((r[2].AsInt64() + 1) *
-                                           r[3].AsInt64());
-              }},
-      Measure{FunctionCallExp("byte_length", {ColumnValueExp("tag")}), false,
-              [](const Row& r) {
-                return static_cast<double>(r[7].AsStringView().size());
-              }},
-      Measure{raw, true, [](const Row& r) { return r[8].AsDouble(); }},
-      Measure{mul(raw, y), true,
+      Measure{.expr = mul(key, b),
+              .is_double = false,
+              .value =
+                  [](const Row& r) {
+                    return static_cast<double>(r[2].AsInt64() * r[3].AsInt64());
+                  }},
+      Measure{.expr = BinaryExpressionExp(mul(key, b), Op::kAdd, b),
+              .is_double = false,
+              .value =
+                  [](const Row& r) {
+                    return static_cast<double>((r[2].AsInt64() + 1) *
+                                               r[3].AsInt64());
+                  }},
+      Measure{.expr = FunctionCallExp("byte_length", {ColumnValueExp("tag")}),
+              .is_double = false,
+              .value =
+                  [](const Row& r) {
+                    return static_cast<double>(r[7].AsStringView().size());
+                  }},
+      Measure{.expr = raw,
+              .is_double = true,
+              .value = [](const Row& r) { return r[8].AsDouble(); }},
+      Measure{
+          .expr = mul(raw, y),
+          .is_double = true,
+          .value =
               [](const Row& r) { return r[8].AsDouble() * r[5].AsDouble(); }},
-      Measure{discounted, true,
-              [](const Row& r) {
-                return r[4].AsDouble() * (1.0 - r[5].AsDouble());
-              }},
-      Measure{mul(discounted, BinaryExpressionExp(one, Op::kAdd, z)), true,
-              [](const Row& r) {
+      Measure{.expr = discounted,
+              .is_double = true,
+              .value =
+                  [](const Row& r) {
+                    return r[4].AsDouble() * (1.0 - r[5].AsDouble());
+                  }},
+      Measure{.expr = mul(discounted, BinaryExpressionExp(one, Op::kAdd, z)),
+              .is_double = true,
+              .value = [](const Row& r) {
                 return r[4].AsDouble() * (1.0 - r[5].AsDouble()) *
                        (1.0 + r[6].AsDouble());
               }}};
@@ -746,28 +804,34 @@ TEST_F(ResidentAggregateTest, BoundedGroupsKeepDenseAndSparseArithmeticTotals) {
     bool (*matches)(const Row&);
   };
   const std::array filters{
-      FilterCase{{}, [](const Row&) { return true; }},
-      FilterCase{{compare_id(Op::kLessThan, 50)},
-                 [](const Row& r) { return r[0].AsInt64() < 50; }},
-      FilterCase{{compare_id(Op::kEquals, 5)},
-                 [](const Row& r) { return r[0].AsInt64() == 5; }},
-      FilterCase{{compare_id(Op::kLessThanEquals, 49)},
-                 [](const Row& r) { return r[0].AsInt64() <= 49; }},
-      FilterCase{{compare_id(Op::kGreaterThanEquals, kRows - 40)},
-                 [](const Row& r) { return r[0].AsInt64() >= kRows - 40; }},
-      FilterCase{{compare_id(Op::kGreaterThan, kRows - 40)},
-                 [](const Row& r) { return r[0].AsInt64() > kRows - 40; }},
-      FilterCase{{compare_id(Op::kNotEquals, 5)},
-                 [](const Row& r) { return r[0].AsInt64() != 5; }},
-      FilterCase{{compare_id(Op::kGreaterThanEquals, 37),
-                  compare_id(Op::kLessThan, 69)},
-                 [](const Row& r) {
-                   const auto n = r[0].AsInt64();
-                   return n >= 37 && n < 69;
-                 }},
-      FilterCase{{BinaryExpressionExp(ColumnValueExp("tag"), Op::kEquals,
-                                      ConstantValueExp(Value("north")))},
-                 [](const Row& r) { return r[7].AsStringView() == "north"; }}};
+      FilterCase{.predicates = {}, .matches = [](const Row&) { return true; }},
+      FilterCase{.predicates = {compare_id(Op::kLessThan, 50)},
+                 .matches = [](const Row& r) { return r[0].AsInt64() < 50; }},
+      FilterCase{.predicates = {compare_id(Op::kEquals, 5)},
+                 .matches = [](const Row& r) { return r[0].AsInt64() == 5; }},
+      FilterCase{.predicates = {compare_id(Op::kLessThanEquals, 49)},
+                 .matches = [](const Row& r) { return r[0].AsInt64() <= 49; }},
+      FilterCase{
+          .predicates = {compare_id(Op::kGreaterThanEquals, kRows - 40)},
+          .matches = [](const Row& r) { return r[0].AsInt64() >= kRows - 40; }},
+      FilterCase{
+          .predicates = {compare_id(Op::kGreaterThan, kRows - 40)},
+          .matches = [](const Row& r) { return r[0].AsInt64() > kRows - 40; }},
+      FilterCase{.predicates = {compare_id(Op::kNotEquals, 5)},
+                 .matches = [](const Row& r) { return r[0].AsInt64() != 5; }},
+      FilterCase{.predicates = {compare_id(Op::kGreaterThanEquals, 37),
+                                compare_id(Op::kLessThan, 69)},
+                 .matches =
+                     [](const Row& r) {
+                       const auto n = r[0].AsInt64();
+                       return n >= 37 && n < 69;
+                     }},
+      FilterCase{
+          .predicates = {BinaryExpressionExp(ColumnValueExp("tag"), Op::kEquals,
+                                             ConstantValueExp(Value("north")))},
+          .matches = [](const Row& r) {
+            return r[7].AsStringView() == "north";
+          }}};
   for (const auto& measure : measures) {
     SCOPED_TRACE(measure.expr ? measure.expr->ToString() : "count only");
     const auto count = AggregateExpressionExp(Agg::kCount, nullptr);
@@ -776,7 +840,7 @@ TEST_F(ResidentAggregateTest, BoundedGroupsKeepDenseAndSparseArithmeticTotals) {
         &count->AsAggregateExpression()};
     if (measure.expr != nullptr) {
       const auto sum = AggregateExpressionExp(Agg::kSum, measure.expr);
-      select.push_back({"s", sum});
+      select.emplace_back("s", sum);
       aggregates.push_back(&sum->AsAggregateExpression());
     }
     SelectStatement stmt(std::move(select), {"resident"}, nullptr, {}, kRows);
@@ -850,20 +914,22 @@ TEST_F(ResidentAggregateTest, ScalarInAndRangeKeepCountSumAndAverageAligned) {
     bool (*matches)(int64_t, int64_t);
   };
   const std::array filters{
-      FilterCase{{-3, 2},
-                 Op::kGreaterThan,
-                 37,
-                 [](int64_t a, int64_t b) { return a > b; }},
-      FilterCase{{-3, 10000},
-                 Op::kLessThanEquals,
-                 110,
-                 [](int64_t a, int64_t b) { return a <= b; }},
-      FilterCase{
-          {-3, 2}, Op::kEquals, 0, [](int64_t a, int64_t b) { return a == b; }},
-      FilterCase{{-3, 2},
-                 Op::kGreaterThan,
-                 std::numeric_limits<int64_t>::max(),
-                 [](int64_t a, int64_t b) { return a > b; }}};
+      FilterCase{.keys = {-3, 2},
+                 .op = Op::kGreaterThan,
+                 .boundary = 37,
+                 .matches = [](int64_t a, int64_t b) { return a > b; }},
+      FilterCase{.keys = {-3, 10000},
+                 .op = Op::kLessThanEquals,
+                 .boundary = 110,
+                 .matches = [](int64_t a, int64_t b) { return a <= b; }},
+      FilterCase{.keys = {-3, 2},
+                 .op = Op::kEquals,
+                 .boundary = 0,
+                 .matches = [](int64_t a, int64_t b) { return a == b; }},
+      FilterCase{.keys = {-3, 2},
+                 .op = Op::kGreaterThan,
+                 .boundary = std::numeric_limits<int64_t>::max(),
+                 .matches = [](int64_t a, int64_t b) { return a > b; }}};
   for (const auto& filter : filters) {
     SCOPED_TRACE(filter.boundary);
     const auto in =
@@ -960,10 +1026,11 @@ TEST_F(ResidentAggregateTest, DistinctTextAndConditionalTotalsShareGroupState) {
     bool (*matches)(const Row&);
   };
   const std::array cases{
-      FilterCase{{}, [](const Row&) { return true; }},
-      FilterCase{{filter},
-                 [](const Row& r) { return r[0].AsInt64() % 3 == 1; }},
-      FilterCase{{double_in}, [](const Row& r) {
+      FilterCase{.predicates = {}, .matches = [](const Row&) { return true; }},
+      FilterCase{
+          .predicates = {filter},
+          .matches = [](const Row& r) { return r[0].AsInt64() % 3 == 1; }},
+      FilterCase{.predicates = {double_in}, .matches = [](const Row& r) {
                    return r[8].AsDouble() == 0.125 || r[8].AsDouble() == 0.625;
                  }}};
   std::atomic<size_t> active{0};
@@ -991,7 +1058,7 @@ TEST_F(ResidentAggregateTest, DistinctTextAndConditionalTotalsShareGroupState) {
       const auto tag = row[7].AsStringView();
       ++g.count;
       g.case_sum += av > 0 ? bv : -1;
-      g.case_count += bv >= 4;
+      g.case_count += static_cast<int64_t>(bv >= 4);
       g.xy += row[4].AsDouble() * row[5].AsDouble();
       g.ab += av * bv;
       g.saw_north |= tag == "north";
@@ -1005,7 +1072,8 @@ TEST_F(ResidentAggregateTest, DistinctTextAndConditionalTotalsShareGroupState) {
       }
       expected.emplace_back(std::vector<Value>{
           Value(static_cast<int64_t>(i)), Value(g.count),
-          Value(static_cast<int64_t>(g.saw_north) + g.saw_tokyo),
+          Value(static_cast<int64_t>(g.saw_north) +
+                static_cast<int64_t>(g.saw_tokyo)),
           Value(g.case_sum), Value(g.case_count), Value(g.xy), Value(g.ab)});
     }
     const auto result =
@@ -1044,7 +1112,7 @@ TEST_F(ResidentAggregateTest, CompositeGroupOutputAppliesHavingAndTopN) {
     const auto having = group_on_expression ? Expression{} : composite_having;
     std::vector<NamedExpression> select{{"a", key}, {"score", score}};
     if (group_on_expression) {
-      select.push_back({"dependent", dependent});
+      select.emplace_back("dependent", dependent);
     }
     SelectStatement stmt(std::move(select), {"resident"}, nullptr, {}, 3);
     stmt.SetGroupBy(group_on_expression
@@ -1182,8 +1250,10 @@ TEST_F(CompactAggregateTest, ScalarCaseCountsCompareSignedDatesAndIntegers) {
   }
   const SelectStatement statement(select, {}, nullptr);
   std::vector<const AggregateExpression*> aggregates;
-  for (const auto& item : select)
+  aggregates.reserve(select.size());
+  for (const auto& item : select) {
     aggregates.push_back(&item.expression->AsAggregateExpression());
+  }
   const Schema schema("input", {Column("qty", ValueType::kInt64),
                                 Column("day", ValueType::kDate)});
   const std::array sample{Row({Value(1), Value::DateFromDays(-1)}),
@@ -1200,8 +1270,9 @@ TEST_F(CompactAggregateTest, ScalarCaseCountsCompareSignedDatesAndIntegers) {
       SCOPED_TRACE(columnar);
       relational_detail::Relation input;
       input.schema = schema;
-      for (size_t r = 0; r < repeats; ++r)
+      for (size_t r = 0; r < repeats; ++r) {
         input.rows.insert(input.rows.end(), sample.begin(), sample.end());
+      }
       if (columnar) {
         auto table =
             relational_detail::BuildColumnarTableFromRows(schema, input.rows);
@@ -1210,8 +1281,9 @@ TEST_F(CompactAggregateTest, ScalarCaseCountsCompareSignedDatesAndIntegers) {
         input.SetColumnarTable(table.MoveValue(), true);
       }
       std::vector<Value> expected;
-      for (const int64_t count : {1, 2, 3, 2, 3, 1})
+      for (const int64_t count : {1, 2, 3, 2, 3, 1}) {
         expected.emplace_back(count * static_cast<int64_t>(repeats));
+      }
 
       auto result = relational_detail::TryCompactRelationAggregate(
           context, statement, input, aggregates);
@@ -1425,6 +1497,7 @@ TEST_F(CompactAggregateTest, ParallelGroupingSetsPreserveParentMappings) {
       {a, b, c}, {a, b}, {a}, {a}, {}};
   for (const auto& group : keys) {
     std::vector<NamedExpression> items;
+    items.reserve(group.size());
     for (const auto& key : group) {
       items.emplace_back(key->AsColumnValue().GetColumnName().name, key);
     }
@@ -1434,6 +1507,7 @@ TEST_F(CompactAggregateTest, ParallelGroupingSetsPreserveParentMappings) {
     statements.back().SetGroupBy(group);
   }
   std::vector<const SelectStatement*> sets;
+  sets.reserve(statements.size());
   for (const auto& statement : statements) {
     sets.push_back(&statement);
   }
@@ -1708,10 +1782,10 @@ TEST_F(CompactAggregateTest,
   for (size_t i = 0; i < args.size(); ++i) {
     SCOPED_TRACE(args[i]->ToString());
     ASSERT_TRUE(results[2 * i].HasValue()) << results[2 * i].GetStatus();
-    ASSERT_TRUE(results[2 * i + 1].HasValue())
-        << results[2 * i + 1].GetStatus();
+    ASSERT_TRUE(results[(2 * i) + 1].HasValue())
+        << results[(2 * i) + 1].GetStatus();
     EXPECT_EQ(results[2 * i].Value().rows, (std::vector<Row>{Row({all[i]})}));
-    EXPECT_EQ(results[2 * i + 1].Value().rows,
+    EXPECT_EQ(results[(2 * i) + 1].Value().rows,
               (std::vector<Row>{Row({prefix[i]})}));
   }
 }
@@ -1731,7 +1805,7 @@ TEST_F(CompactAggregateTest, ResidentDictionaryFiltersGateFilteredProductSum) {
     for (int64_t id = 0; id < 1800; ++id) {
       const int64_t units = id % 8;
       const double discount = static_cast<double>(id % 4) * 0.125;
-      const double price = static_cast<double>(20 + id % 3);
+      const auto price = static_cast<double>(20 + (id % 3));
       ASSERT_SUCCESS(
           table.Value()
               .Insert(writer.txn_, Row({Value(id), Value(units),
@@ -1761,9 +1835,9 @@ TEST_F(CompactAggregateTest, ResidentDictionaryFiltersGateFilteredProductSum) {
       &sum->AsAggregateExpression()};
   const std::vector<IntegerPeekCompare> peeks{
       {0, Op::kGreaterThanEquals, kBegin}, {0, Op::kLessThan, kEnd}};
-  const auto cmp = [](const char* name, Op op, Value value) {
+  const auto cmp = [](const char* name, Op op, const Value& value) {
     return BinaryExpressionExp(ColumnValueExp(name), op,
-                               ConstantValueExp(std::move(value)));
+                               ConstantValueExp(value));
   };
   const auto plan = [&](double lower_bound) {
     return relational_detail::PlanTypedAggregation(
@@ -1838,7 +1912,7 @@ TEST_F(CompactAggregateTest,
     rows.emplace_back(std::vector<Value>{
         i % 4 == 0 ? Value() : Value(static_cast<double>(i % 8)),
         i % 7 == 0 ? Value() : Value(0.25),
-        i % 11 == 0 ? Value() : Value(i % 6 - 2),
+        i % 11 == 0 ? Value() : Value((i % 6) - 2),
         i % 5 == 0 ? Value() : Value(1)});
   }
   auto columnar =
@@ -1859,7 +1933,7 @@ TEST_F(CompactAggregateTest,
   const Expression x_null =
       std::make_shared<UnaryExpression>(x, UnaryOperation::kIsNull);
   const auto indicator = [](const Expression& condition,
-                            Value otherwise) -> Expression {
+                            const Value& otherwise) -> Expression {
     return std::make_shared<CaseExpression>(
         std::vector<std::pair<Expression, Expression>>{
             {condition, ConstantValueExp(Value(1))}},
@@ -1937,8 +2011,8 @@ TEST_F(CompactAggregateTest,
   for (int64_t r = 0; r < row_count; ++r) {
     const int64_t a = r % 61 == 0 ? 2 : 0;
     const int64_t b = r % 67 == 0 ? 1 : 0;
-    const int64_t i = r % 13 - 6;
-    const double x = static_cast<double>(r % 9 - 4) * 0.25;
+    const int64_t i = (r % 13) - 6;
+    const double x = static_cast<double>((r % 9) - 4) * 0.25;
     input.rows.emplace_back(
         std::vector<Value>{Value(a), Value(b), Value(i), Value(x)});
     for (auto* totals : {&parents[a], &children[a][b], &grand}) {
@@ -1965,7 +2039,7 @@ TEST_F(CompactAggregateTest,
     statements[0].SetGroupBy({a, b});
     statements[1].SetGroupBy({a});
     const std::vector<const SelectStatement*> sets{
-        &statements[0], &statements[1], &statements[2]};
+        statements.data(), &statements[1], &statements[2]};
     std::array<std::vector<Row>, 3> expected;
     const auto append = [&](size_t level, std::vector<Value> keys,
                             const Totals& totals) {
@@ -1975,10 +2049,13 @@ TEST_F(CompactAggregateTest,
     };
     for (int64_t ai = 0; ai < 3; ++ai) {
       for (int64_t bi = 0; bi < 3; ++bi) {
-        if (children[ai][bi].count > 0)
+        if (children[ai][bi].count > 0) {
           append(0, {Value(ai), Value(bi)}, children[ai][bi]);
+        }
       }
-      if (parents[ai].count > 0) append(1, {Value(ai)}, parents[ai]);
+      if (parents[ai].count > 0) {
+        append(1, {Value(ai)}, parents[ai]);
+      }
     }
     append(2, {}, grand);
 
@@ -2021,7 +2098,7 @@ TEST_F(CompactAggregateTest, GroupingSetsShareNullableFloatingExpressions) {
       net, Op::kMultiply,
       BinaryExpressionExp(ConstantValueExp(Value(1.0)), Op::kAdd, discount));
   const auto adjusted = BinaryExpressionExp(price, Op::kAdd, discount);
-  const auto coalesce = [&](Value value) {
+  const auto coalesce = [&](const Value& value) {
     return FunctionCallExp("coalesce", {product, ConstantValueExp(value)});
   };
   const std::vector<NamedExpression> measures{
@@ -2046,18 +2123,24 @@ TEST_F(CompactAggregateTest, GroupingSetsShareNullableFloatingExpressions) {
     statements.emplace_back(std::move(select), std::vector<std::string>{},
                             nullptr);
     std::vector<Expression> group;
-    for (const auto& key : level) group.push_back(key.expression);
+    for (const auto& key : level) {
+      group.push_back(key.expression);
+    }
     statements.back().SetGroupBy(std::move(group));
   }
   std::vector<const SelectStatement*> sets;
-  for (const auto& statement : statements) sets.push_back(&statement);
+  sets.reserve(statements.size());
+  for (const auto& statement : statements) {
+    sets.push_back(&statement);
+  }
   std::array<std::vector<std::vector<AggregateAccumulator>>, 4> states;
   const std::array<size_t, 4> cardinalities{6, 2, 3, 1};
   for (size_t s = 0; s < states.size(); ++s) {
     states[s].resize(cardinalities[s]);
     for (auto& group : states[s]) {
-      for (const auto& measure : measures)
+      for (const auto& measure : measures) {
         group.emplace_back(&measure.expression->AsAggregateExpression());
+      }
     }
   }
   std::vector<Row> rows;
@@ -2068,25 +2151,28 @@ TEST_F(CompactAggregateTest, GroupingSetsShareNullableFloatingExpressions) {
         Value(static_cast<int64_t>(a)), Value(static_cast<int64_t>(b)),
         b == 2 || r % 7 == 0 ? Value() : Value(static_cast<double>(r % 13)),
         r % 5 == 0 ? Value() : Value(0.25), Value()});
-    const std::array<size_t, 4> ids{a * 3 + b, a, b, 0};
+    const std::array<size_t, 4> ids{(a * 3) + b, a, b, 0};
     for (size_t m = 0; m < measures.size(); ++m) {
       const auto& child =
           measures[m].expression->AsAggregateExpression().Child();
       auto value = child ? child->TryEvaluate(row, input.schema)
                          : StatusOr<Value>(Value(1));
       ASSERT_TRUE(value.HasValue()) << value.GetStatus();
-      for (size_t s = 0; s < states.size(); ++s)
+      for (size_t s = 0; s < states.size(); ++s) {
         ASSERT_SUCCESS(states[s][ids[s]][m].Add(value.Value()));
+      }
     }
   }
   std::array<std::vector<Row>, 4> expected;
   for (size_t s = 0; s < states.size(); ++s) {
     for (size_t g = 0; g < states[s].size(); ++g) {
       std::vector<Value> values;
-      if (s == 0 || s == 1)
+      if (s == 0 || s == 1) {
         values.emplace_back(static_cast<int64_t>(s == 0 ? g / 3 : g));
-      if (s == 0 || s == 2)
+      }
+      if (s == 0 || s == 2) {
         values.emplace_back(static_cast<int64_t>(s == 0 ? g % 3 : g));
+      }
       for (auto& state : states[s][g]) {
         auto value = state.TryFinish();
         ASSERT_TRUE(value.HasValue()) << value.GetStatus();
@@ -2115,8 +2201,9 @@ TEST_F(CompactAggregateTest, GroupingSetsShareNullableFloatingExpressions) {
           auto index = std::make_shared<relational_detail::ChunkGatherIndex>();
           index->source_table = source;
           index->src_chunks.assign(original.rows, c);
-          for (uint32_t r = 0; r < original.rows; ++r)
+          for (uint32_t r = 0; r < original.rows; ++r) {
             index->src_rows.push_back(r);
+          }
           relational_detail::ColumnarChunk chunk;
           chunk.InitFromSchema(input.schema);
           chunk.rows = original.rows;
@@ -2181,8 +2268,9 @@ TEST_F(CompactAggregateTest, GroupingSetsWithFloatingKeysKeepNullTotals) {
       Row({Value(-1.5), recent, Value(), Value(0.25), Value(0), Value("z")}),
       Row({Value(), recent, Value(4.0), Value(0.25), Value(), Value()})};
   std::vector<Row> rows;
-  for (int64_t r = 0; r < repeats; ++r)
+  for (int64_t r = 0; r < repeats; ++r) {
     rows.insert(rows.end(), samples.begin(), samples.end());
+  }
   const auto a = ColumnValueExp("a");
   const auto day = ColumnValueExp("d");
   const auto product = BinaryExpressionExp(
@@ -2201,21 +2289,31 @@ TEST_F(CompactAggregateTest, GroupingSetsWithFloatingKeysKeepNullTotals) {
     for (const auto& level : keys) {
       auto select = level;
       select.emplace_back("s", sum);
-      if (variant == 1) select.emplace_back("total", total);
-      if (variant == 2) select.emplace_back("min", min);
+      if (variant == 1) {
+        select.emplace_back("total", total);
+      }
+      if (variant == 2) {
+        select.emplace_back("min", min);
+      }
       statements.emplace_back(std::move(select), std::vector<std::string>{},
                               nullptr);
       std::vector<Expression> grouping;
-      for (const auto& key : level) grouping.push_back(key.expression);
+      for (const auto& key : level) {
+        grouping.push_back(key.expression);
+      }
       statements.back().SetGroupBy(std::move(grouping));
     }
     const std::vector<const SelectStatement*> sets{
-        &statements[0], &statements[1], &statements[2]};
-    const auto make_row = [&](std::vector<Value> key, Value s, Value t,
-                              Value m) {
+        statements.data(), &statements[1], &statements[2]};
+    const auto make_row = [&](std::vector<Value> key, const Value& s,
+                              const Value& t, const Value& m) {
       key.push_back(s);
-      if (variant == 1) key.push_back(t);
-      if (variant == 2) key.push_back(m);
+      if (variant == 1) {
+        key.push_back(t);
+      }
+      if (variant == 2) {
+        key.push_back(m);
+      }
       return Row(std::move(key));
     };
     const Value repeated(4096.0);
@@ -2267,8 +2365,8 @@ TEST_F(CompactAggregateTest, RankedGroupingSetsKeepTiesAndNullablePartitions) {
   statements[0].SetGroupBy({region, item});
   statements[1].SetGroupBy({region});
   statements[2].SetGroupAll(true);
-  const std::vector<const SelectStatement*> sets{&statements[0], &statements[1],
-                                                 &statements[2]};
+  const std::vector<const SelectStatement*> sets{
+      statements.data(), &statements[1], &statements[2]};
   enum class Input {
     kRowText,
     kColumnText,
@@ -2309,7 +2407,9 @@ TEST_F(CompactAggregateTest, RankedGroupingSetsKeepTiesAndNullablePartitions) {
         const double amount = i >= keys_per_category - 3 ? 10.0 : 1.0;
         data.emplace_back(std::vector<Value>{category, Value(i),
                                              i == 0 ? Value() : Value(amount)});
-        if (i != 0) subtotal += amount;
+        if (i != 0) {
+          subtotal += amount;
+        }
         if (amount == 10.0 || kind == Input::kDouble) {
           expected[0].push_back(data.back());
         }
@@ -2402,7 +2502,7 @@ TEST_F(CompactAggregateTest, ConstantGroupingSetsKeepAggregateTypesAndNulls) {
     statements[0].SetGroupBy({tag, date});
     statements[1].SetGroupBy({date});
     const std::vector<const SelectStatement*> sets{
-        &statements[0], &statements[1], &statements[2]};
+        statements.data(), &statements[1], &statements[2]};
     std::array<Row, 3> expected;
     expected[0] = Row({Value(), Value::DateFromDays(-5)});
     expected[1] = Row({Value::DateFromDays(-5)});
@@ -2544,8 +2644,9 @@ TEST_F(CompactAggregateTest, PackedGroupingSetsResolveGatheredKeys) {
   for (const bool encoded : {false, true}) {
     ColumnarChunk chunk;
     chunk.InitFromSchema(input.schema);
-    for (const auto& tag : {Value("west"), Value("east"), Value()})
+    for (const auto& tag : {Value("west"), Value("east"), Value()}) {
       chunk.AppendRow(Row({tag, Value(), Value()}));
+    }
     if (encoded) {
       auto tags = std::make_shared<LSTableColumnDictionary>();
       tags->value_type = ValueType::kVarChar;
@@ -2655,7 +2756,7 @@ TEST_F(CompactAggregateTest, WideGroupingSetsPreserveSkewAndSignedTotals) {
     for (int64_t r = 0; r < row_count; ++r) {
       const int64_t key =
           skewed ? (r % 8 == 0 ? (r / 8) % group_count : 0) : r % group_count;
-      const int64_t value = r / group_count % 5 - 2;
+      const int64_t value = (r / group_count % 5) - 2;
       auto values = key_values(key, key_count);
       values.emplace_back(static_cast<double>(value) * 0.25);
       values.emplace_back(value);
@@ -2702,8 +2803,9 @@ TEST_F(CompactAggregateTest, WideGroupingSetsPreserveSkewAndSignedTotals) {
       ASSERT_TRUE(result.HasValue()) << result.GetStatus();
       ASSERT_TRUE(result.Value().has_value());
       ASSERT_EQ(result.Value()->size(), sets.size());
-      for (auto& level : *result.Value())
+      for (auto& level : *result.Value()) {
         ASSERT_SUCCESS(level.EnsureRowsMaterialized());
+      }
       const auto as_value = [&](Totals totals) {
         return integers ? Value(totals.whole) : Value(totals.fraction);
       };
@@ -2786,16 +2888,20 @@ TEST_F(CompactAggregateTest, CompactScalarDistinguishesInfinityFromOverflow) {
         const Value integer = r % 3 == 0 ? Value() : Value(-2);
         if (!value.IsNull()) {
           ++expected_count;
-          if (encoding != Values::kOverflow) expected_sum += value.AsDouble();
+          if (encoding != Values::kOverflow) {
+            expected_sum += value.AsDouble();
+          }
         }
         chunk.AppendRow(
             Row({value, integer,
                  r % 5 == 0 ? Value() : Value(b == 0 ? "a" : "z")}));
       }
-      if (b == 0 && encoding == Values::kInfinity)
+      if (b == 0 && encoding == Values::kInfinity) {
         chunk.columns[0].SetConstantDouble(inf, half);
-      if (b == 0 && encoding == Values::kConstant)
+      }
+      if (b == 0 && encoding == Values::kConstant) {
         chunk.columns[0].SetConstantDouble(0.25, half);
+      }
       if (encoding == Values::kDictionary) {
         auto dict = std::make_shared<LSTableColumnDictionary>();
         dict->value_type = ValueType::kDouble;

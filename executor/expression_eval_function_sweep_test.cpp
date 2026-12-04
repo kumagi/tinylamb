@@ -1557,7 +1557,7 @@ TEST_F(RelationalFunctionSweepTest, GenerateDateArrayHandlesLeapAndStepBounds) {
   const auto feb29 = Value::Date("2024-02-29");
   const auto mar1 = Value::Date("2024-03-01");
   const auto mar2 = Value::Date("2024-03-02");
-  const auto series = [&](std::vector<Value> args) {
+  const auto series = [&](const std::vector<Value>& args) {
     return Evaluate("generate_date_array", args);
   };
   const auto by_interval = [&](const Value& start, const Value& end,

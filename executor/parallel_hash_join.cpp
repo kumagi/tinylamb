@@ -765,7 +765,7 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
               break;
             }
             if (!account_output_bytes(EstimateRowBytesFast(probe_tuple.first) +
-                                      right_width_ * 32 +
+                                      (right_width_ * 32) +
                                       sizeof(RowPosition))) {
               break;
             }

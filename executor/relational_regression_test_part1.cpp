@@ -1034,7 +1034,7 @@ TEST_F(RelationalRegressionTest,
       ProcessMemoryBudget& memory;
       size_t saved;
       ~RestoreColumnarLimit() { memory.SetColumnarPoolLimitForTest(saved); }
-    } restore{memory, memory.ColumnarPoolLimit()};
+    } restore{.memory = memory, .saved = memory.ColumnarPoolLimit()};
     if (storage == Storage::kColumnCache) {
       auto reader = rs_->BeginReadOnlyContext();
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
