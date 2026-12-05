@@ -46,11 +46,6 @@
 namespace tinylamb {
 namespace {
 
-// OLAP early promotion: a stream of full batches this deep implies an
-// estimated row count far beyond the JIT compile break-even, so waiting for
-// the cumulative 20M-evaluation threshold would waste most of the scan.
-constexpr size_t kJitEarlyPromotionRows = size_t{512} * 1024;
-
 bool IsStructJson(std::string_view s) {
   return s.size() >= 2 && s.front() == '{' && s.back() == '}';
 }
@@ -134,9 +129,11 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       conjuncts_(SplitConjuncts(exp_)),
       schema_(std::move(schema)),
       src_(std::move(src)),
-      jit_threshold_rows_(jit_threshold_rows) {
-  if (BytecodeEnabled() && jit_threshold_rows_ >= kJitEarlyPromotionRows &&
-      exp_ && exp_->Type() == TypeTag::kBinaryExp) {
+      jit_threshold_rows_(jit_threshold_rows),
+      jit_early_promotion_rows_(JitEarlyPromotionRows()) {
+  if (BytecodeEnabled() && jit_threshold_rows_ > 0 &&
+      jit_threshold_rows_ >= jit_early_promotion_rows_ && exp_ &&
+      exp_->Type() == TypeTag::kBinaryExp) {
     const BinaryExpression& binary = exp_->AsBinaryExpression();
     if (IsComparison(binary.Op())) {
       const Expression* left = &binary.Left();
@@ -480,7 +477,7 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
   // the fallback for short or fragmented scans.
   if (bytecode_ && !jit_attempted_ &&
       (rows_seen_ >= jit_threshold_rows_ ||
-       (rows_seen_ >= kJitEarlyPromotionRows &&
+       (rows_seen_ >= jit_early_promotion_rows_ &&
         input.Size() >= kDefaultVectorSize))) {
     jit_attempted_ = true;
     const auto& instructions = bytecode_->Instructions();

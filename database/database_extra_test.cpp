@@ -52,6 +52,8 @@
 #include "database/transaction_context.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
+#include "table/iterator.hpp"
+#include "table/tlcs_import.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -436,6 +438,49 @@ TEST_F(DatabaseExtraTest, OfflineImportReopensAcrossTlcsBlocks) {
       << reopened.LastError();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0], (Row{Value(count), Value(count * (count + 1) / 2)}));
+}
+
+TEST_F(DatabaseExtraTest, ParallelOfflineImportReopensInBlockOrder) {
+  constexpr size_t blocks = 11;
+  {
+    auto ctx = db_->BeginContext();
+    Schema schema("imported", {Column("id", ValueType::kInt64),
+                               Column("memo", ValueType::kVarChar)});
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    auto ctx = db_->BeginContext();
+    TlcsImportSource source{
+        blocks, 2, [](size_t i, ImportBlock& block) {
+          block.rows = 2;
+          block.columns.resize(2);
+          block.columns[0].words = {static_cast<int64_t>(i), -1};
+          block.columns[1].bytes = {static_cast<uint8_t>('a' + i)};
+          block.columns[1].ends = {0, 1};
+          return Status::kSuccess;
+        }};
+    ASSERT_SUCCESS(db_->ImportOfflineTable(ctx, "imported", source));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db_->WriteCheckpoint(false).HasValue());
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  auto ctx = db_->BeginReadOnlyContext();
+  auto table = db_->GetTable(ctx, "imported").MoveValue();
+  auto iter = table.BeginFullScan(ctx.txn_);
+  for (size_t i = 0; i < blocks; ++i) {
+    ASSERT_TRUE(iter.IsValid());
+    EXPECT_EQ(*iter, (Row{Value(static_cast<int64_t>(i)), Value("")}));
+    ++iter;
+    ASSERT_TRUE(iter.IsValid());
+    EXPECT_EQ(*iter, (Row{Value(int64_t{-1}), Value(std::string(1, 'a' + i))}));
+    ++iter;
+  }
+  EXPECT_FALSE(iter.IsValid());
+  ASSERT_SUCCESS(iter.GetStatus());
 }
 
 TEST_F(DatabaseExtraTest, CompactTableToTlcsWithoutCheckpointSurvivesCrash) {

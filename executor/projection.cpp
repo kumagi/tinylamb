@@ -304,7 +304,8 @@ Projection::Projection(std::vector<NamedExpression> expressions,
     : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)),
       src_(std::move(src)),
-      jit_threshold_rows_(jit_threshold_rows) {
+      jit_threshold_rows_(jit_threshold_rows),
+      jit_early_promotion_rows_(JitEarlyPromotionRows()) {
   std::unordered_map<std::string, size_t> counts;
   std::unordered_map<std::string, Expression> samples;
   for (const NamedExpression& expression : expressions_) {
@@ -424,7 +425,9 @@ size_t Projection::ProjectChunk(const DataChunk& input,
     JitProjectionState& jit = jit_states_[index];
     jit.rows_seen += expression_input->Size();
     if ((jit.eligible || jit.branchless_eligible) && !jit.attempted &&
-        jit.rows_seen >= jit_threshold_rows_) {
+        (jit.rows_seen >= jit_threshold_rows_ ||
+         (jit.rows_seen >= jit_early_promotion_rows_ &&
+          expression_input->Size() >= kDefaultVectorSize))) {
       jit.attempted = true;
       if (jit.eligible && cse_bytecodes_.empty()) {
         jit.kernel = JitInt64Kernels::CompileProjectionChecked();

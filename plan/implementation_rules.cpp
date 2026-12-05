@@ -345,6 +345,32 @@ std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
   return std::pair{std::string(prefix), std::move(upper)};
 }
 
+// Smallest non-NULL value in memcomparable index key order for `col`.
+// Because memcomparable NULL encodes as tag 0 (strictly below every typed
+// value) while IndexScanIterator::EncodeParts stops at Value::IsNull(), an
+// upper-only seek bound [..MinNonNullValueForColumn(col)] covers all NULL
+// entries (and at most that single boundary value, which the residual IS NULL
+// predicate rejects) while skipping the rest of the index.
+std::optional<Value> MinNonNullValueForColumn(const Column& col) {
+  switch (col.Type()) {
+    case ValueType::kInt64:
+      if (col.IsUnsigned()) {
+        return Value(int64_t{0}).WithUnsigned();
+      }
+      return Value(std::numeric_limits<int64_t>::min());
+    case ValueType::kDate:
+      return Value::DateFromDays(std::numeric_limits<int64_t>::min());
+    case ValueType::kVarChar:
+      return Value(std::string());
+    case ValueType::kDouble:
+      return Value(-std::numeric_limits<double>::infinity());
+    case ValueType::kNull:
+    case ValueType::kArray:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 // Memo expressions may be deeper than the original parser-bounded AST after
 // CTE inline / derived flattening, so guard these walks explicitly.
 constexpr size_t kMaxImplementationRuleDepth = 512;
@@ -794,10 +820,57 @@ std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
                                                    const Schema& schema) {
   std::unordered_map<slot_t, Range> result;
   for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
+    if (!conjunct) {
+      continue;
+    }
+    if (conjunct->Type() == TypeTag::kUnaryExp) {
+      const auto& unary = conjunct->AsUnaryExpression();
+      if (unary.Op() == UnaryOperation::kIsNull && unary.Child() &&
+          unary.Child()->Type() == TypeTag::kColumnValue) {
+        const int offset =
+            schema.Offset(unary.Child()->AsColumnValue().GetColumnName());
+        if (offset >= 0) {
+          const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+          if (const auto bound = MinNonNullValueForColumn(col)) {
+            Range& range = result[static_cast<slot_t>(offset)];
+            if (!range.max || *bound < *range.max) {
+              range.max = *bound;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (conjunct->Type() != TypeTag::kBinaryExp) {
       continue;
     }
     const auto& binary = conjunct->AsBinaryExpression();
+    if (binary.Op() == BinaryOperation::kLike && binary.Left() &&
+        binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue &&
+        binary.Right()->Type() == TypeTag::kConstantValue) {
+      const Value& pattern = binary.Right()->AsConstantValue().GetValue();
+      if (!pattern.IsNull() && pattern.type == ValueType::kVarChar &&
+          !pattern.IsCaseInsensitive()) {
+        if (const auto bounds = LikePrefixBounds(pattern.value.varchar_value)) {
+          const int offset =
+              schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
+          if (offset >= 0 &&
+              schema.GetColumn(static_cast<size_t>(offset)).Type() ==
+                  ValueType::kVarChar) {
+            Range& range = result[static_cast<slot_t>(offset)];
+            const Value lower(std::string(bounds->first));
+            const Value upper(std::string(bounds->second));
+            if (!range.min || *range.min < lower) {
+              range.min = lower;
+            }
+            if (!range.max || upper < *range.max) {
+              range.max = upper;
+            }
+          }
+        }
+      }
+      continue;
+    }
     if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
       continue;
     }
@@ -1026,6 +1099,25 @@ std::vector<PlanAlternative> ScanAlternatives(
           auto& bucket = point_sets[static_cast<slot_t>(offset)];
           bucket.insert(bucket.end(), std::make_move_iterator(points.begin()),
                         std::make_move_iterator(points.end()));
+        }
+        continue;
+      }
+      if (conjunct->Type() == TypeTag::kUnaryExp) {
+        const auto& unary = conjunct->AsUnaryExpression();
+        if (unary.Op() == UnaryOperation::kIsNull && unary.Child() &&
+            unary.Child()->Type() == TypeTag::kColumnValue) {
+          const int offset =
+              schema.Offset(unary.Child()->AsColumnValue().GetColumnName());
+          if (offset >= 0) {
+            const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+            if (const auto bound = MinNonNullValueForColumn(col)) {
+              Range& range = ranges[static_cast<slot_t>(offset)];
+              if (!range.max || *bound < *range.max) {
+                range.max = *bound;
+              }
+              range_predicates.push_back(conjunct);
+            }
+          }
         }
         continue;
       }
@@ -2125,15 +2217,133 @@ bool SupportsLateMaterializationKeyType(ValueType type) {
 //     null-rejecting filter is not a membership test for `<=>`;
 //   * the build side must be materially smaller than the probe side, or
 //     building and testing the filter costs more than the rows it saves.
-[[nodiscard]] bool DynamicFilterIsProfitable(double build_rows,
-                                             double probe_rows) {
-  if (!(build_rows >= 1.0) || !(probe_rows > build_rows)) {
+constexpr double kDynamicFilterBuildRowCost = 0.5;
+constexpr double kDynamicFilterProbeMembershipCost = 0.25;
+constexpr double kDynamicFilterPrunedRowSaving = 0.75;
+
+[[nodiscard]] bool DynamicFilterBuildWouldSpill(double build_rows) {
+  const double build_bytes = build_rows * kHashJoinRowBytesEstimate;
+  constexpr auto kMaxSizeDouble =
+      static_cast<double>(std::numeric_limits<size_t>::max());
+  const size_t clamped_build_bytes =
+      (!std::isfinite(build_bytes) || build_bytes >= kMaxSizeDouble)
+          ? std::numeric_limits<size_t>::max()
+          : (build_bytes <= 0.0 ? size_t{0} : static_cast<size_t>(build_bytes));
+  return !std::isnan(build_bytes) && PreferHybridHashJoin(clamped_build_bytes);
+}
+
+// Estimates the fraction of probe rows that survive a sound dynamic filter
+// built over the build side's join keys. Combines NDV domain ratio, key
+// min/max range overlap, and probe NULL fraction when statistics are
+// available, falling back to the build/probe row ratio otherwise.
+[[nodiscard]] double DynamicFilterSurvivalRate(
+    const Plan& build_plan, const std::vector<ColumnName>& build_columns,
+    double build_rows, const Plan& probe_plan,
+    const std::vector<ColumnName>& probe_columns, double probe_rows) {
+  if (!(build_rows >= 1.0) || !(probe_rows >= 1.0) ||
+      !std::isfinite(build_rows) || !std::isfinite(probe_rows)) {
+    return 1.0;
+  }
+  const double build_domain = JoinKeyDomainEstimate(build_plan, build_columns);
+  const double probe_domain = JoinKeyDomainEstimate(probe_plan, probe_columns);
+  const double effective_build_domain =
+      build_domain >= 1.0 ? std::min(build_domain, build_rows) : build_rows;
+  double survival = 1.0;
+  if (probe_domain >= 1.0) {
+    const double effective_probe_domain = std::min(probe_domain, probe_rows);
+    survival =
+        std::clamp(effective_build_domain / effective_probe_domain, 0.0, 1.0);
+  } else {
+    survival = std::clamp(effective_build_domain / probe_rows, 0.0, 1.0);
+  }
+
+  if (build_plan != nullptr && probe_plan != nullptr) {
+    const Schema& build_schema = build_plan->GetSchema();
+    const Schema& probe_schema = probe_plan->GetSchema();
+    const TableStatistics& build_stats = build_plan->GetStats();
+    const TableStatistics& probe_stats = probe_plan->GetStats();
+    const size_t key_count =
+        std::min(build_columns.size(), probe_columns.size());
+    for (size_t i = 0; i < key_count; ++i) {
+      const int build_offset = build_schema.Offset(build_columns[i]);
+      const int probe_offset = probe_schema.Offset(probe_columns[i]);
+      if (build_offset < 0 || probe_offset < 0 ||
+          static_cast<size_t>(build_offset) >= build_stats.Columns() ||
+          static_cast<size_t>(probe_offset) >= probe_stats.Columns()) {
+        continue;
+      }
+      const ColumnStats& b_col =
+          build_stats.Column(static_cast<size_t>(build_offset));
+      const ColumnStats& p_col =
+          probe_stats.Column(static_cast<size_t>(probe_offset));
+      if (p_col.Unmeasured()) {
+        continue;
+      }
+      const double total_probe =
+          static_cast<double>(p_col.NonNullCount() + p_col.NullCount());
+      double key_upper_bound = 1.0;
+      if (total_probe > 0.0) {
+        key_upper_bound =
+            static_cast<double>(p_col.NonNullCount()) / total_probe;
+      }
+      if (!b_col.Unmeasured() && b_col.Type() == p_col.Type() &&
+          b_col.Type() != ValueType::kArray && !b_col.LowestValues().empty() &&
+          !b_col.HighestValues().empty() && !p_col.LowestValues().empty() &&
+          !p_col.HighestValues().empty() && p_col.NonNullCount() > 0) {
+        const Value& b_lo = b_col.LowestValues().front().value;
+        const Value& b_hi = b_col.HighestValues().back().value;
+        const bool safe_bounds = !b_lo.IsNull() && !b_hi.IsNull() &&
+                                 b_lo.type == p_col.Type() &&
+                                 b_hi.type == p_col.Type() &&
+                                 (b_col.Type() != ValueType::kDouble ||
+                                  (std::isfinite(b_lo.value.double_value) &&
+                                   std::isfinite(b_hi.value.double_value)));
+        if (safe_bounds) {
+          const double in_range = p_col.EstimateRange(b_lo, true, b_hi, true);
+          const double range_fraction = std::clamp(
+              in_range / static_cast<double>(p_col.NonNullCount()), 0.0, 1.0);
+          key_upper_bound *= range_fraction;
+        }
+      }
+      survival = std::min(survival, std::clamp(key_upper_bound, 0.0, 1.0));
+    }
+  }
+  return std::clamp(survival, 0.0, 1.0);
+}
+
+[[nodiscard]] double DynamicFilterPrunableRows(double probe_rows,
+                                               double survival_rate) {
+  return probe_rows * (1.0 - std::clamp(survival_rate, 0.0, 1.0));
+}
+
+[[nodiscard]] bool DynamicFilterIsProfitable(
+    const Plan& build_plan, const std::vector<ColumnName>& build_columns,
+    double build_rows, const Plan& probe_plan,
+    const std::vector<ColumnName>& probe_columns, double probe_rows,
+    double* survival_out = nullptr) {
+  if (!(build_rows >= 1.0) || !(probe_rows > build_rows) ||
+      !std::isfinite(build_rows) || !std::isfinite(probe_rows)) {
     return false;
   }
-  // Either a clearly smaller build side, or a small build side with a probe
-  // side big enough to amortize the filter's construction.
-  return build_rows * 4.0 <= probe_rows ||
-         (build_rows <= 1024.0 && probe_rows >= 8192.0);
+  // A spilling build side cannot publish an in-memory runtime filter.
+  if (DynamicFilterBuildWouldSpill(build_rows)) {
+    return false;
+  }
+  const double survival =
+      DynamicFilterSurvivalRate(build_plan, build_columns, build_rows,
+                                probe_plan, probe_columns, probe_rows);
+  if (survival_out != nullptr) {
+    *survival_out = survival;
+  }
+  const double prunable = DynamicFilterPrunableRows(probe_rows, survival);
+  if (survival > 0.5 || prunable <= 0.0) {
+    return false;
+  }
+  const double filtered_cost =
+      (build_rows * kDynamicFilterBuildRowCost) +
+      (probe_rows * kDynamicFilterProbeMembershipCost) -
+      (prunable * kDynamicFilterPrunedRowSaving);
+  return filtered_cost < 0.0;
 }
 
 [[nodiscard]] bool DynamicFilterAnnotated(
@@ -2184,24 +2394,6 @@ bool SupportsLateMaterializationKeyType(ValueType type) {
   return std::ranges::all_of(keys, [&](const ColumnName& key) {
     return std::ranges::find(annotated, key) != annotated.end();
   });
-}
-
-// Fraction of the probe side a sound filter over the build side's keys can
-// prune: a probe row survives only if its key is one of the build side's keys,
-// so the survival rate is min(1, build_rows / probe_rows).
-//
-// Two estimates are deliberately NOT used here. The join cardinality estimate
-// multiplies independent assumptions and routinely exceeds the probe row count
-// (a 5k x 40k equi-join on unique keys estimates ~49k matches over 40k probe
-// rows), which would make every dynamic filter look useless. The per-column
-// distinct estimate saturates at the ANALYZE sample size, so an NDV ratio
-// reports 1.0 for every wide column. The row-count ratio is the coarsest honest
-// proxy and stays monotone in the quantity the filter actually exploits: how
-// much smaller the build domain is than the probe domain.
-[[nodiscard]] double DynamicFilterPrunableRows(double build_rows,
-                                               double probe_rows) {
-  const double survival = std::min(1.0, build_rows / probe_rows);
-  return probe_rows * (1.0 - survival);
 }
 
 [[nodiscard]] bool DynamicFilterKeyTypeSupported(
@@ -2628,12 +2820,15 @@ std::vector<PlanAlternative> JoinAlternatives(
               break;
             }
           }
+          double survival_rate = 1.0;
           if (DynamicFilterAnnotated(memo, right, right_columns) &&
               any_key_supported &&
-              DynamicFilterIsProfitable(build_rows, probe_rows)) {
+              DynamicFilterIsProfitable(left.plan, left_columns, build_rows,
+                                        right.plan, right_columns, probe_rows,
+                                        &survival_rate)) {
             pp->PreferDynamicFilter(/*build_left=*/true);
             const double prunable =
-                DynamicFilterPrunableRows(build_rows, probe_rows);
+                DynamicFilterPrunableRows(probe_rows, survival_rate);
             // Cost model, on a SYMMETRIC base. The plain hash join's local cost
             // presumes the right side builds, so it is orientation-asymmetric
             // (l + r*weight + (r-l)/2); a dynamic filter makes the build side
@@ -2645,12 +2840,10 @@ std::vector<PlanAlternative> JoinAlternatives(
             // output row per rejected probe row. A build domain that barely
             // narrows the probe side loses to the plain hash join on cost, not
             // on a flag.
-            constexpr double kBuildRowFilterCost = 0.5;
-            constexpr double kProbeMembershipCost = 0.25;
-            constexpr double kPrunedRowSaving = 0.75;
-            const double filtered_cost = (build_rows * kBuildRowFilterCost) +
-                                         (probe_rows * kProbeMembershipCost) -
-                                         (prunable * kPrunedRowSaving);
+            const double filtered_cost =
+                (build_rows * kDynamicFilterBuildRowCost) +
+                (probe_rows * kDynamicFilterProbeMembershipCost) -
+                (prunable * kDynamicFilterPrunedRowSaving);
             local_cost = l_rows + r_rows + filtered_cost;
           }
         }

@@ -12911,7 +12911,16 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
       return true;
     }
   }
+  size_t min_needle_len = needles[0].size();
+  size_t max_needle_len = needles[0].size();
+  for (size_t k = 1; k < num_needles; ++k) {
+    min_needle_len = std::min(min_needle_len, needles[k].size());
+    max_needle_len = std::max(max_needle_len, needles[k].size());
+  }
   auto matches = [&](std::string_view sv) noexcept {
+    if (sv.size() < min_needle_len || sv.size() > max_needle_len) {
+      return false;
+    }
     for (size_t k = 0; k < num_needles; ++k) {
       if (sv == needles[k]) {
         return true;
@@ -13062,6 +13071,607 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
     }
     *alive_out = alive;
     return true;
+  }
+  if (scheme == PaxChunk::Scheme::kFrontCode) {
+    const uint32_t re = param & 0x7FFFU;
+    if (re == 0U || region_len < 6U) {
+      return false;
+    }
+    const uint32_t nrestart = pax_detail::ReadBE16(region);
+    const uint32_t stream_len = pax_detail::ReadBE32(region + 2);
+    const char* rtable = region + 6;
+    if (static_cast<size_t>(region_end - rtable) <
+        static_cast<size_t>(nrestart) * 4U) {
+      return false;
+    }
+    const char* stream = rtable + (static_cast<size_t>(nrestart) * 4U);
+    if (static_cast<size_t>(region_end - stream) < stream_len) {
+      return false;
+    }
+    const char* send = stream + stream_len;
+    if (!and_mode) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+    } else if ((n & 63U) != 0U) {
+      mask_words[nwords - 1] &= (uint64_t{1} << (n & 63U)) - 1ULL;
+    }
+    std::string cur;
+    uint32_t alive = 0;
+    uint64_t decoded_bytes = 0;
+    for (uint32_t b = 0; b * re < n; ++b) {
+      const uint32_t blk_start = b * re;
+      const uint32_t blk_end = std::min<uint32_t>(n, blk_start + re);
+      if (and_mode) {
+        bool blk_alive = false;
+        for (uint32_t i = blk_start; i < blk_end;) {
+          const uint32_t wi = i >> 6U;
+          const uint32_t bi = i & 63U;
+          const uint32_t take = std::min<uint32_t>(64U - bi, blk_end - i);
+          const uint64_t sub_mask =
+              (take == 64U) ? ~0ULL : (((uint64_t{1} << take) - 1ULL) << bi);
+          if ((mask_words[wi] & sub_mask) != 0U) {
+            blk_alive = true;
+            break;
+          }
+          i += take;
+        }
+        if (!blk_alive) {
+          continue;
+        }
+      }
+      if (b >= nrestart) {
+        return false;
+      }
+      const uint32_t ro =
+          pax_detail::ReadBE32(rtable + (static_cast<size_t>(b) * 4U));
+      if (ro > stream_len) {
+        return false;
+      }
+      const char* q = stream + ro;
+      cur.clear();
+      for (uint32_t i = blk_start; i < blk_end; ++i) {
+        if (q + 4 > send) {
+          return false;
+        }
+        const uint32_t hdr = pax_detail::ReadBE32(q);
+        const uint32_t plen = hdr >> 16;
+        const uint32_t slen = hdr & 0xFFFFU;
+        if (plen > cur.size() || slen > static_cast<uint64_t>(send - q) - 4U) {
+          return false;
+        }
+        cur.resize(plen);
+        cur.append(q + 4, slen);
+        q += 4 + slen;
+        const uint32_t wi = i >> 6U;
+        const uint64_t bit = uint64_t{1} << (i & 63U);
+        if (!and_mode) {
+          decoded_bytes += cur.size();
+          if (matches(cur)) {
+            mask_words[wi] |= bit;
+            ++alive;
+          }
+        } else if ((mask_words[wi] & bit) != 0U) {
+          decoded_bytes += cur.size();
+          if (matches(cur)) {
+            ++alive;
+          } else {
+            mask_words[wi] &= ~bit;
+          }
+        }
+      }
+    }
+    if (decompressed_bytes_out != nullptr) {
+      *decompressed_bytes_out = decoded_bytes;
+    }
+    *alive_out = alive;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kFsst) {
+    if (region_len < 6U) {
+      return false;
+    }
+    const uint16_t symbol_count = pax_detail::ReadBE16(region);
+    const uint32_t stream_len = pax_detail::ReadBE32(region + 2);
+    if (symbol_count > 256U) {
+      return false;
+    }
+    const char* cursor = region + 6;
+    std::array<std::string_view, 256> symbols{};
+    for (uint16_t s = 0; s < symbol_count; ++s) {
+      if (cursor >= region_end) {
+        return false;
+      }
+      const auto slen = static_cast<uint8_t>(*cursor++);
+      if (static_cast<size_t>(region_end - cursor) < slen) {
+        return false;
+      }
+      symbols[s] = std::string_view(cursor, slen);
+      cursor += slen;
+    }
+    if (static_cast<size_t>(region_end - cursor) <
+        (static_cast<size_t>(n) * 4U) + stream_len) {
+      return false;
+    }
+    const char* offsets = cursor;
+    const char* stream = offsets + (static_cast<size_t>(n) * 4U);
+    std::string scratch;
+    scratch.reserve(std::min<size_t>(max_needle_len + 8U, 256U));
+    uint32_t alive = 0;
+    uint64_t decoded_bytes = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t base_r = wi * 64U;
+      const uint32_t wlen = std::min<uint32_t>(64U, n - base_r);
+      const uint64_t full_w =
+          (wlen == 64U) ? ~0ULL : ((uint64_t{1} << wlen) - 1ULL);
+      uint64_t in_w = and_mode ? (mask_words[wi] & full_w) : full_w;
+      uint64_t out_w = 0;
+      while (in_w != 0U) {
+        const auto bi = static_cast<uint32_t>(std::countr_zero(in_w));
+        in_w &= in_w - 1U;
+        const uint32_t r = base_r + bi;
+        const uint32_t begin =
+            pax_detail::ReadBE32(offsets + (static_cast<size_t>(r) * 4U));
+        const uint32_t end =
+            (r + 1U < n) ? pax_detail::ReadBE32(
+                               offsets + ((static_cast<size_t>(r) + 1U) * 4U))
+                         : stream_len;
+        if (begin > end || end > stream_len) {
+          return false;
+        }
+        scratch.clear();
+        bool too_long = false;
+        const auto* code = reinterpret_cast<const uint8_t*>(stream + begin);
+        const auto* code_end = reinterpret_cast<const uint8_t*>(stream + end);
+        while (code < code_end) {
+          const uint8_t sym = *code++;
+          if (sym == 0U) {
+            if (code >= code_end) {
+              return false;
+            }
+            const char ch = static_cast<char>(*code++);
+            if (scratch.size() >= max_needle_len) {
+              too_long = true;
+              break;
+            }
+            scratch.push_back(ch);
+          } else if (sym <= symbol_count) {
+            const std::string_view sv = symbols[sym - 1U];
+            if (scratch.size() + sv.size() > max_needle_len) {
+              too_long = true;
+              break;
+            }
+            scratch.append(sv);
+          }
+        }
+        decoded_bytes += scratch.size();
+        if (!too_long && matches(scratch)) {
+          out_w |= (uint64_t{1} << bi);
+        }
+      }
+      mask_words[wi] = out_w;
+      alive += static_cast<uint32_t>(std::popcount(out_w));
+    }
+    if (decompressed_bytes_out != nullptr) {
+      *decompressed_bytes_out = decoded_bytes;
+    }
+    *alive_out = alive;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kDictX) {
+    if (region_len < 11U) {
+      return false;
+    }
+    const uint32_t ncodes = pax_detail::ReadBE16(region);
+    if (ncodes == 0U) {
+      return false;
+    }
+    const auto inner_scheme_u8 = static_cast<uint8_t>(region[2]);
+    const uint32_t inner_param = pax_detail::ReadBE32(region + 3);
+    const uint32_t inner_len = pax_detail::ReadBE32(region + 7);
+    const char* inner_reg = region + 11;
+    if (!pax_detail::InnerSchemeOk(inner_scheme_u8) ||
+        static_cast<size_t>(region_end - inner_reg) <
+            static_cast<size_t>(inner_len) + 1U) {
+      return false;
+    }
+    const char* pool_hdr = inner_reg + inner_len;
+    const auto pool_scheme = static_cast<uint8_t>(pool_hdr[0]);
+    const char* pool_ptr = pool_hdr + 1;
+    std::vector<uint8_t> code_match(ncodes, 0);
+    bool any_code_matches = false;
+    uint64_t dict_bytes = 0;
+    if (pool_scheme == 0U) {
+      const char* p = pool_ptr;
+      for (uint32_t c = 0; c < ncodes; ++c) {
+        if (p + 4 > region_end) {
+          return false;
+        }
+        const uint32_t len = pax_detail::ReadBE32(p);
+        p += 4;
+        if (static_cast<size_t>(region_end - p) < len) {
+          return false;
+        }
+        dict_bytes += len;
+        if (matches(std::string_view(p, len))) {
+          code_match[c] = 1;
+          any_code_matches = true;
+        }
+        p += len;
+      }
+    } else if (pool_scheme == static_cast<uint8_t>(PaxChunk::Scheme::kFsst)) {
+      if (pool_ptr + 6 > region_end) {
+        return false;
+      }
+      const uint16_t symbol_count = pax_detail::ReadBE16(pool_ptr);
+      const uint32_t stream_len = pax_detail::ReadBE32(pool_ptr + 2);
+      if (symbol_count > 256U) {
+        return false;
+      }
+      const char* cur = pool_ptr + 6;
+      std::array<std::string_view, 256> symbols{};
+      for (uint16_t s = 0; s < symbol_count; ++s) {
+        if (cur >= region_end) {
+          return false;
+        }
+        const auto slen = static_cast<uint8_t>(*cur++);
+        if (static_cast<size_t>(region_end - cur) < slen) {
+          return false;
+        }
+        symbols[s] = std::string_view(cur, slen);
+        cur += slen;
+      }
+      if (static_cast<size_t>(region_end - cur) <
+          (static_cast<size_t>(ncodes) * 4U) + stream_len) {
+        return false;
+      }
+      const char* offsets = cur;
+      const char* stream = offsets + (static_cast<size_t>(ncodes) * 4U);
+      std::string scratch;
+      scratch.reserve(std::min<size_t>(max_needle_len + 8U, 256U));
+      for (uint32_t c = 0; c < ncodes; ++c) {
+        const uint32_t begin =
+            pax_detail::ReadBE32(offsets + (static_cast<size_t>(c) * 4U));
+        const uint32_t end =
+            (c + 1U < ncodes)
+                ? pax_detail::ReadBE32(offsets +
+                                       ((static_cast<size_t>(c) + 1U) * 4U))
+                : stream_len;
+        if (begin > end || end > stream_len) {
+          return false;
+        }
+        scratch.clear();
+        bool too_long = false;
+        const auto* code = reinterpret_cast<const uint8_t*>(stream + begin);
+        const auto* code_end = reinterpret_cast<const uint8_t*>(stream + end);
+        while (code < code_end) {
+          const uint8_t sym = *code++;
+          if (sym == 0U) {
+            if (code >= code_end) {
+              return false;
+            }
+            const char ch = static_cast<char>(*code++);
+            if (scratch.size() >= max_needle_len) {
+              too_long = true;
+              break;
+            }
+            scratch.push_back(ch);
+          } else if (sym <= symbol_count) {
+            const std::string_view sv = symbols[sym - 1U];
+            if (scratch.size() + sv.size() > max_needle_len) {
+              too_long = true;
+              break;
+            }
+            scratch.append(sv);
+          }
+        }
+        dict_bytes += scratch.size();
+        if (!too_long && matches(scratch)) {
+          code_match[c] = 1;
+          any_code_matches = true;
+        }
+      }
+    } else {
+      return false;
+    }
+    if (decompressed_bytes_out != nullptr) {
+      *decompressed_bytes_out = dict_bytes;
+    }
+    const bool empty_matches = matches(std::string_view{});
+    if (!any_code_matches && !empty_matches) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      return true;
+    }
+    std::array<int64_t, PaxChunk::kRowGroupSize> stack_codes{};
+    std::vector<int64_t> heap_codes;
+    int64_t* codes = stack_codes.data();
+    if (n > PaxChunk::kRowGroupSize) {
+      heap_codes.resize(n);
+      codes = heap_codes.data();
+    }
+    if (!DecodePaxNativeNumericSubRegion(
+            inner_reg, pool_hdr, static_cast<PaxChunk::Scheme>(inner_scheme_u8),
+            inner_param, n, codes)) {
+      return false;
+    }
+    uint32_t alive = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t base_r = wi * 64U;
+      const uint32_t wlen = std::min<uint32_t>(64U, n - base_r);
+      const uint64_t full_w =
+          (wlen == 64U) ? ~0ULL : ((uint64_t{1} << wlen) - 1ULL);
+      uint64_t in_w = and_mode ? (mask_words[wi] & full_w) : full_w;
+      uint64_t out_w = 0;
+      while (in_w != 0U) {
+        const auto bi = static_cast<uint32_t>(std::countr_zero(in_w));
+        in_w &= in_w - 1U;
+        const auto code = static_cast<uint64_t>(codes[base_r + bi]);
+        const bool ok =
+            (code < ncodes) ? (code_match[code] != 0U) : empty_matches;
+        if (ok) {
+          out_w |= (uint64_t{1} << bi);
+        }
+      }
+      mask_words[wi] = out_w;
+      alive += static_cast<uint32_t>(std::popcount(out_w));
+    }
+    *alive_out = alive;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kTemplate) {
+    pax_detail::TemplateRegion t;
+    if (pax_detail::ParseTemplateRegion(region, n, param, region_end, &t) &&
+        t.nconf <= PaxChunk::kRowGroupSize) {
+      uint32_t fixed_len = t.lit_len[t.nseg];
+      for (uint32_t s = 0; s < t.nseg; ++s) {
+        fixed_len += t.lit_len[s] + t.widths[s];
+      }
+      static constexpr std::array<uint64_t, 19> kPow10 = {
+          1ULL,
+          10ULL,
+          100ULL,
+          1000ULL,
+          10000ULL,
+          100000ULL,
+          1000000ULL,
+          10000000ULL,
+          100000000ULL,
+          1000000000ULL,
+          10000000000ULL,
+          100000000000ULL,
+          1000000000000ULL,
+          10000000000000ULL,
+          100000000000000ULL,
+          1000000000000000ULL,
+          10000000000000000ULL,
+          100000000000000000ULL,
+          1000000000000000000ULL};
+      std::vector<std::array<uint64_t, pax_detail::kTemplateMaxSegments>>
+          tpl_needles;
+      for (size_t k = 0; k < num_needles; ++k) {
+        const std::string_view sv = needles[k];
+        if (sv.size() != fixed_len) {
+          continue;
+        }
+        size_t pos = 0;
+        bool ok = true;
+        std::array<uint64_t, pax_detail::kTemplateMaxSegments> parsed{};
+        for (uint32_t s = 0; s < t.nseg; ++s) {
+          if (t.lit_len[s] != 0U) {
+            if (sv.substr(pos, t.lit_len[s]) !=
+                std::string_view(t.lit[s], t.lit_len[s])) {
+              ok = false;
+              break;
+            }
+            pos += t.lit_len[s];
+          }
+          uint64_t val = 0;
+          for (uint32_t d = 0; d < t.widths[s]; ++d) {
+            const char ch = sv[pos + d];
+            if (ch < '0' || ch > '9') {
+              ok = false;
+              break;
+            }
+            val = (val * 10ULL) + static_cast<uint64_t>(ch - '0');
+          }
+          if (!ok) {
+            break;
+          }
+          parsed[s] = val;
+          pos += t.widths[s];
+        }
+        if (ok && t.lit_len[t.nseg] != 0U) {
+          if (sv.substr(pos, t.lit_len[t.nseg]) !=
+              std::string_view(t.lit[t.nseg], t.lit_len[t.nseg])) {
+            ok = false;
+          }
+        }
+        if (ok) {
+          tpl_needles.push_back(parsed);
+        }
+      }
+      if (tpl_needles.empty() && t.nexc == 0U) {
+        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+        return true;
+      }
+      std::array<std::array<int64_t, PaxChunk::kRowGroupSize>,
+                 pax_detail::kTemplateMaxSegments>
+          seg_vals{};
+      if (!tpl_needles.empty() && t.nconf > 0U) {
+        for (uint32_t s = 0; s < t.nseg; ++s) {
+          pax_detail::DecodeInt64RegionFast(t.seg[s], t.seg_end[s],
+                                            t.seg_scheme[s], t.seg_param[s],
+                                            t.nconf, seg_vals[s].data());
+        }
+      }
+      if (!and_mode) {
+        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      } else if ((n & 63U) != 0U) {
+        mask_words[nwords - 1] &= (uint64_t{1} << (n & 63U)) - 1ULL;
+      }
+      const char* ep = t.exc;
+      uint32_t conf_rank = 0;
+      uint32_t exc_rank = 0;
+      uint32_t alive = 0;
+      uint64_t decoded_bytes = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t wi = i >> 6U;
+        const uint64_t bit = uint64_t{1} << (i & 63U);
+        const bool row_alive = !and_mode || ((mask_words[wi] & bit) != 0U);
+        if (!pax_detail::TemplateConforms(t, i)) {
+          if (exc_rank >= t.nexc || ep + 4 > region_end) {
+            return false;
+          }
+          const uint32_t len = pax_detail::ReadBE32(ep);
+          if (static_cast<size_t>(region_end - (ep + 4)) < len) {
+            return false;
+          }
+          if (row_alive) {
+            decoded_bytes += len;
+            if (matches(std::string_view(ep + 4, len))) {
+              mask_words[wi] |= bit;
+              ++alive;
+            } else if (and_mode) {
+              mask_words[wi] &= ~bit;
+            }
+          }
+          ep += 4 + len;
+          ++exc_rank;
+          continue;
+        }
+        if (conf_rank >= t.nconf) {
+          return false;
+        }
+        if (row_alive) {
+          bool hit = false;
+          if (!tpl_needles.empty()) {
+            for (const auto& tn : tpl_needles) {
+              bool eq = true;
+              for (uint32_t s = 0; s < t.nseg; ++s) {
+                uint64_t u = static_cast<uint64_t>(seg_vals[s][conf_rank]);
+                if (t.widths[s] < kPow10.size()) {
+                  u %= kPow10[t.widths[s]];
+                }
+                if (u != tn[s]) {
+                  eq = false;
+                  break;
+                }
+              }
+              if (eq) {
+                hit = true;
+                break;
+              }
+            }
+          }
+          if (hit) {
+            mask_words[wi] |= bit;
+            ++alive;
+          } else if (and_mode) {
+            mask_words[wi] &= ~bit;
+          }
+        }
+        ++conf_rank;
+      }
+      if (decompressed_bytes_out != nullptr) {
+        *decompressed_bytes_out = decoded_bytes;
+      }
+      *alive_out = alive;
+      return true;
+    }
+  }
+  if (scheme == PaxChunk::Scheme::kDStream) {
+    pax_detail::DStreamRegion t;
+    if (pax_detail::ParseDStreamRegion(region, n, param, region_end, &t)) {
+      if (!and_mode) {
+        std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      } else if ((n & 63U) != 0U) {
+        mask_words[nwords - 1] &= (uint64_t{1} << (n & 63U)) - 1ULL;
+      }
+      const char* sp = t.stream;
+      const char* const send = t.stream + t.stream_len;
+      const char* ep = t.exc;
+      uint32_t conf_rank = 0;
+      uint32_t exc_rank = 0;
+      uint32_t alive = 0;
+      uint64_t decoded_bytes = 0;
+      std::string scratch;
+      scratch.reserve(std::min<size_t>(max_needle_len + 8U, 256U));
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t wi = i >> 6U;
+        const uint64_t bit = uint64_t{1} << (i & 63U);
+        const bool row_alive = !and_mode || ((mask_words[wi] & bit) != 0U);
+        if (!pax_detail::DStreamConforms(t, i)) {
+          if (exc_rank >= t.nexc || ep + 4 > region_end) {
+            return false;
+          }
+          const uint32_t len = pax_detail::ReadBE32(ep);
+          if (static_cast<size_t>(region_end - (ep + 4)) < len) {
+            return false;
+          }
+          if (row_alive) {
+            decoded_bytes += len;
+            if (matches(std::string_view(ep + 4, len))) {
+              mask_words[wi] |= bit;
+              ++alive;
+            } else if (and_mode) {
+              mask_words[wi] &= ~bit;
+            }
+          }
+          ep += 4 + len;
+          ++exc_rank;
+          continue;
+        }
+        if (conf_rank >= t.nconf || sp + 1 > send) {
+          return false;
+        }
+        const uint32_t clen = static_cast<uint8_t>(*sp++);
+        if (static_cast<size_t>(send - sp) < clen) {
+          return false;
+        }
+        if (row_alive) {
+          scratch.clear();
+          bool too_long = false;
+          const auto* codes = reinterpret_cast<const uint8_t*>(sp);
+          for (uint32_t k = 0; k < clen; ++k) {
+            const uint32_t c = codes[k];
+            if (c == 0U) {
+              if (k + 1U >= clen) {
+                return false;
+              }
+              const char ch = static_cast<char>(codes[++k]);
+              if (scratch.size() >= max_needle_len) {
+                too_long = true;
+                break;
+              }
+              scratch.push_back(ch);
+            } else if (c <= t.nsym) {
+              const uint8_t slen = t.sym_len[c - 1U];
+              if (scratch.size() + slen > max_needle_len) {
+                too_long = true;
+                break;
+              }
+              if (slen != 0U) {
+                scratch.append(t.sym[c - 1U], slen);
+              }
+            } else {
+              return false;
+            }
+          }
+          decoded_bytes += scratch.size();
+          if (!too_long && matches(scratch)) {
+            mask_words[wi] |= bit;
+            ++alive;
+          } else if (and_mode) {
+            mask_words[wi] &= ~bit;
+          }
+        }
+        sp += clen;
+        ++conf_rank;
+      }
+      if (decompressed_bytes_out != nullptr) {
+        *decompressed_bytes_out = decoded_bytes;
+      }
+      *alive_out = alive;
+      return true;
+    }
   }
   std::vector<uint8_t> bytes;
   std::vector<uint32_t> ends(n, 0);

@@ -68,7 +68,8 @@ AggregationExecutor::AggregationExecutor(
     : child_(std::move(child)),
       input_schema_(std::move(input_schema)),
       aggregates_(std::move(aggregates)),
-      jit_threshold_rows_(jit_threshold_rows) {
+      jit_threshold_rows_(jit_threshold_rows),
+      jit_early_promotion_rows_(JitEarlyPromotionRows()) {
   if (aggregates_.size() == 1) {
     const auto& aggregate = aggregates_[0].expression->AsAggregateExpression();
     if (aggregate.GetType() == AggregationType::kSum && !aggregate.Distinct() &&
@@ -183,7 +184,9 @@ bool AggregationExecutor::Execute(Row* dst) {
         return FailWith(StatusError(StatusCode::kInvalidArgument,
                                     "input batch missing SUM column"));
       }
-      if (!jit_attempted_ && rows_seen_ >= jit_threshold_rows_) {
+      if (!jit_attempted_ && (rows_seen_ >= jit_threshold_rows_ ||
+                              (rows_seen_ >= jit_early_promotion_rows_ &&
+                               input_batch_.Size() >= kDefaultVectorSize))) {
         jit_attempted_ = true;
         // Prefer the overflow-checked kernel so a single huge batch throws
         // exactly like the serial path; never fall back to the wrapping

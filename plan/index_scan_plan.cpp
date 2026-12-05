@@ -9,10 +9,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,6 +28,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
 #include "index/index.hpp"
 #include "plan/index_skip_scan_plan.hpp"
 #include "table/table.hpp"
@@ -158,8 +161,28 @@ TableStatistics IndexRangeStats(const TableStatistics& source,
     }
     const Value lower = i < begin_key.size() ? begin_key[i] : Value();
     const Value upper = i < end_key.size() ? end_key[i] : Value();
+    const size_t before_rows = result.Rows();
     result =
         result.TransformBy(static_cast<int>(index.sc_.key_[i]), lower, upper);
+    if (lower.IsNull() && !upper.IsNull() &&
+        static_cast<size_t>(index.sc_.key_[i]) < source.Columns() &&
+        source.Rows() > 0) {
+      const ColumnStats& col_stats = source.Column(index.sc_.key_[i]);
+      if (!col_stats.Unmeasured() && col_stats.NullCount() > 0) {
+        // Memcomparable index keys place NULLs first, so an unbounded-low
+        // seek [..upper] also visits NULL entries on this key column.
+        const double null_fraction =
+            static_cast<double>(col_stats.NullCount()) /
+            static_cast<double>(source.Rows());
+        const size_t null_rows = static_cast<size_t>(
+            std::ceil(static_cast<double>(before_rows) * null_fraction));
+        const size_t total_rows =
+            std::min(before_rows, result.Rows() + null_rows);
+        if (total_rows > result.Rows()) {
+          result = result.ScaleCardinality(total_rows);
+        }
+      }
+    }
     if (!lower.IsNull() && !upper.IsNull() && lower == upper) {
       equality_rows = result.Rows();
       ++equality_keys;
@@ -562,6 +585,51 @@ const Value* BoundConstant(const Expression& expression) {
   return &expression->AsConstantValue().GetValue();
 }
 
+std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
+    std::string_view pattern) {
+  if (pattern.empty()) {
+    return std::nullopt;
+  }
+  const size_t first_wildcard = pattern.find_first_of("%_\\");
+  const std::string_view prefix = first_wildcard == std::string_view::npos
+                                      ? pattern
+                                      : pattern.substr(0, first_wildcard);
+  if (prefix.empty()) {
+    return std::nullopt;
+  }
+  for (const char byte : prefix) {
+    if (static_cast<unsigned char>(byte) >= 0x80) {
+      return std::nullopt;
+    }
+  }
+  if (static_cast<unsigned char>(prefix.back()) == 0x7f) {
+    return std::nullopt;
+  }
+  std::string upper(prefix);
+  ++upper.back();
+  return std::pair{std::string(prefix), std::move(upper)};
+}
+
+std::optional<Value> MinNonNullValueForColumn(const Column& col) {
+  switch (col.Type()) {
+    case ValueType::kInt64:
+      if (col.IsUnsigned()) {
+        return Value(int64_t{0}).WithUnsigned();
+      }
+      return Value(std::numeric_limits<int64_t>::min());
+    case ValueType::kDate:
+      return Value::DateFromDays(std::numeric_limits<int64_t>::min());
+    case ValueType::kVarChar:
+      return Value(std::string());
+    case ValueType::kDouble:
+      return Value(-std::numeric_limits<double>::infinity());
+    case ValueType::kNull:
+    case ValueType::kArray:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
@@ -614,10 +682,55 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       }
       continue;
     }
+    if (conjunct->Type() == TypeTag::kUnaryExp) {
+      const auto& unary = conjunct->AsUnaryExpression();
+      if (unary.Op() == UnaryOperation::kIsNull && unary.Child() &&
+          unary.Child()->Type() == TypeTag::kColumnValue) {
+        const int offset =
+            schema.Offset(unary.Child()->AsColumnValue().GetColumnName());
+        if (offset >= 0) {
+          const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+          if (const auto bound = MinNonNullValueForColumn(col)) {
+            BoundRange& range = ranges[static_cast<slot_t>(offset)];
+            if (!range.max || *bound < *range.max) {
+              range.max = *bound;
+            }
+          }
+        }
+      }
+      continue;
+    }
     if (conjunct->Type() != TypeTag::kBinaryExp) {
       continue;
     }
     const auto& binary = conjunct->AsBinaryExpression();
+    if (binary.Op() == BinaryOperation::kLike && binary.Left() &&
+        binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue) {
+      const Value* pattern = BoundConstant(binary.Right());
+      if (pattern != nullptr && !pattern->IsNull() &&
+          pattern->type == ValueType::kVarChar &&
+          !pattern->IsCaseInsensitive()) {
+        if (const auto bounds =
+                LikePrefixBounds(pattern->value.varchar_value)) {
+          const int offset =
+              schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
+          if (offset >= 0 &&
+              schema.GetColumn(static_cast<size_t>(offset)).Type() ==
+                  ValueType::kVarChar) {
+            BoundRange& range = ranges[static_cast<slot_t>(offset)];
+            const Value lower(std::string(bounds->first));
+            const Value upper(std::string(bounds->second));
+            if (!range.min || *range.min < lower) {
+              range.min = lower;
+            }
+            if (!range.max || upper < *range.max) {
+              range.max = upper;
+            }
+          }
+        }
+      }
+      continue;
+    }
     if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
       continue;
     }

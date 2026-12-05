@@ -775,27 +775,30 @@ tinylamb_add_layer(tinylamb_executor
 # Aggregate target preserving tinylamb::core backward compatibility.
 add_library(tinylamb_core INTERFACE)
 add_library(tinylamb::core ALIAS tinylamb_core)
-if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24" AND
-   (CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED OR
-    CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED))
-    target_link_libraries(tinylamb_core INTERFACE
-            "$<LINK_GROUP:RESCAN,${TINYLAMB_LAYER_LIBS}>"
-            Threads::Threads)
-    if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
-        target_link_libraries(tinylamb_core INTERFACE "${TINYLAMB_ZSTD_LIBRARY}")
+function(tinylamb_link_layer_group target visibility)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24" AND
+       (CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED OR
+        CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED))
+        target_link_libraries(${target} ${visibility}
+                "$<LINK_GROUP:RESCAN,${ARGN}>"
+                Threads::Threads)
+        if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
+            target_link_libraries(${target} ${visibility} "${TINYLAMB_ZSTD_LIBRARY}")
+        endif()
+    elseif(APPLE)
+    # ld64 rescans static archives on its own and rejects --start-group.
+        target_link_libraries(${target} ${visibility}
+                ${ARGN}
+                Threads::Threads)
+    else()
+        target_link_libraries(${target} ${visibility}
+                "-Wl,--start-group"
+                ${ARGN}
+                "-Wl,--end-group"
+                Threads::Threads)
     endif()
-elseif(APPLE)
-# ld64 rescans static archives on its own and rejects --start-group.
-    target_link_libraries(tinylamb_core INTERFACE
-            ${TINYLAMB_LAYER_LIBS}
-            Threads::Threads)
-else()
-    target_link_libraries(tinylamb_core INTERFACE
-            "-Wl,--start-group"
-            ${TINYLAMB_LAYER_LIBS}
-            "-Wl,--end-group"
-            Threads::Threads)
-endif()
+endfunction()
+tinylamb_link_layer_group(tinylamb_core INTERFACE ${TINYLAMB_LAYER_LIBS})
 
 add_library(tinylamb_sql
         STATIC
@@ -903,7 +906,9 @@ target_include_directories(
 
 add_executable(tinylamb_import cloud/import.cpp)
 tinylamb_apply_options(tinylamb_import)
-target_link_libraries(tinylamb_import PRIVATE tinylamb::core)
+set(_import_layers ${TINYLAMB_LAYER_LIBS})
+list(REMOVE_ITEM _import_layers tinylamb_executor)
+tinylamb_link_layer_group(tinylamb_import PRIVATE ${_import_layers})
 
 add_executable(tinylamb_server server/postgres_server_main.cpp)
 tinylamb_apply_options(tinylamb_server)

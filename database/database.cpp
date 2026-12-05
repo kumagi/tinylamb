@@ -67,6 +67,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
+#include "table/tlcs_import.hpp"
 #include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/function.hpp"
@@ -3030,12 +3031,23 @@ Status Database::ImportOfflineTable(TransactionContext& ctx,
   return CompactTableImpl(ctx, name, false, true, false, next);
 }
 
+Status Database::ImportOfflineTable(TransactionContext& ctx,
+                                    std::string_view name,
+                                    const TlcsImportSource& source) {
+  if (!source.read || !source.workers || ctx.txn_.IsReadOnly() ||
+      ctx.txn_.HasLogRecord()) {
+    return Status::kInvalidArgument;
+  }
+  return CompactTableImpl(ctx, name, false, true, false, {}, &source);
+}
+
 Status Database::CompactTableImpl(TransactionContext& ctx,
                                   std::string_view schema_name,
                                   bool write_checkpoint,
                                   bool refresh_statistics,
                                   bool non_blocking_quiescence,
-                                  const ImportRowReader& next) {
+                                  const ImportRowReader& next,
+                                  const TlcsImportSource* chunks) {
   const uint64_t before_schema_epoch = SchemaEpoch();
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   if (tbl.FirstPageId() == 0) {
@@ -3049,7 +3061,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   const bool force_recompact =
       ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_TLCS_RECOMPACT") != nullptr;
   std::shared_ptr<const TlcsFile> existing_tlcs = tbl.GetBackingTlcsStore();
-  if (next) {
+  if (next || chunks) {
     if (existing_tlcs || tbl.IndexCount() != 0) return Status::kInvalidArgument;
     for (slot_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
       const Column& column = tbl.GetSchema().GetColumn(i);
@@ -3125,9 +3137,9 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     return Status::kConflicts;
   }
 
-  ASSIGN_OR_RETURN(
-      PendingTlcsCommit, pending,
-      WriteTlcsTempFile(ctx.txn_, tbl, existing_tlcs.get(), temp_path, next));
+  ASSIGN_OR_RETURN(PendingTlcsCommit, pending,
+                   WriteTlcsTempFile(ctx.txn_, tbl, existing_tlcs.get(),
+                                     temp_path, next, chunks));
 
   struct ResumeTableGuard {
     std::shared_ptr<TableIncarnation> state;

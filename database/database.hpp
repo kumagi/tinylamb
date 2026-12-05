@@ -51,6 +51,8 @@ class TableStatistics;
 class PageStorage;
 class Function;
 
+struct TlcsImportSource;
+
 class Database final : public CatalogReader {
  public:
   // Opens (creating when needed) the database files and initializes the
@@ -254,6 +256,9 @@ class Database final : public CatalogReader {
   Status ImportOfflineTable(TransactionContext& ctx, std::string_view name,
                             const ImportRowReader& next);
 
+  Status ImportOfflineTable(TransactionContext& ctx, std::string_view name,
+                            const TlcsImportSource& source);
+
   Status CompactAllTablesToTlcs();
 
   bool AutoCompactTableForAnalyze(TransactionContext& ctx,
@@ -294,7 +299,8 @@ class Database final : public CatalogReader {
  private:
   Status CompactTableImpl(TransactionContext& ctx, std::string_view name,
                           bool checkpoint, bool stats, bool non_blocking,
-                          const ImportRowReader& next);
+                          const ImportRowReader& next,
+                          const TlcsImportSource* chunks = nullptr);
   friend class TransactionContext;
 
   // Process-global epoch base so every Database instance owns a disjoint

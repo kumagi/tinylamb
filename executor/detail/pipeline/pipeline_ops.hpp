@@ -14,6 +14,7 @@
 #include "executor/distinct.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
+#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "type/row.hpp"
@@ -120,12 +121,28 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
+  [[nodiscard]] bool IsPassThrough() const noexcept override {
+    return always_true_;
+  }
+  [[nodiscard]] bool IsRowPreserving() const noexcept override {
+    return always_true_;
+  }
+  [[nodiscard]] size_t AllPassBatches() const noexcept {
+    return all_pass_batches_;
+  }
+  [[nodiscard]] size_t EmptyBatches() const noexcept { return empty_batches_; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
   Expression predicate_;
   Schema input_schema_;
   std::unique_ptr<Selection> selection_;
+  bool always_true_{false};
+  bool always_false_{false};
+  std::optional<BytecodeProgram> bytecode_;
+  std::vector<uint32_t> selection_vector_;
+  size_t all_pass_batches_{0};
+  size_t empty_batches_{0};
 };
 
 // Reuses tinylamb's SIMD/JIT/Bytecode/CSE Projection evaluator on a

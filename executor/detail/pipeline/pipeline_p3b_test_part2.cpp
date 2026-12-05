@@ -4527,5 +4527,292 @@ TEST(PipelineP3bTest, OocGroupAggSinkUngroupedColumnarBulkPath) {
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest, FilterOpAllPassAndEmptyFastPaths) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  DataChunk chunk(schema, 8);
+  for (int64_t i = 1; i <= 8; ++i) {
+    chunk.Append(Row({Value(i), Value(i * 10)}), RowPosition());
+  }
+  QueryMemoryGrant grant(QueryMemoryGrant::UnlimitedTag{});
+  PipelineContext pctx(nullptr, std::move(grant));
+  DataChunk out;
+  bool exhausted = false;
+
+  FilterOp all_pass_op(
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      schema);
+  ASSERT_EQ(all_pass_op.Process(&pctx, chunk, &out, &exhausted),
+            Status::kSuccess);
+
+  EXPECT_EQ(all_pass_op.AllPassBatches(), 1U);
+  EXPECT_EQ(all_pass_op.EmptyBatches(), 0U);
+  ASSERT_EQ(out.Size(), 8U);
+  EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 1);
+  EXPECT_EQ(out.RowAt(7)[1].AsInt64(), 80);
+
+  FilterOp none_pass_op(
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{100}))),
+      schema);
+  ASSERT_EQ(none_pass_op.Process(&pctx, chunk, &out, &exhausted),
+            Status::kSuccess);
+
+  EXPECT_EQ(none_pass_op.EmptyBatches(), 1U);
+  EXPECT_EQ(none_pass_op.AllPassBatches(), 0U);
+  EXPECT_TRUE(out.Empty());
+
+  FilterOp partial_op(
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5}))),
+      schema);
+  ASSERT_EQ(partial_op.Process(&pctx, chunk, &out, &exhausted),
+            Status::kSuccess);
+
+  EXPECT_EQ(partial_op.AllPassBatches(), 0U);
+  EXPECT_EQ(partial_op.EmptyBatches(), 0U);
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 6);
+  EXPECT_EQ(out.RowAt(2)[0].AsInt64(), 8);
+
+  FilterOp const_true_op(ConstantValueExp(Value(int64_t{1})), schema);
+  FilterOp const_false_op(ConstantValueExp(Value(int64_t{0})), schema);
+
+  EXPECT_TRUE(const_true_op.IsPassThrough());
+  EXPECT_FALSE(const_false_op.IsPassThrough());
+  ASSERT_EQ(const_true_op.Process(&pctx, chunk, &out, &exhausted),
+            Status::kSuccess);
+  EXPECT_EQ(out.Size(), 8U);
+  ASSERT_EQ(const_false_op.Process(&pctx, chunk, &out, &exhausted),
+            Status::kSuccess);
+  EXPECT_TRUE(out.Empty());
+  EXPECT_EQ(const_false_op.EmptyBatches(), 1U);
+}
+
+TEST(PipelineP3bTest, OocGroupAggSingleInt64KeyColumnarPath) {
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+              Column("s", ValueType::kInt64)});
+  std::vector<Expression> keys{ColumnValueExp("k")};
+  std::vector<Expression> aggs{
+      std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                            ColumnValueExp("*"), false),
+      std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                            ColumnValueExp("v"), false),
+  };
+  QueryMemoryGrant grant(QueryMemoryGrant::UnlimitedTag{});
+  PipelineContext pctx(nullptr, std::move(grant));
+  auto sink = std::make_shared<OocGroupAggSink>(in_schema, keys, aggs,
+                                                out_schema, "Int64FastAgg");
+  ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+
+  DataChunk chunk(in_schema, 12);
+  for (int64_t i = 0; i < 10; ++i) {
+    chunk.Append(Row({Value(i % 3), Value(i + 1)}), RowPosition());
+  }
+  chunk.Append(Row({Value(), Value(int64_t{100})}), RowPosition());
+  chunk.Append(Row({Value(), Value(int64_t{50})}), RowPosition());
+  ASSERT_EQ(sink->Consume(&pctx, 0, chunk), Status::kSuccess);
+  auto src_or = sink->Finalize(&pctx);
+  ASSERT_EQ(src_or.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(src_or.Value()->Open(&pctx), Status::kSuccess);
+  DataChunk out;
+  ASSERT_EQ(src_or.Value()->NextBatch(&pctx, &out, 16).GetStatus(),
+            Status::kSuccess);
+
+  EXPECT_EQ(sink->Int64FastKeyRows(), 12U);
+  ASSERT_EQ(out.Size(), 4U);
+  std::unordered_map<int64_t, std::pair<int64_t, int64_t>> by_key;
+  std::optional<std::pair<int64_t, int64_t>> null_group;
+  for (size_t r = 0; r < out.Size(); ++r) {
+    Row row = out.RowAt(r);
+    if (row[0].IsNull()) {
+      null_group = {row[1].AsInt64(), row[2].AsInt64()};
+    } else {
+      by_key[row[0].AsInt64()] = {row[1].AsInt64(), row[2].AsInt64()};
+    }
+  }
+  ASSERT_TRUE(null_group.has_value());
+  EXPECT_EQ(*null_group, (std::pair<int64_t, int64_t>{2, 150}));
+  EXPECT_EQ(by_key[0], (std::pair<int64_t, int64_t>{4, 22}));
+  EXPECT_EQ(by_key[1], (std::pair<int64_t, int64_t>{3, 15}));
+  EXPECT_EQ(by_key[2], (std::pair<int64_t, int64_t>{3, 18}));
+
+  Column uk_col("uk", ValueType::kInt64);
+  uk_col.SetUnsigned(true);
+  const Schema u_in("ut", {uk_col, Column("v", ValueType::kInt64)});
+  const Schema u_out("uout", {uk_col, Column("cnt", ValueType::kInt64)});
+  auto u_sink = std::make_shared<OocGroupAggSink>(
+      u_in, std::vector<Expression>{ColumnValueExp("uk")},
+      std::vector<Expression>{std::make_shared<AggregateExpression>(
+          AggregationType::kCount, ColumnValueExp("*"), false)},
+      u_out, "Uint64FastAgg");
+  ASSERT_EQ(u_sink->Init(&pctx, 1), Status::kSuccess);
+  const Value big_u =
+      Value(static_cast<int64_t>(uint64_t{1} << 63)).WithUnsigned();
+  DataChunk u_chunk(u_in, 4);
+  u_chunk.Append(Row({big_u, Value(int64_t{1})}), RowPosition());
+  u_chunk.Append(Row({big_u, Value(int64_t{2})}), RowPosition());
+  ASSERT_EQ(u_sink->Consume(&pctx, 0, u_chunk), Status::kSuccess);
+  auto u_src_or = u_sink->Finalize(&pctx);
+  ASSERT_EQ(u_src_or.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(u_src_or.Value()->Open(&pctx), Status::kSuccess);
+  DataChunk u_res;
+  ASSERT_EQ(u_src_or.Value()->NextBatch(&pctx, &u_res, 8).GetStatus(),
+            Status::kSuccess);
+
+  EXPECT_EQ(u_sink->Int64FastKeyRows(), 2U);
+  ASSERT_EQ(u_res.Size(), 1U);
+  EXPECT_TRUE(u_res.RowAt(0)[0].IsUnsigned());
+  EXPECT_EQ(static_cast<uint64_t>(u_res.RowAt(0)[0].AsInt64()),
+            uint64_t{1} << 63);
+  EXPECT_EQ(u_res.RowAt(0)[1].AsInt64(), 2);
+}
+
+TEST(PipelineP3bTest, OocGroupAggHavingAndOutputLimit) {
+  const Schema in_schema("t", {Column("g", ValueType::kInt64)});
+  const Schema out_schema("out", {Column("g", ValueType::kInt64),
+                                  Column("cnt", ValueType::kInt64)});
+  const Expression having = BinaryExpressionExp(
+      ColumnValueExp("cnt"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{4})));
+
+  auto run = [&](bool always_spill, std::optional<size_t> limit) {
+    TestKnobsGuard guard(always_spill ? 16384 : 0, always_spill);
+    QueryMemoryGrant grant(QueryMemoryGrant::UnlimitedTag{});
+    PipelineContext pctx(nullptr, std::move(grant));
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in_schema, std::vector<Expression>{ColumnValueExp("g")},
+        std::vector<Expression>{std::make_shared<AggregateExpression>(
+            AggregationType::kCount, ColumnValueExp("*"), false)},
+        out_schema, "HavingLimitAgg");
+    sink->SetHavingPredicate(having);
+    if (limit.has_value()) {
+      sink->SetOutputLimit(*limit);
+    }
+    EXPECT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+    DataChunk chunk(in_schema, 64);
+    for (int64_t g = 0; g < 10; ++g) {
+      for (int64_t r = 0; r < g; ++r) {
+        chunk.Append(Row({Value(g)}), RowPosition());
+      }
+    }
+    EXPECT_EQ(sink->Consume(&pctx, 0, chunk), Status::kSuccess);
+    auto src_or = sink->Finalize(&pctx);
+    EXPECT_EQ(src_or.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(src_or.Value()->Open(&pctx), Status::kSuccess);
+    std::vector<Row> rows;
+    DataChunk batch;
+    while (true) {
+      auto has_or = src_or.Value()->NextBatch(&pctx, &batch, 4);
+      EXPECT_EQ(has_or.GetStatus(), Status::kSuccess);
+      if (!has_or.HasValue() || !has_or.Value()) {
+        break;
+      }
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        rows.push_back(batch.RowAt(r));
+      }
+    }
+    return rows;
+  };
+
+  const std::vector<Row> in_mem_all = run(false, std::nullopt);
+  const std::vector<Row> spill_all = run(true, std::nullopt);
+  const std::vector<Row> in_mem_lim = run(false, size_t{2});
+  const std::vector<Row> spill_lim = run(true, size_t{2});
+
+  EXPECT_EQ(in_mem_all.size(), 6U);
+  EXPECT_EQ(spill_all.size(), 6U);
+  for (const Row& r : in_mem_all) {
+    EXPECT_GE(r[1].AsInt64(), 4);
+  }
+  for (const Row& r : spill_all) {
+    EXPECT_GE(r[1].AsInt64(), 4);
+  }
+  EXPECT_EQ(in_mem_lim.size(), 2U);
+  EXPECT_EQ(spill_lim.size(), 2U);
+  for (const Row& r : in_mem_lim) {
+    EXPECT_GE(r[1].AsInt64(), 4);
+  }
+  for (const Row& r : spill_lim) {
+    EXPECT_GE(r[1].AsInt64(), 4);
+  }
+}
+
+TEST(PipelineP3bTest, PipelineLoweringFusesHavingAndLimitIntoGroupAgg) {
+  const std::string prefix = "p3b_agg_fuse_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  {
+    TransactionContext setup = db->BeginContext();
+    SqlEngine eng(*db);
+    ASSERT_TRUE(eng.Execute(setup,
+                            "CREATE TABLE agg_fuse_t (id INT64 PRIMARY KEY, "
+                            "g INT64, v INT64);")
+                    .HasValue());
+    std::string ins = "INSERT INTO agg_fuse_t VALUES ";
+    int id = 0;
+    for (int g = 0; g < 8; ++g) {
+      for (int c = 0; c <= g; ++c) {
+        if (id > 0) {
+          ins += ',';
+        }
+        ins += "(" + std::to_string(id++) + "," + std::to_string(g) + "," +
+               std::to_string(c + 1) + ")";
+      }
+    }
+    ASSERT_TRUE(eng.Execute(setup, ins + ";").HasValue());
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  const std::string sql_having =
+      "SELECT g, COUNT(*) AS cnt FROM agg_fuse_t GROUP BY g "
+      "HAVING COUNT(*) >= 5 ORDER BY g;";
+  const std::string sql_having_limit =
+      "SELECT g, COUNT(*) AS cnt FROM agg_fuse_t GROUP BY g "
+      "HAVING COUNT(*) >= 5 LIMIT 2;";
+
+  auto run_sql = [&](const std::string& sql, bool always_spill) {
+    TestKnobsGuard guard(always_spill ? 16384 : 0, always_spill);
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine eng(*db);
+    auto exec_or = eng.Prepare(ctx, sql);
+    EXPECT_TRUE(exec_or.HasValue()) << sql << " err=" << eng.LastError();
+    std::vector<Row> rows;
+    if (exec_or.HasValue()) {
+      Executor exec = exec_or.MoveValue();
+      rows = DrainExecutor(exec.get());
+      EXPECT_EQ(exec->GetStatus().GetCode(), StatusCode::kSuccess) << sql;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return rows;
+  };
+
+  const std::vector<Row> having_mem = run_sql(sql_having, false);
+  const std::vector<Row> having_spill = run_sql(sql_having, true);
+  const std::vector<Row> lim_mem = run_sql(sql_having_limit, false);
+  const std::vector<Row> lim_spill = run_sql(sql_having_limit, true);
+
+  ASSERT_EQ(having_mem.size(), 4U);
+  EXPECT_EQ(having_spill, having_mem);
+  EXPECT_EQ(having_mem[0][0].AsInt64(), 4);
+  EXPECT_EQ(having_mem[0][1].AsInt64(), 5);
+  EXPECT_EQ(having_mem[3][0].AsInt64(), 7);
+  EXPECT_EQ(having_mem[3][1].AsInt64(), 8);
+  ASSERT_EQ(lim_mem.size(), 2U);
+  ASSERT_EQ(lim_spill.size(), 2U);
+  for (const Row& r : lim_mem) {
+    EXPECT_GE(r[1].AsInt64(), 5);
+  }
+  for (const Row& r : lim_spill) {
+    EXPECT_GE(r[1].AsInt64(), 5);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

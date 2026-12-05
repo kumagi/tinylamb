@@ -43,6 +43,7 @@
 
 namespace tinylamb {
 
+struct TlcsImportSource;
 class RuntimeFilterGroup;
 class Table;
 class Transaction;
@@ -791,7 +792,8 @@ struct PendingTlcsCommit {
 [[nodiscard]] StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     Transaction& txn, const Table& table, const TlcsFile* existing_tlcs,
     const std::string& temp_path,
-    const std::function<StatusOr<bool>(Row&)>& import_next = {});
+    const std::function<StatusOr<bool>(Row&)>& import_next = {},
+    const TlcsImportSource* chunks = nullptr);
 
 [[nodiscard]] Status FinalizeTlcsTempFile(
     PendingTlcsCommit& pending, const std::vector<page_id_t>& stub_pids,

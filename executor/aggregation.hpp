@@ -48,7 +48,7 @@ class AggregationExecutor : public ExecutorBase {
  public:
   AggregationExecutor(std::shared_ptr<ExecutorBase> child, Schema input_schema,
                       std::vector<NamedExpression> aggregates,
-                      size_t jit_threshold_rows = 20'000'000);
+                      size_t jit_threshold_rows = JitDefaultThresholdRows());
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
   void Dump(std::ostream& o, int indent) const override;
@@ -111,6 +111,7 @@ class AggregationExecutor : public ExecutorBase {
   bool jit_sum_eligible_{false};
   uint16_t jit_sum_column_{0};
   size_t jit_threshold_rows_;
+  size_t jit_early_promotion_rows_;
   size_t rows_seen_{0};
   bool jit_attempted_{false};
   std::optional<JitInt64Kernels> jit_sum_;

@@ -266,8 +266,10 @@ struct PaxJitQ1Result {
 //   - Plain    (SIMD bswap64 comparison & sum)
 //   - OpDict VARCHAR (zero-decode code-domain IN/EQ filter & direct GROUP BY)
 //
-// Any unsupported scheme or nullable cell safely falls back to PaxChunk's
-// verified decoder so results are always exact across all 68 schemes.
+// Nullable cells apply the column's non-null validity bitmap after compressed
+// mask evaluation; any unsupported scheme or truncated bitmap safely falls back
+// to PaxChunk's verified decoder so results are always exact across all 68
+// schemes.
 class PaxCompressedJit {
  public:
   // Returns true if LLVM ORC JIT is compiled in and available.

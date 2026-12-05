@@ -244,9 +244,10 @@ int CompareCanonicalKeyComponent(const SortKeyOrder& order, const Value& left,
   return order.Ascending() ? cmp : -cmp;
 }
 
-bool SameGroup(const std::vector<SortKeyOrder>& orders, const Row& left,
-               const Row& right) {
-  if (left.values_.size() != right.values_.size()) {
+bool SameGroup(const std::vector<SortKeyOrder>& orders,
+               const std::vector<Value>& left,
+               const std::vector<Value>& right) {
+  if (left.size() != right.size()) {
     return false;
   }
   for (size_t i = 0; i < orders.size(); ++i) {
@@ -483,7 +484,15 @@ Status AggregateGroupTable::Merge(const AggregateGroupTable& other) {
 void AggregateGroupTable::Clear() {
   index_.clear();
   keys_.clear();
-  states_.clear();
+  // Retain the first state block's backing allocation so single-group
+  // streaming/sort aggregation does not free and reallocate a 512-element
+  // accumulator block (~450 KiB) on every group boundary.
+  if (states_.size() > 1) {
+    states_.resize(1);
+  }
+  if (!states_.empty()) {
+    states_[0]->clear();
+  }
 }
 
 // ==================================================== GroupedAggregateBase ===
@@ -978,12 +987,12 @@ Status SortAggregateExecutor::Build() {
       const Row image = batch.RowAt(row);
       RETURN_IF_FAIL(EvaluateKeys(group_keys_, input_schema_, key_offsets_,
                                   image, &scratch));
-      const Row key(scratch);
-      if (have_group_ && !SameGroup(key_orders_, current_key_, key)) {
+      if (have_group_ &&
+          !SameGroup(key_orders_, current_key_.values_, scratch)) {
         RETURN_IF_FAIL(EmitGroup());
       }
       if (!have_group_) {
-        current_key_ = key;
+        current_key_.values_ = scratch;
         ASSIGN_OR_RETURN(size_t, opened,
                          (table_.FindOrCreate(current_key_.values_)));
         static_cast<void>(opened);
@@ -1095,16 +1104,19 @@ Status StreamAggregateExecutor::Build() {
       const Row image = batch.RowAt(row);
       RETURN_IF_FAIL(EvaluateKeys(group_keys_, input_schema_, key_offsets_,
                                   image, &scratch));
-      const Row key(scratch);
       if (options_.require_ordered_input) {
-        RETURN_IF_FAIL(CheckInputOrder(key));
+        if (!have_last_ ||
+            !SameGroup(key_orders_, last_key_.values_, scratch)) {
+          RETURN_IF_FAIL(CheckInputOrder(Row(scratch)));
+        }
         order_checked_ = true;
       }
-      if (have_group_ && !SameGroup(key_orders_, current_key_, key)) {
+      if (have_group_ &&
+          !SameGroup(key_orders_, current_key_.values_, scratch)) {
         RETURN_IF_FAIL(EmitGroup());
       }
       if (!have_group_) {
-        current_key_ = key;
+        current_key_.values_ = scratch;
         ASSIGN_OR_RETURN(size_t, opened,
                          (table_.FindOrCreate(current_key_.values_)));
         static_cast<void>(opened);

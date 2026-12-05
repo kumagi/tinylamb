@@ -320,16 +320,148 @@ void IndexScan::ReleaseIndexReadGuard() {
   index_read_guard_ = TransactionManager::IndexReadGuard();
 }
 
+bool IndexScan::AttachRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+    ValueType type) {
+  if (started_ || group == nullptr || group->empty()) {
+    return false;
+  }
+  const Schema& out_schema = projected_schema_ ? *projected_schema_ : schema_;
+  if (column >= out_schema.ColumnCount()) {
+    return false;
+  }
+  slot_t table_column = column;
+  if (projection_.has_value()) {
+    if (column >= projection_->size()) {
+      return false;
+    }
+    table_column = (*projection_)[column];
+  }
+  if (table_column >= schema_.ColumnCount()) {
+    return false;
+  }
+  if (sparse_projection_.has_value() &&
+      std::ranges::find(*sparse_projection_, table_column) ==
+          sparse_projection_->end()) {
+    return false;
+  }
+  const ValueType declared = schema_.GetColumn(table_column).Type();
+  if (declared == ValueType::kVarChar) {
+    if (!group->HasStringFilter() && !group->RejectsAll()) {
+      return false;
+    }
+    if (type != ValueType::kNull && type != ValueType::kVarChar) {
+      return false;
+    }
+    constexpr size_t kMaxVarcharRuntimeFilters = 7;
+    if (varchar_runtime_filters_.size() >= kMaxVarcharRuntimeFilters) {
+      return false;
+    }
+    varchar_runtime_filters_.push_back(
+        VarcharRuntimeFilterEntry{.group = group, .output_col = column});
+    runtime_filter_rejects_all_ =
+        runtime_filter_rejects_all_ || group->RejectsAll();
+    RecordRuntimeFilterPushdown(std::string(table_.GetSchema().Name()),
+                                {table_column}, /*is_string=*/true,
+                                /*is_composite=*/false, group);
+    return true;
+  }
+  if (declared != ValueType::kInt64 && declared != ValueType::kDate) {
+    return false;
+  }
+  if (type != ValueType::kNull && declared != type) {
+    return false;
+  }
+  constexpr size_t kMaxIntRuntimeFilters = 8;
+  if (runtime_filters_.size() >= kMaxIntRuntimeFilters) {
+    return false;
+  }
+  runtime_filters_.push_back(IntRuntimeFilterEntry{
+      .group = group,
+      .output_col = column,
+      .type = type != ValueType::kNull ? type : declared});
+  runtime_filter_rejects_all_ =
+      runtime_filter_rejects_all_ || group->RejectsAll();
+  RecordRuntimeFilterPushdown(std::string(table_.GetSchema().Name()),
+                              {table_column}, /*is_string=*/false,
+                              /*is_composite=*/false, group);
+  return true;
+}
+
+bool IndexScan::AttachCompositeRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group,
+    const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+    const std::vector<bool>& case_insensitive) {
+  if (started_ || group == nullptr || group->empty() || columns.size() < 2 ||
+      columns.size() != types.size() ||
+      columns.size() != case_insensitive.size()) {
+    return false;
+  }
+  if (!group->HasStringFilter() && !group->RejectsAll()) {
+    return false;
+  }
+  const Schema& out_schema = projected_schema_ ? *projected_schema_ : schema_;
+  std::vector<slot_t> table_cols;
+  table_cols.reserve(columns.size());
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const slot_t out_col = columns[i];
+    if (out_col >= out_schema.ColumnCount()) {
+      return false;
+    }
+    const slot_t tcol = projection_.has_value()
+                            ? (out_col < projection_->size()
+                                   ? (*projection_)[out_col]
+                                   : static_cast<slot_t>(schema_.ColumnCount()))
+                            : out_col;
+    if (tcol >= schema_.ColumnCount()) {
+      return false;
+    }
+    if (sparse_projection_.has_value() &&
+        std::ranges::find(*sparse_projection_, tcol) ==
+            sparse_projection_->end()) {
+      return false;
+    }
+    const Column& cdef = schema_.GetColumn(tcol);
+    if (cdef.IsUnsigned() ||
+        (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
+         cdef.Type() != ValueType::kVarChar)) {
+      return false;
+    }
+    if (types[i] != ValueType::kNull && types[i] != cdef.Type()) {
+      return false;
+    }
+    table_cols.push_back(tcol);
+  }
+  constexpr size_t kMaxCompositeRuntimeFilters = 7;
+  if (composite_runtime_filters_.size() >= kMaxCompositeRuntimeFilters) {
+    return false;
+  }
+  composite_runtime_filters_.push_back(CompositeRuntimeFilterEntry{
+      .group = group,
+      .output_cols = columns,
+      .types = types,
+      .case_insensitive = case_insensitive,
+  });
+  runtime_filter_rejects_all_ =
+      runtime_filter_rejects_all_ || group->RejectsAll();
+  RecordRuntimeFilterPushdown(std::string(table_.GetSchema().Name()),
+                              std::move(table_cols), /*is_string=*/false,
+                              /*is_composite=*/true, group);
+  return true;
+}
+
 size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
+  started_ = true;
   destination->Reset(projected_schema_ ? *projected_schema_ : schema_,
                      max_rows);
-  if (!ok() || max_rows == 0 || !iter_) {
-    if (!iter_) {
+  if (!ok() || max_rows == 0 || !iter_ || runtime_filter_rejects_all_) {
+    if (!iter_ || runtime_filter_rejects_all_) {
       ReleaseIndexReadGuard();
     }
     return 0;
   }
   Row dst;
+  std::string tuple_buf;
   while (destination->Size() < max_rows) {
     while (!iter_->IsValid()) {
       // A range iterator that stopped early latched the reason (page-pool /
@@ -402,6 +534,70 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
       continue;
     }
+    if (!runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+        !composite_runtime_filters_.empty()) {
+      bool rf_rejected = false;
+      for (const IntRuntimeFilterEntry& rf : runtime_filters_) {
+        if (rf.output_col >= dst.Count() || dst[rf.output_col].IsNull() ||
+            rf.group->RejectsAll() ||
+            (dst[rf.output_col].type == rf.type &&
+             !dst[rf.output_col].IsUnsigned() &&
+             rf.group->Reject(dst[rf.output_col].value.int_value))) {
+          rf.group->RecordRejected();
+          rf_rejected = true;
+          break;
+        }
+      }
+      if (!rf_rejected) {
+        for (const VarcharRuntimeFilterEntry& vf : varchar_runtime_filters_) {
+          if (vf.output_col >= dst.Count() || dst[vf.output_col].IsNull() ||
+              (dst[vf.output_col].type == ValueType::kVarChar &&
+               vf.group->RejectString(
+                   dst[vf.output_col].value.varchar_value))) {
+            vf.group->RecordRejected();
+            rf_rejected = true;
+            break;
+          }
+        }
+      }
+      if (!rf_rejected && !composite_runtime_filters_.empty()) {
+        for (const CompositeRuntimeFilterEntry& cf :
+             composite_runtime_filters_) {
+          tuple_buf.clear();
+          bool any_null = false;
+          bool type_ok = true;
+          for (size_t i = 0; i < cf.output_cols.size(); ++i) {
+            const slot_t oc = cf.output_cols[i];
+            if (oc >= dst.Count() || dst[oc].IsNull()) {
+              any_null = true;
+              break;
+            }
+            const Value& v = dst[oc];
+            if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+              AppendTupleKeyInt64(&tuple_buf, v.value.int_value);
+            } else if (v.type == ValueType::kVarChar) {
+              AppendTupleKeyString(&tuple_buf, v.value.varchar_value,
+                                   cf.case_insensitive[i]);
+            } else {
+              type_ok = false;
+              break;
+            }
+          }
+          if (any_null || (type_ok && cf.group->RejectString(tuple_buf))) {
+            cf.group->RecordRejected();
+            rf_rejected = true;
+            break;
+          }
+        }
+      }
+      if (rf_rejected) {
+        ++rows_filtered_residual_;
+        if (lock_rows_ && !already_reserved) {
+          txn_.ReleaseWriteIntent(pointed_row);
+        }
+        continue;
+      }
+    }
     if (!cond_conjuncts_.empty()) {
       StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
           cond_conjuncts_, [&](const Expression& conjunct) {
@@ -452,7 +648,9 @@ bool IndexScan::EnforcesIntegerPredicate(const Expression& predicate) const {
 bool IndexScan::TrySetProjection(const std::vector<NamedExpression>& columns,
                                  const Schema& output_schema) {
   if (lock_rows_ || projection_ || !cond_conjuncts_.empty() ||
-      index_.RetainsDeletedEntries() || columns.empty()) {
+      index_.RetainsDeletedEntries() || columns.empty() ||
+      !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+      !composite_runtime_filters_.empty()) {
     return false;
   }
   std::vector<slot_t> slots;
@@ -483,7 +681,9 @@ bool IndexScan::TrySetProjection(const std::vector<NamedExpression>& columns,
 bool IndexScan::TrySetSparseProjection(
     const std::vector<NamedExpression>& columns,
     const Expression& extra_predicate) {
-  if (lock_rows_ || projection_ || sparse_projection_ || columns.empty()) {
+  if (lock_rows_ || projection_ || sparse_projection_ || columns.empty() ||
+      !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+      !composite_runtime_filters_.empty()) {
     return false;
   }
   const size_t col_count = table_.GetSchema().ColumnCount();
