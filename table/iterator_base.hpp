@@ -75,6 +75,24 @@ class IteratorBase {
     (void)column;
     (void)type;
   }
+  virtual void AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
+                                       slot_t column) {
+    (void)group;
+    (void)column;
+  }
+  [[nodiscard]] virtual bool EnforcesVarcharRuntimeFilters() const noexcept {
+    return false;
+  }
+  virtual void AddCompositeRuntimeFilter(
+      const RuntimeFilterGroup* group, std::vector<slot_t> columns,
+      std::vector<uint8_t> case_insensitive) {
+    (void)group;
+    (void)columns;
+    (void)case_insensitive;
+  }
+  [[nodiscard]] virtual bool EnforcesCompositeRuntimeFilters() const noexcept {
+    return false;
+  }
   // Typed batch decode (see TypedCellBatch): decodes up to max_rows visible
   // rows into schema-typed cell buffers and returns the row count (0 at
   // exhaustion or when the concrete iterator cannot produce typed batches —

@@ -2205,14 +2205,20 @@ bool SupportsLateMaterializationKeyType(ValueType type) {
   if (build_offset < 0 || probe_offset < 0) {
     return false;
   }
-  const ValueType build_type =
-      build_schema.GetColumn(static_cast<size_t>(build_offset)).Type();
-  const ValueType probe_type =
-      probe_schema.GetColumn(static_cast<size_t>(probe_offset)).Type();
+  const Column& build_col =
+      build_schema.GetColumn(static_cast<size_t>(build_offset));
+  const Column& probe_col =
+      probe_schema.GetColumn(static_cast<size_t>(probe_offset));
+  if (build_col.IsUnsigned() || probe_col.IsUnsigned()) {
+    return false;
+  }
+  const ValueType build_type = build_col.Type();
+  const ValueType probe_type = probe_col.Type();
   // Type equality is part of the filter's soundness: INT64 and DATE share the
   // int64 bit domain but not the comparison domain.
   return build_type == probe_type &&
-         SupportsLateMaterializationKeyType(build_type);
+         (build_type == ValueType::kInt64 || build_type == ValueType::kDate ||
+          build_type == ValueType::kVarChar);
 }
 
 bool IsBandComparison(BinaryOperation operation) {
@@ -2595,8 +2601,8 @@ std::vector<PlanAlternative> JoinAlternatives(
         // the plain hash join on purpose; the size checks guard the front()
         // calls below rather than accidentally disabling an optimization.
         if (kind == JoinAlternativeKind::kInner &&
-            mode == HashJoinMode::kInMemory && right_columns.size() == 1 &&
-            left_columns.size() == 1 &&
+            mode == HashJoinMode::kInMemory && !right_columns.empty() &&
+            right_columns.size() == left_columns.size() &&
             !std::ranges::any_of(equality_null_safe,
                                  [](bool safe) { return safe; })) {
           // The logical rule annotates children[1], so the annotated side is
@@ -2606,10 +2612,17 @@ std::vector<PlanAlternative> JoinAlternatives(
           // the one whose build side is the smaller estimate.
           const double build_rows = l_rows;
           const double probe_rows = r_rows;
+          bool any_key_supported = false;
+          for (size_t ki = 0; ki < left_columns.size(); ++ki) {
+            if (DynamicFilterKeyTypeSupported(
+                    left.plan->GetSchema(), left_columns[ki],
+                    right.plan->GetSchema(), right_columns[ki])) {
+              any_key_supported = true;
+              break;
+            }
+          }
           if (DynamicFilterAnnotated(memo, right, right_columns) &&
-              DynamicFilterKeyTypeSupported(
-                  left.plan->GetSchema(), left_columns.front(),
-                  right.plan->GetSchema(), right_columns.front()) &&
+              any_key_supported &&
               DynamicFilterIsProfitable(build_rows, probe_rows)) {
             pp->PreferDynamicFilter(/*build_left=*/true);
             const double prunable =

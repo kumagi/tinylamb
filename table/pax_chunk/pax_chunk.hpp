@@ -2598,16 +2598,43 @@ struct PaxColumnSchemeHint {
 
 // Direct single-subregion decoders used by PaxCompressedJit for universal
 // 68-scheme compressed-domain execution (both PaxChunk and PaxNativeBlock).
+// Returns true when `scheme` supports O(1) random-access point lookup without
+// sequentially decoding the full sub-region.
+[[nodiscard]] bool IsPaxSchemeFastRandomAccess(
+    PaxChunk::Scheme scheme) noexcept;
+
+// Sub-region-aware sparse gather gate: inspects inner format metadata (such as
+// ALP's inner backend and exception count) in addition to `scheme` and
+// selectivity (`alive` / `n`).
+[[nodiscard]] bool IsPaxSubRegionFastRandomAccess(const char* region,
+                                                  size_t region_len,
+                                                  PaxChunk::Scheme scheme,
+                                                  uint32_t n,
+                                                  uint32_t alive) noexcept;
+
+// Gathers `row_indices` (local row indices in [0, n)) from a single numeric
+// sub-region into `dst[0..row_indices.size()-1]` using point lookup. Returns
+// false when `scheme` is not fast random-access or the region is malformed.
+[[nodiscard]] bool GatherPaxSubRegionNumeric(
+    const char* region, size_t region_len, PaxChunk::Scheme scheme,
+    uint32_t param, uint32_t n, std::span<const uint32_t> row_indices,
+    int64_t* dst);
+
 [[nodiscard]] bool DecodePaxSubRegionNumeric(const char* region,
                                              size_t region_len,
                                              PaxChunk::Scheme scheme,
                                              uint32_t param, uint32_t n,
                                              int64_t* dst);
 
+// Matches a VARCHAR sub-region against `needles` and writes the resulting row
+// bitmask into `mask_words`. When `decompressed_bytes_out != nullptr`, writes
+// the decoded string payload length in bytes (excluding the temporary `ends`
+// offset array).
 [[nodiscard]] bool MatchPaxSubRegionVarcharIn(
     const char* region, size_t region_len, PaxChunk::Scheme scheme,
     uint32_t param, uint32_t n, const std::string* needles, size_t num_needles,
-    bool and_mode, uint64_t* mask_words, uint32_t* alive_out);
+    bool and_mode, uint64_t* mask_words, uint32_t* alive_out,
+    uint64_t* decompressed_bytes_out = nullptr);
 
 [[nodiscard]] std::array<uint64_t, kPaxSchemeCount>
 GetPaxNativeSchemeHistogram() noexcept;

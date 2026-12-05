@@ -125,22 +125,29 @@ void AttachJoinDynamicFilter(const ProductPlan& prod,
       continue;
     }
     const slot_t pslot = probe_cols[ki];
-    if (pslot >= origin.output_to_leaf_col.size()) {
+    if (pslot >= origin.output_to_leaf_col.size() ||
+        pslot >= origin.output_to_leaf_idx.size()) {
       continue;
     }
     const ColumnName& leaf_col = origin.output_to_leaf_col[pslot];
-    if (leaf_col.name.empty()) {
+    const size_t leaf_idx = origin.output_to_leaf_idx[pslot];
+    if (leaf_col.name.empty() || leaf_idx >= origin.leaves.size()) {
       continue;
     }
-    const int leaf_off = origin.leaf_schema.Offset(leaf_col);
+    const LoweredStream::LeafRef& leaf = origin.leaves[leaf_idx];
+    if (!leaf.leaf_source) {
+      continue;
+    }
+    const int leaf_off = leaf.leaf_schema.Offset(leaf_col);
     if (leaf_off < 0 ||
-        std::cmp_greater_equal(leaf_off, origin.leaf_schema.ColumnCount())) {
+        std::cmp_greater_equal(leaf_off, leaf.leaf_schema.ColumnCount())) {
       continue;
     }
     const Column& col_def =
-        origin.leaf_schema.GetColumn(static_cast<size_t>(leaf_off));
+        leaf.leaf_schema.GetColumn(static_cast<size_t>(leaf_off));
     if (col_def.IsUnsigned() || (col_def.Type() != ValueType::kInt64 &&
-                                 col_def.Type() != ValueType::kDate)) {
+                                 col_def.Type() != ValueType::kDate &&
+                                 col_def.Type() != ValueType::kVarChar)) {
       continue;
     }
     spec->runtime_filter_bindings.push_back(
@@ -148,12 +155,14 @@ void AttachJoinDynamicFilter(const ProductPlan& prod,
             .key_index = ki,
             .probe_leaf_col = static_cast<slot_t>(leaf_off),
             .probe_type = col_def.Type(),
+            .probe_target = leaf.leaf_source,
         });
   }
   if (spec->runtime_filter_bindings.empty()) {
     return;
   }
-  spec->runtime_filter_probe_target = origin.leaf_source;
+  spec->runtime_filter_probe_target =
+      spec->runtime_filter_bindings[0].probe_target;
   if (probe_cols.size() == 1) {
     spec->runtime_filter_probe_col =
         spec->runtime_filter_bindings[0].probe_leaf_col;
@@ -700,8 +709,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     out->scan_origin.reset();
     if (SupportsScanFilterOrigin(base)) {
       LoweredStream::ScanOrigin origin;
-      origin.leaf_source = std::move(src);
-      origin.leaf_schema = out->schema;
+      origin.leaves.push_back(LoweredStream::LeafRef{
+          .leaf_source = std::move(src), .leaf_schema = out->schema});
+      origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
       origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
       for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
         origin.output_to_leaf_col.push_back(out->schema.GetColumn(i).Name());
@@ -790,7 +800,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     }
     if (out->scan_origin.has_value()) {
       LoweredStream::ScanOrigin next_origin = std::move(*out->scan_origin);
-      std::vector<ColumnName> remapped(proj->Columns().size());
+      std::vector<size_t> remapped_idx(proj->Columns().size(), 0U);
+      std::vector<ColumnName> remapped_col(proj->Columns().size());
       const Schema& in_schema = proj->GetSource()->GetSchema();
       for (size_t i = 0; i < proj->Columns().size(); ++i) {
         const Expression& e = proj->Columns()[i].expression;
@@ -798,13 +809,18 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           const int off = in_schema.Offset(e->AsColumnValue().GetColumnName());
           if (off >= 0 && std::cmp_less(off, in_schema.ColumnCount()) &&
               static_cast<size_t>(off) <
-                  next_origin.output_to_leaf_col.size()) {
-            remapped[i] =
+                  next_origin.output_to_leaf_col.size() &&
+              static_cast<size_t>(off) <
+                  next_origin.output_to_leaf_idx.size()) {
+            remapped_idx[i] =
+                next_origin.output_to_leaf_idx[static_cast<size_t>(off)];
+            remapped_col[i] =
                 next_origin.output_to_leaf_col[static_cast<size_t>(off)];
           }
         }
       }
-      next_origin.output_to_leaf_col = std::move(remapped);
+      next_origin.output_to_leaf_idx = std::move(remapped_idx);
+      next_origin.output_to_leaf_col = std::move(remapped_col);
       out->scan_origin = std::move(next_origin);
     }
     const Schema& src_schema = proj->GetSource()->GetSchema();
@@ -842,6 +858,67 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               std::move(pred), proj->Columns(), std::move(proj_cols),
               std::move(f_in_schema), proj->GetSchema());
           fused_filter_project = true;
+        } else {
+          // Expression projection: gather only the columns referenced by the
+          // projection expressions for surviving rows, then evaluate
+          // expressions strictly on those surviving rows.
+          std::vector<size_t> needed_cols;
+          std::vector<std::pair<ColumnName, size_t>> touched_offsets;
+          bool all_resolved = true;
+          for (const auto& named : proj->Columns()) {
+            if (!named.expression) {
+              all_resolved = false;
+              break;
+            }
+            for (const ColumnName& col_name :
+                 named.expression->TouchedColumns()) {
+              const int off = src_schema.Offset(col_name);
+              if (off < 0 ||
+                  std::cmp_greater_equal(off, src_schema.ColumnCount())) {
+                all_resolved = false;
+                break;
+              }
+              needed_cols.push_back(static_cast<size_t>(off));
+              touched_offsets.emplace_back(col_name, static_cast<size_t>(off));
+            }
+            if (!all_resolved) {
+              break;
+            }
+          }
+          if (all_resolved) {
+            std::sort(needed_cols.begin(), needed_cols.end());
+            needed_cols.erase(
+                std::unique(needed_cols.begin(), needed_cols.end()),
+                needed_cols.end());
+            if (needed_cols.size() < src_schema.ColumnCount()) {
+              std::vector<Column> narrow_cols;
+              narrow_cols.reserve(needed_cols.size());
+              for (const size_t c : needed_cols) {
+                narrow_cols.push_back(src_schema.GetColumn(c));
+              }
+              Schema narrow_schema(std::string(src_schema.Name()),
+                                   std::move(narrow_cols));
+              bool narrow_unambiguous = true;
+              for (const auto& [col_name, orig_off] : touched_offsets) {
+                const int noff = narrow_schema.Offset(col_name);
+                if (noff < 0 ||
+                    static_cast<size_t>(noff) >= needed_cols.size() ||
+                    needed_cols[static_cast<size_t>(noff)] != orig_off) {
+                  narrow_unambiguous = false;
+                  break;
+                }
+              }
+              if (narrow_unambiguous) {
+                Expression pred = filter_op->Predicate();
+                Schema f_in_schema = filter_op->InputSchema();
+                out->operators.back() = std::make_shared<FusedFilterProjectOp>(
+                    std::move(pred), proj->Columns(), std::move(needed_cols),
+                    std::move(f_in_schema), std::move(narrow_schema),
+                    proj->GetSchema(), /*evaluate_expressions=*/true);
+                fused_filter_project = true;
+              }
+            }
+          }
         }
       }
     }
@@ -1097,8 +1174,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           std::ranges::any_of(spec.key_null_safe, [](bool s) { return s; });
       spec.dynamic_filter = prod->PrefersDynamicFilter() &&
                             spec.kind == JoinKind::kInner && !any_null_safe &&
-                            spec.left_cols.size() == 1 &&
-                            spec.right_cols.size() == 1;
+                            !spec.left_cols.empty() &&
+                            spec.left_cols.size() == spec.right_cols.size();
       if (prod->ResidualNote() && (spec.kind == JoinKind::kLeftOuter ||
                                    spec.kind == JoinKind::kRightOuter ||
                                    spec.kind == JoinKind::kFullOuter ||
@@ -1124,26 +1201,47 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
       const Plan& build_plan = spec.build_left ? prod->Left() : prod->Right();
       const Plan& probe_plan = spec.build_left ? prod->Right() : prod->Left();
-      const std::vector<slot_t>& probe_cols =
-          spec.build_left ? spec.right_cols : spec.left_cols;
-
-      LoweredStream build_stream;
-      RETURN_IF_FAIL(
-          LowerNode(build_plan, ctx, custom_hook, graph, &build_stream));
-
-      LoweredStream probe_stream;
-      RETURN_IF_FAIL(
-          LowerNode(probe_plan, ctx, custom_hook, graph, &probe_stream));
-
-      AttachJoinDynamicFilter(*prod, probe_cols, probe_stream, &spec);
 
       const bool use_semi_reduction =
           spec.semi_reduction &&
           (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
            spec.kind == JoinKind::kNullAwareAnti);
+      const bool build_left = spec.build_left;
+
+      LoweredStream build_stream;
+      RETURN_IF_FAIL(
+          LowerNode(build_plan, ctx, custom_hook, graph, &build_stream));
+
       auto join_ctx = std::make_shared<OocHashJoinContext>(std::move(spec));
       join_ctx->build_source_weak = build_stream.source;
       join_ctx->build_ops_explain = build_stream.operators;
+
+      auto build_sink = std::make_shared<OocHashBuildSink>(
+          join_ctx, join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild");
+      if (!use_semi_reduction) {
+        // Schedule outer HashBuild BEFORE lowering `probe_plan` so that in a
+        // 3+ table join chain the outer build finishes and publishes its
+        // dynamic filter BEFORE any inner HashBuild inside `probe_plan` starts
+        // scanning its own leaf source.
+        const size_t build_stage_id = graph->stages.size();
+        graph->stages.push_back(PipelineStage{
+            .id = build_stage_id,
+            .name = build_sink->Describe(),
+            .source = std::move(build_stream.source),
+            .operators = std::move(build_stream.operators),
+            .sink = std::move(build_sink),
+            .output_binding = nullptr,
+        });
+      }
+
+      LoweredStream probe_stream;
+      RETURN_IF_FAIL(
+          LowerNode(probe_plan, ctx, custom_hook, graph, &probe_stream));
+
+      const std::vector<slot_t>& probe_cols = join_ctx->spec.build_left
+                                                  ? join_ctx->spec.right_cols
+                                                  : join_ctx->spec.left_cols;
+      AttachJoinDynamicFilter(*prod, probe_cols, probe_stream, &join_ctx->spec);
 
       if (use_semi_reduction) {
         join_ctx->probe_source_weak = probe_stream.source;
@@ -1159,21 +1257,17 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             .sink = std::move(semi_sink),
             .output_binding = nullptr,
         });
+        const size_t build_stage_id = graph->stages.size();
+        graph->stages.push_back(PipelineStage{
+            .id = build_stage_id,
+            .name = build_sink->Describe(),
+            .source = std::move(build_stream.source),
+            .operators = std::move(build_stream.operators),
+            .sink = std::move(build_sink),
+            .output_binding = nullptr,
+        });
       }
 
-      auto build_sink = std::make_shared<OocHashBuildSink>(
-          join_ctx, join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild");
-      const size_t build_stage_id = graph->stages.size();
-      graph->stages.push_back(PipelineStage{
-          .id = build_stage_id,
-          .name = build_sink->Describe(),
-          .source = std::move(build_stream.source),
-          .operators = std::move(build_stream.operators),
-          .sink = std::move(build_sink),
-          .output_binding = nullptr,
-      });
-
-      const bool build_left = join_ctx->spec.build_left;
       if (use_semi_reduction) {
         out->source = std::make_shared<OocAdaptiveHashProbeSource>(
             std::move(join_ctx), nullptr,
@@ -1186,29 +1280,49 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->operators.clear();
       out->schema = prod->GetSchema();
       out->scan_origin.reset();
-      // Propagate the probe scan's origin through INNER/SEMI hash joins
+      // Propagate per-column leaf origins through INNER/SEMI hash joins
       // (without semi-reduction) so downstream joins in a 3+ table chain can
-      // push their own dynamic filters down to the same leaf probe scan.
-      // Outer/anti joins intentionally do NOT propagate scan_origin so
-      // preserved or unmatched rows are never dropped prematurely.
-      if (!use_semi_reduction && probe_stream.scan_origin.has_value() &&
+      // push dynamic filters down to either the inner-probe OR inner-build
+      // leaf scan (safe because outer HashBuild is scheduled before inner
+      // HashBuild). Outer/anti joins intentionally do NOT propagate origins.
+      if (!use_semi_reduction &&
           (prod->Kind() == JoinKind::kInner ||
            (prod->Kind() == JoinKind::kSemi && !build_left))) {
-        const LoweredStream::ScanOrigin& prev = *probe_stream.scan_origin;
         LoweredStream::ScanOrigin next_origin;
-        next_origin.leaf_source = prev.leaf_source;
-        next_origin.leaf_schema = prev.leaf_schema;
+        next_origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
         next_origin.output_to_leaf_col.assign(out->schema.ColumnCount(),
                                               ColumnName{});
+        auto merge_side = [&](const std::optional<LoweredStream::ScanOrigin>& s,
+                              size_t col_offset) {
+          if (!s.has_value()) {
+            return;
+          }
+          const size_t leaf_base = next_origin.leaves.size();
+          for (const auto& lr : s->leaves) {
+            next_origin.leaves.push_back(lr);
+          }
+          for (size_t i = 0; i < s->output_to_leaf_col.size(); ++i) {
+            const size_t dst = col_offset + i;
+            if (dst < next_origin.output_to_leaf_col.size() &&
+                i < s->output_to_leaf_idx.size() &&
+                !s->output_to_leaf_col[i].name.empty()) {
+              next_origin.output_to_leaf_idx[dst] =
+                  leaf_base + s->output_to_leaf_idx[i];
+              next_origin.output_to_leaf_col[dst] = s->output_to_leaf_col[i];
+            }
+          }
+        };
         const size_t probe_offset =
             build_left ? prod->Left()->GetSchema().ColumnCount() : 0;
-        for (size_t i = 0; i < prev.output_to_leaf_col.size(); ++i) {
-          const size_t dst = probe_offset + i;
-          if (dst < next_origin.output_to_leaf_col.size()) {
-            next_origin.output_to_leaf_col[dst] = prev.output_to_leaf_col[i];
-          }
+        const size_t build_offset =
+            build_left ? 0 : prod->Left()->GetSchema().ColumnCount();
+        merge_side(probe_stream.scan_origin, probe_offset);
+        if (prod->Kind() == JoinKind::kInner) {
+          merge_side(build_stream.scan_origin, build_offset);
         }
-        out->scan_origin = std::move(next_origin);
+        if (!next_origin.leaves.empty()) {
+          out->scan_origin = std::move(next_origin);
+        }
       }
       return Status::kSuccess;
     }

@@ -40,6 +40,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/pax_jit.hpp"
 #include "index/index_schema.hpp"
 #include "query/sql_engine.hpp"
 #include "table/full_scan_iterator.hpp"
@@ -3723,6 +3724,425 @@ TEST(TlcsFileTest, AdaptiveSchemeSelectionExcludesWaveletR) {
   unsetenv("TINYLAMB_FORCE_SCHEME");
   ASSERT_EQ(forced_blk.subs.size(), 1U);
   EXPECT_EQ(forced_blk.subs[0].scheme, PaxChunk::Scheme::kWaveletR);
+}
+
+TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
+  const std::string prefix = "tlcs_no_cold_rebuild_" + RandomString();
+  constexpr int64_t kRows = 17000;
+  const std::string wide_payload(128, 'X');
+
+  double expected_sum = 0.0;
+  std::vector<int64_t> expected_keys;
+  for (int64_t i = 100; i <= 105; ++i) {
+    expected_keys.push_back(i);
+    expected_sum += static_cast<double>(i) * 1.5;
+  }
+
+  // All columns are strictly NOT NULL so `check_col_usable` passes in direct
+  // aggregate and parallel scan. With TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1
+  // on a heap-backed table, `all_native` fails and `TryGetCachedFullPaxChunk()`
+  // is invoked directly by SQL execution.
+  struct EnvGuard {
+    explicit EnvGuard(const char* min_rows_val) {
+      if (const char* prev = std::getenv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
+        had_prev_min = true;
+        prev_min = prev;
+      }
+      if (const char* prev =
+              std::getenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING")) {
+        had_prev_disable = true;
+        prev_disable = prev;
+      }
+      setenv("TINYLAMB_PAX_JIT_MIN_ROWS", min_rows_val, 1);
+      setenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", "1", 1);
+    }
+    ~EnvGuard() {
+      if (had_prev_min) {
+        setenv("TINYLAMB_PAX_JIT_MIN_ROWS", prev_min.c_str(), 1);
+      } else {
+        unsetenv("TINYLAMB_PAX_JIT_MIN_ROWS");
+      }
+      if (had_prev_disable) {
+        setenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", prev_disable.c_str(), 1);
+      } else {
+        unsetenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING");
+      }
+    }
+    bool had_prev_min = false;
+    bool had_prev_disable = false;
+    std::string prev_min;
+    std::string prev_disable;
+  } env_guard("64");
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  size_t total_payload_bytes = 0;
+  {
+    const Schema schema(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+              Column("payload", ValueType::kVarChar)});
+    TransactionContext ctx = reopened->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      std::string payload = wide_payload + std::to_string(i);
+      total_payload_bytes += payload.size();
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(static_cast<double>(i) * 1.5),
+                          Value(std::move(payload))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  SqlEngine engine(*reopened);
+
+  // Confirm the fixture actually has non-native blocks and zero NULLs on `k`
+  // and `v` via the same GetOrBuildLSTableStore path used by SQL execution.
+  {
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, "t"));
+    const std::vector<slot_t> proj = {0, 1};
+    std::shared_ptr<const LSTableStore> store = GetOrBuildLSTableStore(
+        rctx.txn_, tbl, /*allow_lazy_build=*/true, &proj);
+    ASSERT_NE(store, nullptr);
+    EXPECT_EQ(store->total_rows, static_cast<size_t>(kRows));
+    EXPECT_EQ(store->column_has_null[0], 0U);
+    EXPECT_EQ(store->column_has_null[1], 0U);
+    bool has_non_native_blk = false;
+    for (const auto& blk : store->blocks) {
+      if (blk.row_count == 0 || !blk.columns.Contains(0)) {
+        continue;
+      }
+      const auto& col0 = blk.columns[0];
+      if (col0.pax_native_bytes.empty() && col0.pax_native == nullptr) {
+        has_non_native_blk = true;
+      }
+    }
+    EXPECT_TRUE(has_non_native_blk);
+  }
+
+  const std::string scan_sql =
+      "SELECT k, v FROM t WHERE k >= 100 AND k < 106 ORDER BY k";
+  // Post-aggregate `+ 0.0` routes the single-table scalar aggregate through the
+  // relational `TryRunDirectLSTableScalarFast` path even below 65,536 rows,
+  // where `all_native == false` (due to `TINYLAMB_DISABLE_PAX_NATIVE_ENCODING`)
+  // enters the grid-miss -> `store.TryGetCachedFullPaxChunk()` branch.
+  const std::string agg_sql =
+      "SELECT SUM(v) + 0.0 FROM t WHERE k >= 100 AND k < 106";
+
+  auto run_scan = [&]() {
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    auto qr_or = engine.Execute(rctx, scan_sql);
+    ASSERT_SUCCESS(qr_or.GetStatus());
+    auto qr = qr_or.MoveValue();
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_SUCCESS(qr.GetStatus());
+    ASSERT_EQ(rows.size(), expected_keys.size());
+    for (size_t i = 0; i < expected_keys.size(); ++i) {
+      EXPECT_EQ(rows[i][0].AsInt64(), expected_keys[i]);
+      EXPECT_DOUBLE_EQ(rows[i][1].AsDouble(),
+                       static_cast<double>(expected_keys[i]) * 1.5);
+    }
+  };
+
+  auto run_agg = [&]() {
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    auto qr_or = engine.Execute(rctx, agg_sql);
+    ASSERT_SUCCESS(qr_or.GetStatus());
+    auto qr = qr_or.MoveValue();
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_SUCCESS(qr.GetStatus());
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_NEAR(rows[0][0].AsDouble(), expected_sum, 1e-6);
+  };
+
+  // Cold and warm runs: SQL aggregate must actually enter the grid-miss ->
+  // TryGetCachedFullPaxChunk() cache-miss path AND perform zero full rebuilds.
+  LSTableStore::ResetFullPaxRebuildTelemetry();
+  run_scan();
+  const auto after_cold_scan = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_EQ(after_cold_scan.rebuild_count, 0U);
+  EXPECT_EQ(after_cold_scan.rebuilt_rows, 0U);
+  EXPECT_EQ(after_cold_scan.rebuilt_bytes, 0U);
+
+  run_scan();
+  const auto after_warm_scan = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_EQ(after_warm_scan.rebuild_count, 0U);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetPeaks();
+  const size_t columnar_before_cold_agg = budget.ColumnarUsed();
+  const size_t query_before_cold_agg = budget.QueryUsed();
+  FullScanIterator::ResetMaterializeTelemetry();
+  PaxCompressedJit::ResetDecompressionTelemetry();
+  LSTableStore::ResetFullPaxRebuildTelemetry();
+  run_agg();
+  const auto after_cold_agg = LSTableStore::GetFullPaxRebuildTelemetry();
+  const auto decomp_after_cold_agg =
+      PaxCompressedJit::GetDecompressionTelemetry();
+  const auto mat_after_cold_agg = FullScanIterator::GetMaterializeTelemetry();
+  const size_t columnar_peak_cold_agg = budget.ColumnarPeak();
+  const size_t query_peak_cold_agg = budget.QueryPeak();
+  EXPECT_GE(after_cold_agg.cache_miss_count, 1U);
+  EXPECT_EQ(after_cold_agg.rebuild_count, 0U);
+  EXPECT_EQ(after_cold_agg.rebuilt_rows, 0U);
+  EXPECT_EQ(after_cold_agg.rebuilt_bytes, 0U);
+  EXPECT_EQ(decomp_after_cold_agg.totals.decompressed_rows, 0U);
+  EXPECT_EQ(decomp_after_cold_agg.totals.decompressed_bytes, 0U);
+  EXPECT_EQ(mat_after_cold_agg.materialized_varchar_bytes, 0U);
+  // Peak transient memory during cold SQL execution must stay far below the
+  // actual inserted payload bytes (`total_payload_bytes`), catching temporary
+  // allocations that would be freed before query end.
+  const size_t columnar_peak_delta =
+      columnar_peak_cold_agg > columnar_before_cold_agg
+          ? (columnar_peak_cold_agg - columnar_before_cold_agg)
+          : 0U;
+  const size_t query_peak_delta =
+      query_peak_cold_agg > query_before_cold_agg
+          ? (query_peak_cold_agg - query_before_cold_agg)
+          : 0U;
+  EXPECT_LT(columnar_peak_delta, total_payload_bytes / 4U);
+  EXPECT_LT(query_peak_delta, total_payload_bytes / 4U);
+
+  run_agg();
+  const auto after_warm_agg = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_GE(after_warm_agg.cache_miss_count,
+            after_cold_agg.cache_miss_count + 1U);
+  EXPECT_EQ(after_warm_agg.rebuild_count, 0U);
+
+  reopened->DeleteAll();
+}
+
+TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
+  const std::string prefix = "tlcs_cold_first_sql_" + RandomString();
+  constexpr int64_t kRows = 17000;
+  constexpr size_t kPayloadLen = 128;
+  size_t total_payload_bytes = 0;
+
+  double expected_sum = 0.0;
+  for (int64_t i = 100; i <= 105; ++i) {
+    expected_sum += static_cast<double>(i) * 1.5;
+  }
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    const Schema schema(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+              Column("payload", ValueType::kVarChar)});
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      std::string payload(kPayloadLen, 'X');
+      payload += std::to_string(i);
+      total_payload_bytes += payload.size();
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(static_cast<double>(i) * 1.5),
+                          Value(std::move(payload))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    {
+      // Explicitly compact to TLCS so this test does not depend on
+      // TINYLAMB_AUTO_TLCS checkpoint heuristics.
+      TransactionContext cctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(cctx, "t"));
+      ASSERT_SUCCESS(cctx.PreCommit());
+    }
+    ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
+  }
+
+  // Freshly reopened TLCS-backed table with ZERO prior GetOrBuildLSTableStore
+  // calls and ZERO prior scans: the very first SQL is the aggregate itself.
+  // Disable resident file mmap so `ColumnarPeak()` reflects actual allocated
+  // column buffers rather than the whole `.tlcs` file's virtual mapping size.
+  struct MmapGuard {
+    MmapGuard() {
+      if (const char* p = std::getenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES")) {
+        had_prev = true;
+        prev = p;
+      }
+      setenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0", 1);
+    }
+    ~MmapGuard() {
+      if (had_prev) {
+        setenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", prev.c_str(), 1);
+      } else {
+        unsetenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES");
+      }
+    }
+    bool had_prev = false;
+    std::string prev;
+  } mmap_guard;
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  SqlEngine engine(*reopened);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetPeaks();
+  const size_t columnar_before = budget.ColumnarUsed();
+  const size_t query_before = budget.QueryUsed();
+  TlcsFile::ResetColumnAccessTelemetry();
+  FullScanIterator::ResetMaterializeTelemetry();
+  LSTableStore::ResetFullPaxRebuildTelemetry();
+
+  {
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    auto qr_or = engine.Execute(
+        rctx, "SELECT SUM(v) + 0.0 FROM t WHERE k >= 100 AND k < 106");
+    ASSERT_SUCCESS(qr_or.GetStatus());
+    auto qr = qr_or.MoveValue();
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_SUCCESS(qr.GetStatus());
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_NEAR(rows[0][0].AsDouble(), expected_sum, 1e-6);
+  }
+
+  const auto tlcs_tel = TlcsFile::GetColumnAccessTelemetry();
+  // Positive control: the first cold SQL must actually read the used TLCS
+  // columns `k` (col 0) and `v` (col 1), proving the TLCS path ran.
+  EXPECT_GE(tlcs_tel.by_col[0].TotalAccesses(), 1U);
+  EXPECT_GE(tlcs_tel.by_col[1].TotalAccesses(), 1U);
+  const auto& col2 = tlcs_tel.by_col[2];
+  // Unused `payload` column (col 2) must have ZERO storage-layer decodes AND
+  // ZERO raw-region reads/references during the very first cold SQL.
+  EXPECT_EQ(col2.TotalAccesses(), 0U);
+  EXPECT_EQ(col2.block_decoded_rows, 0U);
+  EXPECT_EQ(col2.point_decoded_rows, 0U);
+  EXPECT_EQ(col2.raw_region_reads, 0U);
+  EXPECT_EQ(col2.raw_region_bytes, 0U);
+
+  const auto mat_tel = FullScanIterator::GetMaterializeTelemetry();
+  EXPECT_EQ(mat_tel.materialized_varchar_bytes, 0U);
+
+  const auto pax_tel = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_EQ(pax_tel.rebuild_count, 0U);
+  EXPECT_EQ(pax_tel.rebuilt_rows, 0U);
+  EXPECT_EQ(pax_tel.rebuilt_bytes, 0U);
+
+  const size_t columnar_peak_delta =
+      budget.ColumnarPeak() > columnar_before
+          ? (budget.ColumnarPeak() - columnar_before)
+          : 0U;
+  const size_t query_peak_delta = budget.QueryPeak() > query_before
+                                      ? (budget.QueryPeak() - query_before)
+                                      : 0U;
+  EXPECT_LT(columnar_peak_delta, total_payload_bytes / 4U);
+  EXPECT_LT(query_peak_delta, total_payload_bytes / 4U);
+
+  reopened->DeleteAll();
+}
+
+TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
+  if (!PaxCompressedJit::IsAvailable()) {
+    GTEST_SKIP() << "LLVM JIT not available";
+  }
+
+  const std::string prefix = "tlcs_sparse_double_agg_" + RandomString();
+  constexpr int64_t kRows = 1024;
+  std::vector<double> vals(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    vals[i] = 1.23456789 + static_cast<double>(i) * 0.13;
+  }
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    auto create_and_load = [&](const char* tname, const char* scheme_env) {
+      const Schema schema(tname, {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kDouble)});
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(vals[i])})).GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+      setenv("TINYLAMB_FORCE_SCHEME", scheme_env, 1);
+      ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
+      unsetenv("TINYLAMB_FORCE_SCHEME");
+    };
+    create_and_load("t_plain", "PLAIN");
+    create_and_load("t_chimp", "CHIMP");
+  }
+
+  struct SparseEnvGuard {
+    explicit SparseEnvGuard(const char* val) {
+      const char* prev = std::getenv("TINYLAMB_PAX_JIT_MIN_ROWS");
+      if (prev != nullptr) {
+        had_prev = true;
+        prev_val = prev;
+      }
+      setenv("TINYLAMB_PAX_JIT_MIN_ROWS", val, 1);
+    }
+    ~SparseEnvGuard() {
+      if (had_prev) {
+        setenv("TINYLAMB_PAX_JIT_MIN_ROWS", prev_val.c_str(), 1);
+      } else {
+        unsetenv("TINYLAMB_PAX_JIT_MIN_ROWS");
+      }
+    }
+    bool had_prev = false;
+    std::string prev_val;
+  } env_guard("64");
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  SqlEngine engine(*reopened);
+
+  for (const int64_t alive : {int64_t{1}, int64_t{16}, int64_t{256}, kRows}) {
+    double expected = 0.0;
+    for (int64_t i = 0; i < alive; ++i) {
+      expected += vals[i];
+    }
+    const std::string where = " WHERE k >= 0 AND k < " + std::to_string(alive);
+
+    PaxCompressedJit::ResetDecompressionTelemetry();
+    {
+      TransactionContext rctx = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryResult, qr,
+          engine.Execute(rctx, "SELECT SUM(v) FROM t_plain" + where));
+      const std::vector<Row> rows = qr.Collect();
+      ASSERT_SUCCESS(qr.GetStatus());
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_NEAR(rows[0][0].AsDouble(), expected, 1e-6) << "alive=" << alive;
+    }
+    const auto plain_tel = PaxCompressedJit::GetDecompressionTelemetry();
+    const auto& plain_agg_op =
+        plain_tel
+            .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kPlain)]
+                         [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
+
+    PaxCompressedJit::ResetDecompressionTelemetry();
+    {
+      TransactionContext rctx = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryResult, qr,
+          engine.Execute(rctx, "SELECT SUM(v) FROM t_chimp" + where));
+      const std::vector<Row> rows = qr.Collect();
+      ASSERT_SUCCESS(qr.GetStatus());
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_NEAR(rows[0][0].AsDouble(), expected, 1e-6) << "alive=" << alive;
+    }
+    const auto chimp_tel = PaxCompressedJit::GetDecompressionTelemetry();
+    const auto& chimp_agg_op =
+        chimp_tel
+            .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kChimp)]
+                         [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
+
+    if (alive * 4 < kRows) {
+      EXPECT_EQ(plain_agg_op.decompressed_rows, static_cast<uint64_t>(alive))
+          << "alive=" << alive;
+      EXPECT_EQ(plain_agg_op.decompressed_bytes,
+                static_cast<uint64_t>(alive) * sizeof(double))
+          << "alive=" << alive;
+    } else {
+      EXPECT_EQ(plain_agg_op.decompressed_rows, static_cast<uint64_t>(kRows))
+          << "alive=" << alive;
+    }
+    EXPECT_EQ(chimp_agg_op.decompressed_rows, static_cast<uint64_t>(kRows))
+        << "alive=" << alive;
+  }
+
+  reopened->DeleteAll();
 }
 
 }  // namespace

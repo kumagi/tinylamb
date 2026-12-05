@@ -4016,4 +4016,131 @@ TEST(ExpressionRewriteTest, SchemaBoundTypeAndTypedArithmeticCoverBranches) {
   }
 }
 
+TEST(ExpressionRewriteTest, DoubleNegationDoesNotDropUnsignedInt64Constant) {
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  const Schema schema("s", {Column("i", ValueType::kInt64)});
+  const Row row({Value(int64_t{0})});
+
+  Expression not_not_u4 = UnaryExpressionExp(
+      UnaryExpressionExp(ConstantValueExp(Value(int64_t{4}).WithUnsigned()),
+                         UnaryOperation::kNot),
+      UnaryOperation::kNot);
+  Expression rewritten = rewriter.Rewrite(not_not_u4);
+
+  EXPECT_ANY_THROW((void)not_not_u4->Evaluate(row, schema));
+  EXPECT_ANY_THROW((void)rewritten->Evaluate(row, schema));
+
+  Expression not_not_u1 = UnaryExpressionExp(
+      UnaryExpressionExp(ConstantValueExp(Value(int64_t{1}).WithUnsigned()),
+                         UnaryOperation::kNot),
+      UnaryOperation::kNot);
+  Expression rewritten_u1 = rewriter.Rewrite(not_not_u1);
+  const Value orig_u1 = not_not_u1->Evaluate(row, schema);
+  const Value rewr_u1 = rewritten_u1->Evaluate(row, schema);
+  EXPECT_EQ(orig_u1.IsUnsigned(), rewr_u1.IsUnsigned());
+  EXPECT_EQ(orig_u1, rewr_u1);
+}
+
+TEST(ExpressionRewriteTest, MultiplyByDoubleNegativeOnePreservesPromotion) {
+  const Schema schema(
+      "s", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+
+  Expression int_mul_neg_one_dbl =
+      BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(-1.0)));
+  Expression rewritten_int =
+      RewriteTypedArithmetic(int_mul_neg_one_dbl, schema);
+  ASSERT_TRUE(rewritten_int != nullptr);
+  EXPECT_EQ(rewritten_int->Type(), TypeTag::kBinaryExp);
+
+  const Row min_row({Value(std::numeric_limits<int64_t>::min()), Value(3.5)});
+  const Value orig_res = int_mul_neg_one_dbl->Evaluate(min_row, schema);
+  const Value rewr_res = rewritten_int->Evaluate(min_row, schema);
+  EXPECT_EQ(rewr_res.type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(rewr_res.AsDouble(), orig_res.AsDouble());
+
+  Expression dbl_mul_neg_one_dbl =
+      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(-1.0)));
+  Expression rewritten_dbl =
+      RewriteTypedArithmetic(dbl_mul_neg_one_dbl, schema);
+  ASSERT_TRUE(rewritten_dbl != nullptr);
+  EXPECT_EQ(rewritten_dbl->Type(), TypeTag::kUnaryExp);
+}
+
+TEST(ExpressionRewriteTest, SimplifyCaseDoesNotCastNestedDateBranchToDouble) {
+  const Schema schema("s", {Column("col_d", ValueType::kDouble),
+                            Column("col_t", ValueType::kDate)});
+  const Row row({Value(0.0), Value::DateFromDays(1000)});
+
+  Expression mixed_inner =
+      CaseExpressionExp({{ConstantValueExp(Value::DateFromDays(-960039)),
+                          ConstantValueExp(Value::DateFromDays(-826393))}},
+                        ConstantValueExp(Value(int64_t{1})));
+  Expression outer = CaseExpressionExp(
+      {{ConstantValueExp(Value::DateFromDays(-960039)), mixed_inner},
+       {ConstantValueExp(Value(int64_t{1})),
+        ConstantValueExp(Value(int64_t{1}))}},
+      CaseExpressionExp(
+          {{ConstantValueExp(Value(int64_t{0})), ColumnValueExp("col_d")}},
+          nullptr));
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  Expression rewritten = rewriter.Rewrite(outer);
+
+  const Value orig_val = outer->Evaluate(row, schema);
+  const Value rewr_val = rewritten->Evaluate(row, schema);
+  EXPECT_EQ(orig_val.type, ValueType::kDate);
+  EXPECT_EQ(rewr_val.type, ValueType::kDate);
+  EXPECT_EQ(rewr_val, orig_val);
+}
+
+TEST(ExpressionRewriteTest, SimplifyCaseDoesNotLoseArrayTypeToInvalid) {
+  const Schema schema("s", {Column("col_i", ValueType::kInt64)});
+  const Row row({Value(std::numeric_limits<int64_t>::max())});
+
+  Expression null_case = CaseExpressionExp(
+      {{ConstantValueExp(Value()), ConstantValueExp(Value())}},
+      ConstantValueExp(Value()));
+  Expression array_case = CaseExpressionExp(
+      {{ConstantValueExp(Value()),
+        ConstantValueExp(Value::Array({Value(int64_t{1})}, "INT64"))}},
+      ConstantValueExp(Value()));
+  Expression mid = CaseExpressionExp(
+      {{null_case, array_case}},
+      CaseExpressionExp(
+          {{ConstantValueExp(Value()),
+            ConstantValueExp(Value(std::numeric_limits<double>::infinity()))}},
+          ConstantValueExp(Value())));
+  Expression outer = CaseExpressionExp({{ConstantValueExp(Value()), mid}},
+                                       ColumnValueExp("col_i"));
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  Expression rewritten = rewriter.Rewrite(outer);
+
+  const Value orig_val = outer->Evaluate(row, schema);
+  const Value rewr_val = rewritten->Evaluate(row, schema);
+  EXPECT_EQ(orig_val.type, ValueType::kInt64);
+  EXPECT_EQ(rewr_val.type, ValueType::kInt64);
+  EXPECT_EQ(rewr_val.AsInt64(), std::numeric_limits<int64_t>::max());
+}
+
+TEST(ExpressionRewriteTest, DoubleNegationRefusesNonBooleanCoalesce) {
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  const Schema schema("s", {Column("i", ValueType::kInt64)});
+  const Row row({Value(int64_t{0})});
+
+  Expression coal = FunctionCallExp(
+      "coalesce", {CastExpressionExp(ConstantValueExp(Value()), "INT64"),
+                   ConstantValueExp(Value(int64_t{2}))});
+  Expression expr = UnaryExpressionExp(
+      UnaryExpressionExp(coal, UnaryOperation::kNot), UnaryOperation::kNot);
+  Expression rewritten = rewriter.Rewrite(expr);
+
+  EXPECT_ANY_THROW((void)expr->Evaluate(row, schema));
+  EXPECT_ANY_THROW((void)rewritten->Evaluate(row, schema));
+}
+
 }  // namespace tinylamb

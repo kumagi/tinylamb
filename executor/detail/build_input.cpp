@@ -1869,7 +1869,12 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           !is_var_or_stddev) {
         return false;
       }
-      const Expression& child = agg->Child();
+      Expression child = agg->Child();
+      if (child && child->Type() == TypeTag::kCastExp &&
+          child->AsCastExpression().TargetValueType() == ValueType::kDouble &&
+          child->AsCastExpression().Child() != nullptr) {
+        child = child->AsCastExpression().Child();
+      }
       if (!child) {
         return false;
       }

@@ -143,6 +143,48 @@ void AdviseHugePages(void* ptr, size_t bytes) noexcept {
 // test can prove repeat encoded reads never re-decode.
 std::atomic<uint64_t> g_tlcs_decode_calls{0};
 
+struct AtomicColumnAccessCounters {
+  std::atomic<uint64_t> block_decode_calls{0};
+  std::atomic<uint64_t> block_decoded_rows{0};
+  std::atomic<uint64_t> block_decoded_bytes{0};
+  std::atomic<uint64_t> point_decode_calls{0};
+  std::atomic<uint64_t> point_decoded_rows{0};
+  std::atomic<uint64_t> point_decoded_bytes{0};
+  std::atomic<uint64_t> raw_region_reads{0};
+  std::atomic<uint64_t> raw_region_bytes{0};
+};
+std::array<AtomicColumnAccessCounters, TlcsFile::kTelemetryMaxColumns>
+    g_tlcs_col_access{};
+
+void RecordTlcsBlockDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
+  if (col >= TlcsFile::kTelemetryMaxColumns) {
+    return;
+  }
+  auto& c = g_tlcs_col_access[col];
+  c.block_decode_calls.fetch_add(1, std::memory_order_relaxed);
+  c.block_decoded_rows.fetch_add(rows, std::memory_order_relaxed);
+  c.block_decoded_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void RecordTlcsPointDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
+  if (col >= TlcsFile::kTelemetryMaxColumns) {
+    return;
+  }
+  auto& c = g_tlcs_col_access[col];
+  c.point_decode_calls.fetch_add(1, std::memory_order_relaxed);
+  c.point_decoded_rows.fetch_add(rows, std::memory_order_relaxed);
+  c.point_decoded_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void RecordTlcsRawRegionRead(slot_t col, uint64_t bytes) noexcept {
+  if (col >= TlcsFile::kTelemetryMaxColumns) {
+    return;
+  }
+  auto& c = g_tlcs_col_access[col];
+  c.raw_region_reads.fetch_add(1, std::memory_order_relaxed);
+  c.raw_region_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
 size_t DirCacheLimitBytes() noexcept {
   const size_t pool_share =
       std::max<size_t>(size_t{512} << 10, EffectiveColumnarPoolMaxBytes() / 4);
@@ -4843,6 +4885,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         }
         chunk.varchar_bytes.clear();
         chunk.varchar_ends.clear();
+        RecordTlcsBlockDecode(cid, n, meta.is_const_code ? 0U : n);
         break;
       }
       case TlcsColumnEncoding::kFor: {
@@ -4850,6 +4893,52 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         chunk.varchar_bytes.clear();
         chunk.varchar_ends.clear();
         chunk.int_cells.resize(n);
+        if (!varchar_rows.empty()) {
+          const auto base_u = static_cast<uint64_t>(meta.for_base);
+          if (meta.for_width == 0) {
+            for (const uint32_t row : varchar_rows) {
+              chunk.int_cells[row] = meta.for_base;
+            }
+            RecordTlcsPointDecode(cid, varchar_rows.size(), 0);
+          } else if (meta.for_width == 1 || meta.for_width == 2 ||
+                     meta.for_width == 4 || meta.for_width == 8) {
+            if (meta.data_size != static_cast<uint64_t>(n) * meta.for_width) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "tlcs FOR column size mismatch");
+            }
+            for (const uint32_t row : varchar_rows) {
+              const uint64_t off =
+                  meta.data_offset +
+                  (static_cast<uint64_t>(row) * meta.for_width);
+              if (meta.for_width == 1) {
+                uint8_t b = 0;
+                RETURN_IF_FAIL(read_slice(off, 1, &b));
+                chunk.int_cells[row] = static_cast<int64_t>(base_u + b);
+              } else if (meta.for_width == 2) {
+                uint16_t b = 0;
+                RETURN_IF_FAIL(read_slice(off, 2, &b));
+                chunk.int_cells[row] =
+                    static_cast<int64_t>(base_u + le16toh(b));
+              } else if (meta.for_width == 4) {
+                uint32_t b = 0;
+                RETURN_IF_FAIL(read_slice(off, 4, &b));
+                chunk.int_cells[row] =
+                    static_cast<int64_t>(base_u + le32toh(b));
+              } else {
+                uint64_t v = 0;
+                RETURN_IF_FAIL(read_slice(off, 8, &v));
+                chunk.int_cells[row] = static_cast<int64_t>(le64toh(v));
+              }
+            }
+            RecordTlcsPointDecode(
+                cid, varchar_rows.size(),
+                static_cast<uint64_t>(varchar_rows.size()) * meta.for_width);
+          } else {
+            return StatusError(StatusCode::kCorrupt,
+                               "tlcs narrow FOR width invalid");
+          }
+          break;
+        }
         if (meta.for_width == 0) {
           if (!UnpackForToInt64(meta, {}, n, chunk.int_cells.data())) {
             return StatusError(StatusCode::kCorrupt,
@@ -4884,6 +4973,8 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
                                "tlcs narrow FOR unpack failed");
           }
         }
+        RecordTlcsBlockDecode(cid, n,
+                              static_cast<uint64_t>(n) * sizeof(int64_t));
         break;
       }
       case TlcsColumnEncoding::kRawDouble: {
@@ -4891,7 +4982,27 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         chunk.varchar_bytes.clear();
         chunk.varchar_ends.clear();
         chunk.int_cells.resize(n);
+        if (!varchar_rows.empty()) {
+          if (meta.data_size != static_cast<uint64_t>(n) * sizeof(int64_t)) {
+            return StatusError(StatusCode::kCorrupt,
+                               "tlcs raw double column size mismatch");
+          }
+          for (const uint32_t row : varchar_rows) {
+            uint64_t v = 0;
+            RETURN_IF_FAIL(
+                read_slice(meta.data_offset +
+                               (static_cast<uint64_t>(row) * sizeof(uint64_t)),
+                           sizeof(uint64_t), &v));
+            chunk.int_cells[row] = static_cast<int64_t>(le64toh(v));
+          }
+          RecordTlcsPointDecode(
+              cid, varchar_rows.size(),
+              static_cast<uint64_t>(varchar_rows.size()) * sizeof(int64_t));
+          break;
+        }
         RETURN_IF_FAIL(read_raw64(meta, chunk.int_cells.data()));
+        RecordTlcsBlockDecode(cid, n,
+                              static_cast<uint64_t>(n) * sizeof(int64_t));
         break;
       }
       case TlcsColumnEncoding::kVarChar: {
@@ -4947,12 +5058,15 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           std::fill(chunk.varchar_ends.begin() + next_row,
                     chunk.varchar_ends.end(),
                     static_cast<uint32_t>(chunk.varchar_bytes.size()));
+          RecordTlcsPointDecode(cid, varchar_rows.size(),
+                                chunk.varchar_bytes.size());
         } else {
           chunk.varchar_bytes.resize(meta.data_size);
           if (meta.data_size > 0) {
             RETURN_IF_FAIL(read_slice(meta.data_offset, meta.data_size,
                                       chunk.varchar_bytes.data()));
           }
+          RecordTlcsBlockDecode(cid, n, chunk.varchar_bytes.size());
         }
         break;
       }
@@ -4993,6 +5107,12 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
                 &sparse_applied)) {
           return StatusError(StatusCode::kCorrupt,
                              "tlcs compressed varchar decode failed");
+        }
+        const size_t raw_decoded_bytes = chunk.varchar_bytes.size();
+        if (sparse_applied) {
+          RecordTlcsPointDecode(cid, varchar_rows.size(), raw_decoded_bytes);
+        } else {
+          RecordTlcsBlockDecode(cid, n, raw_decoded_bytes);
         }
         if (!lengths_only && !varchar_rows.empty() && !sparse_applied) {
           // `varchar_rows` is strictly ascending, so `packed <= begin` always
@@ -5051,6 +5171,8 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           return StatusError(StatusCode::kCorrupt,
                              "tlcs compressed numeric decode failed");
         }
+        RecordTlcsBlockDecode(cid, n,
+                              static_cast<uint64_t>(n) * sizeof(int64_t));
         break;
       }
       case TlcsColumnEncoding::kConstNull: {
@@ -5637,6 +5759,45 @@ uint64_t TlcsFile::DecodeCallsForTest() {
   return g_tlcs_decode_calls.load(std::memory_order_relaxed);
 }
 
+void TlcsFile::ResetColumnAccessTelemetry() noexcept {
+  for (auto& c : g_tlcs_col_access) {
+    c.block_decode_calls.store(0, std::memory_order_relaxed);
+    c.block_decoded_rows.store(0, std::memory_order_relaxed);
+    c.block_decoded_bytes.store(0, std::memory_order_relaxed);
+    c.point_decode_calls.store(0, std::memory_order_relaxed);
+    c.point_decoded_rows.store(0, std::memory_order_relaxed);
+    c.point_decoded_bytes.store(0, std::memory_order_relaxed);
+    c.raw_region_reads.store(0, std::memory_order_relaxed);
+    c.raw_region_bytes.store(0, std::memory_order_relaxed);
+  }
+}
+
+TlcsFile::ColumnAccessTelemetry TlcsFile::GetColumnAccessTelemetry() noexcept {
+  ColumnAccessTelemetry out;
+  for (size_t i = 0; i < kTelemetryMaxColumns; ++i) {
+    const auto& src = g_tlcs_col_access[i];
+    out.by_col[i] = ColumnAccessCounters{
+        .block_decode_calls =
+            src.block_decode_calls.load(std::memory_order_relaxed),
+        .block_decoded_rows =
+            src.block_decoded_rows.load(std::memory_order_relaxed),
+        .block_decoded_bytes =
+            src.block_decoded_bytes.load(std::memory_order_relaxed),
+        .point_decode_calls =
+            src.point_decode_calls.load(std::memory_order_relaxed),
+        .point_decoded_rows =
+            src.point_decoded_rows.load(std::memory_order_relaxed),
+        .point_decoded_bytes =
+            src.point_decoded_bytes.load(std::memory_order_relaxed),
+        .raw_region_reads =
+            src.raw_region_reads.load(std::memory_order_relaxed),
+        .raw_region_bytes =
+            src.raw_region_bytes.load(std::memory_order_relaxed),
+    };
+  }
+  return out;
+}
+
 uint64_t TlcsFile::CachedEncodedBlocksForTest() const {
   std::scoped_lock lk(cache_mu_);
   return encoded_cache_map_.size();
@@ -5973,6 +6134,7 @@ TlcsFile::BuildColumnCacheEntries(
     if (c >= column_count_) {
       return result;
     }
+    RecordTlcsRawRegionRead(c, 0);
   }
   std::vector<std::shared_ptr<const DirGroup>> groups;
   if (!LoadAllDirGroups(&groups)) {
@@ -6247,6 +6409,7 @@ TlcsFile::BuildLazyColumnCacheEntries(
     if (c >= column_count_) {
       return result;
     }
+    RecordTlcsRawRegionRead(c, 0);
   }
   std::vector<std::shared_ptr<const DirGroup>> groups;
   if (!LoadAllDirGroups(&groups)) {
@@ -6423,6 +6586,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     n = src_b.row_count;
   }
   const ColumnMeta& sm = *sm_ptr;
+  RecordTlcsRawRegionRead(col, sm.data_size + sm.aux_size + sm.nulls_size);
   // File-controlled metadata: every consumer below trusts these sizes
   // against the row count, so reject payloads that cannot hold n rows of the
   // declared encoding before any span, Pread or memcpy touches them.

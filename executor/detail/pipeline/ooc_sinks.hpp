@@ -244,6 +244,7 @@ struct OocHashJoinSpec {
     size_t key_index{0};
     slot_t probe_leaf_col{0};
     ValueType probe_type{ValueType::kNull};
+    std::shared_ptr<PipelineSource> probe_target;
   };
   std::shared_ptr<PipelineSource> runtime_filter_probe_target;
   std::optional<slot_t> runtime_filter_probe_col;

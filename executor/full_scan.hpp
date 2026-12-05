@@ -73,6 +73,10 @@ class FullScan : public ExecutorBase {
   bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
       ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount()
       const override;
 
@@ -97,6 +101,18 @@ class FullScan : public ExecutorBase {
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter_;
   slot_t runtime_filter_column_{0};
   std::vector<std::shared_ptr<const RuntimeFilterGroup>> extra_runtime_filters_;
+  struct VarcharRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t output_col{0};
+  };
+  std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
+  struct CompositeRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    std::vector<slot_t> output_cols;
+    std::vector<ValueType> types;
+    std::vector<bool> case_insensitive;
+  };
+  std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
   // Owned copy of the schema the projected iterator yields (the table schema
   // when no projection was requested); NextBatch resets chunks to this width.
   Schema output_schema_{Schema("", {})};

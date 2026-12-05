@@ -1649,7 +1649,7 @@ bool TryParallelTableScan(
           }
         }
         if (!filtered_opt) {
-          if (auto pax = lstable_store->GetOrBuildFullPaxChunk(tschema)) {
+          if (auto pax = lstable_store->TryGetCachedFullPaxChunk()) {
             filtered_opt = PaxCompressedJit::FilterRowIndices(
                 *pax, int_preds, dbl_preds, str_preds, threads);
           }

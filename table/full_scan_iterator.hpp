@@ -239,6 +239,20 @@ class FullScanIterator : public IteratorBase {
                         ValueType type) override;
   void AddExtraRuntimeFilter(const RuntimeFilterGroup* group, slot_t column,
                              ValueType type) override;
+  void AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
+                               slot_t column) override;
+  [[nodiscard]] bool EnforcesVarcharRuntimeFilters() const noexcept override;
+  void AddCompositeRuntimeFilter(
+      const RuntimeFilterGroup* group, std::vector<slot_t> columns,
+      std::vector<uint8_t> case_insensitive) override;
+  [[nodiscard]] bool EnforcesCompositeRuntimeFilters() const noexcept override;
+
+  struct MaterializeTelemetry {
+    uint64_t materialized_rows{0};
+    uint64_t materialized_varchar_bytes{0};
+  };
+  static void ResetMaterializeTelemetry() noexcept;
+  [[nodiscard]] static MaterializeTelemetry GetMaterializeTelemetry() noexcept;
   IteratorBase& operator++() override;
   IteratorBase& operator--() override;
   void DropPageLatch() override;
@@ -342,7 +356,8 @@ class FullScanIterator : public IteratorBase {
   void GatherStubFilterCols(bool include_keep_cols,
                             std::vector<slot_t>* out) const;
   [[nodiscard]] bool EnsureStubBlockColumns(
-      uint32_t block_idx, page_id_t pid, std::span<const slot_t> columns) const;
+      uint32_t block_idx, page_id_t pid, std::span<const slot_t> columns,
+      std::span<const uint32_t> surviving_rows = {}) const;
   [[nodiscard]] bool StubRowMatches(uint32_t row) const noexcept;
   void EnsureStubRowMaterialized() const;
   size_t DecodeStubBlockBatch(TypedCellBatch* batch, size_t count_offset,
@@ -385,6 +400,14 @@ class FullScanIterator : public IteratorBase {
     bool operator==(const ExtraRuntimeFilter&) const = default;
   };
   std::vector<ExtraRuntimeFilter> extra_runtime_filters_;
+  std::vector<ExtraRuntimeFilter> varchar_runtime_filters_;
+  struct CompositeRuntimeFilter {
+    const RuntimeFilterGroup* group{nullptr};
+    std::vector<slot_t> columns;
+    std::vector<uint8_t> case_insensitive;
+  };
+  std::vector<CompositeRuntimeFilter> composite_runtime_filters_;
+  mutable std::string composite_tuple_scratch_;
   bool lock_rows_{false};
   bool wait_for_write_intent_{true};
   // Positions whose write intent this scan acquired and still holds; used to

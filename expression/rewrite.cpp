@@ -1173,11 +1173,11 @@ bool StaticallyNonBoolean(const Expression& expression) {
   if (StaticallyNonNumeric(expression) || StaticallyDouble(expression)) {
     return true;
   }
-  if (IsInt64Constant(expression)) {
+  if (IsConstant(expression)) {
     const Value& val = expression->AsConstantValue().GetValue();
-    if (!val.IsNull()) {
-      const int64_t v = val.value.int_value;
-      return v != 0 && v != 1;
+    if (!val.IsNull() && val.type == ValueType::kInt64) {
+      return val.IsUnsigned() ||
+             (val.value.int_value != 0 && val.value.int_value != 1);
     }
   }
   if (expression->Type() == TypeTag::kBinaryExp) {
@@ -1213,6 +1213,17 @@ bool StaticallyNonBoolean(const Expression& expression) {
         "__shift_right"};
     if (kNonBooleanFuncs.contains(name) || name.starts_with("extract_")) {
       return true;
+    }
+    if (name == "coalesce" || name == "ifnull" || name == "greatest" ||
+        name == "least") {
+      return std::ranges::any_of(
+          expression->AsFunctionCallExpression().Args(),
+          [](const Expression& arg) { return StaticallyNonBoolean(arg); });
+    }
+    if (name == "nullif" &&
+        !expression->AsFunctionCallExpression().Args().empty()) {
+      return StaticallyNonBoolean(
+          expression->AsFunctionCallExpression().Args()[0]);
     }
   }
   if (expression->Type() == TypeTag::kCastExp) {
@@ -1530,6 +1541,11 @@ Expression FoldedConstant(const Expression& expression, const Value& value) {
           return CastExpressionExp(ConstantValueExp(Value()), "DATE");
         case TypeTag::kVarChar:
           return CastExpressionExp(ConstantValueExp(Value()), "VARCHAR");
+        case TypeTag::kArray:
+          // Folding a typed ARRAY expression to an untyped NULL loses its
+          // static TypeTag::kArray, which lets an enclosing CASE with a
+          // FLOAT64 sibling widen from kInvalid to kDouble.
+          return {};
         default:
           break;
       }
@@ -1821,8 +1837,40 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               simplified->AsConstantValue().GetValue().IsNull();
           const bool simp_is_int =
               simp_type == TypeTag::kBigInt || simp_type == TypeTag::kInteger;
+          auto all_branches_numeric_or_null =
+              [&](const auto& self, const Expression& node) -> bool {
+            if (!node) {
+              return true;
+            }
+            if (node->Type() == TypeTag::kCaseExp) {
+              const auto& inner = node->AsCaseExpression();
+              for (const auto& w : inner.when_clauses_) {
+                if (!self(self, w.second)) {
+                  return false;
+                }
+              }
+              return self(self, inner.else_clause_);
+            }
+            if (node->Type() == TypeTag::kFunctionCallExp) {
+              const auto& fn = node->AsFunctionCallExpression();
+              if (fn.FuncName() == "coalesce" || fn.FuncName() == "ifnull") {
+                return std::ranges::all_of(
+                    fn.Args(),
+                    [&](const Expression& arg) { return self(self, arg); });
+              }
+            }
+            const TypeTag t = safe_type(node);
+            if (t == TypeTag::kBigInt || t == TypeTag::kInteger ||
+                t == TypeTag::kDouble) {
+              return true;
+            }
+            return t == TypeTag::kInvalid && IsConstant(node) &&
+                   node->AsConstantValue().GetValue().IsNull();
+          };
           if (orig_is_double && !simp_is_double) {
-            if (!simp_is_int && !simp_is_null_const) {
+            if ((!simp_is_int && !simp_is_null_const) ||
+                !all_branches_numeric_or_null(all_branches_numeric_or_null,
+                                              simplified)) {
               return Expression{};
             }
             simplified = CastExpressionExp(std::move(simplified), "FLOAT64");
@@ -1830,6 +1878,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             return Expression{};
           } else if (orig_type == TypeTag::kInvalid &&
                      simp_type != TypeTag::kInvalid) {
+            return Expression{};
+          } else if (orig_type != TypeTag::kInvalid &&
+                     simp_type == TypeTag::kInvalid && !simp_is_null_const) {
             return Expression{};
           } else if (simp_is_null_const && orig_type != TypeTag::kInvalid) {
             // Folding a typed CASE (e.g. CASE WHEN FALSE THEN x ELSE NULL END)
@@ -4008,7 +4059,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               const auto& c = in.child_->AsCaseExpression();
               if (!std::ranges::all_of(in.list_, [&](const Expression& item) {
                     return SafeToReduceEvaluationCount(item) &&
-                           safe_case_comparison_pushdown(c, item, /*is_like=*/false);
+                           safe_case_comparison_pushdown(c, item,
+                                                         /*is_like=*/false);
                   })) {
                 return Expression{};
               }
@@ -5170,7 +5222,18 @@ Expression RewriteTypedArithmetic(  // NOLINT(misc-no-recursion)
       minus_one = &binary.Left();
       value = &binary.Right();
     }
-    if (minus_one != nullptr && IsNumericOperand(*value, input_schema)) {
+    const auto is_guaranteed_double = [&](const Expression& expr) -> bool {
+      if (StaticallyDouble(expr)) {
+        return true;
+      }
+      const auto resolved =
+          TryResolveSchemaBoundNonThrowingType(expr, input_schema);
+      return resolved.has_value() && resolved->type == ValueType::kDouble;
+    };
+    if (minus_one != nullptr && IsNumericOperand(*value, input_schema) &&
+        ((*minus_one)->AsConstantValue().GetValue().type !=
+             ValueType::kDouble ||
+         is_guaranteed_double(*value))) {
       return UnaryExpressionExp(*value, UnaryOperation::kMinus);
     }
 

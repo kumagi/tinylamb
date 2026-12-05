@@ -27,10 +27,16 @@ struct LoweredStream {
   std::vector<std::shared_ptr<PipelineOperator>> operators;
   Schema schema;
 
-  // Dynamic runtime-filter tracing back to the leaf scan's physical columns.
-  struct ScanOrigin {
+  // Dynamic runtime-filter tracing back to each leaf scan's physical columns.
+  // Supports multi-table inner-join outputs where different columns originate
+  // from different leaf scans (both inner-probe and inner-build leaves).
+  struct LeafRef {
     std::shared_ptr<PipelineSource> leaf_source;
     Schema leaf_schema;
+  };
+  struct ScanOrigin {
+    std::vector<LeafRef> leaves;
+    std::vector<size_t> output_to_leaf_idx;
     std::vector<ColumnName> output_to_leaf_col;
   };
   std::optional<ScanOrigin> scan_origin;

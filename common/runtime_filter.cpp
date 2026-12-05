@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 namespace tinylamb {
@@ -333,6 +334,9 @@ bool RuntimeFilterGroup::Has(RuntimeFilterKind kind) const {
 }
 
 size_t RuntimeFilterGroup::DistinctKeys() const {
+  if (has_string_filter_) {
+    return string_distinct_keys_;
+  }
   size_t distinct = 0;
   for (const std::unique_ptr<RuntimeFilter>& part : parts_) {
     if (part != nullptr) {
@@ -343,7 +347,11 @@ size_t RuntimeFilterGroup::DistinctKeys() const {
 }
 
 size_t RuntimeFilterGroup::MemoryBytes() const {
-  size_t bytes = sizeof(*this) + (dense_bits_.size() * sizeof(uint64_t));
+  size_t bytes = sizeof(*this) + (dense_bits_.size() * sizeof(uint64_t)) +
+                 (string_bloom_bits_.size() * sizeof(uint64_t));
+  for (const auto& s : string_exact_) {
+    bytes += sizeof(std::string) + s.capacity();
+  }
   for (const std::unique_ptr<RuntimeFilter>& part : parts_) {
     bytes += part->MemoryBytes();
   }
@@ -351,6 +359,15 @@ size_t RuntimeFilterGroup::MemoryBytes() const {
 }
 
 std::string RuntimeFilterGroup::Describe() const {
+  if (has_string_filter_) {
+    std::string out = string_use_bloom_ ? "string_bloom" : "string_exact";
+    if (string_case_insensitive_) {
+      out += "(ci)";
+    }
+    out += " keys=" + std::to_string(DistinctKeys()) +
+           " bytes=" + std::to_string(MemoryBytes());
+    return out;
+  }
   if (parts_.empty()) {
     return "none";
   }
@@ -562,6 +579,206 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::FromKeys(
     builder.Observe(key);
   }
   return builder.Build(false, max_exact_keys);
+}
+
+namespace {
+
+inline unsigned char FoldAsciiChar(unsigned char c,
+                                   bool case_insensitive) noexcept {
+  if (case_insensitive && c >= 'A' && c <= 'Z') {
+    return static_cast<unsigned char>(c + ('a' - 'A'));
+  }
+  return c;
+}
+
+std::string FoldStringKey(std::string_view key, bool case_insensitive) {
+  std::string out;
+  out.resize(key.size());
+  for (size_t i = 0; i < key.size(); ++i) {
+    out[i] = static_cast<char>(
+        FoldAsciiChar(static_cast<unsigned char>(key[i]), case_insensitive));
+  }
+  return out;
+}
+
+uint64_t HashStringProbe(std::string_view key, unsigned probe,
+                         bool case_insensitive) noexcept {
+  uint64_t h = (probe == 0) ? 14695981039346656037ULL : 0x9e3779b97f4a7c15ULL;
+  for (const char ch : key) {
+    h ^= static_cast<uint64_t>(
+        FoldAsciiChar(static_cast<unsigned char>(ch), case_insensitive));
+    h *= 1099511628211ULL;
+  }
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return h;
+}
+
+struct StoredPushdownEntry {
+  std::string table_name;
+  std::vector<slot_t> columns;
+  bool is_string{false};
+  bool is_composite{false};
+  std::shared_ptr<const RuntimeFilterGroup> group;
+};
+
+struct PushdownRegistry {
+  std::mutex mu;
+  std::vector<StoredPushdownEntry> entries;
+};
+
+PushdownRegistry& GetPushdownRegistry() {
+  static PushdownRegistry reg;
+  return reg;
+}
+
+}  // namespace
+
+bool RuntimeFilterGroup::RejectString(std::string_view key) const noexcept {
+  if (reject_all_) [[unlikely]] {
+    return true;
+  }
+  if (!has_string_filter_) {
+    return false;
+  }
+  if (string_use_bloom_) {
+    for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes; ++probe) {
+      const size_t bit = static_cast<size_t>(HashStringProbe(
+                             key, probe, string_case_insensitive_)) &
+                         string_bloom_mask_;
+      if ((string_bloom_bits_[bit >> 6] & (uint64_t{1} << (bit & 63))) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+  try {
+    const std::string folded = FoldStringKey(key, string_case_insensitive_);
+    return string_exact_.find(folded) == string_exact_.end();
+  } catch (...) {
+    return false;
+  }
+}
+
+std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterGroup::FromStringExact(
+    std::unordered_set<std::string> exact, bool case_insensitive) {
+  auto grp = std::make_shared<RuntimeFilterGroup>();
+  grp->has_string_filter_ = true;
+  grp->string_case_insensitive_ = case_insensitive;
+  grp->string_use_bloom_ = false;
+  grp->string_distinct_keys_ = exact.size();
+  grp->string_exact_ = std::move(exact);
+  return grp;
+}
+
+std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterGroup::FromStringBloom(
+    std::vector<uint64_t> bits, size_t bit_count, size_t distinct_keys,
+    bool case_insensitive) {
+  auto grp = std::make_shared<RuntimeFilterGroup>();
+  grp->has_string_filter_ = true;
+  grp->string_case_insensitive_ = case_insensitive;
+  grp->string_use_bloom_ = true;
+  grp->string_distinct_keys_ = distinct_keys;
+  grp->string_bloom_bits_ = std::move(bits);
+  grp->string_bloom_mask_ = (bit_count > 0) ? (bit_count - 1) : 0;
+  return grp;
+}
+
+void StringRuntimeFilterBuilder::Observe(std::string_view key) {
+  if (observations_ < std::numeric_limits<size_t>::max()) {
+    ++observations_;
+  }
+  if (overflowed_) {
+    return;
+  }
+  if (keys_.size() >= kMaxTrackedStringKeys) {
+    overflowed_ = true;
+    keys_.clear();
+    return;
+  }
+  keys_.insert(FoldStringKey(key, case_insensitive_));
+}
+
+void StringRuntimeFilterBuilder::ObserveNull() {
+  if (observations_ < std::numeric_limits<size_t>::max()) {
+    ++observations_;
+  }
+  saw_null_ = true;
+}
+
+std::shared_ptr<const RuntimeFilterGroup> StringRuntimeFilterBuilder::Build(
+    bool allow_reject_all) const {
+  if (overflowed_) {
+    return nullptr;
+  }
+  if (keys_.empty()) {
+    if (!allow_reject_all) {
+      return nullptr;
+    }
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<RejectAllRuntimeFilter>());
+    return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
+  }
+  if (keys_.size() <= kMaxExactStringKeys) {
+    return RuntimeFilterGroup::FromStringExact(keys_, case_insensitive_);
+  }
+  const size_t bits = BloomRuntimeFilter::BitsForKeys(keys_.size());
+  std::vector<uint64_t> words(bits / 64, 0);
+  for (const std::string& k : keys_) {
+    for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes; ++probe) {
+      // Keys in `keys_` are already folded according to `case_insensitive_`.
+      const size_t bit =
+          static_cast<size_t>(HashStringProbe(k, probe, false)) & (bits - 1);
+      words[bit >> 6] |= (uint64_t{1} << (bit & 63));
+    }
+  }
+  return RuntimeFilterGroup::FromStringBloom(std::move(words), bits,
+                                             keys_.size(), case_insensitive_);
+}
+
+void RecordRuntimeFilterPushdown(
+    std::string table_name, std::vector<slot_t> columns, bool is_string,
+    bool is_composite, std::shared_ptr<const RuntimeFilterGroup> group) {
+  if (!group) {
+    return;
+  }
+  auto& reg = GetPushdownRegistry();
+  std::scoped_lock lk(reg.mu);
+  if (reg.entries.size() >= 256) {
+    reg.entries.erase(reg.entries.begin());
+  }
+  reg.entries.push_back(StoredPushdownEntry{
+      .table_name = std::move(table_name),
+      .columns = std::move(columns),
+      .is_string = is_string,
+      .is_composite = is_composite,
+      .group = std::move(group),
+  });
+}
+
+std::vector<RuntimeFilterPushdownRecord> GetRuntimeFilterPushdownTelemetry() {
+  auto& reg = GetPushdownRegistry();
+  std::scoped_lock lk(reg.mu);
+  std::vector<RuntimeFilterPushdownRecord> out;
+  out.reserve(reg.entries.size());
+  for (const auto& e : reg.entries) {
+    out.push_back(RuntimeFilterPushdownRecord{
+        .table_name = e.table_name,
+        .columns = e.columns,
+        .is_string = e.is_string,
+        .is_composite = e.is_composite,
+        .distinct_keys = e.group ? e.group->DistinctKeys() : 0,
+        .rejected_rows = e.group ? e.group->RejectedRows() : 0,
+    });
+  }
+  return out;
+}
+
+void ResetRuntimeFilterPushdownTelemetry() {
+  auto& reg = GetPushdownRegistry();
+  std::scoped_lock lk(reg.mu);
+  reg.entries.clear();
 }
 
 }  // namespace tinylamb

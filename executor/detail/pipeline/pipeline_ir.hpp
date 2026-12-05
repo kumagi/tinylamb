@@ -102,6 +102,17 @@ class PipelineSource {
     return false;
   }
 
+  virtual bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) {
+    (void)group;
+    (void)columns;
+    (void)types;
+    (void)case_insensitive;
+    return false;
+  }
+
   [[nodiscard]] virtual bool IsLegacy() const noexcept { return false; }
   [[nodiscard]] virtual bool RequiresBufferMemoryGrant() const noexcept {
     return false;
@@ -259,6 +270,10 @@ class StreamingExecutorSource final : public PipelineSource {
   bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
       ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const override;
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -359,6 +374,10 @@ class PipelineExecutor final : public ExecutorBase {
   bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
       ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
 
   [[nodiscard]] std::string ExplainPipeline() const;
   [[nodiscard]] PipelineExecutionMetrics Metrics() const;

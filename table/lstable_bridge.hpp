@@ -770,6 +770,11 @@ struct LSTableStore {
   [[nodiscard]] StatusOr<ExecResult> ExecuteFragment(
       const Fragment& fragment, Runtime runtime = Runtime::kNative) const;
 
+  // Returns an already-available full-table PaxChunk (`full_pax_chunk_` cache
+  // or whole-table `pax_chunk`) without serializing rows or rebuilding.
+  [[nodiscard]] std::shared_ptr<const PaxChunk> TryGetCachedFullPaxChunk()
+      const;
+
   // Lazily builds and caches a full-table PaxChunk covering all `total_rows`
   // for the columns loaded in this store (unloaded columns are stored as
   // zero-cost kConst placeholders so column indices stay `table_col + 1`).
@@ -808,6 +813,7 @@ struct LSTableStore {
   struct FullPaxRebuildTelemetry {
     uint64_t rebuild_count{0};
     uint64_t cache_hit_count{0};
+    uint64_t cache_miss_count{0};
     uint64_t existing_pax_reuse{0};
     uint64_t rebuilt_rows{0};
     uint64_t rebuilt_bytes{0};

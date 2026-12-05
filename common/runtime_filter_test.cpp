@@ -708,5 +708,49 @@ TEST(RuntimeFilterTest, SparseWideSpanSkipsOversizedDenseBitmap) {
   EXPECT_TRUE(group->Reject(50'000'000));
 }
 
+TEST(RuntimeFilterTest, StringFilterRespectsCollationNullAndBloom) {
+  StringRuntimeFilterBuilder bin_builder(/*case_insensitive=*/false);
+  bin_builder.Observe("Alpha");
+  bin_builder.Observe("Beta");
+  bin_builder.ObserveNull();
+  const auto bin = bin_builder.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(bin, nullptr);
+  EXPECT_TRUE(bin->HasStringFilter());
+  EXPECT_FALSE(bin->RejectString("Alpha"));
+  EXPECT_TRUE(bin->RejectString("alpha"));
+  EXPECT_TRUE(bin->RejectString("Gamma"));
+
+  StringRuntimeFilterBuilder ci_builder(/*case_insensitive=*/true);
+  ci_builder.Observe("Alpha");
+  ci_builder.Observe("Beta");
+  const auto ci = ci_builder.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(ci, nullptr);
+  EXPECT_TRUE(ci->StringCaseInsensitive());
+  EXPECT_FALSE(ci->RejectString("alpha"));
+  EXPECT_FALSE(ci->RejectString("ALPHA"));
+  EXPECT_TRUE(ci->RejectString("Gamma"));
+
+  StringRuntimeFilterBuilder empty_builder(/*case_insensitive=*/false);
+  empty_builder.ObserveNull();
+  const auto reject_all = empty_builder.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(reject_all, nullptr);
+  EXPECT_TRUE(reject_all->RejectsAll());
+  EXPECT_TRUE(reject_all->RejectString("anything"));
+
+  // > kMaxExactStringKeys switches to Bloom with zero false negatives.
+  StringRuntimeFilterBuilder bloom_builder(/*case_insensitive=*/false);
+  for (size_t i = 0; i < StringRuntimeFilterBuilder::kMaxExactStringKeys + 100;
+       ++i) {
+    bloom_builder.Observe("key_" + std::to_string(i));
+  }
+  const auto bloom = bloom_builder.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(bloom, nullptr);
+  EXPECT_TRUE(bloom->HasStringFilter());
+  for (size_t i = 0; i < StringRuntimeFilterBuilder::kMaxExactStringKeys + 100;
+       ++i) {
+    EXPECT_FALSE(bloom->RejectString("key_" + std::to_string(i)));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

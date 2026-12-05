@@ -95,12 +95,15 @@ void RecordDirectCompressed(PaxJitStats* st, PaxChunk::Scheme scheme,
 
 void RecordDecompressedJit(PaxJitStats* st, PaxChunk::Scheme scheme,
                            PaxJitOpKind op, uint64_t rows, uint64_t bytes,
-                           bool bump_executed = true) noexcept {
+                           bool bump_executed = true,
+                           bool bump_rg = true) noexcept {
   if (st != nullptr) {
     if (bump_executed) {
       ++st->rgs_jit_executed;
     }
-    ++st->rgs_jit_decompressed;
+    if (bump_rg) {
+      ++st->rgs_jit_decompressed;
+    }
     st->decompressed_rows += rows;
     st->decompressed_bytes += bytes;
   }
@@ -108,17 +111,21 @@ void RecordDecompressedJit(PaxJitStats* st, PaxChunk::Scheme scheme,
   const auto oi = static_cast<size_t>(op);
   if (si < kPaxSchemeCount && oi < static_cast<size_t>(PaxJitOpKind::kCount)) {
     auto& c = DecompTelemetryTable()[si][oi];
-    c.decompressed_jit_rgs.fetch_add(1, std::memory_order_relaxed);
+    if (bump_rg) {
+      c.decompressed_jit_rgs.fetch_add(1, std::memory_order_relaxed);
+    }
     c.decompressed_rows.fetch_add(rows, std::memory_order_relaxed);
     c.decompressed_bytes.fetch_add(bytes, std::memory_order_relaxed);
   }
 }
 
 void RecordFallbackDecomp(PaxJitStats* st, PaxChunk::Scheme scheme,
-                          PaxJitOpKind op, uint64_t rows,
-                          uint64_t bytes) noexcept {
+                          PaxJitOpKind op, uint64_t rows, uint64_t bytes,
+                          bool bump_rg = true) noexcept {
   if (st != nullptr) {
-    ++st->rgs_fallback;
+    if (bump_rg) {
+      ++st->rgs_fallback;
+    }
     st->decompressed_rows += rows;
     st->decompressed_bytes += bytes;
   }
@@ -126,7 +133,9 @@ void RecordFallbackDecomp(PaxJitStats* st, PaxChunk::Scheme scheme,
   const auto oi = static_cast<size_t>(op);
   if (si < kPaxSchemeCount && oi < static_cast<size_t>(PaxJitOpKind::kCount)) {
     auto& c = DecompTelemetryTable()[si][oi];
-    c.fallback_rgs.fetch_add(1, std::memory_order_relaxed);
+    if (bump_rg) {
+      c.fallback_rgs.fetch_add(1, std::memory_order_relaxed);
+    }
     c.decompressed_rows.fetch_add(rows, std::memory_order_relaxed);
     c.decompressed_bytes.fetch_add(bytes, std::memory_order_relaxed);
   }
@@ -2545,10 +2554,11 @@ using SubRegionDecodeNumericFn = bool (*)(const char* region, size_t region_len,
                                           PaxChunk::Scheme scheme,
                                           uint32_t param, uint32_t n,
                                           int64_t* dst);
-using SubRegionMatchVarcharFn = bool (*)(
-    const char* region, size_t region_len, PaxChunk::Scheme scheme,
-    uint32_t param, uint32_t n, const std::string* needles, size_t num_needles,
-    bool and_mode, uint64_t* mask_words, uint32_t* alive_out);
+using SubRegionMatchVarcharFn =
+    bool (*)(const char* region, size_t region_len, PaxChunk::Scheme scheme,
+             uint32_t param, uint32_t n, const std::string* needles,
+             size_t num_needles, bool and_mode, uint64_t* mask_words,
+             uint32_t* alive_out, uint64_t* decompressed_bytes_out);
 
 using UniversalIntFilterSumFn = uint64_t (*)(SubRegionDecodeNumericFn decode_fn,
                                              const char* region,
@@ -2574,7 +2584,7 @@ using UniversalDoubleMaskFn = uint32_t (*)(SubRegionDecodeNumericFn decode_fn,
 using UniversalVarcharInMaskFn = uint32_t (*)(
     SubRegionMatchVarcharFn match_fn, const char* region, size_t region_len,
     uint32_t scheme, uint32_t param, uint32_t n, const std::string* needles,
-    size_t num_needles, uint64_t* mask_words);
+    size_t num_needles, uint64_t* mask_words, uint64_t* decompressed_bytes_out);
 
 enum class UniversalKernelKind : uint8_t {
   kPlainFilterSum = 1,
@@ -4601,7 +4611,7 @@ UniversalVarcharInMaskFn GetUniversalVarcharInMaskKernel(bool and_mode,
         auto* ptr = llvm::PointerType::get(*ctx, 0);
         auto* fn = llvm::Function::Create(
             llvm::FunctionType::get(
-                i32, {ptr, ptr, i64, i32, i32, i32, ptr, i64, ptr}, false),
+                i32, {ptr, ptr, i64, i32, i32, i32, ptr, i64, ptr, ptr}, false),
             llvm::Function::ExternalLinkage, "pax_univ_vc_mask", mod.get());
         auto* m_fn = fn->getArg(0);
         auto* reg_p = fn->getArg(1);
@@ -4612,17 +4622,18 @@ UniversalVarcharInMaskFn GetUniversalVarcharInMaskKernel(bool and_mode,
         auto* needles = fn->getArg(6);
         auto* nneed = fn->getArg(7);
         auto* mask_p = fn->getArg(8);
+        auto* decomp_bytes_p = fn->getArg(9);
 
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
         b.SetInsertPoint(entry);
         auto* alive_slot = b.CreateAlloca(i32, nullptr, "alive");
         b.CreateStore(b.getInt32(0), alive_slot);
         auto* m_ty = llvm::FunctionType::get(
-            i1, {ptr, i64, i8, i32, i32, ptr, i64, i1, ptr, ptr}, false);
+            i1, {ptr, i64, i8, i32, i32, ptr, i64, i1, ptr, ptr, ptr}, false);
         auto* ok = b.CreateCall(
             m_ty, m_fn,
             {reg_p, rlen, b.CreateTrunc(sch, i8), prm, n_arg, needles, nneed,
-             b.getInt1(and_mode), mask_p, alive_slot});
+             b.getInt1(and_mode), mask_p, alive_slot, decomp_bytes_p});
         auto* alive_val = b.CreateLoad(i32, alive_slot);
         b.CreateRet(b.CreateSelect(ok, alive_val, b.getInt32(0)));
 
@@ -4843,6 +4854,9 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
     // Universal L1-stack LLVM ORC JIT for all remaining 68 INT64/DATE schemes.
     if (n <= PaxChunk::kRowGroupSize && reg.begin != nullptr) {
       if (auto fn = GetUniversalIntMaskKernel(and_mode, &stats->compile_ms)) {
+        RecordDecompressedJit(stats, reg.scheme, PaxJitOpKind::kFilterIntMask,
+                              n, static_cast<uint64_t>(n) * sizeof(int64_t),
+                              /*bump_executed=*/false);
         return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
                   static_cast<uint32_t>(reg.scheme), reg.param, n, r.lo, r.hi,
                   mask_words);
@@ -4852,6 +4866,12 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
 #endif
 
   // Verified fallback via PaxChunk::DecodeInt64ColumnRg.
+  {
+    const RegionSlice fallback_reg = GetRegionSlice(chunk, g, pred.col);
+    RecordFallbackDecomp(stats, fallback_reg.scheme,
+                         PaxJitOpKind::kFilterIntMask, n,
+                         static_cast<uint64_t>(n) * sizeof(int64_t));
+  }
   fallback_buf->resize(n);
   chunk.DecodeInt64ColumnRg(pred.col, g, fallback_buf->data());
   uint32_t alive = 0;
@@ -4962,9 +4982,15 @@ uint32_t EvalVarcharInToMask(const PaxChunk& chunk, uint32_t g,
     if (reg.begin != nullptr) {
       if (auto fn =
               GetUniversalVarcharInMaskKernel(and_mode, &stats->compile_ms)) {
-        return fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
-                  static_cast<uint32_t>(reg.scheme), reg.param, n,
-                  pred.values.data(), pred.values.size(), mask_words);
+        uint64_t decomp_bytes = 0;
+        const uint32_t alive = fn(
+            &MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
+            static_cast<uint32_t>(reg.scheme), reg.param, n, pred.values.data(),
+            pred.values.size(), mask_words, &decomp_bytes);
+        RecordDecompressedJit(stats, reg.scheme,
+                              PaxJitOpKind::kFilterVarcharInMask, n,
+                              decomp_bytes, /*bump_executed=*/false);
+        return alive;
       }
     }
   }
@@ -5398,7 +5424,9 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
                                   reg.param, n, r.lo, r.hi, &slo, &shi);
           res.count += cnt;
           res.sum += CombineI128(slo, shi);
-          ++res.stats.rgs_jit_executed;
+          RecordDecompressedJit(&res.stats, reg.scheme,
+                                PaxJitOpKind::kFilterCountSumInt, n,
+                                static_cast<uint64_t>(n) * sizeof(int64_t));
           continue;
         }
       }
@@ -5406,7 +5434,9 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
 #endif
 
     // Verified fallback
-    ++res.stats.rgs_fallback;
+    RecordFallbackDecomp(&res.stats, GetRegionSlice(chunk, g, pred.col).scheme,
+                         PaxJitOpKind::kFilterCountSumInt, n,
+                         static_cast<uint64_t>(n) * sizeof(int64_t));
     fallback_buf.resize(n);
     chunk.DecodeInt64ColumnRg(pred.col, g, fallback_buf.data());
     for (uint32_t i = 0; i < n; ++i) {
@@ -5492,11 +5522,14 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountVarcharIn(
         if (auto fn = GetUniversalVarcharInMaskKernel(/*and_mode=*/false,
                                                       &res.stats.compile_ms)) {
           alignas(64) std::array<uint64_t, 16> tmp_mask{};
-          res.count +=
-              fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
-                 static_cast<uint32_t>(reg.scheme), reg.param, n,
-                 pred.values.data(), pred.values.size(), tmp_mask.data());
-          ++res.stats.rgs_jit_executed;
+          uint64_t decomp_bytes = 0;
+          res.count += fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
+                          static_cast<uint32_t>(reg.scheme), reg.param, n,
+                          pred.values.data(), pred.values.size(),
+                          tmp_mask.data(), &decomp_bytes);
+          RecordDecompressedJit(&res.stats, reg.scheme,
+                                PaxJitOpKind::kFilterVarcharInMask, n,
+                                decomp_bytes);
           continue;
         }
       }
@@ -6076,6 +6109,10 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
       if (auto fn = GetUniversalDoubleMaskKernel(
               pred.has_lo, pred.lo_inclusive, pred.has_hi, pred.hi_inclusive,
               and_mode, &stats->compile_ms)) {
+        RecordDecompressedJit(stats, reg.scheme,
+                              PaxJitOpKind::kFilterDoubleMask, n,
+                              static_cast<uint64_t>(n) * sizeof(double),
+                              /*bump_executed=*/false);
         return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
                   static_cast<uint32_t>(reg.scheme), reg.param, n, pred.lo,
                   pred.hi, mask_words);
@@ -6085,6 +6122,9 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
   }
 
   // Verified fallback via raw double bits decode
+  RecordFallbackDecomp(stats, GetRegionSlice(chunk, g, pred.col).scheme,
+                       PaxJitOpKind::kFilterDoubleMask, n,
+                       static_cast<uint64_t>(n) * sizeof(double));
   fallback_buf->resize(n);
   chunk.DecodeInt64ColumnRg(pred.col, g, fallback_buf->data());
   uint32_t alive = 0;
@@ -7277,16 +7317,28 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregate(
 #endif
 
       // Verified fallback via raw double bits decode
-      ++acc.stats.rgs_fallback;
+      const uint64_t col_bytes = static_cast<uint64_t>(n) * sizeof(double);
       b0.resize(n);
       chunk.DecodeInt64ColumnRg(agg.col0, g, b0.data());
+      RecordFallbackDecomp(&acc.stats,
+                           GetRegionSlice(chunk, g, agg.col0).scheme,
+                           PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
+                           /*bump_rg=*/true);
       if (agg.shape != PaxDoubleAggShape::kSingleCol) {
         b1.resize(n);
         chunk.DecodeInt64ColumnRg(agg.col1, g, b1.data());
+        RecordFallbackDecomp(&acc.stats,
+                             GetRegionSlice(chunk, g, agg.col1).scheme,
+                             PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
+                             /*bump_rg=*/false);
       }
       if (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
         b2.resize(n);
         chunk.DecodeInt64ColumnRg(agg.col2, g, b2.data());
+        RecordFallbackDecomp(&acc.stats,
+                             GetRegionSlice(chunk, g, agg.col2).scheme,
+                             PaxJitOpKind::kFusedDoubleAgg, n, col_bytes,
+                             /*bump_rg=*/false);
       }
       const uint32_t nwords = (n + 63) / 64;
       for (uint32_t wi = 0; wi < nwords; ++wi) {
@@ -7331,6 +7383,10 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregate(
     res.stats.rgs_pruned_empty += a.stats.rgs_pruned_empty;
     res.stats.rgs_pruned_full += a.stats.rgs_pruned_full;
     res.stats.rgs_jit_executed += a.stats.rgs_jit_executed;
+    res.stats.rgs_jit_direct_compressed += a.stats.rgs_jit_direct_compressed;
+    res.stats.rgs_jit_decompressed += a.stats.rgs_jit_decompressed;
+    res.stats.decompressed_rows += a.stats.decompressed_rows;
+    res.stats.decompressed_bytes += a.stats.decompressed_bytes;
     res.stats.rgs_fallback += a.stats.rgs_fallback;
     res.stats.compile_ms += a.stats.compile_ms;
   }
@@ -7495,6 +7551,10 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
     res.stats.rgs_pruned_empty += w.stats.rgs_pruned_empty;
     res.stats.rgs_pruned_full += w.stats.rgs_pruned_full;
     res.stats.rgs_jit_executed += w.stats.rgs_jit_executed;
+    res.stats.rgs_jit_direct_compressed += w.stats.rgs_jit_direct_compressed;
+    res.stats.rgs_jit_decompressed += w.stats.rgs_jit_decompressed;
+    res.stats.decompressed_rows += w.stats.decompressed_rows;
+    res.stats.decompressed_bytes += w.stats.decompressed_bytes;
     res.stats.rgs_fallback += w.stats.rgs_fallback;
     res.stats.compile_ms += w.stats.compile_ms;
     for (const auto& [k, g] : w.groups) {
@@ -7671,6 +7731,10 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndices(
     res.stats.rgs_pruned_empty += w.stats.rgs_pruned_empty;
     res.stats.rgs_pruned_full += w.stats.rgs_pruned_full;
     res.stats.rgs_jit_executed += w.stats.rgs_jit_executed;
+    res.stats.rgs_jit_direct_compressed += w.stats.rgs_jit_direct_compressed;
+    res.stats.rgs_jit_decompressed += w.stats.rgs_jit_decompressed;
+    res.stats.decompressed_rows += w.stats.decompressed_rows;
+    res.stats.decompressed_bytes += w.stats.decompressed_bytes;
     res.stats.rgs_fallback += w.stats.rgs_fallback;
     res.stats.compile_ms += w.stats.compile_ms;
   }
@@ -8081,20 +8145,25 @@ uint32_t PaxCompressedJit::FilterMaskVarcharSubRegion(
   }
   if (reg.begin != nullptr) {
     if (auto fn = GetUniversalVarcharInMaskKernel(and_mode, &st->compile_ms)) {
+      uint64_t decomp_bytes = 0;
+      const uint32_t alive =
+          fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
+             static_cast<uint32_t>(reg.scheme), reg.param, n,
+             pred.values.data(), pred.values.size(), mask_words, &decomp_bytes);
       RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask,
-                            n, reg.Size());
-      return fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
-                static_cast<uint32_t>(reg.scheme), reg.param, n,
-                pred.values.data(), pred.values.size(), mask_words);
+                            n, decomp_bytes);
+      return alive;
     }
   }
 #endif
-  RecordFallbackDecomp(st, sub.scheme, PaxJitOpKind::kFilterVarcharInMask, n,
-                       sub.bytes.size());
   uint32_t alive = 0;
-  (void)MatchPaxSubRegionVarcharIn(
-      sub.bytes.data(), sub.bytes.size(), sub.scheme, sub.param, n,
-      pred.values.data(), pred.values.size(), and_mode, mask_words, &alive);
+  uint64_t decomp_bytes = 0;
+  (void)MatchPaxSubRegionVarcharIn(sub.bytes.data(), sub.bytes.size(),
+                                   sub.scheme, sub.param, n, pred.values.data(),
+                                   pred.values.size(), and_mode, mask_words,
+                                   &alive, &decomp_bytes);
+  RecordFallbackDecomp(st, sub.scheme, PaxJitOpKind::kFilterVarcharInMask, n,
+                       decomp_bytes);
   return alive;
 }
 
@@ -8817,20 +8886,24 @@ uint32_t FilterMaskVarcharSlice(const RegionSlice& reg,
   }
   if (reg.begin != nullptr) {
     if (auto fn = GetUniversalVarcharInMaskKernel(and_mode, &st->compile_ms)) {
+      uint64_t decomp_bytes = 0;
+      const uint32_t alive =
+          fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
+             static_cast<uint32_t>(reg.scheme), reg.param, n,
+             pred.values.data(), pred.values.size(), mask_words, &decomp_bytes);
       RecordDecompressedJit(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask,
-                            n, reg.Size(), /*bump_executed=*/false);
-      return fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
-                static_cast<uint32_t>(reg.scheme), reg.param, n,
-                pred.values.data(), pred.values.size(), mask_words);
+                            n, decomp_bytes, /*bump_executed=*/false);
+      return alive;
     }
   }
 #endif
-  RecordFallbackDecomp(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask, n,
-                       reg.Size());
   uint32_t alive = 0;
+  uint64_t decomp_bytes = 0;
   (void)MatchPaxSubRegionVarcharIn(reg.begin, reg.Size(), reg.scheme, reg.param,
                                    n, pred.values.data(), pred.values.size(),
-                                   and_mode, mask_words, &alive);
+                                   and_mode, mask_words, &alive, &decomp_bytes);
+  RecordFallbackDecomp(st, reg.scheme, PaxJitOpKind::kFilterVarcharInMask, n,
+                       decomp_bytes);
   return alive;
 }
 
@@ -9095,39 +9168,83 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
           }
         }
 #endif
-        // General L1-stack fast batch decode of aggregate columns only for
-        // surviving sub-regions.
-        uint32_t decoded_cols = 1;
-        (void)DecodePaxSubRegionNumeric(
-            agg0_subs[si].begin, agg0_subs[si].Size(), agg0_subs[si].scheme,
-            agg0_subs[si].param, n, b0.data());
-        if (agg.shape == PaxDoubleAggShape::kMulTwoCols ||
-            agg.shape == PaxDoubleAggShape::kMulConstMinusCol ||
-            agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
-          ++decoded_cols;
-          (void)DecodePaxSubRegionNumeric(
-              agg1_subs[si].begin, agg1_subs[si].Size(), agg1_subs[si].scheme,
-              agg1_subs[si].param, n, b1.data());
+        // General L1-stack decode of aggregate columns only for surviving
+        // sub-regions. For sparse matches on O(1) random-access schemes, gather
+        // only the surviving rows instead of decoding the entire sub-region.
+        const bool has_c1 =
+            (agg.shape == PaxDoubleAggShape::kMulTwoCols ||
+             agg.shape == PaxDoubleAggShape::kMulConstMinusCol ||
+             agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol);
+        const bool has_c2 =
+            (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol);
+        const bool c0_sparse =
+            !all_in && IsPaxSubRegionFastRandomAccess(
+                           agg0_subs[si].begin, agg0_subs[si].Size(),
+                           agg0_subs[si].scheme, n, alive);
+        const bool c1_sparse = has_c1 && !all_in &&
+                               IsPaxSubRegionFastRandomAccess(
+                                   agg1_subs[si].begin, agg1_subs[si].Size(),
+                                   agg1_subs[si].scheme, n, alive);
+        const bool c2_sparse = has_c2 && !all_in &&
+                               IsPaxSubRegionFastRandomAccess(
+                                   agg2_subs[si].begin, agg2_subs[si].Size(),
+                                   agg2_subs[si].scheme, n, alive);
+        const bool any_sparse = c0_sparse || c1_sparse || c2_sparse;
+
+        std::array<uint32_t, PaxChunk::kRowGroupSize> surv_idx{};
+        uint32_t surv_cnt = 0;
+        if (any_sparse) {
+          const uint32_t nwords = (n + 63) / 64;
+          for (uint32_t wi = 0; wi < nwords; ++wi) {
+            uint64_t word = mask_words[wi];
+            const uint32_t base_r = wi * 64;
+            while (word != 0) {
+              const auto bit = static_cast<uint32_t>(std::countr_zero(word));
+              word &= word - 1;
+              surv_idx[surv_cnt++] = base_r + bit;
+            }
+          }
         }
-        if (agg.shape == PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol) {
-          ++decoded_cols;
-          (void)DecodePaxSubRegionNumeric(
-              agg2_subs[si].begin, agg2_subs[si].Size(), agg2_subs[si].scheme,
-              agg2_subs[si].param, n, b2.data());
-        }
-        RecordDecompressedJit(
-            &w.stats, agg0_subs[si].scheme, PaxJitOpKind::kFusedDoubleAgg,
-            static_cast<uint64_t>(n) * decoded_cols,
-            static_cast<uint64_t>(n) * decoded_cols * sizeof(double),
-            /*bump_executed=*/false);
-        auto eval_row = [&](uint32_t i) noexcept -> double {
+        const std::span<const uint32_t> surv_span(surv_idx.data(), surv_cnt);
+
+        auto decode_or_gather = [&](const RegionSlice& sub, bool try_sparse,
+                                    int64_t* dst, bool bump_rg) -> bool {
+          if (try_sparse &&
+              GatherPaxSubRegionNumeric(sub.begin, sub.Size(), sub.scheme,
+                                        sub.param, n, surv_span, dst)) {
+            RecordDecompressedJit(
+                &w.stats, sub.scheme, PaxJitOpKind::kFusedDoubleAgg, surv_cnt,
+                static_cast<uint64_t>(surv_cnt) * sizeof(double),
+                /*bump_executed=*/false, bump_rg);
+            return true;
+          }
+          (void)DecodePaxSubRegionNumeric(sub.begin, sub.Size(), sub.scheme,
+                                          sub.param, n, dst);
+          RecordDecompressedJit(&w.stats, sub.scheme,
+                                PaxJitOpKind::kFusedDoubleAgg, n,
+                                static_cast<uint64_t>(n) * sizeof(double),
+                                /*bump_executed=*/false, bump_rg);
+          return false;
+        };
+
+        const bool g0 =
+            decode_or_gather(agg0_subs[si], c0_sparse, b0.data(), true);
+        const bool g1 = has_c1 ? decode_or_gather(agg1_subs[si], c1_sparse,
+                                                  b1.data(), false)
+                               : false;
+        const bool g2 = has_c2 ? decode_or_gather(agg2_subs[si], c2_sparse,
+                                                  b2.data(), false)
+                               : false;
+
+        auto eval_vals = [&](int64_t raw0, int64_t raw1,
+                             int64_t raw2) noexcept -> double {
           double v0 = 0.0;
-          std::memcpy(&v0, &b0[i], sizeof(v0));
+          std::memcpy(&v0, &raw0, sizeof(v0));
           if (agg.shape == PaxDoubleAggShape::kSingleCol) {
             return v0;
           }
           double v1 = 0.0;
-          std::memcpy(&v1, &b1[i], sizeof(v1));
+          std::memcpy(&v1, &raw1, sizeof(v1));
           if (agg.shape == PaxDoubleAggShape::kMulTwoCols) {
             return v0 * v1;
           }
@@ -9135,12 +9252,20 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
             return v0 * (agg.k0 - v1);
           }
           double v2 = 0.0;
-          std::memcpy(&v2, &b2[i], sizeof(v2));
+          std::memcpy(&v2, &raw2, sizeof(v2));
           return v0 * (agg.k0 - v1) * (agg.k1 + v2);
         };
-        if (all_in) {
+        if (any_sparse) {
+          for (uint32_t j = 0; j < surv_cnt; ++j) {
+            const uint32_t r = surv_idx[j];
+            const int64_t raw0 = g0 ? b0[j] : b0[r];
+            const int64_t raw1 = has_c1 ? (g1 ? b1[j] : b1[r]) : 0;
+            const int64_t raw2 = has_c2 ? (g2 ? b2[j] : b2[r]) : 0;
+            w.sum += eval_vals(raw0, raw1, raw2);
+          }
+        } else if (all_in) {
           for (uint32_t i = 0; i < n; ++i) {
-            w.sum += eval_row(i);
+            w.sum += eval_vals(b0[i], has_c1 ? b1[i] : 0, has_c2 ? b2[i] : 0);
           }
         } else {
           const uint32_t nwords = (n + 63) / 64;
@@ -9150,7 +9275,8 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
             while (word != 0) {
               const auto bit = static_cast<uint32_t>(std::countr_zero(word));
               word &= word - 1;
-              w.sum += eval_row(base_r + bit);
+              const uint32_t r = base_r + bit;
+              w.sum += eval_vals(b0[r], has_c1 ? b1[r] : 0, has_c2 ? b2[r] : 0);
             }
           }
         }
@@ -9436,6 +9562,10 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
     res.stats.rgs_pruned_empty += w.stats.rgs_pruned_empty;
     res.stats.rgs_pruned_full += w.stats.rgs_pruned_full;
     res.stats.rgs_jit_executed += w.stats.rgs_jit_executed;
+    res.stats.rgs_jit_direct_compressed += w.stats.rgs_jit_direct_compressed;
+    res.stats.rgs_jit_decompressed += w.stats.rgs_jit_decompressed;
+    res.stats.decompressed_rows += w.stats.decompressed_rows;
+    res.stats.decompressed_bytes += w.stats.decompressed_bytes;
     res.stats.rgs_fallback += w.stats.rgs_fallback;
     res.stats.compile_ms += w.stats.compile_ms;
   }

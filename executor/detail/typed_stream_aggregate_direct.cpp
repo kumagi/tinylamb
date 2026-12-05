@@ -3306,7 +3306,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
           }
         }
         if (!jit_res_opt) {
-          if (auto pax = store.GetOrBuildFullPaxChunk(table_schema)) {
+          if (auto pax = store.TryGetCachedFullPaxChunk()) {
             jit_res_opt = PaxCompressedJit::FusedDoubleFilterAggregate(
                 *pax, int_preds, dbl_preds, str_preds, agg_spec, threads);
           }
@@ -5381,7 +5381,7 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
     const std::vector<slot_t>& proj_to_full,
     const std::vector<ValueType>& proj_types,
     const std::vector<uint8_t>& proj_unsigned, const Schema& qualified_schema,
-    const Schema& table_schema, ExecutionRuntime* runtime,
+    const Schema& /*table_schema*/, ExecutionRuntime* runtime,
     bool publish_lstable_marker, const std::string& fold_cache_key,
     std::chrono::steady_clock::time_point scan_begin) {
   if (!PaxCompressedJit::IsAvailable() ||
@@ -5551,7 +5551,7 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
     }
   }
 
-  auto pax = store.GetOrBuildFullPaxChunk(table_schema);
+  auto pax = store.TryGetCachedFullPaxChunk();
   if (!pax) {
     return std::optional<Relation>{};
   }
