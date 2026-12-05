@@ -42,6 +42,7 @@
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
+#include "table/search_index.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
@@ -840,6 +841,167 @@ StatusOr<bool> TrySelectiveIndexSource(
   return true;
 }
 
+}  // namespace
+
+namespace {
+// SEARCH_SUBSTRING(column, 'literal') over a column with a search index
+// (docs/FulltextSearch.md): read candidate row positions from the bigram
+// postings, fetch each visible row, and keep it only if the complete scan
+// filter -- SEARCH_SUBSTRING included -- accepts it. The postings are a
+// superset of the matching rows, so the answer equals the full scan; rows
+// are emitted in heap order like TrySelectiveIndexSource.
+StatusOr<bool> TrySearchIndexSource(
+    TransactionContext& context, const Table& table,
+    const TableStatistics* statistics, const Schema& filter_schema,
+    const std::vector<slot_t>* projection,
+    const std::vector<Expression>& predicates, const CompiledScanFilter& filter,
+    const Scope* outer, const CteMap& ctes, Relation* result) {
+  if (table.SearchIndexCount() == 0 ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SEARCH_INDEX") !=
+          nullptr) {
+    return false;
+  }
+  const Index* selected = nullptr;
+  std::string query;
+  for (const Expression& predicate : predicates) {
+    if (!predicate || predicate->Type() != TypeTag::kFunctionCallExp) {
+      continue;
+    }
+    const auto& call = predicate->AsFunctionCallExpression();
+    if (AsciiToLower(call.FuncName()) != "search_substring" ||
+        call.Args().size() != 2 || !call.Args()[0] || !call.Args()[1] ||
+        call.Args()[0]->Type() != TypeTag::kColumnValue ||
+        call.Args()[1]->Type() != TypeTag::kConstantValue) {
+      continue;
+    }
+    const Value& literal = call.Args()[1]->AsConstantValue().GetValue();
+    if (literal.type != ValueType::kVarChar) {
+      continue;
+    }
+    const auto offset = LocalColumnOffset(
+        filter_schema, call.Args()[0]->AsColumnValue().GetColumnName());
+    if (!offset) {
+      continue;
+    }
+    if (projection != nullptr && *offset >= projection->size()) {
+      continue;
+    }
+    const slot_t column = projection != nullptr ? (*projection)[*offset]
+                                                : static_cast<slot_t>(*offset);
+    for (size_t i = 0; i < table.SearchIndexCount(); ++i) {
+      const Index& index = table.GetSearchIndex(i);
+      if (index.sc_.key_.front() == column &&
+          !context.txn_.IndexKeysMayBeStale(index.Root())) {
+        selected = &index;
+        query = literal.value.varchar_value;
+        break;
+      }
+    }
+    if (selected != nullptr) {
+      break;
+    }
+  }
+  if (selected == nullptr) {
+    return false;
+  }
+  // Reading more postings than the table has rows cannot beat a scan.
+  const size_t rows = statistics != nullptr ? statistics->Rows() : 0;
+  const size_t budget = std::max<size_t>(size_t{1} << 16, rows);
+  auto guard = context.txn_.AcquireIndexReadGuard(selected->Root());
+  if (context.txn_.IndexKeysMayBeStale(selected->Root())) {
+    return false;
+  }
+  ASSIGN_OR_RETURN(
+      SearchCandidates, candidates,
+      CollectSearchCandidates(context.txn_, *selected, query, budget));
+  auto* runtime = context.execution_runtime();
+  if (candidates.over_budget) {
+    if (runtime != nullptr) {
+      ++runtime->search_index_fallbacks;
+    }
+    return false;
+  }
+  struct SourceRow {
+    Row row;
+    size_t page_ordinal{0};
+    slot_t slot{0};
+  };
+  std::vector<SourceRow> rows_out;
+  // The chain this snapshot walks, in heap order. A posting can outlive its
+  // page's membership in the table, so candidates off the chain are skipped
+  // before the read rather than decoded as foreign rows.
+  std::unordered_map<page_id_t, size_t> page_order;
+  if (!candidates.positions.empty()) {
+    Status morsel_status = Status::kSuccess;
+    const auto morsels =
+        table.BuildScanMorsels(context.txn_, 8, &morsel_status);
+    RETURN_IF_FAIL(morsel_status);
+    size_t ordinal = 0;
+    for (const auto& morsel : morsels) {
+      for (page_id_t page : morsel) {
+        page_order.emplace(page, ordinal++);
+      }
+    }
+  }
+  Status eval_error{Status::kSuccess};
+  for (const RowPosition& pos : candidates.positions) {
+    const auto chain_page = page_order.find(pos.page_id);
+    if (chain_page == page_order.end()) {
+      continue;
+    }
+    StatusOr<Row> read = table.Read(context.txn_, pos);
+    if (!read.HasValue()) {
+      // A retained posting may point at a deleted row, a reused slot that is
+      // not visible to this snapshot, or a slot that no longer exists.
+      if (read.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      return read.GetStatus();
+    }
+    Row full = read.MoveValue();
+    Row row;
+    if (projection != nullptr) {
+      row.values_.reserve(projection->size());
+      for (const slot_t slot : *projection) {
+        if (slot >= full.Count()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "search index source projection out of bounds");
+        }
+        row.values_.push_back(std::move(full.values_[slot]));
+      }
+    } else {
+      row = std::move(full);
+    }
+    if (row.Count() != filter_schema.ColumnCount()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "search index source row width mismatch");
+    }
+    if (!MatchScanFilter(row, filter_schema, filter, outer, context, ctes,
+                         &eval_error)) {
+      RETURN_IF_FAIL(eval_error);
+      continue;
+    }
+    RETURN_IF_FAIL(eval_error);
+    rows_out.push_back({std::move(row), chain_page->second, pos.slot});
+  }
+  std::stable_sort(rows_out.begin(), rows_out.end(),
+                   [](const SourceRow& a, const SourceRow& b) {
+                     return a.page_ordinal != b.page_ordinal
+                                ? a.page_ordinal < b.page_ordinal
+                                : a.slot < b.slot;
+                   });
+  for (SourceRow& row : rows_out) {
+    result->AddRow(std::move(row.row));
+  }
+  RETURN_IF_FAIL(result->GetStatus());
+  if (runtime != nullptr) {
+    ++runtime->search_index_scans;
+    runtime->search_index_candidates += candidates.positions.size();
+    runtime->scan_rows += candidates.positions.size();
+    runtime->scan_output_rows += rows_out.size();
+  }
+  return true;
+}
 }  // namespace
 
 bool HasSelectiveIndexRange(TransactionContext& context, const Table& table,
@@ -1848,7 +2010,25 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
           ::tinylamb::platform::GetEnv(
               "TINYLAMB_DISABLE_PARALLEL_KEYED_SCAN") != nullptr;
       bool indexed_ok = false;
-      if (!reusable && (filter_during_scan || int_runtime_filter != nullptr)) {
+      if (!reusable && filter_during_scan && int_runtime_filter == nullptr &&
+          tuple_filter == nullptr) {
+        auto statistics = context.GetStats(source.table);
+        const std::vector<Expression> folded_scan_preds =
+            FoldRowIndependentSubqueries(context, *scan_predicates, outer,
+                                         ctes);
+        ASSIGN_OR_RETURN(
+            bool, used_search,
+            TrySearchIndexSource(
+                context, *table.Value(),
+                statistics.HasValue() ? statistics.Value().get() : nullptr,
+                filter_view, projection,
+                folded_scan_preds.empty() ? *scan_predicates
+                                          : folded_scan_preds,
+                scan_filter, outer, ctes, &result));
+        indexed_ok = used_search;
+      }
+      if (!indexed_ok && !reusable &&
+          (filter_during_scan || int_runtime_filter != nullptr)) {
         auto statistics = context.GetStats(source.table);
         if (statistics.HasValue()) {
           ASSIGN_OR_RETURN(bool, used_index,

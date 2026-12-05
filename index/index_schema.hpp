@@ -42,6 +42,11 @@ class Decoder;
 //  * kNonUnique stores a vector and physically removes deleted positions.
 //  * kVersionedUnique stores a vector and retains deleted positions so an
 //    older MVCC snapshot can still find the row version through the heap.
+//  * kSearchBigram is a CREATE SEARCH INDEX over one STRING column: every
+//    row contributes one empty-valued key per distinct bigram,
+//    (bigram, page_id, slot), and never removes one (docs/FulltextSearch.md).
+//    Such an index lives in Table::search_indexes_, never next to the
+//    ordinary indexes, so no access path ever treats it as a key index.
 //
 // IndexMode used to be serialized as bool.  It is deliberately an explicit
 // byte now: adding the versioned representation is an on-disk format break.
@@ -49,6 +54,7 @@ enum class IndexMode : uint8_t {
   kNonUnique = 0,
   kUnique = 1,
   kVersionedUnique = 2,
+  kSearchBigram = 3,
 };
 std::ostream& operator<<(std::ostream& o, const IndexMode& mode);
 
@@ -94,7 +100,11 @@ class IndexSchema {
     return mode_ == IndexMode::kUnique;
   }
   [[nodiscard]] bool RetainsDeletedEntries() const {
-    return mode_ == IndexMode::kVersionedUnique;
+    return mode_ == IndexMode::kVersionedUnique ||
+           mode_ == IndexMode::kSearchBigram;
+  }
+  [[nodiscard]] bool IsSearch() const {
+    return mode_ == IndexMode::kSearchBigram;
   }
   friend Encoder& operator<<(Encoder& a, const IndexSchema& idx);
   friend Decoder& operator>>(Decoder& e, IndexSchema& idx);

@@ -52,6 +52,7 @@
 #include "page/row_position.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/scan_options.hpp"
+#include "table/search_index.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row.hpp"
@@ -216,6 +217,68 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   indexes_.push_back(std::move(new_index));
   // Extend the freshness bracket until PreCommit so a concurrent DML staged
   // between scan completion and DDL commit is also caught.
+  txn.AddLayoutGenerationCheck(incarnation_state_, generation);
+  return Status::kSuccess;
+}
+
+Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
+  if (idx.mode_ != IndexMode::kSearchBigram || idx.key_.size() != 1 ||
+      !idx.include_.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "a search index covers exactly one column");
+  }
+  if (idx.key_[0] >= schema_.ColumnCount()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "search index column out of range");
+  }
+  if (schema_.GetColumn(idx.key_[0]).Type() != ValueType::kVarChar) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "a search index requires a STRING column");
+  }
+  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  // Same freshness bracket as CreateIndex: a DML that commits while the
+  // build scan runs is invisible to the scan, so its postings would be
+  // missing forever.
+  const uint64_t generation = LayoutGeneration();
+  page_id_t root_pid = 0;
+  {
+    ASSIGN_OR_RETURN(
+        PageRef, root_page,
+        txn.GetPageManager()->AllocateNewPage(txn, PageType::kRowPage));
+    root_pid = root_page->PageID();
+  }
+  Index new_index(idx.name_, idx.key_, root_pid, {}, IndexMode::kSearchBigram);
+  const auto fail = [&](Status failure) -> Status {
+    const Status cleanup = LsmIndex(root_pid).Destroy(txn);
+    if (cleanup != Status::kSuccess) {
+      LOG(WARN) << "CreateSearchIndex compensation failed: " << cleanup;
+      txn.MarkFailed();
+    }
+    return failure;
+  };
+  {
+    auto index_write_guard = txn.AcquireIndexWriteGuard(root_pid);
+    Iterator it = BeginFullScan(txn);
+    while (it.IsValid()) {
+      const Status status =
+          AddSearchPostings(txn, new_index, *it, it.Position());
+      if (status != Status::kSuccess) {
+        return fail(status);
+      }
+      ++it;
+    }
+    if (const Status scan_status = it.GetStatus();
+        scan_status != Status::kSuccess) {
+      return fail(scan_status);
+    }
+  }
+  if (LayoutGeneration() != generation) {
+    // NOLINTNEXTLINE(modernize-return-braced-init-list) intentional pattern
+    return fail({StatusCode::kConflicts,
+                 "table was modified while CREATE SEARCH INDEX was scanning; "
+                 "retry"});
+  }
+  search_indexes_.push_back(std::move(new_index));
   txn.AddLayoutGenerationCheck(incarnation_state_, generation);
   return Status::kSuccess;
 }
@@ -658,6 +721,33 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
       return status;
     }
   }
+  for (const Index& idx : search_indexes_) {
+    const Status status = IndexInsert(txn, idx, row, rp);
+    if (status != Status::kSuccess) {
+      // Postings already added are harmless false positives; undo the
+      // ordinary index entries and the row exactly as above.
+      for (const Index& index : indexes_) {
+        LogCompensationFailure(txn, "insert-rollback IndexDelete",
+                               IndexDelete(txn, index, rp));
+      }
+      auto written_result = txn.GetPageManager()->GetPage(rp.page_id);
+      if (!written_result.HasValue()) {
+        LogCompensationFailure(txn, "insert-rollback page lookup",
+                               written_result.GetStatus());
+        return status;
+      }
+      PageRef written = written_result.MoveValue();
+      if (written.IsNull()) {
+        LogCompensationFailure(
+            txn, "insert-rollback heap Delete",
+            StatusError(StatusCode::kCorrupt, "inserted page is unreadable"));
+      } else {
+        LogCompensationFailure(txn, "insert-rollback heap Delete",
+                               written->Delete(txn, rp.slot));
+      }
+      return status;
+    }
+  }
   return rp;
 }
 
@@ -737,6 +827,41 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
 
 StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
                                     const Row& input_row, Row original_row) {
+  if (search_indexes_.empty()) {
+    return UpdateWithoutSearch(txn, pos, input_row, std::move(original_row));
+  }
+  // An in-place UPDATE that leaves every searched column alone needs no new
+  // posting. Otherwise register the new text at the row's final position;
+  // the old postings stay for older snapshots (table/search_index.hpp).
+  const bool searched_columns_unchanged =
+      original_row.Count() != 0 &&
+      std::ranges::all_of(search_indexes_, [&](const Index& idx) {
+        const slot_t column = idx.sc_.key_.front();
+        return column < original_row.Count() && column < input_row.Count() &&
+               !KeyColumnChanged(original_row[column], input_row[column]);
+      });
+  ASSIGN_OR_RETURN(
+      RowPosition, new_pos,
+      UpdateWithoutSearch(txn, pos, input_row, std::move(original_row)));
+  if (searched_columns_unchanged && new_pos == pos) {
+    return new_pos;
+  }
+  for (const Index& idx : search_indexes_) {
+    const Status status = IndexInsert(txn, idx, input_row, new_pos);
+    if (status != Status::kSuccess) {
+      // The row image is already updated; a missing posting could never be
+      // repaired later, so the transaction must not commit.
+      LogCompensationFailure(txn, "update search postings", status);
+      return status;
+    }
+  }
+  return new_pos;
+}
+
+StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
+                                                 const RowPosition& pos,
+                                                 const Row& input_row,
+                                                 Row original_row) {
   const auto contextualize = [&](Status status, std::string_view phase) {
     if (status == Status::kSuccess) {
       return status;
@@ -1507,6 +1632,9 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
                                  const Row& new_row, const RowPosition& pos,
                                  page_id_t* hint_leaf,
                                  RowPosition* wait_pos) const {
+  if (idx.IsSearch()) {
+    return AddSearchPostings(txn, idx, new_row, pos);
+  }
   BPlusTree bpt(idx.pid_);
   const std::string key = idx.GenerateKey(new_row);
   // Most indexes have no INCLUDE columns; avoid the per-insert vector
@@ -2351,11 +2479,12 @@ std::unordered_map<slot_t, size_t> Table::AvailableKeyIndex() const {
 bool Table::operator==(const Table& rhs) const {
   return schema_ == rhs.schema_ && first_pid_ == rhs.first_pid_ &&
          last_pid_ == rhs.last_pid_ && incarnation_ == rhs.incarnation_ &&
-         indexes_ == rhs.indexes_;
+         indexes_ == rhs.indexes_ && search_indexes_ == rhs.search_indexes_;
 }
 
 Encoder& operator<<(Encoder& e, const Table& t) {
-  e << t.schema_ << t.first_pid_ << t.last_pid_ << t.indexes_ << t.incarnation_;
+  e << t.schema_ << t.first_pid_ << t.last_pid_ << t.indexes_ << t.incarnation_
+    << t.search_indexes_;
   return e;
 }
 
@@ -2380,15 +2509,32 @@ std::ostream& operator<<(std::ostream& o, const Table& t) {
     }
     o << t.indexes_[i];
   }
-  o << "])";
+  o << "]";
+  if (!t.search_indexes_.empty()) {
+    o << ", search_indexes=[";
+    for (size_t i = 0; i < t.search_indexes_.size(); i++) {
+      if (i != 0) {
+        o << ", ";
+      }
+      o << t.search_indexes_[i];
+    }
+    o << "]";
+  }
+  o << ")";
   return o;
 }
 
 Decoder& operator>>(Decoder& d, Table& t) {
   d >> t.schema_ >> t.first_pid_ >> t.last_pid_ >> t.indexes_;
   t.incarnation_ = 0;
+  t.search_indexes_.clear();
+  // Optional trailing fields, oldest first. AtEnd() must not be asked again
+  // once it reported the end: peek() past EOF sets failbit.
   if (!d.AtEnd()) {
     d >> t.incarnation_;
+    if (!d.AtEnd()) {
+      d >> t.search_indexes_;
+    }
   }
   return d;
 }

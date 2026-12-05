@@ -89,6 +89,9 @@ class RelationalExecutor : public ExecutorBase {
   size_t streamed_grouped_joins_{0};
   size_t selective_index_scans_{0};
   size_t selective_index_rows_{0};
+  size_t search_index_scans_{0};
+  size_t search_index_candidates_{0};
+  size_t search_index_fallbacks_{0};
   double scan_ms_{0};
   double filter_ms_{0};
   double join_ms_{0};

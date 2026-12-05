@@ -821,6 +821,10 @@ struct ExecutionRuntime {
   size_t streamed_grouped_joins{0};
   size_t selective_index_scans{0};
   size_t selective_index_rows{0};
+  // SEARCH_SUBSTRING answered from a search index (docs/FulltextSearch.md).
+  size_t search_index_scans{0};
+  size_t search_index_candidates{0};
+  size_t search_index_fallbacks{0};
   size_t scan_rows{0};
   size_t scan_output_rows{0};
   size_t scan_values_decoded{0};

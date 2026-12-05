@@ -1,0 +1,322 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+
+// CREATE SEARCH INDEX + SEARCH_SUBSTRING (docs/FulltextSearch.md). Every
+// query runs against an indexed table and an identical table without the
+// index; the unindexed full scan is the ground truth.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "common/random_string.hpp"
+#include "common/status_or.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/executor_base.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
+#include "table/table.hpp"
+#include "type/row.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+
+namespace {
+
+std::vector<Row> RunSql(SqlEngine* engine, TransactionContext* ctx,
+                        const std::string& sql) {
+  StatusOr<Executor> prepared = engine->Prepare(*ctx, sql);
+  if (!prepared.HasValue()) {
+    throw std::runtime_error(sql + ": " + prepared.GetStatus().GetMessage());
+  }
+  std::vector<Row> rows;
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    rows.push_back(row);
+    row = Row();
+  }
+  const Status st = prepared.Value()->GetStatus();
+  if (st != Status::kSuccess) {
+    throw std::runtime_error(sql + ": " + st.GetMessage());
+  }
+  return rows;
+}
+
+std::string Quote(const std::string& text) {
+  std::string quoted = "'";
+  for (const char c : text) {
+    if (c == '\'' || c == '\\') {
+      quoted.push_back('\\');
+    }
+    quoted.push_back(c);
+  }
+  quoted.push_back('\'');
+  return quoted;
+}
+
+}  // namespace
+
+class FulltextSearchTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "skipped";
+    }
+    database_ = Database::Create("fulltext-" + RandomString()).MoveValue();
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+    engine_ = std::make_unique<SqlEngine>(*database_);
+    for (const char* table : {"docs", "plain"}) {
+      Sql(std::string("CREATE TABLE ") + table +
+          " (id INT64 PRIMARY KEY, body STRING(MAX));");
+    }
+  }
+  void TearDown() override {
+    engine_.reset();
+    context_.reset();
+    if (database_ != nullptr) {
+      database_->DeleteAll();
+    }
+    database_.reset();
+  }
+
+  std::vector<Row> Sql(const std::string& sql) {
+    return RunSql(engine_.get(), context_.get(), sql);
+  }
+  void Commit() {
+    ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  }
+  // Applies a DML statement written against `$t` to both tables.
+  void Both(const std::string& dml) {
+    for (const char* table : {"docs", "plain"}) {
+      std::string sql = dml;
+      sql.replace(sql.find("$t"), 2, table);
+      Sql(sql);
+    }
+  }
+  void Index() { Sql("CREATE SEARCH INDEX docs_body ON docs(body);"); }
+
+  std::vector<int64_t> Ids(const std::string& table, const std::string& query) {
+    std::vector<int64_t> ids;
+    for (const Row& row : Sql("SELECT id FROM " + table +
+                              " WHERE SEARCH_SUBSTRING(body, " + query + ")")) {
+      ids.push_back(row[0].value.int_value);
+    }
+    std::ranges::sort(ids);
+    return ids;
+  }
+  // Ids from the indexed table, asserted equal to the unindexed full scan.
+  std::vector<int64_t> Search(const std::string& query) {
+    std::vector<int64_t> indexed = Ids("docs", query);
+    EXPECT_EQ(indexed, Ids("plain", query)) << "query=" << query;
+    return indexed;
+  }
+  std::string ExplainAnalyze(const std::string& query) {
+    std::string out;
+    for (const Row& row : Sql("EXPLAIN ANALYZE SELECT id FROM docs WHERE "
+                              "SEARCH_SUBSTRING(body, " +
+                              query + ")")) {
+      for (const Value& value : row.values_) {
+        if (value.type == ValueType::kVarChar) {
+          out += value.value.varchar_value;
+          out += "\n";
+        }
+      }
+    }
+    return out;
+  }
+
+  std::unique_ptr<Database> database_;
+  std::unique_ptr<TransactionContext> context_;
+  std::unique_ptr<SqlEngine> engine_;
+};
+
+using IdList = std::vector<int64_t>;
+
+TEST_F(FulltextSearchTest, ScalarSemantics) {
+  EXPECT_EQ(Sql("SELECT SEARCH_SUBSTRING('Timeout while writing to disk', "
+                "'disk timeout')")[0][0],
+            Value(true));
+  EXPECT_EQ(Sql("SELECT SEARCH_SUBSTRING('diskette', 'disk timeout')")[0][0],
+            Value(false));
+  EXPECT_EQ(Sql("SELECT SEARCH_SUBSTRING('abc', '   ')")[0][0], Value(false));
+  EXPECT_TRUE(Sql("SELECT SEARCH_SUBSTRING(NULL, 'a')")[0][0].IsNull());
+  EXPECT_TRUE(Sql("SELECT SEARCH_SUBSTRING('a', NULL)")[0][0].IsNull());
+  EXPECT_THROW(Sql("SELECT SEARCH_SUBSTRING(1, 'a')"), std::runtime_error);
+}
+
+TEST_F(FulltextSearchTest, IndexMatchesFullScan) {
+  Both(
+      "INSERT INTO $t VALUES (1, '全文検索のテスト'), (2, '人人'), "
+      "(3, '人人人'), (4, 'Timeout while writing to disk'), "
+      "(5, 'diskette timeout'), (6, NULL), (7, '猫'), (8, '犬と猫'), "
+      "(9, '全文　検索'), (10, '');");
+  Index();
+  Commit();
+
+  EXPECT_EQ(Search("'全文検索'"), (IdList{1}));
+  EXPECT_EQ(Search("'人人人'"), (IdList{3}));
+  EXPECT_EQ(Search("'人人'"), (IdList{2, 3}));
+  EXPECT_EQ(Search("'猫'"), (IdList{7, 8}));
+  EXPECT_EQ(Search("'disk TIMEOUT'"), (IdList{4, 5}));
+  EXPECT_EQ(Search("'全文　検索'"), (IdList{1, 9}));
+  EXPECT_EQ(Search("'全文検'"), (IdList{1}));
+  EXPECT_EQ(Search("'文'"), (IdList{1, 9}));
+  EXPECT_EQ(Search("'索'"), (IdList{1, 9}));
+  EXPECT_EQ(Search("''"), (IdList{}));
+  EXPECT_EQ(Search("'存在しない'"), (IdList{}));
+}
+
+TEST_F(FulltextSearchTest, ExplainAnalyzeShowsTheIndexPath) {
+  Both("INSERT INTO $t VALUES (1, '全文検索'), (2, 'その他');");
+  Index();
+  Commit();
+
+  const std::string plan = ExplainAnalyze("'全文'");
+
+  EXPECT_NE(plan.find("search_index_scans=1"), std::string::npos) << plan;
+}
+
+TEST_F(FulltextSearchTest, IndexIsMaintainedByDml) {
+  Index();
+  Both("INSERT INTO $t VALUES (1, 'alpha beta'), (2, '日本語の文章');");
+  Commit();
+
+  Both("UPDATE $t SET body = '新しい文章' WHERE id = 1;");
+  Both("DELETE FROM $t WHERE id = 2;");
+  Both("INSERT INTO $t VALUES (3, '日本語');");
+  Both("UPDATE $t SET body = CONCAT(REPEAT('長', 3000), '末尾') WHERE id = 3;");
+  Commit();
+
+  EXPECT_EQ(Search("'alpha'"), (IdList{}));
+  EXPECT_EQ(Search("'新しい'"), (IdList{1}));
+  EXPECT_EQ(Search("'文章'"), (IdList{1}));
+  EXPECT_EQ(Search("'日本語'"), (IdList{}));
+  EXPECT_EQ(Search("'末尾'"), (IdList{3}));
+  EXPECT_EQ(Search("'長長'"), (IdList{3}));
+}
+
+TEST_F(FulltextSearchTest, UncommittedRowsAreVisibleToTheirOwnTransaction) {
+  Index();
+  Commit();
+
+  Both("INSERT INTO $t VALUES (1, '未確定の行');");
+
+  EXPECT_EQ(Search("'未確定'"), (IdList{1}));
+}
+
+TEST_F(FulltextSearchTest, OlderSnapshotStillFindsTheOldText) {
+  Index();
+  Both("INSERT INTO $t VALUES (1, '古い本文');");
+  Commit();
+  TransactionContext reader = database_->BeginContext();
+
+  Both("UPDATE $t SET body = '新しい本文' WHERE id = 1;");
+  Commit();
+
+  const auto old_rows =
+      RunSql(engine_.get(), &reader,
+             "SELECT id FROM docs WHERE SEARCH_SUBSTRING(body, '古い')");
+  ASSERT_EQ(old_rows.size(), 1U);
+  EXPECT_EQ(old_rows[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(RunSql(engine_.get(), &reader,
+                     "SELECT id FROM docs WHERE SEARCH_SUBSTRING(body, '新し')")
+                  .empty());
+  EXPECT_EQ(reader.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(Search("'新し'"), (IdList{1}));
+}
+
+TEST_F(FulltextSearchTest, ReusedSlotKeepsOldPostingsHarmless) {
+  Index();
+  Both("INSERT INTO $t VALUES (1, '甲乙');");
+  Commit();
+  TransactionContext reader = database_->BeginContext();
+  Both("DELETE FROM $t WHERE id = 1;");
+  Commit();
+
+  Both("INSERT INTO $t VALUES (2, '丙丁');");
+  Commit();
+
+  EXPECT_EQ(Search("'甲乙'"), (IdList{}));
+  EXPECT_EQ(Search("'丙丁'"), (IdList{2}));
+  EXPECT_EQ(Search("'甲'"), (IdList{}));
+  const auto old_rows =
+      RunSql(engine_.get(), &reader,
+             "SELECT id FROM docs WHERE SEARCH_SUBSTRING(body, '甲乙')");
+  ASSERT_EQ(old_rows.size(), 1U);
+  EXPECT_EQ(old_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(reader.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(FulltextSearchTest, IndexBuiltOverExistingRowsAndCatalogReload) {
+  Both("INSERT INTO $t VALUES (1, 'ログの検索'), (2, 'search logs');");
+  Commit();
+
+  Index();
+  Commit();
+
+  EXPECT_EQ(Search("'検索'"), (IdList{1}));
+  EXPECT_EQ(Search("'LOG'"), (IdList{2}));
+  StatusOr<Table> table = database_->GetTable(*context_, "docs");
+  ASSERT_TRUE(table.HasValue());
+  EXPECT_EQ(table.Value().SearchIndexCount(), 1U);
+  EXPECT_EQ(table.Value().IndexCount(), 1U);  // PRIMARY KEY only
+}
+
+TEST_F(FulltextSearchTest, DdlErrors) {
+  Index();
+
+  EXPECT_THROW(Sql("CREATE SEARCH INDEX docs_body ON docs(body);"),
+               std::runtime_error);
+  EXPECT_NO_THROW(
+      Sql("CREATE SEARCH INDEX IF NOT EXISTS docs_body ON docs(body);"));
+  EXPECT_THROW(Sql("CREATE SEARCH INDEX docs_id ON docs(id);"),
+               std::runtime_error);
+  EXPECT_THROW(Sql("CREATE SEARCH INDEX docs_two ON docs(id, body);"),
+               std::runtime_error);
+}
+
+TEST_F(FulltextSearchTest, RandomizedDmlMatchesFullScan) {
+  Index();
+  Commit();
+  std::mt19937 rng(1206);
+  const std::vector<std::string> alphabet{"人", "猫", "全", "文", "a",
+                                          "B",  " ",  "　", "b"};
+  const auto random_text = [&](size_t max_length) {
+    std::string text;
+    const size_t length = rng() % (max_length + 1);
+    for (size_t i = 0; i < length; ++i) {
+      text += alphabet[rng() % alphabet.size()];
+    }
+    return text;
+  };
+  int64_t next_id = 0;
+  for (int step = 0; step < 120; ++step) {
+    switch (rng() % 4) {
+      case 0:
+      case 1:
+        Both("INSERT INTO $t VALUES (" + std::to_string(next_id++) + ", " +
+             Quote(random_text(8)) + ");");
+        break;
+      case 2:
+        Both("UPDATE $t SET body = " + Quote(random_text(8)) +
+             " WHERE id = " + std::to_string(rng() % (next_id + 1)) + ";");
+        break;
+      default:
+        Both("DELETE FROM $t WHERE id = " +
+             std::to_string(rng() % (next_id + 1)) + ";");
+        break;
+    }
+    if (rng() % 5 == 0) {
+      Commit();
+    }
+    Search(Quote(random_text(3)));
+  }
+}
+
+}  // namespace tinylamb

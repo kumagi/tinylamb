@@ -63,6 +63,7 @@
 
 #include "common/constants.hpp"
 #include "common/digest.hpp"
+#include "common/fulltext_analyzer.hpp"
 #include "common/math_utils.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/time_format.hpp"
@@ -3670,6 +3671,27 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return UnicodeCaseFold(raw_str(v)).find(needle) != std::string::npos;
     };
     return Value(walk(values[0]));
+  }
+  if (name_view == "search_substring") {
+    // SEARCH_SUBSTRING(body, query): every whitespace-separated term of the
+    // query occurs in the body (docs/FulltextSearch.md). The analyzer is
+    // shared with CREATE SEARCH INDEX so the index never disagrees with this
+    // full-scan ground truth.
+    if (values.size() != 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "SEARCH_SUBSTRING requires 2 arguments");
+    }
+    if (values[0].IsNull() || values[1].IsNull()) {
+      return Value();
+    }
+    for (const auto& value : values) {
+      if (value.type != ValueType::kVarChar) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "SEARCH_SUBSTRING requires STRING arguments");
+      }
+    }
+    return Value(
+        fulltext::MatchesAllTerms(raw_str(values[0]), raw_str(values[1])));
   }
   if (name_view == "starts_with") {
     if (values.size() != 2) {
@@ -8247,16 +8269,17 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "edit_distance" || func_name_ == "strpos" ||
       func_name_ == "byte_strpos" || func_name_ == "instr" ||
       func_name_ == "starts_with" || func_name_ == "contains_substr" ||
-      func_name_ == "ends_with" || func_name_ == "ascii" ||
-      func_name_ == "unicode" || func_name_ == "regexp_contains" ||
-      func_name_ == "regexp_match" || func_name_ == "byte_regexp_match" ||
-      func_name_ == "regexp_instr" || func_name_ == "byte_regexp_instr" ||
-      func_name_ == "div" || func_name_ == "array_length" ||
-      func_name_ == "farm_fingerprint" || func_name_ == "is_nan" ||
-      func_name_ == "is_inf" || func_name_.starts_with("extract_") ||
-      func_name_ == "__bit_and" || func_name_ == "__bit_or" ||
-      func_name_ == "__bit_xor" || func_name_ == "__shift_left" ||
-      func_name_ == "__shift_right" || func_name_ == "__between") {
+      func_name_ == "search_substring" || func_name_ == "ends_with" ||
+      func_name_ == "ascii" || func_name_ == "unicode" ||
+      func_name_ == "regexp_contains" || func_name_ == "regexp_match" ||
+      func_name_ == "byte_regexp_match" || func_name_ == "regexp_instr" ||
+      func_name_ == "byte_regexp_instr" || func_name_ == "div" ||
+      func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
+      func_name_ == "is_nan" || func_name_ == "is_inf" ||
+      func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
+      func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
+      func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
+      func_name_ == "__between") {
     return {TypeTag::kBigInt};
   }
 
@@ -8521,16 +8544,17 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "edit_distance" || func_name_ == "strpos" ||
       func_name_ == "byte_strpos" || func_name_ == "instr" ||
       func_name_ == "starts_with" || func_name_ == "contains_substr" ||
-      func_name_ == "ends_with" || func_name_ == "ascii" ||
-      func_name_ == "unicode" || func_name_ == "regexp_contains" ||
-      func_name_ == "regexp_match" || func_name_ == "byte_regexp_match" ||
-      func_name_ == "regexp_instr" || func_name_ == "byte_regexp_instr" ||
-      func_name_ == "div" || func_name_ == "array_length" ||
-      func_name_ == "farm_fingerprint" || func_name_ == "is_nan" ||
-      func_name_ == "is_inf" || func_name_.starts_with("extract_") ||
-      func_name_ == "__bit_and" || func_name_ == "__bit_or" ||
-      func_name_ == "__bit_xor" || func_name_ == "__shift_left" ||
-      func_name_ == "__shift_right" || func_name_ == "__between") {
+      func_name_ == "search_substring" || func_name_ == "ends_with" ||
+      func_name_ == "ascii" || func_name_ == "unicode" ||
+      func_name_ == "regexp_contains" || func_name_ == "regexp_match" ||
+      func_name_ == "byte_regexp_match" || func_name_ == "regexp_instr" ||
+      func_name_ == "byte_regexp_instr" || func_name_ == "div" ||
+      func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
+      func_name_ == "is_nan" || func_name_ == "is_inf" ||
+      func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
+      func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
+      func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
+      func_name_ == "__between") {
     return {TypeTag::kBigInt};
   }
 

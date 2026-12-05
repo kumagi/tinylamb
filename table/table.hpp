@@ -96,6 +96,10 @@ class Table {
   ~Table() = default;
 
   Status CreateIndex(Transaction& txn, const IndexSchema& idx);
+  // CREATE SEARCH INDEX: a bigram posting index over one STRING column
+  // (table/search_index.hpp). Kept apart from indexes_ so no ordinary access
+  // path (equality/range/index-only scans, unique checks) ever sees it.
+  Status CreateSearchIndex(Transaction& txn, const IndexSchema& idx);
 
   StatusOr<RowPosition> Insert(Transaction& txn, const Row& row);
 
@@ -267,6 +271,12 @@ class Table {
   std::shared_ptr<const LSTableStore> RebuildLSTableStore(
       Transaction& txn) const;
   [[nodiscard]] size_t IndexCount() const { return indexes_.size(); }
+  [[nodiscard]] size_t SearchIndexCount() const {
+    return search_indexes_.size();
+  }
+  [[nodiscard]] const Index& GetSearchIndex(size_t offset) const {
+    return search_indexes_.at(offset);
+  }
   // Diagnostics: the row-page chain head/tail (for corruption reports).
   [[nodiscard]] page_id_t FirstPageId() const { return first_pid_; }
   [[nodiscard]] page_id_t LastPageId() const { return last_pid_; }
@@ -307,6 +317,12 @@ class Table {
       Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
       int64_t minimum, size_t span, bool cached_pages_only) const;
   [[nodiscard]] Status CheckRowConstraints(const Row& row) const;
+  // Update() minus search-index maintenance, which Update() applies to the
+  // row's final position afterwards.
+  StatusOr<RowPosition> UpdateWithoutSearch(Transaction& txn,
+                                            const RowPosition& pos,
+                                            const Row& input_row,
+                                            Row original_row);
   Status LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
                                PageRef& successor,
                                bool best_effort = false) const;
@@ -377,6 +393,7 @@ class Table {
   page_id_t last_pid_{};
   uint64_t incarnation_{0};
   std::vector<Index> indexes_{};
+  std::vector<Index> search_indexes_{};
   std::shared_ptr<TableIncarnation> incarnation_state_;
 };
 

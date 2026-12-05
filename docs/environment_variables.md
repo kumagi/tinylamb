@@ -121,6 +121,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_TLCS_BOUNDARY_AGG` | Use ordinary execution for aggregates eligible for exact TLCS boundary frequencies or extrema. |
 | `TINYLAMB_DISABLE_TLCS_DUPLICATE_SIEVE` | Disable duplicate screening for nearly unique numeric keys in a TLCS `ORDER BY COUNT(*) DESC LIMIT` query. |
 | `TINYLAMB_JIT_DUMP_DIR` | Write optimized LLVM IR and native object files for newly compiled JIT kernels into this directory; failed diagnostic writes do not affect execution. |
+| `TINYLAMB_DISABLE_SEARCH_INDEX` | Never answer `SEARCH_SUBSTRING` from a `CREATE SEARCH INDEX` posting index (`executor/detail/scan_source.cpp`); the full scan evaluates it instead. Results are identical either way. |
 | `TINYLAMB_DISABLE_BYTECODE` | Set to `1` to disable bytecode evaluation globally (AST fallback; also flips fuzz oracles). |
 | `TINYLAMB_DISABLE_FILTER_ORDER` | Disable residual scan-filter predicate reordering only when the value starts with `1`; unset or other values keep the default ordering optimization. |
 
