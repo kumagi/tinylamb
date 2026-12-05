@@ -252,42 +252,23 @@ class SegmentRowWriter {
   std::string scratch_;
 };
 
-// Sequential SpillSegmentReader reading Rows decoded by `ReadRowBlock`.
+// Sequential SpillSegmentReader streaming Rows via `RowBlockStreamReader`.
 class SegmentRowReader {
  public:
   SegmentRowReader(const SpillStore* store, SpillSegmentId id,
                    size_t buffer_bytes = SpillStore::kBlockSize)
-      : reader_(store, id, buffer_bytes) {}
+      : reader_(store, id, buffer_bytes), stream_(&reader_) {}
 
   Status Open() {
-    idx_ = 0;
-    block_rows_.clear();
+    stream_.Reset();
     return reader_.Open();
   }
 
-  StatusOr<bool> Next(Row* out) {
-    while (idx_ >= block_rows_.size()) {
-      block_rows_.clear();
-      idx_ = 0;
-      ASSIGN_OR_RETURN(bool, got_block,
-                       ReadRowBlock(&reader_, &block_rows_, &scratch_));
-      if (!got_block) {
-        return false;
-      }
-    }
-    *out = std::move(block_rows_[idx_++]);
-    if (idx_ >= block_rows_.size()) {
-      block_rows_.clear();
-      idx_ = 0;
-    }
-    return true;
-  }
+  StatusOr<bool> Next(Row* out) { return stream_.NextRow(out); }
 
  private:
   SpillSegmentReader reader_;
-  std::vector<Row> block_rows_;
-  size_t idx_{0};
-  std::string scratch_;
+  RowBlockStreamReader stream_;
 };
 
 // Block-indexed SpillSegmentReader allowing bounded-memory random row access

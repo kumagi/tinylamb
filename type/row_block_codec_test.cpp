@@ -274,6 +274,199 @@ TEST(RowBlockCodecTest, MemoryEstimationAndSpillArgumentValidation) {
   std::string_view bad_date_sv(bad_date_buf);
   EXPECT_EQ(DecodeSpillValue(&bad_date_sv).GetStatus().GetCode(),
             StatusCode::kCorrupt);
+
+  Row dummy;
+  RowBlockStreamReader null_reader(nullptr);
+  EXPECT_EQ(null_reader.NextRow(&dummy).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+}
+
+TEST(RowBlockCodecTest, StreamReaderDecodesAcrossBlocksAndTinyBuffers) {
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) /
+                                    ("row_codec_stream_" + RandomString());
+  std::filesystem::create_directories(dir, ec);
+  struct Guard {
+    explicit Guard(std::filesystem::path dir_path) : d(std::move(dir_path)) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    Guard(Guard&&) = delete;
+    Guard& operator=(Guard&&) = delete;
+    ~Guard() {
+      std::error_code e;
+      std::filesystem::remove_all(d, e);
+    }
+    std::filesystem::path d;
+  } g{dir};
+
+  SpillStore store(SpillStoreOptions{.temp_dir = dir});
+  SpillSegmentWriter writer(&store, 4096);
+
+  const std::string big_str(120000, 'A');
+  const std::string raw_bytes("\x00\xff\x80\x01binary", 10);
+  std::vector<Row> expected;
+  expected.push_back(Row({Value(int64_t{1}), Value(std::string(big_str)),
+                          Value::Bytes(raw_bytes)}));
+  expected.push_back(
+      Row({Value(int64_t{2}), Value::Array({Value("x"), Value()}, "STRING")}));
+  std::vector<Row> block2;
+  for (int i = 0; i < 40; ++i) {
+    block2.push_back(
+        Row({Value(int64_t{100 + i}), Value("item_" + std::to_string(i))}));
+  }
+
+  ASSERT_EQ(WriteRowBlock(&writer, expected), Status::kSuccess);
+  // Empty block in the middle must be skipped transparently.
+  ASSERT_EQ(WriteRowBlock(&writer, std::span<const Row>{}), Status::kSuccess);
+  ASSERT_EQ(WriteRowBlock(&writer, block2), Status::kSuccess);
+  auto seg_or = writer.Finish();
+  ASSERT_TRUE(seg_or.HasValue()) << seg_or.GetStatus();
+
+  expected.insert(expected.end(), block2.begin(), block2.end());
+
+  // Use a tiny 256-byte read-ahead buffer to stress cross-buffer streaming.
+  SpillSegmentReader reader(&store, seg_or.Value(), 256);
+  RowBlockStreamReader stream(&reader);
+  std::vector<Row> actual;
+  Row row;
+  while (true) {
+    auto got = stream.NextRow(&row);
+    ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+    if (!got.Value()) {
+      break;
+    }
+    actual.push_back(std::move(row));
+  }
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(actual[i], expected[i]) << "row " << i;
+  }
+}
+
+TEST(RowBlockCodecTest, EnforcesMemoryBudgetAndDistinguishesCorruption) {
+  // 1) Structurally valid large value exceeding budget -> kMemoryLimitExceeded.
+  const Value big_val(std::string(8192, 'X'));
+  std::string encoded_val;
+  ASSERT_EQ(EncodeSpillValue(big_val, &encoded_val), Status::kSuccess);
+  {
+    std::string_view sv(encoded_val);
+    auto res = DecodeSpillValue(
+        &sv, static_cast<int>(Value::kMaxArrayNestingDepth),
+        RowDecodeLimits{.max_memory_bytes = 1024});
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+  // Truncated stream with the same tight budget -> still kCorrupt.
+  {
+    std::string_view trunc(encoded_val.data(), encoded_val.size() - 10);
+    auto res = DecodeSpillValue(
+        &trunc, static_cast<int>(Value::kMaxArrayNestingDepth),
+        RowDecodeLimits{.max_memory_bytes = 1024});
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt);
+  }
+
+  // 2) Block with > 4096 empty rows verifies incremental reserve past the
+  //    upfront reserve cap, and respects budget when capped.
+  std::vector<Row> many_empty(5000);
+  std::string encoded_many;
+  ASSERT_EQ(EncodeRowBlock(many_empty, &encoded_many), Status::kSuccess);
+  {
+    std::string_view sv(encoded_many);
+    std::vector<Row> out;
+    ASSERT_EQ(DecodeRowBlock(&sv, &out), Status::kSuccess);
+    EXPECT_EQ(out.size(), many_empty.size());
+  }
+  {
+    std::string_view sv(encoded_many);
+    std::vector<Row> out{Row({Value(int64_t{99})})};
+    const Status st =
+        DecodeRowBlock(&sv, &out, RowDecodeLimits{.max_memory_bytes = 4096});
+    EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(out, (std::vector<Row>{Row({Value(int64_t{99})})}));
+  }
+
+  // 3) ReadRowBlock and RowBlockStreamReader enforce budget per block / row
+  //    and catch trailing garbage as kCorrupt.
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) /
+                                    ("row_codec_budget_" + RandomString());
+  std::filesystem::create_directories(dir, ec);
+  struct Guard {
+    explicit Guard(std::filesystem::path dir_path) : d(std::move(dir_path)) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    Guard(Guard&&) = delete;
+    Guard& operator=(Guard&&) = delete;
+    ~Guard() {
+      std::error_code e;
+      std::filesystem::remove_all(d, e);
+    }
+    std::filesystem::path d;
+  } g{dir};
+
+  SpillStore store(SpillStoreOptions{.temp_dir = dir});
+  {
+    SpillSegmentWriter writer(&store, 4096);
+    std::vector<Row> rows{Row({Value(int64_t{1}), Value(std::string(4096, 'B'))}),
+                          Row({Value(int64_t{2}), Value(std::string(4096, 'C'))})};
+    ASSERT_EQ(WriteRowBlock(&writer, rows), Status::kSuccess);
+    auto seg_or = writer.Finish();
+    ASSERT_TRUE(seg_or.HasValue());
+
+    // ReadRowBlock budget too small for the whole block (2 * 4KiB) -> fails.
+    SpillSegmentReader r1(&store, seg_or.Value(), 1024);
+    std::vector<Row> out;
+    auto block_res = ReadRowBlock(&r1, &out, nullptr,
+                                  RowDecodeLimits{.max_memory_bytes = 6000});
+    EXPECT_EQ(block_res.GetStatus().GetCode(),
+              StatusCode::kMemoryLimitExceeded);
+    EXPECT_TRUE(out.empty());
+
+    // RowBlockStreamReader with the SAME 6000-byte budget SUCCEEDS because it
+    // only materializes one ~4 KiB row at a time!
+    SpillSegmentReader r2(&store, seg_or.Value(), 1024);
+    RowBlockStreamReader stream(&r2, RowDecodeLimits{.max_memory_bytes = 6000});
+    Row row;
+    auto got1 = stream.NextRow(&row);
+    ASSERT_TRUE(got1.HasValue() && got1.Value()) << got1.GetStatus();
+    EXPECT_EQ(row, rows[0]);
+    auto got2 = stream.NextRow(&row);
+    ASSERT_TRUE(got2.HasValue() && got2.Value()) << got2.GetStatus();
+    EXPECT_EQ(row, rows[1]);
+    auto got3 = stream.NextRow(&row);
+    ASSERT_TRUE(got3.HasValue() && !got3.Value());
+
+    // RowBlockStreamReader with budget smaller than a single row -> fails.
+    SpillSegmentReader r3(&store, seg_or.Value(), 1024);
+    RowBlockStreamReader tiny_stream(&r3,
+                                     RowDecodeLimits{.max_memory_bytes = 1024});
+    Row sentinel({Value(int64_t{777})});
+    auto too_big = tiny_stream.NextRow(&sentinel);
+    EXPECT_EQ(too_big.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(sentinel, Row({Value(int64_t{777})}));
+  }
+
+  // Trailing garbage in a spill block -> RowBlockStreamReader returns kCorrupt.
+  {
+    const std::array<Row, 1> one{Row({Value(int64_t{42})})};
+    std::string raw_block;
+    ASSERT_EQ(EncodeRowBlock(one, &raw_block), Status::kSuccess);
+    raw_block.push_back('Z');
+    const auto new_payload = static_cast<uint32_t>(raw_block.size() - 8);
+    std::memcpy(raw_block.data() + sizeof(uint32_t), &new_payload,
+                sizeof(new_payload));
+    SpillSegmentWriter writer(&store, 4096);
+    ASSERT_EQ(writer.Write(raw_block.data(), raw_block.size()),
+              Status::kSuccess);
+    auto seg_or = writer.Finish();
+    ASSERT_TRUE(seg_or.HasValue());
+
+    SpillSegmentReader reader(&store, seg_or.Value(), 256);
+    RowBlockStreamReader stream(&reader);
+    Row sentinel({Value(int64_t{555})});
+    auto res = stream.NextRow(&sentinel);
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt);
+    EXPECT_EQ(sentinel, Row({Value(int64_t{555})}));
+  }
 }
 
 }  // namespace

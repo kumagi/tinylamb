@@ -16,6 +16,7 @@
 #include "executor/data_chunk.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
+#include "type/row_block_codec.hpp"
 
 namespace tinylamb {
 
@@ -104,9 +105,12 @@ class ExternalSorter {
  private:
   struct MergeStream {
     std::unique_ptr<SpillSegmentReader> reader;
-    std::vector<Row> block_rows;
-    size_t row_idx{0};
-    std::string scratch;
+    std::optional<RowBlockStreamReader> row_stream;
+    Row current_row;
+    bool has_row{false};
+    // Preserves a row decoded from `row_stream` if `RefreshStreamKey` fails
+    // so a retry can re-emit `current_row` without dropping the next row.
+    std::optional<Row> pushback_row;
     bool eof{false};
     // P34/61: owned copy of the current row's key columns (deep Value
     // copies; a copied VarChar materializes its data, so scratch reuse

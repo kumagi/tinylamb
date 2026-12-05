@@ -341,24 +341,20 @@ Status RecursivePartitioner::SplitOversizedPartition(
   }
 
   SpillSegmentReader reader(options_.spill_store, part.segment_id, writer_buf);
-  std::vector<Row> block_rows;
-  std::string read_scratch;
+  RowBlockStreamReader stream(&reader);
   const uint32_t next_depth = part.depth + 1;
 
+  Row row;
   while (true) {
-    block_rows.clear();
-    ASSIGN_OR_RETURN(bool, has_more,
-                     ReadRowBlock(&reader, &block_rows, &read_scratch));
+    ASSIGN_OR_RETURN(bool, has_more, stream.NextRow(&row));
     if (!has_more) {
       break;
     }
-    for (Row& row : block_rows) {
-      ASSIGN_OR_RETURN(uint64_t, h, HashRow(row));
-      const uint32_t bucket =
-          RadixBucketAtOffset(h, part.bit_offset, fanout_bits);
-      const size_t est = EstimateRowMemoryBytes(row);
-      RETURN_IF_FAIL(WriteRowToBucket(&writers[bucket], std::move(row), est));
-    }
+    ASSIGN_OR_RETURN(uint64_t, h, HashRow(row));
+    const uint32_t bucket =
+        RadixBucketAtOffset(h, part.bit_offset, fanout_bits);
+    const size_t est = EstimateRowMemoryBytes(row);
+    RETURN_IF_FAIL(WriteRowToBucket(&writers[bucket], std::move(row), est));
   }
 
   // Reserve up front: a push_back reallocation throwing bad_alloc after a
@@ -554,17 +550,14 @@ Status RecursivePartitioner::ReadLeafRows(
     return Status::kSuccess;
   }
   SpillSegmentReader reader(store, leaf.segment_id, reader_buf_bytes);
-  std::vector<Row> block;
-  std::string scratch;
+  RowBlockStreamReader stream(&reader);
+  Row r;
   while (true) {
-    block.clear();
-    ASSIGN_OR_RETURN(bool, has_more, ReadRowBlock(&reader, &block, &scratch));
+    ASSIGN_OR_RETURN(bool, has_more, stream.NextRow(&r));
     if (!has_more) {
       break;
     }
-    for (Row& r : block) {
-      RETURN_IF_FAIL(on_row(std::move(r)));
-    }
+    RETURN_IF_FAIL(on_row(std::move(r)));
   }
   return Status::kSuccess;
 } catch (const std::bad_alloc&) {
