@@ -2571,7 +2571,8 @@ TEST_F(OptimizerTest, IndexScanPushesIsNullAndLikePrefixSuffix) {
       const std::string s_val =
           (i == 50) ? "alpha_mid_omega" : ("beta_" + std::to_string(i));
       ASSERT_SUCCESS(
-          tbl.Insert(setup_ctx.txn_, Row({k_val, Value(s_val)})).GetStatus());
+          tbl.Insert(setup_ctx.txn_, Row({k_val, Value(std::string(s_val))}))
+              .GetStatus());
     }
     ASSERT_SUCCESS(
         rs_->CreateIndex(setup_ctx, "IdxExt",

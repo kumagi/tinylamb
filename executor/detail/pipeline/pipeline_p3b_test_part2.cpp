@@ -4534,7 +4534,7 @@ TEST(PipelineP3bTest, FilterOpAllPassAndEmptyFastPaths) {
   for (int64_t i = 1; i <= 8; ++i) {
     chunk.Append(Row({Value(i), Value(i * 10)}), RowPosition());
   }
-  QueryMemoryGrant grant(QueryMemoryGrant::UnlimitedTag{});
+  QueryMemoryGrant grant{};
   PipelineContext pctx(nullptr, std::move(grant));
   DataChunk out;
   bool exhausted = false;
@@ -4603,7 +4603,7 @@ TEST(PipelineP3bTest, OocGroupAggSingleInt64KeyColumnarPath) {
       std::make_shared<AggregateExpression>(AggregationType::kSum,
                                             ColumnValueExp("v"), false),
   };
-  QueryMemoryGrant grant(QueryMemoryGrant::UnlimitedTag{});
+  QueryMemoryGrant grant{};
   PipelineContext pctx(nullptr, std::move(grant));
   auto sink = std::make_shared<OocGroupAggSink>(in_schema, keys, aggs,
                                                 out_schema, "Int64FastAgg");
@@ -4682,7 +4682,7 @@ TEST(PipelineP3bTest, OocGroupAggHavingAndOutputLimit) {
 
   auto run = [&](bool always_spill, std::optional<size_t> limit) {
     TestKnobsGuard guard(always_spill ? 16384 : 0, always_spill);
-    QueryMemoryGrant grant(QueryMemoryGrant::UnlimitedTag{});
+    QueryMemoryGrant grant{};
     PipelineContext pctx(nullptr, std::move(grant));
     auto sink = std::make_shared<OocGroupAggSink>(
         in_schema, std::vector<Expression>{ColumnValueExp("g")},
@@ -4766,7 +4766,9 @@ TEST(PipelineP3bTest, PipelineLoweringFusesHavingAndLimitIntoGroupAgg) {
                std::to_string(c + 1) + ")";
       }
     }
-    ASSERT_TRUE(eng.Execute(setup, ins + ";").HasValue());
+    auto ins_or = eng.Execute(setup, ins + ";");
+    ASSERT_TRUE(ins_or.HasValue()) << eng.LastError();
+    (void)ins_or.Value().Collect();
     ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
   }
 

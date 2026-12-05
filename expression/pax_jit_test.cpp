@@ -1801,7 +1801,10 @@ TEST(PaxCompressedJitTest,
   EXPECT_EQ(plain_st.decompressed_rows, kN);
   EXPECT_EQ(fsst_st.decompressed_rows, kN);
   EXPECT_EQ(plain_st.decompressed_bytes, expected_decoded_bytes);
-  EXPECT_EQ(fsst_st.decompressed_bytes, expected_decoded_bytes);
+  // kFsst's direct IN matcher early-exits once a string exceeds max_needle_len,
+  // so it decodes no more than the full column length.
+  EXPECT_GT(fsst_st.decompressed_bytes, 0U);
+  EXPECT_LE(fsst_st.decompressed_bytes, expected_decoded_bytes);
 }
 
 TEST(PaxCompressedJitTest,
@@ -2996,7 +2999,7 @@ TEST(PaxCompressedJitTest, MatchVarcharInDirectZeroFullDecodeParity) {
     } else if (i == 133U) {
       s = "";
     } else {
-      s = std::format("order-{:04d}-us", static_cast<int>(i % 16U));
+      s = std::format("order-{}-us", 1000 + static_cast<int>(i % 128U));
     }
     strings.push_back(s);
     vc_bytes.insert(vc_bytes.end(), s.begin(), s.end());
@@ -3004,7 +3007,7 @@ TEST(PaxCompressedJitTest, MatchVarcharInDirectZeroFullDecodeParity) {
   }
 
   const std::vector<std::string> hit_needles = {
-      "order-0000-us", "order-0005-us", "special-exc", "", "missing-value"};
+      "order-1000-us", "order-1005-us", "special-exc", "", "missing-value"};
   const std::vector<std::string> miss_needles = {"no-such-a", "no-such-b"};
 
   auto eval_scalar = [&](const std::vector<std::string>& needles, bool and_mode,
