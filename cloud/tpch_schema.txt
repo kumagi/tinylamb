@@ -1,0 +1,8 @@
+region r_regionkey I r_name S r_comment S
+nation n_nationkey I n_name S n_regionkey I n_comment S
+supplier s_suppkey I s_name S s_address S s_nationkey I s_phone S s_acctbal F s_comment S
+customer c_custkey I c_name S c_address S c_nationkey I c_phone S c_acctbal F c_mktsegment S c_comment S
+part p_partkey I p_name S p_mfgr S p_brand S p_type S p_size I p_container S p_retailprice F p_comment S
+partsupp ps_partkey I ps_suppkey I ps_availqty I ps_supplycost F ps_comment S
+orders o_orderkey I o_custkey I o_orderstatus S o_totalprice F o_orderdate D o_orderpriority S o_clerk S o_shippriority I o_comment S
+lineitem l_orderkey I l_partkey I l_suppkey I l_linenumber I l_quantity F l_extendedprice F l_discount F l_tax F l_returnflag S l_linestatus S l_shipdate D l_commitdate D l_receiptdate D l_shipinstruct S l_shipmode S l_comment S
